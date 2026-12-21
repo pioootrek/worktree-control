@@ -583,6 +583,8 @@ async function operationSocket(mode, secret) {
     const projectStatus = await json(currentCli, ["projects", "status", ids[0]]); assert.equal(projectStatus.projectId, ids[0]); assert.equal(projectStatus.writable, true);
     const projectWorktrees = await json(currentCli, ["projects", "worktrees", ids[0]]); assert.equal(projectWorktrees.projectId, ids[0]);
     assert.deepEqual(await refusal(currentCli, ["projects", "status", "missing-project"]), operationRefusal("resource_not_found", "not_found", 404, "none"));
+    // D3-3c: the operator's bounded wait through the private socket; the CLI prints the released answer.
+    await projectWaits(`cli-socket/${mode}`, cliWait, ids[0], { visible: true, invalid: true });
     // D2b-2 through the private socket: the operator writes a thread with a key and replays it; the CLI replays the same DTO.
     const thread = { projectId: ids[0], title: `Installed unix ${mode} thread`, body: "Written through the private socket." }, threadKey = `installed-unix-${mode}`;
     const writeThread = () => new Promise((accept, reject) => {
@@ -848,6 +850,15 @@ async function operationOffline(mode) {
     for (const item of projects.items) for (const registration of item.registrations) assert.equal(registration.phase, "stopped");
     assert.deepEqual(projects.items.filter(item => item.projectId !== null).map(item => item.projectId),
       observe(db => db.prepare("SELECT id FROM knowledge_projects ORDER BY id").all().map(row => row.id)).slice(0, 50));
+    // D3-3c: no controller observes changes offline. The input is decided first; a valid wait is refused and leaves no lock.
+    const offlineWait = (timeoutMs, projectId = firstProjectId()) => ["projects", "wait", projectId, "--cursor", WAIT_SEED, "--timeout-ms", String(timeoutMs)];
+    assert.deepEqual(await refusal(currentCli, offlineWait(0)), WAIT_INVALID, `cli-offline/${mode}: the wait input is refused before any lock`);
+    for (const projectId of [firstProjectId(), "missing-project"]) {
+      assert.deepEqual(await refusal(currentCli, offlineWait(WAIT_SHORT_MS, projectId)), operationRefusal("controller_unavailable", "unavailable", 503, "none"),
+        `cli-offline/${mode}: projects wait needs the running controller`);
+    }
+    assert.deepEqual(ownerLocks(), [false, false], `cli-offline/${mode}: the refused wait left no lock`);
+    projectWaitEvidence.offline.push({ mode, invalidInput: "invalid_project_wait", refusal: "controller_unavailable", existingAndMissing: "alike", locksLeft: false });
     // D2b-2 offline: no retention, so an unkeyed write runs and a keyed one answers idempotency_unavailable before any effect.
     const offlineThread = ["knowledge", "threads", "create", "--project", firstProjectId(), "--title", `Installed offline ${mode} thread`, "--body", "Written offline."];
     const offlineWritten = await json(currentCli, offlineThread);
@@ -1007,6 +1018,8 @@ async function operationMcp(mode, secret) {
       else { assert(!hidden.isError); assert.equal(hidden.structuredContent.projectId, firstProjectId()); }
       const worktrees = await client.callTool({ name: "project_worktrees", arguments: { projectId: "missing-project" } });
       assert.equal(worktrees.isError, true); assert.deepEqual(worktrees.structuredContent, operationRefusal("resource_not_found", "not_found", 404, "none"));
+      // D3-3c: project_wait on the SDK client's session, its cursor reused in that session; a refusal is a JSON-RPC error.
+      await projectWaits(`mcp/${mode}`, toolWait(client), firstProjectId(), { visible: mode !== "better-auth" });
       await repositoryReads(`mcp/${mode}`, toolRead(client), mode !== "better-auth");
       // D3-1e: the same reads as resource views on the same SDK client, then the catalogue, exact text and hidden IDs.
       await repositoryReads(`mcp-resource/${mode}`, resourceRead(client), mode !== "better-auth");
@@ -1039,6 +1052,12 @@ async function operationMcp(mode, secret) {
       ...(secret ? { Authorization: `Bearer ${secret}` } : {}) }, body: JSON.stringify({ jsonrpc: "2.0", id: 22, method: "resources/read", params: { uri: resourceUri("missing-project", "status") } }) });
     assert.equal(rawRead.status, 200);
     assert.deepEqual(await rawRead.json(), { jsonrpc: "2.0", id: 22, error: { code: -32000, message: "resource_not_found", data: MISSING_RESOURCE.error } }, `mcp/${mode}: the raw resource refusal`);
+    // D3-3c: the wire form of a refused project_wait, the same JSON-RPC error; the zero-role agent's visible project too.
+    const rawWaitInput = projectId => ({ projectId, cursor: WAIT_SEED, timeoutMs: WAIT_SHORT_MS });
+    assert.deepEqual(await rawProjectWait(secret, rawWaitInput("missing-project"), 23), rawWaitRefusal(23, WAIT_MISSING), `mcp/${mode}: the raw project_wait refusal`);
+    if (mode === "better-auth") {
+      assert.deepEqual(await rawProjectWait(secret, rawWaitInput(firstProjectId()), 24), rawWaitRefusal(24, WAIT_MISSING), `mcp/${mode}: the zero-role agent's raw project_wait`);
+    }
     const threadCall = { jsonrpc: "2.0", id: 21, method: "tools/call", params: { name: "knowledge_create_thread",
       arguments: { projectId: firstProjectId(), title: `Installed MCP ${mode} thread`, body: "Written over MCP.", idempotencyKey: `installed-mcp-${mode}` } } };
     const callThread = async () => (await fetch(mcpURL + "/operations", { method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream",
@@ -1217,6 +1236,9 @@ async function operationProjectReads(mode, secret) {
       assert.equal(status.status, 200); assert.equal(status.body.projectId, projectId); assert.equal(typeof status.body.revision, "number");
       assert.equal(worktrees.status, 200); assert.deepEqual(Object.keys(worktrees.body).sort(), ["projectId", "registrations", "registrationsTruncated"]);
     }
+    // D3-3c: project.wait for this mode's network caller. The installation waits on its visible project; the zero-role
+    // agent's wait on it is refused exactly like a missing project's.
+    await projectWaits(`api-bearer/${mode}`, call, projectId, { visible: mode !== "better-auth", invalid: true });
     const invalid = await call("project.list", { limit: 0 });
     assert.equal(invalid.status, 400); assert.deepEqual(invalid.body, operationRefusal("invalid_limit", "invalid_request", 400, "none"));
     // Project reads are not served on the worker listener in any mode.
@@ -1474,6 +1496,100 @@ const cliRead = async (operation, input) => {
   if (result.code === 0) return { status: 200, body: JSON.parse(result.stdout) };
   const body = JSON.parse(result.stderr.trim().split("\n").at(-1)); return { status: body.error.status, body };
 };
+/**
+ * D3-3c, project.wait on the installed package. A cursor is opaque and bound to its caller, so an issued one never
+ * enters an assertion message, a step or the report: each is kept in `waitCursorNeedles` and checked absent at the end.
+ */
+const projectWaitEvidence = { probes: [], recheck: [], offline: [] };
+const waitCursorNeedles = new Set();
+/** A cursor the controller never issued: it differs from every issued one, so it answers at once as a change. */
+const WAIT_SEED = "unobserved";
+/** The short authorized timeout of the unchanged answer, and the 10 s default that the seed must not wait for. */
+const WAIT_SHORT_MS = 150, WAIT_DEFAULT_MS = 10_000, WAIT_MAX_MS = 20_000;
+/** An issued cursor is an unpadded base64url SHA-256 digest; the epoch is the controller run's random UUID. */
+const WAIT_CURSOR = /^[A-Za-z0-9_-]{43}$/;
+const WAIT_EPOCH = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const WAIT_KEYS = ["changed", "cursor", "epoch", "projectId", "retryAfterMs"];
+const WAIT_MISSING = operationRefusal("resource_not_found", "not_found", 404, "none");
+const WAIT_INVALID = operationRefusal("invalid_project_wait", "invalid_request", 400, "none");
+/**
+ * project_wait through the installed SDK client, other reads through `toolRead`. A wait answers a plain result; its
+ * refusal is a JSON-RPC -32000 error whose data is the public error, never an isError tool result.
+ */
+const toolWait = client => async (operation, input) => {
+  if (operation !== "project.wait") return toolRead(client)(operation, input);
+  const outcome = await client.callTool({ name: PROJECT_WAIT_TOOL, arguments: input }).then(result => ({ result }), error => ({ error }));
+  if (outcome.result) {
+    assert.notEqual(outcome.result.isError, true, "project_wait never answers an isError tool result.");
+    return { status: 200, body: outcome.result.structuredContent };
+  }
+  assert(outcome.error instanceof operationsSdk.McpError && outcome.error.code === -32000, "A refused project_wait is a JSON-RPC -32000 error.");
+  const data = outcome.error.data;
+  assert(typeof data === "object" && data !== null && typeof data.status === "number", "The refusal's data is the public error.");
+  return { status: data.status, body: { error: data } };
+};
+/** One raw unbound project_wait request on /mcp/operations: HTTP 200 and the JSON-RPC envelope as sent on the wire. */
+async function rawProjectWait(secret, input, id) {
+  const reply = await fetch(mcpURL + "/operations", { method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream",
+    ...(secret ? { Authorization: `Bearer ${secret}` } : {}) }, body: JSON.stringify({ jsonrpc: "2.0", id, method: "tools/call", params: { name: PROJECT_WAIT_TOOL, arguments: input } }) });
+  assert.equal(reply.status, 200, "A refused raw project_wait is answered over HTTP 200.");
+  return reply.json();
+}
+/** The wire form of a refused project_wait: the request's ID, code -32000, the reason as message, the public error as data. */
+const rawWaitRefusal = (id, refused) => ({ jsonrpc: "2.0", id, error: { code: -32000, message: refused.error.reason, data: refused.error } });
+/** `projects wait` and `projects status --compact` through the installed CLI, as `{ status, body }`. */
+const cliWait = async (operation, input) => {
+  const args = operation === "project.status" ? ["projects", "status", input.projectId, "--compact"]
+    : ["projects", "wait", input.projectId, "--cursor", input.cursor, ...(input.timeoutMs === undefined ? [] : ["--timeout-ms", String(input.timeoutMs)])];
+  const result = await command(currentCli, args);
+  if (result.code === 0) return { status: 200, body: JSON.parse(result.stdout) };
+  const body = JSON.parse(result.stderr.trim().split("\n").at(-1)); return { status: body.error.status, body };
+};
+/**
+ * One caller's project.wait through `call(operation, input)` (API, MCP tool or CLI), which also reads the compact
+ * project.status page on the same surface. A missing project and each `hidden` one are refused alike, without a cursor
+ * or status. When `visible`: the never-issued seed, on the 10 s default, answers at once as a change with a fresh cursor
+ * and exactly the first compact project.status page; that cursor, on a short authorized timeout, answers unchanged
+ * after the timeout with the same cursor, retry advice and no status key. Otherwise the project itself answers like a
+ * missing one. `invalid` adds the input refusal of a zero timeout and one above the maximum. Returns the issued cursor
+ * (null when refused) for a later recheck.
+ */
+async function projectWaits(label, call, projectId, { visible, hidden = [], invalid = false }) {
+  const wait = input => call("project.wait", input);
+  const missing = await wait({ projectId: "missing-project", cursor: WAIT_SEED, timeoutMs: WAIT_SHORT_MS });
+  assert.deepEqual(missing, { status: 404, body: WAIT_MISSING }, `${label}: project.wait on a missing project`);
+  for (const id of hidden) assert.deepEqual(await wait({ projectId: id, cursor: WAIT_SEED, timeoutMs: WAIT_SHORT_MS }), missing, `${label}: a foreign project waits like a missing one`);
+  if (invalid) for (const timeoutMs of [0, WAIT_MAX_MS + 1]) {
+    assert.deepEqual(await wait({ projectId, cursor: WAIT_SEED, timeoutMs }), { status: 400, body: WAIT_INVALID }, `${label}: a timeout outside 1..${WAIT_MAX_MS} ms`);
+  }
+  const seededAt = Date.now(), seeded = await wait({ projectId, cursor: WAIT_SEED }), seedMs = Date.now() - seededAt;
+  const evidence = { label, visible, foreign: hidden.length, missing: "resource_not_found", invalidInput: invalid ? "invalid_project_wait" : "not probed here" };
+  if (!visible) {
+    assert.deepEqual(seeded, missing, `${label}: the project waits like a missing one, with no cursor or status`);
+    projectWaitEvidence.probes.push({ ...evidence, seed: "resource_not_found", timeout: "not reached" });
+    return null;
+  }
+  assert.equal(seeded.status, 200, `${label}: the seed answers`);
+  const { cursor, epoch } = seeded.body;
+  assert(typeof cursor === "string" && WAIT_CURSOR.test(cursor) && cursor !== WAIT_SEED, `${label}: the seed issues a cursor`);
+  waitCursorNeedles.add(cursor);
+  assert(typeof epoch === "string" && WAIT_EPOCH.test(epoch), `${label}: the seed names the controller epoch`);
+  assert.deepEqual(Object.keys(seeded.body).sort(), [...WAIT_KEYS, "status"], `${label}: the seed's keys`);
+  assert(seeded.body.projectId === projectId && seeded.body.changed === true && seeded.body.retryAfterMs === 1_000, `${label}: the seed is a change of this project`);
+  assert(seedMs < WAIT_DEFAULT_MS - 1_000, `${label}: the seed answers at once, not after the default wait`);
+  const page = await call("project.status", { projectId, compact: true });
+  assert.equal(page.status, 200, `${label}: the compact project.status`);
+  assert.deepEqual(seeded.body.status, page.body, `${label}: the change carries exactly the first compact project.status page`);
+  const waitedAt = Date.now(), unchanged = await wait({ projectId, cursor, timeoutMs: WAIT_SHORT_MS }), waitedMs = Date.now() - waitedAt;
+  assert.equal(unchanged.status, 200, `${label}: the authorized timeout answers`);
+  assert.deepEqual(Object.keys(unchanged.body).sort(), WAIT_KEYS, `${label}: a timeout carries no status key`);
+  assert(unchanged.body.projectId === projectId && unchanged.body.changed === false && unchanged.body.cursor === cursor && unchanged.body.epoch === epoch
+    && unchanged.body.retryAfterMs === 2_000, `${label}: a timeout carries the same cursor and the retry advice`);
+  assert(waitedMs >= WAIT_SHORT_MS - 10 && waitedMs < WAIT_DEFAULT_MS - 1_000, `${label}: the unchanged answer came after the short timeout`);
+  projectWaitEvidence.probes.push({ ...evidence, seed: "changed, fresh cursor, first compact project.status page", timeout: `unchanged after ${WAIT_SHORT_MS} ms, same cursor, no status`,
+    writable: page.body.writable });
+  return cursor;
+}
 /**
  * D3-1e (row 1.R). The three project resources live on /mcp/operations as views of project.list, project.status and
  * project.worktrees; a refusal is JSON-RPC -32000 whose message is the reason and whose data is the public error. Every
@@ -1736,39 +1852,44 @@ const PROJECT_MUTATION_TOOLS = ["project_archive", "project_create", "project_re
 /** The operation IDs of the six mutations, in the same order. */
 const PROJECT_MUTATIONS = PROJECT_MUTATION_TOOLS.map(name => name.replace("_", "."));
 /**
- * The tools every caller lists that are not Knowledge content tools: the thread write, the project and session reads
- * and the six project mutations (11 tools).
+ * The tools every caller lists that are not Knowledge content tools: the thread write, the project and session reads,
+ * the six project mutations and, from D3-3c, project_wait, which sorts after project_status (12 tools).
  */
-const LOCAL_OPERATION_TOOLS = ["knowledge_create_thread", "project_archive", "project_create", "project_list", "project_restore", "project_status", "project_worktrees",
-  "registration_attach", "registration_detach", "registration_move", "session_describe"];
+const LOCAL_OPERATION_TOOLS = ["knowledge_create_thread", "project_archive", "project_create", "project_list", "project_restore", "project_status", "project_wait",
+  "project_worktrees", "registration_attach", "registration_detach", "registration_move", "session_describe"];
 /**
- * The catalogue of a caller without full authority (a better-auth agent): the 11 local tools and, from D3-2b, the
+ * The catalogue of a caller without full authority (a better-auth agent): the 12 local tools and, from D3-2b, the
  * Knowledge content tools except the one `M†` tool, knowledge_approve_memory, and from D3-2c the five attachment tools
- * (41 tools, operation-ID order; 31 of them Knowledge tools).
+ * (42 tools, operation-ID order; 31 of them Knowledge tools).
  */
 const OPERATION_TOOLS = withKnowledgeOperationTools(LOCAL_OPERATION_TOOLS, false);
 /** D3-1b: the five role tools, like the account tools listed to full authority only (`M†`). */
 const ROLE_TOOLS = ["admin_role_grant", "admin_role_revoke", "role_grant", "role_list", "role_revoke"];
-/** The full-authority catalogue without the Knowledge content and attachment tools: the account, role and local tools in operation-ID order (24 tools). */
+/** The full-authority catalogue without the Knowledge content and attachment tools: the account, role and local tools in operation-ID order (25 tools). */
 const LOCAL_FULL_TOOLS = ["account_create", "account_disable", "account_enroll", "account_get", "account_list", "account_recover", "account_token_issue", "account_token_revoke",
-  "admin_role_grant", "admin_role_revoke", "knowledge_create_thread", "project_archive", "project_create", "project_list", "project_restore", "project_status", "project_worktrees",
-  "registration_attach", "registration_detach", "registration_move", "role_grant", "role_list", "role_revoke", "session_describe"];
+  "admin_role_grant", "admin_role_revoke", "knowledge_create_thread", "project_archive", "project_create", "project_list", "project_restore", "project_status", "project_wait",
+  "project_worktrees", "registration_attach", "registration_detach", "registration_move", "role_grant", "role_list", "role_revoke", "session_describe"];
 assert.deepEqual([...ACCOUNT_TOOLS, ...ROLE_TOOLS, ...LOCAL_OPERATION_TOOLS].sort(), LOCAL_FULL_TOOLS);
 /**
  * The full-authority catalogue: every operations tool in operation-ID order, the 26 Knowledge content tools, the five
- * attachment tools and the six project mutations included (55 tools; 32 of them Knowledge tools).
+ * attachment tools, the six project mutations and project_wait included (56 tools; 32 of them Knowledge tools).
  */
 const FULL_TOOLS = withKnowledgeOperationTools(LOCAL_FULL_TOOLS, true);
-assert.equal(LOCAL_FULL_TOOLS.length, 24); assert.equal(LOCAL_OPERATION_TOOLS.length, 11); assert.equal(KNOWLEDGE_CONTENT_TOOLS.length, 26);
+assert.equal(LOCAL_FULL_TOOLS.length, 25); assert.equal(LOCAL_OPERATION_TOOLS.length, 12); assert.equal(KNOWLEDGE_CONTENT_TOOLS.length, 26);
 assert.equal(KNOWLEDGE_ATTACHMENT_TOOLS.length, 5); assert.equal(RETIRED_LEGACY_KNOWLEDGE.length, 37); assert.equal(PROJECT_MUTATION_TOOLS.length, 6);
 assert.deepEqual([...PROJECT_MUTATION_TOOLS].sort(), PROJECT_MUTATION_TOOLS); assert.deepEqual([...LOCAL_OPERATION_TOOLS].sort(), LOCAL_OPERATION_TOOLS);
-assert.equal(FULL_TOOLS.length, 55); assert.equal(OPERATION_TOOLS.length, 41);
+assert.equal(FULL_TOOLS.length, 56); assert.equal(OPERATION_TOOLS.length, 42);
 assert(PROJECT_MUTATION_TOOLS.every(name => FULL_TOOLS.includes(name) && OPERATION_TOOLS.includes(name)), "Every caller lists the six project mutations.");
+/** D3-3c: the one bounded wait, listed to every caller right after project_status (it is not `M†`). */
+const PROJECT_WAIT_TOOL = "project_wait";
+for (const catalogue of [FULL_TOOLS, OPERATION_TOOLS]) {
+  assert.equal(catalogue.indexOf(PROJECT_WAIT_TOOL), catalogue.indexOf("project_status") + 1, "project_wait follows project_status in operation-ID order.");
+}
 /**
- * The registry of the installed controller (D3-3b): 58 operations, the 55 MCP tools and the three coordination
+ * The registry of the installed controller (D3-3c): 59 operations, the 56 MCP tools and the three coordination
  * operations, which have no tool and are served on the protocol only.
  */
-const REGISTRY_OPERATIONS = 58, COORDINATION_OPERATIONS = 3;
+const REGISTRY_OPERATIONS = 59, COORDINATION_OPERATIONS = 3;
 assert.equal(FULL_TOOLS.length + COORDINATION_OPERATIONS, REGISTRY_OPERATIONS);
 assert.deepEqual(FULL_TOOLS.filter(name => name.startsWith("knowledge_")), KNOWLEDGE_TOOLS, "Full authority lists all 32 Knowledge tools.");
 assert.deepEqual(OPERATION_TOOLS.filter(name => name.startsWith("knowledge_")), KNOWLEDGE_TOOLS.filter(name => !KNOWLEDGE_FULL_AUTHORITY_TOOLS.includes(name)),
@@ -1781,7 +1902,7 @@ knowledgeChecks.evidence.catalogue = { full: FULL_TOOLS.length, agent: OPERATION
   contentTools: KNOWLEDGE_CONTENT_TOOLS.length, attachmentTools: KNOWLEDGE_ATTACHMENT_TOOLS.length, retiredLegacy: RETIRED_LEGACY_KNOWLEDGE.length,
   projectMutationTools: PROJECT_MUTATION_TOOLS.length, registry: { operations: REGISTRY_OPERATIONS, tools: FULL_TOOLS.length, coordination: COORDINATION_OPERATIONS },
   fullAuthorityOnly: KNOWLEDGE_FULL_AUTHORITY_TOOLS, order: "operation ID" };
-/** The operations catalogue of one MCP caller in `mode`: 55 tools for the installation, 41 for a better-auth agent. */
+/** The operations catalogue of one MCP caller in `mode`: 56 tools for the installation, 42 for a better-auth agent. */
 const mcpToolsFor = mode => mode === "better-auth" ? OPERATION_TOOLS : FULL_TOOLS;
 /** A syntactically valid account ID that names no principal of the fixture. */
 const MISSING_ACCOUNT = "missing-account";
@@ -2469,11 +2590,15 @@ async function rolesAgent(admin, humanId) {
   assert.deepEqual(await projects(), [[projectId, READER_PERMISSIONS]], "The agent sees exactly its project with the reader permissions.");
   const readerStatus = await scopedRepositoryReads("api-bearer/better-auth reader", api, projectId, neighbourId);
   assert.equal(readerStatus.writable, false, "Its project is not writable under reader.");
+  // D3-3c: an actual agent holding only `reader` on one project waits on it over the API; the neighbour waits like a missing project.
+  const readerCursor = await projectWaits("api-bearer/better-auth reader", api, projectId, { visible: true, hidden: [neighbourId], invalid: true });
   const tools = new operationsSdk.Client({ name: "installed-role-agent", version: "1" }); clients.push(tools);
   try {
     await tools.connect(new operationsSdk.StreamableHTTPClientTransport(new URL(mcpURL + "/operations"), { requestInit: { headers: { Authorization: `Bearer ${agent.token}` } } }));
     assert.deepEqual((await tools.listTools()).tools.map(tool => tool.name), OPERATION_TOOLS, "A role-holding agent still lists no account, role or approval tool.");
     await scopedRepositoryReads("mcp/better-auth reader", toolRead(tools), projectId, neighbourId);
+    // D3-3c: the same agent's project_wait on its SDK session, the neighbour refused like a missing project as a JSON-RPC error.
+    await projectWaits("mcp/better-auth reader", toolWait(tools), projectId, { visible: true, hidden: [neighbourId] });
     // D3-1e: the reader's resource views: the same scoped reads, then exactly its project's two URIs with the tools' text.
     await scopedRepositoryReads("mcp-resource/better-auth reader", resourceRead(tools), projectId, neighbourId);
     const readable = await projectResources("mcp/better-auth reader", tools);
@@ -2486,6 +2611,16 @@ async function rolesAgent(admin, humanId) {
   await neighbourHidden("reader role");
   const readerRevoke = await call("role.revoke", { projectId, accountId: agent.id, role: "reader", expectedRevision: r3 }), r4 = readerRevoke.body.revision;
   assert.equal(readerRevoke.status, 200); assert.deepEqual(readerRevoke.body, roleChange(projectId, agent.id, "reader", false, true, r4));
+  // D3-3c: every wait rechecks the current role. The cursor the reader was issued now answers like a missing project,
+  // without a cursor or status, on the API and on the wire of /mcp/operations, where the neighbour answers the same.
+  assert.deepEqual(await api("project.wait", { projectId, cursor: readerCursor, timeoutMs: WAIT_SHORT_MS }), { status: 404, body: WAIT_MISSING },
+    "The revoked reader's cursor waits like a missing project.");
+  for (const [id, target] of [[25, projectId], [26, neighbourId], [27, "missing-project"]]) {
+    assert.deepEqual(await rawProjectWait(agent.token, { projectId: target, cursor: target === projectId ? readerCursor : WAIT_SEED, timeoutMs: WAIT_SHORT_MS }, id),
+      rawWaitRefusal(id, WAIT_MISSING), "After the revoke, the agent's raw project_wait is refused like a missing project.");
+  }
+  projectWaitEvidence.recheck.push({ label: "better-auth reader after role.revoke", surfaces: ["api-bearer", "mcp (raw JSON-RPC)"], issuedCursor: "resource_not_found",
+    neighbourAndMissing: "alike", refusal: "JSON-RPC -32000, data = public error" });
   // The URIs the reader saved stop working at once: each read rechecks the current role.
   assert.deepEqual(readerUris, [resourceUri(projectId, "status"), resourceUri(projectId, "worktrees")]);
   await resourcesHidden("reader revoked", readerUris);
@@ -4921,8 +5056,8 @@ try {
       legacyRegrant: "removed (D3-1b): identity grant-knowledge is refused; access returns only through role.grant (evidence.roles.agent)",
       ownerConvertedToHumanAdmin: humanId, ownerRecovery: "retired: the operator issues the new agent credential with account.token_issue in better-auth; it grants nothing and is refused in token mode" };
   // D3-1a: every surface in every mode answered the account operations as the contract requires.
-  assert.deepEqual(accountEvidence.catalogues, { open: { caller: "installation", tools: 55, accountTools: true }, token: { caller: "installation", tools: 55, accountTools: true },
-    "better-auth": { caller: "agent", tools: 41, accountTools: false } });
+  assert.deepEqual(accountEvidence.catalogues, { open: { caller: "installation", tools: 56, accountTools: true }, token: { caller: "installation", tools: 56, accountTools: true },
+    "better-auth": { caller: "agent", tools: 42, accountTools: false } });
   for (const mode of ["open", "token"]) for (const surface of ["unix", "cli-offline", "worker-tls", "mcp", "api-bearer"]) {
     assert(accountEvidence.refusals.some(entry => entry.mode === mode && entry.surfaces.includes(surface)), `${surface}/${mode} account refusals`);
   }
@@ -5049,6 +5184,10 @@ try {
       archived: "archived projects participate and are counted per caller in archivedVisible; the fixture archives no project itself", refusal: "JSON-RPC -32000, data = public error" },
     knowledge: knowledgeEvidence,
     projectMutations: { tools: PROJECT_MUTATION_TOOLS, catalogue: { full: FULL_TOOLS.length, agent: OPERATION_TOOLS.length }, registry: REGISTRY_OPERATIONS, ...projectMutationEvidence },
+    projectWaits: { operation: "project.wait", tool: PROJECT_WAIT_TOOL, cli: "projects wait PROJECT_ID --cursor CURSOR [--timeout-ms N] (online only)", seed: WAIT_SEED,
+      timeoutsMs: { short: WAIT_SHORT_MS, default: WAIT_DEFAULT_MS, max: WAIT_MAX_MS }, cursors: "issued per caller binding, never reported",
+      refusals: { api: "the HTTP refusal of a missing project", mcp: "JSON-RPC -32000, data = public error (never an isError result)", cli: "the same public error on stderr" },
+      notCovered: "access changes during an open wait, waiter limits, cancellation and shutdown stay with the unit and end-to-end wait tests", ...projectWaitEvidence },
     legacyProjectReads: { endpoint: "/mcp", removed: REMOVED_LEGACY_TOOLS, resources: "worktree-switcher://projects and both templates", sessions: legacyReadEvidence },
     retiredClientRoutes: { removed: RETIRED_CLIENT_ROUTES.map(({ path, method, replacement }) => ({ path, method, replacement })),
       withoutCookie: "404 after the fixed cookie, credential and boundary refusals, before legacy authentication", providerSession: "401, the unknown-route refusal",
@@ -5064,6 +5203,19 @@ try {
     coordination: { ...coordinationEvidence, secretForm: "wcs_<session ID>_<64 hex>, never reported", cli: "session open|renew|close over the private socket" },
     durationMs: steps.reduce((sum, entry) => sum + (entry.ms ?? 0), 0) };
   const evidenceText = JSON.stringify(snapshot);
+  // D3-3c: project.wait ran for the installation, the zero-role agent, the reader agent and the operator, and the
+  // offline CLI refused it in every mode; no issued cursor reached the report or a step.
+  const waited = (label, visible) => projectWaitEvidence.probes.some(entry => entry.label === label && entry.visible === visible);
+  for (const mode of ["open", "token"]) for (const surface of ["api-bearer", "mcp"]) assert(waited(`${surface}/${mode}`, true), `${surface}/${mode}: the installation waited`);
+  for (const surface of ["api-bearer", "mcp"]) {
+    assert(waited(`${surface}/better-auth`, false), `${surface}/better-auth: the zero-role agent's wait was refused`);
+    assert(waited(`${surface}/better-auth reader`, true), `${surface}/better-auth reader: the reader agent waited`);
+  }
+  for (const mode of ["open", "token", "better-auth"]) assert(waited(`cli-socket/${mode}`, true), `cli-socket/${mode}: the operator waited`);
+  assert.deepEqual(projectWaitEvidence.offline.map(entry => entry.mode).sort(), ["better-auth", "open", "token"], "The offline CLI refused projects wait in every mode.");
+  assert(projectWaitEvidence.recheck.length >= 1, "The revoked reader's issued cursor was refused.");
+  assert(waitCursorNeedles.size >= 9, "Every visible wait issued its cursor.");
+  for (const needle of waitCursorNeedles) assert(!evidenceText.includes(needle) && !JSON.stringify(steps).includes(needle), "The report carries no issued wait cursor.");
   // D1c-2: every installed mode ran the unix lifecycle and the MCP handle, with a restart in open and token mode.
   assert.deepEqual(coordinationEvidence.unix.map(entry => entry.mode).sort(), ["better-auth", "open", "token"], "The unix coordination lifecycle ran in every mode.");
   assert.deepEqual(coordinationEvidence.mcp.map(entry => entry.mode).sort(), ["better-auth", "open", "token"], "The MCP coordination handle ran in every mode.");
