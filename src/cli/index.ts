@@ -23,7 +23,7 @@ import { parseBackupPolicyOptions, validateBackupPolicyDestination } from "./bac
 import { parseRemoteBackupOptions } from "./remote-backup-options";
 import { ResticBackupTransport } from "../server/infrastructure/backups";
 import type { ControllerLock } from "../server/controller-lock";
-import { parseKnowledgeCommandArgs, runKnowledgeCommand } from "./knowledge-management";
+import { assertLocalKnowledgeCommand, parseKnowledgeCommandArgs, runKnowledgeCommand } from "./knowledge-management";
 import { isKnowledgeOperationsCommand, isKnowledgeOperationsMutation, runKnowledgeOperationCommand } from "./knowledge-operations";
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, realpathSync } from "node:fs";
@@ -143,7 +143,7 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
   // store or controller request.
   if (command === "project") assertProjectAction(process.argv.slice(3));
   if (command === "knowledge" && process.argv[3] === "threads" && process.argv[4] === "create") {
-    // The operations thread write (D2b-2), routed before the legacy Knowledge parser and its pre-lock
+    // The operations thread write (D2b-2), routed before the local import commands and their pre-lock
     // handoff check: lock-first, with this finite command's output handling. Option values are opaque.
     // A failed standard output after the write is reported with effect committed.
     sessionOutput = createThreadsCreateOutput();
@@ -152,15 +152,19 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
   }
   if (command === "knowledge" && isKnowledgeOperationsCommand(process.argv.slice(3))) {
     // The Knowledge content operations and the thread write on the operations surface (D3-2b), routed
-    // before the legacy parser and its pre-lock handoff check, lock-first with their own path options.
-    // A write reports a failed standard output after its outcome with effect committed. The removed
-    // `knowledge project` and `knowledge projects` are refused here, before any request.
+    // before the local import commands and their pre-lock handoff check, lock-first with their own path
+    // options. A write reports a failed standard output after its outcome with effect committed. The
+    // removed `knowledge project`, `projects`, `archive_project`, `restore_project` and `link_runtime`
+    // are refused here with their replacements, before any path, file, lock, store or request.
     const args = process.argv.slice(3);
     const output = isKnowledgeOperationsMutation(args) ? createThreadsCreateOutput() : createSessionDescribeOutput();
     sessionOutput = output;
     await runKnowledgeOperationCommand(args, output);
     return;
   }
+  // Only the local Hub import commands remain; any other `knowledge` name is a usage error before any path,
+  // handoff check, lock, store or controller request. No legacy /api/knowledge request exists.
+  if (command === "knowledge") assertLocalKnowledgeCommand(parseKnowledgeCommandArgs(process.argv.slice(3)).args);
   if (command === "account") {
     // Account administration (D3-1a) and agent token issue and revoke (D3-1c), lock-first like the thread
     // write and parsed here with its own path options. A mutation reports a failed standard output after

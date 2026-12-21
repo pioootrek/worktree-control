@@ -43,7 +43,11 @@ import { knowledgeInputRefusal, readBoundedText, runKnowledgeOperation, type Thr
  *   result ceiling (`knowledgeOperationResponseBytes` in `session-describe`).
  * - `knowledge project` and `knowledge projects` are removed: `projects status`
  *   and `projects list` replace them. `archive_project`, `restore_project` and
- *   `link_runtime` stay on the legacy command until D3-3.
+ *   `link_runtime` are removed with the legacy `/api/knowledge` route (D3-3b):
+ *   `projects archive` and `projects restore` replace the first two,
+ *   `projects attach` and `projects move` the runtime link. Each removed name
+ *   is refused with its replacement before its flags are read, and before any
+ *   path, file, lock, store, socket or network request.
  */
 
 /** The flags of a Knowledge operation command; each takes exactly the next argument, verbatim. */
@@ -59,11 +63,18 @@ export const KNOWLEDGE_READ_INPUT_BYTES = 16 * 1024;
 export const KNOWLEDGE_ATTACHMENT_BATCH_FIELDS = KNOWLEDGE_ATTACHMENT_MANIFEST_FILES * 5 + 16;
 /** The transports' default JSON ceiling, which every other attachment input is parsed with. */
 const ORDINARY_JSON = Object.freeze({ maxDepth: KNOWLEDGE_ATTACHMENT_MAX_DEPTH, maxFields: 128 });
-/** The removed project reads and their replacements. */
+/** The removed project reads and lifecycle writes, and their replacements. */
 const REMOVED: Readonly<Record<string, string>> = Object.freeze({
   project: "knowledge project was removed. Use: projects status PROJECT_ID [--compact]",
   projects: "knowledge projects was removed. Use: projects list [--limit N] [--cursor CURSOR]",
+  archive_project: "knowledge archive_project was removed. Use: projects archive PROJECT_ID --expected-revision N",
+  restore_project: "knowledge restore_project was removed. Use: projects restore PROJECT_ID --expected-revision N",
+  link_runtime: "knowledge link_runtime was removed. Use: projects attach PROJECT_ID --name NAME --repository PATH for a new registration,"
+    + " or projects move REGISTRATION_ID --destination-project PROJECT_ID --expected-mapping-version N for an existing one",
 });
+
+/** The names this command refuses as removed, each with its replacement. */
+export const REMOVED_KNOWLEDGE_OPERATIONS: readonly string[] = Object.freeze(Object.keys(REMOVED));
 
 export type KnowledgeOperationName = KnowledgeContentName | "create_thread" | KnowledgeAttachmentName;
 export type KnowledgeOperationId = `knowledge.${KnowledgeOperationName}`;
@@ -114,8 +125,8 @@ function commandName(args: readonly string[]): string | undefined {
 
 /**
  * Whether `args` (after `knowledge`) name an operation of this command or a
- * removed project read, so the entry point routes it here before the legacy
- * Knowledge parser. `threads create` is routed before this.
+ * removed name, so the entry point routes it here before the local import
+ * commands and their path work. `threads create` is routed before this.
  */
 export function isKnowledgeOperationsCommand(args: readonly string[]): boolean {
   const name = commandName(args);
@@ -130,7 +141,7 @@ export function isKnowledgeOperationsMutation(args: readonly string[]): boolean 
 
 /**
  * The terminal refusal of a name this command owns or removed, for a caller
- * of the legacy `/api/knowledge` command: never sent there.
+ * of the local import command (`runKnowledgeCommand`), which serves neither.
  */
 export function legacyKnowledgeRefusal(name: string): string | undefined {
   if (Object.prototype.hasOwnProperty.call(REMOVED, name)) return REMOVED[name];

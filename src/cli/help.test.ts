@@ -14,6 +14,8 @@ import { parseProviderArguments } from "./auth-provider-input";
 import { CLI_HELP, cliInformation, IDENTITY_REMOVED, removedCommandRefusal } from "./help";
 import { assertProjectAction, PROJECT_USAGE, REMOVED_PROJECT_ACTIONS } from "./project-management";
 import { isProjectsMutation, parseProjectsMutationCommand } from "./project-mutations";
+import { KNOWLEDGE_USAGE } from "./knowledge-management";
+import { isKnowledgeOperationsCommand, legacyKnowledgeRefusal, parseKnowledgeOperationCommand } from "./knowledge-operations";
 import { parseAccountCommand, parseRoleCommand } from "./session-describe";
 import { COORDINATION_USAGE, isCoordinationCommand, parseCoordinationCommand } from "./coordination-command";
 import { OPERATOR_SESSION_FILE_NAME, OPERATOR_SESSION_GUARD_NAME } from "./coordination-file";
@@ -210,6 +212,33 @@ describe("CLI help and version", () => {
     for (const verb of ["list", "status", "worktrees", "add", "remove", undefined]) expect(isProjectsMutation(verb === undefined ? [] : [verb])).toBe(false);
   });
 
+  it("names the legacy Knowledge project lifecycle commands only as removed, each refused with replacements the CLI parses (D3-3b)", () => {
+    const removed = CLI_HELP.slice(CLI_HELP.indexOf("The legacy knowledge archive_project")).split("\n").slice(0, 2).join(" ");
+    expect(removed).toBe("The legacy knowledge archive_project, restore_project and link_runtime commands are removed; use projects archive and"
+      + " projects restore, and projects attach for a new registration or projects move for an existing one.");
+    const knowledge = CLI_HELP.split("\n").find((text) => text.startsWith("  knowledge "))!;
+    expect(knowledge).not.toMatch(/archive|restore|link/);
+    const replacements: Record<string, string[][]> = {
+      archive_project: [["archive", "p", "--expected-revision", "1"]],
+      restore_project: [["restore", "p", "--expected-revision", "1"]],
+      link_runtime: [["attach", "p", "--name", "n", "--repository", "/r"], ["move", "r", "--destination-project", "p", "--expected-mapping-version", "1"]],
+    };
+    for (const [name, forms] of Object.entries(replacements)) {
+      const message = legacyKnowledgeRefusal(name)!;
+      expect(message, name).toMatch(new RegExp(`^knowledge ${name} was removed\\. Use: projects `));
+      // Routed to the operations command, which refuses the name before reading any flag.
+      expect(isKnowledgeOperationsCommand(["--data-dir", "/d", name, "--input-file", "/nonexistent"]), name).toBe(true);
+      expect(() => parseKnowledgeOperationCommand([name, "--bogus"]), name).toThrow(message);
+      // Each replacement named in the refusal is a form the projects parser accepts.
+      for (const form of forms) {
+        expect(message, name).toContain(`projects ${form[0]} `);
+        expect(isProjectsMutation(form), form.join(" ")).toBe(true);
+        expect(() => parseProjectsMutationCommand(form, "/cwd"), form.join(" ")).not.toThrow();
+      }
+    }
+    expect(KNOWLEDGE_USAGE).not.toMatch(/archive_project|restore_project|link_runtime/);
+  });
+
   it("names exactly the remote-verification actions the CLI parses", async () => {
     const refusal = await runRemoteVerificationCommand(["unknown"], {} as AppPaths, () => undefined).then(() => null, (error: unknown) => error as Error);
     const actions = [...(refusal?.message ?? "").matchAll(/(?:^Usage: remote-verification |\| )([a-z-]+)/g)].map((match) => match[1]);
@@ -305,7 +334,7 @@ describe("CLI help and version", () => {
     expect(readdirSync(home)).toEqual([]);
   }, 60_000);
 
-  it("refuses the removed project list, add and remove and identity before any path, lock, store or controller request (D3-1e, D3-3b)", async () => {
+  it("refuses the removed project list, add and remove, identity and legacy Knowledge commands before any path, lock, store or controller request (D3-1e, D3-3b)", async () => {
     const root = mkdtempSync(join(tmpdir(), "worktree-control-project-list-"));
     directories.push(root);
     const home = join(root, "home");
@@ -327,6 +356,12 @@ describe("CLI help and version", () => {
       [["project", "remove", "project-1", ...explicit], REMOVED_PROJECT_ACTIONS.remove!],
       [["identity", "create-knowledge-project", "--name", "Fixture", ...explicit], IDENTITY_REMOVED],
       [["identity", "bootstrap-owner"], IDENTITY_REMOVED],
+      // The legacy Knowledge lifecycle names and any other unknown name never reach a path, lock or /api/knowledge.
+      [["knowledge", "archive_project", "--json", '{"projectId":"p"}', ...explicit], legacyKnowledgeRefusal("archive_project")!],
+      [["knowledge", "restore_project", "--input-file", join(root, "missing.json"), ...explicit], legacyKnowledgeRefusal("restore_project")!],
+      [["knowledge", "link_runtime", ...explicit], legacyKnowledgeRefusal("link_runtime")!],
+      [["knowledge", "unknown_operation", "--json", "{}", ...explicit], KNOWLEDGE_USAGE],
+      [["knowledge", ...explicit], KNOWLEDGE_USAGE],
     ];
     const results = await Promise.all(cases.map(([args]) => run(args)));
     for (const [index, result] of results.entries()) {

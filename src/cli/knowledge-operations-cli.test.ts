@@ -370,14 +370,20 @@ describe("knowledge <attachment name> through the private socket (D3-2c)", () =>
   });
 });
 
-describe("removed and legacy Knowledge commands (D3-2b)", () => {
+describe("removed and legacy Knowledge commands (D3-2b, D3-3b)", () => {
   it("never reach /api/knowledge for a moved or removed name", async () => {
     const f = fixture();
     const fetch = vi.spyOn(globalThis, "fetch");
-    for (const name of ["project", "projects", "create_task", "search", "create_thread", "attachment_policy", "create_attachment"]) {
+    for (const name of ["project", "projects", "archive_project", "restore_project", "link_runtime", "create_task", "search", "create_thread",
+      "attachment_policy", "create_attachment"]) {
       await expect(runKnowledgeCommand([name, "--json", "{}"], f.paths), name).rejects.toThrow(/was removed|operations surface/);
     }
     await expect(f.run(["projects"])).rejects.toThrow("knowledge projects was removed. Use: projects list");
+    // The project lifecycle names are refused by both commands, even with a controller-shaped input.
+    await expect(f.run(["archive_project", "--json", '{"projectId":"project-a","expectedRevision":1}'])).rejects.toThrow("Use: projects archive PROJECT_ID");
+    await expect(f.run(["restore_project", "--json", '{"projectId":"project-a","expectedRevision":1}'])).rejects.toThrow("Use: projects restore PROJECT_ID");
+    await expect(f.run(["link_runtime", "--json", '{"projectId":"project-a","registrationId":"reg-a"}'])).rejects.toThrow("Use: projects attach PROJECT_ID");
+    expect(f.lines).toEqual([]); expect(f.errors).toEqual([]);
     expect(fetch).not.toHaveBeenCalled();
     expect(existsSync(f.paths.controllerLockPath)).toBe(false);
   });

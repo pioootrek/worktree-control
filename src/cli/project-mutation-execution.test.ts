@@ -63,7 +63,7 @@ function observe() {
 function repository(root: string, name: string): string {
   const path = join(root, name);
   mkdirSync(path);
-  const env = { PATH: process.env.PATH, HOME: root, GIT_CONFIG_NOSYSTEM: "1", GIT_AUTHOR_NAME: "T", GIT_AUTHOR_EMAIL: "t@example.invalid",
+  const env = { NODE_ENV: "test" as const, PATH: process.env.PATH, HOME: root, GIT_CONFIG_NOSYSTEM: "1", GIT_AUTHOR_NAME: "T", GIT_AUTHOR_EMAIL: "t@example.invalid",
     GIT_COMMITTER_NAME: "T", GIT_COMMITTER_EMAIL: "t@example.invalid" };
   execFileSync("git", ["init", "-q", "-b", "main"], { cwd: path, env });
   execFileSync("git", ["commit", "-q", "--allow-empty", "-m", "init"], { cwd: path, env });
@@ -290,7 +290,9 @@ describe("project mutation command through the private socket (D3-3b)", () => {
     const seen = observe();
     const detach = { operation: "registration.detach" as const, input: { registrationId: "reg-a", expectedMappingVersion: 3 }, idempotencyKey: "k-2" };
     await expect(f.run(detach)).rejects.toMatchObject({ error: notStarted("unavailable", "admin_socket_missing") });
-    let next: { status: number; body: unknown } | "destroy" = "destroy";
+    /** The fake socket's next answer: a JSON reply, or a connection broken after the request. */
+    type Reply = { status: number; body: unknown } | "destroy";
+    let next: Reply = "destroy";
     const requests: Array<{ url?: string; body: unknown; key?: string | string[]; authorization?: string }> = [];
     const fake = createServer((request, response) => {
       const chunks: Buffer[] = [];
@@ -303,7 +305,7 @@ describe("project mutation command through the private socket (D3-3b)", () => {
     });
     await new Promise<void>(resolve => fake.listen(f.paths.adminSocketPath, resolve));
     cleanup.push(() => { fake.closeAllConnections(); return new Promise<void>(resolve => fake.close(() => resolve())); });
-    const answers: ReadonlyArray<[name: string, reply: typeof next]> = [
+    const answers: ReadonlyArray<[name: string, reply: Reply]> = [
       ["a broken connection", "destroy"],
       ["another registration", { status: 200, body: { registrationId: "reg-b", projectId: "project-a", detached: true } }],
       ["an extra field", { status: 200, body: { registrationId: "reg-a", projectId: "project-a", detached: true, repositoryPath: "/private" } }],

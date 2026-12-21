@@ -1,13 +1,37 @@
 import { readFileSync, statSync } from "node:fs";
 import type { AppPaths } from "../server/paths";
-import { isLegacyKnowledgeOperation, LEGACY_KNOWLEDGE_REQUEST_BYTES, legacyKnowledgeSchemas, type KnowledgeFailure } from "../shared/contracts/knowledge";
-import { localDashboardEndpoint, readServiceAccess } from "./service-access";
 import { acquireControllerLock } from "../server/controller-lock";
 import { SqliteStateStore } from "../server/sqlite-store";
-import { cliCredential, KNOWLEDGE_CREDENTIAL_REQUIRED, KNOWLEDGE_CREDENTIAL_VARIABLES } from "./credentials";
 import { executeLocalHubImport, planHubImport, loadAttachmentLimits, knowledgeFailure, KnowledgeError, type HubImportPlanOptions, type HubImportPlan } from "../server/modules/knowledge";
 import { isKnowledgeProjectId } from "../server/modules/identity";
 import { legacyKnowledgeRefusal } from "./knowledge-operations";
+
+/**
+ * The local Knowledge commands this module serves: the Hub import plan and its
+ * offline execution. Every Knowledge operation, the thread write and the
+ * removed names are routed to `knowledge-operations.ts` first; nothing here
+ * reads a credential or sends a request to the controller.
+ */
+const LOCAL_COMMANDS: ReadonlySet<string> = new Set(["plan-import", "execute-import"]);
+
+export const KNOWLEDGE_USAGE = "Usage: knowledge plan-import --repository <path> --commit <sha> --source-id <id> --validator-repository <path>"
+  + " | knowledge execute-import --plan-file <path> --target-id <id> --target-name <name> [--batch-id <id>] [--chunk-size <1..500>]"
+  + " [--expected-target-revision <revision>]"
+  + " | knowledge threads create --project ID --title TEXT (--body TEXT | --body-file PATH|-)"
+  + " | knowledge OPERATION [--json JSON | --input-file PATH|-] [--idempotency-key KEY]";
+
+/**
+ * Refuses, before any path, handoff check, file, lock, store or request, a
+ * `knowledge` command that names neither a local import command nor a name the
+ * operations command owns or removed: the latter are routed before this. `args`
+ * are the arguments after `knowledge`, with the path options extracted.
+ */
+export function assertLocalKnowledgeCommand(args: readonly string[]): void {
+  const [name] = args;
+  const moved = name === undefined ? undefined : legacyKnowledgeRefusal(name);
+  if (moved !== undefined) throw new Error(moved);
+  if (name === undefined || !LOCAL_COMMANDS.has(name)) throw new Error(KNOWLEDGE_USAGE);
+}
 
 function option(args: string[], name: string): string {
   const index = args.indexOf(name), value = index < 0 ? undefined : args[index + 1];
@@ -79,46 +103,17 @@ export function parseKnowledgeCommandArgs(raw: string[]): { args: string[]; data
   return result;
 }
 
+/**
+ * `knowledge plan-import` and `knowledge execute-import`. The legacy
+ * `/api/knowledge` route is gone (D3-3b): a name of the operations command,
+ * removed or not, gets its terminal refusal, and every other name the usage,
+ * before any file, credential, lock or request.
+ */
 export async function runKnowledgeCommand(args: string[], paths: AppPaths, dependencies: {
   write?: (line: string) => void;
-  environment?: Readonly<Record<string, string | undefined>>;
 } = {}): Promise<void> {
+  assertLocalKnowledgeCommand(args);
   if (args[0] === "plan-import") { runHubImportPlanCommand(args, dependencies.write, options => planHubImport({ ...options, limits: loadAttachmentLimits(paths.dataDirectory) })); return; }
   // The import reads no credential: only the output seam reaches it.
-  if (args[0] === "execute-import") { runHubImportExecuteCommand(args, paths, { write: dependencies.write }); return; }
-  const operation = args[0];
-  // The content operations, the thread write, the attachment family (D3-2c) and the removed project reads
-  // never reach /api/knowledge (D3-2b).
-  const moved = operation === undefined ? undefined : legacyKnowledgeRefusal(operation);
-  if (moved !== undefined) throw new Error(moved);
-  // The shared allowlist of the legacy route (`legacyKnowledgeSchemas`): project archive, restore and runtime
-  // linking until D3-3. Every other name is refused before any request.
-  if (!isLegacyKnowledgeOperation(operation)) {
-    throw new Error(`Usage: knowledge <${Object.keys(legacyKnowledgeSchemas).join("|")}> [--json '<input> ' | --input-file <path>]`);
-  }
-  if (args.length !== 1 && !(args.length === 3 && ["--json", "--input-file"].includes(args[1]!))) throw new Error("Use --json or --input-file with one JSON object.");
-  let source = "{}";
-  if (args[1] === "--input-file") {
-    // The legacy route's one envelope limit; the large attachment allowances belong to the operations surface.
-    if (statSync(args[2]!).size > LEGACY_KNOWLEDGE_REQUEST_BYTES) throw new Error("limit_exceeded: Knowledge input exceeds the maximum operation size.");
-    source = readFileSync(args[2]!, "utf8");
-  } else if (args[1] === "--json") source = args[2]!;
-  let input: unknown;
-  try { input = JSON.parse(source); } catch { throw new Error("invalid_request: Invalid JSON."); }
-  const parsed = legacyKnowledgeSchemas[operation].safeParse(input);
-  if (!parsed.success) throw new Error("invalid_request: Invalid knowledge input.");
-  const body = JSON.stringify({ operation, input: parsed.data });
-  if (Buffer.byteLength(body) > LEGACY_KNOWLEDGE_REQUEST_BYTES) throw new Error("limit_exceeded: Knowledge request exceeds its operation limit.");
-  // Without a credential the controller's active mode decides: open mode acts anonymously.
-  const token = cliCredential(dependencies.environment ?? process.env, KNOWLEDGE_CREDENTIAL_VARIABLES);
-  const access = readServiceAccess(paths.serviceAccessPath);
-  if (!access) throw new Error("Controller unavailable. Knowledge CLI requires the running service.");
-  const response = await fetch(`${localDashboardEndpoint(access).replace(/\/$/, "")}/api/knowledge`, {
-    method: "POST", headers: { "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}) },
-    body, redirect: "error", signal: AbortSignal.timeout(30000),
-  });
-  const result = await response.json() as KnowledgeFailure;
-  if (response.status === 401 && !token) throw new Error(KNOWLEDGE_CREDENTIAL_REQUIRED);
-  if (!response.ok) throw new Error(JSON.stringify(result));
-  (dependencies.write ?? console.log)(JSON.stringify(result, null, 2));
+  runHubImportExecuteCommand(args, paths, { write: dependencies.write });
 }

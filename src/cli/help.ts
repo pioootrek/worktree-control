@@ -82,6 +82,8 @@ export const CLI_HELP = [
   "The legacy project list command is removed; use projects list.",
   "The legacy project add and remove commands are removed; use projects create, attach and detach.",
   "The identity command is removed with its last action, create-knowledge-project; use projects create.",
+  "The legacy knowledge archive_project, restore_project and link_runtime commands are removed; use projects archive and",
+  "projects restore, and projects attach for a new registration or projects move for an existing one.",
   "",
   "Guides: README.md and docs/ in the installed package.",
 ].join("\n");
