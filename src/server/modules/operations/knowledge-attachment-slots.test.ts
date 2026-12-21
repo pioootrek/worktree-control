@@ -523,9 +523,13 @@ describe("Knowledge attachment large-request slots across API, unix and MCP (D3-
     for (const listener of LISTENERS) expect((await alone(() => w.call(listener, "attachment_policy", { projectId: P }), ["mint", "finish"])).ok).toBe(true);
 
     // Both slots held: MCP refuses a large body before mint, by declared length before any data and by streamed count at the crossing chunk.
+    // Holds match FIFO by operation ID: API enters the first before unix is sent, so `first` is API's and `second` unix's.
     const first = w.hold("knowledge.attachments"), second = w.hold("knowledge.attachments");
-    const held = [w.send("api", w.spec("api", "attachments", listing(w))), w.send("unix", w.spec("unix", "attachments", listing(w)))];
-    await first.entered; await second.entered;
+    const viaApi = w.send("api", w.spec("api", "attachments", listing(w)));
+    await first.entered;
+    const viaUnix = w.send("unix", w.spec("unix", "attachments", listing(w)));
+    await second.entered;
+    const held = [viaApi, viaUnix];
     expect(probe.held()).toBe(2);
     const refused = ["check", "refused", "finish"];
     const byLength = w.spec("mcp", "create_attachment", largeUpload(w, "busy-declared.bin"), "busy-declared");
