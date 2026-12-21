@@ -260,6 +260,10 @@ export function requestAdminSocket(path: string, body: unknown, timeoutMs = 15_0
     }
     const payload = JSON.stringify(body);
     const request = httpRequest({
+      // One private connection per request, closed after its reply: the global
+      // keep-alive agent would pool the socket after the owner has gone, where a
+      // late write error has no listener left.
+      agent: false,
       socketPath: path,
       path: reply?.path ?? "/auth",
       method: "POST",

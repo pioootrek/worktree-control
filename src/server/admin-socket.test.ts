@@ -1,9 +1,10 @@
 import { mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { request } from "node:http";
+import { globalAgent, request, type IncomingMessage } from "node:http";
+import type { Socket } from "node:net";
 
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { AdminRequestError, listenAdminSocket, requestAdminSocket } from "./admin-socket";
 import { parseProviderAdminCommand } from "./modules/authentication";
@@ -117,6 +118,36 @@ describe("admin socket", () => {
     expect(await requestAdminSocket(path, { command: "project", action: "configure-godot-web", projectId: "p", config })).toEqual({ ok: true });
     await expect(requestAdminSocket(path, { command: "backup", padding: config.padding })).rejects.toMatchObject({ code: "invalid_input" });
     expect(seen).toEqual(["project"]);
+  });
+
+  it("opens one unpooled connection per request, closed after a large reply, even across sequential calls and an immediate teardown", async () => {
+    const root = directory(), path = join(root, "state", "admin.sock");
+    const blob = "y".repeat(2 * 1024 * 1024);
+    const admin = await listenAdminSocket(path, () => ({ blob }));
+    cleanups.push(() => admin.close());
+    // `addRequest` is how a request reaches an agent pool; @types/node does not declare it.
+    const pooled = vi.spyOn(globalAgent as unknown as { addRequest(...args: unknown[]): void }, "addRequest");
+    cleanups.push(() => pooled.mockRestore());
+    const sockets: Socket[] = [], closes: Promise<void>[] = [], connectionHeaders: unknown[] = [];
+    admin.server.on("connection", (socket: Socket) => {
+      sockets.push(socket);
+      closes.push(new Promise(resolve => socket.once("close", () => resolve())));
+    });
+    admin.server.on("request", (incoming: IncomingMessage) => { connectionHeaders.push(incoming.headers.connection); });
+    // Near the project body limit, so the request body spans several writes.
+    const config = { padding: "x".repeat(90 * 1024) };
+    for (let call = 0; call < 3; call += 1) {
+      const result = await requestAdminSocket(path, { command: "project", action: "configure-godot-web", projectId: "p", config }) as { blob: string };
+      expect(result.blob.length).toBe(blob.length);
+    }
+    // The owner goes right after the last reply.
+    await admin.close();
+    await Promise.all(closes);
+    expect(sockets).toHaveLength(3);
+    expect(connectionHeaders).toEqual(["close", "close", "close"]);
+    expect(pooled).not.toHaveBeenCalled();
+    const poolNames = [...Object.keys(globalAgent.sockets), ...Object.keys(globalAgent.freeSockets)];
+    expect(poolNames.filter(name => name.includes(path))).toEqual([]);
   });
 
   it("is reachable only through an owner-only socket and replaces a stale one", async () => {
