@@ -4,7 +4,7 @@ import { HumanRuntimeService } from "./modules/runtime";
 import type { ProviderSessionActor } from "./modules/identity";
 import type { DatabaseAdmissionOptions } from "./database-admission";
 import type { RuntimeMutateResult } from "@/shared/contracts/runtime-mutate";
-import { scopedWaitSchema } from "@/shared/contracts/scoped-verification";
+import { runStatusWaitSchema } from "@/shared/contracts/scoped-verification";
 import { randomBytes } from "node:crypto";
 import { DashboardQueryService } from "./modules/dashboard";
 import { EnvironmentService, HumanConfigurationService, ScopedConfigurationService, type ScopedConfigurationSession } from "./modules/environments";
@@ -236,9 +236,9 @@ export class ControlService {
   }
   waitForScopedTestChange(actor: AuthenticatedPrincipal, session: ScopedSession,
     value: unknown, signal?: AbortSignal, sessionClosed?: () => boolean) {
-    const parsed = scopedWaitSchema.safeParse(value);
-    if (!parsed.success || !parsed.data.runId) throw new ScopedRuntimeError("invalid_request", "Exactly one run status target is required.");
-    const input = { ...parsed.data, runId: parsed.data.runId };
+    const parsed = runStatusWaitSchema.safeParse(value);
+    if (!parsed.success) throw new ScopedRuntimeError("invalid_request", "Exactly one run status target is required.");
+    const input = parsed.data;
     return this.statusQueries.wait({ kind: "scoped-run", id: input.runId, read: () => {
       if (sessionClosed?.()) throw new Error("STATUS_CLOSED");
       return this.scopedTestRun(actor, session, { runId: input.runId });

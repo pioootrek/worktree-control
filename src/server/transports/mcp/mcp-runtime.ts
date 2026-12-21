@@ -20,7 +20,7 @@ import * as z from "zod/v4";
 
 import packageJson from "../../../../package.json";
 import type { ClaimedRuntimeAction, ProjectSnapshot } from "@/shared/contracts";
-import { testPresetArgsSchema } from "@/shared/contracts/scoped-verification";
+import { runStatusWaitSchema, testPresetArgsSchema } from "@/shared/contracts/scoped-verification";
 import { localizeServerMessage } from "../../../i18n/server-errors";
 import type { ControlService } from "../../control-service";
 import type { ControllerAuthentication } from "../../modules/identity";
@@ -821,15 +821,11 @@ export class McpRuntime {
       annotations: { readOnlyHint: true, idempotentHint: true },
     }, async ({ runId }) => jsonContent(await english(() => this.service.compactTestRunStatus(runId))));
 
-    // The project target left this wait for `project.wait` on /mcp/operations (D3-3c). The strict
-    // object refuses projectId, alone or beside runId, in input validation: never a dispatch.
+    // The project target left this wait for `project.wait` on /mcp/operations (D3-3c). The shared
+    // strict schema refuses projectId, alone or beside runId, in input validation: never a dispatch.
     server.registerTool("wait_for_status_change", {
       description: "Wait up to 20 seconds for one compact test run status cursor to change. A project change is project.wait.",
-      inputSchema: z.object({
-        runId: z.string().uuid(),
-        cursor: z.string().min(1).max(128),
-        timeoutMs: z.number().int().min(1).max(20_000).optional(),
-      }).strict(),
+      inputSchema: runStatusWaitSchema,
       annotations: { readOnlyHint: true, idempotentHint: true },
     }, async ({ runId, cursor, timeoutMs }, extra) => jsonContent(await english(() => this.service.waitForStatusChange(
       { runId, cursor, timeoutMs }, owner(), extra.signal,

@@ -4,6 +4,7 @@ import * as z from "zod/v4";
 import type { ClaimedRuntimeAction } from "@/shared/contracts";
 import type { ScopedRuntimeReceipt } from "@/shared/contracts/runtime-access";
 import type { ScopedConfigurationReceipt } from "@/shared/contracts/scoped-configuration";
+import { runStatusWaitSchema } from "@/shared/contracts/scoped-verification";
 import type { ControlService } from "../../control-service";
 import type { AuthenticatedPrincipal } from "../../modules/identity";
 import { RuntimeAccessDenied, ScopedRuntimeError } from "../../modules/runtime";
@@ -43,16 +44,6 @@ export async function safe<T>(operation: () => T | Promise<T>): Promise<T> {
 }
 
 /**
- * The scoped legacy wait takes a run target only (D3-3c). Strict, so a projectId,
- * alone or beside runId, fails input validation before any service call.
- */
-const scopedRunWaitSchema = z.object({
-  runId: z.string().uuid(),
-  cursor: z.string().min(1).max(128),
-  timeoutMs: z.number().int().min(1).max(20_000).optional(),
-}).strict();
-
-/**
  * Runtime tools for an agent credential. Registration grants nothing: every call
  * is authorized against current delegation, credential ceiling and sponsor.
  * Token minting and grant administration are deliberately not exposed over MCP.
@@ -64,7 +55,7 @@ export function registerScopedRuntimeTools(server: McpServer, service: ScopedSer
   const scoped = () => ({ owner: session.owner() });
   server.registerTool("wait_for_status_change", {
     description: "Wait up to 20 seconds for one own test run cursor. Current authority is rechecked before delivery. A project change is project.wait.",
-    inputSchema: scopedRunWaitSchema,
+    inputSchema: runStatusWaitSchema,
     annotations: { readOnlyHint: true, idempotentHint: true },
   }, async ({ runId, cursor, timeoutMs }, extra) => jsonContent(await safe(() =>
     service.waitForScopedTestChange(actor, scoped(), { runId, cursor, timeoutMs }, extra.signal, () => session.closing()))));
