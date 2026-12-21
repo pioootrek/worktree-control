@@ -35,7 +35,11 @@ import { ownedFixtureDatabase } from "@/server/unmanaged-sqlite-fixture";
  * each listener reusing a returned slot; MCP's late classification, which
  * takes the slot from the body past the threshold, by declared length or by
  * streamed count, before mint, and keeps that one slot for the classified
- * call.
+ * call. Before any slot, API and MCP check the credential (unix has none to
+ * check): a missing or invalid one is refused with its ordinary 401 before
+ * either slot, also by declared length before any data and at MCP's crossing
+ * chunk, while the private socket keeps listing; a credential revoked after
+ * its slot was taken is still refused by the ordinary mint after the body.
  *
  * Observation without timing: `acquireLargeOperation` is wrapped (below) to
  * record each acquisition, refusal and first release beside the real budget,
@@ -48,8 +52,9 @@ import { ownedFixtureDatabase } from "@/server/unmanaged-sqlite-fixture";
 
 /**
  * The ordered events of this file's requests: `acquired`, `refused` and
- * `released` from the large budget; `mint` from the runtime; `finish` when a
- * listener's response finished, and `close` when it closed unfinished.
+ * `released` from the large budget; `check` (the credential-only check before
+ * a slot) and `mint` from the runtime; `finish` when a listener's response
+ * finished, and `close` when it closed unfinished.
  */
 const probe = vi.hoisted(() => {
   const log: string[] = [];
@@ -148,7 +153,8 @@ async function world() {
   const admitted = <T>(work: () => T) => store.admission.run(work);
   const database = ownedFixtureDatabase(store);
   const installationToken = `wsi_${randomUUID()}_${randomBytes(32).toString("hex")}`;
-  const credentialId = randomUUID(), bot = `wts_${credentialId}_${randomBytes(32).toString("hex")}`;
+  const agentToken = (id: string) => `wts_${id}_${randomBytes(32).toString("hex")}`;
+  const credentialId = randomUUID(), bot = agentToken(credentialId);
   await admitted(() => {
     const policy = store.getAuthenticationPolicy();
     store.saveAuthenticationPolicy({ ...policy, mode: "better-auth",
@@ -177,6 +183,20 @@ async function world() {
   const runtime = { ...composed };
   const realMint = runtime.mint;
   const mint = vi.spyOn(runtime, "mint").mockImplementation((...args) => { probe.record("mint"); return Reflect.apply(realMint, runtime, args) as ReturnType<typeof realMint>; });
+  // The credential-only check a large API or MCP request passes before its slot: recorded, then run unchanged.
+  const realCheck = runtime.largeRequestCredentials;
+  vi.spyOn(runtime, "largeRequestCredentials").mockImplementation((...args) => {
+    probe.record("check");
+    return Reflect.apply(realCheck, runtime, args) as ReturnType<typeof realCheck>;
+  });
+  /** A further active agent credential of `bot`, with the same project role, and its revocation. */
+  const agentCredential = async () => {
+    const id = randomUUID(), secret = agentToken(id);
+    const row = { id, principalId: "bot", kind: "agent_token" as const, label: "fixture", tokenPrefix: `wts_${id}`,
+      verifierHash: sha(secret), status: "active" as const, expiresAt: null, createdAt: AT, revokedAt: null, lastUsedAt: null };
+    await admitted(() => { store.saveCredential(row, "fixture"); });
+    return { secret, revoke: () => admitted(() => { store.saveCredential({ ...row, status: "revoked", revokedAt: AT }, "fixture"); }) };
+  };
 
   // Read releases held by the test, matched by operation ID, one hold per call; every other call runs unchanged.
   const runner = runtime.runner, realRead = runner.readRelease.bind(runner);
@@ -287,7 +307,7 @@ async function world() {
   // Setup took no large slot; every recorded event from here is the test's.
   expect(probe.count("acquired")).toBe(0);
   probe.reset(); published.length = 0; mint.mockClear();
-  return { runtime, mint, hold, spec, open, send, call, decode, T, attachmentRows, records, published };
+  return { runtime, mint, hold, spec, open, send, call, decode, T, attachmentRows, records, published, credentialId, agentToken, agentCredential };
 }
 
 type World = Awaited<ReturnType<typeof world>>;
@@ -297,6 +317,37 @@ const listing = (w: World) => ({ projectId: P, recordKind: "task", recordId: w.T
 const upload = (w: World, filename: string) => ({ projectId: P, recordKind: "task", recordId: w.T, filename, mediaType: "text/plain", dataBase64: Buffer.from(filename).toString("base64") });
 /** An upload whose request exceeds the listeners' large-body threshold: 200 KiB of data, about 267 KiB of base64. */
 const largeUpload = (w: World, filename: string) => ({ ...upload(w, filename), mediaType: "application/octet-stream", dataBase64: Buffer.alloc(200 * KIB, 7).toString("base64") });
+/** `request` presenting `bearer` as its only credential, or none at all. */
+const presenting = (request: Spec, bearer: string | undefined): Spec => {
+  const headers = Object.fromEntries(Object.entries(request.headers).filter(([name]) => name !== "Authorization"));
+  return { ...request, headers: bearer === undefined ? headers : { ...headers, Authorization: `Bearer ${bearer}` } };
+};
+/** The whole body, declared. */
+const whole = (w: World, request: Spec) => { const { call, reply } = w.open(request); call.end(request.body); return reply; };
+/** Only the headers, with the full length declared: an answer comes before any byte of the body. */
+const headersOnly = (w: World, request: Spec) => { const { call, reply } = w.open(request, "declared"); call.flushHeaders(); return reply; };
+/** Streamed without a length, exactly one byte past the threshold, the body left open. */
+const crossing = (w: World, request: Spec) => {
+  const { call, reply } = w.open(request, "chunked");
+  call.write(request.body.subarray(0, THRESHOLD));
+  call.write(request.body.subarray(THRESHOLD, THRESHOLD + 1));
+  return reply;
+};
+/** The events of one request, sequential and alone, once its response finished and every slot it took came back. */
+async function alone<T>(run: () => Promise<T>, expected: string[]): Promise<T> {
+  const mark = probe.log.length, finished = probe.count("finish") + 1, released = probe.count("released") + expected.filter(entry => entry === "released").length;
+  const answer = await run();
+  await probe.reach("finish", finished);
+  await probe.reach("released", released);
+  expect(probe.log.slice(mark)).toEqual(expected);
+  return answer;
+}
+/** The 401 of the ordinary mint after the body for `bearer` on `listener`: a small read, which takes no slot and runs no check. */
+async function ordinaryRefusal(w: World, listener: "api" | "mcp", bearer: string | undefined, reason: string): Promise<Answer> {
+  const answer = await alone(async () => w.decode(listener, await whole(w, presenting(w.spec(listener, "attachment_policy", { projectId: P }), bearer))), ["mint", "finish"]);
+  expect(answer, `${listener} ${reason}`).toEqual({ ok: false, error: expect.objectContaining({ category: "unauthenticated", status: 401, reason, effect: null }) });
+  return answer;
+}
 
 describe("Knowledge attachment large-request slots across API, unix and MCP (D3-2c)", () => {
   it("shares two slots on one runtime: a third large request is busy on every listener with no effect, a small read is unaffected, and slots are reused", async () => {
@@ -397,8 +448,8 @@ describe("Knowledge attachment large-request slots across API, unix and MCP (D3-
       // The client leaves with most of its body unsent.
       call.destroy();
       await probe.reach("released", index + 1);
-      // Taken, then closed unfinished, then given back: no mint, nothing written.
-      expect(probe.log.slice(mark), `${listener} ${framing}`).toEqual(["acquired", "close", "released"]);
+      // Checked (API and MCP; unix has no credential to check), taken, then closed unfinished, then given back: no mint, nothing written.
+      expect(probe.log.slice(mark), `${listener} ${framing}`).toEqual([...(listener === "unix" ? [] : ["check"]), "acquired", "close", "released"]);
     }
     expect(probe.held()).toBe(0);
     expect(w.mint).not.toHaveBeenCalled();
@@ -448,27 +499,21 @@ describe("Knowledge attachment large-request slots across API, unix and MCP (D3-
 
   it("orders take, mint, finish and give-back on every listener, and MCP classifies late: one slot from the body past the threshold, before mint", async () => {
     const w = await world();
-    /** The events of one request, sequential and alone, once its response finished and its slot came back. */
-    const alone = async (run: () => Promise<Answer>, expected: string[]) => {
-      const mark = probe.log.length, finished = probe.count("finish") + 1, released = probe.count("released") + expected.filter(entry => entry === "released").length;
-      const answer = await run();
-      await probe.reach("finish", finished);
-      await probe.reach("released", released);
-      expect(probe.log.slice(mark)).toEqual(expected);
-      return answer;
-    };
     const taken = ["acquired", "mint", "finish", "released"];
+    // API and MCP check the credential once, before the slot; the private socket has no credential to check.
+    const checked = ["check", ...taken];
     // An ordinary-sized large request on API and unix: the slot from the path, before mint, back after the finish.
-    expect((await alone(() => w.call("api", "create_attachment", upload(w, "api.txt"), "order-api"), taken)).ok).toBe(true);
+    expect((await alone(() => w.call("api", "create_attachment", upload(w, "api.txt"), "order-api"), checked)).ok).toBe(true);
     expect((await alone(() => w.call("unix", "attachments", listing(w)), taken)).ok).toBe(true);
     // MCP cannot name the operation before the body. A small classified call takes its slot after the body, before mint.
-    expect((await alone(() => w.call("mcp", "attachments", listing(w)), taken)).ok).toBe(true);
-    // A body past the threshold takes it by its declared length, or by its streamed count, and the classified call keeps that one slot.
+    expect((await alone(() => w.call("mcp", "attachments", listing(w)), checked)).ok).toBe(true);
+    // A body past the threshold takes it by its declared length, or by its streamed count, and the classified call keeps that
+    // one slot without a second check.
     const declared = w.spec("mcp", "create_attachment", largeUpload(w, "declared.bin"), "late-declared");
     const streamed = w.spec("mcp", "create_attachment", largeUpload(w, "streamed.bin"), "late-streamed");
     expect(declared.body.length).toBeGreaterThan(THRESHOLD);
-    expect((await alone(async () => (await w.send("mcp", declared, "declared")).answer, taken)).ok).toBe(true);
-    expect((await alone(async () => (await w.send("mcp", streamed, "chunked")).answer, taken)).ok).toBe(true);
+    expect((await alone(async () => (await w.send("mcp", declared, "declared")).answer, checked)).ok).toBe(true);
+    expect((await alone(async () => (await w.send("mcp", streamed, "chunked")).answer, checked)).ok).toBe(true);
     // A small read that is no large operation takes no slot on any listener.
     for (const listener of LISTENERS) expect((await alone(() => w.call(listener, "attachment_policy", { projectId: P }), ["mint", "finish"])).ok).toBe(true);
 
@@ -477,7 +522,7 @@ describe("Knowledge attachment large-request slots across API, unix and MCP (D3-
     const held = [w.send("api", w.spec("api", "attachments", listing(w))), w.send("unix", w.spec("unix", "attachments", listing(w)))];
     await first.entered; await second.entered;
     expect(probe.held()).toBe(2);
-    const refused = ["refused", "finish"];
+    const refused = ["check", "refused", "finish"];
     const byLength = w.spec("mcp", "create_attachment", largeUpload(w, "busy-declared.bin"), "busy-declared");
     expect(await alone(async () => {
       const { call, reply } = w.open(byLength, "declared");
@@ -502,12 +547,118 @@ describe("Knowledge attachment large-request slots across API, unix and MCP (D3-
     expect((await held[0]).answer).toMatchObject({ ok: true });
     await probe.reach("released", returned + 1);
     const oneFree = w.spec("mcp", "create_attachment", largeUpload(w, "one-free.bin"), "one-free");
-    expect((await alone(async () => (await w.send("mcp", oneFree, "chunked")).answer, taken)).ok).toBe(true);
+    expect((await alone(async () => (await w.send("mcp", oneFree, "chunked")).answer, checked)).ok).toBe(true);
     second.release();
     expect((await held[1]).answer).toMatchObject({ ok: true });
     await probe.reach("released", returned + 3);
     expect(probe.held()).toBe(0);
     expect(await w.attachmentRows()).toBe(4);
     expect(await w.records()).toEqual(["late-declared account:bot completed", "late-streamed account:bot completed", "one-free account:bot completed", "order-api account:bot completed"]);
+  }, 30_000);
+
+  it("refuses a missing or invalid credential on API and MCP before either slot, with its ordinary 401 and no effect, while the private socket lists", async () => {
+    const w = await world();
+    /** The large requests a credential must pass before a slot: by path on API, by declared length, streamed count or classification on MCP. */
+    const large: Array<[string, "api" | "mcp", (bearer: string | undefined, key: string) => Promise<Wire>]> = [
+      ["API upload, declared length, no data", "api", (bearer, key) => headersOnly(w, presenting(w.spec("api", "create_attachment", largeUpload(w, `${key}.bin`), key), bearer))],
+      ["API list, small body", "api", bearer => whole(w, presenting(w.spec("api", "attachments", listing(w)), bearer))],
+      ["MCP upload, declared length, no data", "mcp", (bearer, key) => headersOnly(w, presenting(w.spec("mcp", "create_attachment", largeUpload(w, `${key}.bin`), key), bearer))],
+      ["MCP upload, crossing chunk", "mcp", (bearer, key) => crossing(w, presenting(w.spec("mcp", "create_attachment", largeUpload(w, `${key}.bin`), key), bearer))],
+      ["MCP list, classified after a small body", "mcp", bearer => whole(w, presenting(w.spec("mcp", "attachments", listing(w)), bearer))],
+    ];
+    const credentials: Array<[string, string | undefined, string]> = [
+      ["missing", undefined, "credential_required"],
+      ["unknown", w.agentToken(randomUUID()), "invalid_credential"],
+      ["wrong secret", w.agentToken(w.credentialId), "invalid_credential"],
+    ];
+    /** One large request refused at its check: the ordinary answer, a closed connection, no slot taken or refused, no mint. */
+    const refusedAtCheck = async ([shape, listener, run]: (typeof large)[number], bearer: string | undefined, key: string, expected: Answer) => {
+      const wire = await alone(() => run(bearer, key), ["check", "finish"]);
+      expect(w.decode(listener, wire), `${shape} ${key}`).toEqual(expected);
+      expect(wire.status, `${shape} ${key}`).toBe(401);
+      expect(wire.headers.connection, `${shape} ${key}`).toBe("close");
+    };
+
+    // A legitimate local list holds one slot throughout; the other stays free, so a request that skipped the check would take it.
+    const local = w.hold("knowledge.attachments");
+    const viaUnix = w.send("unix", w.spec("unix", "attachments", listing(w)));
+    await local.entered;
+    expect(probe.held()).toBe(1);
+    for (const [label, bearer, reason] of credentials) {
+      const expected = { api: await ordinaryRefusal(w, "api", bearer, reason), mcp: await ordinaryRefusal(w, "mcp", bearer, reason) };
+      for (const [index, shape] of large.entries()) await refusedAtCheck(shape, bearer, `${label.replace(" ", "-")}-${index}`, expected[shape[1]]);
+    }
+    expect(probe.count("acquired")).toBe(1);
+    expect(probe.count("refused")).toBe(0);
+
+    // Both slots held by local lists: the credential still decides first, a 401 and never `listener_capacity`.
+    const second = w.hold("knowledge.attachments");
+    const againViaUnix = w.send("unix", w.spec("unix", "attachments", listing(w)));
+    await second.entered;
+    expect(probe.held()).toBe(2);
+    for (const [label, bearer, reason] of credentials.slice(0, 2)) {
+      const expected = { api: await ordinaryRefusal(w, "api", bearer, reason), mcp: await ordinaryRefusal(w, "mcp", bearer, reason) };
+      for (const [index, shape] of large.entries()) await refusedAtCheck(shape, bearer, `full-${label}-${index}`, expected[shape[1]]);
+    }
+    expect(probe.count("refused")).toBe(0);
+    // Positive control: the valid agent passes its check and meets the full budget.
+    expect(await alone(async () => w.decode("mcp", await crossing(w, w.spec("mcp", "create_attachment", largeUpload(w, "full.bin"), "full-valid"))),
+      ["check", "refused", "finish"])).toEqual(busy);
+
+    // The private socket's lists, accepted meanwhile, complete; nothing anyone was refused wrote, retained or published anything.
+    local.release(); second.release();
+    for (const reply of [viaUnix, againViaUnix]) expect((await reply).answer).toMatchObject({ ok: true, value: { items: [] } });
+    await probe.reach("released", 2);
+    expect(probe.held()).toBe(0);
+    expect(await w.attachmentRows()).toBe(0);
+    expect(await w.records()).toEqual([]);
+    expect(w.published).toEqual([]);
+
+    // Positive controls with free slots: the valid agent is checked once, takes one slot and mints after the body, on API and MCP.
+    const checked = ["check", "acquired", "mint", "finish", "released"];
+    expect(await alone(async () => w.decode("api", await whole(w, w.spec("api", "create_attachment", largeUpload(w, "valid-api.bin"), "valid-api"))), checked))
+      .toMatchObject({ ok: true });
+    expect(await alone(async () => (await w.send("mcp", w.spec("mcp", "create_attachment", largeUpload(w, "valid-mcp.bin"), "valid-mcp"), "chunked")).answer, checked))
+      .toMatchObject({ ok: true });
+    expect(await alone(async () => (await w.send("unix", w.spec("unix", "attachments", listing(w)))).answer, ["acquired", "mint", "finish", "released"]))
+      .toMatchObject({ ok: true, value: { items: expect.arrayContaining([expect.objectContaining({ filename: "valid-api.bin" }), expect.objectContaining({ filename: "valid-mcp.bin" })]) } });
+    expect(await w.attachmentRows()).toBe(2);
+    expect(await w.records()).toEqual(["valid-api account:bot completed", "valid-mcp account:bot completed"]);
+    expect(w.published).toEqual([P, P]);
+  }, 30_000);
+
+  it("refuses at the ordinary mint after the body a credential revoked after its slot was taken, on API and MCP, with no effect", async () => {
+    const w = await world();
+    /** A large request whose slot is taken before the rest of its body: `written` bytes first, then the rest after the revocation. */
+    const cases: Array<[string, "api" | "mcp", (key: string) => Spec, "declared" | "chunked", number]> = [
+      ["API upload", "api", key => w.spec("api", "create_attachment", largeUpload(w, `${key}.bin`), key), "declared", 0],
+      ["API list", "api", () => w.spec("api", "attachments", listing(w)), "declared", 0],
+      ["MCP upload by declared length", "mcp", key => w.spec("mcp", "create_attachment", largeUpload(w, `${key}.bin`), key), "declared", 0],
+      ["MCP upload by streamed count", "mcp", key => w.spec("mcp", "create_attachment", largeUpload(w, `${key}.bin`), key), "chunked", THRESHOLD + KIB],
+    ];
+    for (const [index, [label, listener, make, framing, written]] of cases.entries()) {
+      const agent = await w.agentCredential();
+      const request = presenting(make(`revoked-${index}`), agent.secret);
+      const answer = await alone(async () => {
+        const { call, reply } = w.open(request, framing);
+        call.flushHeaders();
+        if (written > 0) call.write(request.body.subarray(0, written));
+        // The credential passed its check and the request holds a slot; it is revoked before the rest of the body.
+        await probe.reach("acquired", index + 1);
+        await agent.revoke();
+        call.end(request.body.subarray(written));
+        return w.decode(listener, await reply);
+      }, ["check", "acquired", "mint", "finish", "released"]);
+      // The same refusal as the ordinary path gives the revoked credential on a small read.
+      expect(answer, label).toEqual(await ordinaryRefusal(w, listener, agent.secret, "invalid_credential"));
+      // From now on its large requests are refused at the check, before either slot.
+      const again = presenting(make(`revoked-again-${index}`), agent.secret);
+      expect(await alone(async () => w.decode(listener, await headersOnly(w, again)), ["check", "finish"]), label).toEqual(answer);
+    }
+    expect(probe.count("refused")).toBe(0);
+    expect(probe.held()).toBe(0);
+    expect(await w.attachmentRows()).toBe(0);
+    expect(await w.records()).toEqual([]);
+    expect(w.published).toEqual([]);
   }, 30_000);
 });
