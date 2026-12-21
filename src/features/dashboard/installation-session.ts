@@ -1,5 +1,5 @@
 import type { ControllerDashboardResponse, ProjectSnapshot } from "@/shared/contracts";
-import type { ProjectListItem, ProjectReadCredential, ProjectStatusResult, RegistrationSummary, SessionDescription } from "@/features/projects/project-reads-client";
+import type { ProjectId, ProjectListItem, ProjectReadCredential, ProjectStatusResult, RegistrationSummary, SessionDescription } from "@/features/projects/project-reads-client";
 
 /**
  * The installation dashboard's session and its join of the project registry
@@ -78,6 +78,24 @@ export function joinRegistry(items: readonly ProjectListItem[], snapshots: reado
   }
   for (const summary of listed.values()) if (!joined.has(summary.registrationId)) note(summary.name);
   return { projects, incomplete };
+}
+
+/**
+ * The parent each listed registration had in the registry read that produced
+ * the cards: its project's ID, or null for a parentless item. Built from the
+ * items after `expandTruncated`, so a registration beyond a project's first 16
+ * keeps its parent. A card's detach passes it to project management, which
+ * reads that project again and confirms only what the fresh read shows; a
+ * registration not listed here has no known parent.
+ */
+export function registrationParents(items: readonly ProjectListItem[]): ReadonlyMap<string, ProjectId | null> {
+  const parents = new Map<string, ProjectId | null>();
+  for (const item of items) {
+    for (const registration of item.registrations) {
+      if (!parents.has(registration.registrationId)) parents.set(registration.registrationId, item.projectId);
+    }
+  }
+  return parents;
 }
 
 /** The catalogue's registration bound (contract: project reads), across every project of one listing. */

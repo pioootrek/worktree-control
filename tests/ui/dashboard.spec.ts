@@ -1727,11 +1727,10 @@ test("Manage projects moves a parentless registration and detaches one beyond th
   expect(errors).toEqual([]);
 });
 
-// The dashboard opens a card's detach with the registration ID alone, and the dialog locates it in `project.list`,
-// which releases at most 16 registrations per project: a card beyond them shows `registrationNotListed`.
-// Production gap for the D3-3b boundary "both dashboards reach registrations beyond the first 16"; enable once
-// the dashboard passes the parent project (as the account dashboard does) or the dialog reads past the list's prefix.
-test.fixme("a card's detach reaches a registration beyond the first 16 of its project", async ({ page }) => {
+// `project.list` releases at most 16 registrations per project, so a card's detach cannot be located in the list
+// alone. The dashboard passes the parent its expanded registry read showed, as the account dashboard does, and the
+// dialog reads that project's every registration again and confirms only what that read shows.
+test("a card's detach reaches a registration beyond the first 16 of its project", async ({ page }) => {
   const data = dashboardFixture();
   const wide = Array.from({ length: 18 }, (_, index) => extraSnapshot(data, `wide-${String(index).padStart(2, "0")}`, `Wide ${index}`, 3100 + index));
   data.projects = wide;
@@ -1746,10 +1745,62 @@ test.fixme("a card's detach reaches a registration beyond the first 16 of its pr
   await page.getByText(en("worktreeLayout.projectSettings"), { exact: true }).click();
   await page.getByRole("button", { name: en("project.detach"), exact: true }).click();
   await expect(viewHeading(page, en("projectManage.detachTitle", { name: "Wide 16" }))).toBeFocused();
+  await expect(fact(page, "projectManage.fact.parent")).toContainText("Wide knowledge");
   await expect(fact(page, "projectManage.fact.mappingVersion")).toHaveText("26");
+  // Nothing is sent before the user confirms what the fresh read showed.
+  expect(mutationCalls(operations)).toEqual([]);
   await dialogButton(page, "project.detach").click();
   await expectDone(page, "projectManage.done.detached", { name: "Wide 16" });
   expect(mutationBodies(operations)).toEqual([["registration.detach", { registrationId: "wide-16", expectedMappingVersion: 26 }]]);
+  expect(errors).toEqual([]);
+});
+
+test("a card's detach whose parent changed since the dashboard read is blocked, and a parentless card's detach confirms it parentless", async ({ page }) => {
+  const data = dashboardFixture();
+  const wide = Array.from({ length: 18 }, (_, index) => extraSnapshot(data, `wide-${String(index).padStart(2, "0")}`, `Wide ${index}`, 3100 + index));
+  data.projects = [...wide, extraSnapshot(data, "solo", "Fixture Solo", 3200)];
+  const registry: FixtureRegistry = {
+    projects: [
+      { projectId: "k-other", name: "Other knowledge", registrationIds: [] },
+      { projectId: "k-wide", name: "Wide knowledge", registrationIds: wide.map(snapshot => snapshot.project.id) },
+    ],
+    mappingVersions: Object.fromEntries(wide.map((snapshot, index) => [snapshot.project.id, 10 + index])),
+  };
+  const { operations, errors } = await mountDashboard(page, data, { registry });
+  const switcher = page.getByRole("combobox", { name: en("projectSwitcher.label") });
+  await switcher.click();
+  await page.getByRole("listbox").getByRole("option").filter({ hasText: "Wide 17" }).click();
+  await page.getByText(en("worktreeLayout.projectSettings"), { exact: true }).click();
+
+  // Another client moved the registration to another project after the dashboard read it under Wide knowledge.
+  registry.projects![1]!.registrationIds = registry.projects![1]!.registrationIds.filter(id => id !== "wide-17");
+  registry.projects![0]!.registrationIds.push("wide-17");
+  registry.mappingVersions!["wide-17"] = 40;
+  const readBefore = operations.length;
+  await page.getByRole("button", { name: en("project.detach"), exact: true }).click();
+  // The dialog read the dashboard's parent again: it no longer shows the registration, so nothing can be confirmed.
+  await expect(viewHeading(page, en("projectManage.detachTitle", { name: "wide-17" }))).toBeFocused();
+  await expect(manageDialog(page).getByText(en("projectManage.blocker.gone"))).toBeVisible();
+  await expect(dialogButton(page, "project.detach")).toBeDisabled();
+  // The project it read is the dashboard's parent, not one guessed from the list.
+  const statusReads = operations.slice(readBefore).filter(call => call.operation === "project.status");
+  expect([...new Set(statusReads.map(call => (call.body as { projectId?: unknown } | null)?.projectId))]).toEqual(["k-wide"]);
+  expect(mutationCalls(operations)).toEqual([]);
+  await page.keyboard.press("Escape");
+  await expect(manageDialog(page)).toHaveCount(0);
+
+  // A card the dashboard read parentless: the dialog finds it among the list's parentless items and shows no parent.
+  await switcher.click();
+  await page.getByRole("listbox").getByRole("option").filter({ hasText: "Fixture Solo" }).click();
+  await page.getByText(en("worktreeLayout.projectSettings"), { exact: true }).click();
+  await page.getByRole("button", { name: en("project.detach"), exact: true }).click();
+  await expect(viewHeading(page, en("projectManage.detachTitle", { name: "Fixture Solo" }))).toBeFocused();
+  await expect(fact(page, "projectManage.fact.parent")).toHaveText(en("projectManage.noParent"));
+  await expect(fact(page, "projectManage.fact.mappingVersion")).toHaveText("1");
+  expect(mutationCalls(operations)).toEqual([]);
+  await dialogButton(page, "project.detach").click();
+  await expectDone(page, "projectManage.done.detached", { name: "Fixture Solo" });
+  expect(mutationBodies(operations)).toEqual([["registration.detach", { registrationId: "solo", expectedMappingVersion: 1 }]]);
   expect(errors).toEqual([]);
 });
 

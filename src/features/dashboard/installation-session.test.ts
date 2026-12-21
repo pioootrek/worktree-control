@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 
 import type { ControllerDashboardResponse, ProjectSnapshot } from "@/shared/contracts";
 import { ProjectReadError, type ProjectListItem, type ProjectStatusResult, type RegistrationSummary, type SessionDescription } from "@/features/projects/project-reads-client";
-import { aggregateMatchesSession, expandTruncated, installationCredential, joinRegistry, MAX_LISTED_REGISTRATIONS, OPEN_ACCESS } from "./installation-session";
+import { aggregateMatchesSession, expandTruncated, installationCredential, joinRegistry, MAX_LISTED_REGISTRATIONS, OPEN_ACCESS, registrationParents } from "./installation-session";
 
 const TOKEN = `wsi_11111111-1111-4111-8111-111111111111_${"a".repeat(64)}`;
 
@@ -69,6 +69,20 @@ describe("joinRegistry", () => {
 
   it("is empty and complete for an empty registry whatever the aggregate holds", () => {
     expect(joinRegistry([], [snapshot("web")])).toEqual({ projects: [], incomplete: [] });
+  });
+});
+
+describe("registrationParents", () => {
+  it("maps every listed registration to its item's project, a parentless one to null, and the first listing wins", () => {
+    const parents = registrationParents([
+      item("k-web", "Web knowledge", [registration("api"), registration("web")]),
+      item("k-empty", "Empty knowledge", []),
+      item(null, "Registry solo", [registration("solo")]),
+      item("k-late", "Late knowledge", [registration("web")]),
+    ]);
+    expect([...parents]).toEqual([["api", "k-web"], ["web", "k-web"], ["solo", null]]);
+    expect(parents.has("unlisted")).toBe(false);
+    expect(registrationParents([]).size).toBe(0);
   });
 });
 

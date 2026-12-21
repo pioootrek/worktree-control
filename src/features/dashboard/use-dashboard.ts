@@ -6,7 +6,7 @@ import { EMPTY_RESOURCES } from "@/features/runtime/defaults";
 
 import { parseResponse } from "@/features/control-client";
 import { beginTabCoordination, endTabCoordination, type TabCoordination } from "@/features/coordination/tab-coordination";
-import { describeSession, listAllProjects, ProjectReadError, projectRegistrations, type ProjectReadCredential, type SessionDescription } from "@/features/projects/project-reads-client";
+import { describeSession, listAllProjects, ProjectReadError, projectRegistrations, type ProjectId, type ProjectReadCredential, type SessionDescription } from "@/features/projects/project-reads-client";
 import { endInstallationDraftSession } from "@/features/knowledge/installation-draft-session";
 import { useI18n } from "@/i18n/provider";
 import { readStoredValue, removeStoredValue, writeStoredValue } from "@/lib/browser-storage";
@@ -21,7 +21,7 @@ import type {
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { connectDashboardEvents } from "./dashboard-events";
 import { EMPTY_CAPACITY, EMPTY_MCP_STATUS, EMPTY_TEST_QUEUE } from "./defaults";
-import { aggregateMatchesSession, expandTruncated, installationCredential, joinRegistry, OPEN_ACCESS } from "./installation-session";
+import { aggregateMatchesSession, expandTruncated, installationCredential, joinRegistry, OPEN_ACCESS, registrationParents } from "./installation-session";
 
 interface PendingRefresh {
   bootstrap: boolean;
@@ -32,6 +32,8 @@ interface PendingRefresh {
 }
 
 const emptyPending = (): PendingRefresh => ({ bootstrap: false, projectIds: new Set(), sections: new Set(), session: null });
+/** No registry read on screen: no registration has a known parent. */
+const NO_PARENTS: ReadonlyMap<string, ProjectId | null> = new Map();
 const emptyData = (): ControllerDashboardResponse => ({ projects: [], capacity: EMPTY_CAPACITY, testQueue: EMPTY_TEST_QUEUE, mcp: EMPTY_MCP_STATUS });
 const ACCESS_TOKEN_KEY = "token";
 /**
@@ -126,6 +128,11 @@ export function useDashboard(sessionsActive = false) {
   const [projectsUnavailable, setProjectsUnavailable] = useState(false);
   /** Projects or registrations the joined view cannot show completely. */
   const [incompleteProjects, setIncompleteProjects] = useState<string[]>([]);
+  /**
+   * Each shown registration's parent in the registry read that produced the cards (null when parentless); cleared
+   * whenever the cards are. Project management confirms it on its own fresh read.
+   */
+  const [registryParents, setRegistryParents] = useState<ReadonlyMap<string, ProjectId | null>>(NO_PARENTS);
   const [token, setToken] = useState("");
   const [mcpDiagnostics, setMcpDiagnostics] = useState<McpDiagnosticsRead & { credential: string }>({ credential: "", body: null, receivedAt: 0, loading: false, error: null });
   const refreshDiagnostics = useRef<(() => void) | null>(null);
@@ -222,6 +229,7 @@ export function useDashboard(sessionsActive = false) {
       setData(emptyData());
       setProjectsUnavailable(false);
       setIncompleteProjects([]);
+      setRegistryParents(NO_PARENTS);
       setRefreshFailure(null);
       setError(null);
       setNotice(null);
@@ -312,6 +320,7 @@ export function useDashboard(sessionsActive = false) {
                 setListedSession(null);
                 setData(current => ({ ...current, projects: [], capacity: { ...current.capacity, holders: [] } }));
                 setIncompleteProjects([]);
+                setRegistryParents(NO_PARENTS);
                 setProjectsUnavailable(true);
               }
               throw cause;
@@ -323,6 +332,7 @@ export function useDashboard(sessionsActive = false) {
             setProjectsUnavailable(false);
             setRefreshFailure(null);
             setIncompleteProjects(joined.incomplete);
+            setRegistryParents(registrationParents(result.items));
             setData((current) => {
               const resources = new Map(current.projects.map((project) => [project.project.id, project.runtime.resources]));
               return {
@@ -427,6 +437,7 @@ export function useDashboard(sessionsActive = false) {
     setData(emptyData());
     setProjectsUnavailable(false);
     setIncompleteProjects([]);
+    setRegistryParents(NO_PARENTS);
     // Nothing the previous credential's session reported stays on screen.
     setRefreshFailure(null);
     setError(null);
@@ -471,6 +482,7 @@ export function useDashboard(sessionsActive = false) {
     setData(emptyData());
     setProjectsUnavailable(false);
     setIncompleteProjects([]);
+    setRegistryParents(NO_PARENTS);
     setRefreshFailure(null);
     setError(null);
     setNotice(null);
@@ -745,5 +757,5 @@ export function useDashboard(sessionsActive = false) {
   }, [monitoredProjectIds, sessionsActive, locale, t, token]);
 
   return { mcpDiagnostics: mcpDiagnostics.credential === token ? mcpDiagnostics : { body: null, receivedAt: 0, loading: false, error: null }, refreshMcpDiagnostics: () => refreshDiagnostics.current?.(), data, observedAt, token, accessRequired, signIn, signOut, knowledge,
-    knowledgeChange, userBackupsSession, sessionGeneration, projectsListed, refreshProjects, loading, projectsUnavailable, incompleteProjects, refreshFailure, error, notice, dismissNotice: () => setNotice(null), mutate, setError: reportError, runningCount };
+    knowledgeChange, userBackupsSession, sessionGeneration, projectsListed, refreshProjects, loading, projectsUnavailable, incompleteProjects, registryParents, refreshFailure, error, notice, dismissNotice: () => setNotice(null), mutate, setError: reportError, runningCount };
 }

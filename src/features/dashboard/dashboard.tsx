@@ -12,6 +12,7 @@ import { useTheme } from "@/features/dashboard/theme-toggle";
 import { McpStatusDialog } from "@/features/mcp/mcp-status-dialog";
 import { ProjectCard } from "@/features/projects/project-card";
 import { ProjectManagementDialog } from "@/features/projects/project-management-dialog";
+import type { ProjectId } from "@/features/projects/project-reads-client";
 import { CapacityDialog } from "@/features/runtime/capacity-dialog";
 import { LogsDashboard } from "@/features/logs/logs-dashboard";
 import { ResourcesDashboard } from "@/features/storage/resources-dashboard";
@@ -44,6 +45,12 @@ interface ProjectDialogState {
   open: boolean;
   action: "create" | "manage" | "detach";
   registrationId: string | null;
+  /**
+   * The registration's parent in the registry read behind its card, or null when that read showed it parentless or
+   * did not show it. The dialog reads this project again and confirms only what that read shows; without a parent it
+   * locates the registration in its own list.
+   */
+  projectId: ProjectId | null;
   origin: "project" | "system";
   trigger: HTMLElement | null;
 }
@@ -61,7 +68,7 @@ export function Dashboard() {
   const { locale, setLocale, t } = useI18n();
   const [section, setSection] = useState<ProjectSection>("worktrees");
   const [resourceView, setResourceView] = useState("storage");
-  const { mcpDiagnostics, refreshMcpDiagnostics, data, observedAt, token, accessRequired, signIn, signOut, loading, projectsUnavailable, incompleteProjects, refreshFailure, error, notice, dismissNotice, mutate, setError, runningCount, knowledge, knowledgeChange, userBackupsSession, sessionGeneration, projectsListed, refreshProjects } = useDashboard(section === "resources" && resourceView === "sessions");
+  const { mcpDiagnostics, refreshMcpDiagnostics, data, observedAt, token, accessRequired, signIn, signOut, loading, projectsUnavailable, incompleteProjects, registryParents, refreshFailure, error, notice, dismissNotice, mutate, setError, runningCount, knowledge, knowledgeChange, userBackupsSession, sessionGeneration, projectsListed, refreshProjects } = useDashboard(section === "resources" && resourceView === "sessions");
   useEffect(() => {
     const sync = () => {
       const view = new URLSearchParams(window.location.search).get("view");
@@ -115,12 +122,12 @@ export function Dashboard() {
    * Starts one opening of project management for this render's session. Like `changeSystemDialog`, an older render's
    * callback never replaces the state of a newer session.
    */
-  const openProjectDialog = (action: ProjectDialogState["action"], origin: ProjectDialogState["origin"], options: { registrationId?: string; trigger?: HTMLElement } = {}) => {
+  const openProjectDialog = (action: ProjectDialogState["action"], origin: ProjectDialogState["origin"], options: { registrationId?: string; projectId?: ProjectId | null; trigger?: HTMLElement } = {}) => {
     if (!projectManagement) return;
     focusFallback.current = null;
     setProjectDialogState(current => current && current.session > sessionGeneration ? current : {
       session: sessionGeneration, sequence: (current?.sequence ?? 0) + 1, open: true, action, origin,
-      registrationId: options.registrationId ?? null, trigger: options.trigger ?? null,
+      registrationId: options.registrationId ?? null, projectId: options.projectId ?? null, trigger: options.trigger ?? null,
     });
   };
   /** Opens or closes one opening only: a late callback of an earlier opening or session changes nothing. */
@@ -275,6 +282,7 @@ export function Dashboard() {
             returnFocus={() => returnFromProjectDialog(projectDialog)}
             initialAction={projectDialog.action}
             {...(projectDialog.registrationId === null ? {} : { initialRegistrationId: projectDialog.registrationId })}
+            {...(projectDialog.projectId === null ? {} : { initialProjectId: projectDialog.projectId })}
           />
         )}
         {data.authentication?.mode === "open" && <p className="border-b border-destructive/30 bg-destructive/10 px-4 py-1.5 text-xs font-medium text-destructive sm:px-5">{t("access.openMode", { listen: data.authentication.listen })}</p>}
@@ -335,7 +343,7 @@ export function Dashboard() {
           projectsUnavailable || incompleteProjects.length > 0 || !projectManagement ? null : <EmptyState buttonRef={emptyAddTrigger} onAdd={() => openProjectDialog("create", "project", { trigger: emptyAddTrigger.current ?? undefined })} onManage={trigger => openProjectDialog("manage", "project", { trigger })} />
         ) : (
           <section id="projects" className="grid gap-7" aria-label={t("dashboard.projects")}>
-            {section === "vault" ? <DevVaultDashboard key={token} snapshot={allProjects ? undefined : selectedSnapshot} aggregate={allProjects} /> : section === "logs" ? <LogsDashboard key={allProjects ? ALL_PROJECTS : selectedSnapshot?.project.id} snapshots={allProjects ? data.projects : selectedSnapshot ? [selectedSnapshot] : []} aggregate={allProjects} /> : section === "resources" ? <ResourcesDashboard view={resourceView} setView={setResourceView} diagnostics={mcpDiagnostics} refreshDiagnostics={refreshMcpDiagnostics} key={allProjects ? ALL_PROJECTS : selectedSnapshot?.project.id} snapshots={allProjects ? data.projects : selectedSnapshot ? [selectedSnapshot] : []} aggregate={allProjects} mutate={mutate} setError={setError} /> : section === "analysis" ? <TelemetryDashboard key={allProjects ? ALL_PROJECTS : selectedSnapshot?.project.id} snapshot={allProjects ? undefined : selectedSnapshot} aggregate={allProjects} token={token} /> : section === "tests" ? <TestsDashboard now={observedAt} key={allProjects ? ALL_PROJECTS : selectedSnapshot?.project.id} snapshots={allProjects ? data.projects : selectedSnapshot ? [selectedSnapshot] : []} aggregate={allProjects} mutate={mutate} setError={setError} /> : allProjects && section === "worktrees" ? <AllProjectsWorktrees snapshots={data.projects} mutate={mutate} setError={setError} onOpenLogs={openFailedLogs} /> : (allProjects ? data.projects : selectedSnapshot ? [selectedSnapshot] : []).map((snapshot) => <ProjectCard key={snapshot.project.id} snapshot={snapshot} section={section} mutate={mutate} setError={setError} token={token} onOpenLogs={openFailedLogs} onDetach={projectManagement ? (registrationId, trigger) => openProjectDialog("detach", "project", { registrationId, trigger }) : undefined} />)}
+            {section === "vault" ? <DevVaultDashboard key={token} snapshot={allProjects ? undefined : selectedSnapshot} aggregate={allProjects} /> : section === "logs" ? <LogsDashboard key={allProjects ? ALL_PROJECTS : selectedSnapshot?.project.id} snapshots={allProjects ? data.projects : selectedSnapshot ? [selectedSnapshot] : []} aggregate={allProjects} /> : section === "resources" ? <ResourcesDashboard view={resourceView} setView={setResourceView} diagnostics={mcpDiagnostics} refreshDiagnostics={refreshMcpDiagnostics} key={allProjects ? ALL_PROJECTS : selectedSnapshot?.project.id} snapshots={allProjects ? data.projects : selectedSnapshot ? [selectedSnapshot] : []} aggregate={allProjects} mutate={mutate} setError={setError} /> : section === "analysis" ? <TelemetryDashboard key={allProjects ? ALL_PROJECTS : selectedSnapshot?.project.id} snapshot={allProjects ? undefined : selectedSnapshot} aggregate={allProjects} token={token} /> : section === "tests" ? <TestsDashboard now={observedAt} key={allProjects ? ALL_PROJECTS : selectedSnapshot?.project.id} snapshots={allProjects ? data.projects : selectedSnapshot ? [selectedSnapshot] : []} aggregate={allProjects} mutate={mutate} setError={setError} /> : allProjects && section === "worktrees" ? <AllProjectsWorktrees snapshots={data.projects} mutate={mutate} setError={setError} onOpenLogs={openFailedLogs} /> : (allProjects ? data.projects : selectedSnapshot ? [selectedSnapshot] : []).map((snapshot) => <ProjectCard key={snapshot.project.id} snapshot={snapshot} section={section} mutate={mutate} setError={setError} token={token} onOpenLogs={openFailedLogs} onDetach={projectManagement ? (registrationId, trigger) => openProjectDialog("detach", "project", { registrationId, projectId: registryParents.get(registrationId) ?? null, trigger }) : undefined} />)}
           </section>
         )}
         </div>
