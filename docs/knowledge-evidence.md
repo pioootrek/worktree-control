@@ -112,6 +112,12 @@ owned by the controller, creating a controller backup sets the root and
 the shards it copies to `0700`. After the backup succeeds, retry the download.
 The controller rejects symbolic links in place of the root, shard or file.
 
+An unsafe path or directory permission gives `attachment_storage_unsafe`
+(HTTP 503). If a stored object's bytes are missing or disagree with its
+recorded size or digest, the download gives `attachment_integrity`
+(HTTP 500). Ask the operator to check the stored object against a
+verified backup. Neither error includes a storage path.
+
 For retry protection, supply an upload key through the HTTP
 `Idempotency-Key` header, the MCP tool's `idempotencyKey` argument or
 the CLI's `--idempotency-key` option. Use 1–128 ASCII letters, digits,

@@ -2395,6 +2395,12 @@ object. Its presence proves neither a successful upload nor the right to
 download it. A failure after the declared commit point can leave an unknown
 outcome. A successful fresh write publishes one project change.
 
+Archiving the project during upload preserves the reason
+`project_archived`. Before the commit point the response is a conflict
+with effect `not_started`. A refusal inside the metadata transaction
+rolls it back. The runner records the attempt as `unknown` and reports
+`outcome_unknown` with effect `unknown`.
+
 **Manifest retries.** A batch check needs both attachment permissions.
 It reserves no space and writes no retention records. A manifest entry
 can name a previous upload key and media type. For each such key the
@@ -2448,11 +2454,20 @@ the structured result and its escaped text copy.
 
 The API, private socket and MCP listener share two places for large
 requests per controller. The list, batch check, download and upload each
-hold one until the work and response have both settled. MCP also takes
-one before buffering beyond 260 KiB, since it must read the body to
-identify the tool. A request that cannot obtain a place receives
-`busy` / `listener_capacity`. Small policy reads remain available under
-the ordinary listener limits.
+hold one until the work and response have both settled. A request that
+cannot obtain a place receives `busy` / `listener_capacity`. For example,
+two concurrent uploads can temporarily prevent a listing on the private
+socket. Small policy reads remain available under the ordinary listener
+limits.
+
+Before taking a place, the API and MCP check the credential under the
+listener's current authentication policy. The API first resolves a
+browser session within its existing request budget. MCP applies this
+check before buffering beyond 260 KiB or, for a smaller request, when it
+identifies a tool with a large response. This preliminary check creates
+no coordination session, records no activity and grants no access to the
+operation. After parsing the body the listener checks current credentials
+and any presented binding again through the ordinary request path.
 
 ### Account administration (D3-1a)
 
