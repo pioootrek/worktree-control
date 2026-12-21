@@ -485,9 +485,10 @@ Archive the project separately if needed.
 If cleanup of a remote test is still unconfirmed, the controller and
 offline CLI both refuse to move or detach its registration. If the
 local run is missing and ownership is unclear, the refusal applies to
-all registrations. A configured worker can collect a completed local
-result on its next poll or when it next starts. Without that worker,
-restarting the controller alone cannot collect the result.
+all registrations. A configured worker can collect a local result once
+the run has finished and its cleanup report is final. Collection happens
+on a subsequent poll or when the worker next starts. Restarting the
+controller alone cannot collect the result without that worker.
 
 For online retries supply `--idempotency-key KEY` on the first attempt
 and reuse it with exactly the same command. Offline writes cannot use
