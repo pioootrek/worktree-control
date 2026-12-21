@@ -3,7 +3,6 @@ import { createControllerAuthentication } from "@/server/bootstrap/authenticatio
 import { acquireControllerLock } from "@/server/controller-lock";
 import { SqliteStateStore } from "@/server/sqlite-store";
 import { AuthenticationService, loadAuthenticationProvider, type AuthenticationProviderRuntime } from "@/server/modules/authentication";
-import { KnowledgeService } from "@/server/modules/knowledge";
 import { runtimeMutateSchema } from "@/shared/contracts/runtime-mutate";
 import { ORIGIN } from "./fixture";
 import { describe, expect, it, vi } from "vitest";
@@ -212,7 +211,7 @@ describe("real provider human runtime mutations", () => {
       const effects=vi.fn();
       const service=new ControlService(store,f.git,{snapshot:()=>({phase:"stopped",pid:null,worktreePath:null,startedAt:null}),start:effects,stop:effects} as never,
         undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,composition.identity);
-      await composition.prepareBrowserAuthentication({origin:ORIGIN,knowledge:new KnowledgeService(store,composition.identity),runtimeMutations:service});
+      await composition.prepareBrowserAuthentication({origin:ORIGIN,runtimeMutations:service});
       const current=await loaded!.authenticate(new Headers({cookie}));expect(current).not.toBeNull();
       const authority=await store.admission.run(()=>composition!.identity.resolveHumanRuntimeAuthority(current!,f.a.id,["runtime:control"]));
       expect(authority).toEqual(original);

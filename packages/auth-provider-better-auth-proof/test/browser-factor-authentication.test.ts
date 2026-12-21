@@ -4,8 +4,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AuthenticationProtectionQueries } from "@/server/infrastructure/sqlite/authentication-protection-queries";
 import type { ProviderFactorLimits } from "@/server/modules/authentication";
 import type { ProofFaultInjection } from "../src/index";
-import { aroundBrowser, browserFixture, projectState, TRANSPORT_LIMITS, write, type BrowserClient, type BrowserFixture } from "./browser-authentication-fixture";
-import { afterStatusWrites } from "./legacy-knowledge-probes";
+import { aroundBrowser, browserFixture, projectState, refusedWith, statusWrite, TRANSPORT_LIMITS, type BrowserClient, type BrowserFixture } from "./browser-authentication-fixture";
+import { afterStatusWrites, statusChanged } from "./legacy-knowledge-probes";
 import { betweenResultAndRelease, deleted, enableTotp, enrollPasskey, enrollTotp, get, live, options, P, passkeyLogin, post, refused, S, signIn, stage, strength, T, totpLogin, unauthenticated } from "./browser-factor-helpers";
 import { count, ORIGIN, HUMAN_PASSWORD } from "./fixture";
 import { advance, factorOptions, LIMITS, protectionState, select, sql, STEP } from "./integrated-fixture";
@@ -52,7 +52,7 @@ describe("optional factors through the actual HTTP controller", () => {
     const f = await create(), client = await f.client().authenticated();
     await strength(client, "password");
     await f.grant();
-    expect(await client.call("/api/knowledge", { body: write(f) })).toMatchObject({ status: 200, body: { replayed: false } });
+    expect(await statusWrite(client, f)).toMatchObject({ status: 200, body: statusChanged(f.project.id, 1) });
     expect((await protectionState(f)).policy).toMatchObject({ totp_selected: 0, passkey_selected: 0 });
   });
 
@@ -76,7 +76,7 @@ describe("optional factors through the actual HTTP controller", () => {
     expect(deleted(login)).toContain(T);
     expect(client.jar.has(T)).toBe(false);
     await strength(client, "password_totp");
-    expect(await client.call("/api/knowledge", { body: write(f, "totp-write") })).toMatchObject({ status: 200, body: { replayed: false } });
+    expect(await statusWrite(client, f, "totp-write")).toMatchObject({ status: 200, body: statusChanged(f.project.id, 1) });
     secretFree(f, challenge.body, login.body);
   });
 
@@ -113,7 +113,7 @@ describe("optional factors through the actual HTTP controller", () => {
     expect(login).toMatchObject({ status: 200, body: { authenticated: true } });
     expect(deleted(login)).toContain(P);
     await strength(client, "passkey_uv");
-    expect(await client.call("/api/knowledge", { body: write(f, "passkey-write") })).toMatchObject({ status: 200 });
+    expect(await statusWrite(client, f, "passkey-write")).toMatchObject({ status: 200, body: statusChanged(f.project.id, 1) });
   });
 
   it("projects generated options to named safe fields with the random handle and a fixed label", async () => {
@@ -316,13 +316,14 @@ describe("final release against current state", () => {
     expect(live(result)).toEqual([]);
     expect((await protectionState(f)).policy).toMatchObject({ totp_selected: 1 });
   });
-  it("denies a retained Knowledge actor, cookie and idempotent result once authority is gone", async () => {
+  it("denies a retained strong cookie and its idempotent result once authority is gone", async () => {
     const f = await create(), client = await f.client().authenticated(), authenticator = await enrollTotp(client);
     await f.grant();
     await totpLogin(client, authenticator);
-    expect((await client.call("/api/knowledge", { body: write(f) })).status).toBe(200);
+    expect((await statusWrite(client, f)).status).toBe(200);
     await f.runtime.revokePrincipalSessions(f.human.principalId);
-    expect(await client.call("/api/knowledge", { body: write(f) })).toMatchObject({ status: 401, body: { code: "invalid_credential" } });
+    // The same key and input: no replay of the retained result without a current session.
+    expect(await statusWrite(client, f)).toMatchObject({ status: 401, body: refusedWith("unauthenticated", "invalid_credential") });
     expect(await projectState(f)).toEqual(afterStatusWrites(1));
   });
   it("treats a contradicted selection as no authority for retained strong sessions", async () => {
@@ -330,7 +331,7 @@ describe("final release against current state", () => {
     await totpLogin(client, authenticator);
     await sql(f, 'UPDATE "authentication_ba_two_factor" SET "secret" = ?', ["changed"]);
     await unauthenticated(client);
-    expect((await client.call("/api/knowledge", { body: write(f) })).status).toBe(401);
+    expect((await statusWrite(client, f)).status).toBe(401);
   });
 });
 
@@ -338,13 +339,16 @@ describe("authority ceilings", () => {
   it("a strong session gains no grant, role, project, owner, runtime, vault or token authority", async () => {
     const f = await create(), client = await f.client().authenticated(), authenticator = await enrollTotp(client);
     await totpLogin(client, authenticator);
-    expect(await client.call("/api/knowledge", { body: write(f) })).toMatchObject({ status: 403, body: { code: "knowledge_forbidden" } });
+    const hidden = { status: 404, body: refusedWith("not_found", "resource_not_found") };
+    expect(await statusWrite(client, f)).toMatchObject(hidden);
     await f.grant();
     const foreign = await f.run(() => seedKnowledgeProject(f.store, "Other"));
-    const input = write(f, "foreign"); input.input.projectId = foreign.id;
-    expect(await client.call("/api/knowledge", { body: input })).toMatchObject({ status: 403, body: { code: "knowledge_forbidden" } });
+    expect(await statusWrite(client, f, "foreign", 1, foreign.id)).toMatchObject(hidden);
     await f.revokeGrant();
-    expect((await client.call("/api/knowledge", { body: write(f, "after") })).status).toBe(403);
+    expect(await statusWrite(client, f, "after")).toMatchObject(hidden);
+    expect(await projectState(f)).toEqual(afterStatusWrites(0));
+    // The retired cookie Knowledge envelope is the browser surface's unknown route.
+    expect(await client.call("/api/knowledge", { body: {} })).toMatchObject({ status: 401, body: { code: "invalid_credential" } });
     for (const path of ["/api/dashboard", "/api/projects/x/start", "/api/identity", "/api/identity/admin", "/api/dev-vault", "/api/backups", "/mcp"]) {
       expect(await client.call(path, { body: {} })).toMatchObject({ status: 401, body: { code: "invalid_credential" } });
     }

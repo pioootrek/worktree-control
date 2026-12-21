@@ -83,6 +83,18 @@ export function seedKnowledgeProject(store: SqliteStateStore, name: string): Kno
   return project;
 }
 
+/**
+ * Grants (or revokes) one project role through the store's role writer, the
+ * transaction behind `role.grant` and `role.revoke`, at the project's current
+ * role revision, authored by the seed author. It re-checks every
+ * precondition and audits; a refused one throws and writes nothing.
+ */
+export function seedProjectRole(store: SqliteStateStore, accountId: string, projectId: string, role: "reader" | "operator" | "maintainer", grant = true) {
+  const roles = store.roleAdministration();
+  const { revision } = roles.facts(accountId, projectId, role);
+  return roles.change({ accountId, projectId, role, grant, expectedRevision: revision, protectLastAdmin: false, at: now(), author: SEED_AUTHOR });
+}
+
 /** An agent's legacy Knowledge grant (agents keep the stored grant model until their cut). */
 export function seedAgentKnowledgeGrant(store: SqliteStateStore, principalId: string, projectId: string, permissions: string[], revoked = false): void {
   store.saveKnowledgeProjectGrant({ principalId, projectId, permissions: permissions as never, revokedAt: revoked ? now() : null }, "fixture");

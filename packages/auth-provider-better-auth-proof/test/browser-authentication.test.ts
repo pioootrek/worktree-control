@@ -3,10 +3,12 @@ import { createControllerServer } from "@/server/http-server";
 import { createMcpControllerServer } from "@/server/mcp-http-server";
 import type { ControlService } from "@/server/control-service";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import * as authenticationModule from "@/server/modules/authentication";
+import * as knowledgeModule from "@/server/modules/knowledge";
 import type { ProviderSessionActor } from "@/server/modules/identity";
 import { ORIGIN, HUMAN_PASSWORD, HUMAN_EMAIL, count, readCommitted } from "./fixture";
-import { aroundBrowser, BrowserClient, browserFixture, projectState, write, type BrowserFixture } from "./browser-authentication-fixture";
-import { afterStatusWrites, retiredContentWrite } from "./legacy-knowledge-probes";
+import { aroundBrowser, BrowserClient, browserFixture, projectState, refusedWith, statusWrite, write, type BrowserFixture } from "./browser-authentication-fixture";
+import { afterStatusWrites, legacyStatusWrite, retiredContentWrite, RETIRED_KNOWLEDGE_ROUTE, statusChanged } from "./legacy-knowledge-probes";
 import { cleanupStrictRoots, gate } from "./strict-fixture";
 import type { ProofFaultInjection } from "../src/index";
 
@@ -18,7 +20,7 @@ async function sql(f: BrowserFixture, statement: string, args: unknown[] = []) {
 const sessionCookie = (value: string) => new Headers({ cookie: value });
 
 describe("actual controller browser adapter with pinned Better Auth", () => {
-  it("logs in with cookie, projects a safe session and executes grant-limited Knowledge over the same Unix HTTP listener", async () => {
+  it("logs in with cookie, projects a safe session and executes a role-limited project write over the same Unix HTTP listener", async () => {
     const f = await browserFixture(), client = f.client();
     try {
       const login = await client.login();
@@ -28,18 +30,24 @@ describe("actual controller browser adapter with pinned Better Auth", () => {
       const session = await client.session();
       expect(session).toMatchObject({ status: 200, body: { authenticated: true, principal: { id: f.human.principalId, kind: "human" }, authentication: { method: "password", factors: 1 } } });
       expect(Object.keys(session.body).sort()).toEqual(["authenticated", "authentication", "expiresAt", "principal"]);
-      // D3-2b: a retired content name is invalid for an authenticated cookie, before authorization, with or without a grant.
-      const retired = retiredContentWrite(f.project.id);
-      expect(await client.call("/api/knowledge", { body: retired })).toMatchObject({ status: 400, body: { code: "invalid_request" } });
-      expect(await client.call("/api/knowledge", { body: write(f) })).toMatchObject({ status: 403, body: { code: "knowledge_forbidden" } });
+      // D3-3b: the cookie Knowledge envelope is an unknown browser route for every body, with or without a role.
+      const retired = [retiredContentWrite(f.project.id), legacyStatusWrite(f.project.id, "legacy")];
+      for (const body of retired) expect(await client.call(RETIRED_KNOWLEDGE_ROUTE, { body })).toMatchObject({ status: 401, body: { code: "invalid_credential" } });
+      // Without a role the project is hidden: the same answer as a missing project, and nothing starts.
+      expect(await statusWrite(client, f)).toMatchObject({ status: 404, body: refusedWith("not_found", "resource_not_found") });
       await f.grant();
-      expect(await client.call("/api/knowledge", { body: retired })).toMatchObject({ status: 400, body: { code: "invalid_request" } });
-      expect(await client.call("/api/knowledge", { body: write(f) })).toMatchObject({ status: 200, body: { replayed: false, value: { id: f.project.id, status: "archived", revision: 2 } } });
-      expect(await client.call("/api/knowledge", { body: write(f) })).toMatchObject({ status: 200, body: { replayed: true } });
+      for (const body of retired) expect(await client.call(RETIRED_KNOWLEDGE_ROUTE, { body })).toMatchObject({ status: 401, body: { code: "invalid_credential" } });
+      const archived = await statusWrite(client, f);
+      expect(archived).toMatchObject({ status: 200, body: statusChanged(f.project.id, 1) });
+      expect(await statusWrite(client, f)).toMatchObject({ status: 200, body: archived.body });
       expect(await projectState(f)).toEqual(afterStatusWrites(1));
+      expect(f.changes).toEqual([{ projectId: f.project.id, operationId: "project.archive" }]);
+      // The one history row names the provider-session human as its author.
+      expect(await f.run(() => f.store.listHistory(f.project.id, "project", f.project.id, 10, 0))).toMatchObject({
+        items: [expect.objectContaining({ principalId: f.human.principalId, authenticationMethod: "provider_session" })] });
       expect((await f.run(() => f.store.listTasks(f.project.id, 10, 0))).items).toEqual([]);
-      // Without a current session the retired name stays a credential failure.
-      expect(await f.client().call("/api/knowledge", { body: retired, cookie: "__Secure-wtc.session_token=forged-fixture" }))
+      // Without a current session the retired route stays the same credential failure.
+      expect(await f.client().call(RETIRED_KNOWLEDGE_ROUTE, { body: retired[0], cookie: "__Secure-wtc.session_token=forged-fixture" }))
         .toMatchObject({ status: 401, body: { code: "invalid_credential" } });
       expect(await client.call("/api/auth/status", { method: "GET" })).toMatchObject({ status: 200, body: { mode: "open", loginAvailable: true } });
       for (const path of ["/api/dashboard", "/api/projects/x/reservation", "/api/projects/x/start", "/api/config", "/api/identity", "/api/identity/admin", "/api/dev-vault", "/api/backups", "/api/user-backups", "/api/downloads/secret", "/api/events", "/mcp"]) {
@@ -52,28 +60,33 @@ describe("actual controller browser adapter with pinned Better Auth", () => {
     } finally { await f.close(); }
   });
 
-  it("preserves Knowledge validation and conflict responses without repeating effects", async () => {
+  it("preserves validation, revision and idempotency conflicts without repeating effects", async () => {
     const f = await browserFixture(), client = await f.client().authenticated();
     try {
       await f.grant();
-      expect(await client.call("/api/knowledge", { body: {} })).toMatchObject({ status: 400, body: { code: "invalid_request" } });
-      // The legacy project status writes (D3-2b): archive at revision 1, then restore at the revision it returned.
-      const archived = await client.call("/api/knowledge", { body: write(f) });
-      expect(archived).toMatchObject({ status: 200, body: { replayed: false, value: { status: "archived", revision: 2 } } });
-      const restore = write(f, "browser-update", 2);
-      expect(await client.call("/api/knowledge", { body: restore })).toMatchObject({ status: 200, body: { replayed: false, value: { status: "active", revision: 3 } } });
-      expect(await client.call("/api/knowledge", { body: { ...restore, input: { ...restore.input, idempotencyKey: "stale-update" } } }))
-        .toMatchObject({ status: 409, body: { code: "revision_conflict", currentRevision: 3 } });
-      expect(await client.call("/api/knowledge", { body: { ...write(f), input: { ...write(f).input, expectedRevision: 3 } } }))
-        .toMatchObject({ status: 409, body: { code: "idempotency_conflict" } });
+      const invalid = write(f);
+      expect((await client.call(invalid.path, { body: {}, headers: invalid.headers })).status).toBe(400);
+      // Archive at revision 1, then restore at the revision it returned.
+      expect(await statusWrite(client, f)).toMatchObject({ status: 200, body: statusChanged(f.project.id, 1) });
+      expect(await statusWrite(client, f, "browser-update", 2)).toMatchObject({ status: 200, body: statusChanged(f.project.id, 2) });
+      expect(await statusWrite(client, f, "stale-update", 2)).toMatchObject({ status: 409, body: refusedWith("conflict", "revision_conflict") });
+      // The first key again with another input: the retained record refuses it before any effect.
+      expect(await statusWrite(client, f, "browser-write", 3)).toMatchObject({ status: 409, body: refusedWith("conflict", "idempotency_conflict") });
       expect(await projectState(f)).toEqual(afterStatusWrites(2));
+      expect(f.changes.map(change => change.operationId)).toEqual(["project.archive", "project.restore"]);
     } finally { await f.close(); }
+  });
+
+  it("retires the provider Knowledge application and the Knowledge service with the envelope", () => {
+    expect("ProviderKnowledgeApplication" in authenticationModule).toBe(false);
+    expect("KnowledgeService" in knowledgeModule).toBe(false);
   });
 
   it("keeps production composition login unavailable and rejects provider cookies with open active and token pending", async () => {
     const f = await browserFixture(), client = await f.client().authenticated();
     const browserCalls = vi.spyOn(f.runtime, "browser");
-    const prod = createControllerServer({ ...f.httpOptions, browserAuthentication: undefined });
+    // The production shape of an open boot: no browser adapter and no account-mode operations runtime.
+    const prod = createControllerServer({ ...f.httpOptions, browserAuthentication: undefined, operations: undefined, operationsCookieBoundary: undefined });
     try {
       const socketPath = join(f.root, "production-shape.sock");
       await new Promise<void>(resolve => prod.server.listen(socketPath, resolve));
@@ -82,7 +95,9 @@ describe("actual controller browser adapter with pinned Better Auth", () => {
       const status = await production.call("/api/auth/status", { method: "GET" });
       expect(status.status).toBe(200); expect(status.body).toEqual({ mode: "open", loginAvailable: false });
       expect((await production.call("/api/auth/sign-in/email", { body: { email: HUMAN_EMAIL, password: HUMAN_PASSWORD } })).status).toBe(401);
-      expect((await production.call("/api/knowledge", { body: write(f) })).status).toBe(401);
+      expect((await production.call(RETIRED_KNOWLEDGE_ROUTE, { body: legacyStatusWrite(f.project.id, "production") })).status).toBe(401);
+      const operation = write(f, "production");
+      expect((await production.call(operation.path, { body: operation.body, headers: operation.headers })).status).toBe(401);
       expect((await production.call("/api/projects", { method: "GET" })).status).toBe(401);
       expect(browserCalls).not.toHaveBeenCalled();
     } finally { await prod.close(); await f.close(); }
@@ -173,17 +188,20 @@ describe("actual controller browser adapter with pinned Better Auth", () => {
     } finally { held.abort(); await f.close(); }
   });
 
-  it("rechecks Knowledge grants after a real HTTP body wait, including retained write replay", async () => {
+  it("rechecks the project role after a real HTTP body wait, before the effect", async () => {
     const f = await browserFixture(), client = await f.client().authenticated();
     try {
       await f.grant();
-      expect((await client.call("/api/knowledge", { body: write(f) })).status).toBe(200);
-      const dispatch = vi.spyOn(f.adapter, "handle"), held = client.start("/api/knowledge");
-      await vi.waitFor(() => expect(dispatch).toHaveBeenCalledOnce());
+      expect(await statusWrite(client, f)).toMatchObject({ status: 200, body: statusChanged(f.project.id, 1) });
+      const next = write(f, "held-restore", 2);
+      const arrived = new Promise<void>(resolve => { f.http.server.prependOnceListener("request", () => resolve()); });
+      const held = client.start(next.path, { headers: next.headers });
+      await arrived;
       await f.revokeGrant();
-      held.send(JSON.stringify(write(f)));
-      expect((await held.completed).status).toBe(403);
+      held.send(JSON.stringify(next.body));
+      expect(await held.completed).toMatchObject({ status: 404, body: refusedWith("not_found", "resource_not_found") });
       expect(await projectState(f)).toEqual(afterStatusWrites(1));
+      expect(f.changes).toHaveLength(1);
     } finally { await f.close(); }
   });
 
@@ -191,7 +209,9 @@ describe("actual controller browser adapter with pinned Better Auth", () => {
     const f = await browserFixture(), client = await f.client().authenticated();
     try {
       const actor = (await f.runtime.authenticate(sessionCookie(client.cookie)))!;
-      await expect(f.app.describeIdentity(Object.freeze({ ...actor }) as ProviderSessionActor)).rejects.toMatchObject({ code: "invalid_credential" });
+      // The copy is not the runtime-issued actor: the production identity refuses it in an admitted phase.
+      await expect(f.run(() => f.identity.describeIdentity(Object.freeze({ ...actor }) as ProviderSessionActor))).rejects.toMatchObject({ code: "invalid_credential" });
+      expect(await f.run(() => f.identity.describeIdentity(actor))).toMatchObject({ principal: { id: f.human.principalId, kind: "human" }, credential: null });
       const resolved = (await f.runtime.resolve(sessionCookie(client.cookie)))!;
       const old = new Date(Date.now() - 2 * 60 * 60_000).toISOString();
       await sql(f, 'UPDATE authentication_ba_session SET "createdAt"=?, "updatedAt"=?, "expiresAt"=? WHERE id=?', [old, old, new Date(Date.now() + 2 * 60 * 60_000).toISOString(), resolved.session.sessionId]);

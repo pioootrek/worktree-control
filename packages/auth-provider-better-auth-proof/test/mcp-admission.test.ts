@@ -1,18 +1,17 @@
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ControlService } from "@/server/control-service";
 import { ProcessManager } from "@/server/process-manager";
 import { McpRuntime } from "@/server/transports/mcp/mcp-runtime";
 import { McpSessionGovernor, type GovernedMcpSession, type McpSessionClock } from "@/server/modules/mcp-sessions";
-import { KnowledgeService } from "@/server/modules/knowledge";
 import { AuthenticationService } from "@/server/modules/authentication";
 import type { ControllerAuthentication } from "@/server/modules/identity";
 import type { ProofFaultInjection } from "../src/index";
 import { cleanupStrictRoots, closeStrictProof, gate, pauseProvisioning, sleep, strictProof, type StrictProof } from "./strict-fixture";
-import { projectStatusWrite } from "./legacy-knowledge-probes";
-import { revokeSeededToken, seedAgentKnowledgeGrant, seedAgentWithToken, seedKnowledgeProject, seedScopedRuntimeAgent } from "./account-seeds";
+import { revokeSeededToken, seedAgentWithToken, seedScopedRuntimeAgent } from "./account-seeds";
 
 afterEach(cleanupStrictRoots);
 /** Manual session timers only: real gate deadlines and real SQLite remain untouched. */
@@ -45,8 +44,8 @@ async function protocol(f: StrictProof, scoped = false, expiresAt?: string, inst
   const worktree = { path: f.root, head: "a".repeat(40), shortHead: "aaaaaaa", branch: "main", detached: false, locked: false, prunable: false, dirty: false };
   const processes = new ProcessManager();
   const service = new ControlService(f.store, { list: async () => [worktree] } as never, processes, undefined, { resolve: () => ({ preset: "node", executable: "node", args: [], portMethod: "environment", tls: { mode: "off", keyPath: null, certPath: null, caPath: null } }) }, undefined, undefined, undefined, undefined, undefined,
-    // The legacy listener serves only project archive, restore and runtime linking since D3-2c; archive is the authority probe.
-    new KnowledgeService(f.store, f.identity), undefined, f.identity);
+    // The retired Knowledge application slot (D3-3b): the legacy /mcp Knowledge tools are gone.
+    undefined, undefined, f.identity);
   const runtime = new McpRuntime(service, diagnostic, undefined, governor);
   const admitted = governor.admit(`principal:${actor.credentialId}`);
   if (!admitted.admitted) throw new Error("fixture session refused");
@@ -65,39 +64,20 @@ async function protocol(f: StrictProof, scoped = false, expiresAt?: string, inst
   return { client, clock, diagnostic, actor, project, session, processes, close, runtime, service, authentication };
 }
 /**
- * One Knowledge project the agent may write and one it may not, written before
- * the provider holds admission. Since D3-2c the legacy listener serves only
- * project archive, restore and runtime linking: the read probes before it,
- * knowledge_projects (D3-2b) and knowledge_attachment_policy (D3-2c), now run
- * on /mcp/operations. knowledge_archive_project authenticates the credential
- * again and checks the explicit knowledge:write grant on the named project
- * before its idempotency lookup or write, so it is the probe of current
- * authority after a provider wait, and its one effect (status and revision)
- * shows whether it ran.
+ * A second registered project the scoped agent holds no grant on. The legacy
+ * /mcp Knowledge tools these probes used (`knowledge_archive_project`) were
+ * retired in D3-3b. `claim_project` takes their place: it authenticates the
+ * credential again and checks the scoped `claims:manage` grant on the named
+ * project inside the admitted call, before it reserves anything, so it is the
+ * probe of current authority after a provider wait, and its one effect (an
+ * active reservation) shows whether it ran. `start: false` spawns nothing.
  */
-async function knowledgeScope(f: StrictProof, principalId: string) {
-  return f.run(() => {
-    const granted = seedKnowledgeProject(f.store, "Granted strict project"), hidden = seedKnowledgeProject(f.store, "Hidden strict project");
-    seedAgentKnowledgeGrant(f.store, principalId, granted.id, ["knowledge:read", "knowledge:write"]);
-    return { granted, hidden };
-  });
+async function hiddenProject(f: StrictProof) {
+  return f.run(() => f.store.addProject({ name: "Hidden strict project", repositoryPath: join(f.root, "hidden"), port: 3895, executable: "", args: [], launchPreset: "node" }));
 }
-/** A legacy archive of a fresh project (revision 1, active); a distinct key per call keeps the probes independent. */
-const archive = (projectId: string, idempotencyKey: string) => {
-  const write = projectStatusWrite(projectId, idempotencyKey, 1, "archive_project");
-  return { name: `knowledge_${write.operation}`, arguments: write.input };
-};
-const storedStatus = async (f: StrictProof, projectId: string) => f.run(() => {
-  const project = f.store.getKnowledgeProject(projectId);
-  return project && { status: project.status, revision: project.revision };
-});
-/** The single JSON text part of a tool result. */
-function resultText(result: unknown): string {
-  const content = (result as { content?: unknown }).content as Array<{ type?: unknown; text?: unknown }> | undefined;
-  expect(content).toHaveLength(1); expect(content![0]!.type).toBe("text"); expect(typeof content![0]!.text).toBe("string");
-  return content![0]!.text as string;
-}
-
+const claim = (f: StrictProof, projectId: string, idempotencyKey: string) => ({ name: "claim_project",
+  arguments: { projectId, worktreePath: f.root, reason: "authority probe", idempotencyKey, ttlSeconds: 30, start: false } });
+const reserved = (f: StrictProof, projectId: string) => f.run(() => f.store.getActiveReservation(projectId) !== null);
 describe("strict in-memory MCP protocol admission", () => {
   it("does not revive a lease that expires while automatic renewal and a runtime call wait for admission", async () => {
     const faults: ProofFaultInjection = {}, f = await strictProof(faults), mcp = await protocol(f, true);
@@ -146,48 +126,44 @@ describe("strict in-memory MCP protocol admission", () => {
   });
 
   it.each(["commit", "rollback"] as const)("waits for provider %s and reads current authority after release", async outcome => {
-    const faults: ProofFaultInjection = {}, f = await strictProof(faults), mcp = await protocol(f);
-    const scope = await knowledgeScope(f, mcp.actor.principalId);
+    const faults: ProofFaultInjection = {}, f = await strictProof(faults), mcp = await protocol(f, true);
+    const hidden = await hiddenProject(f);
     let hold: ReturnType<typeof pauseProvisioning> | undefined;
     try {
-      // D3-2b: the legacy listener lists only the eight remaining operations; the project reads are gone from it.
       // tools/list is itself an admitted protocol request (the SDK handler wrapper admits every request), so the
       // catalogue is read before the provider holds admission; only the two probes below queue behind it.
       const tools = (await mcp.client.listTools()).tools.map(tool => tool.name);
-      expect(tools).toContain("knowledge_archive_project");
-      for (const retired of ["knowledge_projects", "knowledge_project", "knowledge_tasks", "knowledge_create_task", "knowledge_attachment_policy", "knowledge_attachments"]) expect(tools).not.toContain(retired);
+      expect(tools).toContain("claim_project");
+      expect(tools.filter(name => name.startsWith("knowledge_"))).toEqual([]);
       hold = pauseProvisioning(f, faults, outcome);
       await hold.paused; let settled = false;
-      const pending = mcp.client.callTool(archive(scope.granted.id, "granted-archive")).finally(() => { settled = true; });
-      const hiddenPending = mcp.client.callTool(archive(scope.hidden.id, "hidden-archive"));
+      const pending = mcp.client.callTool(claim(f, mcp.project.id, "granted-claim")).finally(() => { settled = true; });
+      const hiddenPending = mcp.client.callTool(claim(f, hidden.id, "hidden-claim"));
       await sleep(20); expect(settled).toBe(false);
       hold.resume(); expect(await hold.pending).toBe(outcome === "commit" ? "committed" : "provider_failed");
       const result = await pending;
-      expect(result.isError).not.toBe(true);
-      expect(JSON.parse(resultText(result))).toMatchObject({ value: { id: scope.granted.id, status: "archived", revision: 2 }, replayed: false });
-      expect(await storedStatus(f, scope.granted.id)).toEqual({ status: "archived", revision: 2 });
-      const hidden = await hiddenPending;
-      expect(hidden.isError).toBe(true);
-      expect(JSON.parse(resultText(hidden))).toEqual({ code: "knowledge_forbidden", error: "Knowledge access denied." });
-      expect(JSON.stringify(hidden)).not.toContain(scope.hidden.name);
-      expect(await storedStatus(f, scope.hidden.id)).toEqual({ status: "active", revision: 1 });
+      expect(result.isError, JSON.stringify(result)).not.toBe(true);
+      expect(await reserved(f, mcp.project.id)).toBe(true);
+      const refused = await hiddenPending;
+      expect(refused.isError).toBe(true);
+      expect(JSON.stringify(refused)).not.toContain(hidden.name);
+      expect(await reserved(f, hidden.id)).toBe(false);
     } finally { hold?.resume(); await hold?.pending; await mcp.close(); await closeStrictProof(f); }
   });
 
   it("rejects a queued call after credential revocation, without exposing cached authority", async () => {
-    const faults: ProofFaultInjection = {}, f = await strictProof(faults), mcp = await protocol(f);
-    const scope = await knowledgeScope(f, mcp.actor.principalId);
+    const faults: ProofFaultInjection = {}, f = await strictProof(faults), mcp = await protocol(f, true);
     const hold = pauseProvisioning(f, faults, "rollback");
     try {
       await hold.paused;
       const revoke = f.run(() => revokeSeededToken(f.store, mcp.actor.credentialId));
-      const pending = mcp.client.callTool(archive(scope.granted.id, "revoked-archive"));
+      const pending = mcp.client.callTool(claim(f, mcp.project.id, "revoked-claim"));
       hold.resume(); await hold.pending; await revoke;
       const result = await pending;
       expect(result.isError).toBe(true);
-      expect(JSON.parse(resultText(result))).toEqual({ code: "invalid_credential", error: "Knowledge access denied." });
-      for (const value of [mcp.actor.principalId, mcp.actor.credentialId, scope.granted.id, scope.granted.name, scope.hidden.id]) expect(JSON.stringify(result)).not.toContain(value);
-      expect(await storedStatus(f, scope.granted.id)).toEqual({ status: "active", revision: 1 });
+      for (const value of [mcp.actor.principalId, mcp.actor.credentialId, mcp.project.name]) expect(JSON.stringify(result)).not.toContain(value);
+      expect(await reserved(f, mcp.project.id)).toBe(false);
+      expect(mcp.session.claims.size).toBe(0);
     } finally { hold.resume(); await hold.pending; await mcp.close(); await closeStrictProof(f); }
   });
 

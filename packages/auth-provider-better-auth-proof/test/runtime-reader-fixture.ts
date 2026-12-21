@@ -12,13 +12,12 @@ import { acquireControllerLock } from "@/server/controller-lock";
 import { SqliteStateStore } from "@/server/sqlite-store";
 import { AuthenticationService, loadAuthenticationProvider, type AuthenticationProviderRuntime } from "@/server/modules/authentication";
 import { IdentityService, type ProviderSessionActor } from "@/server/modules/identity";
-import { KnowledgeService } from "@/server/modules/knowledge";
+import { LegacyKnowledgeContentService } from "@/server/modules/knowledge/legacy-content-fixture";
 import type { GitWorktreeReader } from "@/server/git-worktrees";
 import type { ProcessManager } from "@/server/process-manager";
 import type { Worktree } from "@/shared/contracts";
 import { cliFixture } from "./cli-provider-fixture";
 import { BrowserClient } from "./browser-authentication-fixture";
-import { projectStatusWrite } from "./legacy-knowledge-probes";
 import { ORIGIN, HUMAN_EMAIL, HUMAN_PASSWORD, PROVIDER_ENTRY, readCommitted } from "./fixture";
 import { disableSeededAccount, seedAgentKnowledgeGrant, seedAgentWithToken, seedHuman, seedHumanKnowledge, seedScopedRuntimeAgent } from "./account-seeds";
 import { legacyMemberships } from "./legacy-memberships";
@@ -51,9 +50,9 @@ export async function runtimeReaderFixture(options: { mutations?: boolean; verif
   const author = seedAgentWithToken(store, "history author", null, oldIdentity);
   seedAgentKnowledgeGrant(store, author.agentId, a.id, ["knowledge:read", "knowledge:write"]);
   const oldBearer = oldIdentity.authenticateBearer(author.token);
-  // Its one history row is a legacy project status write (D3-2b retired the legacy content writes): a restore of the
-  // active project at revision 1, which leaves it active at revision 2.
-  new KnowledgeService(store, oldIdentity).execute(projectStatusWrite(a.id, "old", 1, "restore_project"), oldBearer);
+  // Its one history row is a legacy project status write as the released builds wrote it (the test-only legacy content
+  // fixture; D3-3b retired the envelope): a restore of the active project at revision 1, which leaves it active at revision 2.
+  new LegacyKnowledgeContentService(store, oldIdentity).restoreProject(a.id, 1, { idempotencyKey: "old" }, oldBearer);
   // A scoped runtime agent with an unchanged lease. No caller can issue one since D3-1a, so its delegation and
   // credential are synthetic rows sponsored by the existing human, which the runtime policy accepts.
   const scoped = seedScopedRuntimeAgent(store, a.id, ["projects:read", "claims:manage", "tests:run"], EXISTING_HUMAN, "unchanged agent", null, oldIdentity);
@@ -74,7 +73,6 @@ export async function runtimeReaderFixture(options: { mutations?: boolean; verif
     return { legacyBearer: composition.identity.authenticateBearer(author.token), agentActor: composition.identity.authenticateBearer(scoped.token) };
   });
   expect([legacyBearer, agentActor]).toEqual([oldBearer, oldAgentActor]);
-  const knowledge = new KnowledgeService(store, composition.identity);
   const hooks: { observe?(stage: string): Promise<void>; resolve?(): void; git?(): Promise<void>; beforeSpawn?(): Promise<void>; afterSpawn?(): Promise<void>; stop?(): Promise<void> } = {};
   const discovered: Worktree = { path: "/code/a", head: "a".repeat(40), shortHead: "aaaaaaa", branch: "main", detached: false, locked: false, prunable: false, dirty: false, statusError: SECRET };
   const observation = () => ({observedAt:new Date().toISOString(),head:"a".repeat(40),branch:"main",dirty:false,statusDigest:"empty",statusEntries:0,complete:true,errorCode:null});
@@ -111,7 +109,7 @@ export async function runtimeReaderFixture(options: { mutations?: boolean; verif
   // after `listen` reaches the same adapter, runtime and pinned configuration. No cookie runtime read route is bound:
   // human project reads are the shared project.* operations since D3-1e (provider-project-reads.test.ts); the
   // ControlService scoped reads stay reachable directly, inside admission, for the deferred membership APIs.
-  const binding = Object.freeze({ origin: ORIGIN, knowledge, ...(options.mutations ? {runtimeMutations:service} : {}), ...(options.verification ? {verification:service} : {}), ...(options.configuration ? {configuration:service} : {}), trustedFixturePeer: peer });
+  const binding = Object.freeze({ origin: ORIGIN, ...(options.mutations ? {runtimeMutations:service} : {}), ...(options.verification ? {verification:service} : {}), ...(options.configuration ? {configuration:service} : {}), trustedFixturePeer: peer });
   const prepare = () => composition.prepareBrowserAuthentication(binding);
   let http: ReturnType<typeof createServer> | undefined;
   const listen = async () => {
@@ -204,6 +202,6 @@ export async function runtimeReaderFixture(options: { mutations?: boolean; verif
     await manager?.shutdown(); await admin.close(); await composition.dispose(); await store.closeAfterDrain(); lock.release();
   };
   const close = async () => { await detach(); files.remove(); };
-  return { ...files, store, composition, knowledge, service, load, a, b, human: principal.id, legacyBearer, agentActor,
+  return { ...files, store, composition, service, load, a, b, human: principal.id, legacyBearer, agentActor,
     installationToken, states, hooks, git, start, stop, commands, manager, testCommands, marker, observation, setDelay:(ms:number)=>{delay=ms;}, core, disable, enroll, provision, recover, listen, legacy, set, revoke, actor, sql, runtime: () => runtime!, detach, close };
 }

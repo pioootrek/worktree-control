@@ -16,7 +16,6 @@ import { createControllerServer } from "@/server/http-server";
 import { SqliteStateStore } from "@/server/infrastructure/sqlite";
 import { AuthenticationService, loadAuthenticationProvider, type AuthenticationProviderRuntime } from "@/server/modules/authentication";
 import { OPERATOR_PRINCIPAL_ID } from "@/server/modules/identity";
-import { KnowledgeService } from "@/server/modules/knowledge";
 import { assertCookieCapacity, assertCookieOrigin, assertCookieRequiredOrigin, createBoundaryDriver, type Reply } from "@/server/modules/operations/http-boundary-driver";
 import { resolveAppPaths } from "@/server/paths";
 import { ownedFixtureDatabase } from "@/server/unmanaged-sqlite-fixture";
@@ -152,7 +151,7 @@ async function projectsFixture() {
       expect(authentication.mode()).toBe("better-auth");
       await authentication.prepareAccountMode();
       await owned.admission.run(() => authentication.assertStartupPolicy());
-      const browserAuthentication = await administration.prepareBrowserAuthentication({ origin: ORIGIN, knowledge: new KnowledgeService(owned, administration.identity) });
+      const browserAuthentication = await administration.prepareBrowserAuthentication({ origin: ORIGIN });
       const retention = await initializeOperationRetention({ store: owned, now: Date.now, logs, excludedRoots: [paths.knowledgeAttachmentDirectory] });
       if (!retention) throw new Error(`Operation retention is unavailable: ${JSON.stringify(logs.lines)}`);
       const privateSocket: { current?: AdminSocketServer } = {};
@@ -568,8 +567,9 @@ describe("D3-1e: provider session project reads on /api/operations", () => {
  * under the project role from role.grant. Two humans, each with a role on one
  * project, see only their own project's content; reads of the other project
  * are the same answer as a missing project; the role decides writes. The
- * legacy route refuses a content name with `invalid_request` for an
- * authenticated cookie and with a credential failure for any other.
+ * retired legacy route (D3-3b) answers an authenticated cookie with the
+ * browser adapter's unknown-route refusal and any other request with a
+ * credential failure, so it reads and writes nothing.
  */
 describe("D3-2b: provider session Knowledge content on /api/operations", () => {
   it("keeps two humans and projects isolated: filtered discovery, counts, search and history, role ceilings, and the retired cookie route", async () => {
@@ -611,9 +611,9 @@ describe("D3-2b: provider session Knowledge content on /api/operations", () => {
     expect(await o.read("knowledge.task", { projectId: f.ids.q, taskId: id })).toMatchObject({ status: 200, body: { id, projectId: f.ids.q } });
     expect(tasks()).toEqual([{ id, project_id: f.ids.q, created_by: operator }]);
 
-    // The retired cookie route: invalid_request for an authenticated cookie, a credential failure otherwise.
+    // The retired cookie route (D3-3b): the unknown-route refusal for an authenticated cookie, a credential failure otherwise.
     const retired = { operation: "tasks", input: { projectId: f.ids.q } };
-    for (const client of [r, o]) expect(await client.call("/api/knowledge", retired)).toMatchObject({ status: 400, body: { code: "invalid_request" } });
+    for (const client of [r, o]) expect(await client.call("/api/knowledge", retired)).toMatchObject({ status: 401, body: { code: "invalid_credential" } });
     expect(await f.browser().call("/api/knowledge", retired)).toMatchObject({ status: 401, body: { code: "invalid_credential" } });
     expect((await o.logout()).status).toBe(200);
     expect(await o.call("/api/knowledge", retired)).toMatchObject({ status: 401, body: { code: "invalid_credential" } });

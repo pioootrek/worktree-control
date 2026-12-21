@@ -1,5 +1,4 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { composeIsolatedBrowserAuthentication } from "@/server/bootstrap/authentication";
 import { AuthenticationProtectionQueries } from "@/server/infrastructure/sqlite/authentication-protection-queries";
 import { AuthenticationSessionIssuanceQueries } from "@/server/infrastructure/sqlite/authentication-session-issuance-queries";
 import { loadAuthenticationProvider } from "@/server/modules/authentication";
@@ -169,7 +168,9 @@ describe("bounded ownership of unreleased sessions", () => {
       const runtime = await load(undefined);
       await expect(runtime.browser("sign-in", new Request(`${ORIGIN}/api/auth/sign-in/email`, { method: "POST", headers: { origin: ORIGIN, [IP_HEADER]: "198.18.3.4" }, body: "{}" })).result)
         .rejects.toMatchObject({ code: "invalid_input" });
-      expect(() => composeIsolatedBrowserAuthentication({ runtime, origin: ORIGIN, limits: TRANSPORT_LIMITS } as never)).toThrow();
+      // The browser adapter needs the explicit bound: the controller's provider lifetime refuses an unbounded runtime as
+      // provider_unavailable before it builds one (the isolated composition that once checked it is retired, D3-3b).
+      expect(runtime.issuanceBounded).toBe(false);
       await runtime.dispose();
     } finally { await store.store.closeAfterDrain(); }
   });
