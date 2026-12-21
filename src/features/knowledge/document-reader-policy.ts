@@ -27,6 +27,30 @@ export function attachmentMatchesScope(file: KnowledgeAttachment, projectId: str
   return file.projectId === projectId && file.recordKind === recordKind && file.recordId === recordId;
 }
 
+/** A `knowledge.attachment` answer as the views read it: the record and its base64 bytes. */
+export interface AttachmentDownloadResult { attachment: KnowledgeAttachment; dataBase64: string }
+
+/**
+ * The bytes of a downloaded attachment, only when the answer is the listed
+ * file of the shown record: the same project, record kind, record, ID, size
+ * and SHA-256, and base64 that decodes to exactly `size` bytes. An empty
+ * imported file is the empty text and gives no bytes. Throws `Error("scope")`
+ * for another file or record and `Error("invalid")` for undecodable or
+ * mis-sized bytes; nothing of the answer reaches the message.
+ */
+export function verifiedAttachmentBytes(result: AttachmentDownloadResult, expected: KnowledgeAttachment, projectId: string, recordKind: string, recordId: string): Uint8Array<ArrayBuffer> {
+  const attachment: unknown = typeof result === "object" && result !== null ? result.attachment : undefined;
+  if (typeof attachment !== "object" || attachment === null) throw new Error("scope");
+  const file = attachment as KnowledgeAttachment;
+  if (!attachmentMatchesScope(file, projectId, recordKind, recordId) || file.id !== expected.id || file.size !== expected.size || file.sha256 !== expected.sha256) throw new Error("scope");
+  const encoded: unknown = result.dataBase64;
+  if (typeof encoded !== "string") throw new Error("invalid");
+  let text: string;
+  try { text = atob(encoded); } catch { throw new Error("invalid"); }
+  if (text.length !== expected.size) throw new Error("invalid");
+  return Uint8Array.from(text, char => char.charCodeAt(0));
+}
+
 function normalizedPath(path: string): string | null {
   if (!path || path.startsWith("/") || path.startsWith("\\") || path.includes("\\") || path.includes("?")) return null;
   if (path.includes("\0")) return null;

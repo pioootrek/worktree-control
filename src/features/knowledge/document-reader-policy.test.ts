@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { KnowledgeAttachment } from "@/shared/contracts/knowledge-attachments";
-import { ATTACHMENT_DISCOVERY_LIMIT, IMAGE_PREVIEW_LIMIT, TEXT_PREVIEW_LIMIT, attachmentMatchesScope, decodePreviewText, previewKind, resolveDocumentLink } from "./document-reader-policy";
+import { ATTACHMENT_DISCOVERY_LIMIT, IMAGE_PREVIEW_LIMIT, TEXT_PREVIEW_LIMIT, attachmentMatchesScope, decodePreviewText, previewKind, resolveDocumentLink, verifiedAttachmentBytes } from "./document-reader-policy";
 
 const file = (id: string, filename: string, mediaType = "application/octet-stream", size = 10): KnowledgeAttachment => ({
   id, filename, mediaType, size, projectId: "p", recordKind: "memory", recordId: "m", sha256: "x", createdBy: "a", createdAt: "2026-09-28",
@@ -49,5 +49,25 @@ describe("document reader policy", () => {
     expect(resolveDocumentLink("https://example.com", current, []).kind).toBe("external");
     expect(attachmentMatchesScope(current, "p", "memory", "m")).toBe(true);
     expect(attachmentMatchesScope(current, "other", "memory", "m")).toBe(false);
+  });
+
+  it("returns downloaded bytes only for the listed file of the shown record", () => {
+    const listed = file("1", "digits.txt", "text/plain", 10);
+    const bytes = verifiedAttachmentBytes({ attachment: { ...listed }, dataBase64: "MDEyMzQ1Njc4OQ==" }, listed, "p", "memory", "m");
+    expect(new TextDecoder().decode(bytes)).toBe("0123456789");
+    for (const attachment of [{ ...listed, projectId: "other" }, { ...listed, recordKind: "task" as const }, { ...listed, recordId: "n" }, { ...listed, id: "2" }, { ...listed, size: 11 }, { ...listed, sha256: "y" }]) {
+      expect(() => verifiedAttachmentBytes({ attachment, dataBase64: "MDEyMzQ1Njc4OQ==" }, listed, "p", "memory", "m")).toThrow("scope");
+    }
+    expect(() => verifiedAttachmentBytes({ attachment: listed, dataBase64: "MDEyMzQ1Njc4" }, listed, "p", "memory", "m")).toThrow("invalid");
+    expect(() => verifiedAttachmentBytes({ attachment: listed, dataBase64: "%%%" }, listed, "p", "memory", "m")).toThrow("invalid");
+    expect(() => verifiedAttachmentBytes({ attachment: listed } as never, listed, "p", "memory", "m")).toThrow("invalid");
+    expect(() => verifiedAttachmentBytes({ dataBase64: "" } as never, listed, "p", "memory", "m")).toThrow("scope");
+  });
+
+  it("downloads an empty imported file as zero bytes", () => {
+    const empty = file("1", "empty.md", "text/markdown", 0);
+    expect(verifiedAttachmentBytes({ attachment: { ...empty }, dataBase64: "" }, empty, "p", "memory", "m").byteLength).toBe(0);
+    expect(() => verifiedAttachmentBytes({ attachment: { ...empty }, dataBase64: "AA==" }, empty, "p", "memory", "m")).toThrow("invalid");
+    expect(previewKind(empty)).toBe("markdown");
   });
 });

@@ -23,7 +23,8 @@ export function AttachmentCapacity({ token, projectId, refreshVersion }: { token
   }, [open, token, projectId, version]);
   const current = state?.version === version ? state : undefined;
   const number = (value: number) => new Intl.NumberFormat(locale).format(value);
-  return <details className="shrink-0 rounded-lg border border-border p-3 text-sm" onToggle={event => setOpen(event.currentTarget.open)}>
+  // Collapsing drops the answer, so reopening shows only a reply read for that opening.
+  return <details className="shrink-0 rounded-lg border border-border p-3 text-sm" onToggle={event => { const next = event.currentTarget.open; if (!next) setState(undefined); setOpen(next); }}>
     <summary className="cursor-pointer font-medium focus-visible:outline-2 focus-visible:outline-ring">{t("attachmentCapacity.title")}</summary>
     {open && <div className="mt-3 space-y-3" aria-live="polite">
       {!current && <p role="status">{t("knowledge.loading")}</p>}
