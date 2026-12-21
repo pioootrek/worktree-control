@@ -387,23 +387,47 @@ async function main() {
   // while a controller runs, otherwise the offline store. Its registrations carry no repository path; the fixture
   // repository is discovered live through list_test_presets below.
   const projectsList = async () => JSON.parse((await run(cliCommand, ["projects", "list", ...common], { cwd: root, env: runtimeEnv })).stdout);
-  // The legacy `project list` is removed without an alias: refused with the project usage on stderr, exit 1, no output.
-  const refuseRemovedProjectList = async (env) => {
+  // A removed command is refused without an alias, before any lock or store: its message on stderr, exit 1, no output.
+  const refuseRemoved = async (args, env, prefix, label) => {
     let refused;
-    try { await exec(cliCommand, ["project", "list", "--json", ...common], { cwd: root, env, encoding: "utf8", timeout: STEP_TIMEOUT, maxBuffer: 16 * 1024 }); }
+    try { await exec(cliCommand, [...args, ...common], { cwd: root, env, encoding: "utf8", timeout: STEP_TIMEOUT, maxBuffer: 16 * 1024 }); }
     catch (error) { refused = error; }
-    check(refused?.code === 1 && refused.stdout === "" && refused.stderr.trim().startsWith("Available project commands:"), "The removed project list command was not refused.");
+    check(refused?.code === 1 && refused.stdout === "" && refused.stderr.trim().startsWith(prefix), `The removed ${label} command was not refused.`);
+  };
+  // The legacy `project list` is refused with the project usage.
+  const refuseRemovedProjectList = env => refuseRemoved(["project", "list", "--json"], env, "Available project commands:", "project list");
+  // D3-3b: `project add`, `project remove` and `identity` (with its last action, create-knowledge-project) are removed;
+  // each refusal names its replacement. The arguments are well formed, so nothing but the removal can refuse them.
+  const refuseRemovedRegistrationCommands = async (env, registrationId) => {
+    await refuseRemoved(["project", "add", fixture, "--name", "Portable fixture", "--port", String(fixturePort), "--preset", "node"], env, "project add was removed. Use: projects create", "project add");
+    await refuseRemoved(["project", "remove", registrationId], env, "project remove was removed. Use: projects detach", "project remove");
+    await refuseRemoved(["identity", "create-knowledge-project", "--name", "Portable fixture"], env, "The identity command was removed.", "identity");
   };
   await step("doctor", () => run(cliCommand, ["doctor", ...common], { cwd: root, env: runtimeEnv }));
-  await step("offline-cli", async () => {
-    await run(cliCommand, ["project", "add", fixture, "--name", "Portable fixture", "--port", String(fixturePort), "--preset", "node", ...common], { cwd: root, env: runtimeEnv });
-    // A fresh registration has no parent project: one project.list item with projectId null.
+  // D3-3b: `projects create` with a repository creates a project and its first registration in one write (project.create),
+  // offline here under the held lock. The two IDs are distinct: the project owns Knowledge and grants, the registration
+  // identifies the repository on this machine and is what the legacy runtime tools still call a project.
+  const created = await step("offline-cli", async () => {
+    const answer = JSON.parse((await run(cliCommand, ["projects", "create", "--name", "Portable fixture", "--repository", fixture, "--port", String(fixturePort), "--preset", "node", ...common],
+      { cwd: root, env: runtimeEnv })).stdout);
+    const { project: createdProject, registration: createdRegistration } = answer ?? {};
+    check(JSON.stringify(Object.keys(answer ?? {}).sort()) === JSON.stringify(["project", "registration"]) && createdProject?.name === "Portable fixture"
+      && createdProject.status === "active" && Number.isSafeInteger(createdProject.revision) && createdProject.revision > 0
+      && createdRegistration?.projectId === createdProject.projectId && createdRegistration.name === "Portable fixture" && createdRegistration.port === fixturePort
+      && Number.isSafeInteger(createdRegistration.mappingVersion) && createdRegistration.mappingVersion > 0
+      && typeof createdRegistration.registrationId === "string" && createdRegistration.registrationId !== createdProject.projectId,
+    "Offline projects create did not answer one project with its first, distinct registration.");
+    check(!JSON.stringify(answer).includes(fixture), "Offline projects create released the repository path.");
     const listed = await projectsList();
     const [item] = listed.items;
-    check(listed.items.length === 1 && listed.nextCursor === null && item.projectId === null && item.registrations.length === 1 && !item.registrationsTruncated
-      && item.registrations[0].name === "Portable fixture" && item.registrations[0].port === fixturePort && item.registrations[0].phase === "stopped",
+    check(listed.items.length === 1 && listed.nextCursor === null && item.projectId === createdProject.projectId && item.name === "Portable fixture" && item.status === "active"
+      && item.registrations.length === 1 && !item.registrationsTruncated && item.registrations[0].registrationId === createdRegistration.registrationId
+      && item.registrations[0].name === "Portable fixture" && item.registrations[0].port === fixturePort && item.registrations[0].phase === "stopped"
+      && item.registrations[0].mappingVersion === createdRegistration.mappingVersion,
     "Offline CLI registration mismatch.");
     await refuseRemovedProjectList(runtimeEnv);
+    await refuseRemovedRegistrationCommands(runtimeEnv, createdRegistration.registrationId);
+    return { project: createdProject, registration: createdRegistration };
   });
   // A fresh installation is created at schema 59 with a complete upgrade marker and no plan hash: nothing to upgrade.
   await step("fresh-schema-59-marker-complete", async () => {
@@ -411,8 +435,10 @@ async function main() {
     check(inspection.state === "current" && inspection.nextStep === "none" && inspection.schemaVersion === 59 && inspection.marker === "complete"
       && inspection.appliedPlan === null && inspection.planHash === undefined, "A fresh installation is not current at schema 59 with a complete marker and no plan hash.");
   });
-  // The fixture is addressed by its registration ID on every later surface.
-  const project = { id: (await projectsList()).items[0].registrations[0].registrationId };
+  // The legacy runtime surfaces address the fixture by its registration ID; the operations project reads and resources
+  // by its project ID. Neither ID resolves as the other.
+  const project = { id: created.registration.registrationId };
+  const parent = { id: created.project.projectId };
   // New installations run in token mode; the installation token authorizes every transport.
   const token = await step("installation-token", async () => {
     const generated = JSON.parse((await run(cliCommand, ["auth", "token", "generate", ...common], { cwd: root, env: runtimeEnv })).stdout);
@@ -499,8 +525,21 @@ async function main() {
     const listed = await projectsList();
     const registration = listed.items.flatMap(item => item.registrations).find(entry => entry.registrationId === project.id);
     check(listed.items.length === 1 && registration?.name === "Portable fixture" && registration.port === fixturePort, "Live CLI did not forward to the singleton controller.");
-    // With a token that would reach the HTTP API, the removed command is still refused before any gateway.
+    // D3-3b: the legacy project, Knowledge and identity administration routes are a terminal 404 for every method,
+    // even with the installation token, and change nothing.
+    for (const [method, path, body] of [["POST", "/api/projects", { repositoryPath: fixture, name: "Portable fixture", port: fixturePort, launchPreset: "node" }],
+      ["DELETE", `/api/projects/${project.id}`, undefined], ["POST", "/api/knowledge", { operation: "archive_project", input: { projectId: parent.id } }],
+      ["POST", "/api/identity/admin", { action: "create-knowledge-project", name: "Portable fixture" }]]) {
+      const retired = await fetch(`http://127.0.0.1:${dashboardPort}${path}`, { method, headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }), signal: AbortSignal.timeout(10_000) });
+      check(retired.status === 404 && JSON.stringify(await retired.json()) === JSON.stringify({ code: "not_found" }), `Retired route ${method} ${path} is not a terminal 404.`);
+    }
+    const afterRetired = await projectsList();
+    check(afterRetired.items.length === 1 && afterRetired.items[0].projectId === parent.id && afterRetired.items[0].status === "active"
+      && JSON.stringify(afterRetired.items[0].registrations.map(entry => entry.registrationId)) === JSON.stringify([project.id]), "A retired route changed the registered projects.");
+    // With a token that would reach the HTTP API, the removed commands are still refused before any gateway.
     await refuseRemovedProjectList({ ...runtimeEnv, WORKTREE_CONTROL_TOKEN: token });
+    await refuseRemovedRegistrationCommands({ ...runtimeEnv, WORKTREE_CONTROL_TOKEN: token }, project.id);
     // The token-aware HTTP gateway stays exercised through doctor: in token mode a supplied token selects the
     // controller's recorded local endpoint (/api/dashboard), not the private socket, and it sees the one registration.
     const doctor = await run(cliCommand, ["doctor", ...common], { cwd: root, env: { ...runtimeEnv, WORKTREE_CONTROL_TOKEN: token } });
@@ -581,9 +620,10 @@ async function main() {
   });
   check(client.getServerVersion()?.version === metadata.version, "MCP server version does not match the installed package.");
   // D3-1e (row 1.R): the three project resources are views of project.list, project.status and project.worktrees on
-  // /mcp/operations. The fixture's one registration has no parent: the full-authority installation sees it as a
-  // project.list item with projectId null, which contributes no resource URI, and its registration ID is never a
-  // project ID. Every unknown or non-canonical URI is refused like a missing project; nothing is normalized.
+  // /mcp/operations. D3-3b: the fixture's one registration belongs to the project `projects create` made with it, so
+  // the full-authority installation sees one project.list item with that project ID, which contributes its status and
+  // worktrees URIs. The registration ID is never a project ID. Every unknown or non-canonical URI is refused like a
+  // missing project; nothing is normalized.
   await step("operations-installed-mcp-project-resources", async () => {
     const { McpError } = await import(pathToFileURL(join(packageRoot, "node_modules", "@modelcontextprotocol", "sdk", "dist", "esm", "types.js")));
     const operations = new Client({ name: "portable-operations-resources", version: "1" });
@@ -592,18 +632,29 @@ async function main() {
       const rootUri = "worktree-switcher://projects";
       const listedTool = await operations.callTool({ name: "project_list", arguments: {} });
       check(!listedTool.isError, "Installed project_list failed.");
-      const parentless = listedTool.structuredContent.items.filter(item => item.projectId === null);
-      check(listedTool.structuredContent.items.length === 1 && parentless.length === 1 && parentless[0].registrations.length === 1
-        && parentless[0].registrations[0].registrationId === project.id && listedTool.structuredContent.nextCursor === null,
-      "The installation does not see the fixture registration as one parentless project.list item.");
+      const [owner] = listedTool.structuredContent.items;
+      check(listedTool.structuredContent.items.length === 1 && owner.projectId === parent.id && owner.status === "active" && owner.registrations.length === 1
+        && owner.registrations[0].registrationId === project.id && listedTool.structuredContent.nextCursor === null,
+      "The installation does not see the fixture registration under its one project.list project.");
       const listed = await operations.listResources();
-      check(JSON.stringify(listed.resources.map(resource => resource.uri)) === JSON.stringify([rootUri]) && listed.nextCursor === undefined,
-        "resources/list must hold only the root for a parentless registration, without a cursor.");
+      check(JSON.stringify(listed.resources.map(resource => resource.uri)) === JSON.stringify([rootUri, `${rootUri}/${parent.id}/status`, `${rootUri}/${parent.id}/worktrees`])
+        && listed.nextCursor === undefined, "resources/list must hold the root and the fixture project's two views, without a cursor.");
       const templates = (await operations.listResourceTemplates()).resourceTemplates.map(template => template.uriTemplate).sort();
       check(JSON.stringify(templates) === JSON.stringify([`${rootUri}/{projectId}/status`, `${rootUri}/{projectId}/worktrees`]), "resources/templates/list differs.");
       const read = await operations.readResource({ uri: rootUri });
       check(read.contents.length === 1 && read.contents[0].uri === rootUri && read.contents[0].mimeType === "application/json"
         && read.contents[0].text === listedTool.content[0].text, "The root resource is not the first page of project.list.");
+      // The project's views resolve by its project ID and release its one registration.
+      const statusRead = await operations.readResource({ uri: `${rootUri}/${parent.id}/status` });
+      const status = JSON.parse(statusRead.contents[0].text);
+      check(statusRead.contents.length === 1 && statusRead.contents[0].mimeType === "application/json" && status.projectId === parent.id && status.compact === false
+        && status.registrations.length === 1 && status.registrations[0].registrationId === project.id && status.registrationsTruncated === false,
+      "The project status resource does not release the fixture project and its registration.");
+      const worktreesRead = await operations.readResource({ uri: `${rootUri}/${parent.id}/worktrees` });
+      const worktrees = JSON.parse(worktreesRead.contents[0].text);
+      check(worktreesRead.contents.length === 1 && worktrees.projectId === parent.id && worktrees.registrations.length === 1
+        && worktrees.registrations[0].registrationId === project.id && worktrees.registrations[0].worktrees.some(tree => tree.path === fixture),
+      "The project worktrees resource does not discover the fixture registration's worktree.");
       const missing = { error: { category: "not_found", status: 404, reason: "resource_not_found", retry: "none", effect: null } };
       const refusedRead = async uri => {
         const outcome = await operations.readResource({ uri }).then(value => ({ value }), error => ({ error }));
@@ -651,8 +702,8 @@ async function main() {
   await step("mcp-runtime", async () => {
     const tools = (await client.listTools()).tools.map(({ name }) => name);
     for (const name of ["list_test_presets", "claim_project", "start_project", "restart_project", "stop_project", "release_project_claim"]) check(tools.includes(name), `MCP tool missing: ${name}`);
-    // The registration ID is the project ID of the legacy runtime tools; its parentless worktree is found by the
-    // existing preset discovery (D3-1e removed list_projects and list_worktrees from this endpoint).
+    // The registration ID, never its parent's project ID, is the project ID of the legacy runtime tools; its worktree
+    // is found by the existing preset discovery (D3-1e removed list_projects and list_worktrees from this endpoint).
     const discovered = await call("list_test_presets", { projectId: project.id });
     const worktreePath = check(discovered.find((item) => item.worktreePath === fixture)?.worktreePath, "Fixture worktree was not discovered.");
     // The claim seen by the operations surface: `other` while the legacy session holds it. The reader's own
@@ -730,10 +781,24 @@ async function main() {
   check(!existsSync(join(state, "service-access.json")), "Service access record survived graceful shutdown.");
   check(!existsSync(join(state, "controller.lock")), "Controller lock survived graceful shutdown.");
   check(!forcedCleanup, "Forced cleanup was required.");
-  await step("project-removal", async () => {
-    await run(cliCommand, ["project", "remove", project.id, ...common], { cwd: root, env: runtimeEnv });
+  // D3-3b: `projects detach` (registration.detach) removes only the machine registration, with the mapping version the
+  // operator last observed. The project, its revision and its Knowledge status survive with no registration.
+  await step("registration-detach", async () => {
+    const before = await projectsList();
+    const observed = before.items.flatMap(item => item.registrations).find(entry => entry.registrationId === project.id);
+    check(before.items.length === 1 && before.items[0].projectId === parent.id && Number.isSafeInteger(observed?.mappingVersion) && observed.mappingVersion > 0,
+      "The fixture registration has no observed mapping version.");
+    const statusBefore = JSON.parse((await run(cliCommand, ["projects", "status", parent.id, ...common], { cwd: root, env: runtimeEnv })).stdout);
+    const detached = JSON.parse((await run(cliCommand, ["projects", "detach", project.id, "--expected-mapping-version", String(observed.mappingVersion), ...common],
+      { cwd: root, env: runtimeEnv })).stdout);
+    check(JSON.stringify(detached) === JSON.stringify({ registrationId: project.id, projectId: parent.id, detached: true }), "Installed CLI did not detach the fixture registration.");
     const listed = await projectsList();
-    check(listed.items.length === 0 && listed.nextCursor === null, "Installed CLI did not remove the fixture project.");
+    const [survivor] = listed.items;
+    check(listed.items.length === 1 && listed.nextCursor === null && survivor.projectId === parent.id && survivor.name === "Portable fixture" && survivor.status === "active"
+      && survivor.registrations.length === 0 && !survivor.registrationsTruncated, "The fixture project did not survive the detach without registrations.");
+    const statusAfter = JSON.parse((await run(cliCommand, ["projects", "status", parent.id, ...common], { cwd: root, env: runtimeEnv })).stdout);
+    check(statusAfter.projectId === parent.id && statusAfter.status === "active" && statusAfter.revision === statusBefore.revision && statusAfter.registrations.length === 0,
+      "The detach changed the fixture project's revision or kept its registration.");
   });
 
   const oldArtifact = argument("--verification-old-artifact"), oldProvenance = argument("--verification-old-provenance");
