@@ -445,9 +445,15 @@ const plainRouteCall = secret => async (path, method, body) => {
     ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
   return { status: reply.status, text: await reply.text() };
 };
-/** The same probes through a cookie jar: its provider session (and the jar's fixed Host and Origin) and nothing else. */
+/**
+ * The same probes through a cookie jar: its provider session (and the jar's fixed Host and Origin) and nothing else.
+ * GET and DELETE carry no body, as through plainRouteCall: Node's HTTP client sends a DELETE unchunked and without a
+ * Content-Length, so a `{}` body would arrive unframed after the request and break the connection.
+ */
+const BODYLESS_ROUTE_METHODS = new Set(["GET", "DELETE"]);
 const cookieRouteCall = jar => async (path, method, body) => {
-  const reply = await jar.call(path, method === "GET" ? undefined : body ?? {}, {}, method);
+  assert(!BODYLESS_ROUTE_METHODS.has(method) || body === undefined, `${method} ${path}: a bodyless probe declares no body`);
+  const reply = await jar.call(path, BODYLESS_ROUTE_METHODS.has(method) ? undefined : body ?? {}, {}, method);
   return { status: reply.status, text: JSON.stringify(reply.body) };
 };
 /** The status of a removed route for one credential class in `mode`: the fixed 401s, otherwise the retirement's 404. */
