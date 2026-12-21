@@ -436,7 +436,6 @@ const OPENINGS: ReadonlyArray<Opening & { class: OpeningClass; why: string }> = 
   { file: "src/cli/auth-management.ts", kind: "SqliteStateStore.open", context: "body of runProviderCommand", args: "paths.databasePath,lock", class: "ordinary", why: "auth provider administration" },
   { file: "src/cli/backup-management.ts", kind: "OwnedSqliteDatabase", context: "body of runBackupCommand", args: "paths.databasePath", class: "maintenance", why: "offline whole-installation backup create" },
   { file: "src/cli/backup-management.ts", kind: "SqliteStateStore.open", context: "body of runBackupCommand", args: "paths.databasePath,lock", class: "ordinary", why: "project export and import" },
-  { file: "src/cli/identity-management.ts", kind: "SqliteStateStore.open", context: "body of runIdentityCommand", args: "paths.databasePath,lock", class: "ordinary", why: "identity" },
   { file: "src/cli/knowledge-management.ts", kind: "SqliteStateStore.open", context: "body of runHubImportExecuteCommand", args: "paths.databasePath,lock", class: "ordinary", why: "knowledge execute-import" },
   { file: "src/cli/mcp-config.ts", kind: "SqliteStateStore.open", context: "body of currentMode", args: "paths.databasePath,lock", class: "ordinary", why: "config mcp of a stopped controller" },
   { file: "src/cli/project-management.ts", kind: "SqliteStateStore.open", context: "body of openProjectGateway", args: "paths.databasePath,lock", class: "ordinary", why: "project and doctor, offline" },

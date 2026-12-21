@@ -597,8 +597,11 @@ describe("knowledge content: reply parents of imported reply IDs", () => {
     // exported, so the legacy object map cannot be served again; the composition serves none of those names, bare or as
     // a Knowledge operation, and the project lifecycle runs as project and registration operations.
     expect("KnowledgeService" in knowledgeModule).toBe(false);
+    // The fixture's retired list ends with the three lifecycle names D3-3b retired.
     const lifecycle = ["archive_project", "restore_project", "link_runtime"];
-    for (const name of [...RETIRED_LEGACY_KNOWLEDGE_OPERATIONS, ...lifecycle]) expect(w.c.registry.get(name), name).toBeUndefined();
+    expect(RETIRED_LEGACY_KNOWLEDGE_OPERATIONS).toHaveLength(37);
+    expect(RETIRED_LEGACY_KNOWLEDGE_OPERATIONS.slice(-3)).toEqual(lifecycle);
+    for (const name of RETIRED_LEGACY_KNOWLEDGE_OPERATIONS) expect(w.c.registry.get(name), name).toBeUndefined();
     for (const name of [...lifecycle, "project", "projects"]) expect(w.c.registry.get(`knowledge.${name}`), name).toBeUndefined();
     for (const id of ["project.archive", "project.restore", "registration.attach", "registration.move"]) expect(w.c.registry.get(id)?.kind, id).toBe("mutation");
     expect(await w.snapshot()).toEqual(settled);

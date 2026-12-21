@@ -101,6 +101,8 @@ const COMPOSITION_FUNCTION = "buildOperationsRuntime";
  * declaration, never a value, a re-export or a loader.
  */
 const OFFLINE_PROJECT_MUTATIONS = "src/cli/project-mutation-offline.ts";
+/** D3-3b browser model of the project management dialog: the shared contract's ID validators only. */
+const PROJECT_MANAGEMENT_MODEL = "src/features/projects/project-management-model.ts";
 
 /**
  * Exact production and mounted-provider proof consumers. No legacy handler
@@ -155,6 +157,7 @@ const APPROVED_IMPORTERS: Readonly<Record<string, string>> = Object.freeze({
   "src/shared/contracts/project-mutation-results.ts": "D3-3b browser-safe decoder of the six project mutation results, shared by the browser client and the CLI, checks IDs with the shared contract's projectId and registrationId only; never the module or a server path",
   "src/server/transports/operations-mcp-projects.test.ts": "D3-3b MCP project mutation tool test builds its runtime's refusals with the module's public OperationError and publicError; not a production importer",
   "src/server/transports/operations-http.test.ts": "D3-3b HTTP request allowance test of the project mutations builds its runtime's refusals with the module's public OperationError and publicError; not a production importer",
+  [PROJECT_MANAGEMENT_MODEL]: "D3-3b browser project management model checks the dialog's project and registration IDs with the shared contract's projectId and registrationId validators only; never the module or a server path",
 });
 /**
  * The D3-1a to D3-1e entries of {@link APPROVED_IMPORTERS}, and the cookie
@@ -187,7 +190,9 @@ const APPROVED_IMPORTERS: Readonly<Record<string, string>> = Object.freeze({
  * D3-3b adds the shared project mutation result decoder, which reaches the
  * shared contract alone and, like browser code, no builtin and no server or
  * CLI path, and the MCP project tool and HTTP request allowance tests,
- * which reach the public index alone.
+ * which reach the public index alone. It also adds the browser project
+ * management model, which reaches the shared contract alone and no builtin,
+ * server or CLI path.
  */
 const NARROW_IMPORTERS: Readonly<Record<string, readonly string[]>> = Object.freeze({
   "packages/auth-provider-better-auth-proof/test/account-lifecycle.test.ts": ["src/server/modules/operations/http-boundary-driver.ts", "src/shared/contracts/operations.ts"],
@@ -226,6 +231,7 @@ const NARROW_IMPORTERS: Readonly<Record<string, readonly string[]>> = Object.fre
   "src/shared/contracts/project-mutation-results.ts": ["src/shared/contracts/operations.ts"],
   "src/server/transports/operations-mcp-projects.test.ts": ["src/server/modules/operations/index.ts"],
   "src/server/transports/operations-http.test.ts": ["src/server/modules/operations/index.ts"],
+  [PROJECT_MANAGEMENT_MODEL]: ["src/shared/contracts/operations.ts"],
 });
 /** D1c-2 browser coordination helper: it imports nothing, so neither the module, the contract nor any server path. */
 const TAB_COORDINATION = "src/features/coordination/tab-coordination.ts";
@@ -233,6 +239,17 @@ const COMPOSITION = "src/server/bootstrap/operations-runtime.ts";
 /** The D3-1d CLI provider proof fixture: test support without a test file name, so the bootstrap guards scan it. */
 const CLI_PROVIDER_FIXTURE = "packages/auth-provider-better-auth-proof/test/cli-provider-fixture.ts";
 const RUNTIME_READER_FIXTURE = "packages/auth-provider-better-auth-proof/test/runtime-reader-fixture.ts";
+/**
+ * The D3-3b isolated browser proof composition: test support without a test
+ * file name, so the composition guard scans it. It builds the operations
+ * runtime for the provider proofs' isolated listener.
+ */
+const ISOLATED_BROWSER_COMPOSITION = "packages/auth-provider-better-auth-proof/test/isolated-browser-composition.ts";
+/** Test support that imports {@link ISOLATED_BROWSER_COMPOSITION}: the browser proof fixture and the session restart worker. */
+const BROWSER_PROOF_FIXTURE = "packages/auth-provider-better-auth-proof/test/browser-authentication-fixture.ts";
+const SESSION_RESTART_WORKER = "packages/auth-provider-better-auth-proof/test/fixtures/session-restart-worker.ts";
+const BROWSER_FACTOR_HELPERS = "packages/auth-provider-better-auth-proof/test/browser-factor-helpers.ts";
+const ISOLATED_BROWSER_APPROVAL = "D3-3b isolated browser proof composition builds the operations runtime behind the provider proofs' isolated listener over production code; test support, not a production importer";
 
 interface Analysis { literals: string[]; dynamic: string[] }
 
@@ -619,6 +636,18 @@ describe("authorization contract stays unmounted", () => {
     expect(narrowViolations(root, { [decoder]: [contract] })).toEqual([
       `${decoder}: reaches ../../server/modules/operations/runner beyond ${contract}`, `${decoder}: browser code imports ../../server/modules/operations/runner`,
     ]);
+    // D3-3b: the browser project management model reaches the contract's ID validators and nothing on the server.
+    write("src/server/bootstrap/operations-runtime.ts", "export const b = 1;\n");
+    write(PROJECT_MANAGEMENT_MODEL, 'import { y } from "@/shared/contracts/operations";\nimport { m } from "@/shared/contracts/project-mutations";\n');
+    expect(narrowViolations(root, { [PROJECT_MANAGEMENT_MODEL]: [contract] })).toEqual([]);
+    write(PROJECT_MANAGEMENT_MODEL, 'import { y } from "@/shared/contracts/operations";\nimport { b } from "@/server/bootstrap/operations-runtime";\nimport "node:fs";\n');
+    expect(narrowViolations(root, { [PROJECT_MANAGEMENT_MODEL]: [contract] })).toEqual([
+      `${PROJECT_MANAGEMENT_MODEL}: browser code imports @/server/bootstrap/operations-runtime`, `${PROJECT_MANAGEMENT_MODEL}: browser code imports node:fs`,
+    ]);
+    write(PROJECT_MANAGEMENT_MODEL, 'import { r } from "@/server/modules/operations/runner";\n');
+    expect(narrowViolations(root, { [PROJECT_MANAGEMENT_MODEL]: [contract] })).toEqual([
+      `${PROJECT_MANAGEMENT_MODEL}: reaches @/server/modules/operations/runner beyond ${contract}`, `${PROJECT_MANAGEMENT_MODEL}: browser code imports @/server/modules/operations/runner`,
+    ]);
   });
 
   it("allows only the separate MCP listener to mount the request adapter, including indirect production importers", () => {
@@ -669,11 +698,12 @@ describe("authorization contract stays unmounted", () => {
     }
   });
 
-  it("allows only controller start, the unmounted offline composition, the offline project mutation types and the CLI provider proof fixture to import the composition", () => {
+  it("allows only controller start, the unmounted offline composition, the offline project mutation types, the CLI provider proof fixture and the isolated browser proof composition to import the composition", () => {
     const approved = { "src/cli/index.ts": "controller start constructs the one shared runtime",
       "src/server/bootstrap/offline-operations-runtime.ts": "unmounted offline composition binds the real owner lock",
       [OFFLINE_PROJECT_MUTATIONS]: "D3-3b offline project mutation composition types its options by the composition's ConfiguredProjectMutationOptions; a type-only import",
-      [CLI_PROVIDER_FIXTURE]: "D3-1d provider proof fixture builds the controller runtime behind the online CLI's operations socket; test support, not a production importer" };
+      [CLI_PROVIDER_FIXTURE]: "D3-1d provider proof fixture builds the controller runtime behind the online CLI's operations socket; test support, not a production importer",
+      [ISOLATED_BROWSER_COMPOSITION]: ISOLATED_BROWSER_APPROVAL };
     const guard = createGuard(repository, true);
     expect(guard.violations(ALLOWLIST, approved)).toEqual([]);
     expect(guard.invalidImporters(approved)).toEqual([]);
@@ -716,6 +746,44 @@ describe("authorization contract stays unmounted", () => {
     expect(fixtureGuard.invalidImporters(fixtureImporters)).toEqual([]);
     expect(createGuard(repository, false, RUNTIME_READER_FIXTURE).violations(ALLOWLIST)).toEqual([]);
   }, 30_000);
+
+  it("keeps the isolated browser proof composition, an approved composition importer, out of production reach", () => {
+    // Only the browser proof fixture and the session restart worker import it; the fixture is imported by tests, the
+    // runtime reader fixture (held to tests above) and the factor helpers, which only tests import.
+    const compositionImporters = {
+      [BROWSER_PROOF_FIXTURE]: "browser proof fixture composes the isolated listener and its operations; test support",
+      [SESSION_RESTART_WORKER]: "session restart proof worker composes the isolated listener in its child process; test support",
+    };
+    const compositionGuard = createGuard(repository, false, ISOLATED_BROWSER_COMPOSITION);
+    expect(compositionGuard.violations(ALLOWLIST, compositionImporters)).toEqual([]);
+    expect(compositionGuard.invalidImporters(compositionImporters)).toEqual([]);
+    const fixtureImporters = {
+      [RUNTIME_READER_FIXTURE]: "runtime reader proof fixture uses the browser proof fixture's BrowserClient; test support",
+      [BROWSER_FACTOR_HELPERS]: "factor proof helpers run their cases around the browser proof fixture; test support",
+    };
+    const fixtureGuard = createGuard(repository, false, BROWSER_PROOF_FIXTURE);
+    expect(fixtureGuard.violations(ALLOWLIST, fixtureImporters)).toEqual([]);
+    expect(fixtureGuard.invalidImporters(fixtureImporters)).toEqual([]);
+    expect(createGuard(repository, false, BROWSER_FACTOR_HELPERS).violations(ALLOWLIST)).toEqual([]);
+  }, 30_000);
+
+  it("would catch another proof fixture or a production file importing the composition beside the isolated browser proof composition, and a stale approval", () => {
+    const root = mkdtempSync(join(tmpdir(), "isolated-browser-composition-")); temporary.push(root);
+    const write = (path: string, text: string) => { mkdirSync(dirname(join(root, path)), { recursive: true }); writeFileSync(join(root, path), text); };
+    const approved = { [ISOLATED_BROWSER_COMPOSITION]: ISOLATED_BROWSER_APPROVAL };
+    write(ISOLATED_BROWSER_COMPOSITION, 'import { buildOperationsRuntime } from "@/server/bootstrap/operations-runtime";\n');
+    expect(createGuard(root, true).violations(ALLOWLIST, approved)).toEqual([]);
+    expect(createGuard(root, true).invalidImporters(approved)).toEqual([]);
+    // The approval names one exact file: its importer, a sibling proof fixture and a production file are each caught.
+    for (const name of [BROWSER_PROOF_FIXTURE, "packages/auth-provider-better-auth-proof/test/other-fixture.ts", "src/server/helper.ts"]) {
+      write(name, 'import "@/server/bootstrap/operations-runtime";\n');
+      expect(createGuard(root, true).violations(ALLOWLIST, approved), name).toEqual([`${name}: imports @/server/bootstrap/operations-runtime`]);
+      rmSync(join(root, name));
+    }
+    // A composition fixture that stops importing the composition is a stale entry.
+    write(ISOLATED_BROWSER_COMPOSITION, "export {};\n");
+    expect(createGuard(root, true).invalidImporters(approved)).toEqual([`${ISOLATED_BROWSER_COMPOSITION}: approved importer must be a real inventory file importing the module`]);
+  });
 
   it("allows exactly the session describe command to mount the offline composition", () => {
     const target = "src/server/bootstrap/offline-operations-runtime.ts";
