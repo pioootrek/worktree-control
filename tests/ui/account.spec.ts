@@ -866,15 +866,17 @@ for (const operation of ["task_context", "export_context"] as const) {
       // The new session's reads do not wait behind the ended session's read, which the fixture still holds unanswered.
       await expectLinkedTask(page);
       // task_context is cancelled on unmount; export_context has no AbortSignal and really arrives late, on an ended tab handle.
+      // Its 401 reaching the page is the proof that it arrived. No finished(), for it or for the fresh read below: it can stay
+      // pending for a fulfilled response whose body the page streams or aborts.
       const late = operation === "export_context" ? page.waitForResponse(response => answeredAt(response, knowledgePath(operation), 401)) : null;
       await fixture.releaseHeld(knowledgePath(operation), knowledgeRefusal(operation, "unauthenticated", 401, "invalid_credential", "reauthenticate"));
-      if (late) await (await late).finished();
-      // A fresh context response acts as a processing barrier, without sleeps.
-      const [fresh] = await Promise.all([
+      if (late) await late;
+      // A fresh context read, sent after the late answer arrived whole and rendered by the page, is the processing barrier,
+      // without sleeps: handling the late answer waits for nothing more from the network.
+      await Promise.all([
         page.waitForResponse(response => answeredAt(response, knowledgePath("task_context"), 200)),
         triggerIndependentKnowledge(page, "task_context"),
       ]);
-      await fresh.finished();
       await expect(page.getByText("Private exported task scope", { exact: true })).toBeVisible();
       await expectLinkedTask(page);
       await expect(page.getByRole("heading", { name: "Account sign-in" })).toHaveCount(0);
