@@ -45,14 +45,14 @@ function outgoing() {
     end(body: string) { this.body = JSON.parse(body); },
   });
 }
-const limits = { passwordBodyBytes: 4096, webAuthnBodyBytes: 32_768, knowledgeBodyBytes: 65_536, cookieBytes: 8192, bodyTimeoutMs: 10_000,
-  json: { maxDepth: 8, maxFields: 64 }, knowledgeJson: { maxDepth: 16, maxFields: 1024 }, reservedCompletionSlots: 0 };
+const limits = { passwordBodyBytes: 4096, webAuthnBodyBytes: 32_768, cookieBytes: 8192, bodyTimeoutMs: 10_000,
+  json: { maxDepth: 8, maxFields: 64 }, reservedCompletionSlots: 0 };
 function adapter(assertAvailable?: () => void) {
   const release = Object.freeze({ operation: "sign-out", outcome: "signed-out" }) as BrowserRelease;
   const browser = vi.fn<AuthenticationProviderRuntime["browser"]>().mockImplementation(() => ({ result: Promise.resolve(release), settled: Promise.resolve() }));
   const value = new AuthenticationHttp({ origin: "https://controller.test", admission: directAdmission, limits, assertAvailable,
     runtime: { browser, browserReleaseHeaders: () => new Headers(), browserReleaseCommitted: () => false, discardBrowserRelease: () => ({ result: Promise.resolve(), settled: Promise.resolve() }),
-      finishBrowserRelease: () => ({ authenticated: false }) } as never, knowledge: {} as never, status: () => ({ mode: "open", loginAvailable: true }), maxInFlight: 1 });
+      finishBrowserRelease: () => ({ authenticated: false }) } as never, status: () => ({ mode: "open", loginAvailable: true }), maxInFlight: 1 });
   return { value, browser };
 }
 describe("authentication request lifetime and socket peer", () => {
@@ -71,7 +71,7 @@ describe("authentication request lifetime and socket peer", () => {
     const authenticateRequest = vi.fn().mockReturnValue({ result: Promise.resolve({ principalId: "fixture" }), settled: Promise.resolve() });
     const application = { execute };
     const value = new AuthenticationHttp({ origin: "https://controller.test", admission: directAdmission, limits,
-      runtime: { authenticateRequest } as never, knowledge: {} as never,
+      runtime: { authenticateRequest } as never,
       runtimeMutations: application as never, verification: application as never, configuration: application as never,
       status: () => ({ mode: "better-auth", loginAvailable: true }) });
     const request = incoming("127.0.0.1"), response = outgoing();
@@ -86,27 +86,29 @@ describe("authentication request lifetime and socket peer", () => {
     response.emit("finish");
   });
 
-  it("claims only the explicit runtime routes without a cookie and refuses unknown cookie routes, the retired read and identity routes included", async () => {
+  it("claims only the explicit runtime routes without a cookie and refuses unknown cookie routes, the retired read, identity and Knowledge routes included", async () => {
     const f = adapter();
-    // `/api/runtime/read` and `/api/identity` were retired (D3-1e): without a cookie they are not
-    // claimed here, so the API listener answers them; the surviving runtime routes still are.
-    for (const path of ["/api/runtime/mutate", "/api/runtime/tests", "/api/runtime/configuration", "/api/runtime/read", "/api/identity", "/api/runtime/unknown"]) {
+    // `/api/runtime/read` and `/api/identity` (D3-1e) and `/api/knowledge` (D3-3b) were retired: without
+    // a cookie they are not claimed here, so the API listener answers them; the surviving runtime routes still are.
+    const retired = ["/api/runtime/read", "/api/identity", "/api/knowledge", "/api/runtime/unknown"];
+    for (const path of ["/api/runtime/mutate", "/api/runtime/tests", "/api/runtime/configuration", ...retired]) {
       const request = incoming("127.0.0.1"); request.url = path;
       const response = outgoing();
-      const claimed = !["/api/runtime/read", "/api/identity", "/api/runtime/unknown"].includes(path);
+      const claimed = !retired.includes(path);
       expect(await f.value.handle(request as never, response as never), path).toBe(claimed);
       expect(response.status, path).toBe(claimed ? 401 : 0);
       response.emit("finish");
     }
     // With a provider cookie every unknown route, the retired ones included, is the generic terminal
-    // 401 for any method: no provider authentication, no application and no browser operation.
+    // 401 for any method: no provider authentication, no application and no browser operation, so
+    // the last legacy Knowledge cases (archive, restore, link_runtime) reach nothing on this route.
     const execute = vi.fn(), authenticateRequest = vi.fn();
     const application = { execute };
     const value = new AuthenticationHttp({ origin: "https://controller.test", admission: directAdmission, limits,
-      runtime: { authenticateRequest, browser: f.browser } as never, knowledge: { executeAdmitted: execute } as never,
+      runtime: { authenticateRequest, browser: f.browser } as never,
       runtimeMutations: application as never, verification: application as never, configuration: application as never,
       status: () => ({ mode: "better-auth", loginAvailable: true }) });
-    for (const path of ["/api/runtime/read", "/api/identity", "/api/runtime/unknown"]) for (const method of ["POST", "GET"]) {
+    for (const path of retired) for (const method of ["POST", "GET"]) {
       const request = incoming("127.0.0.1"); request.url = path; request.method = method;
       Object.assign(request.headers, { cookie: "__Secure-wtc.session_token=fixture" });
       const response = outgoing();

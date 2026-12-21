@@ -45,7 +45,6 @@ export type {
   ProviderAccountState, ProviderReleaseCapture, ProviderReleaseProtection, ProviderSessionAuthority, ProviderSessionState,
 } from "./account-protection";
 export { AUTHENTICATION_PROVIDER_CONTRACT_VERSION } from "./provider-contract";
-export { ProviderKnowledgeApplication } from "./provider-knowledge-application";
 export { ProviderAdminApplication } from "./provider-admin-application";
 export type { ProviderConfiguration, ProviderConfigurationPort, ProviderMaintenanceState, ProviderAdministrationIdentity } from "./provider-admin-application";
 export { ProviderAdminError, parseProviderAdminCommand, providerAdminFailure, providerAdminErrorBody,
