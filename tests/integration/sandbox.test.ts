@@ -7,6 +7,7 @@ import { createInterface } from "node:readline";
 
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { McpError } from "@modelcontextprotocol/sdk/types.js";
 import { afterEach, describe, expect, it } from "vitest";
 
 import type { SandboxDescriptor } from "../../src/cli/sandbox";
@@ -217,9 +218,14 @@ describe("worktree-control sandbox", () => {
     await client.connect(new StreamableHTTPClientTransport(operationsUrl, { requestInit: { headers: { Authorization: `Bearer ${descriptor.installationToken}` } } }));
     try {
       // The lifecycle tool of the operations catalogue answers the same stale revision; its key is its own argument.
-      const lifecycle = await client.callTool({ name: "project_restore", arguments: { ...staleRestore, idempotencyKey: "mcp-stale-restore" } });
-      expect(lifecycle.isError).toBe(true);
-      expect(JSON.parse((lifecycle.content as unknown as Array<{ text: string }>)[0]!.text)).toEqual(conflict);
+      // A mutation refusal is a JSON-RPC error (-32000, the reason as message, data = the public error), not an isError
+      // result: the SDK client rejects with an McpError (SDK 1.30.0) whose data is the HTTP refusal's error. A result
+      // instead of the rejection leaves `lifecycle` undefined and fails the first assertion.
+      const lifecycle = await client.callTool({ name: "project_restore", arguments: { ...staleRestore, idempotencyKey: "mcp-stale-restore" } })
+        .then(() => undefined, (error: unknown) => error);
+      expect(lifecycle).toBeInstanceOf(McpError);
+      expect(lifecycle).toMatchObject({ code: -32000, message: "MCP error -32000: revision_conflict" });
+      expect({ error: (lifecycle as McpError).data }).toEqual(conflict);
       const result = await client.callTool({ name: "knowledge_task", arguments: { projectId, taskId: task.id } });
       expect(result.isError).toBeFalsy();
       expect(result.structuredContent).toMatchObject({ id: task.id, title: "Sandbox task" });
