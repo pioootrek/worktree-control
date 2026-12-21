@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
-  ProjectReadError, describeSession, listAllProjects, projectStatus, projectWorktrees,
+  ProjectReadError, describeSession, isKnowledgeOperationName, isKnowledgeWrite, knowledgeOperation, listAllProjects, projectStatus, projectWorktrees,
   type ProjectReadCredential,
 } from "./project-reads-client";
 
@@ -843,5 +843,73 @@ describe("project reads client: a 401 body is awaited for one second at most", (
       body.controller!.error(new TypeError("terminated"));
       await refused(pending, 0, "transport_failed");
     }
+  });
+});
+
+describe("project reads client: Knowledge attachment operations (D3-2c)", () => {
+  const HELLO = "aGVsbG8=";
+  const HELLO_SHA = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
+  const KEY = "upload-1";
+  const row = (extra: Record<string, unknown> = {}) => ({
+    id: "a1", projectId: "alpha", recordKind: "task", recordId: "t1", filename: "hello.txt", mediaType: "text/plain",
+    size: 5, sha256: HELLO_SHA, createdBy: "installation", createdAt: "2030-01-01T00:00:00.000Z", ...extra,
+  });
+  const upload = { projectId: "alpha", recordKind: "task", recordId: "t1", filename: "hello.txt", mediaType: "text/plain", dataBase64: HELLO };
+  /** Valid JSON padded with whitespace to `bytes`: only a size bound can refuse it. */
+  const padded = (body: unknown, bytes: number) => {
+    const text = JSON.stringify(body);
+    return new Response(text + " ".repeat(Math.max(0, bytes - text.length)), { status: 200, headers: { "Content-Type": "application/json" } });
+  };
+
+  it("names the five operations, of which only the upload is a write", () => {
+    const names = ["attachments", "attachment_policy", "check_attachment_batch", "attachment", "create_attachment"] as const;
+    expect(names.every(name => isKnowledgeOperationName(name))).toBe(true);
+    expect(names.filter(name => isKnowledgeWrite(name))).toEqual(["create_attachment"]);
+    for (const name of ["archive_project", "restore_project", "link_runtime", "attachment_download"]) expect(isKnowledgeOperationName(name)).toBe(false);
+  });
+
+  it("sends an unbound upload once, with its key in the header alone, and returns the confirmed copy", async () => {
+    const fetch = stub(() => json(200, { value: row() }));
+    await expect(knowledgeOperation(installation, "create_attachment", upload, { idempotencyKey: KEY })).resolves.toEqual({ value: row() });
+    const call = sent(fetch);
+    expect(call.path).toBe("/api/operations/knowledge.create_attachment");
+    expect(call.body).toEqual(upload);
+    expect(call.headers.get("idempotency-key")).toBe(KEY);
+    expect(call.headers.get("coordination-session")).toBeNull();
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("gives an upload whose answer does not confirm it the effect unknown", async () => {
+    stub(() => json(200, { value: row({ size: 6 }) }));
+    const error = await refused(knowledgeOperation(installation, "create_attachment", upload, { idempotencyKey: KEY }), 0, "mismatched_response");
+    expect(error.effect).toBe("unknown");
+  });
+
+  it("refuses an input outside the shared contract or above the operation's own request bound before sending", async () => {
+    const fetch = stub(() => json(200, {}));
+    await refused(knowledgeOperation(installation, "create_attachment", { ...upload, dataBase64: "YR==" }, { idempotencyKey: KEY }), 0, "invalid_input");
+    await refused(knowledgeOperation(installation, "create_attachment", upload), 0, "invalid_idempotency_key");
+    await refused(knowledgeOperation(installation, "attachment", { projectId: "alpha", attachmentId: "a1" }, { idempotencyKey: KEY }), 0, "invalid_idempotency_key");
+    await refused(knowledgeOperation(installation, "attachment_policy", { projectId: "alpha", pad: "x".repeat(65_536) }), 0, "request_too_large");
+    await refused(knowledgeOperation(installation, "check_attachment_batch", {
+      projectId: "alpha", recordKind: "task", recordId: "t1", files: [{ filename: "a.txt", size: 1, sha256: HELLO_SHA }], pad: "x".repeat(4 * 1024 * 1024),
+    }), 0, "request_too_large");
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("reads a listing up to 2 MiB and a policy up to 256 KiB", async () => {
+    const listing = { projectId: "alpha", recordKind: "task", recordId: "t1" };
+    stub(() => padded({ items: [], nextOffset: null }, 1024 * 1024));
+    await expect(knowledgeOperation(installation, "attachments", listing)).resolves.toEqual({ items: [], nextOffset: null });
+    stub(() => padded({ items: [], nextOffset: null }, 2 * 1024 * 1024 + 1));
+    await refused(knowledgeOperation(installation, "attachments", listing), 0, "malformed_response");
+    const policy = {
+      projectId: "alpha", limits: { fileBytes: 10, projectBytes: 100, projectFiles: 5 }, used: { bytes: 0, files: 0 }, largestFileBytes: 0,
+      remaining: { bytes: 100, files: 5 }, exceeded: [], accounting: "logical_attachment_records", physicalDiskUsage: null,
+    };
+    stub(() => padded(policy, 200 * 1024));
+    await expect(knowledgeOperation(installation, "attachment_policy", { projectId: "alpha" })).resolves.toEqual(policy);
+    stub(() => padded(policy, 256 * 1024 + 1));
+    await refused(knowledgeOperation(installation, "attachment_policy", { projectId: "alpha" }), 0, "malformed_response");
   });
 });
