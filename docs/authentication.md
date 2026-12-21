@@ -422,6 +422,16 @@ A project holds Knowledge and roles. A registration connects one repository
 on this machine to a project. Use the project ID to grant access, archive
 or restore. Use the registration ID to move or detach that repository.
 
+In the installation dashboard, open **System → Manage projects**.
+In an account session, open **Projects → Manage projects**. Select a
+project to add a repository or change its status. To move a repository,
+choose **Move** beside its registration and check both project names.
+For a registration without a parent, choose **Assign to a project**.
+If the mapping changes while the dialog is open, review the new owner
+before choosing **Use the current state**. You still have to confirm
+the change. If the result is uncertain, check the refreshed list before
+trying again. Closing the dialog discards the key for that attempt.
+
 The local operator can create a project with or without a repository.
 For example, in a disposable installation with a Git repository at
 `/tmp/wtc-example/game`, the following commands create a project with
