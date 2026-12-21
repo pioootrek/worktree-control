@@ -142,7 +142,7 @@ const activeStreams = (page: Page) => page.evaluate(() => (window as unknown as 
 
 /** The default fixture's one parentless registration as `project.list` releases it to full authority. */
 const registryAnswer = (name: string) => ({
-  items: [{ projectId: null, name, status: null, registrations: [{ registrationId: "web", name, port: 3000, phase: "stopped", worktreePath: "/fixture/web", claim: "none" }], registrationsTruncated: false }],
+  items: [{ projectId: null, name, status: null, registrations: [{ registrationId: "web", name, port: 3000, phase: "stopped", worktreePath: "/fixture/web", claim: "none", mappingVersion: 1 }], registrationsTruncated: false }],
   nextCursor: null,
 });
 /** The description of an open installation (the default fixture has no Knowledge project). */

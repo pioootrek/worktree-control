@@ -270,11 +270,14 @@ for (const width of [320, 1440]) {
     await navigate("Worktrees");
     const add = page.getByRole("button", { name: "Add repository", exact: true });
     await add.click();
-    const dialog = page.getByRole("dialog", { name: "Add repository", exact: true });
+    // Registration opens project management on its create form (D3-3b); its view heading takes focus once read.
+    const dialog = page.getByRole("dialog", { name: "Manage projects", exact: true });
     await expect(dialog).toBeVisible();
-    await expect(dialog.getByLabel("Name", { exact: true })).toBeFocused();
+    await expect(dialog.getByRole("heading", { name: "Add project", exact: true, level: 3 })).toBeFocused();
+    await expect(dialog.getByLabel("Name", { exact: true })).toBeVisible();
     await expect(dialog.getByRole("button", { name: "Add", exact: true })).toBeVisible();
-    await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+    await page.keyboard.press("Escape");
+    await expect(dialog).toHaveCount(0);
     await expect(add).toBeFocused();
     await navigate("Resources");
     await expect(page.getByRole("tab", { name: "Sessions", exact: true })).toHaveAttribute("aria-selected", "true");
