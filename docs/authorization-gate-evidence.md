@@ -305,14 +305,18 @@ default too: each uses one small synthetic store and controlled promise barriers
 with no large row load, child process or elapsed-time wait.
 The exceptions are:
 
-- Six cases in `unmounted.test.ts` have 30 s each for the repository import
+- Ten cases in `unmounted.test.ts` have 30 s each for the repository import
   scans and checks on individual importers.
   - `has exactly the approved importers and no unlisted non-literal specifier`
-  - `keeps the narrow D3-1a to D3-1d importers to their listed targets and the browser account client off server paths`
+  - `keeps the narrow D3-1a to D3-1e importers to their listed targets and the browser clients off server paths`
   - `allows only the separate MCP listener to mount the request adapter, including indirect production importers`
-  - `allows only controller start, the unmounted offline composition and the CLI provider proof fixture to import the composition`
+  - `allows only controller start, the unmounted offline composition, the offline project mutation types, the CLI provider proof fixture and the isolated browser proof composition to import the composition`
   - `keeps the CLI provider proof fixture, an approved composition importer, out of production reach`
+  - `keeps the isolated browser proof composition, an approved composition importer, out of production reach`
   - `allows exactly the session describe command to mount the offline composition`
+  - `lets exactly the composition import the Knowledge content ports, which stay on the module's public index`
+  - `lets exactly the composition import the project mutation ports, which stay on the module's public index`
+  - `lets exactly the composition construct the project mutations, once`
 - `real legacy startup refuses all mounted operations and CLI with a consistent fence`:
   40 s, real CLI startup, TLS listener and multiple CLI subprocesses.
 
