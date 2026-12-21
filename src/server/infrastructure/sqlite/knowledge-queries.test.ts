@@ -11,7 +11,7 @@ import { SqliteStateStore } from "./sqlite-state-store";
 import { knowledgeContent, legacyIdempotencyRows, type ContentAuthor } from "./fixtures/knowledge-content-fixture";
 import { AuthenticationService } from "@/server/modules/authentication";
 import { IdentityService, type AuthenticatedPrincipal, type CredentialAuthenticationRecord } from "@/server/modules/identity";
-import { KnowledgeError, KnowledgeService } from "@/server/modules/knowledge";
+import type { KnowledgeError } from "@/server/modules/knowledge";
 import { LegacyKnowledgeContentService } from "@/server/modules/knowledge/legacy-content-fixture";
 import type { KnowledgeHistoryEntry, KnowledgePage, KnowledgeRelation, KnowledgeRelationView, KnowledgeReply, KnowledgeReplyPage, KnowledgeTask, KnowledgeThread } from "@/shared/contracts/knowledge";
 import { parseKnowledgeContent, type KnowledgeContentName } from "@/shared/contracts/knowledge-content";
@@ -20,11 +20,14 @@ import { parseKnowledgeContent, type KnowledgeContentName } from "@/shared/contr
  * Knowledge records over the real SQLite store. Content runs on the active
  * path (D3-2b): the operation's parse and `runKnowledgeContent`
  * (`./fixtures/knowledge-content-fixture`), with the agent as the author the
- * runner would hand the domain. Project archive, restore and runtime linking
- * stay on the legacy operations of `KnowledgeService` and keep their
- * authorization here. Content authorization, replay by key and the project
- * list moved to the operations runner (`modules/operations/knowledge-content-boundaries.test.ts`,
- * `project.list`); the retired surface-specific assertions are adapted below.
+ * runner would hand the domain. Content authorization, replay by key and the
+ * project list moved to the operations runner (`modules/operations/knowledge-content-boundaries.test.ts`,
+ * `project.list`). D3-3b retired the legacy project archive, restore and
+ * runtime link with their authorization (`project.archive`, `project.restore`,
+ * `registration.attach` and `registration.move` replace them on the
+ * operations surface, tested there); archived projects and historical links
+ * are seeded here through the test-only `LegacyKnowledgeContentService`, as
+ * the released builds wrote them, to check what the store keeps.
  */
 
 const NOW = "2026-09-13T20:00:00.000Z";
@@ -40,7 +43,7 @@ function setup(ids: string[] = []) {
   const path = join(directory, "state.sqlite3");
   const store = new SqliteStateStore(path);
   store.savePrincipal({ id: "agent-1", kind: "agent", status: "active" }, "test");
-  // A fresh installation in token mode (the default): its installation token links runtime projects.
+  // A fresh installation in token mode (the default): its installation token linked runtime projects in released builds.
   const authentication = new AuthenticationService(store), installationToken = authentication.generateToken("test").token;
   expect(authentication.mode()).toBe("token");
   const installation = authentication.authenticateInstallation(installationToken)!;
@@ -48,7 +51,7 @@ function setup(ids: string[] = []) {
   const id = () => ids[next++] ?? `id-${next}`;
   const providerSessions = { isCurrentProviderSession: () => true };
   const identityUnder = (authority: AuthenticationService) => new IdentityService(store, () => NOW, undefined, undefined, authority, undefined, providerSessions);
-  const knowledge = (identity: IdentityService) => new KnowledgeService(store, identity, () => NOW, id);
+  const knowledge = (identity: IdentityService) => new LegacyKnowledgeContentService(store, identity, () => NOW, id);
   const identity = identityUnder(authentication);
   // The agent holds a real wire token whose stored verifier is the one this token-mode identity service expects
   // (the synthetic agent verifier, OPEN-19); the test never picks it. The actor is what that same service returns
@@ -64,8 +67,8 @@ function setup(ids: string[] = []) {
   store.saveKnowledgeProjectGrant({ principalId: "agent-1", projectId: "project-1", permissions: ["knowledge:read", "knowledge:write"], revokedAt: null }, "test");
   const actor: AuthenticatedPrincipal = identity.authenticateBearer(agentToken);
   expect(actor).toEqual({ principalId: "agent-1", principalKind: "agent", credentialId: AGENT_CREDENTIAL_ID, authenticationMethod: "agent_token" });
-  /** The legacy project operations: archive, restore and runtime linking. */
-  const service = knowledge(identity);
+  /** Test-only historical seeding of the released project archive, restore and runtime link. */
+  const seed = knowledge(identity);
   const content = knowledgeContent(store, { author: AGENT, clock: () => NOW, id });
   const call = <T>(operation: KnowledgeContentName, input: Record<string, unknown>, projectId = "project-1"): T => content.run<T>(operation, { projectId, ...input });
   const thread = (title: string, body: string, projectId = "project-1") => content.thread({ projectId, title, body });
@@ -76,16 +79,9 @@ function setup(ids: string[] = []) {
   const openMode = () => {
     authentication.setMode("open", "test");
     const open = new AuthenticationService(store);
-    return { anonymous: open.anonymousInstallation()!, service: knowledge(identityUnder(open)) };
+    return { anonymous: open.anonymousInstallation()!, seed: knowledge(identityUnder(open)) };
   };
-  return { directory, path, store, identity, service, content, call, thread, createTask, fromThread, updateTask, actor, agentToken, installation, openMode };
-}
-
-/** An ordinary human with an active operator membership that includes knowledge:write. */
-function humanActor(store: SqliteStateStore, projectId = "project-1"): AuthenticatedPrincipal {
-  store.humanAccounts().createHumanPrincipal({ id: "human-1", kind: "human", status: "active" }, "local-cli");
-  store.humanAccounts().saveHumanMembership({ principalId: "human-1", scope: { kind: "knowledge-project", id: projectId }, role: "operator", permissions: ["knowledge:read", "knowledge:write"], expectedRevision: 0 }, "local-cli", NOW);
-  return { principalId: "human-1", principalKind: "human", credentialId: null, authenticationMethod: "provider_session" } as unknown as AuthenticatedPrincipal;
+  return { directory, path, store, identity, seed, content, call, thread, createTask, fromThread, updateTask, actor, agentToken, installation, openMode };
 }
 
 afterEach(() => {
@@ -192,10 +188,10 @@ describe("knowledge service SQLite flow", () => {
     store.close();
   });
 
-  it("preserves knowledge when its linked runtime project is removed", () => {
-    const { store, service, thread, installation } = setup(["thread-1"]);
+  it("preserves knowledge when its historically linked runtime project is removed", () => {
+    const { store, seed, thread, installation } = setup(["thread-1"]);
     const runtime = store.addProject({ name: "Runtime", repositoryPath: "/tmp/knowledge-runtime", port: 4321, executable: "pnpm", args: ["run", "dev"] });
-    service.setRuntimeLink("project-1", runtime.id, 1, { idempotencyKey: "link" }, installation);
+    seed.setRuntimeLink("project-1", runtime.id, 1, { idempotencyKey: "link" }, installation);
     thread("Durable", "Keep me");
 
     store.removeProject(runtime.id, "test");
@@ -205,19 +201,10 @@ describe("knowledge service SQLite flow", () => {
     store.close();
   });
 
-  it("archives by revision, keeps content readable but not writable, and can explicitly relink an existing knowledge project", () => {
-    const { store, service, content, call, thread, createTask, actor, installation } = setup(["thread-1"]);
-    const first = store.addProject({ name: "First", repositoryPath: "/tmp/knowledge-runtime-first", port: 4322, executable: "pnpm", args: ["run", "dev"] });
-    const second = store.addProject({ name: "Second", repositoryPath: "/tmp/knowledge-runtime-second", port: 4323, executable: "pnpm", args: ["run", "dev"] });
-    service.setRuntimeLink("project-1", first.id, 1, { idempotencyKey: "link-first" }, installation);
-    expect(() => service.setRuntimeLink("project-1", second.id, 1, { idempotencyKey: "stale-link" }, installation))
-      .toThrowError(expect.objectContaining({ code: "revision_conflict", currentRevision: 2 }));
-    expect(service.setRuntimeLink("project-1", second.id, 2, { idempotencyKey: "link-second" }, installation).value.link.runtimeProjectId).toBe(second.id);
+  it("keeps an archived project's content readable and refuses every content write until it is restored", () => {
+    const { store, seed, content, call, thread, createTask, actor } = setup(["thread-1"]);
     const kept = thread("Kept", "Before the archive");
-
-    const archived = service.archiveProject("project-1", 3, { idempotencyKey: "archive" }, actor);
-    expect(archived.value).toMatchObject({ status: "archived", revision: 4 });
-    expect(service.archiveProject("project-1", 3, { idempotencyKey: "archive" }, actor)).toEqual({ ...archived, replayed: true });
+    expect(seed.archiveProject("project-1", 1, { idempotencyKey: "archive" }, actor).value).toMatchObject({ status: "archived", revision: 2 });
     // The archived state limits writes only (section 3.8): reads still answer, every content write is refused before its commit point.
     expect(call<KnowledgePage<{ id: string }>>("threads", {}).items.map(item => item.id)).toEqual([kept.id]);
     const commits = content.commits();
@@ -226,104 +213,28 @@ describe("knowledge service SQLite flow", () => {
     expect(() => thread("No", "No")).toThrow("project_archived");
     expect(content.commits()).toBe(commits);
     expect(store.listThreads("project-1", 25, 0).items).toHaveLength(1);
-    const restored = service.restoreProject("project-1", 4, { idempotencyKey: "restore" }, actor);
-    expect(restored.value).toMatchObject({ status: "active", revision: 5 });
+    expect(seed.restoreProject("project-1", 2, { idempotencyKey: "restore" }, actor).value).toMatchObject({ status: "active", revision: 3 });
     expect(thread("Again", "Allowed").title).toBe("Again");
     expect(createTask({ title: "Again", description: "Allowed" }).title).toBe("Again");
     store.close();
   });
 
-  it("maps invalid runtime links to knowledge errors", () => {
-    const { store, service, installation } = setup();
-    expect(() => service.setRuntimeLink("project-1", "missing", 1, { idempotencyKey: "missing" }, installation))
-      .toThrowError(expect.objectContaining<Partial<KnowledgeError>>({ code: "not_found" }));
-
-    const runtime = store.addProject({ name: "Runtime", repositoryPath: "/tmp/knowledge-runtime-shared", port: 4324, executable: "pnpm", args: ["run", "dev"] });
-    service.setRuntimeLink("project-1", runtime.id, 1, { idempotencyKey: "first-link" }, installation);
-    store.saveKnowledgeProject({ id: "project-2", name: "Second", status: "active", revision: 1, createdAt: NOW, updatedAt: NOW }, "test");
-    expect(() => service.setRuntimeLink("project-2", runtime.id, 1, { idempotencyKey: "duplicate-link" }, installation))
-      .toThrowError(expect.objectContaining<Partial<KnowledgeError>>({ code: "invalid_request" }));
-    store.close();
-  });
-
-  it("refuses an agent with knowledge:write to link, re-point or unlink a runtime project", () => {
-    const { store, service, actor, installation } = setup();
-    const first = store.addProject({ name: "First", repositoryPath: "/tmp/knowledge-agent-first", port: 4325, executable: "pnpm", args: ["run", "dev"] });
-    const second = store.addProject({ name: "Second", repositoryPath: "/tmp/knowledge-agent-second", port: 4326, executable: "pnpm", args: ["run", "dev"] });
-    store.saveKnowledgeProject({ id: "project-2", name: "Unlinked", status: "active", revision: 1, createdAt: NOW, updatedAt: NOW }, "test");
-    store.saveKnowledgeProjectGrant({ principalId: "agent-1", projectId: "project-2", permissions: ["knowledge:read", "knowledge:write"], revokedAt: null }, "test");
-    service.setRuntimeLink("project-1", first.id, 1, { idempotencyKey: "installation-link" }, installation);
-    const snapshot = () => ({
-      projects: ["project-1", "project-2"].map(id => store.getKnowledgeProject(id)),
-      links: ["project-1", "project-2"].map(id => store.getKnowledgeProjectRuntimeLink(id)),
-      history: ["project-1", "project-2"].map(id => store.listHistory(id, "project", id, 25, 0).items),
-      owners: [first.id, second.id].map(id => store.getRuntimeLinkOwner(id)),
-    });
-    const before = snapshot();
-    const forbidden = expect.objectContaining({ code: "knowledge_forbidden" });
-
-    expect(() => service.setRuntimeLink("project-2", second.id, 1, { idempotencyKey: "link" }, actor)).toThrowError(forbidden);
-    expect(() => service.setRuntimeLink("project-1", second.id, 2, { idempotencyKey: "re-point" }, actor)).toThrowError(forbidden);
-    expect(() => service.setRuntimeLink("project-1", null, 2, { idempotencyKey: "unlink" }, actor)).toThrowError(forbidden);
-    expect(() => service.execute({ operation: "link_runtime", input: { projectId: "project-1", runtimeProjectId: null, expectedRevision: 2, idempotencyKey: "unlink-envelope" } }, actor)).toThrowError(forbidden);
-
-    expect(snapshot()).toEqual(before);
-    expect(before.links[0]).toMatchObject({ runtimeProjectId: first.id });
-    expect(before.links[1]).toBeNull();
-    store.close();
-  });
-
-  it("gives a refused caller the same error whether or not the runtime project exists", () => {
-    const { store, service, actor } = setup();
-    const human = humanActor(store);
-    const runtime = store.addProject({ name: "Runtime", repositoryPath: "/tmp/knowledge-refused", port: 4327, executable: "pnpm", args: ["run", "dev"] });
-    const refusal = (caller: AuthenticatedPrincipal, runtimeProjectId: string) => {
-      try {
-        service.setRuntimeLink("project-1", runtimeProjectId, 1, { idempotencyKey: `probe-${runtimeProjectId}` }, caller);
-      } catch (error) {
-        return { name: (error as Error).name, code: (error as { code?: string }).code, message: (error as Error).message };
-      }
-      throw new Error("expected a refusal");
-    };
-    for (const caller of [actor, human]) {
-      const known = refusal(caller, runtime.id);
-      expect(known.code).toBe("knowledge_forbidden");
-      expect(refusal(caller, "missing-runtime")).toEqual(known);
-    }
-    expect(store.getKnowledgeProjectRuntimeLink("project-1")).toBeNull();
-    expect(store.getKnowledgeProject("project-1")).toMatchObject({ revision: 1 });
-    store.close();
-  });
-
-  it("refuses an ordinary human with knowledge:write a runtime link", () => {
-    const { store, service, identity } = setup();
-    const human = humanActor(store);
-    const runtime = store.addProject({ name: "Runtime", repositoryPath: "/tmp/knowledge-human", port: 4328, executable: "pnpm", args: ["run", "dev"] });
-    // The membership does carry write access to the Knowledge project itself, as the legacy routes check it.
-    expect(() => identity.authorizeKnowledge(human, "project-1", "knowledge:write")).not.toThrow();
-    expect(() => service.setRuntimeLink("project-1", runtime.id, 1, { idempotencyKey: "human-link" }, human))
-      .toThrowError(expect.objectContaining({ code: "knowledge_forbidden" }));
-    expect(store.getKnowledgeProjectRuntimeLink("project-1")).toBeNull();
-    store.close();
-  });
-
-  it("lets the installation in token and open mode link, re-point and unlink with history", () => {
-    const { store, service, installation, openMode } = setup();
+  it("keeps the history of released runtime links, with their authors and methods, across a restart", () => {
+    const { path, store, seed, installation, openMode } = setup();
     const first = store.addProject({ name: "First", repositoryPath: "/tmp/knowledge-allowed-first", port: 4329, executable: "pnpm", args: ["run", "dev"] });
     const second = store.addProject({ name: "Second", repositoryPath: "/tmp/knowledge-allowed-second", port: 4330, executable: "pnpm", args: ["run", "dev"] });
-
-    expect(service.setRuntimeLink("project-1", first.id, 1, { idempotencyKey: "token-link" }, installation).value.link.runtimeProjectId).toBe(first.id);
-    expect(service.execute({ operation: "link_runtime", input: { projectId: "project-1", runtimeProjectId: second.id, expectedRevision: 2, idempotencyKey: "token-re-point" } }, installation))
-      .toMatchObject({ value: { link: { runtimeProjectId: second.id }, project: { revision: 3 } } });
+    // Seeded the way released builds wrote them: the installation token, then the anonymous installation of open mode.
+    seed.setRuntimeLink("project-1", first.id, 1, { idempotencyKey: "token-link" }, installation);
+    seed.setRuntimeLink("project-1", second.id, 2, { idempotencyKey: "token-re-point" }, installation);
     const open = openMode();
-    // The open-mode controller does not take the token-mode actor; it takes the anonymous installation.
-    expect(() => open.service.setRuntimeLink("project-1", null, 3, { idempotencyKey: "stale-token-unlink" }, installation)).toThrow();
-    expect(open.service.setRuntimeLink("project-1", null, 3, { idempotencyKey: "open-unlink" }, open.anonymous).value.link).toMatchObject({ runtimeProjectId: null, unlinkedAt: NOW });
-    expect(open.service.execute({ operation: "link_runtime", input: { projectId: "project-1", runtimeProjectId: first.id, expectedRevision: 4, idempotencyKey: "open-relink" } }, open.anonymous))
-      .toMatchObject({ value: { link: { runtimeProjectId: first.id }, project: { revision: 5 } } });
+    open.seed.setRuntimeLink("project-1", null, 3, { idempotencyKey: "open-unlink" }, open.anonymous);
+    open.seed.setRuntimeLink("project-1", first.id, 4, { idempotencyKey: "open-relink" }, open.anonymous);
+    store.close();
 
-    expect(store.getKnowledgeProjectRuntimeLink("project-1")).toMatchObject({ runtimeProjectId: first.id, unlinkedAt: null });
-    const history = store.listHistory("project-1", "project", "project-1", 25, 0).items;
+    const reopened = new SqliteStateStore(path);
+    expect(reopened.getKnowledgeProjectRuntimeLink("project-1")).toMatchObject({ runtimeProjectId: first.id, unlinkedAt: null });
+    expect(reopened.getKnowledgeProject("project-1")).toMatchObject({ status: "active", revision: 5 });
+    const history = reopened.listHistory("project-1", "project", "project-1", 25, 0).items;
     expect(history.map(({ operation, revision, principalId, authenticationMethod }) => ({ operation, revision, principalId, authenticationMethod }))
       .sort((left, right) => left.revision - right.revision)).toEqual([
       { operation: "linked", revision: 2, principalId: "installation", authenticationMethod: "installation_token" },
@@ -331,15 +242,7 @@ describe("knowledge service SQLite flow", () => {
       { operation: "unlinked", revision: 4, principalId: "installation", authenticationMethod: "none" },
       { operation: "linked", revision: 5, principalId: "installation", authenticationMethod: "none" },
     ]);
-    store.close();
-  });
-
-  it("rejects non-integer project revisions without corrupting state", () => {
-    const { store, service, actor } = setup();
-    expect(() => service.archiveProject("project-1", "1" as never, { idempotencyKey: "archive" }, actor))
-      .toThrowError(expect.objectContaining<Partial<KnowledgeError>>({ code: "invalid_request" }));
-    expect(store.getKnowledgeProject("project-1")).toMatchObject({ status: "active", revision: 1 });
-    store.close();
+    reopened.close();
   });
 
   it("paginates more than 100 replies without gaps or duplicates", () => {

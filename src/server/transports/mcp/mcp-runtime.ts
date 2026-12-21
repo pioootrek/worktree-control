@@ -3,7 +3,6 @@ import type { DevVaultOperations } from "@/server/modules/dev-vault";
 import { registerDevVaultTools } from "./dev-vault-tools";
 import { testPresetTimeoutSchema, testHistorySchema, testMetricsSchema, testSummarySchema, testComparisonSchema } from "@/server/modules/verification";
 import type { McpDiagnosticsSnapshot, McpSessionDiagnostics } from "@/shared/contracts/mcp-diagnostics";
-import { registerKnowledgeTools } from "./knowledge-tools";
 import { registerRemoteVerificationTools } from "./remote-verification-tools";
 import { registerScopedRuntimeTools, type ScopedSessionPort } from "./scoped-runtime-tools";
 import { registerScopedConfigurationTools } from "./scoped-configuration-tools";
@@ -702,7 +701,6 @@ export class McpRuntime {
     });
     if (session.authentication.kind !== "legacy") {
       const actor = session.authentication.actor;
-      registerKnowledgeTools(server, this.service, actor);
       registerDevVaultTools(server, this.devVault, actor);
       registerRemoteVerificationTools(server, this.service, actor);
       // Scoped credentials stop here; the installation authority also controls the runtime.

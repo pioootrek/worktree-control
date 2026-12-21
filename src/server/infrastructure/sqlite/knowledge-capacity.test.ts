@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { SqliteStateStore } from "./sqlite-state-store";
 import { scopedAgent, tokenModeIdentity } from "./fixtures/token-mode-identity";
-import { DEFAULT_ATTACHMENT_LIMITS, KnowledgeService, exportKnowledgeProject, importKnowledgeProject, loadAttachmentLimits, knowledgeFailure, publishKnowledgeAttachment, runKnowledgeAttachment, type KnowledgeAttachmentScope } from "@/server/modules/knowledge";
+import { DEFAULT_ATTACHMENT_LIMITS, exportKnowledgeProject, importKnowledgeProject, loadAttachmentLimits, knowledgeFailure, publishKnowledgeAttachment, runKnowledgeAttachment, type KnowledgeAttachmentScope } from "@/server/modules/knowledge";
 import { KnowledgeAttachmentService } from "@/server/modules/knowledge/legacy-attachment-fixture";
 import { LegacyKnowledgeContentService } from "@/server/modules/knowledge/legacy-content-fixture";
 import { ownedFixtureDatabase } from "@/server/unmanaged-sqlite-fixture";
@@ -38,8 +38,9 @@ function fixture(limits: KnowledgeAttachmentLimits = { fileBytes: 10, projectByt
   const project = identity.createKnowledgeProject({ name: "Evidence" }, installation);
   const writer = scopedAgent(store, accounts, { id: "capacity-writer", projectId: project.id, permissions: ["knowledge:read", "knowledge:write", "attachments:read", "attachments:write", "knowledge:export"] }).actor;
   const directory = join(root, "attachments"), attachments = new KnowledgeAttachmentService(store, identity, directory, limits);
-  const api = new KnowledgeService(store, identity);
-  const task = new LegacyKnowledgeContentService(store, identity).createTask(project.id, { title: "Proof", description: "Proof" }, { idempotencyKey: "task" }, writer).value;
+  // Test-only historical seeding: the released task write and project archive (D3-3b retired the production one).
+  const seed = new LegacyKnowledgeContentService(store, identity);
+  const task = seed.createTask(project.id, { title: "Proof", description: "Proof" }, { idempotencyKey: "task" }, writer).value;
   const upload = (key: string, size: number) => attachments.upload(project.id, "task", task.id, { filename: `${key}.bin`, mediaType: "application/octet-stream", data: Buffer.alloc(size, 1), idempotencyKey: key }, writer);
   const entry = (key: string, size: number) => ({ filename: `${key}.bin`, size, sha256: sha(Buffer.alloc(size, 1)), mediaType: "application/octet-stream", idempotencyKey: key });
   /** The domain side of one D3-2c operation with a runner scope that records each declared commit point. */
@@ -49,7 +50,7 @@ function fixture(limits: KnowledgeAttachmentLimits = { fileBytes: 10, projectByt
   const domain = (request: KnowledgeAttachmentRequest) => runKnowledgeAttachment(store, directory, limits, request, scope);
   const operation = (name: KnowledgeAttachmentName, input: Record<string, unknown>) => domain(parseKnowledgeAttachment(name, input));
   const legacyIdempotency = () => { const database = ownedFixtureDatabase(store); try { return (database.prepare("SELECT count(*) total FROM knowledge_idempotency").get() as { total: number }).total; } finally { database.close(); } };
-  return { root, store, identity, installation, legacy: accounts.legacy, writer, project, task, directory, attachments, api, upload, entry, commits, domain, operation, legacyIdempotency };
+  return { root, store, identity, installation, legacy: accounts.legacy, writer, project, task, directory, attachments, seed, upload, entry, commits, domain, operation, legacyIdempotency };
 }
 
 describe("Knowledge logical capacity and evidence preflight", () => {
@@ -169,7 +170,7 @@ describe("Knowledge logical capacity and evidence preflight", () => {
     expect(f.attachments.policy(f.project.id, actor).used.files).toBe(1);
     expect(() => f.attachments.policy(g.id, actor)).toThrowError(expect.objectContaining({ code: "knowledge_forbidden" }));
     expect(() => f.attachments.checkBatch(f.project.id, "task", f.task.id, [f.entry("a", 1)], actor)).toThrowError(expect.objectContaining({ code: "knowledge_forbidden" }));
-    f.api.archiveProject(f.project.id, 1, { idempotencyKey: "archive" }, f.installation);
+    f.seed.archiveProject(f.project.id, 1, { idempotencyKey: "archive" }, f.installation);
     expect(f.attachments.policy(f.project.id, actor).used).toEqual({ bytes: 10, files: 1 });
     expect(() => f.attachments.checkBatch(f.project.id, "task", f.task.id, [f.entry("a", 1)], f.writer)).toThrowError(expect.objectContaining({ code: "knowledge_forbidden" }));
     f.legacy.revokeGrant(agentId, f.project.id);

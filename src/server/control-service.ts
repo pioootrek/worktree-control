@@ -9,7 +9,6 @@ import { randomBytes } from "node:crypto";
 import { DashboardQueryService } from "./modules/dashboard";
 import { EnvironmentService, HumanConfigurationService, redactProject, ScopedConfigurationService, type ScopedConfigurationSession } from "./modules/environments";
 import type { AuthenticatedPrincipal } from "./modules/identity";
-import { KnowledgeService, type KnowledgeWriteOptions } from "./modules/knowledge";
 import { leaseTokenHash, type OperationActor, ProjectLifecycle } from "./modules/lifecycle";
 import { AGENT_LEASE_DEFAULT_SECONDS, AGENT_LEASE_MAX_SECONDS, RuntimeService, ScopedRuntimeService, ScopedRuntimeError, RuntimeAccessDenied, type RuntimeAuthorizer, type ScopedClaimRequest, type ScopedSession } from "./modules/runtime";
 import { StatusService, type CompactProjectStatus, type CompactTestStatus, type CompactEnvelope } from "./modules/status";
@@ -116,7 +115,13 @@ export class ControlService {
     testCommands: ProjectTestCommandResolver = new ProjectTestCommandResolver(),
     private readonly tests?: TestJobManager,
     lifecycle?: ProjectLifecycle,
-    private readonly knowledge?: KnowledgeService,
+    /**
+     * The retired Knowledge application slot (D3-3b), kept so positional
+     * callers keep their argument order. Only `undefined` fits: the project
+     * lifecycle runs as `project.archive`, `project.restore`,
+     * `registration.attach` and `registration.move` on the operations runtime.
+     */
+    _retiredKnowledge?: undefined,
     private readonly remoteVerification?: RemoteVerificationController,
     runtimeAuthorizer?: RuntimeAuthorizer,
     private readonly godotWeb?: GodotWebService,
@@ -285,10 +290,6 @@ export class ControlService {
     return this.scopedRuntime;
   }
 
-  executeKnowledge(input: unknown, actor: AuthenticatedPrincipal) {
-    return this.requireKnowledge().execute(input, actor);
-  }
-
   remoteVerificationEnabled(): boolean { return !!this.remoteVerification; }
   submitRemoteVerification(input: unknown, actor: AuthenticatedPrincipal) { return this.requireRemoteVerification().submit(input, actor); }
   getRemoteVerification(requestId: string, actor: AuthenticatedPrincipal) { return this.requireRemoteVerification().status(requestId, actor); }
@@ -296,23 +297,6 @@ export class ControlService {
   private requireRemoteVerification(): RemoteVerificationController {
     if (!this.remoteVerification) throw new Error("Remote verification is not enabled.");
     return this.remoteVerification;
-  }
-
-  archiveKnowledgeProject(projectId: string, expectedRevision: number, options: KnowledgeWriteOptions, actor: AuthenticatedPrincipal) {
-    return this.requireKnowledge().archiveProject(projectId, expectedRevision, options, actor);
-  }
-
-  restoreKnowledgeProject(projectId: string, expectedRevision: number, options: KnowledgeWriteOptions, actor: AuthenticatedPrincipal) {
-    return this.requireKnowledge().restoreProject(projectId, expectedRevision, options, actor);
-  }
-
-  setKnowledgeProjectRuntimeLink(projectId: string, runtimeProjectId: string | null, expectedRevision: number, options: KnowledgeWriteOptions, actor: AuthenticatedPrincipal) {
-    return this.requireKnowledge().setRuntimeLink(projectId, runtimeProjectId, expectedRevision, options, actor);
-  }
-
-  private requireKnowledge(): KnowledgeService {
-    if (!this.knowledge) throw new Error("Serwis wiedzy nie jest dostępny.");
-    return this.knowledge;
   }
 
   async dashboard(): Promise<DashboardResponse> {

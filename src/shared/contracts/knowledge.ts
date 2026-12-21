@@ -179,7 +179,14 @@ export const knowledgeEvidenceSchema = z.strictObject({
   executedAt: z.string().datetime({ offset: true }), scope: z.string().trim().min(1).max(4096),
 });
 
-/** One validated application contract for HTTP, MCP and CLI. */
+/**
+ * The input contract of the Knowledge operation names that the operations
+ * schemas (`knowledge-content.ts`, `knowledge-attachment-operations.ts`)
+ * extend. D3-3b removed `archive_project`, `restore_project` and
+ * `link_runtime` with the legacy `/api/knowledge` envelope: `project.archive`,
+ * `project.restore`, `registration.attach` and `registration.move` replace
+ * them on the operations surface.
+ */
 export const knowledgeSchemas = {
   ...memorySchemas,
   project: z.strictObject({ ...project }),
@@ -199,9 +206,6 @@ export const knowledgeSchemas = {
   update_task: z.strictObject({ ...project, ...write, ...revision, taskId: id, title, description: body, priority: knowledgePriority, status: knowledgeStatus }),
   task_state: z.strictObject({ ...project, taskId: id }),
   update_task_state: z.strictObject({ ...project, ...write, ...revision, taskId: id, state: taskStateInputSchema, status: z.enum(["open", "in_progress", "blocked", "done"]).optional() }),
-  archive_project: z.strictObject({ ...project, ...write, ...revision }),
-  restore_project: z.strictObject({ ...project, ...write, ...revision }),
-  link_runtime: z.strictObject({ ...project, ...write, ...revision, runtimeProjectId: id.nullable() }),
   attachments: z.strictObject({ ...record, ...page }),
   attachment_policy: z.strictObject({ ...project }),
   check_attachment_batch: z.strictObject({ ...record, files: z.array(z.strictObject({
@@ -214,33 +218,6 @@ export const knowledgeSchemas = {
 };
 export type KnowledgeOperation = keyof typeof knowledgeSchemas;
 export type KnowledgeInput<K extends KnowledgeOperation> = z.infer<(typeof knowledgeSchemas)[K]>;
-export type KnowledgeRequest = { [K in KnowledgeOperation]: { operation: K; input: KnowledgeInput<K> } }[KnowledgeOperation];
 
-/**
- * The only operations the legacy `/api/knowledge` routes and the legacy
- * `/mcp` listener still serve: project archive, restore and runtime linking
- * until D3-3. The content operations, thread creation and the project reads
- * (D3-2b) and the attachment family (D3-2c) run on the operations surface;
- * every other name is refused before dispatch.
- */
-export const legacyKnowledgeSchemas = Object.freeze({
-  archive_project: knowledgeSchemas.archive_project,
-  restore_project: knowledgeSchemas.restore_project,
-  link_runtime: knowledgeSchemas.link_runtime,
-});
-export type LegacyKnowledgeOperation = keyof typeof legacyKnowledgeSchemas;
-export type LegacyKnowledgeRequest = Extract<KnowledgeRequest, { operation: LegacyKnowledgeOperation }>;
-
-/** Own keys only: an inherited name such as `constructor` or `__proto__` is not an operation. */
-export function isLegacyKnowledgeOperation(name: unknown): name is LegacyKnowledgeOperation {
-  return typeof name === "string" && Object.prototype.hasOwnProperty.call(legacyKnowledgeSchemas, name);
-}
 export interface KnowledgeFailure { code: string; error: string; currentRevision?: number;
   details?: { violations: import("./knowledge-attachments").KnowledgeLimitViolation[]; recovery: string } }
-
-/**
- * The serialized envelope limit of the legacy route, UTF-8 bytes: 64 KiB for
- * every name (D3-2c). The large attachment allowances belong to their
- * operations on the operations surface.
- */
-export const LEGACY_KNOWLEDGE_REQUEST_BYTES = 65_536;

@@ -71,7 +71,7 @@ import { ProjectLifecycle } from "../server/modules/lifecycle";
 import { AuthenticationService } from "../server/modules/authentication";
 import { authenticationAdminHandler } from "../server/authentication-admin";
 import { CONTROLLER_AUTHENTICATION_POLICY, createControllerAuthentication } from "../server/bootstrap/authentication";
-import { loadAttachmentLimits, KnowledgeService, KnowledgeError, knowledgeFailure } from "../server/modules/knowledge";
+import { loadAttachmentLimits, KnowledgeError, knowledgeFailure } from "../server/modules/knowledge";
 import { createMcpControllerServer } from "../server/mcp-http-server";
 import { GitCommandAdmission, SystemGitWorktreeReader } from "../server/git-worktrees";
 import { createControllerServer } from "../server/http-server";
@@ -154,7 +154,7 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
     // The Knowledge content operations and the thread write on the operations surface (D3-2b), routed
     // before the legacy parser and its pre-lock handoff check, lock-first with their own path options.
     // A write reports a failed standard output after its outcome with effect committed. The removed
-    // `knowledge project` and `knowledge projects` are refused here and never reach /api/knowledge.
+    // `knowledge project` and `knowledge projects` are refused here, before any request.
     const args = process.argv.slice(3);
     const output = isKnowledgeOperationsMutation(args) ? createThreadsCreateOutput() : createSessionDescribeOutput();
     sessionOutput = output;
@@ -421,8 +421,8 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
       exportDiscussions: (projectId, maxBytes) => store.exportUserDiscussions(projectId, maxBytes),
     });
   } catch (error) { userSchedules?.close(); await backups.close(); await providerAdministration.dispose(); await logs.close(); store.close(); controllerLock.release(); throw error; }
-  // The five attachment operations are served by the operations runtime (D3-2c), over the storage passed to it below.
-  const knowledge = new KnowledgeService(store, identity, undefined, undefined, events.publishKnowledge);
+  // Knowledge content (D3-2b), attachments (D3-2c) and the project lifecycle (D3-3b) are served by the operations
+  // runtime below; no legacy Knowledge application is composed.
   const gitAdmission = new GitCommandAdmission();
   const git = new SystemGitWorktreeReader(gitAdmission);
   let remoteVerification: ReturnType<typeof createRemoteVerificationRuntime>;
@@ -438,7 +438,7 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
   const commands = godotWebRuntime.commands;
   const godotWeb = godotWebRuntime.godotWeb;
   preview.service = godotWeb;
-  const service = new ControlService(store, git, processes, logs, commands, storage, undefined, undefined, tests, lifecycle, knowledge, remoteVerification?.controller, identity, godotWeb);
+  const service = new ControlService(store, git, processes, logs, commands, storage, undefined, undefined, tests, lifecycle, undefined, remoteVerification?.controller, identity, godotWeb);
   let browserAuthentication;
   let retention: OperationRetention | null = null;
   try {
@@ -446,7 +446,7 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
       if (!publicOrigin) throw new Error("Account authentication requires a canonical HTTPS --public-url.");
       await authentication.prepareAccountMode();
       browserAuthentication = await providerAdministration.prepareBrowserAuthentication({ origin: publicOrigin,
-        knowledge, runtimeMutations: service, verification: service, configuration: service });
+        runtimeMutations: service, verification: service, configuration: service });
     }
     await store.admission.run(() => authentication.assertStartupPolicy());
     // Once per opened store (a handoff reopen is a new owner lifetime), before any listener:

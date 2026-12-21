@@ -5,8 +5,9 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { SqliteStateStore } from "./sqlite-state-store";
 import { scopedAgent, tokenModeIdentity } from "./fixtures/token-mode-identity";
-import { attachmentLimits, KnowledgeService, runKnowledgeAttachment } from "@/server/modules/knowledge";
+import { attachmentLimits, runKnowledgeAttachment } from "@/server/modules/knowledge";
 import { KnowledgeAttachmentService } from "@/server/modules/knowledge/legacy-attachment-fixture";
+import { LegacyKnowledgeContentService } from "@/server/modules/knowledge/legacy-content-fixture";
 import { parseKnowledgeAttachment, type KnowledgeAttachmentName } from "@/shared/contracts/knowledge-attachment-operations";
 
 /**
@@ -41,8 +42,8 @@ describe("knowledge attachments", () => {
     const f = setup(), data = Buffer.from("evidence");
     const input = { filename: "proof.txt", mediaType: "text/plain", data, idempotencyKey: "upload" };
     const saved = f.service.upload(f.project.id, "task", "task-1", input, f.installation).value;
-    const api = new KnowledgeService(f.store, f.identity);
-    api.archiveProject(f.project.id, f.project.revision, { idempotencyKey: "archive" }, f.installation);
+    // Archived the way released builds did (test-only fixture; D3-3b retired the production archive path).
+    new LegacyKnowledgeContentService(f.store, f.identity).archiveProject(f.project.id, f.project.revision, { idempotencyKey: "archive" }, f.installation);
     expect(f.service.list(f.project.id, "task", "task-1", f.installation).items).toEqual([saved]);
     expect(f.service.download(f.project.id, saved.id, f.installation).data).toEqual(data);
     expect(() => f.service.upload(f.project.id, "task", "task-1", input, f.installation)).toThrowError(expect.objectContaining({ code: "knowledge_forbidden" }));
