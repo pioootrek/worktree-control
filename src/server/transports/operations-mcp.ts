@@ -1276,6 +1276,15 @@ export function createOperationsMcp(options: {
           ? { result: Object.freeze({ ok: false as const, error: failure("payload_too_large", "response_too_large") }), canonical }
           : { result: Object.freeze({ ok: true as const, serialized, canonical }), canonical };
       };
+      /**
+       * A mutation's or `project_wait`'s stage: the size proof keeps the DTO below the ceiling, and an oversized one is
+       * a failed stage, never an isError result. The release returns it as refused, written as a JSON-RPC -32000 error.
+       */
+      const stageWithinCeiling = async (value: object) => {
+        const staged = toolValue(value);
+        if (!staged.result.ok) throw new OperationError("payload_too_large", "response_too_large");
+        await stageTool(staged.result);
+      };
       if (target.kind === "mutation") {
         // Only a tool is a mutation. Buffered success: staged once outside admission, written by the final admitted
         // phase. Every refusal is a JSON-RPC error written synchronously inside the phase that established it. Called
@@ -1283,12 +1292,7 @@ export function createOperationsMcp(options: {
         const { input, key } = withoutIdempotencyArgument(first.arguments);
         const released = await runtime.runner.mutationRelease(target, minted.context, input, {
           ...releaseOptions, idempotencyKey: key as string | undefined,
-          async stage(value: object) {
-            const staged = toolValue(value);
-            // The size proof keeps the DTO below the ceiling; an oversized one is a failed stage, never an isError result.
-            if (!staged.result.ok) throw new OperationError("payload_too_large", "response_too_large");
-            await stageTool(staged.result);
-          },
+          stage: stageWithinCeiling,
           commit: commitStaged,
         });
         // The one delivery attempt failed: its outcome is unknown to the caller, and nothing more is written.
@@ -1316,11 +1320,12 @@ export function createOperationsMcp(options: {
         // `project_wait` (D3-3c): one bounded wait released as one answer. The fresh answer of the final phases is
         // staged once outside admission and written only by a last admitted phase that reproduces it. Every refusal
         // is a JSON-RPC -32000 error with the request's ID over HTTP 200, written directly inside the admitted phase
-        // that established it, as for a mutation: no staged refusal and no expected canonical text.
+        // that established it, as for a mutation: no staged refusal and no expected canonical text. An oversized
+        // answer is a failed stage, as for a mutation: returned as refused and written by `refuse`, never an isError result.
         const waitMs = extendForWait(waitAllowance(first.arguments));
         const released = await runtime.runner.waitRelease(target, minted.context, first.arguments, {
           ...releaseOptions, deadline: deadline + waitMs,
-          stage(value: object) { return stageAnswer(valueOf(value).deliver); },
+          stage: stageWithinCeiling,
           commit: commitStaged,
         });
         if (released.status === "commit_failed") abandonDelivery();

@@ -65,13 +65,13 @@ const grants: GrantRows = {
   },
 };
 
-const call = (name: string, args: object, id: number) => ({ jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: args } });
+const call = (name: string, args: object, id: string | number) => ({ jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: args } });
 const initialize = (id: number) => ({ jsonrpc: "2.0", id, method: "initialize",
   params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "project-wait-mcp", version: "1" } } });
 const ping = (id: number) => ({ jsonrpc: "2.0", id, method: "ping" });
 const cancelled = (requestId: number) => ({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId, reason: "test" } });
 /** A refusal as the adapter writes it after engagement: JSON-RPC -32000 over HTTP 200 for the request's ID. */
-const rpcError = (id: number, error: PublicOperationError) => ({ jsonrpc: "2.0", id, error: { code: -32000, message: error.reason, data: error } });
+const rpcError = (id: string | number, error: PublicOperationError) => ({ jsonrpc: "2.0", id, error: { code: -32000, message: error.reason, data: error } });
 const errors = Object.freeze({
   payloadChanged: answer("conflict", 409, "release_payload_changed", "none", null),
   hidden: answer("not_found", 404, "resource_not_found", "none", null),
@@ -81,6 +81,7 @@ const errors = Object.freeze({
   cancelled: answer("unavailable", 503, "request_cancelled", "retry", null),
   busy: answer("busy", 503, "too_many_waiters", "retry", null),
   unavailable: answer("unavailable", 503, "wait_unavailable", "retry", null),
+  tooLarge: answer("payload_too_large", 413, "response_too_large", "none", null),
 });
 
 // The wire payload is unknown JSON; each case checks the fields it relies on.
@@ -111,7 +112,8 @@ interface Hold {
 }
 interface Held { reach(value: Record<string, unknown>): void; readonly resumed: Promise<void>; resume(): void; signal?: AbortSignal }
 
-async function world() {
+/** `limits`: the adapter's own, such as a tighter `responseBytes`; the defaults otherwise. */
+async function world(limits?: Parameters<typeof createOperationsMcp>[0]["limits"]) {
   // Only the pool's sampling interval is simulated; request timers, body reads and wait timeouts stay real.
   vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
   const f = await knowledgeFixture("better-auth", { grants }); fixtures.push(f);
@@ -189,7 +191,7 @@ async function world() {
   } as unknown as Supported["runner"];
   const runtime: OperationsHttpRuntime = { ...composed, runner };
 
-  const adapter = createOperationsMcp({ runtime });
+  const adapter = createOperationsMcp({ runtime, ...(limits === undefined ? {} : { limits }) });
   const handles = new Map<string, Promise<void>>(), closes = new Map<string, Promise<void>>(), writes = new Map<string, number>();
   const pending = new Set<Promise<void>>();
   const server = createServer((request, response) => {
@@ -662,5 +664,48 @@ describe("project_wait slots on /mcp/operations (D3-3c)", () => {
     expect(w.opens.length).toBe(opens + 1);
     for (const one of parked) { await disconnect(one.sent); await one.sent.settled(); }
     expect(w.pool.diagnostics()).toMatchObject({ waiters: 0, projectWaiters: 0, samplerTimers: 0 });
+  });
+});
+
+describe("an oversized project_wait answer on /mcp/operations (D3-3c)", () => {
+  it("refuses a DTO past the response ceiling as a JSON-RPC -32000 error for its typed ID, never an isError result", async () => {
+    // Measured under the default ceiling: a change answer with a full first page, and the empty project's.
+    const measuring = await world();
+    await measuring.registerMany("project-a", MAX_PROJECT_REGISTRATIONS);
+    const measurer = await measuring.agent("agent-a");
+    const full = Buffer.byteLength(JSON.stringify(await measuring.observe(measurer)));
+    const small = Buffer.byteLength(JSON.stringify(await measuring.observe(measurer, "project-b")));
+    expect(full - small).toBeGreaterThan(256);
+    // A ceiling between them: the same answers of an identical world fall on either side of it.
+    const responseBytes = Math.floor((full + small) / 2);
+    const w = await world({ responseBytes });
+    await w.registerMany("project-a", MAX_PROJECT_REGISTRATIONS);
+    const who = await w.agent("agent-a");
+    // Positive control: an answer under the ceiling is still the tool's result.
+    const control = await w.observe(who, "project-b");
+    expect(Buffer.byteLength(JSON.stringify(control))).toBeLessThanOrEqual(responseBytes);
+
+    const opens = w.opens.length;
+    const id = "oversized-wait";
+    const sent = w.send(call("project_wait", { projectId: "project-a", cursor: "unobserved" }, id), who);
+    const reply = await sent.reply;
+    expect(reply.status).toBe(200);
+    expect(reply.body).toEqual(rpcError(id, errors.tooLarge));
+    // No isError result, and nothing of the refused answer: no cursor, epoch or status page.
+    expect(reply.body.result).toBeUndefined();
+    expect(reply.text).not.toContain("isError");
+    expect(reply.text).not.toContain('"cursor"');
+    expect(reply.text).not.toContain(w.pool.epoch);
+    expect(reply.text).not.toContain("registrations");
+    expect(reply.text).not.toContain("project-a-registration");
+    // The handler settles: one network write, the source opened once and given back, no slot left in the pool.
+    await sent.settled();
+    expect(w.writes(sent.label)).toBe(1);
+    expect(w.opens.length - opens).toBe(1);
+    expect(w.opens.at(-1)).toMatchObject({ projectId: "project-a", outcome: "open", returned: true });
+    expect(w.pool.diagnostics()).toMatchObject({ waiters: 0, projectWaiters: 0 });
+    // A wait under the ceiling still answers afterwards: the control's cursor times out unchanged.
+    expect(await w.briefly(who, control.cursor, "project-b")).toEqual({ projectId: "project-b", epoch: control.epoch, cursor: control.cursor,
+      retryAfterMs: 2_000, changed: false });
   });
 });
