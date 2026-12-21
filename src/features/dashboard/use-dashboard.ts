@@ -6,7 +6,7 @@ import { EMPTY_RESOURCES } from "@/features/runtime/defaults";
 
 import { parseResponse } from "@/features/control-client";
 import { beginTabCoordination, endTabCoordination, type TabCoordination } from "@/features/coordination/tab-coordination";
-import { describeSession, listAllProjects, ProjectReadError, type ProjectReadCredential, type SessionDescription } from "@/features/projects/project-reads-client";
+import { describeSession, listAllProjects, ProjectReadError, projectRegistrations, type ProjectReadCredential, type SessionDescription } from "@/features/projects/project-reads-client";
 import { endInstallationDraftSession } from "@/features/knowledge/installation-draft-session";
 import { useI18n } from "@/i18n/provider";
 import { readStoredValue, removeStoredValue, writeStoredValue } from "@/lib/browser-storage";
@@ -21,7 +21,7 @@ import type {
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { connectDashboardEvents } from "./dashboard-events";
 import { EMPTY_CAPACITY, EMPTY_MCP_STATUS, EMPTY_TEST_QUEUE } from "./defaults";
-import { aggregateMatchesSession, installationCredential, joinRegistry, OPEN_ACCESS } from "./installation-session";
+import { aggregateMatchesSession, expandTruncated, installationCredential, joinRegistry, OPEN_ACCESS } from "./installation-session";
 
 interface PendingRefresh {
   bootstrap: boolean;
@@ -97,8 +97,9 @@ const keepHiding = (current: RefreshFailure | null, next: RefreshFailure | null)
   current !== null && HIDING_FAILURES.has(current) && (next === null || !HIDING_FAILURES.has(next) || next === "notLoaded") ? current : next;
 
 /**
- * What the Knowledge view of one session receives: the session's own credential, the tab's coordination handle that
- * this session's bootstrap began (never a second one), its mode and the loss report bound to that session.
+ * What the Knowledge view and project management of one session receive: the session's own credential, the tab's
+ * coordination handle that this session's bootstrap began (never a second one), its mode and the loss report bound to
+ * that session.
  */
 export interface KnowledgeBinding {
   readonly credential: ProjectReadCredential;
@@ -136,6 +137,12 @@ export function useDashboard(sessionsActive = false) {
    */
   const [knowledgeTab, setKnowledgeTab] = useState<{ generation: number; coordination: TabCoordination } | null>(null);
   const [knowledgeChange, setKnowledgeChange] = useState({ version: 0, projectIds: [] as string[] });
+  /**
+   * The generation whose latest bootstrap listed the registry successfully, or null after the registry refused or
+   * answered untrustworthily. Project management is offered only while it names the session on screen, even when the
+   * list released no registration or the aggregate failed; a new session starts without it.
+   */
+  const [listedSession, setListedSession] = useState<number | null>(null);
   /** Grows each time the session's User backups credential is discarded; it keys that dialog so no typed value stays. */
   const [userBackupsSession, setUserBackupsSession] = useState(0);
   /**
@@ -236,14 +243,18 @@ export function useDashboard(sessionsActive = false) {
     };
     /**
      * The authenticated bootstrap: the session description first, then the
-     * registry and the aggregate together. Resolves null when a newer session
-     * replaced this one.
+     * registry and the aggregate together, then every registration of each
+     * project the list truncated, one project at a time with the same
+     * credential and binding (`expandTruncated`). Resolves null when a newer
+     * session replaced this one.
      *
      * The first credential refusal of either read rejects at once, without
      * waiting for the other, which the caller then aborts; any later result of
      * that other read is ignored, so its abort never replaces the refusal. Other
      * failures wait for both reads, so a refusal that arrives later outranks
      * them, and the registry's failure is reported before the aggregate's.
+     * An expansion that fails leaves its project incomplete, except a refused
+     * credential, which ends the session like a refused list.
      */
     const readBootstrap = async (session: SessionDescription | null, signal: AbortSignal) => {
       const credential = installationCredential(accessToken);
@@ -262,9 +273,16 @@ export function useDashboard(sessionsActive = false) {
       const [listed, aggregate] = await Promise.all([unlessRefused(listAllProjects(credential, signal, coordination)), unlessRefused(readAggregate(signal))]);
       if (generation.current !== activeGeneration) return null;
       if (!listed.ok) throw listed.cause;
+      setListedSession(activeGeneration);
       if (!aggregate.ok) throw aggregate.cause;
       if (!aggregateMatchesSession(described, aggregate.value)) throw new ProjectReadError(0, "mismatched_response");
-      return { items: listed.value, dashboard: aggregate.value };
+      // The list decides access: only projects it released are expanded, and the aggregate never fills a gap.
+      const items = await expandTruncated(listed.value, projectId => projectRegistrations(credential, projectId, { compact: true, signal, tab: coordination }), {
+        stopped: () => generation.current !== activeGeneration,
+        fatal: cause => isAbort(cause) || refusesCredential(cause),
+      });
+      if (items === null || generation.current !== activeGeneration) return null;
+      return { items, dashboard: aggregate.value };
     };
     const operation = (async () => {
       // A replaced session's loop stops: it never sends a newer session's requests with its own credential.
@@ -291,6 +309,7 @@ export function useDashboard(sessionsActive = false) {
               // Installation status (mode banner, MCP, queue) of this same session stays; project data and holder names go.
               if (isRegistryRefusal(cause)) {
                 projectsLoaded.current = false;
+                setListedSession(null);
                 setData(current => ({ ...current, projects: [], capacity: { ...current.capacity, holders: [] } }));
                 setIncompleteProjects([]);
                 setProjectsUnavailable(true);
@@ -622,6 +641,13 @@ export function useDashboard(sessionsActive = false) {
     if (!token || generation.current !== sessionGeneration) return;
     void latestReconcile.current(token, { bootstrap: true }, sessionGeneration);
   }, [sessionGeneration, token]);
+  /**
+   * Project management reports a change it made. The same bounded re-read of this session's bootstrap: a report of a
+   * replaced session, or one after sign-out, reads nothing, and a report during a refresh queues one more bootstrap
+   * after it.
+   */
+  const refreshProjects = knowledgeSessionLost;
+  const projectsListed = listedSession === sessionGeneration;
   // Stable for the session: a routine refresh, a stream event or a metrics poll changes no Knowledge prop.
   const knowledgeCredential = useMemo(() => (token ? installationCredential(token) : null), [token]);
   const knowledgeCoordination = knowledgeTab?.generation === sessionGeneration ? knowledgeTab.coordination : null;
@@ -719,5 +745,5 @@ export function useDashboard(sessionsActive = false) {
   }, [monitoredProjectIds, sessionsActive, locale, t, token]);
 
   return { mcpDiagnostics: mcpDiagnostics.credential === token ? mcpDiagnostics : { body: null, receivedAt: 0, loading: false, error: null }, refreshMcpDiagnostics: () => refreshDiagnostics.current?.(), data, observedAt, token, accessRequired, signIn, signOut, knowledge,
-    knowledgeChange, userBackupsSession, sessionGeneration, loading, projectsUnavailable, incompleteProjects, refreshFailure, error, notice, dismissNotice: () => setNotice(null), mutate, setError: reportError, runningCount };
+    knowledgeChange, userBackupsSession, sessionGeneration, projectsListed, refreshProjects, loading, projectsUnavailable, incompleteProjects, refreshFailure, error, notice, dismissNotice: () => setNotice(null), mutate, setError: reportError, runningCount };
 }
