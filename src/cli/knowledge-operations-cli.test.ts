@@ -1,5 +1,6 @@
 // test-tier: heavy (network listeners, SQLite stores)
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -7,11 +8,14 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import * as locks from "../server/controller-lock";
 import * as stores from "../server/sqlite-store";
 import { listenAdminSocket } from "../server/admin-socket";
+import { attachmentObjectPath } from "../server/attachment-objects";
 import { AuthenticationRequestBudget } from "../server/bootstrap/authentication-request-budget";
 import { initializeOperationRetention } from "../server/bootstrap/operation-retention";
 import { buildOperationsRuntime } from "../server/bootstrap/operations-runtime";
 import { resolveAppPaths } from "../server/paths";
+import { loadAttachmentLimits } from "../server/modules/knowledge";
 import { ownedFixtureDatabase } from "../server/unmanaged-sqlite-fixture";
+import type { KnowledgeAttachment } from "../shared/contracts/knowledge-attachments";
 import { runKnowledgeOperationCommand } from "./knowledge-operations";
 import { runKnowledgeCommand } from "./knowledge-management";
 import { answersKnowledgeRequest } from "./session-describe";
@@ -40,16 +44,32 @@ const options = (store: stores.SqliteStateStore, mode: string) => ({ store, acti
   logs: { controller: vi.fn() }, projectReads: { placement: { statusSummary: () => ({ phase: "stopped", worktreePath: null, startedAt: null }) }, git: { listTrees: async () => [], worktreeDirty: async () => false } }, requestBudget: new AuthenticationRequestBudget(16, 4), provider: null,
   eligibility: { controllerEligible: () => true, providerSessionEligible: () => false }, listeners: { unix: () => true, api: () => true, worker: () => true, mcp: () => true } });
 
+/** The installation's Knowledge attachment storage, as the controller composes it: its object directory and installed policy. */
+const storage = (f: Fixture) => ({ objectDirectory: f.paths.knowledgeAttachmentDirectory, limits: loadAttachmentLimits(f.paths.dataDirectory) });
+
 /** A controller owning the lock, with its real admin socket over a retained composition. */
-async function controller(f: Fixture) {
+async function controller(f: Fixture) { return (await ownedController(f)).store; }
+
+/**
+ * As {@link controller}, with the installation's attachment storage; `stop`
+ * closes the socket, drains the store and releases the lock, as a controller
+ * shutdown does, so the next one can own the same database.
+ */
+async function ownedController(f: Fixture) {
+  const once = (close: () => unknown) => {
+    let done = false;
+    const run = async () => { if (!done) { done = true; await close(); } };
+    cleanup.push(run);
+    return run;
+  };
   const lock = locks.acquireControllerLock(f.paths.controllerLockPath);
-  cleanup.push(() => lock.release());
+  const releaseLock = once(() => lock.release());
   const store = new RealStore(f.paths.databasePath);
-  cleanup.push(() => store.closeAfterDrain());
+  const closeStore = once(() => store.closeAfterDrain());
   const retention = await initializeOperationRetention({ store, now: Date.now, logs: { controller: vi.fn() } });
-  const server = await listenAdminSocket(f.paths.adminSocketPath, vi.fn(), buildOperationsRuntime({ ...options(store, "token"), retention }));
-  cleanup.push(() => server.close());
-  return store;
+  const server = await listenAdminSocket(f.paths.adminSocketPath, vi.fn(), buildOperationsRuntime({ ...options(store, "token"), retention, attachments: storage(f) }));
+  const closeServer = once(() => server.close());
+  return { store, async stop() { await closeServer(); await closeStore(); await releaseLock(); } };
 }
 
 /** Holds the lock with a fake socket that answers every request with `answer` (or destroys it). */
@@ -93,6 +113,15 @@ async function refusalOf(f: Fixture, args: string[]): Promise<unknown> {
   return thrown ?? written[0];
 }
 const unknown = { category: "outcome_unknown", status: 409, reason: "admin_outcome_unknown", retry: "inspect_first", effect: "unknown" };
+const sha = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
+/** A text file's upload input on `target`, without a key: the key is the command's flag, never a field. */
+function textFile(target: Record<string, unknown>, filename: string, text: string) {
+  const bytes = Buffer.from(text);
+  return { bytes, sha256: sha(bytes), input: { ...target, filename, mediaType: "text/plain", dataBase64: bytes.toString("base64") } };
+}
+/** The bytes of a published object in the installation's content-addressed directory. */
+const objectBytes = (f: Fixture, file: { sha256: string; bytes: Buffer }) =>
+  readFileSync(attachmentObjectPath(f.paths.knowledgeAttachmentDirectory, { sha256: file.sha256, size: file.bytes.length }));
 
 describe("knowledge <name> offline under the controller lock (D3-2b)", () => {
   it.each(["open", "token", "better-auth"])("%s: an unkeyed write runs as the local operator; a keyed one is refused before any effect; reads release the same DTO", async mode => {
@@ -245,11 +274,107 @@ describe("knowledge <name> through the private socket (D3-2b)", () => {
   });
 });
 
+describe("knowledge <attachment name> offline under the controller lock (D3-2c)", () => {
+  it("an unkeyed upload runs as the local operator and publishes its object; a key, on the flag or in a manifest entry, is refused before any effect", async () => {
+    const f = fixture();
+    const last = () => JSON.parse(f.lines.pop()!) as Record<string, unknown>;
+    await f.run(createTask("Evidence"));
+    const target = { projectId: "project-a", recordKind: "task", recordId: (last().value as { id: string }).id };
+    const evidence = textFile(target, "evidence.txt", "offline evidence");
+    const upload = { ...evidence.input, sha256: evidence.sha256 };
+    const keyed = { filename: "evidence.txt", size: evidence.bytes.length, sha256: evidence.sha256, mediaType: "text/plain", idempotencyKey: "file-1" };
+    // No retention offline: the runner refuses the upload's key, and the check a manifest's retry key, before any effect.
+    expect(await refusalOf(f, ["create_attachment", "--json", JSON.stringify(upload), "--idempotency-key", "file-1"]))
+      .toEqual({ category: "unavailable", status: 503, reason: "idempotency_unavailable", retry: "none", effect: "not_started" });
+    expect(await refusalOf(f, ["check_attachment_batch", "--json", JSON.stringify({ ...target, files: [keyed] })]))
+      .toMatchObject({ category: "unavailable", reason: "idempotency_unavailable", effect: null });
+    // A key inside the input, and a declared hash the bytes do not have, are the operation's own refusals.
+    expect(await refusalOf(f, ["create_attachment", "--json", JSON.stringify({ ...upload, idempotencyKey: "file-1" })]))
+      .toMatchObject({ category: "invalid_request", status: 400 });
+    expect(await refusalOf(f, ["create_attachment", "--json", JSON.stringify({ ...upload, sha256: "0".repeat(64) })]))
+      .toMatchObject({ category: "invalid_request", status: 400 });
+    expect(existsSync(f.paths.knowledgeAttachmentDirectory)).toBe(false);
+    expect(f.lines).toEqual([]);
+
+    await f.run(["create_attachment", "--json", JSON.stringify(upload)]);
+    const saved = last() as { value: KnowledgeAttachment };
+    expect(saved.value).toMatchObject({ ...target, filename: "evidence.txt", mediaType: "text/plain", size: evidence.bytes.length, sha256: evidence.sha256, createdBy: "operator" });
+    // The offline answer is exactly what the socket decoder accepts for this request.
+    expect(answersKnowledgeRequest("create_attachment", upload, saved)).toBe(true);
+    const object = objectBytes(f, evidence);
+    expect(object).toEqual(evidence.bytes); expect(sha(object)).toBe(evidence.sha256);
+    // The reads release the same record offline; an unkeyed manifest counts every file as incoming.
+    await f.run(["attachment", "--json", JSON.stringify({ projectId: "project-a", attachmentId: saved.value.id })]);
+    expect(last()).toEqual({ attachment: saved.value, disposition: "attachment", dataBase64: evidence.bytes.toString("base64") });
+    await f.run(["attachments", "--json", JSON.stringify(target)]);
+    expect(last()).toEqual({ items: [saved.value], nextOffset: null });
+    await f.run(["attachment_policy", "--json", JSON.stringify({ projectId: "project-a" })]);
+    expect(last()).toMatchObject({ projectId: "project-a", used: { bytes: evidence.bytes.length, files: 1 } });
+    const unkeyed = { filename: "evidence.txt", size: evidence.bytes.length, sha256: evidence.sha256 };
+    await f.run(["check_attachment_batch", "--json", JSON.stringify({ ...target, files: [unkeyed] })]);
+    expect(last()).toMatchObject({ accepted: true, replayedFiles: [], incoming: { bytes: evidence.bytes.length, files: 1 }, violations: [] });
+    expect(f.errors).toEqual([]); expect(f.lines).toEqual([]);
+    expect(existsSync(f.paths.controllerLockPath)).toBe(false);
+  });
+});
+
+describe("knowledge <attachment name> through the private socket (D3-2c)", () => {
+  it("a keyed upload replays across a controller restart, a manifest's keyed retry is confirmed, and nothing runs offline", async () => {
+    const f = fixture();
+    const last = () => JSON.parse(f.lines.pop()!) as Record<string, unknown>;
+    const open = vi.spyOn(RealStore, "open");
+    let running = await ownedController(f);
+    await f.run([...createTask("Evidence"), "--idempotency-key", "task"]);
+    const target = { projectId: "project-a", recordKind: "task", recordId: (last().value as { id: string }).id };
+    const proof = textFile(target, "proof.txt", "socket evidence"), next = textFile(target, "next.txt", "not uploaded yet");
+    const upload = (input: object, key: string) => ["create_attachment", "--json", JSON.stringify(input), "--idempotency-key", key];
+    await f.run(upload(proof.input, "file-1"));
+    const saved = last() as { value: KnowledgeAttachment };
+    expect(saved.value).toMatchObject({ ...target, filename: "proof.txt", mediaType: "text/plain", size: proof.bytes.length, sha256: proof.sha256, createdBy: "operator" });
+    await f.run(upload(proof.input, "file-1"));
+    expect(last()).toEqual(saved);
+    // The same key for another file conflicts before any effect; inside the input a key is the parse's refusal.
+    await expect(f.run(upload({ ...proof.input, filename: "other.txt" }, "file-1")))
+      .rejects.toMatchObject({ error: { category: "conflict", status: 409, reason: "idempotency_conflict", effect: "not_started" } });
+    await expect(f.run(["create_attachment", "--json", JSON.stringify({ ...proof.input, idempotencyKey: "file-2" })]))
+      .rejects.toMatchObject({ error: { category: "invalid_request", status: 400 } });
+    // The manifest's retry key stays in its entry: the retained upload is confirmed, the other file is incoming.
+    const retry = { filename: "proof.txt", size: proof.bytes.length, sha256: proof.sha256, mediaType: "text/plain", idempotencyKey: "file-1" };
+    const batch = ["check_attachment_batch", "--json", JSON.stringify({ ...target, files: [retry, { filename: "next.txt", size: next.bytes.length, sha256: next.sha256 }] })];
+    await f.run(batch);
+    const checked = last();
+    expect(checked).toMatchObject({ accepted: true, replayedFiles: ["proof.txt"], incoming: { bytes: next.bytes.length, files: 1 }, violations: [],
+      policy: { used: { bytes: proof.bytes.length, files: 1 } }, reservesCapacity: false, atomicUpload: false });
+    // A retry key whose retained upload is another file is the check's conflict, a read.
+    await expect(f.run(["check_attachment_batch", "--json", JSON.stringify({ ...target, files: [{ ...retry, sha256: next.sha256 }] })]))
+      .rejects.toMatchObject({ error: { category: "conflict", reason: "idempotency_conflict", effect: null } });
+
+    // A new controller over the same database: the retained upload and the confirmed retry answer the same.
+    await running.stop();
+    running = await ownedController(f);
+    await f.run(upload(proof.input, "file-1"));
+    expect(last()).toEqual(saved);
+    await f.run(batch);
+    expect(last()).toEqual(checked);
+    await f.run(["attachment", "--json", JSON.stringify({ projectId: "project-a", attachmentId: saved.value.id })]);
+    const downloaded = last() as { attachment: unknown; dataBase64: string };
+    expect(downloaded.attachment).toEqual(saved.value);
+    expect(Buffer.from(downloaded.dataBase64, "base64")).toEqual(proof.bytes);
+    expect(sha(objectBytes(f, proof))).toBe(proof.sha256);
+    await f.run(["attachments", "--json", JSON.stringify(target)]);
+    expect(last()).toEqual({ items: [saved.value], nextOffset: null });
+    expect(open).not.toHaveBeenCalled(); expect(f.errors).toEqual([]); expect(f.lines).toEqual([]);
+    const store = running.store;
+    expect(await store.admission.run(() => ownedFixtureDatabase(store).prepare("SELECT filename, sha256, created_by FROM knowledge_attachments").all()))
+      .toEqual([{ filename: "proof.txt", sha256: proof.sha256, created_by: "operator" }]);
+  });
+});
+
 describe("removed and legacy Knowledge commands (D3-2b)", () => {
   it("never reach /api/knowledge for a moved or removed name", async () => {
     const f = fixture();
     const fetch = vi.spyOn(globalThis, "fetch");
-    for (const name of ["project", "projects", "create_task", "search", "create_thread"]) {
+    for (const name of ["project", "projects", "create_task", "search", "create_thread", "attachment_policy", "create_attachment"]) {
       await expect(runKnowledgeCommand([name, "--json", "{}"], f.paths), name).rejects.toThrow(/was removed|operations surface/);
     }
     await expect(f.run(["projects"])).rejects.toThrow("knowledge projects was removed. Use: projects list");
