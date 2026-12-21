@@ -51,7 +51,8 @@ const committed = { status: "committed" };
 const notStarted = (category: string, status: number, reason: string, retry = "none") => answer(category, status, reason, retry, "not_started");
 const afterCommit = (category: string, status: number, reason: string) => answer(category, status, reason, "none", "committed");
 const refused = (value: PublicOperationError) => [{ kind: "refuse", value, admitted: 1 }];
-const released = (value: unknown) => [{ kind: "commit", value: { value }, admitted: 1 }];
+/** `mutationRelease` hands `commit` the projected public DTO itself, as the transports deliver it. */
+const released = (value: unknown) => [{ kind: "commit", value, admitted: 1 }];
 const MASKED = notStarted("not_found", 404, "resource_not_found");
 const DENIED = notStarted("forbidden", 403, "permission_denied");
 const CHANGED = notStarted("conflict", 409, "resource_changed");
