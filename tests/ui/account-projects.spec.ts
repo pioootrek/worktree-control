@@ -537,9 +537,15 @@ test("Manage projects: long names fit the dialog at 320 and 390 px in English an
       await page.setViewportSize(viewport);
       await expect(confirm).toBeVisible();
       await expect(page.getByRole("dialog").getByRole("heading", { level: 3 })).toContainText("registration-with-a-long-identifier-for-the-dialog-layout");
-      // Nothing in the dialog overflows sideways: long names and IDs wrap.
+      // Nothing in the dialog overflows sideways: long names and IDs wrap. Each offender is named, so a failure shows which element and by how much.
       expect(await page.getByRole("dialog").evaluate(root => [root, ...root.querySelectorAll("*")]
-        .filter(element => element.scrollWidth > element.clientWidth + 1 && getComputedStyle(element).overflowX !== "visible").length)).toBe(0);
+        .filter(element => element.scrollWidth > element.clientWidth + 1 && getComputedStyle(element).overflowX !== "visible")
+        .map(element => {
+          const slot = element.getAttribute("data-slot");
+          const text = (element.textContent ?? "").replace(/\s+/g, " ").trim().slice(0, 60);
+          const tag = `<${element.tagName.toLowerCase()}${slot ? ` data-slot="${slot}"` : ""} class="${element.getAttribute("class") ?? ""}">`;
+          return `${tag} overflow-x ${getComputedStyle(element).overflowX}, scrollWidth ${element.scrollWidth} > clientWidth ${element.clientWidth}: "${text}"`;
+        }), `${locale} at ${viewport.width} px`).toEqual([]);
       expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(0);
       await confirm.scrollIntoViewIfNeeded();
       await expect(confirm).toBeInViewport();
