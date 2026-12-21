@@ -9,6 +9,7 @@ import { createOperationsMcp, OPERATIONS_MCP_TOOLS } from "@/server/transports/o
 import { execFile, execFileSync, spawn } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
 import { IdentityService } from "@/server/modules/identity";
+import { DEFAULT_ATTACHMENT_LIMITS } from "@/server/modules/knowledge";
 import type { RemoteVerificationController } from "@/server/modules/remote-verification";
 import { createRemoteVerificationServer } from "@/server/transports/remote-verification-http";
 import { createRemoteVerificationRuntime } from "@/cli/remote-verification-runtime";
@@ -116,7 +117,7 @@ async function upgradedFormerOwner(databasePath: string): Promise<{ secret: stri
 }
 
 async function fixture(mode = "open", limits?: Parameters<typeof createOperationsHttp>[0]["limits"], fault?: "omit_guard" | "early_release" | "unmounted", cookieMount = false, storedSession = false,
-  setup: { formerOwner?: boolean } = {}) {
+  setup: { formerOwner?: boolean; attachments?: boolean } = {}) {
   const root = mkdtempSync(join(tmpdir(), "operations-http-"));
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
   const databasePath = resolveAppPaths(join(root, "data")).databasePath;
@@ -178,7 +179,9 @@ async function fixture(mode = "open", limits?: Parameters<typeof createOperation
   }
   const logs = { controller: vi.fn() };
   const built = buildOperationsRuntime({ store, activeMode: mode, now: () => Date.now() + clock.offset, logs,
-    eligibility, projectReads: { placement: { statusSummary: () => ({ phase: "stopped", worktreePath: null, startedAt: null }) }, git: { listTrees: async () => [], worktreeDirty: async () => false } }, requestBudget: new AuthenticationRequestBudget(16, 4), provider: mode === "better-auth" ? provider : null, listeners: { mcp: () => state.mcpOpen, worker: () => state.workerOpen, api: () => apiOpen, unix: () => unixOpen } });
+    eligibility, projectReads: { placement: { statusSummary: () => ({ phase: "stopped", worktreePath: null, startedAt: null }) }, git: { listTrees: async () => [], worktreeDirty: async () => false } }, requestBudget: new AuthenticationRequestBudget(16, 4), provider: mode === "better-auth" ? provider : null, listeners: { mcp: () => state.mcpOpen, worker: () => state.workerOpen, api: () => apiOpen, unix: () => unixOpen },
+    // A synthetic attachment store in the fixture's own temporary root, only for the cases that list attachments.
+    ...(setup.attachments ? { attachments: { objectDirectory: join(root, "objects"), limits: DEFAULT_ATTACHMENT_LIMITS } } : {}) });
   const hooks: { beforeMint?: (signal: AbortSignal | undefined) => void; afterMint?: () => void | Promise<void>; legacy?: (body: unknown) => unknown } = {};
   const runtime = { ...built, mint: async (...args: Parameters<Extract<typeof built, { supported: true }>["mint"]>) => {
     hooks.beforeMint?.(args[3].signal);
@@ -3522,6 +3525,78 @@ describe("knowledge.create_thread over the mounted cookie POST (D2b-2)", () => {
     const reply = await f.send("unix", { path: createThreadRoute, body: threadInput, headers: { "Content-Type": "application/json", Cookie: cookieHeaders.Cookie } }).reply;
     expect(reply.status).toBe(401); expect(reply.body).toEqual(refusal("provider_cookie_not_supported"));
     expect(await threads()).toEqual([]);
+  });
+});
+
+const attachmentsRoute = "/api/operations/knowledge.attachments";
+const attachmentListing = JSON.stringify({ projectId: "project-a", recordKind: "task", recordId: "t1" });
+/**
+ * D3-2c (49915d0c): a browser cookie on a large API operation. The adapter
+ * resolves the cookie once, before the large slot; the runtime's
+ * credential-only check verifies that resolution against the stored provider
+ * rows; the ordinary mint after the body stages the same resolution afresh
+ * and verifies it again. The fixture's stored session, a reader grant on
+ * project-a and a synthetic attachment store give the listing a real answer.
+ * The session is invalidated through `hooks.beforeMint`, after the check and
+ * the slot and before the mint, with no timing. Bearer and MCP credentials
+ * before a slot are `knowledge-attachment-slots.test.ts`.
+ */
+describe("browser cookie on a large API operation (D3-2c)", () => {
+  const reader = async () => {
+    const f = await fixture("better-auth", undefined, undefined, true, true, { attachments: true });
+    const runtime = f.runtime;
+    if (!runtime.supported) throw new Error("supported fixture required");
+    await f.store.admission.run(() => f.db.prepare("INSERT INTO account_grants(account_id,role,scope_kind,project_id,granted_at) VALUES('human','reader','project','project-a',?)").run(iso(NOW)));
+    // Spies that call through: the check, the mint and the runner's read release, which alone releases content.
+    const check = vi.spyOn(runtime, "largeRequestCredentials"), mint = vi.spyOn(runtime, "mint"), read = vi.spyOn(runtime.runner, "readRelease");
+    return { f, check, mint, read };
+  };
+  const list = (f: Fixture, slow = false) => f.send("api", { path: attachmentsRoute, headers: cookieHeaders, ...(slow ? { slow } : { body: attachmentListing }) }).reply;
+  const deleteSession = (f: Fixture) => f.db.prepare("DELETE FROM authentication_ba_session WHERE id=?").run(f.session.sessionId).changes;
+
+  it("checks a valid cookie before the slot and mints it afresh after the body; an ordinary read is unchanged", async () => {
+    const { f, check, mint, read } = await reader();
+    const reply = await list(f);
+    // Positive control: the configured store answers the listing under the fresh mint.
+    expect(reply.status).toBe(200); expect(reply.body).toEqual({ items: [], nextOffset: null });
+    expect(f.provider.resolveRequest).toHaveBeenCalledOnce();
+    expect(check).toHaveBeenCalledOnce();
+    expect(check).toHaveBeenCalledWith("api", expect.objectContaining({ bearers: [], browserHeaders: true }), f.session);
+    expect(check.mock.results[0]).toEqual({ type: "return", value: { ok: true } });
+    expect(mint).toHaveBeenCalledOnce(); expect(mint.mock.calls[0][0]).toBe("api"); expect(mint.mock.calls[0][2]).toBe(f.session);
+    expect(await mint.mock.results[0].value).toMatchObject({ ok: true });
+    expect(f.provider.resolveRequest.mock.invocationCallOrder[0]).toBeLessThan(check.mock.invocationCallOrder[0]);
+    expect(check.mock.invocationCallOrder[0]).toBeLessThan(mint.mock.invocationCallOrder[0]);
+    expect(read).toHaveBeenCalledOnce(); expect(read.mock.calls[0][0].id).toBe("knowledge.attachments");
+    // An ordinary cookie read: no check, one resolution and one mint, as before D3-2c.
+    const ordinary = await f.send("api", { headers: cookieHeaders }).reply;
+    expect(ordinary.status).toBe(200); expect(ordinary.body.actor).toMatchObject({ kind: "human", accountId: "human" });
+    expect(check).toHaveBeenCalledOnce(); expect(f.provider.resolveRequest).toHaveBeenCalledTimes(2); expect(mint).toHaveBeenCalledTimes(2);
+  });
+
+  it("refuses a session invalidated after the check and slot at the ordinary mint, releasing no content", async () => {
+    const { f, check, mint, read } = await reader();
+    let deleted: unknown;
+    f.hooks.beforeMint = () => { f.hooks.beforeMint = undefined; deleted = f.store.admission.tryRun(() => deleteSession(f)); };
+    const reply = await list(f);
+    expect(deleted).toEqual({ ran: true, value: 1 });
+    expect(reply.status).toBe(401); expect(reply.body).toEqual(refusal("invalid_credential"));
+    expect(check).toHaveBeenCalledOnce(); expect(check.mock.results[0]).toEqual({ type: "return", value: { ok: true } });
+    expect(mint).toHaveBeenCalledOnce(); expect(check.mock.invocationCallOrder[0]).toBeLessThan(mint.mock.invocationCallOrder[0]);
+    expect(await mint.mock.results[0].value).toMatchObject({ ok: false, error: { reason: "invalid_credential" } });
+    expect(f.provider.resolveRequest).toHaveBeenCalledOnce(); expect(read).not.toHaveBeenCalled();
+  });
+
+  it("refuses an already invalid session at the check, before the body and the mint", async () => {
+    const { f, check, mint, read } = await reader();
+    expect(await f.store.admission.run(() => deleteSession(f))).toBe(1);
+    let bodyReads = 0;
+    f.controller.server.prependListener("request", req => req.on("newListener", event => { if (event === "data") bodyReads++; }));
+    const reply = await list(f, true);
+    expect(reply.status).toBe(401); expect(reply.body).toEqual(refusal("invalid_credential"));
+    expect(check).toHaveBeenCalledOnce(); expect(check.mock.results[0].value).toMatchObject({ ok: false, error: { reason: "invalid_credential" } });
+    expect(f.provider.resolveRequest).toHaveBeenCalledOnce();
+    expect(bodyReads).toBe(0); expect(mint).not.toHaveBeenCalled(); expect(read).not.toHaveBeenCalled();
   });
 });
 
