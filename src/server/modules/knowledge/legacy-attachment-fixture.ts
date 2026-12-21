@@ -11,6 +11,21 @@ import { attachmentLimits, DEFAULT_ATTACHMENT_LIMITS, attachmentViolations, asse
 
 export interface AttachmentLimits { fileBytes: number; projectBytes: number; projectFiles?: number }
 
+/**
+ * Test-only: the attachment service the released builds ran behind the legacy
+ * `/api/knowledge` routes and `/mcp` tools before D3-2c, for suites that seed
+ * or compare historical attachment records the way those builds wrote them.
+ * Uploads keep the legacy semantics unchanged: the caller's
+ * `attachments:write` through `authorizeKnowledge`, a `knowledge_idempotency`
+ * record under `attachment.create` with the legacy request hash, the
+ * metadata transaction's admission callback, and the content-addressed
+ * object. Reads check `attachments:read` and return the legacy DTOs.
+ *
+ * Production runs the five operations through `runKnowledgeAttachment`
+ * (`./attachment-content`) on the operations path; no production code
+ * imports this file, and the module index does not export it. Suites import
+ * it by path, as `./legacy-content-fixture`.
+ */
 export class KnowledgeAttachmentService {
   private readonly limits: KnowledgeAttachmentLimits;
   constructor(private readonly store: KnowledgeStore, private readonly identity: Pick<IdentityService, "authorizeKnowledge">,

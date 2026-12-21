@@ -14,7 +14,7 @@ import type { KnowledgeAttachment, KnowledgeAttachmentLimits, KnowledgeAttachmen
 import type { AuthenticatedPrincipal } from "@/server/modules/identity";
 import { runKnowledgeAttachment, type KnowledgeAttachmentScope } from "./attachment-content";
 import { publishKnowledgeAttachment } from "./durable-attachments";
-import { KnowledgeAttachmentService } from "./attachment-service";
+import { KnowledgeAttachmentService } from "./legacy-attachment-fixture";
 import type { KnowledgeOperationsMutationContext, KnowledgeTask, KnowledgeThread } from "./contracts";
 import { KnowledgeError } from "./knowledge-error";
 

@@ -5,7 +5,19 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { SqliteStateStore } from "./sqlite-state-store";
 import { scopedAgent, tokenModeIdentity } from "./fixtures/token-mode-identity";
-import { KnowledgeAttachmentService, KnowledgeService } from "@/server/modules/knowledge";
+import { attachmentLimits, KnowledgeService, runKnowledgeAttachment } from "@/server/modules/knowledge";
+import { KnowledgeAttachmentService } from "@/server/modules/knowledge/legacy-attachment-fixture";
+import { parseKnowledgeAttachment, type KnowledgeAttachmentName } from "@/shared/contracts/knowledge-attachment-operations";
+
+/**
+ * Attachments over the real SQLite store and object directory. Uploads,
+ * reads and the durability cases use the legacy attachment service
+ * (`legacy-attachment-fixture`), which writes the records, objects and
+ * `knowledge_idempotency` rows the released builds wrote. The operations
+ * contract case runs the D3-2c operation's own parse and
+ * `runKnowledgeAttachment`; the runner's authorization, retention and
+ * replay are covered by the `modules/operations` attachment suites.
+ */
 
 const cleanups: Array<() => void> = []; afterEach(() => cleanups.splice(0).reverse().forEach(fn => fn()));
 function setup() {
@@ -29,7 +41,7 @@ describe("knowledge attachments", () => {
     const f = setup(), data = Buffer.from("evidence");
     const input = { filename: "proof.txt", mediaType: "text/plain", data, idempotencyKey: "upload" };
     const saved = f.service.upload(f.project.id, "task", "task-1", input, f.installation).value;
-    const api = new KnowledgeService(f.store, f.identity, undefined, undefined, undefined, f.service);
+    const api = new KnowledgeService(f.store, f.identity);
     api.archiveProject(f.project.id, f.project.revision, { idempotencyKey: "archive" }, f.installation);
     expect(f.service.list(f.project.id, "task", "task-1", f.installation).items).toEqual([saved]);
     expect(f.service.download(f.project.id, saved.id, f.installation).data).toEqual(data);
@@ -51,10 +63,17 @@ describe("knowledge attachments", () => {
     expect(()=>f.service.upload(f.project.id,"task","task-1",{...input,filename:"large",data:Buffer.alloc(13),idempotencyKey:"c"},f.installation)).toThrowError(expect.objectContaining({code:"limit_exceeded"}));
     expect(()=>f.service.upload(f.project.id,"task","missing",{...input,filename:"proof",idempotencyKey:"d"},f.installation)).toThrowError(expect.objectContaining({code:"not_found"}));
   });
-  it("exposes files through the shared transport contract", () => {
-    const f=setup(); const api=new KnowledgeService(f.store,f.identity,undefined,undefined,undefined,f.service);
-    const saved=api.execute({operation:"create_attachment",input:{projectId:f.project.id,recordKind:"task",recordId:"task-1",filename:"proof.txt",mediaType:"text/plain",dataBase64:"ZXZpZGVuY2U=",idempotencyKey:"api-upload"}},f.installation) as {value:{id:string}};
-    expect(api.execute({operation:"attachment",input:{projectId:f.project.id,attachmentId:saved.value.id}},f.installation)).toMatchObject({dataBase64:"ZXZpZGVuY2U=",disposition:"attachment"});
+  it("exposes files through the operations contract", () => {
+    const f=setup(); const writes: object[] = [];
+    // The domain side of the D3-2c operations: their own parse and `runKnowledgeAttachment` with a runner scope.
+    const run=(name: KnowledgeAttachmentName, input: Record<string, unknown>)=>runKnowledgeAttachment(f.store,f.attachmentDirectory,attachmentLimits({fileBytes:12,projectBytes:20}),parseKnowledgeAttachment(name,input),{
+      now:"2026-09-14T00:00:00.000Z", id:()=>"operation-1", actor:{principalId:f.installation.principalId,authenticationMethod:"installation_token"},
+      commit:candidate=>{writes.push(candidate);}, recheck:()=>undefined, retry:()=>null });
+    const saved=run("create_attachment",{projectId:f.project.id,recordKind:"task",recordId:"task-1",filename:"proof.txt",mediaType:"text/plain",dataBase64:"ZXZpZGVuY2U="}) as {value:{id:string}};
+    expect(saved).toEqual({value:expect.objectContaining({id:"operation-1",size:8,createdBy:f.installation.principalId})});
+    expect(writes).toEqual([saved]);
+    expect(run("attachment",{projectId:f.project.id,attachmentId:saved.value.id})).toMatchObject({dataBase64:"ZXZpZGVuY2U=",disposition:"attachment"});
+    expect(run("attachments",{projectId:f.project.id,recordKind:"task",recordId:"task-1"})).toEqual({items:[expect.objectContaining({id:"operation-1"})],nextOffset:null});
   });
   it("rejects a symlinked content shard",()=>{
     const f=setup(), data=Buffer.from("evidence"), hash=createHash("sha256").update(data).digest("hex"); const root=f.attachmentDirectory;

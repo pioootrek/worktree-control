@@ -6,7 +6,8 @@ import { OwnedSqliteDatabase, SqliteStateStore } from "../index";
 import { acquireControllerLock } from "../../../controller-lock";
 import { AuthenticationService } from "../../../modules/authentication";
 import { IdentityService } from "../../../modules/identity";
-import { KnowledgeAttachmentService, calculateHubImportPlanHash, executeLocalHubImport, exportKnowledgeProject, importKnowledgeProject, type HubImportPlan, type KnowledgeTask } from "../../../modules/knowledge";
+import { calculateHubImportPlanHash, executeLocalHubImport, exportKnowledgeProject, importKnowledgeProject, type HubImportPlan, type KnowledgeTask } from "../../../modules/knowledge";
+import { KnowledgeAttachmentService } from "../../../modules/knowledge/legacy-attachment-fixture";
 import { knowledgeContent } from "./knowledge-content-fixture";
 
 const [root, operation, point] = process.argv.slice(2), database = join(root, "state.sqlite3"), attachments = join(root, "attachments");

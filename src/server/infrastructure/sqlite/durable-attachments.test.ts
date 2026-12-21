@@ -12,7 +12,8 @@ import { afterEach, describe, expect, it } from "vitest";
 import { acquireControllerLock } from "@/server/controller-lock";
 import { AuthenticationService } from "@/server/modules/authentication";
 import { IdentityService, OPERATOR_PRINCIPAL_ID } from "@/server/modules/identity";
-import { KnowledgeAttachmentService, executeLocalHubImport, importKnowledgeProject, type HubImportPlan } from "@/server/modules/knowledge";
+import { executeLocalHubImport, importKnowledgeProject, type HubImportPlan } from "@/server/modules/knowledge";
+import { KnowledgeAttachmentService } from "@/server/modules/knowledge/legacy-attachment-fixture";
 import { SqliteStateStore } from "./index";
 
 const roots: string[] = [];

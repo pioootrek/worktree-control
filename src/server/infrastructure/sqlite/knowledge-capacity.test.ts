@@ -1,14 +1,28 @@
 // test-tier: heavy (1300 attachment records)
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { SqliteStateStore } from "./sqlite-state-store";
 import { scopedAgent, tokenModeIdentity } from "./fixtures/token-mode-identity";
-import { DEFAULT_ATTACHMENT_LIMITS, KnowledgeAttachmentService, KnowledgeService, exportKnowledgeProject, importKnowledgeProject, loadAttachmentLimits, knowledgeFailure, publishKnowledgeAttachment } from "@/server/modules/knowledge";
+import { DEFAULT_ATTACHMENT_LIMITS, KnowledgeService, exportKnowledgeProject, importKnowledgeProject, loadAttachmentLimits, knowledgeFailure, publishKnowledgeAttachment, runKnowledgeAttachment, type KnowledgeAttachmentScope } from "@/server/modules/knowledge";
+import { KnowledgeAttachmentService } from "@/server/modules/knowledge/legacy-attachment-fixture";
 import { LegacyKnowledgeContentService } from "@/server/modules/knowledge/legacy-content-fixture";
+import { ownedFixtureDatabase } from "@/server/unmanaged-sqlite-fixture";
+import { KNOWLEDGE_ATTACHMENT_INVALID_INPUT, parseKnowledgeAttachment, type KnowledgeAttachmentName, type KnowledgeAttachmentRequest } from "@/shared/contracts/knowledge-attachment-operations";
 import type { KnowledgeAttachmentLimits } from "@/shared/contracts/knowledge-attachments";
+
+/**
+ * Logical attachment capacity over the real SQLite store. Most cases seed and
+ * read through the legacy attachment service (`legacy-attachment-fixture`),
+ * which writes the records and `knowledge_idempotency` rows the released
+ * builds wrote. The operations-path cases (D3-2c) run the operation's own
+ * parse and `runKnowledgeAttachment` with a runner scope; the runner's
+ * authorization, retention, replay and change notification are covered by
+ * `modules/operations/knowledge-attachments.test.ts` and, on the real
+ * composition, `bootstrap/knowledge-attachments.test.ts`.
+ */
 
 const cleanups: Array<() => void> = [];
 afterEach(() => cleanups.splice(0).reverse().forEach(fn => fn()));
@@ -24,11 +38,18 @@ function fixture(limits: KnowledgeAttachmentLimits = { fileBytes: 10, projectByt
   const project = identity.createKnowledgeProject({ name: "Evidence" }, installation);
   const writer = scopedAgent(store, accounts, { id: "capacity-writer", projectId: project.id, permissions: ["knowledge:read", "knowledge:write", "attachments:read", "attachments:write", "knowledge:export"] }).actor;
   const directory = join(root, "attachments"), attachments = new KnowledgeAttachmentService(store, identity, directory, limits);
-  const api = new KnowledgeService(store, identity, undefined, undefined, undefined, attachments);
+  const api = new KnowledgeService(store, identity);
   const task = new LegacyKnowledgeContentService(store, identity).createTask(project.id, { title: "Proof", description: "Proof" }, { idempotencyKey: "task" }, writer).value;
   const upload = (key: string, size: number) => attachments.upload(project.id, "task", task.id, { filename: `${key}.bin`, mediaType: "application/octet-stream", data: Buffer.alloc(size, 1), idempotencyKey: key }, writer);
   const entry = (key: string, size: number) => ({ filename: `${key}.bin`, size, sha256: sha(Buffer.alloc(size, 1)), mediaType: "application/octet-stream", idempotencyKey: key });
-  return { root, store, identity, installation, legacy: accounts.legacy, writer, project, task, directory, attachments, api, upload, entry };
+  /** The domain side of one D3-2c operation with a runner scope that records each declared commit point. */
+  const commits: object[] = [];
+  const scope: KnowledgeAttachmentScope = { now: "2026-10-04T21:00:00.000Z", id: randomUUID, actor: { principalId: writer.principalId, authenticationMethod: "agent_token" },
+    commit: candidate => { commits.push(candidate); }, recheck: () => undefined, retry: () => null };
+  const domain = (request: KnowledgeAttachmentRequest) => runKnowledgeAttachment(store, directory, limits, request, scope);
+  const operation = (name: KnowledgeAttachmentName, input: Record<string, unknown>) => domain(parseKnowledgeAttachment(name, input));
+  const legacyIdempotency = () => { const database = ownedFixtureDatabase(store); try { return (database.prepare("SELECT count(*) total FROM knowledge_idempotency").get() as { total: number }).total; } finally { database.close(); } };
+  return { root, store, identity, installation, legacy: accounts.legacy, writer, project, task, directory, attachments, api, upload, entry, commits, domain, operation, legacyIdempotency };
 }
 
 describe("Knowledge logical capacity and evidence preflight", () => {
@@ -51,12 +72,20 @@ describe("Knowledge logical capacity and evidence preflight", () => {
     expect(f.attachments.policy(f.project.id, f.writer).used).toEqual({ bytes: first, files: 1 });
   });
 
-  it("notifies the existing Knowledge change channel once for a committed attachment", () => {
-    const f = fixture(), changed = vi.fn(), api = new KnowledgeService(f.store, f.identity, undefined, undefined, changed, f.attachments);
-    const request = { operation: "create_attachment", input: { projectId: f.project.id, recordKind: "task", recordId: f.task.id, filename: "proof.txt", mediaType: "text/plain", dataBase64: "YQ==", idempotencyKey: "notify" } };
-    expect(api.execute(request, f.writer)).toMatchObject({ replayed: false });
-    expect(api.execute(request, f.writer)).toMatchObject({ replayed: true });
-    expect(changed).toHaveBeenCalledExactlyOnceWith(f.project.id);
+  it("commits a fresh operations-path upload once against the same logical quota, without a legacy idempotency record", () => {
+    // One notification per fresh upload and none on a replay are the runner's: see the file comment.
+    const f = fixture(), before = f.legacyIdempotency();
+    f.upload("first", 10);
+    const saved = f.operation("create_attachment", { projectId: f.project.id, recordKind: "task", recordId: f.task.id, filename: "proof.txt", mediaType: "text/plain", dataBase64: Buffer.alloc(10, 1).toString("base64") });
+    expect(f.commits).toEqual([saved]);
+    expect(saved).toEqual({ value: expect.objectContaining({ size: 10, createdBy: f.writer.principalId }) });
+    expect(f.legacyIdempotency()).toBe(before + 1);
+    expect(f.attachments.policy(f.project.id, f.writer)).toMatchObject({ used: { bytes: 20, files: 2 }, remaining: { bytes: 0, files: 0 } });
+    // A third record of any size is over both project limits on either path; nothing is committed.
+    expect(() => f.operation("create_attachment", { projectId: f.project.id, recordKind: "task", recordId: f.task.id, filename: "more.txt", mediaType: "text/plain", dataBase64: "YQ==" }))
+      .toThrowError(expect.objectContaining({ code: "limit_exceeded" }));
+    expect(f.commits).toHaveLength(1);
+    expect(f.store.attachmentCountForProject(f.project.id)).toBe(2);
   });
 
   it("accepts exact boundaries, rejects empty/malformed data, and replays without charging twice", () => {
@@ -65,9 +94,14 @@ describe("Knowledge logical capacity and evidence preflight", () => {
     expect(f.upload("first", 10).replayed).toBe(true);
     expect(() => f.upload("first", 9)).toThrowError(expect.objectContaining({ code: "idempotency_conflict" }));
     expect(() => f.upload("empty", 0)).toThrowError(expect.objectContaining({ code: "invalid_request" }));
+    // On the operations path the operation's parse refuses non-canonical base64, and the domain refuses it again before any write.
     for (const dataBase64 of ["!!!", "YQ", "YR==", "data:text/plain;base64,YQ=="]) {
-      expect(() => f.api.execute({ operation: "create_attachment", input: { projectId: f.project.id, recordKind: "task", recordId: f.task.id, filename: "bad", mediaType: "text/plain", dataBase64, idempotencyKey: "invalid" } }, f.writer)).toThrowError(expect.objectContaining({ code: "invalid_request" }));
+      const input = { projectId: f.project.id, recordKind: "task", recordId: f.task.id, filename: "bad", mediaType: "text/plain", dataBase64 };
+      expect(() => parseKnowledgeAttachment("create_attachment", input)).toThrow(KNOWLEDGE_ATTACHMENT_INVALID_INPUT);
+      expect(() => f.domain({ operation: "create_attachment", input } as unknown as KnowledgeAttachmentRequest)).toThrowError(expect.objectContaining({ code: "invalid_request" }));
     }
+    expect(f.commits).toEqual([]);
+    expect(f.store.attachmentCountForProject(f.project.id)).toBe(2);
   });
 
   it("checks the entire set, excludes verified retries, and does not reserve capacity", () => {
@@ -144,9 +178,13 @@ describe("Knowledge logical capacity and evidence preflight", () => {
 
   it("validates declared evidence fields and binds the bundle to its task", () => {
     const f = fixture(), input = { projectId: f.project.id, recordKind: "task", recordId: f.task.id, files: [f.entry("proof", 1)], evidence: { setId: "set-1", taskId: f.task.id, commit: "a".repeat(40), command: "pnpm check", result: "passed", executedAt: "2026-10-04T21:00:00Z", scope: "Unit tests only; no browser or production verification." } };
-    expect(f.api.execute({ operation: "check_attachment_batch", input }, f.writer)).toMatchObject({ evidence: input.evidence, accepted: true });
-    expect(() => f.api.execute({ operation: "check_attachment_batch", input: { ...input, evidence: { ...input.evidence, taskId: "other" } } }, f.writer)).toThrow();
-    expect(() => f.api.execute({ operation: "check_attachment_batch", input: { ...input, evidence: { ...input.evidence, scope: undefined } } }, f.writer)).toThrow();
+    expect(f.operation("check_attachment_batch", input)).toMatchObject({ evidence: input.evidence, accepted: true });
+    const foreign = { ...input, evidence: { ...input.evidence, taskId: "other" } };
+    expect(() => f.operation("check_attachment_batch", foreign)).toThrow(KNOWLEDGE_ATTACHMENT_INVALID_INPUT);
+    expect(() => f.domain({ operation: "check_attachment_batch", input: foreign } as unknown as KnowledgeAttachmentRequest)).toThrowError(expect.objectContaining({ code: "invalid_request" }));
+    const { scope: _omitted, ...unscoped } = input.evidence; void _omitted;
+    expect(() => f.operation("check_attachment_batch", { ...input, evidence: unscoped })).toThrow(KNOWLEDGE_ATTACHMENT_INVALID_INPUT);
+    expect(f.commits).toEqual([]);
   });
 
   it("reads bounded configuration, detects existing over-quota records and preserves downloads", () => {
