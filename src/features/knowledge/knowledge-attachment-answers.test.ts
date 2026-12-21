@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { parseKnowledgeAttachment, type KnowledgeAttachmentName } from "@/shared/contracts/knowledge-attachment-operations";
-import { decodeKnowledgeBase64, knowledgeAttachmentAnswer, knowledgeSha256Hex } from "./knowledge-attachment-answers";
+import { decodeKnowledgeBase64, knowledgeAttachmentAnswer, knowledgeSha256Hex, takeCheckedAttachmentBytes } from "./knowledge-attachment-answers";
 
 const bytes = (text: string) => new TextEncoder().encode(text);
 const EMPTY_SHA = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
@@ -201,6 +201,53 @@ describe("knowledge attachment answers: downloads", () => {
       [{ attachment: row(), dataBase64: HELLO }, "malformed_response"],
     ];
     for (const [value, fault] of cases) expect(faultOf("attachment", input, value), JSON.stringify(value)).toBe(fault);
+  });
+
+  /** The confirmed copy of a download answer. */
+  const copyOf = (raw: unknown) => {
+    const result = verdict("attachment", input, raw);
+    if (!("value" in result)) throw new Error(result.fault);
+    return result.value as { attachment: Input; dataBase64: string };
+  };
+
+  it("keeps the checked bytes of a confirmed download for one taker of that exact copy", () => {
+    const raw = answer();
+    const copy = copyOf(raw);
+    expect(takeCheckedAttachmentBytes(raw)).toBeNull();
+    expect(new TextDecoder().decode(takeCheckedAttachmentBytes(copy)!)).toBe("hello");
+    expect(takeCheckedAttachmentBytes(copy)).toBeNull();
+    expect(takeCheckedAttachmentBytes({ ...copyOf(raw) })).toBeNull();
+    expect(takeCheckedAttachmentBytes(copyOf(answer({ dataBase64: "" }, { size: 0, sha256: EMPTY_SHA })))?.byteLength).toBe(0);
+    for (const value of [null, undefined, "x", 1]) expect(takeCheckedAttachmentBytes(value)).toBeNull();
+  });
+
+  it("gives no checked bytes for a copy whose content or metadata changed, and none for other answers", () => {
+    const changes: ((copy: { attachment: Input; dataBase64: string }) => void)[] = [
+      copy => { copy.dataBase64 = "aGVsbE8="; },
+      copy => { copy.dataBase64 = ""; },
+      copy => { copy.attachment = { ...copy.attachment }; },
+      copy => { copy.attachment.id = "a2"; },
+      copy => { copy.attachment.projectId = "beta"; },
+      copy => { copy.attachment.recordKind = "memory"; },
+      copy => { copy.attachment.recordId = "t2"; },
+      copy => { copy.attachment.size = 6; },
+      copy => { copy.attachment.sha256 = OTHER_SHA; },
+    ];
+    for (const change of changes) {
+      const copy = copyOf(answer());
+      change(copy);
+      expect(takeCheckedAttachmentBytes(copy), change.toString()).toBeNull();
+    }
+    // The equal text in another string still holds the checked content.
+    const rebuilt = copyOf(answer());
+    rebuilt.dataBase64 = ["aGVs", "bG8="].join("");
+    expect(new TextDecoder().decode(takeCheckedAttachmentBytes(rebuilt)!)).toBe("hello");
+    // A listing copy, or a refused download, leaves nothing to take.
+    const listingCopy = verdict("attachments", target, { items: [row()], nextOffset: null });
+    expect(takeCheckedAttachmentBytes((listingCopy as { value: object }).value)).toBeNull();
+    const refused = answer({}, { sha256: OTHER_SHA });
+    expect(faultOf("attachment", input, refused)).toBe("malformed_response");
+    expect(takeCheckedAttachmentBytes(refused)).toBeNull();
   });
 });
 

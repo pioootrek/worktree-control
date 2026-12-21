@@ -1,4 +1,5 @@
 import type { KnowledgeAttachment } from "@/shared/contracts/knowledge-attachments";
+import { decodeKnowledgeBase64, knowledgeSha256Hex, takeCheckedAttachmentBytes } from "./knowledge-attachment-answers";
 
 export const TEXT_PREVIEW_LIMIT = 256 * 1024;
 export const IMAGE_PREVIEW_LIMIT = 5 * 1024 * 1024;
@@ -33,22 +34,26 @@ export interface AttachmentDownloadResult { attachment: KnowledgeAttachment; dat
 /**
  * The bytes of a downloaded attachment, only when the answer is the listed
  * file of the shown record: the same project, record kind, record, ID, size
- * and SHA-256, and base64 that decodes to exactly `size` bytes. An empty
- * imported file is the empty text and gives no bytes. Throws `Error("scope")`
- * for another file or record and `Error("invalid")` for undecodable or
- * mis-sized bytes; nothing of the answer reaches the message.
+ * and SHA-256, and canonical base64 of exactly `size` bytes with that digest.
+ * For the unchanged copy the client confirmed, these are the bytes it already
+ * decoded and hashed, taken once (`takeCheckedAttachmentBytes`, even when the
+ * copy is then refused); for any other answer the text is decoded and hashed
+ * here. An empty imported file is the empty text and gives no bytes. Throws
+ * `Error("scope")` for another file or record and `Error("invalid")` for
+ * undecodable, mis-sized or mis-hashed bytes; nothing of the answer reaches
+ * the message.
  */
 export function verifiedAttachmentBytes(result: AttachmentDownloadResult, expected: KnowledgeAttachment, projectId: string, recordKind: string, recordId: string): Uint8Array<ArrayBuffer> {
+  const checked = takeCheckedAttachmentBytes(result);
   const attachment: unknown = typeof result === "object" && result !== null ? result.attachment : undefined;
   if (typeof attachment !== "object" || attachment === null) throw new Error("scope");
   const file = attachment as KnowledgeAttachment;
   if (!attachmentMatchesScope(file, projectId, recordKind, recordId) || file.id !== expected.id || file.size !== expected.size || file.sha256 !== expected.sha256) throw new Error("scope");
   const encoded: unknown = result.dataBase64;
   if (typeof encoded !== "string") throw new Error("invalid");
-  let text: string;
-  try { text = atob(encoded); } catch { throw new Error("invalid"); }
-  if (text.length !== expected.size) throw new Error("invalid");
-  return Uint8Array.from(text, char => char.charCodeAt(0));
+  const bytes = checked ?? decodeKnowledgeBase64(encoded);
+  if (bytes === null || bytes.byteLength !== expected.size || (checked === null && knowledgeSha256Hex(bytes) !== expected.sha256)) throw new Error("invalid");
+  return bytes;
 }
 
 function normalizedPath(path: string): string | null {

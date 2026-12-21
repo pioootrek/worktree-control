@@ -1,3 +1,5 @@
+import { sha256 as sha256Digest } from "@noble/hashes/sha2.js";
+import { bytesToHex } from "@noble/hashes/utils.js";
 import { z } from "zod";
 import {
   isCanonicalKnowledgeBase64, isKnowledgeAttachmentName, KNOWLEDGE_ATTACHMENT_MANIFEST_FILES, knowledgeAttachmentDecodedBytes,
@@ -7,8 +9,10 @@ import {
 /**
  * Whether a 200 answer of a Knowledge attachment operation (D3-2c) answers
  * the request that was sent, and the checked copy the browser client may
- * deliver. Browser-safe: it imports only shared contracts, never throws, and
- * keeps nothing of the answer beyond the copy it returns.
+ * deliver. Browser-safe: it imports only shared contracts and the pure
+ * JavaScript `@noble/hashes`, and never throws. It keeps nothing of the
+ * answer beyond the copy it returns, except the bytes of a confirmed download
+ * until `takeCheckedAttachmentBytes` takes them or the copy is collected.
  *
  * `request` is the request as `parseKnowledgeAttachment` parsed the body that
  * was sent, never the caller's object. Each answer has exactly the keys of
@@ -58,68 +62,14 @@ const same = (condition: boolean): void => { if (!condition) mismatched(); };
 
 // SHA-256 and base64 -------------------------------------------------------------
 
-/** Round constants of FIPS 180-4, section 4.2.2. */
-const ROUNDS = Int32Array.from([
-  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
-]);
-const INITIAL = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
-
-/** One 64-byte block of `data` at `offset` into `state`. */
-function compress(state: Int32Array, words: Int32Array, data: Uint8Array, offset: number): void {
-  for (let index = 0; index < 16; index++) {
-    const at = offset + index * 4;
-    words[index] = (data[at]! << 24) | (data[at + 1]! << 16) | (data[at + 2]! << 8) | data[at + 3]!;
-  }
-  for (let index = 16; index < 64; index++) {
-    const low = words[index - 15]!, high = words[index - 2]!;
-    const s0 = ((low >>> 7) | (low << 25)) ^ ((low >>> 18) | (low << 14)) ^ (low >>> 3);
-    const s1 = ((high >>> 17) | (high << 15)) ^ ((high >>> 19) | (high << 13)) ^ (high >>> 10);
-    words[index] = (words[index - 16]! + s0 + words[index - 7]! + s1) | 0;
-  }
-  let a = state[0]!, b = state[1]!, c = state[2]!, d = state[3]!, e = state[4]!, f = state[5]!, g = state[6]!, h = state[7]!;
-  for (let index = 0; index < 64; index++) {
-    const s1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
-    const t1 = (h + s1 + ((e & f) ^ (~e & g)) + ROUNDS[index]! + words[index]!) | 0;
-    const s0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
-    const t2 = (s0 + ((a & b) ^ (a & c) ^ (b & c))) | 0;
-    h = g; g = f; f = e; e = (d + t1) | 0; d = c; c = b; b = a; a = (t1 + t2) | 0;
-  }
-  state[0] = (state[0]! + a) | 0; state[1] = (state[1]! + b) | 0; state[2] = (state[2]! + c) | 0; state[3] = (state[3]! + d) | 0;
-  state[4] = (state[4]! + e) | 0; state[5] = (state[5]! + f) | 0; state[6] = (state[6]! + g) | 0; state[7] = (state[7]! + h) | 0;
-}
-
 /**
- * The lowercase hexadecimal SHA-256 of `bytes` (FIPS 180-4), synchronous and
- * without `crypto.subtle`, which a dashboard outside a secure context lacks.
+ * The lowercase hexadecimal SHA-256 of `bytes`, synchronous and without
+ * `crypto.subtle`, which a dashboard outside a secure context (plain HTTP on
+ * another host) lacks: `@noble/hashes`, plain JavaScript with no Node or
+ * provider import.
  */
 export function knowledgeSha256Hex(bytes: Uint8Array): string {
-  const state = Int32Array.from(INITIAL);
-  const words = new Int32Array(64);
-  const length = bytes.byteLength;
-  const whole = length - (length % 64);
-  for (let offset = 0; offset < whole; offset += 64) compress(state, words, bytes, offset);
-  const rest = length - whole;
-  const tail = new Uint8Array(rest < 56 ? 64 : 128);
-  tail.set(bytes.subarray(whole));
-  tail[rest] = 0x80;
-  // The message length in bits, big-endian in the last eight bytes.
-  const high = Math.floor(length / 0x20000000), low = (length % 0x20000000) * 8;
-  const end = tail.byteLength;
-  for (let index = 0; index < 4; index++) {
-    tail[end - 8 + index] = (high >>> (24 - index * 8)) & 0xff;
-    tail[end - 4 + index] = (low >>> (24 - index * 8)) & 0xff;
-  }
-  for (let offset = 0; offset < end; offset += 64) compress(state, words, tail, offset);
-  let hex = "";
-  for (let index = 0; index < 8; index++) hex += (state[index]! >>> 0).toString(16).padStart(8, "0");
-  return hex;
+  return bytesToHex(sha256Digest(bytes));
 }
 
 /** RFC 4648 alphabet value of each ASCII code. */
@@ -134,7 +84,7 @@ const SEXTETS = (() => {
  * The bytes of base64 that `isCanonicalKnowledgeBase64` accepts (or the empty
  * text), by one linear pass; `null` for any other text.
  */
-export function decodeKnowledgeBase64(value: string): Uint8Array | null {
+export function decodeKnowledgeBase64(value: string): Uint8Array<ArrayBuffer> | null {
   if (value === "") return new Uint8Array(0);
   if (!isCanonicalKnowledgeBase64(value)) return null;
   const size = knowledgeAttachmentDecodedBytes(value);
@@ -260,11 +210,45 @@ function checkPolicy(value: Policy, projectId: string): void {
   same(value.projectId === projectId);
 }
 
-/** Exactly the stored bytes: canonical base64 (or the empty text) of `size` bytes with digest `sha256`. */
-function contentMatches(dataBase64: string, attachment: ReadAttachment): boolean {
-  if (attachment.size === 0 ? dataBase64 !== "" : knowledgeAttachmentDecodedBytes(dataBase64) !== attachment.size) return false;
+/** The stored bytes, when `dataBase64` is canonical base64 (or the empty text) of `size` bytes with digest `sha256`; otherwise `null`. */
+function checkedContent(dataBase64: string, attachment: ReadAttachment): Uint8Array<ArrayBuffer> | null {
+  if (attachment.size === 0 ? dataBase64 !== "" : knowledgeAttachmentDecodedBytes(dataBase64) !== attachment.size) return null;
   const bytes = decodeKnowledgeBase64(dataBase64);
-  return bytes !== null && bytes.byteLength === attachment.size && knowledgeSha256Hex(bytes) === attachment.sha256;
+  return bytes !== null && bytes.byteLength === attachment.size && knowledgeSha256Hex(bytes) === attachment.sha256 ? bytes : null;
+}
+
+// Checked download bytes -------------------------------------------------------------
+
+/** The fields of a download's `attachment` its bytes were checked with. */
+const CHECKED_FIELDS = ["id", "projectId", "recordKind", "recordId", "size", "sha256"] as const;
+type CheckedFields = Pick<ReadAttachment, (typeof CHECKED_FIELDS)[number]>;
+interface CheckedDownload { bytes: Uint8Array<ArrayBuffer>; dataBase64: string; attachment: object; fields: CheckedFields }
+
+/**
+ * The bytes of each confirmed download, keyed by the exact copy delivered,
+ * so a view need not decode up to 10 MiB a second time. Weak keys bound an
+ * entry by its copy's lifetime; `takeCheckedAttachmentBytes` ends it sooner.
+ */
+const checkedDownloads = new WeakMap<object, CheckedDownload>();
+
+/**
+ * The bytes `knowledgeAttachmentAnswer` decoded and hashed when it confirmed
+ * `download`, the very copy it delivered, at most once: the first call
+ * removes them, so no two readers share one buffer. `null` for any other
+ * object, after the first call, and for a copy whose `dataBase64` or
+ * `attachment` object was replaced, or whose attachment ID, project, record
+ * kind, record, size or digest changed since; the caller then decodes the
+ * text it holds. An empty file gives zero bytes.
+ */
+export function takeCheckedAttachmentBytes(download: unknown): Uint8Array<ArrayBuffer> | null {
+  if (typeof download !== "object" || download === null) return null;
+  const entry = checkedDownloads.get(download);
+  if (entry === undefined) return null;
+  checkedDownloads.delete(download);
+  const { attachment, dataBase64 } = download as { attachment?: unknown; dataBase64?: unknown };
+  if (attachment !== entry.attachment || dataBase64 !== entry.dataBase64) return null;
+  const current = attachment as Record<string, unknown>;
+  return CHECKED_FIELDS.every(key => current[key] === entry.fields[key]) ? entry.bytes : null;
 }
 
 // Checks ----------------------------------------------------------------------------
@@ -324,8 +308,15 @@ function batch(answer: unknown, request: Request<"check_attachment_batch">): obj
 
 function downloaded(answer: unknown, request: Request<"attachment">): object {
   const value = shaped(download, answer);
-  same(value.attachment.projectId === request.projectId && value.attachment.id === request.attachmentId);
-  ensure(contentMatches(value.dataBase64, value.attachment));
+  const { attachment, dataBase64 } = value;
+  same(attachment.projectId === request.projectId && attachment.id === request.attachmentId);
+  const bytes = checkedContent(dataBase64, attachment);
+  if (bytes === null) return malformed();
+  const fields: CheckedFields = {
+    id: attachment.id, projectId: attachment.projectId, recordKind: attachment.recordKind, recordId: attachment.recordId,
+    size: attachment.size, sha256: attachment.sha256,
+  };
+  checkedDownloads.set(value, { bytes, dataBase64, attachment, fields });
   return value;
 }
 
