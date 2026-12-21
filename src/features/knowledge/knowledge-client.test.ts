@@ -618,6 +618,27 @@ describe("knowledge client: project discovery", () => {
     expect(await rejection(client.knowledgeProject(token, "alpha"))).toMatchObject({ status: 404, failure: { code: "project_not_found" } });
   });
 
+  it("reads the header from the first project.status page alone, never the further registrations", async () => {
+    const { server, client, token } = await setup("token");
+    const row = (registrationId: string) => ({
+      registrationId, name: `${registrationId} app`, port: 3000, phase: "running", worktreePath: "/work/main", claim: "none", mappingVersion: 1,
+      selectedWorktreePath: "/work/main", startedAt: AT, managedServer: true, launch: { executable: "pnpm", args: ["dev"] },
+    });
+    const registrations = Array.from({ length: 16 }, (_, index) => row(`r${String(index).padStart(4, "0")}`));
+    server.overrides.push(call => call.op === "project.status" ? json(200, { ...statusBody, registrations, registrationsTruncated: true }) : undefined);
+    await expect(client.knowledgeProject(token, "alpha")).resolves.toEqual({ id: "alpha", name: "Alpha", status: "active", revision: 7, writable: true });
+    const statuses = server.calls.filter(call => call.op === "project.status");
+    expect(statuses).toHaveLength(1);
+    expect(JSON.parse(statuses[0]!.body)).toEqual({ projectId: "alpha", compact: false });
+  });
+
+  it("checks the header's one page as the paged read checks its first page", async () => {
+    const { server, client, token } = await setup("token");
+    server.overrides.push(call => call.op === "project.status" ? json(200, { ...statusBody, registrations: [], registrationsTruncated: true }) : undefined);
+    expect(await rejection(client.knowledgeProject(token, "alpha"))).toMatchObject({ status: 0, failure: { code: "malformed_response" } });
+    expect(server.writes("project.status")).toBe(1);
+  });
+
   it("reports a lost login of discovery to the session", async () => {
     const { server, client, token, lost } = await setup("token");
     server.overrides.push(call => call.op === "project.list" ? lostLogin() : undefined);

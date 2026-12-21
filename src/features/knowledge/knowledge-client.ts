@@ -2,7 +2,7 @@ import { type KnowledgeFailure, type KnowledgeInput, type KnowledgeOperation, ty
 import type { TabCoordination } from "@/features/coordination/tab-coordination";
 import {
   checkTabCoordination, describeSession, isKnowledgeOperationName, isKnowledgeWrite, knowledgeOperation, listAllProjects,
-  ProjectReadError, projectStatus, tabCoordinationEnd, type ProjectReadCredential, type SessionDescription,
+  ProjectReadError, projectHeader, tabCoordinationEnd, type ProjectReadCredential, type SessionDescription,
 } from "@/features/projects/project-reads-client";
 
 /**
@@ -13,7 +13,8 @@ import {
  * five attachment operations (D3-2c) go to `/api/operations/knowledge.<name>`
  * through the project reads client, with its credential checks, the bounds
  * of each operation and the tab's coordination binding; project discovery
- * and the project header use `project.list` and `project.status`, and the
+ * and the project header use `project.list` and the first `project.status`
+ * page alone (`projectHeader`, never every registration), and the
  * identity `session.describe`. Nothing goes to the retired `/api/knowledge`
  * route (D3-3b): project archive and restore are project mutations
  * (`projectMutation` of the project reads client), runtime linking was
@@ -402,12 +403,15 @@ export async function knowledgeProjects(token: KnowledgeCredential, offset: numb
   return { items: projects.slice(offset, end), nextOffset: end < projects.length ? end : null };
 }
 
-/** The header of one project from its detailed `project.status`; nothing the status does not report. */
+/**
+ * The header of one project from the first page of its detailed `project.status`
+ * (`projectHeader`): one request whatever the project's registrations; nothing the status does not report.
+ */
 export async function knowledgeProject(token: KnowledgeCredential, projectId: string, signal?: AbortSignal): Promise<KnowledgeProjectHeader> {
   const session = sessionOf(token);
   return inTurn(session, signal, async () => {
     try {
-      const status = await projectStatus(session.credential, projectId, signal, session.tab);
+      const status = await projectHeader(session.credential, projectId, signal, session.tab);
       return { id: status.projectId, name: status.name, status: status.status, revision: status.revision, writable: status.writable };
     } catch (error) {
       throw viewFailure(session, error, false, signal);

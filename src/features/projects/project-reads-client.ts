@@ -150,6 +150,15 @@ import { knowledgeAttachmentAnswer } from "@/features/knowledge/knowledge-attach
  * more from the first page, as for the list. `projectStatus` is the detail
  * form of the same read.
  *
+ * `projectHeader` is the one-page form for a caller that needs only the
+ * project's name, status, revision and `writable` (the Knowledge header): it
+ * sends the first detail page's request alone (`{ projectId, compact: false }`),
+ * checks that page as the paged read checks its first page, registrations
+ * and the truncation bound included, and returns the header fields only. It
+ * never asks for a further page, so its cost does not grow with the project's
+ * registrations; a stale binding refusal repeats its one request once, as for
+ * every read.
+ *
  * Project mutations (D3-3b). `projectMutation` sends one of the six project
  * and registration mutations as `POST /api/operations/<id>` under the same
  * credential, bounds and tab coordination as a Knowledge write. Its input
@@ -189,6 +198,9 @@ type CoordinationOperationId = "coordination.open" | "coordination.renew";
 
 /** `project.status` in its detail form, all pages: every registration is a detail entry and none is left out. */
 export type ProjectStatusDetail = ProjectStatusResult & { compact: false; registrations: RegistrationStatus[] };
+
+/** The header of one project from the first `project.status` page: no registration is returned. */
+export type ProjectStatusHeader = Pick<ProjectStatusResult, "projectId" | "name" | "status" | "revision" | "writable">;
 
 /**
  * A failed read. `status` is the released status of a controller error, the
@@ -907,6 +919,9 @@ function parseStatusPage(value: unknown, requested: ProjectId, compact: boolean,
   };
 }
 
+/** The request of the first page: no anchor. The detail form keeps the request `projectStatus` always sent. */
+const firstStatusPage = (requested: ProjectId, compact: boolean) => ({ projectId: requested, compact });
+
 /** Every page from the first, each one presenting `presentation` when given; see the module comment. */
 async function statusPages(prepared: Prepared, requested: ProjectId, compact: boolean, signal: AbortSignal | undefined,
   presentation: string | undefined): Promise<ProjectStatusResult> {
@@ -916,7 +931,7 @@ async function statusPages(prepared: Prepared, requested: ProjectId, compact: bo
   let after: RegistrationId | null = null;
   for (let pages = 0; ; pages++) {
     if (pages >= MAX_STATUS_PAGES) throw localError("too_many_registrations");
-    const input = after === null ? { projectId: requested, compact } : { projectId: requested, compact, afterRegistrationId: after };
+    const input = after === null ? firstStatusPage(requested, compact) : { projectId: requested, compact, afterRegistrationId: after };
     const page = parseStatusPage(await post(prepared, "project.status", input, signal, options), requested, compact, prepared.expected.fullAuthority);
     const head: ProjectStatusResult = first ?? page;
     if (page.name !== head.name || page.status !== head.status || page.revision !== head.revision || page.writable !== head.writable) {
@@ -960,6 +975,22 @@ export async function projectStatus(credential: ProjectReadCredential, projectId
   if (signal !== undefined) options.signal = signal;
   if (tab !== undefined) options.tab = tab;
   return await projectRegistrations(credential, projectId, options) as ProjectStatusDetail;
+}
+
+/**
+ * The header of one project from its first detailed `project.status` page
+ * alone, checked as the paged read checks that page; never a further page.
+ * See the module comment.
+ */
+export async function projectHeader(credential: ProjectReadCredential, projectId: string, signal?: AbortSignal, tab?: TabCoordination): Promise<ProjectStatusHeader> {
+  const prepared = prepare(credential);
+  const requested = requestedProject(projectId);
+  return coordinated(prepared, tab, signal, async presentation => {
+    const page = parseStatusPage(
+      await post(prepared, "project.status", firstStatusPage(requested, false), signal, presentation === undefined ? {} : { presentation }),
+      requested, false, prepared.expected.fullAuthority);
+    return { projectId: page.projectId, name: page.name, status: page.status, revision: page.revision, writable: page.writable };
+  });
 }
 
 // project.worktrees ----------------------------------------------------------

@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   ProjectReadError, describeSession, isKnowledgeOperationName, isKnowledgeWrite, isProjectMutationId, knowledgeOperation, listAllProjects, projectMutation,
-  projectRegistrations, projectStatus, projectWorktrees, type ProjectMutationId, type ProjectReadCredential,
+  projectHeader, projectRegistrations, projectStatus, projectWorktrees, type ProjectMutationId, type ProjectReadCredential,
 } from "./project-reads-client";
 
 const INSTALLATION_TOKEN = `wsi_${"0123abcd-".repeat(4)}_${"a".repeat(64)}`;
@@ -1028,8 +1028,35 @@ describe("project reads client: every registration through project.status pages"
     expect(fetch).toHaveBeenCalledTimes(1);
   });
 
+  it("reads a header from the first detail page alone, with the header fields only", async () => {
+    const fetch = stub((_body, _init, index) => (index === 0 ? detailPage("a", 16, true) : detailPage("b", 1, false)));
+    expect(await projectHeader(installation, "alpha")).toEqual({ projectId: "alpha", name: "Alpha", status: "active", revision: 3, writable: true });
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(sent(fetch).path).toBe("/api/operations/project.status");
+    expect(sent(fetch).body).toEqual({ projectId: "alpha", compact: false });
+  });
+
+  it("checks a header's one page as the first page of the paged read", async () => {
+    const cases: [ProjectReadCredential, unknown, string][] = [
+      [installation, status({ projectId: "beta" }), "mismatched_response"],
+      [installation, status({ compact: true }), "mismatched_response"],
+      [installation, status({ writable: false }), "mismatched_response"],
+      [installation, status({ registrations: [detail("reg-a")], registrationsTruncated: true }), "malformed_response"],
+      [installation, status({ registrations: [detail("reg-b"), detail("reg-a")] }), "malformed_response"],
+      [session, status({ revision: 0 }), "malformed_response"],
+    ];
+    for (const [credential, body, reason] of cases) {
+      const fetch = stub(json(200, body));
+      await refused(projectHeader(credential, "alpha"), 0, reason);
+      expect(fetch).toHaveBeenCalledTimes(1);
+    }
+    stub(refusal("not_found", 404, "resource_not_found"));
+    await refused(projectHeader(session, "alpha"), 404, "resource_not_found");
+  });
+
   it("refuses an invalid form or project ID without a request", async () => {
     const fetch = stub(json(200, status()));
+    await refused(projectHeader(installation, "-alpha"), 0, "invalid_project_id");
     await refused(projectRegistrations(installation, "alpha", { compact: "yes" as unknown as boolean }), 0, "invalid_input");
     await refused(projectRegistrations(installation, "-alpha"), 0, "invalid_project_id");
     expect(fetch).not.toHaveBeenCalled();
