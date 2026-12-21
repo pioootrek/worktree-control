@@ -1,6 +1,6 @@
 ---
 audience: "operators and agents preparing Knowledge evidence"
-last_reviewed: "2026-10-05"
+last_reviewed: "2026-12-21"
 source_of_truth: "Knowledge attachment admission and evidence preparation contract"
 status: "active"
 ---
@@ -61,21 +61,30 @@ import; removed source paths do not delete old evidence.
 
 ## Application operations
 
-HTTP `POST /api/knowledge`, MCP and the `knowledge` CLI share validated operations:
+On the authorization integration branch (D3-2c), use
+`POST /api/operations/knowledge.<name>`, `knowledge_<name>` on
+`/mcp/operations`, or `knowledge <name> --input-file PATH`. Use `-` for
+standard input. The CLI uses the private controller socket or the offline
+operator lock. The released client uses the earlier `/api/knowledge` and
+`/mcp` routes. Reconcile any uncertain legacy upload before switching.
+The two versions keep separate idempotency records.
 
 | Operation | Inputs | Result / permission |
 | --- | --- | --- |
 | `attachment_policy` | `projectId` | `limits`, `used`, `largestFileBytes`, `remaining`, `exceeded`; `attachments:read`, archived reads allowed |
 | `check_attachment_batch` | `projectId`, `recordKind`, `recordId`, `files`, optional `evidence` | whole-set `accepted`, `incoming`, `violations`, `replayedFiles`, `policy`; current `attachments:read` and `attachments:write` |
-| `create_attachment` | existing upload fields | immutable attachment and `replayed`; current `attachments:write` |
+| `attachments` | `projectId`, `recordKind`, `recordId`, optional `limit` and `offset` | `items` and `nextOffset`, up to 100 metadata rows per page, requires `attachments:read` |
+| `attachment` | `projectId`, `attachmentId` | `attachment`, `dataBase64` and `disposition: "attachment"`, requires `attachments:read` |
+| `create_attachment` | `projectId`, `recordKind`, `recordId`, `filename`, `mediaType`, `dataBase64`, optional `sha256` | `{ value }` with the saved metadata, requires `attachments:write` |
 
-MCP names have the `knowledge_` prefix. A policy result explicitly declares
+A policy result explicitly declares
 `accounting: "logical_attachment_records"` and `physicalDiskUsage: null`.
 Remaining capacity clamps to zero; exceeded values remain visible.
 
 A preflight manifest contains 1–10000 entries, unique `filename`, positive
 integer `size` in decoded bytes and lowercase 64-character `sha256`. Requests
-are bounded to 4 MiB. With both `mediaType` and `idempotencyKey`, preflight can
+are bounded to 4 MiB. Give each retry entry its own `idempotencyKey` and
+include its `mediaType`. With both fields, preflight can
 exclude an identical committed retry for the same actor, project and target.
 An entirely replayed set is accepted even above current policy; existing
 overages remain in `policy.exceeded`. Mixed sets must admit all new files.
@@ -91,20 +100,29 @@ and synchronous immediate transactions remain the coordination boundary.
 
 Upload requires project/target, basename filename (1–255 characters, no slash,
 backslash or control characters), mediaType, canonical padded RFC 4648 base64
-without a data URL, and stable `idempotencyKey` (1–200 characters). `sha256` is
-optional for existing clients; when supplied it must match the computed hash.
+without a data URL. If supplied, `sha256` must match the computed hash.
 Empty decoded payload is `invalid_request`, even when the project is full.
-Retry the same fields and content with the same key after an uncertain response.
-Changed content or target under that key gives `idempotency_conflict`.
+An existing empty file from a Hub import can still be downloaded.
 
-Quota write errors retain `code: "limit_exceeded"` and `error`, with additive
-`details.violations[]`: `constraint` (`fileBytes`, `projectBytes`, `projectFiles`),
-`used`, `limit`, `incoming`, `remaining`, `unit` (`bytes` or `records`) and
-filename for file violations. `details.recovery` describes reducing incoming
-evidence, rerunning preflight, operator policy review within supported bounds,
-or full-controller backup. It does not propose an unavailable deletion tool.
-HTTP returns 413; MCP returns the same failure object with `isError`; CLI
-preserves the structured JSON in its error.
+For retry protection, supply an upload key through the HTTP
+`Idempotency-Key` header, the MCP tool's `idempotencyKey` argument or
+the CLI's `--idempotency-key` option. Use 1–128 ASCII letters, digits,
+dots, underscores, colons or hyphens. The key belongs to one principal
+and operation. A keyed retry must repeat the exact input, including
+optional fields. A changed input under a retained key can give
+`idempotency_conflict`. Repeating an unkeyed upload can create a second
+record and charge quota again. Offline commands cannot check retained
+keys, including keys inside a manifest.
+
+If a new upload exceeds policy, HTTP returns 413 with reason
+`limit_exceeded`. Run `check_attachment_batch` for the detailed
+`violations` list. Each item reports the constraint (`fileBytes`,
+`projectBytes` or `projectFiles`), `used`, `limit`, `incoming`, `remaining`,
+`unit` (`bytes` or `records`) and the filename for a file violation.
+Reduce the incoming evidence and check again. For existing overages,
+ask the operator to review the installation policy within supported
+bounds. A full-controller backup remains available when a logical export
+exceeds policy.
 
 ## Evidence bundle contract
 
