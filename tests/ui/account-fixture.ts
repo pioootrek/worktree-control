@@ -443,7 +443,7 @@ const repositoryOf = (registration: FixtureRegistration) => registration.reposit
 interface MutationStore {
   projects: FixtureProject[];
   installationPermissions: readonly InstallationPermission[];
-  /** The next stamp is above this and above every stored mapping version. */
+  /** The highest mapping version issued or seen stored at a decision; the next stamp is above it and every stored one. */
   clock: number;
   /** New project and registration IDs, in creation order. */
   created: number;
@@ -466,6 +466,9 @@ function decideMutation(store: MutationStore, operation: ProjectMutationId, pars
     }
     return null;
   };
+  // The clock sees every stored version before the decision changes anything, so the registration a move takes out of
+  // its source (or a detach removes) still bounds the next stamp, as the controller's mapping clock does.
+  store.clock = Math.max(store.clock, highestMappingVersion(store.projects));
   const stamp = () => (store.clock = Math.max(store.clock, highestMappingVersion(store.projects)) + 1);
   const all = () => store.projects.flatMap(project => project.registrations);
   /** The repository and port checks of a new registration, then its port: the first free one from 3000 when none is given. */
