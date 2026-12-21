@@ -1,0 +1,545 @@
+import { randomUUID } from "node:crypto";
+import { admissionOf, databaseAdmissionFailure } from "../database-admission";
+import { OperationError, type ProjectMutationPorts, type ProjectMutationScope, type ResolvedResources } from "../modules/operations";
+import {
+  prepareProjectRegistration, RegistrationPreparationError,
+  type ConfiguredRegistration, type PreparedRegistration, type RegistrationPreparationOptions, type RegistrationPreparationReason,
+} from "../prepare-project-registration";
+import type { SqliteStateStore } from "../sqlite-store";
+import type { KnowledgeProject } from "../../shared/contracts/knowledge";
+import { KNOWLEDGE_PROVENANCE_METHODS, operatorProvenanceConsistent, type KnowledgeProvenanceMethod } from "../../shared/contracts/operator-provenance";
+import type {
+  ProjectMutationId, ProjectMutationInput, ProjectMutationRequest, ProjectMutationResults, ProjectMutationSummary, ProjectRegistrationInput,
+  RegistrationMutationSummary,
+} from "../../shared/contracts/project-mutations";
+
+/** The store's new registration row, derived from its creation writer port (no deep import of the SQLite module). */
+type NewRegistration = NonNullable<Parameters<ReturnType<SqliteStateStore["projectCreationWriter"]>["preflightCreate"]>[1]>;
+type ErrorCategory = ConstructorParameters<typeof OperationError>[0];
+
+/**
+ * The ports of the six project and registration mutations (D3-3a; dispositions
+ * section 3.2, rows 2.1 and 2.2 of section 5.2) over the store owner's
+ * connection. Unmounted: no production module imports it yet.
+ *
+ * The operations in `modules/operations` verify the author, the requirement,
+ * the resolution and the expected transitions, and call these ports in this
+ * order for one fresh attempt, with the same parsed input object throughout:
+ *
+ * 1. `prepare` (create, attach, move, detach only), outside admission, after
+ *    authorization and key reservation. It keeps what it prepared in a
+ *    `WeakMap` keyed by that input object and returns the lease; releasing
+ *    the lease (idempotent, total) forgets it and frees any registration hold.
+ *    - `project.create`, `registration.attach`: new IDs from `id` (default
+ *      `randomUUID`), then, with a registration, the registration inventory
+ *      in one admitted phase (`admissionOf(store).run`; attach also refuses a
+ *      missing or archived parent there), then Git discovery, launch
+ *      resolution and port selection through `prepareProjectRegistration`
+ *      with no admission held.
+ *    - `registration.move`, `registration.detach`: the registration's hold
+ *      through `acquireRegistration`; `null` is `conflict`/`registration_busy`.
+ *      The hold lasts until the lease is released, so it covers the admitted
+ *      effect, finalization and the transition confirmation. A hold obtained
+ *      after the signal aborted is released here at once.
+ * 2. `execute`, synchronous, in the admitted phase: every check, the DTO
+ *    read and the store preflight before `scope.commit()`, which is called
+ *    exactly once, then one store write. Only the shared typed DTOs leave it.
+ * 3. `changed`, after a successful fresh finalize only: one call of the
+ *    `changed` option per affected parent (both on a move; `null` for a
+ *    parentless registration). Total: a throw or a rejection stays here.
+ *
+ * Refusals are fixed `OperationError`s without causes; no repository path,
+ * Git output or stored text reaches a reason.
+ *
+ * | Source | Category / reason |
+ * | --- | --- |
+ * | preparation `invalid_registration`, `repository_unavailable`, `launch_unresolved`, `godot_web_unavailable`, `godot_web_invalid` | `invalid_request` / same |
+ * | preparation `repository_registered`, `port_assigned`, `port_unavailable`, `no_available_port` | `conflict` / same |
+ * | preparation `registration_cancelled` | `unavailable` / `request_cancelled`, retry |
+ * | creation `port_registered` | `conflict` / `port_assigned` |
+ * | creation `project_not_found`; transition `registration_not_found`, `project_not_found` | `not_found` / `resource_not_found` |
+ * | creation `project_exists`, `registration_exists`, `project_archived`, the three limits, `repository_registered`, `mapping_clock_exhausted` | `conflict` / same |
+ * | transition `same_project` | `invalid_request` / `same_project` |
+ * | transition `registration_unstamped`, `mapping_version_conflict`, `project_archived`, `project_registration_limit`, `registration_claimed`, `tests_pending`, `vault_present`, `membership_active`, `delegation_active`, `credential_scope_active`, `worker_grant_active`, `remote_work_pending`, `mapping_clock_exhausted` | `conflict` / same |
+ * | any other creation or transition refusal or answer | `internal` / `unexpected_refusal` |
+ * | archive, restore: another revision | `conflict` / `revision_conflict` |
+ * | archive of an archived, restore of an active project | `conflict` / `project_already_archived`, `project_already_active` |
+ * | archive, restore at the largest safe revision | `conflict` / `revision_exhausted` |
+ * | a stored registration name too long for a result | `payload_too_large` / `result_too_large` |
+ *
+ * Construction touches no store method. Throws `TypeError` when
+ * `acquireRegistration` or `changed` is not a function.
+ */
+export interface ProjectMutationOptions {
+  git: RegistrationPreparationOptions["git"];
+  commands: RegistrationPreparationOptions["commands"];
+  godotWeb?: RegistrationPreparationOptions["godotWeb"];
+  isPortAvailable?: RegistrationPreparationOptions["isPortAvailable"];
+  /** New project and registration IDs; `randomUUID` by default. */
+  id?: () => string;
+  /** The registration's exclusive hold (bootstrap adapts `ProjectLifecycle.tryAcquireRegistration`), or null when busy. */
+  acquireRegistration(id: string): Promise<{ release(): void } | null>;
+  /** Change notification per affected parent; may throw or return a promise, neither reaches the caller. */
+  changed(projectId: string | null, registrationId: string | null, operationId: string): unknown;
+}
+
+/** As the operations contract's ID grammar. */
+const ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$/;
+/** The registration IDs `prepareProjectRegistration` accepts (the Godot Web directory grammar). */
+const REGISTRATION_ID = /^[A-Za-z0-9_-]{1,80}$/;
+const INSTANT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
+/** A lone surrogate: text that does not survive UTF-8 storage. */
+const ILL_FORMED = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+const ACTOR_LIMIT = 4096;
+/** A stored project name: 1 to 120 UTF-16 code units, untrimmed (a project import does not trim). */
+const STORED_PROJECT_NAME_MAX_LENGTH = 120;
+/** As `STORED_REGISTRATION_NAME_MAX_LENGTH` of the projection: one argument of a Linux command line. */
+export const STORED_REGISTRATION_NAME_MAX_LENGTH = 131_072;
+/**
+ * UTF-8 bytes of `JSON.stringify(name)` for a released stored registration
+ * name: leaves more than 32 KiB of the 256 KiB record for every summary key
+ * and the bounded resource and transition evidence.
+ */
+export const STORED_REGISTRATION_NAME_JSON_BYTES = 224 * 1024;
+
+const PREPARED: ReadonlySet<string> = new Set<ProjectMutationId>(["project.create", "registration.attach", "registration.move", "registration.detach"]);
+const OPERATIONS: ReadonlySet<string> = new Set<ProjectMutationId>([
+  "project.create", "project.archive", "project.restore", "registration.attach", "registration.detach", "registration.move",
+]);
+
+const error = (category: ErrorCategory, reason: string) => new OperationError(category, reason);
+const internal = (reason: string) => error("internal", reason);
+const notFound = () => error("not_found", "resource_not_found");
+const cancelled = () => new OperationError("unavailable", "request_cancelled", { retry: "retry" });
+
+const PREPARATION_REFUSALS: Readonly<Record<RegistrationPreparationReason, () => OperationError>> = Object.freeze({
+  invalid_registration: () => error("invalid_request", "invalid_registration"),
+  repository_unavailable: () => error("invalid_request", "repository_unavailable"),
+  repository_registered: () => error("conflict", "repository_registered"),
+  port_assigned: () => error("conflict", "port_assigned"),
+  port_unavailable: () => error("conflict", "port_unavailable"),
+  no_available_port: () => error("conflict", "no_available_port"),
+  launch_unresolved: () => error("invalid_request", "launch_unresolved"),
+  godot_web_unavailable: () => error("invalid_request", "godot_web_unavailable"),
+  godot_web_invalid: () => error("invalid_request", "godot_web_invalid"),
+  registration_cancelled: cancelled,
+});
+
+/** Every creation refusal the writer names; anything else is `internal`. */
+const CREATION_REFUSALS: Readonly<Record<string, readonly [ErrorCategory, string]>> = Object.freeze(Object.assign(Object.create(null) as Record<string, readonly [ErrorCategory, string]>, {
+  project_exists: ["conflict", "project_exists"],
+  registration_exists: ["conflict", "registration_exists"],
+  project_not_found: ["not_found", "resource_not_found"],
+  project_archived: ["conflict", "project_archived"],
+  project_limit: ["conflict", "project_limit"],
+  project_registration_limit: ["conflict", "project_registration_limit"],
+  registration_limit: ["conflict", "registration_limit"],
+  repository_registered: ["conflict", "repository_registered"],
+  port_registered: ["conflict", "port_assigned"],
+  mapping_clock_exhausted: ["conflict", "mapping_clock_exhausted"],
+} as const));
+
+type Hold = { release(): void };
+type Preparation =
+  | { kind: "create"; projectId: string; registration: { id: string; prepared: PreparedRegistration } | null }
+  | { kind: "attach"; registrationId: string; prepared: PreparedRegistration }
+  | { kind: "transition"; registrationId: string };
+interface Slot {
+  operation: ProjectMutationId;
+  value: Preparation | null;
+  hold: Hold | null;
+  released: boolean;
+  executed: boolean;
+  /** A move's source parent as `execute` read it before the commit point. */
+  priorParent?: string | null;
+}
+interface Author { principalId: string; authenticationMethod: KnowledgeProvenanceMethod }
+
+const own = (source: unknown, key: string): unknown => {
+  if (typeof source !== "object" || source === null) return undefined;
+  const descriptor = Object.getOwnPropertyDescriptor(source, key);
+  return descriptor && "value" in descriptor ? descriptor.value : undefined;
+};
+const isThenable = (value: unknown): value is PromiseLike<unknown> =>
+  (typeof value === "object" || typeof value === "function") && value !== null && typeof (value as { then?: unknown }).then === "function";
+const absorb = (value: PromiseLike<unknown>) => { try { Promise.resolve(value).catch(() => undefined); } catch { /* best effort */ } };
+
+/** A hold's `release`, read once and called once with the hold as receiver; total. */
+function holdOf(value: unknown): Hold | null {
+  let release: unknown;
+  try {
+    if (typeof value !== "object" || value === null) return null;
+    release = (value as { release?: unknown }).release;
+  } catch { return null; }
+  if (typeof release !== "function") return null;
+  let done = false;
+  return {
+    release: () => {
+      if (done) return;
+      done = true;
+      try {
+        const returned: unknown = Reflect.apply(release as () => unknown, value, []);
+        if (isThenable(returned)) absorb(returned);
+      } catch { /* a failed release stays unconfirmed; the lease is gone either way */ }
+    },
+  };
+}
+
+/** A preparation failure as a fixed refusal: no message, cause or path survives. */
+function preparationRefusal(failure: unknown): unknown {
+  if (failure instanceof OperationError) return failure;
+  if (failure instanceof RegistrationPreparationError) {
+    const refusal = Object.prototype.hasOwnProperty.call(PREPARATION_REFUSALS, failure.reason) ? PREPARATION_REFUSALS[failure.reason] : undefined;
+    return refusal ? refusal() : internal("registration_preparation_failed");
+  }
+  // A connection-gate refusal keeps its own classification (busy, unavailable) in the runner.
+  if (databaseAdmissionFailure(failure)) return failure;
+  return internal("registration_preparation_failed");
+}
+
+function creationRefusal(code: unknown): void {
+  if (code === null) return;
+  const mapped = typeof code === "string" ? CREATION_REFUSALS[code] : undefined;
+  if (!mapped) throw internal("unexpected_refusal");
+  throw error(mapped[0], mapped[1]);
+}
+
+/** The other refusals of the transition writer (`registrationTransitionWriter().preflight`), each `conflict` with the same reason. */
+const TRANSITION_CONFLICTS: ReadonlySet<string> = new Set([
+  "registration_unstamped", "mapping_version_conflict", "project_archived", "project_registration_limit", "registration_claimed", "tests_pending",
+  "vault_present", "membership_active", "delegation_active", "credential_scope_active", "worker_grant_active", "remote_work_pending",
+  "mapping_clock_exhausted",
+]);
+
+function transitionRefusal(code: unknown): void {
+  if (code === null) return;
+  if (code === "registration_not_found" || code === "project_not_found") throw notFound();
+  if (code === "same_project") throw error("invalid_request", "same_project");
+  if (typeof code === "string" && TRANSITION_CONFLICTS.has(code)) throw error("conflict", code);
+  throw internal("unexpected_refusal");
+}
+
+function instantOf(value: unknown): string {
+  if (typeof value !== "string" || !INSTANT.test(value)) throw internal("invalid_clock");
+  const time = Date.parse(value);
+  if (!Number.isFinite(time) || new Date(time).toISOString() !== value) throw internal("invalid_clock");
+  return value;
+}
+
+/** Only the author's principal and method, checked as Knowledge provenance and as the writers' actor text. */
+function authorOf(value: unknown): Author {
+  const principalId = own(value, "principalId"), authenticationMethod = own(value, "authenticationMethod");
+  if (typeof principalId !== "string" || principalId.length === 0 || principalId.length > ACTOR_LIMIT || principalId.includes("\0")
+    || !(KNOWLEDGE_PROVENANCE_METHODS as readonly unknown[]).includes(authenticationMethod)
+    || !operatorProvenanceConsistent(principalId, authenticationMethod)) throw internal("author_unavailable");
+  return Object.freeze({ principalId, authenticationMethod: authenticationMethod as KnowledgeProvenanceMethod });
+}
+
+/** A stored registration name a result can carry: non-empty, well-formed and bounded in length and JSON size. */
+function storedRegistrationName(value: unknown): string {
+  if (typeof value !== "string" || value.length === 0 || ILL_FORMED.test(value)) throw internal("invalid_stored_registration");
+  if (value.length > STORED_REGISTRATION_NAME_MAX_LENGTH || Buffer.byteLength(JSON.stringify(value), "utf8") > STORED_REGISTRATION_NAME_JSON_BYTES) {
+    throw error("payload_too_large", "result_too_large");
+  }
+  return value;
+}
+
+function storedPort(value: unknown): number {
+  if (!Number.isSafeInteger(value) || (value as number) < 1 || (value as number) > 65535) throw internal("invalid_stored_registration");
+  return value as number;
+}
+
+function storedParent(value: unknown): string | null {
+  if (value === null) return null;
+  if (typeof value !== "string" || !ID.test(value)) throw internal("invalid_stored_registration");
+  return value;
+}
+
+function storedProject(value: unknown): KnowledgeProject {
+  const id = own(value, "id"), name = own(value, "name"), status = own(value, "status"), revision = own(value, "revision");
+  const createdAt = own(value, "createdAt"), updatedAt = own(value, "updatedAt");
+  if (typeof id !== "string" || !ID.test(id) || typeof name !== "string" || name.length === 0 || name.length > STORED_PROJECT_NAME_MAX_LENGTH
+    || ILL_FORMED.test(name) || (status !== "active" && status !== "archived") || !Number.isSafeInteger(revision) || (revision as number) < 1
+    || typeof createdAt !== "string" || typeof updatedAt !== "string") throw internal("invalid_stored_project");
+  return { id: id as string, name: name as string, status: status as KnowledgeProject["status"], revision: revision as number, createdAt: createdAt as string, updatedAt: updatedAt as string };
+}
+
+/** The registration's parent as recorded at the commit point, `undefined` when unreadable. */
+function slotParent(resources: unknown, name: string): string | null | undefined {
+  try {
+    const parent = own(own(resources, name), "projectId");
+    return parent === null || (typeof parent === "string" && ID.test(parent)) ? parent : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function registrationInput(input: ProjectMutationInput<"registration.attach">): ProjectRegistrationInput {
+  const result: ProjectRegistrationInput = { repositoryPath: input.repositoryPath, launchPreset: input.launchPreset };
+  if (input.port !== undefined) result.port = input.port;
+  if (input.godotWeb !== undefined) result.godotWeb = input.godotWeb;
+  return result;
+}
+
+function newRegistration(id: string, name: string, prepared: PreparedRegistration): NewRegistration {
+  return {
+    id, name, repositoryPath: prepared.repositoryPath, selectedWorktreePath: prepared.selectedWorktreePath, port: prepared.port,
+    launchPreset: prepared.launchPreset, godotWeb: prepared.godotWeb, executable: prepared.executable, args: [...prepared.args],
+  };
+}
+
+export function projectMutationPorts(store: SqliteStateStore, options: ProjectMutationOptions): ProjectMutationPorts {
+  const { acquireRegistration, changed } = options;
+  if (typeof acquireRegistration !== "function" || typeof changed !== "function") throw new TypeError("Project mutation ports need acquireRegistration and changed.");
+  const generate = options.id ?? randomUUID;
+  if (typeof generate !== "function") throw new TypeError("Project mutation ports need an ID generator.");
+  const slots = new WeakMap<object, Slot>();
+  let principals: ReturnType<SqliteStateStore["knowledgeThreadWriter"]> | null = null;
+
+  const newId = (grammar: RegExp): string => {
+    let value: unknown;
+    try { value = generate(); } catch { throw internal("invalid_generated_id"); }
+    if (typeof value !== "string" || !ID.test(value) || !grammar.test(value)) throw internal("invalid_generated_id");
+    return value;
+  };
+
+  const preparation = (registrations: readonly ConfiguredRegistration[], signal: AbortSignal | undefined): RegistrationPreparationOptions => {
+    const result: { -readonly [K in keyof RegistrationPreparationOptions]: RegistrationPreparationOptions[K] } = { registrations, git: options.git, commands: options.commands };
+    if (options.godotWeb !== undefined) result.godotWeb = options.godotWeb;
+    if (options.isPortAvailable !== undefined) result.isPortAvailable = options.isPortAvailable;
+    if (signal !== undefined) result.signal = signal;
+    return result;
+  };
+
+  const prepareRegistration = async (input: ProjectRegistrationInput, registrationId: string, parent: string | null, signal: AbortSignal | undefined) => {
+    const inventory = await admissionOf(store).run(() => {
+      if (parent !== null) {
+        // The runner resolved the parent; an archived one would only be refused after the Git work.
+        const status = store.projectDirectoryReader().project(parent)?.status;
+        if (status === undefined) throw notFound();
+        if (status !== "active") throw error("conflict", "project_archived");
+      }
+      return store.projectCreationWriter().inventory();
+    }, signal ? { signal } : undefined);
+    return prepareProjectRegistration(input, registrationId, preparation(inventory, signal));
+  };
+
+  const prepareSlot = async (request: ProjectMutationRequest, slot: Slot, signal: AbortSignal | undefined): Promise<Preparation> => {
+    switch (request.operation) {
+      case "project.create": {
+        const projectId = newId(ID);
+        const registration = request.input.registration;
+        if (registration === undefined) return { kind: "create", projectId, registration: null };
+        const registrationId = newId(REGISTRATION_ID);
+        if (registrationId === projectId) throw internal("invalid_generated_id");
+        return { kind: "create", projectId, registration: { id: registrationId, prepared: await prepareRegistration(registration, registrationId, null, signal) } };
+      }
+      case "registration.attach": {
+        const registrationId = newId(REGISTRATION_ID);
+        if (registrationId === request.input.projectId) throw internal("invalid_generated_id");
+        return { kind: "attach", registrationId, prepared: await prepareRegistration(registrationInput(request.input), registrationId, request.input.projectId, signal) };
+      }
+      case "registration.move":
+      case "registration.detach": {
+        const registrationId = request.input.registrationId;
+        let answer: unknown;
+        try { answer = await acquireRegistration(registrationId); } catch { throw internal("registration_hold_failed"); }
+        if (answer === null) throw error("conflict", "registration_busy");
+        const hold = holdOf(answer);
+        if (!hold) throw internal("registration_hold_failed");
+        slot.hold = hold;
+        // Cancelled while waiting: the runner stopped waiting, so this hold is released here, before the refusal.
+        if (signal?.aborted) throw cancelled();
+        return { kind: "transition", registrationId };
+      }
+      default:
+        throw internal("invalid_operation");
+    }
+  };
+
+  /** The live preparation of `input` for `operation`, consumed once by `execute`. */
+  const prepared = <K extends Preparation["kind"]>(input: object, operation: ProjectMutationId, kind: K): Slot & { value: Extract<Preparation, { kind: K }> } => {
+    const slot = slots.get(input);
+    if (!slot || slot.released || slot.operation !== operation || slot.value?.kind !== kind) throw internal("preparation_missing");
+    if (slot.executed) throw internal("preparation_reused");
+    slot.executed = true;
+    return slot as Slot & { value: Extract<Preparation, { kind: K }> };
+  };
+
+  const create = (input: ProjectMutationInput<"project.create">, scope: ProjectMutationScope, now: string, author: Author): ProjectMutationResults["project.create"] => {
+    const { projectId, registration } = prepared(input, "project.create", "create").value;
+    const project: KnowledgeProject = { id: projectId, name: input.name, status: "active", revision: 1, createdAt: now, updatedAt: now };
+    const row = registration === null ? null : newRegistration(registration.id, input.name, registration.prepared);
+    const writer = store.projectCreationWriter();
+    creationRefusal(writer.preflightCreate(project, row));
+    const summary: ProjectMutationSummary = { projectId, name: input.name, status: "active", revision: 1 };
+    scope.commit();
+    const mappingVersion = writer.create(project, row, author.principalId);
+    return {
+      project: summary,
+      registration: row === null ? null : { registrationId: row.id, projectId, name: row.name, port: row.port, mappingVersion: mappingVersion as number },
+    };
+  };
+
+  const attach = (input: ProjectMutationInput<"registration.attach">, scope: ProjectMutationScope, now: string, author: Author): ProjectMutationResults["registration.attach"] => {
+    const { registrationId, prepared: ready } = prepared(input, "registration.attach", "attach").value;
+    const row = newRegistration(registrationId, input.name, ready);
+    const writer = store.projectCreationWriter();
+    creationRefusal(writer.preflightAttach(input.projectId, row));
+    scope.commit();
+    const mappingVersion = writer.attach(input.projectId, row, author.principalId, now);
+    const registration: RegistrationMutationSummary = { registrationId, projectId: input.projectId, name: row.name, port: row.port, mappingVersion };
+    return { registration };
+  };
+
+  /** The registration's current parent, name and port, read before the commit point for the result. */
+  const current = (registrationId: string) => {
+    const mapping = store.projectDirectoryReader().registration(registrationId);
+    if (!mapping) throw notFound();
+    const parent = storedParent(own(mapping, "projectId"));
+    const row = store.getProject(registrationId);
+    if (!row) throw notFound();
+    return { parent, name: storedRegistrationName(own(row, "name")), port: storedPort(own(row, "port")) };
+  };
+
+  const move = (input: ProjectMutationInput<"registration.move">, scope: ProjectMutationScope, now: string, author: Author): ProjectMutationResults["registration.move"] => {
+    const slot = prepared(input, "registration.move", "transition");
+    if (slot.value.registrationId !== input.registrationId) throw internal("preparation_missing");
+    const writer = store.registrationTransitionWriter();
+    transitionRefusal(writer.preflight(input.registrationId, input.expectedMappingVersion, input.destinationProjectId, now));
+    const { parent, name, port } = current(input.registrationId);
+    slot.priorParent = parent;
+    scope.commit();
+    const mappingVersion = writer.move(input.registrationId, input.expectedMappingVersion, input.destinationProjectId, author.principalId, now);
+    return { registration: { registrationId: input.registrationId, projectId: input.destinationProjectId, name, port, mappingVersion } };
+  };
+
+  const detach = (input: ProjectMutationInput<"registration.detach">, scope: ProjectMutationScope, now: string, author: Author): ProjectMutationResults["registration.detach"] => {
+    const slot = prepared(input, "registration.detach", "transition");
+    if (slot.value.registrationId !== input.registrationId) throw internal("preparation_missing");
+    const writer = store.registrationTransitionWriter();
+    transitionRefusal(writer.preflight(input.registrationId, input.expectedMappingVersion, null, now));
+    const mapping = store.projectDirectoryReader().registration(input.registrationId);
+    if (!mapping) throw notFound();
+    const parent = storedParent(own(mapping, "projectId"));
+    scope.commit();
+    writer.detach(input.registrationId, input.expectedMappingVersion, author.principalId, now);
+    return { registrationId: input.registrationId, projectId: parent, detached: true };
+  };
+
+  const setStatus = (input: ProjectMutationInput<"project.archive">, status: KnowledgeProject["status"], scope: ProjectMutationScope, now: string,
+    author: Author): { project: ProjectMutationSummary } => {
+    const found = store.getKnowledgeProject(input.projectId);
+    if (!found) throw notFound();
+    const stored = storedProject(found);
+    if (stored.id !== input.projectId) throw internal("invalid_stored_project");
+    if (stored.revision !== input.expectedRevision) throw error("conflict", "revision_conflict");
+    if (stored.status === status) throw error("conflict", status === "archived" ? "project_already_archived" : "project_already_active");
+    if (stored.revision >= Number.MAX_SAFE_INTEGER) throw error("conflict", "revision_exhausted");
+    const revision = stored.revision + 1;
+    const updated: KnowledgeProject = { ...stored, status, revision, updatedAt: now };
+    const context = Object.freeze({
+      via: "operations" as const, projectId: stored.id,
+      actor: Object.freeze({ principalId: author.principalId, authenticationMethod: author.authenticationMethod }),
+    });
+    const project: ProjectMutationSummary = { projectId: stored.id, name: stored.name, status, revision };
+    scope.commit();
+    store.updateKnowledgeProject(updated, input.expectedRevision, context);
+    return { project };
+  };
+
+  const notify = (projectId: string | null, registrationId: string | null, operationId: string): void => {
+    try {
+      const returned: unknown = Reflect.apply(changed, options, [projectId, registrationId, operationId]);
+      if (isThenable(returned)) absorb(returned);
+    } catch { /* A missed refresh never changes the outcome. */ }
+  };
+
+  return Object.freeze({
+    principal(id: string): unknown {
+      principals ??= store.knowledgeThreadWriter();
+      return principals.principal(id);
+    },
+
+    async prepare(request: ProjectMutationRequest, signal: AbortSignal | undefined): Promise<{ release(): void }> {
+      const operation: unknown = request?.operation, input: unknown = request?.input;
+      if (typeof operation !== "string" || !PREPARED.has(operation) || typeof input !== "object" || input === null) throw internal("invalid_operation");
+      if (slots.has(input)) throw internal("preparation_reused");
+      if (signal?.aborted) throw cancelled();
+      const slot: Slot = { operation: operation as ProjectMutationId, value: null, hold: null, released: false, executed: false };
+      slots.set(input, slot);
+      const release = (): void => {
+        if (slot.released) return;
+        slot.released = true;
+        if (slots.get(input) === slot) slots.delete(input);
+        slot.value = null;
+        const hold = slot.hold;
+        slot.hold = null;
+        hold?.release();
+      };
+      try {
+        slot.value = await prepareSlot(request, slot, signal);
+      } catch (failure) {
+        release();
+        throw preparationRefusal(failure);
+      }
+      return Object.freeze({ release });
+    },
+
+    execute(request: ProjectMutationRequest, scope: ProjectMutationScope): ProjectMutationResults[ProjectMutationId] {
+      if (typeof request?.operation !== "string" || !OPERATIONS.has(request.operation) || typeof request.input !== "object" || request.input === null) {
+        throw internal("invalid_operation");
+      }
+      const now = instantOf(own(scope, "now"));
+      const author = authorOf(own(scope, "author"));
+      switch (request.operation) {
+        case "project.create": return create(request.input, scope, now, author);
+        case "project.archive": return setStatus(request.input, "archived", scope, now, author);
+        case "project.restore": return setStatus(request.input, "active", scope, now, author);
+        case "registration.attach": return attach(request.input, scope, now, author);
+        case "registration.move": return move(request.input, scope, now, author);
+        case "registration.detach": return detach(request.input, scope, now, author);
+        default: throw internal("invalid_operation");
+      }
+    },
+
+    changed(request: ProjectMutationRequest, result: ProjectMutationResults[ProjectMutationId], resources: ResolvedResources): void {
+      try {
+        const operation = request.operation;
+        const targets: Array<readonly [string | null, string | null]> = [];
+        switch (operation) {
+          case "project.create": {
+            const value = result as ProjectMutationResults["project.create"];
+            targets.push([value.project.projectId, value.registration?.registrationId ?? null]);
+            break;
+          }
+          case "project.archive":
+          case "project.restore":
+            targets.push([(result as ProjectMutationResults["project.archive"]).project.projectId, null]);
+            break;
+          case "registration.attach": {
+            const { registration } = result as ProjectMutationResults["registration.attach"];
+            targets.push([registration.projectId, registration.registrationId]);
+            break;
+          }
+          case "registration.move": {
+            const { registration } = result as ProjectMutationResults["registration.move"];
+            let source = slotParent(resources, "source");
+            if (source === undefined) source = slots.get(request.input)?.priorParent;
+            if (source !== undefined && source !== registration.projectId) targets.push([source, registration.registrationId]);
+            targets.push([registration.projectId, registration.registrationId]);
+            break;
+          }
+          case "registration.detach": {
+            const value = result as ProjectMutationResults["registration.detach"];
+            targets.push([value.projectId, value.registrationId]);
+            break;
+          }
+          default:
+            return;
+        }
+        for (const [projectId, registrationId] of targets) notify(projectId, registrationId, operation);
+      } catch { /* Total: a malformed result notifies nothing more. */ }
+    },
+  } satisfies ProjectMutationPorts);
+}
