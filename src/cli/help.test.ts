@@ -29,6 +29,24 @@ afterEach(() => {
   for (const directory of directories.splice(0)) rmSync(directory, { recursive: true, force: true });
 });
 
+/**
+ * Runs `task` over `items` with at most `limit` in flight and keeps the input
+ * order. Each CLI case is a Node process started through tsx; a dozen at once
+ * compete for the CPU of a shared host and can push one case past its limit.
+ */
+async function mapWithLimit<T, R>(items: readonly T[], limit: number, task: (item: T) => Promise<R>): Promise<R[]> {
+  const results: R[] = new Array<R>(items.length);
+  let next = 0;
+  const worker = async (): Promise<void> => {
+    while (next < items.length) {
+      const index = next++;
+      results[index] = await task(items[index]!);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+  return results;
+}
+
 describe("CLI help and version", () => {
   it("answers help and version requests and nothing else", () => {
     for (const flag of ["--help", "-h", "help"]) expect(cliInformation([flag], "1.2.3")).toBe(CLI_HELP);
@@ -363,7 +381,8 @@ describe("CLI help and version", () => {
       [["knowledge", "unknown_operation", "--json", "{}", ...explicit], KNOWLEDGE_USAGE],
       [["knowledge", ...explicit], KNOWLEDGE_USAGE],
     ];
-    const results = await Promise.all(cases.map(([args]) => run(args)));
+    // At most three processes at a time: four rounds stay well inside the test's 60 s.
+    const results = await mapWithLimit(cases, 3, ([args]) => run(args));
     for (const [index, result] of results.entries()) {
       expect(result, cases[index]![0].join(" ")).toMatchObject({ code: 1, stdout: "" });
       expect(result?.stderr, cases[index]![0].join(" ")).toBe(`${cases[index]![1]}\n`);

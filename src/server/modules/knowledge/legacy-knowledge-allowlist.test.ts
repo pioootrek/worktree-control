@@ -6,6 +6,7 @@ import { knowledgeAttachmentNames } from "@/shared/contracts/knowledge-attachmen
 import { knowledgeContentNames } from "@/shared/contracts/knowledge-content";
 import { ControlService } from "@/server/control-service";
 import { IdentityError, type AuthenticatedPrincipal } from "@/server/modules/identity";
+import * as identityModule from "@/server/modules/identity";
 import type { KnowledgeStore } from "./contracts";
 import * as knowledgeModule from "./index";
 import { KnowledgeError } from "./knowledge-error";
@@ -21,7 +22,10 @@ import { LegacyKnowledgeContentService } from "./legacy-content-fixture";
  * them on the operations surface, with their own suites. Historical records
  * are seeded only through the test-only fixtures, which no production file
  * imports. Transport refusal probes of the retired routes and tools belong to
- * the transport suites.
+ * the transport suites. The identity administration dispatcher, whose last
+ * action `create-knowledge-project` is `project.create`, is gone with its
+ * route; `IdentityService.createKnowledgeProject` stays for synthetic
+ * sandboxes and fixtures.
  */
 
 const RETIRED = ["archive_project", "restore_project", "link_runtime"];
@@ -76,6 +80,21 @@ describe("legacy Knowledge retirement (D3-3b)", () => {
     expect(existsSync(resolve("src/server/transports/mcp/knowledge-tools.ts"))).toBe(false);
     const runtime = readFileSync(resolve("src/server/transports/mcp/mcp-runtime.ts"), "utf8");
     expect(runtime).not.toMatch(/registerKnowledgeTools|knowledge-tools/);
+  });
+
+  it("deletes the identity administration dispatcher from the identity API and every production source", () => {
+    expect("identityAdministration" in identityModule).toBe(false);
+    expect(existsSync(resolve("src/server/modules/identity/identity-administration.ts"))).toBe(false);
+    // The old dispatcher was `/api/identity/admin` in the HTTP server; no production source names or imports it.
+    const sources = productionSources();
+    expect(sources.length).toBeGreaterThan(100);
+    const offenders = sources.filter(file => {
+      const source = readFileSync(file, "utf8");
+      return /\bidentityAdministration\b/.test(source) || specifiers(source).some(specifier => /(?:^|\/)identity-administration(?:\.ts)?$/.test(specifier));
+    });
+    expect(offenders).toEqual([]);
+    // The project writer the synthetic sandbox and fixtures use is not part of the retirement.
+    expect(typeof identityModule.IdentityService.prototype.createKnowledgeProject).toBe("function");
   });
 
   it("keeps the legacy seeding fixtures out of every production source", () => {
