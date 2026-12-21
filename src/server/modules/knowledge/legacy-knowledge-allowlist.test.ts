@@ -1,13 +1,13 @@
 import { describe, expect, it, vi } from "vitest";
-import { isLegacyKnowledgeOperation, knowledgeSchemas, legacyKnowledgeSchemas, type KnowledgeOperation } from "@/shared/contracts/knowledge";
+import { isLegacyKnowledgeOperation, knowledgeRequestLimit, knowledgeSchemas, legacyKnowledgeSchemas, type KnowledgeOperation } from "@/shared/contracts/knowledge";
 import { knowledgeContentNames } from "@/shared/contracts/knowledge-content";
 import { IdentityError, type AuthenticatedPrincipal } from "@/server/modules/identity";
-import type { KnowledgeAttachmentService } from "./attachment-service";
 import type { KnowledgeStore } from "./contracts";
 import { KnowledgeError, KnowledgeService } from "./knowledge-service";
 
-const LEGACY = ["archive_project", "restore_project", "link_runtime", "attachment_policy", "check_attachment_batch", "attachments", "attachment", "create_attachment"];
-const RETIRED = ["create_thread", "project", "projects", ...knowledgeContentNames];
+const LEGACY = ["archive_project", "restore_project", "link_runtime"];
+const ATTACHMENTS = ["attachment_policy", "check_attachment_batch", "attachments", "attachment", "create_attachment"];
+const RETIRED = ["create_thread", "project", "projects", ...knowledgeContentNames, ...ATTACHMENTS];
 const actor = { principalId: "installation", principalKind: "installation", authenticationMethod: "installation_token" } as unknown as AuthenticatedPrincipal;
 
 /** Any property read throws: a refusal that reaches a dependency fails the test. */
@@ -28,12 +28,12 @@ const validInputs: Partial<Record<string, Record<string, unknown>>> = {
   create_task: { projectId, title: "T", description: "D", idempotencyKey: "key" }, tasks: { projectId }, threads: { projectId },
 };
 
-describe("legacy Knowledge allowlist (D3-2b)", () => {
-  it("names exactly the eight remaining operations and leaves the full contract unchanged", () => {
+describe("legacy Knowledge allowlist (D3-2c)", () => {
+  it("names exactly the three remaining operations and leaves the full contract unchanged", () => {
     expect(Object.keys(legacyKnowledgeSchemas)).toEqual(LEGACY);
     expect(Object.isFrozen(legacyKnowledgeSchemas)).toBe(true);
     for (const name of LEGACY) expect(legacyKnowledgeSchemas[name as keyof typeof legacyKnowledgeSchemas], name).toBe(knowledgeSchemas[name as KnowledgeOperation]);
-    expect(RETIRED).toHaveLength(29);
+    expect(RETIRED).toHaveLength(34);
     expect(Object.keys(knowledgeSchemas)).toHaveLength(37);
     expect(new Set([...RETIRED, ...LEGACY])).toEqual(new Set(Object.keys(knowledgeSchemas)));
     for (const [name, input] of Object.entries(validInputs)) expect(knowledgeSchemas[name as KnowledgeOperation].safeParse(input).success, name).toBe(true);
@@ -41,16 +41,20 @@ describe("legacy Knowledge allowlist (D3-2b)", () => {
 
   it("accepts only own names of the allowlist", () => {
     for (const name of LEGACY) expect(isLegacyKnowledgeOperation(name), name).toBe(true);
-    for (const name of [...RETIRED, "__proto__", "constructor", "toString", "hasOwnProperty", "valueOf", "", "ARCHIVE_PROJECT", " attachments", "knowledge.attachments"]) {
+    for (const name of [...RETIRED, "__proto__", "constructor", "toString", "hasOwnProperty", "valueOf", "", "ARCHIVE_PROJECT", " archive_project", "knowledge.archive_project", "knowledge.attachments"]) {
       expect(isLegacyKnowledgeOperation(name), name).toBe(false);
     }
-    for (const value of [undefined, null, 1, true, ["attachments"], { operation: "attachments" }, Symbol("attachments")]) expect(isLegacyKnowledgeOperation(value)).toBe(false);
+    for (const value of [undefined, null, 1, true, ["archive_project"], { operation: "archive_project" }, Symbol("archive_project")]) expect(isLegacyKnowledgeOperation(value)).toBe(false);
   });
 
-  it("keeps no direct content method beside the eight operations", () => {
+  it("bounds every legacy envelope at 64 KiB, the former attachment names included", () => {
+    for (const name of [...LEGACY, ...ATTACHMENTS, "unknown"]) expect(knowledgeRequestLimit(name), name).toBe(65536);
+  });
+
+  it("keeps no direct content or attachment method beside the three operations", () => {
     // Content runs through `runKnowledgeContent`; seeding suites use the test-only `LegacyKnowledgeContentService`.
     expect(Object.getOwnPropertyNames(KnowledgeService.prototype).sort()).toEqual(["archiveProject", "constructor", "context", "dispatch", "execute", "notify",
-      "requireActiveProject", "requireAttachments", "restoreProject", "revision", "setProjectStatus", "setRuntimeLink"]);
+      "requireActiveProject", "restoreProject", "revision", "setProjectStatus", "setRuntimeLink"]);
     for (const name of ["createTask", "listThreads", "thread", "listReplies", "listTasks", "task", "relations", "history", "createThread", "createReply", "createTaskFromThread", "updateTask"]) {
       expect(name in KnowledgeService.prototype, name).toBe(false);
     }
@@ -58,22 +62,22 @@ describe("legacy Knowledge allowlist (D3-2b)", () => {
 
   it("refuses every retired or unknown operation before limits, parsing, authorization and storage", () => {
     const service = new KnowledgeService(untouchable<KnowledgeStore>("store"), untouchable("identity"),
-      () => { throw new Error("clock touched"); }, () => { throw new Error("id touched"); }, () => { throw new Error("changed touched"); },
-      untouchable<KnowledgeAttachmentService>("attachments"));
+      () => { throw new Error("clock touched"); }, () => { throw new Error("id touched"); }, () => { throw new Error("changed touched"); });
     const refused = (envelope: unknown) => {
       let failure: unknown;
       try { service.execute(envelope, actor); } catch (error) { failure = error; }
       return failure;
     };
     for (const operation of [...RETIRED, "__proto__", "constructor", "unknown"]) {
-      for (const input of [validInputs[operation] ?? { projectId }, undefined, { projectId: "x".repeat(70_000) }]) {
+      const oversized = operation === "create_attachment" ? { ...validInputs.create_attachment, dataBase64: "A".repeat(1024 * 1024) } : { projectId: "x".repeat(70_000) };
+      for (const input of [validInputs[operation] ?? { projectId }, undefined, oversized]) {
         const failure = refused({ operation, input });
         expect(failure, operation).toBeInstanceOf(KnowledgeError);
         expect(failure, operation).toMatchObject({ code: "invalid_request", message: "Invalid knowledge operation." });
       }
     }
     // The envelope checks are unchanged.
-    for (const envelope of [null, [], "attachments", { operation: "attachments", input: record, extra: true }, { input: record }]) {
+    for (const envelope of [null, [], "archive_project", { operation: "archive_project", input: write, extra: true }, { input: write }]) {
       expect(refused(envelope)).toMatchObject({ code: "invalid_request" });
     }
   });
@@ -82,31 +86,21 @@ describe("legacy Knowledge allowlist (D3-2b)", () => {
     const changed = vi.fn();
     const denied = new IdentityError("knowledge_forbidden", "denied");
     const identity = { authorizeKnowledge: vi.fn(() => { throw denied; }), describeIdentity: vi.fn(), authorizeKnowledgeRuntimeLink: vi.fn() };
-    const attachments = {
-      policy: vi.fn(() => "policy"), checkBatch: vi.fn(() => "checked"), list: vi.fn(() => "listed"),
-      download: vi.fn(() => ({ attachment: { id: "file-a" }, disposition: "attachment", data: Buffer.from("a") })),
-      upload: vi.fn(() => ({ value: { id: "file-b" }, replayed: false })),
-    };
-    const service = new KnowledgeService(untouchable<KnowledgeStore>("store"), identity as never, () => "2026-12-20T00:00:00.000Z", () => "id", changed,
-      attachments as unknown as KnowledgeAttachmentService);
-    const run = (operation: string) => service.execute({ operation, input: validInputs[operation] }, actor);
-    expect(run("attachment_policy")).toBe("policy");
-    expect(attachments.policy).toHaveBeenCalledWith(projectId, actor);
-    expect(run("check_attachment_batch")).toBe("checked");
-    expect(run("attachments")).toBe("listed");
-    expect(run("attachment")).toEqual({ attachment: { id: "file-a" }, disposition: "attachment", dataBase64: Buffer.from("a").toString("base64") });
-    expect(run("create_attachment")).toEqual({ value: { id: "file-b" }, replayed: false });
-    expect(changed).toHaveBeenCalledWith(projectId);
+    const service = new KnowledgeService(untouchable<KnowledgeStore>("store"), identity as never, () => "2026-12-20T00:00:00.000Z", () => "id", changed);
+    const run = (operation: string, input = validInputs[operation]) => service.execute({ operation, input }, actor);
     // Project lifecycle reaches its authorization first, which denies here before any store access.
-    for (const operation of ["archive_project", "restore_project", "link_runtime"]) {
+    for (const operation of LEGACY) {
       identity.authorizeKnowledge.mockClear();
       expect(() => run(operation), operation).toThrow(denied);
       expect(identity.authorizeKnowledge).toHaveBeenCalledWith(actor, projectId, "knowledge:write", { allowArchived: true });
     }
-    expect(() => service.execute({ operation: "attachment_policy", input: { projectId, extra: 1 } }, actor)).toThrow("Invalid knowledge input.");
+    identity.authorizeKnowledge.mockClear();
+    expect(() => run("archive_project", { ...write, extra: 1 })).toThrow("Invalid knowledge input.");
     let oversized: unknown;
-    try { service.execute({ operation: "attachment_policy", input: { projectId: "x".repeat(70_000) } }, actor); } catch (error) { oversized = error; }
+    try { run("archive_project", { ...write, projectId: "x".repeat(70_000) }); } catch (error) { oversized = error; }
     expect(oversized).toMatchObject({ code: "limit_exceeded" });
-    expect(attachments.policy).toHaveBeenCalledTimes(1);
+    expect(identity.authorizeKnowledge).not.toHaveBeenCalled();
+    expect(identity.authorizeKnowledgeRuntimeLink).not.toHaveBeenCalled();
+    expect(changed).not.toHaveBeenCalled();
   });
 });

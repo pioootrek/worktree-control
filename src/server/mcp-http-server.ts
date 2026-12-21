@@ -13,13 +13,11 @@ import type { ControlService } from "./control-service";
 import { admissionOf, databaseAdmissionFailure } from "./database-admission";
 import { resolveControllerAuthentication, type ControllerAuthenticationDependencies } from "./modules/authentication";
 import type { ControllerAuthentication, IdentityService } from "./modules/identity";
-import { knowledgeRequestLimit } from "@/shared/contracts/knowledge";
 import { McpSessionGovernor, type McpSessionClock, type McpSessionLimits } from "./modules/mcp-sessions";
 import type { McpRequestAuthentication, McpSharedSessionAdmission, McpSharedSessionDecision } from "./transports/mcp/mcp-runtime";
 
+/** Every legacy `/mcp` body, any tool name included; the attachment allowances live on `/mcp/operations` (D3-2c). */
 const BODY_LIMIT = 1024 * 1024;
-const ATTACHMENT_BODY_LIMIT = knowledgeRequestLimit("create_attachment") + 16 * 1024;
-const MANIFEST_BODY_LIMIT = knowledgeRequestLimit("check_attachment_batch") + 16 * 1024;
 
 interface McpRuntimeLike {
   handle(request: IncomingMessage, response: ServerResponse, authenticate: McpRequestAuthentication, body?: unknown): Promise<void>;
@@ -122,17 +120,12 @@ async function readJson(request: IncomingMessage): Promise<unknown> {
   for await (const chunk of request) {
     const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     size += buffer.length;
-    if (size > ATTACHMENT_BODY_LIMIT) throw new Error("MCP request is too large.");
+    if (size > BODY_LIMIT) throw new Error("MCP request is too large.");
     chunks.push(buffer);
   }
   if (chunks.length === 0) return undefined;
-  let body;
-  try { body = JSON.parse(Buffer.concat(chunks).toString("utf8")); }
+  try { return JSON.parse(Buffer.concat(chunks).toString("utf8")); }
   catch { throw new Error("MCP request JSON is invalid."); }
-  const limit = body?.method === "tools/call" && body?.params?.name === "knowledge_create_attachment" ? ATTACHMENT_BODY_LIMIT
-    : body?.method === "tools/call" && body?.params?.name === "knowledge_check_attachment_batch" ? MANIFEST_BODY_LIMIT : BODY_LIMIT;
-  if (size > limit) throw new Error("MCP request is too large.");
-  return body;
 }
 
 export function createMcpControllerServer(options: {

@@ -218,20 +218,15 @@ export type KnowledgeRequest = { [K in KnowledgeOperation]: { operation: K; inpu
 
 /**
  * The only operations the legacy `/api/knowledge` routes and the legacy
- * `/mcp` listener still serve (D3-2b): project archive, restore and runtime
- * linking until D3-3, and the attachment family until D3-2c. The content
- * operations, thread creation and the project reads run on the operations
- * surface; every other name is refused before dispatch.
+ * `/mcp` listener still serve: project archive, restore and runtime linking
+ * until D3-3. The content operations, thread creation and the project reads
+ * (D3-2b) and the attachment family (D3-2c) run on the operations surface;
+ * every other name is refused before dispatch.
  */
 export const legacyKnowledgeSchemas = Object.freeze({
   archive_project: knowledgeSchemas.archive_project,
   restore_project: knowledgeSchemas.restore_project,
   link_runtime: knowledgeSchemas.link_runtime,
-  attachment_policy: knowledgeSchemas.attachment_policy,
-  check_attachment_batch: knowledgeSchemas.check_attachment_batch,
-  attachments: knowledgeSchemas.attachments,
-  attachment: knowledgeSchemas.attachment,
-  create_attachment: knowledgeSchemas.create_attachment,
 });
 export type LegacyKnowledgeOperation = keyof typeof legacyKnowledgeSchemas;
 export type LegacyKnowledgeRequest = Extract<KnowledgeRequest, { operation: LegacyKnowledgeOperation }>;
@@ -243,6 +238,11 @@ export function isLegacyKnowledgeOperation(name: unknown): name is LegacyKnowled
 export interface KnowledgeFailure { code: string; error: string; currentRevision?: number;
   details?: { violations: import("./knowledge-attachments").KnowledgeLimitViolation[]; recovery: string } }
 
-export function knowledgeRequestLimit(operation: string): number {
-  return operation === "create_attachment" ? 14_100_000 : operation === "check_attachment_batch" ? 4 * 1024 * 1024 : 65536;
+/**
+ * The serialized envelope limit of the legacy route, 64 KiB for every name
+ * (D3-2c). The large attachment allowances belong to their operations on the
+ * operations surface; the argument is kept for existing callers.
+ */
+export function knowledgeRequestLimit(_operation: string): number {
+  return 65536;
 }

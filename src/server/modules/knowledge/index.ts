@@ -2,7 +2,6 @@ export { KnowledgeError, KnowledgeService } from "./knowledge-service";
 export type { KnowledgeErrorCode, KnowledgeWriteOptions } from "./knowledge-service";
 export type * from "./contracts";
 export { knowledgeFailure } from "./knowledge-failure";
-export { KnowledgeAttachmentService } from "./attachment-service";
 export { DEFAULT_ATTACHMENT_LIMITS, attachmentLimits, attachmentViolations, assertAttachmentCapacity } from "./attachment-policy";
 export { loadAttachmentLimits } from "./attachment-policy-config";
 export type { KnowledgeProjectSnapshot } from "./contracts";
