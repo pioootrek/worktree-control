@@ -33,8 +33,9 @@ import { HUMAN_PASSWORD, ORIGIN, PROVIDER_ENTRY, readCommitted } from "./fixture
  * operator (offline under the controller lock, or on the running controller's
  * private socket); nothing here writes a grant, a credential or a session of
  * its own. The registration's parent mapping is the one synthetic arrangement:
- * no writer of it exists before D3-3, so it is set offline under the lock as
- * the mapping upgrade would. The one claim on a registration is written by the
+ * it is set offline under the lock as the mapping upgrade would, stamped from
+ * the mapping clock, and each registration's stamp is the `mappingVersion` the
+ * reads release. The one claim on a registration is written by the
  * store's own reservation writer. The controller starts in the production
  * order (lock, store, account mode, startup policy, browser authentication,
  * operation retention, operations runtime, API listener, private socket); the
@@ -64,7 +65,7 @@ const error = (category: string, status: number, reason: string, retry = "none",
 const hidden = error("not_found", 404, "resource_not_found");
 const EMPTY = { items: [], nextCursor: null };
 const PORTS = { alpha: 7461, beta: 7462, loose: 7463 } as const;
-const REGISTRATION_KEYS = ["claim", "name", "phase", "port", "registrationId", "worktreePath"];
+const REGISTRATION_KEYS = ["claim", "mappingVersion", "name", "phase", "port", "registrationId", "worktreePath"];
 const ROLE_EVENTS = "SELECT event_type,actor,json_extract(details_json,'$.accountId') account,json_extract(details_json,'$.role') role,json_extract(details_json,'$.projectId') project,json_extract(details_json,'$.authenticationMethod') method FROM controller_audit_events WHERE event_type IN ('role.granted','role.revoked') ORDER BY id";
 
 /** Runs every registered step in reverse order, all of them even when one fails. */
@@ -100,12 +101,17 @@ async function projectsFixture() {
       await administration.execute({ command: "auth-provider", action: "configure", input: { module: entry, origin: ORIGIN, signingSecret: { kind: "generate" } } });
       await authenticationAdminHandler({ authentication, closeMcpSessions: async () => {}, disconnectEvents() {} })({ command: "mode set", value: "better-auth" });
       const p = seedKnowledgeProject(store, "Granted project").id, q = seedKnowledgeProject(store, "Other project").id;
-      // The synthetic parent mapping (no writer before D3-3), stamped with the mapping clock as the upgrade does.
+      // The synthetic parent mapping, stamped with the mapping clock as the upgrade does; each stamp is kept as the expected mapping version.
       const database = ownedFixtureDatabase(store);
+      const versions = {} as Record<keyof typeof PORTS, number>;
       const register = (name: keyof typeof PORTS, parent: string | null) => {
         const id = store.addProject({ name, repositoryPath: `/code/${name}`, port: PORTS[name], executable: "node", args: ["server.js"] }).id;
         database.prepare("UPDATE project_mapping_clock SET value=value+1 WHERE singleton=1").run();
         database.prepare("UPDATE projects SET parent_project_id=?,mapping_version=(SELECT value FROM project_mapping_clock WHERE singleton=1) WHERE id=?").run(parent, id);
+        const stamped = database.prepare("SELECT mapping_version v,(SELECT value FROM project_mapping_clock WHERE singleton=1) clock FROM projects WHERE id=?").get(id) as { v: unknown; clock: unknown };
+        // A stamped row: a positive version, the clock's current value, never the unstamped 0 that is released as null.
+        if (!Number.isSafeInteger(stamped.v) || (stamped.v as number) < 1 || stamped.v !== stamped.clock) throw new Error(`Unexpected mapping stamp: ${JSON.stringify(stamped)}`);
+        versions[name] = stamped.v as number;
         return id;
       };
       const alpha = register("alpha", p), beta = register("beta", q), loose = register("loose", null);
@@ -113,7 +119,7 @@ async function projectsFixture() {
       // A foreign agent claim through the store's reservation writer; its owner and reason are never released.
       store.acquireReservation({ projectId: alpha, worktreePath: "/code/alpha", kind: "agent", owner: `agent:mcp:${SECRET}`, reason: SECRET,
         ttlSeconds: 3600, maximumLifetimeSeconds: 7200, leaseTokenHash: "a".repeat(64), idempotencyKey: "foreign-claim" });
-      return { installation, ids: { p, q, alpha, beta, loose } };
+      return { installation, ids: { p, q, alpha, beta, loose }, versions };
     } finally { await undo.run(); }
   })();
 
@@ -307,10 +313,10 @@ function unauthenticated(reply: Reply) {
   expect(reply.body.error).toMatchObject({ category: "unauthenticated", status: 401, retry: "reauthenticate" });
 }
 
-/** The granted project's own list item: its one registration, a foreign claim, nothing of another project. */
+/** The granted project's own list item: its one registration with the mapping version the fixture stamped, a foreign claim, nothing of another project. */
 function grantedItem(f: Fixture) {
   return { projectId: f.ids.p, name: "Granted project", status: "active", registrationsTruncated: false,
-    registrations: [expect.objectContaining({ registrationId: f.ids.alpha, name: "alpha", port: PORTS.alpha, phase: "stopped", claim: "other" })] };
+    registrations: [expect.objectContaining({ registrationId: f.ids.alpha, name: "alpha", port: PORTS.alpha, phase: "stopped", claim: "other", mappingVersion: f.versions.alpha })] };
 }
 
 describe("D3-1e: provider session project reads on /api/operations", () => {
@@ -348,7 +354,10 @@ describe("D3-1e: provider session project reads on /api/operations", () => {
     expect(status.headers["cache-control"]).toBe("no-store"); expect(status.headers["set-cookie"]).toBeUndefined();
     const detail = (status.body.registrations as Array<Record<string, unknown>>)[0]!;
     // A reader holds config:read, so the launch command is released; it holds no claims:manage, so not who holds the claim.
-    expect(detail).toMatchObject({ registrationId: f.ids.alpha, claim: "other", launch: { executable: "node", args: ["server.js"] } });
+    expect(detail).toMatchObject({ registrationId: f.ids.alpha, claim: "other", mappingVersion: f.versions.alpha, launch: { executable: "node", args: ["server.js"] } });
+    // The registration's mapping stamp, never the project's Knowledge revision.
+    expect(f.versions.alpha).not.toBe(status.body.revision);
+    expect(f.rows("SELECT mapping_version v FROM projects WHERE id=?", f.ids.alpha)).toEqual([{ v: f.versions.alpha }]);
     expect(Object.keys(detail).sort()).toEqual([...REGISTRATION_KEYS, "launch", "managedServer", "selectedWorktreePath", "startedAt"].sort());
     const trees = await r.read("project.worktrees", { projectId: f.ids.p });
     expect(trees.status).toBe(200);
