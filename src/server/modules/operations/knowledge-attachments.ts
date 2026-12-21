@@ -1,7 +1,9 @@
+import { createHash } from "node:crypto";
 import type { KnowledgeAttachmentScope } from "@/server/modules/knowledge";
-import type { KnowledgeAttachment } from "@/shared/contracts/knowledge-attachments";
+import type { KnowledgeAttachment, KnowledgeAttachmentPreflight, KnowledgeLimitViolation } from "@/shared/contracts/knowledge-attachments";
 import {
-  isKnowledgeAttachmentWrite, knowledgeAttachmentNames, parseKnowledgeAttachment, type KnowledgeAttachmentName, type KnowledgeAttachmentRequest,
+  isKnowledgeAttachmentWrite, knowledgeAttachmentDecodedBytes, knowledgeAttachmentNames, parseKnowledgeAttachment,
+  type KnowledgeAttachmentInput, type KnowledgeAttachmentName, type KnowledgeAttachmentRequest,
 } from "@/shared/contracts/knowledge-attachment-operations";
 import { projectId as contractProjectId, type ListenerKind, type ProjectId, type ProjectPermission } from "@/shared/contracts/operations";
 import { trustedAuthor, verifyAuthorRow } from "./author";
@@ -15,9 +17,10 @@ import { absorb, isThenable } from "./synchronous";
 
 /**
  * The Knowledge attachment family on the operations surface (D3-2c): rows
- * 7.33 to 7.37 of dispositions section 5.7. Unmounted: no composition,
- * transport or command constructs these definitions yet; the next wave mounts
- * them in place of the five legacy `/api/knowledge` and `/mcp` cases.
+ * 7.33 to 7.37 of dispositions section 5.7. The bootstrap composition
+ * constructs them once and registers them for the API, MCP and CLI; the
+ * operator CLI confirms a socket reply with
+ * {@link isReleasedKnowledgeAttachmentResult}.
  *
  * Every definition is keyed by its suffix (`attachments`, `create_attachment`,
  * ...) and has the ID `knowledge.<suffix>`. Input is validated once by
@@ -361,26 +364,127 @@ function resolvedInOwnProject(refs: Readonly<Record<string, ResourceRef>>): Reso
   return Object.freeze(resolved);
 }
 
+/** The list's page size when the input names none, as the attachment service (`runKnowledgeAttachment`). */
+const LIST_PAGE = 25;
+
+type Input<N extends KnowledgeAttachmentName> = KnowledgeAttachmentInput<N>;
+type Page = { items: readonly KnowledgeAttachment[]; nextOffset: number | null };
+
+const sameJson = (left: unknown, right: unknown): boolean => canonicalJson(left) === canonicalJson(right);
+
+/**
+ * A page of the requested target only, within the requested window: every
+ * row is attached to the input's project, kind and record, there are at most
+ * `limit` rows, and a further page is announced only after a full one, at
+ * `offset + limit` (the store's pagination). An empty page is a legitimate
+ * answer for a target without attachments.
+ */
+function pageMatches(input: Input<"attachments">, value: Page): boolean {
+  const limit = input.limit ?? LIST_PAGE, offset = input.offset ?? 0;
+  if (value.items.length > limit) return false;
+  if (!value.items.every(item => item.projectId === input.projectId && item.recordKind === input.recordKind && item.recordId === input.recordId)) return false;
+  return value.nextOffset === null || (value.items.length === limit && value.nextOffset === offset + limit);
+}
+
+/**
+ * A preflight of exactly this manifest. Replayed files are keyed entries of
+ * the manifest, in its order; every other entry is incoming, and `incoming`
+ * is their count and declared byte total. The file violations are exactly the
+ * incoming entries above the policy's file limit, in manifest order (the
+ * projection already binds the project violations to `policy` and
+ * `incoming`, and `accepted` to the violations). Evidence is echoed exactly
+ * when the request declares it, and only then.
+ */
+function preflightMatches(input: Input<"check_attachment_batch">, value: KnowledgeAttachmentPreflight): boolean {
+  if (value.policy.projectId !== input.projectId) return false;
+  const replayed = new Set(value.replayedFiles);
+  const replayedEntries = input.files.filter(file => replayed.has(file.filename));
+  if (replayedEntries.length !== value.replayedFiles.length
+    || replayedEntries.some((file, index) => file.idempotencyKey === undefined || file.filename !== value.replayedFiles[index])) return false;
+  const pending = input.files.filter(file => !replayed.has(file.filename));
+  let bytes = 0;
+  for (const file of pending) bytes += file.size;
+  if (!Number.isSafeInteger(bytes) || value.incoming.files !== pending.length || value.incoming.bytes !== bytes) return false;
+  const fileBytes = value.policy.limits.fileBytes;
+  const expected = pending.filter(file => file.size > fileBytes).map((file): KnowledgeLimitViolation => ({
+    constraint: "fileBytes", unit: "bytes", used: 0, limit: fileBytes, incoming: file.size, remaining: fileBytes, filename: file.filename,
+  }));
+  if (!sameJson(value.violations.filter(item => item.constraint === "fileBytes"), expected)) return false;
+  return input.evidence === undefined ? value.evidence === undefined : value.evidence !== undefined && sameJson(value.evidence, input.evidence);
+}
+
+/**
+ * The attachment this exact upload stores: the requested project, target,
+ * filename and media type, the decoded size of `dataBase64`, and the SHA-256
+ * of those bytes, which a declared `sha256` must also equal. Its ID, author
+ * and time are the controller's to choose.
+ */
+function uploadMatches(input: Input<"create_attachment">, value: KnowledgeAttachment): boolean {
+  const data = Buffer.from(input.dataBase64, "base64");
+  if (data.byteLength !== knowledgeAttachmentDecodedBytes(input.dataBase64)) return false;
+  const digest = createHash("sha256").update(data).digest("hex");
+  if (input.sha256 !== undefined && input.sha256 !== digest) return false;
+  return value.projectId === input.projectId && value.recordKind === input.recordKind && value.recordId === input.recordId
+    && value.filename === input.filename && value.mediaType === input.mediaType && value.size === data.byteLength && value.sha256 === digest
+    && value.relativePath === undefined;
+}
+
+/**
+ * Whether a released result answers its own request, beyond what the
+ * projection checks against the resolved resources. `value` is the
+ * projection's strict copy, so its fields already have the DTO's grammar.
+ */
+function answersRequest(request: KnowledgeAttachmentRequest, value: Record<string, unknown>): boolean {
+  switch (request.operation) {
+    case "attachments": return pageMatches(request.input, value as unknown as Page);
+    case "attachment_policy": return own(value, "projectId") === request.input.projectId;
+    case "check_attachment_batch": return preflightMatches(request.input, value as unknown as KnowledgeAttachmentPreflight);
+    case "attachment": {
+      const attachment = own(value, "attachment") as KnowledgeAttachment | undefined;
+      return attachment !== undefined && attachment.projectId === request.input.projectId && attachment.id === request.input.attachmentId;
+    }
+    case "create_attachment": {
+      const attachment = own(value, "value") as KnowledgeAttachment | undefined;
+      return attachment !== undefined && uploadMatches(request.input, attachment);
+    }
+    default: return false;
+  }
+}
+
 /**
  * Whether `value` is exactly the result `knowledge.<name>` releases for
  * `input`: the operator CLI checks a private socket reply with it before
  * printing anything. Pure: the shared parser of the operation, its resource
  * slots resolved in the input's own project, its single projection (the one
  * reads and the upload release through) and its release allowlist must
- * reproduce `value` unchanged, compared as canonical JSON. No definition,
- * registry, port or authority is constructed or consulted.
+ * reproduce `value` unchanged, compared as canonical JSON, and the result
+ * must answer the request itself:
+ *
+ * - a list holds only the requested target's rows, within the requested window;
+ * - a policy is the requested project's;
+ * - a download is the requested attachment, its content matching its size
+ *   and digest (an imported empty file is the empty text);
+ * - a batch report covers exactly the manifest: replayed keyed entries,
+ *   incoming totals, file violations and evidence;
+ * - an upload stores the requested target, filename, media type, size and
+ *   digest (derived from `dataBase64`, and equal to a declared `sha256`).
+ *
+ * No definition, registry, port or authority is constructed or consulted,
+ * and a passing check grants nothing: it only confirms what the controller
+ * already released.
  *
  * False, never a throw, for an unknown name, an input the operation refuses
- * (an embedded key, an unknown field), a result about another project or
- * record, a field outside the allowlist, a missing or changed field, or a
- * value outside the release domain.
+ * (an embedded key, an unknown field), a result about another project,
+ * record or request, a field outside the allowlist, a missing or changed
+ * field, or a value outside the release domain.
  */
 export function isReleasedKnowledgeAttachmentResult(name: KnowledgeAttachmentName, input: unknown, value: unknown): boolean {
   if (typeof name !== "string" || !Object.prototype.hasOwnProperty.call(SPECS, name)) return false;
   try {
     const request = parserOf(name)(input);
     const resources = resolvedInOwnProject(resourcesOf(request, SPECS[name]));
-    return canonicalJson(released(name, value, resources)) === canonicalJson(value);
+    const copy = released(name, value, resources);
+    return canonicalJson(copy) === canonicalJson(value) && answersRequest(request, copy);
   } catch {
     return false;
   }

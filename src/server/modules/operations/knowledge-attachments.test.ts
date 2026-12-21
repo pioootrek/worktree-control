@@ -26,22 +26,29 @@ import type { ResolvedResources } from "./requirements";
  * requirements and guard rails, the upload's rechecks and candidate check
  * before the commit point, and the batch check's committed-retry lookup. The
  * projection is a double here (its own suite checks the DTOs and the
- * response bound), and so are the ports and the runner's scope methods.
+ * response bound), and so are the ports and the runner's scope methods. The
+ * operator CLI's released-result check runs over the real projection: it is
+ * only as strict as the DTOs it confirms.
  */
 
-// The projection module is replaced by an echo that records its calls and can be overridden per test.
+// The projection module is replaced by an echo that records its calls and can be overridden per test, or delegates to the real one.
 const projection = vi.hoisted(() => ({
   calls: [] as Array<{ name: string; value: unknown; resources: unknown }>,
   override: null as null | ((name: string, value: unknown) => Record<string, unknown>),
+  actual: false,
 }));
-vi.mock("./knowledge-attachment-projection", () => ({
-  attachmentPublicKeys: (name: string) => (name === "create_attachment" ? ["value"] : ["echo"]),
-  projectAttachmentResult: (name: string, value: unknown, resources: unknown) => {
-    projection.calls.push({ name, value, resources });
-    if (projection.override) return projection.override(name, value);
-    return name === "create_attachment" ? value as Record<string, unknown> : { echo: value };
-  },
-}));
+vi.mock("./knowledge-attachment-projection", async importOriginal => {
+  const real = await importOriginal<typeof import("./knowledge-attachment-projection")>();
+  return {
+    attachmentPublicKeys: (name: KnowledgeAttachmentName) => (projection.actual ? real.attachmentPublicKeys(name) : name === "create_attachment" ? ["value"] : ["echo"]),
+    projectAttachmentResult: (name: KnowledgeAttachmentName, value: unknown, resources: ResolvedResources) => {
+      projection.calls.push({ name, value, resources });
+      if (projection.actual) return real.projectAttachmentResult(name, value, resources);
+      if (projection.override) return projection.override(name, value);
+      return name === "create_attachment" ? value as Record<string, unknown> : { echo: value };
+    },
+  };
+});
 
 const P = "project-a";
 const NOW = Date.UTC(2026, 11, 21, 12, 0, 0);
@@ -171,7 +178,7 @@ const uploading = (candidate: object = { value: stored() }): Execute => (_, scop
 };
 const upload = (h: Harness, scope = uploadScope()) => (h.operations.create_attachment as Write).effect.run(request("create_attachment"), scope as never);
 
-beforeEach(() => { projection.calls.length = 0; projection.override = null; });
+beforeEach(() => { projection.calls.length = 0; projection.override = null; projection.actual = false; });
 
 // -------------------------------------------------------------------------------
 
@@ -640,14 +647,44 @@ describe("knowledge attachments: the upload's candidate before the commit point"
 });
 
 describe("knowledge attachments: the released-result check of the operator CLI", () => {
-  const identity = () => { projection.override = (_, value) => value as Record<string, unknown>; };
+  // The real projection: the check confirms exactly the DTOs the controller releases.
+  beforeEach(() => { projection.actual = true; });
+  const nodeCrypto = import("node:crypto");
+  const digest = async (base64: string) => (await nodeCrypto).createHash("sha256").update(Buffer.from(base64, "base64")).digest("hex");
+  /** SHA-256 of no bytes: an imported empty file. */
+  const EMPTY = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+  const check = (name: KnowledgeAttachmentName, input: unknown, value: unknown) => isReleasedKnowledgeAttachmentResult(name, input, value);
+  const row = (overrides: Record<string, unknown> = {}) => ({
+    id: "att-1", projectId: P, recordKind: "task", recordId: "t1", filename: "a.png", mediaType: "image/png", size: 3, sha256: SHA,
+    createdBy: "acc-1", createdAt: "2026-12-21T12:00:00.000Z", ...overrides,
+  });
+  const policyOf = (fileBytes = 10, used = { bytes: 7, files: 2 }, largestFileBytes = 4) => ({
+    projectId: P, limits: { fileBytes, projectBytes: 100, projectFiles: 5 }, used, largestFileBytes,
+    remaining: { bytes: 100 - used.bytes, files: 5 - used.files }, exceeded: [], accounting: "logical_attachment_records", physicalDiskUsage: null,
+  });
+  const preflightOf = (overrides: Record<string, unknown> = {}) => ({
+    policy: policyOf(), accepted: true, incoming: { bytes: 7, files: 2 }, violations: [], replayedFiles: [], reservesCapacity: false, atomicUpload: false, ...overrides,
+  });
+  const EVIDENCE = {
+    setId: "set-1", taskId: "t1", commit: "b".repeat(40), command: "pnpm test:fast", result: "passed", executedAt: "2026-12-21T12:00:00.000Z", scope: "fast tier",
+  };
+  /** One released result per sample input (`AAEC` is the three bytes 0, 1, 2). */
+  const results = async (): Promise<Record<KnowledgeAttachmentName, Record<string, unknown>>> => {
+    const sha = await digest("AAEC");
+    return {
+      attachments: { items: [row()], nextOffset: null },
+      attachment_policy: policyOf(),
+      check_attachment_batch: preflightOf(),
+      attachment: { attachment: row({ sha256: sha }), dataBase64: "AAEC", disposition: "attachment" },
+      create_attachment: { value: stored({ sha256: sha }) },
+    };
+  };
 
-  it("accepts the released result of every operation, projected over its slots resolved in the input's project", () => {
-    identity();
+  it("accepts the released result of every operation, projected over its slots resolved in the input's project", async () => {
+    const released = await results();
     for (const name of knowledgeAttachmentNames) {
       projection.calls.length = 0;
-      const value = name === "create_attachment" ? { value: stored() } : { echo: { name } };
-      expect(isReleasedKnowledgeAttachmentResult(name, samples()[name], value), name).toBe(true);
+      expect(check(name, samples()[name], released[name]), name).toBe(true);
       expect(projection.calls, name).toHaveLength(1);
       const op = harness().operations[name] as Read;
       const refs = op.resources(op.parse(samples()[name]));
@@ -658,18 +695,18 @@ describe("knowledge attachments: the released-result check of the operator CLI",
     }
   });
 
-  it("resolves the slots in the request's project and record, so an answer about another is the projection's to refuse", () => {
-    identity();
-    expect(isReleasedKnowledgeAttachmentResult("attachment", { projectId: "project-b", attachmentId: "att-9" }, { echo: 1 })).toBe(true);
+  it("resolves the slots in the request's project and record, so an answer about another is refused", async () => {
+    const sha = await digest("AAEC");
+    const other = { attachment: row({ projectId: "project-b", id: "att-9", sha256: sha }), dataBase64: "AAEC", disposition: "attachment" };
+    expect(check("attachment", { projectId: "project-b", attachmentId: "att-9" }, other)).toBe(true);
     const resources = projection.calls[0]!.resources as ResolvedResources;
     expect(resources.project).toMatchObject({ ref: { kind: "project", id: "project-b" }, projectId: "project-b" });
     expect(resources.record).toMatchObject({ ref: knowledgeRecordRef("project-b" as ProjectId, "attachment", "att-9"), projectId: "project-b" });
-    projection.override = () => { throw new OperationError("internal", "invalid_projection"); };
-    expect(isReleasedKnowledgeAttachmentResult("attachment", samples().attachment, { echo: 1 })).toBe(false);
+    expect(check("attachment", samples().attachment, other)).toBe(false);
+    expect(check("attachment", { projectId: "project-b", attachmentId: "att-1" }, other)).toBe(false);
   });
 
   it("refuses an input the operation's parse refuses, and names outside the five, before any projection", () => {
-    identity();
     const refused: Array<[KnowledgeAttachmentName, unknown]> = [
       ["create_attachment", { ...samples().create_attachment, idempotencyKey: "k" }],
       ["attachment", { ...samples().attachment, unknown: 1 }],
@@ -677,28 +714,131 @@ describe("knowledge attachments: the released-result check of the operator CLI",
       ["attachments", { ...samples().attachments, recordKind: "attachment" }],
       ["attachment_policy", null],
     ];
-    for (const [name, input] of refused) expect(isReleasedKnowledgeAttachmentResult(name, input, { echo: 1 }), JSON.stringify(input)).toBe(false);
+    for (const [name, input] of refused) expect(check(name, input, { echo: 1 }), JSON.stringify(input)).toBe(false);
     for (const name of ["memories", "create_thread", "constructor", "__proto__", "", 1, null]) {
-      expect(isReleasedKnowledgeAttachmentResult(name as KnowledgeAttachmentName, { projectId: P }, { echo: 1 }), String(name)).toBe(false);
+      expect(check(name as KnowledgeAttachmentName, { projectId: P }, { echo: 1 }), String(name)).toBe(false);
     }
     expect(projection.calls).toEqual([]);
   });
 
-  it("refuses a value the projection changes, a field outside the allowlist and a value outside the release domain", () => {
-    projection.override = (_, value) => ({ echo: (value as { echo: unknown }).echo === "tampered" ? "projected" : (value as { echo: unknown }).echo });
-    expect(isReleasedKnowledgeAttachmentResult("attachment_policy", samples().attachment_policy, { echo: "kept" })).toBe(true);
-    expect(isReleasedKnowledgeAttachmentResult("attachment_policy", samples().attachment_policy, { echo: "tampered" })).toBe(false);
-    identity();
-    expect(isReleasedKnowledgeAttachmentResult("attachment_policy", samples().attachment_policy, { echo: 1, extra: 2 })).toBe(false);
-    for (const value of [{ echo: new Date(0) }, { echo: () => 1 }, null, "text", [{ echo: 1 }]]) {
-      expect(isReleasedKnowledgeAttachmentResult("attachment_policy", samples().attachment_policy, value), String(value)).toBe(false);
+  it("refuses a malformed or foreign payload: another operation's result, an extra, missing or non-JSON field, a non-object", async () => {
+    const released = await results();
+    for (const name of knowledgeAttachmentNames) {
+      for (const otherName of knowledgeAttachmentNames) {
+        if (otherName !== name) expect(check(name, samples()[name], released[otherName]), `${name} <- ${otherName}`).toBe(false);
+      }
+      const value = released[name];
+      const [first] = Object.keys(value);
+      const missing = Object.fromEntries(Object.entries(value).slice(1));
+      for (const bad of [{ ...value, extra: 1 }, missing, { ...value, [first!]: new Date(0) }, { ...value, [first!]: () => 1 }, null, "text", [value], {}]) {
+        expect(check(name, samples()[name], bad), `${name}: ${String(bad)}`).toBe(false);
+      }
+    }
+    // Whatever the projection would answer, the reply must be it unchanged.
+    projection.actual = false;
+    projection.override = () => ({ echo: "projected" });
+    expect(check("attachment_policy", samples().attachment_policy, { echo: "sent" })).toBe(false);
+  });
+
+  it("binds a list to the requested target and window; an empty page is an answer", () => {
+    const input = samples().attachments;
+    expect(check("attachments", input, { items: [], nextOffset: null })).toBe(true);
+    expect(check("attachments", input, { items: [], nextOffset: 0 })).toBe(false);
+    // Another record, kind or project, all rows still of one record.
+    for (const foreign of [{ recordId: "t2" }, { recordKind: "thread" }, { projectId: "project-b" }]) {
+      expect(check("attachments", input, { items: [row(foreign)], nextOffset: null }), JSON.stringify(foreign)).toBe(false);
+    }
+    // At most `limit` rows, and a further page only after a full one, at offset + limit.
+    const window = { ...input, limit: 1, offset: 5 };
+    expect(check("attachments", window, { items: [row()], nextOffset: null })).toBe(true);
+    expect(check("attachments", window, { items: [row()], nextOffset: 6 })).toBe(true);
+    for (const nextOffset of [1, 2, 7]) expect(check("attachments", window, { items: [row()], nextOffset }), String(nextOffset)).toBe(false);
+    expect(check("attachments", window, { items: [row(), row({ id: "att-2" })], nextOffset: null })).toBe(false);
+    // The default window is 25 rows from 0: one row never announces a next page.
+    expect(check("attachments", input, { items: [row()], nextOffset: 1 })).toBe(false);
+    expect(check("attachments", input, { items: [row()], nextOffset: 25 })).toBe(false);
+  });
+
+  it("binds a policy to the requested project", () => {
+    expect(check("attachment_policy", samples().attachment_policy, { ...policyOf(), projectId: "project-b" })).toBe(false);
+    expect(check("attachment_policy", { projectId: "project-b" }, policyOf())).toBe(false);
+  });
+
+  it("confirms a download by its content, an imported empty file included", async () => {
+    const input = samples().attachment;
+    const empty = { attachment: row({ size: 0, sha256: EMPTY }), dataBase64: "", disposition: "attachment" };
+    expect(check("attachment", input, empty)).toBe(true);
+    expect(check("attachment", input, { ...empty, attachment: row({ size: 0, sha256: SHA }) })).toBe(false);
+    expect(check("attachment", input, { ...empty, dataBase64: "AAAA" })).toBe(false);
+    const sha = await digest("AAEC");
+    const full = { attachment: row({ sha256: sha }), dataBase64: "AAEC", disposition: "attachment" };
+    for (const bad of [{ ...full, dataBase64: "" }, { ...full, dataBase64: "AAED" }, { ...full, dataBase64: "AAE=" },
+      { ...full, attachment: row({ sha256: sha, size: 2 }) }, { ...full, attachment: row({ sha256: sha, id: "att-2" }) }]) {
+      expect(check("attachment", input, bad), JSON.stringify(bad)).toBe(false);
     }
   });
 
-  it("calls no port", () => {
-    identity();
+  it("binds a batch report to its manifest: replayed keyed entries, incoming totals and file violations", () => {
+    const input = samples().check_attachment_batch;
+    // Only a keyed entry of the manifest can be replayed; the rest is incoming, by count and declared bytes.
+    expect(check("check_attachment_batch", input, preflightOf({ replayedFiles: ["b.png"], incoming: { bytes: 3, files: 1 } }))).toBe(true);
+    for (const report of [
+      preflightOf({ replayedFiles: ["a.png"], incoming: { bytes: 4, files: 1 } }),
+      preflightOf({ replayedFiles: ["c.png"] }),
+      preflightOf({ incoming: { bytes: 6, files: 2 } }),
+      preflightOf({ incoming: { bytes: 7, files: 1 } }),
+      preflightOf({ replayedFiles: ["b.png"], incoming: { bytes: 7, files: 2 } }),
+    ]) expect(check("check_attachment_batch", input, report), JSON.stringify(report.replayedFiles) + JSON.stringify(report.incoming)).toBe(false);
+    // Replayed names follow the manifest's order.
+    const keyed = { ...input, files: [
+      { filename: "a.png", size: 3, sha256: SHA, mediaType: "image/png", idempotencyKey: "k-a" },
+      { filename: "b.png", size: 4, sha256: SHA, mediaType: "image/png", idempotencyKey: "k-b" },
+    ] };
+    const none = { bytes: 0, files: 0 };
+    expect(check("check_attachment_batch", keyed, preflightOf({ replayedFiles: ["a.png", "b.png"], incoming: none }))).toBe(true);
+    expect(check("check_attachment_batch", keyed, preflightOf({ replayedFiles: ["b.png", "a.png"], incoming: none }))).toBe(false);
+    // Exactly the incoming entries above the file limit, by name and size; a replayed entry is not one.
+    const small = policyOf(3, { bytes: 0, files: 0 }, 0);
+    const over = { constraint: "fileBytes", unit: "bytes", used: 0, limit: 3, incoming: 4, remaining: 3, filename: "b.png" };
+    expect(check("check_attachment_batch", input, preflightOf({ policy: small, accepted: false, violations: [over] }))).toBe(true);
+    expect(check("check_attachment_batch", input, preflightOf({ policy: small }))).toBe(false);
+    expect(check("check_attachment_batch", input, preflightOf({ policy: small, accepted: false, violations: [{ ...over, filename: "a.png" }] }))).toBe(false);
+    expect(check("check_attachment_batch", input, preflightOf({ policy: small, replayedFiles: ["b.png"], incoming: { bytes: 3, files: 1 } }))).toBe(true);
+    expect(check("check_attachment_batch", input, preflightOf({ policy: { ...small, projectId: "project-b" }, accepted: false, violations: [over] }))).toBe(false);
+  });
+
+  it("echoes the batch's evidence exactly when the request declares it", () => {
+    const input = { ...samples().check_attachment_batch, evidence: EVIDENCE };
+    expect(check("check_attachment_batch", input, preflightOf({ evidence: EVIDENCE }))).toBe(true);
+    // The parsed evidence, as the domain echoes it: trimmed text, exact IDs.
+    expect(check("check_attachment_batch", { ...input, evidence: { ...EVIDENCE, command: "  pnpm test:fast  " } }, preflightOf({ evidence: EVIDENCE }))).toBe(true);
+    expect(check("check_attachment_batch", input, preflightOf())).toBe(false);
+    expect(check("check_attachment_batch", input, preflightOf({ evidence: { ...EVIDENCE, command: "pnpm check" } }))).toBe(false);
+    expect(check("check_attachment_batch", samples().check_attachment_batch, preflightOf({ evidence: EVIDENCE }))).toBe(false);
+  });
+
+  it("binds an upload to its target, filename, media type, size and digest, derived when the input declares none", async () => {
+    const input = samples().create_attachment;
+    const sha = await digest("AAEC");
+    const value = (overrides: Record<string, unknown> = {}) => ({ value: stored({ sha256: sha, ...overrides }) });
+    expect(check("create_attachment", input, value())).toBe(true);
+    expect(check("create_attachment", { ...input, sha256: sha }, value())).toBe(true);
+    // A digest the content does not have: neither declared nor answered.
+    expect(check("create_attachment", input, value({ sha256: SHA }))).toBe(false);
+    expect(check("create_attachment", { ...input, sha256: SHA }, value({ sha256: SHA }))).toBe(false);
+    expect(check("create_attachment", { ...input, sha256: SHA }, value())).toBe(false);
+    for (const changed of [{ filename: "b.png" }, { mediaType: "image/jpeg" }, { size: 4 }, { recordId: "t2" }, { recordKind: "thread" },
+      { projectId: "project-b" }, { relativePath: "a.png" }]) {
+      expect(check("create_attachment", input, value(changed)), JSON.stringify(changed)).toBe(false);
+    }
+    // The ID, author and time are the controller's.
+    expect(check("create_attachment", input, value({ id: "att-other", createdBy: "acc-2", createdAt: "2026-12-22T00:00:00.000Z" }))).toBe(true);
+  });
+
+  it("calls no port", async () => {
+    const released = await results();
     const h = harness();
-    for (const name of knowledgeAttachmentNames) isReleasedKnowledgeAttachmentResult(name, samples()[name], { echo: 1 });
+    for (const name of knowledgeAttachmentNames) check(name, samples()[name], released[name]);
     expect(h.calls).toEqual([]);
   });
 });
