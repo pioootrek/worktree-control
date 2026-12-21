@@ -1,13 +1,16 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { performance } from "node:perf_hooks";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { CallToolRequestSchema, CancelledNotificationSchema, InitializeRequestSchema, JSONRPCNotificationSchema, JSONRPCRequestSchema, JSONRPCResultResponseSchema,
   ListResourcesRequestSchema, ListResourceTemplatesRequestSchema, ListToolsRequestSchema, PingRequestSchema,
   ReadResourceRequestSchema, type ListResourcesResult, type ReadResourceResult } from "@modelcontextprotocol/sdk/types.js";
+import { z } from "zod";
 import { canonicalJson, MAX_PROJECT_REGISTRATIONS, OperationError, publicError } from "../modules/operations";
 import {
   ACCOUNT_LIST_LIMIT, ACCOUNT_PASSWORD_MAX_LENGTH, ACCOUNT_PASSWORD_MIN_LENGTH, ACCOUNT_PROVIDER_TEXT_LENGTH, projectRoles, ROLE_LIST_LIMIT, type PublicOperationError,
 } from "@/shared/contracts/operations";
+import { parseProjectWait, PROJECT_WAIT_CURSOR_MAX, PROJECT_WAIT_DEFAULT_MS, PROJECT_WAIT_MAX_MS, projectWaitSchema } from "@/shared/contracts/project-wait";
 import { BoundaryError, parseStrictJson, readBoundedBody } from "./authentication-http-boundary";
 import { COORDINATION_OPERATOR_HEADER, COORDINATION_SESSION_HEADER, fallbackFailure, OPERATIONS_HTTP_LIMITS, operationsFailure, operationsLargeRequestCredentials, operationsRequestFailure,
   operationsResponseLimit, presentedCredentials, terminateOperationsResponse, validateOperationsSingletonHeaders, writeOperationsResponse,
@@ -103,6 +106,35 @@ const KNOWLEDGE_ATTACHMENT_TOOLS: readonly OperationsMcpToolDescriptor[] = KNOWL
 const PROJECT_MUTATION_TOOLS: readonly OperationsMcpToolDescriptor[] = PROJECT_MUTATION_MCP_TOOLS;
 /** A registration ID, as the contract's ID grammar: an exclusive keyset anchor of `project_status`. */
 const REGISTRATION_ID_SCHEMA = Object.freeze({ type: "string" as const, pattern: "^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$" });
+/** The one bounded wait of this catalogue (D3-3c): routed to `waitRelease`, and the only call whose deadline grows. */
+const PROJECT_WAIT_OPERATION = "project.wait";
+
+function deepFreeze<T>(value: T): T {
+  if (typeof value === "object" && value !== null && !Object.isFrozen(value)) {
+    for (const each of Object.values(value)) deepFreeze(each);
+    Object.freeze(value);
+  }
+  return value;
+}
+
+/**
+ * The input schema of `project_wait`, generated from the shared contract's
+ * strict schema as `project-mcp-tools.ts` generates the mutation schemas
+ * (zod's generator, input side, draft 2020-12, everything inline, dialect URI
+ * dropped). A wait takes no idempotency key, so nothing is added. The schema
+ * only advertises the input: `parseProjectWait` stays the one validation.
+ */
+function projectWaitInputSchema(): OperationsMcpToolDescriptor["inputSchema"] {
+  const schema = { ...z.toJSONSchema(projectWaitSchema, { io: "input", target: "draft-2020-12", unrepresentable: "throw", cycles: "throw", reused: "inline" }) } as Record<string, unknown>;
+  delete schema.$schema;
+  const { properties, required } = schema;
+  if (schema.type !== "object" || schema.additionalProperties !== false || "$defs" in schema
+    || typeof properties !== "object" || properties === null || Array.isArray(properties) || Object.prototype.hasOwnProperty.call(properties, MCP_IDEMPOTENCY_ARGUMENT)
+    || !Array.isArray(required) || !required.every(name => typeof name === "string" && Object.prototype.hasOwnProperty.call(properties, name))) {
+    throw new TypeError("The project wait schema is not a strict object.");
+  }
+  return deepFreeze({ ...schema, type: "object" as const, additionalProperties: false, properties: { ...(properties as Record<string, object>) }, required: [...(required as string[])] });
+}
 
 /**
  * Explicit descriptors of this module, sorted by operation ID; with the
@@ -221,6 +253,11 @@ const LOCAL_TOOLS = Object.freeze([
         projectId: PROJECT_ID_SCHEMA, compact: Object.freeze({ type: "boolean" as const }),
         afterRegistrationId: Object.freeze({ anyOf: Object.freeze([REGISTRATION_ID_SCHEMA, Object.freeze({ type: "null" as const })]) }),
       }) }),
+  }),
+  Object.freeze({
+    name: "project_wait", operation: PROJECT_WAIT_OPERATION,
+    description: `Wait for a change of one project's compact status, registrations beyond the first page included. cursor: opaque, 1 to ${PROJECT_WAIT_CURSOR_MAX} UTF-16 code units, as sent; a cursor never issued (such as "unobserved") answers at once as a change, so start with one and pass each answer's cursor to the next wait. timeoutMs: 1 to ${PROJECT_WAIT_MAX_MS}, default ${PROJECT_WAIT_DEFAULT_MS}. The answer is { projectId, epoch, cursor, retryAfterMs, changed }; a change also carries status, the first compact project_status page (read further pages with project_status), and a timeout carries changed false without status. Wait retryAfterMs before the next call. Requires project:read on the project. No idempotencyKey: a wait changes nothing. Refusals are JSON-RPC errors whose data is the public error; too many open waits answer busy with retry.`,
+    inputSchema: projectWaitInputSchema(),
   }),
   Object.freeze({
     name: "project_worktrees", operation: "project.worktrees",
@@ -627,6 +664,12 @@ function writeEmptyResponse(response: ServerResponse): void {
  * A DELETE with an empty body closes the presented session (`coordination.close`)
  * and answers an empty 200. GET and other methods answer 405 with
  * `Allow: POST, DELETE`. A request without a handle stays unbound as before.
+ *
+ * `project_wait` (D3-3c) is released by `runner.waitRelease` alone, which the
+ * runtime's runner must offer. It is the one request whose timer and release
+ * deadline grow, by the wait's normalized `timeoutMs`, once the SDK dispatched
+ * its call; the body read and every other request keep `deadlineMs`, and an
+ * explicit `limits.deadlineMs` is never extended.
  */
 export function createOperationsMcp(options: {
   runtime: OperationsHttpRuntime;
@@ -641,6 +684,16 @@ export function createOperationsMcp(options: {
   const responseLimitOf = (operation: string): number => {
     const declared = operationsResponseLimit(limits, operation);
     return options.limits?.responseBytes === undefined ? declared : Math.min(declared, limits.responseBytes);
+  };
+  /**
+   * The milliseconds an actual `project_wait` call adds to the request's timer and release deadline: its
+   * `timeoutMs` as the shared parser normalizes it (the 10 second default applied), and 0 for an input the parser
+   * refuses, which the operation refuses within the ordinary deadline. An explicit `limits.deadlineMs` stays a hard
+   * bound and adds nothing. The body read keeps the ordinary deadline either way: it has finished before.
+   */
+  const waitAllowance = (args: unknown): number => {
+    if (options.limits?.deadlineMs !== undefined) return 0;
+    try { return parseProjectWait(args).timeoutMs; } catch { return 0; }
   };
   // The structured DTO costs at most 1x; its JSON-string text copy at most
   // 2x (quotes/backslashes escaped). The two string delimiters are framing.
@@ -709,7 +762,20 @@ export function createOperationsMcp(options: {
     request.once("aborted", cancel); request.once("error", cancel);
     response.once("finish", finish); response.once("close", closed);
     if (response.destroyed || response.writableFinished) closed();
-    const timer = setTimeout(() => { timedOut = true; cancel(); }, limits.deadlineMs); timer.unref();
+    const expire = () => { timedOut = true; cancel(); };
+    // The request's one timer, from a monotonic clock. Only an actual project wait extends it (`extendForWait`).
+    const startedAt = performance.now();
+    let timer = setTimeout(expire, limits.deadlineMs); timer.unref();
+    /**
+     * Extends the timer of an actual `project_wait` by its normalized `timeoutMs`, measured from this request's
+     * start: the elapsed time is never reset, so the whole request stays within `deadlineMs` plus the wait (at most
+     * 10 + 20 seconds by default). Nothing after the deadline fired or the request was cancelled.
+     */
+    const extendForWait = (waitMs: number) => {
+      if (waitMs <= 0 || timedOut || abort.signal.aborted) return;
+      clearTimeout(timer);
+      timer = setTimeout(expire, Math.max(0, startedAt + limits.deadlineMs + waitMs - performance.now())); timer.unref();
+    };
     const connected = () => !wired && !abort.signal.aborted && !response.destroyed && !response.writableEnded;
     // Set just before the presented mint of a strict JSON-RPC notification (no ID) with a supplied handle, so header
     // faults and an initialize carrying a handle, refused before mint, keep their 401.
@@ -1249,6 +1315,22 @@ export function createOperationsMcp(options: {
           : projectResourceListing(dto, firstPage);
         return { canonical, deliver: handler => { handler.resolve(answered); } };
       };
+      if (hint && target.kind === "stream" && target.id === PROJECT_WAIT_OPERATION) {
+        // `project_wait` (D3-3c): one bounded wait released as one answer. The fresh answer of the final phases is
+        // staged once outside admission and written only by a last admitted phase that reproduces it. Every refusal
+        // is a JSON-RPC -32000 error with the request's ID over HTTP 200, written directly inside the admitted phase
+        // that established it, as for a mutation: no staged refusal and no expected canonical text.
+        const waitMs = waitAllowance(first.arguments);
+        extendForWait(waitMs);
+        const released = await runtime.runner.waitRelease(target, minted.context, first.arguments, {
+          ...releaseOptions, deadline: deadline + waitMs,
+          stage(value: object) { return stageAnswer(valueOf(value).deliver); },
+          commit: commitStaged,
+        });
+        if (released.status === "commit_failed") abandonDelivery();
+        else if (released.status === "refused") refuse(released.error);
+        return;
+      }
       // A tool's refusal is its own isError result: buffered by the SDK, then committed only by a fresh admitted phase that
       // reproduces it. A resource's is a JSON-RPC -32000 error with nothing to buffer: the release writes it through
       // `refuse` inside the admitted phase that established it (an input refusal after a fresh decision).
