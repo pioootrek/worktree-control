@@ -11,7 +11,7 @@ import { EnvironmentService, HumanConfigurationService, ScopedConfigurationServi
 import type { AuthenticatedPrincipal } from "./modules/identity";
 import { leaseTokenHash, type OperationActor, ProjectLifecycle } from "./modules/lifecycle";
 import { AGENT_LEASE_DEFAULT_SECONDS, AGENT_LEASE_MAX_SECONDS, RuntimeService, ScopedRuntimeService, ScopedRuntimeError, RuntimeAccessDenied, type RuntimeAuthorizer, type ScopedClaimRequest, type ScopedSession } from "./modules/runtime";
-import { StatusService, type CompactProjectStatus, type CompactTestStatus, type CompactEnvelope } from "./modules/status";
+import { StatusService, type CompactProjectStatus, type CompactTestStatus, type CompactEnvelope, type StatusWaitPool } from "./modules/status";
 import { VerificationService, VerificationHistoryService, ScopedVerificationService } from "./modules/verification";
 import type { RemoteVerificationController } from "./modules/remote-verification";
 import type { GodotWebService } from "./modules/godot-web";
@@ -364,6 +364,8 @@ export class ControlService {
 
   statusWaitDiagnostics(owner?: string) { return this.statusQueries.diagnostics(owner); }
   cancelStatusWaits(owner: string) { this.statusQueries.cancelSession(owner); }
+  /** The one wait budget and sampler shared by legacy run waits and `project.wait`. */
+  statusWaitPool(): StatusWaitPool { return this.statusQueries.waitPool; }
 
   /** Legacy run wait only (D3-3c): a project change is `project.wait` on the operation surfaces. */
   waitForStatusChange(input: { runId: string; cursor: string; timeoutMs?: number }, owner: string, signal?: AbortSignal) {
