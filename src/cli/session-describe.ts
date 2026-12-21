@@ -689,10 +689,8 @@ async function runLockFirstMutation(mutation: LockFirstMutation, paths: AppPaths
     if (!(error instanceof ControllerAlreadyRunningError)) throw notSubmitted("unavailable", "offline_lock_unavailable");
     let result: unknown;
     try {
-      // The project mutation paths (D3-3b) are not in the admin socket's path union yet; each is `/api/operations/<ID>` like the rest.
-      const path = `/api/operations/${operation}` as AdminSocketReply["path"];
       result = await requestAdminSocket(paths.adminSocketPath, input, socketTimeoutMs, mutation.maxResponseBytes ?? OPERATIONS_RESPONSE_BYTES,
-        { path, decode: mutationReplyDecoder(mutation.success), ...(key !== undefined ? { idempotencyKey: key } : {}) });
+        { path: `/api/operations/${operation}`, decode: mutationReplyDecoder(mutation.success), ...(key !== undefined ? { idempotencyKey: key } : {}) });
     } catch (cause) {
       if (cause instanceof SessionDescribeError) throw cause;
       const code = (cause as NodeJS.ErrnoException).code;
