@@ -389,6 +389,34 @@ interface QueryWorked<R> {
   outcome: { ok: true; value: R } | { ok: false; error: unknown };
 }
 
+/**
+ * Why a stream of the shared core ended; the first cause is kept. `ended`: the
+ * consumer's `return()` or abort of the request. `failed`: a denial or a
+ * source failure, as thrown (its error item carries the sanitized copy).
+ */
+type StreamEnd =
+  | { kind: "open" } | { kind: "event" } | { kind: "timeout" } | { kind: "finished" } | { kind: "ended" }
+  | { kind: "failed"; error: unknown };
+
+/** A stream the shared core opened: its parsed input, the opening's references and resolution, its events and how they ended. */
+interface OpenedStream<I, P> {
+  input: I;
+  gate: Gate;
+  refs: Readonly<Record<string, ResourceRef>>;
+  resources: ResolvedResources;
+  events: AsyncIterableIterator<StreamItem<P>>;
+  state: { readonly end: StreamEnd };
+  /** The events' `return()`: ends the stream as its consumer would and awaits the one disposal. Never rejects. */
+  finish(): Promise<unknown>;
+  /** Frees a held waiter slot; the second and later calls do nothing. */
+  releaseSlot(): void;
+}
+
+/** The shared core's answer. A refusal as thrown, with the references when the input parsed (`null` before). */
+type StreamOpening<I, P> =
+  | { ok: true; opened: OpenedStream<I, P> }
+  | { ok: false; error: unknown; gate: Gate; refs: Readonly<Record<string, ResourceRef>> | null };
+
 /** A validated copy of a refusal delivery, or undefined. Invalid or combined with `expectedCanonical`: `invalid_input`. */
 function refusalOf(value: unknown, expectedCanonical: string | undefined): RefusalRelease | undefined {
   if (value === undefined) return undefined;
@@ -2643,13 +2671,31 @@ export class OperationRunner {
    *   `not_found`/`operation_not_registered` before its input is parsed.
    */
   async stream<I, E, P extends object>(operation: StreamOperation<I, E, P>, context: AuthenticationContext, raw: unknown, options: RunOptions = {}): Promise<{ ok: true; events: AsyncIterableIterator<StreamItem<P>> } | { ok: false; error: PublicOperationError }> {
+    const opening = await this.openStream(operation, context, raw, options, {});
+    return opening.ok ? { ok: true, events: opening.opened.events } : { ok: false, error: failure(opening.error, null, options.signal) };
+  }
+
+  /**
+   * The shared core of `stream` and `waitRelease`: the protocol `stream`
+   * documents. `hooks.check` is a release policy applied in the opening phase
+   * and in every event's phase (`waitRelease`); `stream` passes none. With
+   * `hooks.holdSlot` the waiter slot outlives the stream until the caller
+   * frees it (`releaseSlot`, once). A refusal comes back as thrown, with the
+   * opening's references when its input parsed, so the caller can tell a
+   * release policy's refusal by identity and take a fresh decision without
+   * opening the source again.
+   */
+  private async openStream<I, E, P extends object>(operation: StreamOperation<I, E, P>, context: AuthenticationContext, raw: unknown,
+    options: RunOptions, hooks: { check?: (now: number) => void; holdSlot?: boolean }): Promise<StreamOpening<I, P>> {
     const { admission } = this.runtime;
     const { signal } = options;
+    const { check, holdSlot } = hooks;
     const operationId = typeof operation.id === "string" ? operation.id : "unknown";
     const created: { iterator: AsyncIterator<E> | null } = { iterator: null };
-    let opened: { refs: Readonly<Record<string, ResourceRef>>; phase: Phase; iterator: AsyncIterator<E> };
+    let opened: { input: I; refs: Readonly<Record<string, ResourceRef>>; phase: Phase; iterator: AsyncIterator<E> };
+    let references: Readonly<Record<string, ResourceRef>> | null = null;
     const gate = gateOf(operation);
-    // A waiter slot, held from before admission until the stream ends; released exactly once.
+    // A waiter slot, held from before admission until the stream ends (or, with `holdSlot`, until the caller frees it); released exactly once.
     const waiter = { held: false, timeoutMs: 0 };
     const releaseWaiter = () => {
       if (!waiter.held) return;
@@ -2675,8 +2721,9 @@ export class OperationRunner {
         waiter.timeoutMs = timeout as number;
       }
       const refs = this.references(operation, input);
+      references = refs;
       opened = await admission.run(() => {
-        const phase = this.admit(context, gate, refs);
+        const phase = this.admit(context, gate, refs, check);
         const live: Liveness = { open: true };
         let opening: AsyncIterable<E>;
         try { opening = operation.open(input, this.scope(phase, signal, live)); } finally { live.open = false; }
@@ -2687,37 +2734,40 @@ export class OperationRunner {
         if (isThenable(iterator)) { absorb(iterator); throw new OperationError("internal", "invalid_stream"); }
         created.iterator = iterator as AsyncIterator<E>;
         if (typeof (iterator as AsyncIterator<E>).next !== "function") throw new OperationError("internal", "invalid_stream");
-        return { refs, phase, iterator: iterator as AsyncIterator<E> };
+        return { input, refs, phase, iterator: iterator as AsyncIterator<E> };
       }, { signal });
     } catch (error) {
       releaseWaiter();
       // A source created before the failure is still disposed, once.
       if (created.iterator) await this.disposer(operationId, created.iterator)();
-      return { ok: false, error: failure(error, null, signal) };
+      return { ok: false, error, gate, refs: references };
     }
     const { iterator, refs } = opened;
     const dispose = this.disposer(operationId, iterator);
     if (signal?.aborted) {
       releaseWaiter();
       await dispose();
-      return { ok: false, error: failure(cancelled(), null, signal) };
+      return { ok: false, error: cancelled(), gate, refs };
     }
 
     const stop = new AbortController();
     const done = (): IteratorResult<StreamItem<P>> => ({ done: true, value: undefined });
+    const state: { end: StreamEnd } = { end: { kind: "open" } };
     let finished = false;
     let disposing: Promise<boolean> | null = null;
     let timer: ReturnType<typeof setTimeout> | null = null;
-    const close = () => {
+    /** Ends the stream once; the first cause is the one recorded. */
+    const close = (end: StreamEnd) => {
+      if (!finished) state.end = end;
       finished = true;
       stop.abort();
       signal?.removeEventListener("abort", onAbort);
       if (timer) clearTimeout(timer);
-      releaseWaiter();
+      if (!holdSlot) releaseWaiter();
     };
-    /** Ended by the consumer (`return()`) or by abort of the request signal: `done`, and disposal failures only reach the observer. */
-    const endByConsumer = async (): Promise<IteratorResult<StreamItem<P>>> => {
-      close();
+    /** Ended by the consumer (`return()`), by abort of the request signal or by a wait's timeout: `done`, and disposal failures only reach the observer. */
+    const endByConsumer = async (end: StreamEnd = { kind: "ended" }): Promise<IteratorResult<StreamItem<P>>> => {
+      close(end);
       disposing = dispose();
       await disposing;
       return done();
@@ -2725,7 +2775,7 @@ export class OperationRunner {
     /** Ended by a denial or a source failure: one sanitized error item, after disposal. */
     const endWith = async (error: unknown): Promise<IteratorResult<StreamItem<P>>> => {
       const item: StreamItem<P> = { error: failure(error, null, undefined) };
-      close();
+      close({ kind: "failed", error });
       disposing = dispose();
       await disposing;
       return { done: false, value: item };
@@ -2734,7 +2784,7 @@ export class OperationRunner {
     signal?.addEventListener("abort", onAbort, { once: true });
     if (waiter.held) {
       // The wait's deadline ends it like the consumer would: `done`, no event, the source disposed.
-      timer = setTimeout(() => { if (!finished) void endByConsumer(); }, waiter.timeoutMs);
+      timer = setTimeout(() => { if (!finished) void endByConsumer({ kind: "timeout" }); }, waiter.timeoutMs);
       timer.unref?.();
     }
     const invalidStream = () => new OperationError("internal", "invalid_stream");
@@ -2764,14 +2814,14 @@ export class OperationRunner {
         }
         if (isDone === true) {
           // The source finished by itself: nothing to dispose.
-          close();
+          close({ kind: "finished" });
           return done();
         }
         let item: P | null;
         try {
           item = await admission.run(() => {
             if (finished) return null;
-            const phase = this.admit(context, gate, refs);
+            const phase = this.admit(context, gate, refs, check);
             if (!sameResolution(opened.phase.resources, phase.resources)) throw new OperationError("conflict", "resource_changed");
             const projected = synchronous(operation.projectEvent(value as E, phase.release), "projection_not_synchronous");
             return projected === null ? null : releaseValue<P>(projected, operation.publicKeys);
@@ -2784,7 +2834,7 @@ export class OperationRunner {
         if (item !== null) {
           if (operation.wait !== undefined) {
             // A wait delivers at most one event: it ends here and its source is disposed.
-            close();
+            close({ kind: "event" });
             disposing = dispose();
           }
           return { done: false, value: { event: item } };
@@ -2792,6 +2842,12 @@ export class OperationRunner {
       }
     };
 
+    /** The consumer's `return()`: always `done`, after the one disposal (none for a source that finished by itself). */
+    const finish = async (): Promise<IteratorResult<StreamItem<P>>> => {
+      if (!finished) return endByConsumer();
+      if (disposing) await disposing;
+      return done();
+    };
     let queue: Promise<unknown> = Promise.resolve();
     const events: AsyncIterableIterator<StreamItem<P>> = {
       next: () => {
@@ -2799,13 +2855,138 @@ export class OperationRunner {
         queue = result.catch(() => undefined);
         return result;
       },
-      return: async () => {
-        if (!finished) return endByConsumer();
-        if (disposing) await disposing;
-        return done();
-      },
+      return: finish,
       [Symbol.asyncIterator]() { return this; },
     };
-    return { ok: true, events };
+    return { ok: true, opened: { input: opened.input, gate, refs, resources: opened.phase.resources, events, state, finish, releaseSlot: releaseWaiter } };
+  }
+
+  /**
+   * Releases a bounded one-event stream that defines `wait.answer` (D3-3c) as
+   * one response inside admission, as `queryRelease` releases a query. Any
+   * other operation is `internal`/`invalid_operation`; `expectedCanonical`
+   * and a buffered `refusal` are `invalid_request`/`invalid_input`.
+   *
+   * The wait runs through the shared stream core once: the same waiter slot
+   * (taken before admission, held until this call returns), opening phase,
+   * events, timeout and disposal as `stream`, with the request's release
+   * policy checked in the opening phase and in every event's phase. No
+   * admission is held while the source is awaited. When the wait's event
+   * arrives, its timeout passes or its source ends by itself, the source is
+   * disposed (`return()`, once) and a fresh admitted phase decides again on
+   * the opening's resolution, with the release policy, and calls
+   * `wait.answer(input, scope)` for the fresh public result (a timeout
+   * included), checked against `publicKeys`; `commit` writes it in that phase.
+   * With `stage`, that phase's value is staged once outside admission, and a
+   * last admitted phase computes the answer again and refuses a different
+   * canonical value (`conflict`/`release_payload_changed`) before it commits.
+   * An abort of `signal` is `unavailable`/`request_cancelled`, never a timeout.
+   *
+   * Refusals: one of the final phases is written there by `refuse` (after a
+   * staged value too; the staged value is then dropped). A refusal found
+   * before them (input, slot, opening, a denial or source failure on an
+   * event) is written by `refuse` in one fresh admitted phase that first
+   * takes a fresh decision (on the opening's resolution once the stream is
+   * open); the source is never opened again. Without `refuse`, and for the
+   * release policy, a refused admission, invalid options and a failed
+   * `stage`, the refusal is only returned. At most one write per call.
+   */
+  async waitRelease<P extends object>(operation: AnyOperation, context: AuthenticationContext, raw: unknown,
+    options: ReadReleaseOptions<P> & { stage?(value: P): Promise<void> }): Promise<ReadReleaseResult> {
+    const { signal } = options;
+    let opened: OpenedStream<unknown, P> | undefined;
+    try {
+      const wait: unknown = operation.kind === "stream" ? operation.wait : undefined;
+      const answer: unknown = typeof wait === "object" && wait !== null ? (wait as { answer?: unknown }).answer : undefined;
+      if (typeof answer !== "function") throw new OperationError("internal", "invalid_operation");
+      const respondWith = answer as (input: unknown, scope: PhaseScope) => unknown;
+      // Capture the call's policy and writes before waiting for admission.
+      const { eligible, connected, commit, refuse, stage, idempotencyKey } = options;
+      const deadline = options.deadline;
+      if (typeof eligible !== "function" || typeof connected !== "function" || typeof commit !== "function"
+        || !Number.isFinite(deadline) || (stage !== undefined && typeof stage !== "function") || (refuse !== undefined && typeof refuse !== "function")
+        || options.expectedCanonical !== undefined || options.refusal !== undefined) {
+        throw new OperationError("invalid_request", "invalid_input");
+      }
+      const active = readDelivery(options, eligible, connected, deadline, signal, refuse);
+      const stream = operation as StreamOperation<unknown, unknown, P>;
+      const opening = await this.openStream(stream, context, raw, { signal, idempotencyKey }, { check: active.check, holdSlot: true });
+      if (!opening.ok) {
+        const { error, gate, refs } = opening;
+        // The input (refs unknown): the authority, listener and policy checks only, as for a read's input refusal.
+        return await this.waitRefusal(active, error, () => {
+          if (refs) this.admit(context, gate, refs, active.check); else this.revalidate(context, gate, active.check);
+          throw error;
+        });
+      }
+      opened = opening.opened;
+      const session = opened;
+      // One item at most: the wait's event, a denial or source failure, or the end (timeout, the source's own, abort).
+      await session.events.next();
+      await session.finish();
+      const end = session.state.end;
+      if (signal?.aborted || end.kind === "ended" || end.kind === "open") return { status: "refused", error: failure(cancelled(), null, signal) };
+      /** A fresh decision on the opening's resolution with the release policy first, then the fresh answer. Must run inside admission. */
+      const respond = (): P => {
+        const phase = this.recheck(context, session.gate, session.refs, session.resources, signal, active.check);
+        const live: Liveness = { open: true };
+        let answered: unknown;
+        try { answered = Reflect.apply(respondWith, wait, [session.input, this.scope(phase, signal, live)]); } finally { live.open = false; }
+        return releaseValue<P>(synchronous(answered, "answer_not_synchronous"), stream.publicKeys);
+      };
+      if (end.kind === "failed") {
+        const error = end.error;
+        return await this.waitRefusal(active, error, () => {
+          this.recheck(context, session.gate, session.refs, session.resources, signal, active.check);
+          throw error;
+        });
+      }
+      const { admission } = this.runtime;
+      let expected: string | undefined;
+      if (stage) {
+        const staged = await admission.run((): ReadReleaseResult | { value: P } => {
+          try { return { value: respond() }; } catch (error) { return this.refuseRead(active, error); }
+        }, { signal });
+        if (!("value" in staged)) return staged;
+        // A caller who left during that phase: no envelope is prepared.
+        if (signal?.aborted) throw cancelled();
+        expected = canonicalJson(staged.value);
+        await admission.idle(async () => { await Reflect.apply(stage, options, [staged.value]); });
+        if (signal?.aborted) throw cancelled();
+      }
+      return await admission.run((): ReadReleaseResult => {
+        let value: P;
+        try {
+          value = respond();
+          if (expected !== undefined && canonicalJson(value) !== expected) throw new OperationError("conflict", "release_payload_changed");
+        } catch (error) {
+          return this.refuseRead(active, error);
+        }
+        return this.commitRelease(options, commit, value, active);
+      }, { signal });
+    } catch (error) {
+      // Invalid options or operation, a refused admission, a failed `stage`, a late commit: returned, never written.
+      return { status: "refused", error: failure(error, null, signal) };
+    } finally {
+      // Already disposed on every ordinary path; `finish` is idempotent and never rejects.
+      if (opened) {
+        await opened.finish();
+        opened.releaseSlot();
+      }
+    }
+  }
+
+  /**
+   * A refusal of a wait found before its final phases, as thrown. Returned as
+   * it is without `refuse`, for this call's release policy (by identity) and
+   * for a refused admission; `request_cancelled` for a caller who left;
+   * otherwise written by `freshRefusal`, whose fresh phase runs `reproduce`
+   * (a fresh decision, then the same refusal). Never throws.
+   */
+  private async waitRefusal(delivery: ReadDelivery, error: unknown, reproduce: () => void): Promise<ReadReleaseResult> {
+    const { signal } = delivery;
+    if (!delivery.refuse || !operationRefusal(delivery, error)) return { status: "refused", error: failure(error, null, signal) };
+    if (signal?.aborted) return { status: "refused", error: failure(cancelled(), null, signal) };
+    return this.freshRefusal(delivery, failure(error, null, signal), reproduce);
   }
 }

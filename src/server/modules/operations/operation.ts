@@ -354,8 +354,15 @@ export interface StreamOperation<Input, InternalEvent, PublicEvent extends objec
    * ends with `done` and no event after `timeoutMs(input)` milliseconds (1 to
    * `MAX_WAIT_TIMEOUT_MS`), and ends after its one event; either way the source
    * is disposed.
+   *
+   * `answer` (D3-3c) makes the wait releasable as one response through
+   * `OperationRunner.waitRelease`: synchronous, in the final admitted phase
+   * after the event, the timeout or the source's own end, on a fresh decision
+   * with the opening's resolution unchanged. It computes the fresh public
+   * result (a timeout included) from current state; the event only wakes the
+   * caller. Checked against `publicKeys` like an event.
    */
-  wait?: { maxWaiters: number; timeoutMs(input: Input): number };
+  wait?: { maxWaiters: number; timeoutMs(input: Input): number; answer?(input: Input, scope: PhaseScope): PublicEvent };
 }
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -390,9 +397,11 @@ function sealed<T extends AnyOperation>(operation: T): T {
   }
   if (operation.kind === "stream" && operation.wait !== undefined) {
     const wait: unknown = operation.wait;
-    const { maxWaiters, timeoutMs } = (typeof wait === "object" && wait !== null ? wait : {}) as Record<string, unknown>;
+    const { maxWaiters, timeoutMs, answer } = (typeof wait === "object" && wait !== null ? wait : {}) as Record<string, unknown>;
     if (!Number.isSafeInteger(maxWaiters) || (maxWaiters as number) < 1 || typeof timeoutMs !== "function") throw new TypeError("Invalid wait bounds.");
-    fields.wait = Object.freeze({ ...(wait as object) });
+    if (answer !== undefined && typeof answer !== "function") throw new TypeError("A wait's answer is a function.");
+    // The values read and checked here are the ones registered, whatever an accessor would answer later.
+    fields.wait = Object.freeze({ maxWaiters, timeoutMs, ...(answer !== undefined ? { answer } : {}) });
   }
   if (operation.kind === "mutation") {
     const transitions: unknown = operation.transitions;
