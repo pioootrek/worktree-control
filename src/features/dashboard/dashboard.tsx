@@ -147,7 +147,8 @@ export function Dashboard() {
   const returnToProject = () => {
     if (shouldReturnFocus()) (projectTrigger.current ?? emptyAddTrigger.current ?? systemTrigger.current)?.focus();
   };
-  const returnFromProjectDialog = (state: ProjectDialogState) => () => {
+  /** Called from the dialog's focus return only: it reads and writes refs, so render never invokes it. */
+  const returnFromProjectDialog = (state: ProjectDialogState) => {
     if (!shouldReturnFocus()) return;
     const target = state.trigger;
     if (!target?.isConnected || target.getClientRects().length === 0) {
@@ -271,7 +272,7 @@ export function Dashboard() {
             coordination={knowledge.coordination}
             onSessionLost={knowledge.onSessionLost}
             onChanged={refreshProjects}
-            returnFocus={returnFromProjectDialog(projectDialog)}
+            returnFocus={() => returnFromProjectDialog(projectDialog)}
             initialAction={projectDialog.action}
             {...(projectDialog.registrationId === null ? {} : { initialRegistrationId: projectDialog.registrationId })}
           />

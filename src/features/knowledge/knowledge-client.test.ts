@@ -50,7 +50,7 @@ const humanDescription = (accountId: string) => ({
 const project = (projectId: string, name: string, status = "active") => ({ projectId, name, status, registrations: [], registrationsTruncated: false });
 const parentless = (registrationId: string) => ({
   projectId: null, name: "loose", status: null, registrationsTruncated: false,
-  registrations: [{ registrationId, name: "loose", port: 3000, phase: "stopped", worktreePath: null, claim: "none" }],
+  registrations: [{ registrationId, name: "loose", port: 3000, phase: "stopped", worktreePath: null, claim: "none", mappingVersion: 1 }],
 });
 const statusBody = { projectId: "alpha", name: "Alpha", status: "active", revision: 7, writable: true, compact: false, registrations: [], registrationsTruncated: false };
 const thread = { id: "t1", projectId: "alpha", title: "Title", body: "Body", revision: 1, createdBy: "installation", createdAt: "2030-01-01T00:00:00.000Z", updatedAt: "2030-01-01T00:00:00.000Z" };

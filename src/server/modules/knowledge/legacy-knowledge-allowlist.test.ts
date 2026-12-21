@@ -88,7 +88,7 @@ describe("legacy Knowledge retirement (D3-3b)", () => {
   it("gives the seeding fixture no envelope and keeps the released link authorization before any store access", () => {
     for (const name of ["execute", "dispatch"]) expect(name in LegacyKnowledgeContentService.prototype, name).toBe(false);
     const denied = new IdentityError("knowledge_forbidden", "denied");
-    const identity = { authorizeKnowledge: vi.fn(), describeIdentity: vi.fn(), authorizeKnowledgeRuntimeLink: vi.fn(() => { throw denied; }) };
+    const identity = { authorizeKnowledge: vi.fn(), describeIdentity: vi.fn(), authorizeKnowledgeRuntimeLink: vi.fn((): void => { throw denied; }) };
     const changed = vi.fn();
     const seed = new LegacyKnowledgeContentService(untouchable<KnowledgeStore>("store"), identity as never,
       () => { throw new Error("clock touched"); }, () => { throw new Error("id touched"); }, changed);
