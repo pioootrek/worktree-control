@@ -7,18 +7,19 @@ status: "active"
 
 # Authorization contract
 
-**Unreleased breaking change.** The registry contains 58 operations.
+**Unreleased breaking change.** The registry contains 59 operations.
 The original four reads now run alongside [thread creation](#knowledge-thread-write-d2b-2),
 26 other [Knowledge content operations](#knowledge-content-and-approvals-d3-2a),
 five [attachment operations](#knowledge-attachments-d3-2c),
 six [project and registration writes](#project-and-registration-writes-d3-3),
+one [project wait](#waits),
 four [account operations](#account-administration-d3-1a), five
 [role operations](#role-administration-d3-1b), two
 [agent token operations](#agent-tokens-d3-1c), two operations for
 [human enrollment and recovery](#human-enrollment-and-recovery-d3-1d)
 and three [coordination operations](#coordination-authority-d1c-1).
 The last three serve the API, the online unix socket and MCP protocol
-messages. The MCP catalogue contains 55 tool descriptors.
+messages. The MCP catalogue contains 56 tool descriptors.
 Only `session.describe` reaches the worker listener. It
 is served through `POST /api/operations/session.describe` on the API listener,
 private unix socket and configured HTTPS worker listener, through the MCP
@@ -902,12 +903,13 @@ means 80. Host is not used to approve an Origin. Duplicate credentials remain vi
 transport singleton fields, including Accept and MCP protocol version, fail.
 Batches fail before SDK dispatch. GET returns 405 with `Allow: POST, DELETE`.
 
-The adapter declares 55 tool descriptors. Three additional operations
+The adapter declares 56 tool descriptors. Three additional operations
 in the MCP registry serve protocol messages. Initialize calls
 `coordination.open`, a bound ping calls `coordination.renew`, and DELETE
 calls `coordination.close`. They have no tool descriptors.
-Agents in account mode see 41 tools. These cover session description, three
-project reads, six project and registration writes and 31 Knowledge operations.
+Agents in account mode see 42 tools. These cover session description, three
+project reads, one project wait, six project and registration writes and
+31 Knowledge operations.
 The six writes require permissions held by humans or full authority under
 the current role table. Seeing a tool grants no permission. Calling a hidden account or role
 tool or `knowledge_approve_memory` gives the same answer as calling an unknown
@@ -3245,8 +3247,8 @@ These implement the planned deltas of `29cf8fa5` and the two additions of the
 same reply (`intent_origin`; coordination sessions are not part of this).
 The mounted query is `project.worktrees` ([Project reads](#project-reads-d2a)).
 The [project writes](#project-and-registration-writes-d3-3) use the
-preparation and delivery rules above. The first stream, `project.wait`,
-belongs to D3-3c.
+preparation and delivery rules above. The first stream is
+[`project.wait`](#waits) (D3-3c).
 
 ### Queries
 
@@ -3287,6 +3289,33 @@ every stream event:
 - After its one event, the stream ends; the next read is `done`.
 - On timeout and after the event, the source is disposed as when the consumer
   ends the stream (decision T).
+
+**Delivery of a bounded wait (D3-3c).** The iterator ending without an
+event on timeout still leaves a response to deliver. The runner checks
+current authority, the original project mapping, the listener, connection,
+deadline and cancellation before returning any status or cursor. It
+samples again inside the admitted phase, including on timeout. A change
+that arrived since the last sample can therefore appear in the answer.
+Cancellation ends the wait without a timeout response. MCP prepares the
+SDK response outside admission. A fresh admitted decision must reproduce
+the same canonical answer before the synchronous network write.
+
+`project.wait` requires `project:read` on its `project` slot. It takes
+`projectId`, an opaque `cursor` of 1–128 UTF-16 code units and optional
+`timeoutMs` (default 10000, range 1–20000). It takes no idempotency key.
+The [client procedure](authentication.md#wait-for-a-project-change-integration-branch)
+uses a never-issued cursor for the initial observation. Subsequent waits
+observe the compact project state, including registrations beyond the
+first page. A different project, a launch command or the identity of a
+claim holder never contributes to that project's cursor.
+
+The answer carries `projectId`, `epoch`, `cursor`, `retryAfterMs` and
+`changed`. Only a change includes `status`, the first compact
+`project.status` page. Waiting holds no database admission between
+observations. The controller shares its budget of 128 waiters and 64
+targets with run waits, with up to four waiters per session. A further
+limit of 16 simultaneous `project.wait` calls leaves capacity for other
+requests on a listener with 32 slots.
 
 ### Expected transitions
 
@@ -3838,8 +3867,7 @@ the CLI owns lock-first socket/offline selection and offline drain before releas
   not before the grants snapshot is mounted, and the release stays blocked on
   conforming IDs, prevention and an approved repair procedure. The upgrade does
   not remap them, and the grammar is not widened.
-- Transport binding for `project.wait` remains open.
-  The project resource views in row 1.R moved
+- The project resource views in row 1.R moved
   to the operations listener. The test queue and capacity resources remain
   on the legacy endpoint until D3-7 and D3-8 respectively.
 - Moving the 204 current operations onto the registry, as decided in the

@@ -60,7 +60,7 @@ permission to use a legacy runtime tool.
 
 In token mode on these controllers a scoped `wts_` agent has no project
 catalogue. With a known registration ID and the respective grants it can
-still use `wait_for_status_change` and `list_test_presets` on `/mcp`.
+still use `list_test_presets` and wait for its own test runs on `/mcp`.
 Do not request an installation token for an agent.
 
 On older controllers, use `list_projects` to find the registered project. Use `list_worktrees` to
@@ -257,14 +257,22 @@ stop. If only the test-queue tools are missing, follow the repository's own
 finite verification instructions and host resource policy.
 
 Newer controllers accept `responseMode: compact` for `run_test`. Follow a
-pending project or run cursor with `wait_for_status_change` (10-second default,
-20-second maximum), then verify with `project_status` for the parent
-project (`get_project_status_compact` on older controllers) or
-`get_test_run_status`. Verify both the process outcome and source attribution;
-only `observed_match` supports a verified-source claim.
-On timeout, use `retryAfterMs`; on a lost session, inspect again and never repeat
+pending run with `wait_for_status_change` using its `runId` and cursor
+(10-second default, 20-second maximum). Verify the terminal result with
+`get_test_run_status`. Check both the process outcome and source attribution.
+Only `observed_match` supports a verified-source claim.
+On timeout, use `retryAfterMs`. On a lost session, inspect again and never repeat
 a mutation solely because waiting failed. Older controllers can be polled with
 the legacy status tools.
+
+When `project_wait` is available on `/mcp/operations`, use the parent
+project ID and `cursor: "unobserved"` for the first observation. Pass its
+cursor back unchanged on the next call. A change returns the first compact
+status page. If the registration list is truncated, follow `project_status`
+pages with `afterRegistrationId`. A timeout omits the snapshot. A project
+wait on this endpoint cannot renew a claim held on `/mcp`. On an older
+controller, use the project target of `wait_for_status_change` only if
+its input schema accepts `projectId`.
 
 ## Godot Web previews
 
