@@ -104,6 +104,14 @@ without a data URL. If supplied, `sha256` must match the computed hash.
 Empty decoded payload is `invalid_request`, even when the project is full.
 An existing empty file from a Hub import can still be downloaded.
 
+On the integration branch, a download verifies the file size and SHA-256
+without changing storage permissions. It refuses to read from an attachment
+root or a shard directory that other users or the group can write to.
+Older installations can have these directories set to `0775`. For directories
+owned by the controller, creating a controller backup sets the root and
+the shards it copies to `0700`. After the backup succeeds, retry the download.
+The controller rejects symbolic links in place of the root, shard or file.
+
 For retry protection, supply an upload key through the HTTP
 `Idempotency-Key` header, the MCP tool's `idempotencyKey` argument or
 the CLI's `--idempotency-key` option. Use 1–128 ASCII letters, digits,
