@@ -7,25 +7,27 @@ status: "active"
 
 # Authorization contract
 
-**Unreleased breaking change.** The registry contains 58 operations.
+**Unreleased breaking change.** The registry contains 59 operations.
 The original four reads now run alongside [thread creation](#knowledge-thread-write-d2b-2),
 26 other [Knowledge content operations](#knowledge-content-and-approvals-d3-2a),
 five [attachment operations](#knowledge-attachments-d3-2c),
 six [project and registration writes](#project-and-registration-writes-d3-3),
+one [project wait](#waits),
 four [account operations](#account-administration-d3-1a), five
 [role operations](#role-administration-d3-1b), two
 [agent token operations](#agent-tokens-d3-1c), two operations for
 [human enrollment and recovery](#human-enrollment-and-recovery-d3-1d)
 and three [coordination operations](#coordination-authority-d1c-1).
 The last three serve the API, the online unix socket and MCP protocol
-messages. The MCP catalogue contains 55 tool descriptors.
+messages. The MCP catalogue contains 56 tool descriptors.
 Only `session.describe` reaches the worker listener. It
 is served through `POST /api/operations/session.describe` on the API listener,
 private unix socket and configured HTTPS worker listener, through the MCP
 operations namespace, and through lock-first `session describe` on the CLI. The
 [project reads](#project-reads-d2a) `project.list`, `project.status` and
 `project.worktrees` are served on the same surfaces except the worker listener, and
-through the CLI as `projects list|status|worktrees`. Only the exact raw operation path can succeed. Aliases entering
+through the CLI as `projects list|status|worktrees`. The [project wait](#waits)
+adds `projects wait` on the online socket. Only the exact raw operation path can succeed. Aliases entering
 `/api/operations` or `/mcp/operations` through dot segments, encoded path syntax,
 backslashes or duplicate slashes receive the new not-found envelope on all three
 listeners through normal request dispatch, for every method. On unix and worker the fixed
@@ -344,6 +346,7 @@ explicit deferral; these are source references, not claims of completed runs.
 | Neighbour check / rule | Preservation / difference | Named assertion or deferral |
 | --- | --- | --- |
 | `src/cli/auth-management.ts:43` parse before ownership | Only `describe`, no path selector | rejects path-selection switches before ownership |
+| `projects wait` online operator | Parse before ownership. Release an acquired lock immediately. A live controller gets one request with a 35 s socket deadline. | `src/cli/project-wait.test.ts` covers the offline refusal, lock release, saved session and both reply shapes. |
 | `src/cli/index.ts:172` handoff before ordinary opening | Check after lock, before constructor | pending/unreadable restore handoff stops before store construction |
 | `src/cli/auth-management.ts:47` atomic acquire, typed live-owner refusal | Same primitive, no socket probe | lock taken: missing/stale/reset/timeout fails exactly; another offline owner |
 | `src/cli/auth-management.ts:65` ordinary store fence/upgrade admission | Same constructor, one store | ordinary store opening keeps its fence refusal; `upgrade-required offline command preserves the diagnostic, never enables writes, and releases both locks` (D1a-10-upgrade-CLI closed) |
@@ -732,7 +735,7 @@ body read also returns retryable `unavailable` / `request_cancelled` (503,
 `Retry-After: 1`); examined input refusals keep their reasons. A session resolution
 that the provider itself rejects (a failed plugin, an unavailable or disposed
 provider) is retryable `unavailable` / `provider_session_unavailable`, never
-`internal`. Storage faults retain `unavailable` / `database_unavailable`. The total ten-second deadline
+`internal`. Storage faults retain `unavailable` / `database_unavailable`. The default ten-second deadline
 aborts provider resolution and admission and answers retryable
 `unavailable` / `request_timed_out` when that timer causes a caught refusal.
 A runner clock deadline refusal is `release_timed_out`.
@@ -806,7 +809,8 @@ The shared server retains its 32-connection limit, 15000 ms request timeout and
 10000 ms header timeout. There was no accepted-request counter on the protocol
 handler. Operations use the adapter's single 32-request owner, retaining capacity
 through response completion and all started work. Its body ceiling is 65536
-bytes, response ceiling 262144 bytes and total deadline 10000 ms. The legacy
+bytes, response ceiling 262144 bytes and default deadline 10000 ms. Only a
+[project wait](#waits) adds its requested wait time. The legacy
 protocol retains its 2 MiB ceiling. Controller maintenance and shutdown refusal,
 strict JSON, cancellation, no-store, retry headers and admitted fresh Node writes
 are the same as on API. Provider configuration refusal applies only to provider
@@ -902,12 +906,13 @@ means 80. Host is not used to approve an Origin. Duplicate credentials remain vi
 transport singleton fields, including Accept and MCP protocol version, fail.
 Batches fail before SDK dispatch. GET returns 405 with `Allow: POST, DELETE`.
 
-The adapter declares 55 tool descriptors. Three additional operations
+The adapter declares 56 tool descriptors. Three additional operations
 in the MCP registry serve protocol messages. Initialize calls
 `coordination.open`, a bound ping calls `coordination.renew`, and DELETE
 calls `coordination.close`. They have no tool descriptors.
-Agents in account mode see 41 tools. These cover session description, three
-project reads, six project and registration writes and 31 Knowledge operations.
+Agents in account mode see 42 tools. These cover session description, three
+project reads, one project wait, six project and registration writes and
+31 Knowledge operations.
 The six writes require permissions held by humans or full authority under
 the current role table. Seeing a tool grants no permission. Calling a hidden account or role
 tool or `knowledge_approve_memory` gives the same answer as calling an unknown
@@ -944,7 +949,7 @@ witness commit an oversized result receives the same pre-dispatch HTTP 413
 `3 * responseBytes + 65,664`: at most 1x for the structured DTO, 2x for its
 escaped text copy, plus 64 KiB for the echoed request ID and 128 bytes for fixed
 JSON-RPC/tool-result framing. Both copies are retained. Other limits remain
-64 KiB request, 32 concurrent requests and a total ten-second deadline, with
+64 KiB request, 32 concurrent requests and a default ten-second deadline, with
 strict JSON depth 8 and 128 fields by default. Requests above 64 KiB require
 a strictly classified Knowledge content write, attachment upload,
 attachment batch check, `project.create` or `registration.attach`.
@@ -984,7 +989,8 @@ wire response for a binding refusal.
 | Authenticated request with a valid RPC ID and a binding refused at mint or the initial witness check | HTTP 200 JSON-RPC error `-32000` with the public refusal in `error.data` | A proxy may retry the original message on HTTP 404 or start reauthorization on HTTP 401. |
 | Authenticated POST notification with a supplied handle refused for its session binding at mint or final release | HTTP 409 operations `{error}` envelope with category `conflict` and the session refusal reason | A notification has no response ID. The conflict tells the client that delivery failed without triggering reauthorization or replay. |
 | Other refusals before SDK dispatch, or other notification refusal | HTTP operations `{error}` envelope at its public status, method refusal uses 405 with `invalid_request` / `method_not_allowed` | No JSON-RPC exchange exists, or a notification has no response ID. |
-| Tool lookup or argument refusal | HTTP 200 tool result with `isError: true`; `{error}` in structuredContent and JSON text | A tool call completed with an application refusal, preserving the public error. |
+| Tool lookup or read/query argument refusal | HTTP 200 tool result with `isError: true` and `{error}` in structuredContent and JSON text | A tool call completed with an application refusal, preserving the public error. |
+| Refused `project_wait` after dispatch | HTTP 200 JSON-RPC error `-32000` with the original ID and public error in `error.data` | The runner writes the refusal directly in the admitted phase that decided it. |
 | Project resource refusal | HTTP 200 JSON-RPC error `-32000`, message = reason, data = public operations error | A denied read supplies no resource contents. |
 | Adapter refusal after SDK dispatch, including final release and response size | HTTP 200 JSON-RPC error `-32000`, message = reason, data = public operations error | Replaces a buffered success without sending stale content; the original ID is retained. |
 | SDK protocol or negotiation refusal | SDK finite JSON-RPC error and HTTP status, subject to the same buffer and admitted witness check | The SDK owns protocol validation, not authentication. |
@@ -1539,6 +1545,17 @@ Its `stage` option is the buffered shape: see [Project reads](#project-reads-d2a
 A read passed to `queryRelease`, or a query passed to `readRelease`, is
 `internal`/`invalid_operation`.
 
+`OperationRunner.waitRelease` delivers one [bounded wait](#waits). It
+checks the release policy when opening the stream, on every observation
+and in the final admitted phase. It holds the runner slot through delivery,
+including any SDK staging. The source opens only once. The caller can
+provide `stage` for the successful answer and a synchronous `refuse` for
+an application refusal. Supplying `expectedCanonical` or a buffered
+`refusal` is an input error. The runner computes the canonical comparison
+itself. If the answer changes during staging, it discards the buffer and
+returns `conflict`/`release_payload_changed` while the caller still has
+access. Loss of access takes precedence over that comparison.
+
 Both `readRelease` and `queryRelease` take an optional `refusal` delivery
 (`stage`, `commit`) for a buffered refusal. When neither delivery callback
 is present the caller receives the refusal as a return value. With buffered
@@ -1853,8 +1870,10 @@ controller runs managed servers, and the CLI command uses its own Git reader.
 | `project.list` | read | `collection(project:read)` | API, unix, MCP (`project_list`), CLI `projects list` |
 | `project.status` | read | `project:read` on `project` | API, unix, MCP (`project_status`), CLI `projects status` |
 | `project.worktrees` | query | `project:read` on `project` | API, unix, MCP (`project_worktrees`), CLI `projects worktrees` |
+| [`project.wait`](#waits) (D3-3c) | bounded stream | `project:read` on `project` | API, unix, MCP (`project_wait`), online CLI `projects wait` |
 
-All three declare `excludedListeners: ["worker"]`. `H` in the dispositions is
+The first three operations exclude the worker. The wait also excludes
+offline execution. `H` in the dispositions is
 the API on TCP and the unix socket, never the worker listener, so the worker path
 parser refuses them as `not_found`/`operation_not_found` and the runner refuses
 a worker context as `operation_not_registered`. In `legacy` or another unknown
@@ -1954,7 +1973,7 @@ the same canonical value and only then writes. Discovery runs once.
 **MCP.** Descriptors are explicit, sorted by operation ID and checked against
 `registry.idsOn("mcp")`. Their JSON Schemas only advertise input. The decision
 deferred from the D1a plan is made: no machine-readable schema lives on the
-operation, and its `parse` is the only validation. A project tool's release
+operation, and its `parse` is the only validation. A project read or query
 refusal is a tool result with `isError: true` and the public error. A project
 tool's answer is released by that tool alone, never under the
 `session.describe` witness, so a change of unrelated authority cannot replace
@@ -1973,7 +1992,7 @@ dispatching the tool, such as a negotiation, protocol-version or parameter
 refusal or a notification, runs no project work and is written under the
 `session.describe` witness like initialize.
 
-A project tool's refusal uses the `refusal` delivery: the SDK envelope is built
+A project read or query uses `refusal` delivery. The SDK envelope is built
 outside admission and written inside a fresh phase of the same tool that
 reproduces the same error. A successful read is written only after a fresh
 `readRelease` of the same tool matches the buffered value
@@ -3245,8 +3264,8 @@ These implement the planned deltas of `29cf8fa5` and the two additions of the
 same reply (`intent_origin`; coordination sessions are not part of this).
 The mounted query is `project.worktrees` ([Project reads](#project-reads-d2a)).
 The [project writes](#project-and-registration-writes-d3-3) use the
-preparation and delivery rules above. The first stream, `project.wait`,
-belongs to D3-3c.
+preparation and delivery rules above. The first stream is
+[`project.wait`](#waits) (D3-3c).
 
 ### Queries
 
@@ -3287,6 +3306,53 @@ every stream event:
 - After its one event, the stream ends; the next read is `done`.
 - On timeout and after the event, the source is disposed as when the consumer
   ends the stream (decision T).
+
+**Delivery of a bounded wait (D3-3c).** A wait exposed through
+`waitRelease` must also define a synchronous `wait.answer(input, scope)`.
+A raw `stream()` consumer still observes `done` on timeout. A transport
+needs a response even in that case. Before calling `answer`, the runner checks
+current authority, the original project mapping, the listener, connection,
+deadline and cancellation before returning any status or cursor. It
+samples again inside the admitted phase, including on timeout. A change
+that arrived since the last sample can therefore appear in the answer.
+Cancellation ends the wait without a timeout response. MCP prepares the
+SDK response outside admission. A fresh admitted decision must reproduce
+the same canonical answer before the synchronous network write.
+
+`project.wait` requires `project:read` on its `project` slot. It takes
+`projectId`, an opaque `cursor` of 1–128 well-formed UTF-16 code units
+without C0, DEL or C1 controls, and optional
+`timeoutMs` (default 10000, range 1–20000). It takes no idempotency key.
+The input parser rejects any malformed field, including an out-of-range
+timeout, with `invalid_request`/`invalid_project_wait`. The runner's
+`invalid_wait_timeout` check applies to the duration returned by the
+operation after parsing.
+The [client procedure](authentication.md#wait-for-a-project-change-integration-branch)
+uses a never-issued cursor for the initial observation. Subsequent waits
+observe the compact project state, including registrations beyond the
+first page. A different project, a launch command or the identity of a
+claim holder never contributes to that project's cursor.
+
+The answer carries `projectId`, `epoch`, `cursor`, `retryAfterMs` and
+`changed`. Only a change includes `status`, the first compact
+`project.status` page. Waiting holds no database admission between
+observations. The controller shares its budget of 128 waiters and 64
+targets with run waits. A project wait uses the same binding for the
+cursor and for the limit of four waits. That binding identifies the
+coordination session and its generation when present. Without a session
+it identifies the durable principal. The controller epoch changes on
+restart, invalidating all previously issued project cursors. A further
+limit of 16 simultaneous `project.wait` calls leaves capacity for other
+requests on a listener with 32 slots.
+The initial observation consumes a slot too. At capacity, even a request
+with a new cursor can receive `busy`/`too_many_waiters`.
+
+On API, unix and MCP, only a valid `project.wait` request adds its wait
+duration to the usual ten-second request budget. The maximum total is
+30 seconds. Time spent receiving the body and obtaining admission counts
+toward that total. The body read still has its original deadline. A
+normal wait timeout is a successful observation. Exhausting the request
+budget is a transport or release failure.
 
 ### Expected transitions
 
@@ -3808,7 +3874,8 @@ the CLI owns lock-first socket/offline selection and offline drain before releas
   Body ceilings are 65536 bytes on API and 16384 on unix (262144 on both for
   Knowledge content writes). The default response ceiling is 262144 bytes.
   [Knowledge attachments](#knowledge-attachments-d3-2c) have per-operation
-  limits. The total deadline is 10000 ms, including body and admission.
+  limits. The default deadline is 10000 ms, including body and admission.
+  See [waits](#waits) for the time added to an accepted project wait.
   The error envelope is `{ error: { category, status, reason, retry, effect } }`,
   with HTTP status taken from the public error and `Retry-After: 1` when its
   retry disposition is `retry`. Method refusals use 400 /
@@ -3838,8 +3905,7 @@ the CLI owns lock-first socket/offline selection and offline drain before releas
   not before the grants snapshot is mounted, and the release stays blocked on
   conforming IDs, prevention and an approved repair procedure. The upgrade does
   not remap them, and the grammar is not widened.
-- Transport binding for `project.wait` remains open.
-  The project resource views in row 1.R moved
+- The project resource views in row 1.R moved
   to the operations listener. The test queue and capacity resources remain
   on the legacy endpoint until D3-7 and D3-8 respectively.
 - Moving the 204 current operations onto the registry, as decided in the

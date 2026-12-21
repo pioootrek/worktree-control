@@ -1,6 +1,6 @@
 ---
 audience: "people running Worktree Control and choosing how callers authenticate"
-last_reviewed: "2026-12-20"
+last_reviewed: "2026-12-21"
 source_of_truth: "authentication modes, identities, optional account mode and protected recovery for the 0.2.0 release candidate"
 status: "active"
 ---
@@ -387,8 +387,8 @@ grants an agent `reader` and checks over the API and MCP that it sees just
 that project and its worktrees. In both lanes the neighbouring project
 gives the same response as a missing project.
 
-Over MCP, `tools/list` includes `project_list`, `project_status` and
-`project_worktrees`. Call a project tool with the same
+Over MCP, `tools/list` includes `project_list`, `project_status`,
+`project_worktrees` and `project_wait`. Call a project tool with the same
 arguments as the HTTP body:
 
 ```bash
@@ -399,16 +399,18 @@ curl --fail-with-body "$WTC_MCP/mcp/operations" \
 JSON
 ```
 
-A tool refusal is a tool result with `isError: true` and the public error as
-`structuredContent`, decided by the tool itself as on HTTP. If authority
-changes between the buffered answer and its write, the request answers a
-JSON-RPC error carrying the fresh public error instead. A project tool call
+For `project_list`, `project_status` and `project_worktrees`, an application
+refusal gives a tool result with `isError: true` and the public error in
+`structuredContent`. If authority changes after the SDK prepares the reply,
+the caller receives a JSON-RPC error carrying the fresh public error.
+[`project_wait`](#wait-for-a-project-change-integration-branch) uses
+JSON-RPC errors for application refusals as well. A targeted project call
 reads neither `session describe` nor the full project list. A call the MCP SDK
 refuses, for example without `text/event-stream` in `Accept` or with an
 unsupported `Mcp-Protocol-Version`, gets the SDK's error and runs no project
-read or Git discovery. The local operator uses the CLI. Like `session describe`,
-it goes through the private socket while a controller owns the lock and reads
-offline otherwise. Offline, every registration reports `phase: "stopped"`:
+read or Git discovery. The three CLI commands below use the private socket
+while a controller owns the lock. They also work offline, where every
+registration reports `phase: "stopped"`.
 
 ```bash
 worktree-control projects list --data-dir /tmp/wtc-example/data --state-dir /tmp/wtc-example/state
@@ -509,8 +511,8 @@ resource addresses also moved to the operations endpoint.
 `/mcp/operations` accepts only the installation token. It rejects a scoped
 `wts_` token with `credential_not_accepted_here`. Keep the installation token
 private. On `/mcp`, an agent that already knows a registration ID can still
-call `wait_for_status_change` with `projects:read` and `list_test_presets`
-with `tests:run`. Claims require their own grant. For agent discovery in
+call `list_test_presets` with `tests:run` and use `wait_for_status_change`
+for its own test runs. Claims require their own grant. For agent discovery in
 account mode, use a [Better Auth agent token](#manage-agent-tokens-integration-branch)
 and [grant a project role](#manage-roles-integration-branch) with `project:read`.
 
@@ -539,6 +541,47 @@ For a registration without a parent, an authorized `list_test_presets` call
 can identify exact worktree paths. A project read on `/mcp/operations` cannot renew
 or prove ownership of a claim. Use `renew_project_claim` on the session
 that acquired it.
+
+### Wait for a project change (integration branch)
+
+Use `project_wait` on `/mcp/operations` or send a POST request to
+`/api/operations/project.wait`. You need `project:read` on the project.
+Use the project ID from `project_list`. On the first call, supply an
+initial cursor such as `unobserved` to get the current state immediately.
+
+```json
+{ "projectId": "my-project", "cursor": "unobserved", "timeoutMs": 10000 }
+```
+
+Pass the returned `cursor` unchanged on the next call. The default wait
+is 10 seconds. You can set `timeoutMs` from 1 to 20000 milliseconds.
+Each call returns at most one change. When `changed` is true, `status`
+contains the first compact page. If `registrationsTruncated` is true,
+continue with `project_status` using the last registration ID as
+`afterRegistrationId`. A timeout with `changed: false` omits `status`.
+Use `retryAfterMs` to pace the next call. A cursor grants no access.
+On MCP, a refused wait after dispatch returns JSON-RPC error `-32000`
+with the request ID and the public error in `error.data`. A timeout with
+no change is a successful result.
+
+On the controller host, the equivalent command is
+`worktree-control projects wait my-project --cursor unobserved --timeout-ms 10000`.
+It requires the running controller's private socket. A stopped controller
+cannot observe runtime changes.
+
+Keep using the same coordination session for successive waits. Without
+a session, the cursor and the limit of four waits belong to the caller's
+durable identity. In open and token modes the local operator and the
+installation share that identity. In account mode each account and the
+local operator have separate identities.
+
+A controller restart or a change of binding gives you a fresh snapshot.
+A change to a registration beyond the first page also changes the cursor,
+even when the first page looks identical.
+
+On the original `/mcp` connection, use `wait_for_status_change` only with
+a test `runId`. Supplying `projectId` there fails even alongside a run ID.
+Waiting on the operations endpoint does not renew a claim held on `/mcp`.
 
 ### Replace old browser and CLI reads (integration branch)
 
@@ -928,11 +971,11 @@ The HTTP operations are `POST /api/operations/account.list`, `account.get`,
 human needs installation permission `accounts:manage` and a login less
 than ten minutes old for writes. See the [request and response fields](authorization-contract.md#account-administration-d3-1a).
 In `open` and `token`, valid account requests return `accounts_not_enabled`.
-On `/mcp/operations` in those modes, the installation sees 55 tools.
+On `/mcp/operations` in those modes, the installation sees 56 tools.
 All eight account tools return the same refusal. They are `account_list`,
 `account_get`, `account_create`, `account_disable`, `account_enroll`,
 `account_recover`, `account_token_issue` and `account_token_revoke`.
-In `better-auth`, MCP accepts agents only. Agents see 41 tools. Account
+In `better-auth`, MCP accepts agents only. Agents see 42 tools. Account
 and role administration and memory approval are unavailable to them.
 Project management tools appear in the catalogue, but the roles available
 to agents grant neither `projects:create` nor `project:manage`.

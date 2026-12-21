@@ -1,7 +1,8 @@
 import { Readable } from "node:stream";
 import { describe, expect, it, vi } from "vitest";
-import { BoundaryError, readBoundedBody } from "./authentication-http-boundary";
+import { BodyReadAbortedError, BoundaryError, readBoundedBody } from "./authentication-http-boundary";
 import { OPERATIONS_HTTP_LIMITS, operationsRequestFailure } from "./operations-http";
+import { startOperationsRequestTimer } from "./operations-request-timer";
 import {
   acquireLargeOperation, isLargeOperation, OPERATIONS_LARGE_BODY_BYTES, OPERATIONS_LARGE_OPERATIONS, OPERATIONS_LARGE_REQUESTS,
 } from "./operations-large-body";
@@ -126,6 +127,78 @@ describe("large request budget", () => {
     expect(operationsRequestFailure(new BoundaryError(503, "provider_unavailable"), signal, false)).toMatchObject({ category: "unavailable", reason: "provider_unavailable" });
     expect(operationsRequestFailure(new BoundaryError(413, "request_too_large"), signal, false)).toMatchObject({ category: "payload_too_large", reason: "request_too_large" });
     expect(operationsRequestFailure(new BoundaryError(400, "listener_capacity"), signal, false)).toMatchObject({ category: "invalid_request", reason: "listener_capacity" });
+  });
+});
+
+describe("operations request deadline: the request timer and the body read of one budget (D3-3c)", () => {
+  const DEADLINE = 100;
+  const timedOutRefusal = { category: "unavailable", reason: "request_timed_out", status: 503, retry: "retry", effect: null };
+  /**
+   * One request's two timers in the listeners' order: the request timer first, then a partial body read with the
+   * same `deadlineMs`. Both fire at the same fake instant; `clockAtDeadline` is what the request timer's monotonic
+   * clock reads then. Below the deadline it re-arms for the remainder, so the reader's timer refuses first.
+   */
+  const race = async (clockAtDeadline: number) => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      let clock = 0, timedOut = false;
+      const abort = new AbortController();
+      const timer = startOperationsRequestTimer({ deadlineMs: DEADLINE, now: () => clock, expire: () => { timedOut = true; abort.abort(); } });
+      const request = manual();
+      const reading = readBoundedBody(request as never, { limit: 1024, timeoutMs: DEADLINE, signal: abort.signal })
+        .then(() => { throw new Error("the partial body completed"); }, (error: unknown) => error);
+      request.push("{");
+      await new Promise<void>(resolve => setImmediate(resolve));
+      clock = clockAtDeadline;
+      vi.advanceTimersByTime(DEADLINE);
+      const error = await reading;
+      const first = { timedOut, aborted: abort.signal.aborted };
+      // The request timer's remainder: the request expires a moment later, which changes no answer.
+      clock = DEADLINE + 1;
+      vi.advanceTimersByTime(1);
+      const later = { timedOut, aborted: abort.signal.aborted };
+      timer.stop();
+      return { error, signal: abort.signal, first, later };
+    } finally { vi.useRealTimers(); }
+  };
+
+  it("answers request_timed_out when the request timer expires first and aborts the read", async () => {
+    const { error, signal, first } = await race(DEADLINE);
+    expect(first).toEqual({ timedOut: true, aborted: true });
+    expect(error).toBeInstanceOf(BodyReadAbortedError);
+    expect(operationsRequestFailure(error, signal, first.timedOut)).toEqual(timedOutRefusal);
+  });
+
+  it("answers request_timed_out when the reader's timer refuses first while the request timer re-arms", async () => {
+    const { error, signal, first, later } = await race(DEADLINE - 0.5);
+    // The reader refused on its own deadline: nothing aborted it and the request timer has not expired yet.
+    expect(first).toEqual({ timedOut: false, aborted: false });
+    expect(error).toBeInstanceOf(BoundaryError);
+    expect(error).not.toBeInstanceOf(BodyReadAbortedError);
+    expect(error).toMatchObject({ status: 408, code: "request_timeout" });
+    expect(operationsRequestFailure(error, new AbortController().signal, false)).toEqual(timedOutRefusal);
+    // Once the remainder elapsed too, the same answer.
+    expect(later).toEqual({ timedOut: true, aborted: true });
+    expect(operationsRequestFailure(error, signal, later.timedOut)).toEqual(timedOutRefusal);
+  });
+
+  it("treats only the reader's exact 408 request_timeout as the deadline and keeps every other refusal", () => {
+    const idle = new AbortController().signal;
+    const stopped = new AbortController(); stopped.abort();
+    expect(operationsRequestFailure(new BoundaryError(408, "request_timeout"), idle, false)).toEqual(timedOutRefusal);
+    expect(operationsRequestFailure(new BoundaryError(408, "request_timeout"), stopped.signal, false)).toEqual(timedOutRefusal);
+    // Neither the status nor the code alone is the deadline.
+    expect(operationsRequestFailure(new BoundaryError(408, "invalid_request"), idle, false)).toEqual({
+      category: "invalid_request", reason: "invalid_request", status: 400, retry: "none", effect: null });
+    expect(operationsRequestFailure(new BoundaryError(400, "request_timeout"), idle, false)).toMatchObject({ category: "invalid_request", reason: "request_timeout", status: 400 });
+    expect(operationsRequestFailure(new BoundaryError(503, "request_timeout"), idle, false)).toMatchObject({ category: "unavailable", reason: "request_timeout", status: 503 });
+    // Explicit cancellation of a read keeps its answer; an unaborted interrupted read stays invalid.
+    expect(operationsRequestFailure(new BodyReadAbortedError(), stopped.signal, false)).toEqual({
+      category: "unavailable", reason: "request_cancelled", status: 503, retry: "retry", effect: null });
+    expect(operationsRequestFailure(new BodyReadAbortedError(), idle, false)).toMatchObject({ category: "invalid_request", reason: "invalid_request", status: 400 });
+    // Body limits and capacity keep theirs, under cancellation too.
+    expect(operationsRequestFailure(new BoundaryError(413, "request_too_large"), stopped.signal, false)).toMatchObject({ category: "payload_too_large", reason: "request_too_large", status: 413 });
+    expect(operationsRequestFailure(new BoundaryError(503, "listener_capacity"), idle, false)).toMatchObject({ category: "busy", reason: "listener_capacity", status: 503 });
   });
 });
 

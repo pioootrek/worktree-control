@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -13,6 +14,7 @@ import type { GitWorktreeReader } from "../../git-worktrees";
 import { createMcpControllerServer, type McpControllerServer } from "../../mcp-http-server";
 import { ManualMcpClock } from "../../modules/mcp-sessions/manual-clock";
 import { IdentityService } from "../../modules/identity";
+import { RuntimeAccessDenied } from "../../modules/runtime";
 import type { ProcessManager } from "../../process-manager";
 import { syntheticRuntimeAuthority } from "../../scoped-runtime-authority-fixture";
 import { SqliteStateStore } from "../../sqlite-store";
@@ -124,7 +126,7 @@ describe("scoped agent claims", () => {
     };
     const start = vi.fn(async (_project: unknown, path: string, beforeSpawn?: () => void) => { beforeSpawn?.(); runtime.phase = "running"; runtime.pid = 4343; runtime.worktreePath = path; });
     const stop = vi.fn(async () => { runtime.phase = "stopped"; runtime.pid = null; runtime.worktreePath = null; });
-    // The compact status behind wait_for_status_change reads the placement summary, not the snapshot.
+    // The placement summary the compact status service reads; the scoped status view below reads the snapshot.
     const statusSummary = () => ({ phase: runtime.phase, worktreePath: runtime.worktreePath, startedAt: runtime.startedAt, failureCode: null, ownsProcess: runtime.pid !== null });
     const processes = { snapshot: () => ({ ...runtime }), statusSummary, start, stop, stopAll: vi.fn(async () => undefined) } as unknown as ProcessManager;
     const service = new ControlService(store, { list: vi.fn(async () => [worktree]) } as unknown as GitWorktreeReader, processes, undefined,
@@ -141,10 +143,13 @@ describe("scoped agent claims", () => {
     const endpoint = new URL(`http://127.0.0.1:${(controller.server.address() as AddressInfo).port}/mcp`);
     const client = new Client({ name: "scoped-lease-fixture", version: "1" });
     cleanups.push(() => client.close());
-    await client.connect(new StreamableHTTPClientTransport(endpoint, { requestInit: { headers: { Authorization: `Bearer ${issued.token}` } } }));
+    const transport = new StreamableHTTPClientTransport(endpoint, { requestInit: { headers: { Authorization: `Bearer ${issued.token}` } } });
+    await client.connect(transport);
     const text = (result: Awaited<ReturnType<Client["callTool"]>>) => (result.content as Array<{ text: string }>)[0]!.text;
-    // A cursor no envelope carries: the wait answers at once with the current authorized compact status.
-    const status = () => client.callTool({ name: "wait_for_status_change", arguments: { projectId: project.id, cursor: "unobserved", timeoutMs: 1 } });
+    // The project target left wait_for_status_change for project.wait on /mcp/operations (D3-3c). The scoped
+    // view it delivered is the retained service read for this credential, authenticated as the bearer check
+    // does, and this client's MCP session owner.
+    const status = () => service.scopedProjectStatus(identity.authenticateBearer(issued.token), { owner: `agent:mcp:${transport.sessionId!}` }, project.id);
 
     const tools = (await client.listTools()).tools.map(tool => tool.name);
     for (const absent of ["get_runtime_logs", "set_project_environment", "get_server_capacity", "save_environment_profile",
@@ -171,13 +176,20 @@ describe("scoped agent claims", () => {
     for (const request of [() => client.listResources(), () => client.listResourceTemplates(), () => client.readResource({ uri: "worktree-switcher://projects" }),
       () => client.readResource({ uri: `worktree-switcher://projects/${project.id}/status` })]) await expect(request()).rejects.toMatchObject({ code: -32601 });
     // The effective scope the identity view used to report is the one the authorized status carries; it leaks no secret.
-    const visible = await status();
-    expect(visible.isError, text(visible)).toBeFalsy();
-    expect(JSON.parse(text(visible))).toMatchObject({ changed: true, result: { status: { id: project.id, actions: ["projects:read", "claims:manage", "runtime:control"], claim: "none" } } });
-    expect(text(visible)).not.toMatch(/env-sentinel|SECRET_VALUE|log-sentinel/);
+    const visible = status();
+    expect(visible).toMatchObject({ id: project.id, actions: ["projects:read", "claims:manage", "runtime:control"], claim: "none" });
+    expect(JSON.stringify(visible)).not.toMatch(/env-sentinel|SECRET_VALUE|log-sentinel/);
+    // The retired project target fails input validation before any service call (D3-3c), alone or beside a run.
+    for (const target of [{ projectId: project.id }, { projectId: project.id, runId: randomUUID() }]) {
+      const retired = await client.callTool({ name: "wait_for_status_change", arguments: { ...target, cursor: "unobserved", timeoutMs: 1 } });
+      expect(retired.isError).toBe(true);
+      expect(text(retired)).toMatch(/^MCP error -32602: Input validation error: Invalid arguments for tool wait_for_status_change: /);
+    }
     const claimed = await client.callTool({ name: "claim_project", arguments: { projectId: project.id, worktreePath: worktree.path, reason: "scoped", idempotencyKey: "scoped", start: true } });
     expect(claimed.isError, text(claimed)).toBeFalsy();
     const reservationId = JSON.parse(text(claimed)).reservationId as string;
+    // The lease belongs to this very session: the view bound to its owner reports it as its own.
+    expect(status()).toMatchObject({ claim: "own", ownClaim: { reservationId } });
     expect(start).toHaveBeenCalledOnce();
     const initial = store.getActiveReservation(project.id)!;
     expect(initial.expiresAt).toBe("2026-10-07T12:30:00.000Z");
@@ -185,8 +197,9 @@ describe("scoped agent claims", () => {
     clock.advance(10 * MINUTE); // authorized renewal
     await poll(() => store.getActiveReservation(project.id)?.expiresAt).toBe("2026-10-07T12:40:00.000Z");
     authority.revokeDelegation({ principalId: agent.id, projectId: project.id, expectedRevision: 1 });
+    expect(status).toThrow(RuntimeAccessDenied);
     // Keep the session active (a refused call still qualifies): only authority stops renewal.
-    const revoked = await status();
+    const revoked = await client.callTool({ name: "claim_project", arguments: { projectId: project.id, worktreePath: worktree.path, reason: "scoped", idempotencyKey: "after-revoke" } });
     expect(revoked.isError).toBe(true);
     expect(text(revoked)).toMatch(/^project_access_denied:/);
     clock.advance(10 * MINUTE);

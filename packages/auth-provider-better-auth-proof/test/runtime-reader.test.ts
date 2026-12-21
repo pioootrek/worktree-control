@@ -114,9 +114,19 @@ describe("real shared provider human runtime reader", () => {
       for (const action of ["claims:manage", "runtime:control", "profiles:select", "config:write", "tests:run"] as const) {
         await expect(f.core(() => f.composition.identity.authorizeRuntime(actor, f.a.id, action))).rejects.toMatchObject({ code: "runtime_forbidden" });
       }
-      await expect(f.core(() => f.service.scopedCompactProjectStatus(actor, { owner: "agent:mcp:spoof" }, f.a.id))).rejects.toMatchObject({ code: "project_access_denied" });
-      await expect(f.core(() => f.service.waitForScopedStatusChange(actor, { owner: "agent:mcp:spoof" }, { projectId: f.a.id, cursor: "spoof" }))).rejects.toMatchObject({ code: "project_access_denied" });
-      expect(f.service.statusWaitDiagnostics().waiters).toBe(0);
+      // D3-3c retired the compact project accessor and the project target of the scoped legacy wait (project.wait replaces
+      // them on the operation surfaces). A spoofed agent owner still gains nothing: the live status keeps a foreign claim
+      // on the member project and refuses the project without a membership; the remaining run-only wait refuses the
+      // provider actor before any waiter, and a project target is invalid before any read.
+      for (const name of ["scopedCompactProjectStatus", "waitForScopedStatusChange"]) expect(name in f.service, name).toBe(false);
+      const spoof = { owner: "agent:mcp:spoof" };
+      expect(await f.core(() => f.service.scopedProjectStatus(actor, spoof, f.a.id))).toMatchObject({ claim: "other", ownClaim: null, actions: ["projects:read"] });
+      await expect(f.core(() => f.service.scopedProjectStatus(actor, spoof, f.b.id))).rejects.toMatchObject({ code: "project_access_denied" });
+      await expect(f.core(() => f.service.waitForScopedTestChange(actor, spoof, { runId: "00000000-0000-4000-8000-00000000dead", cursor: "spoof", timeoutMs: 50 })))
+        .rejects.toMatchObject({ code: "project_access_denied" });
+      await expect(f.core(() => f.service.waitForScopedTestChange(actor, spoof, { projectId: f.a.id, cursor: "spoof", timeoutMs: 50 })))
+        .rejects.toMatchObject({ code: "invalid_request" });
+      expect(f.service.statusWaitDiagnostics()).toMatchObject({ waiters: 0, waiterTimers: 0 });
       await expect(f.core(() => f.composition.identity.requireOwnerSession(actor))).rejects.toMatchObject({ code: "owner_authentication_required" });
       await expect(f.core(() => f.service.claimScopedProject(actor, { owner: `agent:mcp:${SECRET}` }, { projectId: f.a.id, worktreePath: "/code/a", reason: "spoof", idempotencyKey: "spoof" }))).rejects.toMatchObject({ code: "project_access_denied" });
       // Positive control: the live actor itself is current and reads its project.

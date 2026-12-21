@@ -11,12 +11,13 @@ import { createControllerOperationEligibility, CONTROLLER_OPERATION_SESSION_POLI
 import { SqliteStateStore } from "@/server/infrastructure/sqlite/sqlite-state-store";
 import { resolveAppPaths } from "@/server/paths";
 import { ownedFixtureDatabase } from "@/server/unmanaged-sqlite-fixture";
+import { StatusWaitPool } from "@/server/modules/status";
 import type { VerifiedProviderSession } from "@/server/modules/authentication";
 import { installationPermissions, projectPermissions, roleDefinitions } from "@/shared/contracts/operations";
 import { projectMutationIds } from "@/shared/contracts/project-mutations";
 import type { AuthenticationContext } from "./authentication-context";
 import { OperationError } from "./errors";
-import { OperationRegistry, type Operation } from "./operation";
+import { OperationRegistry, type Operation, type StreamOperation } from "./operation";
 import { sessionDescribe, MAX_DESCRIBED_PROJECTS } from "./session-describe";
 import { hash, iso, token, none, presentedBearer, NOW } from "./adapters/credential-verifier-fixture";
 import {
@@ -500,10 +501,12 @@ describe("real operations composition under strict admission", () => {
     // D3-2b and D3-2c: the 26 Knowledge content operations, knowledge.create_thread and the five attachment operations,
     // from the independent fixture.
     checkKnowledgeExpectations();
+    // D3-3c: the one project wait, a bounded stream, excluded from the worker and offline listeners.
+    const projectWait = "project.wait";
     const all = [...accounts, roles[0], roles[1], ...coordination, ...EXPECTED_KNOWLEDGE_IDS, projectMutations[0], projectMutations[1], "project.list",
-      projectMutations[2], "project.status", "project.worktrees", projectMutations[3], projectMutations[4], projectMutations[5],
+      projectMutations[2], "project.status", projectWait, "project.worktrees", projectMutations[3], projectMutations[4], projectMutations[5],
       roles[2], roles[3], roles[4], "session.describe"];
-    expect(all).toHaveLength(58);
+    expect(all).toHaveLength(59);
     expect([...all].sort()).toEqual(all);
     expect(c.registry.ids()).toEqual(all);
     for (const id of EXPECTED_KNOWLEDGE_IDS) {
@@ -511,6 +514,10 @@ describe("real operations composition under strict admission", () => {
       expect(c.registry.get(id)?.kind, id).toBe(kind);
     }
     for (const id of projectMutations) expect(c.registry.get(id)?.kind, id).toBe("mutation");
+    expect(c.registry.get(projectWait)?.kind).toBe("stream");
+    expect([...(c.registry.get(projectWait)?.excludedListeners ?? [])].sort()).toEqual(["offline", "worker"]);
+    // Every stream in the registry is the project wait.
+    expect(all.filter(id => c.registry.get(id)?.kind === "stream")).toEqual([projectWait]);
     expect(Object.isFrozen(c.registry)).toBe(true);
     expect("register" in c.registry).toBe(false);
     const another = { ...sessionDescribe, id: "session.another" };
@@ -526,10 +533,11 @@ describe("real operations composition under strict admission", () => {
       // and recovery included), token and role administration are HTTP (API and unix), MCP and CLI operations; the worker
       // listener serves describe only. On MCP the account and role tools and knowledge.approve_memory are M†: the request
       // adapter lists and dispatches them for full authority only, so the registry does not exclude the listener. The coordination operations exclude
-      // exactly the worker and offline listeners: no worker binding and no offline session (D1c-2).
-      const expected = listener === "worker" ? ["session.describe"] : listener === "offline" ? all.filter(id => !coordination.includes(id)) : all;
-      if (listener === "offline") expect(expected).toHaveLength(all.length - coordination.length);
-      for (const id of coordination) expect(availableOn(id, listener)).toBe(listener !== "worker" && listener !== "offline");
+      // exactly the worker and offline listeners: no worker binding and no offline session (D1c-2). So does the project wait (D3-3c).
+      const offlineExcluded = [...coordination, projectWait];
+      const expected = listener === "worker" ? ["session.describe"] : listener === "offline" ? all.filter(id => !offlineExcluded.includes(id)) : all;
+      expect(expected).toHaveLength(listener === "worker" ? 1 : listener === "offline" ? 55 : 59);
+      for (const id of offlineExcluded) expect(availableOn(id, listener)).toBe(listener !== "worker" && listener !== "offline");
       expect([...accounts, ...roles, ...EXPECTED_KNOWLEDGE_IDS].every(id => all.includes(id))).toBe(true);
       for (const id of [...EXPECTED_KNOWLEDGE_CONTENT_IDS, ...EXPECTED_KNOWLEDGE_ATTACHMENT_IDS, ...projectMutations]) {
         expect(availableOn(id, listener), `${id} ${listener}`).toBe(listener !== "worker");
@@ -605,7 +613,7 @@ describe("project and registration mutations (D3-3b)", () => {
     const built = f.build({ projectMutations: configured });
     for (const id of projectMutationIds) expect(built.registry.get(id)?.kind, id).toBe("mutation");
     expect(built.registry.ids()).toEqual(f.composition!.registry.ids());
-    expect(built.registry.ids()).toHaveLength(58);
+    expect(built.registry.ids()).toHaveLength(59);
     // Both runtime hooks are required on configured options; a missing or non-function one fails the composition.
     for (const projectMutations of [
       { ...configured, registrationSettled: undefined }, { ...configured, registrationDetached: undefined },
@@ -617,6 +625,83 @@ describe("project and registration mutations (D3-3b)", () => {
     // The ports' own checks still apply beneath.
     for (const projectMutations of [{ ...configured, acquireRegistration: undefined }, { ...configured, changed: "notify" }]) {
       expect(() => buildOperationsRuntime({ ...f.options, projectMutations: projectMutations as unknown as ConfiguredProjectMutationOptions })).toThrow(TypeError);
+    }
+  });
+});
+
+describe("project wait composition (D3-3c)", () => {
+  type Built = ReturnType<Awaited<ReturnType<typeof fixture>>["build"]>;
+  const waitOf = (c: Built) => {
+    const operation = c.registry.get("project.wait");
+    expect(operation?.kind).toBe("stream");
+    return operation as unknown as StreamOperation<unknown, unknown, object>;
+  };
+  /** Opens one `project.wait` stream on the runner, failing the test on a refused opening. */
+  const open = async (c: Built, context: AuthenticationContext, input: Record<string, unknown>) => {
+    const opened = await c.runner.stream(waitOf(c), context, input);
+    if (!opened.ok) throw new Error(`wait refused: ${opened.error.reason}`);
+    return opened.events;
+  };
+  /** The first answer to a never-issued cursor: an immediate event with the composition's epoch and a fresh cursor. */
+  const observe = async (c: Built, context: AuthenticationContext) => {
+    const events = await open(c, context, { projectId: "project-a", cursor: "never-issued", timeoutMs: 1_000 });
+    const first = await events.next();
+    await events.return?.();
+    if (first.done || !("event" in first.value)) throw new Error(`expected an immediate answer: ${JSON.stringify(first)}`);
+    return first.value.event as { projectId: string; epoch: string; cursor: string; changed: boolean };
+  };
+
+  it("registers the wait once over the shared runner, which releases waits as it releases queries", async () => {
+    const f = await fixture("open"), c = f.composition!;
+    expect(c.registry.ids().filter(id => id === "project.wait")).toEqual(["project.wait"]);
+    expect(typeof c.runner.waitRelease).toBe("function");
+    expect(typeof c.runner.queryRelease).toBe("function");
+    for (const listener of ["api", "mcp", "unix"] as const) expect(c.registry.availableOn("project.wait", listener), listener).toBe(true);
+    for (const listener of ["worker", "offline"] as const) expect(c.registry.availableOn("project.wait", listener), listener).toBe(false);
+  });
+
+  it("refuses a malformed wait pool at composition and accepts the controller's pool type", async () => {
+    const f = await fixture("open");
+    const projectReads = f.options.projectReads;
+    for (const waitPool of [null, {}, { epoch: "epoch" }, { openProject: () => "busy" }, { epoch: 1, openProject: () => "busy" },
+      { epoch: "epoch", openProject: "open" }]) {
+      expect(() => f.build({ projectReads: { ...projectReads, waitPool: waitPool as never } }), JSON.stringify(waitPool)).toThrow(TypeError);
+    }
+    expect(f.build({ projectReads: { ...projectReads, waitPool: new StatusWaitPool() } }).registry.ids()).toEqual(f.composition!.registry.ids());
+  });
+
+  it("waits in the given pool, sharing its epoch and counts, and leaves another composition's pool alone", async () => {
+    const f = await fixture("open");
+    const pool = new StatusWaitPool(), other = new StatusWaitPool();
+    const openProject = vi.spyOn(pool, "openProject"), otherOpen = vi.spyOn(other, "openProject");
+    const shared = f.build({ projectReads: { ...f.options.projectReads, waitPool: pool } });
+    const separate = f.build({ projectReads: { ...f.options.projectReads, waitPool: other } });
+    const context = await f.context(none(), null, "unix");
+    try {
+      // Positive control: the answer carries the given pool's epoch. Negative controls: neither a separate pool nor the
+      // fixture's default composition shares it.
+      const observed = await observe(shared, context);
+      expect(observed).toMatchObject({ projectId: "project-a", epoch: pool.epoch, changed: true });
+      expect((await observe(separate, context)).epoch).toBe(other.epoch);
+      const defaulted = await observe(f.composition!, context);
+      expect(defaulted.epoch).not.toBe(pool.epoch);
+      expect(defaulted.epoch).not.toBe(other.epoch);
+      // Two compositions without a pool each get their own.
+      expect((await observe(f.build(), context)).epoch).not.toBe(defaulted.epoch);
+      openProject.mockClear(); otherOpen.mockClear();
+      // Without a change the wait holds one project slot of the given pool until the consumer ends it.
+      const events = await open(shared, context, { projectId: "project-a", cursor: observed.cursor, timeoutMs: 20_000 });
+      const pending = events.next();
+      await vi.waitFor(() => expect(openProject).toHaveBeenCalledTimes(1));
+      expect(openProject).toHaveBeenCalledWith("project-a", expect.any(String));
+      expect(pool.diagnostics()).toMatchObject({ waiters: 1, projectWaiters: 1, legacyWaiters: 0 });
+      expect(other.diagnostics()).toMatchObject({ waiters: 0, projectWaiters: 0 });
+      expect(otherOpen).not.toHaveBeenCalled();
+      expect(await events.return?.()).toEqual({ done: true, value: undefined });
+      expect(await pending).toMatchObject({ done: true });
+      await vi.waitFor(() => expect(pool.diagnostics()).toMatchObject({ waiters: 0, projectWaiters: 0, samplerTimers: 0 }));
+    } finally {
+      pool.close(); other.close();
     }
   });
 });

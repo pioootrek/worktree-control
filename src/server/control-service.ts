@@ -4,14 +4,14 @@ import { HumanRuntimeService } from "./modules/runtime";
 import type { ProviderSessionActor } from "./modules/identity";
 import type { DatabaseAdmissionOptions } from "./database-admission";
 import type { RuntimeMutateResult } from "@/shared/contracts/runtime-mutate";
-import { scopedWaitSchema } from "@/shared/contracts/scoped-verification";
+import { runStatusWaitSchema } from "@/shared/contracts/scoped-verification";
 import { randomBytes } from "node:crypto";
 import { DashboardQueryService } from "./modules/dashboard";
 import { EnvironmentService, HumanConfigurationService, ScopedConfigurationService, type ScopedConfigurationSession } from "./modules/environments";
 import type { AuthenticatedPrincipal } from "./modules/identity";
 import { leaseTokenHash, type OperationActor, ProjectLifecycle } from "./modules/lifecycle";
 import { AGENT_LEASE_DEFAULT_SECONDS, AGENT_LEASE_MAX_SECONDS, RuntimeService, ScopedRuntimeService, ScopedRuntimeError, RuntimeAccessDenied, type RuntimeAuthorizer, type ScopedClaimRequest, type ScopedSession } from "./modules/runtime";
-import { StatusService, type CompactProjectStatus, type CompactTestStatus, type CompactEnvelope } from "./modules/status";
+import { StatusService, type CompactProjectStatus, type CompactTestStatus, type CompactEnvelope, type StatusWaitPool } from "./modules/status";
 import { VerificationService, VerificationHistoryService, ScopedVerificationService } from "./modules/verification";
 import type { RemoteVerificationController } from "./modules/remote-verification";
 import type { GodotWebService } from "./modules/godot-web";
@@ -206,20 +206,6 @@ export class ControlService {
     if (!this.humanRuntime) return Promise.reject(new RuntimeAccessDenied());
     return this.humanRuntime.execute(value, actor, options, deliver);
   }
-  scopedCompactProjectStatus(actor: AuthenticatedPrincipal, session: ScopedSession, projectId: string) {
-    // Cursor/wait binding remains the established machine session contract.
-    if (actor.authenticationMethod === "provider_session") throw new RuntimeAccessDenied();
-    const status = this.requireScopedRuntime().compactProjectStatus(actor, session, projectId);
-    return this.statusQueries.scopedProject(status, JSON.stringify([actor.principalId, actor.credentialId, session.owner]));
-  }
-  waitForScopedStatusChange(actor: AuthenticatedPrincipal, session: ScopedSession,
-    input: { projectId: string; cursor: string; timeoutMs?: number }, signal?: AbortSignal, sessionClosed?: () => boolean) {
-    if (actor.authenticationMethod === "provider_session") throw new RuntimeAccessDenied();
-    return this.statusQueries.wait({ kind: "scoped-project", id: input.projectId, read: () => {
-      if (sessionClosed?.()) throw new Error("STATUS_CLOSED");
-      return this.scopedCompactProjectStatus(actor, session, input.projectId);
-    } }, input.cursor, session.owner, input.timeoutMs, signal);
-  }
   scopedWorktrees(actor: AuthenticatedPrincipal, projectId: string, signal?: AbortSignal) { return this.requireScopedRuntime().worktrees(actor, projectId, signal); }
   claimScopedProject(actor: AuthenticatedPrincipal, session: ScopedSession, input: ScopedClaimRequest, existingLeaseToken?: string) {
     return this.requireScopedRuntime().claim(actor, session, input, existingLeaseToken);
@@ -250,9 +236,9 @@ export class ControlService {
   }
   waitForScopedTestChange(actor: AuthenticatedPrincipal, session: ScopedSession,
     value: unknown, signal?: AbortSignal, sessionClosed?: () => boolean) {
-    const parsed = scopedWaitSchema.safeParse(value);
-    if (!parsed.success || !parsed.data.runId) throw new ScopedRuntimeError("invalid_request", "Exactly one run status target is required.");
-    const input = { ...parsed.data, runId: parsed.data.runId };
+    const parsed = runStatusWaitSchema.safeParse(value);
+    if (!parsed.success) throw new ScopedRuntimeError("invalid_request", "Exactly one run status target is required.");
+    const input = parsed.data;
     return this.statusQueries.wait({ kind: "scoped-run", id: input.runId, read: () => {
       if (sessionClosed?.()) throw new Error("STATUS_CLOSED");
       return this.scopedTestRun(actor, session, { runId: input.runId });
@@ -378,10 +364,12 @@ export class ControlService {
 
   statusWaitDiagnostics(owner?: string) { return this.statusQueries.diagnostics(owner); }
   cancelStatusWaits(owner: string) { this.statusQueries.cancelSession(owner); }
+  /** The one wait budget and sampler shared by legacy run waits and `project.wait`. */
+  statusWaitPool(): StatusWaitPool { return this.statusQueries.waitPool; }
 
-  waitForStatusChange(input: { projectId?: string; runId?: string; cursor: string; timeoutMs?: number }, owner: string, signal?: AbortSignal) {
-    const target = input.projectId ? { kind: "project" as const, id: input.projectId } : { kind: "run" as const, id: input.runId! };
-    return this.statusQueries.wait(target, input.cursor, owner, input.timeoutMs, signal);
+  /** Legacy run wait only (D3-3c): a project change is `project.wait` on the operation surfaces. */
+  waitForStatusChange(input: { runId: string; cursor: string; timeoutMs?: number }, owner: string, signal?: AbortSignal) {
+    return this.statusQueries.wait({ kind: "run", id: input.runId }, input.cursor, owner, input.timeoutMs, signal);
   }
 
   /**

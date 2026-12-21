@@ -16,10 +16,17 @@ export const scopedRunTestSchema = z.object({
   responseMode: z.enum(["full", "compact"]).optional(),
 }).strict();
 export const scopedTestRunSchema = z.object({ runId, projectId: projectId.optional() }).strict();
-export const scopedWaitSchema = z.object({
-  projectId: projectId.optional(), runId: runId.optional(), cursor: z.string().min(1).max(128),
+/**
+ * Arguments of the legacy `wait_for_status_change`, the one definition for the
+ * installation and scoped MCP tools and the scoped service. Run target only:
+ * a project change is `project.wait` (D3-3c). Strict, so a projectId, alone or
+ * beside runId, fails validation before any authorization, waiter or discovery.
+ * D3-7 replaces the tool with `test_run.wait`.
+ */
+export const runStatusWaitSchema = z.object({
+  runId, cursor: z.string().min(1).max(128),
   timeoutMs: z.number().int().min(1).max(20_000).optional(),
-}).strict().refine(input => !!input.projectId !== !!input.runId, "Exactly one status target is required.");
+}).strict();
 
 /** No command, ENV, profile, logs, requester identifiers or queue/capacity metadata. */
 export interface ScopedTestRunStatus {

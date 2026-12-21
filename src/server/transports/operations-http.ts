@@ -19,6 +19,8 @@ import {
   KNOWLEDGE_ATTACHMENT_MANIFEST_FILES, KNOWLEDGE_ATTACHMENT_MAX_DEPTH, knowledgeAttachmentRequestBytes, knowledgeAttachmentResponseBytes,
 } from "@/shared/contracts/knowledge-attachment-operations";
 import { acquireLargeOperation, isLargeOperation } from "./operations-large-body";
+import { startOperationsRequestTimer } from "./operations-request-timer";
+import { parseProjectWait } from "@/shared/contracts/project-wait";
 
 /**
  * A coordination presentation the listener supplies beside the credential
@@ -87,8 +89,31 @@ export type OperationsHttpRuntime = { supported: false; mint: Mint } | {
   providerSessionEligibility(): ProviderSessionEligibility;
   runtime: Pick<OperationRuntime, "now">;
   registry: Pick<OperationRegistry, "get" | "idsOn">;
-  runner: Pick<OperationRunner, "readRelease" | "queryRelease" | "mutationRelease">;
+  /** `waitRelease` serves `project.wait` alone (D3-3c); no other stream is mounted here. */
+  runner: Pick<OperationRunner, "readRelease" | "queryRelease" | "mutationRelease" | "waitRelease">;
 };
+
+/**
+ * The one bounded wait these listeners serve (D3-3c), on API and unix only.
+ * It is released like a read through `OperationRunner.waitRelease`; there is
+ * no general stream mount.
+ */
+const PROJECT_WAIT_OPERATION = "project.wait";
+
+/**
+ * The deadline extension of one request with a parsed body: the normalized
+ * `timeoutMs` of a valid `project.wait` input (`parseProjectWait`: default
+ * 10 s, at most 20 s), otherwise 0. The listener adds it once to the end of
+ * the request's original deadline, never resetting elapsed time, so a wait
+ * request lasts at most its own wait plus the ordinary deadline (30 s by
+ * default), measured from its start (`startOperationsRequestTimer`). An
+ * invalid input keeps the ordinary deadline and is refused by the runner.
+ * Never throws.
+ */
+export function operationsWaitExtensionMs(operation: string, body: unknown): number {
+  if (operation !== PROJECT_WAIT_OPERATION) return 0;
+  try { return parseProjectWait(body).timeoutMs; } catch { return 0; }
+}
 
 /** A strict JSON parse ceiling: container nesting and object fields (`parseStrictJson`). */
 export type OperationsJsonCeiling = { readonly maxDepth: number; readonly maxFields: number };
@@ -375,9 +400,18 @@ export function writeOperationsResponse(response: ServerResponse, status: number
 }
 const failure = (category: ConstructorParameters<typeof OperationError>[0], reason: string) => publicError(new OperationError(category, reason));
 
-/** A total deadline wins; cancellation only replaces the reader's explicit abort. */
+/**
+ * The body reader's own deadline (`readBoundedBody`'s 408 `request_timeout`), exactly that status and code.
+ * API, unix and MCP start every body read after the request timer, within the original, unextended budget
+ * (a wait extends only after its body was read) and with the same `deadlineMs`, so its expiry is the request's
+ * total deadline. It may run first: the request timer re-measures on its monotonic clock and can re-arm for
+ * a remainder while the reader's timer of the same duration already refused.
+ */
+const bodyReadTimedOut = (error: unknown) => error instanceof BoundaryError && error.status === 408 && error.code === "request_timeout";
+
+/** A total deadline wins, whichever of its two timers ran first; cancellation only replaces the reader's explicit abort. */
 export function operationsRequestFailure(error: unknown, signal: AbortSignal, timedOut: boolean): PublicOperationError {
-  if (timedOut) return publicError(new OperationError("unavailable", "request_timed_out", { retry: "retry" }));
+  if (timedOut || bodyReadTimedOut(error)) return publicError(new OperationError("unavailable", "request_timed_out", { retry: "retry" }));
   if (signal.aborted && error instanceof BodyReadAbortedError) {
     return publicError(new OperationError("unavailable", "request_cancelled", { retry: "retry" }));
   }
@@ -433,7 +467,16 @@ export function createOperationsHttp(options: {
     response.once("finish", finished); response.once("close", closed);
     if (response.writableFinished || response.destroyed) closed();
     let timedOut = false;
-    const timer = setTimeout(() => { timedOut = true; cancel(); }, limits.deadlineMs); timer.unref();
+    // The ordinary deadline, measured on a monotonic clock from this request's start. A valid `project.wait`
+    // extends it once (`extendDeadline`) without resetting the elapsed time; a delayed callback adds nothing.
+    const timer = startOperationsRequestTimer({ deadlineMs: limits.deadlineMs, expire: () => { timedOut = true; cancel(); } });
+    // An explicit `limits.deadlineMs` (a fixture's) stays the request's hard total, a wait's included.
+    const hardDeadline = options.limits?.deadlineMs !== undefined;
+    /**
+     * Adds `ms` to this request's deadline at most once, before it expired or was cancelled; returns what was
+     * added. A request whose original deadline already elapsed gains nothing and expires now.
+     */
+    const extendDeadline = (ms: number): number => (hardDeadline || abort.signal.aborted ? 0 : timer.extend(ms));
     const connected = () => !abort.signal.aborted && !response.destroyed && !response.writableEnded;
     // Set before this request's one response write begins, and when a delivery failed; never cleared.
     // Once set, nothing more is written, also from the outer catch: a failed write is terminated, never replaced.
@@ -533,6 +576,10 @@ export function createOperationsHttp(options: {
     try {
       const parsed = path(request);
       if (!parsed.claimed || !parsed.operation || parsed.surface !== "api") {
+        writeRefusal(failure("not_found", "operation_not_found")); return;
+      }
+      // The wait is mounted on API and unix only; the worker listener never serves it, whatever its registry says.
+      if (listener === "worker" && parsed.operation === PROJECT_WAIT_OPERATION) {
         writeRefusal(failure("not_found", "operation_not_found")); return;
       }
       if (request.method !== "POST") {
@@ -652,8 +699,13 @@ export function createOperationsHttp(options: {
           else if (released.status === "refused") writeRefusal(released.error);
           return;
         }
+        // `project.wait` alone takes the wait release, and only its actual wait extends the deadline:
+        // the timer and the runner's absolute deadline by the same normalized `timeoutMs`, or both by nothing
+        // when the original deadline already elapsed (the request then expires now).
+        const wait = operation.kind === "stream" && operation.id === PROJECT_WAIT_OPERATION;
+        const releaseDeadline = wait ? deadline + extendDeadline(operationsWaitExtensionMs(operation.id, body)) : deadline;
         const releaseOptions = {
-          eligible: () => !closing && runtime.eligible(), connected, deadline, signal: abort.signal, idempotencyKey,
+          eligible: () => !closing && runtime.eligible(), connected, deadline: releaseDeadline, signal: abort.signal, idempotencyKey,
           commit(value: object) {
             const serialized = JSON.stringify(value);
             admitted(() => {
@@ -667,10 +719,12 @@ export function createOperationsHttp(options: {
           // inside the admitted phase that established it.
           refuse(error: PublicOperationError) { admitted(() => { operationsFailure(response, error); }); },
         };
-        // Reads and queries release their values and their own refusals inside an admitted phase.
-        const result = operation.kind === "query"
-          ? await runtime.runner.queryRelease(operation, minted.context, body, releaseOptions)
-          : await runtime.runner.readRelease(operation, minted.context, body, releaseOptions);
+        // Reads, queries and the wait release their values and their own refusals inside an admitted phase.
+        const result = wait
+          ? await runtime.runner.waitRelease(operation, minted.context, body, releaseOptions)
+          : operation.kind === "query"
+            ? await runtime.runner.queryRelease(operation, minted.context, body, releaseOptions)
+            : await runtime.runner.readRelease(operation, minted.context, body, releaseOptions);
         // `commit_failed`: the one attempt may have written part of a response; nothing replaces it.
         if (result.status === "commit_failed") { written = true; terminateOperationsResponse(response); }
         // Only the runner's undelivered refusals (the release policy, a refused admission) are written here.
@@ -690,7 +744,7 @@ export function createOperationsHttp(options: {
         await completed;
         // After the actual work and the response's finish or close, whatever the outcome.
         for (const release of leases.splice(0)) release();
-        clearTimeout(timer);
+        timer.stop();
         cancellations.delete(cancel);
         request.off("aborted", cancel); request.off("error", cancel);
         response.off("finish", finished); response.off("close", closed);

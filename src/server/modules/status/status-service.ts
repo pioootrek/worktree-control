@@ -1,18 +1,15 @@
 import type { ScopedTestRunStatus } from "@/shared/contracts/scoped-verification";
-import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 
 import { admitNowOrLater, admissionOf, type DatabaseAdmission } from "@/server/database-admission";
 import type { ProcessManager, RuntimeStatusSummary } from "@/server/process-manager";
 import type { StateStore, TestRunStatusRecord } from "@/server/state-store";
 import type { Project, Reservation, ServerCapacityStatus, TestQueueStatus } from "@/shared/contracts";
 import type { ScopedProjectStatus } from "@/shared/contracts/runtime-access";
+import { STATUS_WAIT_CANCELLED, STATUS_WAIT_CLOSED, StatusWaitPool, type StatusWaitSampler, type StatusWaitSlot } from "./status-wait-pool";
 
-const SAMPLE_MS = 1_000;
 const DEFAULT_WAIT_MS = 10_000;
 const MAX_WAIT_MS = 20_000;
-const MAX_WAITERS = 128;
-const MAX_SESSION_WAITERS = 4;
-const MAX_TARGETS = 64;
 
 export type OwnerRelation = "self" | "other" | "human";
 
@@ -85,6 +82,8 @@ interface Waiter {
   timer: NodeJS.Timeout;
   signal?: AbortSignal;
   abort?: () => void;
+  /** The waiter's slot in the shared pool; released with the waiter. */
+  slot: StatusWaitSlot;
 }
 
 interface TargetWaiters {
@@ -104,13 +103,13 @@ interface ProjectObservation {
 }
 
 export class StatusService {
-  readonly epoch = randomUUID();
+  /** The pool's controller epoch, shared by every status cursor. */
+  readonly epoch: string;
   private readonly ownerSalt = randomBytes(32);
+  /** Grouping for the shared sampling pass; budgets live in `waitPool`. */
   private readonly targets = new Map<string, TargetWaiters>();
-  private readonly sessionCounts = new Map<string, number>();
-  private timer: NodeJS.Timeout | null = null;
+  private readonly sampler: StatusWaitSampler;
   private sampling = false;
-  private closed = false;
   private readonly admission: DatabaseAdmission;
 
   constructor(
@@ -120,8 +119,13 @@ export class StatusService {
     private readonly processes: Pick<ProcessManager, "statusSummary" | "logTail">,
     private readonly capacity: () => ServerCapacityStatus,
     private readonly queue: () => TestQueueStatus,
+    /** One budget and one sampling timer for legacy and project waits. */
+    readonly waitPool: StatusWaitPool = new StatusWaitPool(),
   ) {
     this.admission = admissionOf(store);
+    this.epoch = waitPool.epoch;
+    // The pool calls this pass only while a legacy waiter holds a slot.
+    this.sampler = waitPool.attachSampler(() => this.sample());
   }
 
   project(projectId: string, owner: string): CompactEnvelope<CompactProjectStatus> {
@@ -192,13 +196,13 @@ export class StatusService {
    * are admitted independently.
    */
   async wait(target: Target, cursor: string, sessionKey: string, timeoutMs = DEFAULT_WAIT_MS, signal?: AbortSignal): Promise<{ changed: boolean; result?: AnyEnvelope; epoch: string; cursor: string; retryAfterMs: number; errorCode?: "status_wait_busy" }> {
-    if (this.closed) throw new Error("STATUS_CLOSED");
+    if (this.waitPool.closed) throw new Error(STATUS_WAIT_CLOSED);
     return this.admission.run(async () => {
       const outcome = await this.waitAdmitted(target, cursor, sessionKey, timeoutMs, signal);
       if (target.kind !== "scoped-project" && target.kind !== "scoped-run") return outcome;
       // idle() re-admits after sampling/timeout. Authority may have changed
       // while that admission was queued: never deliver the retained result.
-      if (this.closed) throw new Error("STATUS_CLOSED");
+      if (this.waitPool.closed) throw new Error(STATUS_WAIT_CLOSED);
       if (signal?.aborted) throw new Error("STATUS_WAIT_CANCELLED");
       const current = target.read();
       return { ...outcome, changed: current.cursor !== cursor,
@@ -208,14 +212,16 @@ export class StatusService {
   }
 
   private waitAdmitted(target: Target, cursor: string, sessionKey: string, timeoutMs: number, signal?: AbortSignal): Promise<{ changed: boolean; result?: AnyEnvelope; epoch: string; cursor: string; retryAfterMs: number; errorCode?: "status_wait_busy" }> {
-    if (signal?.aborted) throw new Error("STATUS_WAIT_CANCELLED");
+    if (signal?.aborted) throw new Error(STATUS_WAIT_CANCELLED);
     const current = this.read(target, sessionKey);
     if (current.cursor !== cursor) return Promise.resolve({ changed: true, result: current, epoch: this.epoch, cursor: current.cursor, retryAfterMs: current.retryAfterMs ?? 0 });
-    if (this.waiterCount() >= MAX_WAITERS || (this.sessionCounts.get(sessionKey) ?? 0) >= MAX_SESSION_WAITERS) {
-      return Promise.resolve({ changed: false, epoch: this.epoch, cursor: current.cursor, retryAfterMs: 2_000, errorCode: "status_wait_busy" as const });
-    }
     const key = `${target.kind}:${target.id}`;
-    if (!this.targets.has(key) && this.targets.size >= MAX_TARGETS) {
+    // The slot is reserved before the waiter exists; nothing can revoke it in
+    // between, because the executor below runs synchronously.
+    let revoke: (message: string) => void = () => {};
+    const slot = this.sampler.reserve(key, sessionKey, message => revoke(message));
+    if (slot === "closed") throw new Error(STATUS_WAIT_CLOSED);
+    if (slot === "busy") {
       return Promise.resolve({ changed: false, epoch: this.epoch, cursor: current.cursor, retryAfterMs: 2_000, errorCode: "status_wait_busy" as const });
     }
     const boundedTimeout = Math.max(1, Math.min(MAX_WAIT_MS, timeoutMs));
@@ -232,21 +238,19 @@ export class StatusService {
               epoch: this.epoch, cursor: latest.cursor, retryAfterMs: latest.retryAfterMs ?? 2_000 });
           }, error => reject(error instanceof Error ? error : new Error(String(error))));
         }, boundedTimeout),
-        signal,
+        signal, slot,
       };
       waiter.timer.unref();
+      revoke = (message) => { this.remove(key, waiter); reject(new Error(message)); };
       waiter.abort = () => {
-        if (signal?.aborted && !this.targets.get(key)?.waiters.has(waiter)) clearTimeout(waiter.timer);
         this.remove(key, waiter);
-        reject(new Error("STATUS_WAIT_CANCELLED"));
+        reject(new Error(STATUS_WAIT_CANCELLED));
       };
       if (signal?.aborted) return waiter.abort();
       signal?.addEventListener("abort", waiter.abort, { once: true });
       const group = this.targets.get(key) ?? { target, waiters: new Set<Waiter>() };
       group.waiters.add(waiter);
       this.targets.set(key, group);
-      this.sessionCounts.set(sessionKey, (this.sessionCounts.get(sessionKey) ?? 0) + 1);
-      this.ensureTimer();
       try {
         const rechecked = this.read(target, sessionKey);
         if (rechecked.cursor !== cursor) { this.remove(key, waiter); waiter.resolve(rechecked); }
@@ -258,29 +262,27 @@ export class StatusService {
     return this.admission.idle(() => waiting);
   }
 
+  /**
+   * Counts only. `waiters` and `targets` cover the whole shared pool, project
+   * waits included; `waiterTimers` counts the timeout timers this service
+   * owns, one per legacy waiter. A project wait owns no timer here.
+   */
   diagnostics(sessionKey?: string) {
     if (sessionKey !== undefined) {
-      const waiters = this.sessionCounts.get(sessionKey) ?? 0;
-      return { waiters, waiterTimers: waiters };
+      return { waiters: this.waitPool.diagnostics(sessionKey).waiters, waiterTimers: this.waiterCount(sessionKey) };
     }
-    const waiters = this.waiterCount();
-    return { waiters, waiterTimers: waiters, targets: this.targets.size, samplerTimers: this.timer ? 1 : 0 };
+    const pool = this.waitPool.diagnostics();
+    return { waiters: pool.waiters, waiterTimers: this.waiterCount(), targets: pool.targets, samplerTimers: pool.samplerTimers };
   }
 
+  /** Closes the shared pool: every legacy and project waiter is released at once. */
   close(): void {
-    this.closed = true;
-    for (const [key, group] of this.targets) for (const waiter of group.waiters) {
-      this.remove(key, waiter);
-      waiter.reject(new Error("STATUS_CLOSED"));
-    }
+    this.waitPool.close();
   }
 
+  /** Cancels every legacy and project wait of the session in the shared pool. */
   cancelSession(sessionKey: string): void {
-    for (const [key, group] of this.targets) for (const waiter of group.waiters) {
-      if (waiter.sessionKey !== sessionKey) continue;
-      this.remove(key, waiter);
-      waiter.reject(new Error("STATUS_WAIT_CANCELLED"));
-    }
+    this.waitPool.cancelSession(sessionKey);
   }
 
   private observeProject(projectId: string): ProjectObservation {
@@ -332,11 +334,13 @@ export class StatusService {
   }
 
   private projectRetry(phase: RuntimeStatusSummary["phase"]): number { return ["starting", "stopping"].includes(phase) ? 1_000 : 5_000; }
-  private waiterCount(): number { let count = 0; for (const group of this.targets.values()) count += group.waiters.size; return count; }
-  private ensureTimer(): void {
-    if (this.timer) return;
-    this.timer = setInterval(() => this.sample(), SAMPLE_MS);
-    this.timer.unref();
+  private waiterCount(sessionKey?: string): number {
+    let count = 0;
+    for (const group of this.targets.values()) {
+      if (sessionKey === undefined) count += group.waiters.size;
+      else for (const waiter of group.waiters) if (waiter.sessionKey === sessionKey) count += 1;
+    }
+    return count;
   }
   private sample(): void {
     if (this.sampling) return;
@@ -376,15 +380,17 @@ export class StatusService {
       }
     }
   }
+  /**
+   * Idempotent: also cleans up a waiter aborted before it joined its group.
+   * The pool stops the shared timer once no legacy slot remains.
+   */
   private remove(key: string, waiter: Waiter): void {
-    const group = this.targets.get(key);
-    if (!group?.waiters.delete(waiter)) return;
     clearTimeout(waiter.timer);
     if (waiter.abort) waiter.signal?.removeEventListener("abort", waiter.abort);
-    const count = (this.sessionCounts.get(waiter.sessionKey) ?? 1) - 1;
-    if (count > 0) this.sessionCounts.set(waiter.sessionKey, count); else this.sessionCounts.delete(waiter.sessionKey);
+    waiter.slot.release();
+    const group = this.targets.get(key);
+    if (!group?.waiters.delete(waiter)) return;
     if (group.waiters.size === 0) this.targets.delete(key);
-    if (this.targets.size === 0 && this.timer) { clearInterval(this.timer); this.timer = null; }
   }
 
 }

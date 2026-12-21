@@ -38,6 +38,28 @@ if (KNOWLEDGE_OPERATIONS_TOOLS.length !== 32 || new Set(KNOWLEDGE_OPERATIONS_TOO
   || KNOWLEDGE_OPERATIONS_TOOLS.filter(name => name.includes("attachment")).join(",") !== KNOWLEDGE_ATTACHMENT_TOOLS.join(",")) {
   throw new Error("The expected Knowledge tool list is malformed.");
 }
+/**
+ * D3-3c, written out by hand from the authorization contract (Waits): the advertised input of project_wait, a strict
+ * object without a reserved key, default, `$schema` or `$defs`; the controller epoch (a version-4 UUID) and an issued
+ * cursor (a SHA-256 digest as unpadded base64url); the pacing advice after a change and after an unchanged answer.
+ */
+const PROJECT_WAIT_INPUT_SCHEMA = Object.freeze({
+  type: "object",
+  properties: {
+    projectId: { type: "string", pattern: "^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$" },
+    cursor: { type: "string", minLength: 1, maxLength: 128, pattern: String.raw`^(?:[^\u0000-\u001f\u007f-\u009f\uD800-\uDFFF]|[\uD800-\uDBFF][\uDC00-\uDFFF])+$` },
+    timeoutMs: { type: "integer", minimum: 1, maximum: 20000 },
+  },
+  required: ["projectId", "cursor"],
+  additionalProperties: false,
+});
+const WAIT_EPOCH = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const WAIT_CURSOR = /^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/;
+const WAIT_RETRY_CHANGED_MS = 1_000;
+const WAIT_RETRY_UNCHANGED_MS = 2_000;
+/** JSON with every object's keys sorted, for order-insensitive equality of DTOs and schemas. */
+const canonicalJson = value => JSON.stringify(value, (_key, item) => item && typeof item === "object" && !Array.isArray(item)
+  ? Object.fromEntries(Object.keys(item).sort().map(name => [name, item[name]])) : item);
 const startedAt = Date.now();
 const steps = [];
 let root;
@@ -576,10 +598,11 @@ async function main() {
       // tools (D3-1b), the two token tools (D3-1c) and the enrollment and recovery tools (D3-1d), which answer
       // accounts_not_enabled outside better-auth mode, the 26 Knowledge content tools beside knowledge_create_thread
       // (D3-2b), knowledge_approve_memory among them for full authority only, and the five Knowledge attachment tools
-      // (D3-2c), and the six project and registration mutations (D3-3b), which every caller lists: 55 in all.
+      // (D3-2c), the six project and registration mutations (D3-3b) and project_wait right after project_status
+      // (D3-3c), which every caller lists: 56 in all.
       check((await operations.listTools()).tools.map(tool => tool.name).join(",") === ["account_create", "account_disable", "account_enroll", "account_get", "account_list",
         "account_recover", "account_token_issue", "account_token_revoke", "admin_role_grant", "admin_role_revoke", ...KNOWLEDGE_OPERATIONS_TOOLS,
-        "project_archive", "project_create", "project_list", "project_restore", "project_status", "project_worktrees",
+        "project_archive", "project_create", "project_list", "project_restore", "project_status", "project_wait", "project_worktrees",
         "registration_attach", "registration_detach", "registration_move", "role_grant", "role_list", "role_revoke", "session_describe"].join(","), "Installed operations descriptors differ.");
       const notEnabled = effect => JSON.stringify({ error: { category: "unavailable", status: 503, reason: "accounts_not_enabled", retry: "none", effect } });
       const accounts = await operations.callTool({ name: "account_list", arguments: {} });
@@ -671,6 +694,116 @@ async function main() {
       }
     } finally { await operations.close(); }
   });
+  // D3-3c: project_wait on /mcp/operations, addressed by the fixture's project ID. A never-issued cursor answers at
+  // once with a fresh cursor and the first compact project.status page; within the same coordination session that
+  // cursor then times out with no change, carrying itself back and no status. A cursor is bound to its session, so
+  // another session's use of it answers a change at once. A refused wait releases no cursor, epoch or status. The
+  // fixture's one registration is stopped and unclaimed here, so nothing changes during these short waits. No cursor
+  // or epoch reaches a message or the report.
+  const mcpWaitCursor = await step("operations-installed-mcp-project_wait", async () => {
+    const { McpError } = await import(pathToFileURL(join(packageRoot, "node_modules", "@modelcontextprotocol", "sdk", "dist", "esm", "types.js")));
+    const sessions = [];
+    const connect = async name => {
+      const session = new Client({ name, version: "1" });
+      sessions.push(session);
+      await session.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${mcpPort}/mcp/operations`), { requestInit: { headers: { Authorization: `Bearer ${token}` } } }));
+      return session;
+    };
+    const waitOn = async (session, args) => {
+      const began = Date.now();
+      const outcome = await session.callTool({ name: "project_wait", arguments: args }).then(value => ({ value }), error => ({ error }));
+      return { ...outcome, elapsedMs: Date.now() - began };
+    };
+    const answerOf = (outcome, label) => {
+      check("value" in outcome && !outcome.value.isError, `${label}: project_wait did not answer.`);
+      const { structuredContent: answer, content } = outcome.value;
+      check(Array.isArray(content) && content.length === 1 && content[0].type === "text" && canonicalJson(JSON.parse(content[0].text)) === canonicalJson(answer),
+        `${label}: the project_wait text differs from its structured answer.`);
+      check(answer?.projectId === parent.id && WAIT_EPOCH.test(answer.epoch) && WAIT_CURSOR.test(answer.cursor),
+        `${label}: the project_wait answer does not name the fixture project, a controller epoch and an issued cursor.`);
+      return answer;
+    };
+    const changedOf = (outcome, sent, page, label) => {
+      const answer = answerOf(outcome, label);
+      check(JSON.stringify(Object.keys(answer).sort()) === JSON.stringify(["changed", "cursor", "epoch", "projectId", "retryAfterMs", "status"])
+        && answer.changed === true && answer.retryAfterMs === WAIT_RETRY_CHANGED_MS && answer.cursor !== sent,
+      `${label}: project_wait did not answer a change with a fresh cursor.`);
+      check(canonicalJson(answer.status) === canonicalJson(page), `${label}: the change does not carry the first compact project.status page.`);
+      check(outcome.elapsedMs < 4_000, `${label}: the change was not answered at once.`);
+      return answer;
+    };
+    const refusedAs = (outcome, category, reason, label) => {
+      check(!("value" in outcome), `${label}: project_wait resolved instead of rejecting.`);
+      const { error } = outcome;
+      check(error instanceof McpError && error.code === -32000 && error.data?.category === category && error.data.reason === reason,
+        `${label}: project_wait was not refused as ${category}/${reason}.`);
+      check(!["cursor", "epoch", "changed", "registrations", "projectId"].some(key => key in error.data), `${label}: the project_wait refusal released wait fields.`);
+    };
+    try {
+      const first = await connect("portable-operations-wait");
+      const listed = (await first.listTools()).tools.filter(tool => tool.name === "project_wait");
+      check(listed.length === 1 && canonicalJson(listed[0].inputSchema) === canonicalJson(PROJECT_WAIT_INPUT_SCHEMA), "Installed project_wait does not advertise the contract's strict input.");
+      const read = await first.callTool({ name: "project_status", arguments: { projectId: parent.id, compact: true } });
+      const page = read.structuredContent;
+      check(!read.isError && page?.projectId === parent.id && page.compact === true && page.registrations.length === 1
+        && page.registrations[0].registrationId === project.id && page.registrations[0].phase === "stopped" && page.registrationsTruncated === false,
+      "The fixture project's first compact project.status page differs.");
+      const seeded = changedOf(await waitOn(first, { projectId: parent.id, cursor: "unobserved", timeoutMs: 5_000 }), "unobserved", page, "Never-issued cursor");
+      const timedOut = await waitOn(first, { projectId: parent.id, cursor: seeded.cursor, timeoutMs: 250 });
+      const unchanged = answerOf(timedOut, "Same-session cursor");
+      check(JSON.stringify(Object.keys(unchanged).sort()) === JSON.stringify(["changed", "cursor", "epoch", "projectId", "retryAfterMs"])
+        && unchanged.changed === false && unchanged.retryAfterMs === WAIT_RETRY_UNCHANGED_MS && unchanged.cursor === seeded.cursor && unchanged.epoch === seeded.epoch,
+      "The same session's cursor did not time out unchanged, with that cursor and no status.");
+      check(timedOut.elapsedMs >= 200, "The same session's wait answered before its timeout.");
+      const other = changedOf(await waitOn(await connect("portable-operations-wait-other"), { projectId: parent.id, cursor: seeded.cursor, timeoutMs: 5_000 }),
+        seeded.cursor, page, "Another session's cursor");
+      check(other.epoch === seeded.epoch, "Another session observed a different controller epoch.");
+      // The registration ID is not a project ID; a missing project is refused alike, and an input outside the contract
+      // before any wait. None of them waits for its timeout.
+      for (const [args, category, reason, label] of [
+        [{ projectId: project.id, cursor: seeded.cursor, timeoutMs: 5_000 }, "not_found", "resource_not_found", "Registration ID"],
+        [{ projectId: "missing-project", cursor: "unobserved", timeoutMs: 5_000 }, "not_found", "resource_not_found", "Missing project"],
+        [{ projectId: parent.id, cursor: seeded.cursor, timeoutMs: 20_001 }, "invalid_request", "invalid_project_wait", "Timeout over 20 s"],
+        [{ projectId: parent.id, cursor: "", timeoutMs: 250 }, "invalid_request", "invalid_project_wait", "Empty cursor"],
+      ]) {
+        const outcome = await waitOn(first, args);
+        refusedAs(outcome, category, reason, label);
+        check(outcome.elapsedMs < 4_000, `${label}: the refusal waited.`);
+      }
+      return seeded.cursor;
+    } finally { for (const session of sessions) { try { await session.close(); } catch {} } }
+  });
+  // D3-3c: `projects wait` through the running controller's private socket. Without a saved operator session the
+  // cursor is bound to the operator, so the MCP session's cursor is a change here and the CLI's own cursor times out.
+  await step("projects-wait-cli-online", async () => {
+    const waitCli = async (cursor, timeoutMs) => {
+      const began = Date.now();
+      const answer = JSON.parse((await run(cliCommand, ["projects", "wait", parent.id, "--cursor", cursor, "--timeout-ms", String(timeoutMs), ...common], { cwd: root, env: runtimeEnv })).stdout);
+      return { answer, elapsedMs: Date.now() - began };
+    };
+    const changes = [];
+    for (const sent of ["unobserved", mcpWaitCursor]) {
+      const { answer, elapsedMs } = await waitCli(sent, 5_000);
+      check(answer.projectId === parent.id && answer.changed === true && answer.retryAfterMs === WAIT_RETRY_CHANGED_MS && WAIT_EPOCH.test(answer.epoch)
+        && WAIT_CURSOR.test(answer.cursor) && answer.cursor !== sent && answer.cursor !== mcpWaitCursor && answer.status?.projectId === parent.id && answer.status.compact === true
+        && answer.status.registrations.length === 1 && answer.status.registrations[0].registrationId === project.id && answer.status.registrationsTruncated === false
+        && elapsedMs < STEP_TIMEOUT / 2, "Installed projects wait did not answer a change with the operator's own cursor and the first compact page.");
+      changes.push(answer);
+    }
+    // Both changes describe the same unchanged project to the same operator: one cursor, one epoch.
+    const [seeded] = changes;
+    check(changes[1].cursor === seeded.cursor && changes[1].epoch === seeded.epoch, "Installed projects wait issued the operator two cursors for one state.");
+    const { answer: unchanged, elapsedMs } = await waitCli(seeded.cursor, 250);
+    check(canonicalJson(unchanged) === canonicalJson({ projectId: parent.id, epoch: seeded.epoch, cursor: seeded.cursor, retryAfterMs: WAIT_RETRY_UNCHANGED_MS, changed: false })
+      && elapsedMs >= 200, "Installed projects wait did not time out unchanged with the operator's cursor.");
+    // An input outside the contract is refused before any lock or socket.
+    let refused;
+    try { await exec(cliCommand, ["projects", "wait", parent.id, "--cursor", "unobserved", "--timeout-ms", "20001", ...common], { cwd: root, env: runtimeEnv, encoding: "utf8", timeout: STEP_TIMEOUT, maxBuffer: 16 * 1024 }); }
+    catch (error) { refused = error; }
+    check(refused?.code === 1 && refused.stdout === "", "Installed projects wait accepted a timeout over 20 s.");
+    const error = JSON.parse(refused.stderr.trim().split("\n").at(-1)).error;
+    check(error?.category === "invalid_request" && error.reason === "invalid_project_wait", "Installed projects wait did not refuse a timeout over 20 s as invalid_project_wait.");
+  });
   // D3-1e: the legacy /mcp session no longer serves identity or project reads, as tools or as resources. Capacity and
   // the test queue keep their resources there until their own families.
   await step("legacy-mcp-project-reads-removed", async () => {
@@ -693,6 +826,25 @@ async function main() {
       const outcome = await client.readResource({ uri }).then(value => ({ value }), error => ({ error }));
       check(!("value" in outcome) && outcome.error instanceof McpError && outcome.error.code === -32602 && outcome.error.message === `MCP error -32602: MCP error -32602: Resource ${uri} not found`,
         `Removed legacy MCP resource ${uri} is not unknown.`);
+    }
+  });
+  // D3-3c: the legacy wait keeps only its run target, a strict object; project_wait is not on /mcp. A project target is
+  // refused in input validation, alone or beside a run ID, with either the registration or the project ID: never a
+  // dispatch, so nothing waits.
+  await step("legacy-mcp-wait-run-only", async () => {
+    const tools = (await client.listTools()).tools;
+    check(!tools.some(tool => tool.name === "project_wait"), "The legacy MCP lists project_wait.");
+    const legacyWait = check(tools.find(tool => tool.name === "wait_for_status_change"), "The legacy MCP no longer lists its run wait.");
+    check(JSON.stringify(Object.keys(legacyWait.inputSchema.properties ?? {}).sort()) === JSON.stringify(["cursor", "runId", "timeoutMs"])
+      && JSON.stringify([...(legacyWait.inputSchema.required ?? [])].sort()) === JSON.stringify(["cursor", "runId"]) && legacyWait.inputSchema.additionalProperties === false,
+    "The legacy wait does not take exactly a run target.");
+    for (const args of [{ projectId: project.id, cursor: "unobserved", timeoutMs: 20_000 }, { projectId: parent.id, cursor: "unobserved", timeoutMs: 20_000 },
+      { projectId: project.id, runId: randomUUID(), cursor: "unobserved", timeoutMs: 20_000 }]) {
+      const began = Date.now();
+      const refused = await client.callTool({ name: "wait_for_status_change", arguments: args });
+      check(refused.isError === true && refused.content.length === 1
+        && /^MCP error -32602: Input validation error: Invalid arguments for tool wait_for_status_change: /.test(refused.content[0].text) && Date.now() - began < 4_000,
+      "The legacy wait accepted a project target.");
     }
   });
   const call = async (name, args = {}) => {
@@ -778,6 +930,17 @@ async function main() {
     try { await exec(cliCommand, ["backup", "monitor", "--enabled", ...common], { cwd: root, env: runtimeEnv, encoding: "utf8", timeout: STEP_TIMEOUT, maxBuffer: 16 * 1024 }); }
     catch (error) { check(error.code === 3, "Stopped monitor returned the wrong exit code."); stopped = JSON.parse(error.stdout); }
     check(stopped?.severity === "unknown" && stopped.controller === "unavailable" && stopped.alerts[0] === "controller_unavailable", "Monitor certified an absent controller.");
+  });
+  // D3-3c: `projects wait` has no offline path. With no controller it takes the lock, releases it at once and is
+  // refused as controller_unavailable; the lock check below shows that it released the lock.
+  await step("projects-wait-offline-refused", async () => {
+    let refused;
+    try { await exec(cliCommand, ["projects", "wait", parent.id, "--cursor", "unobserved", "--timeout-ms", "1", ...common], { cwd: root, env: runtimeEnv, encoding: "utf8", timeout: STEP_TIMEOUT, maxBuffer: 16 * 1024 }); }
+    catch (error) { refused = error; }
+    check(refused?.code === 1 && refused.stdout === "", "Installed offline projects wait did not fail with exit 1 and no output.");
+    const error = JSON.parse(refused.stderr.trim().split("\n").at(-1)).error;
+    check(error?.category === "unavailable" && error.status === 503 && error.reason === "controller_unavailable" && error.effect === null,
+      "Installed offline projects wait was not refused as controller_unavailable.");
   });
   check(!existsSync(join(state, "service-access.json")), "Service access record survived graceful shutdown.");
   check(!existsSync(join(state, "controller.lock")), "Controller lock survived graceful shutdown.");

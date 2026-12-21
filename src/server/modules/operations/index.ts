@@ -52,6 +52,10 @@ export {
   type ProjectCatalogReader, type ProjectReadPorts, type RegistrationPlacementReader, type RepositoryDiscovery, type WorktreeDiscoveryPort, type WorktreeFact,
 } from "./project-reads";
 export {
+  createProjectWait, PROJECT_WAIT_MAX_WAITERS,
+  type ProjectWaitOperation, type ProjectWaitPool, type ProjectWaitPorts, type ProjectWaitTick,
+} from "./project-wait";
+export {
   createProjectMutations,
   type ProjectMutationOperation, type ProjectMutationOperations, type ProjectMutationPorts, type ProjectMutationScope,
 } from "./project-mutations";

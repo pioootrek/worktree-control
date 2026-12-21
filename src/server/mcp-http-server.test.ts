@@ -203,7 +203,7 @@ describe("MCP loopback server", () => {
     const dashboard = vi.fn(async (): Promise<DashboardResponse> => ({ projects: [snapshot], capacity, testQueue }));
     const projectSummaries = vi.fn(() => [{ project: snapshot.project, runtime: snapshot.runtime, reservation: snapshot.reservation }]);
     const projectSnapshot = vi.fn(async () => snapshot);
-    const waitForStatusChange = vi.fn(() => ({ changed: false, epoch: "epoch", cursor: "project-cursor", retryAfterMs: 5000 }));
+    const waitForStatusChange = vi.fn(() => ({ changed: false, epoch: "epoch", cursor: "run-cursor", retryAfterMs: 1000 }));
     const claimProject = vi.fn(async () => ({
       reservation,
       leaseToken: "never-return-this-lease-secret",
@@ -366,10 +366,22 @@ describe("MCP loopback server", () => {
     const capacityResource = await client.readResource({ uri: "worktree-switcher://capacity" });
     expect(JSON.parse((capacityResource.contents[0] as { text: string }).text)).toMatchObject({ enabled: true, limit: 2, used: 1, available: 1 });
     expect(projectSummaries).not.toHaveBeenCalled();
-    // The deferred project status wait remains, bound to this session's owner.
-    const waited = await client.callTool({ name: "wait_for_status_change", arguments: { projectId, cursor: "project-cursor", timeoutMs: 10 } });
-    expect(JSON.stringify(waited)).toContain("project-cursor");
-    expect(waitForStatusChange).toHaveBeenCalledWith({ projectId, runId: undefined, cursor: "project-cursor", timeoutMs: 10 }, expect.stringMatching(/^agent:mcp:/), expect.anything());
+    // D3-3c: the legacy wait keeps only its run target, bound to this session's owner; project.wait replaces the project one.
+    const waitTool = (await client.listTools()).tools.find(tool => tool.name === "wait_for_status_change")!;
+    expect(waitTool.inputSchema).toMatchObject({ required: ["runId", "cursor"], additionalProperties: false });
+    expect(Object.keys(waitTool.inputSchema.properties ?? {}).sort()).toEqual(["cursor", "runId", "timeoutMs"]);
+    const waited = await client.callTool({ name: "wait_for_status_change", arguments: { runId: queuedRun.id, cursor: "run-cursor", timeoutMs: 10 } });
+    expect(waited.isError).toBeFalsy();
+    expect(JSON.stringify(waited)).toContain("run-cursor");
+    expect(waitForStatusChange).toHaveBeenCalledWith({ runId: queuedRun.id, cursor: "run-cursor", timeoutMs: 10 }, expect.stringMatching(/^agent:mcp:/), expect.anything());
+    const waitsBefore = waitForStatusChange.mock.calls.length;
+    // The retired project target fails input validation, alone or beside a run: never a dispatch.
+    for (const args of [{ projectId, cursor: "project-cursor", timeoutMs: 10 }, { projectId, runId: queuedRun.id, cursor: "run-cursor", timeoutMs: 10 }]) {
+      const refused = await client.callTool({ name: "wait_for_status_change", arguments: args });
+      expect(refused).toMatchObject({ isError: true, content: [{ type: "text", text: expect.stringContaining("Input validation error") }] });
+    }
+    expect(waitForStatusChange).toHaveBeenCalledTimes(waitsBefore);
+    expect(compactProjectStatus).not.toHaveBeenCalled();
 
     const testPresetsResult = await client.callTool({ name: "list_test_presets", arguments: { projectId } });
     expect(JSON.stringify(testPresetsResult)).toContain("node:test");

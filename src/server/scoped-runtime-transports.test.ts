@@ -25,6 +25,7 @@ import { AuthenticationService } from "./modules/authentication";
 import { IdentityService } from "./modules/identity";
 import { legacyAgentTokens } from "./legacy-agent-token-fixture";
 import { ManualMcpClock } from "./modules/mcp-sessions/manual-clock";
+import { RuntimeAccessDenied, ScopedRuntimeError } from "./modules/runtime";
 import type { EnqueueTestInput, VerificationJobs } from "./modules/verification";
 import { resolveAppPaths } from "./paths";
 import type { ProcessManager } from "./process-manager";
@@ -39,6 +40,8 @@ const SENTINEL = "PRIVATE-ENV-LOG-ERROR-DETAIL";
 /** The identity and project reads that left every legacy /mcp mode with the project family (D3-1e), with no alias. */
 const RETIRED_TOOLS = ["get_identity", "list_projects", "get_project_status", "get_project_status_compact", "list_worktrees"] as const;
 const METHOD_NOT_FOUND = -32601;
+/** The strict run-only schema of `wait_for_status_change` (D3-3c): a project target never reaches a service. */
+const WAIT_VALIDATION = /^MCP error -32602: Input validation error: Invalid arguments for tool wait_for_status_change: /;
 const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => {
   try { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); }
@@ -133,10 +136,14 @@ async function fixture(clock?: ManualMcpClock, verificationOnly = false, realTes
   }
   const base = `http://127.0.0.1:${(web.server.address() as AddressInfo).port}`;
   const endpoint = new URL(`http://127.0.0.1:${(mcp.server.address() as AddressInfo).port}/mcp`);
+  /** Each client's bearer and transport, whose MCP session ID names the session owner `agent:mcp:<id>`. */
+  const sessions = new Map<Client, { token: string; transport: StreamableHTTPClientTransport }>();
   const connect = async (token: string) => {
     const client = new Client({ name: "scoped-fixture", version: "1" });
     cleanups.push(() => client.close());
-    await client.connect(new StreamableHTTPClientTransport(endpoint, { requestInit: { headers: { Authorization: `Bearer ${token}` } } }));
+    const transport = new StreamableHTTPClientTransport(endpoint, { requestInit: { headers: { Authorization: `Bearer ${token}` } } });
+    await client.connect(transport);
+    sessions.set(client, { token, transport });
     return client;
   };
   const clients: Client[] = eagerClients ? [await connect(issued[0].token), await connect(issued[1].token)] : [];
@@ -144,15 +151,54 @@ async function fixture(clock?: ManualMcpClock, verificationOnly = false, realTes
   const admin = (body: unknown, token: string | null = installationToken) => fetch(`${base}/api/identity/admin`, {
     method: "POST", headers: { "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}) }, body: JSON.stringify(body),
   });
+  const expectSecretFree = (output: string) => {
+    for (const secret of [SENTINEL, "PRIVATE_API_KEY", "PRIVATE_STAGE_KEY", "agent:mcp:", ...issued.map(entry => entry.token)]) expect(output).not.toContain(secret);
+  };
   const call = async (client: Client, name: string, input: Record<string, unknown> = {}) => {
     const result = await client.callTool({ name, arguments: input });
     const output = (result.content as Array<{ text: string }>)[0].text;
-    for (const secret of [SENTINEL, "PRIVATE_API_KEY", "PRIVATE_STAGE_KEY", "agent:mcp:", ...issued.map(entry => entry.token)]) expect(output).not.toContain(secret);
+    expectSecretFree(output);
     return { error: result.isError === true, output, value: result.isError ? undefined : JSON.parse(output) };
   };
-  // A cursor no envelope carries: the wait answers at once with the current authorized compact status
-  // (value.result.status), or with the same refusal for a foreign and a missing project.
-  const status = (client: Client, projectId: string) => call(client, "wait_for_status_change", { projectId, cursor: "unobserved", timeoutMs: 1 });
+  // The project target left wait_for_status_change for project.wait on /mcp/operations (D3-3c), and no
+  // /mcp tool reads a project's status any more. `status` reads the same scoped view through the service
+  // read the wait used to deliver, ControlService.scopedProjectStatus (kept until D3-4), for this client's
+  // credential, authenticated as the /mcp bearer check does, and its own MCP session owner: current
+  // delegation, credential ceiling, expiry and sponsor decide it, and claim "own" means this very session.
+  // A refusal has the fixed `code: message` form of the scoped tools, the same for a foreign and a missing
+  // project. An inactive credential throws in authentication: `runWait` proves the transport's 401.
+  const status = async (client: Client, projectId: string) => {
+    const { token, transport } = sessions.get(client)!;
+    const actor = identity.authenticateBearer(token);
+    try {
+      // As JSON, the form a tool result carried it in.
+      const output = JSON.stringify(service.scopedProjectStatus(actor, { owner: `agent:mcp:${transport.sessionId!}` }, projectId));
+      expectSecretFree(output);
+      return { error: false, output, value: JSON.parse(output) };
+    } catch (error) {
+      if (!(error instanceof RuntimeAccessDenied || error instanceof ScopedRuntimeError)) throw error;
+      return { error: true, output: `${error.code}: ${error.message}`, value: undefined };
+    }
+  };
+  /** The retained run target for a run no credential queued: authenticated sessions get the scoped refusal, inactive bearers a 401. */
+  const runWait = (client: Client) => call(client, "wait_for_status_change", { runId: randomUUID(), cursor: "unobserved", timeoutMs: 1 });
+  /**
+   * The retired project target (D3-3c): input validation refuses it with one answer for own, foreign and
+   * missing projects, which names none of them, before any authorization, waiter or discovery. Returns it.
+   */
+  const expectProjectWaitRetired = async (client: Client, projectIds: string[]) => {
+    const outputs = new Set<string>();
+    for (const projectId of projectIds) for (const timeoutMs of [1, 3000]) {
+      const result = await call(client, "wait_for_status_change", { projectId, cursor: "unobserved", timeoutMs });
+      expect(result.error).toBe(true);
+      expect(result.output).toMatch(WAIT_VALIDATION);
+      for (const id of projectIds) expect(result.output).not.toContain(id);
+      outputs.add(result.output);
+    }
+    expect(outputs.size).toBe(1);
+    expect(service.statusWaitDiagnostics().waiters).toBe(0);
+    return [...outputs][0];
+  };
   /** Each retired read is an unknown tool; without a resource-bearing action the resource methods do not exist. */
   const expectRetiredReadsAbsent = async (client: Client, projectIds: string[]) => {
     const names = (await client.listTools()).tools.map(tool => tool.name);
@@ -178,7 +224,7 @@ async function fixture(clock?: ManualMcpClock, verificationOnly = false, realTes
     try { return db.prepare("SELECT actor, event_type, details_json FROM audit_events WHERE event_type LIKE 'configuration.%' ORDER BY id").all() as Array<{ actor: string; event_type: string; details_json: string }>; }
     finally { db.close(); }
   };
-  return { paths, store, service, identity, authority, agentTokens, installation, installationToken, authentication, projects, agents, issued, clients, processes, runtimes, git, worktrees, presets, enqueue, issue, grant, connect, admin, call, status, expectRetiredReadsAbsent, claim, base, mcp, configurationClient, audits };
+  return { paths, store, service, identity, authority, agentTokens, installation, installationToken, authentication, projects, agents, issued, clients, processes, runtimes, git, worktrees, presets, enqueue, issue, grant, connect, admin, call, status, runWait, expectProjectWaitRetired, expectRetiredReadsAbsent, claim, base, mcp, configurationClient, audits };
 }
 
 describe("scoped runtime HTTP/MCP/CLI boundaries", () => {
@@ -202,17 +248,30 @@ describe("scoped runtime HTTP/MCP/CLI boundaries", () => {
     const runId = run.value.status.runId;
     expect((await f.call(client, "run_test", input)).value.status.runId).toBe(runId);
     expect((await f.call(client, "run_test", { ...input, worktreePath: "/foreign" })).error).toBe(true);
+    // The run target of the wait stays (D3-3c) and refuses other credentials as the run read does.
     const denied: string[] = [];
     for (const other of [foreign, replacement]) for (const id of [runId, randomUUID()]) {
-      const result = await f.call(other, "get_test_run", { runId: id });
-      expect(result.error).toBe(true); denied.push(result.output);
+      for (const [name, args] of [["get_test_run", { runId: id }], ["wait_for_status_change", { runId: id, cursor: run.value.cursor, timeoutMs: 10 }]] as const) {
+        const result = await f.call(other, name, args);
+        expect(result.error).toBe(true); denied.push(result.output);
+      }
     }
     expect(new Set(denied).size).toBe(1);
+    expect(denied[0]).toMatch(/^project_access_denied:/);
+    // The project target left the wait for project.wait (D3-3c): beside the own run it fails input validation too.
+    const retired = await f.expectProjectWaitRetired(client, [projectId, f.projects[1].id, randomUUID()]);
+    for (const target of [projectId, f.projects[1].id]) {
+      const combined = await f.call(client, "wait_for_status_change", { projectId: target, runId, cursor: run.value.cursor, timeoutMs: 3000 });
+      expect(combined.output).toMatch(WAIT_VALIDATION);
+      expect(combined.output).not.toContain(runId);
+    }
+    expect(retired).not.toMatch(/project_access_denied/);
     const reconnect = await f.connect(first.token);
     expect((await f.call(reconnect, "get_test_run_status", { runId })).error).toBe(false);
     expect((await f.call(reconnect, "cancel_test_run", { runId })).error).toBe(true);
-    for (const result of [run, await f.call(client, "get_test_run", { runId }),
-      await f.call(client, "wait_for_status_change", { runId, cursor: run.value.cursor, timeoutMs: 10 }),
+    const ownWait = await f.call(client, "wait_for_status_change", { runId, cursor: run.value.cursor, timeoutMs: 10 });
+    expect(ownWait.error).toBe(false);
+    for (const result of [run, await f.call(client, "get_test_run", { runId }), ownWait,
       await f.call(client, "cancel_test_run", { runId })]) {
       expect(result.output).not.toMatch(/queuePosition|variableNames|environment|logs|executable|args|credentialId|principalId|capacity|profile/);
     }
@@ -233,6 +292,7 @@ describe("scoped runtime HTTP/MCP/CLI boundaries", () => {
     expect((await f.call(client, "get_test_run_status", { runId })).error).toBe(false);
     f.agentTokens.revoke(first.credential.id);
     await expect(f.call(client, "run_test", input)).rejects.toThrow();
+    await expect(f.call(client, "wait_for_status_change", { runId, cursor: run.value.cursor, timeoutMs: 10 })).rejects.toMatchObject({ code: 401 });
     expect(f.store.listTestRuns()).toHaveLength(1);
     expect(f.processes.start).not.toHaveBeenCalled(); expect(f.processes.stop).not.toHaveBeenCalled();
   });
@@ -271,16 +331,18 @@ describe("scoped runtime HTTP/MCP/CLI boundaries", () => {
       const client = f.clients[index], project = f.projects[index], foreign = f.projects[1 - index];
       // The effective scope and safe view the retired list, status and identity reads returned: own project only.
       const own = await f.status(client, project.id);
-      expect(own.value).toMatchObject({ changed: true, result: { status: {
+      expect(own.value).toEqual({
         id: project.id, name: project.name, port: project.port, actions: all, phase: "stopped", worktreePath: null, claim: "none",
         selectedWorktreePath: null, startedAt: null, managedServer: true, ownClaim: null,
-      } } });
+      });
       for (const forbidden of [foreign.id, foreign.name, SENTINEL, "PRIVATE_API_KEY", "pnpm", "environment", "logs", "capacity", "tls", f.issued[index].token]) expect(own.output).not.toContain(forbidden);
       f.git.list.mockClear();
       // Foreign and missing projects are indistinguishable, and refused before any discovery.
       const denied = await f.status(client, foreign.id), missing = await f.status(client, randomUUID());
       expect(denied).toEqual(missing);
       expect(denied.output).toMatch(/^project_access_denied:/);
+      // The retired project wait (D3-3c) is no oracle either: one validation refusal for own, foreign and missing.
+      await f.expectProjectWaitRetired(client, [project.id, foreign.id, randomUUID()]);
       const deniedClaim = await f.claim(client, 1 - index, { idempotencyKey: "foreign" });
       const missingClaim = await f.call(client, "claim_project", { projectId: randomUUID(), worktreePath: foreign.repositoryPath, reason: "transport verification", idempotencyKey: "missing", ttlSeconds: 120 });
       expect(deniedClaim).toEqual(missingClaim);
@@ -308,7 +370,7 @@ describe("scoped runtime HTTP/MCP/CLI boundaries", () => {
       expect(retired.status).toBe(404);
       expect(await retired.json()).toEqual({ code: "not_found" });
       // After every refusal the stored scope still authorizes exactly as before.
-      expect((await f.status(client, project.id)).value.result.status.actions).toEqual(all);
+      expect((await f.status(client, project.id)).value.actions).toEqual(all);
     }
     // capacity:read keeps the two aggregate resources: the retired project URIs are unknown resources there, with no template.
     f.grant(0, [...all, "capacity:read"], undefined, 1);
@@ -325,28 +387,42 @@ describe("scoped runtime HTTP/MCP/CLI boundaries", () => {
     expect(f.store.getActiveReservation(f.projects[1].id)).toBeNull();
   });
 
-  it("delivers only authorized compact changes over MCP, then denies revoked waits and fresh reads", async () => {
+  it("refuses the retired project target of the MCP wait in validation, combined targets included, while current authority decides the scoped view and the run target (D3-3c)", async () => {
     const f = await fixture();
-    const client = f.clients[0], projectId = f.projects[0].id;
-    const current = (await f.status(client, projectId)).value;
-    expect(current).toMatchObject({ changed: true, result: { status: { id: projectId, phase: "stopped" } } });
-    const waitInput = { projectId, cursor: current.cursor, timeoutMs: 3000 };
-    const waiting = f.call(client, "wait_for_status_change", waitInput);
-    await vi.waitFor(() => expect(f.service.statusWaitDiagnostics().waiters).toBe(1));
-    f.runtimes.get(projectId)!.phase = "running";
-    const changed = await waiting;
-    expect(changed.value).toMatchObject({ changed: true, result: { status: { id: projectId, phase: "running" } } });
-    expect(changed.output).not.toMatch(/capacity|testQueue|logs|environment/);
-    const denied = f.call(client, "wait_for_status_change", { ...waitInput, cursor: changed.value.cursor });
-    await vi.waitFor(() => expect(f.service.statusWaitDiagnostics().waiters).toBe(1));
-    f.authority.revokeDelegation({ principalId: f.agents[0].id, projectId, expectedRevision: 1 });
-    expect((await denied).output).toMatch(/^project_access_denied:/);
+    const client = f.clients[0], projectId = f.projects[0].id, foreignId = f.projects[1].id;
+    expect((await f.status(client, projectId)).value).toMatchObject({ id: projectId, phase: "stopped", actions: all });
+    // projectId alone, any timeout, for own, foreign and missing projects: one answer, no waiter, no discovery.
+    const retired = await f.expectProjectWaitRetired(client, [projectId, foreignId, randomUUID()]);
+    expect(retired).not.toMatch(/project_access_denied/);
+    // Beside a run target projectId still fails validation, for own and foreign projects alike.
+    const combined = new Set<string>();
+    for (const target of [projectId, foreignId]) {
+      const result = await f.call(client, "wait_for_status_change", { projectId: target, runId: randomUUID(), cursor: "unobserved", timeoutMs: 3000 });
+      expect(result.output).toMatch(WAIT_VALIDATION);
+      combined.add(result.output);
+    }
+    expect(combined.size).toBe(1);
     expect(f.service.statusWaitDiagnostics().waiters).toBe(0);
+    // The run target remains and refuses a run this credential never queued with the scoped refusal.
+    const unknownRun = await f.runWait(client);
+    expect(unknownRun.output).toMatch(/^project_access_denied:/);
+    // A change is visible to the authorized view; project.wait on /mcp/operations now delivers it.
+    f.runtimes.get(projectId)!.phase = "running";
+    const changed = await f.status(client, projectId);
+    expect(changed.value).toMatchObject({ id: projectId, phase: "running" });
+    expect(changed.output).not.toMatch(/capacity|testQueue|logs|environment/);
+    f.authority.revokeDelegation({ principalId: f.agents[0].id, projectId, expectedRevision: 1 });
     // A fresh read after the revocation is refused at once; no resource view exists to discover instead.
     expect((await f.status(client, projectId)).output).toMatch(/^project_access_denied:/);
+    // The revocation changes neither retired answer, and the session still authenticates for the run target.
+    expect(await f.expectProjectWaitRetired(client, [projectId, randomUUID()])).toBe(retired);
+    expect((await f.call(client, "wait_for_status_change", { projectId, runId: randomUUID(), cursor: "unobserved", timeoutMs: 1 })).output).toBe([...combined][0]);
+    expect(await f.runWait(client)).toEqual(unknownRun);
     await f.expectRetiredReadsAbsent(client, [projectId]);
     expect(f.git.list).not.toHaveBeenCalled();
-    expect((await f.call(client, "wait_for_status_change", { ...waitInput, runId: randomUUID() })).error).toBe(true);
+    expect(f.service.statusWaitDiagnostics().waiters).toBe(0);
+    // The other credential keeps its own project.
+    expect((await f.status(f.clients[1], foreignId)).value).toMatchObject({ id: foreignId, actions: all });
   });
 
   it("rechecks authority after asynchronous worktree discovery", async () => {
@@ -424,7 +500,7 @@ describe("scoped runtime HTTP/MCP/CLI boundaries", () => {
     expect(f.store.listRuntimeCredentialScopes(f.issued[0].credential.id)).toEqual(scopes);
     // The stored scope still authorizes: the refusals changed nothing. The first MCP session connects only now.
     const client = await f.connect(f.issued[0].token);
-    expect((await f.status(client, target.projectId)).value.result.status).toMatchObject({ id: target.projectId, actions: all });
+    expect((await f.status(client, target.projectId)).value).toMatchObject({ id: target.projectId, actions: all });
   });
 
   it("refuses every removed identity command, the last action included, before any request or store, and keeps no CLI module for it (D3-3b)", async () => {
@@ -490,7 +566,7 @@ describe("scoped runtime HTTP/MCP/CLI boundaries", () => {
     const otherSession = await f.connect(claimCredential.token);
     for (const client of [f.clients[0], otherSession]) {
       for (const name of ["renew_project_claim", "release_project_claim", "start_project"]) expect((await f.call(client, name, { ...target, ...(name === "start_project" ? { idempotencyKey: "stolen" } : {}) })).error).toBe(true);
-      const status = (await f.status(client, target.projectId)).value.result.status;
+      const status = (await f.status(client, target.projectId)).value;
       expect(status).toMatchObject({ claim: "other", ownClaim: null });
       expect(JSON.stringify(status)).not.toContain(target.reservationId);
     }
@@ -590,17 +666,19 @@ describe("scoped runtime HTTP/MCP/CLI boundaries", () => {
     const f = await fixture(), client = f.clients[0], projectId = f.projects[0].id;
     const held = await f.claim(client);
     const rotated = f.authority.rotate({ credentialId: f.issued[0].credential.id, projects: [{ projectId, actions: ["projects:read", "claims:manage"] }] });
-    await expect(f.status(client, projectId)).rejects.toMatchObject({ code: 401 });
+    await expect(f.runWait(client)).rejects.toMatchObject({ code: 401 });
     const replacement = await f.connect(rotated.token);
-    const status = (await f.status(replacement, projectId)).value.result.status;
+    const status = (await f.status(replacement, projectId)).value;
     expect(status).toMatchObject({ actions: ["projects:read", "claims:manage"], claim: "other", ownClaim: null });
     expect((await f.call(replacement, "renew_project_claim", { projectId, reservationId: held.value.reservationId })).error).toBe(true);
     expect(f.store.getActiveReservation(projectId)?.id).toBe(held.value.reservationId);
     // The removed HTTP revoke-token (D3-1c, row 11.10) left with the whole route (D3-3b): the replacement session keeps working.
     expect((await f.admin({ action: "revoke-token", credentialId: rotated.credential.id })).status).toBe(404);
     expect((await f.status(replacement, projectId)).error).toBe(false);
+    expect((await f.runWait(replacement)).output).toMatch(/^project_access_denied:/);
     f.agentTokens.revoke(rotated.credential.id);
-    await expect(f.status(replacement, projectId)).rejects.toMatchObject({ code: 401 });
+    await expect(f.runWait(replacement)).rejects.toMatchObject({ code: 401 });
+    await expect(f.status(replacement, projectId)).rejects.toThrow();
   });
 
   it("applies credential/delegation expiry and sponsor disablement while sponsorship needs no sponsor session", async () => {
@@ -610,11 +688,11 @@ describe("scoped runtime HTTP/MCP/CLI boundaries", () => {
     const expiring = await f.connect(f.issue(0, all, new Date(Date.now() + 60_000).toISOString()).token);
     f.grant(0, all, new Date(Date.now() + 60_000).toISOString(), 1);
     clock.advance(61_000);
-    await expect(f.status(expiring, f.projects[0].id)).rejects.toMatchObject({ code: 401 });
+    await expect(f.runWait(expiring)).rejects.toMatchObject({ code: 401 });
     expect((await f.status(f.clients[0], f.projects[0].id)).output).toMatch(/^project_access_denied:/);
     // The second delegation has no expiry and the agent credential is durable.
     clock.advance(240_000);
-    expect((await f.status(f.clients[1], f.projects[1].id)).value.result.status).toMatchObject({ id: f.projects[1].id, actions: all });
+    expect((await f.status(f.clients[1], f.projects[1].id)).value).toMatchObject({ id: f.projects[1].id, actions: all });
     // The sponsor is an account, not a session: it holds no credential at all.
     expect(f.store.listPrincipalCredentials(f.authority.sponsor.id)).toEqual([]);
     f.authority.disableSponsor();
@@ -699,7 +777,9 @@ describe("independent scoped configuration transport boundaries", () => {
     }
     const configOnly = await f.connect(f.issue(0, ["config:write"]).token);
     await f.expectRetiredReadsAbsent(configOnly, [projectId]);
-    expect((await f.call(configOnly, "wait_for_status_change", { projectId, cursor: "stale" })).output).toMatch(/^project_access_denied:/);
+    // Without projects:read the scoped view is refused; the retired project wait answers validation alone (D3-3c).
+    expect((await f.status(configOnly, projectId)).output).toMatch(/^project_access_denied:/);
+    await f.expectProjectWaitRetired(configOnly, [projectId, f.projects[1].id]);
     for (const [suffix, body] of [
       ["environment", { environment: { INJECTED: SENTINEL } }],
       ["environment-profiles", { name: "new", environment: {} }],

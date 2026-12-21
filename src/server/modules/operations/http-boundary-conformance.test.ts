@@ -34,6 +34,7 @@ import { DirectoryBrowser } from "@/server/directory-browser";
 import { EventStream } from "@/server/events";
 import type { ControlService } from "@/server/control-service";
 import type { McpCoordinationDiagnostics } from "@/shared/contracts/mcp-diagnostics";
+import { listenerKinds } from "@/shared/contracts/operations";
 import { SqliteStateStore } from "@/server/sqlite-store";
 import { ownedFixtureDatabase } from "@/server/unmanaged-sqlite-fixture";
 import { resolveAppPaths } from "@/server/paths";
@@ -1903,6 +1904,13 @@ describe("MCP listener boundary conformance", () => {
       expect(served.filter(id => id.startsWith("coordination."))).toEqual(coordination);
       expect(OPERATIONS_MCP_TOOLS.map(tool => tool.operation)).toEqual(served.filter(id => !coordination.includes(id)));
       expect(OPERATIONS_MCP_TOOLS.filter(tool => tool.name.startsWith("coordination") || tool.operation.startsWith("coordination."))).toEqual([]);
+      // D3-3c: project.wait is the registry's one stream, served on API, unix and MCP and on neither the worker nor an
+      // offline context. Its tool project_wait follows project_status in the catalogue and is offered to every caller (no M†).
+      const registry = f.built.registry, tools = OPERATIONS_MCP_TOOLS.map(tool => tool.name), wait = OPERATIONS_MCP_TOOLS.find(tool => tool.name === "project_wait");
+      expect(registry.ids().filter(id => registry.get(id)?.kind === "stream")).toEqual(["project.wait"]);
+      expect(listenerKinds.filter(listener => registry.availableOn("project.wait", listener))).toEqual(["api", "mcp", "unix"]);
+      expect(tools.slice(tools.indexOf("project_status"), tools.indexOf("project_status") + 2)).toEqual(["project_status", "project_wait"]);
+      expect(wait?.operation).toBe("project.wait"); expect(wait?.fullAuthorityOnly).toBeUndefined();
       // D3-2b and D3-2c, against the independent fixture: the Knowledge operations served on MCP and their tools.
       checkKnowledgeExpectations();
       expect(served.filter(id => id.startsWith("knowledge."))).toEqual(EXPECTED_KNOWLEDGE_IDS);
@@ -1960,7 +1968,8 @@ describe("MCP listener boundary conformance", () => {
     const sessionId = SESSION_SECRET.exec(handle!)![1];
     // M†: account, provider account, token, role and approval tools for the full-authority installation of open and token mode only.
     // D3-3b: the six project and registration mutations beside the project reads, none M†, for every caller.
-    const projectTools = ["project_archive", "project_create", "project_list", "project_restore", "project_status", "project_worktrees",
+    // D3-3c: project_wait right after project_status, likewise for every caller.
+    const projectTools = ["project_archive", "project_create", "project_list", "project_restore", "project_status", "project_wait", "project_worktrees",
       "registration_attach", "registration_detach", "registration_move"];
     expect((await client.listTools()).tools.map(tool => tool.name)).toEqual(mode === "better-auth"
       ? [...EXPECTED_KNOWLEDGE_AGENT_TOOLS, ...projectTools, "session_describe"]

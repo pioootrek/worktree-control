@@ -51,9 +51,10 @@ const TOKEN_TOOLS = ["account_token_issue", "account_token_revoke"];
 const ADMIN_ROLE_TOOLS = ["admin_role_grant", "admin_role_revoke"], ROLE_TOOLS = ["role_grant", "role_list", "role_revoke"];
 /**
  * D3-2b and D3-2c: every Knowledge tool but the M† knowledge_approve_memory, the five attachment tools included, then the
- * project reads, the six project and registration mutations of D3-3b (none M†) and describe.
+ * project reads, the six project and registration mutations of D3-3b (none M†), the project wait after project_status
+ * (D3-3c, not M†) and describe.
  */
-const PROJECT_TOOLS = ["project_archive", "project_create", "project_list", "project_restore", "project_status", "project_worktrees",
+const PROJECT_TOOLS = ["project_archive", "project_create", "project_list", "project_restore", "project_status", "project_wait", "project_worktrees",
   "registration_attach", "registration_detach", "registration_move"];
 const OTHER_TOOLS = [...EXPECTED_KNOWLEDGE_AGENT_TOOLS, ...PROJECT_TOOLS, "session_describe"];
 /** Every tool a full-authority caller sees, in the registry's order: the Knowledge tools with approval. */
@@ -196,8 +197,8 @@ describe("account operations: routing and the MCP catalogue", () => {
     expect(OPERATIONS_MCP_TOOLS.filter(isFullAuthorityTool).map(tool => tool.operation))
       .toEqual(["account.create", "account.disable", "account.enroll", "account.get", "account.list", "account.recover",
         "account.token_issue", "account.token_revoke", "admin_role.grant", "admin_role.revoke", "knowledge.approve_memory", "role.grant", "role.list", "role.revoke"]);
-    expect(FULL_TOOLS).toHaveLength(55);
-    expect(OTHER_TOOLS).toHaveLength(41);
+    expect(FULL_TOOLS).toHaveLength(56);
+    expect(OTHER_TOOLS).toHaveLength(42);
     expect(FULL_TOOLS.filter(name => !OTHER_TOOLS.includes(name))).toEqual([...ACCOUNT_TOOLS.slice(0, 2), PROVIDER_TOOLS[0], ...ACCOUNT_TOOLS.slice(2), PROVIDER_TOOLS[1],
       ...TOKEN_TOOLS, ...ADMIN_ROLE_TOOLS, "knowledge_approve_memory", ...ROLE_TOOLS]);
     expect(ACCOUNT_OPERATION_IDS.map(toolOf)).toEqual(ACCOUNT_TOOLS);

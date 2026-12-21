@@ -1,16 +1,16 @@
-import { scopedWaitSchema } from "@/shared/contracts/scoped-verification";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import * as z from "zod/v4";
 
 import type { ClaimedRuntimeAction } from "@/shared/contracts";
 import type { ScopedRuntimeReceipt } from "@/shared/contracts/runtime-access";
 import type { ScopedConfigurationReceipt } from "@/shared/contracts/scoped-configuration";
+import { runStatusWaitSchema } from "@/shared/contracts/scoped-verification";
 import type { ControlService } from "../../control-service";
 import type { AuthenticatedPrincipal } from "../../modules/identity";
 import { RuntimeAccessDenied, ScopedRuntimeError } from "../../modules/runtime";
 
 type ScopedService = Pick<ControlService,
-  "claimScopedProject" | "renewScopedClaim" | "waitForScopedStatusChange" | "waitForScopedTestChange"
+  "claimScopedProject" | "renewScopedClaim" | "waitForScopedTestChange"
   | "releaseScopedClaim" | "operateScopedRuntime" | "authorizeScopedRuntimeReplay">;
 
 /** Session-held secrets and timers stay in the MCP runtime; tools only reach them through this port. */
@@ -48,17 +48,17 @@ export async function safe<T>(operation: () => T | Promise<T>): Promise<T> {
  * is authorized against current delegation, credential ceiling and sponsor.
  * Token minting and grant administration are deliberately not exposed over MCP.
  * The project list, status and worktree reads and their resources left this
- * surface with the project family (D3-1e); the status wait remains.
+ * surface with the project family (D3-1e). The status wait keeps only its run
+ * target; a project change is `project.wait` on the operation surfaces (D3-3c).
  */
 export function registerScopedRuntimeTools(server: McpServer, service: ScopedService, actor: AuthenticatedPrincipal, session: ScopedSessionPort): void {
   const scoped = () => ({ owner: session.owner() });
   server.registerTool("wait_for_status_change", {
-    description: "Wait up to 20 seconds for one authorized project or own test run cursor. Current authority is rechecked before delivery.",
-    inputSchema: scopedWaitSchema,
+    description: "Wait up to 20 seconds for one own test run cursor. Current authority is rechecked before delivery. A project change is project.wait.",
+    inputSchema: runStatusWaitSchema,
     annotations: { readOnlyHint: true, idempotentHint: true },
-  }, async ({ projectId, runId, cursor, timeoutMs }, extra) => jsonContent(await safe(() => runId
-    ? service.waitForScopedTestChange(actor, scoped(), { runId, cursor, timeoutMs }, extra.signal, () => session.closing())
-    : service.waitForScopedStatusChange(actor, scoped(), { projectId: projectId!, cursor, timeoutMs }, extra.signal, () => session.closing()))));
+  }, async ({ runId, cursor, timeoutMs }, extra) => jsonContent(await safe(() =>
+    service.waitForScopedTestChange(actor, scoped(), { runId, cursor, timeoutMs }, extra.signal, () => session.closing()))));
 
   server.registerTool("claim_project", {
     description: "Acquire an expiring claim on a discovered worktree (claims:manage). The server is started or moved only with start: true, which also requires runtime:control. The claim remains held if startup fails.",

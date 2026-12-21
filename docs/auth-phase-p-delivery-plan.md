@@ -35,7 +35,7 @@ a family into PRs does not defer its removal to the end of the release.
 | CP | Owner checkpoint on completed D3-1 | D3-1 measured | choose continuation, revise cut or reconsider one breaking release |
 | D1c | Coordination sessions, item 2 remainder | S1/S2 schema coordination; its own accepted plan | durable binding and expiry; preserve existing request budgets |
 | D3-2 | 4: Knowledge content, approval, then attachments/context exports | D3-1 | ID grammar in create/Hub import; old Knowledge MCP/HTTP/CLI removal including create_thread |
-| D3-3 | 6: projects and registration create/archive/restore/attach/detach/move | D3-1 | one project identity, two-project access, port selection, transition receipts |
+| D3-3 | 6: project creation, archive, restore and wait, registration attach, detach and move | D3-1, D1c for waits | one project identity, two-project access, port selection, transition receipts and authorization at wait delivery |
 | D3-4 | 7: claims | D1c, D3-3 | session ownership, availability bound, no permission from possession of a claim |
 | D3-5 | 8: runtime lifecycle and metrics | D3-4 | process ownership/capacity, recheck after readiness and each awaited effect |
 | D3-6 | 9: configuration, profiles and presets | D3-4/5 | structural/value split, secret-safe receipts, reservation protection |
@@ -246,9 +246,30 @@ even when upgrading a database where the strings happen to match.
 
 D3-3a landed through [PR #210](https://github.com/pioootrek/worktree-control/pull/210)
 at `80c1383d`. It added preparation, reauthorization and lease cleanup
-to mutation delivery. D3-3b mounts the six writes, bringing the registry
-to 58 operations. The project wait still needs delivery after an idle
-period before the general stream work in D3-8.
+to mutation delivery. D3-3b landed through
+[PR #211](https://github.com/pioootrek/worktree-control/pull/211) at
+`99879cfc`. It mounted the six writes, bringing the registry to 58
+operations. Knowledge reads the project header from the first status
+page. Views that display registrations follow the remaining pages.
+
+### D3-3c acceptance cases
+
+- Start with a cursor the controller has never issued. Expect an immediate
+  answer with a fresh cursor and the first compact status page. Use that
+  cursor for the next wait. Without a change, expect a timeout carrying
+  the cursor and retry advice, with no repeated snapshot.
+- Exercise an empty project and a project with more than 16 registrations.
+  A change on the second page must wake the caller. The caller can use
+  `project.status` to read the remaining pages. Changes in a different
+  project must leave the cursor alone.
+- Change the caller's access during the wait and again while MCP prepares
+  a reply. Check that the final decision covers both a change and a timeout.
+  A refusal must withhold the cursor and all status fields.
+- While a wait is idle, run an independent admitted operation. Abort the
+  wait and check that another request can use the freed slot. Exercise
+  cancellation, shutdown and the shared limits with run waits still open.
+- Reject a project target on the old MCP tool, including a request that
+  supplies both target IDs. Keep a positive test for a run target.
 
 ## Explicit deferrals and exclusions
 
@@ -259,7 +280,7 @@ period before the general stream work in D3-8.
 | `GET /api/events` in `http-server.ts` | `connectDashboardEvents` in `dashboard-events.ts` supplies refresh notifications to `useDashboard` | D3-8 replaces the subscription with `events.subscribe`. Events confer no authority |
 | `/api/runtime/mutate`, `/api/runtime/configuration` and `/api/runtime/tests` in `authentication-http.ts` | Human leases, configuration and verification have their own authority and receipts | D3-4 replaces claims, D3-5 runtime effects, D3-6 configuration and D3-7 tests |
 | `ControlService.scopedProjects`, `scopedProjectStatus` and `scopedWorktrees` | Direct service tests cover scoped data disclosure and lease ownership. No HTTP, CLI or MCP caller remains | D3-4 moves the lease assertions to the coordination and claim operations and removes the helpers |
-| `wait_for_status_change` in `mcp-runtime.ts` and `scoped-runtime-tools.ts` | The wait uses a session-bound cursor and a compact status view | D3-3 moves `project.wait` after D1c |
+| `wait_for_status_change` in `mcp-runtime.ts` and `scoped-runtime-tools.ts` | Only test runs still use this tool after D3-3c moves project waits to `project.wait` | D3-7 moves the run target to `test_run.wait` and removes the tool |
 | Capacity and test queue resources on `/mcp` in `mcp-runtime.ts` and `scoped-diagnostics-tools.ts` | Neither resource is a project read | D3-7 replaces the queue, D3-8 capacity. E removes the empty router and F removes legacy mode |
 | Internal `IdentityService.describeIdentity` calls | `dev-vault-service.ts`, `UserSchedules.authorize` in `src/cli/index.ts` and `remote-verification-controller.ts` recheck existing actors | D3-9, D3-10 and D3-12 replace those readers. D3-1a retired owner sessions and preserved historical author IDs |
 | Unmounted owner UI in `src/features/dev-vault/` (`owner-connect-form.tsx`, `use-owner-session.ts`, `owner-session.ts`, `owner-signer.ts`, `project-vault.tsx` and its panels) | The dashboard shows an unavailable notice. `vault-client.ts` refuses owner access locally. Only a test double in `vault-flow.test.ts` still exercises the historical signing flow | D3-9 replaces owner proof and removes the remaining owner components when the secrets role takes over |

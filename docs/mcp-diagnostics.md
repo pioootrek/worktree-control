@@ -263,22 +263,34 @@ Record the result before running the browser suite, which clears
 
 ## Reproduction
 
-Build the source through its verification queue, then run
+Build the source through its verification queue. On the integration branch,
+use the `node:test:mcp-resources` preset for a single run. It invokes
+`pnpm test:mcp-resources` with the proxy fixture under
+`node_modules/.wtc-coordination-proxy`. The three-run command is
 `pnpm bench:mcp-resources test-results/mcp-resources.json 3 /path/to/mcp-remote/dist/proxy.js`.
 The benchmark requires an already available `mcp-remote` 0.8.2 fixture and
 records the proxy entry's SHA-256. It adds no proxy to the production package.
-Like the existing `bench:resources`, `bench:mcp-resources` is a supported finite
-measurement command, not a discovered test preset. Tests, check and build use
-worktree discovery, `list_test_presets`, `run_test` and terminal polling.
-On the integration branch, version 2 of the report records the probes in
+Use worktree discovery, `list_test_presets`, `run_test` and terminal polling
+for queued verification.
+On the integration branch, version 3 of the report records the probes in
 `probes`. After reconnecting, the client calls `get_server_capacity`.
-It gets the current cursor from an immediate `wait_for_status_change`
-response and uses that cursor for the long wait. After the original client
-exits and the lease expires, a new client checks the fixture's capacity
+A separate SDK client opens a session on `/mcp/operations` and calls
+`project_wait` with the fixture's parent project ID and an unissued cursor.
+It reuses the returned cursor in the same session for a 20-second wait.
+The benchmark checks for a timeout with the same cursor and no status,
+checks that the waiter and sampler have stopped, then deletes that session.
+During this wait, expect one waiter and one target in `statusWaits` and
+zero legacy waiter timers. The extra session counts toward
+`mcp.coordination.live`. The `operations-session-deleted` observation
+records how long cleanup took. Children run with a private home and
+temporary directories and an explicit set of environment variables.
+Version 2 used the former project target of `wait_for_status_change`.
+After the original client exits and the lease expires, a new client
+checks the fixture's capacity
 slot for the `running` phase. Earlier measurements used compact project
 status. Compare runs only when they use the same probes.
-This finite measurement uses three sequential isolated controllers,
-three small connect/DELETE cycles per run, an owned SDK client, and the pinned
+Each run uses its own isolated controller,
+three small connect/DELETE cycles, owned SDK clients and the pinned
 `mcp-remote` fixture. There is no production endpoint argument.
 Private tokens/session IDs stay in temporary state, private IPC or child
 process environments; reports contain only bounded observations.
@@ -308,6 +320,9 @@ read per second and microbenchmarks 10,000 observation updates plus 1,000
 short-window RSS differences alone are not a causal memory-leak result.
 
 ## Recorded measurements — 2026-10-05
+
+These measurements used the legacy project wait. Its call and timer
+counts differ from those of the version 3 probe described above.
 
 The [raw resource report](measurements/mcp-diagnostics-20261005-resources.json)
 and [queued verification evidence](measurements/mcp-diagnostics-20261005-verification.json)

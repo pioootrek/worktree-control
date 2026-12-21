@@ -103,6 +103,25 @@ const COMPOSITION_FUNCTION = "buildOperationsRuntime";
 const OFFLINE_PROJECT_MUTATIONS = "src/cli/project-mutation-offline.ts";
 /** D3-3b browser model of the project management dialog: the shared contract's ID validators only. */
 const PROJECT_MANAGEMENT_MODEL = "src/features/projects/project-management-model.ts";
+/**
+ * The shared contract of `project.wait` (D3-3c). It is not a target of the
+ * module guard, so its own guard holds its importers to
+ * {@link PROJECT_WAIT_CONTRACT_IMPORTERS}; as an importer of the shared
+ * contract it is held to {@link NARROW_IMPORTERS}.
+ */
+const PROJECT_WAIT_CONTRACT = "src/shared/contracts/project-wait.ts";
+/**
+ * The exact production importers of {@link PROJECT_WAIT_CONTRACT} (D3-3c). The
+ * wait is served on API, unix and MCP only and the dashboard does not wait, so
+ * no browser code or other shared file is among them. Tests stay exempt while
+ * no production file reaches them.
+ */
+const PROJECT_WAIT_CONTRACT_IMPORTERS: Readonly<Record<string, string>> = Object.freeze({
+  "src/server/modules/operations/project-wait.ts": "D3-3c operation parses its input and types its result by the contract",
+  "src/server/transports/operations-http.ts": "D3-3c API and unix listener extends the deadline of a valid wait by its parsed timeoutMs",
+  "src/server/transports/operations-mcp.ts": "D3-3c MCP catalogue generates the project_wait input schema and description from the contract and sizes a valid wait's deadline",
+  "src/cli/session-describe.ts": "D3-3c CLI project wait command validates its input with the contract before it sends the wait",
+});
 
 /**
  * Exact production and mounted-provider proof consumers. No legacy handler
@@ -158,6 +177,10 @@ const APPROVED_IMPORTERS: Readonly<Record<string, string>> = Object.freeze({
   "src/server/transports/operations-mcp-projects.test.ts": "D3-3b MCP project mutation tool test builds its runtime's refusals with the module's public OperationError and publicError; not a production importer",
   "src/server/transports/operations-http.test.ts": "D3-3b HTTP request allowance test of the project mutations builds its runtime's refusals with the module's public OperationError and publicError; not a production importer",
   [PROJECT_MANAGEMENT_MODEL]: "D3-3b browser project management model checks the dialog's project and registration IDs with the shared contract's projectId and registrationId validators only; never the module or a server path",
+  [PROJECT_WAIT_CONTRACT]: "D3-3c browser-safe project.wait contract types its project ID and compact status page by the shared contract's types only; never the module or a server path",
+  "src/shared/contracts/project-wait.test.ts": "D3-3c checks the project.wait contract against the shared contract's projectId brand and status result types; not a production importer",
+  "src/server/transports/operations-http-wait.test.ts": "D3-3c API and unix project wait test builds its runtime's refusals with the module's public OperationError and publicError, typed by the shared contract's PublicOperationError; not a production importer",
+  "src/server/transports/operations-mcp-wait.test.ts": "D3-3c MCP project wait tool test builds its runtime's refusals with the module's public OperationError and publicError; not a production importer",
 });
 /**
  * The D3-1a to D3-1e entries of {@link APPROVED_IMPORTERS}, and the cookie
@@ -193,6 +216,11 @@ const APPROVED_IMPORTERS: Readonly<Record<string, string>> = Object.freeze({
  * which reach the public index alone. It also adds the browser project
  * management model, which reaches the shared contract alone and no builtin,
  * server or CLI path.
+ *
+ * D3-3c adds the project wait contract and its test, which reach the shared
+ * contract alone and, like browser code, no builtin and no server or CLI
+ * path, and the API, unix and MCP project wait tests, which reach the public
+ * index and, for the API and unix test only, the shared contract.
  */
 const NARROW_IMPORTERS: Readonly<Record<string, readonly string[]>> = Object.freeze({
   "packages/auth-provider-better-auth-proof/test/account-lifecycle.test.ts": ["src/server/modules/operations/http-boundary-driver.ts", "src/shared/contracts/operations.ts"],
@@ -232,6 +260,10 @@ const NARROW_IMPORTERS: Readonly<Record<string, readonly string[]>> = Object.fre
   "src/server/transports/operations-mcp-projects.test.ts": ["src/server/modules/operations/index.ts"],
   "src/server/transports/operations-http.test.ts": ["src/server/modules/operations/index.ts"],
   [PROJECT_MANAGEMENT_MODEL]: ["src/shared/contracts/operations.ts"],
+  [PROJECT_WAIT_CONTRACT]: ["src/shared/contracts/operations.ts"],
+  "src/shared/contracts/project-wait.test.ts": ["src/shared/contracts/operations.ts"],
+  "src/server/transports/operations-http-wait.test.ts": ["src/server/modules/operations/index.ts", "src/shared/contracts/operations.ts"],
+  "src/server/transports/operations-mcp-wait.test.ts": ["src/server/modules/operations/index.ts"],
 });
 /** D1c-2 browser coordination helper: it imports nothing, so neither the module, the contract nor any server path. */
 const TAB_COORDINATION = "src/features/coordination/tab-coordination.ts";
@@ -647,6 +679,55 @@ describe("authorization contract stays unmounted", () => {
     write(PROJECT_MANAGEMENT_MODEL, 'import { r } from "@/server/modules/operations/runner";\n');
     expect(narrowViolations(root, { [PROJECT_MANAGEMENT_MODEL]: [contract] })).toEqual([
       `${PROJECT_MANAGEMENT_MODEL}: reaches @/server/modules/operations/runner beyond ${contract}`, `${PROJECT_MANAGEMENT_MODEL}: browser code imports @/server/modules/operations/runner`,
+    ]);
+  });
+
+  it("lets exactly the project wait operation, the API and unix listener, the MCP catalogue and the CLI command import the project wait contract", () => {
+    const guard = createGuard(repository, false, PROJECT_WAIT_CONTRACT);
+    expect(guard.violations(ALLOWLIST, PROJECT_WAIT_CONTRACT_IMPORTERS)).toEqual([]);
+    expect(guard.invalidImporters(PROJECT_WAIT_CONTRACT_IMPORTERS)).toEqual([]);
+    // No browser code or shared file is an approved importer, and the contract itself stays narrow and browser-safe.
+    expect(Object.keys(PROJECT_WAIT_CONTRACT_IMPORTERS).filter(name => BROWSER_SAFE.test(name))).toEqual([]);
+    expect(NARROW_IMPORTERS[PROJECT_WAIT_CONTRACT]).toEqual(["src/shared/contracts/operations.ts"]);
+    expect(narrowViolations(repository, { [PROJECT_WAIT_CONTRACT]: NARROW_IMPORTERS[PROJECT_WAIT_CONTRACT] })).toEqual([]);
+  }, 30_000);
+
+  it("would catch an unlisted or browser importer of the project wait contract, a production hop through a test, a computed import and a stale approval", () => {
+    const root = mkdtempSync(join(tmpdir(), "project-wait-contract-")); temporary.push(root);
+    const write = (path: string, text: string) => { mkdirSync(dirname(join(root, path)), { recursive: true }); writeFileSync(join(root, path), text); };
+    const contract = "src/shared/contracts/operations.ts", transport = "src/server/transports/operations-http.ts";
+    write(contract, "export type ProjectId = string;\n");
+    write(PROJECT_WAIT_CONTRACT, 'import type { ProjectId } from "./operations";\n');
+    write(transport, 'import { parseProjectWait } from "@/shared/contracts/project-wait";\n');
+    const approved = { [transport]: "extends the deadline of a valid wait" }, guard = createGuard(root, false, PROJECT_WAIT_CONTRACT);
+    expect(guard.violations({}, approved)).toEqual([]);
+    expect(guard.invalidImporters(approved)).toEqual([]);
+    expect(narrowViolations(root, { [PROJECT_WAIT_CONTRACT]: [contract] })).toEqual([]);
+    // A browser client and an emitted re-export are importers too; the module's own project-wait file is not the contract.
+    write("src/features/projects/project-wait-client.ts", 'import { parseProjectWait } from "@/shared/contracts/project-wait";\n');
+    write("src/cli/wait-helper.ts", 'export * from "../shared/contracts/project-wait.js";\nimport "../server/modules/operations/project-wait";\n');
+    expect(guard.violations({}, approved)).toEqual([
+      "src/cli/wait-helper.ts: imports ../shared/contracts/project-wait.js",
+      "src/features/projects/project-wait-client.ts: imports @/shared/contracts/project-wait",
+    ]);
+    rmSync(join(root, "src/features"), { recursive: true }); rmSync(join(root, "src/cli"), { recursive: true });
+    // A test file is exempt only while no production file reaches it.
+    write("src/server/transports/wait-fixture.test.ts", 'import "@/shared/contracts/project-wait";\n');
+    expect(guard.violations({}, approved)).toEqual([]);
+    write("src/server/wait-hop.ts", 'import "./transports/wait-fixture.test";\n');
+    expect(guard.violations({}, approved)).toEqual(["src/server/transports/wait-fixture.test.ts: imports @/shared/contracts/project-wait"]);
+    rmSync(join(root, "src/server/wait-hop.ts"));
+    // An allowlisted loader naming the contract in its text is caught; an approval whose file no longer imports it is stale.
+    write("src/server/modules/authentication/provider-runtime.ts", 'const name = "project-wait"; await import(`../../../shared/contracts/${name}`);\n');
+    expect(guard.violations(ALLOWLIST, approved)).toEqual(["src/server/modules/authentication/provider-runtime.ts: target name in allowlisted text scan"]);
+    write(transport, "export {};\n");
+    expect(guard.invalidImporters(approved)).toEqual([`${transport}: approved importer must be a real inventory file importing the module`]);
+    // The contract reaching the module, a builtin or a server path breaks its narrow rule.
+    write("src/server/modules/operations/project-wait.ts", "export const w = 1;\n");
+    write(PROJECT_WAIT_CONTRACT, 'import type { ProjectId } from "./operations";\nimport "node:crypto";\nimport "../../server/modules/operations/project-wait";\n');
+    expect(narrowViolations(root, { [PROJECT_WAIT_CONTRACT]: [contract] })).toEqual([
+      `${PROJECT_WAIT_CONTRACT}: reaches ../../server/modules/operations/project-wait beyond ${contract}`,
+      `${PROJECT_WAIT_CONTRACT}: browser code imports node:crypto`, `${PROJECT_WAIT_CONTRACT}: browser code imports ../../server/modules/operations/project-wait`,
     ]);
   });
 

@@ -1,6 +1,6 @@
 ---
 audience: "maintainers building, verifying and handing over Worktree Control release artifacts, and operators installing the optional account provider"
-last_reviewed: "2026-12-19"
+last_reviewed: "2026-12-21"
 source_of_truth: "release artifact contract for the Community package and the optional account provider"
 status: "active"
 ---
@@ -160,18 +160,37 @@ schema-43 result does not prove an upgrade from the public `0.1.1` release.
 On the integration branch, `evidence.accounts` records the owner conversion,
 account operations and refusals. Check both the private socket and offline
 CLI. A connected keyed request can replay. Offline use of a key must fail
-before a write. In token and open modes the installation sees 55 tools on
+before a write. In token and open modes the installation sees 56 tools on
 `/mcp/operations`. The eight account and five role tools return
-`accounts_not_enabled`. In account mode the agent sees 41 tools. Calling a
+`accounts_not_enabled`. In account mode the agent sees 42 tools. Calling a
 hidden account or role tool or `knowledge_approve_memory` must give the same
 answer as calling an unknown one.
+
+Both catalogues include [`project_wait`](authentication.md#wait-for-a-project-change-integration-branch).
+Check `evidence.projectWaits` on both baselines. The old
+`wait_for_status_change` on `/mcp` accepts only test runs.
+
+- In `probes`, check all nine successful observations. Each returns the
+  first compact status page. A second wait on the same binding times
+  out with the same cursor and no status page. Unbound API and CLI
+  calls can share a cursor in open and token modes. The MCP client has
+  its own session. The report omits the issued cursors.
+- In `recheck`, the agent whose reader role was revoked receives
+  `resource_not_found` over both HTTP and MCP even with its earlier cursor.
+- In `offline`, check that `projects wait` reports `controller_unavailable`
+  in all three modes and leaves no lock behind.
+
+If a controller exits with a code before readiness, check `startExits`
+in the failure report. Each entry gives the exit code and either
+`address_in_use` when the controller reported `EADDRINUSE` or `other`
+when the cause is unknown. The report omits controller output.
 
 Check `evidence.knowledge` for both baselines. The `catalogue` counts
 include thread creation, 26 other content tools for full authority
 (25 for agents) and five attachment tools for both groups.
-The `legacy` probes must reject all 34 retired operations on both
-`/api/knowledge` and `/mcp`. The old catalogue keeps three Knowledge tools
-for archiving, restoring and linking projects until D3-3.
+The `legacy` probes must reject all 37 retired operations on both
+`/api/knowledge` and `/mcp`, including the former project archive,
+restore and runtime link operations.
 
 - `network`, `socket` and `offline` cover all three modes. A keyed task
   created by the installation over HTTP must replay over MCP with one

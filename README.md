@@ -183,10 +183,12 @@ token privately in your client's configuration, or set `WORKTREE_CONTROL_TOKEN`
 before running the command to include it in the output. Do not commit that output.
 
 On the **authorization integration branch**, connect to `/mcp/operations`
-for `session_describe`, `project_list`, `project_status` and `project_worktrees`.
+for `session_describe`, `project_list`, `project_status`, `project_worktrees`
+and [`project_wait`](docs/authentication.md#wait-for-a-project-change-integration-branch).
 Use a project ID for these reads. Use the registration ID for claims and test
 runs on the original `/mcp` connection. Keep that session for renewal and
-release. See [project resources and unpaired registrations](docs/authentication.md#project-resources-on-mcp-integration-branch).
+release. On that connection, `wait_for_status_change` takes a test run ID only.
+See [project resources and unpaired registrations](docs/authentication.md#project-resources-on-mcp-integration-branch).
 
 On that branch, use `projects create --name NAME` for a project without
 a repository. Add `--repository PATH` for its first registration. The
