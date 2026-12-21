@@ -700,7 +700,7 @@ async function main() {
   // another session's use of it answers a change at once. A refused wait releases no cursor, epoch or status. The
   // fixture's one registration is stopped and unclaimed here, so nothing changes during these short waits. No cursor
   // or epoch reaches a message or the report.
-  const mcpWaitCursor = await step("operations-installed-mcp-project-wait", async () => {
+  const mcpWaitCursor = await step("operations-installed-mcp-project_wait", async () => {
     const { McpError } = await import(pathToFileURL(join(packageRoot, "node_modules", "@modelcontextprotocol", "sdk", "dist", "esm", "types.js")));
     const sessions = [];
     const connect = async name => {

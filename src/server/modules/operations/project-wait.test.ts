@@ -347,12 +347,18 @@ describe("what moves the cursor", () => {
 describe("caller binding", () => {
   it("binds cursors to the coordination session and passes the pool a namespaced fixed-length key", async () => {
     const f = fixture();
-    const alice = f.world.agent("alice"), again = f.world.agent("alice"), bob = f.world.agent("bob");
+    const alice = f.world.agent("alice"), bob = f.world.agent("bob");
     f.grant(alice.id, "reader"); f.grant(bob.id, "reader");
     const cursor = changedOf(await first(f, alice.context)).cursor;
+    // Under Alice's first session, still current, her own cursor answers unchanged.
+    expect(f.definition.wait.answer({ projectId: projectA, cursor, timeoutMs: 1 }, f.scopes[0])).toMatchObject({ changed: false });
+    // Registering the credential again rotates it to a new session of the same account; the account's grant stays.
+    const again = f.world.agent("alice");
+    expect(again.id).toBe(alice.id);
+    expect(again.session.id).not.toBe(alice.session.id);
+    expect(f.world.grants.grantsFor(alice.id)).toMatchObject([{ accountId: alice.id, role: "reader" }]);
     expect(changedOf(await first(f, again.context, cursor)).cursor).not.toBe(cursor);
     expect(changedOf(await first(f, bob.context, cursor)).cursor).not.toBe(cursor);
-    expect(f.definition.wait.answer({ projectId: projectA, cursor, timeoutMs: 1 }, f.scopes[0])).toMatchObject({ changed: false });
 
     const [aliceKey, againKey, bobKey] = f.pool.keys;
     expect(aliceKey).toMatch(/^project\.wait:session:[A-Za-z0-9_-]{43}$/);
