@@ -90,14 +90,6 @@ export interface KnowledgeAttachmentPorts {
   execute(request: KnowledgeAttachmentRequest, scope: KnowledgeAttachmentScope): object;
 }
 
-/**
- * The runner methods of D3-2c (#06), optional on the shared scope types:
- * `recheckAttachment` only on the upload's commit scope, `attachmentRetry`
- * only on the batch check's phase. Each is guarded where it is needed.
- */
-type UploadScope = AdmittedCommitScope & { recheckAttachment?: () => void };
-type BatchScope = PhaseScope & { attachmentRetry?: (key: string) => object | null };
-
 /** The record slot of one operation: which input field names it and of which kind. */
 type RecordSlot =
   | { field: "attachmentId"; kind: "attachment" }
@@ -225,7 +217,8 @@ function released(name: KnowledgeAttachmentName, value: unknown, resources: Reso
  * outside the upload's DTO is a fault, never a retry; the domain gets the
  * projected attachment.
  */
-function retryLookup(scope: BatchScope): (key: string) => KnowledgeAttachment | null {
+function retryLookup(scope: PhaseScope): (key: string) => KnowledgeAttachment | null {
+  // Optional on the shared scope: the runner lends it to this read's phases only.
   const lookup = scope.attachmentRetry;
   if (typeof lookup !== "function") throw corrupt("attachment_retry_unavailable");
   return key => {
@@ -250,7 +243,7 @@ function readOperation(name: KnowledgeAttachmentName, spec: Spec, ports: Knowled
     resources: request => resourcesOf(request, spec),
     read(request: KnowledgeAttachmentRequest, scope: PhaseScope): object {
       // Archived projects stay readable, except for the batch check: it admits new data. A read never creates a record or crosses a commit point.
-      const retry = spec.retry ? retryLookup(scope as BatchScope) : null;
+      const retry = spec.retry ? retryLookup(scope) : null;
       if (spec.active) requireActive(ports, request);
       const content: KnowledgeAttachmentScope = Object.freeze({
         now: iso(scope.now),
@@ -266,7 +259,7 @@ function readOperation(name: KnowledgeAttachmentName, spec: Spec, ports: Knowled
     },
     publicKeys: attachmentPublicKeys(name),
     project(result: object, release: ReleaseContext) {
-      return projectAttachmentResult(name, result, release.resources);
+      return projectAttachmentResult(name, result, release.resources) as Record<string, unknown>;
     },
   };
 }
@@ -294,9 +287,8 @@ function uploadOperation(name: KnowledgeAttachmentName, spec: Spec, ports: Knowl
     effect: {
       mode: "admitted",
       commitPoint: "declared",
-      run(request: KnowledgeAttachmentRequest, phase: AdmittedCommitScope): object {
-        const scope = phase as UploadScope;
-        // 0. The runner's attachment recheck must exist before anything starts.
+      run(request: KnowledgeAttachmentRequest, scope: AdmittedCommitScope): object {
+        // 0. The runner's attachment recheck (optional on the shared scope, lent to this effect only) must exist before anything starts.
         const recheckAttachment = scope.recheckAttachment;
         if (typeof recheckAttachment !== "function") throw corrupt("attachment_recheck_unavailable");
         // 1. The archived state limits writes; it is not an authorization rule.
@@ -323,7 +315,7 @@ function uploadOperation(name: KnowledgeAttachmentName, spec: Spec, ports: Knowl
           // 3. The commit point, once, after a recheck and after the candidate passed every check of the release and the retained record.
           commit(candidate: object): void {
             if (held.candidate !== null) throw corrupt("commit_repeated");
-            if (held.before === 0) throw corrupt("attachment_recheck_missing");
+            if (held.before === 0) throw corrupt("attachment_precheck_missing");
             const canonical = admitCandidate(candidate, scope.resources);
             scope.commit();
             held.candidate = canonical;
@@ -349,7 +341,7 @@ function uploadOperation(name: KnowledgeAttachmentName, spec: Spec, ports: Knowl
     },
     publicKeys: attachmentPublicKeys(name),
     project(result: object, release: ReleaseContext) {
-      return projectAttachmentResult(name, result, release.resources);
+      return projectAttachmentResult(name, result, release.resources) as Record<string, unknown>;
     },
   };
 }

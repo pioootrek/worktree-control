@@ -13,7 +13,9 @@ import {
   createKnowledgeAttachmentOperations, isReleasedKnowledgeAttachmentResult, KNOWLEDGE_ATTACHMENT_RETAINED_BYTES, type KnowledgeAttachmentPorts,
 } from "./knowledge-attachments";
 import { knowledgeRecordRef } from "./knowledge-record";
-import { OperationRegistry, type AdmittedCommitScope, type AnyOperation, type MutationOperation, type PhaseScope, type ReadOperation } from "./operation";
+import {
+  OperationRegistry, type AdmittedCommitScope, type AnyOperation, type AttachmentRetry, type MutationOperation, type PhaseScope, type ReadOperation,
+} from "./operation";
 import type { ReleaseContext } from "./release";
 import type { ResolvedResources } from "./requirements";
 
@@ -115,10 +117,11 @@ function resolvedFor(name: KnowledgeAttachmentName): ResolvedResources {
   for (const [slot, ref] of Object.entries(refs)) resolved[slot] = Object.freeze({ ref, projectId: P, version: 1, relation: null });
   return Object.freeze(resolved) as ResolvedResources;
 }
-type Retry = (key: string) => object | null;
-function phase(name: KnowledgeAttachmentName, extra: { authority?: CurrentAuthority; resources?: ResolvedResources; retry?: Retry | null } = {}): PhaseScope & { attachmentRetry?: Retry; retried: string[] } {
+/** The runner's retry lookup; a test double may answer anything. */
+type Retry = (key: string) => unknown;
+function phase(name: KnowledgeAttachmentName, extra: { authority?: CurrentAuthority; resources?: ResolvedResources; retry?: Retry | null } = {}): PhaseScope & { retried: string[] } {
   const resources = extra.resources ?? resolvedFor(name);
-  const scope: PhaseScope & { attachmentRetry?: Retry; retried: string[] } = {
+  const scope: PhaseScope & { retried: string[] } = {
     authority: extra.authority ?? authority(), resources, release: { resources } as unknown as ReleaseContext,
     resolver: {} as PhaseScope["resolver"], now: NOW, signal: undefined,
     authorizePrincipal: () => { throw new Error("unused"); },
@@ -126,10 +129,10 @@ function phase(name: KnowledgeAttachmentName, extra: { authority?: CurrentAuthor
   };
   // The runner lends the retry lookup to the batch check only.
   const retry = extra.retry === undefined ? (name === "check_attachment_batch" ? () => null : null) : extra.retry;
-  if (retry) scope.attachmentRetry = key => { scope.retried.push(key); return retry(key); };
+  if (retry) scope.attachmentRetry = key => { scope.retried.push(key); return retry(key) as AttachmentRetry | null; };
   return scope;
 }
-type UploadScope = AdmittedCommitScope & { recheckAttachment?: () => void; events: string[] };
+type UploadScope = AdmittedCommitScope & { events: string[] };
 function uploadScope(extra: Parameters<typeof phase>[1] & { recheck?: (() => void) | null } = {}): UploadScope {
   const base = phase("create_attachment", { ...extra, retry: null });
   const scope: UploadScope = {
@@ -139,7 +142,7 @@ function uploadScope(extra: Parameters<typeof phase>[1] & { recheck?: (() => voi
     commit: () => { scope.events.push("commit"); },
   };
   const recheck = extra.recheck === undefined ? () => {} : extra.recheck;
-  if (recheck) scope.recheckAttachment = () => { scope.events.push("recheck"); recheck(); };
+  if (recheck) scope.recheckAttachment = () => { scope.events.push("recheck"); return recheck(); };
   return scope;
 }
 const request = (name: KnowledgeAttachmentName, overrides: Record<string, unknown> = {}) =>
@@ -388,9 +391,9 @@ describe("knowledge attachments: the batch check's committed retries", () => {
       [() => ({ value: stored(), replayed: true }), null, null],
       [() => ({ value: new Date(0) }), "invalid_attachment_retry", null],
       [() => [{ value: stored() }], "invalid_attachment_retry", null],
-      [() => "text" as unknown as object, "invalid_attachment_retry", null],
+      [() => "text", "invalid_attachment_retry", null],
       [() => ({ value: "text" }), "invalid_attachment_retry", null],
-      [() => Promise.resolve(null) as unknown as object, "attachment_retry_not_synchronous", null],
+      [() => Promise.resolve(null), "attachment_retry_not_synchronous", null],
     ];
     for (const [retry, reason, override] of cases) {
       projection.override = override;
@@ -516,7 +519,7 @@ describe("knowledge attachments: the upload's rechecks", () => {
   it("requires a recheck before the commit point", () => {
     const h = harness((_, scope) => { scope.commit({ value: stored() }); scope.recheck(); return { value: stored() }; });
     const scope = uploadScope();
-    expect(refusal(() => upload(h, scope))).toMatchObject({ category: "internal", reason: "attachment_recheck_missing" });
+    expect(refusal(() => upload(h, scope))).toMatchObject({ category: "internal", reason: "attachment_precheck_missing" });
     expect(scope.events).toEqual([]);
   });
 
@@ -543,7 +546,7 @@ describe("knowledge attachments: the upload's rechecks", () => {
 
   it("refuses an asynchronous recheck", () => {
     const h = harness(uploading());
-    const scope = uploadScope({ recheck: () => Promise.resolve() as unknown as void });
+    const scope = uploadScope({ recheck: (() => Promise.resolve()) as unknown as () => void });
     expect(refusal(() => upload(h, scope))).toMatchObject({ category: "internal", reason: "attachment_recheck_not_synchronous" });
     expect(scope.events).toEqual(["recheck"]);
   });
