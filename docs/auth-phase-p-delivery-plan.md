@@ -246,9 +246,30 @@ even when upgrading a database where the strings happen to match.
 
 D3-3a landed through [PR #210](https://github.com/pioootrek/worktree-control/pull/210)
 at `80c1383d`. It added preparation, reauthorization and lease cleanup
-to mutation delivery. D3-3b mounts the six writes, bringing the registry
-to 58 operations. The project wait still needs delivery after an idle
-period before the general stream work in D3-8.
+to mutation delivery. D3-3b landed through
+[PR #211](https://github.com/pioootrek/worktree-control/pull/211) at
+`99879cfc`. It mounted the six writes, bringing the registry to 58
+operations. Knowledge reads the project header from the first status
+page. Views that display registrations follow the remaining pages.
+
+### D3-3c acceptance cases
+
+- Start with a cursor the controller has never issued. Expect an immediate
+  answer with a fresh cursor and the first compact status page. Use that
+  cursor for the next wait. Without a change, expect a timeout carrying
+  the cursor and retry advice, with no repeated snapshot.
+- Exercise an empty project and a project with more than 16 registrations.
+  A change on the second page must wake the caller. The caller can use
+  `project.status` to read the remaining pages. Changes in a different
+  project must leave the cursor alone.
+- Change the caller's access during the wait and again while MCP prepares
+  a reply. Check that the final decision covers both a change and a timeout.
+  A refusal must withhold the cursor and all status fields.
+- While a wait is idle, run an independent admitted operation. Abort the
+  wait and check that another request can use the freed slot. Exercise
+  cancellation, shutdown and the shared limits with run waits still open.
+- Reject a project target on the old MCP tool, including a request that
+  supplies both target IDs. Keep a positive test for a run target.
 
 ## Explicit deferrals and exclusions
 
