@@ -1599,7 +1599,7 @@ success and every refusal of a mutation only through this entry point.
 **Scope.** It accepts a mutation with an `admitted` effect and no `acquire`,
 with or without `transitions` and `secret`. It also accepts the declared
 [`provider` effect](#human-enrollment-and-recovery-d3-1d) without `acquire`.
-The [project mutations](#project-and-registration-writes-d3-3a) introduce
+The [project mutations](#project-and-registration-writes-d3-3) introduce
 one exception for preparation. Only `project.create`, `registration.attach`,
 `registration.move` and `registration.detach` may use `acquire`, and only
 with an admitted effect and a declared commit point. Any other use of
@@ -2016,8 +2016,8 @@ schemas of these DTOs.
 Existing credential and browser boundary refusals take precedence. A
 provider session reaching an unknown route gets 401 `invalid_credential`.
 Otherwise the API rejects either retired pathname with 404 `not_found`
-before legacy bearer authentication or database admission. The separate
-`/api/identity/admin` route still serves project creation until D3-3.
+before legacy bearer authentication or database admission. D3-3b also
+retires `/api/identity/admin` in favour of `project.create`.
 
 The browser [project client](../src/features/projects/project-reads-client.ts)
 selects one credential per request. It sends cookies only for a provider

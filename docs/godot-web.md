@@ -129,7 +129,12 @@ save while the server is stopped. **Disable Godot Web** returns the project to
 verification-only. Registration also offers the **Godot Web** preset; it starts
 with the standard `Web` preset configuration.
 
-CLI (files contain the JSON shown above):
+On the integration branch, register the repository with
+`worktree-control projects create --name Game --repository /path/to/game --preset godot-web --godot-web-config godot-web.json`.
+Use the returned registration ID for the `project godot-web` and
+`project rebuild-web` commands below.
+
+The release candidate uses these commands with the JSON shown above.
 
 ```bash
 worktree-control project add /path/to/game --preset godot-web --godot-web-config godot-web.json

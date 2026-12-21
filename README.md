@@ -188,6 +188,11 @@ Use a project ID for these reads. Use the registration ID for claims and test
 runs on the original `/mcp` connection. Keep that session for renewal and
 release. See [project resources and unpaired registrations](docs/authentication.md#project-resources-on-mcp-integration-branch).
 
+On that branch, use `projects create --name NAME` for a project without
+a repository. Add `--repository PATH` for its first registration. The
+[project management guide](docs/authentication.md#manage-projects-and-registrations-integration-branch)
+covers moving a registration, detaching it and archiving the project.
+
 For a managed dev server on the released controller:
 
 ```text
@@ -307,8 +312,10 @@ and revisions, not a model-generated summary, and are not project backups.
 | Godot / verification only | No managed server; finite verification presets run through the test queue |
 | Godot Web (explicit `--preset godot-web`) | Bundled static server for the Web export; exports run in the test queue and the page reloads after each complete build |
 
-Use `worktree-control project add /path/to/repo --preset none` for a
-verification-only repository, including one without `package.json` or `manage.py`.
+For a verification-only repository, including one without `package.json`
+or `manage.py`, use `worktree-control project add /path/to/repo --preset none`
+on the released controller. On the authorization integration branch, use
+`worktree-control projects create --name Game --repository /path/to/repo --preset none`.
 Automatic detection chooses `none` for a root `project.godot` when neither
 Node.js nor Django is detected. The configured port remains reserved in project
 configuration but is unused. The dashboard shows **No server** and offers no

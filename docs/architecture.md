@@ -1000,9 +1000,14 @@ worktree-control upgrade inspect [--decisions <file>]
 worktree-control upgrade apply --expect <plan hash> --backup-dir <dir>
 worktree-control config path
 worktree-control config mcp
-worktree-control project add <path> [--name <name>] [--port <port>] [--preset auto|node|django|none]
+worktree-control projects create --name <name> [--repository <path> [--port <port>] [--preset auto|node|django|none|godot-web]]
 worktree-control projects list
-worktree-control project remove <id>
+worktree-control projects status <project-id> [--compact] [--after-registration-id <registration-id>]
+worktree-control projects worktrees <project-id>
+worktree-control projects attach <project-id> --name <name> --repository <path>
+worktree-control projects move <registration-id> --destination-project <project-id> --expected-mapping-version <version>
+worktree-control projects detach <registration-id> --expected-mapping-version <version>
+worktree-control projects archive|restore <project-id> --expected-revision <revision>
 worktree-control doctor
 worktree-control service install [--refresh]
 worktree-control service status|start|stop|restart|open|url|uninstall
@@ -1241,7 +1246,7 @@ enforce this:
 
 - An `INSERT` that brings a stamp of its own is refused. After every other
   `INSERT`, a trigger advances the clock and stamps both columns of the new row.
-  So the existing writers (`project add` and remote provisioning), which do not
+  So the writers (project registration and remote provisioning), which do not
   know these columns, still get a fresh incarnation. Each row of a multi-row
   `INSERT` gets its own advance. A row deleted and created again with the same
   ID gets a new, larger one, including through `INSERT OR REPLACE` on any unique

@@ -329,7 +329,7 @@ curl --fail-with-body "$WTC_API/api/operations/project.worktrees" \
 pagination; pass `nextCursor` back as `cursor` for the next page (`limit` 1 to 100,
 default 50). Each item has `projectId`, `name`, `status` (`active` or `archived`),
 up to 16 `registrations` sorted by ID and `registrationsTruncated`. A registration
-lists `registrationId`, `name`, `port`, `phase`, `worktreePath` and `claim`
+lists `registrationId`, `mappingVersion`, `name`, `port`, `phase`, `worktreePath` and `claim`
 (`none` or `other`; see [limits](authorization-contract.md#project-reads-d2a)).
 A registration without a project appears only to full authority, as an item with
 `projectId: null`.
@@ -340,7 +340,12 @@ write Knowledge there (`writable`), and per registration `selectedWorktreePath`,
 with `config:read` on the project. `claimHolder` appears only with `claims:manage`
 and an active claim, and names only the holder (`kind`, `accountId`), never the
 claim's reason or times. `{"compact":true}` returns the list's registration
-entries instead. `project.worktrees` discovers Git worktrees on every call. For
+entries instead. When `registrationsTruncated` is true, call `project.status`
+with the same project ID and the last registration ID in `afterRegistrationId`.
+Repeat until the flag is false. Use `--after-registration-id` in the CLI.
+Each page reflects the current assignments and permissions.
+
+`project.worktrees` discovers Git worktrees on every call. For
 each registration it returns `discovery` (`complete`, `partial` when Git could
 not read a tree's status within 6 s of the call's start, or `unavailable`) and
 up to 64 worktrees in total with
@@ -410,6 +415,62 @@ worktree-control projects list --data-dir /tmp/wtc-example/data --state-dir /tmp
 worktree-control projects status example --data-dir /tmp/wtc-example/data --state-dir /tmp/wtc-example/state
 worktree-control projects worktrees example --data-dir /tmp/wtc-example/data --state-dir /tmp/wtc-example/state
 ```
+
+### Manage projects and registrations (integration branch)
+
+A project holds Knowledge and roles. A registration connects one repository
+on this machine to a project. Use the project ID to grant access, archive
+or restore. Use the registration ID to move or detach that repository.
+
+The local operator can create a project with or without a repository.
+For example, in a disposable installation with a Git repository at
+`/tmp/wtc-example/game`, the following commands create a project with
+one registration and show its IDs.
+
+```bash
+worktree-control projects create --name Game --repository /tmp/wtc-example/game --preset none --data-dir /tmp/wtc-example/data --state-dir /tmp/wtc-example/state
+worktree-control projects list --data-dir /tmp/wtc-example/data --state-dir /tmp/wtc-example/state
+```
+
+Omit both `--repository` and `--preset` to create only the project.
+Use `projects attach PROJECT_ID --name NAME --repository PATH` for another
+repository. Without `--port`, the controller selects a configured port
+from 3000 through 3999. Registration does not start a development server.
+
+| Former entry point | Operation | Operator command after `worktree-control projects` |
+| --- | --- | --- |
+| `identity create-knowledge-project`, `/api/identity/admin` | `project.create` | `create --name NAME` |
+| `project add`, `POST /api/projects` | `project.create` | `create --name NAME --repository PATH` |
+| `archive_project`, `restore_project` | `project.archive`, `project.restore` | `archive PROJECT_ID --expected-revision N`, `restore PROJECT_ID --expected-revision N` |
+| `link_runtime` with a new repository | `registration.attach` | `attach PROJECT_ID --name NAME --repository PATH` |
+| `link_runtime` with an existing registration | `registration.move` | `move REGISTRATION_ID --destination-project PROJECT_ID --expected-mapping-version N` |
+| `project remove`, `DELETE /api/projects/ID` | `registration.detach` | `detach REGISTRATION_ID --expected-mapping-version N` |
+
+Use the [operation inputs](authorization-contract.md#project-and-registration-writes-d3-3)
+on the API and on `/mcp/operations`. The MCP tool names use underscores,
+for example `registration_move`. Creating a project requires
+`projects:create`. The other actions require `project:manage`. A move
+requires it on both projects. Only full authority can act on a registration
+without a parent. The destination must be active.
+
+Before making a change, read `projects status PROJECT_ID`. Archive and
+restore use the project's `revision`. Move and detach use the registration's
+`mappingVersion`. For a parentless registration use `projects list`.
+If the version is null, the registration has no usable stamp. Do not guess
+a value. On a conflict, refresh and check which project owns the repository
+before deciding whether to repeat the action.
+
+Stop the server separately and let pending work finish before moving
+or detaching. **A move transfers access to historical Vault data, test
+history and storage samples with the registration.** A Vault blocks
+detachment. Detaching removes registration data including test runs.
+It preserves the project, grants, Knowledge and Knowledge history.
+Archive the project separately if needed.
+
+For online retries supply `--idempotency-key KEY` on the first attempt
+and reuse it with exactly the same command. Offline writes cannot use
+a key. Check the current state before repeating an unkeyed command
+whose answer was lost.
 
 ### Project resources on MCP (integration branch)
 
@@ -1136,14 +1197,9 @@ the original author IDs on historical records.
 
 Remove obsolete `WORKTREE_CONTROL_OWNER_TOKEN` and
 `WORKTREE_SWITCHER_OWNER_TOKEN` values from scripts and service environments.
-The legacy identity CLI still selects the owner variable before
-`WORKTREE_CONTROL_TOKEN`. The remaining legacy Knowledge commands for
-attachments and project management first check
-`WORKTREE_CONTROL_KNOWLEDGE_TOKEN`. Local content commands use operator
-authority through the socket or the offline lock. In protected modes a rejected credential
-ends the request without trying another variable. In `open`, legacy identity
-commands run as the anonymous installation even if a credential is present.
-The shared operations reject credentials in that mode.
+Local project and Knowledge content commands use operator authority
+through the socket or the offline lock. Shared operations reject
+credentials in `open` mode.
 
 Update scripts when moving from the release candidate to the integration branch.
 
@@ -1155,7 +1211,7 @@ Update scripts when moving from the release candidate to the integration branch.
 | `identity create-agent`, `list-agents`, `revoke-agent` and `list-agent-tokens`, including their HTTP actions | Use `account create agent`, `account list`, `account disable` and `account get` in `better-auth`. Check the token truncation flag before relying on the result. |
 | Knowledge grant and role commands, runtime delegation management, provider `knowledge-access` and `runtime-access` | Use `role list`, `role grant` and `role revoke` in `better-auth`. Inspect one account with `account get`. |
 | `identity issue-agent-token`, `revoke-token`, `issue-runtime-credential` and `rotate-runtime-credential`, including their HTTP actions | Use [agent tokens](#manage-agent-tokens-integration-branch) in `better-auth`. Replace a credential by issuing a new one. |
-| `identity create-knowledge-project` | This remaining identity command accepts installation authority in `token` and `open`. It is unavailable in `better-auth`. |
+| `identity create-knowledge-project` | Use [`projects create --name NAME`](#manage-projects-and-registrations-integration-branch). |
 
 The upgrade revokes the old runtime delegations and the credentials they
 depended on, even if the former sponsor retains an active human account.
@@ -2270,8 +2326,9 @@ choose another mode explicitly (see [Leave account mode](#leave-account-mode)).
 ### Transport contract
 
 On the integration branch, use the [Knowledge content operations](#use-knowledge-content-integration-branch)
-with the current project roles. The old `/api/knowledge` endpoint still
-handles project archive and restore, and runtime linking.
+with the current project roles. The old `/api/knowledge` endpoint is
+retired. Use the [project operations](#manage-projects-and-registrations-integration-branch)
+to manage projects and registrations.
 The table below describes the release candidate unless marked otherwise.
 
 | Entry point in active RBAC | Application enforcement |
