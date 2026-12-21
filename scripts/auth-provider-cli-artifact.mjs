@@ -87,12 +87,15 @@ const roleChange = (projectId, accountId, role, granted, changed, revision) => (
 const REVISION_HEX = /^[0-9a-f]{32}$/;
 /** Every credential variable the emitted CLI reads, under the current and the deprecated product prefix. */
 const CREDENTIAL_VARIABLE = /^WORKTREE_(CONTROL|SWITCHER)_(OWNER_|KNOWLEDGE_)?TOKEN$/;
+/** The refusal of the removed `identity` command (D3-3b), whatever its action, on stderr. */
+const IDENTITY_REMOVED = "The identity command was removed. Use projects create --name NAME for a project, and the account, role and admin-role commands for accounts and roles.";
 /**
- * One emitted legacy `identity` command of the same installation in token mode, offline under the controller lock. Its
- * administrator is the installation token, passed only in the child's environment (never an argument, never printed),
- * with every inherited credential variable removed so no other credential is presented first.
+ * One emitted `identity` command of the same installation, which D3-3b removed with its last action,
+ * create-knowledge-project. The installation token is presented only in the child's environment (never an argument,
+ * never printed), with every inherited credential variable removed, to show that no credential revives the command:
+ * it is refused before any path, lock or store with exit 1, the removal on stderr and nothing on stdout.
  */
-async function identity(directory, args, installationToken) {
+async function removedIdentity(directory, args, installationToken) {
   const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !CREDENTIAL_VARIABLE.test(name)));
   const run = start(["dist/cli/index.js", "identity", ...args, "--data-dir", join(directory, "data"), "--state-dir", join(directory, "state")],
     undefined, { ...env, WORKTREE_CONTROL_TOKEN: installationToken });
@@ -100,8 +103,8 @@ async function identity(directory, args, installationToken) {
   const result = await finish(run);
   assert(!`${result.stdout}${result.stderr}`.includes(installationToken));
   assert(!`${result.stdout}${result.stderr}`.includes(sentinel));
-  assert.equal(result.code, 0, `emitted CLI result: identity ${args[0]}: ${result.stderr}`);
-  return JSON.parse(result.stdout);
+  assert.equal(result.code, 1, `emitted CLI result: identity ${args[0]} is removed`);
+  assert.equal(result.stdout, ""); assert.equal(result.stderr.trim(), IDENTITY_REMOVED);
 }
 try {
   mkdirSync(emitted, { recursive: true, mode: 0o700 });
@@ -121,15 +124,23 @@ try {
     assert.equal((await cli(installation, args, undefined, 1)).code, "invalid_input", `provider ${args.slice(0, 2).join(" ")} is retired`);
   }
   assert.equal((await control(installation, ["account", "list"], 1)).error.reason, "accounts_not_enabled");
-  // A fresh installation starts in token mode. Its supported Knowledge project writer there is the installation
-  // token through the emitted `identity` command (the security fence refuses raw SQLite writes). The project is
-  // created before better-auth is selected; the token is held only in memory for this one child.
+  // A fresh installation starts in token mode. D3-3b removed the `identity` command with its last action,
+  // create-knowledge-project: even the installation token (held only in memory for that one child) does not revive it,
+  // and it creates nothing. The supported Knowledge project writer is the operator's `projects create` without a
+  // repository (project.create, installation permission projects:create), offline under the controller lock with no
+  // credential (the security fence refuses raw SQLite writes). The project is created before better-auth is selected.
   const installationToken = (await control(installation, ["auth", "token", "generate"])).token;
   assert(typeof installationToken === "string" && installationToken.length > 0);
-  const { project: knowledgeProject } = await identity(installation, ["create-knowledge-project", "--name", "Human knowledge"], installationToken);
-  assert(typeof knowledgeProject.id === "string" && knowledgeProject.id.length > 0);
-  assert.deepEqual(knowledgeProject, { id: knowledgeProject.id, name: "Human knowledge", status: "active", revision: 1,
-    createdAt: knowledgeProject.createdAt, updatedAt: knowledgeProject.createdAt });
+  await removedIdentity(installation, ["create-knowledge-project", "--name", "Human knowledge"], installationToken);
+  assert.deepEqual(await control(installation, ["projects", "list"]), { items: [], nextCursor: null }, "The removed identity command created no project.");
+  const createdProject = await control(installation, ["projects", "create", "--name", "Human knowledge"]);
+  const knowledgeProject = createdProject.project;
+  assert(typeof knowledgeProject?.projectId === "string" && knowledgeProject.projectId.length > 0);
+  assert.deepEqual(createdProject, { project: { projectId: knowledgeProject.projectId, name: "Human knowledge", status: "active", revision: 1 }, registration: null },
+    "projects create without a repository answers one project and no registration.");
+  assert.deepEqual(await control(installation, ["projects", "list"]),
+    { items: [{ projectId: knowledgeProject.projectId, name: "Human knowledge", status: "active", registrations: [], registrationsTruncated: false }], nextCursor: null },
+    "The operator sees the one project, with no registration.");
   await control(installation, ["auth", "mode", "set", "better-auth"]);
   assert.deepEqual(await control(installation, ["account", "list"]), { items: [], nextCursor: null }, "better-auth is selected with zero accounts.");
   const principalId = await createHuman(installation);
@@ -162,7 +173,7 @@ try {
   const human = { id: await createHuman(installation) }; assert.notEqual(human.id, principalId);
   const fresh = (await control(installation, ["account", "get", human.id])).account;
   assert.deepEqual([fresh.roles, fresh.adminRevision], [{ installation: [], projects: [] }, "0"], "No implicit admin.");
-  const projectId = knowledgeProject.id, emptyRoles = { projectId, revision: "0", items: [], nextCursor: null };
+  const projectId = knowledgeProject.projectId, emptyRoles = { projectId, revision: "0", items: [], nextCursor: null };
   assert.deepEqual(await control(installation, ["role", "list", projectId]), emptyRoles, "A project whose roles never changed reads revision 0.");
   // The retired provider access commands are refused as unknown actions before any input or data is read; nothing is written.
   const access = { principalId: human.id, scope: { kind: "knowledge-project", id: projectId }, role: "reader", permissions: ["knowledge:read"], expectedRevision: 0 };
@@ -265,7 +276,7 @@ export const authenticationProvider = { ...provider, async create(host, options)
   assert.equal((await cli(fatal, ["status"], undefined, 1)).code, "admin_outcome_unknown");
   retained.child.kill("SIGKILL"); await retained.done; // Only our finite fixture process. Production never forces this exit.
   console.log(JSON.stringify({ result: "passed", emittedModuleSha256: createHash("sha256").update(readFileSync(entry)).digest("hex"),
-    verified: ["fresh-built-cli-local-js-import", "retired-provider-principal-administration", "token-mode-installation-token-knowledge-project",
+    verified: ["fresh-built-cli-local-js-import", "retired-provider-principal-administration", "token-mode-identity-removed-operator-projects-create",
       "offline-configure-better-auth-zero-accounts-operator-create", "retired-provider-enroll-recover",
       "account-enroll-recover-stdin-exact-receipt", "retired-provider-knowledge-and-runtime-access", "account-role-grant-list-revoke-CAS-ABA-recover-disable",
       "strict-global-path-flags", "stable-material", "better-auth-failing-module-preserved-secret",
