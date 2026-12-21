@@ -6,7 +6,7 @@ import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { InvalidAttachmentObject, attachmentObjectPath, publishAttachmentObject } from "./attachment-objects";
+import { InvalidAttachmentObject, attachmentObjectPath, publishAttachmentObject, readableAttachmentObjectPath } from "./attachment-objects";
 
 vi.mock("node:fs", async importOriginal => ({ ...await importOriginal<typeof import("node:fs")>() }));
 const roots: string[] = [];
@@ -198,4 +198,126 @@ describe("durable attachment objects", () => {
     }
   });
 
+});
+
+describe("read-only attachment object lookup", () => {
+  /** The fixture parent and everything under it as lstat sees it (without atime), never following a link. */
+  function tree(parent: string, name = ".", entries: object[] = []): object[] {
+    const info = fs.lstatSync(join(parent, name));
+    entries.push({ name, mode: info.mode, uid: info.uid, ino: info.ino, nlink: info.nlink, size: info.size, mtime: info.mtimeMs, ctime: info.ctimeMs });
+    if (info.isDirectory()) for (const child of fs.readdirSync(join(parent, name)).sort()) tree(parent, join(name, child), entries);
+    return entries;
+  }
+  /** Spies on every filesystem call that could create, change, open or sync something. */
+  function effects() {
+    const spied = fs as unknown as Record<string, (...args: unknown[]) => unknown>;
+    return ["mkdirSync", "mkdtempSync", "chmodSync", "fchmodSync", "fsyncSync", "linkSync", "writeSync", "rmSync", "openSync", "symlinkSync", "renameSync", "unlinkSync"]
+      .map(name => vi.spyOn(spied, name));
+  }
+  /** Calls the lookup twice, as the read and release phases do, and proves neither changed anything. */
+  function unchanged(parent: string, lookup: () => unknown) {
+    const before = tree(parent), spies = effects(), outcomes: unknown[] = [];
+    for (let phase = 0; phase < 2; phase++) {
+      try { outcomes.push(lookup()); } catch (error) { outcomes.push(error); }
+    }
+    for (const spy of spies) expect(spy).not.toHaveBeenCalled();
+    vi.restoreAllMocks();
+    expect(tree(parent)).toEqual(before);
+    return outcomes;
+  }
+  function published() {
+    const f = fixture(); publishAttachmentObject(f.root, f.object, f.bytes); return f;
+  }
+
+  it("resolves a published object with the backup source's path and changes nothing", () => {
+    const f = published();
+    expect(unchanged(f.parent, () => readableAttachmentObjectPath(f.root, f.object))).toEqual([f.path, f.path]);
+    expect(attachmentObjectPath(f.root, f.object)).toBe(f.path);
+  });
+
+  it.each<[string, (f: ReturnType<typeof fixture>) => { root: string; object: { sha256: string; size: number } }]>([
+    ["a canonical parent alias under a 0755 parent", f => { fs.chmodSync(f.parent, 0o755); fs.symlinkSync(f.parent, join(f.parent, "alias"), "dir"); return { root: join(f.parent, "alias", "attachments"), object: f.object }; }],
+    ["a sticky world-writable parent", f => { fs.chmodSync(f.parent, 0o1777); return { root: f.root, object: f.object }; }],
+    ["an empty imported object", f => {
+      const object = { sha256: createHash("sha256").update("").digest("hex"), size: 0 };
+      publishAttachmentObject(f.root, object, Buffer.alloc(0)); return { root: f.root, object };
+    }],
+  ])("accepts %s without changing it", (_name, prepare) => {
+    const f = published(), { root, object } = prepare(f);
+    const expected = join(f.root, object.sha256.slice(0, 2), object.sha256);
+    try { expect(unchanged(f.parent, () => readableAttachmentObjectPath(root, object))).toEqual([expected, expected]); }
+    finally { fs.chmodSync(f.parent, 0o700); }
+  });
+
+  it.each<[string, (f: ReturnType<typeof fixture>) => string]>([
+    ["outer parent", f => join(f.parent, "missing", "attachments")],
+    ["root", f => f.root],
+    ["shard", f => { fs.mkdirSync(f.root, { mode: 0o700 }); return f.root; }],
+  ])("reports a missing %s without creating it", (_name, prepare) => {
+    const f = fixture(), root = prepare(f);
+    const [first, second] = unchanged(f.parent, () => readableAttachmentObjectPath(root, f.object));
+    for (const outcome of [first, second]) expect(outcome).toMatchObject({ code: "ENOENT" });
+    expect(fs.existsSync(join(f.parent, "missing"))).toBe(false);
+    expect(fs.existsSync(dirname(f.path))).toBe(false);
+  });
+
+  it("returns the path of a missing object in an existing shard and leaves the check to the reader", () => {
+    const f = published(); fs.unlinkSync(f.path);
+    expect(unchanged(f.parent, () => readableAttachmentObjectPath(f.root, f.object))).toEqual([f.path, f.path]);
+  });
+
+  it.each<[string, number, number]>([
+    ["a 0775 root", 0o775, 0o700],
+    ["a 0757 root", 0o757, 0o700],
+    ["a sticky 01775 root", 0o1775, 0o700],
+    ["a 0775 shard", 0o700, 0o775],
+    ["a 0775 root and shard", 0o775, 0o775],
+  ])("refuses %s without narrowing it", (_name, rootMode, shardMode) => {
+    const f = published(); fs.chmodSync(f.root, rootMode); fs.chmodSync(dirname(f.path), shardMode);
+    const outcomes = unchanged(f.parent, () => readableAttachmentObjectPath(f.root, f.object));
+    for (const outcome of outcomes) expect(outcome).toBeInstanceOf(InvalidAttachmentObject);
+    expect(fs.statSync(f.root).mode & 0o7777).toBe(rootMode);
+    expect(fs.statSync(dirname(f.path)).mode & 0o7777).toBe(shardMode);
+  });
+
+  it.each<[string, string, number]>([["root", "0775", 0o775], ["root", "0700", 0o700], ["shard", "0775", 0o775], ["shard", "0700", 0o700]])("refuses a %s symlink to a %s directory without touching its target", (location, _label, mode) => {
+    const f = fixture(), outside = join(f.parent, "outside");
+    fs.mkdirSync(outside); fs.chmodSync(outside, mode);
+    if (location === "shard") fs.mkdirSync(f.root, { mode: 0o700 });
+    fs.symlinkSync(outside, location === "root" ? f.root : dirname(f.path), "dir");
+    for (const outcome of unchanged(f.parent, () => readableAttachmentObjectPath(f.root, f.object))) expect(outcome).toBeInstanceOf(InvalidAttachmentObject);
+    expect(fs.statSync(outside).mode & 0o777).toBe(mode);
+  });
+
+  it("refuses a writable outer ancestor and a foreign-owned root without changing them", () => {
+    const writable = published(); fs.chmodSync(writable.parent, 0o775);
+    try {
+      for (const outcome of unchanged(writable.parent, () => readableAttachmentObjectPath(writable.root, writable.object))) expect(outcome).toBeInstanceOf(InvalidAttachmentObject);
+      expect(fs.statSync(writable.parent).mode & 0o777).toBe(0o775);
+    } finally { fs.chmodSync(writable.parent, 0o700); }
+
+    const foreign = published(), stat = fs.lstatSync;
+    vi.spyOn(fs, "lstatSync").mockImplementation(((path: fs.PathLike) => {
+      const info = stat(path);
+      if (path === foreign.root) Object.defineProperty(info, "uid", { value: (process.getuid?.() ?? 0) + 1 });
+      return info;
+    }) as typeof fs.lstatSync);
+    expect(() => readableAttachmentObjectPath(foreign.root, foreign.object)).toThrow(InvalidAttachmentObject);
+    vi.restoreAllMocks();
+  });
+
+  it("refuses an invalid digest or size before any filesystem access", () => {
+    const f = published(), lstat = vi.spyOn(fs, "lstatSync");
+    for (const object of [{ ...f.object, sha256: f.object.sha256.toUpperCase() }, { ...f.object, sha256: "../" + f.object.sha256.slice(3) }, { ...f.object, size: -1 }, { ...f.object, size: 1.5 }])
+      expect(() => readableAttachmentObjectPath(f.root, object)).toThrow(InvalidAttachmentObject);
+    expect(lstat).not.toHaveBeenCalled();
+  });
+
+  it("reads after a backup source lookup narrowed a legacy root and shard", () => {
+    const f = published(); fs.chmodSync(f.root, 0o775); fs.chmodSync(dirname(f.path), 0o775);
+    for (const outcome of unchanged(f.parent, () => readableAttachmentObjectPath(f.root, f.object))) expect(outcome).toBeInstanceOf(InvalidAttachmentObject);
+    expect(attachmentObjectPath(f.root, f.object)).toBe(f.path);
+    for (const path of [f.root, dirname(f.path)]) expect(fs.statSync(path).mode & 0o777).toBe(0o700);
+    expect(unchanged(f.parent, () => readableAttachmentObjectPath(f.root, f.object))).toEqual([f.path, f.path]);
+  });
 });
