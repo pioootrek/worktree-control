@@ -39,21 +39,21 @@ class FakePool {
     this.keys.push(sessionKey);
     this.projects.push(projectId);
     this.open++;
-    const pool = this, mine = new Set<{ resolve: (result: IteratorResult<void>) => void; reject: (error: Error) => void }>();
+    const mine = new Set<{ resolve: (result: IteratorResult<void>) => void; reject: (error: Error) => void }>();
     let started = false, finished = false;
     const iterator: AsyncIterableIterator<void> = {
-      next() {
+      next: () => {
         if (finished) return Promise.resolve<IteratorResult<void>>(done());
         if (!started) { started = true; return Promise.resolve<IteratorResult<void>>({ done: false, value: undefined }); }
         return new Promise<IteratorResult<void>>((resolve, reject) => {
           const read = { resolve, reject };
-          mine.add(read); pool.#pending.add(read);
+          mine.add(read); this.#pending.add(read);
         });
       },
-      return() {
+      return: () => {
         if (!finished) {
-          finished = true; pool.open--; pool.returns++;
-          for (const read of mine) { pool.#pending.delete(read); read.resolve(done()); }
+          finished = true; this.open--; this.returns++;
+          for (const read of mine) { this.#pending.delete(read); read.resolve(done()); }
           mine.clear();
         }
         return Promise.resolve(done());
