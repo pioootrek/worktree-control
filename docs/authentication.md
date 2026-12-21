@@ -591,10 +591,10 @@ one second to read the reason. If the reply breaks off or the reason
 does not arrive in time, you must sign in again. Only a complete, valid
 `credential_in_open_mode` refusal can switch the dashboard to open mode.
 
-The installation dashboard shows only registrations returned by
-`project.list`, up to 16 per project. If the list is incomplete, the
-dashboard names the affected projects. You cannot start or stop omitted
-registrations from this view. The dashboard hides the project cards when
+The installation dashboard reads `project.list` and uses compact
+`project.status` pages for projects with more than 16 registrations.
+If a listed registration has no corresponding runtime snapshot, the
+dashboard reports the incomplete view. It hides the project cards when
 the controller refuses the list, including during temporary unavailability.
 If the connection fails before the dashboard receives an answer, it can
 keep the last successful view of the same session with a warning.
@@ -651,8 +651,9 @@ In the account dashboard, the **Projects** tab lists projects where your
 role grants `project:read`. A project can appear before anyone attaches
 a server. Open the project to see its registrations. Load worktrees when
 you need a fresh Git scan. A status refresh does not repeat the scan.
-The list can show up to 16 registrations per project and a worktree
-request can return up to 64 worktrees across those registrations.
+The panel follows the status pages to show all registrations. Git
+discovery still covers at most the first 16 registrations and returns
+up to 64 worktrees in total.
 
 The account dashboard no longer shows the old claim, runtime, configuration
 and test controls. They depended on legacy memberships that a role grant
