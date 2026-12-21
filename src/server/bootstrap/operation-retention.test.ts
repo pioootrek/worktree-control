@@ -256,18 +256,19 @@ describe("composition", () => {
     requestBudget: new AuthenticationRequestBudget(16, 4), provider: null,
     eligibility: { controllerEligible: () => true, providerSessionEligible: () => false }, listeners: { unix: () => true } });
 
-  it("gives the store and key to the runner only, and keeps the registry at the forty-seven production operations", async () => {
+  it("gives the store and key to the runner only, and keeps the registry at the fifty-two production operations", async () => {
     const paths = installation();
     const { store, retention } = await start(paths, T0);
     const built = buildOperationsRuntime({ ...options(store), retention });
     if (!built.supported) throw new Error("expected supported mode");
-    // D3-2b: the 26 Knowledge content operations join knowledge.create_thread (independently declared fixture).
+    // D3-2b and D3-2c: the 26 Knowledge content operations and the five attachment operations join knowledge.create_thread
+    // (independently declared fixture).
     checkKnowledgeExpectations();
     const expected = ["account.create", "account.disable", "account.enroll", "account.get", "account.list",
       "account.recover", "account.token_issue", "account.token_revoke", "admin_role.grant", "admin_role.revoke",
       "coordination.close", "coordination.open", "coordination.renew", ...EXPECTED_KNOWLEDGE_IDS, "project.list", "project.status", "project.worktrees",
       "role.grant", "role.list", "role.revoke", "session.describe"];
-    expect(expected).toHaveLength(47);
+    expect(expected).toHaveLength(52);
     expect([...built.registry.ids()].sort()).toEqual(expected);
     expect("fingerprintKey" in built.runtime).toBe(false);
     expect("idempotency" in built.runtime).toBe(false);

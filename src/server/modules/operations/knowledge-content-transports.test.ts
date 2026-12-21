@@ -358,6 +358,7 @@ describe("Knowledge content operations on HTTP, MCP and the operator CLI (D3-2b)
 
     expect(await w.history()).toHaveLength(16);
     expect(w.published).toHaveLength(15);
+    // Content operations only: the attachment family (D3-2c) has its own suites.
     expect([...used].map(name => `knowledge.${name}`).sort()).toEqual([...EXPECTED_KNOWLEDGE_CONTENT_IDS]);
   });
 
@@ -476,7 +477,8 @@ describe("Knowledge content checks restored from the retired legacy transport su
     expect(await w.http("export_context", { ...input, format: "markdown" }, ada)).toEqual({ ok: true, value: markdown });
     expect(value(await w.everywhere("check_context_export", { ...input, fingerprint: context.fingerprint }, bot.secret))).toMatchObject({ current: true, fingerprint: context.fingerprint });
 
-    // The agent's MCP catalogue: every Knowledge tool but the approval, and includeSuperseded on the three context tools.
+    // The agent's MCP catalogue: every Knowledge tool but the approval (the five D3-2c attachment tools included), and
+    // includeSuperseded on the three context tools.
     const tools = (await (await w.client(bot.secret)).listTools()).tools;
     expect(tools.map(tool => tool.name).filter(name => name.startsWith("knowledge_"))).toEqual([...EXPECTED_KNOWLEDGE_AGENT_TOOLS]);
     for (const name of ["knowledge_task_context", "knowledge_export_context", "knowledge_check_context_export"]) {

@@ -14,7 +14,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { createControllerBackup, restoreControllerBackup } from "./controller-backup";
 import { acquireDatabaseOwnership, SqliteStateStore, SUPPORTED_SCHEMA_VERSION } from "./infrastructure/sqlite";
 import { IdentityService } from "./modules/identity";
-import { KnowledgeAttachmentService } from "./modules/knowledge";
+import { KnowledgeAttachmentService } from "./modules/knowledge/legacy-attachment-fixture";
 import { LegacyKnowledgeContentService } from "./modules/knowledge/legacy-content-fixture";
 import { BACKUP_LIMITS, hashFile } from "./infrastructure/sqlite";
 import { getOwnedRestoreStatus, prepareOwnedRestore, recoverOwnedRestore, restoreRoot } from "./infrastructure/sqlite";

@@ -211,7 +211,7 @@ through the explicit upgrade. The released steps through 49 stay frozen.
 
 | Old path / unfinished obligation | Why it remains | Deleting or resolving step |
 | --- | --- | --- |
-| `legacyKnowledgeSchemas` in `KnowledgeService.execute` and `registerKnowledgeTools` | The remaining eight names share the old `/api/knowledge` routers and `/mcp` catalogue. Content and project reads have moved. | D3-2c removes the five attachment cases. D3-3 replaces archive and restore, removes linking and retires the empty dispatch. |
+| `legacyKnowledgeSchemas` in `KnowledgeService.execute` and `registerKnowledgeTools` | After D3-2c only `archive_project`, `restore_project` and `link_runtime` share the old `/api/knowledge` routers and `/mcp` catalogue. | D3-3 replaces archive and restore, removes linking and retires the empty dispatch. |
 | `/api/identity/admin` in `http-server.ts` | `identity-management.ts` still sends `create-knowledge-project` | D3-3 replaces project creation |
 | `GET /api/dashboard` in `http-server.ts`, socket `dashboard` in `bootstrap/project-administration.ts` | `project-management.ts` still uses `gateway.dashboard()` for port selection in `project add` and for the local `doctor` report | D3-3 replaces port selection. D3-8 removes the aggregate dependency of the local report |
 | `GET /api/dashboard` and `GET /api/dashboard/live` in `http-server.ts` | `reconcile` in `features/dashboard/use-dashboard.ts` still needs the fields listed below | Remove each field with its family. D3-8 deletes the final aggregate endpoints |

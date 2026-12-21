@@ -11,13 +11,11 @@ import type { KnowledgePage } from "@/shared/contracts/knowledge";
 import type { KnowledgeAttachment, KnowledgeAttachmentRecordKind } from "@/shared/contracts/knowledge-attachments";
 import { knowledgeRequest, type KnowledgeCredential } from "./knowledge-client";
 import { credentialKey } from "./knowledge-hints";
-import { ATTACHMENT_DISCOVERY_LIMIT, IMAGE_PREVIEW_LIMIT, attachmentMatchesScope, decodePreviewText, documentUrl, previewKind, resolveDocumentLink } from "./document-reader-policy";
+import { ATTACHMENT_DISCOVERY_LIMIT, IMAGE_PREVIEW_LIMIT, attachmentMatchesScope, decodePreviewText, documentUrl, previewKind, resolveDocumentLink, verifiedAttachmentBytes, type AttachmentDownloadResult } from "./document-reader-policy";
 
 type Props = { token: KnowledgeCredential; projectId: string; recordId: string; recordKind: KnowledgeAttachmentRecordKind; changeVersion: number; presentation?: "attachments" | "documents"; onDocumentChange?: (open: boolean) => void };
-type DownloadResponse = { attachment: KnowledgeAttachment; dataBase64: string };
 type Preview = { id: string; kind: "markdown" | "text" | "image"; text?: string; url?: string };
 
-function bytesFromBase64(value: string): Uint8Array<ArrayBuffer> { return Uint8Array.from(atob(value), char => char.charCodeAt(0)); }
 function imageMime(file: KnowledgeAttachment): string {
   const type = file.mediaType.toLowerCase().split(";")[0].trim();
   if (/^image\/(png|jpeg|gif|webp)$/.test(type)) return type;
@@ -60,12 +58,17 @@ function headingText(node: ReactNode): string {
 }
 
 type AttachmentScope = Pick<Props, "token" | "projectId" | "recordId" | "recordKind">;
+/** The listed file's bytes under the view's own session and record, checked against the listing (see `verifiedAttachmentBytes`). */
 async function fetchChecked(file: KnowledgeAttachment, props: AttachmentScope, signal: AbortSignal): Promise<Uint8Array<ArrayBuffer>> {
-  const result = await knowledgeRequest<DownloadResponse>(props.token, "attachment", { projectId: props.projectId, attachmentId: file.id }, signal);
-  if (!attachmentMatchesScope(result.attachment, props.projectId, props.recordKind, props.recordId) || result.attachment.id !== file.id || result.attachment.size !== file.size || result.attachment.sha256 !== file.sha256) throw new Error("scope");
-  return bytesFromBase64(result.dataBase64);
+  const result = await knowledgeRequest<AttachmentDownloadResult>(props.token, "attachment", { projectId: props.projectId, attachmentId: file.id }, signal);
+  return verifiedAttachmentBytes(result, file, props.projectId, props.recordKind, props.recordId);
 }
 
+/**
+ * Saves one listed file. The view's unmount (another session, project or
+ * record) aborts a download in flight, so a late answer saves nothing; the
+ * saved file's object URL is revoked once the browser has taken it.
+ */
 function useDownload(props: Props, setError: (value: boolean) => void) {
   const [busy, setBusy] = useState(false);
   const active = useRef<AbortController | null>(null);
@@ -74,11 +77,11 @@ function useDownload(props: Props, setError: (value: boolean) => void) {
     const abort = new AbortController(); active.current?.abort(); active.current = abort;
     setBusy(true);
     try {
-      const result = await knowledgeRequest<DownloadResponse>(props.token, "attachment", { projectId: props.projectId, attachmentId: file.id }, abort.signal);
+      const bytes = await fetchChecked(file, props, abort.signal);
       if (abort.signal.aborted) return;
-      if (!attachmentMatchesScope(result.attachment, props.projectId, props.recordKind, props.recordId) || result.attachment.id !== file.id || result.attachment.sha256 !== file.sha256) throw new Error("scope");
-      const url = URL.createObjectURL(new Blob([bytesFromBase64(result.dataBase64)], { type: "application/octet-stream" }));
-      const link = document.createElement("a"); link.href = url; link.download = result.attachment.filename; link.click();
+      // An empty imported file saves as an empty file.
+      const url = URL.createObjectURL(new Blob([bytes], { type: "application/octet-stream" }));
+      const link = document.createElement("a"); link.href = url; link.download = file.filename; link.click();
       setTimeout(() => URL.revokeObjectURL(url), 1000); setError(false);
     } catch { if (!abort.signal.aborted) setError(true); } finally { if (!abort.signal.aborted) setBusy(false); if (active.current === abort) active.current = null; }
   };
@@ -105,12 +108,18 @@ function LegacyAttachments(props: Props) {
     if (!open) return;
     const abort = new AbortController();
     void knowledgeRequest<KnowledgePage<KnowledgeAttachment>>(props.token, "attachments", { projectId: props.projectId, recordId: props.recordId, recordKind: props.recordKind, offset }, abort.signal)
-      .then(value => { if (!abort.signal.aborted) { setPage(value); setError(false); } })
+      .then(value => {
+        if (abort.signal.aborted) return;
+        // A page that names another record's file is refused whole, as the documents listing refuses it.
+        if (value.items.some(file => !attachmentMatchesScope(file, props.projectId, props.recordKind, props.recordId))) { setPage(null); setError(true); return; }
+        setPage(value); setError(false);
+      })
       .catch(() => { if (!abort.signal.aborted) { setPage(null); setError(true); } });
     return () => abort.abort();
   }, [props.token, props.projectId, props.recordId, props.recordKind, offset, open, props.changeVersion]);
   return <section className="space-y-3 border-t border-border pt-4">
-    <Button variant="ghost" aria-expanded={open} onClick={() => setOpen(!open)}><Paperclip aria-hidden className="size-4" />{t("knowledge.attachments")}</Button>
+    {/* Collapsing drops the answer, so reopening never shows a listing that access may since have lost. */}
+    <Button variant="ghost" aria-expanded={open} onClick={() => { if (open) { setPage(null); setError(false); } setOpen(!open); }}><Paperclip aria-hidden className="size-4" />{t("knowledge.attachments")}</Button>
     {open && <>
       {error && <p role="alert" className="text-sm">{t("knowledge.attachmentsFailed")}</p>}
       {!error && !page && <p role="status">{t("knowledge.loading")}</p>}

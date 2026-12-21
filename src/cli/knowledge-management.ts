@@ -1,6 +1,6 @@
 import { readFileSync, statSync } from "node:fs";
 import type { AppPaths } from "../server/paths";
-import { isLegacyKnowledgeOperation, knowledgeRequestLimit, legacyKnowledgeSchemas, type KnowledgeFailure } from "../shared/contracts/knowledge";
+import { isLegacyKnowledgeOperation, LEGACY_KNOWLEDGE_REQUEST_BYTES, legacyKnowledgeSchemas, type KnowledgeFailure } from "../shared/contracts/knowledge";
 import { localDashboardEndpoint, readServiceAccess } from "./service-access";
 import { acquireControllerLock } from "../server/controller-lock";
 import { SqliteStateStore } from "../server/sqlite-store";
@@ -87,18 +87,20 @@ export async function runKnowledgeCommand(args: string[], paths: AppPaths, depen
   // The import reads no credential: only the output seam reaches it.
   if (args[0] === "execute-import") { runHubImportExecuteCommand(args, paths, { write: dependencies.write }); return; }
   const operation = args[0];
-  // The content operations, the thread write and the removed project reads never reach /api/knowledge (D3-2b).
+  // The content operations, the thread write, the attachment family (D3-2c) and the removed project reads
+  // never reach /api/knowledge (D3-2b).
   const moved = operation === undefined ? undefined : legacyKnowledgeRefusal(operation);
   if (moved !== undefined) throw new Error(moved);
-  // The shared allowlist of the legacy route (`legacyKnowledgeSchemas`): the attachment family until D3-2c and
-  // project archive, restore and runtime linking until D3-3. Every other name is refused before any request.
+  // The shared allowlist of the legacy route (`legacyKnowledgeSchemas`): project archive, restore and runtime
+  // linking until D3-3. Every other name is refused before any request.
   if (!isLegacyKnowledgeOperation(operation)) {
     throw new Error(`Usage: knowledge <${Object.keys(legacyKnowledgeSchemas).join("|")}> [--json '<input> ' | --input-file <path>]`);
   }
   if (args.length !== 1 && !(args.length === 3 && ["--json", "--input-file"].includes(args[1]!))) throw new Error("Use --json or --input-file with one JSON object.");
   let source = "{}";
   if (args[1] === "--input-file") {
-    if (statSync(args[2]!).size > 14_100_000) throw new Error("limit_exceeded: Knowledge input exceeds the maximum operation size.");
+    // The legacy route's one envelope limit; the large attachment allowances belong to the operations surface.
+    if (statSync(args[2]!).size > LEGACY_KNOWLEDGE_REQUEST_BYTES) throw new Error("limit_exceeded: Knowledge input exceeds the maximum operation size.");
     source = readFileSync(args[2]!, "utf8");
   } else if (args[1] === "--json") source = args[2]!;
   let input: unknown;
@@ -106,7 +108,7 @@ export async function runKnowledgeCommand(args: string[], paths: AppPaths, depen
   const parsed = legacyKnowledgeSchemas[operation].safeParse(input);
   if (!parsed.success) throw new Error("invalid_request: Invalid knowledge input.");
   const body = JSON.stringify({ operation, input: parsed.data });
-  if (Buffer.byteLength(body) > knowledgeRequestLimit(operation)) throw new Error("limit_exceeded: Knowledge request exceeds its operation limit.");
+  if (Buffer.byteLength(body) > LEGACY_KNOWLEDGE_REQUEST_BYTES) throw new Error("limit_exceeded: Knowledge request exceeds its operation limit.");
   // Without a credential the controller's active mode decides: open mode acts anonymously.
   const token = cliCredential(dependencies.environment ?? process.env, KNOWLEDGE_CREDENTIAL_VARIABLES);
   const access = readServiceAccess(paths.serviceAccessPath);

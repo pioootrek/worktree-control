@@ -60,13 +60,17 @@ async function expectUserBackupsForbidden(f: ControllerFixture, token: string): 
  * D3-1e (#28) removed `GET /api/identity` and `POST /api/runtime/read`. An installation token is checked with
  * `session.describe`, carried in the fixture's own token header only (with Authorization too it would be two
  * credentials). The operations surface refuses every scoped `wts_` token in token mode whether it is live or not,
- * and since D3-2b the legacy Knowledge route serves only the attachment and project lifecycle operations. So a
- * scoped token is checked on the surviving `attachment_policy` of the scheduled project, which tells a granted
- * credential (200) from a live one without a grant (403 `knowledge_forbidden`) and from an invalid one (401). It
- * carries that token in both of the fixture's credential headers and nothing else.
+ * and since D3-2c the legacy Knowledge route serves only project archive, restore and runtime linking. So a
+ * scoped token is checked on the legacy `restore_project` of the scheduled project, which authorizes
+ * `knowledge:write` before anything else. It tells a granted credential from a live one without a grant (403
+ * `knowledge_forbidden`) and from an invalid one (401). The deliberately unreached `expectedRevision` makes the
+ * granted answer a 409 `revision_conflict` from the update inside its transaction, which rolls back: the active
+ * project, its revision, its history and the idempotency records stay as they were. It carries that token in both
+ * of the fixture's credential headers and nothing else.
  */
 const describeSession = (f: ControllerFixture, token: string) => f.requestResult<Record<string, unknown>>("/api/operations/session.describe", { method: "POST", headers: { "x-worktree-control-token": token }, body: "{}" });
-const attachmentPolicy = (f: ControllerFixture, token: string, projectId: string) => f.requestResult<Record<string, unknown>>("/api/knowledge", { method: "POST", headers: { Authorization: `Bearer ${token}`, "x-worktree-control-token": token }, body: JSON.stringify({ operation: "attachment_policy", input: { projectId } }) });
+const UNREACHED_REVISION = 1_000_000;
+const staleRestore = (f: ControllerFixture, token: string, projectId: string) => f.requestResult<Record<string, unknown>>("/api/knowledge", { method: "POST", headers: { Authorization: `Bearer ${token}`, "x-worktree-control-token": token }, body: JSON.stringify({ operation: "restore_project", input: { projectId, expectedRevision: UNREACHED_REVISION, idempotencyKey: "grant-probe" } }) });
 const installationDescribed = { status: 200, body: { actor: { kind: "installation" }, mode: "token", listener: "api", fullAuthority: true } };
 const installationRefused = { status: 401, body: { error: { category: "unauthenticated", reason: "invalid_credential" } } };
 const scopedRefused = { status: 401, body: { code: "invalid_credential" } };
@@ -100,17 +104,21 @@ describe("S4u in built controller", () => {
     const retiredAdmin = (body: unknown) => f.requestResult<Record<string, unknown>>("/api/identity/admin", { method: "POST", headers: { Authorization: `Bearer ${f.installationToken}` }, body: JSON.stringify(body) });
     // The grant administration was removed (D3-1b): the legacy grant the Knowledge and S4u consumers read is written
     // offline by the current installation actor through the store writer, on the stopped fixture only. Its
-    // `attachments:read` lets the surviving legacy `attachment_policy` show whether the grant is in effect.
-    const grant = { principalId: principal.id, projectId, permissions: ["knowledge:read", "knowledge:write", "knowledge:export", "attachments:read"] as const };
-    const grantProbe = (token: string) => attachmentPolicy(f, token, projectId);
+    // `knowledge:write` lets the surviving legacy `restore_project` show whether the grant is in effect.
+    const grant = { principalId: principal.id, projectId, permissions: ["knowledge:read", "knowledge:write", "knowledge:export"] as const };
+    const grantProbe = (token: string) => staleRestore(f, token, projectId);
     const forbidden = { status: 403, ok: false, body: { code: "knowledge_forbidden", error: "Knowledge access denied." } };
-    const granted = { status: 200, body: { used: { files: 0 } } };
+    // Past authorization: the stale revision is the only refusal, and the project is still at a lower one.
+    const granted = { status: 409, ok: false, body: { code: "revision_conflict", currentRevision: expect.any(Number) } };
     // The restored grant row as the fenced resume leaves it: still stored, revoked.
-    const quarantinedGrant = { principalId: principal.id, projectId, permissions: ["attachments:read", "knowledge:export", "knowledge:read", "knowledge:write"], revokedAt: expect.any(String) };
+    const quarantinedGrant = { principalId: principal.id, projectId, permissions: ["knowledge:export", "knowledge:read", "knowledge:write"], revokedAt: expect.any(String) };
     // Negative control: the issued token alone reads nothing; positive control after the offline grant.
     expect(await grantProbe(issued.token)).toEqual(forbidden);
     await f.stop(); await f.writeLegacyKnowledgeGrants([grant]); await f.restart();
-    expect(await grantProbe(issued.token)).toMatchObject(granted);
+    const firstGranted = await grantProbe(issued.token);
+    expect(firstGranted).toMatchObject(granted);
+    // The probe writes nothing: a repeat finds the project at the same revision.
+    expect((await grantProbe(issued.token)).body).toEqual(firstGranted.body);
     const api = <T>(input?: unknown, token = issued.token) => f.request<T>("/api/user-backups", { headers: { Authorization: `Bearer ${token}` }, ...(input ? { method: "POST", body: JSON.stringify(input) } : {}) });
     // Content runs on the operations surface (D3-2b), where token mode accepts only the installation token; the
     // export below still runs as the schedule owner under its legacy grant.

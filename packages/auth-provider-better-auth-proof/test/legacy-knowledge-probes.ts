@@ -1,12 +1,14 @@
 /**
- * Knowledge probes for the provider proofs after D3-2b.
+ * Knowledge probes for the provider proofs after D3-2c.
  *
  * The legacy Knowledge envelope (`/api/knowledge` with a provider cookie or a
  * bearer, `ProviderKnowledgeApplication`, `KnowledgeService.execute` and the
  * legacy `/mcp` tools) now serves only project archive, restore and runtime
- * linking and the attachment family. Every content operation, `create_thread`,
- * `project` and `projects` is `invalid_request` there, after authentication and
- * before authorization or storage. Content runs on `/api/operations/knowledge.*`.
+ * linking. Every content operation, `create_thread`, `project`, `projects`
+ * (D3-2b) and the attachment family (D3-2c) is `invalid_request` there, after
+ * authentication and before authorization or storage. Content and attachments
+ * run on `/api/operations/knowledge.*`. No legacy read and no legacy
+ * attachment tool survives.
  *
  * What the proofs still need from the legacy envelope is a write that checks
  * the caller's current `knowledge:write`, keeps the legacy idempotency record
@@ -14,10 +16,7 @@
  * status writes do exactly that: `archive_project` and `restore_project`
  * authorize `knowledge:write` (archived projects allowed), look up the legacy
  * replay, then compare-and-set the project revision and write one project
- * history row authored by the caller. An ordinary human's legacy membership
- * carries only `knowledge:read` and `knowledge:write`, so no surviving
- * attachment read is open to it; agents with an explicit grant can use
- * `attachment_policy` (`attachments:read`) as a read probe instead.
+ * history row authored by the caller. They are the only probes here.
  *
  * Each successful status write advances the revision by one. Starting from a
  * fresh project (revision 1, active), archive at odd revisions and restore at

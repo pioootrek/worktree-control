@@ -11,7 +11,12 @@ import {
   type RegistrationStatus, type RegistrationSummary, type RegistrationWorktrees, type RetryDisposition, type SessionDescription,
 } from "@/shared/contracts/operations";
 import { isKnowledgeContentWrite, knowledgeContentNames, type KnowledgeContentName } from "@/shared/contracts/knowledge-content";
+import {
+  isKnowledgeAttachmentName, isKnowledgeAttachmentWrite, knowledgeAttachmentNames, knowledgeAttachmentRequestBytes, knowledgeAttachmentResponseBytes,
+  parseKnowledgeAttachment, type KnowledgeAttachmentName, type KnowledgeAttachmentRequest,
+} from "@/shared/contracts/knowledge-attachment-operations";
 import { knowledgeThreadContentConfirms, knowledgeWriteConfirmationFault } from "@/features/knowledge/knowledge-write-confirmation";
+import { knowledgeAttachmentAnswer } from "@/features/knowledge/knowledge-attachment-answers";
 
 /**
  * The typed browser client of the shared project reads: `session.describe`,
@@ -108,7 +113,25 @@ import { knowledgeThreadContentConfirms, knowledgeWriteConfirmationFault } from 
  * key and never takes it for a confirmation. A failure before the write was
  * sent (its binding could not be established, or a sibling's lost login
  * stopped the shared lifecycle request) never carries another request's
- * effect: it is `not_started` when one was attached. `legacyKnowledgeTransport`
+ * effect: it is `not_started` when one was attached.
+ *
+ * Knowledge attachments (D3-2c). The five attachment operations
+ * (`attachments`, `attachment_policy`, `check_attachment_batch`, `attachment`
+ * and `create_attachment`, the only write) join the closed list under the same
+ * rules, with their own bounds from the shared contract and no other
+ * operation's: the input must pass `parseKnowledgeAttachment` and fit
+ * `knowledgeAttachmentRequestBytes` (14,100,000 bytes for an upload, 4 MiB for
+ * a manifest, 64 KiB otherwise), and the answer is read up to
+ * `knowledgeAttachmentResponseBytes` (14,100,000 bytes for a download, 8 MiB
+ * for a manifest report, 2 MiB for a listing, 256 KiB otherwise). Every other
+ * request keeps the transport ceiling of 256 KiB. An answer is delivered only
+ * as the checked copy `knowledgeAttachmentAnswer` gives for the parsed body
+ * that was sent (rows of the requested project and record, a download of the
+ * requested attachment whose bytes have its size and digest, an upload holding
+ * the filename, media type, size and digest sent, a manifest report derived
+ * from the manifest sent); any other 200 answer is `malformed_response` or
+ * `mismatched_response`, for an upload with the effect `unknown`.
+ * `legacyKnowledgeTransport`
  * prepares the same exclusive credential for the deferred legacy route and
  * checks the tab handle; it sends nothing. `tabCoordinationEnd` gives the
  * handle's end signal alone, never its port.
@@ -261,7 +284,7 @@ function refusalDeadline(signal: AbortSignal | undefined): { stopped: Stop; rele
  * first. A body read no further is cancelled without waiting for its source to settle the cancellation,
  * which it may never do; a read still pending then ends with the cancellation and is no longer looked at.
  */
-async function boundedText(response: Response, stopped?: Stop): Promise<string | null> {
+async function boundedText(response: Response, stopped?: Stop, limit = MAX_RESPONSE_BYTES): Promise<string | null> {
   const body = response.body;
   if (!body) return "";
   const reader = body.getReader();
@@ -276,7 +299,7 @@ async function boundedText(response: Response, stopped?: Stop): Promise<string |
     if (done) break;
     if (!ArrayBuffer.isView(value)) return abandon();
     size += value.byteLength;
-    if (size > MAX_RESPONSE_BYTES) return abandon();
+    if (size > limit) return abandon();
     chunks.push(new Uint8Array(value.buffer, value.byteOffset, value.byteLength));
   }
   const bytes = new Uint8Array(size);
@@ -290,17 +313,18 @@ async function boundedText(response: Response, stopped?: Stop): Promise<string |
 
 /**
  * The body as parsed JSON, or `undefined` when it is not JSON of an acceptable
- * size and type. A body that breaks off is a transport failure, except under a
- * 401: the status alone is the controller's refusal, so its body is treated as
- * malformed and nothing of what arrived is read. The same holds for a 401 body
- * that is not complete when its budget runs out. Cancellation, also while a
- * 401 body is awaited, rejects with the signal's reason.
+ * size (at most `limit` bytes) and type. A body that breaks off is a transport
+ * failure, except under a 401: the status alone is the controller's refusal,
+ * so its body is treated as malformed and nothing of what arrived is read.
+ * The same holds for a 401 body that is not complete when its budget runs
+ * out. Cancellation, also while a 401 body is awaited, rejects with the
+ * signal's reason.
  */
-async function jsonBody(response: Response, signal: AbortSignal | undefined): Promise<unknown> {
+async function jsonBody(response: Response, signal: AbortSignal | undefined, limit = MAX_RESPONSE_BYTES): Promise<unknown> {
   // Only a 401 is bounded in time: every other answer keeps the transport's own behaviour.
   const deadline = response.status === 401 ? refusalDeadline(signal) : null;
   let raw: string | null;
-  try { raw = await boundedText(response, deadline?.stopped); } catch {
+  try { raw = await boundedText(response, deadline?.stopped, limit); } catch {
     checkAborted(signal);
     if (response.status === 401) return undefined;
     throw localError("transport_failed");
@@ -359,10 +383,12 @@ const IDEMPOTENCY_HEADER = "Idempotency-Key";
 /**
  * One POST of one read, lifecycle or Knowledge request. Resolves with the parsed JSON of a 200 answer; never
  * follows a redirect. `presentation` adds `Coordination-Session` beside the credential; `mutation` admits a
- * refusal's effect state; `idempotencyKey` adds `Idempotency-Key`; `serialized` is the body when already encoded.
+ * refusal's effect state; `idempotencyKey` adds `Idempotency-Key`; `serialized` is the body when already encoded;
+ * `responseBytes` is the operation's own answer bound, when it has one.
  */
 async function post(prepared: Prepared, operation: ProjectReadOperationId | CoordinationOperationId | KnowledgeOperationId, input: object,
-  signal: AbortSignal | undefined, options: { presentation?: string; mutation?: boolean; idempotencyKey?: string; serialized?: string } = {}): Promise<unknown> {
+  signal: AbortSignal | undefined,
+  options: { presentation?: string; mutation?: boolean; idempotencyKey?: string; serialized?: string; responseBytes?: number } = {}): Promise<unknown> {
   checkAborted(signal);
   let response: Response;
   try {
@@ -395,7 +421,7 @@ async function post(prepared: Prepared, operation: ProjectReadOperationId | Coor
     await response.body?.cancel().catch(() => undefined);
     throw localError(redirect ? "redirected" : "malformed_response");
   }
-  const body = await jsonBody(response, signal);
+  const body = await jsonBody(response, signal, options.responseBytes);
   if (response.status !== 200) throw releasedError(body, response.status, options.mutation === true) ?? derivedError(response.status);
   return body === undefined ? fail() : body;
 }
@@ -890,11 +916,11 @@ export async function projectWorktrees(credential: ProjectReadCredential, projec
 
 // Knowledge ---------------------------------------------------------------------
 
-/** The Knowledge operations of the operations surface: the 26 content operations and thread creation. */
-export type KnowledgeOperationName = KnowledgeContentName | "create_thread";
+/** The Knowledge operations of the operations surface: the 26 content operations, thread creation and the five attachment operations. */
+export type KnowledgeOperationName = KnowledgeContentName | "create_thread" | KnowledgeAttachmentName;
 type KnowledgeOperationId = `knowledge.${KnowledgeOperationName}`;
 
-const KNOWLEDGE_OPERATIONS: ReadonlySet<string> = new Set<string>([...knowledgeContentNames, "create_thread"]);
+const KNOWLEDGE_OPERATIONS: ReadonlySet<string> = new Set<string>([...knowledgeContentNames, "create_thread", ...knowledgeAttachmentNames]);
 /** The runner's idempotency key grammar. */
 const IDEMPOTENCY_KEY = /^[A-Za-z0-9._:-]{1,128}$/;
 /** The API listener's request ceilings: the default, and the one of a retained Knowledge write. */
@@ -910,6 +936,7 @@ export function isKnowledgeOperationName(name: unknown): name is KnowledgeOperat
 /** Whether the operation is a retained write, which takes an idempotency key. */
 export function isKnowledgeWrite(name: KnowledgeOperationName): boolean {
   if (!isKnowledgeOperationName(name)) throw new TypeError("Unknown Knowledge operation.");
+  if (isKnowledgeAttachmentName(name)) return isKnowledgeAttachmentWrite(name);
   return name === "create_thread" || isKnowledgeContentWrite(name);
 }
 
@@ -957,15 +984,29 @@ function parseCreatedThread(value: unknown, requested: ProjectId, sent: unknown)
   return { value: copy };
 }
 
+/** The parsed attachment request of `sent`, or `invalid_input`: nothing the shared contract refuses is sent. */
+function attachmentRequest(name: KnowledgeAttachmentName, sent: unknown): KnowledgeAttachmentRequest {
+  try { return parseKnowledgeAttachment(name, sent); } catch { throw localError("invalid_input"); }
+}
+
+/** The checked copy of an attachment answer for `request`, or the fault it names. */
+function attachmentAnswer(request: KnowledgeAttachmentRequest | null, answer: unknown): object {
+  if (request === null) throw malformed();
+  const verdict = knowledgeAttachmentAnswer(request, answer);
+  if ("fault" in verdict) throw verdict.fault === "mismatched_response" ? mismatched() : malformed();
+  return verdict.value;
+}
+
 /**
  * One Knowledge operation on the operations surface: `name` from the closed
  * list, `input` its raw input (it must name a valid `projectId` and never
  * carry `idempotencyKey`), and for a write exactly one idempotency key in
  * the runner's grammar (a read takes none). Resolves with the answer's JSON
  * object; a content write answers `{ value }` once its value confirms the
- * request, and thread creation is returned as `{ value: thread }`. With
- * `tab` the request presents the tab's binding under the rules of the module
- * comment.
+ * request, and thread creation is returned as `{ value: thread }`. An
+ * attachment operation resolves with the checked copy of its answer, an
+ * upload as `{ value }`. With `tab` the request presents the tab's binding
+ * under the rules of the module comment.
  */
 export async function knowledgeOperation(credential: ProjectReadCredential, name: KnowledgeOperationName, input: object,
   options: { signal?: AbortSignal; tab?: TabCoordination; idempotencyKey?: string } = {}): Promise<object> {
@@ -981,13 +1022,19 @@ export async function knowledgeOperation(credential: ProjectReadCredential, name
   // The parsed body as sent: an answer is confirmed against it, never against `raw`, which the caller may change.
   let sent: unknown;
   try { serialized = JSON.stringify(raw); sent = JSON.parse(serialized); } catch { throw localError("invalid_input"); }
-  if (new TextEncoder().encode(serialized).byteLength > (write ? KNOWLEDGE_WRITE_BODY_BYTES : KNOWLEDGE_READ_BODY_BYTES)) throw localError("request_too_large");
+  // An attachment operation has its own bounds (D3-2c); every other operation keeps the listener's.
+  const requestBytes = isKnowledgeAttachmentName(name) ? knowledgeAttachmentRequestBytes(name) : write ? KNOWLEDGE_WRITE_BODY_BYTES : KNOWLEDGE_READ_BODY_BYTES;
+  if (new TextEncoder().encode(serialized).byteLength > requestBytes) throw localError("request_too_large");
+  const parsedAttachment = isKnowledgeAttachmentName(name) ? attachmentRequest(name, sent) : null;
+  const responseBytes = isKnowledgeAttachmentName(name) ? knowledgeAttachmentResponseBytes(name) : undefined;
   const { signal, tab } = options;
   return coordinated(prepared, tab, signal, async presentation => {
     try {
       const answer = await post(prepared, `knowledge.${name}`, raw, signal, {
         ...(presentation === undefined ? {} : { presentation }), ...(write ? { mutation: true, idempotencyKey: key } : {}), serialized,
+        ...(responseBytes === undefined ? {} : { responseBytes }),
       });
+      if (isKnowledgeAttachmentName(name)) return attachmentAnswer(parsedAttachment, answer);
       if (name === "create_thread") return parseCreatedThread(answer, requested, sent);
       if (!write) return objectAnswer(answer);
       const body = exact(answer, ["value"]);

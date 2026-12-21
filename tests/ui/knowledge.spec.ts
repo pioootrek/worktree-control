@@ -2,8 +2,8 @@ import { expect, test, type Page } from "@playwright/test";
 import { isCoordinationOperation, type CoordinationFixture } from "./coordination-fixture";
 import { dashboardFixture, FIXTURE_INSTALLATION_TOKEN, fixtureRegistryAnswer, type FixtureRegistry } from "./dashboard-fixture";
 import {
-  answerOnce, createKnowledgeOperations, isKnowledgeWriteName, KNOWLEDGE_OPERATION_NAMES, knowledgeRefusal, knowledgeRegistryProject,
-  mountKnowledgeDashboard, type KnowledgeOutcome,
+  answerOnce, attachmentTransportProblems, createKnowledgeOperations, isKnowledgeWriteName, KNOWLEDGE_OPERATION_NAMES, knowledgeAttachmentDownload,
+  knowledgeAttachmentFile, knowledgeAttachmentPolicy, knowledgeRefusal, knowledgeRegistryProject, mountKnowledgeDashboard, type KnowledgeOutcome,
 } from "./knowledge-operations-fixture";
 import type { TaskStateInput, TaskStateSource } from "@/shared/contracts/knowledge-task-state";
 import { openPreferences, selectLanguage } from "./shell-actions";
@@ -128,8 +128,8 @@ function expectKnowledgeTransport(f: Awaited<ReturnType<typeof mountKnowledge>>)
     else expect(call.idempotencyKey).toBeNull();
     expect(call.body).not.toHaveProperty("idempotencyKey");
   }
-  // Only the deferred attachment family may still reach the legacy route.
-  expect(f.knowledge.legacy.filter(call => !["attachments", "attachment", "attachment_policy"].includes(call.operation))).toEqual([]);
+  // The attachment family moved too (D3-2c): no Knowledge view reaches the legacy route.
+  expect(f.knowledge.legacy).toEqual([]);
 }
 
 function currentStateView(taskId: string, patch: { freshness?: "current" | "changed_since"; consent?: string; approvalMethod?: string | null; blockers?: TaskStateInput["blockers"]; ownerDecision?: TaskStateInput["ownerDecision"]; review?: TaskStateInput["delivery"]["review"]; outcomeSources?: TaskStateSource[]; replyThreadIds?: Array<{ replyId: string; threadId: string }> } = {}) {
@@ -321,14 +321,14 @@ test("a cited reply source links into its discussion and focuses the exact reply
 test("attachment capacity shows WinPath logical usage, refresh, exceeded and denied states in EN/PL", async ({ page }) => {
   const f = await mountKnowledge(page);
   let used = { bytes: 183705590, files: 1300 }, denied = false;
-  // The attachment family stays on the legacy route until D3-2c.
-  f.knowledge.handleLegacy(({ operation }) => {
-    if (operation !== "attachment_policy") return undefined;
-    if (denied) return { status: 403, json: { code: "knowledge_forbidden", error: "Denied" } };
-    return { json: { projectId: "knowledge-only", limits: { fileBytes: 10485760, projectBytes: 536870912, projectFiles: 5000 },
-      used, largestFileBytes: 1755023, remaining: { bytes: Math.max(0, 536870912 - used.bytes), files: Math.max(0, 5000 - used.files) },
-      exceeded: used.files > 5000 ? [{ constraint: "projectFiles", unit: "records", used: used.files, limit: 5000, incoming: 0, remaining: 0 }] : [], accounting: "logical_attachment_records", physicalDiskUsage: null } };
+  // The policy is `knowledge.attachment_policy` on the operations surface (D3-2c), its remaining and exceeded figures
+  // derived from the limits and usage as the controller derives them.
+  f.knowledge.handle(({ name, input }) => {
+    if (name !== "attachment_policy") return undefined;
+    if (denied) return knowledgeRefusal.forbidden();
+    return { result: knowledgeAttachmentPolicy(String(input.projectId), { fileBytes: 10485760, projectBytes: 536870912, projectFiles: 5000 }, used, 1755023) };
   });
+  const policies = () => f.knowledge.calls.filter(call => call.name === "attachment_policy");
   const summary = page.getByText("Attachment capacity", { exact: true });
   await summary.focus(); await page.keyboard.press("Enter");
   await expect(page.getByText("183,705,590 / 536,870,912 B", { exact: true })).toBeVisible();
@@ -346,13 +346,18 @@ test("attachment capacity shows WinPath logical usage, refresh, exceeded and den
   await page.setViewportSize({ width: 390, height: 844 });
   await expect(page.getByText("Kwota logiczna liczy każdy rekord", { exact: false })).toBeVisible();
   denied = true;
+  const beforeDenial = policies().length;
   await page.getByRole("button", { name: "Odśwież", exact: true }).click();
   await expect(page.getByText("Brak uprawnienia do odczytu wykorzystania załączników.", { exact: true })).toBeVisible();
   await expect(page.getByText("Kwota logiczna liczy każdy rekord", { exact: false })).toBeHidden();
-  // The legacy route carries the session's bearer alone, never the coordination binding or a key.
-  const policies = f.knowledge.legacy.filter(call => call.operation === "attachment_policy");
-  expect(policies.length).toBeGreaterThan(0);
-  for (const call of policies) expect(call).toMatchObject({ input: { projectId: "knowledge-only" }, authorization: `Bearer ${FIXTURE_INSTALLATION_TOKEN}`, cookie: null, coordination: null, idempotencyKey: null });
+  await expect(page.getByText("Przekroczona kwota. Nowe zapisy wymagają sprawdzenia pojemności.", { exact: true })).toBeHidden();
+  // The refusal is final: one read, never repeated on another route or credential.
+  expect(policies()).toHaveLength(beforeDenial + 1);
+  // Each read was the session's bearer alone with the tab's binding, as the content reads are, and nothing used the legacy route.
+  expect(policies().length).toBeGreaterThan(1);
+  for (const call of policies()) expect(call.input).toEqual({ projectId: "knowledge-only" });
+  expect(attachmentTransportProblems(f.knowledge, f.coordination, `Bearer ${FIXTURE_INSTALLATION_TOKEN}`)).toEqual([]);
+  expect(f.knowledge.legacy).toEqual([]);
   expect(f.errors).toEqual([]);
 });
 
@@ -1521,12 +1526,13 @@ test("agent context remains copyable when clipboard access is denied", async ({ 
 test("an entry exposes authorized attachments and downloads their bytes", async ({ page }) => {
   const f = await mountKnowledge(page);
   f.records.push({ id: "attached", projectId: "knowledge-only", title: "With evidence", description: "Inspect the file", status: "open", priority: "now", revision: 1, createdBy: "owner" });
-  const requests: string[] = [];
-  // The attachment family stays on the legacy route until D3-2c.
-  f.knowledge.handleLegacy(({ operation }) => {
-    const attachment = { id: "file-1", projectId: "knowledge-only", recordKind: "task", recordId: "attached", filename: "evidence.txt", mediaType: "text/plain", size: 8, sha256: "fixture", createdBy: "owner", createdAt: "2026-01-01" };
-    if (operation === "attachments") return { json: { items: [attachment], nextOffset: null } };
-    if (operation === "attachment") { requests.push(operation); return { json: { attachment, dataBase64: "ZXZpZGVuY2U=" } }; }
+  // The listing and the download are attachment operations on the operations surface (D3-2c), with the real size
+  // and SHA-256 of the stored bytes.
+  const bytes = Buffer.from("evidence");
+  const attachment = knowledgeAttachmentFile({ id: "file-1", projectId: "knowledge-only", recordKind: "task", recordId: "attached", filename: "evidence.txt", mediaType: "text/plain" }, bytes);
+  f.knowledge.handle(({ name }) => {
+    if (name === "attachments") return { result: { items: [attachment], nextOffset: null } };
+    if (name === "attachment") return { result: knowledgeAttachmentDownload(attachment, bytes) };
     return undefined;
   });
   await page.getByRole("button", { name: "Refresh", exact: true }).click();
@@ -1538,10 +1544,10 @@ test("an entry exposes authorized attachments and downloads their bytes", async 
   expect(download.suggestedFilename()).toBe("evidence.txt");
   const { readFile } = await import("node:fs/promises");
   expect(await readFile((await download.path())!, "utf8")).toBe("evidence");
-  expect(requests).toEqual(["attachment"]);
-  expect(f.knowledge.legacy.find(call => call.operation === "attachment")).toMatchObject({
-    input: { projectId: "knowledge-only", attachmentId: "file-1" }, authorization: `Bearer ${FIXTURE_INSTALLATION_TOKEN}`, coordination: null, idempotencyKey: null,
-  });
+  expect(f.knowledge.calls.filter(call => call.name === "attachments").map(call => call.input)).toContainEqual(expect.objectContaining({ projectId: "knowledge-only", recordKind: "task", recordId: "attached" }));
+  expect(f.knowledge.calls.filter(call => call.name === "attachment").map(call => call.input)).toEqual([{ projectId: "knowledge-only", attachmentId: "file-1" }]);
+  expect(attachmentTransportProblems(f.knowledge, f.coordination, `Bearer ${FIXTURE_INSTALLATION_TOKEN}`)).toEqual([]);
+  expect(f.knowledge.legacy).toEqual([]);
   expect(f.errors).toEqual([]);
 });
 

@@ -7,6 +7,7 @@ import { isKnowledgeContentWrite, knowledgeContentNames, parseKnowledgeContent }
 import { TASK_STATE_MAX_SOURCES } from "@/shared/contracts/knowledge-task-state";
 import { OPERATIONS_HTTP_LIMITS, type OperationsHttpRuntime } from "./operations-http";
 import { createOperationsMcp, MCP_IDEMPOTENCY_ARGUMENT, OPERATIONS_MCP_REQUEST_ENVELOPE_BYTES, OPERATIONS_MCP_TOOLS } from "./operations-mcp";
+import { OPERATIONS_LARGE_BODY_BYTES } from "./operations-large-body";
 
 /**
  * D3-2b on `/mcp/operations`: a valid content write passes its operation's
@@ -14,6 +15,8 @@ import { createOperationsMcp, MCP_IDEMPOTENCY_ARGUMENT, OPERATIONS_MCP_REQUEST_E
  * tool, without task metadata. Every other message, also one carrying the same
  * arguments, keeps the default ceilings and is refused before mint. The
  * runtime is a stub whose mutation release runs the real content parser.
+ * A body past `OPERATIONS_LARGE_BODY_BYTES` first asks the composition's
+ * credential-only check (`largeRequestCredentials`) before a large slot.
  */
 const KIB = 1024;
 const cleanups: (() => Promise<void>)[] = [];
@@ -21,6 +24,7 @@ afterEach(async () => { for (const clean of cleanups.splice(0).reverse()) await 
 
 type Reply = { status: number; body: Record<string, unknown> };
 type Released = { operation: string; input: unknown; key: unknown };
+type LargeCheck = { listener: unknown; session: unknown };
 
 const toolOf = (operation: string) => {
   const tool = OPERATIONS_MCP_TOOLS.find(each => each.operation === operation);
@@ -28,11 +32,16 @@ const toolOf = (operation: string) => {
   return tool.name;
 };
 
-/** A stub composition: every mint succeeds; a mutation release parses with the real content parser and commits `{ ok: true }`. */
-async function adapter() {
+/**
+ * A stub composition: every mint succeeds; a mutation release parses with the real content parser and commits `{ ok: true }`.
+ * Its credential-only large-request check admits every caller and records each call; `largeCheck: false` is a
+ * composition without that optional method.
+ */
+async function adapter(options: { largeCheck?: boolean } = {}) {
   const ids = ["session.describe", "project.status", ...knowledgeContentNames.map(name => `knowledge.${name}`)];
   const minted = { count: 0 };
   const released: Released[] = [];
+  const largeChecks: LargeCheck[] = [];
   const operationOf = (id: string) => {
     const name = knowledgeContentNames.find(each => `knowledge.${each}` === id);
     return { id, kind: name !== undefined && isKnowledgeContentWrite(name) ? "mutation" : "read",
@@ -42,6 +51,9 @@ async function adapter() {
   const runtime = {
     supported: true,
     mint: async () => { minted.count++; return { ok: true, context: {} }; },
+    ...(options.largeCheck === false ? {} : {
+      largeRequestCredentials: (listener: unknown, _presented: unknown, session: unknown) => { largeChecks.push({ listener, session }); return { ok: true }; },
+    }),
     eligible: () => true,
     providerSessionEligibility: () => "eligible",
     runtime: { now: () => Date.now() },
@@ -64,17 +76,20 @@ async function adapter() {
   const server: HttpServer = createServer((request, response) => { void mcp.handle(request, response); });
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
   cleanups.push(async () => { mcp.stop(); await mcp.drain(); server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); });
+  // A refusal before the body is not drained and closes its connection, so an error after a response began is ignored.
   const send = (text: string) => new Promise<Reply>((resolve, reject) => {
+    let answered = false;
     const call = httpRequest({ host: "127.0.0.1", port: (server.address() as AddressInfo).port, path: "/mcp/operations", method: "POST",
       headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream" } }, response => {
+      answered = true;
       const chunks: Buffer[] = []; response.on("data", chunk => chunks.push(chunk)); response.on("error", reject);
       response.on("end", () => {
         try { resolve({ status: response.statusCode!, body: JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown> }); } catch (error) { reject(error); }
       });
     });
-    call.on("error", reject); call.end(text);
+    call.on("error", error => { if (!answered) reject(error); }); call.end(text);
   });
-  return { minted, released, send };
+  return { minted, released, largeChecks, send };
 }
 
 const call = (name: string, args: unknown, id: number | string = 1, params: Record<string, unknown> = {}) =>
@@ -218,8 +233,17 @@ describe("operations MCP Knowledge content request allowances", () => {
       expect(OPERATIONS_HTTP_LIMITS.operationBodyBytes[operation], operation).toBe(256 * KIB);
     }
     const create = toolOf("knowledge.create_memory");
+    // The outer allowance of a content write is exactly the large-body threshold: reaching it asks no large check.
+    expect(outer).toBe(OPERATIONS_LARGE_BODY_BYTES);
     expect((await t.send(padded(call(create, { ...memory(), [MCP_IDEMPOTENCY_ARGUMENT]: "m-1" }, 1), outer))).status).toBe(200);
+    expect(t.largeChecks).toEqual([]);
+    expect(t.minted.count).toBe(1);
+    // One byte more crosses it: the admitted credential check runs once, on MCP without a session, and the byte
+    // ceiling still refuses the body before mint and before any operation.
     expect(await t.send(padded(call(create, memory(), 2), outer + 1))).toMatchObject(tooLarge);
+    expect(t.largeChecks).toEqual([{ listener: "mcp", session: null }]);
+    expect(t.minted.count).toBe(1);
+    expect(t.released.map(each => each.key)).toEqual(["m-1"]);
     // A valid body near the field limit of 64 KiB, as a JSON string: bytes, not only shape, are widened.
     const large = memory("x".repeat(60 * KIB));
     expect((await t.send(padded(call(create, { ...large, [MCP_IDEMPOTENCY_ARGUMENT]: "m-2" }, 3), 128 * KIB))).status).toBe(200);
@@ -233,5 +257,20 @@ describe("operations MCP Knowledge content request allowances", () => {
     ];
     for (const [name, message] of defaults) expect(await t.send(padded(message, OPERATIONS_HTTP_LIMITS.bodyBytes + 1)), name).toMatchObject(tooLarge);
     expect(t.minted.count).toBe(before);
+    // Every other body stayed within the threshold: the one large check is still the crossing's.
+    expect(t.largeChecks).toHaveLength(1);
+  });
+
+  it("fails closed at the same crossing for a composition without the large-request check, before mint", async () => {
+    const t = await adapter({ largeCheck: false });
+    const outer = 256 * KIB + OPERATIONS_MCP_REQUEST_ENVELOPE_BYTES;
+    const create = toolOf("knowledge.create_memory");
+    // Within the threshold nothing asks for the check, so the content write is released as before.
+    expect((await t.send(padded(call(create, { ...memory(), [MCP_IDEMPOTENCY_ARGUMENT]: "m-1" }, 1), outer))).status).toBe(200);
+    expect(t.minted.count).toBe(1);
+    expect(await t.send(padded(call(create, { ...memory(), [MCP_IDEMPOTENCY_ARGUMENT]: "m-2" }, 2), outer + 1))).toMatchObject({
+      status: 500, body: { error: { category: "internal", reason: "large_request_check_unavailable", status: 500 } } });
+    expect(t.minted.count).toBe(1);
+    expect(t.released.map(each => each.key)).toEqual(["m-1"]);
   });
 });

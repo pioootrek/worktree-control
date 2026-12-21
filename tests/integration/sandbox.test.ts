@@ -1,4 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -78,8 +79,9 @@ async function startSandbox(environment: Record<string, string> = {}, options: s
 }
 
 describe("worktree-control sandbox", () => {
-  it("serves Knowledge content to the installation token over HTTP and MCP, keeps the agent on the remaining legacy operations, then removes everything when its input closes", async () => {
-    // The agent also gets attachments:read, so that a remaining legacy operation (moved in D3-2c) shows its token is live.
+  it("serves Knowledge content and attachments to the installation token over HTTP and MCP, keeps the agent on the remaining legacy operations, then removes everything when its input closes", async () => {
+    // The agent also gets attachments:read, so the refusals below show that an attachment grant no longer reaches
+    // the moved operations (D3-2c) on any route an agent token opens in token mode.
     const sandbox = await startSandbox({ WORKTREE_CONTROL_DATA_DIR: "/nonexistent/must-not-be-used" }, ["--permissions", "knowledge:read,knowledge:write,attachments:read"]);
     const { descriptor } = sandbox;
     expect(descriptor.format).toBe("worktree-control-sandbox/1");
@@ -96,6 +98,9 @@ describe("worktree-control sandbox", () => {
     const legacy = async (token: string, operation: string, input: Record<string, unknown>) => fetch(`${descriptor.url}/api/knowledge`, {
       method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" }, body: JSON.stringify({ operation, input }),
     });
+    // A remaining legacy write that cannot take effect: `restore_project` authorizes `knowledge:write` first, then
+    // its update stops at a revision the project never reaches and rolls back inside its transaction.
+    const staleRestore = { projectId, expectedRevision: 1_000_000, idempotencyKey: "stale-restore" };
     const created = await content(descriptor.installationToken, "create_task", { projectId, title: "Sandbox task", description: "From the integration test" }, "sandbox");
     expect(created.status).toBe(200);
     const task = (await created.json() as { value: { id: string; revision: number } }).value;
@@ -104,32 +109,69 @@ describe("worktree-control sandbox", () => {
     expect(read.status).toBe(200);
     expect(await read.json()).toMatchObject({ id: task.id, title: "Sandbox task" });
     expect(await content("wrong", "task", { projectId, taskId: task.id })).toHaveProperty("status", 401);
+    // Attachments (D3-2c) take the same route: the upload's key in its header, never in the input.
+    const bytes = Buffer.from("sandbox attachment bytes"), sha256 = createHash("sha256").update(bytes).digest("hex");
+    const target = { projectId, recordKind: "task", recordId: task.id };
+    const upload = { ...target, filename: "proof.txt", mediaType: "text/plain", dataBase64: bytes.toString("base64"), sha256 };
+    const uploaded = await content(descriptor.installationToken, "create_attachment", upload, "sandbox-attachment");
+    expect(uploaded.status).toBe(200);
+    const attachment = (await uploaded.json() as { value: { id: string; projectId: string; recordId: string; filename: string; size: number; sha256: string } }).value;
+    expect(attachment).toMatchObject({ projectId, recordId: task.id, filename: "proof.txt", size: bytes.length, sha256 });
+    // The same key and input replay the retained result instead of charging the quota again.
+    const replayed = await content(descriptor.installationToken, "create_attachment", upload, "sandbox-attachment");
+    expect(replayed.status).toBe(200);
+    expect((await replayed.json() as { value: { id: string } }).value.id).toBe(attachment.id);
+    const downloaded = await content(descriptor.installationToken, "attachment", { projectId, attachmentId: attachment.id });
+    expect(downloaded.status).toBe(200);
+    const download = await downloaded.json() as { attachment: { id: string }; dataBase64: string; disposition: string };
+    expect(download).toMatchObject({ attachment: { id: attachment.id }, disposition: "attachment" });
+    expect(Buffer.from(download.dataBase64, "base64").equals(bytes)).toBe(true);
     // The agent token does not authenticate on the operations surface in token mode, whatever its grant. A suite treats
     // that refusal as final and never retries it with the installation token.
     const refusals: Array<{ name: string; input: Record<string, unknown>; key?: string }> = [
       { name: "task", input: { projectId, taskId: task.id } },
       { name: "create_task", input: { projectId, title: "Escalation", description: "Refused" }, key: "escalation" },
+      { name: "attachment_policy", input: { projectId } },
+      { name: "attachments", input: target },
+      { name: "attachment", input: { projectId, attachmentId: attachment.id } },
+      { name: "check_attachment_batch", input: { ...target, files: [{ filename: "proof.txt", size: bytes.length, sha256 }] } },
+      { name: "create_attachment", input: { ...upload, filename: "escalation.txt" }, key: "escalation-attachment" },
     ];
     for (const { name, input, key } of refusals) {
       const refused = await content(descriptor.agent.token, name, input, key);
       expect(refused.status, name).toBe(401);
       expect(await refused.json(), name).toMatchObject({ error: { category: "unauthenticated", reason: "credential_not_accepted_here" } });
     }
-    // The older route refuses every retired name after authentication, for both tokens alike; a remaining one still
-    // serves the agent under its grant.
+    // The older route refuses every retired name after authentication, the five attachment names included, for both
+    // tokens alike; a remaining one still serves the agent under its grant.
+    const retiredLegacy: ReadonlyArray<readonly [string, Record<string, unknown>]> = [
+      ["task", { projectId, taskId: task.id }], ["create_task", { projectId, title: "Retired", description: "Refused", idempotencyKey: "retired" }], ["project", { projectId }], ["projects", {}],
+      ["attachment_policy", { projectId }], ["attachments", target], ["attachment", { projectId, attachmentId: attachment.id }],
+      ["check_attachment_batch", { ...target, files: [{ filename: "proof.txt", size: bytes.length, sha256 }] }],
+      ["create_attachment", { ...upload, filename: "retired.txt", idempotencyKey: "retired-attachment" }],
+    ];
     for (const token of [descriptor.agent.token, descriptor.installationToken]) {
-      for (const [operation, input] of [["task", { projectId, taskId: task.id }], ["create_task", { projectId, title: "Retired", description: "Refused", idempotencyKey: "retired" }], ["project", { projectId }], ["projects", {}]] as const) {
+      for (const [operation, input] of retiredLegacy) {
         const response = await legacy(token, operation, input);
         expect(response.status, operation).toBe(400);
         expect(await response.json(), operation).toEqual({ code: "invalid_request", error: "Invalid knowledge operation." });
       }
     }
-    const policy = await legacy(descriptor.agent.token, "attachment_policy", { projectId });
-    expect(policy.status).toBe(200);
-    expect(await policy.json()).toMatchObject({ used: { bytes: 0, files: 0 } });
-    // None of the refused requests wrote: the project holds the one task.
+    // Past the agent's grant check, the stale revision is the only refusal; a repeat shows the project kept its revision.
+    const restore = await legacy(descriptor.agent.token, "restore_project", staleRestore);
+    expect(restore.status).toBe(409);
+    const conflict = await restore.json() as { code: string; currentRevision: number };
+    expect(conflict).toMatchObject({ code: "revision_conflict", currentRevision: expect.any(Number) });
+    expect(await (await legacy(descriptor.agent.token, "restore_project", staleRestore)).json()).toEqual(conflict);
+    // None of the refused requests wrote: the project holds the one task and the one attachment the replay did not repeat.
     const tasks = await content(descriptor.installationToken, "tasks", { projectId });
     expect((await tasks.json() as { items: Array<{ id: string }> }).items.map(item => item.id)).toEqual([task.id]);
+    const listed = await content(descriptor.installationToken, "attachments", target);
+    expect(listed.status).toBe(200);
+    expect((await listed.json() as { items: Array<{ id: string }> }).items.map(item => item.id)).toEqual([attachment.id]);
+    const policy = await content(descriptor.installationToken, "attachment_policy", { projectId });
+    expect(policy.status).toBe(200);
+    expect(await policy.json()).toMatchObject({ projectId, used: { bytes: bytes.length, files: 1 } });
 
     // The sandbox agent stays a scoped agent: it is not the installation and administers nothing.
     expect(descriptor.agent.principalId).not.toBe("installation");
@@ -164,6 +206,12 @@ describe("worktree-control sandbox", () => {
       const result = await client.callTool({ name: "knowledge_task", arguments: { projectId, taskId: task.id } });
       expect(result.isError).toBeFalsy();
       expect(result.structuredContent).toMatchObject({ id: task.id, title: "Sandbox task" });
+      const attachments = await client.callTool({ name: "knowledge_attachments", arguments: target });
+      expect(attachments.isError).toBeFalsy();
+      expect(attachments.structuredContent).toMatchObject({ items: [{ id: attachment.id, sha256 }] });
+      const mcpPolicy = await client.callTool({ name: "knowledge_attachment_policy", arguments: { projectId } });
+      expect(mcpPolicy.isError).toBeFalsy();
+      expect(mcpPolicy.structuredContent).toMatchObject({ projectId, used: { bytes: bytes.length, files: 1 } });
     } finally {
       await client.close();
     }
@@ -171,11 +219,24 @@ describe("worktree-control sandbox", () => {
     const scoped = new Client({ name: "sandbox-integration-agent", version: "1.0.0" });
     await scoped.connect(new StreamableHTTPClientTransport(new URL(descriptor.mcpUrl), { requestInit: { headers: { Authorization: `Bearer ${descriptor.agent.token}` } } }));
     try {
-      expect(await scoped.callTool({ name: "knowledge_task", arguments: { projectId, taskId: task.id } }))
-        .toMatchObject({ isError: true, content: [{ type: "text", text: "MCP error -32602: Tool knowledge_task not found" }] });
-      const remaining = await scoped.callTool({ name: "knowledge_attachment_policy", arguments: { projectId } });
-      expect(remaining.isError).toBeFalsy();
-      expect(JSON.stringify(remaining.content)).toContain("limits");
+      const names = (await scoped.listTools()).tools.map(tool => tool.name);
+      expect(names).toContain("knowledge_restore_project");
+      expect(names.filter(name => name.includes("attachment"))).toEqual([]);
+      const moved: Array<[string, Record<string, unknown>]> = [
+        ["knowledge_task", { projectId, taskId: task.id }],
+        ["knowledge_attachment_policy", { projectId }],
+        ["knowledge_attachments", target],
+        ["knowledge_attachment", { projectId, attachmentId: attachment.id }],
+        ["knowledge_check_attachment_batch", { ...target, files: [{ filename: "proof.txt", size: bytes.length, sha256 }] }],
+        ["knowledge_create_attachment", { ...upload, filename: "legacy-mcp.txt", idempotencyKey: "legacy-mcp" }],
+      ];
+      for (const [name, args] of moved) {
+        expect(await scoped.callTool({ name, arguments: args }), name)
+          .toMatchObject({ isError: true, content: [{ type: "text", text: `MCP error -32602: Tool ${name} not found` }] });
+      }
+      const remaining = await scoped.callTool({ name: "knowledge_restore_project", arguments: staleRestore });
+      expect(remaining.isError).toBe(true);
+      expect(JSON.parse((remaining.content as unknown as Array<{ text: string }>)[0]!.text)).toEqual(conflict);
     } finally {
       await scoped.close();
     }
@@ -197,7 +258,7 @@ describe("worktree-control sandbox", () => {
     expect(first.descriptor.project.id).not.toBe(second.descriptor.project.id);
     const crossed = await fetch(`${second.descriptor.url}/api/knowledge`, {
       method: "POST", headers: { Authorization: `Bearer ${first.descriptor.agent.token}`, "Content-Type": "application/json" },
-      body: JSON.stringify({ operation: "attachment_policy", input: { projectId: second.descriptor.project.id } }),
+      body: JSON.stringify({ operation: "restore_project", input: { projectId: second.descriptor.project.id, expectedRevision: 1_000_000, idempotencyKey: "crossed" } }),
     });
     expect(crossed.status).toBe(401);
     const crossedInstallation = await fetch(`${second.descriptor.url}/api/operations/knowledge.tasks`, {

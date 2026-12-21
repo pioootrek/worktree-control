@@ -1,4 +1,4 @@
-import { isLegacyKnowledgeOperation, legacyKnowledgeSchemas, knowledgeRequestLimit, type LegacyKnowledgeRequest } from "@/shared/contracts/knowledge";
+import { isLegacyKnowledgeOperation, legacyKnowledgeSchemas, LEGACY_KNOWLEDGE_REQUEST_BYTES, type LegacyKnowledgeRequest } from "@/shared/contracts/knowledge";
 import { createHash, randomUUID } from "node:crypto";
 
 import type { AuthenticatedPrincipal, IdentityService, KnowledgeProject } from "@/server/modules/identity";
@@ -7,7 +7,6 @@ import type { KnowledgeMutationContext, KnowledgeMutationResult, KnowledgeRuntim
 import { KnowledgeError } from "./knowledge-error";
 export { KnowledgeError } from "./knowledge-error";
 export type { KnowledgeErrorCode } from "./knowledge-error";
-import type { KnowledgeAttachmentService } from "./attachment-service";
 
 export interface KnowledgeWriteOptions { idempotencyKey: string }
 
@@ -25,12 +24,12 @@ function canonicalHash(value: unknown): string {
 }
 
 /**
- * The eight operations left on the legacy `/api/knowledge` routers and `/mcp`
- * tools (D3-2b): project archive, restore and runtime linking, and the
- * attachment family. Knowledge content runs through `runKnowledgeContent` on
- * the operations path; the direct content methods this class carried before
- * D3-2b are gone. The constructor keeps its positional shape for existing
- * compositions: `id` is no longer read here.
+ * The three operations left on the legacy `/api/knowledge` routers and `/mcp`
+ * tools until D3-3: project archive, restore and runtime linking. Knowledge
+ * content (D3-2b) and attachments (D3-2c) run on the operations path through
+ * `runKnowledgeContent` and `runKnowledgeAttachment`. The constructor keeps
+ * its positional shape for existing compositions: `id` is no longer read
+ * here, and the former sixth attachment argument is gone.
  */
 export class KnowledgeService {
   constructor(
@@ -39,22 +38,21 @@ export class KnowledgeService {
     protected readonly clock: () => string = () => new Date().toISOString(),
     protected readonly id: () => string = randomUUID,
     private readonly changed: (projectId: string) => void = () => undefined,
-    private readonly attachments?: KnowledgeAttachmentService,
   ) {}
 
   /**
    * The legacy envelope of `/api/knowledge` (both authenticators) and of the
    * legacy `/mcp` tools. Only `legacyKnowledgeSchemas` is served: a retired or
-   * unknown name is the same `invalid_request`, before the size check, input
-   * parsing, authorization or any store access (D3-2b).
+   * unknown name, an attachment name included (D3-2c), is the same
+   * `invalid_request`, before the size check, input parsing, authorization or
+   * any store access.
    */
   execute(value: unknown, actor: AuthenticatedPrincipal) {
     if (!value || typeof value !== "object" || Array.isArray(value)) throw new KnowledgeError("invalid_request", "Invalid knowledge request.");
     const envelope = value as Record<string, unknown>;
     const operation = envelope.operation;
     if (Object.keys(envelope).some(key => key !== "operation" && key !== "input") || !isLegacyKnowledgeOperation(operation)) throw new KnowledgeError("invalid_request", "Invalid knowledge operation.");
-    const requestLimit = knowledgeRequestLimit(operation);
-    if (Buffer.byteLength(JSON.stringify(value), "utf8") > requestLimit) throw new KnowledgeError("limit_exceeded", "Knowledge request exceeds its operation limit.");
+    if (Buffer.byteLength(JSON.stringify(value), "utf8") > LEGACY_KNOWLEDGE_REQUEST_BYTES) throw new KnowledgeError("limit_exceeded", "Knowledge request exceeds its operation limit.");
     const parsed = legacyKnowledgeSchemas[operation].safeParse(envelope.input);
     if (!parsed.success) throw new KnowledgeError("invalid_request", "Invalid knowledge input.");
     const request = { operation, input: parsed.data } as LegacyKnowledgeRequest;
@@ -63,24 +61,10 @@ export class KnowledgeService {
 
   private dispatch(request: LegacyKnowledgeRequest, actor: AuthenticatedPrincipal) {
     switch (request.operation) {
-      case "attachment_policy": return this.requireAttachments().policy(request.input.projectId, actor);
-      case "check_attachment_batch": return this.requireAttachments().checkBatch(request.input.projectId, request.input.recordKind, request.input.recordId, request.input.files, actor, request.input.evidence);
-      case "attachments": return this.requireAttachments().list(request.input.projectId, request.input.recordKind, request.input.recordId, actor,request.input.limit,request.input.offset);
-      case "attachment": { const result = this.requireAttachments().download(request.input.projectId, request.input.attachmentId, actor); return { attachment: result.attachment, disposition: result.disposition, dataBase64: Buffer.from(result.data).toString("base64") }; }
-      case "create_attachment": {
-        const data = Buffer.from(request.input.dataBase64, "base64");
-        if (data.toString("base64") !== request.input.dataBase64) throw new KnowledgeError("invalid_request", "Attachment requires canonical padded base64.");
-        return this.notify(request.input.projectId, this.requireAttachments().upload(request.input.projectId, request.input.recordKind, request.input.recordId, { filename: request.input.filename, mediaType: request.input.mediaType, data, sha256: request.input.sha256, idempotencyKey: request.input.idempotencyKey }, actor));
-      }
       case "archive_project": return this.archiveProject(request.input.projectId, request.input.expectedRevision, request.input, actor);
       case "restore_project": return this.restoreProject(request.input.projectId, request.input.expectedRevision, request.input, actor);
       case "link_runtime": return this.setRuntimeLink(request.input.projectId, request.input.runtimeProjectId, request.input.expectedRevision, request.input, actor);
     }
-  }
-
-  private requireAttachments(): KnowledgeAttachmentService {
-    if (!this.attachments) throw new KnowledgeError("invalid_request", "Attachment service is unavailable.");
-    return this.attachments;
   }
 
   protected notify<T>(projectId: string, result: KnowledgeMutationResult<T>): KnowledgeMutationResult<T> {

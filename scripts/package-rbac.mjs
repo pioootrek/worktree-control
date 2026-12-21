@@ -15,7 +15,10 @@ import { isDeepStrictEqual, promisify } from "node:util";
 import { installProductionPrefix, installedSqlite, productionInstallEnvironment } from "./package-install.mjs";
 import { PUBLIC_BASELINE, verifyPublicBaseline } from "./package-artifact.mjs";
 import { assertReleasePair, PROVIDER_RELEASE_FILES, shrinkwrapClosure } from "./provider-release.mjs";
-import { createKnowledgeAcceptance, KNOWLEDGE_CONTENT_TOOLS, KNOWLEDGE_FULL_AUTHORITY_TOOLS, KNOWLEDGE_MODULE_URL, withKnowledgeContentTools } from "./package-rbac-knowledge.mjs";
+import {
+  createKnowledgeAcceptance, KNOWLEDGE_ATTACHMENT_TOOLS, KNOWLEDGE_CONTENT_TOOLS, KNOWLEDGE_FULL_AUTHORITY_TOOLS, KNOWLEDGE_MODULE_URL, KNOWLEDGE_TOOLS,
+  RETIRED_LEGACY_KNOWLEDGE, withKnowledgeOperationTools,
+} from "./package-rbac-knowledge.mjs";
 const exec = promisify(execFile);
 const repository = resolve(import.meta.dirname, "..");
 // Baselines: `public-0.1.1` (default) fetches the exact registry release and checks
@@ -206,11 +209,15 @@ async function credentialRejected(url, token, message = "A revoked or pre-upgrad
 }
 /**
  * The legacy knowledge endpoint's refusal of an agent credential that no longer authenticates. It asks for
- * attachment_policy, an operation the endpoint still serves (D3-2b), so the 401 is the credential's and not the
- * retirement of the content operations, which the endpoint refuses only after authentication.
+ * archive_project, an operation the endpoint still serves until D3-3 (the content operations left with D3-2b and the
+ * attachment operations with D3-2c), so the 401 is the credential's and not the retirement of an operation, which the
+ * endpoint refuses only after authentication. The request names a revision the project does not have, so even a
+ * credential that wrongly authenticated could only be refused with revision_conflict, never archive the project.
  */
 async function knowledgeCredentialRejected(token, projectId) {
-  const rejected = await cookieJar().call("/api/knowledge", { operation: "attachment_policy", input: { projectId } }, { Authorization: `Bearer ${token}` });
+  const stored = observe(db => db.prepare("SELECT revision FROM knowledge_projects WHERE id=?").get(projectId))?.revision ?? 0;
+  const input = { projectId, idempotencyKey: "installed-rejected-credential", expectedRevision: stored + 1 };
+  const rejected = await cookieJar().call("/api/knowledge", { operation: "archive_project", input }, { Authorization: `Bearer ${token}` });
   assert.equal(rejected.status, 401); assert.equal(rejected.body.code, "invalid_credential");
 }
 /** One request to the legacy `/api/knowledge` envelope with `secret` as bearer (none in open mode): status and body only. */
@@ -1661,24 +1668,35 @@ const ACCOUNT_TOOLS = ["account_create", "account_disable", "account_enroll", "a
 const LOCAL_OPERATION_TOOLS = ["knowledge_create_thread", "project_list", "project_status", "project_worktrees", "session_describe"];
 /**
  * The catalogue of a caller without full authority (a better-auth agent): the five local tools and, from D3-2b, the
- * Knowledge content tools except the one `M†` tool, knowledge_approve_memory (30 tools, operation-ID order).
+ * Knowledge content tools except the one `M†` tool, knowledge_approve_memory, and from D3-2c the five attachment tools
+ * (35 tools, operation-ID order; 31 of them Knowledge tools).
  */
-const OPERATION_TOOLS = withKnowledgeContentTools(LOCAL_OPERATION_TOOLS, false);
+const OPERATION_TOOLS = withKnowledgeOperationTools(LOCAL_OPERATION_TOOLS, false);
 /** D3-1b: the five role tools, like the account tools listed to full authority only (`M†`). */
 const ROLE_TOOLS = ["admin_role_grant", "admin_role_revoke", "role_grant", "role_list", "role_revoke"];
 /** The full-authority catalogue before D3-2b: the account, role and local tools in operation-ID order (18 tools). */
 const LOCAL_FULL_TOOLS = ["account_create", "account_disable", "account_enroll", "account_get", "account_list", "account_recover", "account_token_issue", "account_token_revoke",
   "admin_role_grant", "admin_role_revoke", "knowledge_create_thread", "project_list", "project_status", "project_worktrees", "role_grant", "role_list", "role_revoke", "session_describe"];
 assert.deepEqual([...ACCOUNT_TOOLS, ...ROLE_TOOLS, ...LOCAL_OPERATION_TOOLS].sort(), LOCAL_FULL_TOOLS);
-/** The full-authority catalogue: every operations tool in operation-ID order, the 26 Knowledge content tools included (44 tools). */
-const FULL_TOOLS = withKnowledgeContentTools(LOCAL_FULL_TOOLS, true);
+/**
+ * The full-authority catalogue: every operations tool in operation-ID order, the 26 Knowledge content tools and the
+ * five attachment tools included (49 tools; 32 of them Knowledge tools).
+ */
+const FULL_TOOLS = withKnowledgeOperationTools(LOCAL_FULL_TOOLS, true);
 assert.equal(LOCAL_FULL_TOOLS.length, 18); assert.equal(LOCAL_OPERATION_TOOLS.length, 5); assert.equal(KNOWLEDGE_CONTENT_TOOLS.length, 26);
-assert.equal(FULL_TOOLS.length, 44); assert.equal(OPERATION_TOOLS.length, 30);
+assert.equal(KNOWLEDGE_ATTACHMENT_TOOLS.length, 5); assert.equal(RETIRED_LEGACY_KNOWLEDGE.length, 34);
+assert.equal(FULL_TOOLS.length, 49); assert.equal(OPERATION_TOOLS.length, 35);
+assert.deepEqual(FULL_TOOLS.filter(name => name.startsWith("knowledge_")), KNOWLEDGE_TOOLS, "Full authority lists all 32 Knowledge tools.");
+assert.deepEqual(OPERATION_TOOLS.filter(name => name.startsWith("knowledge_")), KNOWLEDGE_TOOLS.filter(name => !KNOWLEDGE_FULL_AUTHORITY_TOOLS.includes(name)),
+  "An agent lists the 31 Knowledge tools without the approval.");
+assert.equal(OPERATION_TOOLS.filter(name => name.startsWith("knowledge_")).length, 31);
+assert(KNOWLEDGE_ATTACHMENT_TOOLS.every(name => OPERATION_TOOLS.includes(name)), "No attachment tool is full authority's alone.");
 assert.deepEqual(FULL_TOOLS.filter(name => !OPERATION_TOOLS.includes(name)), [...ACCOUNT_TOOLS, ...ROLE_TOOLS, ...KNOWLEDGE_FULL_AUTHORITY_TOOLS].sort(),
   "Only the account, role and approval tools are full authority's alone.");
-knowledgeChecks.evidence.catalogue = { full: FULL_TOOLS.length, agent: OPERATION_TOOLS.length, contentTools: KNOWLEDGE_CONTENT_TOOLS.length,
+knowledgeChecks.evidence.catalogue = { full: FULL_TOOLS.length, agent: OPERATION_TOOLS.length, knowledgeTools: { full: KNOWLEDGE_TOOLS.length, agent: KNOWLEDGE_TOOLS.length - 1 },
+  contentTools: KNOWLEDGE_CONTENT_TOOLS.length, attachmentTools: KNOWLEDGE_ATTACHMENT_TOOLS.length, retiredLegacy: RETIRED_LEGACY_KNOWLEDGE.length,
   fullAuthorityOnly: KNOWLEDGE_FULL_AUTHORITY_TOOLS, order: "operation ID" };
-/** The operations catalogue of one MCP caller in `mode`: 44 tools for the installation, 30 for a better-auth agent. */
+/** The operations catalogue of one MCP caller in `mode`: 49 tools for the installation, 35 for a better-auth agent. */
 const mcpToolsFor = mode => mode === "better-auth" ? OPERATION_TOOLS : FULL_TOOLS;
 /** A syntactically valid account ID that names no principal of the fixture. */
 const MISSING_ACCOUNT = "missing-account";
@@ -3317,9 +3335,10 @@ try {
    * answer credential_not_accepted_here, as for any bearer that is not the installation token. No refusal records a
    * credential use (last_used_at) or changes a credential, account, account grant, account audit or account record row.
    * The positive controls come after that comparison: the given installation token reads the dashboard, reads the
-   * restored or seeded task with knowledge.task on the operations API and /mcp/operations (D3-2b), is served the
-   * remaining attachment_policy on the legacy MCP session and the legacy Knowledge endpoint, which both refuse the
-   * retired task read and every other retired operation, and is the installation on the operations API.
+   * restored or seeded task with knowledge.task on the operations API and /mcp/operations (D3-2b), reads the
+   * attachment policy with knowledge.attachment_policy on both (D3-2c), is served the remaining archive_project on the
+   * legacy MCP session and the legacy Knowledge endpoint (a stale revision, so revision_conflict and no change), which
+   * both refuse the retired task read and every other retired operation, and is the installation on the operations API.
    */
   const tokenModeRefusesAccountTokens = async (tokens, installationToken, label) => {
     assert(tokens.length > 0, `${label}: at least one account token is checked`);
@@ -3343,21 +3362,23 @@ try {
     const dashboard = await fetch(endpoint + "/api/dashboard", { headers: { Authorization: `Bearer ${installationToken}` } }); await dashboard.arrayBuffer();
     assert.equal(dashboard.status, 200, `${label}: the installation token keeps the dashboard`);
     await knowledgeChecks.taskRead(`${label}: installation`, installationToken, { projectId: knowledge.id, taskId: task.value.id, title: "Old history", visible: true });
+    const operationsAttachmentPolicy = await knowledgeChecks.attachmentPolicyRead(`${label}: installation`, installationToken, { projectId: knowledge.id, visible: true });
     await knowledgeChecks.legacySurface(`${label}: legacy installation`, { client: await connect(installationToken), call: legacyKnowledgeCall(installationToken),
       authority: "installation", projectId: knowledge.id });
     const described = await bearerCall(installationToken)("session.describe", {});
     assert.equal(described.status, 200); assert.deepEqual([described.body.mode, described.body.listener, described.body.actor.kind], ["token", "api", "installation"], `${label}: the installation on the operations API`);
     return { tokens: tokens.map(entry => entry.id), dashboard: 401, legacyMcp: 401, knowledge: "invalid_credential", operationsApi: "credential_not_accepted_here",
       operationsMcp: "credential_not_accepted_here", operationsKnowledgeTask: "credential_not_accepted_here", credentialUseRecorded: false, rowsWritten: false,
-      installation: { dashboard: 200, operationsTaskRead: ["api", "mcp"], legacyAttachmentPolicy: ["mcp", "http"], legacyRetired: "29 operations refused on both", operationsActor: "installation" } };
+      installation: { dashboard: 200, operationsTaskRead: ["api", "mcp"], operationsAttachmentPolicy, legacyArchiveProject: "revision_conflict (stale revision, mcp and http)",
+        legacyRetired: `${RETIRED_LEGACY_KNOWLEDGE.length} operations refused on both`, operationsActor: "installation" } };
   };
   /**
    * The same account token in better-auth, where it belongs. Its account holds no account grant and no live legacy
    * grant. The operations API names the agent account, and knowledge.task on the API and /mcp/operations answers like a
-   * missing project (D3-2b). On the legacy MCP session and the legacy Knowledge endpoint the remaining attachment_policy
-   * is the identity service's knowledge_forbidden (the legacy tools return a refusal as isError with the failure's
-   * code, the endpoint as 403), and every retired operation is refused. A failed connection, a protocol error or a
-   * rejected call is not a denial and fails the step.
+   * missing project (D3-2b), and so does knowledge.attachment_policy (D3-2c). On the legacy MCP session and the legacy
+   * Knowledge endpoint the remaining archive_project is the identity service's knowledge_forbidden (the legacy tools
+   * return a refusal as isError with the failure's code, the endpoint as 403), and every retired operation is refused.
+   * A failed connection, a protocol error or a rejected call is not a denial and fails the step.
    */
   const betterAuthAgentWithoutGrant = async ({ token, accountId }, label) => {
     assert.equal((await json(currentCli, ["auth", "status"])).activeMode, "better-auth", `${label}: the running controller is in better-auth mode`);
@@ -3367,9 +3388,10 @@ try {
     assert.equal(described.status, 200, `${label}: the account token authenticates in better-auth`);
     assert.deepEqual([described.body.mode, described.body.listener, described.body.actor], ["better-auth", "api", { kind: "agent", accountId }], `${label}: the operations API names the agent account`);
     const operationsKnowledgeTask = await knowledgeChecks.taskRead(`${label}: a credential without a role`, token, { projectId: knowledge.id, taskId: task.value.id, visible: false });
+    const operationsAttachmentPolicy = await knowledgeChecks.attachmentPolicyRead(`${label}: a credential without a role`, token, { projectId: knowledge.id, visible: false });
     await knowledgeChecks.legacySurface(`${label}: legacy agent`, { client: await connect(token), call: legacyKnowledgeCall(token), authority: "agent", projectId: knowledge.id });
-    return { accountId, operationsActor: "agent", operationsKnowledgeTask, legacyAttachmentPolicy: "knowledge_forbidden", knowledge: "403 knowledge_forbidden",
-      legacyRetired: "29 operations refused on both", accountGrants: 0, liveLegacyGrants: 0 };
+    return { accountId, operationsActor: "agent", operationsKnowledgeTask, operationsAttachmentPolicy, legacyArchiveProject: "knowledge_forbidden", knowledge: "403 knowledge_forbidden",
+      legacyRetired: `${RETIRED_LEGACY_KNOWLEDGE.length} operations refused on both`, accountGrants: 0, liveLegacyGrants: 0 };
   };
   const continuity = () => observe(db => ({ schema: db.prepare("SELECT max(version) n FROM schema_migrations").get().n,
     principal: db.prepare("SELECT id,kind,status FROM remote_principals WHERE id=?").get(humanId),
@@ -3915,7 +3937,8 @@ try {
     // D3-1e: its legacy session (better-auth) serves no identity or project read; project.list of the same credential
     // on the operations surface releases nothing (no role), and its resources only the root.
     await legacyProjectReadsRemoved("mcp-legacy/better-auth agent", old, { installation: false });
-    // D3-2b: the same session keeps only the attachment and policy operations, which Knowledge authorization refuses it.
+    // D3-2b and D3-2c: the same session keeps only the project archive, restore and link operations, which Knowledge
+    // authorization refuses it.
     await knowledgeChecks.legacySurface("mcp-legacy/better-auth agent", { client: old, call: legacyKnowledgeCall(currentAgentCredential.token), authority: "agent", projectId: knowledge.id });
     assert.deepEqual(await bearerRead(currentAgentCredential.token)("project.list", { limit: 50 }), { status: 200, body: { items: [], nextCursor: null } });
     const names = (await old.listTools()).tools.map(tool => tool.name);
@@ -4400,7 +4423,8 @@ try {
         const authorized = await fetch(endpoint + "/api/dashboard", { headers: { Authorization: `Bearer ${freshToken.token}` } });
         await authorized.arrayBuffer(); assert.equal(authorized.status, 200);
         // The new installation token reads the restored task on the operations API and /mcp/operations (D3-2b); the legacy
-        // session and endpoint keep attachment_policy for it and refuse every retired operation, the task read included.
+        // session and endpoint keep archive_project for it (a stale revision: revision_conflict, nothing archived) and refuse
+        // every retired operation, the task read and the attachment operations included (D3-2c).
         await knowledgeChecks.taskRead(`${label}-restore installation`, freshToken.token, { projectId: knowledge.id, taskId: task.value.id, title: "Old history", visible: true });
         await knowledgeChecks.legacySurface(`${label}-restore installation`, { client: await connect(freshToken.token), call: legacyKnowledgeCall(freshToken.token),
           authority: "installation", projectId: knowledge.id });
@@ -4485,8 +4509,9 @@ try {
             authenticated: "operations API and legacy MCP in better-auth, on restored data with no enrolled human", betterAuth, tokenMode,
             revokedBy: "operator/local_lock (account.token_revoke in better-auth, then token mode again)", liveTokensAfterRevoke: 0, refusedAfterRevoke: true },
           enrolledHumans: 0, renewedAgentKnowledgeRead: betterAuth.operationsKnowledgeTask, authorityUnchanged: true, installationTokenKept: true });
-        knowledgeChecks.evidence.restored.push({ label, installationTaskRead: ["api", "mcp"], legacy: "attachment_policy served; 29 retired operations refused",
-          renewedAgentTaskRead: betterAuth.operationsKnowledgeTask, renewedAgentLegacy: betterAuth.legacyAttachmentPolicy });
+        knowledgeChecks.evidence.restored.push({ label, installationTaskRead: ["api", "mcp"], installationAttachmentPolicy: tokenMode.installation.operationsAttachmentPolicy,
+          legacy: `archive_project served (stale revision: revision_conflict, nothing archived); ${RETIRED_LEGACY_KNOWLEDGE.length} retired operations refused`,
+          renewedAgentTaskRead: betterAuth.operationsKnowledgeTask, renewedAgentAttachmentPolicy: betterAuth.operationsAttachmentPolicy, renewedAgentLegacy: betterAuth.legacyArchiveProject });
       });
     };
     await restoreAndResume("existing-installation");
@@ -4504,8 +4529,8 @@ try {
       legacyRegrant: "removed (D3-1b): identity grant-knowledge is refused; access returns only through role.grant (evidence.roles.agent)",
       ownerConvertedToHumanAdmin: humanId, ownerRecovery: "retired: the operator issues the new agent credential with account.token_issue in better-auth; it grants nothing and is refused in token mode" };
   // D3-1a: every surface in every mode answered the account operations as the contract requires.
-  assert.deepEqual(accountEvidence.catalogues, { open: { caller: "installation", tools: 44, accountTools: true }, token: { caller: "installation", tools: 44, accountTools: true },
-    "better-auth": { caller: "agent", tools: 30, accountTools: false } });
+  assert.deepEqual(accountEvidence.catalogues, { open: { caller: "installation", tools: 49, accountTools: true }, token: { caller: "installation", tools: 49, accountTools: true },
+    "better-auth": { caller: "agent", tools: 35, accountTools: false } });
   for (const mode of ["open", "token"]) for (const surface of ["unix", "cli-offline", "worker-tls", "mcp", "api-bearer"]) {
     assert(accountEvidence.refusals.some(entry => entry.mode === mode && entry.surfaces.includes(surface)), `${surface}/${mode} account refusals`);
   }
@@ -4552,7 +4577,9 @@ try {
   }
   const boundary = tokenEvidence.modeBoundary.at(-1);
   assert.equal(boundary.tokenMode.tokens.length, 3, "The lane agent's token and both new agents' tokens were refused in token mode.");
-  assert.deepEqual([boundary.betterAuth.accountId, boundary.betterAuth.operationsKnowledgeTask, boundary.betterAuth.legacyAttachmentPolicy], [oldAgent.id, "resource_not_found", "knowledge_forbidden"]);
+  assert.deepEqual([boundary.betterAuth.accountId, boundary.betterAuth.operationsKnowledgeTask, boundary.betterAuth.operationsAttachmentPolicy, boundary.betterAuth.legacyArchiveProject],
+    [oldAgent.id, "resource_not_found", "resource_not_found", "knowledge_forbidden"]);
+  assert.equal(boundary.tokenMode.installation.operationsAttachmentPolicy, "served (api, mcp)", "The installation token read the attachment policy on both operations surfaces.");
   for (const mode of ["open", "token"]) for (const surface of ["unix", "cli-socket", "cli-offline", "worker-tls", "mcp", "api-bearer"]) {
     assert(accountEvidence.refusals.some(entry => entry.mode === mode && entry.surfaces.includes(surface)), `${surface}/${mode} account and token refusals`);
   }
@@ -4591,17 +4618,24 @@ try {
     for (const label of ["api-cookie/better-auth", "api-cookie/better-auth/after-quarantine-recovery"]) assert(probed("better-auth", "provider_session", 401, label), `${path}: ${label}`);
   }
   assert(retiredRouteEvidence.every(entry => entry.status === (entry.credential === "provider_session" ? 401 : 404)), "No removed client route answered otherwise.");
-  // D3-2b: the Knowledge content operations ran on the operations surfaces in every installed mode, the legacy sessions
-  // kept only their attachment and policy operations, and the agent, human and operator authorities were proven.
+  // D3-2b and D3-2c: the Knowledge content and attachment operations ran on the operations surfaces in every installed
+  // mode, the legacy sessions kept only project archive, restore and linking, and the agent, human and operator
+  // authorities were proven.
   const knowledgeEvidence = knowledgeChecks.evidence;
   assert.deepEqual([knowledgeEvidence.catalogue?.full, knowledgeEvidence.catalogue?.agent], [FULL_TOOLS.length, OPERATION_TOOLS.length], "The catalogue evidence names both catalogues.");
   for (const key of ["network", "socket", "offline"]) {
     assert.deepEqual(knowledgeEvidence[key].map(entry => entry.mode).sort(), ["better-auth", "open", "token"], `Knowledge content ${key} checks ran in every mode.`);
+    assert.deepEqual(knowledgeEvidence.attachments.filter(entry => entry.surface === key).map(entry => entry.mode).sort(), ["better-auth", "open", "token"],
+      `Knowledge attachment ${key} checks ran in every mode.`);
   }
+  assert.deepEqual(knowledgeEvidence.attachments.filter(entry => entry.surface === "network").map(entry => [entry.mode, entry.actor]).sort(),
+    [["better-auth", "agent (no role)"], ["open", "installation"], ["token", "installation"]], "The installation used and the zero-role agent was refused every attachment operation.");
+  assert(knowledgeEvidence.attachments.every(entry => entry.operations === 5 && (entry.retainedBytes ?? false) === false), "Every attachment check covered the five operations and retained no bytes.");
+  assert(knowledgeEvidence.legacy.every(entry => entry.retired === 34 && entry.listed === 3), "Every legacy session refused the 34 retired operations and listed the three remaining tools.");
   for (const label of ["mcp-legacy/token installation", "mcp-legacy/open installation", "mcp-legacy/better-auth agent"]) {
     assert(knowledgeEvidence.legacy.some(entry => entry.label === label), `legacy Knowledge surface: ${label}`);
   }
-  assert(knowledgeEvidence.agent, "The agent, human and operator Knowledge authorities were proven.");
+  assert(knowledgeEvidence.agent?.attachments, "The agent, human and operator Knowledge authorities were proven, attachments included.");
   if (oldBackup) assert.deepEqual(knowledgeEvidence.restored.map(entry => entry.label), ["existing-installation", "empty-installation"], "Each restore lane read its task on the operations surfaces.");
   const snapshot = { baseline, oldSchema: before.schema, currentSchema: CURRENT_SCHEMA, communityWithoutProvider: ["token", "open"], ownerContinuity: true, authority,
     oldCredentialsNotWidened: true, restorationQuarantinesAuthority: true, publicBackupRestore: oldBackup ? ["existing-installation", "empty-installation"] : [],
@@ -4634,6 +4668,9 @@ try {
   for (const needle of tokenNeedles) assert(!evidenceText.includes(needle), "The report carries no delivered token.");
   for (const needle of passwordNeedles) assert(!evidenceText.includes(needle), "The report carries no fixture password.");
   for (const needle of enrollmentNeedles) assert(!evidenceText.includes(needle), "The report carries no enrollment address or name.");
+  // D3-2c: the attachment files went to the controller and came back in downloads only; the report names none of their bytes.
+  assert(knowledgeChecks.attachmentNeedles.size >= 2 * 7, "Every attachment check built its file.");
+  for (const needle of knowledgeChecks.attachmentNeedles) assert(!evidenceText.includes(needle) && !JSON.stringify(steps).includes(needle), "The report carries no attachment bytes.");
   assert.deepEqual([...new Set(operationsMatrix.map(cell => `${cell.surface}/${cell.mode}`))].sort(), [...EXPECTED_OPERATIONS_MATRIX_KEYS].sort());
   report = { result: "passed", steps, source: (await bounded("git", ["rev-parse", "HEAD"], { cwd: repository })).stdout.trim(),
     community: { path: tarball, sha256: communitySha256 }, provider: artifact,

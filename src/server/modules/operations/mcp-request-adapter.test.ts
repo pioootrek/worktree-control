@@ -27,7 +27,8 @@ import { hash, iso, NOW, token } from "./adapters/credential-verifier-fixture";
 import { OPERATIONS_MCP_RESOURCE_TEMPLATES, projectResourceListing, projectResourceTarget } from "@/server/transports/operations-mcp-resources";
 import { OperationError, publicError } from "./errors";
 import {
-  checkKnowledgeExpectations, EXPECTED_KNOWLEDGE_AGENT_TOOLS, EXPECTED_KNOWLEDGE_CONTENT_WRITES, EXPECTED_KNOWLEDGE_FULL_AUTHORITY_ONLY, EXPECTED_KNOWLEDGE_IDS, EXPECTED_KNOWLEDGE_TOOLS,
+  checkKnowledgeExpectations, EXPECTED_KNOWLEDGE_AGENT_TOOLS, EXPECTED_KNOWLEDGE_ATTACHMENT_IDS, EXPECTED_KNOWLEDGE_FULL_AUTHORITY_ONLY, EXPECTED_KNOWLEDGE_IDS,
+  EXPECTED_KNOWLEDGE_TOOLS, EXPECTED_KNOWLEDGE_WRITES,
 } from "./knowledge-expectations-fixture";
 
 const cleanups: (() => unknown | Promise<unknown>)[] = [];
@@ -39,7 +40,8 @@ const initialize = { jsonrpc: "2.0", id: 7, method: "initialize", params: { prot
 const notification = { jsonrpc: "2.0", method: "notifications/initialized" };
 /**
  * The tools/list answer by caller, declared here (the Knowledge tools from the independent fixture, never the catalogue):
- * full authority sees every M† tool, an agent every tool but the account, token, role and approval tools (D3-2b).
+ * full authority sees every M† tool, an agent every tool but the account, token, role and approval tools (D3-2b); every caller
+ * sees the five attachment tools (D3-2c).
  */
 const PROJECT_TOOLS = ["project_list", "project_status", "project_worktrees"];
 const FULL_MCP_TOOLS = ["account_create", "account_disable", "account_enroll", "account_get", "account_list", "account_recover", "account_token_issue", "account_token_revoke",
@@ -135,7 +137,8 @@ describe("request-scoped MCP adapter", () => {
     // M†: the account, provider account, token, role and approval tools are listed for full authority (open and token) and never for an agent (better-auth).
     const full = mode !== "better-auth";
     checkKnowledgeExpectations();
-    expect(FULL_MCP_TOOLS).toHaveLength(44); expect(AGENT_MCP_TOOLS).toHaveLength(30);
+    expect(FULL_MCP_TOOLS).toHaveLength(49); expect(AGENT_MCP_TOOLS).toHaveLength(35);
+    for (const id of EXPECTED_KNOWLEDGE_ATTACHMENT_IDS) expect(AGENT_MCP_TOOLS, id).toContain(`knowledge_${id.slice("knowledge.".length)}`);
     expect((await client.listTools()).tools.map(t => t.name)).toEqual(full ? FULL_MCP_TOOLS : AGENT_MCP_TOOLS);
     const result = await client.callTool({ name: "session_describe", arguments: {} });
     expect(result.structuredContent).toMatchObject({ mode, listener: "mcp", actor: { kind: mode === "better-auth" ? "agent" : "installation", accountId: mode === "better-auth" ? "agent" : null } });
@@ -156,13 +159,14 @@ describe("request-scoped MCP adapter", () => {
     expect(registered).toHaveLength(OPERATIONS_MCP_TOOLS.length + protocol.length);
     expect(OPERATIONS_MCP_TOOLS.filter(t => t.operation.startsWith("coordination.") || t.name.startsWith("coordination"))).toEqual([]);
     expect(new Set(OPERATIONS_MCP_TOOLS.map(t => t.name)).size).toBe(OPERATIONS_MCP_TOOLS.length);
-    // D3-2b, independently of the catalogue: each Knowledge tool names its operation, refuses extra fields, advertises the
-    // reserved key exactly when it writes, and only approval is M†.
+    // D3-2b and D3-2c, independently of the catalogue: each Knowledge tool names its operation, refuses extra fields,
+    // advertises the reserved key exactly when it writes (create_thread, the eleven content writes and the upload), and
+    // only approval is M†.
     for (const [index, id] of EXPECTED_KNOWLEDGE_IDS.entries()) {
       const tool = OPERATIONS_MCP_TOOLS.find(t => t.name === EXPECTED_KNOWLEDGE_TOOLS[index]);
       expect(tool?.operation, id).toBe(id);
       expect(tool!.inputSchema.additionalProperties, id).toBe(false);
-      const writes = id === "knowledge.create_thread" || EXPECTED_KNOWLEDGE_CONTENT_WRITES.includes(id);
+      const writes = EXPECTED_KNOWLEDGE_WRITES.includes(id);
       expect(Object.keys(tool!.inputSchema.properties).includes("idempotencyKey"), id).toBe(writes);
       expect(isFullAuthorityTool(tool!), id).toBe(EXPECTED_KNOWLEDGE_FULL_AUTHORITY_ONLY.includes(id));
     }

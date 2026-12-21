@@ -7,16 +7,17 @@ status: "active"
 
 # Authorization contract
 
-**Unreleased breaking change.** The registry contains 47 operations.
+**Unreleased breaking change.** The registry contains 52 operations.
 The original four reads now run alongside [thread creation](#knowledge-thread-write-d2b-2),
-26 other [Knowledge operations](#knowledge-content-and-approvals-d3-2a),
+26 other [Knowledge content operations](#knowledge-content-and-approvals-d3-2a),
+five [attachment operations](#knowledge-attachments-d3-2c),
 four [account operations](#account-administration-d3-1a), five
 [role operations](#role-administration-d3-1b), two
 [agent token operations](#agent-tokens-d3-1c), two operations for
 [human enrollment and recovery](#human-enrollment-and-recovery-d3-1d)
 and three [coordination operations](#coordination-authority-d1c-1).
 The last three serve the API, the online unix socket and MCP protocol
-messages. The MCP catalogue contains 44 tool descriptors.
+messages. The MCP catalogue contains 49 tool descriptors.
 Only `session.describe` reaches the worker listener. It
 is served through `POST /api/operations/session.describe` on the API listener,
 private unix socket and configured HTTPS worker listener, through the MCP
@@ -864,8 +865,8 @@ terminal `operation_not_found` for every method. The MCP port likewise refuses
 authority. The adapter also uses this read internally for protocol metadata.
 The stateful `/mcp` endpoint still owns claims and queued tests. D3-1e
 moves identity and project reads off that endpoint. D3-2b moves Knowledge
-content, including thread creation, to the operations listener. The old
-Knowledge tools cover only attachment operations and project archive,
+content, including thread creation, to the operations listener. D3-2c moves
+the five attachment tools. The old Knowledge tools cover project archive,
 restore and runtime linking. A request to `/mcp/operations` cannot extend
 a legacy session or renew a claim.
 
@@ -900,12 +901,12 @@ means 80. Host is not used to approve an Origin. Duplicate credentials remain vi
 transport singleton fields, including Accept and MCP protocol version, fail.
 Batches fail before SDK dispatch. GET returns 405 with `Allow: POST, DELETE`.
 
-The adapter declares 44 tool descriptors. Three additional operations
+The adapter declares 49 tool descriptors. Three additional operations
 in the MCP registry serve protocol messages. Initialize calls
 `coordination.open`, a bound ping calls `coordination.renew`, and DELETE
 calls `coordination.close`. They have no tool descriptors.
-Agents in account mode see 30 tools. These cover session description, three
-project reads and 26 Knowledge operations. Calling a hidden account or role
+Agents in account mode see 35 tools. These cover session description, three
+project reads and 31 Knowledge operations. Calling a hidden account or role
 tool or `knowledge_approve_memory` gives the same answer as calling an unknown
 tool. Each operation parses its own arguments and checks the caller's access.
 For `session_describe`, an initial `readRelease` captures the current public
@@ -934,18 +935,19 @@ project. The operation owns this budget independently of transports, leaving
 the widest declared listener for all transports, reserving at most four bytes
 on shorter listeners so their project prefixes agree.
 
-Limits share HTTP's 256 KiB serialized-DTO bound, checked at the initial
-witness commit; an oversized DTO receives the same pre-dispatch HTTP 413
+MCP shares HTTP's default 256 KiB serialized result bound. At the initial
+witness commit an oversized result receives the same pre-dispatch HTTP 413
 `payload_too_large` / `response_too_large` refusal. The SDK envelope ceiling is
 `3 * responseBytes + 65,664`: at most 1x for the structured DTO, 2x for its
 escaped text copy, plus 64 KiB for the echoed request ID and 128 bytes for fixed
 JSON-RPC/tool-result framing. Both copies are retained. Other limits remain
 64 KiB request, 32 concurrent requests and a total ten-second deadline, with
-strict JSON depth 8 and 128 fields by default. The outer body read is bounded
-at 256 KiB plus 4 KiB. Only a strictly classified call of a Knowledge content
-write may use more than 64 KiB. See [Knowledge thread write](#knowledge-thread-write-d2b-2)
-for the rule, the ID budget and the cost, and [Knowledge content](#knowledge-content-and-approvals-d3-2a)
-for the larger JSON input shapes.
+strict JSON depth 8 and 128 fields by default. Only a strictly classified
+Knowledge content write, attachment upload or attachment batch check may
+use more than 64 KiB. See [Knowledge thread write](#knowledge-thread-write-d2b-2)
+for classification, [Knowledge content](#knowledge-content-and-approvals-d3-2a)
+for task state inputs and [Knowledge attachments](#knowledge-attachments-d3-2c)
+for the outer body bound and larger responses.
 Messages routed through SDK `transport.send` are byte-checked before Response
 allocation. SDK-generated negotiation and protocol errors construct Responses
 directly and are bounded only while buffering. Every actual Response body is
@@ -2290,7 +2292,7 @@ standard input). It enforces the unix ceilings before opening a connection
 or taking the lock, including the 16 KiB limit for read inputs. The API and
 MCP read request limit stays at 64 KiB.
 
-Only `knowledge.update_task_state` needs a larger field allowance on API,
+Among content writes, only `knowledge.update_task_state` needs a larger field allowance on API,
 unix and MCP. A state update can cite 60 sources and exceed the usual 128
 object fields. Its input admits up to 4,096 fields in eight levels of
 containers. A memory write fits the usual limit even with 20 five-field
@@ -2368,6 +2370,119 @@ supersession history. Generated links encode parentheses in record IDs
 so that a closing parenthesis cannot end a link early. A memory link
 must identify the record displayed beside it, including in supersession
 history. The JSON export keeps the original IDs.
+
+### Knowledge attachments (D3-2c)
+
+The [five attachment operations](authorization-operation-dispositions.md#38-knowledge)
+use the installation's [capacity policy](knowledge-evidence.md). Listing and
+policy reads require project read access to attachments. A download also
+resolves the attachment in that project. An upload and a batch check resolve
+the target thread, reply, task or memory under the same project and kind.
+A caller with access to two projects gets the same refusal for a missing
+target and a target in the other project.
+
+**Upload.** The operation checks the active project, verified author, target,
+canonical base64, decoded size, digest and logical quota before publishing
+an object. The object can already exist because its name comes from its
+SHA-256 digest. Every new attachment record still charges its full size.
+
+After publication, the runner rechecks authority and target resolution and
+the operation checks capacity again. Only then can it mark the attempt
+started. This marker must survive a rollback of the subsequent metadata
+transaction. The transaction repeats the access and capacity checks before
+inserting the record. A refusal after publication can leave an unreferenced
+object. Its presence proves neither a successful upload nor the right to
+download it. A failure after the declared commit point can leave an unknown
+outcome. A successful fresh write publishes one project change.
+
+Archiving the project during upload preserves the reason
+`project_archived`. Before the commit point the response is a conflict
+with effect `not_started`. A refusal inside the metadata transaction
+rolls it back. The runner records the attempt as `unknown` and reports
+`outcome_unknown` with effect `unknown`.
+
+**Manifest retries.** A batch check needs both attachment permissions.
+It reserves no space and writes no retention records. A manifest entry
+can name a previous upload key and media type. For each such key the
+runner checks only this principal's `knowledge.create_attachment` result.
+It checks access to the historical resources as well as the current
+resources before using that result. The target must still resolve to the
+same project and record. Only a completed upload with matching filename,
+media type, digest and byte count can reduce the incoming total. A missing
+key counts as new work. No check consults `knowledge_idempotency`.
+
+A reserved or started upload gives `request_in_progress`. If a previous
+upload has an unknown outcome, the batch check reports `conflict` /
+`previous_attempt_outcome_unknown` with `retry: "inspect_first"` and
+`effect: null`. The check itself is a read. Repeating the actual upload
+under that key reports `outcome_unknown` with `effect: "unknown"`.
+Inspect the saved attachments before deciding whether to send another
+upload. A batch that includes retry keys needs the running controller's
+retention store. Without it the check gives `idempotency_unavailable`.
+
+The manifest contains no file bytes. A match in a preflight report cannot
+replace a keyed upload's full input comparison. A repeated upload must
+carry the same input, including the same choice of optional fields.
+Retention stores the public attachment metadata and resolved resources.
+Downloaded bytes never enter the retained result.
+
+**Download failures.** A missing or foreign metadata row gives
+`not_found` / `resource_not_found`. For an authorized download with a
+metadata row, an unsafe storage path gives `unavailable` /
+`attachment_storage_unsafe`. A missing object, invalid size or digest,
+or a mismatch between the file and its metadata gives `internal` /
+`attachment_integrity`. Both storage failures omit the path. See
+[storage checks and recovery](knowledge-evidence.md#application-operations).
+
+**Transport limits.** The table gives UTF-8 bytes for the input and the
+serialized result before MCP framing. The ordinary input limit is 64 KiB
+on the API and MCP and 16 KiB on the private socket. A 10 MiB file needs
+13,981,016 base64 characters. The upload and download limits leave room
+for metadata. A manifest can describe 10,000 files, and the reply can
+contain a separate violation for each one.
+
+| Operation | Input | Result |
+| --- | --- | --- |
+| `knowledge.attachments` | Ordinary | 2 MiB |
+| `knowledge.attachment_policy` | Ordinary | 256 KiB |
+| `knowledge.check_attachment_batch` | 4 MiB | 8 MiB |
+| `knowledge.attachment` | Ordinary | 14,100,000 bytes |
+| `knowledge.create_attachment` | 14,100,000 bytes | 256 KiB |
+
+Only the batch input needs a higher field count. Its ceiling of 50,016
+allows five fields per entry plus the target, file list and evidence.
+Input depth stays at eight. MCP allows another 4 KiB for the request
+envelope, so the listener reads at most 14,104,096 bytes before applying
+the tool's own limit. Whitespace and JSON escapes count toward this raw
+limit and the tool's input limit plus 4 KiB. For uploads and batch checks,
+MCP also measures the parsed message serialized as compact JSON. The
+arguments must fit the input limit and the rest of the message, including
+the request ID, must fit 4 KiB. The SDK response budget accounts for both
+the structured result and its escaped text copy.
+
+The API, private socket and MCP listener share two places for large
+requests per controller. The list, batch check, download and upload each
+hold one until the work and response have both settled. A request that
+cannot obtain a place receives `busy` / `listener_capacity`. For example,
+two concurrent uploads can temporarily prevent a listing on the private
+socket. Small policy reads remain available under the ordinary listener
+limits.
+
+Before taking a place, the API and MCP check the credential under the
+listener's current authentication policy. The API first resolves a
+browser session within its existing request budget. MCP applies this
+check before buffering beyond 260 KiB or, for a smaller request, when it
+identifies a list, batch check, download or upload. This check creates
+no coordination session, records no activity and grants no access to the
+operation. After parsing the body the listener checks current credentials
+and any presented binding again through the ordinary request path.
+
+The preliminary check needs immediate access to the database. If another
+operation holds exclusive access or a waiter is already queued, the
+listener can return `busy` / `admission_refused` before allocating a
+place. This can happen even with a valid credential and both places
+free. Both this refusal and `listener_capacity` return HTTP 503 with
+`Retry-After: 1`. Neither starts the upload.
 
 ### Account administration (D3-1a)
 
@@ -3525,8 +3640,9 @@ the CLI owns lock-first socket/offline selection and offline drain before releas
   Capacity is retained through response completion and work settlement. Close
   fences and aborts requests synchronously and drains before storage release.
   Body ceilings are 65536 bytes on API and 16384 on unix (262144 on both for
-  Knowledge content writes); the response ceiling
-  is 262144 bytes. The total deadline is 10000 ms, including body and admission.
+  Knowledge content writes). The default response ceiling is 262144 bytes.
+  [Knowledge attachments](#knowledge-attachments-d3-2c) have per-operation
+  limits. The total deadline is 10000 ms, including body and admission.
   The error envelope is `{ error: { category, status, reason, retry, effect } }`,
   with HTTP status taken from the public error and `Retry-After: 1` when its
   retry disposition is `retry`. Method refusals use 400 /

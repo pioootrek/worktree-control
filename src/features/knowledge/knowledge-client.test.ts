@@ -2,6 +2,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { isKnowledgeContentWrite, knowledgeContentNames } from "@/shared/contracts/knowledge-content";
 import { legacyKnowledgeSchemas, knowledgeSchemas, type LegacyKnowledgeOperation } from "@/shared/contracts/knowledge";
+import { knowledgeAttachmentNames } from "@/shared/contracts/knowledge-attachment-operations";
+import { decodeKnowledgeBase64, knowledgeSha256Hex } from "./knowledge-attachment-answers";
 
 type Client = typeof import("./knowledge-client");
 type Tabs = typeof import("@/features/coordination/tab-coordination");
@@ -129,12 +131,39 @@ const WRITE_INPUTS: Readonly<Record<string, Input>> = {
 };
 const unkeyed = (input: Input): Input => { const copy = { ...input }; delete copy.idempotencyKey; return copy; };
 
+/** Attachment answers as the controller releases them. */
+const HELLO = "aGVsbG8=";
+const HELLO_SHA = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
+const EMPTY_SHA = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+const attachmentRow = (patch: Input = {}): Input => ({
+  id: "a1", projectId: "alpha", recordKind: "task", recordId: "t1", filename: "hello.txt", mediaType: "text/plain",
+  size: 5, sha256: HELLO_SHA, createdBy: "installation", createdAt: AT, ...patch,
+});
+const policyBody = {
+  projectId: "alpha", limits: { fileBytes: 10 * 1024 * 1024, projectBytes: 1024 * 1024 * 1024, projectFiles: 10_000 },
+  used: { bytes: 0, files: 0 }, largestFileBytes: 0, remaining: { bytes: 1024 * 1024 * 1024, files: 10_000 }, exceeded: [],
+  accounting: "logical_attachment_records", physicalDiskUsage: null,
+};
+/** The stored record of an upload: its target, filename, media type and the size and digest of its bytes. */
+function storedUpload(input: Input): Input {
+  const bytes = decodeKnowledgeBase64(String(input.dataBase64))!;
+  return attachmentRow({ recordKind: input.recordKind, recordId: input.recordId, filename: input.filename, mediaType: input.mediaType, size: bytes.length, sha256: knowledgeSha256Hex(bytes) });
+}
+/** The report of a manifest without retries, under `policyBody`. */
+function manifestReport(input: Input): Input {
+  const files = input.files as { size: number }[];
+  return {
+    policy: policyBody, accepted: true, incoming: { bytes: files.reduce((total, file) => total + file.size, 0), files: files.length }, violations: [], replayedFiles: [],
+    reservesCapacity: false, atomicUpload: false,
+  };
+}
+
 const sessionId = (n: number) => `${String(n).padStart(8, "0")}-0000-4000-8000-${String(n).padStart(12, "0")}`;
 const secretOf = (n: number) => `wcs_${sessionId(n)}_${n.toString(16).padStart(64, "0")}`;
 const EXPIRES = "2030-01-01T00:02:00.000Z";
 
 /** The operations-surface requests that release an effect with a refusal: lifecycle requests and Knowledge writes. */
-const mutates = (op: string) => op.startsWith("coordination.") || op === "knowledge.create_thread"
+const mutates = (op: string) => op.startsWith("coordination.") || op === "knowledge.create_thread" || op === "knowledge.create_attachment"
   || (op.startsWith("knowledge.") && CONTENT_WRITES.includes(op.slice("knowledge.".length)));
 
 interface Call { path: string; op: string; headers: Headers; init: RequestInit; body: string }
@@ -180,6 +209,10 @@ class Server {
     if (call.op === "knowledge.create_thread") return json(200, { thread: { ...thread, ...stored(JSON.parse(call.body) as Input, { title: thread.title, body: thread.body }) } });
     const name = call.op.slice("knowledge.".length);
     if (call.op.startsWith("knowledge.") && CONTENT_WRITES.includes(name)) return json(200, { value: confirmation(name, JSON.parse(call.body) as Input) });
+    if (call.op === "knowledge.attachment_policy") return json(200, policyBody);
+    if (call.op === "knowledge.attachment") return json(200, { attachment: attachmentRow({ id: (JSON.parse(call.body) as Input).attachmentId }), dataBase64: HELLO, disposition: "attachment" });
+    if (call.op === "knowledge.check_attachment_batch") return json(200, manifestReport(JSON.parse(call.body) as Input));
+    if (call.op === "knowledge.create_attachment") return json(200, { value: storedUpload(JSON.parse(call.body) as Input) });
     if (call.op.startsWith("knowledge.")) return json(200, { items: [], nextOffset: null });
     return json(404, {});
   }
@@ -215,13 +248,15 @@ afterEach(() => {
 });
 
 describe("knowledge client: routing", () => {
-  it("covers exactly the 26 content operations, thread creation and the eight deferred legacy operations", async () => {
+  it("covers exactly the 26 content operations, thread creation, the five attachment operations and the three deferred legacy writes", async () => {
     const { reads } = await setup("token");
-    const routed = [...knowledgeContentNames, "create_thread", ...Object.keys(legacyKnowledgeSchemas)].sort();
+    expect(Object.keys(legacyKnowledgeSchemas).sort()).toEqual(["archive_project", "link_runtime", "restore_project"]);
+    const routed = [...knowledgeContentNames, "create_thread", ...knowledgeAttachmentNames, ...Object.keys(legacyKnowledgeSchemas)].sort();
     const rest = Object.keys(knowledgeSchemas).filter(name => !routed.includes(name)).sort();
     expect(rest).toEqual(["project", "projects"]);
-    expect(knowledgeContentNames.every(name => reads.isKnowledgeOperationName(name))).toBe(true);
+    expect([...knowledgeContentNames, ...knowledgeAttachmentNames].every(name => reads.isKnowledgeOperationName(name))).toBe(true);
     expect(reads.isKnowledgeOperationName("create_thread")).toBe(true);
+    expect(knowledgeAttachmentNames.filter(name => reads.isKnowledgeWrite(name))).toEqual(["create_attachment"]);
     for (const name of [...Object.keys(legacyKnowledgeSchemas), "project", "projects", "constructor", "__proto__"]) expect(reads.isKnowledgeOperationName(name)).toBe(false);
   });
 
@@ -294,7 +329,7 @@ describe("knowledge client: routing", () => {
 
   it("sends only the deferred operations to the legacy route, as before, with the session's credential alone and no binding", async () => {
     const { server, client, token } = await setup("account");
-    await client.knowledgeRequest(token, "attachment_policy", { projectId: "alpha" });
+    await client.knowledgeRequest(token, "link_runtime", { projectId: "alpha", idempotencyKey: KEY, expectedRevision: 1, runtimeProjectId: null });
     await client.knowledgeRequest(token, "archive_project", { projectId: "alpha", idempotencyKey: KEY, expectedRevision: 1 });
     expect(server.ops()).toEqual(["legacy", "legacy"]);
     for (const call of server.calls) {
@@ -308,7 +343,7 @@ describe("knowledge client: routing", () => {
 
   it("uses the installation bearer alone on the legacy route and no cookie", async () => {
     const { server, client, token } = await setup("token");
-    await client.knowledgeRequest(token, "attachments", { projectId: "alpha", recordId: "t", recordKind: "task" });
+    await client.knowledgeRequest(token, "restore_project", { projectId: "alpha", idempotencyKey: KEY, expectedRevision: 1 });
     expect(server.calls[0]!.headers.get("authorization")).toBe(`Bearer ${INSTALLATION_TOKEN}`);
     expect(server.calls[0]!.init.credentials).toBe("omit");
   });
@@ -374,10 +409,11 @@ describe("knowledge client: refusals", () => {
 
   it("copies only the checked fields of a legacy refusal", async () => {
     const { server, client, token } = await setup("token");
-    server.overrides.push(() => json(413, { code: "attachment_limit", error: "Too big", currentRevision: 3, secret: "s", details: { violations: [{ constraint: "fileBytes" }], recovery: "Remove files" } }));
-    const error = await rejection(client.knowledgeRequest(token, "check_attachment_batch", { projectId: "alpha", recordId: "t", recordKind: "task", files: [] } as never));
-    expect(error).toMatchObject({ status: 413 });
-    expect((error as InstanceType<Client["KnowledgeClientError"]>).failure).toEqual({ code: "attachment_limit", error: "Too big", currentRevision: 3, details: { violations: [{ constraint: "fileBytes" }], recovery: "Remove files" } });
+    server.overrides.push(() => json(409, { code: "revision_conflict", error: "Changed", currentRevision: 3, secret: "s", details: { violations: [{ constraint: "fileBytes" }], recovery: "Reload" } }));
+    const error = await rejection(client.knowledgeRequest(token, "archive_project", { projectId: "alpha", idempotencyKey: KEY, expectedRevision: 1 }));
+    expect(error).toBeInstanceOf(client.KnowledgeClientError);
+    expect(error).toMatchObject({ status: 409 });
+    expect((error as InstanceType<Client["KnowledgeClientError"]>).failure).toEqual({ code: "revision_conflict", error: "Changed", currentRevision: 3, details: { violations: [{ constraint: "fileBytes" }], recovery: "Reload" } });
     server.overrides.splice(0, 1, () => json(500, {}));
     expect(await rejection(client.knowledgeRequest(token, "archive_project", { projectId: "alpha", idempotencyKey: KEY, expectedRevision: 1 }))).toBeInstanceOf(client.KnowledgeWriteOutcomeError);
   });
@@ -708,31 +744,26 @@ describe("knowledge client: effects of a submitted write", () => {
     expect(client.isKnowledgeSessionLoss(released)).toBe(true);
   });
 
-  it("keeps the key of a legacy write whose refusal is torn, and not of a released legacy refusal or a read", async () => {
+  it("keeps the key of a legacy write whose refusal is torn, and not of a released legacy refusal", async () => {
     const { server, client, token } = await setup("token");
     const archive = () => client.knowledgeRequest(token, "archive_project", { projectId: "alpha", idempotencyKey: KEY, expectedRevision: 1 });
     server.overrides.push(() => new Response("<html>Conflict</html>", { status: 409, headers: { "Content-Type": "text/html" } }));
     const torn = await rejection(archive());
     expect(torn).toBeInstanceOf(client.KnowledgeWriteOutcomeError);
     expect(torn).toMatchObject({ effect: "unknown", reason: "malformed_error", status: 409 });
-    const read = await rejection(client.knowledgeRequest(token, "attachment_policy", { projectId: "alpha" }));
-    expect(read).toBeInstanceOf(client.KnowledgeClientError);
-    expect(read).toMatchObject({ status: 409, failure: { code: "request_failed" } });
     server.overrides.splice(0, 1, () => json(409, { code: "revision_conflict", error: "Changed.", currentRevision: 2 }));
     const released = await rejection(archive());
     expect(released).toBeInstanceOf(client.KnowledgeClientError);
     expect(released).toMatchObject({ status: 409, failure: { code: "revision_conflict", currentRevision: 2 } });
-    expect(server.ops()).toEqual(["legacy", "legacy", "legacy"]);
+    expect(server.ops()).toEqual(["legacy", "legacy"]);
   });
 
-  /** One input of each legacy write, with its key, and of a legacy read. */
+  /** One input of each legacy write, with its key: every deferred operation is a write. */
   const LEGACY_WRITES: readonly [LegacyKnowledgeOperation, Input][] = [
     ["archive_project", { projectId: "alpha", idempotencyKey: KEY, expectedRevision: 1 }],
     ["restore_project", { projectId: "alpha", idempotencyKey: KEY, expectedRevision: 1 }],
     ["link_runtime", { projectId: "alpha", idempotencyKey: KEY, expectedRevision: 1, runtimeProjectId: null }],
-    ["create_attachment", { projectId: "alpha", recordId: "t", recordKind: "task", idempotencyKey: KEY, filename: "a.txt", mediaType: "text/plain", dataBase64: "YQ==" }],
   ];
-  const LEGACY_READ: readonly [LegacyKnowledgeOperation, Input] = ["attachment_policy", { projectId: "alpha" }];
   const textual = (status: number, body: string) => () => new Response(body, { status, headers: { "Content-Type": "text/plain" } });
 
   it("keeps the effect of a legacy write open after a torn or foreign 401, and reports the lost login once", async () => {
@@ -762,7 +793,7 @@ describe("knowledge client: effects of a submitted write", () => {
       .toMatchObject({ effect: "unknown", reason: "malformed_error", status: 409 });
   });
 
-  it("keeps a released legacy 401 a definite lost login, and a read's 401 a refusal", async () => {
+  it("keeps a released legacy 401 a definite lost login", async () => {
     const { server, client, token, lost } = await setup("token");
     server.overrides.push(() => json(401, { code: "invalid_credential", error: "An active knowledge credential is required." }));
     for (const [operation, input] of LEGACY_WRITES) {
@@ -771,32 +802,25 @@ describe("knowledge client: effects of a submitted write", () => {
       expect(error).toMatchObject({ status: 401, failure: { code: "invalid_credential" } });
       expect(client.isKnowledgeSessionLoss(error)).toBe(true);
     }
-    server.overrides.splice(0, 1, textual(401, "Unauthorized"));
-    const read = await rejection(client.knowledgeRequest(token, LEGACY_READ[0], LEGACY_READ[1] as never));
-    expect(read).toBeInstanceOf(client.KnowledgeClientError);
-    expect(read).toMatchObject({ status: 401, failure: { code: "invalid_credential" } });
     expect(lost).toHaveBeenCalledTimes(1);
-    expect(server.ops()).toEqual(Array.from({ length: LEGACY_WRITES.length + 1 }, () => "legacy"));
+    expect(server.ops()).toEqual(Array.from({ length: LEGACY_WRITES.length }, () => "legacy"));
   });
 
   it("delivers nothing of a legacy answer after the tab handle ended, and keeps a sent write's possible effect", async () => {
     const [archive, archiveInput] = LEGACY_WRITES[0]!;
-    const [attach, attachInput] = LEGACY_WRITES[3]!;
+    const [link, linkInput] = LEGACY_WRITES[2]!;
     const cases: readonly [LegacyKnowledgeOperation, Input, () => Response, "committed" | "unknown" | null][] = [
       [archive, archiveInput, () => json(200, { project: { id: "alpha", revision: 2 } }), "committed"],
-      [attach, attachInput, () => json(200, { attachment: { id: "a1" } }), "committed"],
+      [link, linkInput, () => json(200, { project: { id: "alpha", revision: 2 } }), "committed"],
       [archive, archiveInput, () => json(200, [1]), "unknown"],
       [archive, archiveInput, textual(200, "OK"), "unknown"],
       [archive, archiveInput, () => json(500, { code: "internal_error", error: "Failed." }), "unknown"],
-      [attach, attachInput, () => json(503, {}), "unknown"],
+      [link, linkInput, () => json(503, {}), "unknown"],
       [archive, archiveInput, textual(401, "Unauthorized"), "unknown"],
-      [attach, attachInput, () => new Response("<html>Conflict</html>", { status: 409, headers: { "Content-Type": "text/html" } }), "unknown"],
+      [link, linkInput, () => new Response("<html>Conflict</html>", { status: 409, headers: { "Content-Type": "text/html" } }), "unknown"],
       // A definite refusal stays a refusal, without its body or a lost login.
       [archive, archiveInput, () => json(401, { code: "invalid_credential", error: "Denied." }), null],
       [archive, archiveInput, () => json(409, { code: "revision_conflict", error: "Changed.", currentRevision: 2 }), null],
-      [LEGACY_READ[0], LEGACY_READ[1], () => json(200, { limits: { fileBytes: 1, projectBytes: 1, projectFiles: 1 } }), null],
-      [LEGACY_READ[0], LEGACY_READ[1], () => json(500, { code: "internal_error", error: "Failed." }), null],
-      [LEGACY_READ[0], LEGACY_READ[1], textual(401, "Unauthorized"), null],
     ];
     for (const [operation, input, answer, effect] of cases) {
       const { server, client, tabs, token, lost } = await setup("token");
@@ -1292,5 +1316,254 @@ describe("knowledge client: account reads take turns", () => {
     held.answer(listed());
     await page;
     expect(server.ops()).toEqual(["coordination.open", "session.describe", "project.list"]);
+  });
+
+  it("sends an account session's attachment reads in turn and an upload at once", async () => {
+    const { server, client, token, lost } = await setup("account");
+    const held = hold(server, "project.list");
+    const page = client.knowledgeProjects(token, 0);
+    await held.arrived;
+    const policy = client.knowledgeRequest(token, "attachment_policy", { projectId: "alpha" });
+    const download = client.knowledgeRequest(token, "attachment", { projectId: "alpha", attachmentId: "a1" });
+    await flush();
+    expect(server.ops()).toEqual(["coordination.open", "session.describe", "project.list"]);
+    const upload = { projectId: "alpha", recordKind: "task", recordId: "t1", filename: "hello.txt", mediaType: "text/plain", dataBase64: HELLO, idempotencyKey: KEY };
+    await expect(client.knowledgeRequest(token, "create_attachment", upload as never)).resolves.toEqual({ value: attachmentRow() });
+    expect(server.ops().at(-1)).toBe("knowledge.create_attachment");
+    held.answer(listed());
+    await page;
+    await expect(policy).resolves.toEqual(policyBody);
+    await expect(download).resolves.toEqual({ attachment: attachmentRow(), dataBase64: HELLO, disposition: "attachment" });
+    expect(server.ops().slice(-2)).toEqual(["knowledge.attachment_policy", "knowledge.attachment"]);
+    for (const call of server.calls.slice(1)) expect(call.init.credentials).toBe("same-origin");
+    expect(lost).not.toHaveBeenCalled();
+  });
+});
+
+describe("knowledge client: attachments (D3-2c)", () => {
+  const target = { projectId: "alpha", recordKind: "task", recordId: "t1" };
+  const upload: Input = { ...target, filename: "hello.txt", mediaType: "text/plain", dataBase64: HELLO };
+  const keyed = (input: Input): Input => ({ ...input, idempotencyKey: KEY });
+  const manifest: Input = { ...target, files: [{ filename: "a.txt", size: 3, sha256: HELLO_SHA }] };
+  const READS: readonly [string, Input, unknown][] = [
+    ["attachments", { ...target, offset: 0, limit: 100 }, { items: [], nextOffset: null }],
+    ["attachment_policy", { projectId: "alpha" }, policyBody],
+    ["check_attachment_batch", manifest, manifestReport(manifest)],
+    ["attachment", { projectId: "alpha", attachmentId: "a1" }, { attachment: attachmentRow(), dataBase64: HELLO, disposition: "attachment" }],
+  ];
+  const request = (client: Client, token: ReturnType<Client["createKnowledgeSession"]>["credential"], name: string, input: Input) =>
+    client.knowledgeRequest(token, name as never, input as never);
+  /** A 200 answer of valid JSON padded with whitespace to `bytes`: only the size bound can refuse it. */
+  const padded = (body: unknown, bytes: number) => {
+    const text = JSON.stringify(body);
+    return new Response(text + " ".repeat(Math.max(0, bytes - text.length)), { status: 200, headers: { "Content-Type": "application/json" } });
+  };
+  /** Canonical base64 of `count` times three bytes of `a`. */
+  const letters = (count: number) => "YWFh".repeat(count);
+
+  it("sends the five operations to their own operations with the raw input, the bearer alone and the tab's binding, never the legacy route", async () => {
+    const { server, client, token } = await setup("token");
+    for (const [name, input, answer] of READS) {
+      await expect(request(client, token, name, input), name).resolves.toEqual(answer);
+      const call = server.calls.at(-1)!;
+      expect(call.path).toBe(`/api/operations/knowledge.${name}`);
+      expect(call.body).toBe(JSON.stringify(input));
+      expect(call.headers.get("idempotency-key")).toBeNull();
+      expect(call.headers.get("coordination-session")).toBe(secretOf(1));
+      expect(call.headers.get("authorization")).toBe(`Bearer ${INSTALLATION_TOKEN}`);
+      expect(call.init).toMatchObject({ method: "POST", credentials: "omit", redirect: "error", mode: "same-origin", cache: "no-store" });
+    }
+    await expect(request(client, token, "create_attachment", keyed(upload))).resolves.toEqual({ value: attachmentRow() });
+    const write = server.calls.at(-1)!;
+    expect(write.path).toBe("/api/operations/knowledge.create_attachment");
+    expect(write.headers.get("idempotency-key")).toBe(KEY);
+    expect(JSON.parse(write.body)).toEqual(upload);
+    expect(server.ops()).toEqual(["coordination.open", ...READS.map(([name]) => `knowledge.${name}`), "knowledge.create_attachment"]);
+  });
+
+  it("refuses an input the shared contract refuses, an upload without a key and a read with one, without a request", async () => {
+    const { server, client, token } = await setup("token");
+    const cases: [string, Input, string][] = [
+      ["attachments", { ...target, recordKind: "file" }, "invalid_input"],
+      ["attachments", { ...target, limit: 101 }, "invalid_input"],
+      ["attachments", { ...target, recordId: " " }, "invalid_input"],
+      ["attachment", { projectId: "alpha", attachmentId: "" }, "invalid_input"],
+      ["attachment", { projectId: "alpha", attachmentId: "a1", extra: 1 }, "invalid_input"],
+      ["attachment_policy", { projectId: "alpha", recordId: "t1" }, "invalid_input"],
+      ["create_attachment", keyed({ ...upload, dataBase64: "YR==" }), "invalid_input"],
+      ["create_attachment", keyed({ ...upload, dataBase64: "" }), "invalid_input"],
+      ["create_attachment", keyed({ ...upload, filename: "../a.txt" }), "invalid_input"],
+      ["create_attachment", keyed({ ...upload, sha256: "A".repeat(64) }), "invalid_input"],
+      ["check_attachment_batch", { ...target, files: [] }, "invalid_input"],
+      ["check_attachment_batch", { ...target, files: [{ filename: "a.txt", size: 1, sha256: HELLO_SHA }, { filename: "a.txt", size: 2, sha256: HELLO_SHA }] }, "invalid_input"],
+      ["check_attachment_batch", { ...target, files: [{ filename: "a.txt", size: 1, sha256: HELLO_SHA, idempotencyKey: "retry-a" }] }, "invalid_input"],
+      ["check_attachment_batch", { ...target, files: [{ filename: "a.txt", size: 1, sha256: HELLO_SHA, mediaType: "text/plain", idempotencyKey: "has space" }] }, "invalid_input"],
+      ["check_attachment_batch", { ...manifest, evidence: { setId: "s", taskId: "t2", commit: "a".repeat(40), command: "c", result: "passed", executedAt: "2030-01-01T00:00:00Z", scope: "s" } }, "invalid_input"],
+      ["create_attachment", upload, "invalid_idempotency_key"],
+      ["create_attachment", { ...upload, idempotencyKey: "has space" }, "invalid_idempotency_key"],
+      ["attachment_policy", { projectId: "alpha", idempotencyKey: KEY }, "invalid_idempotency_key"],
+      ["attachments", { ...target, projectId: "-bad" }, "invalid_project_id"],
+    ];
+    for (const [name, input, code] of cases) {
+      const error = await rejection(request(client, token, name, input));
+      expect(error, `${name} ${JSON.stringify(input)}`).toBeInstanceOf(client.KnowledgeClientError);
+      expect(error, `${name} ${JSON.stringify(input)}`).toMatchObject({ status: 0, failure: { code } });
+    }
+    expect(server.fetch).not.toHaveBeenCalled();
+  });
+
+  it("allows each operation its own request bound and no more, and keeps the bound of every other operation", async () => {
+    const { server, client, token } = await setup("token");
+    // An upload above the 256 KiB ceiling of a content write, and a manifest above the ordinary 64 KiB.
+    const large = keyed({ ...upload, filename: "a.bin", mediaType: "application/octet-stream", dataBase64: letters(250_000) });
+    await expect(request(client, token, "create_attachment", large)).resolves.toMatchObject({ value: { size: 750_000, filename: "a.bin" } });
+    const files = Array.from({ length: 2000 }, (_, index) => ({ filename: `file-${String(index).padStart(4, "0")}.txt`, size: 1, sha256: HELLO_SHA }));
+    await expect(request(client, token, "check_attachment_batch", { ...target, files })).resolves.toMatchObject({ incoming: { bytes: 2000, files: 2000 } });
+    expect(server.ops()).toEqual(["coordination.open", "knowledge.create_attachment", "knowledge.check_attachment_batch"]);
+    const refused: [string, Input][] = [
+      // 14,100,000 base64 characters and the other fields: just above the upload bound.
+      ["create_attachment", keyed({ ...upload, dataBase64: letters(3_525_000) })],
+      ["check_attachment_batch", { ...manifest, pad: "x".repeat(4 * 1024 * 1024) }],
+      ["attachment_policy", { projectId: "alpha", pad: "x".repeat(65_536) }],
+      ["attachment", { projectId: "alpha", attachmentId: "a1", pad: "x".repeat(65_536) }],
+      ["search", { projectId: "alpha", query: "x".repeat(70_000) }],
+    ];
+    for (const [name, input] of refused) {
+      expect(await rejection(request(client, token, name, input)), name).toMatchObject({ status: 0, failure: { code: "request_too_large" } });
+    }
+    expect(server.calls).toHaveLength(3);
+  });
+
+  it("reads each answer up to its own bound: a listing, report or download above the transport ceiling, never a policy or a content read", async () => {
+    const { server, client, token } = await setup("token");
+    const answer = (op: string, response: () => Response) => server.overrides.splice(0, server.overrides.length, call => call.op === op ? response() : undefined);
+    const listing = { ...target, recordKind: "memory", recordId: "m1", limit: 100 };
+    const rows = Array.from({ length: 100 }, (_, index) => attachmentRow({
+      id: `a${index}`, recordKind: "memory", recordId: "m1", relativePath: `${"d/".repeat(1900)}hello.txt`,
+    }));
+    answer("knowledge.attachments", () => json(200, { items: rows, nextOffset: null }));
+    await expect(request(client, token, "attachments", listing)).resolves.toEqual({ items: rows, nextOffset: null });
+    answer("knowledge.attachments", () => padded({ items: [], nextOffset: null }, 2 * 1024 * 1024 - 64));
+    await expect(request(client, token, "attachments", listing)).resolves.toEqual({ items: [], nextOffset: null });
+    answer("knowledge.attachments", () => padded({ items: [], nextOffset: null }, 2 * 1024 * 1024 + 1));
+    expect(await rejection(request(client, token, "attachments", listing))).toMatchObject({ status: 0, failure: { code: "malformed_response" } });
+    answer("knowledge.check_attachment_batch", () => padded(manifestReport(manifest), 3 * 1024 * 1024));
+    await expect(request(client, token, "check_attachment_batch", manifest)).resolves.toEqual(manifestReport(manifest));
+    answer("knowledge.check_attachment_batch", () => padded(manifestReport(manifest), 8 * 1024 * 1024 + 1));
+    expect(await rejection(request(client, token, "check_attachment_batch", manifest))).toMatchObject({ status: 0, failure: { code: "malformed_response" } });
+    const content = new Uint8Array(300_000).fill(0x61);
+    const download = { attachment: attachmentRow({ size: content.length, sha256: knowledgeSha256Hex(content) }), dataBase64: letters(100_000), disposition: "attachment" };
+    answer("knowledge.attachment", () => json(200, download));
+    await expect(request(client, token, "attachment", { projectId: "alpha", attachmentId: "a1" })).resolves.toEqual(download);
+    answer("knowledge.attachment_policy", () => padded(policyBody, 256 * 1024 + 1));
+    expect(await rejection(request(client, token, "attachment_policy", { projectId: "alpha" }))).toMatchObject({ status: 0, failure: { code: "malformed_response" } });
+    answer("knowledge.tasks", () => padded({ items: [], nextOffset: null }, 256 * 1024 + 1));
+    expect(await rejection(request(client, token, "tasks", { projectId: "alpha" }))).toMatchObject({ status: 0, failure: { code: "malformed_response" } });
+  });
+
+  it("delivers no answer that does not match the request, and an empty imported file as it is", async () => {
+    const { server, client, token } = await setup("token");
+    const answer = (op: string, body: unknown) => server.overrides.splice(0, server.overrides.length, call => call.op === op ? json(200, body) : undefined);
+    const cases: [string, Input, unknown, string][] = [
+      ["attachments", target, { items: [attachmentRow({ projectId: "beta" })], nextOffset: null }, "mismatched_response"],
+      ["attachments", target, { items: [attachmentRow({ recordId: "t2" })], nextOffset: null }, "mismatched_response"],
+      ["attachments", target, { items: [attachmentRow({ secret: "s" })], nextOffset: null }, "malformed_response"],
+      ["attachment", { projectId: "alpha", attachmentId: "a2" }, { attachment: attachmentRow(), dataBase64: HELLO, disposition: "attachment" }, "mismatched_response"],
+      ["attachment", { projectId: "alpha", attachmentId: "a1" }, { attachment: attachmentRow({ sha256: EMPTY_SHA }), dataBase64: HELLO, disposition: "attachment" }, "malformed_response"],
+      ["attachment", { projectId: "alpha", attachmentId: "a1" }, { attachment: attachmentRow({ size: 4 }), dataBase64: HELLO, disposition: "attachment" }, "malformed_response"],
+      ["attachment_policy", { projectId: "alpha" }, { ...policyBody, projectId: "beta" }, "mismatched_response"],
+      ["attachment_policy", { projectId: "alpha" }, { ...policyBody, remaining: { bytes: 1, files: 10_000 } }, "malformed_response"],
+      ["check_attachment_batch", manifest, { ...manifestReport(manifest), incoming: { bytes: 2, files: 1 } }, "mismatched_response"],
+      ["check_attachment_batch", manifest, { ...manifestReport(manifest), replayedFiles: ["a.txt"], incoming: { bytes: 0, files: 0 } }, "mismatched_response"],
+    ];
+    for (const [name, input, body, code] of cases) {
+      answer(`knowledge.${name}`, body);
+      const error = await rejection(request(client, token, name, input));
+      expect(error, `${name} ${JSON.stringify(body)}`).toBeInstanceOf(client.KnowledgeClientError);
+      expect(error, `${name} ${JSON.stringify(body)}`).toMatchObject({ status: 0, failure: { code } });
+    }
+    const empty = { attachment: attachmentRow({ size: 0, sha256: EMPTY_SHA, filename: "empty.txt" }), dataBase64: "", disposition: "attachment" };
+    answer("knowledge.attachment", empty);
+    await expect(request(client, token, "attachment", { projectId: "alpha", attachmentId: "a1" })).resolves.toEqual(empty);
+    // A malformed answer is not a coordination or session failure: one binding throughout.
+    expect(server.ops().filter(op => op === "coordination.open")).toHaveLength(1);
+  });
+
+  it("keeps the key of an upload whose answer does not confirm it or whose outcome is open, sends it once and lets the person's retry reuse it", async () => {
+    const { server, client, token, lost } = await setup("token");
+    const cases: [() => Response, string, string, number][] = [
+      [() => json(200, { value: attachmentRow({ filename: "other.txt" }) }), "unknown", "mismatched_response", 0],
+      [() => json(200, { value: attachmentRow({ sha256: EMPTY_SHA }) }), "unknown", "mismatched_response", 0],
+      [() => json(200, { value: attachmentRow({ recordId: "t2" }) }), "unknown", "mismatched_response", 0],
+      [() => json(200, { value: attachmentRow(), replayed: true }), "unknown", "malformed_response", 0],
+      [() => json(200, attachmentRow()), "unknown", "malformed_response", 0],
+      [() => padded({ value: attachmentRow() }, 256 * 1024 + 1), "unknown", "malformed_response", 0],
+      [() => refusal("outcome_unknown", 409, "previous_attempt_outcome_unknown", "inspect_first", "unknown"), "unknown", "previous_attempt_outcome_unknown", 409],
+      [() => refusal("conflict", 409, "request_in_progress", "none", "not_started"), "unknown", "request_in_progress", 409],
+      [() => refusal("internal", 500, "commit_failed", "inspect_first", "committed"), "committed", "commit_failed", 500],
+      [() => json(502, { gateway: true }), "unknown", "malformed_error", 502],
+      [() => { throw new TypeError("network"); }, "unknown", "transport_failed", 0],
+    ];
+    // The tab's binding is open before the first upload, so each attempt below is one request.
+    await request(client, token, "attachment_policy", { projectId: "alpha" });
+    for (const [answer, effect, reason, status] of cases) {
+      let answered = false;
+      server.overrides.splice(0, server.overrides.length, call => {
+        if (call.op !== "knowledge.create_attachment" || answered) return undefined;
+        answered = true;
+        return answer();
+      });
+      const start = server.calls.length;
+      const error = await rejection(request(client, token, "create_attachment", keyed(upload)));
+      expect(error, reason).toBeInstanceOf(client.KnowledgeWriteOutcomeError);
+      expect(error, reason).not.toBeInstanceOf(client.KnowledgeClientError);
+      expect(error, reason).toMatchObject({ effect, reason, status });
+      expect(server.calls.slice(start).map(call => call.op)).toEqual(["knowledge.create_attachment"]);
+      await expect(request(client, token, "create_attachment", keyed(upload))).resolves.toEqual({ value: attachmentRow() });
+      const writes = server.calls.slice(start);
+      expect(writes.map(call => call.headers.get("idempotency-key"))).toEqual([KEY, KEY]);
+      expect(writes[1]!.body).toBe(writes[0]!.body);
+    }
+    expect(lost).not.toHaveBeenCalled();
+  });
+
+  it("keeps a released refusal of an upload before its effect definite, and reports a torn 401 of a sent upload as a lost login with an open effect", async () => {
+    const { server, client, token, lost } = await setup("token");
+    const definite: [Response, number, string][] = [
+      [refusal("payload_too_large", 413, "payload_too_large", "none", "not_started"), 413, "payload_too_large"],
+      [refusal("busy", 503, "listener_capacity", "retry", null), 503, "listener_capacity"],
+      [refusal("not_found", 404, "record_not_found", "none", "not_started"), 404, "record_not_found"],
+      [refusal("forbidden", 403, "forbidden", "none", "not_started"), 403, "forbidden"],
+    ];
+    for (const [answer, status, code] of definite) {
+      server.overrides.splice(0, server.overrides.length, call => call.op === "knowledge.create_attachment" ? answer : undefined);
+      const error = await rejection(request(client, token, "create_attachment", keyed(upload)));
+      expect(error, code).toBeInstanceOf(client.KnowledgeClientError);
+      expect(error, code).toMatchObject({ status, failure: { code } });
+    }
+    expect(lost).not.toHaveBeenCalled();
+    server.overrides.splice(0, server.overrides.length, call => call.op === "knowledge.create_attachment"
+      ? new Response("Unauthorized", { status: 401, headers: { "Content-Type": "text/plain" } }) : undefined);
+    const torn = await rejection(request(client, token, "create_attachment", keyed(upload)));
+    expect(torn).toBeInstanceOf(client.KnowledgeWriteOutcomeError);
+    expect(torn).toMatchObject({ effect: "unknown", reason: "malformed_error", status: 401 });
+    expect(lost).toHaveBeenCalledTimes(1);
+    expect(server.writes("knowledge.create_attachment")).toBe(definite.length + 1);
+  });
+
+  it("sends an upload refused as stale once, as coordination_lost, and keeps a read's refusal a read's", async () => {
+    const { server, client, token, lost } = await setup("token");
+    await request(client, token, "attachment_policy", { projectId: "alpha" });
+    server.invalidate();
+    const error = await rejection(request(client, token, "create_attachment", keyed(upload)));
+    expect(error).toBeInstanceOf(client.KnowledgeClientError);
+    expect(error).toMatchObject({ status: 0, failure: { code: "coordination_lost" } });
+    expect(server.writes("knowledge.create_attachment")).toBe(1);
+    // A read is repeated once with a fresh binding, as every read.
+    server.invalidate();
+    await expect(request(client, token, "attachment_policy", { projectId: "alpha" })).resolves.toEqual(policyBody);
+    server.overrides.push(call => call.op === "knowledge.attachment" ? refusal("payload_too_large", 413, "result_too_large", "none") : undefined);
+    expect(await rejection(request(client, token, "attachment", { projectId: "alpha", attachmentId: "a1" }))).toMatchObject({ status: 413, failure: { code: "result_too_large" } });
+    expect(lost).not.toHaveBeenCalled();
   });
 });

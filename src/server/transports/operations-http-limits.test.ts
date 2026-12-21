@@ -4,7 +4,11 @@ import {
 } from "@/shared/contracts/knowledge-content";
 import { TASK_STATE_MAX_BYTES, TASK_STATE_MAX_SOURCES } from "@/shared/contracts/knowledge-task-state";
 import { parseStrictJson } from "./authentication-http-boundary";
-import { OPERATIONS_HTTP_LIMITS, operationsBodyLimit, operationsJsonLimit } from "./operations-http";
+import {
+  KNOWLEDGE_ATTACHMENT_BATCH_BYTES, KNOWLEDGE_ATTACHMENT_MANIFEST_FILES, KNOWLEDGE_ATTACHMENT_UPLOAD_BYTES, knowledgeAttachmentNames,
+  knowledgeAttachmentResponseBytes, parseKnowledgeAttachment,
+} from "@/shared/contracts/knowledge-attachment-operations";
+import { OPERATIONS_HTTP_LIMITS, operationsBodyLimit, operationsJsonLimit, operationsResponseLimit } from "./operations-http";
 
 /**
  * D3-2b: the per-operation request allowances of the Knowledge content writes
@@ -15,6 +19,11 @@ const KIB = 1024;
 const writes = knowledgeContentNames.filter(name => isKnowledgeContentWrite(name)).map(name => `knowledge.${name}`);
 const reads = knowledgeContentNames.filter(name => !isKnowledgeContentWrite(name)).map(name => `knowledge.${name}`);
 const shaped = ["knowledge.update_task_state"];
+const MIB = 1024 * KIB;
+/** D3-2c: the attachment operations with a larger request allowance, and those with a larger response allowance. */
+const attachmentBodies: Record<string, number> = { "knowledge.create_attachment": 14_100_000, "knowledge.check_attachment_batch": 4 * MIB };
+const attachmentResponses: Record<string, number> = { "knowledge.attachment": 14_100_000, "knowledge.attachments": 2 * MIB, "knowledge.check_attachment_batch": 8 * MIB };
+const batchShape = { maxDepth: 8, maxFields: 50_016 };
 
 /** Object fields of a JSON text as the strict parser counts them. */
 function fieldsOf(value: unknown): number {
@@ -62,11 +71,12 @@ const flat = (fields: number) => Object.fromEntries(Array.from({ length: fields 
 const nested = (levels: number): unknown => levels <= 1 ? {} : { next: nested(levels - 1) };
 
 describe("operations HTTP per-operation request allowances", () => {
-  it("declares 256 KiB raw for knowledge.create_thread and the 11 content writes only", () => {
+  it("declares 256 KiB raw for knowledge.create_thread and the 11 content writes, and the attachment upload and manifest their own", () => {
     expect(writes).toHaveLength(11);
-    expect(Object.keys(OPERATIONS_HTTP_LIMITS.operationBodyBytes).sort()).toEqual(["knowledge.create_thread", ...writes].sort());
-    for (const [operation, bytes] of Object.entries(OPERATIONS_HTTP_LIMITS.operationBodyBytes)) expect(bytes, operation).toBe(256 * KIB);
+    expect(Object.keys(OPERATIONS_HTTP_LIMITS.operationBodyBytes).sort()).toEqual(["knowledge.create_thread", ...writes, ...Object.keys(attachmentBodies)].sort());
+    for (const operation of ["knowledge.create_thread", ...writes]) expect(OPERATIONS_HTTP_LIMITS.operationBodyBytes[operation], operation).toBe(256 * KIB);
     for (const read of reads) expect(Object.prototype.hasOwnProperty.call(OPERATIONS_HTTP_LIMITS.operationBodyBytes, read), read).toBe(false);
+    expect(Object.isFrozen(OPERATIONS_HTTP_LIMITS.operationBodyBytes)).toBe(true);
   });
 
   it("keeps the existing ceilings of every other operation and listener", () => {
@@ -75,7 +85,8 @@ describe("operations HTTP per-operation request allowances", () => {
     expect(OPERATIONS_HTTP_LIMITS.responseBytes).toBe(256 * KIB);
     expect(OPERATIONS_HTTP_LIMITS.deadlineMs).toBe(10_000);
     expect(OPERATIONS_HTTP_LIMITS.json).toEqual({ maxDepth: 8, maxFields: 128 });
-    for (const operation of ["session.describe", "project.status", "project.list", "account.create", "role.grant", ...reads, "knowledge.attachments", "knowledge.create_attachment"]) {
+    for (const operation of ["session.describe", "project.status", "project.list", "account.create", "role.grant", ...reads,
+      "knowledge.attachments", "knowledge.attachment", "knowledge.attachment_policy"]) {
       expect(operationsBodyLimit(OPERATIONS_HTTP_LIMITS, "api", operation), operation).toBe(64 * KIB);
       expect(operationsBodyLimit(OPERATIONS_HTTP_LIMITS, "unix", operation), operation).toBe(16 * KIB);
       expect(operationsJsonLimit(OPERATIONS_HTTP_LIMITS, operation), operation).toBe(OPERATIONS_HTTP_LIMITS.json);
@@ -91,13 +102,13 @@ describe("operations HTTP per-operation request allowances", () => {
   });
 
   it("widens the JSON shape to the content parser's own bounds for the task state write only", () => {
-    expect(Object.keys(OPERATIONS_HTTP_LIMITS.operationJson).sort()).toEqual(shaped);
+    expect(Object.keys(OPERATIONS_HTTP_LIMITS.operationJson).sort()).toEqual([...shaped, "knowledge.check_attachment_batch"].sort());
     for (const operation of shaped) {
       expect(operationsJsonLimit(OPERATIONS_HTTP_LIMITS, operation), operation).toEqual({ maxDepth: KNOWLEDGE_CONTENT_MAX_DEPTH, maxFields: KNOWLEDGE_CONTENT_MAX_NODES });
     }
     expect({ maxDepth: KNOWLEDGE_CONTENT_MAX_DEPTH, maxFields: KNOWLEDGE_CONTENT_MAX_NODES }).toEqual({ maxDepth: 8, maxFields: 4096 });
     // The thread write and the other content writes, the memory writes included, keep the default shape.
-    for (const operation of ["knowledge.create_thread", ...writes.filter(each => !shaped.includes(each))]) {
+    for (const operation of ["knowledge.create_thread", ...writes.filter(each => !shaped.includes(each)), "knowledge.create_attachment"]) {
       expect(operationsJsonLimit(OPERATIONS_HTTP_LIMITS, operation), operation).toBe(OPERATIONS_HTTP_LIMITS.json);
     }
     // Never below the default in either dimension.
@@ -149,5 +160,88 @@ describe("operations HTTP per-operation request allowances", () => {
     expect(() => parseStrictJson(JSON.stringify(flat(128)), OPERATIONS_HTTP_LIMITS.json)).not.toThrow();
     expect(() => parseStrictJson(JSON.stringify(flat(129)), OPERATIONS_HTTP_LIMITS.json)).toThrow();
     expect(() => parseStrictJson(JSON.stringify(nested(9)), OPERATIONS_HTTP_LIMITS.json)).toThrow();
+  });
+
+  describe("Knowledge attachments (D3-2c)", () => {
+    it("takes the upload and manifest request ceilings from the shared contract, on API and unix alike", () => {
+      expect(KNOWLEDGE_ATTACHMENT_UPLOAD_BYTES).toBe(14_100_000);
+      expect(KNOWLEDGE_ATTACHMENT_BATCH_BYTES).toBe(4 * MIB);
+      for (const [operation, bytes] of Object.entries(attachmentBodies)) {
+        expect(OPERATIONS_HTTP_LIMITS.operationBodyBytes[operation], operation).toBe(bytes);
+        for (const listener of ["api", "unix"]) expect(operationsBodyLimit(OPERATIONS_HTTP_LIMITS, listener, operation), `${listener} ${operation}`).toBe(bytes);
+      }
+      // The other attachment operations keep the listener defaults, unix's stricter one included.
+      for (const name of knowledgeAttachmentNames.filter(each => !Object.prototype.hasOwnProperty.call(attachmentBodies, `knowledge.${each}`))) {
+        expect(operationsBodyLimit(OPERATIONS_HTTP_LIMITS, "api", `knowledge.${name}`), name).toBe(64 * KIB);
+        expect(operationsBodyLimit(OPERATIONS_HTTP_LIMITS, "unix", `knowledge.${name}`), name).toBe(16 * KIB);
+      }
+    });
+
+    it("gives the manifest 50,016 object fields in 8 levels and every other attachment operation the default shape", () => {
+      expect(operationsJsonLimit(OPERATIONS_HTTP_LIMITS, "knowledge.check_attachment_batch")).toEqual(batchShape);
+      expect(batchShape.maxFields).toBe(KNOWLEDGE_ATTACHMENT_MANIFEST_FILES * 5 + 16);
+      for (const name of knowledgeAttachmentNames.filter(each => each !== "check_attachment_batch")) {
+        expect(operationsJsonLimit(OPERATIONS_HTTP_LIMITS, `knowledge.${name}`), name).toBe(OPERATIONS_HTTP_LIMITS.json);
+      }
+      const ceiling = operationsJsonLimit(OPERATIONS_HTTP_LIMITS, "knowledge.check_attachment_batch");
+      expect(() => parseStrictJson(JSON.stringify(flat(50_016)), ceiling)).not.toThrow();
+      expect(() => parseStrictJson(JSON.stringify(flat(50_017)), ceiling)).toThrow();
+      expect(() => parseStrictJson(JSON.stringify(nested(8)), ceiling)).not.toThrow();
+      expect(() => parseStrictJson(JSON.stringify(nested(9)), ceiling)).toThrow();
+      expect(() => parseStrictJson('{"projectId":"a","projectId":"b"}', ceiling)).toThrow();
+    });
+
+    it("admits the largest valid manifest under its shape and refuses it under the default", () => {
+      const sha256 = "a".repeat(64);
+      const files = Array.from({ length: KNOWLEDGE_ATTACHMENT_MANIFEST_FILES }, (_, index) => ({
+        filename: `e${index}.txt`, size: 1, sha256, mediaType: "text/plain", idempotencyKey: `k${index}` }));
+      const input = {
+        projectId: "project-a", recordKind: "task", recordId: "task-1", files,
+        evidence: { setId: "set-1", taskId: "task-1", commit: "b".repeat(40), command: "pnpm check", result: "passed",
+          executedAt: "2026-12-20T10:00:00.000Z", scope: "attachments" },
+      };
+      const text = JSON.stringify(input);
+      expect(fieldsOf(input)).toBe(KNOWLEDGE_ATTACHMENT_MANIFEST_FILES * 5 + 12);
+      expect(depthOf(input)).toBe(3);
+      expect(Buffer.byteLength(text)).toBeLessThanOrEqual(KNOWLEDGE_ATTACHMENT_BATCH_BYTES);
+      expect(() => parseKnowledgeAttachment("check_attachment_batch", input)).not.toThrow();
+      expect(parseStrictJson(text, operationsJsonLimit(OPERATIONS_HTTP_LIMITS, "knowledge.check_attachment_batch"))).toEqual(input);
+      expect(() => parseStrictJson(text, OPERATIONS_HTTP_LIMITS.json)).toThrow();
+      // Another operation, the upload included, never borrows the manifest's shape.
+      for (const operation of ["knowledge.create_attachment", "knowledge.attachments", "knowledge.update_task_state"]) {
+        expect(() => parseStrictJson(text, operationsJsonLimit(OPERATIONS_HTTP_LIMITS, operation)), operation).toThrow();
+      }
+    });
+
+    it("declares larger responses for the download, the listing and the manifest report only", () => {
+      expect(Object.keys(OPERATIONS_HTTP_LIMITS.operationResponseBytes).sort()).toEqual(Object.keys(attachmentResponses).sort());
+      expect(Object.isFrozen(OPERATIONS_HTTP_LIMITS.operationResponseBytes)).toBe(true);
+      for (const [operation, bytes] of Object.entries(attachmentResponses)) {
+        expect(OPERATIONS_HTTP_LIMITS.operationResponseBytes[operation], operation).toBe(bytes);
+        expect(knowledgeAttachmentResponseBytes(operation.slice("knowledge.".length) as never), operation).toBe(bytes);
+        expect(operationsResponseLimit(OPERATIONS_HTTP_LIMITS, operation), operation).toBe(bytes);
+      }
+      // Every other operation, the upload and the policy read included, and no named operation keep the default.
+      for (const operation of [undefined, "session.describe", "project.status", "knowledge.create_attachment", "knowledge.attachment_policy",
+        "knowledge.create_thread", ...writes, ...reads, "toString", "__proto__", "constructor", "hasOwnProperty"]) {
+        expect(operationsResponseLimit(OPERATIONS_HTTP_LIMITS, operation), String(operation)).toBe(256 * KIB);
+      }
+    });
+
+    it("lets a tighter fixture ceiling bound every operation and never lowers a declared allowance otherwise", () => {
+      const tight = { ...OPERATIONS_HTTP_LIMITS, responseBytes: 32 };
+      for (const operation of [...Object.keys(attachmentResponses), "project.status", undefined]) {
+        expect(operationsResponseLimit(tight, operation), String(operation)).toBe(32);
+      }
+      // A fixture tighter than one allowance but not the default: still the tighter of the two.
+      const between = { ...OPERATIONS_HTTP_LIMITS, responseBytes: 100 * KIB };
+      expect(operationsResponseLimit(between, "knowledge.attachments")).toBe(100 * KIB);
+      // At or above the default a declared allowance stands, and is never below the ceiling.
+      expect(operationsResponseLimit({ ...OPERATIONS_HTTP_LIMITS, responseBytes: 4 * MIB }, "knowledge.attachments")).toBe(4 * MIB);
+      expect(operationsResponseLimit({ ...OPERATIONS_HTTP_LIMITS, responseBytes: 4 * MIB }, "knowledge.attachment")).toBe(14_100_000);
+      expect(operationsResponseLimit({ ...OPERATIONS_HTTP_LIMITS, responseBytes: 4 * MIB }, "project.status")).toBe(4 * MIB);
+      // An operation the map does not declare has the ceiling alone.
+      expect(operationsResponseLimit({ responseBytes: 256 * KIB, operationResponseBytes: {} }, "knowledge.attachment")).toBe(256 * KIB);
+    });
   });
 });

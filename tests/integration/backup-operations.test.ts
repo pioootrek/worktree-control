@@ -10,13 +10,15 @@ import { startControllerFixture, waitFor, type ControllerFixture } from "../supp
  * D3-1e (#28) removed `GET /api/identity` and `POST /api/runtime/read`. An installation token is checked with
  * `session.describe`, carried in the fixture's own token header only (with Authorization too it would be two
  * credentials). The operations surface refuses every scoped `wts_` token in token mode whether it is live or not,
- * and since D3-2b the legacy Knowledge route serves only the attachment and project lifecycle operations. So a
- * scoped token is checked on the surviving `attachment_policy` of a project it holds no grant for: a live
- * credential reaches the grant check (403 `knowledge_forbidden`), an invalid one does not (401). It carries that
- * token in both of the fixture's credential headers and nothing else.
+ * and since D3-2c the legacy Knowledge route serves only project archive, restore and runtime linking. So a scoped
+ * token is checked on the legacy `restore_project` of a project it holds no grant for: the service authorizes
+ * before anything else, so a live credential reaches the grant check (403 `knowledge_forbidden`) and an invalid one
+ * does not (401). The deliberately unreached `expectedRevision` keeps the probe from writing should a grant ever
+ * exist: the update would stop at the revision check inside its transaction and roll back. It carries that token
+ * in both of the fixture's credential headers and nothing else.
  */
 const describeSession = (f: ControllerFixture, token: string) => f.requestResult<Record<string, unknown>>("/api/operations/session.describe", { method: "POST", headers: { "x-worktree-control-token": token }, body: "{}" });
-const scopedProbe = (f: ControllerFixture, token: string) => f.requestResult<Record<string, unknown>>("/api/knowledge", { method: "POST", headers: { Authorization: `Bearer ${token}`, "x-worktree-control-token": token }, body: JSON.stringify({ operation: "attachment_policy", input: { projectId: "ungranted-project" } }) });
+const scopedProbe = (f: ControllerFixture, token: string) => f.requestResult<Record<string, unknown>>("/api/knowledge", { method: "POST", headers: { Authorization: `Bearer ${token}`, "x-worktree-control-token": token }, body: JSON.stringify({ operation: "restore_project", input: { projectId: "ungranted-project", expectedRevision: 1_000_000, idempotencyKey: "scoped-probe" } }) });
 const installationDescribed = { status: 200, body: { actor: { kind: "installation" }, mode: "token", listener: "api", fullAuthority: true } };
 const installationRefused = { status: 401, body: { error: { category: "unauthenticated", reason: "invalid_credential" } } };
 const scopedLive = { status: 403, body: { code: "knowledge_forbidden" } };

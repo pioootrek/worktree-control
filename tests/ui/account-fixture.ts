@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { resolve, sep } from "node:path";
 
@@ -9,6 +9,10 @@ import type {
   RegistrationWorktrees, SessionDescription,
 } from "../../src/features/projects/project-reads-client";
 import { isLegacyKnowledgeOperation } from "../../src/shared/contracts/knowledge";
+import {
+  isKnowledgeAttachmentName, isKnowledgeAttachmentWrite, knowledgeAttachmentNames, parseKnowledgeAttachment,
+} from "../../src/shared/contracts/knowledge-attachment-operations";
+import type { KnowledgeAttachment, KnowledgeAttachmentLimits, KnowledgeAttachmentPolicy, KnowledgeLimitViolation } from "../../src/shared/contracts/knowledge-attachments";
 import { isKnowledgeContentWrite, knowledgeContentNames, type KnowledgeContentName } from "../../src/shared/contracts/knowledge-content";
 import { projectPermissions as contractProjectPermissions, roleDefinitions, type ProjectPermission } from "../../src/shared/contracts/operations";
 import { accountOperationsFixture, answerAccountOperation, publicError, type AccountOperationsFixture } from "./account-operations-fixture";
@@ -37,17 +41,23 @@ import { createCoordination, isCoordinationOperation, type CoordinationCredentia
  * maintainer role when omitted) and `fixture.freshLogin`; `project.status`
  * reports `writable` exactly when the account holds `knowledge:write` there.
  *
- * Knowledge (D3-2b) runs on `/api/operations/knowledge.<name>` under the
- * cookie alone: the 26 content operations and `create_thread`, each recorded
- * in `knowledgeCalls` as it arrives (a held one included) and answered by the
- * `knowledge` option after the controller's checks: no bearer or product
- * token, a plain JSON input without `idempotencyKey`, an `Idempotency-Key`
- * header on a write and never on a read, and the tab's coordination binding
+ * Knowledge (D3-2b, D3-2c) runs on `/api/operations/knowledge.<name>` under
+ * the cookie alone: the 26 content operations, `create_thread` and the five
+ * attachment operations, each recorded in `knowledgeCalls` as it arrives (a
+ * held one included) and answered by the `knowledge` option after the
+ * controller's checks: no bearer or product token, a plain JSON input without
+ * `idempotencyKey`, an `Idempotency-Key` header on a write (an upload
+ * included) and never on a read, an attachment input the shared contract
+ * accepts (`parseKnowledgeAttachment`), and the tab's coordination binding
  * (`fixture.coordination.admit`). Knowledge projects are the `project.list`
- * and `project.status` answers above. The account dashboard reaches no legacy
- * `/api/knowledge` operation: the attachment views stay hidden until D3-2c,
- * so every request there is refused and recorded in `errors`, a retired
- * content operation as the route refuses it.
+ * and `project.status` answers above. `fixtureAttachment`,
+ * `fixtureAttachmentPolicy` and `answerAttachmentRead` build the strict
+ * attachment answers: the real SHA-256 and size of the bytes, policy totals
+ * derived from the stored files, and a download with `disposition:
+ * "attachment"`. The account dashboard reaches no legacy `/api/knowledge`
+ * operation: only the three project writes deferred to D3-3 remain there and
+ * the account view offers none of them, so every request there is refused and
+ * recorded in `errors`, a retired operation as the route refuses it.
  *
  * `coordination.*` is answered by `fixture.coordination` for the current
  * cookie session. Each session object is its own credential identity, so a
@@ -152,10 +162,11 @@ export interface KnowledgeCall {
 /** An answer of the `knowledge` option: 200 when no status is given. */
 export type KnowledgeAnswer = { status?: number; json: unknown };
 
-/** The Knowledge operations of the operations surface (D3-2b). */
-const KNOWLEDGE_OPERATIONS: ReadonlySet<string> = new Set<string>([...knowledgeContentNames, "create_thread"]);
+/** The Knowledge operations of the operations surface: content and thread creation (D3-2b), attachments (D3-2c). */
+const KNOWLEDGE_OPERATIONS: ReadonlySet<string> = new Set<string>([...knowledgeContentNames, "create_thread", ...knowledgeAttachmentNames]);
 /** Whether a Knowledge operation of the operations surface is a retained write, which takes an idempotency key. */
-export const isKnowledgeWrite = (name: string) => name === "create_thread" || isKnowledgeContentWrite(name as KnowledgeContentName);
+export const isKnowledgeWrite = (name: string) => name === "create_thread"
+  || (isKnowledgeAttachmentName(name) ? isKnowledgeAttachmentWrite(name) : isKnowledgeContentWrite(name as KnowledgeContentName));
 /** The runner's idempotency key grammar. */
 const IDEMPOTENCY_KEY = /^[A-Za-z0-9._:-]{1,128}$/;
 const isPlainObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
@@ -338,8 +349,89 @@ export function answerProjectRead(projects: FixtureProject[], accountId: string,
   }
 }
 
-/** Empty pages for every read; a write is refused before any effect. */
+/** The capacity limits a fixture policy reports unless a test names others; within the controller's supported ceilings. */
+export const FIXTURE_ATTACHMENT_LIMITS: Readonly<KnowledgeAttachmentLimits> = Object.freeze({ fileBytes: 1_048_576, projectBytes: 4_194_304, projectFiles: 50 });
+
+/** One stored attachment: its released record and the bytes a download returns. */
+export interface FixtureAttachment { attachment: KnowledgeAttachment; bytes: Buffer }
+
+/**
+ * A stored attachment of the record `target`: its size and SHA-256 are those of `content` (UTF-8 for a string), so a
+ * client that checks the digest accepts its download. A relative path belongs on a memory's file and ends in its name.
+ */
+export function fixtureAttachment(
+  target: Pick<KnowledgeAttachment, "projectId" | "recordKind" | "recordId">,
+  file: { id: string; filename: string; mediaType: string; content: string | Uint8Array; relativePath?: string },
+): FixtureAttachment {
+  const bytes = typeof file.content === "string" ? Buffer.from(file.content, "utf8") : Buffer.from(file.content);
+  return {
+    bytes,
+    attachment: {
+      id: file.id, projectId: target.projectId, recordKind: target.recordKind, recordId: target.recordId, filename: file.filename,
+      ...(file.relativePath === undefined ? {} : { relativePath: file.relativePath }), mediaType: file.mediaType, size: bytes.byteLength,
+      sha256: createHash("sha256").update(bytes).digest("hex"), createdBy: "acct-1", createdAt: "2026-01-01T00:00:00.000Z",
+    },
+  };
+}
+
+/**
+ * The project's policy as the controller derives it from the stored `files`: logical usage of every record in the
+ * project, the remaining room and the exceeded constraints in the controller's order (project bytes, project
+ * records, then a stored file over the single-file limit).
+ */
+export function fixtureAttachmentPolicy(projectId: string, files: readonly FixtureAttachment[], limits: KnowledgeAttachmentLimits = FIXTURE_ATTACHMENT_LIMITS): KnowledgeAttachmentPolicy {
+  const sizes = files.filter(file => file.attachment.projectId === projectId).map(file => file.attachment.size);
+  const used = { bytes: sizes.reduce((sum, size) => sum + size, 0), files: sizes.length };
+  const largestFileBytes = sizes.length ? Math.max(...sizes) : 0;
+  const exceeded: KnowledgeLimitViolation[] = [];
+  if (used.bytes > limits.projectBytes) exceeded.push({ constraint: "projectBytes", unit: "bytes", used: used.bytes, limit: limits.projectBytes, incoming: 0, remaining: 0 });
+  if (used.files > limits.projectFiles) exceeded.push({ constraint: "projectFiles", unit: "records", used: used.files, limit: limits.projectFiles, incoming: 0, remaining: 0 });
+  if (largestFileBytes > limits.fileBytes) exceeded.push({ constraint: "fileBytes", unit: "bytes", used: largestFileBytes, limit: limits.fileBytes, incoming: 0, remaining: 0 });
+  return {
+    projectId, limits: { ...limits }, used, largestFileBytes,
+    remaining: { bytes: Math.max(0, limits.projectBytes - used.bytes), files: Math.max(0, limits.projectFiles - used.files) },
+    exceeded, accounting: "logical_attachment_records", physicalDiskUsage: null,
+  };
+}
+
+/** The download answer of one stored attachment, exactly as the controller releases it. */
+export const attachmentDownload = (file: FixtureAttachment) =>
+  ({ attachment: { ...file.attachment }, dataBase64: file.bytes.toString("base64"), disposition: "attachment" as const });
+
+/**
+ * The controller's answer to an attachment operation over the stored `files`, or null for any other operation. A
+ * listing pages the requested record's files (25 by default), a further page only after a full one; a download names
+ * a file of the requested project or is `not_found`, as is a file of another project; the policy is
+ * `fixtureAttachmentPolicy`. The account views send no manifest check or upload, which are refused before any effect.
+ */
+export function answerAttachmentRead(files: readonly FixtureAttachment[], call: KnowledgeCall, limits: KnowledgeAttachmentLimits = FIXTURE_ATTACHMENT_LIMITS): KnowledgeAnswer | null {
+  const { operation, input } = call;
+  switch (operation) {
+    case "attachments": {
+      const limit = typeof input.limit === "number" ? input.limit : 25;
+      const offset = typeof input.offset === "number" ? input.offset : 0;
+      const rows = files.filter(({ attachment }) => attachment.projectId === input.projectId && attachment.recordKind === input.recordKind && attachment.recordId === input.recordId);
+      return { json: { items: rows.slice(offset, offset + limit).map(file => ({ ...file.attachment })), nextOffset: offset + limit < rows.length ? offset + limit : null } };
+    }
+    case "attachment_policy":
+      return { json: fixtureAttachmentPolicy(String(input.projectId), files, limits) };
+    case "attachment": {
+      const file = files.find(({ attachment }) => attachment.projectId === input.projectId && attachment.id === input.attachmentId);
+      return file ? { json: attachmentDownload(file) } : publicError("not_found", 404, "resource_not_found", "none", null);
+    }
+    case "check_attachment_batch":
+      return publicError("invalid_request", 400, "invalid_input", "none", null);
+    case "create_attachment":
+      return publicError("invalid_request", 400, "invalid_input", "none", "not_started");
+    default:
+      return null;
+  }
+}
+
+/** Empty pages for every read, no stored attachment; a write is refused before any effect. */
 function defaultKnowledge(call: KnowledgeCall): KnowledgeAnswer {
+  const attachment = answerAttachmentRead([], call);
+  if (attachment) return attachment;
   if (isKnowledgeWrite(call.operation)) return publicError("invalid_request", 400, "invalid_input", "none", "not_started");
   return { json: { items: [], nextOffset: null, total: 0, counts: { active: 0, now: 0, next: 0, blocked: 0, done: 0, all: 0 } } };
 }
@@ -494,7 +586,8 @@ export async function mountAccount(page: Page, options: AccountFixtureOptions = 
           fixture.session = null;
           return route.fulfill({ json: { outcome: "enrolled", authorizing: false } });
         case "/api/knowledge": {
-          // No account view uses the legacy route any more: content moved to the operations surface, attachments wait for D3-2c.
+          // No account view uses the legacy route: content and attachments run on the operations surface, and the
+          // three project writes it keeps until D3-3 have no account control.
           fixture.errors.push(`Legacy Knowledge route used for ${String(body?.operation)}`);
           if (requireSession()) return;
           // The route serves only the deferred operations; a retired content operation is refused before dispatch.
@@ -528,6 +621,13 @@ export async function mountAccount(page: Page, options: AccountFixtureOptions = 
               || (write ? key === null || !IDEMPOTENCY_KEY.test(key) : key !== null)) {
               fixture.errors.push(`Knowledge ${name} request outside the contract`);
               return reply(publicError("invalid_request", 400, write ? "invalid_idempotency_key" : "invalid_input", "none", effect));
+            }
+            // An attachment input is checked by the shared contract, as the controller checks it, before any binding is admitted.
+            if (isKnowledgeAttachmentName(name)) {
+              try { parseKnowledgeAttachment(name, body); } catch {
+                fixture.errors.push(`Knowledge ${name} input outside the attachment contract`);
+                return reply(publicError("invalid_request", 400, "invalid_input", "none", effect));
+              }
             }
             const refused = fixture.coordination.admit(request, operation!, cookieCredential());
             if (refused) return reply(refused);

@@ -4,7 +4,7 @@ import { SIGN_OUT_ATTEMPT_TIMEOUT_MS, SIGN_OUT_UNCONFIRMED_KEY } from "../../src
 import { knowledgeSourceHref } from "../../src/shared/contracts/knowledge-links";
 import type { AccountId } from "../../src/features/projects/project-reads-client";
 import {
-  answerProjectRead, defaultProjects, FIXTURE_PROJECT_ID, fixtureRegistration, fixtureWorktree, isKnowledgeWrite, mockWebAuthn, mountAccount, rolePermissions,
+  answerAttachmentRead, answerProjectRead, defaultProjects, FIXTURE_PROJECT_ID, fixtureRegistration, fixtureWorktree, isKnowledgeWrite, mockWebAuthn, mountAccount, rolePermissions,
   STALE_LOGIN, type AccountFixture, type FixtureProject, type FixtureRawAnswer, type KnowledgeAnswer, type KnowledgeCall,
 } from "./account-fixture";
 import { translate, type TranslationKey } from "../../src/i18n/messages";
@@ -218,12 +218,14 @@ test("sign-out ends the session and leaves no stale project data", async ({ page
 });
 
 // ---------------------------------------------------------------------------
-// Knowledge (D3-2b): the account's Knowledge view runs on the operations
-// surface with the session cookie and the tab's coordination binding alone.
-// Identity is `session.describe`, discovery and the header are `project.list`
-// and `project.status`, and content is `/api/operations/knowledge.<name>`; the
-// legacy `/api/knowledge` route is never used (the fixture records any use as
-// an error). There is no separate Knowledge sign-in.
+// Knowledge (D3-2b, D3-2c): the account's Knowledge view runs on the
+// operations surface with the session cookie and the tab's coordination
+// binding alone. Identity is `session.describe`, discovery and the header are
+// `project.list` and `project.status`, and content and attachments are
+// `/api/operations/knowledge.<name>`; the legacy `/api/knowledge` route is
+// never used (the fixture records any use as an error). There is no separate
+// Knowledge sign-in. The attachment views themselves are covered in
+// `account-attachments.spec.ts`; here a record has no attachments.
 // ---------------------------------------------------------------------------
 
 const DESCRIBE_READ = "/api/operations/session.describe";
@@ -310,7 +312,11 @@ const knowledgeProjects = (linked = rolePermissions("maintainer"), withServer = 
   knowledgeOnlyProject("other-project", "Other knowledge"),
 ];
 
-function accountKnowledge({ operation, input }: KnowledgeCall): KnowledgeAnswer {
+function accountKnowledge(call: KnowledgeCall): KnowledgeAnswer {
+  const { operation, input } = call;
+  // No record has attachments: a memory's documents list is an empty page, a valid answer rather than a refusal.
+  const attachment = answerAttachmentRead([], call);
+  if (attachment) return attachment;
   const tasks = input.projectId === linkedProject.id ? [linkedTask, secondLinkedTask] : [];
   const empty = { items: [], nextOffset: null };
   if (operation === "tasks") return { json: { ...empty, items: tasks, total: tasks.length, counts: { active: tasks.length, now: 0, next: tasks.length, blocked: 0, done: 0, all: tasks.length } } };
@@ -414,10 +420,11 @@ test("account tabs and Knowledge record links follow browser Back and Forward", 
   expect(fixture.errors).toEqual([]);
 });
 
-/** Every read a Knowledge refresh or record view can send: identity, discovery, the header and the content reads. */
+/** Every read a Knowledge refresh or record view can send: identity, discovery, the header, the content and the attachment reads. */
 const KNOWLEDGE_READS = [
   DESCRIBE_READ, LIST_READ, STATUS_READ,
   ...["tasks", "task", "threads", "thread", "replies", "relations", "task_state", "task_context", "search", "memory", "history"].map(knowledgePath),
+  ...["attachments", "attachment_policy", "attachment"].map(knowledgePath),
 ];
 
 /** A read of the account's Knowledge session: the identity, discovery, a project header or any Knowledge content read. */

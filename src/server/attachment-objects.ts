@@ -14,10 +14,17 @@ function directory(path: string): void {
   if (!info.isDirectory() || ((info.mode & 0o022) && !(info.mode & 0o1000))) invalid();
 }
 
-function objectDirectory(path: string, create: boolean): void {
+/**
+ * How a caller uses the object root and shard. `publish` creates a missing one
+ * and narrows a legacy writable one; `source` (a backup reading the live
+ * objects) only narrows; `read` (an ordinary download) changes nothing.
+ */
+type ObjectDirectoryUse = "publish" | "source" | "read";
+
+function objectDirectory(path: string, use: ObjectDirectoryUse): void {
   let info;
   try { info = lstatSync(path); } catch (error) {
-    if (!create || (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    if (use !== "publish" || (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     try { mkdirSync(path, { mode: 0o700 }); } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
     }
@@ -25,6 +32,9 @@ function objectDirectory(path: string, create: boolean): void {
   }
   if (!info.isDirectory() || !owned(info.uid)) invalid();
   if (info.mode & 0o022) {
+    // A read must not depend on group/other-writable storage and must not
+    // repair it either: it refuses before opening anything.
+    if (use === "read") invalid();
     // Older releases used the umask (commonly 002). Narrow only our root/shard,
     // after checking the opened inode; never chmod an alias or foreign directory.
     const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_DIRECTORY);
@@ -37,7 +47,7 @@ function objectDirectory(path: string, create: boolean): void {
   }
 }
 
-function objectPath(root: string, object: AttachmentObject, create: boolean): string {
+function objectPath(root: string, object: AttachmentObject, use: ObjectDirectoryUse): string {
   if (!/^[a-f0-9]{64}$/.test(object.sha256) || !Number.isSafeInteger(object.size) || object.size < 0) invalid();
   const input = resolve(root), parent = dirname(input);
   // Support canonical parent aliases, as database ownership does. Root/shard
@@ -48,8 +58,8 @@ function objectPath(root: string, object: AttachmentObject, create: boolean): st
     directory(current);
     if (dirname(current) === current) break;
   }
-  objectDirectory(absolute, create);
-  objectDirectory(shard, create);
+  objectDirectory(absolute, use);
+  objectDirectory(shard, use);
   return join(shard, object.sha256);
 }
 
@@ -105,7 +115,7 @@ function syncParents(path: string): void {
  * their parent's entry and outer ancestors are never changed by publication.
  */
 export function publishAttachmentObject(root: string, object: AttachmentObject, source: Uint8Array | { path: string }): string {
-  const destination = objectPath(root, object, true), shard = dirname(destination);
+  const destination = objectPath(root, object, "publish"), shard = dirname(destination);
   if (source instanceof Uint8Array && (source.byteLength !== object.size || createHash("sha256").update(source).digest("hex") !== object.sha256)) invalid();
   let existing: number | undefined;
   try { existing = regular(destination); } catch (error) {
@@ -156,7 +166,27 @@ export function publishAttachmentObject(root: string, object: AttachmentObject, 
   }
 }
 
-/** Resolve a verified immutable source without following object/shard symlinks. */
+/**
+ * Resolve a verified immutable source for a backup without following
+ * object/shard symlinks. Creates nothing, but narrows an owned legacy
+ * group/other-writable root or shard to 0700 and syncs it, as publication does.
+ */
 export function attachmentObjectPath(root: string, object: AttachmentObject): string {
-  return objectPath(root, object, false);
+  return objectPath(root, object, "source");
+}
+
+/**
+ * Resolve an existing object for an ordinary read, with the same validation as
+ * `attachmentObjectPath`: digest and size grammar, canonical parent, every
+ * ancestor a directory that is not group/other-writable unless sticky, and an
+ * owned root and shard reached without a symbolic link. It never creates,
+ * opens, narrows or syncs anything, so repeated reads leave storage unchanged.
+ * A root or shard that publication or a backup would first narrow (an owned
+ * one with group/other write, sticky or not) is refused with
+ * `InvalidAttachmentObject` and left as it is. A missing parent, root or shard
+ * throws the filesystem error (`ENOENT`). The object file itself is not
+ * checked: the caller opens it without following a link and verifies it.
+ */
+export function readableAttachmentObjectPath(root: string, object: AttachmentObject): string {
+  return objectPath(root, object, "read");
 }

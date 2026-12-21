@@ -1,7 +1,11 @@
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test, type Page, type Request as PageRequest } from "@playwright/test";
 import { readFile } from "node:fs/promises";
+import type { KnowledgeAttachment } from "@/shared/contracts/knowledge-attachments";
 import { dashboardFixture, FIXTURE_INSTALLATION_TOKEN } from "./dashboard-fixture";
-import { createKnowledgeOperations, KNOWLEDGE_OPERATION_NAMES, knowledgeRegistryProject, mountKnowledgeDashboard } from "./knowledge-operations-fixture";
+import {
+  attachmentTransportProblems, createKnowledgeOperations, KNOWLEDGE_ATTACHMENT_NAMES, KNOWLEDGE_OPERATION_NAMES, knowledgeAttachmentDownload, knowledgeAttachmentFile,
+  knowledgeRefusal, knowledgeRegistryProject, mountKnowledgeDashboard, sha256Hex, type KnowledgeAttachmentFields,
+} from "./knowledge-operations-fixture";
 import { openPreferences } from "./shell-actions";
 
 const project = { id: "knowledge-only", name: "Knowledge" };
@@ -13,18 +17,31 @@ const bytesById: Record<string, Buffer> = {
   portability: Buffer.from("# Portability\n\nOne controller owns SQLite."),
   diagram: Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9/78cAAAAASUVORK5CYII=", "base64"),
   invalid: Buffer.from([0xc3, 0x28]),
+  // Never read: the view refuses to preview a text document over 256 KiB.
+  huge: Buffer.alloc(256 * 1024 + 1, 0x61),
 };
+/** The note's stored objects, named by their SHA-256 as the store names them; a download answers the listed digest's bytes. */
+const objects = new Map<string, Buffer>();
+/** A file of the note with the real size and digest of `bytes`, whose bytes the store then holds. */
+function noteFile(fields: Omit<KnowledgeAttachmentFields, "projectId" | "recordKind" | "recordId">, bytes: Buffer): KnowledgeAttachment {
+  objects.set(sha256Hex(bytes), bytes);
+  return knowledgeAttachmentFile({ ...fields, projectId: project.id, recordKind: "memory", recordId: note.id }, bytes);
+}
 const files = [
-  { id: "plan", projectId: project.id, recordKind: "memory", recordId: note.id, filename: "implementation-plan.md", relativePath: "notes/implementation-plan.md", mediaType: "application/octet-stream", size: bytesById.plan.length, sha256: "p", createdBy: "owner", createdAt: "2026-01-01" },
-  { id: "portability", projectId: project.id, recordKind: "memory", recordId: note.id, filename: "database-portability.md", relativePath: "notes/database-portability.md", mediaType: "application/octet-stream", size: bytesById.portability.length, sha256: "q", createdBy: "owner", createdAt: "2026-01-01" },
-  { id: "diagram", projectId: project.id, recordKind: "memory", recordId: note.id, filename: "diagram.png", relativePath: "assets/diagram.png", mediaType: "application/octet-stream", size: bytesById.diagram.length, sha256: "r", createdBy: "owner", createdAt: "2026-01-01" },
-  { id: "invalid", projectId: project.id, recordKind: "memory", recordId: note.id, filename: "invalid.txt", relativePath: "notes/invalid.txt", mediaType: "text/plain", size: bytesById.invalid.length, sha256: "s", createdBy: "owner", createdAt: "2026-01-01" },
-  { id: "huge", projectId: project.id, recordKind: "memory", recordId: note.id, filename: "huge.md", relativePath: "notes/huge.md", mediaType: "text/markdown", size: 256 * 1024 + 1, sha256: "t", createdBy: "owner", createdAt: "2026-01-01" },
+  noteFile({ id: "plan", filename: "implementation-plan.md", relativePath: "notes/implementation-plan.md", mediaType: "application/octet-stream" }, bytesById.plan),
+  noteFile({ id: "portability", filename: "database-portability.md", relativePath: "notes/database-portability.md", mediaType: "application/octet-stream" }, bytesById.portability),
+  noteFile({ id: "diagram", filename: "diagram.png", relativePath: "assets/diagram.png", mediaType: "application/octet-stream" }, bytesById.diagram),
+  noteFile({ id: "invalid", filename: "invalid.txt", relativePath: "notes/invalid.txt", mediaType: "text/plain" }, bytesById.invalid),
+  noteFile({ id: "huge", filename: "huge.md", relativePath: "notes/huge.md", mediaType: "text/markdown" }, bytesById.huge),
 ];
+/** `file` with other stored bytes: a new size and digest under the same ID. */
+const revised = (file: KnowledgeAttachment, bytes: Buffer) => noteFile(file, bytes);
+
+const isListing = (url: string) => new URL(url).pathname === "/api/operations/knowledge.attachments";
 
 // The installation session is shared with Knowledge: the fixture describes it and the registry lists the project. The
-// note's content is read on `/api/operations/knowledge.*`; its documents are the attachment family, which stays on the
-// legacy `/api/knowledge` route (`knowledge-operations-fixture` refuses any other name there).
+// note's content and its documents are read on `/api/operations/knowledge.*`: the documents are the attachment family,
+// which left the legacy `/api/knowledge` route in D3-2c (`knowledge-operations-fixture` refuses it there).
 async function mountDocuments(page: Page) {
   const data = dashboardFixture(); data.projects = [];
   const knowledge = createKnowledgeOperations();
@@ -32,32 +49,30 @@ async function mountDocuments(page: Page) {
   let denyListing = false;
   let listedFiles = files;
   let listingGate: Promise<void> | null = null;
-  let completedListings = 0;
+  // Listing requests the browser sent that have not finished or failed yet, as the page sees them.
   let pendingListings = 0;
-  knowledge.handle(({ name, input }) => {
-    if (!KNOWLEDGE_OPERATION_NAMES.includes(name)) return undefined;
+  page.on("request", request => { if (isListing(request.url())) pendingListings += 1; });
+  const settled = (request: PageRequest) => { if (isListing(request.url())) pendingListings -= 1; };
+  page.on("requestfinished", settled); page.on("requestfailed", settled);
+  knowledge.handle(async ({ name, input }) => {
+    if (!KNOWLEDGE_OPERATION_NAMES.includes(name) && !KNOWLEDGE_ATTACHMENT_NAMES.includes(name)) return undefined;
     const result = (items: unknown[]) => ({ result: { items, nextOffset: null } });
     // The view opens on the backlog first; this project has no tasks.
     if (name === "tasks" && input.projectId === project.id) return { result: { items: [], nextOffset: null, total: 0, counts: { active: 0, now: 0, next: 0, blocked: 0, done: 0, all: 0 } } };
     if (name === "search") return result([{ ...note, kind: "memory", excerpt: note.body, threadId: null }]);
     if (name === "memory") return { result: note };
     if (name === "history") return result([]);
-    return undefined;
-  });
-  knowledge.handleLegacy(async ({ operation, input }) => {
-    const result = (items: unknown[]) => ({ json: { items, nextOffset: null } });
-    if (operation === "attachments") {
-      pendingListings += 1;
+    if (name === "attachments") {
       if (listingGate) await listingGate;
-      // A listing counts once its answer reached the page; a newer refresh may abort an earlier listing request.
-      const settled = (delivered: boolean) => { if (delivered) completedListings += 1; pendingListings -= 1; };
-      return { ...(denyListing ? { status: 403, json: { code: "forbidden", error: "Denied" } } : result(listedFiles)), settled };
+      if (denyListing) return knowledgeRefusal.forbidden();
+      const offset = typeof input.offset === "number" ? input.offset : 0, limit = typeof input.limit === "number" ? input.limit : 25;
+      return { result: { items: listedFiles.slice(offset, offset + limit), nextOffset: listedFiles.length > offset + limit ? offset + limit : null } };
     }
-    if (operation === "attachment") {
-      if (denied) return { status: 403, json: { code: "forbidden", error: "Denied" } };
+    if (name === "attachment") {
+      if (denied) return knowledgeRefusal.forbidden();
       const file = listedFiles.find(item => item.id === input.attachmentId);
-      if (!file) return { status: 404, json: { code: "not_found", error: "Not found" } };
-      return { json: { attachment: file, dataBase64: bytesById[file.id]?.toString("base64") ?? "" } };
+      if (!file) return knowledgeRefusal.notFound();
+      return { result: knowledgeAttachmentDownload(file, objects.get(file.sha256)!) };
     }
     return undefined;
   });
@@ -69,11 +84,16 @@ async function mountDocuments(page: Page) {
   await page.getByRole("tab", { name: "Memory", exact: true }).click();
   await page.getByRole("link", { name: note.title, exact: true }).click();
   await expect(page.getByRole("heading", { name: "Documents" })).toBeVisible();
-  /** The attachment family's requests on the legacy route. */
-  const requests = knowledge.legacy;
+  /** Every admitted Knowledge request; the attachment family's are on the operations surface too. */
+  const requests = knowledge.calls;
   return { ...fixture, requests, deny: (value: boolean) => { denied = value; }, denyListing: (value: boolean) => { denyListing = value; },
-    setListing: (value: typeof files) => { listedFiles = value; }, completedListings: () => completedListings, pendingListings: () => pendingListings,
-    holdListings: () => { let release!: () => void; listingGate = new Promise<void>(resolve => { release = resolve; }); return () => { listingGate = null; release(); }; } };
+    setListing: (value: typeof files) => { listedFiles = value; }, pendingListings: () => pendingListings,
+    holdListings: () => { let release!: () => void; listingGate = new Promise<void>(resolve => { release = resolve; }); return () => { listingGate = null; release(); }; },
+    /** No attachment request left the operations surface or travelled unlike the content reads. */
+    expectAttachmentTransport: () => {
+      expect(attachmentTransportProblems(knowledge, fixture.coordination, `Bearer ${FIXTURE_INSTALLATION_TOKEN}`)).toEqual([]);
+      expect(knowledge.legacy).toEqual([]);
+    } };
 }
 
 async function refreshKnowledge(page: Page, projectIds = ["knowledge-only"]) {
@@ -100,7 +120,7 @@ test("Markdown document opens by URL, links only to an authorized sibling, and B
   await expect(page.locator("[data-memory-detail]").getByText(note.body)).toBeHidden();
   await expect(page.getByText("Remote — Linked document is unavailable in this note.")).toBeVisible();
   await expect(page.locator("img[src^='https://tracker.example']")).toHaveCount(0);
-  expect([...new Set(fixture.requests.filter(call => call.operation === "attachment").map(call => call.input.attachmentId))].sort()).toEqual(["diagram", "plan"]);
+  expect([...new Set(fixture.requests.filter(call => call.name === "attachment").map(call => call.input.attachmentId))].sort()).toEqual(["diagram", "plan"]);
   expect((await page.getByRole("region", { name: "Document table" }).boundingBox())!.width).toBeLessThan(390);
   await page.getByRole("link", { name: "Portability" }).click();
   await expect(page).toHaveURL(/document=portability/);
@@ -111,6 +131,7 @@ test("Markdown document opens by URL, links only to an authorized sibling, and B
   await expect(page).not.toHaveURL(/document=/);
   await expect(page.locator("[data-memory-detail]").getByText(note.body)).toBeVisible();
   await expect(page.getByRole("link", { name: "Open: implementation-plan.md" })).toBeFocused();
+  fixture.expectAttachmentTransport();
   expect(fixture.errors).toEqual([]);
 });
 
@@ -118,7 +139,7 @@ test("deep links require the parent listing and denied or unknown documents show
   const fixture = await mountDocuments(page);
   await page.goto(`http://switcher.test/?view=knowledge&knowledgeProject=${project.id}&knowledgeTab=memory&record=${note.id}&document=foreign`);
   await expect(page.getByText("Document is unavailable in this note.", { exact: true }).last()).toBeVisible();
-  expect(fixture.requests.filter(call => call.operation === "attachment" && call.input.attachmentId === "foreign")).toHaveLength(0);
+  expect(fixture.requests.filter(call => call.name === "attachment" && call.input.attachmentId === "foreign")).toHaveLength(0);
   fixture.deny(true);
   await page.goto(`http://switcher.test/?view=knowledge&knowledgeProject=${project.id}&knowledgeTab=memory&record=${note.id}&document=plan`);
   await expect(page.getByText("Could not read document.")).toBeVisible();
@@ -133,7 +154,7 @@ test("download retains the original bytes even when a document has a preview", a
   const downloaded = await pending;
   expect(downloaded.suggestedFilename()).toBe("implementation-plan.md");
   expect(await readFile((await downloaded.path())!, "utf8")).toBe(markdown);
-  expect(fixture.requests.filter(call => call.operation === "attachment").map(call => call.input.attachmentId)).toEqual(["plan"]);
+  expect(fixture.requests.filter(call => call.name === "attachment").map(call => call.input.attachmentId)).toEqual(["plan"]);
   expect(fixture.errors).toEqual([]);
 });
 
@@ -146,7 +167,7 @@ test("invalid text and oversized documents offer download without fetching overs
   await page.getByRole("link", { name: "Open: huge.md" }).click();
   await expect(page.getByText("Document is too large to preview.")).toBeVisible();
   await expect(page.getByRole("button", { name: "Download: huge.md" })).toBeVisible();
-  expect(fixture.requests.filter(call => call.operation === "attachment" && call.input.attachmentId === "huge")).toHaveLength(0);
+  expect(fixture.requests.filter(call => call.name === "attachment" && call.input.attachmentId === "huge")).toHaveLength(0);
   expect(fixture.errors).toEqual([]);
 });
 
@@ -154,7 +175,7 @@ test("signing out clears an open document before the next session can read it", 
   const fixture = await mountDocuments(page);
   await page.getByRole("link", { name: "Open: implementation-plan.md" }).click();
   await expect(page.getByRole("heading", { name: "Storage plan" })).toBeVisible();
-  const reads = fixture.requests.filter(call => call.operation === "attachment").length;
+  const reads = fixture.requests.filter(call => call.name === "attachment").length;
   await openPreferences(page);
   await page.getByRole("menuitem", { name: "Sign out", exact: true }).click();
   await expect(page.getByRole("heading", { name: "Sign in to Worktree Control" })).toBeVisible();
@@ -164,12 +185,13 @@ test("signing out clears an open document before the next session can read it", 
   await page.getByRole("button", { name: "Sign in", exact: true }).click();
   // The next session reopens the note, asks for the document again and is refused; nothing of the earlier read reappears.
   await expect(page.getByRole("heading", { name: "Documents" })).toBeVisible();
-  await expect.poll(() => fixture.requests.filter(call => call.operation === "attachment").length).toBeGreaterThan(reads);
+  await expect.poll(() => fixture.requests.filter(call => call.name === "attachment").length).toBeGreaterThan(reads);
   await expect(page.getByRole("heading", { name: "Storage plan" })).toHaveCount(0);
-  // Both surfaces carried the installation bearer alone; only the operations surface presented the tab's binding.
-  expect(fixture.requests.every(call => call.authorization === `Bearer ${FIXTURE_INSTALLATION_TOKEN}` && call.cookie === null && call.coordination === null)).toBe(true);
+  // Content and documents alike carried the installation bearer alone and a binding the store issued to it, in both
+  // sessions; the documents never fell back to the legacy route.
   expect(fixture.knowledge.calls.length).toBeGreaterThan(0);
   expect(fixture.knowledge.calls.every(call => call.authorization === `Bearer ${FIXTURE_INSTALLATION_TOKEN}` && call.cookie === null && call.coordination !== null)).toBe(true);
+  fixture.expectAttachmentTransport();
   expect(fixture.errors).toEqual([]);
 });
 
@@ -179,45 +201,46 @@ test("routine refresh preserves an open document, while changed or denied listin
   const code = page.getByRole("region", { name: "Document code" });
   await expect(code).toContainText("const owner = true");
   await expect(page.getByRole("img", { name: "Diagram" })).toBeVisible();
-  const previewReads = fixture.requests.filter(call => call.operation === "attachment").length;
+  const previewReads = fixture.requests.filter(call => call.name === "attachment").length;
   const detail = page.locator("[data-memory-detail]");
   await detail.getByRole("button", { name: "Expand reader" }).click();
   await expect(detail.getByRole("button", { name: "Show list" })).toBeInViewport();
   await detail.getByRole("button", { name: "Show list" }).click();
   await expect(code).toContainText("const owner = true");
   await expect(page).toHaveURL(/document=plan/);
-  expect(fixture.requests.filter(call => call.operation === "attachment")).toHaveLength(previewReads);
+  expect(fixture.requests.filter(call => call.name === "attachment")).toHaveLength(previewReads);
   await code.focus();
   const reader = page.locator("[data-memory-detail-scroll]");
   await reader.evaluate(element => { element.scrollTop = 400; });
   const previousScroll = await reader.evaluate(element => element.scrollTop);
   expect(previousScroll).toBeGreaterThan(0);
-  const initialListings = fixture.requests.filter(call => call.operation === "attachments").length;
+  const initialListings = fixture.requests.filter(call => call.name === "attachments").length;
   await refreshKnowledge(page, ["unrelated-project"]);
-  await expect.poll(() => fixture.requests.filter(call => call.operation === "attachments").length).toBeGreaterThan(initialListings);
+  await expect.poll(() => fixture.requests.filter(call => call.name === "attachments").length).toBeGreaterThan(initialListings);
   await expect.poll(() => fixture.pendingListings()).toBe(0);
-  expect(fixture.requests.filter(call => call.operation === "attachment")).toHaveLength(previewReads);
+  expect(fixture.requests.filter(call => call.name === "attachment")).toHaveLength(previewReads);
   await expect(code).toBeFocused();
   expect(await reader.evaluate(element => element.scrollTop)).toBe(previousScroll);
-  const listingBaseline = fixture.requests.filter(call => call.operation === "attachments").length;
+  const listingBaseline = fixture.requests.filter(call => call.name === "attachments").length;
   const release = fixture.holdListings();
   await refreshKnowledge(page);
-  await expect.poll(() => fixture.requests.filter(call => call.operation === "attachments").length).toBeGreaterThan(listingBaseline);
+  await expect.poll(() => fixture.requests.filter(call => call.name === "attachments").length).toBeGreaterThan(listingBaseline);
   await expect.poll(() => fixture.pendingListings()).toBeGreaterThan(0);
   await expect(code).toBeVisible();
   await expect(code).toBeFocused();
   expect(await reader.evaluate(element => element.scrollTop)).toBe(previousScroll);
-  expect(fixture.requests.filter(call => call.operation === "attachment")).toHaveLength(previewReads);
+  expect(fixture.requests.filter(call => call.name === "attachment")).toHaveLength(previewReads);
   release();
   await expect.poll(() => fixture.pendingListings()).toBe(0);
   await expect(code).toBeVisible();
   await expect(code).toBeFocused();
   expect(await reader.evaluate(element => element.scrollTop)).toBe(previousScroll);
-  expect(fixture.requests.filter(call => call.operation === "attachment")).toHaveLength(previewReads);
+  expect(fixture.requests.filter(call => call.name === "attachment")).toHaveLength(previewReads);
 
-  fixture.setListing(files.map(file => file.id === "plan" ? { ...file, sha256: "changed" } : file));
+  // Another version of the plan: a new size and digest under the same ID, which the view reads again.
+  fixture.setListing(files.map(file => file.id === "plan" ? revised(file, Buffer.from(markdown.replace("Paragraph 1:", "Paragraph 1 (revised):"))) : file));
   await refreshKnowledge(page);
-  await expect.poll(() => fixture.requests.filter(call => call.operation === "attachment" && call.input.attachmentId === "plan").length).toBe(2);
+  await expect.poll(() => fixture.requests.filter(call => call.name === "attachment" && call.input.attachmentId === "plan").length).toBe(2);
   await expect(code).toBeVisible();
 
   fixture.setListing(files.filter(file => file.id !== "plan"));
@@ -232,5 +255,92 @@ test("routine refresh preserves an open document, while changed or denied listin
   await refreshKnowledge(page);
   await expect(page.getByText("Could not read attachments.", { exact: false })).toBeVisible();
   await expect(code).toHaveCount(0);
+  fixture.expectAttachmentTransport();
+  expect(fixture.errors).toEqual([]);
+});
+
+test("an empty imported document downloads as an empty file", async ({ page }) => {
+  const fixture = await mountDocuments(page);
+  // A Hub import may store an empty file: size 0, the digest of no bytes and empty base64.
+  const empty = noteFile({ id: "empty", filename: "empty.md", relativePath: "notes/empty.md", mediaType: "text/markdown", createdBy: "importer" }, Buffer.alloc(0));
+  expect(empty).toMatchObject({ size: 0, sha256: sha256Hex(new Uint8Array(0)) });
+  fixture.setListing([...files, empty]);
+  await refreshKnowledge(page);
+  const pending = page.waitForEvent("download");
+  await page.getByRole("button", { name: "Download: empty.md" }).click();
+  const downloaded = await pending;
+  expect(downloaded.suggestedFilename()).toBe("empty.md");
+  expect((await readFile((await downloaded.path())!)).byteLength).toBe(0);
+  await expect(page.getByText("Could not read attachments.", { exact: false })).toHaveCount(0);
+  expect(fixture.requests.filter(call => call.name === "attachment").map(call => call.input)).toEqual([{ projectId: project.id, attachmentId: "empty" }]);
+  fixture.expectAttachmentTransport();
+  expect(fixture.errors).toEqual([]);
+});
+
+test("a stale preview disappears when its document changes and the new read is denied", async ({ page }) => {
+  const fixture = await mountDocuments(page);
+  await page.getByRole("link", { name: "Open: implementation-plan.md" }).click();
+  const code = page.getByRole("region", { name: "Document code" });
+  await expect(code).toContainText("const owner = true");
+  const planReads = () => fixture.requests.filter(call => call.name === "attachment" && call.input.attachmentId === "plan").length;
+  expect(planReads()).toBe(1);
+  // Access to the bytes is lost while the listing changes the plan: the earlier preview must not stay on screen.
+  fixture.deny(true);
+  fixture.setListing(files.map(file => file.id === "plan" ? revised(file, Buffer.from(markdown.replace("Paragraph 2:", "Paragraph 2 (revised):"))) : file));
+  await refreshKnowledge(page);
+  await expect(page.getByText("Could not read document.", { exact: true })).toBeVisible();
+  await expect(code).toHaveCount(0);
+  await expect(page.getByRole("heading", { name: "Storage plan" })).toHaveCount(0);
+  await expect(page.getByText("Paragraph 1: a document remains readable", { exact: false })).toHaveCount(0);
+  // The refusal is final: one new read, never repeated on the legacy route or with another credential.
+  expect(planReads()).toBe(2);
+  fixture.expectAttachmentTransport();
+  expect(fixture.errors).toEqual([]);
+});
+
+test("a document reply that is not the listed file's bytes shows no preview and is not retried elsewhere", async ({ page }) => {
+  const fixture = await mountDocuments(page);
+  const plan = files.find(file => file.id === "plan")!, portability = files.find(file => file.id === "portability")!;
+  const genuine = knowledgeAttachmentDownload(plan, bytesById.plan);
+  // Same size and still a readable plan, but not the bytes the listing names.
+  const tampered = Buffer.from(markdown.replace("Paragraph 3:", "Paragraph 3;"));
+  // Each reply is delivered as given: malformed ones, and well-formed ones about another file, record or project.
+  const replies: Array<[string, unknown]> = [
+    ["bytes that do not match the listed digest", { ...genuine, dataBase64: tampered.toString("base64") }],
+    ["bytes of another size", { ...genuine, dataBase64: Buffer.concat([bytesById.plan, Buffer.from("\n")]).toString("base64") }],
+    ["non-canonical base64", { ...genuine, dataBase64: genuine.dataBase64.replace(/=+$/, "") + "\n" }],
+    ["no disposition", { attachment: genuine.attachment, dataBase64: genuine.dataBase64 }],
+    ["an inline disposition", { ...genuine, disposition: "inline" }],
+    ["an extra field", { ...genuine, url: "https://tracker.example/plan.md" }],
+    ["a fake digest", { ...genuine, attachment: { ...plan, sha256: "p" } }],
+    ["another file of the note", knowledgeAttachmentDownload(portability, bytesById.portability)],
+    ["the file of another record", { ...genuine, attachment: { ...plan, recordId: "memory-2" } }],
+    ["the file of another project", { ...genuine, attachment: { ...plan, projectId: "other-project" } }],
+    ["a refusal body with a success status", knowledgeRefusal.forbidden().json],
+  ];
+  const planReads = () => fixture.requests.filter(call => call.name === "attachment" && call.input.attachmentId === "plan").length;
+  for (const [label, json] of replies) {
+    const reads = planReads();
+    // Only the plan's next read gets the reply, never the diagram the previous preview may still be reading.
+    let armed = true;
+    const remove = fixture.knowledge.handle(({ name, input }) => {
+      if (!armed || name !== "attachment" || input.attachmentId !== "plan") return undefined;
+      armed = false;
+      remove();
+      return { status: 200, json };
+    });
+    await page.getByRole("link", { name: "Open: implementation-plan.md" }).click();
+    await expect(page.getByText("Could not read document.", { exact: true }), label).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Storage plan" }), label).toHaveCount(0);
+    expect(armed, label).toBe(false);
+    expect(planReads(), label).toBe(reads + 1);
+    // Only a person's retry reads it again, on the same surface, and the genuine reply is shown.
+    await page.getByRole("button", { name: "Retry", exact: true }).click();
+    await expect(page.getByRole("heading", { name: "Storage plan" }), label).toBeVisible();
+    await expect(page.getByRole("img", { name: "Diagram" }), label).toBeVisible();
+    expect(planReads(), label).toBe(reads + 2);
+    await page.getByRole("button", { name: "Back to note" }).click();
+  }
+  fixture.expectAttachmentTransport();
   expect(fixture.errors).toEqual([]);
 });

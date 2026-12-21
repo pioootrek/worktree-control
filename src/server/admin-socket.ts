@@ -3,6 +3,7 @@ import { chmodSync, lstatSync, mkdirSync, unlinkSync, type Stats } from "node:fs
 import { createServer, request as httpRequest, type Server } from "node:http";
 import { dirname } from "node:path";
 import { authenticationModes, type AuthenticationMode } from "../shared/contracts/operations";
+import type { KnowledgeAttachmentName } from "../shared/contracts/knowledge-attachment-operations";
 import type { KnowledgeContentName } from "../shared/contracts/knowledge-content";
 import { validatePrivateDirectory } from "./private-storage";
 import { createHttpServerCloser } from "./http-server-lifecycle";
@@ -199,6 +200,7 @@ function replyHeaders(raw: readonly string[]): AdminReplyHeaders {
 export interface AdminSocketReply {
   path: "/api/operations/session.describe" | "/api/operations/project.list" | "/api/operations/project.status" | "/api/operations/project.worktrees"
     | "/api/operations/knowledge.create_thread" | `/api/operations/knowledge.${KnowledgeContentName}`
+    | `/api/operations/knowledge.${KnowledgeAttachmentName}`
     | "/api/operations/account.list" | "/api/operations/account.get" | "/api/operations/account.create" | "/api/operations/account.disable"
     | "/api/operations/account.token_issue" | "/api/operations/account.token_revoke"
     | "/api/operations/account.enroll" | "/api/operations/account.recover"
@@ -258,6 +260,10 @@ export function requestAdminSocket(path: string, body: unknown, timeoutMs = 15_0
     }
     const payload = JSON.stringify(body);
     const request = httpRequest({
+      // One private connection per request, closed after its reply: the global
+      // keep-alive agent would pool the socket after the owner has gone, where a
+      // late write error has no listener left.
+      agent: false,
       socketPath: path,
       path: reply?.path ?? "/auth",
       method: "POST",

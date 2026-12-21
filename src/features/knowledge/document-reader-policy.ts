@@ -1,4 +1,5 @@
 import type { KnowledgeAttachment } from "@/shared/contracts/knowledge-attachments";
+import { decodeKnowledgeBase64, knowledgeSha256Hex, takeCheckedAttachmentBytes } from "./knowledge-attachment-answers";
 
 export const TEXT_PREVIEW_LIMIT = 256 * 1024;
 export const IMAGE_PREVIEW_LIMIT = 5 * 1024 * 1024;
@@ -25,6 +26,34 @@ export function decodePreviewText(bytes: Uint8Array): string {
 
 export function attachmentMatchesScope(file: KnowledgeAttachment, projectId: string, recordKind: string, recordId: string): boolean {
   return file.projectId === projectId && file.recordKind === recordKind && file.recordId === recordId;
+}
+
+/** A `knowledge.attachment` answer as the views read it: the record and its base64 bytes. */
+export interface AttachmentDownloadResult { attachment: KnowledgeAttachment; dataBase64: string }
+
+/**
+ * The bytes of a downloaded attachment, only when the answer is the listed
+ * file of the shown record: the same project, record kind, record, ID, size
+ * and SHA-256, and canonical base64 of exactly `size` bytes with that digest.
+ * For the unchanged copy the client confirmed, these are the bytes it already
+ * decoded and hashed, taken once (`takeCheckedAttachmentBytes`, even when the
+ * copy is then refused); for any other answer the text is decoded and hashed
+ * here. An empty imported file is the empty text and gives no bytes. Throws
+ * `Error("scope")` for another file or record and `Error("invalid")` for
+ * undecodable, mis-sized or mis-hashed bytes; nothing of the answer reaches
+ * the message.
+ */
+export function verifiedAttachmentBytes(result: AttachmentDownloadResult, expected: KnowledgeAttachment, projectId: string, recordKind: string, recordId: string): Uint8Array<ArrayBuffer> {
+  const checked = takeCheckedAttachmentBytes(result);
+  const attachment: unknown = typeof result === "object" && result !== null ? result.attachment : undefined;
+  if (typeof attachment !== "object" || attachment === null) throw new Error("scope");
+  const file = attachment as KnowledgeAttachment;
+  if (!attachmentMatchesScope(file, projectId, recordKind, recordId) || file.id !== expected.id || file.size !== expected.size || file.sha256 !== expected.sha256) throw new Error("scope");
+  const encoded: unknown = result.dataBase64;
+  if (typeof encoded !== "string") throw new Error("invalid");
+  const bytes = checked ?? decodeKnowledgeBase64(encoded);
+  if (bytes === null || bytes.byteLength !== expected.size || (checked === null && knowledgeSha256Hex(bytes) !== expected.sha256)) throw new Error("invalid");
+  return bytes;
 }
 
 function normalizedPath(path: string): string | null {

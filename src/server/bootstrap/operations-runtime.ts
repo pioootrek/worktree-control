@@ -5,7 +5,7 @@ import type { LogWriter } from "../log-writer";
 import { AuthenticationProviderError, type VerifiedProviderSession } from "../modules/authentication";
 import {
   AgentTokenVerifier, CoalescingWorktreeDiscovery, CompositeCredentialVerifier, createAccountOperations, createAccountProviderOperations, createAccountTokenOperations,
-  createCoordinationOperations, createKnowledgeContentOperations, createKnowledgeWrites, createListenerBoundary, createProjectReads, createRoleOperations, InstallationVerifier,
+  createCoordinationOperations, createKnowledgeAttachmentOperations, createKnowledgeContentOperations, createKnowledgeWrites, createListenerBoundary, createProjectReads, createRoleOperations, InstallationVerifier,
   OperationError, OperationRegistry, OperationRunner, ProviderSessionVerifier, sessionDescribe,
   sqliteGrants, SqliteResourceResolver, admissionFailureOf, classify, coordinationFacts, currentAuthorityWithCredential, mintOfflineContext, publicError,
   resolveAcceptance,
@@ -20,7 +20,7 @@ import { CONTROLLER_OPERATION_SESSION_POLICY, ControllerOperationSessionResoluti
 import type { AuthenticationRequestBudget } from "./authentication-request-budget";
 import { CoordinationBudget } from "./coordination-budget";
 import { createCoordinationRevocation, initializeRefusal, OPERATOR_BINDING_LIMIT, operatorBindingOf, presentationKind } from "./coordination-runtime";
-import { knowledgeContentPorts } from "./knowledge-content";
+import { knowledgeAttachmentPorts, knowledgeContentPorts, type KnowledgeAttachmentConfiguration } from "./knowledge-content";
 import type { OperationRetention } from "./operation-retention";
 
 type ServedListener = Exclude<ListenerKind, "offline">;
@@ -67,6 +67,14 @@ export type MintResult =
   | { readonly ok: true; readonly context: AuthenticationContext; readonly coordination?: CoordinationLease }
   | { readonly ok: false; readonly error: PublicOperationError; readonly retryAfterSeconds?: number };
 
+/**
+ * The answer of `largeRequestCredentials` (D3-2c): whether the presented
+ * credential authenticates now on that listener. It carries no context; the
+ * request still mints after its body.
+ */
+export type LargeRequestCheck = { readonly ok: true } | { readonly ok: false; readonly error: PublicOperationError };
+const LARGE_REQUEST_ADMITTED: LargeRequestCheck = Object.freeze({ ok: true as const });
+
 export interface OperationsRuntimeOptions {
   store: SqliteStateStore;
   /** The immutable start snapshot. Never the stored next-start selection. */
@@ -94,13 +102,24 @@ export interface OperationsRuntimeOptions {
   retention?: OperationRetention | null;
   /**
    * The controller's scoped Knowledge change publisher, called exactly once
-   * after each fresh Knowledge write (`knowledge.create_thread` and the eleven
-   * content writes of D3-2b), never on a replay or a refusal. Absent (offline
-   * callers): nothing is published. Bootstrap adapts it into each operation's
-   * total port: a throw or a returned promise stays inside the adapter, so a
-   * missed refresh never turns a durable record into an unknown one.
+   * after each fresh Knowledge write (`knowledge.create_thread`, the eleven
+   * content writes of D3-2b and the attachment upload of D3-2c), never on a
+   * replay or a refusal. Absent (offline callers): nothing is published.
+   * Bootstrap adapts it into each operation's total port: a throw or a
+   * returned promise stays inside the adapter, so a missed refresh never
+   * turns a durable record into an unknown one.
    */
   knowledge?: { changed(projectId: string): unknown };
+  /**
+   * The controller's Knowledge attachment storage (D3-2c): the object
+   * directory and the installed policy it already owns, read once here. The
+   * five attachment definitions are registered in every supported mode
+   * either way. Absent (offline callers, no storage configured): each answers
+   * `unavailable`/`attachments_unavailable` when it executes, and no
+   * directory is assumed or created. Throws `TypeError` at composition for a
+   * relative directory or limits outside the supported policy.
+   */
+  attachments?: KnowledgeAttachmentConfiguration;
   /**
    * The provider port of `account.enroll` and `account.recover` (D3-1d):
    * `accountProviderPort()` of the provider administration on this store
@@ -267,6 +286,10 @@ export function buildOperationsRuntime(options: OperationsRuntimeOptions) {
   // each excludes the worker listener. Their ports take the store's writer lazily, inside an admitted phase.
   const knowledgeContent = createKnowledgeContentOperations(knowledgeContentPorts(store, knowledgeChanged));
   for (const operation of Object.values(knowledgeContent)) registry.register(operation);
+  // The Knowledge attachment family (D3-2c): the five definitions over bootstrap's ports and the same publisher, in every
+  // supported mode; each excludes the worker listener. Without configured storage they stay registered and refuse on execute.
+  const knowledgeAttachments = createKnowledgeAttachmentOperations(knowledgeAttachmentPorts(store, knowledgeChanged, options.attachments));
+  for (const operation of Object.values(knowledgeAttachments)) registry.register(operation);
   // Account administration (D3-1a) over the store's own account port. It administers
   // better-auth accounts only; open and token mode answer accounts_not_enabled.
   const accounts = createAccountOperations({ store: store.accountAdministration(), id: randomUUID });
@@ -481,6 +504,34 @@ export function buildOperationsRuntime(options: OperationsRuntimeOptions) {
       return mintFailure(error, admissionOptions);
     }
   };
+  /**
+   * The credential-only check before a large request takes one of the shared
+   * large slots (D3-2c), on the API and MCP listeners alone. Synchronous: one
+   * core admission now or `busy`/`admission_refused`, never queued, so a
+   * reader's `onLargeBody` can ask it. Inside it, as `refusedMcpPresentation`:
+   * the unbound preflight, the staged credentials and the credential-only
+   * listener boundary's mint and revalidation; the context is discarded. No
+   * coordination row, budget ticket, lease, activity, initialize decision,
+   * reservation or effect. Typed refusals keep their public error.
+   */
+  const largeRequestCredentials = (listener: unknown, presented: PresentedCredentials, resolvedSession: VerifiedProviderSession | null): LargeRequestCheck => {
+    if (listener !== "api" && listener !== "mcp") return refused("large_request_listener_excluded") as LargeRequestCheck;
+    let checked: { ran: true; value: LargeRequestCheck } | { ran: false };
+    try {
+      checked = store.admission.tryRun((): LargeRequestCheck => {
+        const failed = preflight(listener, presented);
+        if (failed) return failed as LargeRequestCheck;
+        const credentials = stagedCredentials(presented, resolvedSession);
+        if (!credentials) return refused("invalid_credential") as LargeRequestCheck;
+        boundaries[listener]!.mint(credentials).revalidate();
+        return LARGE_REQUEST_ADMITTED;
+      });
+    } catch (error) {
+      return Object.freeze({ ok: false as const, error: publicError(error) });
+    }
+    if (!checked.ran) return Object.freeze({ ok: false as const, error: publicError(new OperationError("busy", "admission_refused")) });
+    return checked.value;
+  };
   /** Releases a ticket that no lease took over. Never throws. */
   const discard = (ticket: CoordinationTicket): void => {
     try { ticket.release(); } catch {
@@ -583,6 +634,13 @@ export function buildOperationsRuntime(options: OperationsRuntimeOptions) {
     providerSessionEligibility,
     resolveSession,
     requestBudget: options.requestBudget,
+    /**
+     * See `largeRequestCredentials` above: `listener` is `api` or `mcp` (any
+     * other is refused), `presented` the request's raw credentials, and
+     * `resolvedSession` the provider's resolution of its cookie, trusted
+     * server evidence staged for this check alone. Never rejects or throws.
+     */
+    largeRequestCredentials,
     /** Offline callers must mint through this composition, never call
      * mintOfflineContext themselves: controller eligibility and the synchronous owner lock
      * must hold at mint and every revalidation, inside core admission.

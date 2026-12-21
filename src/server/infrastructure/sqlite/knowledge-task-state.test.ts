@@ -1,4 +1,5 @@
 import { unmanagedFixtureDatabase, ownedFixtureDatabase } from "../../unmanaged-sqlite-fixture";
+import { randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -8,9 +9,10 @@ import { SqliteStateStore } from "./sqlite-state-store";
 import { scopedAgent, tokenModeIdentity } from "./fixtures/token-mode-identity";
 import { knowledgeContent, type ContentAuthor } from "./fixtures/knowledge-content-fixture";
 import { AuthenticationService } from "@/server/modules/authentication";
-import { KnowledgeAttachmentService, KnowledgeService } from "@/server/modules/knowledge";
+import { DEFAULT_ATTACHMENT_LIMITS, runKnowledgeAttachment } from "@/server/modules/knowledge";
 import { parseKnowledgeProjectSnapshot } from "@/server/modules/knowledge/project-transfer-schema";
-import type { KnowledgeHistoryEntry, KnowledgeMutationResult, KnowledgePage, KnowledgeTask } from "@/shared/contracts/knowledge";
+import type { KnowledgeHistoryEntry, KnowledgePage, KnowledgeTask } from "@/shared/contracts/knowledge";
+import { parseKnowledgeAttachment } from "@/shared/contracts/knowledge-attachment-operations";
 import type { KnowledgeContentName } from "@/shared/contracts/knowledge-content";
 import type { KnowledgeMemory } from "@/shared/contracts/knowledge-memory";
 import type { KnowledgeContentTaskStateView, TaskCurrentState, TaskStateInput } from "@/shared/contracts/knowledge-task-state";
@@ -19,8 +21,8 @@ import type { KnowledgeContentTaskStateView, TaskCurrentState, TaskStateInput } 
  * Task current state over the real SQLite store, on the active content path
  * (D3-2b): content calls are the operation's parse and `runKnowledgeContent`
  * (`./fixtures/knowledge-content-fixture`), whose `task_state` answer lists
- * cited reply parents. Attachments still use the legacy attachment
- * operation, which stays on the legacy routes. Who may write a state or
+ * cited reply parents. Attachments are the D3-2c upload's parse and
+ * `runKnowledgeAttachment` with the same clock and author. Who may write a state or
  * approve a decision, replay by key and change notifications are the
  * operations runner's (`modules/operations/knowledge-content-boundaries.test.ts`,
  * `knowledge-approval.test.ts`).
@@ -49,10 +51,11 @@ function setup() {
   let tick = 0;
   const clock = () => new Date(Date.parse(at) + 1000 * ++tick).toISOString();
   const content = knowledgeContent(store, { author: agent, clock });
-  // The attachment family stays on the legacy operations.
-  const attachments = new KnowledgeService(store, identity, clock, undefined, undefined, new KnowledgeAttachmentService(store, identity, join(directory, "attachments"), undefined, clock));
-  const attach = (recordId: string, filename: string, data: string) => (attachments.execute({ operation: "create_attachment", input: { projectId: project.id, recordKind: "task", recordId, filename,
-    mediaType: filename.endsWith(".json") ? "application/json" : "text/plain", dataBase64: Buffer.from(data).toString("base64"), idempotencyKey: filename } }, agentActor) as KnowledgeMutationResult<{ id: string }>).value;
+  // The domain side of `knowledge.create_attachment`: the runner's authorization, retention and notification are not under test here.
+  const attach = (recordId: string, filename: string, data: string) => (runKnowledgeAttachment(store, join(directory, "attachments"), DEFAULT_ATTACHMENT_LIMITS,
+    parseKnowledgeAttachment("create_attachment", { projectId: project.id, recordKind: "task", recordId, filename,
+      mediaType: filename.endsWith(".json") ? "application/json" : "text/plain", dataBase64: Buffer.from(data).toString("base64") }),
+    { now: clock(), id: randomUUID, actor: agent, commit: () => undefined, recheck: () => undefined, retry: () => null }) as Written<{ id: string }>).value;
   const call = <T>(operation: KnowledgeContentName, input: Record<string, unknown> = {}, who = agent): T => content.run<T>(operation, { projectId: project.id, ...input }, who);
   const task = call<Written<KnowledgeTask>>("create_task", { title: "Export CSV", description: "Deliver CSV export" }).value;
   const read = () => call<KnowledgeContentTaskStateView>("task_state", { taskId: task.id });

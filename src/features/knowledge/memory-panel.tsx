@@ -28,8 +28,6 @@ type MemoryPanelProps = {
   approval: KnowledgeApprovalHint | "unavailable";
   /** Selects the editors' draft storage: account principal keys, or the installation dashboard's draft session. */
   access: KnowledgeAccess;
-  /** Attachment views are hidden for the account session until its attachment operations exist (D3-2c). */
-  attachments?: boolean;
   onSelect: (tab: KnowledgeTab, id: string, replyId?: string, fromSearch?: boolean) => void;
 };
 
@@ -64,7 +62,7 @@ export function MemoryPanel(props: MemoryPanelProps) {
   return <MemoryPanelContent key={props.recordId} {...props} onSelect={(tab, id, replyId, fromSearch) => { setReaderExpanded(false); props.onSelect(tab, id, replyId, fromSearch); }} search={search} setSearch={setSearch} filtersOpen={filtersOpen} setFiltersOpen={setFiltersOpen} readerExpanded={readerExpanded} setReaderExpanded={setReaderExpanded} listScrollRef={listScrollRef} returnFocusIdRef={returnFocusIdRef} />;
 }
 
-function MemoryPanelContent({ token, access, principalId, projectId, recordId, writable, approval, attachments = true, changeVersion, onSelect, search, setSearch, filtersOpen, setFiltersOpen, readerExpanded, setReaderExpanded, listScrollRef, returnFocusIdRef }: MemoryPanelProps & {
+function MemoryPanelContent({ token, access, principalId, projectId, recordId, writable, approval, changeVersion, onSelect, search, setSearch, filtersOpen, setFiltersOpen, readerExpanded, setReaderExpanded, listScrollRef, returnFocusIdRef }: MemoryPanelProps & {
   search: MemorySearchState; setSearch: (value: MemorySearchState) => void;
   filtersOpen: boolean; setFiltersOpen: (value: boolean) => void; readerExpanded: boolean; setReaderExpanded: (value: boolean) => void;
   listScrollRef: React.RefObject<number>; returnFocusIdRef: React.RefObject<string>;
@@ -208,7 +206,7 @@ function MemoryPanelContent({ token, access, principalId, projectId, recordId, w
         {!documentOpen && (record.reading?.kind === "imported-note" && record.reading.bodyFormat !== "text"
           ? <p className="max-w-[75ch] whitespace-pre-wrap break-words text-base leading-7">{record.reading.summary || t("knowledge.importedSummaryFallback")}</p>
           : <p className="max-w-[75ch] whitespace-pre-wrap break-words text-base leading-7">{record.body}</p>)}
-        {attachments && <RecordAttachments key={record.id} token={token} projectId={projectId} recordId={record.id} recordKind="memory" changeVersion={changeVersion} presentation="documents" onDocumentChange={setDocumentOpen} />}
+        <RecordAttachments key={record.id} token={token} projectId={projectId} recordId={record.id} recordKind="memory" changeVersion={changeVersion} presentation="documents" onDocumentChange={setDocumentOpen} />
         {!documentOpen && <>
         <div className="flex flex-wrap gap-2">
           <Button variant="outline" disabled={!writable || record.status !== "active" || busy || Boolean(pending)} onClick={event => { editorTriggerRef.current = event.currentTarget; setEditor("edit"); }}>{t("knowledge.editMemory")}</Button>

@@ -9,7 +9,6 @@ import { handleBackupHttp } from "./transports/backup-http";
 import { createHttpServerCloser } from "./http-server-lifecycle";
 import { BackupError, type BackupOperations, type RestoreOperations, type UserSchedules } from "./modules/backups";
 import { KnowledgeError, knowledgeFailure } from "./modules/knowledge";
-import { knowledgeRequestLimit } from "@/shared/contracts/knowledge";
 import { testPresetArgsSchema } from "@/shared/contracts/scoped-verification";
 import { CONTROLLER_TOKEN_HEADER, LEGACY_CONTROLLER_TOKEN_HEADER } from "@/shared/controller-token";
 import { createOperationsHttp, type OperationsHttpRuntime } from "./transports/operations-http";
@@ -514,7 +513,8 @@ export function createControllerServer(options: {
           }
           try {
             let input: unknown;
-            try { input = await readJson(request, knowledgeRequestLimit("create_attachment")); }
+            // The ordinary 64 KiB body: attachments moved to `/api/operations` (D3-2c).
+            try { input = await readJson(request); }
             catch (error) {
               if (databaseAdmissionFailure(error)) throw error;
               throw new KnowledgeError(error instanceof Error && error.message === "Żądanie jest zbyt duże." ? "limit_exceeded" : "invalid_request", "Invalid knowledge JSON request.");

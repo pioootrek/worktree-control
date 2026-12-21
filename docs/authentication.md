@@ -550,10 +550,11 @@ projects you can read. It selects the first project if you have none
 selected. If either check fails, the dashboard shows a read error.
 Try **Refresh** again when the controller is available.
 
-On the integration branch, the account dashboard hides attachment files
-and capacity until [D3-2c](auth-phase-p-delivery-plan.md#d3-2-delivery-boundaries).
-Project roles already control content access. Attachment requests still
-use the legacy grants. The installation dashboard keeps its attachment views.
+On the integration branch, both dashboards use the signed-in session for
+attachment files and capacity. A project reader can list and download
+files and inspect capacity, including on an archived project. Operators
+can also check a batch and upload files to an active project through the
+[attachment operations](knowledge-evidence.md#application-operations).
 
 If a session expires during a save, the controller can finish the write
 before it refuses to return the result. An incomplete error response can
@@ -613,7 +614,12 @@ object through one of these entry points.
 | MCP | `knowledge_task` with those arguments on `/mcp/operations` |
 | Local CLI | `worktree-control knowledge task --json '{"projectId":"example","taskId":"task-1"}'` |
 
-Move content clients off `/api/knowledge` and the old `/mcp` catalogue.
+For files and capacity, use the same entry points with `attachments`,
+`attachment`, `attachment_policy`, `check_attachment_batch` or
+`create_attachment`. For example, to check capacity from the CLI, run
+`worktree-control knowledge attachment_policy --json '{"projectId":"example"}'`.
+
+Move content and attachment clients off `/api/knowledge` and the old `/mcp` catalogue.
 Reconcile any write whose result you lost before switching. The new
 operations cannot replay a write from the old idempotency table. Pass
 an optional key as the HTTP `Idempotency-Key` header, the MCP
@@ -837,11 +843,11 @@ The HTTP operations are `POST /api/operations/account.list`, `account.get`,
 human needs installation permission `accounts:manage` and a login less
 than ten minutes old for writes. See the [request and response fields](authorization-contract.md#account-administration-d3-1a).
 In `open` and `token`, valid account requests return `accounts_not_enabled`.
-On `/mcp/operations` in those modes, the installation sees 44 tools.
+On `/mcp/operations` in those modes, the installation sees 49 tools.
 All eight account tools return the same refusal. They are `account_list`,
 `account_get`, `account_create`, `account_disable`, `account_enroll`,
 `account_recover`, `account_token_issue` and `account_token_revoke`.
-In `better-auth`, MCP accepts agents only. Agents see 30 tools. Account
+In `better-auth`, MCP accepts agents only. Agents see 35 tools. Account
 and role administration and memory approval are unavailable to them.
 The worker listener has no account routes.
 
@@ -2265,7 +2271,7 @@ choose another mode explicitly (see [Leave account mode](#leave-account-mode)).
 
 On the integration branch, use the [Knowledge content operations](#use-knowledge-content-integration-branch)
 with the current project roles. The old `/api/knowledge` endpoint still
-handles attachments, project archive and restore, and runtime linking.
+handles project archive and restore, and runtime linking.
 The table below describes the release candidate unless marked otherwise.
 
 | Entry point in active RBAC | Application enforcement |
@@ -2566,13 +2572,13 @@ or CSRF value reaches the URL, web storage or logs. A non-secret marker
 (`worktree-control.signOutUnconfirmed`) in web storage keeps an unconfirmed
 sign-out across a reload; it is never authority.
 
-Account mode excludes Knowledge attachments, live updates
-(server-sent events), downloads, ENV and DEV vault administration, backups,
+Account mode excludes live updates (server-sent events), runtime downloads,
+ENV and DEV vault administration, backups,
 schedules, project registration and settings, Godot Web preview, and the broad
 token-mode dashboard views. They are shown as unavailable or hidden, never
 silently retried. The dashboard creates no owner and offers no signup,
 invitation or recovery. Those stay with the protected CLI. The release
-candidate also excludes Knowledge context exports in account mode.
+candidate also excludes Knowledge attachments and context exports in account mode.
 
 Known limits accepted for `0.2.0`:
 

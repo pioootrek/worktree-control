@@ -39,7 +39,10 @@ import { createProviderWorld } from "../server/modules/operations/adapters/provi
 import { sessionDescribe } from "../server/modules/operations";
 import { resolveAppPaths } from "../server/paths";
 import { SystemGitWorktreeReader } from "../server/git-worktrees";
-import { createSessionDescribeOutput, createThreadsCreateOutput, isAccountMutation, isRoleMutation, parseAccountCommand, parseProjectsCommand, parseRoleCommand, runAccountCommand, parseThreadsCreateCommand, readThreadBody, runProjectsCommand, runRoleCommand, runSessionDescribe, runThreadsCreateCommand, THREAD_BODY_FILE_BYTES } from "./session-describe";
+import { createSessionDescribeOutput, createThreadsCreateOutput, isAccountMutation, isRoleMutation, parseAccountCommand, parseProjectsCommand, parseRoleCommand, runAccountCommand, parseThreadsCreateCommand, readThreadBody, runProjectsCommand, runRoleCommand, runSessionDescribe, runThreadsCreateCommand, THREAD_BODY_FILE_BYTES,
+  knowledgeOperationResponseBytes, OPERATIONS_RESPONSE_BYTES, runKnowledgeOperation, type KnowledgeOperationCommandName } from "./session-describe";
+import { loadAttachmentLimits } from "../server/modules/knowledge";
+import { knowledgeAttachmentNames } from "../shared/contracts/knowledge-attachment-operations";
 import { PassThrough, Readable } from "node:stream";
 import { initializeOperationRetention } from "../server/bootstrap/operation-retention";
 
@@ -2239,4 +2242,85 @@ describe("account enroll and recover CLI mount (D3-1d)", () => {
     expect(create).toHaveBeenCalledTimes(3);
     expect(f.lines).toEqual([]); expect(existsSync(f.paths.controllerLockPath)).toBe(false);
   });
+});
+
+describe("knowledge attachment operations lock-first (D3-2c)", () => {
+  const seed = (f: ReturnType<typeof fixture>) => {
+    const seeded = new stores.SqliteStateStore(f.paths.databasePath);
+    seeded.saveKnowledgeProject({ id: "project-a", name: "Alpha", status: "active", revision: 1, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() }, "fixture");
+    seeded.close();
+  };
+  const collect = (f: ReturnType<typeof fixture>) => {
+    const errors: string[] = [];
+    return { errors, output: { write: f.write, reportError: (line: string) => { errors.push(line); } } };
+  };
+  const upload = { projectId: "project-a", recordKind: "task", recordId: "k-1", filename: "a.txt", mediaType: "text/plain", dataBase64: "aGVsbG8=" };
+
+  it("offline, only an attachment command composes the installation's attachment storage, and the keyed upload is still refused", async () => {
+    const f = fixture(); seed(f);
+    const build = offline.buildOfflineOperationsRuntime, configs: Array<Record<string, unknown>> = [];
+    vi.spyOn(offline, "buildOfflineOperationsRuntime").mockImplementation(config => { configs.push(config as never); return build(config); });
+    const { output, errors } = collect(f);
+    await runKnowledgeOperation({ name: "attachment_policy", write: false, input: { projectId: "project-a" } }, f.paths, output);
+    expect(JSON.parse(f.lines.pop()!)).toMatchObject({ projectId: "project-a", accounting: "logical_attachment_records", physicalDiskUsage: null });
+    expect(configs.at(-1)!.attachments).toEqual({ objectDirectory: f.paths.knowledgeAttachmentDirectory, limits: loadAttachmentLimits(f.paths.dataDirectory) });
+    await runKnowledgeOperation({ name: "tasks", write: false, input: { projectId: "project-a" } }, f.paths, output);
+    expect(JSON.parse(f.lines.pop()!)).toMatchObject({ items: [], total: 0 });
+    expect(configs.at(-1)).not.toHaveProperty("attachments");
+    // No retention offline: the runner delivers its refusal of the key before any effect, with the storage composed.
+    await runKnowledgeOperation({ name: "create_attachment", write: true, input: upload, idempotencyKey: "k-1" }, f.paths, output);
+    expect(errors.map(line => JSON.parse(line))).toEqual([{ error: { category: "unavailable", status: 503, reason: "idempotency_unavailable", retry: "none", effect: "not_started" } }]);
+    expect(configs.at(-1)!.attachments).toEqual({ objectDirectory: f.paths.knowledgeAttachmentDirectory, limits: loadAttachmentLimits(f.paths.dataDirectory) });
+    expect(existsSync(f.paths.knowledgeAttachmentDirectory)).toBe(false);
+    expect(f.lines).toEqual([]);
+    expect(existsSync(f.paths.controllerLockPath)).toBe(false);
+  });
+
+  it("offline, an unreadable attachment policy refuses only the attachment commands, before the runtime is built", async () => {
+    const f = fixture(); seed(f);
+    mkdirSync(f.paths.dataDirectory, { recursive: true });
+    writeFileSync(join(f.paths.dataDirectory, "knowledge-policy.json"), "private-policy-bytes{");
+    const build = vi.spyOn(offline, "buildOfflineOperationsRuntime");
+    const { output } = collect(f);
+    for (const [name, write, input] of [["attachment_policy", false, { projectId: "project-a" }], ["create_attachment", true, upload]] as const) {
+      const refusal = await runKnowledgeOperation({ name, write, input }, f.paths, output).catch((error: unknown) => error);
+      expect(refusal, name).toMatchObject({ error: operationError("offline_unavailable") });
+      expect(JSON.stringify(refusal), name).not.toContain("private-policy-bytes");
+    }
+    expect(build).not.toHaveBeenCalled();
+    await runKnowledgeOperation({ name: "tasks", write: false, input: { projectId: "project-a" } }, f.paths, output);
+    expect(build).toHaveBeenCalledTimes(1); expect(f.lines).toHaveLength(1);
+    expect(existsSync(f.paths.knowledgeAttachmentDirectory)).toBe(false); expect(existsSync(f.paths.controllerLockPath)).toBe(false);
+  });
+
+  it("online, each reply is bounded by its operation's own ceiling, and nothing is composed offline", async () => {
+    const f = fixture(); owner(f);
+    let reply: { status: number; body: string } = { status: 503, body: JSON.stringify({ error: operationError("maintenance") }) };
+    const server = createServer((_request, response) => { response.writeHead(reply.status); response.end(reply.body); });
+    await new Promise<void>(resolve => server.listen(f.paths.adminSocketPath, resolve));
+    cleanup.push(() => { server.closeAllConnections(); return new Promise<void>(resolve => server.close(() => resolve())); });
+    const seen = observe(), request = vi.spyOn(adminSocket, "requestAdminSocket"), build = vi.spyOn(offline, "buildOfflineOperationsRuntime");
+    const { output } = collect(f);
+    const run = (name: KnowledgeOperationCommandName) =>
+      runKnowledgeOperation({ name, write: name === "create_attachment" || name === "create_task",
+        input: name === "create_attachment" ? upload : { projectId: "project-a" } }, f.paths, output);
+    for (const name of [...knowledgeAttachmentNames, "tasks", "create_task"] as const) {
+      await expect(run(name), name).rejects.toMatchObject({ error: operationError("maintenance") });
+      const [, , , ceiling, target] = request.mock.calls.at(-1)!;
+      expect(ceiling, name).toBe(knowledgeOperationResponseBytes(name));
+      expect((target as { path: string }).path, name).toBe(`/api/operations/knowledge.${name}`);
+    }
+    expect(request.mock.calls.map(call => call[3])).toEqual([2 * 1024 * 1024, 256 * 1024, 8 * 1024 * 1024, 14_100_000, 256 * 1024,
+      OPERATIONS_RESPONSE_BYTES, OPERATIONS_RESPONSE_BYTES]);
+    // Past the default ceiling a list reply is still read whole, then refused as no released DTO; past its own it is cut off.
+    reply = { status: 200, body: "x".repeat(OPERATIONS_RESPONSE_BYTES + 1) };
+    await expect(run("attachments")).rejects.toMatchObject({ error: operationError("admin_invalid_response") });
+    await expect(run("attachment_policy")).rejects.toMatchObject({ error: operationError("admin_response_limit") });
+    reply = { status: 200, body: "x".repeat(2 * 1024 * 1024 + 1) };
+    await expect(run("attachments")).rejects.toMatchObject({ error: operationError("admin_response_limit") });
+    await expect(run("check_attachment_batch")).rejects.toMatchObject({ error: operationError("admin_invalid_response") });
+    // A submitted upload whose reply is not its released DTO is an unknown outcome, never run offline.
+    await expect(run("create_attachment")).rejects.toMatchObject({ error: { category: "outcome_unknown", reason: "admin_outcome_unknown", effect: "unknown" } });
+    expect(build).not.toHaveBeenCalled(); expect(seen.opened).toEqual([]); expect(f.lines).toEqual([]);
+  }, 30_000);
 });
