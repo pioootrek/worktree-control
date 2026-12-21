@@ -506,6 +506,22 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
     projectReads: { placement: processes, git }, knowledge: { changed: events.publishKnowledge },
     // The attachment family (D3-2c) over this controller's object directory and installed policy.
     attachments: { objectDirectory: paths.knowledgeAttachmentDirectory, limits: knowledgeLimits },
+    // The six project and registration mutations (D3-3b) over this controller's Git reader, launch commands and Godot
+    // Web validator. A move or detach takes the lifecycle's registration hold without waiting and never stops a
+    // server: a busy, running or unsettled registration is refused and the caller stops it separately.
+    projectMutations: {
+      git, commands, godotWeb,
+      acquireRegistration: async id => service.tryAcquireRegistration(id),
+      registrationSettled: id => service.registrationSettled(id),
+      registrationDetached: (id, repositoryPath) => service.registrationDetached(id, repositoryPath),
+      // Called once per affected parent (both on a move). The dashboard refreshes the registration (all of them for a
+      // removal or a project's status), and the parent's scoped notification reaches only readers authorized for it.
+      changed: (projectId, registrationId, operationId) => {
+        events.publish(registrationId === null || operationId === "registration.detach"
+          ? { kinds: ["topology", "metadata"] } : { kinds: ["topology", "metadata"], projectIds: [registrationId] });
+        if (projectId !== null) events.publishKnowledge(projectId);
+      },
+    },
     listeners: { mcp: () => mcp?.server.listening === true, worker: () => remoteVerification?.listenerOpen() === true, api: () => operationListeners.api?.listening === true, unix: () => operationListeners.unix?.listening === true } });
   mcp?.mountOperations(operations);
   const controller = createControllerServer({
