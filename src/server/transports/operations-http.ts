@@ -15,6 +15,10 @@ import type { McpCoordinationDiagnostics } from "@/shared/contracts/mcp-diagnost
 import { BodyReadAbortedError, BoundaryError, parseStrictJson, readBoundedBody, requestCookies, SESSION_COOKIE } from "./authentication-http-boundary";
 import { parseOperationsPath } from "./operations-path";
 import { isKnowledgeContentWrite, KNOWLEDGE_CONTENT_MAX_DEPTH, KNOWLEDGE_CONTENT_MAX_NODES, knowledgeContentNames } from "@/shared/contracts/knowledge-content";
+import {
+  KNOWLEDGE_ATTACHMENT_MANIFEST_FILES, KNOWLEDGE_ATTACHMENT_MAX_DEPTH, knowledgeAttachmentRequestBytes, knowledgeAttachmentResponseBytes,
+} from "@/shared/contracts/knowledge-attachment-operations";
+import { acquireLargeOperation, isLargeOperation } from "./operations-large-body";
 
 /**
  * A coordination presentation the listener supplies beside the credential
@@ -92,19 +96,41 @@ const KNOWLEDGE_CONTENT_JSON: OperationsJsonCeiling = Object.freeze({ maxDepth: 
  * depth.
  */
 const KNOWLEDGE_CONTENT_SHAPED_WRITES = Object.freeze(["update_task_state"] as const);
+/** The attachment operations whose request exceeds the default ceiling (D3-2c): an upload and a manifest. */
+const KNOWLEDGE_ATTACHMENT_LARGE_REQUESTS = Object.freeze(["create_attachment", "check_attachment_batch"] as const);
+/** The attachment operations whose released result exceeds the default ceiling: a download, a listing and a manifest report. */
+const KNOWLEDGE_ATTACHMENT_LARGE_RESPONSES = Object.freeze(["attachment", "attachments", "check_attachment_batch"] as const);
+/**
+ * A manifest's shape: at most 10,000 entries of at most five fields each,
+ * plus 16 for the envelope (five top-level fields and seven of the evidence
+ * today), within the default depth.
+ */
+const KNOWLEDGE_ATTACHMENT_BATCH_JSON: OperationsJsonCeiling = Object.freeze({ maxDepth: KNOWLEDGE_ATTACHMENT_MAX_DEPTH,
+  maxFields: KNOWLEDGE_ATTACHMENT_MANIFEST_FILES * 5 + 16 });
 
 /**
  * API's existing 64 KiB ceiling; unix's ordinary-command ceiling is stricter.
  * An operation listed in `operationBodyBytes` has that ceiling on API and unix
  * instead, chosen from the validated raw path before the body is read; one
- * listed in `operationJson` is parsed with that ceiling instead of `json`.
- * Both maps are fixed here: every other operation keeps the defaults.
+ * listed in `operationJson` is parsed with that ceiling instead of `json`; one
+ * listed in `operationResponseBytes` may release that much instead of
+ * `responseBytes` (`operationsResponseLimit`). The maps are fixed here: every
+ * other operation keeps the defaults. The attachment allowances come from the
+ * shared contract and stay local to their operations; each of those
+ * operations also holds a large slot (`operations-large-body.ts`).
  */
 export const OPERATIONS_HTTP_LIMITS = Object.freeze({ bodyBytes: 64 * 1024, unixBodyBytes: 16 * 1024,
-  operationBodyBytes: Object.freeze(Object.fromEntries<number>(["create_thread", ...knowledgeContentNames.filter(name => isKnowledgeContentWrite(name))]
-    .map((name): [string, number] => [`knowledge.${name}`, KNOWLEDGE_WRITE_BODY_BYTES]))) as Readonly<Record<string, number>>,
-  operationJson: Object.freeze(Object.fromEntries<OperationsJsonCeiling>(KNOWLEDGE_CONTENT_SHAPED_WRITES
-    .map((name): [string, OperationsJsonCeiling] => [`knowledge.${name}`, KNOWLEDGE_CONTENT_JSON]))) as Readonly<Record<string, OperationsJsonCeiling>>,
+  operationBodyBytes: Object.freeze(Object.fromEntries<number>([
+    ...["create_thread", ...knowledgeContentNames.filter(name => isKnowledgeContentWrite(name))]
+      .map((name): [string, number] => [`knowledge.${name}`, KNOWLEDGE_WRITE_BODY_BYTES]),
+    ...KNOWLEDGE_ATTACHMENT_LARGE_REQUESTS.map((name): [string, number] => [`knowledge.${name}`, knowledgeAttachmentRequestBytes(name)]),
+  ])) as Readonly<Record<string, number>>,
+  operationJson: Object.freeze(Object.fromEntries<OperationsJsonCeiling>([
+    ...KNOWLEDGE_CONTENT_SHAPED_WRITES.map((name): [string, OperationsJsonCeiling] => [`knowledge.${name}`, KNOWLEDGE_CONTENT_JSON]),
+    ["knowledge.check_attachment_batch", KNOWLEDGE_ATTACHMENT_BATCH_JSON],
+  ])) as Readonly<Record<string, OperationsJsonCeiling>>,
+  operationResponseBytes: Object.freeze(Object.fromEntries<number>(KNOWLEDGE_ATTACHMENT_LARGE_RESPONSES
+    .map((name): [string, number] => [`knowledge.${name}`, knowledgeAttachmentResponseBytes(name)]))) as Readonly<Record<string, number>>,
   responseBytes: 256 * 1024, deadlineMs: 10_000, maxInFlight: 32, json: Object.freeze({ maxDepth: 8, maxFields: 128 }) });
 
 /** The request header that carries an idempotency key; a singleton like the other transport fields. */
@@ -206,6 +232,21 @@ export function operationsJsonLimit(limits: { readonly json: OperationsJsonCeili
 }
 
 /**
+ * The response ceiling of one operation on any listener: the declared
+ * allowance of an operation listed in `operationResponseBytes`, never below
+ * `responseBytes`, or `responseBytes`. A `responseBytes` set below the
+ * default (a fixture's tighter ceiling) applies to every operation, the
+ * declared ones included. `undefined` (no operation named yet) is the default.
+ */
+export function operationsResponseLimit(limits: { readonly responseBytes: number; readonly operationResponseBytes: Readonly<Record<string, number>> },
+  operation: string | undefined): number {
+  const base = limits.responseBytes;
+  if (operation === undefined || !Object.prototype.hasOwnProperty.call(limits.operationResponseBytes, operation)) return base;
+  const declared = limits.operationResponseBytes[operation];
+  return base < OPERATIONS_HTTP_LIMITS.responseBytes ? Math.min(base, declared) : Math.max(base, declared);
+}
+
+/**
  * The adapter's handling of a failed delivery (`commit_failed`): the one
  * attempt may have written part of a response, so it is ended or destroyed and
  * nothing more is written.
@@ -270,6 +311,10 @@ export function operationsRequestFailure(error: unknown, signal: AbortSignal, ti
   if (signal.aborted && error instanceof BodyReadAbortedError) {
     return publicError(new OperationError("unavailable", "request_cancelled", { retry: "retry" }));
   }
+  if (error instanceof BoundaryError && error.status === 503 && error.code === "listener_capacity") {
+    // A large body refused before it was read (`onLargeBody`): the listener's capacity refusal, retryable.
+    return failure("busy", "listener_capacity");
+  }
   return error instanceof BoundaryError
     ? failure(error.status === 413 ? "payload_too_large" : error.status === 403 ? "forbidden" : error.status === 503 ? "unavailable" : "invalid_request", error.code)
     : publicError(error);
@@ -330,6 +375,7 @@ export function createOperationsHttp(options: {
       fallbackFailure(response, error, retryAfterSeconds);
     };
     // Each lease a mint returned gives its hold back once, after all started work and the response settled.
+    // A large slot is registered here as well, and given back with them.
     const leases: (() => void)[] = [];
     /**
      * Captures a minted lease's members once. Its release is registered even
@@ -470,6 +516,14 @@ export function createOperationsHttp(options: {
       const coordination = operationsCoordination(request, listener, parsed.operation);
       if (cookie) authenticationJsonContentType(request);
       if (!/^application\/json(?:\s*;\s*charset=utf-8)?$/i.test(request.headers["content-type"] ?? "")) throw new BoundaryError(400, "invalid_request");
+      // A large operation holds one of the runtime's shared large slots from before its body until its work
+      // and response settled; without one it is refused before any byte of the body is read.
+      if (isLargeOperation(parsed.operation)) {
+        const large = acquireLargeOperation(runtime);
+        if (!large) { writeRefusal(failure("busy", "listener_capacity")); return; }
+        leases.push(large);
+      }
+      const responseLimit = operationsResponseLimit(limits, parsed.operation);
       const deadline = runtime.runtime.now() + limits.deadlineMs;
       const body = parseStrictJson(await readBoundedBody(request, {
         limit: operationsBodyLimit(limits, listener, parsed.operation),
@@ -502,7 +556,7 @@ export function createOperationsHttp(options: {
               const serialized = JSON.stringify(value);
               // The operation's size proof keeps its DTO below the ceiling. An oversized one is a failed
               // delivery (the runner classifies it with this invocation's effect), never a misleading envelope.
-              if (Buffer.byteLength(serialized) > limits.responseBytes) throw new OperationError("payload_too_large", "response_too_large");
+              if (Buffer.byteLength(serialized) > responseLimit) throw new OperationError("payload_too_large", "response_too_large");
               writeOperationsResponse(response, 200, serialized, freshOperator(listener, operation.id, lease, value));
             },
             // Inside the admitted phase that established the refusal.
@@ -520,7 +574,7 @@ export function createOperationsHttp(options: {
             admitted(() => {
               // This refusal is itself committed inside admission. Returning normally
               // reports `committed` to the runner, preventing a second, outside-phase write.
-              if (Buffer.byteLength(serialized) > limits.responseBytes) operationsFailure(response, failure("payload_too_large", "response_too_large"));
+              if (Buffer.byteLength(serialized) > responseLimit) operationsFailure(response, failure("payload_too_large", "response_too_large"));
               else writeOperationsResponse(response, 200, serialized);
             });
           },

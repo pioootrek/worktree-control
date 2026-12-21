@@ -1,5 +1,6 @@
 import type { IncomingMessage } from "node:http";
 import { parseStrictProviderJson, BROWSER_COOKIE, type BrowserOperation } from "@/server/modules/authentication";
+import { OPERATIONS_LARGE_BODY_BYTES } from "./operations-large-body";
 
 export class BoundaryError extends Error {
   constructor(readonly status: number, readonly code: string) { super(code); }
@@ -34,14 +35,37 @@ export function validateTransportLimits(limits: AuthenticationTransportLimits | 
 }
 
 /**
+ * Whether a large body may be read: called at most once per read, and a
+ * `false` answer or a throw refuses it (`onLargeBody` of `readBoundedBody`).
+ */
+function largeBodyAllowed(onLargeBody: (() => boolean) | undefined): boolean {
+  try { return onLargeBody?.() === true; } catch { return false; }
+}
+
+/**
  * Reads one body as bytes, on no admission. `Content-Length`, when present, is
  * only an early refusal; the streamed count is what decides. Every terminal path
  * removes its listeners and timer.
+ *
+ * `onLargeBody`, when given, is called synchronously and at most once, as soon
+ * as the declared length or the streamed count exceeds
+ * `OPERATIONS_LARGE_BODY_BYTES`, and before any chunk beyond that threshold is
+ * retained. `true` continues the read; `false` or a throw refuses it with
+ * `BoundaryError(503, "listener_capacity")`, which never escapes a data event.
+ * A body within the threshold never calls it, and without it the read is unchanged.
  */
-export async function readBoundedBody(request: IncomingMessage, options: { limit: number; timeoutMs: number; signal: AbortSignal }): Promise<string> {
+export async function readBoundedBody(request: IncomingMessage,
+  options: { limit: number; timeoutMs: number; signal: AbortSignal; onLargeBody?: () => boolean }): Promise<string> {
   if (request.headers["content-encoding"] !== undefined) fail(400, "invalid_request");
   const declared = request.headers["content-length"];
   if (declared !== undefined && (!/^[0-9]+$/.test(declared) || Number(declared) > options.limit)) fail(/^[0-9]+$/.test(declared) ? 413 : 400, /^[0-9]+$/.test(declared) ? "request_too_large" : "invalid_request");
+  const { onLargeBody } = options;
+  // Asked once per read: a declared length decides first, the streamed count otherwise.
+  let large = onLargeBody === undefined;
+  if (!large && declared !== undefined && Number(declared) > OPERATIONS_LARGE_BODY_BYTES) {
+    large = true;
+    if (!largeBodyAllowed(onLargeBody)) fail(503, "listener_capacity");
+  }
   return new Promise((resolve, reject) => {
     let bytes = 0, settled = false;
     const chunks: Buffer[] = [];
@@ -58,8 +82,12 @@ export async function readBoundedBody(request: IncomingMessage, options: { limit
     const aborted = () => finish(() => reject(new BodyReadAbortedError()));
     const data = (chunk: Buffer) => {
       bytes += chunk.length;
-      if (bytes > options.limit) refuse(413, "request_too_large", true);
-      else chunks.push(chunk);
+      if (bytes > options.limit) { refuse(413, "request_too_large", true); return; }
+      if (!large && bytes > OPERATIONS_LARGE_BODY_BYTES) {
+        large = true;
+        if (!largeBodyAllowed(onLargeBody)) { refuse(503, "listener_capacity", true); return; }
+      }
+      chunks.push(chunk);
     };
     const end = () => finish(() => {
       try { resolve(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(Buffer.concat(chunks))); }
