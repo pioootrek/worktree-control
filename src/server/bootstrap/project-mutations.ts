@@ -29,7 +29,16 @@ type ErrorCategory = ConstructorParameters<typeof OperationError>[0];
  * 1. `prepare` (create, attach, move, detach only), outside admission, after
  *    authorization and key reservation. It keeps what it prepared in a
  *    `WeakMap` keyed by that input object and returns the lease; releasing
- *    the lease (idempotent, total) forgets it and frees any registration hold.
+ *    the lease forgets it and frees any registration hold, calling the
+ *    hold's `release` exactly once. When that call throws or returns a
+ *    thenable (decision W; a rejection is absorbed), the lease's `release`
+ *    throws the fixed `internal`/`registration_release_failed`, without a
+ *    cause, after forgetting the preparation, so the runner records the
+ *    cleanup as unconfirmed (`finalization_unconfirmed` /
+ *    `cleanup_unconfirmed` after the effect began). A repeated release gives
+ *    the first answer again without calling the hold. A failed preparation
+ *    releases its own hold before refusing and never reports that release:
+ *    its refusal stands, as the runner never received a lease.
  *    - `project.create`, `registration.attach`: new IDs from `id` (default
  *      `randomUUID`), then, with a registration, the registration inventory
  *      in one admitted phase (`admissionOf(store).run`; attach also refuses a
@@ -111,6 +120,8 @@ const error = (category: ErrorCategory, reason: string) => new OperationError(ca
 const internal = (reason: string) => error("internal", reason);
 const notFound = () => error("not_found", "resource_not_found");
 const cancelled = () => new OperationError("unavailable", "request_cancelled", { retry: "retry" });
+/** A registration hold whose release threw or answered asynchronously: fixed, detail-free. */
+const releaseFailed = () => internal("registration_release_failed");
 
 const PREPARATION_REFUSALS: Readonly<Record<RegistrationPreparationReason, () => OperationError>> = Object.freeze({
   invalid_registration: () => error("invalid_request", "invalid_registration"),
@@ -139,7 +150,8 @@ const CREATION_REFUSALS: Readonly<Record<string, readonly [ErrorCategory, string
   mapping_clock_exhausted: ["conflict", "mapping_clock_exhausted"],
 } as const));
 
-type Hold = { release(): void };
+/** A validated registration hold; `release` is true only when the hold's own release returned synchronously and normally. */
+type Hold = { release(): boolean };
 type Preparation =
   | { kind: "create"; projectId: string; registration: { id: string; prepared: PreparedRegistration } | null }
   | { kind: "attach"; registrationId: string; prepared: PreparedRegistration }
@@ -160,11 +172,20 @@ const own = (source: unknown, key: string): unknown => {
   const descriptor = Object.getOwnPropertyDescriptor(source, key);
   return descriptor && "value" in descriptor ? descriptor.value : undefined;
 };
-const isThenable = (value: unknown): value is PromiseLike<unknown> =>
-  (typeof value === "object" || typeof value === "function") && value !== null && typeof (value as { then?: unknown }).then === "function";
+/** Never throws: a value whose `then` cannot be read counts as a thenable (decision W). */
+const isThenable = (value: unknown): value is PromiseLike<unknown> => {
+  try {
+    return (typeof value === "object" || typeof value === "function") && value !== null && typeof (value as { then?: unknown }).then === "function";
+  } catch { return true; }
+};
 const absorb = (value: PromiseLike<unknown>) => { try { Promise.resolve(value).catch(() => undefined); } catch { /* best effort */ } };
 
-/** A hold's `release`, read once and called once with the hold as receiver; total. */
+/**
+ * A hold's `release`, read once and called at most once with the hold as
+ * receiver. Never throws: it answers whether that call was confirmed, false
+ * when it threw or returned a thenable (whose rejection is absorbed). A
+ * repeated call answers the first result again without calling the hold.
+ */
 function holdOf(value: unknown): Hold | null {
   let release: unknown;
   try {
@@ -172,15 +193,17 @@ function holdOf(value: unknown): Hold | null {
     release = (value as { release?: unknown }).release;
   } catch { return null; }
   if (typeof release !== "function") return null;
-  let done = false;
+  let confirmed: boolean | null = null;
   return {
     release: () => {
-      if (done) return;
-      done = true;
+      if (confirmed !== null) return confirmed;
+      confirmed = false;
       try {
         const returned: unknown = Reflect.apply(release as () => unknown, value, []);
-        if (isThenable(returned)) absorb(returned);
-      } catch { /* a failed release stays unconfirmed; the lease is gone either way */ }
+        if (isThenable(returned)) { absorb(returned); return false; }
+      } catch { return false; }
+      confirmed = true;
+      return true;
     },
   };
 }
@@ -468,21 +491,32 @@ export function projectMutationPorts(store: SqliteStateStore, options: ProjectMu
       if (signal?.aborted) throw cancelled();
       const slot: Slot = { operation: operation as ProjectMutationId, value: null, hold: null, released: false, executed: false };
       slots.set(input, slot);
-      const release = (): void => {
-        if (slot.released) return;
+      /** Whether the one release of this slot's hold was confirmed; null until released. */
+      let confirmed: boolean | null = null;
+      /** Forgets the preparation, then releases the hold once; never throws. */
+      const forget = (): boolean => {
+        if (confirmed !== null) return confirmed;
         slot.released = true;
         if (slots.get(input) === slot) slots.delete(input);
         slot.value = null;
         const hold = slot.hold;
         slot.hold = null;
-        hold?.release();
+        // A failure is latched before the call, so a release that throws past `holdOf` still counts as failed.
+        confirmed = false;
+        let done = true;
+        try { if (hold) done = hold.release() === true; } catch { done = false; }
+        confirmed = done;
+        return done;
       };
       try {
         slot.value = await prepareSlot(request, slot, signal);
       } catch (failure) {
-        release();
+        // Before the runner holds a lease: the release is not reported and the preparation's refusal stands.
+        forget();
         throw preparationRefusal(failure);
       }
+      /** The runner's lease: a release the hold did not confirm is a fixed refusal, on every call. */
+      const release = (): void => { if (!forget()) throw releaseFailed(); };
       return Object.freeze({ release });
     },
 

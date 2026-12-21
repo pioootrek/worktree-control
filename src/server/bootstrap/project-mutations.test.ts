@@ -384,14 +384,102 @@ describe("registration.move and registration.detach", () => {
     expect(acquireRegistration).not.toHaveBeenCalled();
   });
 
-  it("releases the hold even when the hold's release throws", async () => {
+  it("reports a hold release that throws to the runner with a fixed refusal, once per call, calling the hold once", async () => {
     const fake = fakeStore();
-    const release = vi.fn(() => { throw new Error("release failed"); });
+    const release = vi.fn(() => { throw new Error(`release of ${HIDDEN}`); });
+    const { ports } = build(fake, { acquireRegistration: async () => ({ release }) });
+    const move = request("registration.move", moveInput);
+    const lease = await ports.prepare(move, undefined);
+    const first = (() => { try { lease.release(); return null; } catch (error) { return error; } })();
+    expect(first).toEqual(refusal("internal", "registration_release_failed"));
+    expect(String((first as Error).message)).not.toContain(HIDDEN);
+    expect((first as Error).cause).toBeUndefined();
+    // Idempotent: the same answer again, without a second call of the hold.
+    expect(() => lease.release()).toThrow(refusal("internal", "registration_release_failed"));
+    expect(release).toHaveBeenCalledTimes(1);
+    // The preparation is forgotten all the same.
+    expect(() => ports.execute(move, scope(fake).scope)).toThrow(refusal("internal", "preparation_missing"));
+    expect(fake.transitions.preflight).not.toHaveBeenCalled();
+  });
+
+  it("reports a committed move whose hold release throws, keeping the result and the notifications", async () => {
+    const fake = fakeStore();
+    const release = vi.fn(() => { throw new Error("busy"); });
+    const { ports, changed } = build(fake, { acquireRegistration: async () => ({ release }) });
+    const move = request("registration.move", moveInput);
+    const lease = await ports.prepare(move, undefined);
+    const result = ports.execute(move, scope(fake).scope);
+    expect(fake.events).toEqual(["preflight", "commit", "move"]);
+    ports.changed(move, result, {} as ResolvedResources);
+    expect(changed.mock.calls).toEqual([["project-a", "registration-a", "registration.move"], ["project-b", "registration-a", "registration.move"]]);
+    expect(() => lease.release()).toThrow(refusal("internal", "registration_release_failed"));
+    expect(release).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ["a rejected promise", () => Promise.reject(new Error(`release of ${HIDDEN}`))],
+    ["a fulfilled promise", () => Promise.resolve()],
+  ])("signals a hold release answering %s as failed and absorbs it", async (_name, answer) => {
+    const fake = fakeStore();
+    const release = vi.fn(answer);
+    const { ports } = build(fake, { acquireRegistration: async () => ({ release }) });
+    const lease = await ports.prepare(request("registration.detach", { registrationId: "registration-a", expectedMappingVersion: 3 }), undefined);
+    expect(() => lease.release()).toThrow(refusal("internal", "registration_release_failed"));
+    expect(() => lease.release()).toThrow(refusal("internal", "registration_release_failed"));
+    expect(release).toHaveBeenCalledTimes(1);
+    // An unabsorbed rejection would fail the run as unhandled.
+    await new Promise(resolve => setImmediate(resolve));
+  });
+
+  it("absorbs a thenable hold answer and treats an unreadable then as asynchronous", async () => {
+    const fake = fakeStore();
+    const then = vi.fn((_resolve: unknown, reject: (reason: unknown) => void) => reject(new Error(HIDDEN)));
+    const thenable = build(fake, { acquireRegistration: async () => ({ release: () => ({ then }) }) });
+    const lease = await thenable.ports.prepare(request("registration.move", moveInput), undefined);
+    expect(() => lease.release()).toThrow(refusal("internal", "registration_release_failed"));
+    await new Promise(resolve => setImmediate(resolve));
+    expect(then).toHaveBeenCalledTimes(1);
+
+    const unreadable = build(fakeStore(), {
+      acquireRegistration: async () => ({ release: () => Object.defineProperty({}, "then", { get() { throw new Error(HIDDEN); } }) }),
+    });
+    const second = await unreadable.ports.prepare(request("registration.move", moveInput), undefined);
+    expect(() => second.release()).toThrow(refusal("internal", "registration_release_failed"));
+    await new Promise(resolve => setImmediate(resolve));
+  });
+
+  it("confirms a synchronous hold release without throwing, on every call", async () => {
+    const fake = fakeStore();
+    const release = vi.fn(() => 1);
     const { ports } = build(fake, { acquireRegistration: async () => ({ release }) });
     const lease = await ports.prepare(request("registration.move", moveInput), undefined);
     expect(() => lease.release()).not.toThrow();
-    lease.release();
+    expect(() => lease.release()).not.toThrow();
     expect(release).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the cancellation of a preparation when the late hold's release fails, and never reports that release", async () => {
+    const fake = fakeStore();
+    const release = vi.fn(() => { throw new Error(`release of ${HIDDEN}`); });
+    let resolveHold!: (value: { release(): void }) => void;
+    const { ports } = build(fake, { acquireRegistration: () => new Promise<{ release(): void } | null>(resolve => { resolveHold = resolve; }) });
+    const controller = new AbortController();
+    const detach = request("registration.detach", { registrationId: "registration-a", expectedMappingVersion: 3 });
+    const pending = ports.prepare(detach, controller.signal);
+    controller.abort();
+    resolveHold({ release });
+    const failure = await pending.then(() => null, (error: unknown) => error);
+    expect(failure).toEqual(refusal("unavailable", "request_cancelled"));
+    expect(String((failure as Error).message)).not.toContain(HIDDEN);
+    expect(release).toHaveBeenCalledTimes(1);
+    expect(() => ports.execute(detach, scope(fake).scope)).toThrow(refusal("internal", "preparation_missing"));
+    // The same input can be prepared again: its private slot was removed.
+    const again = ports.prepare(detach, undefined);
+    const hold = { release: vi.fn() };
+    resolveHold(hold);
+    const lease = await again;
+    expect(() => lease.release()).not.toThrow();
+    expect(hold.release).toHaveBeenCalledTimes(1);
   });
 
   it.each([
