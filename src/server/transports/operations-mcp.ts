@@ -10,9 +10,11 @@ import {
 } from "@/shared/contracts/operations";
 import { BoundaryError, parseStrictJson, readBoundedBody } from "./authentication-http-boundary";
 import { COORDINATION_OPERATOR_HEADER, COORDINATION_SESSION_HEADER, fallbackFailure, OPERATIONS_HTTP_LIMITS, operationsFailure, operationsRequestFailure,
-  presentedCredentials, terminateOperationsResponse, validateOperationsSingletonHeaders, writeOperationsResponse,
+  operationsResponseLimit, presentedCredentials, terminateOperationsResponse, validateOperationsSingletonHeaders, writeOperationsResponse,
   type OperationsCoordinationPresentation, type OperationsHttpRuntime, type OperationsJsonCeiling, type OperationsMintResult } from "./operations-http";
+import { KNOWLEDGE_ATTACHMENT_MCP_TOOLS } from "./knowledge-attachment-mcp-tools";
 import { KNOWLEDGE_CONTENT_MCP_TOOLS } from "./knowledge-content-mcp-tools";
+import { acquireLargeOperation, isLargeOperation } from "./operations-large-body";
 import { parseOperationsPath } from "./operations-path";
 import { OPERATIONS_MCP_RESOURCE_TEMPLATES, projectResourceContents, projectResourceListInput, projectResourceListing, projectResourceTarget,
   type ProjectResourceTarget } from "./operations-mcp-resources";
@@ -30,7 +32,11 @@ const IDEMPOTENCY_KEY_SCHEMA = Object.freeze({ type: "string" as const, pattern:
  * JSON-RPC envelope allowance above an operation's declared request ceiling
  * (`OPERATIONS_HTTP_LIMITS.operationBodyBytes`). The outer body read is
  * bounded by the largest declared ceiling plus this allowance; every message
- * that is not a call of such a tool must still fit `bodyBytes`.
+ * that is not a call of such a tool must still fit `bodyBytes`. A call of a
+ * large operation with a declared ceiling (an upload or a manifest) also
+ * keeps its serialized arguments within that ceiling and the rest of the
+ * serialized message, ID included, within this allowance
+ * (`operationsMcpCallBytes`).
  */
 export const OPERATIONS_MCP_REQUEST_ENVELOPE_BYTES = 4 * 1024;
 /**
@@ -64,9 +70,10 @@ const PROVIDER_TEXT_SCHEMA = Object.freeze({ type: "string" as const, minLength:
 const PROVIDER_NOTE = `The password is secret: it is never part of an answer, an error or a retained record. The answer, and a replay under the same idempotencyKey while it is retained, is the receipt { accountId, revision } alone; revision names this change in the audit history. Without a configured provider a valid call answers unavailable/provider_unavailable. ${ACCOUNTS_NOTE}`;
 /**
  * One tool descriptor of the operations catalogue. `KNOWLEDGE_CONTENT_MCP_TOOLS`
- * entries are used as built: that module already advertises the reserved
- * `idempotencyKey` on each write only, marks `knowledge_approve_memory` alone
- * as `fullAuthorityOnly` and deeply freezes every descriptor.
+ * and `KNOWLEDGE_ATTACHMENT_MCP_TOOLS` entries are used as built: those
+ * modules already advertise the reserved `idempotencyKey` on each write only,
+ * mark `knowledge_approve_memory` alone as `fullAuthorityOnly` and deeply
+ * freeze every descriptor.
  */
 export type OperationsMcpToolDescriptor = {
   readonly name: string; readonly operation: string; readonly description: string;
@@ -82,10 +89,15 @@ export type OperationsMcpToolDescriptor = {
  * admits the content names only, never `knowledge.create_thread`.
  */
 const KNOWLEDGE_CONTENT_TOOLS: readonly OperationsMcpToolDescriptor[] = KNOWLEDGE_CONTENT_MCP_TOOLS;
+/**
+ * The five Knowledge attachment tools as catalogue entries, none of them
+ * `M†`: every caller sees them, and the runner decides each call's authority.
+ */
+const KNOWLEDGE_ATTACHMENT_TOOLS: readonly OperationsMcpToolDescriptor[] = KNOWLEDGE_ATTACHMENT_MCP_TOOLS;
 
 /**
  * Explicit descriptors of this module, sorted by operation ID; with the
- * Knowledge content tools they form `OPERATIONS_MCP_TOOLS`, which conformance
+ * Knowledge content and attachment tools they form `OPERATIONS_MCP_TOOLS`, which conformance
  * checks against registry.idsOn("mcp"). The schema only advertises the input;
  * the registered operation's parse is the one validation on every transport.
  *
@@ -231,9 +243,9 @@ const LOCAL_TOOLS = Object.freeze([
     inputSchema: Object.freeze({ type: "object" as const, properties: Object.freeze({}), additionalProperties: false }),
   }),
 ]);
-/** The local descriptors and the Knowledge content tools, in one order by operation ID (UTF-16 code units). */
+/** The local descriptors and the Knowledge content and attachment tools, in one order by operation ID (UTF-16 code units). */
 export const OPERATIONS_MCP_TOOLS: readonly OperationsMcpToolDescriptor[] = Object.freeze(
-  [...LOCAL_TOOLS, ...KNOWLEDGE_CONTENT_TOOLS].sort((a, b) => a.operation < b.operation ? -1 : a.operation > b.operation ? 1 : 0));
+  [...LOCAL_TOOLS, ...KNOWLEDGE_CONTENT_TOOLS, ...KNOWLEDGE_ATTACHMENT_TOOLS].sort((a, b) => a.operation < b.operation ? -1 : a.operation > b.operation ? 1 : 0));
 type ToolDescriptor = OperationsMcpToolDescriptor;
 /** Whether a descriptor is an `M†` tool, listed and dispatched for full authority only. */
 export function isFullAuthorityTool(tool: ToolDescriptor): boolean {
@@ -392,6 +404,34 @@ function parseOperationsMcpJson(text: string, defaults: OperationsJsonCeiling, s
  * bound). Larger fixture request limits do not enlarge this fixed allowance.
  */
 export const OPERATIONS_MCP_ENVELOPE_OVERHEAD = OPERATIONS_HTTP_LIMITS.bodyBytes + 128;
+
+/**
+ * The SDK envelope bound of a classified call whose operation declares a
+ * request or response allowance: three times its DTO ceiling (the structured
+ * copy and the escaped text copy), the fixed 128 bytes of tool and JSON-RPC
+ * framing and the call's own serialized ID, instead of the fixed ID allowance
+ * of `OPERATIONS_MCP_ENVELOPE_OVERHEAD`.
+ */
+export function operationsMcpEnvelopeLimit(responseBytes: number, id: unknown): number {
+  return 3 * responseBytes + 128 + Buffer.byteLength(JSON.stringify(id) ?? "", "utf8");
+}
+
+/**
+ * UTF-8 bytes of a parsed `tools/call` message, serialized: its
+ * `params.arguments` alone (0 when absent), and its framing, the message
+ * without that member, ID and every other parameter included. Both count the
+ * data as `JSON.stringify` writes it, so whitespace and escapes of the raw
+ * text count toward neither; the raw text keeps its own read ceiling.
+ */
+export function operationsMcpCallBytes(message: Record<string, unknown>): { arguments: number; framing: number } {
+  const params = own(message, "params"), args = own(params, "arguments");
+  const framing = typeof params === "object" && params !== null && !Array.isArray(params)
+    ? { ...message, params: Object.fromEntries(Object.entries(params).filter(([key]) => key !== "arguments")) } : message;
+  return {
+    arguments: args === undefined ? 0 : Buffer.byteLength(JSON.stringify(args), "utf8"),
+    framing: Buffer.byteLength(JSON.stringify(framing), "utf8"),
+  };
+}
 
 /** Canonical HTTP loopback origin at the listener's effective port. */
 export function isOperationsMcpOrigin(originHeader: string, localPort: number | undefined): boolean {
@@ -578,9 +618,17 @@ function writeEmptyResponse(response: ServerResponse): void {
 export function createOperationsMcp(options: {
   runtime: OperationsHttpRuntime;
   limits?: { bodyBytes?: number; responseBytes?: number; deadlineMs?: number; maxInFlight?: number; operationBodyBytes?: Readonly<Record<string, number>>;
-    operationJson?: Readonly<Record<string, OperationsJsonCeiling>> };
+    operationJson?: Readonly<Record<string, OperationsJsonCeiling>>; operationResponseBytes?: Readonly<Record<string, number>> };
 }) {
   const { runtime } = options, limits = { ...OPERATIONS_HTTP_LIMITS, ...options.limits };
+  /**
+   * The DTO ceiling of a classified call of an operation with a declared response allowance. A fixture's own
+   * `responseBytes` stays an upper bound, so a tighter override still refuses an oversized answer.
+   */
+  const responseLimitOf = (operation: string): number => {
+    const declared = operationsResponseLimit(limits, operation);
+    return options.limits?.responseBytes === undefined ? declared : Math.min(declared, limits.responseBytes);
+  };
   // The structured DTO costs at most 1x; its JSON-string text copy at most
   // 2x (quotes/backslashes escaped). The two string delimiters are framing.
   const baseEnvelopeBytes = 3 * limits.responseBytes + OPERATIONS_MCP_ENVELOPE_OVERHEAD;
@@ -601,6 +649,15 @@ export function createOperationsMcp(options: {
     let engaged = false, rpcId: string | number | undefined;
     // Per request: a call of a tool with a declared larger ceiling budgets its own serialized ID instead of the fixed allowance.
     let envelopeBytes = baseEnvelopeBytes;
+    // Per request: the DTO ceiling of the released tool answer; only a classified call with a declared response allowance raises it.
+    let responseBytes = limits.responseBytes;
+    // A large operations slot (`operations-large-body.ts`), shared with API and unix: taken once, by a body past the
+    // ordinary allowance or by a classified call of a large operation, and given back only after this request settled.
+    let largeSlot: (() => void) | undefined;
+    const holdLargeSlot = (): boolean => {
+      largeSlot ??= acquireLargeOperation(runtime) ?? undefined;
+      return largeSlot !== undefined;
+    };
     // A request has one network write. `wired` is set before that attempt starts, so nothing is written after it,
     // whatever answered first; `deliveryFailed` once the attempt (or a mutation's one delivery) threw, which ends
     // the response. Building and buffering the SDK's answer is no network write and sets neither.
@@ -784,14 +841,28 @@ export function createOperationsMcp(options: {
       }
       if (!/^application\/json(?:\s*;\s*charset=utf-8)?$/i.test(request.headers["content-type"] ?? "")) throw new BoundaryError(400, "invalid_request");
       // Same bearer order as HTTP: strict bounded body, then admitted mint.
-      const text = await readBoundedBody(request, { limit: outerBodyBytes, timeoutMs: limits.deadlineMs, signal: abort.signal });
+      // The operation is unknown before the body: a body past the ordinary allowance takes a large slot before the
+      // reader retains more, and an exhausted budget refuses it as busy/listener_capacity.
+      const text = await readBoundedBody(request, { limit: outerBodyBytes, timeoutMs: limits.deadlineMs, signal: abort.signal, onLargeBody: holdLargeSlot });
       // The streamed bytes: the reader decodes strictly and keeps a byte order mark, so this is the count it read.
       const streamed = Buffer.byteLength(text, "utf8");
       const body = parseOperationsMcpJson(text, limits.json, limits.operationJson);
       if (!body || typeof body !== "object" || Array.isArray(body)) throw new BoundaryError(400, "invalid_request");
-      const declared = allowance(limits.operationBodyBytes, calledOperation(body));
+      // The strict SDK classification is the only key of every per-operation allowance below.
+      const classified = calledOperation(body);
+      const declared = allowance(limits.operationBodyBytes, classified);
       if (streamed > (declared === undefined ? limits.bodyBytes : declared + OPERATIONS_MCP_REQUEST_ENVELOPE_BYTES)) throw new BoundaryError(413, "request_too_large");
-      if (declared !== undefined) envelopeBytes = 3 * limits.responseBytes + 128 + Buffer.byteLength(JSON.stringify((body as { id: unknown }).id), "utf8");
+      if (declared !== undefined && isLargeOperation(classified)) {
+        // An upload or manifest: its arguments alone may use the declared ceiling, and the rest of the message, ID and
+        // other parameters included, at most the envelope allowance, so nothing outside the arguments borrows it.
+        const bytes = operationsMcpCallBytes(body as Record<string, unknown>);
+        if (bytes.arguments > declared || bytes.framing > OPERATIONS_MCP_REQUEST_ENVELOPE_BYTES) throw new BoundaryError(413, "request_too_large");
+      }
+      const declaredResponse = allowance(limits.operationResponseBytes, classified) !== undefined;
+      if (declaredResponse) responseBytes = responseLimitOf(classified!);
+      if (declared !== undefined || declaredResponse) envelopeBytes = operationsMcpEnvelopeLimit(responseBytes, (body as { id: unknown }).id);
+      // Every classified call of a large operation holds a slot before mint and the SDK, also with a small input.
+      if (isLargeOperation(classified) && !holdLargeSlot()) { refuse(failure("busy", "listener_capacity")); return; }
       const message = body as Record<string, unknown>;
       // The typed ID of a request the SDK's strict JSON-RPC schema accepts; `undefined` for anything else.
       const validId = JSONRPCRequestSchema.safeParse(message).success ? message.id as string | number : undefined;
@@ -1099,10 +1170,10 @@ export function createOperationsMcp(options: {
       };
       const stageTool = (result: ToolResult) => stageAnswer(handler => { handler.resolve(result); });
       const commitStaged = () => { if (!output) throw new OperationError("internal", "invalid_operation"); write(output)(); };
-      // The DTO alone may not exceed the response ceiling; the envelope bound applies after the SDK.
+      // The DTO alone may not exceed the call's response ceiling; the envelope bound applies after the SDK.
       const toolValue = (dto: object): { result: ToolResult; canonical: string } => {
         const serialized = JSON.stringify(dto), canonical = canonicalJson(dto);
-        return Buffer.byteLength(serialized) > limits.responseBytes
+        return Buffer.byteLength(serialized) > responseBytes
           ? { result: Object.freeze({ ok: false as const, error: failure("payload_too_large", "response_too_large") }), canonical }
           : { result: Object.freeze({ ok: true as const, serialized, canonical }), canonical };
       };
@@ -1189,6 +1260,8 @@ export function createOperationsMcp(options: {
           // Only this request removes its own registration, after it fully settled; then its leases are given back.
           if (registered && outstanding.get(registered.key) === registered.entry) outstanding.delete(registered.key);
           for (const give of leases.splice(0)) give();
+          // The large slot last, once: the response and every piece of this request's work have settled.
+          largeSlot?.(); largeSlot = undefined;
           clearTimeout(timer); cancellations.delete(cancel);
           request.off("aborted", cancel); request.off("error", cancel);
           response.off("finish", finish); response.off("close", closed);
