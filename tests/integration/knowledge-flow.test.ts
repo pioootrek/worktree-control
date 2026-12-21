@@ -11,6 +11,11 @@ import type { KnowledgePage, KnowledgeTask, KnowledgeThread } from "../../src/sh
 
 /** A retained content write on the operations surface answers `{ value }`; `create_thread` alone answers `{ thread }`. */
 type Written<T> = { value: T };
+/**
+ * The JSON a download answers on the operations surface (the CLI prints it unchanged): the bytes as canonical base64
+ * in place of the service's `data`, which only the server holds.
+ */
+type DownloadAnswer = Omit<KnowledgeAttachmentDownload, "data"> & { dataBase64: string };
 
 /**
  * D3-2b and D3-2c: the Knowledge content operations, thread creation and the five attachment operations run only on
@@ -281,8 +286,9 @@ describe("built knowledge controller and CLI", () => {
     // After the restart the keyed upload replays its retained result and the retries are confirmed the same way.
     expect(JSON.parse(await f.cli(upload({ ...proof.input, sha256: proof.sha256 }, "attachment")))).toEqual(saved);
     expect(JSON.parse(await f.cli(retries))).toEqual(checked);
-    const downloaded = JSON.parse(await f.cli(["knowledge", "attachment", "--json", JSON.stringify({ projectId, attachmentId: saved.value.id })])) as KnowledgeAttachmentDownload;
+    const downloaded = JSON.parse(await f.cli(["knowledge", "attachment", "--json", JSON.stringify({ projectId, attachmentId: saved.value.id })])) as DownloadAnswer;
     expect(downloaded.attachment).toEqual(saved.value);
+    expect(downloaded.disposition).toBe("attachment");
     expect(Buffer.from(downloaded.dataBase64, "base64")).toEqual(proof.bytes);
     expect(await attachmentIds()).toEqual([saved.value.id, duplicate.value.id].sort());
 
@@ -294,7 +300,7 @@ describe("built knowledge controller and CLI", () => {
     expect(JSON.parse(await f.cli(batch(entry(later))))).toMatchObject({ accepted: true, replayedFiles: [], incoming: { bytes: later.bytes.length, files: 1 } });
     const offline = JSON.parse(await f.cli(upload({ ...later.input, sha256: later.sha256 }))) as Written<KnowledgeAttachment>;
     expect(offline.value).toMatchObject({ ...target, filename: "later.txt", size: later.bytes.length, sha256: later.sha256, createdBy: "operator" });
-    const offlineDownload = JSON.parse(await f.cli(["knowledge", "attachment", "--json", JSON.stringify({ projectId, attachmentId: offline.value.id })])) as KnowledgeAttachmentDownload;
+    const offlineDownload = JSON.parse(await f.cli(["knowledge", "attachment", "--json", JSON.stringify({ projectId, attachmentId: offline.value.id })])) as DownloadAnswer;
     expect(Buffer.from(offlineDownload.dataBase64, "base64")).toEqual(later.bytes);
     expect(JSON.parse(await f.cli(["knowledge", "attachment_policy", "--json", JSON.stringify({ projectId })])) as KnowledgeAttachmentPolicy)
       .toMatchObject({ projectId, used: { bytes: 2 * proof.bytes.length + later.bytes.length, files: 3 } });

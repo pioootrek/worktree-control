@@ -88,7 +88,8 @@ describe("Knowledge attachment MCP descriptors", () => {
   });
 
   it("is part of the catalogue, visible without full authority", () => {
-    const names = KNOWLEDGE_ATTACHMENT_MCP_TOOLS.map(each => each.name);
+    // Widened to string: the catalogue's names below belong to every operation, not only to the attachment tools.
+    const names: readonly string[] = KNOWLEDGE_ATTACHMENT_MCP_TOOLS.map(each => each.name);
     for (const each of KNOWLEDGE_ATTACHMENT_MCP_TOOLS) {
       expect(Object.keys(each)).toEqual(["name", "operation", "description", "inputSchema"]);
       expect(isFullAuthorityTool(each)).toBe(false);

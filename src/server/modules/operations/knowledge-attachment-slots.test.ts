@@ -180,7 +180,7 @@ async function world() {
 
   // Read releases held by the test, matched by operation ID, one hold per call; every other call runs unchanged.
   const runner = runtime.runner, realRead = runner.readRelease.bind(runner);
-  const holds: Array<{ operation: string; entered: ReturnType<typeof deferred<AbortSignal>>; release: ReturnType<typeof deferred> }> = [];
+  const holds: Array<{ operation: string; entered: ReturnType<typeof deferred<AbortSignal>>; release: ReturnType<typeof deferred<void>> }> = [];
   vi.spyOn(runner, "readRelease").mockImplementation(async (operation, context, raw, options) => {
     const index = holds.findIndex(each => each.operation === operation.id);
     if (index >= 0) {

@@ -174,12 +174,14 @@ const valueOf = (result: Answer): Row => {
   return result.value as Row;
 };
 
+/** The category, status and reason a refused access answers with; one tuple type, so it spreads into `notStarted`. */
+type Denial = readonly [category: string, status: number, reason: string];
+type Loss = "revoked" | "downgraded";
 /** Access changes, made with raw grant rows inside the admitted phase. */
-const losses = {
-  revoked: { change: (w: World) => grants.remove(w.f.database, "bot"), denial: ["not_found", 404, "resource_not_found"] as const },
-  downgraded: { change: (w: World) => { grants.remove(w.f.database, "bot"); grants.insert(w.f.database, "bot", "reader", P); }, denial: ["forbidden", 403, "permission_denied"] as const },
+const losses: Record<Loss, { change: (w: World) => void; denial: Denial }> = {
+  revoked: { change: w => grants.remove(w.f.database, "bot"), denial: ["not_found", 404, "resource_not_found"] },
+  downgraded: { change: w => { grants.remove(w.f.database, "bot"); grants.insert(w.f.database, "bot", "reader", P); }, denial: ["forbidden", 403, "permission_denied"] },
 };
-type Loss = keyof typeof losses;
 const restore = async (w: World) => { await w.f.revoke("bot"); await w.f.grant("bot", "operator", P); };
 
 describe("knowledge.create_attachment: access lost after the object is published, before the commit point", () => {

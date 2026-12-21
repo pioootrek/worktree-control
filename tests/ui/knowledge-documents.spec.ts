@@ -1,4 +1,4 @@
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test, type Page, type Request as PageRequest } from "@playwright/test";
 import { readFile } from "node:fs/promises";
 import type { KnowledgeAttachment } from "@/shared/contracts/knowledge-attachments";
 import { dashboardFixture, FIXTURE_INSTALLATION_TOKEN } from "./dashboard-fixture";
@@ -52,7 +52,8 @@ async function mountDocuments(page: Page) {
   // Listing requests the browser sent that have not finished or failed yet, as the page sees them.
   let pendingListings = 0;
   page.on("request", request => { if (isListing(request.url())) pendingListings += 1; });
-  for (const event of ["requestfinished", "requestfailed"] as const) page.on(event, request => { if (isListing(request.url())) pendingListings -= 1; });
+  const settled = (request: PageRequest) => { if (isListing(request.url())) pendingListings -= 1; };
+  page.on("requestfinished", settled); page.on("requestfailed", settled);
   knowledge.handle(async ({ name, input }) => {
     if (!KNOWLEDGE_OPERATION_NAMES.includes(name) && !KNOWLEDGE_ATTACHMENT_NAMES.includes(name)) return undefined;
     const result = (items: unknown[]) => ({ result: { items, nextOffset: null } });
