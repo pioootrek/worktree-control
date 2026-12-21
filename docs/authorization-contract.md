@@ -1543,6 +1543,17 @@ Its `stage` option is the buffered shape: see [Project reads](#project-reads-d2a
 A read passed to `queryRelease`, or a query passed to `readRelease`, is
 `internal`/`invalid_operation`.
 
+`OperationRunner.waitRelease` delivers one [bounded wait](#waits). It
+checks the release policy when opening the stream, on every observation
+and in the final admitted phase. It holds the runner slot through delivery,
+including any SDK staging. The source opens only once. The caller can
+provide `stage` for the successful answer and a synchronous `refuse` for
+an application refusal. Supplying `expectedCanonical` or a buffered
+`refusal` is an input error. The runner computes the canonical comparison
+itself. If the answer changes during staging, it discards the buffer and
+returns `conflict`/`release_payload_changed` while the caller still has
+access. Loss of access takes precedence over that comparison.
+
 Both `readRelease` and `queryRelease` take an optional `refusal` delivery
 (`stage`, `commit`) for a buffered refusal. When neither delivery callback
 is present the caller receives the refusal as a return value. With buffered
@@ -3292,8 +3303,10 @@ every stream event:
 - On timeout and after the event, the source is disposed as when the consumer
   ends the stream (decision T).
 
-**Delivery of a bounded wait (D3-3c).** The iterator ending without an
-event on timeout still leaves a response to deliver. The runner checks
+**Delivery of a bounded wait (D3-3c).** A wait exposed through
+`waitRelease` must also define a synchronous `wait.answer(input, scope)`.
+A raw `stream()` consumer still observes `done` on timeout. A transport
+needs a response even in that case. Before calling `answer`, the runner checks
 current authority, the original project mapping, the listener, connection,
 deadline and cancellation before returning any status or cursor. It
 samples again inside the admitted phase, including on timeout. A change
@@ -3303,7 +3316,8 @@ SDK response outside admission. A fresh admitted decision must reproduce
 the same canonical answer before the synchronous network write.
 
 `project.wait` requires `project:read` on its `project` slot. It takes
-`projectId`, an opaque `cursor` of 1–128 UTF-16 code units and optional
+`projectId`, an opaque `cursor` of 1–128 well-formed UTF-16 code units
+without C0, DEL or C1 controls, and optional
 `timeoutMs` (default 10000, range 1–20000). It takes no idempotency key.
 The [client procedure](authentication.md#wait-for-a-project-change-integration-branch)
 uses a never-issued cursor for the initial observation. Subsequent waits
