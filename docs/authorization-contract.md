@@ -935,18 +935,19 @@ project. The operation owns this budget independently of transports, leaving
 the widest declared listener for all transports, reserving at most four bytes
 on shorter listeners so their project prefixes agree.
 
-Limits share HTTP's 256 KiB serialized-DTO bound, checked at the initial
-witness commit; an oversized DTO receives the same pre-dispatch HTTP 413
+MCP shares HTTP's default 256 KiB serialized result bound. At the initial
+witness commit an oversized result receives the same pre-dispatch HTTP 413
 `payload_too_large` / `response_too_large` refusal. The SDK envelope ceiling is
 `3 * responseBytes + 65,664`: at most 1x for the structured DTO, 2x for its
 escaped text copy, plus 64 KiB for the echoed request ID and 128 bytes for fixed
 JSON-RPC/tool-result framing. Both copies are retained. Other limits remain
 64 KiB request, 32 concurrent requests and a total ten-second deadline, with
-strict JSON depth 8 and 128 fields by default. The outer body read is bounded
-at 256 KiB plus 4 KiB. Only a strictly classified call of a Knowledge content
-write may use more than 64 KiB. See [Knowledge thread write](#knowledge-thread-write-d2b-2)
-for the rule, the ID budget and the cost, and [Knowledge content](#knowledge-content-and-approvals-d3-2a)
-for the larger JSON input shapes.
+strict JSON depth 8 and 128 fields by default. Only a strictly classified
+Knowledge content write, attachment upload or attachment batch check may
+use more than 64 KiB. See [Knowledge thread write](#knowledge-thread-write-d2b-2)
+for classification, [Knowledge content](#knowledge-content-and-approvals-d3-2a)
+for task state inputs and [Knowledge attachments](#knowledge-attachments-d3-2c)
+for the outer body bound and larger responses.
 Messages routed through SDK `transport.send` are byte-checked before Response
 allocation. SDK-generated negotiation and protocol errors construct Responses
 directly and are bounded only while buffering. Every actual Response body is
@@ -2291,7 +2292,7 @@ standard input). It enforces the unix ceilings before opening a connection
 or taking the lock, including the 16 KiB limit for read inputs. The API and
 MCP read request limit stays at 64 KiB.
 
-Only `knowledge.update_task_state` needs a larger field allowance on API,
+Among content writes, only `knowledge.update_task_state` needs a larger field allowance on API,
 unix and MCP. A state update can cite 60 sources and exceed the usual 128
 object fields. Its input admits up to 4,096 fields in eight levels of
 containers. A memory write fits the usual limit even with 20 five-field
@@ -2409,6 +2410,36 @@ replace a keyed upload's full input comparison. A repeated upload must
 carry the same input, including the same choice of optional fields.
 Retention stores the public attachment metadata and resolved resources.
 Downloaded bytes never enter the retained result.
+
+**Transport limits.** The table gives UTF-8 bytes for the input and the
+serialized result before MCP framing. The ordinary input limit is 64 KiB
+on the API and MCP and 16 KiB on the private socket. A 10 MiB file needs
+13,981,016 base64 characters. The upload and download limits leave room
+for metadata. A manifest can describe 10,000 files, and the reply can
+contain a separate violation for each one.
+
+| Operation | Input | Result |
+| --- | --- | --- |
+| `knowledge.attachments` | Ordinary | 2 MiB |
+| `knowledge.attachment_policy` | Ordinary | 256 KiB |
+| `knowledge.check_attachment_batch` | 4 MiB | 8 MiB |
+| `knowledge.attachment` | Ordinary | 14,100,000 bytes |
+| `knowledge.create_attachment` | 14,100,000 bytes | 256 KiB |
+
+Only the batch input needs a higher field count. Its ceiling of 50,016
+allows five fields per entry plus the target, file list and evidence.
+Input depth stays at eight. MCP allows another 4 KiB for the request
+envelope, so the listener reads at most 14,104,096 bytes before applying
+the tool's own limit. The SDK response budget accounts for both the
+structured result and its escaped text copy.
+
+The API, private socket and MCP listener share two places for large
+requests per controller. The list, batch check, download and upload each
+hold one until the work and response have both settled. MCP also takes
+one before buffering beyond 260 KiB, since it must read the body to
+identify the tool. A request that cannot obtain a place receives
+`busy` / `listener_capacity`. Small policy reads remain available under
+the ordinary listener limits.
 
 ### Account administration (D3-1a)
 
@@ -3566,8 +3597,9 @@ the CLI owns lock-first socket/offline selection and offline drain before releas
   Capacity is retained through response completion and work settlement. Close
   fences and aborts requests synchronously and drains before storage release.
   Body ceilings are 65536 bytes on API and 16384 on unix (262144 on both for
-  Knowledge content writes); the response ceiling
-  is 262144 bytes. The total deadline is 10000 ms, including body and admission.
+  Knowledge content writes). The default response ceiling is 262144 bytes.
+  [Knowledge attachments](#knowledge-attachments-d3-2c) have per-operation
+  limits. The total deadline is 10000 ms, including body and admission.
   The error envelope is `{ error: { category, status, reason, retry, effect } }`,
   with HTTP status taken from the public error and `Retry-After: 1` when its
   retry disposition is `retry`. Method refusals use 400 /
