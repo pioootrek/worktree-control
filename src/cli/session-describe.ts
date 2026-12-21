@@ -261,28 +261,95 @@ export async function runSessionDescribe(args: string[], paths: AppPaths, write:
 const PROJECTS_USAGE = "Usage: projects list [--limit N] [--cursor CURSOR] | projects status PROJECT_ID [--compact] [--after-registration-id ID]"
   + " | projects worktrees PROJECT_ID | projects wait PROJECT_ID --cursor CURSOR [--timeout-ms N] [--data-dir PATH] [--state-dir PATH]";
 
+const WAIT_PATH_FLAGS: ReadonlySet<string> = new Set(["--data-dir", "--state-dir"]);
+const WAIT_FLAGS: ReadonlySet<string> = new Set(["--cursor", "--timeout-ms", ...WAIT_PATH_FLAGS]);
+
+/**
+ * Whether `args` (after `projects`) name `projects wait`: the first token
+ * left after leading `--data-dir`/`--state-dir` pairs, each value consumed
+ * verbatim, is `wait`. It selects exactly the commands whose verb
+ * `parseProjectsCommand` would see as `wait` after the path options are
+ * removed, so the entry point never hands a wait to another project parser.
+ */
+export function isProjectsWaitCommand(args: readonly string[]): boolean {
+  let index = 0;
+  while (index < args.length && WAIT_PATH_FLAGS.has(args[index]!)) index += 2;
+  return args[index] === "wait";
+}
+
+/** A parsed `projects wait`: the input before the shared contract, and the path options given. */
+export interface ProjectsWaitArguments {
+  input: { projectId: string; cursor: string; timeoutMs?: number };
+  dataDir?: string; stateDir?: string;
+}
+
+/**
+ * The one grammar of `projects wait` after `projects`. Pure: no path, lock or
+ * socket is touched. Each of `--cursor`, `--timeout-ms`, `--data-dir` and
+ * `--state-dir` takes the next argument as its value verbatim, whatever it
+ * is: an issued cursor is base64url and can begin with `-`, so a cursor such
+ * as `--data-dir` or `--remote-verification-config` is the cursor, never an
+ * option. Each flag at most once. The path options may come before the verb,
+ * before the project ID or after it; `--cursor` and `--timeout-ms` only after
+ * the project ID. A path option's value is not empty. `--timeout-ms` is a
+ * decimal of at most five digits; the shared contract decides the range and
+ * the project ID and cursor grammar before any lock. Anything else, an
+ * unknown flag, a missing value or an extra argument, is a usage error.
+ */
+export function parseProjectsWaitArguments(args: readonly string[]): ProjectsWaitArguments {
+  const usage = () => new Error(PROJECTS_USAGE);
+  const values = new Map<string, string>();
+  let verb = false, projectId: string | undefined;
+  for (let index = 0; index < args.length;) {
+    const token = args[index]!;
+    if (WAIT_FLAGS.has(token)) {
+      const value = args[index + 1];
+      if (value === undefined || values.has(token) || (!WAIT_PATH_FLAGS.has(token) && projectId === undefined)) throw usage();
+      if (WAIT_PATH_FLAGS.has(token) && value === "") throw usage();
+      if (token === "--timeout-ms" && !/^[0-9]{1,5}$/.test(value)) throw usage();
+      values.set(token, value);
+      index += 2;
+      continue;
+    }
+    if (!verb && token === "wait") verb = true;
+    else if (verb && projectId === undefined && !token.startsWith("--")) projectId = token;
+    else throw usage();
+    index++;
+  }
+  const cursor = values.get("--cursor"), timeout = values.get("--timeout-ms");
+  if (projectId === undefined || cursor === undefined) throw usage();
+  const dataDir = values.get("--data-dir"), stateDir = values.get("--state-dir");
+  return {
+    input: { projectId, cursor, ...(timeout === undefined ? {} : { timeoutMs: Number(timeout) }) },
+    ...(dataDir === undefined ? {} : { dataDir }), ...(stateDir === undefined ? {} : { stateDir }),
+  };
+}
+
+/**
+ * The entry point's `projects wait`, routed before every global option scan
+ * (`--remote-verification-config`, the backup and MCP session options, the
+ * generic `--data-dir`/`--state-dir` lookup), which would otherwise read a
+ * cursor value as an option. Paths come only from this command's grammar.
+ */
+export async function runProjectsWaitCommand(args: readonly string[], write: (line: string) => void): Promise<void> {
+  const parsed = parseProjectsWaitArguments(args);
+  await runProjectWait(parsed.input, resolveAppPaths(parsed.dataDir, parsed.stateDir), write);
+}
+
 /**
  * The project reads (D2a) through the same lock-first selection as session
- * describe, and `projects wait` (D3-3c), online only. The wait takes
- * `--cursor` once, its value verbatim (an issued cursor is base64url and can
- * begin with `-`), and `--timeout-ms` at most once as a decimal; the shared
- * contract (`parseProjectWait`) then decides the input before any lock.
+ * describe, and `projects wait` (D3-3c), online only, with its path options
+ * already resolved: the grammar of `parseProjectsWaitArguments` without
+ * `--data-dir` or `--state-dir`. The shared contract (`parseProjectWait`)
+ * then decides the wait's input before any lock.
  */
 export function parseProjectsCommand(args: string[]): { operation: "project.list" | "project.status" | "project.worktrees" | "project.wait"; input: Record<string, unknown> } {
   const [verb, ...rest] = args;
   const usage = () => new Error(PROJECTS_USAGE);
-  if (verb === "wait" && rest[0] !== undefined && !rest[0].startsWith("--")) {
-    const [projectId, ...flags] = rest;
-    const input: Record<string, unknown> = { projectId };
-    for (let i = 0; i < flags.length; i += 2) {
-      const [flag, value] = [flags[i], flags[i + 1]];
-      if (value === undefined) throw usage();
-      if (flag === "--cursor" && input.cursor === undefined) input.cursor = value;
-      else if (flag === "--timeout-ms" && input.timeoutMs === undefined && /^[0-9]{1,5}$/.test(value)) input.timeoutMs = Number(value);
-      else throw usage();
-    }
-    if (input.cursor === undefined) throw usage();
-    return { operation: "project.wait", input };
+  if (verb === "wait") {
+    const parsed = parseProjectsWaitArguments(args);
+    if (parsed.dataDir !== undefined || parsed.stateDir !== undefined) throw usage();
+    return { operation: "project.wait", input: parsed.input };
   }
   if (verb === "list") {
     const input: Record<string, unknown> = {};

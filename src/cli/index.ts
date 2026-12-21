@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { createSessionDescribeOutput, createThreadsCreateOutput, isAccountMutation, isRoleMutation, runAccountCommand, runProjectsCommand, runRoleCommand, runSessionDescribe, runThreadsCreateCommand, SessionDescribeError } from "./session-describe";
+import { createSessionDescribeOutput, createThreadsCreateOutput, isAccountMutation, isProjectsWaitCommand, isRoleMutation, runAccountCommand, runProjectsCommand, runProjectsWaitCommand, runRoleCommand, runSessionDescribe, runThreadsCreateCommand, SessionDescribeError } from "./session-describe";
 import { isCoordinationCommand, runCoordinationCommand } from "./coordination-command";
 import { buildOperationsRuntime } from "../server/bootstrap/operations-runtime";
 import { initializeOperationRetention, type OperationRetention } from "../server/bootstrap/operation-retention";
@@ -139,6 +139,13 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
     return;
   }
   if (command === "session" || command === "projects") sessionOutput = createSessionDescribeOutput();
+  if (command === "projects" && isProjectsWaitCommand(process.argv.slice(3))) {
+    // `projects wait` (D3-3c), online only, routed before the global option scans below: its own grammar takes
+    // the cursor verbatim (a cursor such as `--data-dir` or `--remote-verification-config` is never read as an
+    // option) and its path options at most once, before or after the verb.
+    await runProjectsWaitCommand(process.argv.slice(3), sessionOutput!.write);
+    return;
+  }
   // The legacy `project list`, `add` and `remove` are removed (`projects list`, `create`, `attach` and `detach`
   // replace them), with no alias: an unknown project action is refused before any path, handoff check, lock,
   // store or controller request.

@@ -13,7 +13,8 @@ import * as stores from "../server/sqlite-store";
 import { resolveAppPaths } from "../server/paths";
 import type { ProjectWaitInput } from "../shared/contracts/project-wait";
 import * as coordinationFile from "./coordination-file";
-import { answersWaitRequest, parseProjectsCommand, PROJECT_WAIT_SOCKET_TIMEOUT_MS, OPERATIONS_RESPONSE_BYTES, runProjectsCommand } from "./session-describe";
+import { answersWaitRequest, isProjectsWaitCommand, parseProjectsCommand, parseProjectsWaitArguments, PROJECT_WAIT_SOCKET_TIMEOUT_MS, OPERATIONS_RESPONSE_BYTES,
+  runProjectsCommand } from "./session-describe";
 
 // `projects wait` (D3-3c): parsing, the shared contract before any lock, the
 // online-only path and the strict decoder of the private socket's answer.
@@ -83,6 +84,52 @@ describe("projects wait parsing (D3-3c)", () => {
       ["wait", "project-a", "--cursor", "a", "--timeout-ms", "100000"], ["wait", "project-a", "--cursor", "a", "--timeout-ms", " 5"],
       ["wait", "project-a", "--cursor", "a", "--compact"], ["wait", "project-a", "--cursor", "a", "--idempotency-key", "k"], ["wait", "project-a", "extra", "--cursor", "a"]]) {
       expect(() => parseProjectsCommand(args), args.join(" ")).toThrow(/Usage: projects .*projects wait PROJECT_ID --cursor CURSOR \[--timeout-ms N\]/);
+    }
+  });
+
+  it("routes exactly the commands whose verb is wait after leading path options, never another project command", () => {
+    for (const args of [["wait"], ["wait", "project-a", "--cursor", "c"], ["--data-dir", "d", "wait"], ["--state-dir", "s", "--data-dir", "d", "wait", "p"],
+      ["--data-dir", "--state-dir", "wait"], ["--data-dir", "create", "wait"]]) expect(isProjectsWaitCommand(args), args.join(" ")).toBe(true);
+    for (const args of [[], ["list"], ["status", "wait"], ["worktrees", "wait"], ["create", "--name", "wait"], ["--data-dir"], ["--data-dir", "wait"],
+      ["--data-dir", "wait", "list"], ["--cursor", "c", "wait"], ["--timeout-ms", "5", "wait"], ["--compact", "wait"], ["Wait"], ["wait-for"]]) {
+      expect(isProjectsWaitCommand(args), args.join(" ")).toBe(false);
+    }
+  });
+
+  it("takes every flag-like cursor verbatim, never as an option", () => {
+    for (const cursor of ["--data-dir", "--state-dir", "--remote-verification-config", "--cursor", "--timeout-ms", "--backup-dir", "--mcp-port", "--service-mode",
+      "--help", "-v", "-", "--", "wait"]) {
+      expect(parseProjectsWaitArguments(["wait", "project-a", "--cursor", cursor]), cursor).toEqual({ input: { projectId: "project-a", cursor } });
+      expect(parseProjectsWaitArguments(["wait", "project-a", "--cursor", cursor, "--data-dir", "/d", "--state-dir", "/s"]), cursor)
+        .toEqual({ input: { projectId: "project-a", cursor }, dataDir: "/d", stateDir: "/s" });
+      expect(parseProjectsCommand(["wait", "project-a", "--cursor", cursor]), cursor).toEqual({ operation: "project.wait", input: { projectId: "project-a", cursor } });
+    }
+    // A path option's value is verbatim too, and a cursor after it stays the cursor.
+    expect(parseProjectsWaitArguments(["wait", "project-a", "--data-dir", "--cursor", "--cursor", "--data-dir"]))
+      .toEqual({ input: { projectId: "project-a", cursor: "--data-dir" }, dataDir: "--cursor" });
+  });
+
+  it("keeps the path options before the verb, before the project ID and after it, each at most once", () => {
+    const expected = { input: { projectId: "project-a", cursor: "c", timeoutMs: 5 }, dataDir: "/d", stateDir: "/s" };
+    for (const args of [["--data-dir", "/d", "--state-dir", "/s", "wait", "project-a", "--cursor", "c", "--timeout-ms", "5"],
+      ["--state-dir", "/s", "wait", "--data-dir", "/d", "project-a", "--timeout-ms", "5", "--cursor", "c"],
+      ["wait", "project-a", "--cursor", "c", "--state-dir", "/s", "--timeout-ms", "5", "--data-dir", "/d"]]) {
+      expect(parseProjectsWaitArguments(args), args.join(" ")).toEqual(expected);
+    }
+    expect(parseProjectsWaitArguments(["wait", "project-a", "--cursor", "c"])).toEqual({ input: { projectId: "project-a", cursor: "c" } });
+  });
+
+  it("rejects malformed and duplicate wait arguments as usage, and path options once they are resolved", () => {
+    for (const args of [["--data-dir", "/a", "wait", "p", "--cursor", "c", "--data-dir", "/b"], ["--state-dir", "/a", "--state-dir", "/b", "wait", "p", "--cursor", "c"],
+      ["wait", "p", "--cursor", "c", "--state-dir", "/a", "--state-dir", "/a"], ["wait", "p", "--cursor", "c", "--data-dir"], ["wait", "p", "--cursor", "c", "--data-dir", ""],
+      ["--state-dir", "", "wait", "p", "--cursor", "c"], ["--cursor", "c", "wait", "p"], ["wait", "--cursor", "c", "p"], ["wait", "--timeout-ms", "5", "p", "--cursor", "c"],
+      ["wait", "p", "--cursor", "a", "--cursor", "b"], ["wait", "p", "--cursor", "c", "--remote-verification-config", "f"], ["wait", "p", "--cursor", "c", "extra"],
+      ["wait", "--data-dir", "/d"], ["wait", "p", "--data-dir", "/d"], ["wait", "wait", "p", "--cursor", "c"], ["wait", "wait"], ["list", "wait", "p", "--cursor", "c"],
+      ["wait", "p", "--cursor", "c", "--timeout-ms", "1e3"], ["wait", "--compact", "--cursor", "c"]]) {
+      expect(() => parseProjectsWaitArguments(args), args.join(" ")).toThrow(/Usage: projects .*projects wait PROJECT_ID --cursor CURSOR \[--timeout-ms N\]/);
+    }
+    for (const args of [["wait", "p", "--cursor", "c", "--data-dir", "/d"], ["wait", "--state-dir", "/s", "p", "--cursor", "c"]]) {
+      expect(() => parseProjectsCommand(args), args.join(" ")).toThrow(/Usage: projects /);
     }
   });
 
