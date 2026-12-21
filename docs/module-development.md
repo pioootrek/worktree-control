@@ -1,6 +1,6 @@
 ---
 audience: "contributors developing and testing application modules"
-last_reviewed: "2026-11-12"
+last_reviewed: "2026-12-21"
 source_of_truth: "implemented module entry points and focused verification workflow"
 status: "active"
 ---
@@ -17,6 +17,7 @@ modules still share the facade's lifecycle dependencies.
 
 | Change | Application code | Browser code | Focused verification |
 | --- | --- | --- | --- |
+| Project creation, status changes and registration ownership | `src/server/modules/operations/project-mutations.ts`, `src/server/bootstrap/project-mutations.ts`, lifecycle and SQLite writers | D3-3a exercises the definitions before switching the dashboards | `pnpm test:project-mutations` for preparation, admission, SQLite and replay, `pnpm test:project-reads` for the catalogue |
 | Server environment profiles and restart policy | `src/server/modules/environments/` | `src/features/environments/` | `pnpm test src/server/modules/environments` |
 | Test environment filtering and preset assignment | `src/server/modules/environments/` and `verification/` | `src/features/verification/` | `pnpm test src/server/modules/environments src/server/test-job-manager.test.ts` |
 | Runtime start/stop/switch or TLS | `src/server/modules/runtime/` and shared `lifecycle/` | `src/features/runtime/` and project-card composition | `pnpm test src/server/control-service-capacity.test.ts src/server/control-service-agent.test.ts src/server/modules/lifecycle` |
