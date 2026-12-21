@@ -5,16 +5,21 @@ import { resolve, sep } from "node:path";
 import type { Page, Route } from "@playwright/test";
 
 import type {
-  AccountId, DiscoveredWorktree, ProjectId, ProjectListItem, ProjectStatusDetail, ProjectWorktreesResult, RegistrationId, RegistrationStatus,
-  RegistrationWorktrees, SessionDescription,
+  AccountId, DiscoveredWorktree, ProjectId, ProjectListItem, ProjectStatusResult, ProjectWorktreesResult, RegistrationId, RegistrationStatus,
+  RegistrationSummary, RegistrationWorktrees, SessionDescription,
 } from "../../src/features/projects/project-reads-client";
-import { isLegacyKnowledgeOperation } from "../../src/shared/contracts/knowledge";
+import {
+  parseProjectMutation, projectMutationIds, type ProjectMutationId, type ProjectMutationInput, type ProjectMutationResults,
+} from "../../src/shared/contracts/project-mutations";
 import {
   isKnowledgeAttachmentName, isKnowledgeAttachmentWrite, knowledgeAttachmentNames, parseKnowledgeAttachment,
 } from "../../src/shared/contracts/knowledge-attachment-operations";
 import type { KnowledgeAttachment, KnowledgeAttachmentLimits, KnowledgeAttachmentPolicy, KnowledgeLimitViolation } from "../../src/shared/contracts/knowledge-attachments";
 import { isKnowledgeContentWrite, knowledgeContentNames, type KnowledgeContentName } from "../../src/shared/contracts/knowledge-content";
-import { projectPermissions as contractProjectPermissions, roleDefinitions, type ProjectPermission } from "../../src/shared/contracts/operations";
+import {
+  installationPermissions as contractInstallationPermissions, projectPermissions as contractProjectPermissions, roleDefinitions,
+  type InstallationPermission, type ProjectPermission,
+} from "../../src/shared/contracts/operations";
 import { accountOperationsFixture, answerAccountOperation, publicError, type AccountOperationsFixture } from "./account-operations-fixture";
 import { createCoordination, isCoordinationOperation, type CoordinationCredential, type CoordinationFixture } from "./coordination-fixture";
 
@@ -30,16 +35,41 @@ import { createCoordination, isCoordinationOperation, type CoordinationCredentia
  * `project.worktrees`) answer from `fixture.projects` as the controller
  * releases them to a session holding `project:read`: exact inputs, ascending
  * keys, pages and cursors, the registration and worktree bounds and the public
- * error envelope; an unknown project is `not_found`/`resource_not_found`. The
- * answers are typed against the contract through the browser client's
- * re-exports, so a drift fails the typecheck, and the real client validates
- * them, so a shape it refuses fails the test. A project read that carries a
- * bearer or product token is refused and recorded in `errors`. No
+ * error envelope; an unknown project is `not_found`/`resource_not_found`. Every
+ * registration entry carries its `mappingVersion` (null when unstamped).
+ * `project.status` pages 16 registrations at a time from the exclusive
+ * `afterRegistrationId` anchor, in detail or `compact` summary form, with the
+ * project's own `revision`; `project.list` and `project.worktrees` release the
+ * first 16. The answers are typed against the contract through the browser
+ * client's re-exports, so a drift fails the typecheck, and the real client
+ * validates them, so a shape it refuses fails the test. A project read that
+ * carries a bearer or product token is refused and recorded in `errors`. No
  * `/api/runtime/*` route is served: the retired read and the deferred
  * mutation, test and configuration routes answer 404 and are recorded.
  * `session.describe` lists each visible project with its `permissions` (the
- * maintainer role when omitted) and `fixture.freshLogin`; `project.status`
- * reports `writable` exactly when the account holds `knowledge:write` there.
+ * maintainer role when omitted), `fixture.installationPermissions` and
+ * `fixture.freshLogin`; `project.status` reports `writable` exactly when the
+ * account holds `knowledge:write` there.
+ *
+ * The six project and registration mutations (D3-3b) run on
+ * `/api/operations/<id>` under the cookie alone, recorded in `mutationCalls`
+ * as they arrive (a held one included) and decided over `fixture.projects` as
+ * the controller decides them: no bearer or product token, an
+ * `Idempotency-Key` in the runner's grammar, an input the shared
+ * `parseProjectMutation` accepts, the tab's coordination binding, then
+ * visibility (an unknown project or registration is `not_found`), the
+ * permission (`projects:create` on the installation; `project:manage` on the
+ * project, on both for a move), and the declared preconditions (revision,
+ * mapping version, archived destination, repository and port, claim and
+ * running server). A success changes the store, stamps a new mapping version
+ * above every earlier one for a created, attached or moved registration, and
+ * is retained under its key: the same key and body replays the retained
+ * answer, another body is `conflict`/`idempotency_conflict`. A refusal
+ * retains nothing. `mutationOverride` replaces the decision for one call, and
+ * can apply the change and then deliver something else, such as a dropped
+ * connection (an unknown outcome to the page). A created project is the
+ * creator's with the maintainer permissions: only an administrator holds
+ * `projects:create`, and the admin role holds maintainer on every project.
  *
  * Knowledge (D3-2b, D3-2c) runs on `/api/operations/knowledge.<name>` under
  * the cookie alone: the 26 content operations, `create_thread` and the five
@@ -54,10 +84,11 @@ import { createCoordination, isCoordinationOperation, type CoordinationCredentia
  * `fixtureAttachmentPolicy` and `answerAttachmentRead` build the strict
  * attachment answers: the real SHA-256 and size of the bytes, policy totals
  * derived from the stored files, and a download with `disposition:
- * "attachment"`. The account dashboard reaches no legacy `/api/knowledge`
- * operation: only the three project writes deferred to D3-3 remain there and
- * the account view offers none of them, so every request there is refused and
- * recorded in `errors`, a retired operation as the route refuses it.
+ * "attachment"`. The legacy `/api/knowledge` route was retired in D3-3b (its
+ * last cases are `project.archive`, `project.restore`, `registration.attach`
+ * and `registration.move`): every request there is answered as the listener
+ * answers a retired path, 404 `not_found` for any method and credential, and
+ * recorded in `errors`.
  *
  * `coordination.*` is answered by `fixture.coordination` for the current
  * cookie session. Each session object is its own credential identity, so a
@@ -97,6 +128,8 @@ export interface AccountFixtureOptions {
   knowledge?: (call: KnowledgeCall) => KnowledgeAnswer;
   /** The session's fresh-login state as `session.describe` reports it; stale when omitted. */
   freshLogin?: SessionDescription["freshLogin"];
+  /** The account's installation permissions, as `session.describe` lists them; none when omitted. */
+  installationPermissions?: readonly InstallationPermission[];
   /** State of `/api/operations/account.*`; a fresh default store when omitted. */
   accountOperations?: AccountOperationsFixture;
   /** The controller's coordination store; pass another tab's to share sessions between tabs. */
@@ -140,6 +173,14 @@ export interface AccountFixture {
   freshLogin: SessionDescription["freshLogin"];
   /** Every request to `/api/operations/knowledge.*`, recorded as it arrives (a held or refused one included). */
   knowledgeCalls: KnowledgeCall[];
+  /** The installation permissions `session.describe` reports and `project.create` requires; a test changes them mid-test. */
+  installationPermissions: InstallationPermission[];
+  /** Every request of the six project mutations, recorded as it arrives (a held or refused one included). */
+  mutationCalls: ProjectMutationCall[];
+  /** Checked first for every admitted mutation; null falls through to the store's decision. */
+  mutationOverride: ((call: ProjectMutationCall) => MutationOutcome | null | Promise<MutationOutcome | null>) | null;
+  /** Keys of the mutations the store committed and retained, with the operation each was committed for. */
+  committedMutations: Map<string, ProjectMutationId>;
   /** Answer (or, without an answer, abort) every held request for a path, or for all paths. Settles once delivered. */
   releaseHeld(path?: string, answer?: { status: number; json: unknown }): Promise<void>;
   establish(): void;
@@ -162,6 +203,29 @@ export interface KnowledgeCall {
 /** An answer of the `knowledge` option: 200 when no status is given. */
 export type KnowledgeAnswer = { status?: number; json: unknown };
 
+/** One request of a project or registration mutation as the fixture received it. */
+export interface ProjectMutationCall {
+  operation: ProjectMutationId;
+  /** The request body: the operation's raw input. */
+  body: Record<string, unknown>;
+  /** The `Idempotency-Key` header, or null. */
+  idempotencyKey: string | null;
+  authorization: string | null;
+  productToken: string | null;
+  /** The raw `Coordination-Session` header, or null for an unbound call. */
+  coordination: string | null;
+}
+
+/**
+ * What `mutationOverride` makes of one admitted mutation: an answer delivered exactly as given with no effect,
+ * `"abort"` to drop the connection before any effect, or `commit` to apply and retain the store's decision and then
+ * deliver `deliver` instead of its answer (`"abort"`: the effect happened, the page never hears of it).
+ */
+export type MutationOutcome = { status: number; json: unknown } | "abort" | { commit: true; deliver: { status: number; json: unknown } | "abort" };
+
+/** The six mutations' own IDs. */
+export const isProjectMutation = (operation: string): operation is ProjectMutationId => (projectMutationIds as readonly string[]).includes(operation);
+
 /** The Knowledge operations of the operations surface: content and thread creation (D3-2b), attachments (D3-2c). */
 const KNOWLEDGE_OPERATIONS: ReadonlySet<string> = new Set<string>([...knowledgeContentNames, "create_thread", ...knowledgeAttachmentNames]);
 /** Whether a Knowledge operation of the operations surface is a retained write, which takes an idempotency key. */
@@ -177,6 +241,10 @@ export function rolePermissions(...roles: FixtureProjectRole[]): ProjectPermissi
   const held = new Set<string>(roles.flatMap(role => roleDefinitions[role].permissions));
   return contractProjectPermissions.filter(permission => held.has(permission));
 }
+
+/** The installation permissions of the admin role, in the contract's order, as `session.describe` lists them for an administrator. */
+export const ADMIN_INSTALLATION_PERMISSIONS: readonly InstallationPermission[] = Object.freeze(
+  contractInstallationPermissions.filter(permission => (roleDefinitions.admin.permissions as readonly string[]).includes(permission)));
 
 /** The default fresh-login state: a password sign-in older than the fresh-login window. */
 export const STALE_LOGIN: SessionDescription["freshLogin"] = Object.freeze({ state: "stale", validUntil: null });
@@ -196,6 +264,8 @@ export const FIXTURE_PROJECT_ID = "11111111-1111-4111-8111-111111111111";
 /** One registration as stored: its status detail and, optionally, what discovery finds for it. */
 export interface FixtureRegistration extends Omit<RegistrationStatus, "registrationId"> {
   registrationId: string;
+  /** The registered repository; `/fixture/<registrationId>` when omitted. Never released by a read. */
+  repositoryPath?: string;
   /** What discovery finds for it; `complete` with no worktrees when omitted. */
   discovered?: Omit<RegistrationWorktrees, "registrationId">;
 }
@@ -205,7 +275,9 @@ export interface FixtureProject {
   projectId: string;
   name: string;
   status: "active" | "archived";
-  /** Registrations in any order; reads release them sorted by ID, at most 16. */
+  /** The project's status revision; 1 when omitted. Archive and restore advance it by one. */
+  revision?: number;
+  /** Registrations in any order; reads release them sorted by ID, at most 16 per page. */
   registrations: FixtureRegistration[];
   /** The project permissions the account holds here, as `session.describe` lists them; the maintainer role when omitted. */
   permissions?: readonly ProjectPermission[];
@@ -230,11 +302,11 @@ export const fixtureWorktree = (path: string, extra: Partial<DiscoveredWorktree>
   path, branch: "main", head: "abcdef1234567890abcdef1234567890abcdef12", shortHead: "abcdef1", detached: false, locked: false, prunable: false, dirty: false, ...extra,
 });
 
-/** A stopped registration with its own worktree, unclaimed. */
+/** A stopped registration with its own worktree, unclaimed, at mapping version 1. */
 export function fixtureRegistration(registrationId: string, extra: Partial<FixtureRegistration> = {}): FixtureRegistration {
   const path = `/fixture/${registrationId}`;
   return {
-    registrationId, name: registrationId, port: 3000, phase: "stopped", worktreePath: path, claim: "none",
+    registrationId, name: registrationId, port: 3000, phase: "stopped", worktreePath: path, claim: "none", mappingVersion: 1,
     selectedWorktreePath: path, startedAt: null, managedServer: true,
     discovered: { discovery: "complete", worktrees: [fixtureWorktree(path)], worktreesTruncated: false },
     ...extra,
@@ -254,19 +326,24 @@ const asProject = (value: string) => value as ProjectId;
 const asRegistration = (value: string) => value as RegistrationId;
 const exactKeys = (body: Record<string, unknown>, required: string[], optional: string[] = []) =>
   required.every(key => key in body) && Object.keys(body).every(key => required.includes(key) || optional.includes(key));
-const invalid = () => publicError("invalid_request", 400, "invalid_input", "none", null);
+const invalid = (reason = "invalid_input") => publicError("invalid_request", 400, reason, "none", null);
 const notFound = () => publicError("not_found", 404, "resource_not_found", "none", null);
 
-/** Released registrations: sorted by ID and bounded. */
-function released(project: FixtureProject): { registrations: FixtureRegistration[]; truncated: boolean } {
-  const sorted = [...project.registrations].sort((left, right) => (left.registrationId < right.registrationId ? -1 : 1));
+/** Released registrations: sorted by ID, strictly after `after` when given, and bounded to one page. */
+function released(project: FixtureProject, after: string | null = null): { registrations: FixtureRegistration[]; truncated: boolean } {
+  const sorted = [...project.registrations].sort((left, right) => (left.registrationId < right.registrationId ? -1 : 1))
+    .filter(registration => after === null || registration.registrationId > after);
   return { registrations: sorted.slice(0, MAX_REGISTRATIONS), truncated: sorted.length > MAX_REGISTRATIONS };
 }
 
+function summary({ registrationId, name, port, phase, worktreePath, claim, mappingVersion }: FixtureRegistration): RegistrationSummary {
+  return { registrationId: asRegistration(registrationId), name, port, phase, worktreePath, claim, mappingVersion };
+}
+
 function detail(registration: FixtureRegistration): RegistrationStatus {
-  const { registrationId, name, port, phase, worktreePath, claim, selectedWorktreePath, startedAt, managedServer, launch, claimHolder } = registration;
+  const { selectedWorktreePath, startedAt, managedServer, launch, claimHolder } = registration;
   return {
-    registrationId: asRegistration(registrationId), name, port, phase, worktreePath, claim, selectedWorktreePath, startedAt, managedServer,
+    ...summary(registration), selectedWorktreePath, startedAt, managedServer,
     ...(launch ? { launch } : {}), ...(claimHolder ? { claimHolder } : {}),
   };
 }
@@ -277,7 +354,7 @@ function detail(registration: FixtureRegistration): RegistrationStatus {
  * (`p:<projectId>`); a cursor is the last key of the page before it.
  */
 export function answerProjectRead(projects: FixtureProject[], accountId: string, operation: string, body: Record<string, unknown>,
-  freshLogin: SessionDescription["freshLogin"] = STALE_LOGIN): { status: number; json: unknown } | null {
+  freshLogin: SessionDescription["freshLogin"] = STALE_LOGIN, installation: readonly InstallationPermission[] = []): { status: number; json: unknown } | null {
   const visible = [...projects].sort((left, right) => (left.projectId < right.projectId ? -1 : 1));
   const find = (id: unknown) => (typeof id === "string" && ID.test(id) ? visible.find(project => project.projectId === id) : undefined);
   switch (operation) {
@@ -285,7 +362,7 @@ export function answerProjectRead(projects: FixtureProject[], accountId: string,
       if (!exactKeys(body, [])) return invalid();
       const json: SessionDescription = {
         actor: { kind: "human", accountId: accountId as AccountId }, mode: "better-auth", listener: "api",
-        fullAuthority: false, installationPermissions: [],
+        fullAuthority: false, installationPermissions: contractInstallationPermissions.filter(permission => installation.includes(permission)),
         projects: visible.slice(0, 500).map(project => ({ projectId: asProject(project.projectId), permissions: permissionsOf(project) })),
         projectsTruncated: visible.length > 500, freshLogin: { ...freshLogin },
       };
@@ -302,24 +379,25 @@ export function answerProjectRead(projects: FixtureProject[], accountId: string,
         const { registrations, truncated } = released(project);
         return {
           projectId: asProject(project.projectId), name: project.name, status: project.status,
-          registrations: registrations.map(({ registrationId, name, port, phase, worktreePath, claim }) => ({
-            registrationId: asRegistration(registrationId), name, port, phase, worktreePath, claim,
-          })),
-          registrationsTruncated: truncated,
+          registrations: registrations.map(summary), registrationsTruncated: truncated,
         };
       });
       const nextCursor = rest.length > limit ? `p:${page[page.length - 1]!.projectId}` : null;
       return { status: 200, json: { items, nextCursor } };
     }
     case "project.status": {
-      if (!exactKeys(body, ["projectId"], ["compact"]) || (body.compact !== undefined && typeof body.compact !== "boolean")) return invalid();
+      if (!exactKeys(body, ["projectId"], ["compact", "afterRegistrationId"]) || (body.compact !== undefined && typeof body.compact !== "boolean")) return invalid();
+      const after = body.afterRegistrationId;
+      if (after !== undefined && after !== null && (typeof after !== "string" || !ID.test(after))) return invalid("invalid_cursor");
       const project = find(body.projectId);
       if (!project) return notFound();
-      const { registrations, truncated } = released(project);
-      const json: ProjectStatusDetail = {
-        projectId: asProject(project.projectId), name: project.name, status: project.status, revision: 1,
-        writable: permissionsOf(project).includes("knowledge:write"), compact: false,
-        registrations: registrations.map(detail), registrationsTruncated: truncated,
+      const compact = body.compact === true;
+      // An exclusive keyset: the anchor need not exist, so a registration moved or detached between pages loses no other.
+      const { registrations, truncated } = released(project, typeof after === "string" ? after : null);
+      const json: ProjectStatusResult = {
+        projectId: asProject(project.projectId), name: project.name, status: project.status, revision: project.revision ?? 1,
+        writable: permissionsOf(project).includes("knowledge:write"), compact,
+        registrations: registrations.map(entry => (compact ? summary(entry) : detail(entry))), registrationsTruncated: truncated,
       };
       return { status: 200, json };
     }
@@ -347,6 +425,145 @@ export function answerProjectRead(projects: FixtureProject[], accountId: string,
     default:
       return null;
   }
+}
+
+// Project mutations (D3-3b) -----------------------------------------------------------------------
+
+/** A released mutation refusal: before any effect unless another effect is named. */
+export const mutationRefusal = (category: string, status: number, reason: string, retry = "none", effect: string | null = "not_started") =>
+  publicError(category, status, reason, retry, effect);
+
+/** The mapping version every registration of `projects` has reached, unstamped ones counting as 0. */
+const highestMappingVersion = (projects: readonly FixtureProject[]) =>
+  Math.max(0, ...projects.flatMap(project => project.registrations.map(registration => registration.mappingVersion ?? 0)));
+
+const repositoryOf = (registration: FixtureRegistration) => registration.repositoryPath ?? `/fixture/${registration.registrationId}`;
+
+/** What the six mutations change: the projects, the mapping clock and the IDs of new rows. */
+interface MutationStore {
+  projects: FixtureProject[];
+  installationPermissions: readonly InstallationPermission[];
+  /** The next stamp is above this and above every stored mapping version. */
+  clock: number;
+  /** New project and registration IDs, in creation order. */
+  created: number;
+}
+
+/**
+ * The store's decision on one parsed mutation, as the controller makes it once the request was admitted:
+ * visibility, then the permission, then the declared preconditions, then the change. A success changes `store`.
+ */
+function decideMutation(store: MutationStore, operation: ProjectMutationId, parsed: unknown): { status: number; json: unknown } {
+  const forbidden = () => mutationRefusal("forbidden", 403, "permission_denied");
+  const conflict = (reason: string) => mutationRefusal("conflict", 409, reason);
+  const missing = () => mutationRefusal("not_found", 404, "resource_not_found");
+  const projectOf = (id: string) => store.projects.find(project => project.projectId === id);
+  const manages = (project: FixtureProject) => permissionsOf(project).includes("project:manage");
+  const locate = (registrationId: string) => {
+    for (const project of store.projects) {
+      const registration = project.registrations.find(entry => entry.registrationId === registrationId);
+      if (registration) return { project, registration };
+    }
+    return null;
+  };
+  const stamp = () => (store.clock = Math.max(store.clock, highestMappingVersion(store.projects)) + 1);
+  const all = () => store.projects.flatMap(project => project.registrations);
+  /** The repository and port checks of a new registration, then its port: the first free one from 3000 when none is given. */
+  const place = (fields: { repositoryPath: string; port?: number }): { port: number } | { status: number; json: unknown } => {
+    if (fields.repositoryPath.startsWith("/missing/")) return mutationRefusal("invalid_request", 400, "repository_unavailable");
+    if (all().some(registration => repositoryOf(registration) === fields.repositoryPath)) return conflict("repository_registered");
+    const used = new Set(all().map(registration => registration.port));
+    if (fields.port !== undefined) return used.has(fields.port) ? conflict("port_assigned") : { port: fields.port };
+    for (let port = 3000; port <= 3999; port++) if (!used.has(port)) return { port };
+    return conflict("no_available_port");
+  };
+  const newRegistration = (name: string, repositoryPath: string, port: number): FixtureRegistration =>
+    fixtureRegistration(`created-registration-${++store.created}`, {
+      name, port, mappingVersion: stamp(), repositoryPath, worktreePath: repositoryPath, selectedWorktreePath: repositoryPath,
+      discovered: { discovery: "complete", worktrees: [fixtureWorktree(repositoryPath)], worktreesTruncated: false },
+    });
+  const registrationResult = (registration: FixtureRegistration, projectId: string) => ({
+    registrationId: registration.registrationId, projectId, name: registration.name, port: registration.port, mappingVersion: registration.mappingVersion!,
+  });
+  /** A registration's settlement: a held claim, then a server that has not stopped. */
+  const unsettled = (registration: FixtureRegistration) =>
+    registration.claim !== "none" ? conflict("registration_claimed")
+      : registration.phase === "stopped" || registration.phase === "failed" ? null : conflict("registration_busy");
+
+  switch (operation) {
+    case "project.create": {
+      const input = parsed as ProjectMutationInput<"project.create">;
+      if (!store.installationPermissions.includes("projects:create")) return forbidden();
+      const placed = input.registration ? place(input.registration) : null;
+      if (placed && !("port" in placed)) return placed;
+      const projectId = `created-project-${++store.created}`;
+      const registration = input.registration && placed && "port" in placed ? newRegistration(input.name, input.registration.repositoryPath, placed.port) : null;
+      store.projects.push({ projectId, name: input.name, status: "active", revision: 1, registrations: registration ? [registration] : [], permissions: rolePermissions("maintainer") });
+      const json: ProjectMutationResults["project.create"] = {
+        project: { projectId, name: input.name, status: "active", revision: 1 },
+        registration: registration ? registrationResult(registration, projectId) : null,
+      };
+      return { status: 200, json };
+    }
+    case "project.archive": case "project.restore": {
+      const input = parsed as ProjectMutationInput<"project.archive">;
+      const project = projectOf(input.projectId);
+      if (!project) return missing();
+      if (!manages(project)) return forbidden();
+      const revision = project.revision ?? 1;
+      if (revision !== input.expectedRevision) return conflict("revision_conflict");
+      const archive = operation === "project.archive";
+      if (archive && project.status === "archived") return conflict("project_already_archived");
+      if (!archive && project.status === "active") return conflict("project_already_active");
+      project.status = archive ? "archived" : "active";
+      project.revision = revision + 1;
+      return { status: 200, json: { project: { projectId: project.projectId, name: project.name, status: project.status, revision: project.revision } } };
+    }
+    case "registration.attach": {
+      const input = parsed as ProjectMutationInput<"registration.attach">;
+      const project = projectOf(input.projectId);
+      if (!project) return missing();
+      if (!manages(project)) return forbidden();
+      if (project.status === "archived") return conflict("project_archived");
+      const placed = place(input);
+      if (!("port" in placed)) return placed;
+      const registration = newRegistration(input.name, input.repositoryPath, placed.port);
+      project.registrations.push(registration);
+      return { status: 200, json: { registration: registrationResult(registration, project.projectId) } };
+    }
+    case "registration.detach": {
+      const input = parsed as ProjectMutationInput<"registration.detach">;
+      const found = locate(input.registrationId);
+      if (!found) return missing();
+      if (!manages(found.project)) return forbidden();
+      if (found.registration.mappingVersion === null) return conflict("registration_unstamped");
+      if (found.registration.mappingVersion !== input.expectedMappingVersion) return conflict("mapping_version_conflict");
+      const refused = unsettled(found.registration);
+      if (refused) return refused;
+      // Only the machine registration goes: the project, its roles and Knowledge remain.
+      found.project.registrations = found.project.registrations.filter(entry => entry !== found.registration);
+      return { status: 200, json: { registrationId: input.registrationId, projectId: found.project.projectId, detached: true } };
+    }
+    case "registration.move": {
+      const input = parsed as ProjectMutationInput<"registration.move">;
+      const found = locate(input.registrationId);
+      const destination = projectOf(input.destinationProjectId);
+      if (!found || !destination) return missing();
+      // `project:manage` on both the source and the destination.
+      if (!manages(found.project) || !manages(destination)) return forbidden();
+      if (found.registration.mappingVersion === null) return conflict("registration_unstamped");
+      if (found.registration.mappingVersion !== input.expectedMappingVersion) return conflict("mapping_version_conflict");
+      if (found.project === destination) return mutationRefusal("invalid_request", 400, "same_project");
+      if (destination.status === "archived") return conflict("project_archived");
+      const refused = unsettled(found.registration);
+      if (refused) return refused;
+      found.project.registrations = found.project.registrations.filter(entry => entry !== found.registration);
+      const moved: FixtureRegistration = { ...found.registration, mappingVersion: stamp() };
+      destination.registrations.push(moved);
+      return { status: 200, json: { registration: registrationResult(moved, destination.projectId) } };
+    }
+  }
+  return mutationRefusal("not_found", 404, "operation_not_found", "none", null);
 }
 
 /** The capacity limits a fixture policy reports unless a test names others; within the controller's supported ceilings. */
@@ -467,6 +684,10 @@ export async function mountAccount(page: Page, options: AccountFixtureOptions = 
     projectReadOverride: null,
     freshLogin: options.freshLogin ?? STALE_LOGIN,
     knowledgeCalls: [],
+    installationPermissions: [...(options.installationPermissions ?? [])],
+    mutationCalls: [],
+    mutationOverride: null,
+    committedMutations: new Map(),
     async releaseHeld(path, answer) {
       const matching = held.filter(entry => path === undefined || entry.path === path);
       for (const entry of matching) held.splice(held.indexOf(entry), 1);
@@ -484,6 +705,9 @@ export async function mountAccount(page: Page, options: AccountFixtureOptions = 
   if (options.preAuthenticated) fixture.establish();
   if (options.session) fixture.session = options.session;
   let totpPending = false;
+  const mutationStore: Omit<MutationStore, "projects" | "installationPermissions"> = { clock: 0, created: 0 };
+  /** Committed mutations by key: the operation, the body as sent and the retained answer, a snapshot. */
+  const retainedMutations = new Map<string, { operation: ProjectMutationId; body: string; answer: { status: number; json: unknown } }>();
   const cookieCredential = (): CoordinationCredential => {
     const session = fixture.session;
     if (!session) return { refusal: publicError("unauthenticated", 401, "invalid_credential", "reauthenticate", null) };
@@ -511,6 +735,11 @@ export async function mountAccount(page: Page, options: AccountFixtureOptions = 
         authorization: headers.authorization ?? null, productToken: headers["x-worktree-control-token"] ?? null, coordination: headers["coordination-session"] ?? null,
       } : null;
       if (knowledgeCall) fixture.knowledgeCalls.push(knowledgeCall);
+      const mutationCall: ProjectMutationCall | null = operation !== null && isProjectMutation(operation) ? {
+        operation, body: isPlainObject(body) ? body : {}, idempotencyKey: headers["idempotency-key"] ?? null,
+        authorization: headers.authorization ?? null, productToken: headers["x-worktree-control-token"] ?? null, coordination: headers["coordination-session"] ?? null,
+      } : null;
+      if (mutationCall) fixture.mutationCalls.push(mutationCall);
       if (fixture.holds.has(url.pathname)) { held.push({ path: url.pathname, route }); return; }
       const fail = (status: number, code: string) => route.fulfill({ status, json: { code, error: `Fixture ${code}` } });
       const requireSession = () => {
@@ -585,14 +814,10 @@ export async function mountAccount(page: Page, options: AccountFixtureOptions = 
           if (!options.passkey) return fail(401, "authentication_failed");
           fixture.session = null;
           return route.fulfill({ json: { outcome: "enrolled", authorizing: false } });
-        case "/api/knowledge": {
-          // No account view uses the legacy route: content and attachments run on the operations surface, and the
-          // three project writes it keeps until D3-3 have no account control.
-          fixture.errors.push(`Legacy Knowledge route used for ${String(body?.operation)}`);
-          if (requireSession()) return;
-          // The route serves only the deferred operations; a retired content operation is refused before dispatch.
-          return isLegacyKnowledgeOperation(body?.operation) ? fail(403, "forbidden") : fail(400, "invalid_request");
-        }
+        case "/api/knowledge":
+          // Retired in D3-3b with no alias: the listener refuses the path before any authentication or dispatch.
+          fixture.errors.push(`Retired Knowledge route used for ${String(body?.operation)}`);
+          return route.fulfill({ status: 404, json: { code: "not_found" } });
         default: {
           if (operation !== null && isCoordinationOperation(operation)) {
             // The cookie alone authenticates a lifecycle call, exactly as for a project read.
@@ -644,8 +869,54 @@ export async function mountAccount(page: Page, options: AccountFixtureOptions = 
               const refused = fixture.coordination.admit(request, operation, cookieCredential());
               if (refused) return reply(refused);
               const answer = fixture.projectReadOverride?.(projectCall)
-                ?? answerProjectRead(fixture.projects, fixture.session!.principal.id, operation, projectCall.body, fixture.freshLogin);
+                ?? answerProjectRead(fixture.projects, fixture.session!.principal.id, operation, projectCall.body, fixture.freshLogin, fixture.installationPermissions);
               return reply(answer ?? publicError("not_found", 404, "operation_not_found", "none", null));
+            }
+            if (mutationCall) {
+              const reply = (answer: { status: number; json: unknown }) => route.fulfill({ status: answer.status, json: answer.json, headers: { "Cache-Control": "no-store" } });
+              const { operation: name } = mutationCall;
+              // The cookie alone authenticates a mutation, exactly as a project read.
+              if (mutationCall.authorization !== null || mutationCall.productToken !== null) {
+                fixture.errors.push(`Project mutation ${name} carried a credential header`);
+                return reply(mutationRefusal("unauthenticated", 401, "invalid_credential", "reauthenticate"));
+              }
+              const key = mutationCall.idempotencyKey;
+              if (request.method() !== "POST" || !isPlainObject(body) || Object.prototype.hasOwnProperty.call(body, "idempotencyKey") || key === null || !IDEMPOTENCY_KEY.test(key)) {
+                fixture.errors.push(`Project mutation ${name} request outside the contract`);
+                return reply(mutationRefusal("invalid_request", 400, key === null ? "idempotency_key_required" : "invalid_idempotency_key"));
+              }
+              const parsed = (() => { try { return parseProjectMutation(name, body); } catch { return null; } })();
+              if (parsed === null) {
+                fixture.errors.push(`Project mutation ${name} input refused by the contract ${JSON.stringify(body).slice(0, 512)}`);
+                return reply(mutationRefusal("invalid_request", 400, "invalid_input"));
+              }
+              const refused = fixture.coordination.admit(request, operation, cookieCredential());
+              // A refused presentation of a write is decided before any effect.
+              if (refused) return reply({ status: refused.status, json: { error: { ...(refused.json as { error: object }).error, effect: "not_started" } } });
+              const fingerprint = JSON.stringify(body);
+              const earlier = retainedMutations.get(key);
+              // The runner replays a completed request with the same key and input, and refuses another input.
+              if (earlier) return reply(earlier.operation === name && earlier.body === fingerprint ? earlier.answer : mutationRefusal("conflict", 409, "idempotency_conflict"));
+              const decide = () => {
+                const store: MutationStore = { ...mutationStore, projects: fixture.projects, installationPermissions: fixture.installationPermissions };
+                const answer = decideMutation(store, name, parsed);
+                Object.assign(mutationStore, { clock: store.clock, created: store.created });
+                if (answer.status === 200) {
+                  // A retained answer is a snapshot: later changes of the store never reach a replay.
+                  retainedMutations.set(key, { operation: name, body: fingerprint, answer: structuredClone(answer) });
+                  fixture.committedMutations.set(key, name);
+                }
+                return answer;
+              };
+              // An override may wait (a test's gate) before it decides; the page sees a pending request meanwhile.
+              const outcome = (await fixture.mutationOverride?.(mutationCall)) ?? null;
+              if (outcome === null) return reply(decide());
+              if (outcome === "abort") return route.abort("connectionreset");
+              if ("commit" in outcome) {
+                decide();
+                return outcome.deliver === "abort" ? route.abort("connectionreset") : reply(outcome.deliver);
+              }
+              return reply(outcome);
             }
             if (!fixture.session) {
               fixture.accountOperations.calls.push({ operation, body: body ?? {}, key: headers["idempotency-key"] ?? null, authorization: headers.authorization ?? null,

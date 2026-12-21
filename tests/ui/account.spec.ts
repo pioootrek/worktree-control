@@ -222,8 +222,9 @@ test("sign-out ends the session and leaves no stale project data", async ({ page
 // operations surface with the session cookie and the tab's coordination
 // binding alone. Identity is `session.describe`, discovery and the header are
 // `project.list` and `project.status`, and content and attachments are
-// `/api/operations/knowledge.<name>`; the legacy `/api/knowledge` route is
-// never used (the fixture records any use as an error). There is no separate
+// `/api/operations/knowledge.<name>`; the legacy `/api/knowledge` route,
+// retired in D3-3b, is never used (the fixture answers it 404 and records any
+// use as an error). There is no separate
 // Knowledge sign-in. The attachment views themselves are covered in
 // `account-attachments.spec.ts`; here a record has no attachments.
 // ---------------------------------------------------------------------------
@@ -2279,13 +2280,17 @@ test("Projects: read-only session reads with real DTOs, no bearer and no runtime
   await expect(web.getByRole("heading", { name: "web", exact: true, level: 3 })).toBeVisible();
   for (const text of [en("phase.stopped"), "3000", "/fixture/web", en("accountProjects.claim.none")]) await expect(web).toContainText(text);
   await expect(page.getByText(en("accountProjects.readOnly"))).toBeVisible();
-  // No action is offered, whatever the account's roles: nothing to claim, control, test or configure.
+  // Only the project management dialog's controls are offered (its own spec covers them, and no request is made for
+  // it before it opens): nothing to claim, control, test or configure, whatever the account's roles.
+  await expect(page.getByRole("button", { name: en("project.manage"), exact: true })).toBeVisible();
+  await expect(web.getByRole("button", { name: en("project.detach"), exact: true })).toBeVisible();
   for (const name of ["Claim", "Renew", "Release", "Start", "Restart", "Stop", "Run", "Select profile", "Save"]) {
     await expect(page.getByRole("button", { name, exact: true })).toHaveCount(0);
   }
   expect(projectCalls(fixture, "project.list").map(call => call.body)).toEqual([{ limit: 100 }]);
   await expect.poll(() => readCount(fixture, "project.status")).toBeGreaterThanOrEqual(1);
   expect(projectCalls(fixture, "project.status")[0]!.body).toEqual({ projectId: FIXTURE_PROJECT_ID, compact: false });
+  expect(fixture.mutationCalls).toEqual([]);
   // Discovery runs Git: never automatically.
   expect(readCount(fixture, "project.worktrees")).toBe(0);
   await expect(worktreeList(page, "web")).toHaveCount(0);
@@ -2326,7 +2331,7 @@ test("Projects: read-only session reads with real DTOs, no bearer and no runtime
   expect(fixture.errors).toEqual([]);
 });
 
-test("Projects: every page of a long list, archived projects, none and many registrations, held claims and truncation notices", async ({ page }) => {
+test("Projects: every page of a long list, archived projects, none and many registrations, held claims, every status page and the discovery notice", async ({ page }) => {
   const id = (index: number) => `p-${String(index).padStart(3, "0")}`;
   const projects: FixtureProject[] = Array.from({ length: 101 }, (_, index) => ({ projectId: id(index), name: `Project ${id(index)}`, status: "active", registrations: [] }));
   projects[0] = {
@@ -2366,14 +2371,22 @@ test("Projects: every page of a long list, archived projects, none and many regi
   await expect(page.getByText(en("accountProjects.noRegistrations"))).toBeVisible();
   await expect(projectHeading(page, "Alpha multi")).toHaveCount(0);
 
-  // More registrations than one read releases: the first 16 and a notice, in status and in discovery.
+  // More registrations than one page releases: the status reads every page, after the last ID of the one before, and
+  // shows all 17 without a notice; discovery still covers the first 16 and says so.
   await select.selectOption(id(2));
   await expect(projectHeading(page, "Wide project")).toBeVisible();
-  await expect(page.locator("[data-project-registration]")).toHaveCount(16);
-  await expect(page.getByText(en("accountProjects.registrationsTruncated", { count: 16 }))).toBeVisible();
+  await expect(page.locator("[data-project-registration]")).toHaveCount(17);
+  await expect(registrationItem(page, "wide-16")).toContainText("4016");
+  await expect(page.getByText(en("accountProjects.registrationsTruncated", { count: 16 }))).toHaveCount(0);
+  const wideStatus = projectCalls(fixture, "project.status").filter(call => call.body.projectId === id(2)).map(call => call.body);
+  expect(wideStatus.slice(0, 2)).toEqual([{ projectId: id(2), compact: false }, { projectId: id(2), compact: false, afterRegistrationId: "wide-15" }]);
   await loadWorktreesButton(page).click();
   await expect(worktreeList(page, "wide-15")).toBeVisible();
   await expect(page.getByText(en("accountProjects.worktreeRegistrationsTruncated", { count: 16 }))).toBeVisible();
+  // The 17th registration is shown, but discovery released nothing for it; it never claims to have no worktrees.
+  await expect(worktreeList(page, "wide-16")).toHaveCount(0);
+  await expect(registrationItem(page, "wide-16")).not.toContainText(en("accountProjects.noWorktrees"));
+  await expect(page.locator("[data-worktrees-failure]")).toHaveCount(0);
   expect(projectCalls(fixture, "project.status").map(call => call.body)).toEqual(expect.arrayContaining([id(0), id(1), id(2)].map(projectId => ({ projectId, compact: false }))));
   expect(fixture.errors).toEqual([]);
 });
