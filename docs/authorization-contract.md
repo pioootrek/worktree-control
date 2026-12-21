@@ -1871,7 +1871,7 @@ as the resolver's listing does, and so are the registrations of such a project.
 
 **Field allowlists (D5 for these operations).** Every holder of `project:read`
 receives the project's `projectId`, `name` and `status`. Each registration has
-`registrationId`, `name`, `port`, `phase` and `worktreePath` (running, otherwise
+`registrationId`, `mappingVersion`, `name`, `port`, `phase` and `worktreePath` (running, otherwise
 selected, otherwise null), plus `claim`. `project.status` adds `revision`,
 `writable` (`knowledge:write` on the project) and `compact`. Its detailed
 registrations add `selectedWorktreePath`, `startedAt` and `managedServer`. Gated
@@ -1884,7 +1884,19 @@ fields are absent, never null, when not released:
   reason, owner string, times, lease token hash, credential and idempotency key
   are never read into the operation (the catalog query does not select them).
 
-`compact: true` returns the summary registration entries. `project.worktrees`
+The mapping version is a positive safe integer. An older registration
+without a recorded version returns `null`. Clients cannot move or detach
+it using a guessed version or the project's revision.
+
+`compact: true` returns the summary registration entries. In either form,
+`project.status` accepts an optional `afterRegistrationId`. It returns
+the first 16 registrations whose IDs sort strictly after that ID in the
+requested project. The boundary need not exist. When
+`registrationsTruncated` is true, use the last ID returned as the next
+boundary. Each page is a new authorized read. A concurrent change can
+affect later pages. The boundary conveys no authority over a registration.
+
+`project.worktrees`
 releases per registration `discovery` and the worktree allowlist `path`,
 `branch`, `head`, `shortHead`, `detached`, `locked`, `prunable` and `dirty`.
 `discovery` is `complete` when every released tree has its status, `partial`
@@ -2017,11 +2029,11 @@ its cursors and checks the order and uniqueness of projects and registrations.
 If a page exceeds the HTTP response limit, the client can request a smaller
 page at the same cursor. A targeted read must return the requested project ID.
 
-### Project and registration writes (D3-3a)
+### Project and registration writes (D3-3)
 
-The six definitions in this step are exercised through the runner before
-registration on the public listeners. D3-3b switches the clients and removes
-the corresponding legacy handlers. The worker listener is excluded. Each
+The API and private socket accept `POST /api/operations/<operation>`.
+On `/mcp/operations` replace the dot in the operation ID with an underscore.
+The worker listener is excluded. Each
 operation accepts a key in transport metadata and retains only its result,
 the runner's resource evidence and the usual key metadata. The
 [input contract](../src/shared/contracts/project-mutations.ts) rejects a key
@@ -2042,6 +2054,28 @@ paths, commands, environment settings or other registrations. The project
 revision tracks edits to the project. The mapping version identifies the
 registration's current association with a project. Neither value can stand
 in for the other.
+
+**Operator CLI.** The plural `projects` command prints a JSON result.
+Use `projects list` to discover IDs and `projects status PROJECT_ID` for
+the project revision and current registration mappings. To continue a
+status page, pass `--after-registration-id ID` with or without `--compact`.
+
+| Command | Effect |
+| --- | --- |
+| `projects create --name NAME [--repository PATH]` | Create a project. With a repository, create its first registration in the same transaction. |
+| `projects attach PROJECT_ID --name NAME --repository PATH` | Register another repository on this machine. |
+| `projects archive PROJECT_ID --expected-revision N` | Archive the project, keeping its registrations. |
+| `projects restore PROJECT_ID --expected-revision N` | Restore the project. |
+| `projects move REGISTRATION_ID --destination-project PROJECT_ID --expected-mapping-version N` | Change the registration's parent. |
+| `projects detach REGISTRATION_ID --expected-mapping-version N` | Remove the registration from this machine. |
+
+With a repository, `create` and `attach` also accept `--port N`, `--preset PRESET`
+and, for `godot-web`, `--godot-web-config FILE`. All six writes accept
+`--idempotency-key KEY` while the controller owns the lock. The CLI
+submits once through the private socket. A lost answer does not trigger
+offline execution. With the exclusive lock, the offline CLI refuses a
+key before writing. Inspect the result of an uncertain unkeyed write
+before repeating it.
 
 **Preparation and delivery.** A fresh attempt starts preparation only
 after the runner has authorized it and, for a keyed request, reserved its
@@ -2098,7 +2132,10 @@ waiting. A live or still owned process, pending start, scan or maintenance
 operation prevents the change. The caller must stop the server separately.
 This keeps a failed change of parent from interrupting a running server.
 The writer checks for active claims and pending tests inside admission and
-again in the transaction. An active legacy runtime grant or worker binding
+again in the transaction. The controller also checks that test and Godot
+Web jobs have finished their cleanup. A terminal test row can still have
+an outstanding write. Detaching at that point could delete the row before
+the write completes. An active legacy runtime grant or worker binding
 must be retired before moving its registration. An old runtime link cannot
 assign the new parent. The audit records the change and the upgrade journal
 keeps its original entries.
