@@ -1,6 +1,6 @@
 import { expect, test, type Page } from "@playwright/test";
 import { dashboardFixture, FIXTURE_INSTALLATION_TOKEN } from "./dashboard-fixture";
-import { createKnowledgeOperations, KNOWLEDGE_OPERATION_NAMES, knowledgeRefusal, knowledgeRegistryProject, mountKnowledgeDashboard } from "./knowledge-operations-fixture";
+import { attachmentTransportProblems, createKnowledgeOperations, KNOWLEDGE_OPERATION_NAMES, knowledgeRefusal, knowledgeRegistryProject, mountKnowledgeDashboard } from "./knowledge-operations-fixture";
 import { selectLanguage } from "./shell-actions";
 
 const projectId = "navigation-project";
@@ -162,12 +162,16 @@ test("readable relation rows navigate to thread, memory, and an exact reply in E
   await expect(relations.getByText("Related record unavailable")).toBeVisible();
   await relations.getByRole("link", {name:/Decision on navigation/}).click();
   await expect(page.getByRole("heading", {name:memory.title})).toBeVisible();
+  // The memory's documents are listed on the operations surface (D3-2c), as its content is read.
+  await expect.poll(()=>fixture.calls.some(call=>call.name==="attachments" && call.input.projectId===projectId && call.input.recordKind==="memory" && call.input.recordId===memoryId)).toBe(true);
   await page.getByRole("tab", {name:"Discussions",exact:true}).click();
   await page.getByRole("link", {name:thread.title,exact:true}).click();
   await page.getByRole("region", {name:"Record reader"}).getByRole("region", {name:"Relations"}).getByRole("link", {name:/Reply in: Pilot topic/}).click();
   await expect(page.locator('[data-reply-id="reply-30"]')).toBeFocused();
   await selectLanguage(page);
   await expect(page.getByText("Wybrana odpowiedź")).toBeVisible();
+  expect(attachmentTransportProblems(fixture.knowledge, fixture.coordination, `Bearer ${FIXTURE_INSTALLATION_TOKEN}`)).toEqual([]);
+  expect(fixture.knowledge.legacy).toEqual([]);
   expect(fixture.errors).toEqual([]);
 });
 
