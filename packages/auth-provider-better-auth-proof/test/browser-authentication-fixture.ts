@@ -11,6 +11,7 @@ import type { ProofFaultInjection } from "../src/index";
 import { ORIGIN, HUMAN_EMAIL, HUMAN_PASSWORD, type SESSION_POLICY } from "./fixture";
 import { closeStrictProof, strictProof } from "./strict-fixture";
 import { seedHumanKnowledge, seedKnowledgeProject } from "./account-seeds";
+import { projectStatusWrite } from "./legacy-knowledge-probes";
 
 let peerSequence = 1;
 /** Explicit local test inputs, with no fixture value acting as product policy. */
@@ -94,6 +95,14 @@ export class BrowserClient {
   session() { return this.call("/api/auth/get-session", { method: "GET" }); }
   async authenticated() { expect(await this.login()).toMatchObject({ status: 200, body: { authenticated: true } }); return this; }
 }
-export const write = (f: BrowserFixture, key = "browser-write") => ({ operation: "create_task", input: {
-  projectId: f.project.id, title: "Browser", description: "One grant-limited effect", idempotencyKey: key,
-} });
+/**
+ * One grant-limited legacy write over the cookie route: a project status write
+ * (legacy-knowledge-probes.ts) at `expectedRevision`, archive at odd revisions
+ * and restore at even ones. The content operations left this route in D3-2b.
+ */
+export const write = (f: BrowserFixture, key = "browser-write", expectedRevision = 1) => projectStatusWrite(f.project.id, key, expectedRevision);
+/** The browser project's stored status and revision. */
+export const projectState = (f: BrowserFixture) => f.run(() => {
+  const project = f.store.getKnowledgeProject(f.project.id)!;
+  return { status: project.status, revision: project.revision };
+});

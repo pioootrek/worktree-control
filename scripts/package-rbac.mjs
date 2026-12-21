@@ -15,6 +15,7 @@ import { isDeepStrictEqual, promisify } from "node:util";
 import { installProductionPrefix, installedSqlite, productionInstallEnvironment } from "./package-install.mjs";
 import { PUBLIC_BASELINE, verifyPublicBaseline } from "./package-artifact.mjs";
 import { assertReleasePair, PROVIDER_RELEASE_FILES, shrinkwrapClosure } from "./provider-release.mjs";
+import { createKnowledgeAcceptance, KNOWLEDGE_CONTENT_TOOLS, KNOWLEDGE_FULL_AUTHORITY_TOOLS, KNOWLEDGE_MODULE_URL, withKnowledgeContentTools } from "./package-rbac-knowledge.mjs";
 const exec = promisify(execFile);
 const repository = resolve(import.meta.dirname, "..");
 // Baselines: `public-0.1.1` (default) fetches the exact registry release and checks
@@ -89,24 +90,34 @@ let directoryArgs = ["--data-dir", data, "--state-dir", state];
 const env = { PATH: process.env.PATH, LANG: "C.UTF-8", NODE_ENV: "production" };
 const bounded = (file, args, options = {}) => exec(file, args, { cwd: root, env, timeout: 120_000, maxBuffer: 2 * 1024 * 1024, ...options });
 /**
- * Where a failure happened, without its message: at most four line numbers of this script, innermost first, read
- * from the error's stack frames that name this script's own URL. Only the integers leave this function: never the
+ * Where a failure happened, without its message: at most four line numbers of one module, innermost first, read
+ * from the error's stack frames that name exactly that module's URL. Only the integers leave this function: never the
  * message, a frame's text, a path, an argument or a value.
  */
-const SCRIPT_URL_PATTERN = import.meta.url.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-const SCRIPT_FRAME = new RegExp(`${SCRIPT_URL_PATTERN}:(\\d{1,6}):\\d{1,6}\\)?$`);
-function scriptLines(error) {
+const moduleFrame = url => {
+  const pattern = url.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`${pattern}:(\\d{1,6}):\\d{1,6}\\)?$`);
+};
+const SCRIPT_FRAME = moduleFrame(import.meta.url);
+/** The Knowledge checks module's URL as that module reports it: only a local file URL of that name is accepted. */
+assert.match(KNOWLEDGE_MODULE_URL, /^file:\/\/\/[^\s?#]*\/package-rbac-knowledge\.mjs$/, "The Knowledge checks module is a local file.");
+const KNOWLEDGE_FRAME = moduleFrame(KNOWLEDGE_MODULE_URL);
+function frameLines(error, pattern) {
   let stack = "";
   try { if (typeof error?.stack === "string") stack = error.stack; } catch { /* no location */ }
   const lines = [];
   for (const frame of stack.split("\n")) {
     if (lines.length === 4) break;
     if (!/^\s+at /.test(frame)) continue;
-    const match = SCRIPT_FRAME.exec(frame.trimEnd()), line = match ? Number(match[1]) : 0;
+    const match = pattern.exec(frame.trimEnd()), line = match ? Number(match[1]) : 0;
     if (Number.isSafeInteger(line) && line > 0 && lines.at(-1) !== line) lines.push(line);
   }
   return lines;
 }
+/** This script's lines of a failure. */
+const scriptLines = error => frameLines(error, SCRIPT_FRAME);
+/** The lines of package-rbac-knowledge.mjs of a failure inside its checks: reported under the fixed name `knowledge`. */
+const knowledgeLines = error => frameLines(error, KNOWLEDGE_FRAME);
 /** The stage markers a step may report (see {@link mark}): fixed names, never data. */
 const STAGES = new Set(["token-preconditions", "token-refusals-recipient", "token-refusals-revoke", "token-refusals-input", "token-refusals-agent-and-worker",
   "token-refusals-wrote-nothing", "token-issue-replaces-connected", "token-issue-replay-and-conflict", "token-repair-by-operator", "token-repair-replays",
@@ -115,10 +126,11 @@ const STAGES = new Set(["token-preconditions", "token-refusals-recipient", "toke
 /** The last stage the running step reached; each step starts without one. */
 let stage = null;
 const mark = name => { assert(STAGES.has(name), "Unknown stage marker."); stage = name; };
-const located = (lines, reached) => ` (script lines ${lines.length ? lines.join(" < ") : "unknown"}; stage ${reached ?? "none"})`;
+const located = (lines, knowledge, reached) => ` (script lines ${lines.length ? lines.join(" < ") : "unknown"}`
+  + `${knowledge.length ? `; knowledge lines ${knowledge.join(" < ")}` : ""}; stage ${reached ?? "none"})`;
 // Each step records its duration: the hosted runner is about twice as slow as a workstation and
 // the job has a 25-minute limit, so the report shows where the time goes. A failed step also records
-// where it failed (script line numbers and its last stage marker), never the error's text.
+// where it failed (script line numbers, those of the Knowledge checks module and its last stage marker), never the error's text.
 const step = async (name, action) => {
   process.stderr.write(`rbac acceptance: ${name}\n`);
   const started = performance.now(), outer = stage; stage = null;
@@ -126,9 +138,9 @@ const step = async (name, action) => {
     const value = await action(), ms = Math.round(performance.now() - started); stage = outer;
     steps.push({ name, ok: true, ms }); process.stderr.write(`rbac acceptance: ${name} done in ${ms} ms\n`); return value;
   } catch (error) {
-    const safe = acceptanceError(error), at = scriptLines(error), reached = stage; stage = outer;
-    steps.push({ name, ok: false, ms: Math.round(performance.now() - started), error: safe, at, stage: reached });
-    process.stderr.write(`rbac acceptance: ${name} failed: ${safe}${located(at, reached)}\n`);
+    const safe = acceptanceError(error), at = scriptLines(error), knowledge = knowledgeLines(error), reached = stage; stage = outer;
+    steps.push({ name, ok: false, ms: Math.round(performance.now() - started), error: safe, at, ...(knowledge.length ? { knowledgeAt: knowledge } : {}), stage: reached });
+    process.stderr.write(`rbac acceptance: ${name} failed: ${safe}${located(at, knowledge, reached)}\n`);
     throw error;
   }
 };
@@ -192,11 +204,20 @@ async function credentialRejected(url, token, message = "A revoked or pre-upgrad
   if (url === mcpURL) assert.deepEqual(body.error, { code: -32000, message: "A valid MCP bearer token is required." });
   else assert.equal(typeof body.error, "string", "The refusal is the controller's own JSON error body.");
 }
-/** The knowledge endpoint's refusal of an agent credential that no longer authenticates. */
+/**
+ * The legacy knowledge endpoint's refusal of an agent credential that no longer authenticates. It asks for
+ * attachment_policy, an operation the endpoint still serves (D3-2b), so the 401 is the credential's and not the
+ * retirement of the content operations, which the endpoint refuses only after authentication.
+ */
 async function knowledgeCredentialRejected(token, projectId) {
-  const rejected = await cookieJar().call("/api/knowledge", { operation: "tasks", input: { projectId } }, { Authorization: `Bearer ${token}` });
+  const rejected = await cookieJar().call("/api/knowledge", { operation: "attachment_policy", input: { projectId } }, { Authorization: `Bearer ${token}` });
   assert.equal(rejected.status, 401); assert.equal(rejected.body.code, "invalid_credential");
 }
+/** One request to the legacy `/api/knowledge` envelope with `secret` as bearer (none in open mode): status and body only. */
+const legacyKnowledgeCall = secret => async (operation, input) => {
+  const { status, body } = await cookieJar().call("/api/knowledge", { operation, input }, secret ? { Authorization: `Bearer ${secret}` } : {});
+  return { status, body };
+};
 async function freePort() { return new Promise((accept, reject) => { const server = createServer(); server.once("error", reject); server.listen(0, "127.0.0.1", () => { const port = server.address().port; server.close(error => error ? reject(error) : accept(port)); }); }); }
 async function wait(read, milliseconds = 20_000) {
   const end = Date.now() + milliseconds;
@@ -530,6 +551,9 @@ async function operationSocket(mode, secret) {
     assert.deepEqual(await json(currentCli, cliThread), cliWritten, "The connected CLI replays its keyed write.");
     assert.deepEqual(await socketOperation("knowledge.create_thread", cliInput, { "Idempotency-Key": cliKey }), { status: 200, body: cliWritten }, "The socket replays the CLI's keyed write.");
     assertThreadAuthor(`cli-socket/${mode} replayed by the CLI and the socket`, cliWritten.thread, OPERATOR, "local_socket");
+    // D3-2b: the generic Knowledge content command on the same socket, with this mode's network credential in its
+    // environment, which it never reads: the operator's by local_socket.
+    await knowledgeChecks.socket(`cli-socket/${mode}`, mode, thread.projectId, secret ? { WORKTREE_CONTROL_TOKEN: secret, WORKTREE_CONTROL_KNOWLEDGE_TOKEN: secret } : {});
     await repositoryReads(`cli-socket/${mode}`, cliRead, true);
     await accountsOverSocket(mode);
     await rolesOverSocket(mode);
@@ -782,6 +806,8 @@ async function operationOffline(mode) {
     assert.deepEqual(historyWatermark(), watermark, "The keyed offline refusal wrote no history.");
     assert.deepEqual(idempotencyRecords(offlineKey), [], "The keyed offline refusal retained no idempotency record.");
     operatorProvenance.offlineKeyedRefusals.push({ mode, refusal: "idempotency_unavailable", threads: 1, historyUnchanged: true, records: 0 });
+    // D3-2b: the generic Knowledge content command under the same lock, including the operator's local approval.
+    await knowledgeChecks.offline(`cli-offline/${mode}`, mode, firstProjectId());
     await accountsOffline(mode);
     await rolesOffline(mode);
     for (const closedStderr of [false, true]) await step(`session-describe-offline-${mode}-closed-stdout${closedStderr ? "-and-stderr" : ""}`,
@@ -1152,6 +1178,8 @@ async function operationProjectReads(mode, secret) {
       assert.equal(observe(db => db.prepare("SELECT count(*) AS n FROM knowledge_threads WHERE title=?").get(`Installed API ${mode} thread`).n), 1);
       assertThreadAuthor(`api-bearer/${mode} replayed`, apiWritten.body.thread, "installation", installationMethod(mode));
     }
+    // D3-2b: the Knowledge content operations on the API and /mcp/operations for this mode's network caller.
+    await knowledgeChecks.network(`api-bearer/${mode}`, mode, secret, projectId);
     await repositoryReads(`api-bearer/${mode}`, bearerRead(secret), mode !== "better-auth");
   });
 }
@@ -1607,6 +1635,17 @@ const historyWatermark = () => observe(db => ({ rows: db.prepare("SELECT count(*
 /** The network installation's method: the installation token in token mode, none in open mode. */
 const installationMethod = mode => mode === "token" ? "installation_token" : "none";
 /**
+ * D3-2b: the Knowledge content checks (package-rbac-knowledge.mjs) on this fixture's own controller, socket, CLI
+ * and database. Every primitive is passed as a function, read when a check runs.
+ */
+const knowledgeChecks = createKnowledgeAcceptance({
+  endpoint: () => endpoint, mcpURL: () => mcpURL,
+  socket: (operation, body, headers) => socketOperation(operation, body, headers),
+  cli: { command: (args, extra) => command(currentCli, args, extra), json: (args, extra) => json(currentCli, args, extra), refusal: (args, extra) => refusal(currentCli, args, extra) },
+  observe: read => observe(read), idempotencyRecords: key => idempotencyRecords(key), credentialUsage: id => credentialUsage(id),
+  operationRefusal, mutationRefusal, operator: OPERATOR, installationMethod,
+});
+/**
  * D3-1a account administration on the installed package (dispositions 3.11 and 4.8, rows 11.x). The four account
  * operations require installation `accounts:manage`, never admit an agent and, outside better-auth mode (OPEN-19),
  * answer every valid request with unavailable/accounts_not_enabled after the input and key refusals. MCP lists the
@@ -1618,15 +1657,28 @@ const ACCOUNT_OPERATIONS = ["account.list", "account.get", "account.create", "ac
  * authority only (`M†`) like every account tool.
  */
 const ACCOUNT_TOOLS = ["account_create", "account_disable", "account_enroll", "account_get", "account_list", "account_recover", "account_token_issue", "account_token_revoke"];
-const OPERATION_TOOLS = ["knowledge_create_thread", "project_list", "project_status", "project_worktrees", "session_describe"];
+/** The tools every caller lists that are not Knowledge content tools: the thread write and the project and session reads. */
+const LOCAL_OPERATION_TOOLS = ["knowledge_create_thread", "project_list", "project_status", "project_worktrees", "session_describe"];
+/**
+ * The catalogue of a caller without full authority (a better-auth agent): the five local tools and, from D3-2b, the
+ * Knowledge content tools except the one `M†` tool, knowledge_approve_memory (30 tools, operation-ID order).
+ */
+const OPERATION_TOOLS = withKnowledgeContentTools(LOCAL_OPERATION_TOOLS, false);
 /** D3-1b: the five role tools, like the account tools listed to full authority only (`M†`). */
 const ROLE_TOOLS = ["admin_role_grant", "admin_role_revoke", "role_grant", "role_list", "role_revoke"];
-/** The full-authority catalogue: every operations tool in operation-ID order (18 tools). */
-const FULL_TOOLS = ["account_create", "account_disable", "account_enroll", "account_get", "account_list", "account_recover", "account_token_issue", "account_token_revoke",
+/** The full-authority catalogue before D3-2b: the account, role and local tools in operation-ID order (18 tools). */
+const LOCAL_FULL_TOOLS = ["account_create", "account_disable", "account_enroll", "account_get", "account_list", "account_recover", "account_token_issue", "account_token_revoke",
   "admin_role_grant", "admin_role_revoke", "knowledge_create_thread", "project_list", "project_status", "project_worktrees", "role_grant", "role_list", "role_revoke", "session_describe"];
-assert.deepEqual([...ACCOUNT_TOOLS, ...ROLE_TOOLS, ...OPERATION_TOOLS].sort(), FULL_TOOLS);
-assert.equal(FULL_TOOLS.length, 18); assert.equal(OPERATION_TOOLS.length, 5);
-/** The operations catalogue of one MCP caller in `mode`: 18 tools for the installation, 5 for a better-auth agent. */
+assert.deepEqual([...ACCOUNT_TOOLS, ...ROLE_TOOLS, ...LOCAL_OPERATION_TOOLS].sort(), LOCAL_FULL_TOOLS);
+/** The full-authority catalogue: every operations tool in operation-ID order, the 26 Knowledge content tools included (44 tools). */
+const FULL_TOOLS = withKnowledgeContentTools(LOCAL_FULL_TOOLS, true);
+assert.equal(LOCAL_FULL_TOOLS.length, 18); assert.equal(LOCAL_OPERATION_TOOLS.length, 5); assert.equal(KNOWLEDGE_CONTENT_TOOLS.length, 26);
+assert.equal(FULL_TOOLS.length, 44); assert.equal(OPERATION_TOOLS.length, 30);
+assert.deepEqual(FULL_TOOLS.filter(name => !OPERATION_TOOLS.includes(name)), [...ACCOUNT_TOOLS, ...ROLE_TOOLS, ...KNOWLEDGE_FULL_AUTHORITY_TOOLS].sort(),
+  "Only the account, role and approval tools are full authority's alone.");
+knowledgeChecks.evidence.catalogue = { full: FULL_TOOLS.length, agent: OPERATION_TOOLS.length, contentTools: KNOWLEDGE_CONTENT_TOOLS.length,
+  fullAuthorityOnly: KNOWLEDGE_FULL_AUTHORITY_TOOLS, order: "operation ID" };
+/** The operations catalogue of one MCP caller in `mode`: 44 tools for the installation, 30 for a better-auth agent. */
 const mcpToolsFor = mode => mode === "better-auth" ? OPERATION_TOOLS : FULL_TOOLS;
 /** A syntactically valid account ID that names no principal of the fixture. */
 const MISSING_ACCOUNT = "missing-account";
@@ -2276,7 +2328,7 @@ async function rolesAgent(admin, humanId) {
   const tools = new operationsSdk.Client({ name: "installed-role-agent", version: "1" }); clients.push(tools);
   try {
     await tools.connect(new operationsSdk.StreamableHTTPClientTransport(new URL(mcpURL + "/operations"), { requestInit: { headers: { Authorization: `Bearer ${agent.token}` } } }));
-    assert.deepEqual((await tools.listTools()).tools.map(tool => tool.name), OPERATION_TOOLS, "A role-holding agent still lists no account or role tool.");
+    assert.deepEqual((await tools.listTools()).tools.map(tool => tool.name), OPERATION_TOOLS, "A role-holding agent still lists no account, role or approval tool.");
     await scopedRepositoryReads("mcp/better-auth reader", toolRead(tools), projectId, neighbourId);
     // D3-1e: the reader's resource views: the same scoped reads, then exactly its project's two URIs with the tools' text.
     await scopedRepositoryReads("mcp-resource/better-auth reader", resourceRead(tools), projectId, neighbourId);
@@ -3228,10 +3280,15 @@ try {
   // A stored identity credential refused on every operations listener: the old owner session, or a revoked agent token.
   storedCredential = fresh ? revokedBefore.token : oldOwner.token;
   await start(seedCli, seedRoot);
-  // The seeded history: the released package's agent writes it with its legacy grant; the fresh lane's installation token
-  // (full authority on the legacy Knowledge endpoint in token mode) writes it, since no legacy grant can be made there.
-  const task = await json(seedCli, ["knowledge", "create_task", "--json", JSON.stringify({ projectId: knowledge.id, title: "Old history", description: "Preserved", idempotencyKey: "seed" })],
-    fresh ? { WORKTREE_CONTROL_TOKEN: installation.token } : { WORKTREE_CONTROL_KNOWLEDGE_TOKEN: oldAgentCredential.token });
+  // The seeded history: the released package's agent writes it with its legacy grant over the released /api/knowledge.
+  // The candidate's generic Knowledge command (D3-2b) runs on the operations surface through the private socket as the
+  // reserved operator: the key is its flag, never an input field, and the installation token in its environment is not
+  // read. Both answers release the task as `value`.
+  const seedTask = { projectId: knowledge.id, title: "Old history", description: "Preserved" };
+  const task = fresh
+    ? await json(seedCli, ["knowledge", "create_task", "--json", JSON.stringify(seedTask), "--idempotency-key", "seed"], { WORKTREE_CONTROL_TOKEN: installation.token })
+    : await json(seedCli, ["knowledge", "create_task", "--json", JSON.stringify({ ...seedTask, idempotencyKey: "seed" })], { WORKTREE_CONTROL_KNOWLEDGE_TOKEN: oldAgentCredential.token });
+  if (fresh) assert.deepEqual([task.value.title, task.value.createdBy], ["Old history", OPERATOR], "The fresh lane's seeded task is the operator's.");
   repositories = await step(fresh ? "fresh-real-git-registrations" : "old-release-real-git-registrations-and-runtime-links", async () => {
     const value = await gitRepositories();
     const register = async (name, repositoryPath) => {
@@ -3259,8 +3316,10 @@ try {
    * legacy Knowledge endpoint refuse it as they refuse a revoked credential, and the shared operations API and MCP
    * answer credential_not_accepted_here, as for any bearer that is not the installation token. No refusal records a
    * credential use (last_used_at) or changes a credential, account, account grant, account audit or account record row.
-   * The positive controls come after that comparison: the given installation token reads the dashboard, the restored or
-   * seeded task over legacy MCP and the legacy Knowledge endpoint, and is the installation on the operations API.
+   * The positive controls come after that comparison: the given installation token reads the dashboard, reads the
+   * restored or seeded task with knowledge.task on the operations API and /mcp/operations (D3-2b), is served the
+   * remaining attachment_policy on the legacy MCP session and the legacy Knowledge endpoint, which both refuse the
+   * retired task read and every other retired operation, and is the installation on the operations API.
    */
   const tokenModeRefusesAccountTokens = async (tokens, installationToken, label) => {
     assert(tokens.length > 0, `${label}: at least one account token is checked`);
@@ -3274,6 +3333,8 @@ try {
       await credentialRejected(endpoint + "/api/dashboard", token, message); await credentialRejected(mcpURL, token, message);
       await knowledgeCredentialRejected(token, knowledge.id);
       assert.deepEqual(await bearerCall(token)("session.describe", {}), { status: 401, body: operationRefusal("credential_not_accepted_here") }, `${label}: operations API`);
+      assert.deepEqual(await bearerCall(token)("knowledge.task", { projectId: knowledge.id, taskId: task.value.id }), { status: 401, body: operationRefusal("credential_not_accepted_here") },
+        `${label}: the operations content read`);
       const mcp = await fetch(mcpURL + "/operations", { method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream", Authorization: `Bearer ${token}` },
         body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "token-mode-account-token", version: "1" } } }) });
       assert.equal(mcp.status, 401, `${label}: operations MCP`); assert.deepEqual(await mcp.json(), operationRefusal("credential_not_accepted_here"), `${label}: operations MCP`);
@@ -3281,29 +3342,23 @@ try {
     assert.deepEqual(written(), before, `${label}: no refusal recorded a credential use or wrote a credential, account or account audit row`);
     const dashboard = await fetch(endpoint + "/api/dashboard", { headers: { Authorization: `Bearer ${installationToken}` } }); await dashboard.arrayBuffer();
     assert.equal(dashboard.status, 200, `${label}: the installation token keeps the dashboard`);
-    const installed = await connect(installationToken);
-    const read = await installed.callTool({ name: "knowledge_task", arguments: { projectId: knowledge.id, taskId: task.value.id } });
-    assert(!read.isError, `${label}: the installation token reads the task over legacy MCP`);
-    const legacyKnowledge = await cookieJar().call("/api/knowledge", { operation: "task", input: { projectId: knowledge.id, taskId: task.value.id } }, { Authorization: `Bearer ${installationToken}` });
-    assert.equal(legacyKnowledge.status, 200, `${label}: the installation token reads the task on the legacy Knowledge endpoint`);
+    await knowledgeChecks.taskRead(`${label}: installation`, installationToken, { projectId: knowledge.id, taskId: task.value.id, title: "Old history", visible: true });
+    await knowledgeChecks.legacySurface(`${label}: legacy installation`, { client: await connect(installationToken), call: legacyKnowledgeCall(installationToken),
+      authority: "installation", projectId: knowledge.id });
     const described = await bearerCall(installationToken)("session.describe", {});
     assert.equal(described.status, 200); assert.deepEqual([described.body.mode, described.body.listener, described.body.actor.kind], ["token", "api", "installation"], `${label}: the installation on the operations API`);
     return { tokens: tokens.map(entry => entry.id), dashboard: 401, legacyMcp: 401, knowledge: "invalid_credential", operationsApi: "credential_not_accepted_here",
-      operationsMcp: "credential_not_accepted_here", credentialUseRecorded: false, rowsWritten: false,
-      installation: { dashboard: 200, legacyMcpTaskRead: true, knowledgeTaskRead: true, operationsActor: "installation" } };
+      operationsMcp: "credential_not_accepted_here", operationsKnowledgeTask: "credential_not_accepted_here", credentialUseRecorded: false, rowsWritten: false,
+      installation: { dashboard: 200, operationsTaskRead: ["api", "mcp"], legacyAttachmentPolicy: ["mcp", "http"], legacyRetired: "29 operations refused on both", operationsActor: "installation" } };
   };
   /**
    * The same account token in better-auth, where it belongs. Its account holds no account grant and no live legacy
-   * grant. The operations API names the agent account; the legacy MCP knowledge_task tool answers the identity
-   * service's knowledge_forbidden (as the legacy Knowledge tools return a refusal: isError with the failure's code), and
-   * the legacy Knowledge endpoint answers 403 knowledge_forbidden. A failed connection, a protocol error or a rejected
-   * call is not a denial and fails the step.
+   * grant. The operations API names the agent account, and knowledge.task on the API and /mcp/operations answers like a
+   * missing project (D3-2b). On the legacy MCP session and the legacy Knowledge endpoint the remaining attachment_policy
+   * is the identity service's knowledge_forbidden (the legacy tools return a refusal as isError with the failure's
+   * code, the endpoint as 403), and every retired operation is refused. A failed connection, a protocol error or a
+   * rejected call is not a denial and fails the step.
    */
-  const assertKnowledgeForbidden = async (token, message) => {
-    const client = await connect(token);
-    const result = await client.callTool({ name: "knowledge_task", arguments: { projectId: knowledge.id, taskId: task.value.id } });
-    assert.equal(result.isError ? JSON.parse(result.content[0].text).code : "read", "knowledge_forbidden", message);
-  };
   const betterAuthAgentWithoutGrant = async ({ token, accountId }, label) => {
     assert.equal((await json(currentCli, ["auth", "status"])).activeMode, "better-auth", `${label}: the running controller is in better-auth mode`);
     assert.deepEqual(accountGrantRows(accountId), [], `${label}: the agent holds no account grant`);
@@ -3311,10 +3366,10 @@ try {
     const described = await bearerCall(token)("session.describe", {});
     assert.equal(described.status, 200, `${label}: the account token authenticates in better-auth`);
     assert.deepEqual([described.body.mode, described.body.listener, described.body.actor], ["better-auth", "api", { kind: "agent", accountId }], `${label}: the operations API names the agent account`);
-    await assertKnowledgeForbidden(token, `${label}: a credential without a grant must be refused by Knowledge authorization`);
-    assert.deepEqual(await cookieJar().call("/api/knowledge", { operation: "task", input: { projectId: knowledge.id, taskId: task.value.id } }, { Authorization: `Bearer ${token}` }),
-      { status: 403, body: { code: "knowledge_forbidden", error: "Knowledge access denied." } }, `${label}: the legacy Knowledge endpoint refuses the task`);
-    return { accountId, operationsActor: "agent", legacyMcpKnowledgeTask: "knowledge_forbidden", knowledge: "403 knowledge_forbidden", accountGrants: 0, liveLegacyGrants: 0 };
+    const operationsKnowledgeTask = await knowledgeChecks.taskRead(`${label}: a credential without a role`, token, { projectId: knowledge.id, taskId: task.value.id, visible: false });
+    await knowledgeChecks.legacySurface(`${label}: legacy agent`, { client: await connect(token), call: legacyKnowledgeCall(token), authority: "agent", projectId: knowledge.id });
+    return { accountId, operationsActor: "agent", operationsKnowledgeTask, legacyAttachmentPolicy: "knowledge_forbidden", knowledge: "403 knowledge_forbidden",
+      legacyRetired: "29 operations refused on both", accountGrants: 0, liveLegacyGrants: 0 };
   };
   const continuity = () => observe(db => ({ schema: db.prepare("SELECT max(version) n FROM schema_migrations").get().n,
     principal: db.prepare("SELECT id,kind,status FROM remote_principals WHERE id=?").get(humanId),
@@ -3481,6 +3536,7 @@ try {
     // D3-1e: the cheap supported capacity read proves the session; the identity and project reads left this endpoint.
     assert(!(await installationClient.callTool({ name: "get_server_capacity", arguments: {} })).isError, "Installation token must keep working over MCP.");
     await legacyProjectReadsRemoved("mcp-legacy/token installation", installationClient, { installation: true });
+    await knowledgeChecks.legacySurface("mcp-legacy/token installation", { client: installationClient, call: legacyKnowledgeCall(installation.token), authority: "installation", projectId: knowledge.id });
     // Rejected over HTTP and MCP: a credential revoked before the upgrade, and after an upgrade every pre-upgrade one.
     const rejected = fresh ? [revokedBefore] : [revokedBefore, oldOwner, oldAgentCredential, revokedAfter];
     for (const { token } of rejected) for (const url of [endpoint + "/api/dashboard", mcpURL]) await credentialRejected(url, token);
@@ -3538,6 +3594,7 @@ try {
     const anonymousLegacy = await connect(null);
     assert(!(await anonymousLegacy.callTool({ name: "get_server_capacity", arguments: {} })).isError, "Open mode keeps the legacy runtime session.");
     await legacyProjectReadsRemoved("mcp-legacy/open installation", anonymousLegacy, { installation: true });
+    await knowledgeChecks.legacySurface("mcp-legacy/open installation", { client: anonymousLegacy, call: legacyKnowledgeCall(undefined), authority: "installation", projectId: knowledge.id });
     await closeClient(anonymousLegacy);
     const cookieRefused = await cookieJar().call("/api/operations/session.describe", {}, { Cookie: "__Secure-wtc.session_token=invalid" });
     assert.equal(cookieRefused.status, 401); assert.deepEqual(cookieRefused.body, operationRefusal("credential_in_open_mode"));
@@ -3608,8 +3665,11 @@ try {
   const gitEnv = { ...env, GIT_AUTHOR_NAME: "Fixture", GIT_AUTHOR_EMAIL: "fixture@invalid.test", GIT_COMMITTER_NAME: "Fixture", GIT_COMMITTER_EMAIL: "fixture@invalid.test" };
   for (const args of [["init", "-b", "main"], ["add", "."], ["commit", "-m", "finite fixture"]]) await bounded("git", args, { cwd: repo, env: gitEnv });
   await start();
-  // Permitted legacy content seeding: the installation token writes it (no agent holds a legacy grant in the candidate).
-  const postUpgradeTask = await json(currentCli, ["knowledge", "create_task", "--json", JSON.stringify({ projectId: knowledge.id, title: "After upgrade", description: "Not in the old backup", idempotencyKey: "post-upgrade" })], installationEnv);
+  // Content written after the snapshot: the generic Knowledge command (D3-2b) writes it as the reserved operator through
+  // the private socket, the key as its flag. The installation token in the environment is not read.
+  const postUpgradeTask = await json(currentCli, ["knowledge", "create_task", "--json", JSON.stringify({ projectId: knowledge.id, title: "After upgrade", description: "Not in the old backup" }),
+    "--idempotency-key", "post-upgrade"], installationEnv);
+  assert.equal(postUpgradeTask.value.createdBy, OPERATOR, "The task written after the snapshot is the operator's.");
   const added = await fetch(endpoint + "/api/projects", { method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${installation.token}` },
     body: JSON.stringify({ name: "Finite verification", repositoryPath: repo, port: await freePort(), launchPreset: "none" }) });
   assert.equal(added.status, 201); const project = (await added.json()).project;
@@ -3820,6 +3880,23 @@ try {
   });
   await step("roles-agent-grant-authorized-write-replay-revoke-and-scoped-reads", () => rolesAgent(roleAdmin, humanId));
   /**
+   * D3-2b, the Knowledge content operations under real authority: a new provider session of the one human (the role
+   * steps left an admin in both lanes), the role agent, which holds no role here, and the operator through the connected
+   * CLI. The admin grants the agent the operator role on one project and later switches it to reader; the agent writes
+   * with a key and its replays release no second effect, cannot approve its own memory, and sees neither the neighbour
+   * project nor anything after the revoke. The human approves on a fresh login and the operator approves through the
+   * socket. Only public operations change a role here.
+   */
+  const knowledgeAdmin = cookieJar();
+  await step("knowledge-agent-human-and-operator-authority", async () => {
+    const login = await knowledgeAdmin.call("/api/auth/sign-in/email", { email: HUMAN_EMAIL, password }); assert.equal(login.status, 200);
+    const described = await knowledgeAdmin.call("/api/operations/session.describe", {});
+    assert.deepEqual([described.body.actor, described.body.freshLogin.state], [{ kind: "human", accountId: humanId }, "satisfied"]);
+    assert(accountGrantRows(humanId).some(grant => grant.role === "admin" && grant.scope_kind === "installation"), "The human holds the installation admin role.");
+    await knowledgeChecks.agentHumanAndOperator("api/better-auth knowledge content", { admin: knowledgeAdmin, humanId, agent: roleFixture.agent, projectId: roleFixture.projectId,
+      neighbourId: roleFixture.neighbourId, usage: roleFixture.usage, baseline });
+  });
+  /**
    * D3-1c with the real token operations: a new provider session of the one human (a fresh login for the token
    * mutations, which the role steps left an admin in both lanes) and the operator through the connected CLI. Only public
    * operations issue or revoke a token here: no credential row is written by the fixture.
@@ -3838,6 +3915,8 @@ try {
     // D3-1e: its legacy session (better-auth) serves no identity or project read; project.list of the same credential
     // on the operations surface releases nothing (no role), and its resources only the root.
     await legacyProjectReadsRemoved("mcp-legacy/better-auth agent", old, { installation: false });
+    // D3-2b: the same session keeps only the attachment and policy operations, which Knowledge authorization refuses it.
+    await knowledgeChecks.legacySurface("mcp-legacy/better-auth agent", { client: old, call: legacyKnowledgeCall(currentAgentCredential.token), authority: "agent", projectId: knowledge.id });
     assert.deepEqual(await bearerRead(currentAgentCredential.token)("project.list", { limit: 50 }), { status: 200, body: { items: [], nextCursor: null } });
     const names = (await old.listTools()).tools.map(tool => tool.name);
     for (const name of ["get_runtime_logs", "get_project_storage", "get_server_capacity", "get_test_queue"]) assert(!names.includes(name));
@@ -3885,7 +3964,7 @@ try {
     await connected.connect(new StreamableHTTPClientTransport(new URL(mcpURL + "/operations"), { requestInit: { headers: { Authorization: `Bearer ${secret}` } } }));
     const described = await connected.callTool({ name: "session_describe", arguments: {} });
     assert(!described.isError); assert.equal(described.structuredContent.actor.kind, "agent"); assert.equal(described.structuredContent.actor.accountId, disposable.id);
-    assert.deepEqual((await connected.listTools()).tools.map(tool => tool.name), OPERATION_TOOLS, "A better-auth agent lists no account tool.");
+    assert.deepEqual((await connected.listTools()).tools.map(tool => tool.name), OPERATION_TOOLS, "A better-auth agent lists no account, role or approval tool.");
     const detail = await json(currentCli, ["account", "get", disposable.id]);
     assert.deepEqual(detail.account.tokens.map(token => ({ tokenId: token.tokenId, label: token.label, status: token.status })),
       [{ tokenId: disposable.token.id, label: "disposable", status: "active" }]);
@@ -4320,9 +4399,11 @@ try {
         }
         const authorized = await fetch(endpoint + "/api/dashboard", { headers: { Authorization: `Bearer ${freshToken.token}` } });
         await authorized.arrayBuffer(); assert.equal(authorized.status, 200);
-        const installed = await connect(freshToken.token);
-        const restoredTask = await installed.callTool({ name: "knowledge_task", arguments: { projectId: knowledge.id, taskId: task.value.id } });
-        assert(!restoredTask.isError, "The new installation token must read the restored task.");
+        // The new installation token reads the restored task on the operations API and /mcp/operations (D3-2b); the legacy
+        // session and endpoint keep attachment_policy for it and refuse every retired operation, the task read included.
+        await knowledgeChecks.taskRead(`${label}-restore installation`, freshToken.token, { projectId: knowledge.id, taskId: task.value.id, title: "Old history", visible: true });
+        await knowledgeChecks.legacySurface(`${label}-restore installation`, { client: await connect(freshToken.token), call: legacyKnowledgeCall(freshToken.token),
+          authority: "installation", projectId: knowledge.id });
         // The restored registrations read their real worktrees under the new installation token, over HTTP and MCP.
         await repositoryReads(`${label}-restore/api-bearer/token`, bearerRead(freshToken.token), true);
         const operations = new operationsSdk.Client({ name: "restored-operations", version: "1" }); clients.push(operations);
@@ -4393,8 +4474,7 @@ try {
           }
           const kept = await fetch(endpoint + "/api/dashboard", { headers: { Authorization: `Bearer ${freshToken.token}` } });
           await kept.arrayBuffer(); assert.equal(kept.status, 200, "The new installation token keeps its access.");
-          const reread = await (await connect(freshToken.token)).callTool({ name: "knowledge_task", arguments: { projectId: knowledge.id, taskId: task.value.id } });
-          assert(!reread.isError, "The new installation token still reads the restored task.");
+          await knowledgeChecks.taskRead(`${label}-restore installation kept`, freshToken.token, { projectId: knowledge.id, taskId: task.value.id, title: "Old history", visible: true });
         } finally { await stop(); }
         await assertNoTokenLeak(`${label} restore`);
         tokenEvidence.restored ??= [];
@@ -4404,7 +4484,9 @@ try {
           renewed: { accountId: oldAgent.id, tokenId: restoredToken.id, issuedBy: "operator/local_lock (account.token_issue in better-auth)",
             authenticated: "operations API and legacy MCP in better-auth, on restored data with no enrolled human", betterAuth, tokenMode,
             revokedBy: "operator/local_lock (account.token_revoke in better-auth, then token mode again)", liveTokensAfterRevoke: 0, refusedAfterRevoke: true },
-          enrolledHumans: 0, renewedAgentKnowledgeRead: betterAuth.legacyMcpKnowledgeTask, authorityUnchanged: true, installationTokenKept: true });
+          enrolledHumans: 0, renewedAgentKnowledgeRead: betterAuth.operationsKnowledgeTask, authorityUnchanged: true, installationTokenKept: true });
+        knowledgeChecks.evidence.restored.push({ label, installationTaskRead: ["api", "mcp"], legacy: "attachment_policy served; 29 retired operations refused",
+          renewedAgentTaskRead: betterAuth.operationsKnowledgeTask, renewedAgentLegacy: betterAuth.legacyAttachmentPolicy });
       });
     };
     await restoreAndResume("existing-installation");
@@ -4417,13 +4499,13 @@ try {
   // Reset evidence replaces the former "grants preserved" claim: an upgrade revokes every old grant and credential.
   const authority = fresh ? { upgrade: `none: fresh installation at schema ${CURRENT_SCHEMA} with a complete marker`,
       seededAccountToken: "refused in token mode, authenticates in better-auth (evidence.tokens.modeBoundary)",
-      legacyKnowledgeGrants: "none: the candidate has no legacy grant writer (D3-1b); Knowledge content is seeded with the installation token" }
+      legacyKnowledgeGrants: "none: the candidate has no legacy grant writer (D3-1b); Knowledge content is seeded by the operator through the private socket (D3-2b)" }
     : { upgrade: { planHash, ...resetEvidence }, preUpgradeCredentialsRejected: true, newCredentialDeniedWithoutGrant: true, installationTokenKept: true,
       legacyRegrant: "removed (D3-1b): identity grant-knowledge is refused; access returns only through role.grant (evidence.roles.agent)",
       ownerConvertedToHumanAdmin: humanId, ownerRecovery: "retired: the operator issues the new agent credential with account.token_issue in better-auth; it grants nothing and is refused in token mode" };
   // D3-1a: every surface in every mode answered the account operations as the contract requires.
-  assert.deepEqual(accountEvidence.catalogues, { open: { caller: "installation", tools: 18, accountTools: true }, token: { caller: "installation", tools: 18, accountTools: true },
-    "better-auth": { caller: "agent", tools: 5, accountTools: false } });
+  assert.deepEqual(accountEvidence.catalogues, { open: { caller: "installation", tools: 44, accountTools: true }, token: { caller: "installation", tools: 44, accountTools: true },
+    "better-auth": { caller: "agent", tools: 30, accountTools: false } });
   for (const mode of ["open", "token"]) for (const surface of ["unix", "cli-offline", "worker-tls", "mcp", "api-bearer"]) {
     assert(accountEvidence.refusals.some(entry => entry.mode === mode && entry.surfaces.includes(surface)), `${surface}/${mode} account refusals`);
   }
@@ -4455,7 +4537,7 @@ try {
   assert(tokenEvidence.leaks.length >= 1 && tokenEvidence.leaks.every(entry => entry.found === 0));
   if (oldBackup) {
     assert.deepEqual(tokenEvidence.restored?.map(entry => entry.label), ["existing-installation", "empty-installation"]);
-    assert.deepEqual(tokenEvidence.restored.map(entry => [entry.renewedAgentKnowledgeRead, entry.renewed.liveTokensAfterRevoke]), [["knowledge_forbidden", 0], ["knowledge_forbidden", 0]]);
+    assert.deepEqual(tokenEvidence.restored.map(entry => [entry.renewedAgentKnowledgeRead, entry.renewed.liveTokensAfterRevoke]), [["resource_not_found", 0], ["resource_not_found", 0]]);
     assert.equal(new Set(tokenEvidence.restored.map(entry => entry.renewed.tokenId)).size, 2, "Each restore lane issued its own token.");
     assert.deepEqual(tokenEvidence.restored.map(entry => [entry.enrolledHumans, entry.renewed.betterAuth.operationsActor, entry.renewed.tokenMode.operationsApi,
       entry.renewed.tokenMode.credentialUseRecorded, entry.renewed.tokenMode.tokens]), tokenEvidence.restored.map(entry => [0, "agent", "credential_not_accepted_here", false, [entry.renewed.tokenId]]),
@@ -4470,7 +4552,7 @@ try {
   }
   const boundary = tokenEvidence.modeBoundary.at(-1);
   assert.equal(boundary.tokenMode.tokens.length, 3, "The lane agent's token and both new agents' tokens were refused in token mode.");
-  assert.deepEqual([boundary.betterAuth.accountId, boundary.betterAuth.legacyMcpKnowledgeTask], [oldAgent.id, "knowledge_forbidden"]);
+  assert.deepEqual([boundary.betterAuth.accountId, boundary.betterAuth.operationsKnowledgeTask, boundary.betterAuth.legacyAttachmentPolicy], [oldAgent.id, "resource_not_found", "knowledge_forbidden"]);
   for (const mode of ["open", "token"]) for (const surface of ["unix", "cli-socket", "cli-offline", "worker-tls", "mcp", "api-bearer"]) {
     assert(accountEvidence.refusals.some(entry => entry.mode === mode && entry.surfaces.includes(surface)), `${surface}/${mode} account and token refusals`);
   }
@@ -4509,6 +4591,18 @@ try {
     for (const label of ["api-cookie/better-auth", "api-cookie/better-auth/after-quarantine-recovery"]) assert(probed("better-auth", "provider_session", 401, label), `${path}: ${label}`);
   }
   assert(retiredRouteEvidence.every(entry => entry.status === (entry.credential === "provider_session" ? 401 : 404)), "No removed client route answered otherwise.");
+  // D3-2b: the Knowledge content operations ran on the operations surfaces in every installed mode, the legacy sessions
+  // kept only their attachment and policy operations, and the agent, human and operator authorities were proven.
+  const knowledgeEvidence = knowledgeChecks.evidence;
+  assert.deepEqual([knowledgeEvidence.catalogue?.full, knowledgeEvidence.catalogue?.agent], [FULL_TOOLS.length, OPERATION_TOOLS.length], "The catalogue evidence names both catalogues.");
+  for (const key of ["network", "socket", "offline"]) {
+    assert.deepEqual(knowledgeEvidence[key].map(entry => entry.mode).sort(), ["better-auth", "open", "token"], `Knowledge content ${key} checks ran in every mode.`);
+  }
+  for (const label of ["mcp-legacy/token installation", "mcp-legacy/open installation", "mcp-legacy/better-auth agent"]) {
+    assert(knowledgeEvidence.legacy.some(entry => entry.label === label), `legacy Knowledge surface: ${label}`);
+  }
+  assert(knowledgeEvidence.agent, "The agent, human and operator Knowledge authorities were proven.");
+  if (oldBackup) assert.deepEqual(knowledgeEvidence.restored.map(entry => entry.label), ["existing-installation", "empty-installation"], "Each restore lane read its task on the operations surfaces.");
   const snapshot = { baseline, oldSchema: before.schema, currentSchema: CURRENT_SCHEMA, communityWithoutProvider: ["token", "open"], ownerContinuity: true, authority,
     oldCredentialsNotWidened: true, restorationQuarantinesAuthority: true, publicBackupRestore: oldBackup ? ["existing-installation", "empty-installation"] : [],
     realRepositories: { lane: repositories.projectId ? "linked registrations by accepted upgrade links" : "parentless registrations (no parent writer outside the upgrade)",
@@ -4517,6 +4611,7 @@ try {
         holderRestrictions: "not exercised: the fixture holds no claim, so holder gating stays covered by unit tests" } },
     projectResources: { endpoint: "/mcp/operations", lane: repositories.projectId ? "linked (parented projects)" : "parentless registrations", callers: resourceEvidence,
       archived: "archived projects participate and are counted per caller in archivedVisible; the fixture archives no project itself", refusal: "JSON-RPC -32000, data = public error" },
+    knowledge: knowledgeEvidence,
     legacyProjectReads: { endpoint: "/mcp", removed: REMOVED_LEGACY_TOOLS, resources: "worktree-switcher://projects and both templates", sessions: legacyReadEvidence },
     retiredClientRoutes: { removed: RETIRED_CLIENT_ROUTES.map(({ path, method, replacement }) => ({ path, method, replacement })),
       withoutCookie: "404 before authentication", providerSession: "401, the unknown-route refusal", answers: RETIRED_ROUTE_ANSWERS, probes: retiredRouteEvidence },

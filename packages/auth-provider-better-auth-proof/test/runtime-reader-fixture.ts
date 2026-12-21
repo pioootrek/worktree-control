@@ -18,6 +18,7 @@ import type { ProcessManager } from "@/server/process-manager";
 import type { Worktree } from "@/shared/contracts";
 import { cliFixture } from "./cli-provider-fixture";
 import { BrowserClient } from "./browser-authentication-fixture";
+import { projectStatusWrite } from "./legacy-knowledge-probes";
 import { ORIGIN, HUMAN_EMAIL, HUMAN_PASSWORD, PROVIDER_ENTRY, readCommitted } from "./fixture";
 import { disableSeededAccount, seedAgentKnowledgeGrant, seedAgentWithToken, seedHuman, seedHumanKnowledge, seedScopedRuntimeAgent } from "./account-seeds";
 import { legacyMemberships } from "./legacy-memberships";
@@ -50,7 +51,9 @@ export async function runtimeReaderFixture(options: { mutations?: boolean; verif
   const author = seedAgentWithToken(store, "history author", null, oldIdentity);
   seedAgentKnowledgeGrant(store, author.agentId, a.id, ["knowledge:read", "knowledge:write"]);
   const oldBearer = oldIdentity.authenticateBearer(author.token);
-  new KnowledgeService(store, oldIdentity).execute({ operation: "create_task", input: { projectId: a.id, title: "Old history", description: "Preserve", idempotencyKey: "old" } }, oldBearer);
+  // Its one history row is a legacy project status write (D3-2b retired the legacy content writes): a restore of the
+  // active project at revision 1, which leaves it active at revision 2.
+  new KnowledgeService(store, oldIdentity).execute(projectStatusWrite(a.id, "old", 1, "restore_project"), oldBearer);
   // A scoped runtime agent with an unchanged lease. No caller can issue one since D3-1a, so its delegation and
   // credential are synthetic rows sponsored by the existing human, which the runtime policy accepts.
   const scoped = seedScopedRuntimeAgent(store, a.id, ["projects:read", "claims:manage", "tests:run"], EXISTING_HUMAN, "unchanged agent", null, oldIdentity);

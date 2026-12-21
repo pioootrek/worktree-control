@@ -1,18 +1,18 @@
 "use client";
 
-import { useSyncExternalStore } from "react";
+import { useCallback, useSyncExternalStore } from "react";
 import { Button } from "@/components/ui/button";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useI18n } from "@/i18n/provider";
 import { useTheme } from "@/features/dashboard/theme-toggle";
 import { KnowledgeDashboard } from "@/features/knowledge/knowledge-dashboard";
-import { ACCOUNT_SESSION } from "@/features/knowledge/knowledge-client";
 import { AccountAdministration } from "@/features/account-admin/account-administration";
 import { ProjectRolesView } from "@/features/account-admin/project-roles";
 import { Languages, LogOut, Moon, Sun } from "lucide-react";
 import { AccountProjects } from "./account-projects";
 import { AccountSecurity } from "./account-security";
 import type { TabCoordination } from "@/features/coordination/tab-coordination";
+import type { ProjectReadCredential } from "@/features/projects/project-reads-client";
 import type { AccountSession } from "./use-account-session";
 
 type AccountTab = "projects" | "knowledge" | "accounts" | "roles" | "security";
@@ -25,6 +25,10 @@ const accountTabSnapshot = (): AccountTab => {
 const rolesProjectSnapshot = (): string | null => new URLSearchParams(window.location.search).get("rolesProject");
 // Wait for the browser URL before mounting a privileged panel during hydration.
 const serverAccountTabSnapshot = () => null;
+/** Knowledge reads and writes with the account session's cookie alone: no bearer, no separate or scoped credential. */
+const ACCOUNT_CREDENTIAL: ProjectReadCredential = Object.freeze({ kind: "session" });
+/** Account mode has no event stream, so Knowledge never receives a change notification; the same object every render. */
+const NO_KNOWLEDGE_CHANGE = { version: 0, projectIds: [] as string[] };
 
 /**
  * Notice shown on the sign-in screen after the session ends: an enrollment, a self-disable or a recovery of one's own
@@ -51,6 +55,9 @@ export function AccountDashboard({ session, coordination, onSignOut, onSessionLo
 }) {
   const { t, locale, setLocale } = useI18n();
   const { dark, toggle: toggleTheme } = useTheme();
+  // A lost login of Knowledge ends this signed-in generation with the plain session-lost notice; the root ignores a
+  // report from an earlier generation. Stable for the generation, so a re-render changes no Knowledge prop.
+  const knowledgeSessionLost = useCallback(() => onSessionLost(), [onSessionLost]);
   const tab = useSyncExternalStore(subscribeLocation, accountTabSnapshot, serverAccountTabSnapshot);
   const rolesProject = useSyncExternalStore(subscribeLocation, rolesProjectSnapshot, serverAccountTabSnapshot);
   /** A tab change drops the Roles project; opening a project in the Roles view records it, so Back returns to the previous one. */
@@ -101,13 +108,14 @@ export function AccountDashboard({ session, coordination, onSignOut, onSessionLo
       <main className="mx-auto max-w-5xl px-3 py-5 sm:px-5">
         {tab === "projects" && <AccountProjects coordination={coordination} onSessionLost={onSessionLost} />}
         {tab === "knowledge" && (
+          // The tab's coordination handle of this generation, as the project reads present it; never a second one.
           <KnowledgeDashboard
             key={`${session.principal.id}:${session.expiresAt}`}
-            token={ACCOUNT_SESSION}
-            setToken={() => undefined}
+            credential={ACCOUNT_CREDENTIAL}
+            coordination={coordination}
             access="account"
-            onSessionLost={onSessionLost}
-            change={{ version: 0, projectIds: [] }}
+            change={NO_KNOWLEDGE_CHANGE}
+            onSessionLost={knowledgeSessionLost}
           />
         )}
         {tab === "accounts" && (

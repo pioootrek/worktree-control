@@ -6,10 +6,12 @@ import {
   effectStates, errorCategories, errorCategoryStatus, installationPermissions as contractInstallationPermissions, projectId as parseProjectId,
   projectPermissions as contractProjectPermissions, registrationId as parseRegistrationId, accountId as parseAccountId, retryDispositions,
   type AccountId, type ActorKind, type AuthenticationMode, type ClaimHolder, type ClaimRelation, type DiscoveredWorktree, type ErrorCategory,
-  type FreshLoginState, type InstallationPermission, type ProjectId, type ProjectListItem, type ProjectPermission, type ProjectStatusResult,
-  type ProjectWorktreesResult, type RegistrationId, type RegistrationPhase, type RegistrationStatus, type RegistrationSummary,
-  type RegistrationWorktrees, type RetryDisposition, type SessionDescription,
+  type EffectState, type FreshLoginState, type InstallationPermission, type KnowledgeThreadDto, type ProjectId, type ProjectListItem,
+  type ProjectPermission, type ProjectStatusResult, type ProjectWorktreesResult, type RegistrationId, type RegistrationPhase,
+  type RegistrationStatus, type RegistrationSummary, type RegistrationWorktrees, type RetryDisposition, type SessionDescription,
 } from "@/shared/contracts/operations";
+import { isKnowledgeContentWrite, knowledgeContentNames, type KnowledgeContentName } from "@/shared/contracts/knowledge-content";
+import { knowledgeThreadContentConfirms, knowledgeWriteConfirmationFault } from "@/features/knowledge/knowledge-write-confirmation";
 
 /**
  * The typed browser client of the shared project reads: `session.describe`,
@@ -81,6 +83,35 @@ import {
  * session is never kept or presented to a read before it was confirmed. The
  * failed read itself is not repeated. A read through an ended handle is
  * `coordination_ended`.
+ *
+ * Knowledge (D3-2b). `knowledgeOperation` sends one of the 26 Knowledge
+ * content operations or `knowledge.create_thread`, a closed list, as
+ * `POST /api/operations/knowledge.<name>` with the raw input as its body,
+ * under the same credential rules, bounds and tab coordination as the reads.
+ * A write's idempotency key travels in `Idempotency-Key` only, in the
+ * runner's grammar; a read never carries one. A write is sent at most once:
+ * a stale binding refusal of a sent write discards the binding and is
+ * `coordination_lost` (or `coordination_ended`), never a second submission
+ * and never a lost login. A coordination refusal of a sent write keeps the
+ * effect it released: one released after the effect (`committed`,
+ * `cleanup_unconfirmed`) stays that effect through the mapping. A write
+ * failure after the request was sent that the controller did not classify (no
+ * answer, a torn or malformed success, any refusal without a released error,
+ * whatever its status) carries the effect `unknown`; a released write refusal
+ * carries its own effect. A content write's success is delivered only when
+ * its `value` confirms the request (`knowledgeWriteConfirmationFault`: the
+ * DTO's shape, the requested project and record, the revision and state the
+ * write leaves, the content sent); a created thread must hold the title and
+ * body sent. Both are compared with the parsed JSON of the body that was
+ * sent, never with the caller's object. Any other 200 answer is `malformed_response` or
+ * `mismatched_response` with the effect `unknown`, so the caller keeps its
+ * key and never takes it for a confirmation. A failure before the write was
+ * sent (its binding could not be established, or a sibling's lost login
+ * stopped the shared lifecycle request) never carries another request's
+ * effect: it is `not_started` when one was attached. `legacyKnowledgeTransport`
+ * prepares the same exclusive credential for the deferred legacy route and
+ * checks the tab handle; it sends nothing. `tabCoordinationEnd` gives the
+ * handle's end signal alone, never its port.
  */
 
 export type {
@@ -116,13 +147,17 @@ export class ProjectReadError extends Error {
   readonly reason: string;
   readonly category: ErrorCategory | null;
   readonly retry: RetryDisposition | null;
-  constructor(status: number, reason: string, category: ErrorCategory | null = null, retry: RetryDisposition | null = null) {
+  /** A write's effect: released with its refusal, or `unknown` for an unclassified failure after it was sent; otherwise null. */
+  readonly effect: EffectState | null;
+  constructor(status: number, reason: string, category: ErrorCategory | null = null, retry: RetryDisposition | null = null,
+    effect: EffectState | null = null) {
     super(`Project read failed (${reason}).`);
     this.name = "ProjectReadError";
     this.status = status;
     this.reason = reason;
     this.category = category;
     this.retry = retry;
+    this.effect = effect;
   }
 }
 
@@ -302,7 +337,7 @@ function releasedError(body: unknown, httpStatus: number, mutation = false): Pro
     if (typeof status !== "number" || status !== errorCategoryStatus[category as ErrorCategory] || status !== httpStatus) return null;
     if (typeof reason !== "string" || !ERROR_REASON.test(reason)) return null;
     if (typeof retry !== "string" || !(retryDispositions as readonly string[]).includes(retry)) return null;
-    return new ProjectReadError(status, reason, category as ErrorCategory, retry as RetryDisposition);
+    return new ProjectReadError(status, reason, category as ErrorCategory, retry as RetryDisposition, mutation ? effect as EffectState | null : null);
   } catch { return null; }
 }
 
@@ -318,13 +353,16 @@ function derivedError(status: number): ProjectReadError {
 /** The singleton request header that presents a coordination secret. */
 const COORDINATION_HEADER = "Coordination-Session";
 
+/** The header that carries a write's idempotency key; never sent with a read. */
+const IDEMPOTENCY_HEADER = "Idempotency-Key";
+
 /**
- * One POST of one read or lifecycle request. Resolves with the parsed JSON of a 200 answer; never follows a
- * redirect. `presentation` adds `Coordination-Session` beside the credential; `mutation` admits a lifecycle
- * refusal's effect state.
+ * One POST of one read, lifecycle or Knowledge request. Resolves with the parsed JSON of a 200 answer; never
+ * follows a redirect. `presentation` adds `Coordination-Session` beside the credential; `mutation` admits a
+ * refusal's effect state; `idempotencyKey` adds `Idempotency-Key`; `serialized` is the body when already encoded.
  */
-async function post(prepared: Prepared, operation: ProjectReadOperationId | CoordinationOperationId, input: object, signal: AbortSignal | undefined,
-  options: { presentation?: string; mutation?: boolean } = {}): Promise<unknown> {
+async function post(prepared: Prepared, operation: ProjectReadOperationId | CoordinationOperationId | KnowledgeOperationId, input: object,
+  signal: AbortSignal | undefined, options: { presentation?: string; mutation?: boolean; idempotencyKey?: string; serialized?: string } = {}): Promise<unknown> {
   checkAborted(signal);
   let response: Response;
   try {
@@ -339,8 +377,12 @@ async function post(prepared: Prepared, operation: ProjectReadOperationId | Coor
       // `Origin` header), which the cookie boundary refuses. "strict-origin" keeps the real Origin and limits
       // any Referer to the origin alone, never a path or query.
       referrerPolicy: "strict-origin",
-      headers: options.presentation === undefined ? { ...prepared.headers } : { ...prepared.headers, [COORDINATION_HEADER]: options.presentation },
-      body: JSON.stringify(input),
+      headers: {
+        ...prepared.headers,
+        ...(options.presentation === undefined ? {} : { [COORDINATION_HEADER]: options.presentation }),
+        ...(options.idempotencyKey === undefined ? {} : { [IDEMPOTENCY_HEADER]: options.idempotencyKey }),
+      },
+      body: options.serialized ?? JSON.stringify(input),
       signal,
     });
   } catch {
@@ -477,6 +519,21 @@ const transientRenewFailure = (error: unknown) => error instanceof ProjectReadEr
 const transientConfirmFailure = (error: unknown) => error instanceof ProjectReadError
   && (error.reason === "transport_failed" || (error.status === 503 && error.retry === "retry"));
 
+/**
+ * `failure` with the effect `error` released, if any: a write's coordination refusal released after the effect
+ * keeps it through the mapping. A read's refusal never carries an effect, so this leaves a read's failure as it is.
+ */
+function withEffect(failure: ProjectReadError, error: unknown): ProjectReadError {
+  const effect = error instanceof ProjectReadError ? error.effect : null;
+  return effect === null ? failure : new ProjectReadError(failure.status, failure.reason, failure.category, failure.retry, effect);
+}
+
+/** A write's failure before it was sent: a lifecycle request's effect, or a sibling's, is never the write's. */
+function unsentFailure(error: unknown): unknown {
+  return error instanceof ProjectReadError && error.effect !== null
+    ? new ProjectReadError(error.status, error.reason, error.category, error.retry, "not_started") : error;
+}
+
 /** A failure as the read reports it: a coordination refusal never reaches the caller as a 401. */
 function coordinationFailure(error: unknown): unknown {
   if (staleBinding(error)) return coordinationLost();
@@ -573,16 +630,24 @@ function portFor(tab: TabCoordination, prepared: Prepared): CoordinationPort {
  * Runs one whole read with the tab's binding (`run` gets the secret to
  * present), or unbound without a handle. See the module comment for the
  * recovery rules; `run` is called at most twice, each time from scratch.
+ * With `once` (a write) `run` is called at most once: a stale refusal of
+ * what it sent discards the binding and is `coordination_lost`, and an end
+ * of the handle after it succeeded keeps the effect `committed`. A
+ * coordination refusal of what `run` sent keeps the effect it released; a
+ * failure before `run` was called is `not_started` if it carries an effect.
  */
 async function coordinated<T>(prepared: Prepared, tab: TabCoordination | undefined, signal: AbortSignal | undefined,
-  run: (presentation: string | undefined) => Promise<T>): Promise<T> {
+  run: (presentation: string | undefined) => Promise<T>, once = false): Promise<T> {
   if (tab === undefined) return run(undefined);
   const port = portFor(tab, prepared);
   const establish = establisher(prepared, port);
   const credential = { headers: prepared.headers, credentials: prepared.credentials };
   /** Whether this read has presented a binding that was refused: from then on it is never unbound. */
   let presented = false;
-  const settled = (value: T): T => { if (!port.live) throw localError("coordination_ended"); return value; };
+  const settled = (value: T): T => {
+    if (!port.live) throw once ? new ProjectReadError(0, "coordination_ended", null, null, "committed") : localError("coordination_ended");
+    return value;
+  };
   for (let attempt = 0; ; attempt++) {
     checkAborted(signal);
     let outcome: CoordinationOutcome;
@@ -592,7 +657,8 @@ async function coordinated<T>(prepared: Prepared, tab: TabCoordination | undefin
       if (!(error instanceof ProjectReadError)) throw coordinationUnavailable();
       // The bound describe of a new session presented it.
       if (staleBinding(error) && attempt === 0) { presented = true; continue; }
-      throw coordinationFailure(error);
+      // Nothing of a write was sent yet.
+      throw once ? unsentFailure(coordinationFailure(error)) : coordinationFailure(error);
     }
     if (outcome.kind === "capacity") {
       if (presented) throw coordinationLost();
@@ -612,10 +678,11 @@ async function coordinated<T>(prepared: Prepared, tab: TabCoordination | undefin
       if (staleBinding(error)) {
         port.discard(binding);
         presented = true;
-        if (attempt === 0 && port.live) continue;
-        throw port.live ? coordinationLost() : localError("coordination_ended");
+        if (attempt === 0 && port.live && !once) continue;
+        // A write refused at its final phase keeps the effect it released (`committed` after the commit).
+        throw withEffect(port.live ? coordinationLost() : localError("coordination_ended"), error);
       }
-      if (coordinationRefusal(error)) throw refusalFailure(error);
+      if (coordinationRefusal(error)) throw withEffect(refusalFailure(error), error);
       // A held lifecycle request never delays a sibling's lost login.
       if (lostLogin(error)) port.interrupt(error);
       throw error;
@@ -819,4 +886,143 @@ export async function projectWorktrees(credential: ProjectReadCredential, projec
   const requested = requestedProject(projectId);
   return coordinated(prepared, tab, signal, async presentation => parseWorktrees(
     await post(prepared, "project.worktrees", { projectId: requested }, signal, presentation === undefined ? {} : { presentation }), requested));
+}
+
+// Knowledge ---------------------------------------------------------------------
+
+/** The Knowledge operations of the operations surface: the 26 content operations and thread creation. */
+export type KnowledgeOperationName = KnowledgeContentName | "create_thread";
+type KnowledgeOperationId = `knowledge.${KnowledgeOperationName}`;
+
+const KNOWLEDGE_OPERATIONS: ReadonlySet<string> = new Set<string>([...knowledgeContentNames, "create_thread"]);
+/** The runner's idempotency key grammar. */
+const IDEMPOTENCY_KEY = /^[A-Za-z0-9._:-]{1,128}$/;
+/** The API listener's request ceilings: the default, and the one of a retained Knowledge write. */
+const KNOWLEDGE_READ_BODY_BYTES = 64 * 1024;
+const KNOWLEDGE_WRITE_BODY_BYTES = 256 * 1024;
+const THREAD_KEYS = ["id", "projectId", "title", "body", "revision", "createdBy", "createdAt", "updatedAt"];
+
+/** Own names of the closed list only. */
+export function isKnowledgeOperationName(name: unknown): name is KnowledgeOperationName {
+  return typeof name === "string" && KNOWLEDGE_OPERATIONS.has(name);
+}
+
+/** Whether the operation is a retained write, which takes an idempotency key. */
+export function isKnowledgeWrite(name: KnowledgeOperationName): boolean {
+  if (!isKnowledgeOperationName(name)) throw new TypeError("Unknown Knowledge operation.");
+  return name === "create_thread" || isKnowledgeContentWrite(name);
+}
+
+/** A plain JSON object (never an array) as the caller gave it. */
+function plainInput(value: unknown): Record<string, unknown> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) throw localError("invalid_input");
+  const prototype: unknown = Object.getPrototypeOf(value);
+  if (prototype !== Object.prototype && prototype !== null) throw localError("invalid_input");
+  return value as Record<string, unknown>;
+}
+
+/**
+ * A write failure the controller did not classify, after the request was sent: its effect is unknown. That
+ * is no usable answer (status 0) and every refusal without a released error (`malformed_error`), whatever
+ * its status: a torn or rewritten 4xx may follow the commit as well as precede it. A 401 among them stays a
+ * 401, so the lost login is still reported. A released refusal keeps its own effect (null at a boundary).
+ */
+function sentWriteFailure(error: unknown): unknown {
+  if (!(error instanceof ProjectReadError) || error.effect !== null) return error;
+  if (error.status === 0 || error.reason === "malformed_error") {
+    return new ProjectReadError(error.status, error.reason, error.category, error.retry, "unknown");
+  }
+  return error;
+}
+
+/** A read's answer: a JSON object, never an array; the caller owns its shape. */
+function objectAnswer(value: unknown): Record<string, unknown> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) throw malformed();
+  return value as Record<string, unknown>;
+}
+
+/**
+ * `knowledge.create_thread` answers `{ thread }` about the requested project, with the title and body of `sent`
+ * (the parsed JSON of the body sent); the copy is returned as `{ value }`.
+ */
+function parseCreatedThread(value: unknown, requested: ProjectId, sent: unknown): { value: KnowledgeThreadDto } {
+  const thread = exact(exact(value, ["thread"]).thread, THREAD_KEYS);
+  if (projectIdOf(thread.projectId) !== requested) throw mismatched();
+  if (thread.revision !== 1) throw malformed();
+  const copy: KnowledgeThreadDto = {
+    id: nonEmpty(thread.id), projectId: requested, title: text(thread.title), body: text(thread.body), revision: 1,
+    createdBy: nonEmpty(thread.createdBy), createdAt: instant(thread.createdAt), updatedAt: instant(thread.updatedAt),
+  };
+  if (!knowledgeThreadContentConfirms(sent, copy)) throw mismatched();
+  return { value: copy };
+}
+
+/**
+ * One Knowledge operation on the operations surface: `name` from the closed
+ * list, `input` its raw input (it must name a valid `projectId` and never
+ * carry `idempotencyKey`), and for a write exactly one idempotency key in
+ * the runner's grammar (a read takes none). Resolves with the answer's JSON
+ * object; a content write answers `{ value }` once its value confirms the
+ * request, and thread creation is returned as `{ value: thread }`. With
+ * `tab` the request presents the tab's binding under the rules of the module
+ * comment.
+ */
+export async function knowledgeOperation(credential: ProjectReadCredential, name: KnowledgeOperationName, input: object,
+  options: { signal?: AbortSignal; tab?: TabCoordination; idempotencyKey?: string } = {}): Promise<object> {
+  const prepared = prepare(credential);
+  if (!isKnowledgeOperationName(name)) throw localError("unknown_operation");
+  const raw = plainInput(input);
+  if (Object.prototype.hasOwnProperty.call(raw, "idempotencyKey")) throw localError("invalid_input");
+  const requested = requestedProject(typeof raw.projectId === "string" ? raw.projectId : "");
+  const write = isKnowledgeWrite(name);
+  const key = options.idempotencyKey;
+  if (write ? typeof key !== "string" || !IDEMPOTENCY_KEY.test(key) : key !== undefined) throw localError("invalid_idempotency_key");
+  let serialized: string;
+  // The parsed body as sent: an answer is confirmed against it, never against `raw`, which the caller may change.
+  let sent: unknown;
+  try { serialized = JSON.stringify(raw); sent = JSON.parse(serialized); } catch { throw localError("invalid_input"); }
+  if (new TextEncoder().encode(serialized).byteLength > (write ? KNOWLEDGE_WRITE_BODY_BYTES : KNOWLEDGE_READ_BODY_BYTES)) throw localError("request_too_large");
+  const { signal, tab } = options;
+  return coordinated(prepared, tab, signal, async presentation => {
+    try {
+      const answer = await post(prepared, `knowledge.${name}`, raw, signal, {
+        ...(presentation === undefined ? {} : { presentation }), ...(write ? { mutation: true, idempotencyKey: key } : {}), serialized,
+      });
+      if (name === "create_thread") return parseCreatedThread(answer, requested, sent);
+      if (!write) return objectAnswer(answer);
+      const body = exact(answer, ["value"]);
+      const fault = knowledgeWriteConfirmationFault(name, sent, requested, objectAnswer(body.value));
+      if (fault !== null) throw fault === "mismatched_response" ? mismatched() : malformed();
+      return body;
+    } catch (error) {
+      throw write ? sentWriteFailure(error) : error;
+    }
+  }, write);
+}
+
+/**
+ * The exclusive credential of `credential` for the deferred legacy Knowledge
+ * route, after the same grammar check as every read and the tab handle's
+ * scope and liveness checks; `live` tells whether the handle is still live.
+ * Nothing is sent and the binding is never presented there.
+ */
+export function legacyKnowledgeTransport(credential: ProjectReadCredential, tab: TabCoordination):
+  { headers: Record<string, string>; credentials: RequestCredentials; live: () => boolean } {
+  const prepared = prepare(credential);
+  const port = portFor(tab, prepared);
+  return { headers: { ...prepared.headers }, credentials: prepared.credentials, live: () => port.live };
+}
+
+/**
+ * The signal that aborts when `tab` ends, for callers that hold reads back
+ * until their turn; `null` for a handle the tab coordination did not create.
+ * It carries nothing of the binding and cannot end the handle.
+ */
+export function tabCoordinationEnd(tab: TabCoordination): AbortSignal | null {
+  return coordinationPort(tab)?.ended ?? null;
+}
+
+/** Throws the same local refusal a bound read would when `tab` cannot be used with `credential`. */
+export function checkTabCoordination(credential: ProjectReadCredential, tab: TabCoordination): void {
+  portFor(tab, prepare(credential));
 }

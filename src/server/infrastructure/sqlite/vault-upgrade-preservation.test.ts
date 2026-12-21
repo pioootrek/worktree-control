@@ -9,7 +9,7 @@ import { ownedFixtureDatabase, unmanagedFixtureDatabase } from "../../unmanaged-
 import { resolveAppPaths, type AppPaths } from "../../paths";
 import { createControllerBackup } from "../../controller-backup";
 import { IdentityService } from "../../modules/identity";
-import { KnowledgeService } from "../../modules/knowledge";
+import { LegacyKnowledgeContentService } from "../../modules/knowledge/legacy-content-fixture";
 import { canonicalJson, DevVaultCipher, DevVaultService, devOwnerSigningMessage, Ed25519DevVaultOwnerVerifier } from "../../modules/dev-vault";
 import { ExternalFileDevVaultKeyProvider } from "../dev-vault";
 import { SqliteStateStore } from "./sqlite-state-store";
@@ -140,7 +140,7 @@ function installation(): Installation {
     const seeded = seedLegacyOwner(ownedFixtureDatabase(store), { at: PAST });
     const owner = legacyOwnerActor(seeded);
     const identity = legacyOwnerAuthority(new IdentityService(store, () => PAST, undefined, undefined, TRUSTED_INSTALLATION), seeded);
-    const knowledgeService = new KnowledgeService(store, identity, () => PAST);
+    const knowledgeService = new LegacyKnowledgeContentService(store, identity, () => PAST);
     const register = (name: string) => store.addProject({ name, repositoryPath: `/code/${name}`, port: ports++, executable: "node", args: [] }).id;
     const alpha = register("alpha"), beta = register("beta");
     const project = seedLegacyOwnerKnowledge(store, owner.principalId, { name: "Alpha knowledge", permissions: ["knowledge:read", "knowledge:write"], at: PAST });

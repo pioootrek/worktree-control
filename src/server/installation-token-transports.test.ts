@@ -12,7 +12,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { SqliteStateStore } from "./sqlite-store";
 import { AuthenticationService } from "./modules/authentication";
 import { IdentityService } from "./modules/identity";
-import { KnowledgeService } from "./modules/knowledge";
+import { KnowledgeAttachmentService, KnowledgeService } from "./modules/knowledge";
 import { AgentTokenVerifier } from "./modules/operations";
 import { ControlService } from "./control-service";
 import { ProcessManager } from "./process-manager";
@@ -28,6 +28,8 @@ import { writeServiceAccess } from "../cli/service-access";
 import { OWNER_CREDENTIAL_REQUIRED } from "../cli/credentials";
 import { scopedAgent } from "./infrastructure/sqlite/fixtures/token-mode-identity";
 import { legacyAgentTokens } from "./legacy-agent-token-fixture";
+import { knowledgeContentNames } from "@/shared/contracts/knowledge-content";
+import { legacyKnowledgeSchemas } from "@/shared/contracts/knowledge";
 
 const cleanups: Array<() => void | Promise<void>> = [];
 /** The identity and project reads that left every legacy /mcp mode with the project family (D3-1e), with no alias. */
@@ -65,7 +67,7 @@ async function setup(mode: "token" | "open" = "token") {
   const setupActor = configuration.authenticateInstallation(installationToken)!;
   const setupIdentity = new IdentityService(store, undefined, undefined, undefined, configuration);
   const project = setupIdentity.createKnowledgeProject({ name: "Shared" }, setupActor);
-  const agent = scopedAgent(store, { identity: setupIdentity, installation: setupActor }, { id: "reader-agent", projectId: project.id, permissions: ["knowledge:read"], label: "reader" });
+  const agent = scopedAgent(store, { identity: setupIdentity, installation: setupActor }, { id: "reader-agent", projectId: project.id, permissions: ["knowledge:read", "attachments:read"], label: "reader" });
   const { token: agentToken, credential: agentCredential } = agent;
   configuration.setMode(mode, "test");
   const authentication = new AuthenticationService(store);
@@ -73,7 +75,8 @@ async function setup(mode: "token" | "open" = "token") {
 
   const events = new EventStream();
   cleanups.push(() => events.close());
-  const knowledge = new KnowledgeService(store, identity, undefined, undefined, events.publishKnowledge);
+  const attachments = new KnowledgeAttachmentService(store, identity, join(directory, "attachments"));
+  const knowledge = new KnowledgeService(store, identity, undefined, undefined, events.publishKnowledge, attachments);
   const git = { list: vi.fn(async () => []) };
   const service = new ControlService(store, git as never, new ProcessManager(), undefined, undefined, undefined, undefined, undefined, undefined, undefined, knowledge);
   const web = createControllerServer({
@@ -108,8 +111,21 @@ async function setup(mode: "token" | "open" = "token") {
     await run(args, cliPaths, { environment, write: (line) => output.push(line) });
     return JSON.parse(output[0]!) as Record<string, unknown>;
   };
-  return { store, service, web, databasePath, authentication, identity, project, agent, agentToken, agentCredential, installationToken, base, endpoint, knowledgeCall, mcpClient, mcp, events, cli };
+  /** The legacy route's remaining writes are project lifecycle ones; each takes the current revision. */
+  const lifecycle = (idempotencyKey: string) =>
+    ({ projectId: project.id, expectedRevision: store.getKnowledgeProject(project.id)!.revision, idempotencyKey });
+  /** History of the project lifecycle writes only, not of the setup's project creation. */
+  const lifecycleHistory = () => {
+    const database = unmanagedFixtureDatabase(databasePath, { readonly: true });
+    try {
+      return database.prepare("SELECT operation, principal_id, authentication_method FROM knowledge_history WHERE record_kind = 'project' AND operation IN ('archived', 'updated') ORDER BY id").all();
+    } finally { database.close(); }
+  };
+  return { store, service, web, databasePath, authentication, identity, project, agent, agentToken, agentCredential, installationToken, base, endpoint, knowledgeCall, mcpClient, mcp, events, cli, lifecycle, lifecycleHistory };
 }
+
+/** Thread creation, the two project reads and the 26 content operations left both legacy routes (D3-2b). */
+const RETIRED_KNOWLEDGE = ["create_thread", "project", "projects", ...knowledgeContentNames] as const;
 
 describe("installation token mode across transports", () => {
   it("accepts only the installation token for the runtime API and rejects legacy secrets", async () => {
@@ -132,25 +148,31 @@ describe("installation token mode across transports", () => {
 
   it("gives the installation authority full knowledge access and records it in history", async () => {
     const f = await setup();
-    const created = await f.knowledgeCall(f.installationToken, "create_task", {
-      projectId: f.project.id, title: "Installation task", description: "Created without a grant", idempotencyKey: "installation-task",
-    });
-    expect(created.status).toBe(200);
-    const denied = await f.knowledgeCall(f.agentToken, "create_task", {
-      projectId: f.project.id, title: "Reader task", description: "Reader has no write grant", idempotencyKey: "reader-task",
-    });
+    const archived = await f.knowledgeCall(f.installationToken, "archive_project", f.lifecycle("installation-archive"));
+    expect(archived.status).toBe(200);
+    expect(await archived.json()).toMatchObject({ value: { id: f.project.id, status: "archived" } });
+    // The reader has no knowledge:write; its refusal leaves the revision unchanged.
+    const revision = f.store.getKnowledgeProject(f.project.id)!.revision;
+    const denied = await f.knowledgeCall(f.agentToken, "restore_project", f.lifecycle("reader-restore"));
     expect(denied.status).toBe(403);
-
-    const projects = await (await f.knowledgeCall(f.installationToken, "projects", {})).json() as { items: Array<{ id: string; writable: boolean }> };
-    expect(projects.items).toEqual([expect.objectContaining({ id: f.project.id, writable: true })]);
-    const readerProjects = await (await f.knowledgeCall(f.agentToken, "projects", {})).json() as { items: Array<{ writable: boolean }> };
-    expect(readerProjects.items).toEqual([expect.objectContaining({ writable: false })]);
-    const project = await (await f.knowledgeCall(f.installationToken, "project", { projectId: f.project.id })).json() as { writable: boolean };
-    expect(project.writable).toBe(true);
+    expect(f.store.getKnowledgeProject(f.project.id)!.revision).toBe(revision);
+    expect((await f.knowledgeCall(f.installationToken, "restore_project", f.lifecycle("installation-restore"))).status).toBe(200);
+    // Both callers still read through a remaining operation.
+    for (const token of [f.installationToken, f.agentToken]) {
+      expect(await (await f.knowledgeCall(token, "attachment_policy", { projectId: f.project.id })).json()).toMatchObject({ used: { bytes: 0, files: 0 } });
+    }
+    // The retired operations are one authenticated refusal for this authority and the reader alike, with no effect.
+    const before = f.store.getKnowledgeProject(f.project.id);
+    for (const operation of RETIRED_KNOWLEDGE) for (const token of [f.installationToken, f.agentToken]) {
+      const retired = await f.knowledgeCall(token, operation, { projectId: f.project.id });
+      expect(retired.status, operation).toBe(400);
+      expect(await retired.json(), operation).toEqual({ code: "invalid_request", error: "Invalid knowledge operation." });
+    }
+    expect(f.store.getKnowledgeProject(f.project.id)).toEqual(before);
 
     // `GET /api/identity` and `POST /api/runtime/read` were retired (D3-1e, rows 11.1 and 1.1): a
     // terminal 404 for this authority too, with no describe call. The installation's authority is
-    // evidenced on supported surfaces instead: writable Knowledge above, and below the retained
+    // evidenced on supported surfaces instead: the archive and restore above, and below the retained
     // administration action and the history row written as the installation token.
     const describeIdentity = vi.spyOn(f.identity, "describeIdentity");
     for (const path of ["/api/identity", "/api/runtime/read"]) for (const method of ["GET", "POST"]) {
@@ -165,7 +187,8 @@ describe("installation token mode across transports", () => {
       body: JSON.stringify(body),
     });
     const grants = f.store.listKnowledgeProjectGrants(f.agent.id);
-    expect(grants).toEqual([expect.objectContaining({ projectId: f.project.id, permissions: ["knowledge:read"] })]);
+    expect(grants).toEqual([expect.objectContaining({ projectId: f.project.id })]);
+    expect([...grants[0]!.permissions].sort()).toEqual(["attachments:read", "knowledge:read"]);
     const credentials = f.store.listPrincipalCredentials(f.agent.id);
     expect(credentials).toEqual([expect.objectContaining({ id: f.agentCredential.id, kind: "agent_token", status: "active" })]);
     // The legacy grant and role administration (D3-1b) and the agent token and runtime credential
@@ -201,10 +224,10 @@ describe("installation token mode across transports", () => {
     expect((await admin(f.installationToken, { action: "create-knowledge-project", name: "Retained" })).status).toBe(200);
     expect((await admin(f.agentToken, { action: "create-knowledge-project", name: "Escalation" })).status).toBe(403);
 
-    const database = unmanagedFixtureDatabase(f.databasePath, { readonly: true });
-    const history = database.prepare("SELECT principal_id, authentication_method FROM knowledge_history WHERE record_kind = 'task'").all();
-    database.close();
-    expect(history).toEqual([{ principal_id: "installation", authentication_method: "installation_token" }]);
+    expect(f.lifecycleHistory()).toEqual([
+      { operation: "archived", principal_id: "installation", authentication_method: "installation_token" },
+      { operation: "updated", principal_id: "installation", authentication_method: "installation_token" },
+    ]);
   });
 
   it("opens runtime and knowledge MCP tools for the installation token and rejects the legacy MCP token", async () => {
@@ -212,7 +235,13 @@ describe("installation token mode across transports", () => {
     const client = await f.mcpClient(f.installationToken);
     const describeIdentity = vi.spyOn(f.identity, "describeIdentity");
     const tools = (await client.listTools()).tools.map(({ name }) => name);
-    expect(tools).toEqual(expect.arrayContaining(["wait_for_status_change", "claim_project", "list_test_presets", "get_server_capacity", "knowledge_create_task"]));
+    expect(tools).toEqual(expect.arrayContaining(["wait_for_status_change", "claim_project", "list_test_presets", "get_server_capacity"]));
+    // Only the remaining legacy Knowledge operations are tools here; the retired ones are unknown (D3-2b).
+    const legacyTools = Object.keys(legacyKnowledgeSchemas).map(name => `knowledge_${name}`).sort();
+    expect(tools.filter(name => name.startsWith("knowledge_")).sort()).toEqual(legacyTools);
+    for (const name of ["knowledge_create_task", "knowledge_projects", "knowledge_create_thread"]) {
+      expect(await client.callTool({ name, arguments: { projectId: randomUUID() } })).toMatchObject({ isError: true, content: [{ type: "text", text: `MCP error -32602: Tool ${name} not found` }] });
+    }
     await expectRetiredTools(client, randomUUID());
     await expectInstallationResources(client, randomUUID());
 
@@ -224,7 +253,7 @@ describe("installation token mode across transports", () => {
     expect(legacy.status).toBe(401);
     const scoped = await f.mcpClient(f.agentToken);
     const scopedTools = (await scoped.listTools()).tools.map(({ name }) => name);
-    expect(scopedTools).toContain("knowledge_create_task");
+    expect(scopedTools.filter(name => name.startsWith("knowledge_")).sort()).toEqual(legacyTools);
     expect(scopedTools).not.toContain("wait_for_status_change");
     await expectRetiredTools(scoped, randomUUID());
     // The read-only Knowledge agent registers no resource: every resource method is unknown, the retired URIs included.
@@ -245,7 +274,7 @@ describe("installation token mode across transports", () => {
       accountId: accountAgent, tokenId, label: "account", verifierHash: createHash("sha256").update(accountToken, "utf8").digest("hex"),
       expiresAt: "2999-01-01T00:00:00.000Z", at: new Date().toISOString(), author: { principalId: "installation", authenticationMethod: "installation_token" },
     });
-    expect((await f.knowledgeCall(accountToken, "projects", {})).status).toBe(401);
+    expect((await f.knowledgeCall(accountToken, "attachment_policy", { projectId: f.project.id })).status).toBe(401);
     expect((await fetch(`${f.base}/api/identity/admin`, {
       method: "POST", headers: { Authorization: `Bearer ${accountToken}`, "Content-Type": "application/json" },
       body: JSON.stringify({ action: "create-knowledge-project", name: "Account" }),
@@ -259,7 +288,7 @@ describe("installation token mode across transports", () => {
     // Refused before usage: the credential is untouched, still active and never marked used.
     expect(f.store.getCredentialForAuthentication(tokenId)).toMatchObject({ status: "active", revokedAt: null, lastUsedAt: null });
     // Positive controls in the same token-mode controller: the synthetic agent over HTTP and MCP.
-    expect((await f.knowledgeCall(f.agentToken, "projects", {})).status).toBe(200);
+    expect((await f.knowledgeCall(f.agentToken, "attachment_policy", { projectId: f.project.id })).status).toBe(200);
     expect((await (await f.mcpClient(f.agentToken)).listTools()).tools.length).toBeGreaterThan(0);
     // The same rows under the shared better-auth agent verifier: the account token is valid, the synthetic one is not.
     const betterAuth = new AgentTokenVerifier({ reader: f.store.machineCredentialReader(), now: () => Date.now() });
@@ -284,10 +313,12 @@ describe("installation token mode across transports", () => {
     const dashboard = await (await fetch(`${f.base}/api/dashboard`)).json() as { authentication: { mode: string; listen: string } };
     expect(dashboard.authentication).toEqual({ mode: "open", listen: "127.0.0.1:0" });
     // Grants are no boundary for anonymous callers: even a read-only agent credential is ignored.
-    const created = await f.knowledgeCall(f.agentToken, "create_task", {
+    const archived = await f.knowledgeCall(f.agentToken, "archive_project", f.lifecycle("open-archive"));
+    expect(archived.status).toBe(200);
+    // A retired operation is refused for the anonymous authority too, before any dispatch.
+    expect((await f.knowledgeCall(f.agentToken, "create_task", {
       projectId: f.project.id, title: "Anonymous task", description: "Open mode", idempotencyKey: "open-task",
-    });
-    expect(created.status).toBe(200);
+    })).status).toBe(400);
     // Owner bootstrap was removed (D3-1a): open mode serves no such endpoint, and never issues an owner session.
     const bootstrap = await fetch(`${f.base}/api/identity/bootstrap`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
     expect(bootstrap.status).toBe(404);
@@ -307,14 +338,13 @@ describe("installation token mode across transports", () => {
     const client = new Client({ name: "anonymous", version: "1" });
     await client.connect(new StreamableHTTPClientTransport(f.endpoint));
     cleanups.push(() => client.close());
-    expect((await client.listTools()).tools.map(({ name }) => name)).toEqual(expect.arrayContaining(["wait_for_status_change", "claim_project", "knowledge_create_task"]));
+    const anonymousTools = (await client.listTools()).tools.map(({ name }) => name);
+    expect(anonymousTools).toEqual(expect.arrayContaining(["wait_for_status_change", "claim_project", "knowledge_archive_project"]));
+    expect(anonymousTools).not.toContain("knowledge_create_task");
     await expectRetiredTools(client, randomUUID());
     await expectInstallationResources(client, randomUUID());
 
-    const database = unmanagedFixtureDatabase(f.databasePath, { readonly: true });
-    const history = database.prepare("SELECT principal_id, authentication_method FROM knowledge_history WHERE record_kind = 'task'").all();
-    database.close();
-    expect(history).toEqual([{ principal_id: "installation", authentication_method: "none" }]);
+    expect(f.lifecycleHistory()).toEqual([{ operation: "archived", principal_id: "installation", authentication_method: "none" }]);
 
     const anonymous = f.authentication.anonymousInstallation()!;
     f.authentication.setMode("token", "test");
@@ -336,11 +366,9 @@ describe("installation token mode across transports", () => {
 
   it("runs knowledge and identity CLI commands against an open-mode controller without token variables", async () => {
     const f = await setup("open");
-    const task = (await f.cli("knowledge", ["create_task", "--json", JSON.stringify({
-      projectId: f.project.id, title: "CLI task", description: "Open mode CLI", idempotencyKey: "open-cli-task",
-    })])).value as { id: string };
-    expect(task.id).toEqual(expect.any(String));
-    expect((await f.cli("knowledge", ["projects"])).items).toEqual([expect.objectContaining({ id: f.project.id, writable: true })]);
+    const archived = (await f.cli("knowledge", ["archive_project", "--json", JSON.stringify(f.lifecycle("open-cli-archive"))])).value as { id: string; status: string };
+    expect(archived).toMatchObject({ id: f.project.id, status: "archived" });
+    expect(await f.cli("knowledge", ["attachment_policy", "--json", JSON.stringify({ projectId: f.project.id })])).toMatchObject({ used: { bytes: 0, files: 0 } });
     // Agents have no supported creator in this cut: the principal is established through the store.
     f.store.savePrincipal({ id: "open-agent", kind: "agent", status: "active" }, "fixture");
     expect((await f.cli("identity", ["create-knowledge-project", "--name", "Open CLI"])).project).toMatchObject({ name: "Open CLI" });
@@ -358,17 +386,13 @@ describe("installation token mode across transports", () => {
     expect(f.store.listPrincipalCredentials("open-agent")).toEqual([]);
     expect(f.store.listPrincipalCredentials(f.agent.id)).toEqual([expect.objectContaining({ id: f.agentCredential.id, status: "active", revokedAt: null })]);
 
-    const database = unmanagedFixtureDatabase(f.databasePath, { readonly: true });
-    const history = database.prepare("SELECT principal_id, authentication_method FROM knowledge_history WHERE record_kind = 'task'").all();
-    database.close();
-    expect(history).toEqual([{ principal_id: "installation", authentication_method: "none" }]);
+    expect(f.lifecycleHistory()).toEqual([{ operation: "archived", principal_id: "installation", authentication_method: "none" }]);
   });
 
   it("keeps CLI credentials mandatory in token mode and scoped agent tokens within their grants", async () => {
     const f = await setup();
-    const create = (environment: Record<string, string>, key: string) => f.cli("knowledge", ["create_task", "--json", JSON.stringify({
-      projectId: f.project.id, title: "Protected", description: "Token mode", idempotencyKey: key,
-    })], environment);
+    const create = (environment: Record<string, string>, key: string) => f.cli("knowledge", ["archive_project", "--json", JSON.stringify(f.lifecycle(key))], environment);
+    const read = (environment: Record<string, string>) => f.cli("knowledge", ["attachment_policy", "--json", JSON.stringify({ projectId: f.project.id })], environment);
     await expect(create({}, "missing")).rejects.toThrow(/WORKTREE_CONTROL_KNOWLEDGE_TOKEN.*worktree-control MCP server.*Never ask the user/);
     const administer = ["create-knowledge-project", "--name", "Administered"];
     await expect(f.cli("identity", administer)).rejects.toThrow(OWNER_CREDENTIAL_REQUIRED);
@@ -378,7 +402,7 @@ describe("installation token mode across transports", () => {
 
     // A read-only agent reads through the CLI but cannot write or administer identity.
     const reader = { WORKTREE_CONTROL_KNOWLEDGE_TOKEN: f.agentToken };
-    expect((await f.cli("knowledge", ["projects"], reader)).items).toEqual([expect.objectContaining({ id: f.project.id, writable: false })]);
+    expect(await read(reader)).toMatchObject({ used: { bytes: 0, files: 0 } });
     await expect(create(reader, "reader")).rejects.toThrow("knowledge_forbidden");
     await expect(f.cli("identity", administer, { WORKTREE_CONTROL_OWNER_TOKEN: f.agentToken })).rejects.toThrow("uprawnień instalacji");
 
@@ -393,12 +417,13 @@ describe("installation token mode across transports", () => {
     for (const environment of callers) {
       await expect(f.cli("identity", retired, environment)).rejects.toThrow("Available identity commands");
     }
-    expect((await f.cli("knowledge", ["projects"], reader)).items).toEqual([expect.objectContaining({ id: f.project.id, writable: false })]);
+    expect(await read(reader)).toMatchObject({ used: { bytes: 0, files: 0 } });
     // Historical token mode (deferred): the agent token is revoked by the test-only writer as the current
     // installation actor, and the CLI refuses it at once.
     legacyAgentTokens(f.store, f.identity, f.authentication.authenticateInstallation(f.installationToken)!).revoke(f.agentCredential.id);
-    await expect(f.cli("knowledge", ["projects"], reader)).rejects.toThrow("invalid_credential");
-    await create(installation, "installation");
+    await expect(read(reader)).rejects.toThrow("invalid_credential");
+    expect(f.store.getKnowledgeProject(f.project.id)).toMatchObject({ status: "active" });
+    expect((await create(installation, "installation")).value).toMatchObject({ status: "archived" });
   });
 
   it("ends live MCP sessions and event streams when the admin channel changes the policy", async () => {

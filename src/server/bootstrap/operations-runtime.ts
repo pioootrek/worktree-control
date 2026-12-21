@@ -5,7 +5,7 @@ import type { LogWriter } from "../log-writer";
 import { AuthenticationProviderError, type VerifiedProviderSession } from "../modules/authentication";
 import {
   AgentTokenVerifier, CoalescingWorktreeDiscovery, CompositeCredentialVerifier, createAccountOperations, createAccountProviderOperations, createAccountTokenOperations,
-  createCoordinationOperations, createKnowledgeWrites, createListenerBoundary, createProjectReads, createRoleOperations, InstallationVerifier,
+  createCoordinationOperations, createKnowledgeContentOperations, createKnowledgeWrites, createListenerBoundary, createProjectReads, createRoleOperations, InstallationVerifier,
   OperationError, OperationRegistry, OperationRunner, ProviderSessionVerifier, sessionDescribe,
   sqliteGrants, SqliteResourceResolver, admissionFailureOf, classify, coordinationFacts, currentAuthorityWithCredential, mintOfflineContext, publicError,
   resolveAcceptance,
@@ -20,6 +20,7 @@ import { CONTROLLER_OPERATION_SESSION_POLICY, ControllerOperationSessionResoluti
 import type { AuthenticationRequestBudget } from "./authentication-request-budget";
 import { CoordinationBudget } from "./coordination-budget";
 import { createCoordinationRevocation, initializeRefusal, OPERATOR_BINDING_LIMIT, operatorBindingOf, presentationKind } from "./coordination-runtime";
+import { knowledgeContentPorts } from "./knowledge-content";
 import type { OperationRetention } from "./operation-retention";
 
 type ServedListener = Exclude<ListenerKind, "offline">;
@@ -92,11 +93,12 @@ export interface OperationsRuntimeOptions {
    */
   retention?: OperationRetention | null;
   /**
-   * The controller's scoped Knowledge change publisher, called after a fresh
-   * `knowledge.create_thread`. Absent (offline callers): nothing is published.
-   * Bootstrap adapts it into the operation's total port: a throw or a returned
-   * promise stays inside the adapter, so a missed refresh never turns a durable
-   * thread into an unknown record.
+   * The controller's scoped Knowledge change publisher, called exactly once
+   * after each fresh Knowledge write (`knowledge.create_thread` and the eleven
+   * content writes of D3-2b), never on a replay or a refusal. Absent (offline
+   * callers): nothing is published. Bootstrap adapts it into each operation's
+   * total port: a throw or a returned promise stays inside the adapter, so a
+   * missed refresh never turns a durable record into an unknown one.
    */
   knowledge?: { changed(projectId: string): unknown };
   /**
@@ -239,24 +241,32 @@ export function buildOperationsRuntime(options: OperationsRuntimeOptions) {
   registry.register(projectReads.list);
   registry.register(projectReads.status);
   registry.register(projectReads.worktrees);
+  // The one Knowledge change publisher of every Knowledge write, read once here. Each operation calls it exactly once
+  // after a fresh success (its finalize; a replay never gets there). Total: a throw is logged by operation ID without
+  // the thrown value, and a returned promise's rejection is absorbed.
+  const publish = options.knowledge?.changed;
+  const knowledgeChanged = (projectId: string, operationId: string): void => {
+    if (typeof publish !== "function") return;
+    try {
+      const returned: unknown = Reflect.apply(publish, options.knowledge, [projectId]);
+      // Do not leave a rejected promise unhandled; the refresh is best effort.
+      if (typeof returned === "object" && returned !== null && typeof (returned as { then?: unknown }).then === "function") Promise.resolve(returned).catch(() => undefined);
+    } catch {
+      try { logs.controller("operations.knowledge_notification_failed", { operationId }); } catch { /* Diagnostics never change the outcome. */ }
+    }
+  };
   // The first retained mutation (D2b-2) over the store's own thread writer. It
   // shares no code or idempotency table with the legacy Knowledge write.
-  const publish = options.knowledge?.changed;
   const knowledgeWrites = createKnowledgeWrites({
     writer: store.knowledgeThreadWriter(),
-    changed(projectId) {
-      if (typeof publish !== "function") return;
-      try {
-        const returned: unknown = Reflect.apply(publish, options.knowledge, [projectId]);
-        // Do not leave a rejected promise unhandled; the refresh is best effort.
-        if (typeof returned === "object" && returned !== null && typeof (returned as { then?: unknown }).then === "function") Promise.resolve(returned).catch(() => undefined);
-      } catch {
-        try { logs.controller("operations.knowledge_notification_failed", { operationId: "knowledge.create_thread" }); } catch { /* Diagnostics never change the outcome. */ }
-      }
-    },
+    changed: projectId => knowledgeChanged(projectId, "knowledge.create_thread"),
     id: randomUUID,
   });
   registry.register(knowledgeWrites.createThread);
+  // The Knowledge content family (D3-2b): the 26 D3-2a definitions over bootstrap's ports, in every supported mode;
+  // each excludes the worker listener. Their ports take the store's writer lazily, inside an admitted phase.
+  const knowledgeContent = createKnowledgeContentOperations(knowledgeContentPorts(store, knowledgeChanged));
+  for (const operation of Object.values(knowledgeContent)) registry.register(operation);
   // Account administration (D3-1a) over the store's own account port. It administers
   // better-auth accounts only; open and token mode answer accounts_not_enabled.
   const accounts = createAccountOperations({ store: store.accountAdministration(), id: randomUUID });

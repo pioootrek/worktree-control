@@ -2,12 +2,11 @@ import { knowledgeSourceHref } from "@/shared/contracts/knowledge-links";
 import { knowledgeMarkdownId, knowledgeMarkdownLinkTarget } from "@/shared/contracts/knowledge-markdown";
 import { createHash } from "node:crypto";
 import { z } from "zod";
-import type { AuthenticatedPrincipal, IdentityService } from "@/server/modules/identity";
 import type { KnowledgeSource, KnowledgeMemory, MemoryRequest, KnowledgeTaskContext, KnowledgeContextMemory, KnowledgeSourceState, KnowledgeExport, KnowledgeSupersessionHistory } from "@/shared/contracts/knowledge-memory";
 import type { KnowledgeContentRequest } from "@/shared/contracts/knowledge-content";
 import { memorySchemas } from "@/shared/contracts/knowledge-memory-schemas";
 import { KNOWLEDGE_PROVENANCE_METHODS, operatorProvenanceConsistent } from "@/shared/contracts/operator-provenance";
-import type { KnowledgeStore, KnowledgeMutationContext, KnowledgeOperationsMutationContext } from "./contracts";
+import type { KnowledgeStore, KnowledgeOperationsMutationContext } from "./contracts";
 import { nextRevision, type KnowledgeContentScope } from "./content-scope";
 import { KnowledgeError } from "./knowledge-error";
 
@@ -22,7 +21,7 @@ const clip = (value: string, length: number) => Array.from(value).slice(0, lengt
 type MemoryOperation = keyof typeof memorySchemas;
 type MemoryWriteOperation = "create_memory" | "update_memory" | "approve_memory" | "archive_memory" | "restore_memory" | "supersede_memory";
 type MemoryReadOperation = Exclude<MemoryOperation, MemoryWriteOperation>;
-/** A memory request without the legacy idempotency key: the shape both paths share. */
+/** A memory request without the legacy idempotency key: the shape the operations path runs. */
 type MemoryContentRequest = { [K in MemoryOperation]: { operation: K; input: Omit<Extract<MemoryRequest, { operation: K }>["input"], "idempotencyKey"> } }[MemoryOperation];
 type MemoryReadRequest = Extract<MemoryContentRequest, { operation: MemoryReadOperation }>;
 type MemoryWriteRequest = Extract<MemoryContentRequest, { operation: MemoryWriteOperation }>;
@@ -44,8 +43,9 @@ const contentSchemas: Readonly<Record<string, z.ZodType>> = Object.freeze(Object
 })));
 
 // ---------------------------------------------------------------------------
-// Reads and validation shared by the legacy service and the operations path.
-// Every lookup is scoped by project: a record of another project reads as missing.
+// Reads and validation of the operations path, with the DTOs and limits of the
+// legacy memory service that D3-2b retired. Every lookup is scoped by project:
+// a record of another project reads as missing.
 // ---------------------------------------------------------------------------
 
 function readMemory(store: KnowledgeStore, projectId: string, id: string) {
@@ -380,45 +380,4 @@ export function runMemoryContent(store: KnowledgeStore, request: Extract<Knowled
   const content = contentRequest(request);
   if (isWrite(content)) return writeContent(store, content, scope);
   return readContent(store, () => scope.now, content);
-}
-
-/** Invoked only after the shared HTTP/MCP/CLI schema validation. */
-export class KnowledgeMemoryService {
-  constructor(
-    private readonly store: KnowledgeStore,
-    private readonly identity: Pick<IdentityService, "authorizeKnowledge" | "describeIdentity">,
-    private readonly clock: () => string,
-    private readonly id: () => string,
-    private readonly changed: (projectId: string) => void,
-  ) {}
-
-  execute(request: MemoryRequest, actor: AuthenticatedPrincipal) {
-    const { projectId } = request.input;
-    const permission = request.operation === "approve_memory" ? "knowledge:approve"
-      : "idempotencyKey" in request.input ? "knowledge:write"
-        : request.operation === "export_context" ? "knowledge:export" : "knowledge:read";
-    this.identity.authorizeKnowledge(actor, projectId, permission, { allowArchived: true });
-    // Mutation responses (including replay) contain retained record content.
-    if ("idempotencyKey" in request.input || request.operation === "export_context") {
-      this.identity.authorizeKnowledge(actor, projectId, "knowledge:read", { allowArchived: true });
-    }
-    switch (request.operation) {
-      case "memory": case "memories": case "search": case "check_context_export": case "task_context": case "export_context":
-        return readContent(this.store, () => this.clock(), request);
-      default: return this.mutate(request, actor);
-    }
-  }
-
-  private mutate(request: Extract<MemoryRequest, { input: { idempotencyKey: string } }>, actor: AuthenticatedPrincipal) {
-    const { input, operation } = request;
-    const context: KnowledgeMutationContext = { actor, projectId: input.projectId, idempotencyKey: input.idempotencyKey, requestHash: hash(input) };
-    const replay = this.store.findIdempotentResult<KnowledgeMemory>(operation, context);
-    if (replay) return replay;
-    requireActiveProject(this.store, input.projectId);
-    const now = this.clock();
-    const { memory, expectedRevision } = memoryCandidate(this.store, request, actor.principalId, now, () => this.id());
-    const result = this.store.saveMemory(memory, expectedRevision, operation, context);
-    if (!result.replayed) this.changed(input.projectId);
-    return result;
-  }
 }

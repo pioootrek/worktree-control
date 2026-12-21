@@ -6,6 +6,8 @@ import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import type { TabCoordination } from "@/features/coordination/tab-coordination";
+import type { ProjectReadCredential } from "@/features/projects/project-reads-client";
 import { Plus, Search, ArrowLeft, RefreshCw, Expand, Shrink, SlidersHorizontal } from "lucide-react";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import { TaskStatus } from "./task-status";
@@ -13,7 +15,8 @@ import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useI18n } from "@/i18n/provider";
 import type { KnowledgeFilters } from "@/shared/contracts/knowledge";
-import { isKnowledgeAccessError, knowledgeIdentity, type KnowledgeAccess } from "./knowledge-client";
+import type { KnowledgeAccess } from "./knowledge-client";
+import { approvalHint, credentialKey, exportHint } from "./knowledge-hints";
 import { KnowledgeEditor, fieldClass, type EditorMode } from "./knowledge-editor";
 import { MemoryPanel } from "./memory-panel";
 import { KnowledgeRelations } from "./knowledge-relations";
@@ -31,11 +34,19 @@ const subscribeLocation = (listener: () => void) => { window.addEventListener("p
 const locationSnapshot = () => window.location.search;
 const serverLocationSnapshot = () => "";
 
-export function KnowledgeDashboard({ token: transportToken, setToken, access, change, onSessionLost }: { token: string; setToken: (value: string) => void; access: KnowledgeAccess; change: { version: number; projectIds: string[] }; onSessionLost?: () => void }) {
+/**
+ * The Knowledge view of one mounted dashboard session. `credential` and
+ * `coordination` are the session's own (the account cookie, the installation
+ * token or open mode, and the tab's coordination handle); both must stay
+ * stable for the mount, and the parent remounts the view for another
+ * session. There is no separate Knowledge credential, sign-in or disconnect.
+ * The credential is never rendered or put into a key.
+ */
+export function KnowledgeDashboard({ credential, coordination, access, change, onSessionLost }: {
+  credential: ProjectReadCredential; coordination: TabCoordination; access: KnowledgeAccess;
+  change: { version: number; projectIds: string[] }; onSessionLost?: () => void;
+}) {
   const { t, locale } = useI18n();
-  const [credential, setCredential] = useState("");
-  const [loginError, setLoginError] = useState<"auth" | "load" | null>(null);
-  const [busy, setBusy] = useState(false);
   const [mode, updateMode] = useState<EditorMode | null>(null);
   const setMode = (next: EditorMode | null) => {
     updateMode(next);
@@ -64,7 +75,7 @@ export function KnowledgeDashboard({ token: transportToken, setToken, access, ch
   const editorTriggerRef = useRef<HTMLButtonElement | null>(null);
   const workspaceRef = useRef<HTMLDivElement>(null);
   const detailRef = useRef<HTMLDivElement>(null);
-  const token = useKnowledgeSession(transportToken, access === "account" ? onSessionLost : undefined);
+  const token = useKnowledgeSession(credential, coordination, onSessionLost);
   const model = useKnowledge(token, change, access);
   const { selection, identity, projects } = model;
   const locationSearch = useSyncExternalStore(subscribeLocation, locationSnapshot, serverLocationSnapshot);
@@ -131,9 +142,11 @@ export function KnowledgeDashboard({ token: transportToken, setToken, access, ch
   }, [selection.recordId, selection.replyId, selection.projectId, selection.tab, detail, model.rows.items, model.loading]);
   const project = model.project?.id === selection.projectId ? model.project : undefined;
   const writable = project?.writable && project.status === "active";
-  // Approval needs installation authority, which only a full-authority description reports; the controller decides each approval.
-  const approvable = identity?.installationAuthority === true && project?.status === "active";
-  // Attachment routes stay token-only in account mode; the panel hides them instead of showing denials.
+  // Hints from the session description only; the controller decides each approval and export.
+  // An archived or not yet loaded project offers no approval and no explanation of the session's permissions.
+  const approval = identity && project?.status === "active" ? approvalHint(identity, selection.projectId) : "unavailable";
+  const exportable = identity ? exportHint(identity, selection.projectId) : false;
+  // The account session reaches no attachment operation until D3-2c; its views are hidden instead of showing denials.
   const attachmentsEnabled = access !== "account";
   const close = () => setMode(null);
   const navigate = (tab: KnowledgeTab, recordId = "", projectId = selection.projectId, replyId = "", fromSearch = false) => {
@@ -152,21 +165,11 @@ export function KnowledgeDashboard({ token: transportToken, setToken, access, ch
   };
   const activeFilterCount = Number(Boolean(model.filters.status)) + Number(Boolean(model.filters.priority));
 
-  if (access !== "scoped" && model.sessionError) return <div className="max-w-xl space-y-4">
+  // A refused session is reported to its owner; the view offers only a refresh with the same session.
+  if (model.sessionError) return <div className="max-w-xl space-y-4">
     <Alert variant="destructive"><AlertDescription>{t(access === "installation" ? "knowledge.installationAccessRejected" : access === "account" ? "knowledge.accountAccessRejected" : "knowledge.openAccessRejected")}</AlertDescription></Alert>
     <Button variant="outline" onClick={model.reload}><RefreshCw aria-hidden className="size-4" />{t("knowledge.refresh")}</Button>
   </div>;
-
-  if (!token || model.sessionError) return <form className="max-w-xl space-y-4 rounded-xl border border-border p-5" onSubmit={event => {
-    event.preventDefault(); setBusy(true); setLoginError(null);
-    void knowledgeIdentity(credential, "scoped").then(() => { setToken(credential); setCredential(""); }).catch(error => setLoginError(isKnowledgeAccessError(error) ? "auth" : "load")).finally(() => setBusy(false));
-  }}>
-    <h3 className="text-lg font-semibold">{t("knowledge.signIn")}</h3>
-    <p className="text-sm text-muted-foreground">{t("knowledge.signInHelp")}</p>
-    {(loginError || model.sessionError) && <Alert variant="destructive"><AlertDescription>{t(loginError === "load" ? "knowledge.loadFailed" : "knowledge.sessionExpired")}</AlertDescription></Alert>}
-    <Label htmlFor="knowledge-credential">{t("knowledge.credential")}</Label><Input id="knowledge-credential" type="password" value={credential} onChange={event => setCredential(event.target.value)} required autoComplete="off" />
-    <Button type="submit" disabled={busy}>{t("knowledge.signIn")}</Button>
-  </form>;
 
   if (!identity) return model.error ? <div className="space-y-3">
     <Alert variant="destructive"><AlertDescription>{t("knowledge.loadFailed")}</AlertDescription></Alert>
@@ -182,10 +185,12 @@ export function KnowledgeDashboard({ token: transportToken, setToken, access, ch
       <Button className="h-9" variant="outline" onClick={model.reload}><RefreshCw aria-hidden className="size-4" />{t("knowledge.refresh")}</Button>
     </div>
     {(model.projectOffset > 0 || projects.nextOffset !== null) && <div className="flex gap-2"><Button variant="outline" disabled={model.projectOffset === 0} onClick={() => model.setProjectOffset(Math.max(0, model.projectOffset - 25))}>{t("knowledge.previousProjects")}</Button><Button variant="outline" disabled={projects.nextOffset === null} onClick={() => model.setProjectOffset(projects.nextOffset!)}>{t("knowledge.nextProjects")}</Button></div>}
-    {!projects.items.length && !selection.projectId && <p>{t("knowledge.noProjectsHelp")}</p>}
+    {/* Without a selected project a failed read (discovery or identity) is the one alert; the help needs a listing that answered empty. */}
+    {!selection.projectId && (model.error ? <Alert variant="destructive"><AlertDescription>{t("knowledge.loadFailed")}</AlertDescription></Alert>
+      : !projects.items.length && <p>{t("knowledge.noProjectsHelp")}</p>)}
     <div className="flex shrink-0 flex-wrap items-center justify-between gap-3"><Tabs value={selection.tab} onValueChange={value => navigate(value as KnowledgeTab)}><TabsList aria-label={t("knowledge.title")} className="h-auto min-h-10 flex-wrap"><TabsTrigger className="min-h-9" value="backlog">{t("knowledge.backlog")}</TabsTrigger><TabsTrigger className="min-h-9" value="discussions">{t("knowledge.discussions")}</TabsTrigger><TabsTrigger className="min-h-9" value="memory">{t("knowledge.memory")}</TabsTrigger></TabsList></Tabs>{selection.tab !== "memory" && <Button ref={actionRef} disabled={!writable} onClick={event => { editorTriggerRef.current = event.currentTarget; setMode(selection.tab === "discussions" ? "thread" : "task"); setNotice(false); }}><Plus aria-hidden className="size-4" />{t(selection.tab === "backlog" ? "knowledge.addTask" : "knowledge.addDiscussion")}</Button>}</div>
     {notice && <p role="status" className="text-sm">{t("knowledge.saved")}</p>}
-    {selection.tab === "memory" ? (selection.projectId ? <MemoryPanel key={`${identity.principal.id}:${selection.projectId}`} token={token} access={access} principalId={identity.principal.id} projectId={selection.projectId} recordId={selection.recordId} writable={Boolean(writable)} approvable={approvable} attachments={attachmentsEnabled} changeVersion={change.version + model.refreshVersion} onSelect={(tab, id, replyId, fromSearch) => navigate(tab, id, selection.projectId, replyId, fromSearch)} /> : <p>{t("knowledge.noProjectsHelp")}</p>) : selection.projectId && <>
+    {selection.tab === "memory" ? (selection.projectId ? <MemoryPanel key={`${credentialKey(token)}:${identity.principal.id}:${selection.projectId}`} token={token} access={access} principalId={identity.principal.id} projectId={selection.projectId} recordId={selection.recordId} writable={Boolean(writable)} approval={approval} attachments={attachmentsEnabled} changeVersion={change.version + model.refreshVersion} onSelect={(tab, id, replyId, fromSearch) => navigate(tab, id, selection.projectId, replyId, fromSearch)} /> : null) : selection.projectId && <>
       <div className={`shrink-0 space-y-3 ${selection.recordId ? "hidden lg:block" : ""}`}>
         {!writable && <p className="text-sm text-muted-foreground">{t("knowledge.readOnly")}</p>}
         {selection.tab === "backlog" && <nav className="flex flex-wrap gap-1" aria-label={t("knowledge.taskViews")}>
@@ -213,7 +218,7 @@ export function KnowledgeDashboard({ token: transportToken, setToken, access, ch
           </div>}
         </form>
       </div>
-      {selection.projectId && attachmentsEnabled && <AttachmentCapacity key={`${identity.principal.id}:${selection.projectId}`} token={token} projectId={selection.projectId} refreshVersion={model.refreshVersion} />}
+      {selection.projectId && attachmentsEnabled && <AttachmentCapacity key={`${credentialKey(token)}:${identity.principal.id}:${selection.projectId}`} token={token} projectId={selection.projectId} refreshVersion={model.refreshVersion} />}
       {model.error && !editorReady && (!selection.recordId || detail) && <Alert variant="destructive"><AlertDescription>{t("knowledge.loadFailed")}</AlertDescription></Alert>}
       {model.loading && <p role="status">{t("knowledge.loading")}</p>}
       <Dialog open={editorReady} onOpenChange={open => { if (!open) close(); }}>
@@ -221,7 +226,7 @@ export function KnowledgeDashboard({ token: transportToken, setToken, access, ch
           <DialogTitle className="sr-only">{t(mode === "edit" ? "knowledge.edit" : mode === "reply" ? "knowledge.reply" : mode === "thread" ? "knowledge.addDiscussion" : "knowledge.addTask")}</DialogTitle>
           {model.error && <Alert variant="destructive"><AlertDescription>{t("knowledge.loadFailed")}</AlertDescription></Alert>}
           <Button variant="ghost" className="mr-8 w-fit" onClick={model.reload}><RefreshCw aria-hidden className="size-4" />{t("knowledge.refresh")}</Button>
-          <KnowledgeEditor key={`${identity.principal.id}:${selection.projectId}:${mode}:${mode === "task" || mode === "thread" ? "new" : selection.recordId}`} token={token} access={access} principalId={identity.principal.id} projectId={selection.projectId} mode={mode} record={mode === "thread" || mode === "task" ? undefined : detail ?? undefined} onCancel={close} onConflict={model.reload} onSaved={(recordId, tab) => { focusReaderAfterSaveRef.current = true; close(); setNotice(true); model.select({ ...selection, tab: tab ?? selection.tab, recordId: recordId ?? selection.recordId }); model.reload(); }} />
+          <KnowledgeEditor key={`${credentialKey(token)}:${identity.principal.id}:${selection.projectId}:${mode}:${mode === "task" || mode === "thread" ? "new" : selection.recordId}`} token={token} access={access} principalId={identity.principal.id} projectId={selection.projectId} mode={mode} record={mode === "thread" || mode === "task" ? undefined : detail ?? undefined} onCancel={close} onConflict={model.reload} onSaved={(recordId, tab) => { focusReaderAfterSaveRef.current = true; close(); setNotice(true); model.select({ ...selection, tab: tab ?? selection.tab, recordId: recordId ?? selection.recordId }); model.reload(); }} />
         </DialogContent>}
       </Dialog>
       <div className={`grid min-w-0 flex-1 grid-cols-1 rounded-xl border border-border bg-card/30 lg:min-h-0 lg:overflow-hidden ${selection.recordId && !readerExpanded ? "lg:grid-cols-[minmax(320px,360px)_minmax(0,1fr)]" : ""}`} data-knowledge-layout>
@@ -244,7 +249,7 @@ export function KnowledgeDashboard({ token: transportToken, setToken, access, ch
           {detail ? <article className="mx-auto max-w-4xl space-y-5 p-5 sm:p-7">
             <div className="space-y-3">{"description" in detail && <TaskStatus status={detail.status} priority={detail.priority} />}<h3 tabIndex={-1} className="break-words text-2xl font-semibold leading-tight tracking-tight">{"body" in detail ? detail.presentation?.displayTitle ?? detail.title : detail.title}</h3>{"body" in detail && detail.presentation?.imported && <p className="text-xs text-muted-foreground">{t("knowledge.importedDiscussion")}</p>}</div>
             {!("body" in detail && detail.presentation?.imported) && <p className="text-sm text-muted-foreground">{t("knowledge.attribution", { author: detail.createdBy, revision: detail.revision })}</p>}
-            {"description" in detail && <TaskCurrentState key={`${selection.projectId}:${detail.id}`} token={token} projectId={selection.projectId} taskId={detail.id} changeVersion={change.version + detail.revision + model.refreshVersion} onShowHistory={() => { const heading = document.getElementById(`task-history-${detail.id}`); heading?.focus(); heading?.scrollIntoView({ block: "start" }); }} />}
+            {"description" in detail && <TaskCurrentState key={`${credentialKey(token)}:${selection.projectId}:${detail.id}`} token={token} projectId={selection.projectId} taskId={detail.id} changeVersion={change.version + detail.revision + model.refreshVersion} onShowHistory={() => { const heading = document.getElementById(`task-history-${detail.id}`); heading?.focus(); heading?.scrollIntoView({ block: "start" }); }} />}
             {"description" in detail && <h4 id={`task-history-${detail.id}`} tabIndex={-1} className="scroll-mt-24 text-base font-medium outline-offset-2">{t("taskState.historyHeading")}</h4>}
             {"description" in detail ? <p className="max-w-[75ch] whitespace-pre-wrap break-words text-base leading-7">{detail.description}</p> : detail.presentation?.imported ? detail.presentation.preview && <p className="max-w-[75ch] whitespace-pre-wrap break-words text-base leading-7">{detail.presentation.preview}</p> : <p className="max-w-[75ch] whitespace-pre-wrap break-words text-base leading-7">{detail.body}</p>}
             {"body" in detail && <section className="max-w-[75ch] space-y-3" aria-label={t("knowledge.replies")}><h4 data-replies-heading tabIndex={-1} className="scroll-mt-24 font-medium">{t("knowledge.replies")}</h4>{selection.replyId && model.replies.targetFound === false && <p role="alert" className="rounded-md border border-border bg-muted/40 p-3 text-sm">{t("knowledge.replyUnavailable")}</p>}{model.replies.items.some(reply => reply.historicalImport?.sourceOrder === "verified") && <p className="text-xs text-muted-foreground">{t("knowledge.sourceOrderExplanation")}</p>}{model.replies.items.map(reply => <div data-reply-id={reply.id} tabIndex={-1} className={`scroll-mt-24 border-t pt-4 outline-offset-2 ${reply.id === selection.replyId && model.replies.targetFound ? "rounded-md border-primary bg-primary/10 px-3 pb-3 focus-visible:outline-2 focus-visible:outline-ring" : "border-border"}`} key={reply.id}>
@@ -258,7 +263,7 @@ export function KnowledgeDashboard({ token: transportToken, setToken, access, ch
               {reply.historicalImport && <details className="mt-2 text-xs text-muted-foreground"><summary className="cursor-pointer">{t("knowledge.replyDetails")}</summary><p className="mt-1 break-words">{t("knowledge.replyRecordedBy", { author: reply.createdBy, date: replyTime(reply.createdAt, locale, t("knowledge.historicalDateMissing")), revision: reply.revision })}</p></details>}
             </div>)}{(model.replyOffset > 0 || model.replies.nextOffset !== null) && <div className="flex gap-2"><Button variant="outline" disabled={model.replyOffset === 0} onClick={() => changeReplyPage(Math.max(0, model.replyOffset - 25))}>{t("knowledge.previousReplies")}</Button><Button variant="outline" disabled={model.replies.nextOffset === null} onClick={() => changeReplyPage(model.replies.nextOffset!)}>{t("knowledge.nextReplies")}</Button></div>}</section>}
             <div className="flex flex-wrap gap-2">{"description" in detail ? <Button variant="outline" disabled={!writable} onClick={event => { editorTriggerRef.current = event.currentTarget; setMode("edit"); }}>{t("knowledge.edit")}</Button> : <><Button variant="outline" disabled={!writable} onClick={event => { editorTriggerRef.current = event.currentTarget; setMode("reply"); }}>{t("knowledge.reply")}</Button><Button variant="outline" disabled={!writable} onClick={event => { editorTriggerRef.current = event.currentTarget; setMode("from_thread"); }}>{t("knowledge.fromThread")}</Button></>}</div>
-            {"description" in detail && <TaskContext key={`${selection.projectId}:${detail.id}`} token={token} projectId={selection.projectId} taskId={detail.id} changeVersion={change.version + detail.revision + model.refreshVersion} />}
+            {"description" in detail && <TaskContext key={`${credentialKey(token)}:${selection.projectId}:${detail.id}`} token={token} projectId={selection.projectId} taskId={detail.id} exportable={exportable} changeVersion={change.version + detail.revision + model.refreshVersion} />}
             {"description" in detail && attachmentsEnabled && <RecordAttachments key={`${selection.projectId}:${detail.id}`} token={token} projectId={selection.projectId} recordId={detail.id} recordKind="task" changeVersion={change.version + model.refreshVersion} />}
             <KnowledgeRelations projectId={selection.projectId} recordKind={selection.tab === "backlog" ? "task" : "thread"} recordId={detail.id} page={model.relations} offset={model.relationOffset} onPage={model.setRelationOffset} onNavigate={(tab, id, replyId) => navigate(tab, id, selection.projectId, replyId)} />
             <details className="border-t border-border pt-4 text-sm"><summary className="cursor-pointer font-medium">{t("knowledgeLayout.moreDetails")}</summary><div className="space-y-4 pt-3"><p className="break-all text-xs text-muted-foreground">{t("knowledge.recordMetadata", { revision: detail.revision })} · {detail.id}</p>{"body" in detail && detail.presentation?.imported && <div className="space-y-2 text-sm text-muted-foreground"><p>{t("knowledge.attribution", { author: detail.createdBy, revision: detail.revision })}</p><p>{t("knowledge.originalDiscussionTitle")}: {detail.title}</p><p className="break-all">{t("knowledge.originalDiscussionBody")}: {detail.body}</p></div>}{"body" in detail && attachmentsEnabled && <RecordAttachments key={`${selection.projectId}:${detail.id}`} token={token} projectId={selection.projectId} recordId={detail.id} recordKind="thread" changeVersion={change.version + model.refreshVersion} />}

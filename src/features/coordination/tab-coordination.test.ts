@@ -576,6 +576,23 @@ describe("tab coordination: end and close", () => {
     expect(server.ops()).not.toContain("coordination.close");
   });
 
+  it("an end aborts the handle's end signal, and no other handle's", async () => {
+    const { tabs, reads } = await setup({ mode: "account" });
+    const first = tabs.beginTabCoordination("account", "ada");
+    const ended = reads.tabCoordinationEnd(first)!;
+    expect(ended).toBeInstanceOf(AbortSignal);
+    expect(ended.aborted).toBe(false);
+    expect(reads.tabCoordinationEnd({ scope: "account", accountId: "ada" })).toBeNull();
+    // Another identity ends the first handle; its own signal stays live until its end.
+    const other = tabs.beginTabCoordination("account", "bob");
+    expect(ended.aborted).toBe(true);
+    expect(ended.reason).toBeInstanceOf(tabs.TabCoordinationEnded);
+    const next = reads.tabCoordinationEnd(other)!;
+    expect(next.aborted).toBe(false);
+    tabs.endTabCoordination();
+    expect(next.aborted).toBe(true);
+  });
+
   it("a read that settles after an end reports the end, not its data", async () => {
     const { server, tabs, reads } = await setup({ mode: "token" });
     const tab = tabs.beginTabCoordination("token");

@@ -34,6 +34,11 @@ const PROVIDER_REVISION = /^[0-9a-f]{32}$/;
 const ROLE_REVISION = /^[0-9a-f]{32}$/;
 /** The project the fixture registration belongs to; the dashboard heads it with exactly this name. */
 const runtimeProjectName = "Account runtime project";
+/** The Knowledge-only project; only the operator holds a legacy Knowledge membership on it. */
+const knowledgeProjectName = "Account knowledge";
+/** The task the local operator seeds there through the CLI, before any browser session. */
+const knowledgeTaskTitle = "Account browser seeded task";
+const knowledgeTaskDescription = "Seeded by the local operator through the Knowledge CLI before any browser session.";
 /** The contract's reader role on one project, sorted. */
 const READER_PERMISSIONS = ["attachments:read", "config:read", "knowledge:read", "logs:read", "project:read", "storage:read", "tests:read"];
 const NOT_FOUND = { error: { category: "not_found", status: 404, reason: "resource_not_found", retry: "none" } };
@@ -220,7 +225,7 @@ async function pagePost(page: Page, path: string, input: unknown): Promise<PageA
     return { status: response.status, body };
   }, { target: path, payload: input });
 }
-type ReadId = "session.describe" | "project.list" | "project.status" | "project.worktrees";
+type ReadId = "session.describe" | "project.list" | "project.status" | "project.worktrees" | "knowledge.tasks" | "knowledge.task";
 /** One shared operation (`POST /api/operations/{id}`) from the page. */
 const operation = (page: Page, id: ReadId, input: object = {}) =>
   pagePost(page, `/api/operations/${id}`, input);
@@ -234,6 +239,8 @@ const OPEN = `${OPERATIONS}coordination.open`, RENEW = `${OPERATIONS}coordinatio
 const LIST = `${OPERATIONS}project.list`, DESCRIBE = `${OPERATIONS}session.describe`;
 /** The project reads the dashboard binds: the list pages and the project's status and worktrees. */
 const BOUND_READS: ReadonlySet<string> = new Set([LIST, `${OPERATIONS}project.status`, `${OPERATIONS}project.worktrees`]);
+/** Every Knowledge operation on the operations surface (D3-2b) starts with this path. */
+const KNOWLEDGE_OPERATIONS = `${OPERATIONS}knowledge.`;
 const SESSION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const INSTANT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
 const DIGEST = /^[0-9a-f]{64}$/;
@@ -530,22 +537,41 @@ const presentHeld = (page: Page, id: ReadId, input: object, tamper = false) => p
 
 /** Where each document keeps its copies of the dashboard's project read answers (`observeGuiReads`). */
 const GUI_READ_OBSERVER = "__guiReadObserver";
-interface ObservedEntry { seq: number; path: string; input: string | null; status: number | null; text: string | null; failed: boolean; done: Promise<void> }
-interface GuiReadObserver { document: string; seq: number; entries: ObservedEntry[] }
+interface ObservedEntry { seq: number; path: string; presented: boolean; input: string | null; status: number | null; text: string | null; failed: boolean; done: Promise<void> }
+/**
+ * One operation a document sent, as its observer reduced it at once: the operation's name from the path (`other` for
+ * anything that is not a plain operation name), whether it presented a coordination binding (never the value), the
+ * status, and for a refusal only `category:reason` when both are lowercase words (`unreadable` otherwise). No body,
+ * header, ID or URL is kept.
+ */
+interface TracedOperation { seq: number; operation: string; presented: boolean; status: number | null; code: string | null; failed: boolean }
+interface GuiReadObserver { document: string; seq: number; entries: ObservedEntry[]; trace: TracedOperation[] }
 interface ObserverMark { document: string; seq: number }
 /**
- * Before the dashboard's own scripts, every document of `target` copies the answer of each project read it sends
- * (`BOUND_READS`, POST only) with `Response.clone()`. The page still gets the very promise and response `fetch`
- * returned, and no request is added or changed. The dashboard reads every answer as a stream, and Playwright asks
- * Chromium for a body (`Network.getResponseBody`) only after the request settles, when Chromium may no longer hold it
- * ("No data found for resource with given identifier"); the copy does not depend on that. Each copy keeps the request
- * body (never a header, so no credential), the status and the answer text; a document keeps its newest 64.
+ * Before the dashboard's own scripts, every document of `target` copies the answer of each identity read, project read
+ * and Knowledge operation it sends (`DESCRIBE`, `BOUND_READS` and `KNOWLEDGE_OPERATIONS`, POST only) with
+ * `Response.clone()`. The page still gets the very promise and response `fetch` returned, and no request is added or
+ * changed. The dashboard reads every answer as a stream, and Playwright asks Chromium for a body
+ * (`Network.getResponseBody`) only after the request settles, when Chromium may no longer hold it ("No data found for
+ * resource with given identifier"); the copy does not depend on that. Each copy keeps the request body (never a header,
+ * so no credential), whether a binding was presented, the status and the answer text. Every operation the document
+ * sends, lifecycle requests included, is also traced as a `TracedOperation` for failure messages; a lifecycle answer
+ * is read only when it is a refusal, so no secret is ever copied. A document keeps its newest 64 of each.
  */
 async function observeGuiReads(target: Page | BrowserContext): Promise<void> {
-  await target.addInitScript(({ key, paths, keep }) => {
+  await target.addInitScript(({ key, operations, paths, knowledge, header, keep }) => {
     const original = window.fetch;
-    const observer: GuiReadObserver = { document: `${performance.timeOrigin}:${Math.random()}`, seq: 0, entries: [] };
+    const observer: GuiReadObserver = { document: `${performance.timeOrigin}:${Math.random()}`, seq: 0, entries: [], trace: [] };
     (window as unknown as Record<string, unknown>)[key] = observer;
+    const name = /^[a-z]+(?:[._][a-z]+)*$/, word = /^[a-z]{1,32}(?:_[a-z]{1,32}){0,7}$/;
+    /** `category:reason` of a released refusal when both are plain words; nothing else of the body leaves this function. */
+    const refusalCode = (text: string): string => {
+      try {
+        const error = (JSON.parse(text) as { error?: { category?: unknown; reason?: unknown } } | null)?.error;
+        const { category, reason } = error ?? {};
+        return typeof category === "string" && word.test(category) && typeof reason === "string" && word.test(reason) ? `${category}:${reason}` : "unreadable";
+      } catch { return "unreadable"; }
+    };
     window.fetch = function (this: unknown, ...args: [RequestInfo | URL, RequestInit?]): Promise<Response> {
       const answer = Reflect.apply(original, this, args) as Promise<Response>;
       try {
@@ -553,75 +579,203 @@ async function observeGuiReads(target: Page | BrowserContext): Promise<void> {
         // The page's own Request; this file's `Request` is Playwright's type.
         const request = input instanceof globalThis.Request ? input : null;
         const url = new URL(request ? request.url : String(input), location.href);
-        if ((init?.method ?? request?.method ?? "GET").toUpperCase() === "POST" && url.origin === location.origin && paths.includes(url.pathname)) {
-          const entry: ObservedEntry = { seq: ++observer.seq, path: url.pathname, input: typeof init?.body === "string" ? init.body : null,
-            status: null, text: null, failed: false, done: Promise.resolve() };
-          // Registered before the page's own continuation, so the clone is taken before the page reads the body.
-          entry.done = answer.then(response => { entry.status = response.status; return response.clone().text(); })
-            .then(text => { entry.text = text; }, () => { entry.failed = true; });
-          observer.entries.push(entry);
-          if (observer.entries.length > keep) observer.entries.shift();
+        if ((init?.method ?? request?.method ?? "GET").toUpperCase() === "POST" && url.origin === location.origin && url.pathname.startsWith(operations)) {
+          const seq = ++observer.seq;
+          let presented = false;
+          try { presented = new Headers(init?.headers ?? request?.headers).has(header); } catch { presented = false; }
+          const operation = url.pathname.slice(operations.length);
+          const traced: TracedOperation = { seq, operation: name.test(operation) ? operation : "other", presented, status: null, code: null, failed: false };
+          // Registered before the page's own continuation, so a clone is taken before the page reads the body.
+          void answer.then(response => {
+            traced.status = response.status;
+            if (response.status === 200) return;
+            return response.clone().text().then(text => { traced.code = refusalCode(text); });
+          }).catch(() => { traced.failed = true; });
+          observer.trace.push(traced);
+          if (observer.trace.length > keep) observer.trace.shift();
+          if (paths.includes(url.pathname) || url.pathname.startsWith(knowledge)) {
+            const entry: ObservedEntry = { seq, path: url.pathname, presented, input: typeof init?.body === "string" ? init.body : null,
+              status: null, text: null, failed: false, done: Promise.resolve() };
+            entry.done = answer.then(response => { entry.status = response.status; return response.clone().text(); })
+              .then(text => { entry.text = text; }, () => { entry.failed = true; });
+            observer.entries.push(entry);
+            if (observer.entries.length > keep) observer.entries.shift();
+          }
         }
       } catch { /* The observer never changes what the page sees. */ }
       return answer;
     };
-  }, { key: GUI_READ_OBSERVER, paths: [...BOUND_READS], keep: 64 });
+  }, { key: GUI_READ_OBSERVER, operations: OPERATIONS, paths: [DESCRIBE, ...BOUND_READS], knowledge: KNOWLEDGE_OPERATIONS, header: COORDINATION_HEADER, keep: 64 });
 }
-/** The current document and how many project reads it has sent, or null before the observer runs. */
+/** The current document and how many operations it has sent, or null before the observer runs. */
 const observerMark = (page: Page): Promise<ObserverMark | null> => page.evaluate(key => {
   const observer = (window as unknown as Record<string, GuiReadObserver | undefined>)[key];
   return observer ? { document: observer.document, seq: observer.seq } : null;
 }, GUI_READ_OBSERVER);
 /**
  * The page's copy of the first `path` read its current document sent after `mark` (in a document that started after
- * the mark, its first), once that copy is complete.
+ * the mark, its first), once that copy is complete. With `presented` set, only a read that did (true) or did not
+ * (false) present a binding is taken.
  */
-const observedRead = (page: Page, path: string, mark: ObserverMark | null) => page.evaluate(async ({ key, target, after }) => {
+const observedRead = (page: Page, path: string, mark: ObserverMark | null, presented: boolean | null = null) => page.evaluate(async ({ key, target, after, bound }) => {
   const observer = (window as unknown as Record<string, GuiReadObserver | undefined>)[key];
   if (!observer) return null;
   const since = after !== null && after.document === observer.document ? after.seq : 0;
-  const entry = observer.entries.find(candidate => candidate.path === target && candidate.seq > since);
+  const entry = observer.entries.find(candidate => candidate.path === target && candidate.seq > since && (bound === null || candidate.presented === bound));
   if (!entry) return null;
   await entry.done;
   return { input: entry.input, status: entry.status, text: entry.text, failed: entry.failed };
-}, { key: GUI_READ_OBSERVER, target: path, after: mark });
-/** Every project read the page's current document has sent so far is complete. */
+}, { key: GUI_READ_OBSERVER, target: path, after: mark, bound: presented });
+/** Every identity read, project read and Knowledge operation the page's current document has sent so far is complete. */
 const guiReadsSettled = (page: Page) => page.evaluate(async key => {
   const observer = (window as unknown as Record<string, GuiReadObserver | undefined>)[key];
   await Promise.all((observer?.entries ?? []).map(entry => entry.done));
 }, GUI_READ_OBSERVER);
+/**
+ * The operations the page sent since `mark`, as traced so far (`TracedOperation`), one line each: name, bound or unbound,
+ * the status (`pending` before an answer, `failed` without one) and a refusal's code. A reload since the mark is named,
+ * and only the new document's operations are listed. Nothing else of a request or answer is in it.
+ */
+async function tracedSince(page: Page, mark: ObserverMark | null): Promise<string> {
+  let seen: { reloaded: boolean; trace: Omit<TracedOperation, "seq">[] } | null;
+  try {
+    seen = await page.evaluate(({ key, after }) => {
+      const observer = (window as unknown as Record<string, GuiReadObserver | undefined>)[key];
+      if (!observer) return null;
+      const since = after !== null && after.document === observer.document ? after.seq : null;
+      return { reloaded: since === null, trace: observer.trace.filter(entry => entry.seq > (since ?? 0)).map(({ operation, presented, status, code, failed }) => ({ operation, presented, status, code, failed })) };
+    }, { key: GUI_READ_OBSERVER, after: mark });
+  } catch { return "unknown (the page could not be read)"; }
+  if (!seen) return "unknown (the page has no read observer)";
+  const lines = seen.trace.map(({ operation, presented, status, code, failed }) =>
+    `${operation} ${presented ? "bound" : "unbound"} ${failed ? "failed" : status ?? "pending"}${code ? ` ${code}` : ""}`);
+  return `${seen.reloaded ? "(in a new document) " : ""}${lines.length ? lines.join("; ") : "none"}`;
+}
+
+/**
+ * One awaited request of the dashboard, registered before the action so it cannot be missed: the first POST to the
+ * operation after registration (with `bound` set, only one that does or does not present a binding). `settled` never
+ * rejects; it holds the request or the wait's failure (its 20 s timeout or the page closing).
+ */
+interface AwaitedRequest { id: ReadId; bound: boolean | null; settled: Promise<{ request: Request } | { error: unknown }> }
+function awaitRequest(page: Page, id: ReadId, bound: boolean | null = null): AwaitedRequest {
+  const path = `${OPERATIONS}${id}`;
+  const settled = page.waitForRequest(request => request.method() === "POST" && new URL(request.url()).pathname === path
+    && (bound === null || (COORDINATION_HEADER in request.headers()) === bound), { timeout: 20_000 })
+    .then(request => ({ request }), (error: unknown) => ({ error }));
+  return { id, bound, settled };
+}
+const describeAwaited = ({ id, bound }: AwaitedRequest) => bound === null ? id : `${bound ? "bound" : "unbound"} ${id}`;
+/** The action under observation: whether it has settled is part of every failure message. */
+interface ObservedAction { state(): string; done: Promise<void>; failed: Promise<never> }
+function observeAction(action: () => Promise<unknown>): ObservedAction {
+  let state = "had not settled";
+  const done = Promise.resolve().then(action).then(() => { state = "had resolved"; },
+    (error: unknown) => { state = `had rejected (${error instanceof Error ? error.name : "non-error"})`; throw error; });
+  // Rejects with the action's own error as soon as it fails, and never settles otherwise.
+  const failed = done.then(() => new Promise<never>(() => undefined));
+  return { state: () => state, done, failed };
+}
+/**
+ * The requests of `waits`, or a failure naming `stage`, each request that did not come, whether the action had settled
+ * and every operation the page sent since `mark`. An action that fails first fails with its own error.
+ */
+async function requestsOf(page: Page, mark: ObserverMark | null, stage: string, waits: readonly AwaitedRequest[], action: ObservedAction, context = ""): Promise<Request[]> {
+  const settled = await Promise.race([Promise.all(waits.map(wait => wait.settled)), action.failed]);
+  const missing = waits.filter((_, index) => !("request" in settled[index]!));
+  if (missing.length) {
+    throw new Error(`${stage}: the dashboard sent no ${missing.map(describeAwaited).join(" and no ")} within 20 s of the action, which ${action.state()}.`
+      + `${context ? ` ${context}` : ""} Operations the page sent since the action: ${await tracedSince(page, mark)}.`);
+  }
+  return settled.map(entry => (entry as { request: Request }).request);
+}
 
 interface GuiRead { status: number; body: unknown; origin: string | null; referer: string | null; session: Presentation }
 /**
- * The first request the dashboard itself sends for each operation after the action starts, with its answer, the
- * request's own Origin and Referer as the browser sent them and its coordination presentation, reduced to a binding at
- * once. No other header is read, so no credential is captured. The answer is the page's own copy of that request's
- * answer (`observeGuiReads`, which `page` must carry), and its input and status must be the request's.
+ * The dashboard's `request` for `id` with its answer, the request's own Origin and Referer as the browser sent them and
+ * its coordination presentation, reduced to a binding at once. No other header is read, so no credential is captured.
+ * The answer is the page's own copy of that request's answer (`observeGuiReads`, which `page` must carry), and its
+ * input and status must be the request's.
  */
+async function readOf(page: Page, id: ReadId, request: Request, mark: ObserverMark | null, presented: boolean | null = null): Promise<GuiRead> {
+  const response = await request.response();
+  if (!response) throw new Error(`The dashboard's ${id} request had no response.`);
+  await response.finished();
+  const failure = request.failure();
+  if (failure) throw new Error(`The dashboard's ${id} request failed after its answer began: ${failure.errorText}`);
+  const observed = await observedRead(page, new URL(request.url()).pathname, mark, presented);
+  if (!observed || observed.failed || observed.text === null) throw new Error(`The page kept no complete copy of the dashboard's ${id} answer.`);
+  expect([observed.input, observed.status], `the page's copy is of the dashboard's ${id} request`).toEqual([request.postData(), response.status()]);
+  let body: unknown;
+  // A body is never quoted, also when it is not JSON.
+  try { body = JSON.parse(observed.text) as unknown; } catch { throw new Error(`The dashboard's ${id} answer (status ${response.status()}) is not JSON.`); }
+  return { status: response.status(), body, origin: await request.headerValue("origin"), referer: await request.headerValue("referer"),
+    session: presentationOf(await request.headerValue(COORDINATION_HEADER)) };
+}
+/** The first request the dashboard itself sends for each operation after the action starts, with its answer (`readOf`). */
 async function guiReads(page: Page, ids: readonly ReadId[], action: () => Promise<unknown>): Promise<GuiRead[]> {
   const mark = await observerMark(page);
-  const waits = ids.map(id => page.waitForRequest(request => request.method() === "POST" && new URL(request.url()).pathname === `/api/operations/${id}`, { timeout: 20_000 }));
-  const requests = (await Promise.all([action(), ...waits])).slice(1) as Request[];
-  return Promise.all(requests.map(async (request, index) => {
-    const response = await request.response();
-    if (!response) throw new Error(`The dashboard's ${ids[index]} request had no response.`);
-    await response.finished();
-    const failure = request.failure();
-    if (failure) throw new Error(`The dashboard's ${ids[index]} request failed after its answer began: ${failure.errorText}`);
-    const observed = await observedRead(page, new URL(request.url()).pathname, mark);
-    if (!observed || observed.failed || observed.text === null) throw new Error(`The page kept no complete copy of the dashboard's ${ids[index]} answer.`);
-    expect([observed.input, observed.status], `the page's copy is of the dashboard's ${ids[index]} request`).toEqual([request.postData(), response.status()]);
-    return { status: response.status(), body: JSON.parse(observed.text) as unknown, origin: await request.headerValue("origin"), referer: await request.headerValue("referer"),
-      session: presentationOf(await request.headerValue(COORDINATION_HEADER)) };
-  }));
+  const waits = ids.map(id => awaitRequest(page, id));
+  const acted = observeAction(action);
+  const requests = await requestsOf(page, mark, `${ids.join(", ")} after the action`, waits, acted);
+  await acted.done;
+  return Promise.all(requests.map((request, index) => readOf(page, ids[index]!, request, mark)));
 }
 const guiRead = async (page: Page, id: ReadId, action: () => Promise<unknown>) => (await guiReads(page, [id], action))[0]!;
+/**
+ * The Knowledge view's own refresh after `action`, in its two stages (`useKnowledge`). Discovery sends the unbound
+ * `session.describe` and the bound `project.list` together; only when both succeed and the list names a project while
+ * none is selected does the selection send the bound `knowledge.tasks` and `project.status`. Every request of both
+ * stages is awaited from before the action. A first stage that is missing or not answered 200 fails as such, naming
+ * what the page sent; otherwise `checkDiscovery` runs on its answers before the second stage is awaited, so a failure
+ * names the stage it belongs to.
+ */
+async function knowledgeRefreshReads(page: Page, action: () => Promise<unknown>, checkDiscovery: (described: GuiRead, listed: GuiRead) => void):
+  Promise<{ described: GuiRead; listed: GuiRead; tasks: GuiRead; header: GuiRead }> {
+  const mark = await observerMark(page);
+  if (!mark) throw new Error("The page has no read observer.");
+  const discovery = [awaitRequest(page, "session.describe", false), awaitRequest(page, "project.list", true)];
+  const selection = [awaitRequest(page, "knowledge.tasks", true), awaitRequest(page, "project.status", true)];
+  const acted = observeAction(action);
+  const [describeRequest, listRequest] = await requestsOf(page, mark, "Knowledge discovery", discovery, acted);
+  await acted.done;
+  const traced = (stage: string) => async (error: unknown): Promise<never> => {
+    // A plain failure of `readOf` (no answer, no copy, not JSON) gains the trace; an assertion keeps its own message.
+    if (error instanceof Error && error.name === "Error") throw new Error(`${stage}: ${error.message} Operations the page sent since the action: ${await tracedSince(page, mark)}.`);
+    throw error;
+  };
+  const [described, listed] = await Promise.all([readOf(page, "session.describe", describeRequest!, mark, false), readOf(page, "project.list", listRequest!, mark, true)])
+    .catch(traced("Knowledge discovery"));
+  if (described.status !== 200 || listed.status !== 200) {
+    throw new Error(`Knowledge discovery: session.describe answered ${described.status} and project.list ${listed.status}, so the view selects no project`
+      + ` and sends no knowledge.tasks or project.status. Operations the page sent since the action: ${await tracedSince(page, mark)}.`);
+  }
+  checkDiscovery(described, listed);
+  const [tasksRequest, statusRequest] = await requestsOf(page, mark, "Knowledge selection", selection, acted,
+    "Discovery had answered 200 twice, describing the reader and listing the project.");
+  const [tasks, header] = await Promise.all([readOf(page, "knowledge.tasks", tasksRequest!, mark, true), readOf(page, "project.status", statusRequest!, mark, true)])
+    .catch(traced("Knowledge selection"));
+  return { described, listed, tasks, header };
+}
 /** Paths of every request the page sends to the deferred runtime routes or the retired identity read. */
 function recordRuntimeRequests(page: Page): string[] {
   const seen: string[] = [];
   page.on("request", request => {
     const path = new URL(request.url()).pathname;
     if (path.startsWith("/api/runtime/") || path === "/api/identity") seen.push(path);
+  });
+  return seen;
+}
+/**
+ * Paths of every request the page sends to a Knowledge operation (`content`) and to the legacy Knowledge route or
+ * either MCP listener (`legacy`). The account session reaches Knowledge only through the operations surface (D3-2b).
+ */
+function recordKnowledgeRequests(page: Page): { content: string[]; legacy: string[] } {
+  const seen = { content: [] as string[], legacy: [] as string[] };
+  page.on("request", request => {
+    const path = new URL(request.url()).pathname;
+    if (path.startsWith(KNOWLEDGE_OPERATIONS)) seen.content.push(path);
+    else if (path === "/api/knowledge" || path.startsWith("/api/knowledge/") || path === "/mcp" || path.startsWith("/mcp/")) seen.legacy.push(path);
   });
   return seen;
 }
@@ -653,6 +807,8 @@ describe("account GUI against the real controller over HTTPS", () => {
   let readerId = "";
   let operatorId = "";
   let knowledgeProjectId = "";
+  /** The operator's seeded task in the Knowledge project. */
+  let knowledgeTaskId = "";
 
   beforeAll(async () => {
     const version = await execFileAsync(caddyBinary, ["version"]);
@@ -681,7 +837,7 @@ describe("account GUI against the real controller over HTTPS", () => {
     });
 
     await cli(["auth", "provider", "configure", "--input-stdin"], { module: providerModule, origin: publicOrigin, signingSecret: { kind: "generate" } });
-    knowledgeProjectId = ((await cli(["identity", "create-knowledge-project", "--name", "Account knowledge"])).project as { id: string }).id;
+    knowledgeProjectId = ((await cli(["identity", "create-knowledge-project", "--name", knowledgeProjectName])).project as { id: string }).id;
     runtimeProjectId = ((await cli(["identity", "create-knowledge-project", "--name", runtimeProjectName])).project as { id: string }).id;
     // Provider readiness alone selects better-auth; a new boot activates it with no account yet.
     expect(await cli(["auth", "mode", "set", "better-auth"])).toMatchObject({ configuredMode: "better-auth", restartRequired: true });
@@ -732,7 +888,8 @@ describe("account GUI against the real controller over HTTPS", () => {
     await retired(["knowledge-access", "set", "--input-stdin"], { principalId: operatorId, scope: knowledgeScope, role: "reader", permissions: ["knowledge:read"], expectedRevision: 0 });
     await retired(["knowledge-access", "revoke", "--input-stdin"], { principalId: operatorId, scope: knowledgeScope, expectedRevision: 1 });
     // No account has default project access; each membership is explicit and differs in scope and rights. The deferred
-    // runtime and Knowledge consumers under test still read the legacy memberships (D3-2, D3-4, D3-7), so the stopped,
+    // runtime routes under test still read the legacy runtime memberships (D3-4, D3-7). The Knowledge membership is kept
+    // to show that after the D3-2b cutover it no longer reaches Knowledge, which only a project role does. The stopped,
     // locked fixture installation receives them through the store's own writers, never a raw insert and never a project
     // role. The registration's parent project has no production writer before D3-3: the same stopped pass maps the
     // registration to the runtime project, and project roles are granted later only by role grant.
@@ -771,6 +928,15 @@ describe("account GUI against the real controller over HTTPS", () => {
     expect(projects.nextCursor).toBeNull();
     expect(projects.items.filter(item => item.projectId === null)).toEqual([]);
     expect(projects.items.find(item => item.projectId === runtimeProjectId)).toMatchObject({ name: runtimeProjectName, registrations: [{ registrationId, name: "project-a" }] });
+    // Real Knowledge content, written by the live local operator through the content CLI on its private socket before
+    // any browser session exists, so no dashboard request competes with it. It grants no role either.
+    const written = await cli(["knowledge", "create_task", "--json",
+      JSON.stringify({ projectId: knowledgeProjectId, title: knowledgeTaskTitle, description: knowledgeTaskDescription }), "--idempotency-key", "account-browser-seed"]);
+    expect(Reflect.ownKeys(written), "a write releases { value }").toEqual(["value"]);
+    const task = written.value as { id: string };
+    expect(task).toMatchObject({ id: expect.any(String), projectId: knowledgeProjectId, title: knowledgeTaskTitle, description: knowledgeTaskDescription });
+    knowledgeTaskId = task.id;
+    expect(await cli(["role", "list", knowledgeProjectId])).toEqual({ projectId: knowledgeProjectId, revision: "0", items: [], nextCursor: null });
 
     const ca = await createCertificateAuthority(directory);
     const server = await createServerCertificate(directory, ca);
@@ -1191,7 +1357,10 @@ describe("account GUI against the real controller over HTTPS", () => {
 
   it("enrolls TOTP and a passkey, survives recovery and denies the revoked session", async () => {
     const page = await browser!.newPage();
+    const runtimeSeen = recordRuntimeRequests(page);
+    const knowledgeSeen = recordKnowledgeRequests(page);
     try {
+      await observeGuiReads(page);
       await page.goto(publicOrigin);
       // Real TOTP self-service enrollment, then the session ends by contract.
       await signIn(page, operatorEmail, operatorPassword);
@@ -1222,10 +1391,127 @@ describe("account GUI against the real controller over HTTPS", () => {
       await seesNoProject(page, operatorId);
       await pwExpect(page.getByRole("heading", { name: runtimeProjectName, exact: true })).toHaveCount(0);
       await pwExpect(page.getByRole("heading", { name: "Configuration" })).toHaveCount(0);
-      // The operator's human knowledge membership flows through the same session cookie.
-      await page.getByRole("tab", { name: "Knowledge" }).click();
-      await pwExpect(page.getByLabel("Knowledge project", { exact: true })).toHaveValue(knowledgeProjectId);
+
+      // Knowledge after the D3-2b cutover: the operator's legacy Knowledge membership is no authority any more. The
+      // Knowledge view of the same session discovers projects through the shared list, which presents the tab's binding,
+      // finds none and sends no Knowledge operation.
+      const knowledgeSelect = page.getByLabel("Knowledge project", { exact: true });
+      const taskLink = page.getByRole("link", { name: knowledgeTaskTitle, exact: true });
+      const projectOption = page.getByRole("option", { name: knowledgeProjectName, exact: true });
+      const discovered = await guiRead(page, "project.list", () => page.getByRole("tab", { name: "Knowledge" }).click());
+      fromPage(discovered);
+      expect(discovered.body).toEqual({ items: [], nextCursor: null });
+      const binding = discovered.session as Binding;
+      expect(binding).toEqual({ sessionId: expect.stringMatching(SESSION_ID), digest: expect.stringMatching(DIGEST) });
+      await pwExpect.poll(() => tabStorage(page, operatorId)).toEqual(storesOnly(binding));
+      // The selector and the help show only once the view's identity and project reads both answered.
+      await pwExpect(knowledgeSelect).toHaveValue("");
+      await pwExpect(page.getByText("The owner needs to create a knowledge project and grant you read access. No repository or server is required.", { exact: true })).toBeVisible();
+      await pwExpect(projectOption).toHaveCount(0);
+      await pwExpect(taskLink).toHaveCount(0);
+      expect(knowledgeSeen.content, "no Knowledge operation without a listed project").toEqual([]);
+      // The same cookie reads neither the project's tasks nor the seeded task: exactly like a project that does not exist.
+      const tasksRead = () => operation(page, "knowledge.tasks", { projectId: knowledgeProjectId });
+      const taskRead = () => operation(page, "knowledge.task", { projectId: knowledgeProjectId, taskId: knowledgeTaskId });
+      expect(await tasksRead(), "tasks without a role").toMatchObject({ status: 404, body: NOT_FOUND });
+      expect(await taskRead(), "the task without a role").toMatchObject({ status: 404, body: NOT_FOUND });
+      // Every Knowledge request from here on is the dashboard's, until the direct reads after the grant.
+      const sentBeforeGrant = knowledgeSeen.content.length;
+
+      // A real reader role on the Knowledge project, granted by the live operator while the view is idle.
+      const knowledgeGrant = await fixture.cliResult(["role", "grant", knowledgeProjectId, operatorId, "reader", "--expected-revision", "0"]);
+      expect(knowledgeGrant.code, knowledgeGrant.stderr).toBe(0);
+      const knowledgeGranted = JSON.parse(knowledgeGrant.stdout) as { revision: string };
+      expect(knowledgeGranted).toEqual({ projectId: knowledgeProjectId, accountId: operatorId, role: "reader", granted: true, changed: true,
+        revision: expect.stringMatching(ROLE_REVISION) });
+      // The mounted view's own refresh, with the same cookie and binding: its discovery describes the reader and lists the
+      // project, then the view selects it and reads its tasks and header on the operations surface. Discovery is proved
+      // before the selection's reads are awaited, by named checks only, so a failure says which stage broke and why
+      // without quoting an answer.
+      const { described: shownIdentity, listed: shownList, tasks: shownTasks, header: shownHeader } = await knowledgeRefreshReads(page,
+        () => page.getByRole("button", { name: "Refresh", exact: true }).click(), (described, listed) => {
+          const identity = (typeof described.body === "object" && described.body !== null ? described.body : {}) as Record<string, unknown>;
+          const actor = (identity.actor ?? {}) as Record<string, unknown>, fresh = (identity.freshLogin ?? {}) as Record<string, unknown>;
+          const projects = Array.isArray(identity.projects) ? identity.projects as Array<{ projectId?: unknown; permissions?: unknown }> : [];
+          const describedProblems = Object.entries({
+            // The keys the dashboard's description parser requires exactly.
+            "exact keys": Object.keys(identity).sort().join() === ["actor", "freshLogin", "fullAuthority", "installationPermissions", "listener", "mode", "projects", "projectsTruncated"].join(),
+            "the operator as a human": actor.kind === "human" && actor.accountId === operatorId,
+            "better-auth on the API listener": identity.mode === "better-auth" && identity.listener === "api",
+            "no wider authority": identity.fullAuthority === false && Array.isArray(identity.installationPermissions) && identity.installationPermissions.length === 0
+              && identity.projectsTruncated === false,
+            "a human's fresh-login state": (fresh.state === "satisfied" && typeof fresh.validUntil === "string") || (fresh.state === "stale" && fresh.validUntil === null),
+            "exactly the reader's permissions on the Knowledge project": projects.length === 1 && projects[0]!.projectId === knowledgeProjectId
+              && Array.isArray(projects[0]!.permissions) && [...projects[0]!.permissions as string[]].sort().join() === READER_PERMISSIONS.join(),
+          }).filter(([, held]) => !held).map(([check]) => check);
+          expect(describedProblems, "Knowledge discovery: the unbound session.describe answer fails these checks").toEqual([]);
+          const list = (typeof listed.body === "object" && listed.body !== null ? listed.body : {}) as Record<string, unknown>;
+          const items = Array.isArray(list.items) ? list.items as Array<Record<string, unknown>> : [];
+          const listedProblems = Object.entries({
+            "one page": Object.keys(list).sort().join() === "items,nextCursor" && list.nextCursor === null,
+            "exactly the Knowledge project": items.length === 1 && items[0]!.projectId === knowledgeProjectId && items[0]!.name === knowledgeProjectName
+              && items[0]!.status === "active",
+            "the item keys the dashboard's list parser requires exactly":
+              items.length === 1 && Object.keys(items[0]!).sort().join() === "name,projectId,registrations,registrationsTruncated,status",
+          }).filter(([, held]) => !held).map(([check]) => check);
+          expect(listedProblems, "Knowledge discovery: the bound project.list answer fails these checks").toEqual([]);
+        });
+      // Discovery's identity read is the session's alone: it presents no binding.
+      fromPage(shownIdentity);
+      expect(shownIdentity.session, "the identity read presents no binding").toBeNull();
+      for (const read of [shownList, shownTasks, shownHeader]) { fromPage(read); expect(read.session, "the read presents the tab's binding").toEqual(binding); }
+      expect(shownList.body).toMatchObject({ nextCursor: null, items: [{ projectId: knowledgeProjectId, name: knowledgeProjectName, status: "active" }] });
+      expect(shownTasks.body).toMatchObject({ nextOffset: null, total: 1, items: [{ id: knowledgeTaskId, projectId: knowledgeProjectId, title: knowledgeTaskTitle }] });
+      expect(shownHeader.body).toMatchObject({ projectId: knowledgeProjectId, name: knowledgeProjectName, status: "active", writable: false });
+      // The seeded task is on screen; a reader may not add one.
+      await pwExpect(knowledgeSelect).toHaveValue(knowledgeProjectId);
+      await pwExpect(projectOption).toHaveCount(1);
+      await pwExpect(taskLink).toBeVisible();
+      await pwExpect(page.getByText("This project is read only or archived.", { exact: true })).toBeVisible();
+      await pwExpect(page.getByRole("button", { name: "Add task", exact: true })).toBeDisabled();
+      const viewSent = knowledgeSeen.content.slice(sentBeforeGrant);
+      expect(viewSent.length, "the view read Knowledge once the project was listed").toBeGreaterThan(0);
+      expect(viewSent, "a backlog list reads only the tasks").toEqual(viewSent.map(() => `${KNOWLEDGE_OPERATIONS}tasks`));
+      // The same cookie reads the whole task, and the description names exactly the reader's rights on that project.
+      expect(await taskRead()).toMatchObject({ status: 200,
+        body: { id: knowledgeTaskId, projectId: knowledgeProjectId, title: knowledgeTaskTitle, description: knowledgeTaskDescription } });
+      const describedReader = await operation(page, "session.describe");
+      expect(describedReader).toMatchObject({ status: 200, body: { actor: { kind: "human", accountId: operatorId }, fullAuthority: false, installationPermissions: [], projectsTruncated: false } });
+      expect((describedReader.body as { projects: Array<{ projectId: string; permissions: string[] }> }).projects
+        .map(({ projectId, permissions }) => ({ projectId, permissions: [...permissions].sort() }))).toEqual([{ projectId: knowledgeProjectId, permissions: READER_PERMISSIONS }]);
+      await guiReadsSettled(page);
+
+      // Revocation by the live operator; the reloaded tab continues its binding and loses the project, its tasks and its header.
+      const knowledgeRevoke = await fixture.cliResult(["role", "revoke", knowledgeProjectId, operatorId, "reader", "--expected-revision", knowledgeGranted.revision]);
+      expect(knowledgeRevoke.code, knowledgeRevoke.stderr).toBe(0);
+      expect(JSON.parse(knowledgeRevoke.stdout)).toEqual({ projectId: knowledgeProjectId, accountId: operatorId, role: "reader", granted: false, changed: true,
+        revision: expect.stringMatching(ROLE_REVISION) });
+      // A reload, not the view's refresh: the reloaded view reads the tasks only after its identity, so exactly once.
+      const lost = await guiReads(page, ["project.list", "knowledge.tasks", "project.status"], () => page.reload());
+      for (const read of lost) expect(read.session, "a role revocation is not a coordination refusal").toEqual(binding);
+      const [lostList, lostTasks, lostHeader] = lost as [GuiRead, GuiRead, GuiRead];
+      fromPage(lostList); fromPage(lostTasks, 404); fromPage(lostHeader, 404);
+      expect(lostList.body).toEqual({ items: [], nextCursor: null });
+      expect(lostTasks.body).toMatchObject(NOT_FOUND);
+      expect(lostHeader.body).toMatchObject(NOT_FOUND);
+      await pwExpect(page.getByText("Could not read knowledge. Check your access and refresh the view.", { exact: true })).toBeVisible();
+      await pwExpect(taskLink).toHaveCount(0);
+      await pwExpect(projectOption).toHaveCount(0);
+      await guiReadsSettled(page);
+      await pwExpect.poll(() => tabStorage(page, operatorId)).toEqual(storesOnly(binding));
+      expect(await tasksRead(), "tasks after the revocation").toMatchObject({ status: 404, body: NOT_FOUND });
+      expect(await taskRead(), "the task after the revocation").toMatchObject({ status: 404, body: NOT_FOUND });
+      await seesNoProject(page, operatorId);
+      // No role is left for the rest of the flow, and the dashboard never asked a retired or legacy route.
+      expect(await fixture.cliResult(["role", "list", knowledgeProjectId]).then(result => JSON.parse(result.stdout)))
+        .toMatchObject({ projectId: knowledgeProjectId, items: [], nextCursor: null });
+      expect(await fixture.cliResult(["account", "get", operatorId]).then(result => JSON.parse(result.stdout)))
+        .toMatchObject({ account: { roles: { installation: [], projects: [] } } });
+      expect(knowledgeSeen.legacy).toEqual([]);
+      expect(runtimeSeen).toEqual([]);
       await page.getByRole("tab", { name: "Projects" }).click();
+      await onProjects(page);
+      await listsNoProject(page);
 
       // Real WebAuthn enrollment through a virtual authenticator.
       const cdp = await page.context().newCDPSession(page);
@@ -1273,6 +1559,8 @@ describe("account GUI against the real controller over HTTPS", () => {
       await onProjects(page);
       await listsNoProject(page);
       expect(await operation(page, "session.describe")).toMatchObject({ status: 200, body: { actor: { kind: "human", accountId: operatorId }, projects: [] } });
+      expect(knowledgeSeen.legacy).toEqual([]);
+      expect(runtimeSeen).toEqual([]);
     } finally {
       await page.close();
     }

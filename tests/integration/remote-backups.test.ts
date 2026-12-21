@@ -18,7 +18,9 @@ describe.skipIf(!realResticAvailable)("real restic HTTPS REST transfer and sourc
     remote = await resticFixture(); controller = await startControllerFixture(0, [], { backups: true, startupArguments: remote.startupArguments });
     const f = controller, r = remote, token = f.installationToken;
     const { project } = await f.request<{ project: { id: string } }>("/api/identity/admin", { method: "POST", headers: { Authorization: `Bearer ${token}` }, body: JSON.stringify({ action: "create-knowledge-project", name: "Remote recovery" }) });
-    const task = JSON.parse(await f.cli(["knowledge", "create_task", "--json", JSON.stringify({ projectId: project.id, title: "Recovered task", description: "Remote source-independent data", idempotencyKey: "task" })], { WORKTREE_CONTROL_KNOWLEDGE_TOKEN: token })) as { value: { id: string } };
+    // Content through the local operator's CLI on the operations surface (D3-2b): the key is its own flag, never part
+    // of the input. The attachment stays on the legacy command, with the installation token, until D3-2c.
+    const task = JSON.parse(await f.cli(["knowledge", "create_task", "--json", JSON.stringify({ projectId: project.id, title: "Recovered task", description: "Remote source-independent data" }), "--idempotency-key", "task"])) as { value: { id: string } };
     const bytes = Buffer.from("remote fixture attachment bytes"), sha256 = createHash("sha256").update(bytes).digest("hex");
     const attachment = JSON.parse(await f.cli(["knowledge", "create_attachment", "--json", JSON.stringify({ projectId: project.id, recordKind: "task", recordId: task.value.id, filename: "proof.txt", mediaType: "text/plain", dataBase64: bytes.toString("base64"), sha256, idempotencyKey: "attachment" })], { WORKTREE_CONTROL_KNOWLEDGE_TOKEN: token })) as { value: { id: string } };
     const copy = JSON.parse(await f.cli(["backup", "now", "--idempotency-key", "off-host-fixture"])) as BackupOperation;
@@ -46,7 +48,7 @@ describe.skipIf(!realResticAvailable)("real restic HTTPS REST transfer and sourc
     await exec(process.execPath, [cli, "backup", "restore", recovered, "--idempotency-key", "remote-recovery", ...common], { env: environment, timeout: 30000 });
     // Existing restore validates schema/integrity/FK/domain/attachments; fresh CLI validates restored access and records.
     controller = await startControllerFixture(0, [], { restoredInstallation: { data, state, token } });
-    const tasks = JSON.parse(await controller.cli(["knowledge", "tasks", "--json", JSON.stringify({ projectId: project.id })], { WORKTREE_CONTROL_KNOWLEDGE_TOKEN: token })) as { items: Array<{ id: string }> };
+    const tasks = JSON.parse(await controller.cli(["knowledge", "tasks", "--json", JSON.stringify({ projectId: project.id })])) as { items: Array<{ id: string }> };
     expect(tasks.items.map(item => item.id)).toContain(task.value.id);
     const downloaded = JSON.parse(await controller.cli(["knowledge", "attachment", "--json", JSON.stringify({ projectId: project.id, attachmentId: attachment.value.id })], { WORKTREE_CONTROL_KNOWLEDGE_TOKEN: token })) as { dataBase64: string };
     expect(Buffer.from(downloaded.dataBase64, "base64").equals(bytes)).toBe(true);

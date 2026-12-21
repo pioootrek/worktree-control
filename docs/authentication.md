@@ -26,7 +26,8 @@ membership commands no longer apply on the integration branch. See the
 [list of retired commands](#retire-owner-sessions-integration-branch) and
 [replacement MCP reads](#project-resources-on-mcp-integration-branch).
 For browser and CLI changes, see
-[project and identity reads](#replace-old-browser-and-cli-reads-integration-branch).
+[project and identity reads](#replace-old-browser-and-cli-reads-integration-branch)
+and [Knowledge content](#use-knowledge-content-integration-branch).
 
 ## Describe local authority (integration branch)
 
@@ -273,7 +274,8 @@ JSON
 
 Replies retain JSON-RPC `id`. Initialize returns `result.protocolVersion` and
 server capabilities. The list includes `session_describe`, the three project
-reads and `knowledge_create_thread`. The installation also sees four
+reads and the [Knowledge content tools](#use-knowledge-content-integration-branch)
+available to the caller. The installation also sees
 [account tools](#manage-accounts-integration-branch).
 Call returns the DTO in `result.structuredContent`, plus its JSON text in
 `result.content`, with `listener: "mcp"`. Missing credentials refuse
@@ -479,7 +481,7 @@ again, including after Git discovery.
 
 The dashboard opens a coordination session for the tab when it first
 requests the project list. It sends the handle in `Coordination-Session`
-on the list, status and worktree requests. The handle is a secret and
+on the list, status, worktree and Knowledge content requests. The handle is a secret and
 works only alongside the original login or open-mode identity. Reloading
 can continue a session if the tab can establish exclusive use. A second
 tab starts its own session. The dashboard keeps the secret in tab storage
@@ -491,10 +493,11 @@ If the controller explicitly refuses an expired or stale coordination
 handle, the dashboard can replace it and restart a safe read once. A
 paginated list starts again at the first page. This recovery keeps the
 login and never repeats a write. If the controller has no room for an
-initial session, the installation dashboard can still read projects in
-token and open modes. After losing a binding, the tab needs a new one
-to continue. Account dashboards always require a binding because another
-tab can change the login cookie during a read.
+initial session, the installation dashboard can still read projects and
+use Knowledge in token and open modes. After losing a binding, the tab
+needs a new one to continue. Account dashboards always require a binding
+for project reads and Knowledge content because another tab can change
+the login cookie during a request.
 
 If the replacement binding also fails, the installation dashboard hides
 the projects and reports that they are unavailable. The account dashboard
@@ -536,10 +539,35 @@ If the connection fails before the dashboard receives an answer, it can
 keep the last successful view of the same session with a warning.
 Reload the page or return to the window to request a fresh list.
 
-Knowledge shares the installation session. Its view gets the actor and
-installation authority from `session.describe`. In account mode it keeps
-the current provider session through `/api/auth/get-session`. The Knowledge
-service still checks access to the content and decides each approval.
+Knowledge shares the current dashboard session. In account mode the browser
+uses the provider cookie. In token mode it sends the installation token.
+In open mode it sends no credential. There is no separate Knowledge sign-in.
+The controller checks access to the content and decides each approval.
+
+After someone grants your first project role, select **Refresh** in
+Knowledge. The account dashboard checks your identity and lists the
+projects you can read. It selects the first project if you have none
+selected. If either check fails, the dashboard shows a read error.
+Try **Refresh** again when the controller is available.
+
+On the integration branch, the account dashboard hides attachment files
+and capacity until [D3-2c](auth-phase-p-delivery-plan.md#d3-2-delivery-boundaries).
+Project roles already control content access. Attachment requests still
+use the legacy grants. The installation dashboard keeps its attachment views.
+
+If a session expires during a save, the controller can finish the write
+before it refuses to return the result. An incomplete error response can
+also leave the outcome unknown. The dashboard never resends a content
+write automatically. Check the record and its history before editing
+again. If the memory panel still offers a retry, it sends the original
+request with the same idempotency key. A failure to open a session before
+the dashboard sent the write leaves the record unchanged.
+
+If the browser runs out of session storage, the editor still lets you
+save. Copy your latest edits before closing the editor or reloading the
+tab. A recovered draft can contain an earlier version of your text.
+If you see a retry conflict, check the saved record and its history
+before submitting another change.
 
 In the installation dashboard, you can reload the same tab and recover
 a Knowledge draft during the same session if session storage is available.
@@ -550,8 +578,8 @@ controller requires sign-in when you reload an open dashboard, the 401
 ends that draft session. A temporary connection failure preserves it.
 
 When the installation session ends, the dashboard closes its dialogs,
-discards unsent form edits and forgets the separate credentials for
-Knowledge and user backup schedules. Enter the schedule credential again
+discards unsent form edits and forgets the separate credential for
+user backup schedules. Enter the schedule credential again
 to reconnect. A submitted backup or schedule request can outlive the
 session. The tab keeps its retry information so you can check the outcome
 and retry with the same request key after reconnecting with the same
@@ -570,6 +598,82 @@ never created. Those actions return with their respective
 [delivery steps](auth-phase-p-delivery-plan.md#explicit-deferrals-and-exclusions).
 The installation dashboard still uses its existing snapshots for reservation
 details, test results and worktree metadata such as default-branch protection.
+
+## Use Knowledge content (integration branch)
+
+Use the [content operations](authorization-contract.md#knowledge-content-and-approvals-d3-2a)
+for memories, search, context, threads, replies, tasks, relations and history.
+Use `project.list` to discover projects and `project.status` for one project's
+revision and write access. For example, to read a task, send the same input
+object through one of these entry points.
+
+| Client | Entry point |
+| --- | --- |
+| API | `POST /api/operations/knowledge.task` with `{"projectId":"example","taskId":"task-1"}` |
+| MCP | `knowledge_task` with those arguments on `/mcp/operations` |
+| Local CLI | `worktree-control knowledge task --json '{"projectId":"example","taskId":"task-1"}'` |
+
+Move content clients off `/api/knowledge` and the old `/mcp` catalogue.
+Reconcile any write whose result you lost before switching. The new
+operations cannot replay a write from the old idempotency table. Pass
+an optional key as the HTTP `Idempotency-Key` header, the MCP
+`idempotencyKey` argument or the online CLI `--idempotency-key` option.
+Omit it from the JSON input for the API and CLI.
+
+Before upgrading, copy any unsaved text you want to keep. Older account
+drafts can have the same storage key for different projects or records.
+The new dashboard leaves those entries in the tab's session storage and
+does not reopen them automatically. New drafts identify the account,
+project and editor separately. Creating a memory has its own draft even
+when the project already has a memory with the ID `new`.
+
+If the old dashboard lost the answer to a save, check the project history
+before saving again. Even a recovered draft with the original key would
+start a fresh request after the switch.
+
+For a longer input, replace `--json` and its argument with `--input-file PATH`
+or `--input-file -` to read standard input. The content CLI uses the
+running controller's private socket or takes the offline controller lock.
+A failed request to the socket ends the command. If the result of a write
+is uncertain, inspect the record before repeating an unkeyed request.
+Offline writes with a key return `idempotency_unavailable` before writing.
+Use `projects list` and `projects status PROJECT_ID` in place of
+`knowledge projects` and `knowledge project`.
+
+Readers can browse content. Operators can also write. Maintainers can
+export context and approve memories. An account approval needs a human
+who signed in less than ten minutes ago. MCP exposes `knowledge_approve_memory`
+only to full authority. An approval from a provider session or a local
+operator records who approved that revision. It does not establish owner
+consent in the task assessment.
+
+### Import a Hub plan locally
+
+Run `knowledge plan-import` on the host that holds the source and validator
+repositories. It reads the pinned commit and produces a plan without
+writing project data. Review the plan before executing it.
+
+Stop the controller before running `knowledge execute-import`. This command
+requires the exclusive controller lock in every authentication mode. It
+does not use a token or connect to a running controller. For a new project,
+use an exact, unpadded [project ID](#the-explicit-upgrade-unreleased-integration-build).
+
+```bash
+worktree-control knowledge execute-import --plan-file plan.json \
+  --target-id example --target-name "Example"
+```
+
+For an existing project, also supply `--expected-target-revision` with its
+current revision and keep the project name unchanged. If the result says
+`staging`, repeat the command with the same plan and target until it says
+`published`. The local operator cannot resume or replay a batch created
+under another identity. A new batch ID still finds the original batch
+when the source ID, commit, plan hash and target project all match.
+Inspect its state before planning another import.
+
+New batches record `operator` and `local_lock`. Publication grants
+no project role to the operator. [Assign roles](#manage-roles-integration-branch)
+to the people and agents who need access to the new project.
 
 ## Write a Knowledge thread through each listener (integration branch)
 
@@ -593,9 +697,7 @@ The answer is `{"thread":{...}}` with `id`, `projectId`, `title`, `body`,
 same key from the same caller returns the same answer and writes nothing; the
 same key with a different request refuses `idempotency_conflict` (409). Keys are
 1 to 128 characters of `A-Z a-z 0-9 . _ : -`. Keys are separate per caller and
-per surface family: a key used here never matches one used with the legacy
-`knowledge create_thread` command or tool. A human, an agent or the installation is
-recorded as the author as on the legacy write.
+operation. The controller records the authenticated caller as the author.
 
 From schema 56, a local write returns `createdBy: "operator"`. The thread
 and its creation event record the same author. History shows `local_socket`
@@ -645,8 +747,8 @@ If the socket breaks after the request was sent, the CLI answers
 `admin_outcome_unknown` and never retries offline: check the project's threads
 before repeating the write. If standard output fails after the thread was
 written, the CLI exits 1 with an error whose `effect` is `committed`: the thread
-exists, so do not repeat the write. The legacy `knowledge create_thread` command, tool and
-route are unchanged.
+exists, so do not repeat the write. The generic `knowledge create_thread`
+command uses the same operation as `knowledge threads create`.
 
 ## Manage accounts (integration branch)
 
@@ -735,13 +837,13 @@ The HTTP operations are `POST /api/operations/account.list`, `account.get`,
 human needs installation permission `accounts:manage` and a login less
 than ten minutes old for writes. See the [request and response fields](authorization-contract.md#account-administration-d3-1a).
 In `open` and `token`, valid account requests return `accounts_not_enabled`.
-On `/mcp/operations` in those modes, the installation sees 18 tools.
+On `/mcp/operations` in those modes, the installation sees 44 tools.
 All eight account tools return the same refusal. They are `account_list`,
 `account_get`, `account_create`, `account_disable`, `account_enroll`,
 `account_recover`, `account_token_issue` and `account_token_revoke`.
-In `better-auth`, MCP accepts agents only. Agents see five tools and
-cannot see or call the account tools. The worker listener has no account
-routes.
+In `better-auth`, MCP accepts agents only. Agents see 30 tools. Account
+and role administration and memory approval are unavailable to them.
+The worker listener has no account routes.
 
 ## Enroll or recover a human account (integration branch)
 
@@ -1008,7 +1110,7 @@ leaves its read access intact. Installation administrators have maintainer
 permissions on every project. Access to secrets always requires a separate
 `secrets` grant. Check the [permission table](authorization-contract.md#permissions-and-roles)
 when deciding which roles to assign. The shared operations, including
-`knowledge.create_thread`, apply these grants. Assigning a role creates
+the Knowledge content operations, apply these grants. Assigning a role creates
 no legacy Knowledge grant, provider membership or runtime delegation.
 Commands that still check those older permissions may therefore deny
 the same account.
@@ -1029,8 +1131,10 @@ the original author IDs on historical records.
 Remove obsolete `WORKTREE_CONTROL_OWNER_TOKEN` and
 `WORKTREE_SWITCHER_OWNER_TOKEN` values from scripts and service environments.
 The legacy identity CLI still selects the owner variable before
-`WORKTREE_CONTROL_TOKEN`. The Knowledge CLI first checks
-`WORKTREE_CONTROL_KNOWLEDGE_TOKEN`. In protected modes a rejected credential
+`WORKTREE_CONTROL_TOKEN`. The remaining legacy Knowledge commands for
+attachments and project management first check
+`WORKTREE_CONTROL_KNOWLEDGE_TOKEN`. Local content commands use operator
+authority through the socket or the offline lock. In protected modes a rejected credential
 ends the request without trying another variable. In `open`, legacy identity
 commands run as the anonymous installation even if a credential is present.
 The shared operations reject credentials in that mode.
@@ -1191,6 +1295,10 @@ Run it in a terminal, save the token, then repeat the command.
 - **MCP:** send `Authorization: Bearer <token>`. `config mcp` prints a
   placeholder, or the real token when `WORKTREE_CONTROL_TOKEN` is set.
 
+On the integration branch, [Knowledge content commands](#use-knowledge-content-integration-branch)
+use local operator authority even when a token is set. [Hub import](#import-a-hub-plan-locally)
+requires the controller to be stopped.
+
 Before the 2026-10-05 rename these variables were named `WORKTREE_SWITCHER_*`
 and the dashboard header `X-Worktree-Switcher-Token`. The CLI still reads a
 legacy variable when its `WORKTREE_CONTROL_*` name is unset and prints a
@@ -1213,19 +1321,26 @@ continues to enforce its previous mode.
 
 ### CLI in open mode
 
-CLI commands need no token environment variable in `open` mode. The online
-knowledge CLI and identity administration omit the `Authorization` header and
-the controller applies the active mode. Offline identity administration, Hub
+On the integration branch, an open browser or MCP client writes Knowledge as
+`installation` with method `none`. The [content CLI](#use-knowledge-content-integration-branch)
+writes as `operator` with method `local_socket` or `local_lock` in every mode.
+[Hub import](#import-a-hub-plan-locally) records `operator` and `local_lock`.
+
+#### CLI behaviour in the 0.2.0 release candidate
+
+In `open` mode the CLI ignores token environment variables. The online
+Knowledge CLI and identity administration omit the `Authorization` header.
+The controller applies the active mode. Offline identity administration, Hub
 `knowledge execute-import` and logical `backup export-project` /
 `import-project` read the persisted mode after acquiring the singleton lock.
-Every such caller acts as the anonymous installation authority. New runtime
-delegation/credential administration rejects that authority, even if an owner
-token variable is set; use `token`, `legacy` or `better-auth` mode with an owner session. Knowledge
-history records it as `authenticationMethod: none`; Hub import batches record
-only the `installation` principal. A token variable set in
-`open` mode is ignored. In `token` and `legacy` modes the same commands still
-reject a missing, invalid or revoked credential, and scoped agent tokens keep
-their grants.
+Every such caller acts as the anonymous installation authority. Knowledge
+history records `authenticationMethod: none`. Hub import batches from this
+release record the `installation` principal in open mode.
+
+Runtime delegation and credential administration reject anonymous authority.
+Use `token`, `legacy` or `better-auth` mode with an owner session. In `token`
+and `legacy` modes the commands above reject a missing, invalid or revoked
+credential, and scoped agent tokens keep their grants.
 
 ## Move a legacy installation to token mode
 
@@ -1523,8 +1638,9 @@ upgrade again.
 
 Schema step 53 introduced `operation_idempotency`. The operations runner
 uses it for keyed writes including `knowledge.create_thread`, `account.enroll`
-and `account.recover`. The legacy Knowledge write has its own
-records. Retry on the original surface with the original identity and key.
+and `account.recover`. Earlier Knowledge writes have their own
+records. A key from the earlier service cannot prevent a second write
+through a shared operation.
 
 - **The key file.** At each start the controller loads, or on first start
   creates, `state.sqlite3.operation-key` beside the database: 32 random bytes,
@@ -2147,6 +2263,11 @@ choose another mode explicitly (see [Leave account mode](#leave-account-mode)).
 
 ### Transport contract
 
+On the integration branch, use the [Knowledge content operations](#use-knowledge-content-integration-branch)
+with the current project roles. The old `/api/knowledge` endpoint still
+handles attachments, project archive and restore, and runtime linking.
+The table below describes the release candidate unless marked otherwise.
+
 | Entry point in active RBAC | Application enforcement |
 | --- | --- |
 | HTTP `/api/auth/*` allowlist | `AuthenticationHttp` and provider runtime validate canonical Host/Origin, strict JSON, bounded bodies, socket peer, secure cookies and committed session evidence |
@@ -2428,8 +2549,11 @@ and a failed probe shows a retry state rather than the token dashboard.
 - **Projects** shows the runtime permissions above on the release candidate.
   The integration branch shows [projects and registrations](#replace-old-browser-and-cli-reads-integration-branch)
   according to the current project roles. The server checks each read.
-- **Knowledge:** tasks, discussions and memory within the person's Knowledge
-  membership.
+- **Knowledge** shows tasks, discussions and memory within the person's
+  Knowledge membership on the release candidate. On the integration branch,
+  [project roles](#manage-roles-integration-branch) determine access.
+  Maintainers can export task context. Approving a memory also requires a
+  recent sign-in. See [Knowledge content](#use-knowledge-content-integration-branch).
 - **Security:** change password, enable TOTP, register a passkey (two steps:
   create, then confirm). Enabling a method ends every session of the account,
   including the current one.
@@ -2442,12 +2566,13 @@ or CSRF value reaches the URL, web storage or logs. A non-secret marker
 (`worktree-control.signOutUnconfirmed`) in web storage keeps an unconfirmed
 sign-out across a reload; it is never authority.
 
-Not available in account mode: Knowledge attachments and exports, live updates
+Account mode excludes Knowledge attachments, live updates
 (server-sent events), downloads, ENV and DEV vault administration, backups,
 schedules, project registration and settings, Godot Web preview, and the broad
 token-mode dashboard views. They are shown as unavailable or hidden, never
 silently retried. The dashboard creates no owner and offers no signup,
-invitation or recovery; those stay with the protected CLI.
+invitation or recovery. Those stay with the protected CLI. The release
+candidate also excludes Knowledge context exports in account mode.
 
 Known limits accepted for `0.2.0`:
 

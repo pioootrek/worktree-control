@@ -128,9 +128,17 @@ test("sign-out forgets the schedule credential; the next session connects its ow
   const storedCredential = () => page.evaluate(() => [sessionStorage.getItem("worktree-control-user-schedule-token"), sessionStorage.getItem("worktree-switcher-user-schedule-token")]);
   const dialog = page.getByRole("dialog");
   const change = dialog.getByRole("button", { name: "Change schedule credential", exact: true });
+  const add = dialog.getByRole("button", { name: "Add schedule", exact: true });
+  // Connecting swaps the credential form for the schedules panel, which then loads its overview. Its enabled Add schedule
+  // button shows that the load finished; focusing it puts the keyboard inside the panel without relying on autofocus.
+  const keyboardReady = async () => {
+    await expect(add).toBeVisible(); await expect(add).toBeEnabled();
+    await add.focus(); await expect(add).toBeFocused();
+  };
   await openSchedules(page, "en");
   await expect(change).toBeVisible();
   await expect.poll(() => authorization).toEqual([`Bearer ${token}`]);
+  await keyboardReady();
   await page.keyboard.press("Escape"); await expect(dialog).toHaveCount(0);
 
   await openPreferences(page);
@@ -149,6 +157,7 @@ test("sign-out forgets the schedule credential; the next session connects its ow
   await dialog.getByRole("button", { name: "Connect schedules", exact: true }).click();
   await expect(change).toBeVisible();
   await expect.poll(() => authorization).toEqual([`Bearer ${token}`, `Bearer ${next}`]);
+  await keyboardReady();
   await page.keyboard.press("Escape"); await expect(dialog).toHaveCount(0);
 
   // A reload continues the session, and with it the new credential.
@@ -156,6 +165,7 @@ test("sign-out forgets the schedule credential; the next session connects its ow
   await expect(page.getByText("Fixture Web").first()).toBeVisible();
   await openSchedules(page, "en", false);
   await expect(change).toBeVisible();
+  await expect(add).toBeVisible(); await expect(add).toBeEnabled();
   await expect.poll(() => authorization).toEqual([`Bearer ${token}`, `Bearer ${next}`, `Bearer ${next}`]);
   expect(await storedCredential()).toEqual([next, null]);
   expect(f.errors).toEqual([]);

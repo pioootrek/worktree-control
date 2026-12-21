@@ -61,7 +61,12 @@ export interface ControllerFixture {
   legacyKnowledgeGrants(principalId: string): Promise<LegacyKnowledgeGrant[]>;
   request<T>(path: string, init?: RequestInit): Promise<T>;
   requestResult<T>(path: string, init?: RequestInit): Promise<HttpResult<T>>;
-  mcp(token?: string): Promise<FixtureMcpClient>;
+  /**
+   * An MCP session on the fixture's MCP listener: the legacy `/mcp` catalogue by default, or the operations
+   * catalogue at `/mcp/operations` (D3-2b Knowledge content, project reads). A tool refusal with a structured
+   * public error, as `/mcp/operations` answers a read, throws with that error as JSON.
+   */
+  mcp(token?: string, path?: "/mcp" | "/mcp/operations"): Promise<FixtureMcpClient>;
   cli(args: string[], environment?: Record<string, string>, pathMode?: "environment" | "flags", currentDirectory?: string): Promise<string>;
   setMode(project: FixtureProject, mode: ServerMode, worktreePath?: string): Promise<void>;
   releaseGate(project: FixtureProject, worktreePath?: string): Promise<void>;
@@ -279,9 +284,11 @@ export async function startControllerFixture(projectCount = 3, projectKinds: Fix
           command.stdin.end(input === undefined ? undefined : JSON.stringify(input));
         });
       },
-      async mcp(scopedToken?: string) {
+      async mcp(scopedToken?: string, path: "/mcp" | "/mcp/operations" = "/mcp") {
         const mcpToken = scopedToken ?? token; const client = new Client({ name: `capacity-${randomUUID()}`, version: "1" });
-        await client.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${mcpPort}/mcp`), { requestInit: { headers: { Authorization: `Bearer ${mcpToken}` } } }));
+        // A refused initialize (for example a scoped token on /mcp/operations in token mode) rejects with the listener's answer.
+        try { await client.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${mcpPort}${path}`), { requestInit: { headers: { Authorization: `Bearer ${mcpToken}` } } })); }
+        catch (error) { await client.close().catch(() => undefined); throw error; }
         return { async call<T>(name: string, args: Record<string, unknown> = {}) {
           const result = await client.callTool({ name, arguments: args });
           const content = (result as { content?: unknown }).content;
@@ -291,8 +298,8 @@ export async function startControllerFixture(projectCount = 3, projectKinds: Fix
           if (!part) throw new Error(`${name} returned no JSON`);
           if ((result as { isError?: boolean }).isError) {
             try {
-              const value = JSON.parse(part.text) as { error?: string };
-              throw new Error(value.error ?? `${name} failed`);
+              const value = JSON.parse(part.text) as { error?: unknown };
+              throw new Error(typeof value.error === "string" ? value.error : value.error !== undefined ? JSON.stringify(value.error) : `${name} failed`);
             } catch (error) {
               if (error instanceof SyntaxError) throw new Error(part.text);
               throw error;

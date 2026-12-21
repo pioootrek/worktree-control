@@ -24,6 +24,7 @@ import { factorOptions, STEP } from "./integrated-fixture";
 import { gate } from "./strict-fixture";
 import { disableSeededAccount, SEED_AUTHOR, seedHuman } from "./account-seeds";
 import { legacyMemberships, RETIRED_ACCESS_ACTIONS, retiredAccessArgv } from "./legacy-memberships";
+import { projectStatusWrite } from "./legacy-knowledge-probes";
 
 afterEach(() => { vi.restoreAllMocks(); vi.useRealTimers(); });
 let peer = 1;
@@ -111,6 +112,13 @@ async function setup(options: Parameters<typeof onlineCliFixture>[0] = {}) {
 }
 const content = (client: BrowserClient, operation: string, input: unknown) => client.call("/api/knowledge", { body: { operation, input } });
 const task = (projectId: string, key = "write") => ({ projectId, title: "visible needle", description: "human content", idempotencyKey: key });
+/** The surviving legacy write on the cookie route (D3-2b): a project status write, archive at odd revisions, restore at even. */
+const statusWrite = (client: BrowserClient, projectId: string, key: string, expectedRevision = 1) => client.call("/api/knowledge", { body: projectStatusWrite(projectId, key, expectedRevision) });
+const projectRow = (path: string, id: string) => readCommitted(path, db => db.prepare("SELECT status,revision FROM knowledge_projects WHERE id=?").get(id));
+/** Every Knowledge name this cookie route no longer serves for a project (D3-2b), with otherwise valid input. */
+const retiredOn = (projectId: string) => [["projects", {}], ["project", { projectId }], ["tasks", { projectId, query: "needle" }],
+  ["search", { projectId, query: "needle" }], ["history", { projectId, recordKind: "project", recordId: projectId }],
+  ["create_task", task(projectId, "retired")], ["create_thread", { projectId, title: "Retired", body: "Retired", idempotencyKey: "retired" }]] as const;
 async function sql(f: Awaited<ReturnType<typeof onlineCliFixture>>, sql: string, values: Array<string | number | null> = []) {
   const storage = f.store.authenticationProviderStorage(), connection = storage.createProviderConnection();
   try { await storage.borrow(async () => { connection.prepare(sql).run(values); }); } finally { connection.close(); }
@@ -170,30 +178,37 @@ describe("protected ordinary humans and real isolated Knowledge cookies", () => 
     } finally { await online.close(); }
   });
 
-  it("keeps two humans/projects isolated with filtered discovery/counts/search/history and explicit role ceilings", async () => {
+  it("keeps two humans/projects isolated on the legacy cookie route: retired content refused, status writes under explicit role ceilings", async () => {
     const f = await setup();
     try {
       expect(count(f.paths.databasePath, "principal_credentials")).toBe(0);
-      expect(await content(f.a, "projects", {})).toMatchObject({ status: 200, body: { items: [], nextOffset: null } });
       await set(f, membership(f.h1, f.k1, 0, "reader")); await set(f, membership(f.h2, f.k2));
-      const made = await content(f.b, "create_task", task(f.k2)); expect(made).toMatchObject({ status: 200, body: { replayed: false, value: { createdBy: f.h2 } } });
-      const id = (made.body.value as { id: string }).id;
-      expect(await content(f.a, "tasks", { projectId: f.k1 })).toMatchObject({ status: 200, body: { total: 0, counts: { all: 0 }, items: [] } });
-      expect(await content(f.b, "search", { projectId: f.k2, query: "needle" })).toMatchObject({ status: 200, body: { items: [{ id, projectId: f.k2 }] } });
-      expect(await content(f.b, "tasks", { projectId: f.k2, query: "needle" })).toMatchObject({ status: 200, body: { total: 1, counts: { all: 1, active: 1 }, items: [{ id }] } });
-      expect(await content(f.b, "history", { projectId: f.k2, recordKind: "task", recordId: id })).toMatchObject({ status: 200,
-        body: { items: [expect.objectContaining({ principalId: f.h2, authenticationMethod: "provider_session" })] } });
-      for (const [client, own, other] of [[f.a, f.k1, f.k2], [f.b, f.k2, f.k1]] as const) {
-        expect(await content(client, "projects", { limit: 1 })).toMatchObject({ status: 200, body: { items: [{ id: own }], nextOffset: null } });
-        for (const [operation, input] of [["tasks", { projectId: other, query: "needle" }], ["task", { projectId: other, taskId: id }],
-          ["history", { projectId: other, recordKind: "task", recordId: id }], ["search", { projectId: other, query: "needle" }]] as const) {
-          expect(await content(client, operation, input)).toMatchObject({ status: 403, body: { code: "knowledge_forbidden" } });
-        }
+      // D3-2b: content, thread creation and the project reads left this route for /api/operations (the filtered
+      // discovery, counts, search and history of two humans are proven there, in provider-project-reads.test.ts).
+      // For an authenticated cookie every retired name is invalid before authorization, on its own project or another.
+      for (const client of [f.a, f.b]) for (const projectId of [f.k1, f.k2]) for (const [operation, input] of retiredOn(projectId)) {
+        expect(await content(client, operation, input), operation).toMatchObject({ status: 400, body: { code: "invalid_request" } });
       }
-      expect(await content(f.a, "create_task", task(f.k1))).toMatchObject({ status: 403 }); // reader intersects the broader explicit grant
+      expect(count(f.paths.databasePath, "knowledge_tasks")).toBe(0); expect(count(f.paths.databasePath, "knowledge_threads")).toBe(0);
+      // The operator writes its own project once and replays it; the stored history names it with the provider method.
+      expect(await statusWrite(f.b, f.k2, "own")).toMatchObject({ status: 200, body: { replayed: false, value: { id: f.k2, status: "archived", revision: 2 } } });
+      expect(await statusWrite(f.b, f.k2, "own")).toMatchObject({ status: 200, body: { replayed: true } });
+      expect(await f.runCore(() => f.store.listHistory(f.k2, "project", f.k2, 10, 0))).toMatchObject({
+        items: [expect.objectContaining({ operation: "archived", principalId: f.h2, authenticationMethod: "provider_session" })] });
+      // Each write below would succeed at its revision if authorized: neither human writes the other's project,
+      // and the reader does not write its own (reader intersects the broader explicit grant).
+      expect(await statusWrite(f.a, f.k2, "foreign", 2)).toMatchObject({ status: 403, body: { code: "knowledge_forbidden" } });
+      expect(await statusWrite(f.b, f.k1, "foreign")).toMatchObject({ status: 403, body: { code: "knowledge_forbidden" } });
+      expect(await statusWrite(f.a, f.k1, "reader")).toMatchObject({ status: 403, body: { code: "knowledge_forbidden" } });
+      const reader = await f.actor(f.a);
+      await expect(f.runCore(() => f.identity.authorizeKnowledge(reader, f.k2, "knowledge:read"))).rejects.toMatchObject({ code: "knowledge_forbidden" });
+      // A membership is set only on an active project, so the operator restores its own project before it is narrowed.
+      expect(await statusWrite(f.b, f.k2, "restore", 2)).toMatchObject({ status: 200, body: { replayed: false, value: { id: f.k2, status: "active", revision: 3 } } });
       await set(f, membership(f.h2, f.k2, 1, "operator", ["knowledge:read"]));
-      expect(await content(f.b, "create_task", task(f.k2, "read-only"))).toMatchObject({ status: 403 });
-      const metadata = await f.providerKnowledge.describeIdentity(await f.actor(f.a));
+      expect(await statusWrite(f.b, f.k2, "read-only", 3)).toMatchObject({ status: 403, body: { code: "knowledge_forbidden" } });
+      expect([projectRow(f.paths.databasePath, f.k1), projectRow(f.paths.databasePath, f.k2)]).toEqual([{ status: "active", revision: 1 }, { status: "active", revision: 3 }]);
+      expect((await f.runCore(() => f.store.listHistory(f.k2, "project", f.k2, 10, 0))).items).toHaveLength(2);
+      const metadata = await f.providerKnowledge.describeIdentity(reader);
       expect(metadata).toMatchObject({ principal: { kind: "human" }, credential: null, knowledgeGrants: [{ projectId: f.k1, permissions: ["knowledge:read"] }] });
       const text = JSON.stringify(metadata); for (const privateValue of [email(1), HUMAN_PASSWORD, f.a.cookie]) expect(text).not.toContain(privateValue);
     } finally { await f.close(); }
@@ -205,7 +220,7 @@ describe("protected ordinary humans and real isolated Knowledge cookies", () => 
       await set(f, membership(f.h1, f.k1)); const actor = await f.actor(f.a);
       await sql(f, "DELETE FROM knowledge_role_bindings WHERE principal_id=?", [f.h1]);
       expect((await f.providerKnowledge.describeIdentity(actor)).knowledgeGrants).toEqual([]);
-      await expect(f.providerKnowledge.execute({ operation: "tasks", input: { projectId: f.k1 } }, actor)).rejects.toMatchObject({ code: "knowledge_forbidden" });
+      await expect(f.providerKnowledge.execute(projectStatusWrite(f.k1, "unbound"), actor)).rejects.toMatchObject({ code: "knowledge_forbidden" });
       await set(f, membership(f.h1, f.k1));
       await sql(f, "DELETE FROM knowledge_project_grants WHERE principal_id=?", [f.h1]);
       expect((await f.providerKnowledge.describeIdentity(actor)).knowledgeGrants).toEqual([]);
@@ -225,8 +240,11 @@ describe("protected ordinary humans and real isolated Knowledge cookies", () => 
     let held: Promise<unknown> | undefined;
     try {
       await set(f, membership(f.h1, f.k1)); const actor = await f.actor(f.a);
-      const request = { operation: "create_task", input: task(f.k1) };
-      expect(await f.providerKnowledge.execute(request, actor)).toMatchObject({ replayed: false });
+      // The retained result is a restore, so the project is active again when the held operation narrows the
+      // membership (a membership is set only on an active project); revoke and disable take the same path.
+      expect(await f.providerKnowledge.execute(projectStatusWrite(f.k1, "archive"), actor)).toMatchObject({ replayed: false, value: { status: "archived", revision: 2 } });
+      const request = projectStatusWrite(f.k1, "write", 2);
+      expect(await f.providerKnowledge.execute(request, actor)).toMatchObject({ replayed: false, value: { status: "active", revision: 3 } });
       const storage = f.store.authenticationProviderStorage();
       held = storage.borrow(async () => {
         storage.runControllerOperation(() => {
@@ -240,13 +258,15 @@ describe("protected ordinary humans and real isolated Knowledge cookies", () => 
       });
       await entered.opened;
       const replay = f.providerKnowledge.execute(request, actor).catch(error => error);
-      const effect = f.providerKnowledge.execute({ ...request, input: task(f.k1, "queued") }, actor).catch(error => error);
+      // A fresh key at the current revision: it would archive the project if authority still held.
+      const effect = f.providerKnowledge.execute(projectStatusWrite(f.k1, "queued", 3), actor).catch(error => error);
       release.open(); await held;
       const code = action === "disable" ? "invalid_credential" : "knowledge_forbidden";
       expect(await replay).toMatchObject({ code }); expect(await effect).toMatchObject({ code });
-      expect(count(f.paths.databasePath, "knowledge_tasks")).toBe(1);
+      expect(projectRow(f.paths.databasePath, f.k1)).toEqual({ status: "active", revision: 3 });
+      expect(count(f.paths.databasePath, "knowledge_history")).toBe(2);
       expect(count(f.paths.databasePath, "authentication_ba_session")).toBe(action === "disable" ? 1 : 2); // First reclamation joins disable; other human remains.
-      expect(await content(f.b, "create_task", task(f.k1))).toMatchObject({ status: 403 });
+      expect(await statusWrite(f.b, f.k1, "other-human", 3)).toMatchObject({ status: 403 });
     } finally { release.open(); await held; await f.close(); }
   });
 
@@ -386,8 +406,11 @@ describe("protected ordinary humans and real isolated Knowledge cookies", () => 
       const fresh = new BrowserClient(f.a.socketPath);
       expect(await fresh.login(password, email(1))).toMatchObject({ status: 200, body: { authenticated: true } });
       expect(await fresh.session()).toMatchObject({ status: 200, body: { principal: { id: f.h1, kind: "human" } } });
-      expect(await content(fresh, "tasks", { projectId: f.k1 })).toMatchObject({ status: 200 });
-      expect(await content(fresh, "create_task", task(f.k1))).toMatchObject({ status: 403 });
+      // The fresh session authenticates (a retired name is invalid_request, not a credential failure) and keeps read only.
+      expect(await content(fresh, "tasks", { projectId: f.k1 })).toMatchObject({ status: 400, body: { code: "invalid_request" } });
+      const current = await f.actor(fresh);
+      await expect(f.runCore(() => f.identity.authorizeKnowledge(current, f.k1, "knowledge:read"))).resolves.toBeUndefined();
+      expect(await statusWrite(fresh, f.k1, "after-recovery")).toMatchObject({ status: 403, body: { code: "knowledge_forbidden" } });
       expect(await legacyMemberships(f.store).knowledge.list({ principalId: f.h1 })).toEqual(prior);
       expect((await new BrowserClient(f.a.socketPath).login(HUMAN_PASSWORD, email(1))).status).toBe(401);
     } finally { await f.close(); }
@@ -422,9 +445,10 @@ describe("protected ordinary humans and real isolated Knowledge cookies", () => 
         expect(await f.a.login(HUMAN_PASSWORD, email(1))).toMatchObject({ status: 401 });
         expect(await passkeyLogin(f.a, authenticator, { counter: 1 })).toMatchObject({ status: 200, body: { authenticated: true } });
       }
-      expect(await content(f.a, "tasks", { projectId: f.k1 })).toMatchObject({ status: 200 });
-      expect(await content(f.a, "create_task", task(f.k1))).toMatchObject({ status: 403 });
+      expect(await content(f.a, "tasks", { projectId: f.k1 })).toMatchObject({ status: 400, body: { code: "invalid_request" } });
       const actor = await f.actor(f.a);
+      await expect(f.runCore(() => f.identity.authorizeKnowledge(actor, f.k1, "knowledge:read"))).resolves.toBeUndefined();
+      expect(await statusWrite(f.a, f.k1, "factor")).toMatchObject({ status: 403, body: { code: "knowledge_forbidden" } });
       await expect(f.runCore(() => f.identity.requireOwnerSession(actor))).rejects.toMatchObject({ code: "owner_authentication_required" });
     } finally { await f.close(); }
   });

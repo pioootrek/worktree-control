@@ -1,0 +1,188 @@
+import { parseStrictProviderJson } from "../server/modules/authentication";
+import { resolveAppPaths } from "../server/paths";
+import {
+  isKnowledgeContentWrite, KNOWLEDGE_CONTENT_MAX_DEPTH, KNOWLEDGE_CONTENT_MAX_NODES, knowledgeContentNames, type KnowledgeContentName,
+} from "../shared/contracts/knowledge-content";
+import { knowledgeInputRefusal, readBoundedText, runKnowledgeOperation, type ThreadsCreateOutput } from "./session-describe";
+
+/**
+ * `knowledge <name> [--json JSON | --input-file PATH|-] [--idempotency-key KEY]`
+ * on the operations surface (D3-2b): the 26 Knowledge content operations and
+ * `knowledge.create_thread`, lock-first like `knowledge threads create`. While
+ * a controller owns the lock the request goes to its private socket; otherwise
+ * one offline store runs it under the held lock. A failed owner request never
+ * becomes an offline invocation, and no credential is read or sent: the
+ * socket's peer and the held lock are the operator.
+ *
+ * - The input is one strict JSON object, read before the lock: `--json`
+ *   verbatim, or a file (`-`: standard input) bounded while it is read. Its
+ *   serialized form is bounded by the private socket's ceiling of the
+ *   operation on every path: 256 KiB for a write, 16 KiB for a read. The
+ *   operation's own `parse` stays the one validation of its content: an
+ *   embedded `idempotencyKey` or attribution is refused there.
+ * - A write takes the optional `--idempotency-key`, sent as the
+ *   `Idempotency-Key` header or handed to the offline runner, which refuses it
+ *   without retention (`idempotency_unavailable`) before any effect. A read
+ *   takes none: a key is a usage error before anything is submitted.
+ * - A socket reply is printed only when it is exactly the DTO the operation
+ *   releases for this request: the definition's own projection and release
+ *   allowlist over the input's resources must reproduce it unchanged. Any
+ *   other 200 is `admin_invalid_response` for a read and an unknown outcome
+ *   for a write, never retried.
+ * - `knowledge project` and `knowledge projects` are removed: `projects status`
+ *   and `projects list` replace them. The attachment operations and
+ *   `archive_project`, `restore_project` and `link_runtime` stay on the legacy
+ *   command until their own steps.
+ */
+
+/** The flags of a Knowledge operation command; each takes exactly the next argument, verbatim. */
+const FLAGS: readonly string[] = Object.freeze(["--json", "--input-file", "--idempotency-key", "--data-dir", "--state-dir"]);
+/** The private socket's raw request ceiling of a retained Knowledge write, enforced on every path. */
+export const KNOWLEDGE_WRITE_INPUT_BYTES = 256 * 1024;
+/** The private socket's ordinary request ceiling, which every Knowledge read has, enforced on every path. */
+export const KNOWLEDGE_READ_INPUT_BYTES = 16 * 1024;
+/** The removed project reads and their replacements. */
+const REMOVED: Readonly<Record<string, string>> = Object.freeze({
+  project: "knowledge project was removed. Use: projects status PROJECT_ID [--compact]",
+  projects: "knowledge projects was removed. Use: projects list [--limit N] [--cursor CURSOR]",
+});
+
+export type KnowledgeOperationName = KnowledgeContentName | "create_thread";
+export type KnowledgeOperationId = `knowledge.${KnowledgeOperationName}`;
+
+const USAGE = `Usage: knowledge <${["create_thread", ...knowledgeContentNames].join("|")}> [--json JSON | --input-file PATH|-]`
+  + " [--idempotency-key KEY (writes only)] [--data-dir PATH] [--state-dir PATH]";
+
+const isContentName = (name: unknown): name is KnowledgeContentName =>
+  typeof name === "string" && (knowledgeContentNames as readonly string[]).includes(name);
+const isOperationName = (name: unknown): name is KnowledgeOperationName => name === "create_thread" || isContentName(name);
+
+/** The operation name of `args` (after `knowledge`): the first argument that is neither a known flag nor its value. */
+function commandName(args: readonly string[]): string | undefined {
+  for (let index = 0; index < args.length; index++) {
+    if (FLAGS.includes(args[index]!)) { index++; continue; }
+    return args[index];
+  }
+  return undefined;
+}
+
+/**
+ * Whether `args` (after `knowledge`) name an operation of this command or a
+ * removed project read, so the entry point routes it here before the legacy
+ * Knowledge parser. `threads create` is routed before this.
+ */
+export function isKnowledgeOperationsCommand(args: readonly string[]): boolean {
+  const name = commandName(args);
+  return isOperationName(name) || (name !== undefined && Object.prototype.hasOwnProperty.call(REMOVED, name));
+}
+
+/** Whether `args` (after `knowledge`) name a retained write, so its output reports a failed write as committed. */
+export function isKnowledgeOperationsMutation(args: readonly string[]): boolean {
+  const name = commandName(args);
+  return name === "create_thread" || (isContentName(name) && isKnowledgeContentWrite(name));
+}
+
+/**
+ * The terminal refusal of a name this command owns or removed, for a caller
+ * of the legacy `/api/knowledge` command: never sent there.
+ */
+export function legacyKnowledgeRefusal(name: string): string | undefined {
+  if (Object.prototype.hasOwnProperty.call(REMOVED, name)) return REMOVED[name];
+  if (isOperationName(name)) return `knowledge ${name} runs on the operations surface, through the private socket or the controller lock.`;
+  return undefined;
+}
+
+export interface KnowledgeOperationCommand {
+  name: KnowledgeOperationName;
+  operation: KnowledgeOperationId;
+  write: boolean;
+  source: { json: string } | { file: string } | null;
+  idempotencyKey?: string; dataDir?: string; stateDir?: string;
+}
+
+/**
+ * The arguments after `knowledge`. Exactly one operation name, anywhere;
+ * every flag takes exactly the next argument as its value, verbatim, even one
+ * that starts with dashes. A flag given twice, an unknown flag, a second
+ * name, a missing value, both `--json` and `--input-file`, or a key on a read
+ * is a usage error. A removed name is refused before its flags are read.
+ */
+export function parseKnowledgeOperationCommand(args: readonly string[]): KnowledgeOperationCommand {
+  const usage = () => new Error(USAGE);
+  const named = commandName(args);
+  if (named !== undefined && Object.prototype.hasOwnProperty.call(REMOVED, named)) throw new Error(REMOVED[named]);
+  let name: string | undefined;
+  const values = new Map<string, string>();
+  for (let index = 0; index < args.length; index++) {
+    const arg = args[index]!;
+    if (FLAGS.includes(arg)) {
+      if (values.has(arg) || index + 1 >= args.length) throw usage();
+      values.set(arg, args[++index]!);
+      continue;
+    }
+    if (name !== undefined) throw usage();
+    name = arg;
+  }
+  if (!isOperationName(name)) throw usage();
+  if (values.has("--json") && values.has("--input-file")) throw usage();
+  const write = name === "create_thread" || isKnowledgeContentWrite(name);
+  if (!write && values.has("--idempotency-key")) throw usage();
+  return {
+    name, operation: `knowledge.${name}`, write,
+    source: values.has("--json") ? { json: values.get("--json")! } : values.has("--input-file") ? { file: values.get("--input-file")! } : null,
+    ...(values.has("--idempotency-key") ? { idempotencyKey: values.get("--idempotency-key")! } : {}),
+    ...(values.has("--data-dir") ? { dataDir: values.get("--data-dir")! } : {}),
+    ...(values.has("--state-dir") ? { stateDir: values.get("--state-dir")! } : {}),
+  };
+}
+
+const refusal = knowledgeInputRefusal;
+
+/**
+ * The input object of `command`, before the lock: `{}` without a source. The
+ * text is bounded by the operation's ceiling as it is read, then parsed as
+ * strict JSON (no duplicate field; nesting and fields within the widest
+ * ceiling the transports parse with, the content parser's own), must be an
+ * object, and its serialization must fit the same ceiling. Never echoes a
+ * byte of the input or the file name.
+ */
+export async function readKnowledgeOperationInput(command: Pick<KnowledgeOperationCommand, "write" | "source">,
+  stdin?: AsyncIterable<unknown> & { destroy?(): void }): Promise<Record<string, unknown>> {
+  const { write, source } = command;
+  const limit = write ? KNOWLEDGE_WRITE_INPUT_BYTES : KNOWLEDGE_READ_INPUT_BYTES;
+  const tooLarge = () => refusal(write, "payload_too_large", "request_too_large");
+  let text: string;
+  if (source === null) text = "{}";
+  else if ("json" in source) {
+    if (Buffer.byteLength(source.json, "utf8") > limit) throw tooLarge();
+    text = source.json;
+  } else {
+    text = await readBoundedText(source.file, limit, {
+      tooLarge,
+      unreadable: () => refusal(write, "invalid_request", "input_file_unreadable"),
+      invalid: () => refusal(write, "invalid_request", "invalid_json"),
+    }, stdin);
+  }
+  let value: unknown;
+  try { value = parseStrictProviderJson(text, { maxDepth: KNOWLEDGE_CONTENT_MAX_DEPTH, maxFields: KNOWLEDGE_CONTENT_MAX_NODES }); }
+  catch { throw refusal(write, "invalid_request", "invalid_json"); }
+  if (value === null || typeof value !== "object" || Array.isArray(value)) throw refusal(write, "invalid_request", "invalid_input");
+  if (Buffer.byteLength(JSON.stringify(value), "utf8") > limit) throw tooLarge();
+  return value as Record<string, unknown>;
+}
+
+// The command -------------------------------------------------------------------
+
+/**
+ * `knowledge <name> ...`: parsing and the bounded input read happen before
+ * the lock; then `runKnowledgeOperation` runs it lock-first, printing only
+ * the exact answer of this request.
+ */
+export async function runKnowledgeOperationCommand(args: readonly string[], output: ThreadsCreateOutput,
+  stdin?: AsyncIterable<unknown> & { destroy?(): void }, socketTimeoutMs = 15_000): Promise<void> {
+  const command = parseKnowledgeOperationCommand(args);
+  const paths = resolveAppPaths(command.dataDir, command.stateDir);
+  const input = await readKnowledgeOperationInput(command, stdin);
+  await runKnowledgeOperation({ name: command.name, write: command.write, input,
+    ...(command.idempotencyKey !== undefined ? { idempotencyKey: command.idempotencyKey } : {}) }, paths, output, socketTimeoutMs);
+}

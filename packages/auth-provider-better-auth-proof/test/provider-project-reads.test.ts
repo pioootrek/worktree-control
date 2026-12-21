@@ -561,3 +561,63 @@ describe("D3-1e: provider session project reads on /api/operations", () => {
     expect(JSON.stringify(f.seen)).not.toContain(SECRET);
   });
 });
+
+/**
+ * D3-2b: a provider session's Knowledge content moved from the legacy cookie
+ * route `/api/knowledge` (legacy memberships) to `/api/operations/knowledge.*`
+ * under the project role from role.grant. Two humans, each with a role on one
+ * project, see only their own project's content; reads of the other project
+ * are the same answer as a missing project; the role decides writes. The
+ * legacy route refuses a content name with `invalid_request` for an
+ * authenticated cookie and with a credential failure for any other.
+ */
+describe("D3-2b: provider session Knowledge content on /api/operations", () => {
+  it("keeps two humans and projects isolated: filtered discovery, counts, search and history, role ceilings, and the retired cookie route", async () => {
+    const f = await projectsFixture();
+    const reader = await f.create(), operator = await f.create();
+    await f.start();
+    const [r, o] = await f.signIn([reader, operator]) as [Client, Client];
+    const task = { projectId: f.ids.q, title: "visible needle", description: "human content" };
+    const forbidden = error("forbidden", 403, "permission_denied", "none", "not_started");
+    const tasks = () => f.rows("SELECT id,project_id,created_by FROM knowledge_tasks ORDER BY id");
+
+    // No role: the project and its content are invisible, and nothing is written.
+    expect(await o.read("knowledge.create_task", task, { "Idempotency-Key": "d3-2b-before" })).toMatchObject({ status: 404, body: error("not_found", 404, "resource_not_found", "none", "not_started") });
+    expect(await r.read("knowledge.tasks", { projectId: f.ids.p })).toMatchObject({ status: 404, body: hidden });
+    expect(tasks()).toEqual([]);
+
+    await f.grant(f.ids.p, reader); await f.grant(f.ids.q, operator, "operator");
+    const made = await o.read("knowledge.create_task", task, { "Idempotency-Key": "d3-2b-task" });
+    expect(made).toMatchObject({ status: 200, body: { value: { projectId: f.ids.q, title: task.title, revision: 1, createdBy: operator } } });
+    const id = (made.body as { value: { id: string } }).value.id;
+    expect(await o.read("knowledge.create_task", task, { "Idempotency-Key": "d3-2b-task" })).toMatchObject({ status: 200, body: made.body });
+    expect(await r.read("knowledge.tasks", { projectId: f.ids.p })).toMatchObject({ status: 200, body: { total: 0, counts: { all: 0 }, items: [] } });
+    expect(await o.read("knowledge.search", { projectId: f.ids.q, query: "needle" })).toMatchObject({ status: 200, body: { items: [{ id, projectId: f.ids.q }] } });
+    expect(await o.read("knowledge.tasks", { projectId: f.ids.q, query: "needle" })).toMatchObject({ status: 200, body: { total: 1, counts: { all: 1, active: 1 }, items: [{ id }] } });
+    expect(await o.read("knowledge.history", { projectId: f.ids.q, recordKind: "task", recordId: id })).toMatchObject({ status: 200,
+      body: { items: [expect.objectContaining({ principalId: operator, authenticationMethod: "provider_session" })] } });
+    for (const [client, own, other] of [[r, f.ids.p, f.ids.q], [o, f.ids.q, f.ids.p]] as const) {
+      expect(await client.read("project.list")).toMatchObject({ status: 200, body: { items: [{ projectId: own }], nextCursor: null } });
+      for (const [operation, input] of [["knowledge.tasks", { projectId: other, query: "needle" }], ["knowledge.task", { projectId: other, taskId: id }],
+        ["knowledge.history", { projectId: other, recordKind: "task", recordId: id }], ["knowledge.search", { projectId: other, query: "needle" }]] as const) {
+        expect(await client.read(operation, input), operation).toMatchObject({ status: 404, body: hidden });
+      }
+    }
+
+    // Role ceilings: the reader does not write its own project, and the operator narrowed to reader writes no more.
+    expect(await r.read("knowledge.create_task", { ...task, projectId: f.ids.p }, { "Idempotency-Key": "d3-2b-reader" })).toMatchObject({ status: 403, body: forbidden });
+    await f.revoke(f.ids.q, operator, "operator"); await f.grant(f.ids.q, operator);
+    expect(await o.read("knowledge.create_task", task, { "Idempotency-Key": "d3-2b-narrowed" })).toMatchObject({ status: 403, body: forbidden });
+    expect(await o.read("knowledge.task", { projectId: f.ids.q, taskId: id })).toMatchObject({ status: 200, body: { id, projectId: f.ids.q } });
+    expect(tasks()).toEqual([{ id, project_id: f.ids.q, created_by: operator }]);
+
+    // The retired cookie route: invalid_request for an authenticated cookie, a credential failure otherwise.
+    const retired = { operation: "tasks", input: { projectId: f.ids.q } };
+    for (const client of [r, o]) expect(await client.call("/api/knowledge", retired)).toMatchObject({ status: 400, body: { code: "invalid_request" } });
+    expect(await f.browser().call("/api/knowledge", retired)).toMatchObject({ status: 401, body: { code: "invalid_credential" } });
+    expect((await o.logout()).status).toBe(200);
+    expect(await o.call("/api/knowledge", retired)).toMatchObject({ status: 401, body: { code: "invalid_credential" } });
+    unauthenticated(await o.read("knowledge.task", { projectId: f.ids.q, taskId: id }));
+    expect(tasks()).toHaveLength(1);
+  });
+});

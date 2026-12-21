@@ -6,7 +6,7 @@ import { Button } from "@/components/ui/button";
 import { useI18n } from "@/i18n/provider";
 import type { TranslationKey } from "@/i18n/messages";
 import { knowledgeSourceHref } from "@/shared/contracts/knowledge-links";
-import type { KnowledgeTaskStateView, TaskCurrentState, TaskDeliveryStage, TaskStateSource } from "@/shared/contracts/knowledge-task-state";
+import type { KnowledgeContentTaskStateView, TaskCurrentState, TaskDeliveryStage, TaskStateSource } from "@/shared/contracts/knowledge-task-state";
 import { knowledgeRequest, type KnowledgeCredential } from "./knowledge-client";
 
 type Tone = "ok" | "bad" | "warn" | "progress" | "partial" | "neutral" | "unknown";
@@ -25,16 +25,36 @@ function formatTime(value: string, locale: string): string {
   return Number.isNaN(date.getTime()) ? value : new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeStyle: "short" }).format(date);
 }
 
+/**
+ * The parent discussion of each cited reply, from the operation's list. A Map
+ * keeps every reply ID a plain string, so an imported ID such as `__proto__`
+ * or `toJSON` can never reach an object key; a malformed entry is skipped and
+ * the first entry for a reply wins.
+ */
+function replyParents(value: unknown): ReadonlyMap<string, string> {
+  const parents = new Map<string, string>();
+  if (!Array.isArray(value)) return parents;
+  for (const entry of value as unknown[]) {
+    if (typeof entry !== "object" || entry === null) continue;
+    const { replyId, threadId } = entry as { replyId?: unknown; threadId?: unknown };
+    if (typeof replyId === "string" && typeof threadId === "string" && replyId && threadId && !parents.has(replyId)) parents.set(replyId, threadId);
+  }
+  return parents;
+}
+
 /** Current state shown before the description; refreshed by the existing Knowledge change signal only. */
 export function TaskCurrentState({ token, projectId, taskId, changeVersion, onShowHistory }: { token: KnowledgeCredential; projectId: string; taskId: string; changeVersion: number; onShowHistory: () => void }) {
   const { t, locale } = useI18n();
-  const [view, setView] = useState<KnowledgeTaskStateView | null>(null);
+  const [view, setView] = useState<{ value: KnowledgeContentTaskStateView; parents: ReadonlyMap<string, string> } | null>(null);
   const [failed, setFailed] = useState(false);
   const [retry, setRetry] = useState(0);
   useEffect(() => {
     const abort = new AbortController();
-    void knowledgeRequest<KnowledgeTaskStateView>(token, "task_state", { projectId, taskId }, abort.signal)
-      .then(value => { if (abort.signal.aborted) return; if (value && typeof value === "object" && "assessment" in value) { setView(value); setFailed(false); } else { setView(null); setFailed(true); } })
+    void knowledgeRequest<KnowledgeContentTaskStateView>(token, "task_state", { projectId, taskId }, abort.signal)
+      .then(value => {
+        if (abort.signal.aborted) return;
+        if (value && typeof value === "object" && "assessment" in value) { setView({ value, parents: replyParents(value.replyThreadIds) }); setFailed(false); } else { setView(null); setFailed(true); }
+      })
       .catch(() => { if (!abort.signal.aborted) { setView(null); setFailed(true); } });
     return () => abort.abort();
   }, [token, projectId, taskId, changeVersion, retry]);
@@ -45,19 +65,20 @@ export function TaskCurrentState({ token, projectId, taskId, changeVersion, onSh
     ? <div className="flex flex-wrap items-center gap-3 text-sm"><p role="status">{t("taskState.unavailable")}</p><Button size="sm" variant="outline" onClick={() => setRetry(value => value + 1)}><RefreshCw aria-hidden className="size-4" />{t("knowledge.refresh")}</Button></div>
     : <p role="status" className="text-sm text-muted-foreground">{t("knowledge.loading")}</p>}</>);
 
-  const { state, assessment } = view;
+  const { value: current, parents } = view;
+  const { state, assessment } = current;
   const historyButton = <Button variant="outline" size="sm" onClick={onShowHistory}>{t("taskState.goToHistory")}</Button>;
   if (!state) return frame(<>
-    <div className="flex flex-wrap items-center justify-between gap-2">{heading}<Chip tone={view.stateUnreadable ? "warn" : "unknown"}>{t(view.stateUnreadable ? "taskState.unreadable" : "taskState.missing")}</Chip></div>
+    <div className="flex flex-wrap items-center justify-between gap-2">{heading}<Chip tone={current.stateUnreadable ? "warn" : "unknown"}>{t(current.stateUnreadable ? "taskState.unreadable" : "taskState.missing")}</Chip></div>
     <p className="max-w-[75ch] text-sm text-muted-foreground">{t("taskState.missingHelp")}</p>
     <dl className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-      {([["taskState.factDecisions", view.systemFacts.approvedDecisions], ["taskState.factProposals", view.systemFacts.proposals], ["taskState.factQuestions", view.systemFacts.openQuestions], ["taskState.factAttachments", view.systemFacts.attachments]] as const).map(([label, value]) =>
+      {([["taskState.factDecisions", current.systemFacts.approvedDecisions], ["taskState.factProposals", current.systemFacts.proposals], ["taskState.factQuestions", current.systemFacts.openQuestions], ["taskState.factAttachments", current.systemFacts.attachments]] as const).map(([label, value]) =>
         <div key={label} className="rounded-md border border-border px-3 py-2"><dt className="text-xs text-muted-foreground">{t(label)}</dt><dd className="text-lg font-semibold tabular-nums">{value}</dd></div>)}
     </dl>
     <div>{historyButton}</div>
   </>);
 
-  const source = (item: TaskStateSource, index: number) => <SourceLink key={index} projectId={projectId} source={item} replyThreadId={item.kind === "reply" ? view.replyThreadIds[item.id] : undefined} />;
+  const source = (item: TaskStateSource, index: number) => <SourceLink key={index} projectId={projectId} source={item} replyThreadId={item.kind === "reply" ? parents.get(item.id) : undefined} />;
   const sources = (items: TaskStateSource[]) => items.length ? <span className="ml-1 inline-flex flex-wrap gap-x-2">{items.map(source)}</span> : null;
   const open = (Array.isArray(state.blockers) ? state.blockers : []).filter(blocker => blocker.state === "open");
   const resolved = (Array.isArray(state.blockers) ? state.blockers : []).filter(blocker => blocker.state === "resolved");

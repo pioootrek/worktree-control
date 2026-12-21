@@ -6,7 +6,7 @@ import { accountGrantsChecksum, accountGrantsMigration } from "./account-grants-
 import { operationIdempotencyChecksum, operationIdempotencyMigration } from "./operation-idempotency-migration";
 import { fenceEpochChecksum, fenceEpochMigration } from "./fence-epoch-migration";
 import { idempotencyFenceChecksum, idempotencyFenceMigration } from "./idempotency-fence-migration";
-import { OPERATOR_PRINCIPAL_VERSION, OPERATOR_REBUILT_TABLES, operatorPrincipalChecksum, operatorPrincipalMigration } from "./operator-principal-migration";
+import { OPERATOR_IMPORT_METHOD, OPERATOR_PRINCIPAL_VERSION, OPERATOR_REBUILT_TABLES, operatorPrincipalChecksum, operatorPrincipalMigration } from "./operator-principal-migration";
 import { ownerContinuityChecksum, ownerContinuityMigration } from "./owner-continuity-migration";
 import { roleRevisionChecksum, roleRevisionMigration } from "./role-revision-migration";
 import { coordinationSessionChecksum, coordinationSessionMigration } from "./coordination-session-migration";
@@ -140,12 +140,15 @@ const exactRebuilds: Record<string, number> = Object.fromEntries(OPERATOR_REBUIL
 /**
  * The step-56 constraints, normalised, as the released comparison sees them
  * below step 56: the operator checks of `remote_principals`, the pairing
- * check of `knowledge_history` (whose text has no leading field) and the two
- * local methods in its method list.
+ * checks of `knowledge_history` and `knowledge_import_batches` (whose text has
+ * no leading field), the two local methods in the history's method list and
+ * the offline method in the batches' list.
  */
 const operatorOnlyCheck = (table: string, check: string) => (table === "remote_principals" && check.includes("'operator'") && !check.startsWith("kindin("))
-  || (table === "knowledge_history" && check.startsWith("(authentication_methodin("));
+  || (table === "knowledge_history" && check.startsWith("(authentication_methodin("))
+  || (table === "knowledge_import_batches" && check.startsWith("(authentication_method="));
 const LOCAL_METHODS_SQL = ",'local_socket','local_lock'";
+const IMPORT_METHOD_SQL = `,'${OPERATOR_IMPORT_METHOD}'`;
 // Released recognition below EXACT_FROM: whitespace removed and lowercased, literals included.
 const normalizedSql = (sql: string) => sql.replace(/\s+/g, "").toLowerCase();
 const knownTables = (ceiling: number) => Object.fromEntries(Object.entries(tableVersions).filter(([, introduced]) => introduced <= ceiling));
@@ -289,7 +292,7 @@ export function inspectSchema(database: Database.Database, ceiling?: number): Sc
     const actualChecks = checks((database.prepare("SELECT sql FROM sqlite_master WHERE name=?").get(table) as {sql:string}).sql);
     if (table === "remote_principals" && version < 42
       && (actualChecks.some(check => check.includes("'human'")) || database.prepare("SELECT 1 FROM remote_principals WHERE kind='human' LIMIT 1").get())) refuse("human principal precedes migration 42");
-    // Step 56 rebuilds both tables: nothing it introduces may precede it.
+    // Step 56 rebuilds these tables: nothing it introduces may precede it.
     if (rebuiltAt !== undefined && version < rebuiltAt && actualChecks.some(check => check.includes("'operator'") || check.includes("'local_socket'") || check.includes("'local_lock'"))) {
       refuse(`${table} constraint precedes migration ${rebuiltAt}`);
     }
@@ -305,6 +308,7 @@ export function inspectSchema(database: Database.Database, ceiling?: number): Sc
     for (let check of expected.checks) {
       if (version < OPERATOR_PRINCIPAL_VERSION && operatorOnlyCheck(table, check)) continue;
       if (table === "knowledge_history" && version < OPERATOR_PRINCIPAL_VERSION) check = check.replace(LOCAL_METHODS_SQL, "");
+      if (table === "knowledge_import_batches" && version < OPERATOR_PRINCIPAL_VERSION) check = check.replace(IMPORT_METHOD_SQL, "");
       if (table === "runtime_human_memberships" && version === 47) check = check.replace("between1and6", "between1and4");
       if (table === "runtime_human_memberships" && version === 46) check = check.replace("between1and6", "between1and3");
       if (table === "runtime_human_memberships" && version < 46) {

@@ -16,7 +16,7 @@ import { SqliteStateStore } from "@/server/sqlite-store";
 import { ownedFixtureDatabase } from "@/server/unmanaged-sqlite-fixture";
 import { resolveAppPaths } from "@/server/paths";
 import { IdentityService } from "@/server/modules/identity";
-import { createOperationsMcp, isOperationsMcpOrigin, OPERATIONS_MCP_TOOLS, OPERATIONS_MCP_ENVELOPE_OVERHEAD } from "@/server/transports/operations-mcp";
+import { createOperationsMcp, isFullAuthorityTool, isOperationsMcpOrigin, OPERATIONS_MCP_TOOLS, OPERATIONS_MCP_ENVELOPE_OVERHEAD } from "@/server/transports/operations-mcp";
 import { createOperationsHttp, OPERATIONS_HTTP_LIMITS, operationsFailure, type OperationsHttpRuntime } from "@/server/transports/operations-http";
 import { SESSION_COOKIE } from "@/server/transports/authentication-http-boundary";
 import { createBoundaryDriver, conform, ConformanceFailure } from "./http-boundary-driver";
@@ -26,6 +26,9 @@ import { acceptanceTable, resolveAcceptance } from "./acceptance";
 import { hash, iso, NOW, token } from "./adapters/credential-verifier-fixture";
 import { OPERATIONS_MCP_RESOURCE_TEMPLATES, projectResourceListing, projectResourceTarget } from "@/server/transports/operations-mcp-resources";
 import { OperationError, publicError } from "./errors";
+import {
+  checkKnowledgeExpectations, EXPECTED_KNOWLEDGE_AGENT_TOOLS, EXPECTED_KNOWLEDGE_CONTENT_WRITES, EXPECTED_KNOWLEDGE_FULL_AUTHORITY_ONLY, EXPECTED_KNOWLEDGE_IDS, EXPECTED_KNOWLEDGE_TOOLS,
+} from "./knowledge-expectations-fixture";
 
 const cleanups: (() => unknown | Promise<unknown>)[] = [];
 afterEach(async () => { for (const clean of cleanups.splice(0).reverse()) await clean(); vi.restoreAllMocks(); });
@@ -34,6 +37,14 @@ const list = { jsonrpc: "2.0", id: 7, method: "tools/list" };
 const call = { jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "session_describe", arguments: {} } };
 const initialize = { jsonrpc: "2.0", id: 7, method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "test", version: "1" } } };
 const notification = { jsonrpc: "2.0", method: "notifications/initialized" };
+/**
+ * The tools/list answer by caller, declared here (the Knowledge tools from the independent fixture, never the catalogue):
+ * full authority sees every M† tool, an agent every tool but the account, token, role and approval tools (D3-2b).
+ */
+const PROJECT_TOOLS = ["project_list", "project_status", "project_worktrees"];
+const FULL_MCP_TOOLS = ["account_create", "account_disable", "account_enroll", "account_get", "account_list", "account_recover", "account_token_issue", "account_token_revoke",
+  "admin_role_grant", "admin_role_revoke", ...EXPECTED_KNOWLEDGE_TOOLS, ...PROJECT_TOOLS, "role_grant", "role_list", "role_revoke", "session_describe"];
+const AGENT_MCP_TOOLS = [...EXPECTED_KNOWLEDGE_AGENT_TOOLS, ...PROJECT_TOOLS, "session_describe"];
 
 type Fault = "premature_write" | "early_release" | "omit_list_authentication";
 async function fixture(mode = "open", limits?: Parameters<typeof createOperationsMcp>[0]["limits"], fault?: Fault, projectIds = ["project-a"]) {
@@ -121,11 +132,11 @@ async function exactNegative(assertion: string, observed: unknown, expected: unk
 describe("request-scoped MCP adapter", () => {
   it.each(["open", "token", "better-auth"])("%s: real SDK sequential initialize, notification, list and call, with no usage writer", async mode => {
     const f = await fixture(mode), client = await f.client(f.credential);
-    // M†: the account, provider account, token and role tools are listed for full authority (open and token) and never for an agent (better-auth).
+    // M†: the account, provider account, token, role and approval tools are listed for full authority (open and token) and never for an agent (better-auth).
     const full = mode !== "better-auth";
-    expect((await client.listTools()).tools.map(t => t.name)).toEqual(full ? ["account_create", "account_disable", "account_enroll", "account_get", "account_list", "account_recover", "account_token_issue", "account_token_revoke", "admin_role_grant", "admin_role_revoke",
-      "knowledge_create_thread", "project_list", "project_status", "project_worktrees", "role_grant", "role_list", "role_revoke", "session_describe"]
-      : ["knowledge_create_thread", "project_list", "project_status", "project_worktrees", "session_describe"]);
+    checkKnowledgeExpectations();
+    expect(FULL_MCP_TOOLS).toHaveLength(44); expect(AGENT_MCP_TOOLS).toHaveLength(30);
+    expect((await client.listTools()).tools.map(t => t.name)).toEqual(full ? FULL_MCP_TOOLS : AGENT_MCP_TOOLS);
     const result = await client.callTool({ name: "session_describe", arguments: {} });
     expect(result.structuredContent).toMatchObject({ mode, listener: "mcp", actor: { kind: mode === "better-auth" ? "agent" : "installation", accountId: mode === "better-auth" ? "agent" : null } });
     expect(f.minted).toHaveBeenCalledTimes(4);
@@ -145,6 +156,33 @@ describe("request-scoped MCP adapter", () => {
     expect(registered).toHaveLength(OPERATIONS_MCP_TOOLS.length + protocol.length);
     expect(OPERATIONS_MCP_TOOLS.filter(t => t.operation.startsWith("coordination.") || t.name.startsWith("coordination"))).toEqual([]);
     expect(new Set(OPERATIONS_MCP_TOOLS.map(t => t.name)).size).toBe(OPERATIONS_MCP_TOOLS.length);
+    // D3-2b, independently of the catalogue: each Knowledge tool names its operation, refuses extra fields, advertises the
+    // reserved key exactly when it writes, and only approval is M†.
+    for (const [index, id] of EXPECTED_KNOWLEDGE_IDS.entries()) {
+      const tool = OPERATIONS_MCP_TOOLS.find(t => t.name === EXPECTED_KNOWLEDGE_TOOLS[index]);
+      expect(tool?.operation, id).toBe(id);
+      expect(tool!.inputSchema.additionalProperties, id).toBe(false);
+      const writes = id === "knowledge.create_thread" || EXPECTED_KNOWLEDGE_CONTENT_WRITES.includes(id);
+      expect(Object.keys(tool!.inputSchema.properties).includes("idempotencyKey"), id).toBe(writes);
+      expect(isFullAuthorityTool(tool!), id).toBe(EXPECTED_KNOWLEDGE_FULL_AUTHORITY_ONLY.includes(id));
+    }
+    if (!full) {
+      // A direct M† approval call by an agent is answered exactly like an unknown tool, whatever its arguments, granted or not;
+      // the sibling read on the same project is dispatched once the agent may read it.
+      const named = (name: string, args: Record<string, unknown>) => f.send({ ...call, params: { name, arguments: args } }, f.credential).reply;
+      const unknown = await named("no_such_tool", {});
+      expect(unknown.body.result.isError).toBe(true);
+      expect(unknown.body.result.structuredContent.error.reason).toBe("operation_not_found");
+      const approve = [{ projectId: "project-a", memoryId: "m-1", expectedRevision: 1 }, { projectId: "project-a", memoryId: "m-1", expectedRevision: 1, idempotencyKey: "k" }, { invalid: true }];
+      for (const args of approve) expect((await named("knowledge_approve_memory", args)).body, JSON.stringify(args)).toEqual(unknown.body);
+      expect((await named("knowledge_memories", { projectId: "project-a" })).body.result.structuredContent.error).toMatchObject({ category: "not_found" });
+      await f.grant();
+      for (const args of approve) expect((await named("knowledge_approve_memory", args)).body, `granted ${JSON.stringify(args)}`).toEqual(unknown.body);
+      const read = await named("knowledge_memories", { projectId: "project-a" });
+      expect(read.body.result.isError ?? false).toBe(false);
+      expect(read.body.result.structuredContent).toMatchObject({ items: [] });
+      expect(f.used).not.toHaveBeenCalled(); expect(f.legacy).not.toHaveBeenCalled();
+    }
   });
 
   it.each(["open", "token", "better-auth"])("%s: exact acceptance table on every JSON-RPC method", async mode => {
@@ -294,8 +332,7 @@ describe("request-scoped MCP adapter", () => {
     expect(Buffer.byteLength(JSON.stringify(http.body))).toBeLessThanOrEqual(MAX_DESCRIBED_BYTES);
     // initialize and notification use the same release witness as tools/call.
     const client = await f.client();
-    expect((await client.listTools()).tools.map(tool => tool.name)).toEqual(["account_create", "account_disable", "account_enroll", "account_get", "account_list", "account_recover", "account_token_issue", "account_token_revoke", "admin_role_grant", "admin_role_revoke",
-      "knowledge_create_thread", "project_list", "project_status", "project_worktrees", "role_grant", "role_list", "role_revoke", "session_describe"]);
+    expect((await client.listTools()).tools.map(tool => tool.name)).toEqual(FULL_MCP_TOOLS);
     const sent = vi.spyOn(WebStandardStreamableHTTPServerTransport.prototype, "send");
     const result = await client.callTool({ name: "session_describe", arguments: {} });
     expect(result.structuredContent).toEqual(dto);

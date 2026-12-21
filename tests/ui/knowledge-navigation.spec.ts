@@ -1,12 +1,12 @@
 import { expect, test, type Page } from "@playwright/test";
-import { dashboardFixture, FIXTURE_INSTALLATION_TOKEN, mountDashboard } from "./dashboard-fixture";
+import { dashboardFixture, FIXTURE_INSTALLATION_TOKEN } from "./dashboard-fixture";
+import { createKnowledgeOperations, KNOWLEDGE_OPERATION_NAMES, knowledgeRefusal, knowledgeRegistryProject, mountKnowledgeDashboard } from "./knowledge-operations-fixture";
 import { selectLanguage } from "./shell-actions";
 
 const projectId = "navigation-project";
 const threadId = "thread-navigation";
 const taskId = "task-navigation";
 const memoryId = "memory-navigation";
-const project = { id: projectId, name: "Navigation project", status: "active", writable: true, revision: 1, createdAt: "2026-09-01", updatedAt: "2026-09-29" };
 const thread = { id: threadId, projectId, title: "Pilot topic", body: "Discussion body", revision: 1, createdBy: "owner", createdAt: "2026-09-01", updatedAt: "2026-09-29",
   presentation: { displayTitle: "Pilot topic", preview: "Discussion body", imported: false, replyCount: 31 } };
 const otherThread = { ...thread, id: "other-thread", title: "Other discussion", presentation: { ...thread.presentation, displayTitle: "Other discussion", replyCount: 0 } };
@@ -28,53 +28,59 @@ const threadRelations = [
   ...Array.from({length:24},(_,index)=>relation(`thread-extra-${index}`,"relates_to","thread",threadId,"task",taskId,{kind:"task",id:taskId,title:index===23?"Last relation page":"Route this work",status:"open"})),
 ];
 
-// The installation session is shared with Knowledge; the fixture describes it, and only `/api/knowledge` is simulated here.
+// The installation session is shared with Knowledge: the fixture describes it, the registry lists the one Knowledge
+// project, and the content operations are answered on `/api/operations/knowledge.*` (`knowledge-operations-fixture`).
 async function mountNavigation(page: Page) {
   const data = dashboardFixture(); data.projects = [];
-  const calls: Array<{ operation: string; input: Record<string, unknown> }> = [];
-  const fixture = await mountDashboard(page, data, { accessToken: FIXTURE_INSTALLATION_TOKEN });
-  await page.route("**/api/knowledge", route => {
-    const request = route.request().postDataJSON() as { operation: string; input: Record<string, unknown> };
-    calls.push(request);
-    const { operation, input } = request;
+  const knowledge = createKnowledgeOperations();
+  knowledge.handle(({ name, input }) => {
+    if (!KNOWLEDGE_OPERATION_NAMES.includes(name)) return undefined;
     const empty = { items: [], nextOffset: null };
-    if (input.projectId && input.projectId !== projectId) return route.fulfill({ status: 403, json: { code: "knowledge_forbidden", error: "Forbidden" } });
-    if (operation === "projects") return route.fulfill({ json: { items: [project], nextOffset: null } });
-    if (operation === "project") return route.fulfill({ json: project });
-    if (operation === "tasks") return route.fulfill({ json: { items: [task], nextOffset: null, total: 1, counts: { active: 1, now: 0, next: 1, blocked: 0, done: 0, all: 1 } } });
-    if (operation === "task") return route.fulfill({ json: task });
-    if (operation === "threads") return route.fulfill({ json: { items: [thread, otherThread], nextOffset: null } });
-    if (operation === "thread") return route.fulfill({ json: input.threadId === otherThread.id ? otherThread : thread });
-    if (operation === "replies") {
+    // Another project is not one this session reads.
+    if (input.projectId !== projectId) return knowledgeRefusal.forbidden();
+    if (name === "tasks") return { result: { items: [task], nextOffset: null, total: 1, counts: { active: 1, now: 0, next: 1, blocked: 0, done: 0, all: 1 } } };
+    if (name === "task") return { result: task };
+    // The task reader shows its current state; this task has none recorded, as the controller releases it.
+    if (name === "task_state" && input.taskId === taskId) {
+      const { description: _description, ...summary } = task;
+      void _description;
+      return { result: { task: summary, state: null, stateUnreadable: false, replyThreadIds: [],
+        assessment: { freshness: "missing", changes: { taskRevisions: 0, statusChanged: false, descriptionChanged: false, memoriesChanged: 0, attachmentsAdded: 0, repliesAdded: 0, staleSources: 0, inactiveSources: 0 }, changeCount: 0, findings: [], ownerConsent: "unknown", approvalMethod: null, evidence: null },
+        systemFacts: { approvedDecisions: 0, proposals: 0, openQuestions: 0, attachments: 0 } } };
+    }
+    if (name === "threads") return { result: { items: [thread, otherThread], nextOffset: null } };
+    if (name === "thread") return { result: input.threadId === otherThread.id ? otherThread : thread };
+    if (name === "replies") {
       const all = input.threadId === threadId ? replies : [];
       const found = input.targetReplyId ? all.findIndex(reply => reply.id === input.targetReplyId) : -1;
       const offset = found >= 0 ? Math.floor(found / 25) * 25 : Number(input.offset ?? 0);
-      return route.fulfill({ json: { items: all.slice(offset, offset + 25), nextOffset: all.length > offset + 25 ? offset + 25 : null, offset,
-        ...(input.targetReplyId ? { targetFound: found >= 0 } : {}) } });
+      return { result: { items: all.slice(offset, offset + 25), nextOffset: all.length > offset + 25 ? offset + 25 : null, offset,
+        ...(input.targetReplyId ? { targetFound: found >= 0 } : {}) } };
     }
-    if (operation === "relations") {
+    if (name === "relations") {
       const all = input.recordKind === "task" ? taskRelations : input.recordId === threadId ? threadRelations : [];
       const offset = Number(input.offset ?? 0);
-      return route.fulfill({ json: { items: all.slice(offset, offset + 25), nextOffset: all.length > offset + 25 ? offset + 25 : null } });
+      return { result: { items: all.slice(offset, offset + 25), nextOffset: all.length > offset + 25 ? offset + 25 : null } };
     }
-    if (operation === "search") {
+    if (name === "search") {
       const kind = input.kind ?? "memory";
       const query = String(input.query ?? "").toLowerCase();
       const rows = kind === "reply" ? replies.map(reply => ({ id: reply.id, projectId, kind: "reply", title: thread.title, excerpt: reply.id === target.id ? `…${"earlier context ".repeat(6)}Needle [literal] %_ at the decision.` : reply.body, matchSource: "body", revision: 1, status: "active", updatedAt: reply.updatedAt, threadId }))
         : [{ ...memory, kind: "memory", excerpt: memory.body, threadId: null }];
       const matching = rows.filter(row => !query || `${row.title} ${row.excerpt}`.toLowerCase().includes(query));
       const offset = Number(input.offset ?? 0);
-      return route.fulfill({ json: { items: matching.slice(offset, offset + 25), nextOffset: matching.length > offset + 25 ? offset + 25 : null } });
+      return { result: { items: matching.slice(offset, offset + 25), nextOffset: matching.length > offset + 25 ? offset + 25 : null } };
     }
-    if (operation === "memory") return route.fulfill({ json: memory });
-    if (operation === "history" || operation === "attachments") return route.fulfill({ json: empty });
-    return route.fulfill({ status: 400, json: { code: "invalid_request", error: `Unexpected ${operation}` } });
+    if (name === "memory") return { result: memory };
+    if (name === "history") return { result: empty };
+    return undefined;
   });
+  const fixture = await mountKnowledgeDashboard(page, data, { accessToken: FIXTURE_INSTALLATION_TOKEN, registry: { projects: [knowledgeRegistryProject(projectId, "Navigation project")] } }, knowledge);
   const navigation = page.getByRole("button", { name: "Knowledge", exact: true });
   if (!await navigation.isVisible()) await page.getByRole("button", { name: "Toggle navigation" }).click();
   await navigation.click();
   await expect(page.getByLabel("Knowledge project", { exact: true })).toHaveValue(projectId);
-  return { ...fixture, calls };
+  return { ...fixture, calls: knowledge.calls };
 }
 
 test("advanced result opens the exact reply on page two and Back restores the result focus", async ({ page }) => {
@@ -96,7 +102,7 @@ test("advanced result opens the exact reply on page two and Back restores the re
   await expect(selected).toBeFocused();
   await expect(selected).toContainText("Needle [literal] %_");
   await expect(page.locator('[data-reply-id="reply-1"]')).toHaveCount(0);
-  expect(fixture.calls.some(call=>call.operation==="replies" && call.input.targetReplyId===target.id)).toBe(true);
+  expect(fixture.calls.some(call=>call.name==="replies" && call.input.targetReplyId===target.id && call.input.projectId===projectId && call.idempotencyKey===null)).toBe(true);
   await page.goBack();
   await expect(page.getByLabel("Search titles, content and memory")).toHaveValue("Needle");
   await expect(page.getByLabel("Record type")).toHaveValue("reply");
@@ -191,10 +197,10 @@ test("reply paging keeps the reader and relation page, while SPA Back refocuses 
     history.pushState(null,"",url);dispatchEvent(new PopStateEvent("popstate"));
   });
   await expect(selected).toBeFocused();
-  const replyCalls=fixture.calls.filter(call=>call.operation==="replies").length;
+  const replyCalls=fixture.calls.filter(call=>call.name==="replies").length;
   const refresh=page.getByRole("button",{name:"Refresh",exact:true});
   await refresh.click();
-  await expect.poll(()=>fixture.calls.filter(call=>call.operation==="replies").length).toBeGreaterThan(replyCalls);
+  await expect.poll(()=>fixture.calls.filter(call=>call.name==="replies").length).toBeGreaterThan(replyCalls);
   await expect(refresh).toBeFocused();
   await page.evaluate(() => {
     const url=new URL(location.href);url.searchParams.set("record","other-thread");

@@ -487,8 +487,15 @@ the original `requiredPrincipals` list omits them. The list retains its
 original meaning across formats, and the database transaction rechecks its
 entries. Both export and import reject a task-state writer ID with leading
 or trailing whitespace because reading that state would change the ID.
-Import creates no accounts or credentials. A memory
-approval or an approval event attributed to the reserved author is invalid.
+Import creates no accounts or credentials. Format 2 can carry a local
+operator's memory approval. Its history must identify the same project,
+memory, revision, author and approval time in one unambiguous event.
+The method must be `local_socket` or `local_lock`. An active memory can
+carry the operator's approval only at its current revision. Editing or
+archiving the memory clears the approval and preserves its history event.
+Only supersession keeps the approval from the immediately preceding
+revision on the record. A local approval records attribution and cannot
+establish owner consent.
 Only `owner_session` and `installation_token` remain eligible methods for
 owner consent. See [operator authorship](#operator-authorship-schema-step-56-integration-branch-only).
 
@@ -1590,9 +1597,12 @@ unchanged with no publication or file synchronization.
 ### Operator authorship, schema step 56 (integration branch only)
 
 Step 56 reserves the active `remote_principals` row with ID and kind
-`operator`. It rebuilds that table and `knowledge_history` inside the schema
-transaction. The history constraint pairs the reserved ID exclusively with
-`local_socket` or `local_lock`. Other authors keep their existing methods.
+`operator`. It rebuilds that table, `knowledge_history` and
+`knowledge_import_batches` inside the schema transaction. The history
+constraint pairs the reserved ID exclusively with `local_socket` or
+`local_lock`. Hub import runs offline, so its batch constraint pairs
+the reserved ID exclusively with `local_lock`. Other authors keep their
+existing methods, including `legacy_unknown` on old batches.
 The rebuild copies row IDs and foreign keys, restores the full 64-bit history
 sequence even when the highest history row has been deleted,
 and re-creates the indexes and triggers, including the step-54 fence triggers

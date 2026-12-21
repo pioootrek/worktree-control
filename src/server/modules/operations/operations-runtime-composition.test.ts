@@ -18,6 +18,7 @@ import { OperationError } from "./errors";
 import { OperationRegistry, type Operation } from "./operation";
 import { sessionDescribe, MAX_DESCRIBED_PROJECTS } from "./session-describe";
 import { hash, iso, token, none, presentedBearer, NOW } from "./adapters/credential-verifier-fixture";
+import { checkKnowledgeExpectations, EXPECTED_KNOWLEDGE_CONTENT_IDS, EXPECTED_KNOWLEDGE_CONTENT_WRITES, EXPECTED_KNOWLEDGE_IDS } from "./knowledge-expectations-fixture";
 import { createProviderWorld } from "./adapters/provider-session-fixture";
 
 const roots: string[] = [], stores: SqliteStateStore[] = [];
@@ -490,10 +491,17 @@ describe("real operations composition under strict admission", () => {
     const roles = ["admin_role.grant", "admin_role.revoke", "role.grant", "role.list", "role.revoke"];
     // D1c-2: the three coordination lifecycle operations, mounted on API, unix and as MCP protocol (initialize, DELETE) only.
     const coordination = ["coordination.close", "coordination.open", "coordination.renew"];
-    const all = [...accounts, roles[0], roles[1], ...coordination, "knowledge.create_thread", "project.list", "project.status", "project.worktrees",
+    // D3-2b: the 26 Knowledge content operations beside knowledge.create_thread, from the independent fixture.
+    checkKnowledgeExpectations();
+    const all = [...accounts, roles[0], roles[1], ...coordination, ...EXPECTED_KNOWLEDGE_IDS, "project.list", "project.status", "project.worktrees",
       roles[2], roles[3], roles[4], "session.describe"];
-    expect(all).toHaveLength(21);
+    expect(all).toHaveLength(47);
+    expect([...all].sort()).toEqual(all);
     expect(c.registry.ids()).toEqual(all);
+    for (const id of EXPECTED_KNOWLEDGE_IDS) {
+      const kind = id === "knowledge.create_thread" || EXPECTED_KNOWLEDGE_CONTENT_WRITES.includes(id) ? "mutation" : "read";
+      expect(c.registry.get(id)?.kind, id).toBe(kind);
+    }
     expect(Object.isFrozen(c.registry)).toBe(true);
     expect("register" in c.registry).toBe(false);
     const another = { ...sessionDescribe, id: "session.another" };
@@ -504,14 +512,16 @@ describe("real operations composition under strict admission", () => {
     expect(get("session.another")).toBeUndefined();
     expect(ids()).toEqual(all);
     for (const listener of ["api", "mcp", "worker", "unix", "offline"] as const) {
-      // Project reads, the thread write, account (enrollment and recovery included), token and role administration are HTTP
-      // (API and unix), MCP and CLI operations; the worker listener serves describe only. On MCP the account and role tools are M†: the request adapter lists and dispatches
-      // them for full authority only, so the registry does not exclude the listener. The coordination operations exclude
+      // Project reads, every Knowledge operation (the thread write and the 26 content operations of D3-2b), account (enrollment
+      // and recovery included), token and role administration are HTTP (API and unix), MCP and CLI operations; the worker
+      // listener serves describe only. On MCP the account and role tools and knowledge.approve_memory are M†: the request
+      // adapter lists and dispatches them for full authority only, so the registry does not exclude the listener. The coordination operations exclude
       // exactly the worker and offline listeners: no worker binding and no offline session (D1c-2).
       const expected = listener === "worker" ? ["session.describe"] : listener === "offline" ? all.filter(id => !coordination.includes(id)) : all;
       if (listener === "offline") expect(expected).toHaveLength(all.length - coordination.length);
       for (const id of coordination) expect(availableOn(id, listener)).toBe(listener !== "worker" && listener !== "offline");
-      expect([...accounts, ...roles].every(id => all.includes(id))).toBe(true);
+      expect([...accounts, ...roles, ...EXPECTED_KNOWLEDGE_IDS].every(id => all.includes(id))).toBe(true);
+      for (const id of EXPECTED_KNOWLEDGE_CONTENT_IDS) expect(availableOn(id, listener), `${id} ${listener}`).toBe(listener !== "worker");
       expect(idsOn(listener)).toEqual(expected);
       for (const id of all) expect(availableOn(id, listener)).toBe(expected.includes(id));
       expect(availableOn("session.describe", listener)).toBe(true);

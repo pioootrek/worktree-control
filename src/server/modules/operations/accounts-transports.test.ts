@@ -16,6 +16,7 @@ import type { VerifiedProviderSession } from "../authentication";
 import { iso, NOW } from "./adapters/credential-verifier-fixture";
 import { ACCOUNT_OPERATION_IDS, isReleasedAccountResult } from "./accounts";
 import { knowledgeFixture, type GrantRows, type KnowledgeFixture, type Mode } from "./knowledge-writes-fixture";
+import { checkKnowledgeExpectations, EXPECTED_KNOWLEDGE_AGENT_TOOLS, EXPECTED_KNOWLEDGE_TOOLS } from "./knowledge-expectations-fixture";
 
 /**
  * D3-1a on every authenticated transport: `account.list`, `account.get`,
@@ -48,10 +49,12 @@ const ACCOUNT_TOOLS = ["account_create", "account_disable", "account_get", "acco
 const PROVIDER_TOOLS = ["account_enroll", "account_recover"];
 const TOKEN_TOOLS = ["account_token_issue", "account_token_revoke"];
 const ADMIN_ROLE_TOOLS = ["admin_role_grant", "admin_role_revoke"], ROLE_TOOLS = ["role_grant", "role_list", "role_revoke"];
-const OTHER_TOOLS = ["knowledge_create_thread", "project_list", "project_status", "project_worktrees", "session_describe"];
-/** Every tool a full-authority caller sees, in the registry's order. */
+/** D3-2b: every Knowledge tool but the M† knowledge_approve_memory, then the project reads and describe. */
+const PROJECT_TOOLS = ["project_list", "project_status", "project_worktrees"];
+const OTHER_TOOLS = [...EXPECTED_KNOWLEDGE_AGENT_TOOLS, ...PROJECT_TOOLS, "session_describe"];
+/** Every tool a full-authority caller sees, in the registry's order: the Knowledge tools with approval. */
 const FULL_TOOLS = [ACCOUNT_TOOLS[0], ACCOUNT_TOOLS[1], PROVIDER_TOOLS[0], ACCOUNT_TOOLS[2], ACCOUNT_TOOLS[3], PROVIDER_TOOLS[1],
-  ...TOKEN_TOOLS, ...ADMIN_ROLE_TOOLS, ...OTHER_TOOLS.slice(0, 4), ...ROLE_TOOLS, ...OTHER_TOOLS.slice(4)];
+  ...TOKEN_TOOLS, ...ADMIN_ROLE_TOOLS, ...EXPECTED_KNOWLEDGE_TOOLS, ...PROJECT_TOOLS, ...ROLE_TOOLS, "session_describe"];
 type Reply = { status: number; body: Record<string, unknown>; headers: IncomingMessage["headers"] };
 type Row = Record<string, unknown>;
 type Listener = "api" | "unix" | "worker";
@@ -182,14 +185,17 @@ async function unchanged(w: World, before: { principals: Row[]; usage: Row[] }) 
 }
 
 describe("account operations: routing and the MCP catalogue", () => {
-  it("declares one M† descriptor per account operation, in the registry's order; the only other M† tools are the provider account, token and role tools", async () => {
+  it("declares one M† descriptor per account operation, in the registry's order; the only other M† tools are the provider account, token, role and approval tools", async () => {
     const w = await world("open");
+    checkKnowledgeExpectations();
     expectCatalogueIsRegistryWithoutProtocol(w.composed.registry.idsOn("mcp"));
     expect(OPERATIONS_MCP_TOOLS.filter(isFullAuthorityTool).map(tool => tool.operation))
       .toEqual(["account.create", "account.disable", "account.enroll", "account.get", "account.list", "account.recover",
-        "account.token_issue", "account.token_revoke", "admin_role.grant", "admin_role.revoke", "role.grant", "role.list", "role.revoke"]);
-    expect(FULL_TOOLS).toHaveLength(18);
-    expect(OTHER_TOOLS).toHaveLength(5);
+        "account.token_issue", "account.token_revoke", "admin_role.grant", "admin_role.revoke", "knowledge.approve_memory", "role.grant", "role.list", "role.revoke"]);
+    expect(FULL_TOOLS).toHaveLength(44);
+    expect(OTHER_TOOLS).toHaveLength(30);
+    expect(FULL_TOOLS.filter(name => !OTHER_TOOLS.includes(name))).toEqual([...ACCOUNT_TOOLS.slice(0, 2), PROVIDER_TOOLS[0], ...ACCOUNT_TOOLS.slice(2), PROVIDER_TOOLS[1],
+      ...TOKEN_TOOLS, ...ADMIN_ROLE_TOOLS, "knowledge_approve_memory", ...ROLE_TOOLS]);
     expect(ACCOUNT_OPERATION_IDS.map(toolOf)).toEqual(ACCOUNT_TOOLS);
     expect(operationsMcpCatalogue(true).map(tool => tool.name)).toEqual(FULL_TOOLS);
     expect(operationsMcpCatalogue(false).map(tool => tool.name)).toEqual(OTHER_TOOLS);

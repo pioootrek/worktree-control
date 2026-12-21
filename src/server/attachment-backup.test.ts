@@ -8,7 +8,9 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { OwnedSqliteDatabase, SqliteStateStore } from "./infrastructure/sqlite";
 import { tokenModeIdentity } from "./infrastructure/sqlite/fixtures/token-mode-identity";
-import { KnowledgeAttachmentService, KnowledgeService, calculateHubImportPlanHash, executeHubImport, exportKnowledgeProject, importKnowledgeProject, type HubImportPlan } from "./modules/knowledge";
+import { KnowledgeAttachmentService, calculateHubImportPlanHash, exportKnowledgeProject, importKnowledgeProject, type HubImportPlan } from "./modules/knowledge";
+import { executeHubImport } from "./modules/knowledge/hub-import-history-fixture";
+import { LegacyKnowledgeContentService } from "./modules/knowledge/legacy-content-fixture";
 import { createControllerBackup } from "./controller-backup";
 
 vi.mock("node:fs", async importOriginal => ({ ...await importOriginal<typeof import("node:fs")>() }));
@@ -22,7 +24,7 @@ function fixture(executeOnlyAncestor = false) {
   // Each fixture is a fresh token-mode installation; its installation token acts on Knowledge,
   // and the export and import between two fixtures name the same installation principal.
   const { identity, installation } = tokenModeIdentity(store), project = identity.createKnowledgeProject({ name: "Original" }, installation);
-  const task = new KnowledgeService(store, identity).createTask(project.id, { title: "Target", description: "Test" }, { idempotencyKey: "task" }, installation).value;
+  const task = new LegacyKnowledgeContentService(store, identity).createTask(project.id, { title: "Target", description: "Test" }, { idempotencyKey: "task" }, installation).value;
   const attachments = join(root, "attachments"), service = new KnowledgeAttachmentService(store, identity, attachments);
   const upload = (data: Buffer, key: string) => service.upload(project.id, "task", task.id, { filename: "proof.txt", mediaType: "text/plain", data, idempotencyKey: key }, installation);
   upload(Buffer.from("original"), "original");

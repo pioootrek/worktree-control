@@ -100,7 +100,7 @@ the common contract; do not make a new scoped-token exception in token mode.
 | D3-1a | Convert principals and owner continuity readers. Move account list/get/create/disable and both account data clients. | Reject cancelled requests at re-admission before effects. Protect the last active admin atomically on disable, including the operator exception in section 4.8. Preserve S1 continuity and S2 attribution. Deny disabled identities on live calls and replay. Convert owner accounts explicitly while preserving history. |
 | D3-1b | Replace old role writers and readers. Extend atomic last-admin protection to role revocation. | Use the installed package to create an agent, grant a project role and write via knowledge.create_thread. Revoke the grant and verify denial. Test concurrent last-admin changes. |
 | D3-1c | Token issue/revoke and once-only delivery; delete old owner/worker token issuance and acceptance for this family | lost secret answer gives receipt/no replayed secret, revoked generation fails, no credential fallback or duplicate admin path |
-| D3-1d | Replace provider enrollment and recovery commands with `account.enroll` and `account.recover`. Keep local operator recovery. | Require fresh login, reject a changed subject, preserve or reset factors and recover the last admin. Verify self-recovery commits before the old session loses the answer. Check the [installed evidence](release-packaging.md#installed-acceptance) for both baselines and the MCP catalogues of 18 and 5 tools. |
+| D3-1d | Replace provider enrollment and recovery commands with `account.enroll` and `account.recover`. Keep local operator recovery. | Require fresh login, reject a changed subject, preserve or reset factors and recover the last admin. Verify self-recovery commits before the old session loses the answer. Check the [installed evidence](release-packaging.md#installed-acceptance) for both baselines and the full-authority and agent MCP catalogues. |
 | D3-1e | Remove old paths of mounted reads, finish browser migration and family gate/measurement | removed session/project read paths; exact named residuals below; cross-mode installed matrix and two dashboards |
 
 On 2026-12-19, D3-1e was split into two PRs (Knowledge reply
@@ -195,12 +195,23 @@ registry. Reconcile any uncertain legacy write before switching clients.
 Prevention of new invalid project IDs leaves existing IDs untouched. Release
 still requires the agreed manual repair procedure and conforming stored IDs.
 
+**Hub import dependency discovered in D3-2b.** The step-26 constraint on
+`knowledge_import_batches.authentication_method` excludes `local_lock`.
+Publishing a new project also tried to give its author a legacy grant,
+which the step-56 guards forbid for the reserved operator. Row 7.41
+therefore needs both a storage and a publication change in D3-2b. Extend
+the provisional step-56 rebuild to pair the operator with `local_lock` on
+import batches. Keep existing batch authors, methods, staging rows and
+source references intact. Create no grant for the operator. A batch that
+belongs to a different author still fails the identity check on resume
+or replay. Rebuild integration fixtures and check the released baseline
+through the explicit upgrade. The released steps through 49 stay frozen.
+
 ## Explicit deferrals and exclusions
 
 | Old path / unfinished obligation | Why it remains | Deleting or resolving step |
 | --- | --- | --- |
-| `knowledge_create_thread` in `registerKnowledgeTools`, `/api/knowledge` in `http-server.ts` and `authentication-http.ts`, and the `create_thread` case in `knowledge-service.ts` | `knowledge-editor.tsx` calls `knowledgeRequest` in `knowledge-client.ts` on the shared content route | D3-2 removes the old dispatch alongside the Knowledge data client |
-| Separate Knowledge sign-in and disconnect controls in `knowledge-dashboard.tsx` and `dashboard.tsx` | Unreachable with the supported installation and account sessions. The shared content client still accepts a separate credential | D3-2 removes the unused controls and separate credential state when moving the content client |
+| `legacyKnowledgeSchemas` in `KnowledgeService.execute` and `registerKnowledgeTools` | The remaining eight names share the old `/api/knowledge` routers and `/mcp` catalogue. Content and project reads have moved. | D3-2c removes the five attachment cases. D3-3 replaces archive and restore, removes linking and retires the empty dispatch. |
 | `/api/identity/admin` in `http-server.ts` | `identity-management.ts` still sends `create-knowledge-project` | D3-3 replaces project creation |
 | `GET /api/dashboard` in `http-server.ts`, socket `dashboard` in `bootstrap/project-administration.ts` | `project-management.ts` still uses `gateway.dashboard()` for port selection in `project add` and for the local `doctor` report | D3-3 replaces port selection. D3-8 removes the aggregate dependency of the local report |
 | `GET /api/dashboard` and `GET /api/dashboard/live` in `http-server.ts` | `reconcile` in `features/dashboard/use-dashboard.ts` still needs the fields listed below | Remove each field with its family. D3-8 deletes the final aggregate endpoints |
@@ -209,7 +220,7 @@ still requires the agreed manual repair procedure and conforming stored IDs.
 | `ControlService.scopedProjects`, `scopedProjectStatus` and `scopedWorktrees` | Direct service tests cover scoped data disclosure and lease ownership. No HTTP, CLI or MCP caller remains | D3-4 moves the lease assertions to the coordination and claim operations and removes the helpers |
 | `wait_for_status_change` in `mcp-runtime.ts` and `scoped-runtime-tools.ts` | The wait uses a session-bound cursor and a compact status view | D3-3 moves `project.wait` after D1c |
 | Capacity and test queue resources on `/mcp` in `mcp-runtime.ts` and `scoped-diagnostics-tools.ts` | Neither resource is a project read | D3-7 replaces the queue, D3-8 capacity. E removes the empty router and F removes legacy mode |
-| Internal `IdentityService.describeIdentity` calls | `provider-knowledge-application.ts`, `knowledge-service.ts`, `dev-vault-service.ts`, `UserSchedules.authorize` in `src/cli/index.ts` and `remote-verification-controller.ts` recheck existing actors | D3-2, D3-9, D3-10 and D3-12 replace those readers. D3-1a retired owner sessions and preserved historical author IDs |
+| Internal `IdentityService.describeIdentity` calls | `provider-knowledge-application.ts`, `dev-vault-service.ts`, `UserSchedules.authorize` in `src/cli/index.ts` and `remote-verification-controller.ts` recheck existing actors | D3-3, D3-9, D3-10 and D3-12 replace those readers. D3-1a retired owner sessions and preserved historical author IDs |
 | Unmounted owner UI in `src/features/dev-vault/` (`owner-connect-form.tsx`, `use-owner-session.ts`, `owner-session.ts`, `owner-signer.ts`, `project-vault.tsx` and its panels) | The dashboard shows an unavailable notice. `vault-client.ts` refuses owner access locally. Only a test double in `vault-flow.test.ts` still exercises the historical signing flow | D3-9 replaces owner proof and removes the remaining owner components when the secrets role takes over |
 | Sensitive output field allowlists (D5) and source-reading residues (D8) | different application resources and awaited effects | each affected family, with exact DTO and await-site assertions |
 | Intent origin lookup and proof (`6d680061`, deferred D2) | first real cancellation/recovery consumer | D3-7 |

@@ -7,9 +7,9 @@ import { Label } from "@/components/ui/label";
 import { useI18n } from "@/i18n/provider";
 import type { KnowledgeMemory, KnowledgeSource } from "@/shared/contracts/knowledge-memory";
 import type { KnowledgeFailure } from "@/shared/contracts/knowledge";
-import { knowledgeRequest, KnowledgeClientError, type KnowledgeAccess, type KnowledgeCredential } from "./knowledge-client";
-import { openKnowledgeDraftStore, type KnowledgeDraftStore } from "./installation-draft-session";
-import { fieldClass } from "./knowledge-editor";
+import { knowledgeRequest, type KnowledgeAccess, type KnowledgeCredential } from "./knowledge-client";
+import { knowledgeDraftIdentity, openKnowledgeDraftStore, type KnowledgeDraftStore } from "./installation-draft-session";
+import { editorFailure, editorFailureMessage, fieldClass, unsentKeyRefusal } from "./knowledge-editor";
 
 export const knowledgeRetryKey = () => Array.from(crypto.getRandomValues(new Uint8Array(24)), byte => byte.toString(16).padStart(2, "0")).join("");
 type Draft = { title: string; body: string; category: KnowledgeMemory["category"]; tags: string; legacyId: string; sources: KnowledgeSource[]; revision: number; key: string; error: KnowledgeFailure | null };
@@ -20,15 +20,15 @@ export function MemoryEditor({ token, access, principalId, projectId, record, on
 }) {
   const { t } = useI18n();
   const id = useId();
-  const storageKey = `knowledge:memory-draft:v1:${principalId}:${projectId}:${record?.id ?? "new"}`;
+  const identity = knowledgeDraftIdentity({ kind: "memory", principalId, projectId, recordId: record?.id });
   const [draft, setDraft] = useState<Draft | null>(null);
   const [busy, setBusy] = useState(false);
   const storeRef = useRef<KnowledgeDraftStore | null>(null);
   const mountedRef = useRef(false);
   useEffect(() => { mountedRef.current = true; return () => { mountedRef.current = false; }; }, []);
   useEffect(() => {
-    // Installation drafts belong to one dashboard session; account drafts keep their principal key.
-    const store = openKnowledgeDraftStore(access, storageKey, ["memory", principalId, projectId, record?.id ?? "new"]);
+    // Installation drafts belong to one dashboard session; account drafts stay under the account principal.
+    const store = openKnowledgeDraftStore(access, identity);
     storeRef.current = store;
     const timer = setTimeout(() => {
       const initial: Draft = { title: record?.title ?? "", body: record?.body ?? "", category: record?.category ?? "decision", tags: record?.tags.join(", ") ?? "", legacyId: record?.legacyId ?? "", sources: record?.sources ?? [{ kind: "task", id: "", revision: 1 }], revision: record?.revision ?? 1, key: knowledgeRetryKey(), error: null };
@@ -40,7 +40,7 @@ export function MemoryEditor({ token, access, principalId, projectId, record, on
     return () => clearTimeout(timer);
     // Live revisions must not replace a user's pending draft.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [access, storageKey]);
+  }, [access, identity]);
   const persist = (value: Draft) => { setDraft(value); storeRef.current?.write(value); };
   if (!draft) return <p role="status">{t("knowledge.loading")}</p>;
   const edit = (patch: Partial<Draft>) => persist({ ...draft, ...patch });
@@ -57,19 +57,20 @@ export function MemoryEditor({ token, access, principalId, projectId, record, on
       const result = record
         ? await knowledgeRequest<{ value: KnowledgeMemory }>(token, "update_memory", { ...input, memoryId: record.id, expectedRevision: draft.revision })
         : await knowledgeRequest<{ value: KnowledgeMemory }>(token, "create_memory", input);
-      store.discard(draft.key);
+      // Only the draft this save stored: an editor opened again meanwhile may have changed it under the same key.
+      store.discardSaved(draft);
       if (!current()) return;
       onSaved(result.value.id);
     } catch (error) {
       if (!current()) return;
-      persist({ ...draft, error: error instanceof KnowledgeClientError ? error.failure : { code: "network_error", error: "Network error" } });
+      persist({ ...draft, ...(unsentKeyRefusal(error) ? { key: knowledgeRetryKey() } : {}), error: editorFailure(error) });
       onConflict();
     } finally { if (mountedRef.current && storeRef.current === store) setBusy(false); }
   };
   return <form className="space-y-4 rounded-xl border border-border p-4" onSubmit={event => { event.preventDefault(); void submit(); }}>
     <h3 className="font-semibold">{t(record ? "knowledge.editMemory" : "knowledge.addMemory")}</h3>
     <p className="text-sm text-muted-foreground">{t("knowledge.approvalHelp")}</p>
-    {draft.error && <p role="alert">{t(conflict ? "knowledge.conflict" : draft.error.code === "idempotency_conflict" ? "knowledge.retryConflict" : "knowledge.saveFailed")}</p>}
+    {draft.error && <p role="alert">{t(editorFailureMessage(draft.error.code))}</p>}
     {draft.error?.code === "idempotency_conflict" && <div className="space-y-2">
       <p className="text-sm">{t("knowledge.discardDraftHelp")}</p>
       <Button type="button" variant="outline" disabled={busy} onClick={() => {

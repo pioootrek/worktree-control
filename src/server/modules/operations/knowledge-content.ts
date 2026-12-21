@@ -16,8 +16,10 @@ import { absorb, isThenable } from "./synchronous";
 /**
  * The Knowledge content family on the operations surface (D3-2a): rows 7.1 to
  * 7.12 and 7.15 to 7.29 of dispositions section 5.7, without the mounted
- * `knowledge.create_thread` (`knowledge-writes.ts`). Unmounted: bootstrap
- * builds the definitions over its ports and no transport registers them yet.
+ * `knowledge.create_thread` (`knowledge-writes.ts`). Mounted (D3-2b): the
+ * composition (`buildOperationsRuntime`) builds the definitions once over
+ * bootstrap's ports and registers all 26 in every supported mode; every
+ * listener but the worker serves them.
  *
  * Every definition is keyed by its suffix (`memories`, `create_memory`, ...)
  * and has the ID `knowledge.<suffix>`. Input is validated once by
@@ -70,10 +72,10 @@ export interface KnowledgeContentPorts {
   id(): string;
   /**
    * Notifies subscribers that the project's Knowledge changed. Total: a failure
-   * stays inside the adapter; offline it is a no-op. Called only after a fresh
-   * success.
+   * stays inside the adapter; offline it is a no-op. Called exactly once after
+   * a fresh success, never on a replay, with the ID of the operation that wrote.
    */
-  changed(projectId: ProjectId): void;
+  changed(projectId: ProjectId, operationId: string): void;
   /**
    * `runKnowledgeContent` over the store. Throws `OperationError` for a
    * translated `KnowledgeError` and passes every other throw unchanged.
@@ -332,13 +334,55 @@ function writeOperation(name: KnowledgeContentName, spec: Spec, ports: Knowledge
     },
     finalize(request, outcome) {
       // A replay never reaches here; a missed refresh never turns a durable write into an unknown one (the port is total).
-      if (outcome.ok) ports.changed(projectOf(request));
+      if (outcome.ok) ports.changed(projectOf(request), `knowledge.${name}`);
     },
     publicKeys: keys,
     project(result: object, release: ReleaseContext) {
       return project(result, release.resources);
     },
   };
+}
+
+/**
+ * The resource slots of a request resolved in the request's own project, as
+ * the runner resolves them for any answer it can release: every slot of a
+ * content operation must belong to that project (`same_project`), so a
+ * record elsewhere is `not_found` and never projected.
+ */
+function resolvedInOwnProject(refs: Readonly<Record<string, ResourceRef>>): ResolvedResources {
+  const project = own(refs, "project") as ResourceRef | undefined;
+  if (project === undefined || project.kind !== "project") throw corrupt("invalid_projection");
+  const projectId = contractProjectId(project.id);
+  const resolved = Object.create(null) as Record<string, ResolvedResources[string]>;
+  for (const [slot, ref] of Object.entries(refs)) resolved[slot] = Object.freeze({ ref, projectId, version: 0, relation: null });
+  return Object.freeze(resolved);
+}
+
+/**
+ * Whether `value` is exactly the result `knowledge.<name>` releases for
+ * `input` (D3-2b): the operator CLI checks a private socket reply with it
+ * before printing anything. Pure: the shared parser of the operation, its
+ * resource slots resolved in the input's own project, its single projection
+ * (the one reads and writes release through) and its release allowlist must
+ * reproduce `value` unchanged, compared as canonical JSON. No definition,
+ * registry, port or authority is constructed or consulted.
+ *
+ * False, never a throw, for an unknown name, an input the operation refuses
+ * (an embedded key, an unknown field), a result about another project or
+ * record, a field outside the allowlist, a missing or changed field, or a
+ * value outside the release domain.
+ */
+export function isReleasedKnowledgeContentResult(name: KnowledgeContentName, input: unknown, value: unknown): boolean {
+  if (typeof name !== "string" || !Object.prototype.hasOwnProperty.call(SPECS, name)) return false;
+  try {
+    const request = parserOf(name)(input);
+    const resources = resolvedInOwnProject(resourcesOf(request, SPECS[name]));
+    const { keys, project } = projector(name);
+    const released = releaseValue<Record<string, unknown>>(project(value, resources), keys);
+    return canonicalJson(released) === canonicalJson(value);
+  } catch {
+    return false;
+  }
 }
 
 /**

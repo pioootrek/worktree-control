@@ -16,9 +16,11 @@ import type { AnyOperation, Operation } from "./operation";
 
 /**
  * D3-2a: `knowledge.approve_memory` over the real SQLite store, resolver,
- * grants, verifiers and retention, composed from the unmounted bootstrap
- * ports (`knowledgeContentPorts`) and released through `mutationRelease` as
- * the transports call it (D2b-2). Every answer is compared with its five
+ * grants, verifiers and retention, built from the bootstrap ports
+ * (`knowledgeContentPorts`) that the composition mounts since D3-2b, and
+ * released through `mutationRelease` as the transports call it (D2b-2). Most
+ * cases build their own definitions over those ports so a port can be
+ * replaced; one case runs the composition's registered operation itself. Every answer is compared with its five
  * public fields; memory rows, memory history, the operations idempotency
  * records and `knowledge_idempotency` are read through the real gate.
  */
@@ -214,6 +216,43 @@ describe("knowledge.approve_memory: trusted author", () => {
   });
 });
 
+describe("knowledge.approve_memory: the composition's registered operation (D3-2b)", () => {
+  it("approves like the helper's definition, publishes once through the composition's publisher, replays without a second, and stays human_only", async () => {
+    const w = await world();
+    const id = await w.seed();
+    // A composition with its own publisher, as the controller passes it; its registry, runner and mint only.
+    const notified: string[] = [];
+    const built = buildOperationsRuntime({ ...w.f.runtimeOptions(), knowledge: { changed: (projectId: string) => { notified.push(projectId); } } });
+    if (!built.supported) throw new Error("expected a supported mode");
+    const mounted = built.registry.get("knowledge.approve_memory");
+    expect(mounted?.kind).toBe("mutation");
+    const mint = async (listener: "api" | "mcp", presented: Parameters<Composition["mint"]>[1], session: Parameters<Composition["mint"]>[2] = null) => {
+      const minted = await built.mint(listener, presented, session, {});
+      if (!minted.ok) throw new Error(`mint refused: ${minted.error.reason}`);
+      return minted.context;
+    };
+    const run = (context: AuthenticationContext, raw: unknown, key: string) => w.f.release(built.runner, mounted!, context, raw, { idempotencyKey: key });
+    const h = await w.f.human("ada", [["maintainer", "project-a"]]);
+    const ada = await mint("api", h.presented, h.session);
+    const first = await run(ada, approval("project-a", id), "k");
+    expect(first.result).toEqual(committed);
+    expect(first.writes).toEqual(approvedWrite(id, "ada", NOW));
+    expect(await w.memory(id)).toEqual({ revision: 2, approval: { revision: 2, principalId: "ada", approvedAt: iso(NOW) } });
+    // The composition's publisher, not the helper's: exactly one notification for the fresh write.
+    expect(notified).toEqual(["project-a"]);
+    expect(w.published).toEqual([]);
+    expect(await run(ada, approval("project-a", id), "k")).toEqual(first);
+    expect(notified).toEqual(["project-a"]);
+    expect(await w.history()).toHaveLength(2);
+    // Negative control on the same mounted operation: an agent with write access is human_only, with no effect.
+    const bot = await mint("mcp", await w.f.agent("bot", [["operator", "project-a"]]));
+    expect((await run(bot, approval("project-a", id, 2), "k-bot")).writes).toEqual(refused(notStarted("forbidden", 403, "human_only")));
+    expect(await w.history()).toHaveLength(2);
+    expect(notified).toEqual(["project-a"]);
+    expect(await w.f.records()).toEqual(["k account:ada completed"]);
+  });
+});
+
 describe("knowledge.approve_memory: fresh login and masking", () => {
   it("is fresh one millisecond inside the window and stale at its end, with no effect; a new login approves", async () => {
     const w = await world();
@@ -372,7 +411,7 @@ describe("knowledge.approve_memory: access lost around the effect", () => {
   });
 });
 
-describe("knowledgeContentPorts (unmounted bootstrap helper)", () => {
+describe("knowledgeContentPorts (the bootstrap ports the composition mounts)", () => {
   const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
   it("reads the project status and the author row through the store's thread writer and makes UUID record IDs", async () => {
@@ -387,30 +426,39 @@ describe("knowledgeContentPorts (unmounted bootstrap helper)", () => {
     const ids = [ports.id(), ports.id()];
     for (const id of ids) expect(id).toMatch(UUID);
     expect(ids[0]).not.toBe(ids[1]);
+    // D3-2b: construction touches no store method; the thread writer is taken on first use and kept.
+    let taken = 0;
+    const lazy = knowledgeContentPorts({ knowledgeThreadWriter: () => { taken++; return { projectStatus: () => "active", principal: () => null }; } } as unknown as SqliteStateStore,
+      () => undefined);
+    expect(taken).toBe(0);
+    expect([lazy.projectStatus("project-a"), lazy.principal("nobody"), lazy.projectStatus("project-b")]).toEqual(["active", null, "active"]);
+    expect(taken).toBe(1);
   });
 
   it("keeps the publisher total: a throw, a rejection and a hostile thenable never escape, and a real approval stays completed", async () => {
     const w = await world();
     const calls: string[] = [];
-    const publishers: Array<(projectId: string) => unknown> = [
-      projectId => { calls.push(projectId); throw new Error("subscriber gone /secret"); },
-      projectId => { calls.push(projectId); return Promise.reject(new Error("later")); },
-      projectId => { calls.push(projectId); return { get then() { throw new Error("getter"); } }; },
-      projectId => { calls.push(projectId); return { then: (_resolve: unknown, reject: (error: unknown) => void) => reject(new Error("thenable")) }; },
+    // D3-2b: the port forwards the project and the writing operation's ID.
+    const publishers: Array<(projectId: string, operationId: string) => unknown> = [
+      (projectId, operationId) => { calls.push(`${projectId} ${operationId}`); throw new Error("subscriber gone /secret"); },
+      (projectId, operationId) => { calls.push(`${projectId} ${operationId}`); return Promise.reject(new Error("later")); },
+      (projectId, operationId) => { calls.push(`${projectId} ${operationId}`); return { get then() { throw new Error("getter"); } }; },
+      (projectId, operationId) => { calls.push(`${projectId} ${operationId}`); return { then: (_resolve: unknown, reject: (error: unknown) => void) => reject(new Error("thenable")) }; },
     ];
     for (const publish of publishers) {
-      expect(() => knowledgeContentPorts(w.f.store, publish as (projectId: string) => void).changed("project-a" as ProjectId)).not.toThrow();
+      expect(() => knowledgeContentPorts(w.f.store, publish).changed("project-a" as ProjectId, "knowledge.approve_memory")).not.toThrow();
     }
-    expect(calls).toEqual(["project-a", "project-a", "project-a", "project-a"]);
+    expect(calls).toEqual(Array(4).fill("project-a knowledge.approve_memory"));
     // Let absorbed rejections settle inside this test: an unhandled one fails the run.
     await new Promise(resolve => setTimeout(resolve, 0));
     expect(() => knowledgeContentPorts(w.f.store, "publish" as never)).toThrow(TypeError);
     // Through a real release: the throwing publisher is called once and the record is completed, not unknown.
     const id = await w.seed();
     const ada = await (await w.person("ada", [["maintainer", "project-a"]])).context();
-    const throwing = createKnowledgeContentOperations(knowledgeContentPorts(w.f.store, projectId => { calls.push(projectId); throw new Error("gone"); }));
+    const throwing = createKnowledgeContentOperations(knowledgeContentPorts(w.f.store, (projectId, operationId) => { calls.push(`${projectId} ${operationId}`); throw new Error("gone"); }));
     expect((await w.approve(ada, approval("project-a", id), "k", throwing)).writes).toEqual(approvedWrite(id, "ada", NOW));
     expect(calls).toHaveLength(5);
+    expect(calls[4]).toBe("project-a knowledge.approve_memory");
     expect(await w.f.records()).toEqual(["k account:ada completed"]);
   });
 

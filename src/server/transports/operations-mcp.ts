@@ -11,7 +11,8 @@ import {
 import { BoundaryError, parseStrictJson, readBoundedBody } from "./authentication-http-boundary";
 import { COORDINATION_OPERATOR_HEADER, COORDINATION_SESSION_HEADER, fallbackFailure, OPERATIONS_HTTP_LIMITS, operationsFailure, operationsRequestFailure,
   presentedCredentials, terminateOperationsResponse, validateOperationsSingletonHeaders, writeOperationsResponse,
-  type OperationsCoordinationPresentation, type OperationsHttpRuntime, type OperationsMintResult } from "./operations-http";
+  type OperationsCoordinationPresentation, type OperationsHttpRuntime, type OperationsJsonCeiling, type OperationsMintResult } from "./operations-http";
+import { KNOWLEDGE_CONTENT_MCP_TOOLS } from "./knowledge-content-mcp-tools";
 import { parseOperationsPath } from "./operations-path";
 import { OPERATIONS_MCP_RESOURCE_TEMPLATES, projectResourceContents, projectResourceListInput, projectResourceListing, projectResourceTarget,
   type ProjectResourceTarget } from "./operations-mcp-resources";
@@ -32,6 +33,14 @@ const IDEMPOTENCY_KEY_SCHEMA = Object.freeze({ type: "string" as const, pattern:
  * that is not a call of such a tool must still fit `bodyBytes`.
  */
 export const OPERATIONS_MCP_REQUEST_ENVELOPE_BYTES = 4 * 1024;
+/**
+ * JSON-RPC envelope allowance above an operation's declared JSON shape
+ * (`OPERATIONS_HTTP_LIMITS.operationJson`), which bounds the tool's
+ * `arguments` object alone. The envelope is the message without
+ * `params.arguments`: at most `fields` object fields within the default depth.
+ * `arguments` sits `depth` levels below the message root (message, params).
+ */
+export const OPERATIONS_MCP_REQUEST_ENVELOPE_JSON = Object.freeze({ depth: 2, fields: 16 });
 const ACCOUNT_ID_SCHEMA = Object.freeze({ type: "string" as const, pattern: "^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$" });
 /** A token ID: a lowercase UUID, as `account_list` and `account_get` release it. */
 const TOKEN_ID_SCHEMA = Object.freeze({ type: "string" as const, pattern: "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$" });
@@ -54,8 +63,30 @@ const PASSWORD_SCHEMA = Object.freeze({ type: "string" as const, minLength: 1, m
 const PROVIDER_TEXT_SCHEMA = Object.freeze({ type: "string" as const, minLength: 1 });
 const PROVIDER_NOTE = `The password is secret: it is never part of an answer, an error or a retained record. The answer, and a replay under the same idempotencyKey while it is retained, is the receipt { accountId, revision } alone; revision names this change in the audit history. Without a configured provider a valid call answers unavailable/provider_unavailable. ${ACCOUNTS_NOTE}`;
 /**
- * Explicit descriptors, sorted by operation ID and checked against
- * registry.idsOn("mcp") in conformance. The schema only advertises the input;
+ * One tool descriptor of the operations catalogue. `KNOWLEDGE_CONTENT_MCP_TOOLS`
+ * entries are used as built: that module already advertises the reserved
+ * `idempotencyKey` on each write only, marks `knowledge_approve_memory` alone
+ * as `fullAuthorityOnly` and deeply freezes every descriptor.
+ */
+export type OperationsMcpToolDescriptor = {
+  readonly name: string; readonly operation: string; readonly description: string;
+  readonly inputSchema: {
+    readonly type: "object"; readonly additionalProperties?: boolean;
+    readonly required?: readonly string[]; readonly properties: Readonly<Record<string, object>>;
+  };
+  readonly fullAuthorityOnly?: true;
+};
+/**
+ * The 26 Knowledge content tools as catalogue entries. The annotation is the
+ * type check that they have the catalogue's shape; their `operation` type
+ * admits the content names only, never `knowledge.create_thread`.
+ */
+const KNOWLEDGE_CONTENT_TOOLS: readonly OperationsMcpToolDescriptor[] = KNOWLEDGE_CONTENT_MCP_TOOLS;
+
+/**
+ * Explicit descriptors of this module, sorted by operation ID; with the
+ * Knowledge content tools they form `OPERATIONS_MCP_TOOLS`, which conformance
+ * checks against registry.idsOn("mcp"). The schema only advertises the input;
  * the registered operation's parse is the one validation on every transport.
  *
  * `fullAuthorityOnly` marks an `M†` tool (dispositions 3.11): it is listed and
@@ -63,7 +94,7 @@ const PROVIDER_NOTE = `The password is secret: it is never part of an answer, an
  * authority. Any other caller sees no such tool, and a direct call of it gets
  * the answer of an unknown tool; neither reaches the operation.
  */
-export const OPERATIONS_MCP_TOOLS = Object.freeze([
+const LOCAL_TOOLS = Object.freeze([
   Object.freeze({
     name: "account_create", operation: "account.create", fullAuthorityOnly: true as const,
     description: `Create an active human or agent account with a new ID; it holds no token, role or enrollment. Requires installation accounts:manage and a fresh login; humans only. Without idempotencyKey, repeating an uncertain call can create a second account. ${ACCOUNTS_NOTE}`,
@@ -200,7 +231,10 @@ export const OPERATIONS_MCP_TOOLS = Object.freeze([
     inputSchema: Object.freeze({ type: "object" as const, properties: Object.freeze({}), additionalProperties: false }),
   }),
 ]);
-type ToolDescriptor = typeof OPERATIONS_MCP_TOOLS[number];
+/** The local descriptors and the Knowledge content tools, in one order by operation ID (UTF-16 code units). */
+export const OPERATIONS_MCP_TOOLS: readonly OperationsMcpToolDescriptor[] = Object.freeze(
+  [...LOCAL_TOOLS, ...KNOWLEDGE_CONTENT_TOOLS].sort((a, b) => a.operation < b.operation ? -1 : a.operation > b.operation ? 1 : 0));
+type ToolDescriptor = OperationsMcpToolDescriptor;
 /** Whether a descriptor is an `M†` tool, listed and dispatched for full authority only. */
 export function isFullAuthorityTool(tool: ToolDescriptor): boolean {
   return (tool as { fullAuthorityOnly?: unknown }).fullAuthorityOnly === true;
@@ -271,25 +305,84 @@ function resourceFailure(error: PublicOperationError): Error {
 }
 
 /**
- * The declared request ceiling of the message's tool call. The complete
+ * The operation of the message's tool call, the classification every
+ * per-operation allowance (raw bytes, JSON shape) depends on. The complete
  * message is classified against the shapes the pinned SDK accepts before it
  * dispatches a tool call: its strict JSON-RPC request schema (`jsonrpc` "2.0",
  * a string or integer ID, no other envelope field) and its call-tool request
  * schema (method `tools/call`, a string tool name, `arguments` an object or
  * absent). A call that carries task metadata (`params.task`, also `{}`) is
  * excluded: both schemas accept it, but this server advertises no task
- * capability, so the SDK refuses it before the registered handler runs. Only
- * such a call of a tool whose operation declares a larger ceiling gets it;
- * `undefined` for every other message, which must fit `bodyBytes`. This checks
+ * capability, so the SDK refuses it before the registered handler runs.
+ * `undefined` for every other message, which keeps the defaults. This checks
  * the message's shape only: the operation's `parse` stays the one validation
  * of its input.
  */
-function declaredRequestBytes(body: Record<string, unknown>, ceilings: Readonly<Record<string, number>>): number | undefined {
+function calledOperation(body: unknown): string | undefined {
   if (!JSONRPCRequestSchema.safeParse(body).success) return undefined;
   const call = CallToolRequestSchema.safeParse(body);
   if (!call.success || call.data.params.task !== undefined) return undefined;
-  const tool = OPERATIONS_MCP_TOOLS.find(each => each.name === call.data.params.name);
-  return tool && Object.prototype.hasOwnProperty.call(ceilings, tool.operation) ? ceilings[tool.operation] : undefined;
+  return OPERATIONS_MCP_TOOLS.find(each => each.name === call.data.params.name)?.operation;
+}
+/** An own entry of a per-operation allowance map, never an inherited one. */
+function allowance<T>(map: Readonly<Record<string, T>>, operation: string | undefined): T | undefined {
+  return operation !== undefined && Object.prototype.hasOwnProperty.call(map, operation) ? map[operation] : undefined;
+}
+
+/** Container depth (the root container is 1) and object fields of parsed JSON data, as `parseStrictJson` counts them. */
+function jsonShape(value: unknown): { depth: number; fields: number } {
+  let depth = 0, fields = 0;
+  const visit = (node: unknown, level: number) => {
+    if (typeof node !== "object" || node === null) return;
+    depth = Math.max(depth, level);
+    if (Array.isArray(node)) { for (const item of node) visit(item, level + 1); return; }
+    for (const key of Object.keys(node)) { fields++; visit((node as Record<string, unknown>)[key], level + 1); }
+  };
+  visit(value, 1);
+  return { depth, fields };
+}
+
+/**
+ * A message beyond the default JSON ceiling, accepted only as an SDK-valid
+ * call (`calledOperation`) of a tool whose operation declares a JSON shape.
+ * The text is parsed strictly (duplicate keys still refused) within the
+ * largest declared shape plus the envelope allowance; then that call's
+ * `arguments` must fit its operation's own shape, and the rest of the message
+ * the envelope allowance within the default depth. `undefined` for every other
+ * text: a malformed message, another method, a task call, an unknown tool or
+ * an operation without a declared shape keeps the default refusal.
+ */
+function shapedCall(text: string, defaults: OperationsJsonCeiling, shapes: Readonly<Record<string, OperationsJsonCeiling>>): Record<string, unknown> | undefined {
+  const declared = Object.values(shapes);
+  if (declared.length === 0) return undefined;
+  const envelope = OPERATIONS_MCP_REQUEST_ENVELOPE_JSON;
+  const outer = {
+    maxDepth: Math.max(defaults.maxDepth, ...declared.map(shape => shape.maxDepth + envelope.depth)),
+    maxFields: Math.max(defaults.maxFields, ...declared.map(shape => shape.maxFields + envelope.fields)),
+  };
+  let body: unknown;
+  try { body = parseStrictJson(text, outer); } catch { return undefined; }
+  if (!body || typeof body !== "object" || Array.isArray(body)) return undefined;
+  const shape = allowance(shapes, calledOperation(body));
+  if (shape === undefined) return undefined;
+  const message = body as Record<string, unknown>, params = own(message, "params") as Record<string, unknown>;
+  const args = jsonShape(own(params, "arguments"));
+  if (args.depth > Math.max(defaults.maxDepth, shape.maxDepth) || args.fields > Math.max(defaults.maxFields, shape.maxFields)) return undefined;
+  const rest = jsonShape({ ...message, params: Object.fromEntries(Object.entries(params).filter(([key]) => key !== "arguments")) });
+  if (rest.depth > defaults.maxDepth || rest.fields > envelope.fields) return undefined;
+  return message;
+}
+/**
+ * The strictly parsed message. Every message within the default ceiling parses
+ * as before; only a `shapedCall` may exceed it, and any other text keeps the
+ * default parse's refusal.
+ */
+function parseOperationsMcpJson(text: string, defaults: OperationsJsonCeiling, shapes: Readonly<Record<string, OperationsJsonCeiling>>): unknown {
+  try { return parseStrictJson(text, defaults); } catch (error) {
+    const shaped = shapedCall(text, defaults, shapes);
+    if (shaped === undefined) throw error;
+    return shaped;
+  }
 }
 
 /**
@@ -484,7 +577,8 @@ function writeEmptyResponse(response: ServerResponse): void {
  */
 export function createOperationsMcp(options: {
   runtime: OperationsHttpRuntime;
-  limits?: { bodyBytes?: number; responseBytes?: number; deadlineMs?: number; maxInFlight?: number; operationBodyBytes?: Readonly<Record<string, number>> };
+  limits?: { bodyBytes?: number; responseBytes?: number; deadlineMs?: number; maxInFlight?: number; operationBodyBytes?: Readonly<Record<string, number>>;
+    operationJson?: Readonly<Record<string, OperationsJsonCeiling>> };
 }) {
   const { runtime } = options, limits = { ...OPERATIONS_HTTP_LIMITS, ...options.limits };
   // The structured DTO costs at most 1x; its JSON-string text copy at most
@@ -693,9 +787,9 @@ export function createOperationsMcp(options: {
       const text = await readBoundedBody(request, { limit: outerBodyBytes, timeoutMs: limits.deadlineMs, signal: abort.signal });
       // The streamed bytes: the reader decodes strictly and keeps a byte order mark, so this is the count it read.
       const streamed = Buffer.byteLength(text, "utf8");
-      const body = parseStrictJson(text, limits.json);
+      const body = parseOperationsMcpJson(text, limits.json, limits.operationJson);
       if (!body || typeof body !== "object" || Array.isArray(body)) throw new BoundaryError(400, "invalid_request");
-      const declared = declaredRequestBytes(body as Record<string, unknown>, limits.operationBodyBytes);
+      const declared = allowance(limits.operationBodyBytes, calledOperation(body));
       if (streamed > (declared === undefined ? limits.bodyBytes : declared + OPERATIONS_MCP_REQUEST_ENVELOPE_BYTES)) throw new BoundaryError(413, "request_too_large");
       if (declared !== undefined) envelopeBytes = 3 * limits.responseBytes + 128 + Buffer.byteLength(JSON.stringify((body as { id: unknown }).id), "utf8");
       const message = body as Record<string, unknown>;

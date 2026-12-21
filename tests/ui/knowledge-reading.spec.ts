@@ -1,10 +1,11 @@
 import { expect, test, type Page } from "@playwright/test";
-import { dashboardFixture, FIXTURE_INSTALLATION_TOKEN, mountDashboard } from "./dashboard-fixture";
+import { dashboardFixture, FIXTURE_INSTALLATION_TOKEN } from "./dashboard-fixture";
+import { createKnowledgeOperations, KNOWLEDGE_OPERATION_NAMES, knowledgeRefusal, knowledgeRegistryProject, mountKnowledgeDashboard } from "./knowledge-operations-fixture";
 import { selectLanguage } from "./shell-actions";
 
 const importedBody = '{"documents":["implementation-plan.md"],"internalId":"manifest-only"}';
 const nativeBody = '{"this":"is an ordinary native note"}';
-const project = { id: "reading-project", name: "Reading project", status: "active", writable: true, revision: 1, createdAt: "2026-09-01", updatedAt: "2026-09-28" };
+const project = { id: "reading-project", name: "Reading project" };
 const memories = [
   { id: "imported", projectId: project.id, title: "Architecture note", body: importedBody, category: "note", tags: [], legacyId: null, sources: [], status: "active", supersededBy: null, approval: null, revision: 2, createdBy: "importer", createdAt: "2026-09-01", updatedAt: "2026-09-28", reading: { kind: "imported-note", bodyFormat: "manifest", summary: "Plan and source material for the architecture." } },
   { id: "native", projectId: project.id, title: "Native JSON note", body: nativeBody, category: "decision", tags: [], legacyId: null, sources: [], status: "active", supersededBy: null, approval: null, revision: 1, createdBy: "owner", createdAt: "2026-09-01", updatedAt: "2026-09-28" },
@@ -12,23 +13,28 @@ const memories = [
   { id: "empty-import", projectId: project.id, title: "Empty imported note", body: '{"source":"archive"}', category: "note", tags: [], legacyId: null, sources: [], status: "active", supersededBy: null, approval: null, revision: 1, createdBy: "importer", createdAt: "2026-09-01", updatedAt: "2026-09-28", reading: { kind: "imported-note", bodyFormat: "metadata", summary: null } },
 ];
 
-// The installation session is shared with Knowledge; the fixture describes it, and only `/api/knowledge` is simulated here.
+// The installation session is shared with Knowledge: the fixture describes it, the registry lists the one Knowledge
+// project, and the content operations are answered on `/api/operations/knowledge.*` (`knowledge-operations-fixture`).
 async function mountReading(page: Page) {
   const data = dashboardFixture(); data.projects = [];
-  const fixture = await mountDashboard(page, data, { accessToken: FIXTURE_INSTALLATION_TOKEN });
-  await page.route("**/api/knowledge", route => {
-    const { operation, input } = route.request().postDataJSON();
-    const empty = { items: [], nextOffset: null };
-    if (operation === "projects") return route.fulfill({ json: { items: [project], nextOffset: null } });
-    if (operation === "project") return route.fulfill({ json: project });
-    if (operation === "search") {
-      const items = memories.filter(memory => !input.query || `${memory.title} ${memory.body}`.toLowerCase().includes(input.query.toLowerCase())).map(memory => ({ ...memory, kind: "memory", excerpt: memory.body, threadId: null }));
-      return route.fulfill({ json: { items, nextOffset: null } });
+  const knowledge = createKnowledgeOperations();
+  knowledge.handle(({ name, input }) => {
+    if (!KNOWLEDGE_OPERATION_NAMES.includes(name)) return undefined;
+    const query = typeof input.query === "string" ? input.query.toLowerCase() : "";
+    // The view opens on the backlog first; this project has no tasks.
+    if (name === "tasks" && input.projectId === project.id) return { result: { items: [], nextOffset: null, total: 0, counts: { active: 0, now: 0, next: 0, blocked: 0, done: 0, all: 0 } } };
+    if (name === "search") {
+      const items = memories.filter(memory => !query || `${memory.title} ${memory.body}`.toLowerCase().includes(query)).map(memory => ({ ...memory, kind: "memory", excerpt: memory.body, threadId: null }));
+      return { result: { items, nextOffset: null } };
     }
-    if (operation === "memory") return route.fulfill({ json: memories.find(memory => memory.id === input.memoryId) });
-    if (operation === "attachments" || operation === "history") return route.fulfill({ json: empty });
-    return route.fulfill({ status: 400, json: { code: "invalid_input", error: `Unexpected ${operation}` } });
+    if (name === "memory") {
+      const memory = memories.find(candidate => candidate.id === input.memoryId);
+      return memory ? { result: memory } : knowledgeRefusal.notFound();
+    }
+    if (name === "history") return { result: { items: [], nextOffset: null } };
+    return undefined;
   });
+  const fixture = await mountKnowledgeDashboard(page, data, { accessToken: FIXTURE_INSTALLATION_TOKEN, registry: { projects: [knowledgeRegistryProject(project.id, project.name)] } }, knowledge);
   const navigation = page.getByRole("button", { name: "Knowledge", exact: true });
   if (!await navigation.isVisible()) await page.getByRole("button", { name: "Toggle navigation" }).click();
   await navigation.click();
@@ -71,6 +77,8 @@ test("imported manifests show a summary and documents while preserving the origi
   expect(new URL(page.url()).searchParams.get("document")).toBeNull();
   expect(new URL(page.url()).searchParams.get("keep")).toBe("value");
   expect(new URL(page.url()).hash).toBe("");
+  // The search ran on the operations surface with the typed query as its input.
+  expect(fixture.knowledge.calls.some(call => call.name === "search" && call.input.query === "manifest-only" && call.input.projectId === project.id)).toBe(true);
   expect(fixture.errors).toEqual([]);
 });
 

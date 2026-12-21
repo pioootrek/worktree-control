@@ -7,7 +7,7 @@ import { afterEach, expect, it } from "vitest";
 import { acquireControllerLock } from "@/server/controller-lock";
 import { AuthenticationService } from "@/server/modules/authentication";
 import { IdentityService } from "@/server/modules/identity";
-import { KnowledgeService } from "@/server/modules/knowledge";
+import { LegacyKnowledgeContentService } from "@/server/modules/knowledge/legacy-content-fixture";
 import { resolveAppPaths } from "@/server/paths";
 import { SqliteStateStore } from "@/server/sqlite-store";
 import { runAuthCommand } from "./auth-management";
@@ -43,7 +43,7 @@ it("exports and imports a logical project in open mode without token variables a
   const store=new SqliteStateStore(source.databasePath); let projectId:string;
   try { const authentication=new AuthenticationService(store),identity=new IdentityService(store,undefined,undefined,undefined,authentication),anonymous=authentication.anonymousInstallation()!;
     projectId=identity.createKnowledgeProject({name:"Open project"},anonymous).id;
-    new KnowledgeService(store,identity).execute({operation:"create_task",input:{projectId,title:"Anonymous",description:"Open mode",idempotencyKey:"open"}},anonymous);
+    new LegacyKnowledgeContentService(store,identity).createTask(projectId,{title:"Anonymous",description:"Open mode"},{idempotencyKey:"open"},anonymous);
   } finally { store.close(); }
   const exported=join(root,"export"),lines:string[]=[];
   const lock=acquireControllerLock(source.controllerLockPath);

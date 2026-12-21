@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { SqliteStateStore } from "./sqlite-state-store";
 import { scopedAgent, tokenModeIdentity } from "./fixtures/token-mode-identity";
 import { DEFAULT_ATTACHMENT_LIMITS, KnowledgeAttachmentService, KnowledgeService, exportKnowledgeProject, importKnowledgeProject, loadAttachmentLimits, knowledgeFailure, publishKnowledgeAttachment } from "@/server/modules/knowledge";
+import { LegacyKnowledgeContentService } from "@/server/modules/knowledge/legacy-content-fixture";
 import type { KnowledgeAttachmentLimits } from "@/shared/contracts/knowledge-attachments";
 
 const cleanups: Array<() => void> = [];
@@ -24,7 +25,7 @@ function fixture(limits: KnowledgeAttachmentLimits = { fileBytes: 10, projectByt
   const writer = scopedAgent(store, accounts, { id: "capacity-writer", projectId: project.id, permissions: ["knowledge:read", "knowledge:write", "attachments:read", "attachments:write", "knowledge:export"] }).actor;
   const directory = join(root, "attachments"), attachments = new KnowledgeAttachmentService(store, identity, directory, limits);
   const api = new KnowledgeService(store, identity, undefined, undefined, undefined, attachments);
-  const task = api.createTask(project.id, { title: "Proof", description: "Proof" }, { idempotencyKey: "task" }, writer).value;
+  const task = new LegacyKnowledgeContentService(store, identity).createTask(project.id, { title: "Proof", description: "Proof" }, { idempotencyKey: "task" }, writer).value;
   const upload = (key: string, size: number) => attachments.upload(project.id, "task", task.id, { filename: `${key}.bin`, mediaType: "application/octet-stream", data: Buffer.alloc(size, 1), idempotencyKey: key }, writer);
   const entry = (key: string, size: number) => ({ filename: `${key}.bin`, size, sha256: sha(Buffer.alloc(size, 1)), mediaType: "application/octet-stream", idempotencyKey: key });
   return { root, store, identity, installation, legacy: accounts.legacy, writer, project, task, directory, attachments, api, upload, entry };

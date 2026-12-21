@@ -71,6 +71,7 @@ describe("real shared provider human runtime reader", () => {
     try {
       const before = await f.core(() => ({ principal: f.store.getPrincipal(EXISTING_HUMAN), grants: f.store.listKnowledgeProjectGrants(EXISTING_HUMAN), credentials: f.store.listPrincipalCredentials(EXISTING_HUMAN) }));
       const history = readCommitted(f.paths.databasePath, db => db.prepare("SELECT * FROM knowledge_history").all());
+      expect(history).toMatchObject([{ record_kind: "project", record_id: f.a.id }]);
       const http = await login(f), existing = await f.actor(http.existing), human = await f.actor(http.human);
       const projects = (actor: ProviderSessionActor) => f.core(() => f.service.scopedProjects(actor, null));
       for (const actor of [existing, human]) expect(await projects(actor)).toEqual([]);

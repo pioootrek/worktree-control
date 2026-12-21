@@ -239,6 +239,12 @@ for you to read in the dashboard without editing repository files.
 <details>
 <summary>Use project knowledge from the CLI</summary>
 
+These examples cover the 0.2.0 release candidate. On the integration branch,
+use [the Knowledge operations](docs/authentication.md#use-knowledge-content-integration-branch).
+Run `projects list` for discovery. The content CLI uses local operator
+authority. For online retries, move `idempotencyKey` out of the JSON file
+and pass its value with `--idempotency-key`.
+
 In token mode, set `WORKTREE_CONTROL_TOKEN` privately before running these
 commands. The installation token grants full access. Scoped agent credentials
 and legacy owner sessions use their explicit project grants; see

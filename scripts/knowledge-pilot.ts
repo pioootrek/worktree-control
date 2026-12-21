@@ -7,8 +7,8 @@ import { acquireControllerLock } from "../src/server/controller-lock";
 import { createControllerBackup, restoreControllerBackup } from "../src/server/controller-backup";
 import { SqliteStateStore } from "../src/server/infrastructure/sqlite/sqlite-state-store";
 import { AuthenticationService, resolveControllerAuthentication } from "../src/server/modules/authentication";
-import { IdentityService } from "../src/server/modules/identity";
-import { executeHubImport, exportKnowledgeProject, importKnowledgeProject, planHubImport } from "../src/server/modules/knowledge";
+import { IdentityService, OPERATOR_PRINCIPAL_ID } from "../src/server/modules/identity";
+import { executeLocalHubImport, exportKnowledgeProject, HUB_IMPORT_OPERATOR_METHOD, HubImportLockError, importKnowledgeProject, planHubImport } from "../src/server/modules/knowledge";
 
 // Explicit inputs keep host paths and the live controller out of this exercise.
 const [repository, commit, validatorRepository, destination] = process.argv.slice(2);
@@ -65,9 +65,12 @@ assert.doesNotMatch(accepted.stderr, /requires a credential|Nieprawidłowe lub n
 assert.equal(accepted.stdout, "");
 for (const run of [refused, wrongCredential, accepted]) assert.ok(!`${run.stdout}${run.stderr}`.includes(installationToken));
 const checks: string[] = ["CLI initializes token mode; offline identity CLI rejects missing and wrong credentials and authenticates the installation token without a write"];
+// The Hub import runs as the CLI's `knowledge execute-import` does (row 7.41): as the reserved operator with
+// `local_lock`, under this real held controller lock, with no credential, identity service or grant. The installation
+// token is used only by the credential probe above and by the logical transfer below, which stay installation acts.
 const lock = acquireControllerLock(join(root, "state/controller.lock"));
 let store = new SqliteStateStore(database);
-/** Resolves the installation token under the persisted mode, as every transport does. */
+/** Resolves the installation token under the persisted mode, as every transport does; used for the logical transfer only. */
 function installationActor(current: SqliteStateStore) {
   const authentication = new AuthenticationService(current);
   const identity = new IdentityService(current, undefined, undefined, undefined, authentication);
@@ -79,11 +82,21 @@ try {
   assert.equal(new AuthenticationService(store).status().mode, "token");
   assert.deepEqual(store.listKnowledgeProjects(null, 10, 0).items, []); // The credential probe created no project.
   await store.backup(join(root, "identity-baseline.sqlite3"));
+  // A fresh installation holds the reserved operator row from step 56 on, never exposed as an ordinary principal.
+  // Its kind and active status are what publication itself requires below; a published batch shows both held.
+  assert.equal(store.missingKnowledgePrincipal([OPERATOR_PRINCIPAL_ID]), null);
+  assert.equal(store.getPrincipal(OPERATOR_PRINCIPAL_ID), null);
   const input = { plan, targetProjectId: projectId, targetProjectName: "Worktree Switcher — PILOT COPY", chunkSize: 32, attachmentDirectory: attachments };
+  // The batch identity executeLocalHubImport derives without an explicit batch ID; the published batch must carry it.
+  const stableBatchId = `hub-import:${createHash("sha256").update(`${plan.planId}\0${projectId}`).digest("hex").slice(0, 24)}`;
+  // A lock object that looks like one but was not issued by acquireControllerLock is refused before any read or write.
+  assert.throws(() => executeLocalHubImport(store, { held: () => true, release() {} }, input), HubImportLockError);
+  assert.equal(store.getHubImport(stableBatchId), null);
+  assert.equal(store.getKnowledgeProject(projectId), null);
+  checks.push("a lock not issued by the controller-lock module is refused before any batch or project exists");
   let batch;
   do {
-    const { identity, actor } = installationActor(store);
-    batch = executeHubImport(store, identity, actor, input);
+    batch = executeLocalHubImport(store, lock, input);
     if (batch.status === "staging") assert.equal(store.getKnowledgeProject(projectId), null);
     console.log(JSON.stringify({ stage: "import", cursor: batch.cursor, total: batch.totalItems, status: batch.status }));
     store.close();
@@ -157,17 +170,31 @@ try {
   assert.deepEqual(snapshot.attachments.map(row => String(row.sha256)).sort(), attachmentHashes);
   checks.push("every imported item keeps title/status/priority; resolved related_ids and followup_ids become exactly the imported task relations; attachment hashes equal the committed note files");
   const publishedBatch = store.getHubImport(batch.id)!;
-  assert.equal(publishedBatch.actorPrincipalId, "installation");
-  assert.equal(publishedBatch.authenticationMethod, "installation_token");
-  const importedRecords = [...snapshot.tasks, ...snapshot.memories, ...snapshot.replies, ...snapshot.threads];
-  assert.ok(importedRecords.every(row => row.created_by === "installation"));
-  const importAttribution = { batchActorPrincipalId: publishedBatch.actorPrincipalId, batchAuthenticationMethod: publishedBatch.authenticationMethod, importedRecordCreator: "installation", importedHistoryRows: snapshot.history.length };
-  checks.push("import batch records the installation principal and token method; imported records name the installation principal");
-  const { identity, actor } = installationActor(store);
-  executeHubImport(store, identity, actor, input);
+  assert.equal(publishedBatch.id, stableBatchId);
+  assert.equal(publishedBatch.status, "published");
+  assert.equal(publishedBatch.actorPrincipalId, OPERATOR_PRINCIPAL_ID);
+  assert.equal(publishedBatch.authenticationMethod, HUB_IMPORT_OPERATOR_METHOD);
+  // Publication writes every record, relation and attachment row with the batch's author and writes no history row.
+  const importedRecords = [...snapshot.tasks, ...snapshot.memories, ...snapshot.replies, ...snapshot.threads, ...snapshot.relations, ...snapshot.attachments];
+  assert.ok(importedRecords.length > 0 && importedRecords.every(row => row.created_by === OPERATOR_PRINCIPAL_ID));
+  assert.equal(snapshot.history.length, 0);
+  // The operator is provenance only: the new project has no grant or role binding for it, and none for the installation,
+  // whose Knowledge authority comes from its current authentication, not from a grant.
+  for (const principalId of [OPERATOR_PRINCIPAL_ID, "installation"]) {
+    assert.equal(store.getKnowledgeProjectGrant(principalId, projectId), null);
+    assert.equal(store.getKnowledgeRoleBinding(principalId, projectId), null);
+  }
+  assert.deepEqual(store.listKnowledgeProjectGrants(OPERATOR_PRINCIPAL_ID), []);
+  const importAttribution = { batchActorPrincipalId: publishedBatch.actorPrincipalId, batchAuthenticationMethod: publishedBatch.authenticationMethod, importedRecordCreator: OPERATOR_PRINCIPAL_ID, importedHistoryRows: snapshot.history.length, operatorGrants: 0 };
+  checks.push("import batch records the reserved operator with local_lock; every imported record, relation and attachment names it; no history row and no grant or role for it");
+  // A replay of the published batch returns it unchanged without re-planning or reading a source object.
+  const sourceRead = () => { throw new Error("A published replay re-planned or read the source."); };
+  assert.deepEqual(executeLocalHubImport(store, lock, input, undefined, sourceRead, sourceRead), publishedBatch);
   assert.deepEqual(store.exportKnowledgeProject(projectId), snapshot);
-  checks.push("identical import is a no-op");
-  exportKnowledgeProject(store, identity, projectId, join(root, "project-export"), attachments, actor, { applicationVersion: implementation });
+  checks.push("identical import under the held lock is a no-op without re-planning or source reads");
+  const { identity, actor } = installationActor(store);
+  const exported = exportKnowledgeProject(store, identity, projectId, join(root, "project-export"), attachments, actor, { applicationVersion: implementation });
+  assert.equal(exported.formatVersion, 2); // The snapshot names the reserved operator, so only format 2 carries it.
   // Logical exports intentionally exclude credentials: provide the same identity baseline separately.
   copyFileSync(join(root, "identity-baseline.sqlite3"), join(root, "logical-restore.sqlite3"));
   const restored = new SqliteStateStore(join(root, "logical-restore.sqlite3"));
@@ -176,7 +203,7 @@ try {
     importKnowledgeProject(restored, restoredActor.identity, join(root, "project-export"), join(root, "logical-attachments"), restoredActor.actor);
     assert.deepEqual(restored.exportKnowledgeProject(projectId), snapshot);
   } finally { restored.close(); }
-  checks.push("logical export/restore matches the full snapshot with a separate identity baseline");
+  checks.push("installation logical export (format 2, naming the operator) and restore match the full snapshot with a separate identity baseline");
   await createControllerBackup(store, join(root, "controller-backup"), { applicationVersion: implementation, attachmentDirectory: attachments });
   restoreControllerBackup(join(root, "controller-backup"), join(root, "physical-restore.sqlite3"), join(root, "physical-attachments"));
   const physical = new SqliteStateStore(join(root, "physical-restore.sqlite3"));

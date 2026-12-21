@@ -1,5 +1,5 @@
 import { unmanagedFixtureDatabase } from "../server/unmanaged-sqlite-fixture";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -7,9 +7,9 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { acquireControllerLock } from "../server/controller-lock";
 import { calculateHubImportPlanHash, KnowledgeError, type HubImportMapping, type HubImportPlan } from "../server/modules/knowledge";
 import { resolveAppPaths } from "../server/paths";
+import { SqliteStateStore } from "../server/sqlite-store";
 import { runAuthCommand } from "./auth-management";
-import { OWNER_CREDENTIAL_REQUIRED } from "./credentials";
-import { parseKnowledgeCommandArgs, runHubImportExecuteCommand, runHubImportPlanCommand } from "./knowledge-management";
+import { parseKnowledgeCommandArgs, runHubImportExecuteCommand, runHubImportPlanCommand, runKnowledgeCommand } from "./knowledge-management";
 
 describe("knowledge CLI global paths", () => {
   it("extracts path flags around an operation without changing its JSON input", () => {
@@ -55,9 +55,9 @@ describe("knowledge execute-import CLI",()=>{
   });
 });
 
-describe("knowledge execute-import CLI authentication", () => {
+describe("knowledge execute-import CLI as the local operator (row 7.41)", () => {
   const roots: string[] = [];
-  afterEach(() => roots.splice(0).forEach((root) => rmSync(root, { recursive: true, force: true })));
+  afterEach(() => { vi.unstubAllEnvs(); vi.restoreAllMocks(); roots.splice(0).forEach((root) => rmSync(root, { recursive: true, force: true })); });
   function planFile(root: string): string {
     const payload = { id: "FEAT-open", title: "Imported in open mode" };
     const mapping: HubImportMapping = { sourcePath: "docs/backlog/feature/FEAT-open.json", sourceKind: "task", targetKind: "task", legacyId: "FEAT-open", disposition: "mapped", sourceSha256: "a".repeat(64), size: 10, mappedFields: Object.keys(payload), sourceOnlyFields: [], originalPayload: payload };
@@ -65,32 +65,110 @@ describe("knowledge execute-import CLI authentication", () => {
     plan.planHash = calculateHubImportPlanHash(plan); plan.planId = `hub:fixture:${"d".repeat(40)}:${plan.planHash.slice(0, 16)}`;
     const file = join(root, "plan.json"); writeFileSync(file, JSON.stringify(plan)); return file;
   }
-  const args = (file: string, target: string) => ["execute-import", "--plan-file", file, "--target-id", target, "--target-name", target];
-
-  it("imports offline as the anonymous installation in open mode and requires a credential in token mode", async () => {
+  const args = (file: string, target: string, ...extra: string[]) => ["execute-import", "--plan-file", file, "--target-id", target, "--target-name", target, ...extra];
+  const verifyPlan = (plan: HubImportPlan) => plan;
+  /** A fresh installation in `mode` with a valid installation token, which the import must never read. */
+  async function installation(mode: "open" | "token" | "better-auth") {
     const root = mkdtempSync(join(tmpdir(), "knowledge-import-cli-")); roots.push(root);
-    const paths = resolveAppPaths(join(root, "data"), join(root, "state")), file = planFile(root), verifyPlan = (plan: HubImportPlan) => plan;
+    const paths = resolveAppPaths(join(root, "data"), join(root, "state")), file = planFile(root);
     const generated: string[] = [];
     await runAuthCommand(["token", "generate"], paths, { write: (line) => generated.push(line) });
     const { token } = JSON.parse(generated[0]!) as { token: string };
-    await runAuthCommand(["mode", "set", "open"], paths, { write: () => {} });
-
-    const lock = acquireControllerLock(paths.controllerLockPath);
-    try { expect(() => runHubImportExecuteCommand(args(file, "open"), paths, { environment: {}, verifyPlan })).toThrow("already running"); }
-    finally { lock.release(); }
-    const openOutput: string[] = [];
-    runHubImportExecuteCommand(args(file, "open"), paths, { environment: {}, verifyPlan, write: line => openOutput.push(line) });
-    expect(JSON.parse(openOutput[0]!)).toMatchObject({ actorPrincipalId: "installation", authenticationMethod: "none" });
+    const store = new SqliteStateStore(paths.databasePath);
+    try { store.saveAuthenticationPolicy({ ...store.getAuthenticationPolicy(), mode }, "fixture", "fixture"); } finally { store.close(); }
+    return { root, paths, file, token };
+  }
+  /** Every credential variable the CLI has ever read, set to `value`. */
+  const presentCredentials = (value: string) => {
+    for (const name of ["WORKTREE_CONTROL_OWNER_TOKEN", "WORKTREE_CONTROL_TOKEN", "WORKTREE_CONTROL_KNOWLEDGE_TOKEN",
+      "WORKTREE_SWITCHER_OWNER_TOKEN", "WORKTREE_SWITCHER_TOKEN", "WORKTREE_SWITCHER_KNOWLEDGE_TOKEN"]) vi.stubEnv(name, value);
+  };
+  const rows = (paths: ReturnType<typeof resolveAppPaths>, target: string) => {
     const database = unmanagedFixtureDatabase(paths.databasePath, { readonly: true });
-    expect(database.prepare("SELECT target_project_id, actor_principal_id, authentication_method, status FROM knowledge_import_batches").all())
-      .toEqual([{ target_project_id: "open", actor_principal_id: "installation", authentication_method: "none", status: "published" }]);
-    database.close();
+    try {
+      return {
+        batches: database.prepare("SELECT target_project_id, actor_principal_id, authentication_method, status FROM knowledge_import_batches WHERE target_project_id = ?").all(target),
+        projects: database.prepare("SELECT id, status, revision FROM knowledge_projects WHERE id = ?").all(target),
+        legacyGrants: database.prepare("SELECT principal_id FROM knowledge_project_grants WHERE project_id = ?").all(target),
+        accountGrants: database.prepare("SELECT account_id FROM account_grants WHERE project_id = ?").all(target),
+        tasks: (database.prepare("SELECT count(*) AS count FROM knowledge_tasks WHERE project_id = ?").get(target) as { count: number }).count,
+      };
+    } finally { database.close(); }
+  };
 
-    await runAuthCommand(["mode", "set", "token"], paths, { write: () => {} });
-    expect(() => runHubImportExecuteCommand(args(file, "missing"), paths, { environment: {}, verifyPlan })).toThrow(new Error(OWNER_CREDENTIAL_REQUIRED));
-    expect(() => runHubImportExecuteCommand(args(file, "invalid"), paths, { environment: { WORKTREE_CONTROL_TOKEN: `${token}0` }, verifyPlan })).toThrow("Nieprawidłowe lub nieaktywne");
-    const tokenOutput: string[] = [];
-    runHubImportExecuteCommand(args(file, "token"), paths, { environment: { WORKTREE_CONTROL_TOKEN: token }, verifyPlan, write: line => tokenOutput.push(line) });
-    expect(JSON.parse(tokenOutput[0]!)).toMatchObject({ actorPrincipalId: "installation", authenticationMethod: "installation_token" });
+  it.each(["open", "token", "better-auth"] as const)("%s: imports offline as operator/local_lock with no grant, ignoring every presented credential", async mode => {
+    const { paths, file, token } = await installation(mode);
+    // No credential, a valid installation token and an invalid one all give the same operator batch.
+    for (const [target, credential] of [[`${mode}-none`, null], [`${mode}-valid`, token], [`${mode}-invalid`, `${token}0`]] as const) {
+      vi.unstubAllEnvs();
+      if (credential !== null) presentCredentials(credential);
+      const output: string[] = [];
+      runHubImportExecuteCommand(args(file, target), paths, { verifyPlan, write: line => output.push(line) });
+      expect(output).toHaveLength(1);
+      expect(JSON.parse(output[0]!)).toMatchObject({ targetProjectId: target, actorPrincipalId: "operator", authenticationMethod: "local_lock", status: "published" });
+      expect(rows(paths, target)).toEqual({
+        batches: [{ target_project_id: target, actor_principal_id: "operator", authentication_method: "local_lock", status: "published" }],
+        projects: [{ id: target, status: "active", revision: 1 }], legacyGrants: [], accountGrants: [], tasks: 1,
+      });
+      // The lock is released after the run; nothing of the credential reached the output.
+      expect(existsSync(paths.controllerLockPath)).toBe(false);
+      expect(output[0]).not.toContain(token);
+    }
+  });
+
+  it("replays a published batch without a second project, record or grant", async () => {
+    const { paths, file } = await installation("token");
+    const first: string[] = [], replay: string[] = [];
+    runHubImportExecuteCommand(args(file, "replayed"), paths, { verifyPlan, write: line => first.push(line) });
+    runHubImportExecuteCommand(args(file, "replayed"), paths, { verifyPlan, write: line => replay.push(line) });
+    expect(JSON.parse(replay[0]!)).toEqual(JSON.parse(first[0]!));
+    expect(rows(paths, "replayed")).toMatchObject({ batches: [{ actor_principal_id: "operator" }], projects: [{ revision: 1 }], legacyGrants: [], accountGrants: [], tasks: 1 });
+  });
+
+  it("is refused while a controller holds the lock, with no store write and no request to the controller", async () => {
+    const { paths, file, token } = await installation("token");
+    presentCredentials(token);
+    const fetch = vi.spyOn(globalThis, "fetch");
+    const lock = acquireControllerLock(paths.controllerLockPath);
+    try {
+      expect(() => runHubImportExecuteCommand(args(file, "held"), paths, { verifyPlan })).toThrow("already running");
+      // The dispatcher forwards no credential either: the same refusal, never the running service.
+      await expect(runKnowledgeCommand(args(file, "held"), paths, { environment: { WORKTREE_CONTROL_TOKEN: token } })).rejects.toThrow("already running");
+    } finally { lock.release(); }
+    expect(fetch).not.toHaveBeenCalled();
+    expect(rows(paths, "held")).toEqual({ batches: [], projects: [], legacyGrants: [], accountGrants: [], tasks: 0 });
+  });
+
+  it("stops before any write when the lock is lost during the run, and resumes under a held lock", async () => {
+    const { paths, file } = await installation("open");
+    // Another owner's record replaces the lock file while the plan is verified: the lock is no longer held.
+    const lost = (plan: HubImportPlan) => {
+      writeFileSync(paths.controllerLockPath, `${JSON.stringify({ pid: process.pid, token: "another-owner", startedAt: new Date().toISOString() })}\n`);
+      return plan;
+    };
+    expect(() => runHubImportExecuteCommand(args(file, "lost"), paths, { verifyPlan: lost })).toThrow(/^controller_lock_not_held:/);
+    expect(rows(paths, "lost")).toEqual({ batches: [], projects: [], legacyGrants: [], accountGrants: [], tasks: 0 });
+    // The foreign record is not removed by the failed run; once it is gone, the same import completes.
+    expect(existsSync(paths.controllerLockPath)).toBe(true);
+    rmSync(paths.controllerLockPath);
+    const output: string[] = [];
+    runHubImportExecuteCommand(args(file, "lost"), paths, { verifyPlan, write: line => output.push(line) });
+    expect(JSON.parse(output[0]!)).toMatchObject({ actorPrincipalId: "operator", authenticationMethod: "local_lock", status: "published" });
+  });
+
+  it("refuses an invalid chunk size, revision, plan or batch flag before the lock or the store", async () => {
+    const root = mkdtempSync(join(tmpdir(), "knowledge-import-cli-")); roots.push(root);
+    const paths = resolveAppPaths(join(root, "data"), join(root, "state")), file = planFile(root), broken = join(root, "broken.json");
+    writeFileSync(broken, "{");
+    for (const chunk of ["0", "501", "1.5", "x"]) {
+      expect(() => runHubImportExecuteCommand(args(file, "target", "--chunk-size", chunk), paths, { verifyPlan }), chunk).toThrow("invalid_request: Chunk size must be between 1 and 500.");
+    }
+    for (const revision of ["0", "-1", "1.5"]) {
+      expect(() => runHubImportExecuteCommand(args(file, "target", "--expected-target-revision", revision), paths, { verifyPlan }), revision).toThrow("invalid_request: Expected target revision must be positive.");
+    }
+    expect(() => runHubImportExecuteCommand(args(broken, "target"), paths, { verifyPlan })).toThrow("invalid_request: Invalid import plan JSON.");
+    expect(() => runHubImportExecuteCommand(args(file, "target", "--batch-id"), paths, { verifyPlan })).toThrow("Usage: knowledge execute-import");
+    expect(existsSync(paths.controllerLockPath)).toBe(false);
+    expect(existsSync(paths.databasePath)).toBe(false);
   });
 });

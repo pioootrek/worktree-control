@@ -5,18 +5,22 @@ import { buildOperationsRuntime } from "@/server/bootstrap/operations-runtime";
 import type { KnowledgeMemory } from "@/shared/contracts/knowledge-memory";
 import { memorySchemas } from "@/shared/contracts/knowledge-memory-schemas";
 import { isKnowledgeContentWrite, type KnowledgeContentName } from "@/shared/contracts/knowledge-content";
-import { KnowledgeService, type KnowledgeOperationsMutationContext } from "@/server/modules/knowledge";
+import { KnowledgeError, KnowledgeService, type KnowledgeOperationsMutationContext } from "@/server/modules/knowledge";
 import { none, NOW, presentedBearer } from "./adapters/credential-verifier-fixture";
 import type { AuthenticationContext } from "./authentication-context";
 import { createKnowledgeContentOperations, type KnowledgeContentPorts } from "./knowledge-content";
 import { answer, knowledgeFixture, type GrantRows, type KnowledgeFixture, type Mode } from "./knowledge-writes-fixture";
+import { RETIRED_LEGACY_KNOWLEDGE_OPERATIONS } from "./knowledge-expectations-fixture";
 import type { AnyOperation } from "./operation";
 
 /**
  * D3-2a boundaries of the 26 Knowledge content operations over the real
  * composition: the SQLite store and resolver, grants, verifiers, retention and
  * the bootstrap ports, released exactly as the transports release them. The
- * definitions are built here only; nothing mounts them.
+ * definitions are built here over the same ports the composition mounts
+ * (D3-2b), so a port can be observed; the reply-parent case also reads
+ * through the composition's registered operation and checks that the retired
+ * legacy envelope refuses every content name.
  *
  * Covered: every primary record slot refused identically for a foreign, a
  * wrong-kind and a missing record, even for full authority and for a caller
@@ -580,12 +584,35 @@ describe("knowledge content: reply parents of imported reply IDs", () => {
     expect(await w.snapshot()).toEqual(settled);
     expect(w.f.notifications).toEqual([A]);
 
-    // The legacy service still answers its map, with an own property for each parent.
-    const legacy = await w.f.admitted(() => new KnowledgeService(w.f.store, { authorizeKnowledge: () => undefined } as never)
-      .execute({ operation: "task_state", input: { projectId: A, taskId: "tk-a" } }, {} as never)) as { replyThreadIds: Record<string, string> };
-    expect(Array.isArray(legacy.replyThreadIds)).toBe(false);
-    expect(Object.keys(legacy.replyThreadIds).sort()).toEqual(PARENTS.map(([id]) => id).sort());
-    for (const [id, threadId] of PARENTS) expect(Object.getOwnPropertyDescriptor(legacy.replyThreadIds, id)?.value, id).toBe(threadId);
+    // The composition's registered task_state (D3-2b) answers the same list, entry for entry.
+    const mounted = { task_state: w.c.registry.get("knowledge.task_state")! } as unknown as Readonly<Record<KnowledgeContentName, AnyOperation>>;
+    expect(mounted.task_state.kind).toBe("read");
+    expect(await w.call(bot, "task_state", input("task_state"), undefined, mounted)).toEqual(read);
+    expect(await w.call(bot, "task_state", input("task_state", { taskId: FOREIGN.task }), undefined, mounted)).toEqual(notFound("task_state"));
+    expect(await w.snapshot()).toEqual(settled);
+
+    // D3-2b retired the legacy envelope of every content name, thread creation and the two project reads: the service refuses
+    // each as invalid_request before it parses input, authorizes or touches the store, so its object map is never served again.
+    let touched = 0, authorized = 0;
+    const untouchable = new Proxy({}, { get() { touched++; throw new Error("store reached"); } });
+    const legacyService = new KnowledgeService(untouchable as never, { authorizeKnowledge: () => { authorized++; } } as never);
+    const refusal = (operation: string, raw: unknown): unknown => {
+      try { legacyService.execute({ operation, input: raw }, {} as never); } catch (error) { return error; }
+      return "answered";
+    };
+    // Sibling control: a name the legacy envelope still serves reaches its input parse and is refused there, with another message.
+    const parsed = refusal("attachments", {});
+    expect(parsed).toBeInstanceOf(KnowledgeError);
+    expect(parsed).toMatchObject({ code: "invalid_request" });
+    for (const operation of RETIRED_LEGACY_KNOWLEDGE_OPERATIONS) {
+      const error = refusal(operation, { projectId: A, taskId: "tk-a" });
+      expect(error, operation).toBeInstanceOf(KnowledgeError);
+      expect(error, operation).toMatchObject({ code: "invalid_request", currentRevision: undefined, details: undefined });
+      expect((error as Error).message, operation).not.toBe((parsed as Error).message);
+    }
+    expect(touched).toBe(0); expect(authorized).toBe(0);
+    expect(await w.snapshot()).toEqual(settled);
+    expect(w.f.notifications).toEqual([A]);
   });
 });
 

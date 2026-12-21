@@ -7,7 +7,6 @@ import { afterEach, describe, expect, it } from "vitest";
 
 import { tokenModeIdentity } from "@/server/infrastructure/sqlite/fixtures/token-mode-identity";
 import { SqliteStateStore } from "@/server/infrastructure/sqlite/sqlite-state-store";
-import type { AuthenticatedPrincipal, IdentityService } from "@/server/modules/identity";
 import { ownedFixtureDatabase } from "@/server/unmanaged-sqlite-fixture";
 import type { KnowledgeAttachment } from "@/shared/contracts/knowledge-attachments";
 import type { KnowledgeMemory } from "@/shared/contracts/knowledge-memory";
@@ -17,7 +16,10 @@ import type { KnowledgeContentScope } from "./content-scope";
 import type { KnowledgeOperationsMutationContext, KnowledgeReply, KnowledgeTask, KnowledgeThread } from "./contracts";
 import { KnowledgeError } from "./knowledge-error";
 import { OWNER_CONSENT_METHODS } from "./task-state-assessment";
-import { KnowledgeTaskStateService, runTaskStateContent, type TaskStateContentRequest } from "./task-state-service";
+import * as taskStateModule from "./task-state-service";
+import type { TaskStateContentRequest } from "./task-state-service";
+
+const { readTaskStateView, runTaskStateContent } = taskStateModule;
 
 /**
  * D3-2a: `knowledge.task_state` and `knowledge.update_task_state` as the
@@ -329,10 +331,9 @@ describe("runTaskStateContent: task_state", () => {
     const { commits, scope: s } = scope(f.actors.agent);
     const view = runTaskStateContent(f.store, read(), s) as KnowledgeContentTaskStateView;
     expect(commits).toEqual([]);
-    const identity = { authorizeKnowledge: () => undefined } as unknown as Pick<IdentityService, "authorizeKnowledge">;
-    const legacy = new KnowledgeTaskStateService(f.store, identity, () => { throw new Error("a read has no clock"); }, () => { throw new Error("a read notifies nothing"); });
     // Every field but the reply parents is the legacy value; the parents are the legacy map as entries.
-    const legacyView = legacy.read({ projectId: A, taskId: TASK }, {} as AuthenticatedPrincipal);
+    // `readTaskStateView` is what the retired legacy read returned after its authorization (D3-2b).
+    const legacyView = readTaskStateView(f.store, A, TASK);
     const { replyThreadIds: legacyParents, ...legacyRest } = legacyView;
     const { replyThreadIds, ...rest } = view;
     expect(rest).toEqual(legacyRest);
@@ -360,8 +361,7 @@ describe("runTaskStateContent: task_state", () => {
       nextStep: { known: true, action: "y", actor: "agent", sources: [cite("3"), cite("z-reply")] } }), scope(f.actors.agent).scope);
     const view = runTaskStateContent(f.store, read(), scope().scope) as KnowledgeContentTaskStateView;
     expect(view.replyThreadIds).toEqual(["z-reply", "12", "3"].map(replyId => ({ replyId, threadId: "thread-a" })));
-    const identity = { authorizeKnowledge: () => undefined } as unknown as Pick<IdentityService, "authorizeKnowledge">;
-    const legacy = new KnowledgeTaskStateService(f.store, identity, () => NOW, () => undefined).read({ projectId: A, taskId: TASK }, {} as AuthenticatedPrincipal);
+    const legacy = readTaskStateView(f.store, A, TASK);
     expect(Object.keys(legacy.replyThreadIds)).toEqual(["3", "12", "z-reply"]);
   });
 
@@ -371,6 +371,15 @@ describe("runTaskStateContent: task_state", () => {
     database.prepare("UPDATE knowledge_tasks SET current_state_json=? WHERE id=?").run(JSON.stringify({ formatVersion: 1 }), TASK);
     const view = runTaskStateContent(f.store, read(), scope().scope) as KnowledgeContentTaskStateView;
     expect(view).toMatchObject({ state: null, stateUnreadable: true, assessment: { freshness: "missing" } });
+  });
+});
+
+describe("retired legacy task-state service (D3-2b)", () => {
+  it("leaves the shared view, the write preparation and the operations entry point, and no service class", () => {
+    expect(taskStateModule).not.toHaveProperty("KnowledgeTaskStateService");
+    const kept = ["prepareTaskStateWrite", "readContentTaskStateView", "readTaskStateView", "runTaskStateContent"];
+    expect(Object.keys(taskStateModule).filter(name => !kept.includes(name))).toEqual([]);
+    for (const name of kept) expect(typeof (taskStateModule as unknown as Record<string, unknown>)[name], name).toBe("function");
   });
 });
 

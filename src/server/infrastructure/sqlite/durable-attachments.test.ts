@@ -9,9 +9,10 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
+import { acquireControllerLock } from "@/server/controller-lock";
 import { AuthenticationService } from "@/server/modules/authentication";
-import { IdentityService } from "@/server/modules/identity";
-import { KnowledgeAttachmentService, executeHubImport, importKnowledgeProject, type HubImportPlan } from "@/server/modules/knowledge";
+import { IdentityService, OPERATOR_PRINCIPAL_ID } from "@/server/modules/identity";
+import { KnowledgeAttachmentService, executeLocalHubImport, importKnowledgeProject, type HubImportPlan } from "@/server/modules/knowledge";
 import { SqliteStateStore } from "./index";
 
 const roots: string[] = [];
@@ -37,6 +38,9 @@ describe("attachment publication process interruption", () => {
       const metadata = JSON.parse(readFileSync(join(root, "fixture.json"), "utf8")) as { token: string; projectId: string; taskId: string; sha256: string; size: number };
       const directory = join(root, "attachments"), path = join(directory, metadata.sha256.slice(0, 2), metadata.sha256);
       expect(existsSync(path)).toBe(point !== "before-file");
+      // Only the Hub worker ran under the controller lock; it died holding it.
+      const lockPath = join(root, "state", "controller.lock");
+      expect(existsSync(lockPath)).toBe(operation === "hub");
       const databasePath=join(root,"state.sqlite3");
       const status=maintainSecurityFence({...resolveAppPaths(root),databasePath},{action:"inspect"});
       // Pure attachment interruption preserves credentials. Hub/project creation
@@ -55,7 +59,17 @@ describe("attachment publication process interruption", () => {
         expect(store.exportKnowledgeProject(target)?.attachments ?? []).toHaveLength(0);
         const bytes = Buffer.from("process interruption attachment");
         if (operation === "upload") new KnowledgeAttachmentService(store, identity, directory).upload(target, "task", metadata.taskId, { filename: "proof.txt", mediaType: "text/plain", data: bytes, idempotencyKey: "upload" }, installation);
-        if (operation === "hub") executeHubImport(store, identity, installation, { plan: JSON.parse(readFileSync(join(root, "plan.json"), "utf8")) as HubImportPlan, targetProjectId: target, targetProjectName: "Imported", attachmentDirectory: directory, batchId: "crash-batch" }, undefined, plan => plan, () => bytes);
+        if (operation === "hub") {
+          // The interrupted batch stays the operator's, staged and resumable.
+          expect(store.getHubImport("crash-batch")).toMatchObject({ status: "staging", actorPrincipalId: OPERATOR_PRINCIPAL_ID, authenticationMethod: "local_lock" });
+          // The dead worker's lock record is stale: a new acquisition replaces it and resumes the batch.
+          const lock = acquireControllerLock(lockPath);
+          try {
+            expect(executeLocalHubImport(store, lock, { plan: JSON.parse(readFileSync(join(root, "plan.json"), "utf8")) as HubImportPlan, targetProjectId: target, targetProjectName: "Imported", attachmentDirectory: directory, batchId: "crash-batch" }, undefined, plan => plan, () => bytes))
+              .toMatchObject({ id: "crash-batch", status: "published", actorPrincipalId: OPERATOR_PRINCIPAL_ID, authenticationMethod: "local_lock" });
+          } finally { lock.release(); }
+          expect(existsSync(lockPath)).toBe(false);
+        }
         if (operation === "project") importKnowledgeProject(store, identity, join(root, "export"), directory, installation);
         expect(store.exportKnowledgeProject(target)?.attachments).toHaveLength(1);
         expect(readFileSync(path)).toEqual(bytes);

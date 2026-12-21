@@ -3,9 +3,11 @@ import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
 import { OwnedSqliteDatabase, SqliteStateStore } from "../index";
+import { acquireControllerLock } from "../../../controller-lock";
 import { AuthenticationService } from "../../../modules/authentication";
 import { IdentityService } from "../../../modules/identity";
-import { KnowledgeAttachmentService, KnowledgeService, executeHubImport, calculateHubImportPlanHash, exportKnowledgeProject, importKnowledgeProject, type HubImportPlan } from "../../../modules/knowledge";
+import { KnowledgeAttachmentService, calculateHubImportPlanHash, executeLocalHubImport, exportKnowledgeProject, importKnowledgeProject, type HubImportPlan, type KnowledgeTask } from "../../../modules/knowledge";
+import { knowledgeContent } from "./knowledge-content-fixture";
 
 const [root, operation, point] = process.argv.slice(2), database = join(root, "state.sqlite3"), attachments = join(root, "attachments");
 const owned = new OwnedSqliteDatabase(database, true, undefined, { ordinary: true }), store = new SqliteStateStore(database, owned);
@@ -14,8 +16,10 @@ const owned = new OwnedSqliteDatabase(database, true, undefined, { ordinary: tru
 const authentication = new AuthenticationService(store), token = authentication.generateToken("fixture").token;
 const identity = new IdentityService(store, undefined, undefined, undefined, authentication), installation = authentication.authenticateInstallation(token)!;
 const project = identity.createKnowledgeProject({ name: "Original" }, installation);
-const knowledge = new KnowledgeService(store, identity);
-const task = knowledge.createTask(project.id, { title: "Target", description: "Test", priority: "later" }, { idempotencyKey: "task" }, installation).value;
+// The task is written through the Knowledge content operation, as the
+// operations runner would after authorizing the installation.
+const task = knowledgeContent(store, { author: { principalId: installation.principalId, authenticationMethod: "installation_token" } })
+  .run<{ value: KnowledgeTask }>("create_task", { projectId: project.id, title: "Target", description: "Test", priority: "later" }).value;
 const bytes = Buffer.from("process interruption attachment"), sha256 = createHash("sha256").update(bytes).digest("hex");
 const upload = () => new KnowledgeAttachmentService(store, identity, attachments).upload(project.id, "task", task.id, { filename: "proof.txt", mediaType: "text/plain", data: bytes, idempotencyKey: "upload" }, installation);
 let run: () => unknown = upload;
@@ -32,7 +36,12 @@ if (operation === "hub") {
   };
   plan.planHash = calculateHubImportPlanHash(plan); plan.planId = `hub:fixture:${plan.source.commit}:${plan.planHash.slice(0, 16)}`;
   fs.writeFileSync(join(root, "plan.json"), JSON.stringify(plan), { mode: 0o600 });
-  run = () => executeHubImport(store, identity, installation, { plan, targetProjectId: "imported", targetProjectName: "Imported", attachmentDirectory: attachments, batchId: "crash-batch" }, undefined, plan => plan, () => bytes);
+  // The offline operator path of `knowledge execute-import`: the reserved
+  // operator under the real controller lock of this isolated root, acquired
+  // before the filesystem boundary is patched. The process dies holding it, so
+  // the parent's resumption has to replace the stale lock record.
+  const lock = acquireControllerLock(join(root, "state", "controller.lock"));
+  run = () => executeLocalHubImport(store, lock, { plan, targetProjectId: "imported", targetProjectName: "Imported", attachmentDirectory: attachments, batchId: "crash-batch" }, undefined, plan => plan, () => bytes);
 } else if (operation === "project") {
   upload();
   exportKnowledgeProject(store, identity, project.id, join(root, "export"), attachments, installation, { applicationVersion: "test" });

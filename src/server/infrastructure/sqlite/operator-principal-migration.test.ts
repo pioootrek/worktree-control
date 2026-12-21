@@ -93,7 +93,8 @@ describe("schema step 56: the reserved operator author", () => {
     expect([OPERATOR_PRINCIPAL_ID, OPERATOR_PRINCIPAL_KIND]).toEqual(["operator", "operator"]);
     expect(OPERATOR_PROVENANCE_METHODS).toEqual(["local_socket", "local_lock"]);
     expect(Object.isFrozen(OPERATOR_PROVENANCE_METHODS)).toBe(true);
-    expect(OPERATOR_REBUILT_TABLES).toEqual(["remote_principals", "knowledge_history"]);
+    // The import batches are covered in operator-import-batch-migration.test.ts.
+    expect(OPERATOR_REBUILT_TABLES).toEqual(["remote_principals", "knowledge_history", "knowledge_import_batches"]);
   });
 
   it("adds only its guards, as a step's other triggers, and leaves the fence coverage and every trigger below 56 as they were", () => {

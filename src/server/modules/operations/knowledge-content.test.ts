@@ -1,6 +1,7 @@
-import { readdirSync, readFileSync } from "node:fs";
-import { join, relative } from "node:path";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, relative, sep } from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { KnowledgeContentScope } from "@/server/modules/knowledge";
 import { isKnowledgeContentWrite, knowledgeContentNames, type KnowledgeContentName, type KnowledgeContentRequest } from "@/shared/contracts/knowledge-content";
 import type { ListenerKind, ProjectId } from "@/shared/contracts/operations";
@@ -8,7 +9,8 @@ import { IDEMPOTENCY_RECORD_BYTES } from "./adapters/sqlite-idempotency";
 import type { CurrentAuthority } from "./authentication-context";
 import { OperationError } from "./errors";
 import {
-  createKnowledgeContentOperations, KNOWLEDGE_CONTENT_RELEASED_BYTES, KNOWLEDGE_CONTENT_RETAINED_BYTES, type KnowledgeContentPorts,
+  createKnowledgeContentOperations, isReleasedKnowledgeContentResult, KNOWLEDGE_CONTENT_RELEASED_BYTES, KNOWLEDGE_CONTENT_RETAINED_BYTES,
+  type KnowledgeContentPorts,
 } from "./knowledge-content";
 import { knowledgeRecordRef } from "./knowledge-record";
 import { OperationRegistry, type AdmittedCommitScope, type AnyOperation, type MutationOperation, type PhaseScope, type ReadOperation } from "./operation";
@@ -18,7 +20,7 @@ import type { ResolvedResources } from "./requirements";
 /**
  * D3-2a: the definitions of the 26 Knowledge content operations, their
  * requirements and guard rails, the candidate check before the commit point
- * and the absence of a production mount. The projections are doubles here
+ * and their one production construction (the composition, D3-2b). The projections are doubles here
  * (their own suites check the DTOs), and so are the ports: real SQLite and
  * runner suites cover the composed path separately.
  */
@@ -149,6 +151,8 @@ interface Harness {
   operations: Readonly<Record<KnowledgeContentName, AnyOperation>>;
   calls: string[];
   changed: ProjectId[];
+  /** The operation ID each notification named, in order. */
+  notifiedBy: string[];
   status: unknown;
   principalRow: unknown;
   nextId: () => unknown;
@@ -157,14 +161,14 @@ interface Harness {
 
 function harness(execute: Execute = () => ({})): Harness {
   const h = {
-    calls: [] as string[], changed: [] as ProjectId[], status: "active" as unknown, principalRow: { kind: "human", status: "active" } as unknown,
+    calls: [] as string[], changed: [] as ProjectId[], notifiedBy: [] as string[], status: "active" as unknown, principalRow: { kind: "human", status: "active" } as unknown,
     nextId: (() => "new-1") as () => unknown, execute,
   } as Harness;
   h.ports = {
     projectStatus: id => { h.calls.push(`status:${id}`); return h.status; },
     principal: id => { h.calls.push(`principal:${id}`); return h.principalRow; },
     id: () => { h.calls.push("id"); return h.nextId() as string; },
-    changed: id => { h.calls.push(`changed:${id}`); h.changed.push(id); },
+    changed: (id, operationId) => { h.calls.push(`changed:${id}`); h.changed.push(id); h.notifiedBy.push(operationId); },
     execute: (request, scope) => { h.calls.push(`execute:${request.operation}`); return h.execute(request, scope); },
   };
   h.operations = createKnowledgeContentOperations(h.ports);
@@ -523,7 +527,7 @@ describe("knowledge content: write guard rails", () => {
     expect(scope.commits).toBe(1);
   });
 
-  it("notifies only after a fresh success", () => {
+  it("notifies once after a fresh success, naming the writing operation", () => {
     for (const name of WRITES) {
       const h = harness();
       const op = h.operations[name] as Write;
@@ -531,7 +535,10 @@ describe("knowledge content: write guard rails", () => {
       expect(h.changed).toEqual([]);
       op.finalize!(request(name), { ok: true, value: {} }, { resources: resolvedFor(name) });
       expect(h.changed).toEqual([P]);
+      expect(h.notifiedBy).toEqual([`knowledge.${name}`]);
     }
+    // Reads have no finalize: they never notify.
+    for (const name of knowledgeContentNames.filter(name => !isKnowledgeContentWrite(name))) expect(harness().operations[name], name).not.toHaveProperty("finalize");
   });
 });
 
@@ -640,19 +647,133 @@ describe("knowledge content: the candidate before the commit point", () => {
   });
 });
 
-describe("knowledge content: no production mount", () => {
-  it("is constructed by no production module yet", () => {
+describe("knowledge content: the released-result check of the operator CLI", () => {
+  /** The projection reproduces its input: the check then accepts exactly what passes the allowlist and equality. */
+  const identity = () => { projection.override = (_, value) => value as Record<string, unknown>; };
+
+  it("accepts the released result of every operation, projected over its slots resolved in the input's project", () => {
+    identity();
+    for (const name of knowledgeContentNames) {
+      projection.calls.length = 0;
+      expect(isReleasedKnowledgeContentResult(name, samples()[name], { echo: { name } }), name).toBe(true);
+      expect(projection.calls, name).toHaveLength(1);
+      const [call] = projection.calls;
+      expect(call!.family, name).toBe(MEMORY_FAMILY.includes(name) ? "memory" : "record");
+      // The same slots the definition names, each resolved in the input's project, nothing else.
+      const op = harness().operations[name] as Read;
+      const refs = op.resources(op.parse(samples()[name]));
+      const resources = call!.resources as ResolvedResources;
+      expect(Object.keys(resources).sort(), name).toEqual(Object.keys(refs).sort());
+      for (const [slot, ref] of Object.entries(refs)) expect(resources[slot], `${name}.${slot}`).toMatchObject({ ref, projectId: P, relation: null });
+      expect(Object.isFrozen(resources)).toBe(true);
+    }
+  });
+
+  it("resolves the slots in the request's project and record, so an answer about another is the projection's to refuse", () => {
+    identity();
+    expect(isReleasedKnowledgeContentResult("supersede_memory", { ...samples().supersede_memory, projectId: "project-b", memoryId: "m9" }, { echo: 1 })).toBe(true);
+    const resources = projection.calls[0]!.resources as ResolvedResources;
+    expect(resources.project).toMatchObject({ ref: { kind: "project", id: "project-b" }, projectId: "project-b" });
+    expect(resources.record).toMatchObject({ ref: knowledgeRecordRef("project-b" as ProjectId, "memory", "m9"), projectId: "project-b" });
+    expect(resources.replacement).toMatchObject({ ref: knowledgeRecordRef("project-b" as ProjectId, "memory", "m2"), projectId: "project-b" });
+    // The record of `relations` and `history` is of the input's own kind.
+    projection.calls.length = 0;
+    expect(isReleasedKnowledgeContentResult("relations", { projectId: P, recordId: "t7", recordKind: "task" }, { echo: 1 })).toBe(true);
+    expect((projection.calls[0]!.resources as ResolvedResources).record!.ref).toEqual(knowledgeRecordRef(P as ProjectId, "task", "t7"));
+    // A projection that refuses the answer for these resources is a refusal here, never a throw.
+    projection.override = () => { throw new OperationError("internal", "invalid_projection"); };
+    expect(isReleasedKnowledgeContentResult("memory", samples().memory, { echo: 1 })).toBe(false);
+  });
+
+  it("refuses an input the operation's parse refuses, before any projection", () => {
+    identity();
+    const refused: Array<[KnowledgeContentName, unknown]> = [
+      ["create_task", { ...samples().create_task, idempotencyKey: "k" }],
+      ["task", { ...samples().task, unknown: 1 }],
+      ["task", { taskId: "t1" }],
+      ["task", { ...samples().task, projectId: " project-a" }],
+      ["relations", { ...samples().relations, recordKind: "attachment" }],
+      ["memories", null],
+      ["memories", [samples().memories]],
+    ];
+    for (const [name, input] of refused) expect(isReleasedKnowledgeContentResult(name, input, { echo: 1 }), JSON.stringify(input)).toBe(false);
+    expect(projection.calls).toEqual([]);
+  });
+
+  it("refuses names outside the 26 without projecting", () => {
+    identity();
+    for (const name of ["create_thread", "attachments", "archive_project", "project", "constructor", "__proto__", "hasOwnProperty", "", 1, null]) {
+      expect(isReleasedKnowledgeContentResult(name as KnowledgeContentName, { projectId: P }, { echo: 1 }), String(name)).toBe(false);
+    }
+    expect(projection.calls).toEqual([]);
+  });
+
+  it("refuses a value the projection changes, a field outside the allowlist and a value outside the release domain", () => {
+    projection.override = (_, value) => ({ echo: (value as { echo: unknown }).echo === "tampered" ? "projected" : (value as { echo: unknown }).echo });
+    expect(isReleasedKnowledgeContentResult("task", samples().task, { echo: "kept" })).toBe(true);
+    expect(isReleasedKnowledgeContentResult("task", samples().task, { echo: "tampered" })).toBe(false);
+    identity();
+    expect(isReleasedKnowledgeContentResult("task", samples().task, { echo: 1, extra: 2 })).toBe(false);
+    for (const value of [{ echo: new Date(0) }, { echo: () => 1 }, null, "text", [{ echo: 1 }]]) {
+      expect(isReleasedKnowledgeContentResult("task", samples().task, value), String(value)).toBe(false);
+    }
+    // Key order does not matter: the comparison is canonical.
+    projection.override = () => ({ echo: { b: 2, a: 1 } });
+    expect(isReleasedKnowledgeContentResult("task", samples().task, { echo: { a: 1, b: 2 } })).toBe(true);
+  });
+
+  it("calls no port: the check needs no definition, store or authority", () => {
+    identity();
+    const h = harness();
+    for (const name of knowledgeContentNames) isReleasedKnowledgeContentResult(name, samples()[name], { echo: 1 });
+    expect(h.calls).toEqual([]);
+  });
+});
+
+/**
+ * Production files (no test or fixture) under `root` whose text names the
+ * definitions' constructor, relative to `root` with `/` separators. Build and
+ * dependency trees are skipped.
+ */
+function constructors(root: string): string[] {
+  const found: string[] = [];
+  const walk = (directory: string) => {
+    for (const entry of readdirSync(directory, { withFileTypes: true })) {
+      const path = join(directory, entry.name);
+      if (entry.isDirectory()) { if (entry.name !== "node_modules") walk(path); continue; }
+      if (!/\.(ts|tsx|mjs|js)$/.test(entry.name) || /\.test\.|fixture/.test(entry.name)) continue;
+      if (readFileSync(path, "utf8").includes("createKnowledgeContentOperations")) found.push(relative(root, path).split(sep).join("/"));
+    }
+  };
+  walk(root);
+  return found.sort();
+}
+
+describe("knowledge content: one production construction", () => {
+  const temporary: string[] = [];
+  afterEach(() => { for (const path of temporary.splice(0)) rmSync(path, { recursive: true, force: true }); });
+
+  it("is constructed by the composition alone, besides its own module and the public index", () => {
     const root = join(import.meta.dirname, "..", "..", "..");
-    const offenders: string[] = [];
-    const walk = (directory: string) => {
-      for (const entry of readdirSync(directory, { withFileTypes: true })) {
-        const path = join(directory, entry.name);
-        if (entry.isDirectory()) { if (entry.name !== "node_modules") walk(path); continue; }
-        if (!/\.(ts|tsx|mjs|js)$/.test(entry.name) || /\.test\.|fixture/.test(entry.name)) continue;
-        if (readFileSync(path, "utf8").includes("createKnowledgeContentOperations")) offenders.push(relative(root, path));
-      }
-    };
-    walk(root);
-    expect(offenders.sort()).toEqual(["server/modules/operations/index.ts", "server/modules/operations/knowledge-content.ts"]);
+    expect(constructors(root)).toEqual([
+      "server/bootstrap/operations-runtime.ts", "server/modules/operations/index.ts", "server/modules/operations/knowledge-content.ts",
+    ]);
+  });
+
+  it("would catch a second production construction and ignore tests and fixtures", () => {
+    const root = mkdtempSync(join(tmpdir(), "knowledge-content-constructors-")); temporary.push(root);
+    const write = (path: string, text: string) => { mkdirSync(dirname(join(root, path)), { recursive: true }); writeFileSync(join(root, path), text); };
+    const call = "createKnowledgeContentOperations(ports);\n";
+    write("server/bootstrap/operations-runtime.ts", call);
+    write("server/modules/operations/knowledge-content-sqlite.test.ts", call);
+    write("server/modules/operations/knowledge-writes-fixture.ts", call);
+    write("server/modules/operations/node_modules/copy.ts", call);
+    expect(constructors(root)).toEqual(["server/bootstrap/operations-runtime.ts"]);
+    for (const extra of ["server/http-server.ts", "server/transports/operations-mcp.ts", "cli/index.ts", "server/bootstrap/offline-operations-runtime.ts"]) {
+      write(extra, call);
+      expect(constructors(root), extra).toContain(extra);
+      rmSync(join(root, extra));
+    }
+    expect(constructors(root)).toEqual(["server/bootstrap/operations-runtime.ts"]);
   });
 });

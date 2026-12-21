@@ -1,12 +1,13 @@
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ControlService } from "@/server/control-service";
 import { ProcessManager } from "@/server/process-manager";
 import { McpRuntime } from "@/server/transports/mcp/mcp-runtime";
 import { McpSessionGovernor, type GovernedMcpSession, type McpSessionClock } from "@/server/modules/mcp-sessions";
-import { KnowledgeService } from "@/server/modules/knowledge";
+import { KnowledgeAttachmentService, KnowledgeService } from "@/server/modules/knowledge";
 import { AuthenticationService } from "@/server/modules/authentication";
 import type { ControllerAuthentication } from "@/server/modules/identity";
 import type { ProofFaultInjection } from "../src/index";
@@ -43,7 +44,9 @@ async function protocol(f: StrictProof, scoped = false, expiresAt?: string, inst
   });
   const worktree = { path: f.root, head: "a".repeat(40), shortHead: "aaaaaaa", branch: "main", detached: false, locked: false, prunable: false, dirty: false };
   const processes = new ProcessManager();
-  const service = new ControlService(f.store, { list: async () => [worktree] } as never, processes, undefined, { resolve: () => ({ preset: "node", executable: "node", args: [], portMethod: "environment", tls: { mode: "off", keyPath: null, certPath: null, caPath: null } }) }, undefined, undefined, undefined, undefined, undefined, new KnowledgeService(f.store, f.identity), undefined, f.identity);
+  const service = new ControlService(f.store, { list: async () => [worktree] } as never, processes, undefined, { resolve: () => ({ preset: "node", executable: "node", args: [], portMethod: "environment", tls: { mode: "off", keyPath: null, certPath: null, caPath: null } }) }, undefined, undefined, undefined, undefined, undefined,
+    // The attachment family is still served on the legacy listener (until D3-2c); its policy read is the authority probe.
+    new KnowledgeService(f.store, f.identity, undefined, undefined, undefined, new KnowledgeAttachmentService(f.store, f.identity, join(f.root, "attachments"))), undefined, f.identity);
   const runtime = new McpRuntime(service, diagnostic, undefined, governor);
   const admitted = governor.admit(`principal:${actor.credentialId}`);
   if (!admitted.admitted) throw new Error("fixture session refused");
@@ -63,18 +66,20 @@ async function protocol(f: StrictProof, scoped = false, expiresAt?: string, inst
 }
 /**
  * One Knowledge project the agent may read and one it may not, written before
- * the provider holds admission. knowledge_projects is a retained legacy read
- * that authenticates the credential again and lists only granted projects, so
- * it replaces get_identity, which left /mcp in D3-1e, as the probe of current
- * authority after a provider wait.
+ * the provider holds admission. knowledge_attachment_policy is a retained
+ * legacy read (until D3-2c) that authenticates the credential again and checks
+ * the explicit attachments:read grant on the named project, so it is the probe
+ * of current authority after a provider wait. knowledge_projects, the probe
+ * before it, left the legacy listener in D3-2b (project.list on /mcp/operations).
  */
 async function knowledgeScope(f: StrictProof, principalId: string) {
   return f.run(() => {
     const granted = seedKnowledgeProject(f.store, "Granted strict project"), hidden = seedKnowledgeProject(f.store, "Hidden strict project");
-    seedAgentKnowledgeGrant(f.store, principalId, granted.id, ["knowledge:read"]);
+    seedAgentKnowledgeGrant(f.store, principalId, granted.id, ["attachments:read"]);
     return { granted, hidden };
   });
 }
+const policy = (projectId: string) => ({ name: "knowledge_attachment_policy", arguments: { projectId } });
 /** The single JSON text part of a tool result. */
 function resultText(result: unknown): string {
   const content = (result as { content?: unknown }).content as Array<{ type?: unknown; text?: unknown }> | undefined;
@@ -132,18 +137,28 @@ describe("strict in-memory MCP protocol admission", () => {
   it.each(["commit", "rollback"] as const)("waits for provider %s and reads current authority after release", async outcome => {
     const faults: ProofFaultInjection = {}, f = await strictProof(faults), mcp = await protocol(f);
     const scope = await knowledgeScope(f, mcp.actor.principalId);
-    const hold = pauseProvisioning(f, faults, outcome);
+    let hold: ReturnType<typeof pauseProvisioning> | undefined;
     try {
+      // D3-2b: the legacy listener lists only the eight remaining operations; the project reads are gone from it.
+      // tools/list is itself an admitted protocol request (the SDK handler wrapper admits every request), so the
+      // catalogue is read before the provider holds admission; only the two probes below queue behind it.
+      const tools = (await mcp.client.listTools()).tools.map(tool => tool.name);
+      expect(tools).toContain("knowledge_attachment_policy");
+      for (const retired of ["knowledge_projects", "knowledge_project", "knowledge_tasks", "knowledge_create_task"]) expect(tools).not.toContain(retired);
+      hold = pauseProvisioning(f, faults, outcome);
       await hold.paused; let settled = false;
-      const pending = mcp.client.callTool({ name: "knowledge_projects", arguments: {} }).finally(() => { settled = true; });
+      const pending = mcp.client.callTool(policy(scope.granted.id)).finally(() => { settled = true; });
+      const hiddenPending = mcp.client.callTool(policy(scope.hidden.id));
       await sleep(20); expect(settled).toBe(false);
       hold.resume(); expect(await hold.pending).toBe(outcome === "commit" ? "committed" : "provider_failed");
       const result = await pending;
       expect(result.isError).not.toBe(true);
-      const page = JSON.parse(resultText(result)) as { items: Array<{ id: string; writable: boolean }> };
-      expect(page.items.map(item => ({ id: item.id, writable: item.writable }))).toEqual([{ id: scope.granted.id, writable: false }]);
-      expect(JSON.stringify(result)).not.toContain(scope.hidden.id);
-    } finally { hold.resume(); await hold.pending; await mcp.close(); await closeStrictProof(f); }
+      expect(JSON.parse(resultText(result))).toMatchObject({ projectId: scope.granted.id, accounting: "logical_attachment_records", physicalDiskUsage: null });
+      const hidden = await hiddenPending;
+      expect(hidden.isError).toBe(true);
+      expect(JSON.parse(resultText(hidden))).toEqual({ code: "knowledge_forbidden", error: "Knowledge access denied." });
+      expect(JSON.stringify(hidden)).not.toContain(scope.hidden.name);
+    } finally { hold?.resume(); await hold?.pending; await mcp.close(); await closeStrictProof(f); }
   });
 
   it("rejects a queued call after credential revocation, without exposing cached authority", async () => {
@@ -153,7 +168,7 @@ describe("strict in-memory MCP protocol admission", () => {
     try {
       await hold.paused;
       const revoke = f.run(() => revokeSeededToken(f.store, mcp.actor.credentialId));
-      const pending = mcp.client.callTool({ name: "knowledge_projects", arguments: {} });
+      const pending = mcp.client.callTool(policy(scope.granted.id));
       hold.resume(); await hold.pending; await revoke;
       const result = await pending;
       expect(result.isError).toBe(true);

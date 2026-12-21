@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/button";
 import { useI18n } from "@/i18n/provider";
 import type { KnowledgeHistoryEntry, KnowledgeMemoryHistorySnapshot, KnowledgePage } from "@/shared/contracts/knowledge";
 import { knowledgeRequest, type KnowledgeCredential } from "./knowledge-client";
+import { credentialKey } from "./knowledge-hints";
 
 type Props = { token: KnowledgeCredential; principalId: string; projectId: string; recordId: string; changeVersion: number };
 type Field = keyof KnowledgeMemoryHistorySnapshot;
@@ -16,7 +17,7 @@ export function MemoryHistory({ token, principalId, projectId, recordId, changeV
   const [page, setPage] = useState<KnowledgePage<KnowledgeHistoryEntry>>({ items: [], nextOffset: null });
   const [offset, setOffset] = useState(0);
   const [retry, setRetry] = useState(0);
-  const requestKey = JSON.stringify([token, principalId, projectId, recordId, offset, changeVersion, retry]);
+  const requestKey = JSON.stringify([credentialKey(token), principalId, projectId, recordId, offset, changeVersion, retry]);
   const [settledKey, setSettledKey] = useState("");
   const loading = open && settledKey !== requestKey;
   const [loaded, setLoaded] = useState(false);

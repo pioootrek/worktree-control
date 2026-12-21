@@ -19,6 +19,7 @@ import type { ControlService } from "@/server/control-service";
 import type { DirectoryBrowser } from "@/server/directory-browser";
 import { EventStream } from "@/server/events";
 import { BrowserClient } from "./browser-authentication-fixture";
+import { projectStatusWrite } from "./legacy-knowledge-probes";
 import { disableSeededAccount, seedAgent, seedHuman, seedHumanKnowledge, seedKnowledgeProject } from "./account-seeds";
 
 afterEach(() => vi.restoreAllMocks());
@@ -193,7 +194,8 @@ describe("protected CLI provider administration against actual SQLite/Better Aut
       expect(rows(f.paths.databasePath, "knowledge_project_grants")).toEqual(grants);
       const relogin = client(f); await relogin.signIn(); const denied = await f.runtime().authenticate(new Headers({ cookie: relogin.cookieHeader() }));
       expect((await app.describeIdentity(denied!)).knowledgeGrants).toEqual([]);
-      await expect(app.execute({ operation: "tasks", input: { projectId: project.id } }, denied!)).rejects.toMatchObject({ code: "knowledge_forbidden" });
+      // The legacy tasks read left the envelope in D3-2b; its surviving status write shows the tombstoned membership.
+      await expect(app.execute(projectStatusWrite(project.id, "after-recovery"), denied!)).rejects.toMatchObject({ code: "knowledge_forbidden" });
     } finally { await f.close(); }
   });
 

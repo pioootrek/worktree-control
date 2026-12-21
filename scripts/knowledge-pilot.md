@@ -4,9 +4,12 @@
 trial with a revision from before the [retirement of owner sessions](../docs/authentication.md#retire-owner-sessions-integration-branch).
 The historical live script uses `identity list-agents` and `identity create-agent`.
 Both commands are gone at schema 57. The live script also checks
-`get_identity`, which left the legacy MCP catalogue in D3-1e. On the
-integration branch, the offline credential
-probe still works in token mode, but creating an agent requires `better-auth`.
+`get_identity`, which left the legacy MCP catalogue in D3-1e. D3-2b moves
+Knowledge content tools to `/mcp/operations` and runs the content CLI as
+the local operator. The historical live script expects the old endpoint
+and an agent credential on the CLI. On the integration branch, the offline
+credential probe still works in token mode, but creating an agent requires
+`better-auth`.
 Keep the pilot isolated and leave the running controller's mode unchanged.
 
 This historical procedure rehearses the knowledge import, a human/two-agent
@@ -26,13 +29,16 @@ dependencies. Keep host-specific paths out of committed files.
 A fresh database defaults to token mode, and the controller refuses to start
 until an installation token exists. The offline step initializes it with the
 public CLI (`auth token generate`) and stores it only in the pilot directory as
-`installation-token` (mode 0600). The token authenticates:
+`installation-token` (mode 0600). On the integration branch, the offline
+script uses this token for the identity probe and logical transfer. The
+Hub import uses the controller lock. In the historical trial, the token
+also authenticated the following clients and commands.
 
 - the browser, entered through the real access form (never in a URL);
 - the online and offline CLI, through `WORKTREE_CONTROL_TOKEN`;
 - identity administration, which creates two scoped agents.
 
-Each agent authenticates to MCP and CLI with its own agent token. The scripts
+In that trial, each agent used its own token for MCP and CLI. The scripts
 pass credentials only through headers, pipes and child environments, remove
 inherited Worktree Control credential and path variables from child processes,
 and never print a token. They run with `umask 077`; the pilot directory is
@@ -56,15 +62,17 @@ checkout must be a clean checkout of the importer's pinned revision. The script:
 1. checks that the offline identity CLI rejects a missing or wrong credential
    and accepts the installation token;
 2. imports committed source bytes into a separate SQLite database under the
-   singleton lock as the installation principal, reopening the database between
+   singleton lock as the local operator, reopening the database between
    batches and checking that staging stays invisible;
 3. compares counts, original payloads, source hashes and attachment bytes with
    the plan; checks every item's title/status/priority, the exact set of
    imported `related_ids`/`followup_ids` relations and attachment hashes;
-4. records the importing principal and authentication method;
-5. repeats the import and requires an identical snapshot;
-6. compares complete knowledge snapshots after logical export/restore and after
-   controller backup/restore.
+4. checks the importing principal, authentication method, creators and
+   absence of project grants for the operator and installation;
+5. repeats the import and requires an identical snapshot without reading
+   the source again;
+6. compares complete Knowledge snapshots after format 2 logical export and
+   restore, then after controller backup and restore.
 
 The logical restore receives an independently copied identity baseline because
 logical knowledge exports intentionally omit credentials. Reopening a
@@ -78,7 +86,10 @@ directory; use a fresh destination for the next attempt.
 ### Import attribution
 
 `knowledge_import_batches` stores the principal and authentication method at
-batch creation. The report expects `installation` and `installation_token`.
+batch creation. On the integration branch the offline report expects
+`operator` and `local_lock`. The installation token still authenticates
+the identity probe and logical transfer. Older reports can record
+`installation` and `installation_token` for the import itself.
 Existing batches created before the field was added read as `legacy_unknown`;
 their methods cannot be inferred. Imported records get `created_by` without
 history rows. Records written after import (GUI, MCP, CLI) carry an

@@ -14,7 +14,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { createControllerBackup, restoreControllerBackup } from "./controller-backup";
 import { acquireDatabaseOwnership, SqliteStateStore, SUPPORTED_SCHEMA_VERSION } from "./infrastructure/sqlite";
 import { IdentityService } from "./modules/identity";
-import { KnowledgeAttachmentService, KnowledgeService } from "./modules/knowledge";
+import { KnowledgeAttachmentService } from "./modules/knowledge";
+import { LegacyKnowledgeContentService } from "./modules/knowledge/legacy-content-fixture";
 import { BACKUP_LIMITS, hashFile } from "./infrastructure/sqlite";
 import { getOwnedRestoreStatus, prepareOwnedRestore, recoverOwnedRestore, restoreRoot } from "./infrastructure/sqlite";
 import { executeControllerRestoreRequest, getControllerRestoreRequestStatus, requestControllerRestore } from "./restore-requests";
@@ -40,7 +41,7 @@ async function fixture() {
     owner = seedLegacyOwner(ownedFixtureDatabase(store));
     const actor = legacyOwnerActor(owner), identity = legacyOwnerAuthority(new IdentityService(store, undefined, undefined, undefined, TRUSTED_INSTALLATION), owner);
     const project = seedLegacyOwnerKnowledge(store, owner.principalId, { name: "New knowledge", permissions: ["knowledge:read", "knowledge:write", "attachments:write"] });
-    const task = new KnowledgeService(store, identity).createTask(project.id, { title: "New task", description: "body", priority: "later" }, { idempotencyKey: "task" }, actor).value;
+    const task = new LegacyKnowledgeContentService(store, identity).createTask(project.id, { title: "New task", description: "body", priority: "later" }, { idempotencyKey: "task" }, actor).value;
     new KnowledgeAttachmentService(store, identity, join(root, "source-attachments")).upload(project.id, "task", task.id, { filename: "proof.txt", mediaType: "text/plain", data: bytes, idempotencyKey: "attachment" }, actor);
     store.addProject({ name: "New runtime", repositoryPath: root, port: 4567, executable: "pnpm", args: ["dev"] });
     await createControllerBackup(store, backup, { applicationVersion: "test", attachmentDirectory: join(root, "source-attachments") });

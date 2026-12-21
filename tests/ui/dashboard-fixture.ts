@@ -4,7 +4,10 @@ import { resolve, sep } from "node:path";
 import type { Page, Request } from "@playwright/test";
 import type { ControllerDashboardResponse, ProjectSnapshot, TestRun } from "../../src/shared/contracts";
 import { installationPermissions, projectPermissions } from "../../src/shared/contracts/operations";
-import { createCoordination, installationIdentity, isCoordinationOperation, type CoordinationCredential, type CoordinationFixture } from "./coordination-fixture";
+import {
+  COORDINATION_HEADER, createCoordination, installationIdentity, isCoordinationOperation,
+  type CoordinationCredential, type CoordinationFixture, type OperationAnswer,
+} from "./coordination-fixture";
 
 const worktreePath = "/fixture/web";
 const now = "2026-01-01T12:00:00.000Z";
@@ -46,7 +49,19 @@ export interface FixtureOperationCall {
   cookie: string | null;
   contentType: string | null;
   accept: string | null;
+  /** The `Idempotency-Key` header, or null when absent. */
+  idempotencyKey: string | null;
+  /** The `Coordination-Session` header, or null for an unbound request. */
+  coordination: string | null;
 }
+
+/**
+ * Answers one `/api/operations/*` request after the fixture's credential rules and its coordination
+ * admission, so it never sees a refused credential or presentation (lifecycle calls never reach it).
+ * `null` leaves the request to the fixture's own registry answer; `"abort"` drops the connection.
+ */
+export type FixtureOperationApi = (request: Request, operation: string) =>
+  Promise<OperationAnswer | "abort" | null> | OperationAnswer | "abort" | null;
 
 const MAX_PROJECT_REGISTRATIONS = 16;
 const operationError = (category: string, status: number, reason: string, retry: string) => ({ status, json: { error: { category, status, reason, retry, effect: null } } });
@@ -119,9 +134,10 @@ function installationCredential(request: Request, openMode: boolean, accepted: r
 
 /**
  * The installation answer of `/api/operations/{session.describe,project.list,project.status}`
- * once `installationCredential` accepted the request.
+ * once `installationCredential` accepted the request. Exported for a test that answers a mode the
+ * mounted fixture does not serve, such as a switch to open mode under an open page.
  */
-function answerOperation(request: Request, operation: string, data: ControllerDashboardResponse, registry: FixtureRegistry, openMode: boolean) {
+export function fixtureRegistryAnswer(request: Request, operation: string, data: ControllerDashboardResponse, registry: FixtureRegistry, openMode: boolean): OperationAnswer {
   const headers = request.headers();
   if (!/^application\/json\b/i.test(headers["content-type"] ?? "")) return invalidRequest();
   let body: unknown;
@@ -214,6 +230,10 @@ export async function mountDashboard(
     registry?: FixtureRegistry;
     /** The controller's coordination store; pass another tab's to share sessions between tabs. */
     coordination?: CoordinationFixture;
+    /** Answers admitted operations before the registry answer, such as the Knowledge family (`knowledge-operations-fixture`). */
+    operationApi?: FixtureOperationApi;
+    /** Runs once the fixture's routes are installed and before the first navigation, e.g. to add a route of its own. */
+    beforeGoto?: () => Promise<void>;
   } = {},
 ) {
   const accessToken = options.accessToken ?? FIXTURE_INSTALLATION_TOKEN;
@@ -311,10 +331,14 @@ export async function mountDashboard(
         operations.push({
           operation, method: request.method(), body, authorization: headers.authorization ?? null, productToken: headers["x-worktree-control-token"] ?? null,
           cookie: headers.cookie ?? null, contentType: headers["content-type"] ?? null, accept: headers.accept ?? null,
+          idempotencyKey: headers["idempotency-key"] ?? null, coordination: headers[COORDINATION_HEADER] ?? null,
         });
-        const answer = coordination.admit(request, operation, credential) ?? answerOperation(request, operation, data, registry, openMode);
+        const refused = coordination.admit(request, operation, credential);
+        const custom = refused ? null : await options.operationApi?.(request, operation) ?? null;
         // The browser may abort a superseded read before the fixture answers.
-        return route.fulfill({ status: answer.status, json: answer.json }).catch(() => undefined);
+        if (custom === "abort") return route.abort("failed").catch(() => undefined);
+        const answer = refused ?? custom ?? fixtureRegistryAnswer(request, operation, data, registry, openMode);
+        return route.fulfill({ status: answer.status, json: answer.json, ...(answer.headers ? { headers: answer.headers } : {}) }).catch(() => undefined);
       }
       if (!openMode && !acceptedTokens.includes(request.headers()["x-worktree-control-token"] ?? "")) {
         return route.fulfill({ status: 401, json: { error: "Missing fixture session" } });
@@ -402,6 +426,7 @@ export async function mountDashboard(
     if (!file.startsWith(webRoot + sep) || !existsSync(file)) return route.fulfill({ status: 404, body: "Missing static asset" });
     return route.fulfill({ path: file });
   });
+  await options.beforeGoto?.();
   await page.goto(options.openWithToken === false ? `${origin}/` : `${origin}/#token=${accessToken}`);
   return { requests, errors, operations, coordination };
 }

@@ -12,6 +12,7 @@ import type { ProofFaultInjection } from "../src/index";
 import { Client, loadProof, HUMAN_EMAIL, HUMAN_PASSWORD } from "./fixture";
 import { cleanupStrictRoots, closeStrictProof, gate, strictProof } from "./strict-fixture";
 import { seedHumanKnowledge, seedKnowledgeProject, seedToken, seedWorker } from "./account-seeds";
+import { afterStatusWrites, projectStatusWrite, retiredContentWrite } from "./legacy-knowledge-probes";
 
 afterEach(cleanupStrictRoots);
 let ip = 100;
@@ -34,10 +35,23 @@ async function fixture(faults: ProofFaultInjection = {}, options = {}, clock?: (
   return { ...f, subject, client, sessionId: evidence.session.sessionId, actor, identity, project, changed, knowledge, app, grant };
 }
 type Fixture = Awaited<ReturnType<typeof fixture>>;
-const write = (f: Fixture, key = "provider-write") => ({ operation: "create_task", input: {
-  projectId: f.project.id, title: "Provider task", description: "One effect", idempotencyKey: key,
-} });
-const read = (f: Fixture) => ({ operation: "tasks", input: { projectId: f.project.id } });
+/**
+ * The one effect of these proofs: a legacy project status write through the application (legacy-knowledge-probes.ts),
+ * archive at odd revisions and restore at even ones. The content operations left this envelope in D3-2b.
+ */
+const write = (f: Fixture, key = "provider-write", expectedRevision = 1) => projectStatusWrite(f.project.id, key, expectedRevision);
+/** A retired content name: invalid after the application's authentication checks, before authorization. */
+const retired = (f: Fixture) => ({ operation: "tasks", input: { projectId: f.project.id } });
+/**
+ * The current-authority read of a provider actor: the legacy envelope keeps no read an ordinary human may use (its
+ * membership carries only knowledge:read and knowledge:write), so the probe is the decision that read made: the
+ * application's admitted provider-actor and authentication recheck, then the identity's knowledge:read on the project.
+ */
+const read = async (f: Fixture, actor: ProviderSessionActor, app: ProviderKnowledgeApplication = f.app, identity: IdentityService = f.identity) => {
+  await app.describeIdentity(actor);
+  return f.run(() => { identity.authorizeKnowledge(actor, f.project.id, "knowledge:read"); return { readable: true }; });
+};
+const projectState = (f: Fixture) => f.run(() => { const project = f.store.getKnowledgeProject(f.project.id)!; return { status: project.status, revision: project.revision }; });
 const denied = (pending: Promise<unknown>, code = "invalid_credential") => expect(pending).rejects.toMatchObject({ code });
 
 /** A deterministic FIFO fence on the sole connection. The mutation uses the guarded provider facade. */
@@ -100,18 +114,24 @@ describe("runtime-issued provider-session Knowledge application", () => {
     try {
       await denied(f.app.execute(write(f), f.actor), "knowledge_forbidden");
       await f.grant();
+      // D3-2b: approval and the content names left the legacy envelope; the mapped human still holds no approval.
       await denied(f.app.execute({ operation: "approve_memory", input: { projectId: f.project.id,
-        memoryId: "unavailable", expectedRevision: 1, idempotencyKey: "approval" } }, f.actor), "knowledge_forbidden");
+        memoryId: "unavailable", expectedRevision: 1, idempotencyKey: "approval" } }, f.actor), "invalid_request");
+      await expect(f.run(() => f.identity.authorizeKnowledge(f.actor, f.project.id, "knowledge:approve"))).rejects.toMatchObject({ code: "knowledge_forbidden" });
+      await denied(f.app.execute(retired(f), f.actor), "invalid_request");
+      await denied(f.app.execute(retiredContentWrite(f.project.id), f.actor), "invalid_request");
       const result = await f.app.execute(write(f), f.actor);
-      expect(result).toMatchObject({ replayed: false, value: { createdBy: f.human.principalId } });
+      expect(result).toMatchObject({ replayed: false, value: { id: f.project.id, status: "archived", revision: 2 } });
       expect(await f.app.execute(write(f), f.actor)).toMatchObject({ replayed: true });
       expect(f.changed).toHaveBeenCalledTimes(1);
+      expect(await projectState(f)).toEqual(afterStatusWrites(1));
+      expect((await f.run(() => f.store.listTasks(f.project.id, 10, 0))).items).toEqual([]);
       const metadata = await f.app.describeIdentity(f.actor);
       expect(metadata).toMatchObject({ principal: { id: f.human.principalId, kind: "human" }, credential: null });
       expect(metadata.knowledgeGrants[0]?.permissions).not.toContain("knowledge:approve");
-      const history = await f.app.execute({ operation: "history", input: { projectId: f.project.id,
-        recordKind: "task", recordId: (result as { value: { id: string } }).value.id } }, f.actor);
-      expect(history).toMatchObject({ items: [expect.objectContaining({ principalId: f.human.principalId, authenticationMethod: "provider_session" })] });
+      // The legacy history read is retired; the stored project history row names the provider actor as author.
+      const history = await f.run(() => f.store.listHistory(f.project.id, "project", f.project.id, 10, 0));
+      expect(history).toMatchObject({ items: [expect.objectContaining({ operation: "archived", principalId: f.human.principalId, authenticationMethod: "provider_session" })] });
       const publicData = JSON.stringify({ metadata, history, actor: f.actor, logs: f.evidence.logs });
       for (const secret of [HUMAN_EMAIL, HUMAN_PASSWORD, f.client.cookieHeader(), f.sessionId, f.subject]) expect(publicData).not.toContain(secret);
       expect(Object.isFrozen(f.actor)).toBe(true);
@@ -124,9 +144,10 @@ describe("runtime-issued provider-session Knowledge application", () => {
     try {
       await f.grant();
       const other = await f.run(() => seedKnowledgeProject(f.store, "Other"));
-      await denied(f.app.execute({ operation: "tasks", input: { projectId: other.id } }, f.actor), "knowledge_forbidden");
+      await denied(f.app.execute(projectStatusWrite(other.id, "other-project"), f.actor), "knowledge_forbidden");
+      await expect(f.run(() => f.identity.authorizeKnowledge(f.actor, other.id, "knowledge:read"))).rejects.toMatchObject({ code: "knowledge_forbidden" });
       await f.run(() => seedHumanKnowledge(f.store, f.actor.principalId, f.project.id, ["knowledge:read", "knowledge:write"], "reader"));
-      expect(await f.app.execute(read(f), f.actor)).toMatchObject({ items: [] });
+      expect(await read(f, f.actor)).toEqual({ readable: true });
       await denied(f.app.execute(write(f), f.actor), "knowledge_forbidden");
       await f.run(() => {
         expect(() => f.identity.authorizeKnowledge(f.actor, f.project.id, "knowledge:approve")).toThrow(expect.objectContaining({ code: "knowledge_forbidden" }));
@@ -193,9 +214,12 @@ describe("runtime-issued provider-session Knowledge application", () => {
         const currentIdentity = new IdentityService(f.store, undefined, undefined, undefined, undefined, f.store, replacement.runtime);
         const app = new ProviderKnowledgeApplication(f.store.admission, currentIdentity, new KnowledgeService(f.store, currentIdentity));
         const current = (await replacement.runtime.authenticate(new Headers({ cookie: f.client.cookieHeader() })))!;
-        expect(await app.execute(read(f), current)).toMatchObject({ items: [] });
+        expect(await read(f, current, app, currentIdentity)).toEqual({ readable: true });
+        await expect(read(f, f.actor, app, currentIdentity)).rejects.toMatchObject({ code: "invalid_credential" });
         await denied(app.execute(write(f), f.actor));
         await denied(f.app.execute(write(f), f.actor));
+        // The current actor still writes through the replacement's application: the only effect of this test.
+        expect(await app.execute(write(f), current)).toMatchObject({ replayed: false, value: { status: "archived", revision: 2 } });
       } finally { await replacement.runtime.dispose(); }
     } finally { await closeStrictProof(f); }
   });
@@ -229,7 +253,10 @@ describe("runtime-issued provider-session Knowledge application", () => {
         hold.release(); await hold.pending; await revoked;
       }
       await rejection;
-      await denied(f.app.execute(write(f, "fresh-after-session-revocation"), f.actor));
+      await denied(f.app.execute(write(f, "fresh-after-session-revocation", 2), f.actor));
+      // A retired name from the revoked actor is still a credential failure, not invalid_request.
+      await denied(f.app.execute(retired(f), f.actor));
+      expect(await projectState(f)).toEqual(afterStatusWrites(1));
       expect(f.changed).toHaveBeenCalledTimes(1);
       await denied(f.app.describeIdentity(f.actor));
     } finally { await closeStrictProof(f); }
@@ -262,8 +289,9 @@ describe("runtime-issued provider-session Knowledge application", () => {
       const rejection = denied(pending, kind === "grant" || kind === "role" ? "knowledge_forbidden" : "invalid_credential");
       expect(f.store.admissionSnapshot()).toMatchObject({ queuedCore: 1 });
       hold.release(); await hold.pending; await rejection;
-      await denied(f.app.execute(write(f, "fresh-after-policy-revocation"), f.actor), kind === "grant" || kind === "role" ? "knowledge_forbidden" : "invalid_credential");
+      await denied(f.app.execute(write(f, "fresh-after-policy-revocation", 2), f.actor), kind === "grant" || kind === "role" ? "knowledge_forbidden" : "invalid_credential");
       expect(f.changed).toHaveBeenCalledTimes(1);
+      expect(await projectState(f)).toEqual(afterStatusWrites(1));
     } finally { await closeStrictProof(f); }
   });
 
@@ -353,9 +381,10 @@ describe("runtime-issued provider-session Knowledge application", () => {
       expect((await f.client.signIn()).status).toBe(200);
       const actor = (await f.runtime.authenticate(new Headers({ cookie: f.client.cookieHeader() })))!;
       await denied(f.run(async () => {
-        await f.app.execute(read(f), actor);
+        f.identity.describeIdentity(actor);
+        f.identity.authorizeKnowledge(actor, f.project.id, "knowledge:read");
         await f.store.admission.idle(() => f.runtime.revokePrincipalSessions(actor.principalId));
-        return f.app.execute(write(f), actor);
+        return f.app.execute(write(f, "fresh-after-idle", 2), actor);
       }));
       expect(f.changed).toHaveBeenCalledTimes(1);
     } finally { release.open(); await lifecycle.closeAndDrain(); await closeStrictProof(f); }

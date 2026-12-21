@@ -4,7 +4,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AuthenticationProtectionQueries } from "@/server/infrastructure/sqlite/authentication-protection-queries";
 import type { ProviderFactorLimits } from "@/server/modules/authentication";
 import type { ProofFaultInjection } from "../src/index";
-import { aroundBrowser, browserFixture, TRANSPORT_LIMITS, write, type BrowserClient, type BrowserFixture } from "./browser-authentication-fixture";
+import { aroundBrowser, browserFixture, projectState, TRANSPORT_LIMITS, write, type BrowserClient, type BrowserFixture } from "./browser-authentication-fixture";
+import { afterStatusWrites } from "./legacy-knowledge-probes";
 import { betweenResultAndRelease, deleted, enableTotp, enrollPasskey, enrollTotp, get, live, options, P, passkeyLogin, post, refused, S, signIn, stage, strength, T, totpLogin, unauthenticated } from "./browser-factor-helpers";
 import { count, ORIGIN, HUMAN_PASSWORD } from "./fixture";
 import { advance, factorOptions, LIMITS, protectionState, select, sql, STEP } from "./integrated-fixture";
@@ -322,7 +323,7 @@ describe("final release against current state", () => {
     expect((await client.call("/api/knowledge", { body: write(f) })).status).toBe(200);
     await f.runtime.revokePrincipalSessions(f.human.principalId);
     expect(await client.call("/api/knowledge", { body: write(f) })).toMatchObject({ status: 401, body: { code: "invalid_credential" } });
-    expect((await f.run(() => f.store.listTasks(f.project.id, 10, 0))).items).toHaveLength(1);
+    expect(await projectState(f)).toEqual(afterStatusWrites(1));
   });
   it("treats a contradicted selection as no authority for retained strong sessions", async () => {
     const f = await create(), client = await f.client().authenticated(), authenticator = await enrollTotp(client);

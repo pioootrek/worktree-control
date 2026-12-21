@@ -14,6 +14,7 @@ import type { PublicOperationError } from "@/shared/contracts/operations";
 import type { McpCoordinationDiagnostics } from "@/shared/contracts/mcp-diagnostics";
 import { BodyReadAbortedError, BoundaryError, parseStrictJson, readBoundedBody, requestCookies, SESSION_COOKIE } from "./authentication-http-boundary";
 import { parseOperationsPath } from "./operations-path";
+import { isKnowledgeContentWrite, KNOWLEDGE_CONTENT_MAX_DEPTH, KNOWLEDGE_CONTENT_MAX_NODES, knowledgeContentNames } from "@/shared/contracts/knowledge-content";
 
 /**
  * A coordination presentation the listener supplies beside the credential
@@ -72,13 +73,38 @@ export type OperationsHttpRuntime = { supported: false; mint: Mint } | {
   runner: Pick<OperationRunner, "readRelease" | "queryRelease" | "mutationRelease">;
 };
 
+/** A strict JSON parse ceiling: container nesting and object fields (`parseStrictJson`). */
+export type OperationsJsonCeiling = { readonly maxDepth: number; readonly maxFields: number };
+/** Raw request ceiling of a retained Knowledge write: `knowledge.create_thread` and each content write. */
+const KNOWLEDGE_WRITE_BODY_BYTES = 256 * 1024;
+/**
+ * The input shape the content parser itself admits (`parseKnowledgeContent`):
+ * at most 4096 nodes, so fewer object fields, in at most 8 container levels.
+ * The request body of these operations on API and unix is their input.
+ */
+const KNOWLEDGE_CONTENT_JSON: OperationsJsonCeiling = Object.freeze({ maxDepth: KNOWLEDGE_CONTENT_MAX_DEPTH, maxFields: KNOWLEDGE_CONTENT_MAX_NODES });
+/**
+ * The one content write whose valid inputs exceed the default field ceiling:
+ * a task state cites up to 60 sources. A memory write fits the default: at
+ * most 20 sources of at most 5 fields (100) and 9 top-level fields, 109 on
+ * API and unix. On MCP the optional `idempotencyKey`, the `arguments` key and
+ * an envelope of 16 fields outside it make 127 of the 128, within the default
+ * depth.
+ */
+const KNOWLEDGE_CONTENT_SHAPED_WRITES = Object.freeze(["update_task_state"] as const);
+
 /**
  * API's existing 64 KiB ceiling; unix's ordinary-command ceiling is stricter.
  * An operation listed in `operationBodyBytes` has that ceiling on API and unix
- * instead, chosen from the validated raw path before the body is read.
+ * instead, chosen from the validated raw path before the body is read; one
+ * listed in `operationJson` is parsed with that ceiling instead of `json`.
+ * Both maps are fixed here: every other operation keeps the defaults.
  */
 export const OPERATIONS_HTTP_LIMITS = Object.freeze({ bodyBytes: 64 * 1024, unixBodyBytes: 16 * 1024,
-  operationBodyBytes: Object.freeze({ "knowledge.create_thread": 256 * 1024 }) as Readonly<Record<string, number>>,
+  operationBodyBytes: Object.freeze(Object.fromEntries<number>(["create_thread", ...knowledgeContentNames.filter(name => isKnowledgeContentWrite(name))]
+    .map((name): [string, number] => [`knowledge.${name}`, KNOWLEDGE_WRITE_BODY_BYTES]))) as Readonly<Record<string, number>>,
+  operationJson: Object.freeze(Object.fromEntries<OperationsJsonCeiling>(KNOWLEDGE_CONTENT_SHAPED_WRITES
+    .map((name): [string, OperationsJsonCeiling] => [`knowledge.${name}`, KNOWLEDGE_CONTENT_JSON]))) as Readonly<Record<string, OperationsJsonCeiling>>,
   responseBytes: 256 * 1024, deadlineMs: 10_000, maxInFlight: 32, json: Object.freeze({ maxDepth: 8, maxFields: 128 }) });
 
 /** The request header that carries an idempotency key; a singleton like the other transport fields. */
@@ -166,6 +192,17 @@ function retryAfterOf(value: unknown): number | undefined {
 export function operationsBodyLimit(limits: Pick<typeof OPERATIONS_HTTP_LIMITS, "bodyBytes" | "unixBodyBytes" | "operationBodyBytes">, listener: string, operation: string): number {
   if (Object.prototype.hasOwnProperty.call(limits.operationBodyBytes, operation)) return limits.operationBodyBytes[operation];
   return listener === "unix" ? Math.min(limits.bodyBytes, limits.unixBodyBytes) : limits.bodyBytes;
+}
+
+/**
+ * The strict JSON ceiling of one validated operation path on an HTTP listener:
+ * a declared shape, never below the default in either dimension, or the default.
+ */
+export function operationsJsonLimit(limits: { readonly json: OperationsJsonCeiling; readonly operationJson: Readonly<Record<string, OperationsJsonCeiling>> },
+  operation: string): OperationsJsonCeiling {
+  if (!Object.prototype.hasOwnProperty.call(limits.operationJson, operation)) return limits.json;
+  const declared = limits.operationJson[operation];
+  return { maxDepth: Math.max(limits.json.maxDepth, declared.maxDepth), maxFields: Math.max(limits.json.maxFields, declared.maxFields) };
 }
 
 /**
@@ -437,7 +474,7 @@ export function createOperationsHttp(options: {
       const body = parseStrictJson(await readBoundedBody(request, {
         limit: operationsBodyLimit(limits, listener, parsed.operation),
         timeoutMs: limits.deadlineMs, signal: abort.signal,
-      }), limits.json);
+      }), operationsJsonLimit(limits, parsed.operation));
       if (!body || typeof body !== "object" || Array.isArray(body)) throw new BoundaryError(400, "invalid_request");
       let session: VerifiedProviderSession | null = null;
       if (nativeHeaders) {

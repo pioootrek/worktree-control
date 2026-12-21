@@ -8,17 +8,19 @@ import type {
   AccountId, DiscoveredWorktree, ProjectId, ProjectListItem, ProjectStatusDetail, ProjectWorktreesResult, RegistrationId, RegistrationStatus,
   RegistrationWorktrees, SessionDescription,
 } from "../../src/features/projects/project-reads-client";
+import { isLegacyKnowledgeOperation } from "../../src/shared/contracts/knowledge";
+import { isKnowledgeContentWrite, knowledgeContentNames, type KnowledgeContentName } from "../../src/shared/contracts/knowledge-content";
+import { projectPermissions as contractProjectPermissions, roleDefinitions, type ProjectPermission } from "../../src/shared/contracts/operations";
 import { accountOperationsFixture, answerAccountOperation, publicError, type AccountOperationsFixture } from "./account-operations-fixture";
 import { createCoordination, isCoordinationOperation, type CoordinationCredential, type CoordinationFixture } from "./coordination-fixture";
 
 /**
  * Static-export fixture for the closed account mode. It stubs the closed
- * `/api/auth/*` routes, the cookie `/api/knowledge` route and
- * `/api/operations/*` in Node and serves the real built export; no listener or
- * controller runs. The session is simulated fixture-side, so the spec asserts
- * what the GUI sends (never a bearer, token or CSRF value) and how it renders
- * each answer. Real cookie semantics are covered by the HTTPS browser test with
- * the controller.
+ * `/api/auth/*` routes and `/api/operations/*` in Node and serves the real
+ * built export; no listener or controller runs. The session is simulated
+ * fixture-side, so the spec asserts what the GUI sends (never a bearer, token
+ * or CSRF value) and how it renders each answer. Real cookie semantics are
+ * covered by the HTTPS browser test with the controller.
  *
  * The project reads (`session.describe`, `project.list`, `project.status`,
  * `project.worktrees`) answer from `fixture.projects` as the controller
@@ -31,6 +33,21 @@ import { createCoordination, isCoordinationOperation, type CoordinationCredentia
  * bearer or product token is refused and recorded in `errors`. No
  * `/api/runtime/*` route is served: the retired read and the deferred
  * mutation, test and configuration routes answer 404 and are recorded.
+ * `session.describe` lists each visible project with its `permissions` (the
+ * maintainer role when omitted) and `fixture.freshLogin`; `project.status`
+ * reports `writable` exactly when the account holds `knowledge:write` there.
+ *
+ * Knowledge (D3-2b) runs on `/api/operations/knowledge.<name>` under the
+ * cookie alone: the 26 content operations and `create_thread`, each recorded
+ * in `knowledgeCalls` as it arrives (a held one included) and answered by the
+ * `knowledge` option after the controller's checks: no bearer or product
+ * token, a plain JSON input without `idempotencyKey`, an `Idempotency-Key`
+ * header on a write and never on a read, and the tab's coordination binding
+ * (`fixture.coordination.admit`). Knowledge projects are the `project.list`
+ * and `project.status` answers above. The account dashboard reaches no legacy
+ * `/api/knowledge` operation: the attachment views stay hidden until D3-2c,
+ * so every request there is refused and recorded in `errors`, a retired
+ * content operation as the route refuses it.
  *
  * `coordination.*` is answered by `fixture.coordination` for the current
  * cookie session. Each session object is its own credential identity, so a
@@ -66,7 +83,10 @@ export interface AccountFixtureOptions {
   projects?: FixtureProject[];
   /** Install Playwright's clock before navigation, so a test can pause it and fire the bounded polls on demand. */
   clock?: boolean;
-  knowledge?: (body: Record<string, unknown>) => { status?: number; json: unknown };
+  /** Answers each admitted Knowledge operation; empty pages when omitted. */
+  knowledge?: (call: KnowledgeCall) => KnowledgeAnswer;
+  /** The session's fresh-login state as `session.describe` reports it; stale when omitted. */
+  freshLogin?: SessionDescription["freshLogin"];
   /** State of `/api/operations/account.*`; a fresh default store when omitted. */
   accountOperations?: AccountOperationsFixture;
   /** The controller's coordination store; pass another tab's to share sessions between tabs. */
@@ -94,7 +114,7 @@ export interface AccountFixture {
   getSessionAnswer: FixtureRawAnswer | null;
   /** While set, `sign-out` answers this raw 200 without ending the session (no sign-out proof). */
   signOutAnswer: FixtureRawAnswer | null;
-  /** API paths (or `/api/knowledge:operation`) recorded and held unanswered. */
+  /** API paths recorded and held unanswered (`/api/operations/knowledge.<name>` included). */
   holds: Set<string>;
   /** Account administration state and every call it received (headers included). */
   accountOperations: AccountOperationsFixture;
@@ -106,10 +126,49 @@ export interface AccountFixture {
   projectCalls: ProjectReadCall[];
   /** Checked first for every project read; null falls through to the store's answer. */
   projectReadOverride: ((call: ProjectReadCall) => { status: number; json: unknown } | null) | null;
+  /** What `session.describe` reports as the fresh-login state; a test changes it as a login ages or is renewed. */
+  freshLogin: SessionDescription["freshLogin"];
+  /** Every request to `/api/operations/knowledge.*`, recorded as it arrives (a held or refused one included). */
+  knowledgeCalls: KnowledgeCall[];
   /** Answer (or, without an answer, abort) every held request for a path, or for all paths. Settles once delivered. */
   releaseHeld(path?: string, answer?: { status: number; json: unknown }): Promise<void>;
   establish(): void;
 }
+
+/** One request to `/api/operations/knowledge.<name>` as the fixture received it. */
+export interface KnowledgeCall {
+  /** The operation name without its `knowledge.` prefix. */
+  operation: string;
+  /** The request body: the operation's raw input. */
+  input: Record<string, unknown>;
+  /** The `Idempotency-Key` header, or null. */
+  idempotencyKey: string | null;
+  authorization: string | null;
+  productToken: string | null;
+  /** The raw `Coordination-Session` header, or null for an unbound call. */
+  coordination: string | null;
+}
+
+/** An answer of the `knowledge` option: 200 when no status is given. */
+export type KnowledgeAnswer = { status?: number; json: unknown };
+
+/** The Knowledge operations of the operations surface (D3-2b). */
+const KNOWLEDGE_OPERATIONS: ReadonlySet<string> = new Set<string>([...knowledgeContentNames, "create_thread"]);
+/** Whether a Knowledge operation of the operations surface is a retained write, which takes an idempotency key. */
+export const isKnowledgeWrite = (name: string) => name === "create_thread" || isKnowledgeContentWrite(name as KnowledgeContentName);
+/** The runner's idempotency key grammar. */
+const IDEMPOTENCY_KEY = /^[A-Za-z0-9._:-]{1,128}$/;
+const isPlainObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
+
+/** The project permissions of the given roles, in the contract's order as `session.describe` lists them. */
+export type FixtureProjectRole = "reader" | "operator" | "maintainer";
+export function rolePermissions(...roles: FixtureProjectRole[]): ProjectPermission[] {
+  const held = new Set<string>(roles.flatMap(role => roleDefinitions[role].permissions));
+  return contractProjectPermissions.filter(permission => held.has(permission));
+}
+
+/** The default fresh-login state: a password sign-in older than the fresh-login window. */
+export const STALE_LOGIN: SessionDescription["freshLogin"] = Object.freeze({ state: "stale", validUntil: null });
 
 /** A raw answer that bypasses the contract DTO: JSON, or a body with its own content type. */
 export type FixtureRawAnswer = { status?: number; json: unknown } | { status?: number; body: string; contentType: string };
@@ -137,6 +196,14 @@ export interface FixtureProject {
   status: "active" | "archived";
   /** Registrations in any order; reads release them sorted by ID, at most 16. */
   registrations: FixtureRegistration[];
+  /** The project permissions the account holds here, as `session.describe` lists them; the maintainer role when omitted. */
+  permissions?: readonly ProjectPermission[];
+}
+
+/** The permissions a project releases to the account, in the contract's order. */
+function permissionsOf(project: FixtureProject): ProjectPermission[] {
+  if (!project.permissions) return rolePermissions("maintainer");
+  return contractProjectPermissions.filter(permission => project.permissions!.includes(permission));
 }
 
 /** One project read as the fixture received it. */
@@ -198,7 +265,8 @@ function detail(registration: FixtureRegistration): RegistrationStatus {
  * operation this store does not serve. Visible projects are sorted by key
  * (`p:<projectId>`); a cursor is the last key of the page before it.
  */
-export function answerProjectRead(projects: FixtureProject[], accountId: string, operation: string, body: Record<string, unknown>): { status: number; json: unknown } | null {
+export function answerProjectRead(projects: FixtureProject[], accountId: string, operation: string, body: Record<string, unknown>,
+  freshLogin: SessionDescription["freshLogin"] = STALE_LOGIN): { status: number; json: unknown } | null {
   const visible = [...projects].sort((left, right) => (left.projectId < right.projectId ? -1 : 1));
   const find = (id: unknown) => (typeof id === "string" && ID.test(id) ? visible.find(project => project.projectId === id) : undefined);
   switch (operation) {
@@ -207,8 +275,8 @@ export function answerProjectRead(projects: FixtureProject[], accountId: string,
       const json: SessionDescription = {
         actor: { kind: "human", accountId: accountId as AccountId }, mode: "better-auth", listener: "api",
         fullAuthority: false, installationPermissions: [],
-        projects: visible.slice(0, 500).map(project => ({ projectId: asProject(project.projectId), permissions: ["project:read"] })),
-        projectsTruncated: visible.length > 500, freshLogin: { state: "stale", validUntil: null },
+        projects: visible.slice(0, 500).map(project => ({ projectId: asProject(project.projectId), permissions: permissionsOf(project) })),
+        projectsTruncated: visible.length > 500, freshLogin: { ...freshLogin },
       };
       return { status: 200, json };
     }
@@ -238,7 +306,8 @@ export function answerProjectRead(projects: FixtureProject[], accountId: string,
       if (!project) return notFound();
       const { registrations, truncated } = released(project);
       const json: ProjectStatusDetail = {
-        projectId: asProject(project.projectId), name: project.name, status: project.status, revision: 1, writable: true, compact: false,
+        projectId: asProject(project.projectId), name: project.name, status: project.status, revision: 1,
+        writable: permissionsOf(project).includes("knowledge:write"), compact: false,
         registrations: registrations.map(detail), registrationsTruncated: truncated,
       };
       return { status: 200, json };
@@ -269,10 +338,9 @@ export function answerProjectRead(projects: FixtureProject[], accountId: string,
   }
 }
 
-function defaultKnowledge(body: Record<string, unknown>): { status?: number; json: unknown } {
-  const project = { id: "shared", name: "Shared knowledge", status: "active", writable: true, revision: 1, createdAt: "2026-01-01", updatedAt: "2026-01-01" };
-  if (body.operation === "projects") return { json: { items: [project], nextOffset: null } };
-  if (body.operation === "project") return { json: project };
+/** Empty pages for every read; a write is refused before any effect. */
+function defaultKnowledge(call: KnowledgeCall): KnowledgeAnswer {
+  if (isKnowledgeWrite(call.operation)) return publicError("invalid_request", 400, "invalid_input", "none", "not_started");
   return { json: { items: [], nextOffset: null, total: 0, counts: { active: 0, now: 0, next: 0, blocked: 0, done: 0, all: 0 } } };
 }
 
@@ -305,6 +373,8 @@ export async function mountAccount(page: Page, options: AccountFixtureOptions = 
     projects: options.projects ?? defaultProjects(),
     projectCalls: [],
     projectReadOverride: null,
+    freshLogin: options.freshLogin ?? STALE_LOGIN,
+    knowledgeCalls: [],
     async releaseHeld(path, answer) {
       const matching = held.filter(entry => path === undefined || entry.path === path);
       for (const entry of matching) held.splice(held.indexOf(entry), 1);
@@ -344,9 +414,12 @@ export async function mountAccount(page: Page, options: AccountFixtureOptions = 
         ? { operation, body: body ?? {}, authorization: headers.authorization ?? null, productToken: headers["x-worktree-control-token"] ?? null }
         : null;
       if (projectCall) fixture.projectCalls.push(projectCall);
-      const holdKey = url.pathname === "/api/knowledge" && fixture.holds.has(`${url.pathname}:${body?.operation}`)
-        ? `${url.pathname}:${body?.operation}` : url.pathname;
-      if (fixture.holds.has(holdKey)) { held.push({ path: holdKey, route }); return; }
+      const knowledgeCall: KnowledgeCall | null = operation !== null && operation.startsWith("knowledge.") ? {
+        operation: operation.slice("knowledge.".length), input: isPlainObject(body) ? body : {}, idempotencyKey: headers["idempotency-key"] ?? null,
+        authorization: headers.authorization ?? null, productToken: headers["x-worktree-control-token"] ?? null, coordination: headers["coordination-session"] ?? null,
+      } : null;
+      if (knowledgeCall) fixture.knowledgeCalls.push(knowledgeCall);
+      if (fixture.holds.has(url.pathname)) { held.push({ path: url.pathname, route }); return; }
       const fail = (status: number, code: string) => route.fulfill({ status, json: { code, error: `Fixture ${code}` } });
       const requireSession = () => {
         if (fixture.session) return false;
@@ -421,9 +494,11 @@ export async function mountAccount(page: Page, options: AccountFixtureOptions = 
           fixture.session = null;
           return route.fulfill({ json: { outcome: "enrolled", authorizing: false } });
         case "/api/knowledge": {
+          // No account view uses the legacy route any more: content moved to the operations surface, attachments wait for D3-2c.
+          fixture.errors.push(`Legacy Knowledge route used for ${String(body?.operation)}`);
           if (requireSession()) return;
-          const answer = (options.knowledge ?? defaultKnowledge)(body ?? {});
-          return route.fulfill({ status: answer.status ?? 200, json: answer.json });
+          // The route serves only the deferred operations; a retired content operation is refused before dispatch.
+          return isLegacyKnowledgeOperation(body?.operation) ? fail(403, "forbidden") : fail(400, "invalid_request");
         }
         default: {
           if (operation !== null && isCoordinationOperation(operation)) {
@@ -433,6 +508,30 @@ export async function mountAccount(page: Page, options: AccountFixtureOptions = 
               return fixture.coordination.answer(route, operation, { refusal: publicError("unauthenticated", 401, "invalid_credential", "reauthenticate", null) });
             }
             return fixture.coordination.answer(route, operation, cookieCredential());
+          }
+          if (knowledgeCall) {
+            const reply = (answer: KnowledgeAnswer) => route.fulfill({ status: answer.status ?? 200, json: answer.json, headers: { "Cache-Control": "no-store" } });
+            const { operation: name } = knowledgeCall;
+            if (!KNOWLEDGE_OPERATIONS.has(name)) {
+              fixture.errors.push(`Unknown Knowledge operation ${name}`);
+              return reply(publicError("not_found", 404, "operation_not_found", "none", null));
+            }
+            const write = isKnowledgeWrite(name);
+            const effect = write ? "not_started" : null;
+            // The cookie alone authenticates Knowledge, exactly as a project read.
+            if (knowledgeCall.authorization !== null || knowledgeCall.productToken !== null) {
+              fixture.errors.push(`Knowledge ${name} carried a credential header`);
+              return reply(publicError("unauthenticated", 401, "invalid_credential", "reauthenticate", effect));
+            }
+            const key = knowledgeCall.idempotencyKey;
+            if (request.method() !== "POST" || !isPlainObject(body) || Object.prototype.hasOwnProperty.call(body, "idempotencyKey")
+              || (write ? key === null || !IDEMPOTENCY_KEY.test(key) : key !== null)) {
+              fixture.errors.push(`Knowledge ${name} request outside the contract`);
+              return reply(publicError("invalid_request", 400, write ? "invalid_idempotency_key" : "invalid_input", "none", effect));
+            }
+            const refused = fixture.coordination.admit(request, operation!, cookieCredential());
+            if (refused) return reply(refused);
+            return reply((options.knowledge ?? defaultKnowledge)(knowledgeCall));
           }
           if (operation !== null) {
             if (projectCall) {
@@ -444,7 +543,8 @@ export async function mountAccount(page: Page, options: AccountFixtureOptions = 
               }
               const refused = fixture.coordination.admit(request, operation, cookieCredential());
               if (refused) return reply(refused);
-              const answer = fixture.projectReadOverride?.(projectCall) ?? answerProjectRead(fixture.projects, fixture.session!.principal.id, operation, projectCall.body);
+              const answer = fixture.projectReadOverride?.(projectCall)
+                ?? answerProjectRead(fixture.projects, fixture.session!.principal.id, operation, projectCall.body, fixture.freshLogin);
               return reply(answer ?? publicError("not_found", 404, "operation_not_found", "none", null));
             }
             if (!fixture.session) {
