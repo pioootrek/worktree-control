@@ -56,7 +56,12 @@ afterEach(async () => {
 // the removed `revoke-token` action did. The identity administration route and
 // command were retired with their last action, create-knowledge-project
 // (D3-3b): `project.create` replaces it on the operations surface.
-async function fixture(clock?: ManualMcpClock, verificationOnly = false, realTests = false) {
+// `eagerClients` connects one MCP client per issued credential. After its
+// `initialized` notification each client opens its standalone SSE stream with
+// a GET that `connect` does not await, and that GET authenticates the bearer
+// and records credential usage at an unspecified later moment. A test that
+// counts bearer checks or usage passes false and connects its clients itself.
+async function fixture(clock?: ManualMcpClock, verificationOnly = false, realTests = false, eagerClients = true) {
   const directory = mkdtempSync(join(tmpdir(), "scoped-runtime-transports-"));
   cleanups.push(() => rmSync(directory, { recursive: true, force: true }));
   const paths = resolveAppPaths(join(directory, "data"), join(directory, "state"));
@@ -134,7 +139,7 @@ async function fixture(clock?: ManualMcpClock, verificationOnly = false, realTes
     await client.connect(new StreamableHTTPClientTransport(endpoint, { requestInit: { headers: { Authorization: `Bearer ${token}` } } }));
     return client;
   };
-  const clients = [await connect(issued[0].token), await connect(issued[1].token)];
+  const clients: Client[] = eagerClients ? [await connect(issued[0].token), await connect(issued[1].token)] : [];
   /** The retired identity administration route (D3-3b): a terminal 404 for every caller, before authentication. */
   const admin = (body: unknown, token: string | null = installationToken) => fetch(`${base}/api/identity/admin`, {
     method: "POST", headers: { "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}) }, body: JSON.stringify(body),
@@ -359,7 +364,10 @@ describe("scoped runtime HTTP/MCP/CLI boundaries", () => {
   });
 
   it("answers the retired identity administration route with a terminal 404 for every action and caller, before authentication, recording no credential usage (D3-3b)", async () => {
-    const f = await fixture();
+    // No eager MCP client: their unawaited SSE GETs would authenticate while the spies below observe.
+    // No MCP session exists until the spies are restored, so every observed call would come from the route.
+    const f = await fixture(undefined, false, false, false);
+    expect(f.clients).toHaveLength(0);
     const target = { principalId: f.agents[0].id, projectId: f.projects[0].id };
     const worker = f.identity.createWorker(f.installation);
     const workerToken = f.identity.issueWorkerToken({ principalId: worker.id, label: "worker" }, f.installation).token;
@@ -403,8 +411,9 @@ describe("scoped runtime HTTP/MCP/CLI boundaries", () => {
     }
     // The route answers before authentication: unlike the removed handler's refusals (the documented D3-1
     // exception of docs/auth-phase-p-delivery-plan.md), no bearer check runs and no lastUsedAt moves.
-    expect(authenticateBearer).not.toHaveBeenCalled();
-    expect(usage).not.toHaveBeenCalled();
+    // Counts only: a failure message must not print the bearer arguments.
+    expect(authenticateBearer.mock.calls.length).toBe(0);
+    expect(usage.mock.calls.length).toBe(0);
     authenticateBearer.mockRestore();
     usage.mockRestore();
     expect(knowledgeProjects()).toEqual(projects);
@@ -413,8 +422,9 @@ describe("scoped runtime HTTP/MCP/CLI boundaries", () => {
     expect(f.store.listPrincipalCredentials(worker.id)).toEqual(workerCredentials);
     expect(f.store.getCredentialForAuthentication(f.issued[1].credential.id)).toMatchObject({ status: "active", revokedAt: null });
     expect(f.store.listRuntimeCredentialScopes(f.issued[0].credential.id)).toEqual(scopes);
-    // The stored scope still authorizes: the refusals changed nothing.
-    expect((await f.status(f.clients[0], target.projectId)).value.result.status).toMatchObject({ id: target.projectId, actions: all });
+    // The stored scope still authorizes: the refusals changed nothing. The first MCP session connects only now.
+    const client = await f.connect(f.issued[0].token);
+    expect((await f.status(client, target.projectId)).value.result.status).toMatchObject({ id: target.projectId, actions: all });
   });
 
   it("refuses every removed identity command, the last action included, before any request or store, and keeps no CLI module for it (D3-3b)", async () => {
