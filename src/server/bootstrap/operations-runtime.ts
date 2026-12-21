@@ -5,7 +5,7 @@ import type { LogWriter } from "../log-writer";
 import { AuthenticationProviderError, type VerifiedProviderSession } from "../modules/authentication";
 import {
   AgentTokenVerifier, CoalescingWorktreeDiscovery, CompositeCredentialVerifier, createAccountOperations, createAccountProviderOperations, createAccountTokenOperations,
-  createCoordinationOperations, createKnowledgeContentOperations, createKnowledgeWrites, createListenerBoundary, createProjectReads, createRoleOperations, InstallationVerifier,
+  createCoordinationOperations, createKnowledgeAttachmentOperations, createKnowledgeContentOperations, createKnowledgeWrites, createListenerBoundary, createProjectReads, createRoleOperations, InstallationVerifier,
   OperationError, OperationRegistry, OperationRunner, ProviderSessionVerifier, sessionDescribe,
   sqliteGrants, SqliteResourceResolver, admissionFailureOf, classify, coordinationFacts, currentAuthorityWithCredential, mintOfflineContext, publicError,
   resolveAcceptance,
@@ -20,7 +20,7 @@ import { CONTROLLER_OPERATION_SESSION_POLICY, ControllerOperationSessionResoluti
 import type { AuthenticationRequestBudget } from "./authentication-request-budget";
 import { CoordinationBudget } from "./coordination-budget";
 import { createCoordinationRevocation, initializeRefusal, OPERATOR_BINDING_LIMIT, operatorBindingOf, presentationKind } from "./coordination-runtime";
-import { knowledgeContentPorts } from "./knowledge-content";
+import { knowledgeAttachmentPorts, knowledgeContentPorts, type KnowledgeAttachmentConfiguration } from "./knowledge-content";
 import type { OperationRetention } from "./operation-retention";
 
 type ServedListener = Exclude<ListenerKind, "offline">;
@@ -94,13 +94,24 @@ export interface OperationsRuntimeOptions {
   retention?: OperationRetention | null;
   /**
    * The controller's scoped Knowledge change publisher, called exactly once
-   * after each fresh Knowledge write (`knowledge.create_thread` and the eleven
-   * content writes of D3-2b), never on a replay or a refusal. Absent (offline
-   * callers): nothing is published. Bootstrap adapts it into each operation's
-   * total port: a throw or a returned promise stays inside the adapter, so a
-   * missed refresh never turns a durable record into an unknown one.
+   * after each fresh Knowledge write (`knowledge.create_thread`, the eleven
+   * content writes of D3-2b and the attachment upload of D3-2c), never on a
+   * replay or a refusal. Absent (offline callers): nothing is published.
+   * Bootstrap adapts it into each operation's total port: a throw or a
+   * returned promise stays inside the adapter, so a missed refresh never
+   * turns a durable record into an unknown one.
    */
   knowledge?: { changed(projectId: string): unknown };
+  /**
+   * The controller's Knowledge attachment storage (D3-2c): the object
+   * directory and the installed policy it already owns, read once here. The
+   * five attachment definitions are registered in every supported mode
+   * either way. Absent (offline callers, no storage configured): each answers
+   * `unavailable`/`attachments_unavailable` when it executes, and no
+   * directory is assumed or created. Throws `TypeError` at composition for a
+   * relative directory or limits outside the supported policy.
+   */
+  attachments?: KnowledgeAttachmentConfiguration;
   /**
    * The provider port of `account.enroll` and `account.recover` (D3-1d):
    * `accountProviderPort()` of the provider administration on this store
@@ -267,6 +278,10 @@ export function buildOperationsRuntime(options: OperationsRuntimeOptions) {
   // each excludes the worker listener. Their ports take the store's writer lazily, inside an admitted phase.
   const knowledgeContent = createKnowledgeContentOperations(knowledgeContentPorts(store, knowledgeChanged));
   for (const operation of Object.values(knowledgeContent)) registry.register(operation);
+  // The Knowledge attachment family (D3-2c): the five definitions over bootstrap's ports and the same publisher, in every
+  // supported mode; each excludes the worker listener. Without configured storage they stay registered and refuse on execute.
+  const knowledgeAttachments = createKnowledgeAttachmentOperations(knowledgeAttachmentPorts(store, knowledgeChanged, options.attachments));
+  for (const operation of Object.values(knowledgeAttachments)) registry.register(operation);
   // Account administration (D3-1a) over the store's own account port. It administers
   // better-auth accounts only; open and token mode answer accounts_not_enabled.
   const accounts = createAccountOperations({ store: store.accountAdministration(), id: randomUUID });

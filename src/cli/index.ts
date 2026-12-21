@@ -71,7 +71,7 @@ import { ProjectLifecycle } from "../server/modules/lifecycle";
 import { AuthenticationService } from "../server/modules/authentication";
 import { authenticationAdminHandler } from "../server/authentication-admin";
 import { CONTROLLER_AUTHENTICATION_POLICY, createControllerAuthentication } from "../server/bootstrap/authentication";
-import { KnowledgeAttachmentService, loadAttachmentLimits, KnowledgeService, KnowledgeError, knowledgeFailure } from "../server/modules/knowledge";
+import { loadAttachmentLimits, KnowledgeService, KnowledgeError, knowledgeFailure } from "../server/modules/knowledge";
 import { createMcpControllerServer } from "../server/mcp-http-server";
 import { GitCommandAdmission, SystemGitWorktreeReader } from "../server/git-worktrees";
 import { createControllerServer } from "../server/http-server";
@@ -413,8 +413,8 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
       exportDiscussions: (projectId, maxBytes) => store.exportUserDiscussions(projectId, maxBytes),
     });
   } catch (error) { userSchedules?.close(); await backups.close(); await providerAdministration.dispose(); await logs.close(); store.close(); controllerLock.release(); throw error; }
-  const attachments = new KnowledgeAttachmentService(store, identity, paths.knowledgeAttachmentDirectory, knowledgeLimits);
-  const knowledge = new KnowledgeService(store, identity, undefined, undefined, events.publishKnowledge, attachments);
+  // The five attachment operations are served by the operations runtime (D3-2c), over the storage passed to it below.
+  const knowledge = new KnowledgeService(store, identity, undefined, undefined, events.publishKnowledge);
   const gitAdmission = new GitCommandAdmission();
   const git = new SystemGitWorktreeReader(gitAdmission);
   let remoteVerification: ReturnType<typeof createRemoteVerificationRuntime>;
@@ -504,6 +504,8 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
     // Enrollment and recovery (D3-1d) on this controller's one provider lifetime; shutdown drains it.
     accountProvider: providerAdministration.accountProviderPort(),
     projectReads: { placement: processes, git }, knowledge: { changed: events.publishKnowledge },
+    // The attachment family (D3-2c) over this controller's object directory and installed policy.
+    attachments: { objectDirectory: paths.knowledgeAttachmentDirectory, limits: knowledgeLimits },
     listeners: { mcp: () => mcp?.server.listening === true, worker: () => remoteVerification?.listenerOpen() === true, api: () => operationListeners.api?.listening === true, unix: () => operationListeners.unix?.listening === true } });
   mcp?.mountOperations(operations);
   const controller = createControllerServer({
