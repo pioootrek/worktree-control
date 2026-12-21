@@ -9,7 +9,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
-import { DirectoryPicker } from "@/features/projects/directory-picker";
+import { DirectoryPicker, type DirectoryPickerAccess } from "@/features/projects/directory-picker";
 import type { ProjectReadCredential } from "@/features/projects/project-reads-client";
 import {
   EMPTY_REGISTRATION, FIELD_ERROR_KEYS, validateAttach, validateCreate,
@@ -25,10 +25,11 @@ import { PROJECT_NAME_MAX_LENGTH, REGISTRATION_NAME_MAX_LENGTH } from "@/shared/
  * session that mounted them; nothing is stored. Validation mirrors the
  * input contract and runs on submit; the controller still decides.
  *
- * The installation dashboard browses the controller's directories with the
- * installation token (`DirectoryPicker`). Every other credential types the
- * absolute path: the directory browser is not part of the operations
- * surface.
+ * The installation dashboard browses the controller's directories
+ * (`DirectoryPicker`): with the installation token in token mode, with no
+ * credential in open mode. Every other credential (a cookie account, an
+ * agent) types the absolute path: the directory browser is not part of the
+ * operations surface.
  */
 
 const PRESETS: readonly LaunchPreset[] = ["auto", "node", "django", "none", "godot-web"];
@@ -47,6 +48,11 @@ function FieldMessage({ id, error }: { id: string; error: FieldErrors[FormField]
   return <p id={id} className="text-sm text-destructive">{t(FIELD_ERROR_KEYS[error])}</p>;
 }
 
+/** The installation dashboard's credential, token or open, which browses; null for every credential that types the path. */
+function browseAccess(credential: ProjectReadCredential): DirectoryPickerAccess | null {
+  return credential.kind === "installation" || credential.kind === "open" ? credential : null;
+}
+
 /** Repository path, optional port and launch preset of one registration. */
 function RegistrationFields({ credential, draft, onChange, errors, ids, disabled }: {
   credential: ProjectReadCredential;
@@ -57,15 +63,15 @@ function RegistrationFields({ credential, draft, onChange, errors, ids, disabled
   disabled: boolean;
 }) {
   const { t } = useI18n();
-  const browse = credential.kind === "installation";
+  const browse = browseAccess(credential);
   const describedPath = [`${ids.repositoryPath}-hint`, errors.repositoryPath ? `${ids.repositoryPath}-error` : null].filter(Boolean).join(" ");
   const describedPort = [`${ids.port}-hint`, errors.port ? `${ids.port}-error` : null].filter(Boolean).join(" ");
   return (
     <fieldset className="grid min-w-0 gap-4" disabled={disabled}>
       <div className="grid min-w-0 gap-2">
         <Label htmlFor={ids.repositoryPath}>{t("add.repositoryPath")}</Label>
-        {credential.kind === "installation"
-          ? <DirectoryPicker token={credential.token} value={draft.repositoryPath} onChange={repositoryPath => onChange({ ...draft, repositoryPath })} />
+        {browse
+          ? <DirectoryPicker access={browse} value={draft.repositoryPath} onChange={repositoryPath => onChange({ ...draft, repositoryPath })} />
           : (
             <Input id={ids.repositoryPath} name="repositoryPath" value={draft.repositoryPath} autoComplete="off" spellCheck={false}
               placeholder="/home/me/code/app" className="font-mono" aria-invalid={errors.repositoryPath ? true : undefined}
@@ -108,7 +114,7 @@ function useFieldIds(): Record<FormField, string> {
 
 /** The ids the installation picker fixes for its own input. */
 function pathId(credential: ProjectReadCredential, ids: Record<FormField, string>): Record<FormField, string> {
-  return credential.kind === "installation" ? { ...ids, repositoryPath: "repositoryPath" } : ids;
+  return browseAccess(credential) ? { ...ids, repositoryPath: "repositoryPath" } : ids;
 }
 
 function HintNotice({ hint, denied, unknown }: { hint: Hint; denied: string; unknown: string }) {
