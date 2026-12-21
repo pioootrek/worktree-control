@@ -107,7 +107,10 @@ export class RecoveryInstallation {
   /** Broker only: the synthetic scoped agent that submits and reads; it holds no installation authority. */
   agentPrincipalId = "";
   private agentToken = "";
+  /** The local registration ID, which the remote mapping (`localProjectId`) and the legacy runtime tools address. */
   projectId = "";
+  /** The parent project `projects create` made with that registration (D3-3b); never the registration ID. */
+  parentProjectId = "";
   private current?: OwnedChild;
   private generation = 0;
   private failures = 0;
@@ -161,21 +164,30 @@ export class RecoveryInstallation {
       const [agentPrincipalId] = seedSyntheticAgents(directories.data, directories.state, 1);
       if (!agentPrincipalId) throw new Error("fixture_agent_seed_failed");
       this.agentPrincipalId = agentPrincipalId;
-      // The retired CLI token issue (D3-1c) is an unknown command even for the installation itself.
+      // The CLI token issue left in D3-1c and the whole identity command with its last action in D3-3b: it is
+      // refused before any path or lock, even for the installation itself.
       const retired = await this.cli(["identity", "issue-agent-token", "--principal-id", this.agentPrincipalId, "--label", "CLI recovery submitter"], true);
-      if (retired.code === 0 || retired.stdout !== "" || !retired.stderr.includes("Available identity commands")) throw new Error("fixture_retired_token_issue_not_refused");
+      if (retired.code === 0 || retired.stdout !== "" || !retired.stderr.includes("The identity command was removed.")) throw new Error("fixture_retired_token_issue_not_refused");
       // Only this fixture's own fresh directories, under the controller lock, as the installation token generated above.
       const [issued] = issueLegacyAgentTokens(directories, this.installationToken, [{ principalId: this.agentPrincipalId, label: "CLI recovery submitter" }], "remote-recovery");
       if (!issued || issued.principalId !== this.agentPrincipalId || !issued.token.startsWith(`wts_${issued.credentialId}_`)) throw new Error("fixture_agent_token_mismatch");
       this.agentToken = issued.token;
     }
-    await this.cli(["project", "add", this.fixture.human, "--name", "Recovery fixture", "--preset", "none", "--port", String(this.httpPort)]);
-    // The `projects list` read (project.list): the fresh registration is the one parentless item. Its registration ID is the local project.
+    // The operator's offline `projects create` (project.create with its first registration) under this controller's
+    // lock; `project add` was removed without an alias (D3-3b). The `none` preset is never probed or started here.
+    const created = JSON.parse((await this.cli(["projects", "create", "--name", "Recovery fixture", "--repository", this.fixture.human,
+      "--preset", "none", "--port", String(this.httpPort)])).stdout) as { project?: { projectId?: unknown; status?: unknown }; registration?: { registrationId?: unknown; projectId?: unknown; name?: unknown; port?: unknown } | null };
+    const made = created.registration;
+    if (!made || typeof made.registrationId !== "string" || typeof created.project?.projectId !== "string" || created.project.status !== "active"
+      || made.projectId !== created.project.projectId || made.registrationId === created.project.projectId
+      || made.name !== "Recovery fixture" || made.port !== this.httpPort) throw new Error("fixture_registration_mismatch");
+    // The `projects list` read (project.list) agrees: one project holding exactly that registration.
     const listed = JSON.parse((await this.cli(["projects", "list"])).stdout) as { items: Array<{ projectId: string | null; registrations: Array<{ registrationId: string; name: string; port: number }> }> };
     const [registration] = listed.items[0]?.registrations ?? [];
-    if (listed.items.length !== 1 || listed.items[0]!.projectId !== null || listed.items[0]!.registrations.length !== 1
-      || registration?.name !== "Recovery fixture" || registration.port !== this.httpPort) throw new Error("fixture_registration_mismatch");
-    this.projectId = registration.registrationId;
+    if (listed.items.length !== 1 || listed.items[0]!.projectId !== created.project.projectId || listed.items[0]!.registrations.length !== 1
+      || registration?.registrationId !== made.registrationId || registration.name !== "Recovery fixture" || registration.port !== this.httpPort) throw new Error("fixture_registration_mismatch");
+    this.projectId = made.registrationId;
+    this.parentProjectId = created.project.projectId;
     const input = { project: { id: "recovery-project", name: "Recovery fixture", sourceRemote: "origin" },
       worker: { id: "recovery-worker", name: "Recovery worker", ...(workerPrincipalId ? { principalId: workerPrincipalId } : {}) }, localProjectId: this.projectId,
       presetIds: ["node:test"], callerPrincipalIds: workerPrincipalId ? [] : [this.agentPrincipalId],
