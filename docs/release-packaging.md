@@ -170,13 +170,20 @@ Both catalogues include [`project_wait`](authentication.md#wait-for-a-project-ch
 Check `evidence.projectWaits` on both baselines. The old
 `wait_for_status_change` on `/mcp` accepts only test runs.
 
-- In `probes`, the first observation returns the compact status page. A
-  second wait on the same session times out with the same cursor and no
-  status page. The report omits the issued cursors.
+- In `probes`, check all nine successful observations. Each returns the
+  first compact status page. A second wait on the same binding times
+  out with the same cursor and no status page. Unbound API and CLI
+  calls can share a cursor in open and token modes. The MCP client has
+  its own session. The report omits the issued cursors.
 - In `recheck`, the agent whose reader role was revoked receives
   `resource_not_found` over both HTTP and MCP even with its earlier cursor.
 - In `offline`, check that `projects wait` reports `controller_unavailable`
   in all three modes and leaves no lock behind.
+
+If a controller exits with a code before readiness, check `startExits`
+in the failure report. Each entry gives the exit code and either
+`address_in_use` when the controller reported `EADDRINUSE` or `other`
+when the cause is unknown. The report omits controller output.
 
 Check `evidence.knowledge` for both baselines. The `catalogue` counts
 include thread creation, 26 other content tools for full authority
