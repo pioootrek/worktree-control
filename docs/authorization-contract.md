@@ -2439,8 +2439,12 @@ Only the batch input needs a higher field count. Its ceiling of 50,016
 allows five fields per entry plus the target, file list and evidence.
 Input depth stays at eight. MCP allows another 4 KiB for the request
 envelope, so the listener reads at most 14,104,096 bytes before applying
-the tool's own limit. The SDK response budget accounts for both the
-structured result and its escaped text copy.
+the tool's own limit. Whitespace and JSON escapes count toward this raw
+limit and the tool's input limit plus 4 KiB. For uploads and batch checks,
+MCP also measures the parsed message serialized as compact JSON. The
+arguments must fit the input limit and the rest of the message, including
+the request ID, must fit 4 KiB. The SDK response budget accounts for both
+the structured result and its escaped text copy.
 
 The API, private socket and MCP listener share two places for large
 requests per controller. The list, batch check, download and upload each
