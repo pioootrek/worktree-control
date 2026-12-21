@@ -2405,6 +2405,15 @@ same project and record. Only a completed upload with matching filename,
 media type, digest and byte count can reduce the incoming total. A missing
 key counts as new work. No check consults `knowledge_idempotency`.
 
+A reserved or started upload gives `request_in_progress`. If a previous
+upload has an unknown outcome, the batch check reports `conflict` /
+`previous_attempt_outcome_unknown` with `retry: "inspect_first"` and
+`effect: null`. The check itself is a read. Repeating the actual upload
+under that key reports `outcome_unknown` with `effect: "unknown"`.
+Inspect the saved attachments before deciding whether to send another
+upload. A batch that includes retry keys needs the running controller's
+retention store. Without it the check gives `idempotency_unavailable`.
+
 The manifest contains no file bytes. A match in a preflight report cannot
 replace a keyed upload's full input comparison. A repeated upload must
 carry the same input, including the same choice of optional fields.
