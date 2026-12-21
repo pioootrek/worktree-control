@@ -160,17 +160,18 @@ schema-43 result does not prove an upgrade from the public `0.1.1` release.
 On the integration branch, `evidence.accounts` records the owner conversion,
 account operations and refusals. Check both the private socket and offline
 CLI. A connected keyed request can replay. Offline use of a key must fail
-before a write. In token and open modes the installation sees 44 tools on
+before a write. In token and open modes the installation sees 49 tools on
 `/mcp/operations`. The eight account and five role tools return
-`accounts_not_enabled`. In account mode the agent sees 30 tools. Calling a
+`accounts_not_enabled`. In account mode the agent sees 35 tools. Calling a
 hidden account or role tool or `knowledge_approve_memory` must give the same
 answer as calling an unknown one.
 
 Check `evidence.knowledge` for both baselines. The `catalogue` counts
-include 26 new content tools for full authority and 25 for agents.
-The `legacy` probes must reject all 29 retired operations on both
-`/api/knowledge` and `/mcp`. The old catalogue keeps eight Knowledge tools
-until the attachment and project changes land.
+include thread creation, 26 other content tools for full authority
+(25 for agents) and five attachment tools for both groups.
+The `legacy` probes must reject all 34 retired operations on both
+`/api/knowledge` and `/mcp`. The old catalogue keeps three Knowledge tools
+for archiving, restoring and linking projects until D3-3.
 
 - `network`, `socket` and `offline` cover all three modes. A keyed task
   created by the installation over HTTP must replay over MCP with one

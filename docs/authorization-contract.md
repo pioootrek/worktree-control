@@ -7,16 +7,17 @@ status: "active"
 
 # Authorization contract
 
-**Unreleased breaking change.** The registry contains 47 operations.
+**Unreleased breaking change.** The registry contains 52 operations.
 The original four reads now run alongside [thread creation](#knowledge-thread-write-d2b-2),
-26 other [Knowledge operations](#knowledge-content-and-approvals-d3-2a),
+26 other [Knowledge content operations](#knowledge-content-and-approvals-d3-2a),
+five [attachment operations](#knowledge-attachments-d3-2c),
 four [account operations](#account-administration-d3-1a), five
 [role operations](#role-administration-d3-1b), two
 [agent token operations](#agent-tokens-d3-1c), two operations for
 [human enrollment and recovery](#human-enrollment-and-recovery-d3-1d)
 and three [coordination operations](#coordination-authority-d1c-1).
 The last three serve the API, the online unix socket and MCP protocol
-messages. The MCP catalogue contains 44 tool descriptors.
+messages. The MCP catalogue contains 49 tool descriptors.
 Only `session.describe` reaches the worker listener. It
 is served through `POST /api/operations/session.describe` on the API listener,
 private unix socket and configured HTTPS worker listener, through the MCP
@@ -864,8 +865,8 @@ terminal `operation_not_found` for every method. The MCP port likewise refuses
 authority. The adapter also uses this read internally for protocol metadata.
 The stateful `/mcp` endpoint still owns claims and queued tests. D3-1e
 moves identity and project reads off that endpoint. D3-2b moves Knowledge
-content, including thread creation, to the operations listener. The old
-Knowledge tools cover only attachment operations and project archive,
+content, including thread creation, to the operations listener. D3-2c moves
+the five attachment tools. The old Knowledge tools cover project archive,
 restore and runtime linking. A request to `/mcp/operations` cannot extend
 a legacy session or renew a claim.
 
@@ -900,12 +901,12 @@ means 80. Host is not used to approve an Origin. Duplicate credentials remain vi
 transport singleton fields, including Accept and MCP protocol version, fail.
 Batches fail before SDK dispatch. GET returns 405 with `Allow: POST, DELETE`.
 
-The adapter declares 44 tool descriptors. Three additional operations
+The adapter declares 49 tool descriptors. Three additional operations
 in the MCP registry serve protocol messages. Initialize calls
 `coordination.open`, a bound ping calls `coordination.renew`, and DELETE
 calls `coordination.close`. They have no tool descriptors.
-Agents in account mode see 30 tools. These cover session description, three
-project reads and 26 Knowledge operations. Calling a hidden account or role
+Agents in account mode see 35 tools. These cover session description, three
+project reads and 31 Knowledge operations. Calling a hidden account or role
 tool or `knowledge_approve_memory` gives the same answer as calling an unknown
 tool. Each operation parses its own arguments and checks the caller's access.
 For `session_describe`, an initial `readRelease` captures the current public
