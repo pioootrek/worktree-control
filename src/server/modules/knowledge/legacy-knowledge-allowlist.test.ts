@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { isLegacyKnowledgeOperation, knowledgeRequestLimit, knowledgeSchemas, legacyKnowledgeSchemas, type KnowledgeOperation } from "@/shared/contracts/knowledge";
+import { isLegacyKnowledgeOperation, knowledgeSchemas, LEGACY_KNOWLEDGE_REQUEST_BYTES, legacyKnowledgeSchemas, type KnowledgeOperation } from "@/shared/contracts/knowledge";
 import { knowledgeContentNames } from "@/shared/contracts/knowledge-content";
 import { IdentityError, type AuthenticatedPrincipal } from "@/server/modules/identity";
 import type { KnowledgeStore } from "./contracts";
@@ -47,8 +47,24 @@ describe("legacy Knowledge allowlist (D3-2c)", () => {
     for (const value of [undefined, null, 1, true, ["archive_project"], { operation: "archive_project" }, Symbol("archive_project")]) expect(isLegacyKnowledgeOperation(value)).toBe(false);
   });
 
-  it("bounds every legacy envelope at 64 KiB, the former attachment names included", () => {
-    for (const name of [...LEGACY, ...ATTACHMENTS, "unknown"]) expect(knowledgeRequestLimit(name), name).toBe(65536);
+  it("bounds every remaining operation's serialized envelope at the one 64 KiB legacy limit", () => {
+    expect(LEGACY_KNOWLEDGE_REQUEST_BYTES).toBe(65536);
+    // Input parsing follows the size check and refuses the padding, so neither envelope reaches authorization or storage.
+    const service = new KnowledgeService(untouchable<KnowledgeStore>("store"), untouchable("identity"),
+      () => { throw new Error("clock touched"); }, () => { throw new Error("id touched"); }, () => { throw new Error("changed touched"); });
+    const refused = (envelope: unknown) => {
+      let failure: unknown;
+      try { service.execute(envelope, actor); } catch (error) { failure = error; }
+      return failure;
+    };
+    for (const operation of LEGACY) {
+      const padded = (pad: number) => ({ operation, input: { ...validInputs[operation], pad: "x".repeat(pad) } });
+      const atLimit = padded(LEGACY_KNOWLEDGE_REQUEST_BYTES - Buffer.byteLength(JSON.stringify(padded(0)), "utf8"));
+      expect(Buffer.byteLength(JSON.stringify(atLimit), "utf8"), operation).toBe(LEGACY_KNOWLEDGE_REQUEST_BYTES);
+      expect(refused(atLimit), operation).toMatchObject({ code: "invalid_request", message: "Invalid knowledge input." });
+      expect(refused({ ...atLimit, input: { ...atLimit.input, pad: `${atLimit.input.pad}x` } }), operation).toMatchObject({ code: "limit_exceeded" });
+    }
+    // The former attachment names are refused by the allowlist before this limit, at any size (next test).
   });
 
   it("keeps no direct content or attachment method beside the three operations", () => {

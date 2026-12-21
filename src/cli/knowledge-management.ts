@@ -1,6 +1,6 @@
 import { readFileSync, statSync } from "node:fs";
 import type { AppPaths } from "../server/paths";
-import { isLegacyKnowledgeOperation, knowledgeRequestLimit, legacyKnowledgeSchemas, type KnowledgeFailure } from "../shared/contracts/knowledge";
+import { isLegacyKnowledgeOperation, LEGACY_KNOWLEDGE_REQUEST_BYTES, legacyKnowledgeSchemas, type KnowledgeFailure } from "../shared/contracts/knowledge";
 import { localDashboardEndpoint, readServiceAccess } from "./service-access";
 import { acquireControllerLock } from "../server/controller-lock";
 import { SqliteStateStore } from "../server/sqlite-store";
@@ -100,7 +100,7 @@ export async function runKnowledgeCommand(args: string[], paths: AppPaths, depen
   let source = "{}";
   if (args[1] === "--input-file") {
     // The legacy route's one envelope limit; the large attachment allowances belong to the operations surface.
-    if (statSync(args[2]!).size > knowledgeRequestLimit(operation)) throw new Error("limit_exceeded: Knowledge input exceeds the maximum operation size.");
+    if (statSync(args[2]!).size > LEGACY_KNOWLEDGE_REQUEST_BYTES) throw new Error("limit_exceeded: Knowledge input exceeds the maximum operation size.");
     source = readFileSync(args[2]!, "utf8");
   } else if (args[1] === "--json") source = args[2]!;
   let input: unknown;
@@ -108,7 +108,7 @@ export async function runKnowledgeCommand(args: string[], paths: AppPaths, depen
   const parsed = legacyKnowledgeSchemas[operation].safeParse(input);
   if (!parsed.success) throw new Error("invalid_request: Invalid knowledge input.");
   const body = JSON.stringify({ operation, input: parsed.data });
-  if (Buffer.byteLength(body) > knowledgeRequestLimit(operation)) throw new Error("limit_exceeded: Knowledge request exceeds its operation limit.");
+  if (Buffer.byteLength(body) > LEGACY_KNOWLEDGE_REQUEST_BYTES) throw new Error("limit_exceeded: Knowledge request exceeds its operation limit.");
   // Without a credential the controller's active mode decides: open mode acts anonymously.
   const token = cliCredential(dependencies.environment ?? process.env, KNOWLEDGE_CREDENTIAL_VARIABLES);
   const access = readServiceAccess(paths.serviceAccessPath);

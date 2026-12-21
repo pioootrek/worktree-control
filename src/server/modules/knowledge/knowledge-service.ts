@@ -1,4 +1,4 @@
-import { isLegacyKnowledgeOperation, legacyKnowledgeSchemas, knowledgeRequestLimit, type LegacyKnowledgeRequest } from "@/shared/contracts/knowledge";
+import { isLegacyKnowledgeOperation, legacyKnowledgeSchemas, LEGACY_KNOWLEDGE_REQUEST_BYTES, type LegacyKnowledgeRequest } from "@/shared/contracts/knowledge";
 import { createHash, randomUUID } from "node:crypto";
 
 import type { AuthenticatedPrincipal, IdentityService, KnowledgeProject } from "@/server/modules/identity";
@@ -52,8 +52,7 @@ export class KnowledgeService {
     const envelope = value as Record<string, unknown>;
     const operation = envelope.operation;
     if (Object.keys(envelope).some(key => key !== "operation" && key !== "input") || !isLegacyKnowledgeOperation(operation)) throw new KnowledgeError("invalid_request", "Invalid knowledge operation.");
-    const requestLimit = knowledgeRequestLimit(operation);
-    if (Buffer.byteLength(JSON.stringify(value), "utf8") > requestLimit) throw new KnowledgeError("limit_exceeded", "Knowledge request exceeds its operation limit.");
+    if (Buffer.byteLength(JSON.stringify(value), "utf8") > LEGACY_KNOWLEDGE_REQUEST_BYTES) throw new KnowledgeError("limit_exceeded", "Knowledge request exceeds its operation limit.");
     const parsed = legacyKnowledgeSchemas[operation].safeParse(envelope.input);
     if (!parsed.success) throw new KnowledgeError("invalid_request", "Invalid knowledge input.");
     const request = { operation, input: parsed.data } as LegacyKnowledgeRequest;

@@ -239,10 +239,8 @@ export interface KnowledgeFailure { code: string; error: string; currentRevision
   details?: { violations: import("./knowledge-attachments").KnowledgeLimitViolation[]; recovery: string } }
 
 /**
- * The serialized envelope limit of the legacy route, 64 KiB for every name
- * (D3-2c). The large attachment allowances belong to their operations on the
- * operations surface; the argument is kept for existing callers.
+ * The serialized envelope limit of the legacy route, UTF-8 bytes: 64 KiB for
+ * every name (D3-2c). The large attachment allowances belong to their
+ * operations on the operations surface.
  */
-export function knowledgeRequestLimit(_operation: string): number {
-  return 65536;
-}
+export const LEGACY_KNOWLEDGE_REQUEST_BYTES = 65_536;
