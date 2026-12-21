@@ -4,6 +4,7 @@ import { KNOWLEDGE_ATTACHMENT_MCP_TOOLS } from "./knowledge-attachment-mcp-tools
 import { KNOWLEDGE_CONTENT_MCP_TOOLS } from "./knowledge-content-mcp-tools";
 import { OPERATIONS_HTTP_LIMITS } from "./operations-http";
 import { isFullAuthorityTool, MCP_IDEMPOTENCY_ARGUMENT, OPERATIONS_MCP_TOOLS, operationsMcpCatalogue, type OperationsMcpToolDescriptor } from "./operations-mcp";
+import { OPERATIONS_MCP_RESOURCE_TEMPLATES, PROJECTS_RESOURCE_URI, projectResourceTarget } from "./operations-mcp-resources";
 import { PROJECT_MUTATION_MCP_TOOLS } from "./project-mcp-tools";
 
 /**
@@ -14,9 +15,11 @@ import { PROJECT_MUTATION_MCP_TOOLS } from "./project-mcp-tools";
  * are listed as built, the same frozen objects: the reserved key on writes
  * only and the one `M†` tool are theirs. D3-3b adds the six project and
  * registration mutations of `project-mcp-tools.ts`, none of them `M†`.
+ * D3-3c adds `project_wait`, the one bounded wait, after `project_status`:
+ * not `M†`, without the reserved key and without a resource view.
  *
- * The expected operation IDs, writes and tool names below are written out by
- * hand from dispositions sections 3.2, 3.8, 3.11 and 5.7 (rows 7.1 to 7.12,
+ * The expected operation IDs, writes, tool names and the wait's input schema
+ * below are written out by hand from dispositions sections 3.2, 3.8, 3.11 and 5.7 (rows 7.1 to 7.12,
  * 7.15 to 7.29 and 7.33 to 7.37). They are not derived from the contract, the descriptors,
  * the catalogue or any other module, so this file imports no operations
  * module or its test support and each comparison sets two independent
@@ -190,6 +193,31 @@ const ALL_FULL_AUTHORITY_ONLY: readonly string[] = [
 ];
 /** The contract's project and registration ID grammar, written out. */
 const ID_PATTERN = "^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$";
+/**
+ * The exact advertised input of `project_wait` (authorization contract, Waits): a strict object of `projectId` in the ID
+ * grammar, an opaque `cursor` of 1 to 128 UTF-16 code units of well-formed text without C0, DEL or C1 controls, and an
+ * optional integer `timeoutMs` from 1 to 20000 with no advertised default. No reserved key, no `$schema`, no `$defs`.
+ */
+const PROJECT_WAIT_INPUT_SCHEMA = {
+  type: "object",
+  properties: {
+    projectId: { type: "string", pattern: ID_PATTERN },
+    cursor: { type: "string", minLength: 1, maxLength: 128, pattern: String.raw`^(?:[^\u0000-\u001f\u007f-\u009f\uD800-\uDFFF]|[\uD800-\uDBFF][\uDC00-\uDFFF])+$` },
+    timeoutMs: { type: "integer", minimum: 1, maximum: 20000 },
+  },
+  required: ["projectId", "cursor"],
+  additionalProperties: false,
+} as const;
+/** The project family's tools in the catalogue's order: `project_wait` sorts after `project_status`, before `project_worktrees`. */
+const PROJECT_TOOL_NAMES: readonly string[] = [
+  "project_archive",
+  "project_create",
+  "project_list",
+  "project_restore",
+  "project_status",
+  "project_wait",
+  "project_worktrees",
+];
 
 const KNOWLEDGE_BUILT_TOOLS: readonly OperationsMcpToolDescriptor[] = [...KNOWLEDGE_CONTENT_MCP_TOOLS, ...KNOWLEDGE_ATTACHMENT_MCP_TOOLS];
 const byCodeUnits = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0;
@@ -240,10 +268,10 @@ describe("operations MCP catalogue with the Knowledge content and attachment too
     expect(unfrozen).toEqual([]);
   });
 
-  it("lists 55 tools for full authority and 41 otherwise: 49 and 35 before D3-3b, plus the six project mutations", () => {
-    expect(OPERATIONS_MCP_TOOLS).toHaveLength(49 + 6);
-    expect(operationsMcpCatalogue(true)).toHaveLength(49 + 6);
-    expect(operationsMcpCatalogue(false)).toHaveLength(35 + 6);
+  it("lists 56 tools for full authority and 42 otherwise: 49 and 35 before D3-3b, plus the six project mutations and project_wait", () => {
+    expect(OPERATIONS_MCP_TOOLS).toHaveLength(49 + 6 + 1);
+    expect(operationsMcpCatalogue(true)).toHaveLength(49 + 6 + 1);
+    expect(operationsMcpCatalogue(false)).toHaveLength(35 + 6 + 1);
     // Every other caller sees exactly the catalogue without the 14 handwritten M† operations, in the same order.
     expect(ALL_FULL_AUTHORITY_ONLY).toHaveLength(14);
     expect(OPERATIONS_MCP_TOOLS.filter(isFullAuthorityTool).map(tool => tool.operation)).toEqual([...ALL_FULL_AUTHORITY_ONLY]);
@@ -320,10 +348,13 @@ describe("operations MCP catalogue with the project and registration mutations (
     expect(mutations.map(tool => tool.operation)).toEqual([...PROJECT_MUTATION_IDS]);
     expect(OPERATIONS_MCP_TOOLS.filter(tool => tool.operation.startsWith("registration.")).map(tool => tool.name))
       .toEqual(PROJECT_MUTATION_TOOL_NAMES.filter(name => name.startsWith("registration_")));
-    // The project family on MCP: the three reads beside the three project mutations; no wait and no legacy link.
+    // The project family on MCP: the three reads and the one wait (D3-3c) beside the three project mutations; no legacy link,
+    // legacy archive or restore, and no wait but project_wait (no wait_for_status_change).
     expect(OPERATIONS_MCP_TOOLS.filter(tool => tool.operation.startsWith("project.")).map(tool => tool.operation))
-      .toEqual(["project.archive", "project.create", "project.list", "project.restore", "project.status", "project.worktrees"]);
-    expect(OPERATIONS_MCP_TOOLS.filter(tool => /link_runtime|archive_project|restore_project|wait/.test(tool.name))).toEqual([]);
+      .toEqual(["project.archive", "project.create", "project.list", "project.restore", "project.status", "project.wait", "project.worktrees"]);
+    expect(OPERATIONS_MCP_TOOLS.filter(tool => /link_runtime|archive_project|restore_project/.test(tool.name))).toEqual([]);
+    expect(OPERATIONS_MCP_TOOLS.filter(tool => /wait/.test(tool.name) || /wait/.test(tool.operation)).map(tool => [tool.name, tool.operation]))
+      .toEqual([["project_wait", "project.wait"]]);
     for (const tool of PROJECT_MUTATION_MCP_TOOLS) expect(toolOf(tool.operation), tool.name).toBe(tool);
     const unfrozen: string[] = [];
     const visit = (value: unknown, path: string) => {
@@ -387,5 +418,60 @@ describe("operations MCP catalogue with the project and registration mutations (
     // A read, not a write: no reserved key.
     expect(Object.prototype.hasOwnProperty.call(schema.properties, MCP_IDEMPOTENCY_ARGUMENT)).toBe(false);
     expect(toolOf("project.status").description).toMatch(/afterRegistrationId/);
+  });
+});
+
+describe("operations MCP catalogue with project_wait (D3-3c)", () => {
+  it("lists project_wait once, right after project_status, for every caller: not M†, the same descriptor for full authority and an agent", () => {
+    expect(PROJECT_TOOL_NAMES).toHaveLength(7);
+    expect(PROJECT_TOOL_NAMES.filter(name => !PROJECT_MUTATION_TOOL_NAMES.includes(name))).toEqual(["project_list", "project_status", "project_wait", "project_worktrees"]);
+    for (const fullAuthority of [true, false]) {
+      const names = operationsMcpCatalogue(fullAuthority).map(tool => tool.name);
+      expect(names.filter(name => name.startsWith("project_")), String(fullAuthority)).toEqual([...PROJECT_TOOL_NAMES]);
+      expect(names.filter(name => name === "project_wait"), String(fullAuthority)).toHaveLength(1);
+      expect(names.indexOf("project_wait"), String(fullAuthority)).toBe(names.indexOf("project_status") + 1);
+      expect(names.indexOf("project_worktrees"), String(fullAuthority)).toBe(names.indexOf("project_wait") + 1);
+    }
+    const wait = toolOf("project.wait");
+    expect(wait.name).toBe("project_wait");
+    expect(isFullAuthorityTool(wait)).toBe(false);
+    expect(operationsMcpCatalogue(false).find(tool => tool.operation === "project.wait")).toBe(wait);
+    expect(OPERATIONS_MCP_TOOLS.filter(tool => tool.name === "project_wait")).toEqual([wait]);
+  });
+
+  it("advertises exactly the contract's strict input, without the reserved key, deeply frozen", () => {
+    const wait = toolOf("project.wait");
+    const schema = wait.inputSchema as OperationsMcpToolDescriptor["inputSchema"] & Record<string, unknown>;
+    expect(schema).toEqual(PROJECT_WAIT_INPUT_SCHEMA);
+    expect(schema.$schema).toBeUndefined();
+    expect(schema.$defs).toBeUndefined();
+    expect(schema.additionalProperties).toBe(false);
+    // A wait changes nothing: no idempotencyKey, neither advertised nor required, unlike the thread write.
+    expect(toolOf("knowledge.create_thread").inputSchema.properties[MCP_IDEMPOTENCY_ARGUMENT]).toBeDefined();
+    expect(Object.prototype.hasOwnProperty.call(schema.properties, MCP_IDEMPOTENCY_ARGUMENT)).toBe(false);
+    expect(schema.required ?? []).not.toContain(MCP_IDEMPOTENCY_ARGUMENT);
+    // No advertised default: the operation's parse applies the 10 second default.
+    expect(JSON.stringify(schema)).not.toContain("default");
+    const unfrozen: string[] = [];
+    const visit = (value: unknown, path: string) => {
+      if (typeof value !== "object" || value === null) return;
+      if (!Object.isFrozen(value)) unfrozen.push(path);
+      for (const [key, each] of Object.entries(value)) visit(each, `${path}.${key}`);
+    };
+    visit(wait, wait.name);
+    expect(unfrozen).toEqual([]);
+    expect(wait.description).toMatch(/project_status/);
+    expect(wait.description).toMatch(/project:read/);
+    expect(wait.description).toMatch(/No idempotencyKey/);
+  });
+
+  it("has no resource view: the templates stay the status and worktrees views, and a wait URI names no target", () => {
+    expect(OPERATIONS_MCP_RESOURCE_TEMPLATES.map(template => [template.name, template.uriTemplate])).toEqual([
+      ["project-status", `${PROJECTS_RESOURCE_URI}/{projectId}/status`],
+      ["project-worktrees", `${PROJECTS_RESOURCE_URI}/{projectId}/worktrees`],
+    ]);
+    expect(JSON.stringify(OPERATIONS_MCP_RESOURCE_TEMPLATES)).not.toMatch(/wait/);
+    expect(projectResourceTarget(`${PROJECTS_RESOURCE_URI}/project-a/wait`)).toBeNull();
+    expect(projectResourceTarget(`${PROJECTS_RESOURCE_URI}/project-a/status`)).toEqual({ operation: "project.status", input: { projectId: "project-a" } });
   });
 });

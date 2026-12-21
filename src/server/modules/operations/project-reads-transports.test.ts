@@ -153,7 +153,12 @@ describe("project reads over every transport (D2a)", () => {
       expect(await f.post("worker", id, {}), id).toEqual({ status: 404, body: refusal("not_found", 404, "operation_not_found") });
     }
     expect((await f.post("api", "coordination.open", {})).status).not.toBe(404);
-    expect((await c.listTools()).tools.map(tool => tool.name).filter(name => name.startsWith("coordination"))).toEqual([]);
+    const listedTools = (await c.listTools()).tools.map(tool => tool.name);
+    expect(listedTools.filter(name => name.startsWith("coordination"))).toEqual([]);
+    // D3-3c: the project family as the SDK lists it, with the one wait right after project_status and no legacy wait.
+    expect(listedTools.filter(name => name.startsWith("project_"))).toEqual(["project_archive", "project_create", "project_list", "project_restore",
+      "project_status", "project_wait", "project_worktrees"]);
+    expect(listedTools.filter(name => /wait/.test(name))).toEqual(["project_wait"]);
     // Full authority sees the parentless registration as its own item.
     const listed = (await f.post("api", "project.list", {})).body as { items: { projectId: string | null; registrations: { registrationId: string }[] }[] };
     expect(listed.items.map(item => [item.projectId, item.registrations.map(r => r.registrationId)])).toEqual([["project-a", [f.ids.a]], ["project-b", [f.ids.b]], [null, [f.ids.loose]]]);
