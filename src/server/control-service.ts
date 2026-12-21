@@ -66,8 +66,31 @@ export interface AgentClaimResult {
   operationErrorCode: string | null;
 }
 
+/** A service's synchronous answer whether it still has work for a registration (the test queue, Godot Web). */
+interface RegistrationSettlement {
+  registrationSettled(projectId: string): boolean;
+}
+
+/** An absent service has no work; a present one counts as settled only on a literal `true`. */
+function settledBy(service: RegistrationSettlement | null | undefined, id: string): boolean {
+  if (service == null) return true;
+  try {
+    const port: unknown = Reflect.get(service, "registrationSettled");
+    return typeof port === "function" && Reflect.apply(port, service, [id]) === true;
+  } catch {
+    return false;
+  }
+}
+
+/** Fixed step names of a detached registration's cleanup; the only detail its log carries. */
+type RegistrationCleanupStep = "dashboard_cache" | "godot_web" | "test_logs";
+
 export class ControlService {
   private readonly lifecycle: ProjectLifecycle;
+  /** Post-commit cleanups of detached registrations; each settles without rejecting and removes itself. */
+  private readonly registrationCleanups = new Set<Promise<void>>();
+  /** Set once shutdown has drained the cleanups; later detaches are logged and skipped. */
+  private registrationCleanupClosed = false;
   private readonly runtime: RuntimeService;
   private readonly environments: EnvironmentService;
   private readonly verification: VerificationService;
@@ -460,6 +483,115 @@ export class ControlService {
     });
   }
 
+  /**
+   * The registration writer's exclusive hold for a move or detach (D3-3b):
+   * the shared lifecycle lock taken without waiting and without admission,
+   * or null when the controller is closing, the lock is taken, or the
+   * runtime, a start, a scan or maintenance is not settled. The release is
+   * idempotent and never frees a later hold on the same ID.
+   */
+  tryAcquireRegistration(id: string): { release(): void } | null {
+    return this.lifecycle.tryAcquireRegistration(id);
+  }
+
+  /**
+   * Synchronous, in the writer's admitted phase: whether neither the test
+   * queue nor Godot Web still has work for the registration. An absent
+   * service has none. A present service that lacks the answer, throws or
+   * answers anything but `true` counts as unsettled.
+   */
+  registrationSettled(id: string): boolean {
+    if (typeof id !== "string" || id.length === 0) return false;
+    return settledBy(this.tests, id) && settledBy(this.godotWeb, id);
+  }
+
+  /**
+   * After a committed detach: schedules the registration's controller-side
+   * cleanup and returns at once. The cleanup evicts the repository's dashboard
+   * cache entry, forgets the generations Godot Web owns for the ID, prunes
+   * test logs left without a run and logs only the ID and the names of failed
+   * or skipped steps.
+   *
+   * It starts detached from the caller's admission (`outside`, so the
+   * lifecycle's own `idle` never suspends the writer's phase) on the ID's
+   * lifecycle chain. Called while the writer holds the registration, it waits
+   * behind that hold without blocking it, and no start, export or other
+   * serialized work for the ID interleaves with it. The cleanup itself holds
+   * no admission. When the lifecycle refuses it before it runs (a closing
+   * controller or refused admission), it runs without the chain and keeps
+   * Godot Web generations if a registration with the ID is present again or
+   * its presence cannot be read. Shutdown drains it before closing the
+   * services it uses. Nothing reaches the caller.
+   */
+  registrationDetached(id: string, repositoryPath: string): void {
+    if (typeof id !== "string" || id.length === 0) return;
+    const path = typeof repositoryPath === "string" && repositoryPath.length > 0 ? repositoryPath : null;
+    if (this.registrationCleanupClosed) {
+      this.logRegistration("registration.cleanup_skipped", { registrationId: id });
+      return;
+    }
+    let started = false;
+    const onChain = (): Promise<void> => {
+      started = true;
+      return this.admission.idle(() => this.cleanUpDetachedRegistration(id, path, true), { reserved: true });
+    };
+    let queued: Promise<void>;
+    try {
+      // Queued without awaiting: the holder calling `serialized` for its own ID cannot deadlock here.
+      queued = this.admission.outside(() => this.lifecycle.serialized(id, onChain));
+    } catch (error) {
+      queued = Promise.reject(error);
+    }
+    const tracked: Promise<void> = queued
+      .then(() => undefined, () => started ? undefined : this.admission.outside(() => this.cleanUpDetachedRegistration(id, path, false)))
+      .catch(() => undefined)
+      .finally(() => { this.registrationCleanups.delete(tracked); });
+    this.registrationCleanups.add(tracked);
+  }
+
+  /** Every step is attempted once; a failure is recorded by step name only and never rejects. */
+  private async cleanUpDetachedRegistration(id: string, repositoryPath: string | null, onChain: boolean): Promise<void> {
+    const failedSteps: RegistrationCleanupStep[] = [];
+    const skippedSteps: RegistrationCleanupStep[] = [];
+    const attempt = async (step: RegistrationCleanupStep, effect: () => unknown): Promise<void> => {
+      try { await effect(); } catch { failedSteps.push(step); }
+    };
+    if (repositoryPath !== null) await attempt("dashboard_cache", () => this.dashboardQueries.remove(repositoryPath));
+    const godotWeb = this.godotWeb;
+    if (godotWeb) {
+      // Off the chain, a registration recreated under this ID may own the generations by now.
+      if (!onChain && await this.registrationMayExist(id)) skippedSteps.push("godot_web");
+      else await attempt("godot_web", () => godotWeb.forget(id));
+    }
+    const tests = this.tests;
+    if (tests) await attempt("test_logs", () => tests.pruneLogs());
+    this.logRegistration("registration.detached", {
+      registrationId: id,
+      cleanup: failedSteps.length || skippedSteps.length ? "incomplete" : "completed",
+      ...(failedSteps.length ? { failedSteps } : {}),
+      ...(skippedSteps.length ? { skippedSteps } : {}),
+    });
+  }
+
+  /** True unless a fresh admitted read confirms no registration has the ID. */
+  private async registrationMayExist(id: string): Promise<boolean> {
+    try {
+      return await this.admission.detached(() => this.store.getProject(id) != null, { reserved: true });
+    } catch {
+      return true;
+    }
+  }
+
+  private logRegistration(event: string, details: Record<string, unknown>): void {
+    try { this.logs.controller(event, details); } catch { /* A lost log line never fails a committed detach. */ }
+  }
+
+  /** Waits for every scheduled detach cleanup, including ones scheduled meanwhile, then refuses new ones. */
+  private async drainRegistrationCleanups(): Promise<void> {
+    while (this.registrationCleanups.size > 0) await Promise.all(this.registrationCleanups);
+    this.registrationCleanupClosed = true;
+  }
+
   async operate(
     projectId: string,
     operation: "start" | "stop" | "restart" | "switch",
@@ -768,6 +900,8 @@ export class ControlService {
   async shutdown(): Promise<void> {
     this.closeAdmission();
     const failures: unknown[] = [];
+    // Detach cleanups use Godot Web, the test queue and the dashboard cache: settle them before any of those closes.
+    await this.drainRegistrationCleanups();
     // Ending preview sessions first suppresses late publication; the queue then cancels their exports.
     const previews = this.godotWeb?.close();
     const cleanup = await Promise.allSettled([this.lifecycle.closeAndDrain(), this.tests?.shutdown(), this.processes.stopAll(), previews]);
