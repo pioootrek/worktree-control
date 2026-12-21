@@ -733,7 +733,7 @@ body read also returns retryable `unavailable` / `request_cancelled` (503,
 `Retry-After: 1`); examined input refusals keep their reasons. A session resolution
 that the provider itself rejects (a failed plugin, an unavailable or disposed
 provider) is retryable `unavailable` / `provider_session_unavailable`, never
-`internal`. Storage faults retain `unavailable` / `database_unavailable`. The total ten-second deadline
+`internal`. Storage faults retain `unavailable` / `database_unavailable`. The default ten-second deadline
 aborts provider resolution and admission and answers retryable
 `unavailable` / `request_timed_out` when that timer causes a caught refusal.
 A runner clock deadline refusal is `release_timed_out`.
@@ -807,7 +807,8 @@ The shared server retains its 32-connection limit, 15000 ms request timeout and
 10000 ms header timeout. There was no accepted-request counter on the protocol
 handler. Operations use the adapter's single 32-request owner, retaining capacity
 through response completion and all started work. Its body ceiling is 65536
-bytes, response ceiling 262144 bytes and total deadline 10000 ms. The legacy
+bytes, response ceiling 262144 bytes and default deadline 10000 ms. Only a
+[project wait](#waits) adds its requested wait time. The legacy
 protocol retains its 2 MiB ceiling. Controller maintenance and shutdown refusal,
 strict JSON, cancellation, no-store, retry headers and admitted fresh Node writes
 are the same as on API. Provider configuration refusal applies only to provider
@@ -946,7 +947,7 @@ witness commit an oversized result receives the same pre-dispatch HTTP 413
 `3 * responseBytes + 65,664`: at most 1x for the structured DTO, 2x for its
 escaped text copy, plus 64 KiB for the echoed request ID and 128 bytes for fixed
 JSON-RPC/tool-result framing. Both copies are retained. Other limits remain
-64 KiB request, 32 concurrent requests and a total ten-second deadline, with
+64 KiB request, 32 concurrent requests and a default ten-second deadline, with
 strict JSON depth 8 and 128 fields by default. Requests above 64 KiB require
 a strictly classified Knowledge content write, attachment upload,
 attachment batch check, `project.create` or `registration.attach`.
@@ -3317,6 +3318,13 @@ targets with run waits, with up to four waiters per session. A further
 limit of 16 simultaneous `project.wait` calls leaves capacity for other
 requests on a listener with 32 slots.
 
+On API, unix and MCP, only a valid `project.wait` request adds its wait
+duration to the usual ten-second request budget. The maximum total is
+30 seconds. Time spent receiving the body and obtaining admission counts
+toward that total. The body read still has its original deadline. A
+normal wait timeout is a successful observation. Exhausting the request
+budget is a transport or release failure.
+
 ### Expected transitions
 
 Delta 2, review F2. A mutation may list in `transitions` the slots whose
@@ -3837,7 +3845,8 @@ the CLI owns lock-first socket/offline selection and offline drain before releas
   Body ceilings are 65536 bytes on API and 16384 on unix (262144 on both for
   Knowledge content writes). The default response ceiling is 262144 bytes.
   [Knowledge attachments](#knowledge-attachments-d3-2c) have per-operation
-  limits. The total deadline is 10000 ms, including body and admission.
+  limits. The default deadline is 10000 ms, including body and admission.
+  See [waits](#waits) for the time added to an accepted project wait.
   The error envelope is `{ error: { category, status, reason, retry, effect } }`,
   with HTTP status taken from the public error and `Retry-After: 1` when its
   retry disposition is `retry`. Method refusals use 400 /
