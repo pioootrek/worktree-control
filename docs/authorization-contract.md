@@ -2155,8 +2155,10 @@ assign the new parent. The audit records the change and the upgrade journal
 keeps its original entries.
 
 **Remote verification.** The controller and offline CLI also check current
-worker receipts before a move or detach. A terminal local run can still
-have unconfirmed remote cleanup. That blocks a change to its registration.
+worker receipts before a move or detach. Even after local cleanup, the
+worker may still need the local run to record its final report. Until the
+receipt itself confirms cleanup or recovery, the registration stays in
+place. This preserves the local result that detachment would delete.
 If the run no longer identifies a registration, the uncertainty blocks
 all moves and detachments. The existing recovery policy verifies audited
 reconciliations under the controller lock, outside database admission.
