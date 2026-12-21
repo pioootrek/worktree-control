@@ -7,7 +7,7 @@ import type { RuntimeMutateResult } from "@/shared/contracts/runtime-mutate";
 import { scopedWaitSchema } from "@/shared/contracts/scoped-verification";
 import { randomBytes } from "node:crypto";
 import { DashboardQueryService } from "./modules/dashboard";
-import { EnvironmentService, HumanConfigurationService, redactProject, ScopedConfigurationService, type ScopedConfigurationSession } from "./modules/environments";
+import { EnvironmentService, HumanConfigurationService, ScopedConfigurationService, type ScopedConfigurationSession } from "./modules/environments";
 import type { AuthenticatedPrincipal } from "./modules/identity";
 import { leaseTokenHash, type OperationActor, ProjectLifecycle } from "./modules/lifecycle";
 import { AGENT_LEASE_DEFAULT_SECONDS, AGENT_LEASE_MAX_SECONDS, RuntimeService, ScopedRuntimeService, ScopedRuntimeError, RuntimeAccessDenied, type RuntimeAuthorizer, type ScopedClaimRequest, type ScopedSession } from "./modules/runtime";
@@ -15,7 +15,7 @@ import { StatusService, type CompactProjectStatus, type CompactTestStatus, type 
 import { VerificationService, VerificationHistoryService, ScopedVerificationService } from "./modules/verification";
 import type { RemoteVerificationController } from "./modules/remote-verification";
 import type { GodotWebService } from "./modules/godot-web";
-import { DEFAULT_GODOT_WEB_CONFIG, parseGodotWebConfig, type WebExportStatus } from "@/shared/contracts/godot-web";
+import type { WebExportStatus } from "@/shared/contracts/godot-web";
 
 import type {
   CacheDeletionResult,
@@ -41,8 +41,7 @@ import type { GitWorktreeReader } from "./git-worktrees";
 import { NO_SERVER_MESSAGE, type LaunchCommandResolver, type NextTlsConfiguration, ProjectLaunchCommandResolver } from "./launch-command";
 import { type LogWriter, nullLogWriter } from "./log-writer";
 import { ProcessManager } from "./process-manager";
-import { discoverProjectRegistrationTarget } from "./project-registration";
-import type { NewProject, ReservationRequest, StateStore } from "./state-store";
+import type { ReservationRequest, StateStore } from "./state-store";
 import { admissionOf, type DatabaseAdmission } from "./database-admission";
 import { ProjectTestCommandResolver } from "./test-command";
 import type { TestJobManager } from "./test-job-manager";
@@ -383,88 +382,6 @@ export class ControlService {
   waitForStatusChange(input: { projectId?: string; runId?: string; cursor: string; timeoutMs?: number }, owner: string, signal?: AbortSignal) {
     const target = input.projectId ? { kind: "project" as const, id: input.projectId } : { kind: "run" as const, id: input.runId! };
     return this.statusQueries.wait(target, input.cursor, owner, input.timeoutMs, signal);
-  }
-
-  async addProject(input: NewProject): Promise<ProjectView> {
-    if (!input.name.trim()) throw new Error("Nazwa projektu jest wymagana.");
-    if (!Number.isInteger(input.port) || input.port < 1024 || input.port > 65535) {
-      throw new Error("Port musi być liczbą od 1024 do 65535.");
-    }
-    const { repositoryPath, selectedWorktree: selected } = await discoverProjectRegistrationTarget(this.git, input.repositoryPath);
-    const launchPreset = input.launchPreset ?? "auto";
-    // Godot Web is explicit opt-in; auto detection never selects it.
-    const godotWeb = launchPreset === "godot-web" ? parseGodotWebConfig(input.godotWeb ?? DEFAULT_GODOT_WEB_CONFIG) : null;
-    if (input.godotWeb && launchPreset !== "godot-web") throw new Error("Godot Web configuration requires the godot-web preset.");
-    if (godotWeb) this.requireGodotWeb().validate(godotWeb, selected.path);
-    const command = this.commands.resolve(selected.path, input.port, launchPreset, undefined, { godotWeb });
-    const project = this.store.addProject({
-      ...input,
-      name: input.name.trim(),
-      repositoryPath,
-      launchPreset: command.preset,
-      godotWeb,
-      executable: command.executable,
-      args: command.args,
-    });
-    if (godotWeb) {
-      const launch = this.commands.resolve(selected.path, input.port, "godot-web", undefined, { projectId: project.id, godotWeb });
-      this.store.updateProjectLaunch(project.id, { tlsMode: "off", tlsKeyPath: null, tlsCertPath: null, tlsCaPath: null, executable: launch.executable, args: launch.args });
-    }
-    this.store.setSelectedWorktree(project.id, selected.path);
-    this.logs.controller("project.added", {
-      projectId: project.id,
-      repositoryPath,
-      port: input.port,
-      executable: command.executable,
-      args: command.args,
-      portMethod: command.portMethod,
-    });
-    return redactProject(this.lifecycle.requireProject(project.id));
-  }
-
-  async removeProject(projectId: string, actor: OperationActor = { owner: "local-user" }): Promise<ProjectView> {
-    return this.lifecycle.serialized(projectId, async () => {
-      const project = this.lifecycle.requireProject(projectId);
-      if (project.launchPreset === "godot-web" && this.godotWeb) {
-        // Only the runtime's own export may be cancelled by removal. Refuse
-        // unrelated queued/running verification before changing the runtime.
-        if (this.store.listPendingTestRuns().some((run) => run.projectId === projectId && !this.godotWeb!.ownsExportRun(projectId, run.id))) {
-          throw new Error("Anuluj testy projektu przed jego usunięciem.");
-        }
-        // Automatic exports belong to the runtime: stop it, cancel its export, then apply the normal test check.
-        this.lifecycle.assertReservationAllows(projectId, this.processes.snapshot(projectId).worktreePath ?? project.selectedWorktreePath, actor);
-        this.store.assertProjectRemovalAllowed(projectId);
-        await this.processes.stop(projectId);
-        await this.godotWeb.drain(projectId);
-      }
-      if (this.store.countTestRuns(["queued", "running"], projectId) > 0) {
-        throw new Error("Anuluj testy projektu przed jego usunięciem.");
-      }
-      this.lifecycle.assertReservationAllows(
-        projectId,
-        this.processes.snapshot(projectId).worktreePath ?? project.selectedWorktreePath,
-        actor,
-      );
-      this.store.assertProjectRemovalAllowed(projectId);
-      await this.processes.stop(projectId);
-      // A disabled preview can still have a cancelled export finishing its
-      // preflight. Keep its database receipt until drain and owned-store cleanup
-      // complete; deleting it first prevents the queue from settling the session.
-      await this.godotWeb?.forget(projectId).catch((error: unknown) => {
-        this.logs.controller("godot_web.store_cleanup_failed", { projectId, error: String(error) });
-        throw error;
-      });
-      this.store.removeProject(projectId, actor.owner);
-      await this.tests?.pruneLogs();
-      this.logs.controller("project.removed", {
-        projectId: project.id,
-        repositoryPath: project.repositoryPath,
-        port: project.port,
-        actor: actor.owner,
-      });
-      this.dashboardQueries.remove(project.repositoryPath);
-      return redactProject(project);
-    });
   }
 
   /**

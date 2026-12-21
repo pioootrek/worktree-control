@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { buildOperationsRuntime } from "./bootstrap/operations-runtime";
 import { ControlService } from "./control-service";
 import { DirectoryBrowser } from "./directory-browser";
 import { EventStream } from "./events";
@@ -15,6 +16,7 @@ import { createControllerServer } from "./http-server";
 import { nullLogWriter } from "./log-writer";
 import { createMcpControllerServer } from "./mcp-http-server";
 import { ProcessManager } from "./process-manager";
+import { projectRegistrationFixture } from "./project-registration-fixture";
 import { SqliteStateStore } from "./sqlite-store";
 import { ProjectTestCommandResolver } from "./test-command";
 import { TestJobManager } from "./test-job-manager";
@@ -52,8 +54,10 @@ async function fixture(packageManager: "npm" | "pnpm") {
   const store = new SqliteStateStore(join(root, "state.sqlite3")); cleanup.push(() => store.close());
   const processes = new ProcessManager(); cleanup.push(() => processes.stopAll());
   const manager = new TestJobManager(store, nullLogWriter); cleanup.push(() => manager.shutdown());
-  const service = new ControlService(store, new SystemGitWorktreeReader(), processes, undefined, undefined, undefined, undefined, new ProjectTestCommandResolver(), manager);
-  const project = await service.addProject({ name: "Node QA", repositoryPath: repository, port: 3211, launchPreset: "none" });
+  const git = new SystemGitWorktreeReader();
+  const service = new ControlService(store, git, processes, undefined, undefined, undefined, undefined, new ProjectTestCommandResolver(), manager);
+  const registrations = projectRegistrationFixture({ build: buildOperationsRuntime, store, service, git });
+  const project = { id: await registrations.register("Node QA", { repositoryPath: repository, port: 3211, launchPreset: "none" }) };
   return { root, repository, store, service, project };
 }
 

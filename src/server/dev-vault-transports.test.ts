@@ -5,7 +5,10 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { vaultFixture } from "./modules/dev-vault/test-fixture";
+import { buildOperationsRuntime } from "./bootstrap/operations-runtime";
 import { ControlService } from "./control-service";
+import { nullLogWriter } from "./log-writer";
+import { projectRegistrationFixture } from "./project-registration-fixture";
 import { ProcessManager } from "./process-manager";
 import { createControllerServer } from "./http-server";
 import { createMcpControllerServer } from "./mcp-http-server";
@@ -47,46 +50,52 @@ async function setup(mode: "token" | "open" = "token") {
 }
 
 describe("vault HTTP, MCP and CLI", () => {
-  it("serializes first import behind removal, while another project's vault remains available", async () => {
+  it("serializes first import behind a held detach, while another project's vault remains available", async () => {
     const f = vaultFixture(); cleanups.push(() => f.close());
     const processes = new ProcessManager(), lifecycle = new ProjectLifecycle(f.store, processes);
-    const service = new ControlService(f.store, {} as never, processes, undefined, undefined, undefined, undefined, undefined, undefined, lifecycle);
+    const controller = vi.fn();
+    const service = new ControlService(f.store, {} as never, processes, { ...nullLogWriter, controller }, undefined, undefined, undefined, undefined, undefined, lifecycle);
     const vault = new DevVaultOperations(f.vault, lifecycle);
     let entered!: () => void, release!: () => void;
-    const stopping = new Promise<void>(resolve => { entered = resolve; });
+    const holding = new Promise<void>(resolve => { entered = resolve; });
     const gate = new Promise<void>(resolve => { release = resolve; });
-    vi.spyOn(processes, "snapshot").mockReturnValue({ ...processes.snapshot(f.otherProject.id), phase: "running", worktreePath: f.otherProject.repositoryPath, pid: 12345 });
-    vi.spyOn(processes, "stop").mockImplementation(async () => { entered(); await gate; });
-    const removing = service.removeProject(f.otherProject.id);
-    await stopping;
+    // The detach takes the service's own registration hold, then waits before its admitted commit.
+    const registrations = projectRegistrationFixture({ build: buildOperationsRuntime, store: f.store, service, git: {} as never,
+      acquireRegistration: async id => { const hold = service.tryAcquireRegistration(id); entered(); await gate; return hold; } });
+    const detaching = registrations.detach(f.otherProject.id);
+    await holding;
     const command = f.command({ operation: "import", projectId: f.otherProject.id, dotenv: "FAKE_KEY=fake" });
     const importing = vault.execute({ command, proof: f.proof(command) }, f.owner);
-    const outcomes = Promise.allSettled([removing, importing]);
+    const outcomes = Promise.allSettled([detaching, importing]);
     try {
       const list = f.command({ operation: "list" });
       await expect(vault.execute({ command: list, proof: f.proof(list) }, f.owner)).resolves.toHaveProperty("result.profiles");
       expect(f.store.devVault.load(f.otherProject.id)).toBeNull();
     } finally { release(); await outcomes; }
-    const [removed, imported] = await outcomes;
-    expect(removed.status).toBe("fulfilled");
+    const [detached, imported] = await outcomes;
+    expect(detached).toEqual({ status: "fulfilled", value: { ok: true, value: { registrationId: f.otherProject.id, projectId: null, detached: true } } });
     expect(imported).toMatchObject({ status: "rejected", reason: { code: "vault_denied" } });
     expect(f.store.getProject(f.otherProject.id)).toBeNull();
     expect(f.store.devVault.load(f.otherProject.id)).toBeNull();
+    // The detach's cleanup settles before the fixture closes its store.
+    await vi.waitFor(() => expect(controller).toHaveBeenCalledWith("registration.detached", { registrationId: f.otherProject.id, cleanup: "completed" }));
   });
 
-  it("retains the running project when first import is admitted before removal", async () => {
+  it("refuses to detach a running or Vault registration after its first import, never stopping the runtime", async () => {
     const f = vaultFixture(); cleanups.push(() => f.close());
     const processes = new ProcessManager(), lifecycle = new ProjectLifecycle(f.store, processes);
     const stop = vi.spyOn(processes, "stop");
-    vi.spyOn(processes, "snapshot").mockReturnValue({ ...processes.snapshot(f.otherProject.id), phase: "running", worktreePath: f.otherProject.repositoryPath, pid: 12345 });
     const service = new ControlService(f.store, {} as never, processes, undefined, undefined, undefined, undefined, undefined, undefined, lifecycle);
+    const registrations = projectRegistrationFixture({ build: buildOperationsRuntime, store: f.store, service, git: {} as never });
     const vault = new DevVaultOperations(f.vault, lifecycle);
     const command = f.command({ operation: "import", projectId: f.otherProject.id, dotenv: "FAKE_KEY=fake" });
-    const importing = vault.execute({ command, proof: f.proof(command) }, f.owner);
-    const removing = service.removeProject(f.otherProject.id);
-    const [imported, removed] = await Promise.allSettled([importing, removing]);
-    expect(imported.status).toBe("fulfilled");
-    expect(removed).toMatchObject({ status: "rejected", reason: { message: expect.stringContaining("encrypted DEV vault") } });
+    await expect(vault.execute({ command, proof: f.proof(command) }, f.owner)).resolves.toBeDefined();
+    const running = vi.spyOn(processes, "statusSummary").mockReturnValue({
+      phase: "running", worktreePath: f.otherProject.repositoryPath, startedAt: null, failureCode: null, ownsProcess: true,
+    });
+    expect(await registrations.detach(f.otherProject.id)).toEqual({ ok: false, error: { category: "conflict", reason: "registration_busy" } });
+    running.mockRestore();
+    expect(await registrations.detach(f.otherProject.id)).toEqual({ ok: false, error: { category: "conflict", reason: "vault_present" } });
     expect(stop).not.toHaveBeenCalled();
     expect(f.store.getProject(f.otherProject.id)).not.toBeNull();
     expect(f.store.devVault.load(f.otherProject.id)).not.toBeNull();
@@ -111,16 +120,21 @@ describe("vault HTTP, MCP and CLI", () => {
     await expect(vault.execute({ command: { ...command, FAKE_SECRET: "fake" } }, f.owner)).rejects.toThrow("vault_invalid_request");
   });
 
-  it("rejects deleting an existing vault project before stopping its managed runtime", async () => {
+  it("refuses to detach an existing vault registration, running or stopped, without stopping its runtime", async () => {
     const f = vaultFixture(); cleanups.push(() => f.close());
     const processes = new ProcessManager();
     const stop = vi.spyOn(processes, "stop");
-    vi.spyOn(processes, "snapshot").mockReturnValue({
-      ...processes.snapshot(f.project.id), phase: "running", worktreePath: f.root, pid: 12345,
+    const running = vi.spyOn(processes, "statusSummary").mockReturnValue({
+      phase: "running", worktreePath: f.root, startedAt: null, failureCode: null, ownsProcess: true,
     });
     const service = new ControlService(f.store, {} as never, processes);
+    const registrations = projectRegistrationFixture({ build: buildOperationsRuntime, store: f.store, service, git: {} as never });
     const ciphertext = f.store.devVault.load(f.project.id);
-    await expect(service.removeProject(f.project.id)).rejects.toThrow("encrypted DEV vault");
+    expect(ciphertext).not.toBeNull();
+    // A running server blocks the detach before the Vault check; nothing is stopped.
+    expect(await registrations.detach(f.project.id)).toEqual({ ok: false, error: { category: "conflict", reason: "registration_busy" } });
+    running.mockRestore();
+    expect(await registrations.detach(f.project.id)).toEqual({ ok: false, error: { category: "conflict", reason: "vault_present" } });
     expect(stop).not.toHaveBeenCalled();
     expect(f.store.getProject(f.project.id)).not.toBeNull();
     expect(f.store.devVault.load(f.project.id)).toEqual(ciphertext);

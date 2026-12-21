@@ -4,11 +4,13 @@ import { join } from "node:path";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { buildOperationsRuntime } from "@/server/bootstrap/operations-runtime";
 import { ControlService } from "@/server/control-service";
 import type { GitWorktreeReader } from "@/server/git-worktrees";
 import { nullLogWriter } from "@/server/log-writer";
 import { systemEnvironment } from "@/server/modules/environments";
 import type { ProcessManager } from "@/server/process-manager";
+import { projectRegistrationFixture } from "@/server/project-registration-fixture";
 import { SqliteStateStore } from "@/server/sqlite-store";
 import type { ProjectTestCommandResolver } from "@/server/test-command";
 import { TestJobManager } from "@/server/test-job-manager";
@@ -65,8 +67,11 @@ function fixture() {
   } as unknown as ProjectTestCommandResolver;
   const tests = new TestJobManager(store, nullLogWriter);
   managers.push(tests);
-  const service = new ControlService(store, git, processes, undefined, undefined, undefined, undefined, testCommands, tests);
-  return { directory, git, project: store.getProject(project.id)!, store, service, tests };
+  const controllerEvents: Array<{ event: string; details?: Record<string, unknown> }> = [];
+  const logs = { ...nullLogWriter, controller: (event: string, details?: Record<string, unknown>) => { controllerEvents.push({ event, details }); } };
+  const service = new ControlService(store, git, processes, logs, undefined, undefined, undefined, testCommands, tests);
+  return { controllerEvents, directory, git, project: store.getProject(project.id)!, store, service, tests,
+    registrations: projectRegistrationFixture({ build: buildOperationsRuntime, store, service, git }) };
 }
 
 async function childEnvironment(store: SqliteStateStore, runId: string): Promise<{ names: string[]; nodeEnv: string | null }> {
@@ -99,7 +104,7 @@ describe("test runs against a selected server profile", () => {
   });
 
   it("keeps test profile values out of every project mutation result", async () => {
-    const { git, project, service } = fixture();
+    const { controllerEvents, git, project, registrations, service, store } = fixture();
     await service.saveTestEnvironmentProfile(project.id, {
       name: "e2e",
       environment: { DATABASE_PASSWORD: "top-secret" },
@@ -109,20 +114,24 @@ describe("test runs against a selected server profile", () => {
     directories.push(otherDirectory);
     writeFileSync(join(otherDirectory, "package.json"), JSON.stringify({ name: "other", scripts: { dev: "node server.js" } }));
     (git.list as ReturnType<typeof vi.fn>).mockResolvedValueOnce([worktreeOf(otherDirectory)]);
-    const added = await service.addProject({
-      name: "Other", repositoryPath: otherDirectory, port: 3401, launchPreset: "auto",
+    const added = await registrations.create({
+      name: "Other", registration: { repositoryPath: otherDirectory, port: 3401, launchPreset: "auto" },
     });
+    expect(added).toMatchObject({ ok: true, value: { registration: { name: "Other", port: 3401 } } });
     const environmentSet = await service.setProjectEnvironment(project.id, { APP_FLAG: "1" });
     const profileSaved = await service.saveEnvironmentProfile(project.id, "staging", { APP_FLAG: "1" });
     const profileSelected = await service.selectEnvironmentProfile(project.id, "staging");
     await service.selectEnvironmentProfile(project.id, "qa-shots");
     const profileDeleted = await service.deleteEnvironmentProfile(project.id, "staging");
-    const removed = await service.removeProject(project.id);
+    const removed = await registrations.detach(project.id);
 
     for (const result of [added, environmentSet, profileSaved, profileSelected, profileDeleted, removed]) {
       expect(JSON.stringify(result)).not.toContain("top-secret");
     }
-    expect(removed.id).toBe(project.id);
+    expect(removed).toEqual({ ok: true, value: { registrationId: project.id, projectId: null, detached: true } });
+    expect(store.getProject(project.id)).toBeNull();
+    // The detach's cleanup (dashboard cache, test logs) settles before the stores close.
+    await vi.waitFor(() => expect(controllerEvents).toContainEqual({ event: "registration.detached", details: { registrationId: project.id, cleanup: "completed" } }));
   });
 
   it("protects built-in and assigned test profiles from mutation or deletion", async () => {
