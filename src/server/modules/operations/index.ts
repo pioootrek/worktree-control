@@ -60,6 +60,10 @@ export {
   type KnowledgeContentPorts,
 } from "./knowledge-content";
 export {
+  createKnowledgeAttachmentOperations, isReleasedKnowledgeAttachmentResult, KNOWLEDGE_ATTACHMENT_RETAINED_BYTES,
+  type KnowledgeAttachmentPorts,
+} from "./knowledge-attachments";
+export {
   ACCOUNT_DISABLE_SESSION_LIMIT, ACCOUNT_GET_GRANTS_LIMIT, ACCOUNT_OPERATION_IDS, createAccountOperations, isReleasedAccountResult,
   type AccountAdministrationStore, type AccountOperationId, type AccountOperationPorts,
 } from "./accounts";
