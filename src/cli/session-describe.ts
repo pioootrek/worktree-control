@@ -28,6 +28,7 @@ import { isKnowledgeAttachmentName, knowledgeAttachmentResponseBytes, type Knowl
 import { loadAttachmentLimits } from "../server/modules/knowledge";
 import { parseProjectMutation, type ProjectMutationId, type ProjectMutationInput, type ProjectMutationRequest } from "../shared/contracts/project-mutations";
 import { parseProjectMutationResult } from "../shared/contracts/project-mutation-results";
+import { parseProjectWait, PROJECT_WAIT_INVALID_INPUT, type ProjectWaitInput } from "../shared/contracts/project-wait";
 import { createOfflineProjectMutations, type OfflineProjectMutations } from "./project-mutation-offline";
 import { readReconciledReceipts } from "./remote-execution-settlement";
 import { LinuxWorkerRecoveryHost } from "../server/infrastructure/git";
@@ -258,12 +259,31 @@ export async function runSessionDescribe(args: string[], paths: AppPaths, write:
 }
 
 const PROJECTS_USAGE = "Usage: projects list [--limit N] [--cursor CURSOR] | projects status PROJECT_ID [--compact] [--after-registration-id ID]"
-  + " | projects worktrees PROJECT_ID [--data-dir PATH] [--state-dir PATH]";
+  + " | projects worktrees PROJECT_ID | projects wait PROJECT_ID --cursor CURSOR [--timeout-ms N] [--data-dir PATH] [--state-dir PATH]";
 
-/** The project reads (D2a) through the same lock-first selection as session describe. */
-export function parseProjectsCommand(args: string[]): { operation: "project.list" | "project.status" | "project.worktrees"; input: Record<string, unknown> } {
+/**
+ * The project reads (D2a) through the same lock-first selection as session
+ * describe, and `projects wait` (D3-3c), online only. The wait takes
+ * `--cursor` once, its value verbatim (an issued cursor is base64url and can
+ * begin with `-`), and `--timeout-ms` at most once as a decimal; the shared
+ * contract (`parseProjectWait`) then decides the input before any lock.
+ */
+export function parseProjectsCommand(args: string[]): { operation: "project.list" | "project.status" | "project.worktrees" | "project.wait"; input: Record<string, unknown> } {
   const [verb, ...rest] = args;
   const usage = () => new Error(PROJECTS_USAGE);
+  if (verb === "wait" && rest[0] !== undefined && !rest[0].startsWith("--")) {
+    const [projectId, ...flags] = rest;
+    const input: Record<string, unknown> = { projectId };
+    for (let i = 0; i < flags.length; i += 2) {
+      const [flag, value] = [flags[i], flags[i + 1]];
+      if (value === undefined) throw usage();
+      if (flag === "--cursor" && input.cursor === undefined) input.cursor = value;
+      else if (flag === "--timeout-ms" && input.timeoutMs === undefined && /^[0-9]{1,5}$/.test(value)) input.timeoutMs = Number(value);
+      else throw usage();
+    }
+    if (input.cursor === undefined) throw usage();
+    return { operation: "project.wait", input };
+  }
   if (verb === "list") {
     const input: Record<string, unknown> = {};
     for (let i = 0; i < rest.length; i += 2) {
@@ -321,6 +341,7 @@ function answersStatusRequest(input: Record<string, unknown>, value: unknown): b
 
 export async function runProjectsCommand(args: string[], paths: AppPaths, write: (line: string) => void = console.log): Promise<void> {
   const { operation, input } = parseProjectsCommand(args);
+  if (operation === "project.wait") { await runProjectWait(input, paths, write); return; }
   const success: Validator = operation === "project.list" ? zodValidator(projectList)
     : operation === "project.status" ? value => answersStatusRequest(input, value) : zodValidator(projectWorktrees);
   await runLockFirstRead({ path: `/api/operations/${operation}`, input, success, bound: true, release(runtime, context, options) {
@@ -328,6 +349,119 @@ export async function runProjectsCommand(args: string[], paths: AppPaths, write:
     if (!registered) return Promise.resolve({ status: "refused" as const, error: publicError(new OperationError("not_found", "operation_not_found")) });
     return registered.kind === "query" ? runtime.runner.queryRelease(registered, context, input, options) : runtime.runner.readRelease(registered, context, input, options);
   } }, paths, write);
+}
+
+// projects wait (D3-3c): one bounded wait, online only ------------------
+
+/**
+ * The private socket's inactivity and total deadline of one `projects wait`:
+ * the listener's ordinary 10 s request budget plus the 20 s maximum wait it
+ * adds for this operation (30 s), and a margin. Every other command keeps 15 s.
+ */
+export const PROJECT_WAIT_SOCKET_TIMEOUT_MS = 35_000;
+/** Pacing advice the operation releases after a change and after an unchanged answer (f9610579). */
+const PROJECT_WAIT_RETRY_CHANGED_MS = 1_000;
+const PROJECT_WAIT_RETRY_UNCHANGED_MS = 2_000;
+/** The controller run's epoch: a lowercase version-4 UUID (`randomUUID`). */
+const WAIT_EPOCH = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+/** An issued cursor: a SHA-256 digest as unpadded base64url, 43 characters whose last one carries 4 bits. */
+const WAIT_CURSOR = /^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/;
+const waitFields = { projectId: projectIdText, epoch: z.string().regex(WAIT_EPOCH), cursor: z.string().regex(WAIT_CURSOR) };
+const projectWaitChanged = z.object({ ...waitFields, retryAfterMs: z.literal(PROJECT_WAIT_RETRY_CHANGED_MS), changed: z.literal(true),
+  status: z.unknown() }).strict();
+const projectWaitUnchanged = z.object({ ...waitFields, retryAfterMs: z.literal(PROJECT_WAIT_RETRY_UNCHANGED_MS), changed: z.literal(false) }).strict();
+
+/**
+ * Whether a `project.wait` reply answers exactly this request, never
+ * transforming it. Both forms name the requested project, a controller epoch
+ * and an issued cursor. A change carries a cursor other than the one sent,
+ * 1 s advice and `status`, the first compact `project.status` page of that
+ * project (`answersStatusRequest` with `compact`). An unchanged answer carries
+ * the cursor sent, 2 s advice and no `status` key at all.
+ */
+export function answersWaitRequest(input: ProjectWaitInput, value: unknown): boolean {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const changed: unknown = (value as { changed?: unknown }).changed;
+  const answer = value as { projectId?: unknown; cursor?: unknown; status?: unknown };
+  if (changed === true) {
+    if (!projectWaitChanged.safeParse(value).success || !Object.prototype.hasOwnProperty.call(value, "status")) return false;
+    return answer.projectId === input.projectId && answer.cursor !== input.cursor
+      && answersStatusRequest({ projectId: input.projectId, compact: true }, answer.status);
+  }
+  if (changed === false) {
+    if (!projectWaitUnchanged.safeParse(value).success) return false;
+    return answer.projectId === input.projectId && answer.cursor === input.cursor;
+  }
+  return false;
+}
+
+/**
+ * `projects wait PROJECT_ID --cursor CURSOR [--timeout-ms N]`: one
+ * `project.wait` through the running controller's private socket. The input
+ * is the shared contract's fresh copy with the 10 s default applied; a
+ * refusal is `invalid_request`/`invalid_project_wait` before any lock. The
+ * lock selects the path as for the reads, but only the socket path exists:
+ *
+ * - Lock taken: one request with the saved operator session presented when
+ *   one is saved (the wait's binding), {@link PROJECT_WAIT_SOCKET_TIMEOUT_MS},
+ *   the default result ceiling and the strict decoder `answersWaitRequest`.
+ *   No idempotency key; nothing is retried or resent.
+ * - Lock acquired: no controller observes runtime changes, and the operation
+ *   excludes offline contexts. The lock is released at once, before any
+ *   handoff check, store or runtime, and the command is refused as
+ *   `unavailable`/`controller_unavailable`. A release that cannot be
+ *   confirmed retains the owner and reports `disposal_unconfirmed`.
+ */
+async function runProjectWait(raw: Record<string, unknown>, paths: AppPaths, write: (line: string) => void): Promise<void> {
+  let input: ProjectWaitInput;
+  try { input = parseProjectWait(raw); }
+  catch { throw new SessionDescribeError(publicError(new OperationError("invalid_request", PROJECT_WAIT_INVALID_INPUT))); }
+  let lock: ControllerLock;
+  try { lock = acquireControllerLock(paths.controllerLockPath); }
+  catch (error) {
+    if (!(error instanceof ControllerAlreadyRunningError)) throw localFailure("offline_lock_unavailable");
+    const sent = { projectId: input.projectId, cursor: input.cursor, timeoutMs: input.timeoutMs };
+    const result = await requestLockOwner({ path: "/api/operations/project.wait", input: sent, success: value => answersWaitRequest(input, value), bound: true },
+      paths, PROJECT_WAIT_SOCKET_TIMEOUT_MS);
+    try { write(JSON.stringify(result, null, 2)); }
+    catch { throw localFailure("output_unavailable"); }
+    return;
+  }
+  try { await closeOfflineStore(null, lock); }
+  catch {
+    retainAuthenticationOwnership({ store: null, lock });
+    throw new ProviderAdminError("disposal_unconfirmed", undefined, false);
+  }
+  throw localFailure("controller_unavailable");
+}
+
+/**
+ * One request to the controller that owns the lock, through its private
+ * socket: the read's own result ceiling (256 KiB by default), the given
+ * deadline, the saved operator session when `bound` and one is saved, and
+ * the strict decoder. Every failure is a sanitized refusal; nothing falls
+ * back to an offline invocation.
+ */
+async function requestLockOwner(read: Pick<LockFirstRead, "path" | "input" | "success" | "bound" | "maxResponseBytes">, paths: AppPaths,
+  timeoutMs: number): Promise<unknown> {
+  const presented = read.bound ? boundPresentation(paths) : null;
+  const decode = replyDecoder(read.success);
+  try {
+    return await requestAdminSocket(paths.adminSocketPath, read.input, timeoutMs, read.maxResponseBytes ?? OPERATIONS_RESPONSE_BYTES, presented === null
+      ? { path: read.path, decode }
+      : { path: read.path, coordination: { secret: presented.secret, operator: presented },
+        decode(status, value, headers) {
+          if (carriesCoordinationHeaders(headers, true)) throw localFailure("admin_invalid_response");
+          return decode(status, value);
+        } });
+  } catch (cause) {
+    if (cause instanceof SessionDescribeError) throw cause;
+    const code = (cause as NodeJS.ErrnoException).code;
+    throw localFailure(code === "ENOENT" ? "admin_socket_missing" : code === "ECONNREFUSED" ? "admin_socket_refused"
+      : code === "admin_timeout" ? "admin_timeout" : code === "admin_response_limit" ? "admin_response_limit"
+      : code === "admin_invalid_response" ? "admin_invalid_response" : code === "admin_invalid_request" ? "admin_invalid_request"
+      : cause instanceof SyntaxError || cause instanceof TypeError || cause instanceof ProviderAdminError ? "admin_invalid_response" : "admin_socket_failed");
+  }
 }
 
 /**
@@ -346,26 +480,7 @@ async function runLockFirstRead(read: LockFirstRead, paths: AppPaths, write: (li
   try { lock = acquireControllerLock(paths.controllerLockPath); }
   catch (error) {
     if (!(error instanceof ControllerAlreadyRunningError)) throw localFailure("offline_lock_unavailable");
-    const presented = read.bound ? boundPresentation(paths) : null;
-    const decode = replyDecoder(read.success);
-    let result: unknown;
-    try {
-      result = await requestAdminSocket(paths.adminSocketPath, read.input, 15_000, read.maxResponseBytes ?? OPERATIONS_RESPONSE_BYTES, presented === null
-        ? { path: read.path, decode }
-        : { path: read.path, coordination: { secret: presented.secret, operator: presented },
-          decode(status, value, headers) {
-            if (carriesCoordinationHeaders(headers, true)) throw localFailure("admin_invalid_response");
-            return decode(status, value);
-          } });
-    } catch (cause) {
-      if (cause instanceof SessionDescribeError) throw cause;
-      const code = (cause as NodeJS.ErrnoException).code;
-      throw localFailure(code === "ENOENT" ? "admin_socket_missing" : code === "ECONNREFUSED" ? "admin_socket_refused"
-        : code === "admin_timeout" ? "admin_timeout" : code === "admin_response_limit" ? "admin_response_limit"
-        : code === "admin_invalid_response" ? "admin_invalid_response" : code === "admin_invalid_request" ? "admin_invalid_request"
-        : cause instanceof SyntaxError || cause instanceof TypeError || cause instanceof ProviderAdminError ? "admin_invalid_response" : "admin_socket_failed");
-    }
-    emit(result); return;
+    emit(await requestLockOwner(read, paths, 15_000)); return;
   }
   let store: SqliteStateStore | null = null;
   // Offline, no controller runs managed servers; discovery uses this command's own Git reader.
