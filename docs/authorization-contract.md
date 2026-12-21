@@ -945,9 +945,11 @@ witness commit an oversized result receives the same pre-dispatch HTTP 413
 escaped text copy, plus 64 KiB for the echoed request ID and 128 bytes for fixed
 JSON-RPC/tool-result framing. Both copies are retained. Other limits remain
 64 KiB request, 32 concurrent requests and a total ten-second deadline, with
-strict JSON depth 8 and 128 fields by default. Only a strictly classified
-Knowledge content write, attachment upload or attachment batch check may
-use more than 64 KiB. See [Knowledge thread write](#knowledge-thread-write-d2b-2)
+strict JSON depth 8 and 128 fields by default. Requests above 64 KiB require
+a strictly classified Knowledge content write, attachment upload,
+attachment batch check, `project.create` or `registration.attach`.
+See [Project writes](#project-and-registration-writes-d3-3) for repository
+settings, [Knowledge thread write](#knowledge-thread-write-d2b-2)
 for classification, [Knowledge content](#knowledge-content-and-approvals-d3-2a)
 for task state inputs and [Knowledge attachments](#knowledge-attachments-d3-2c)
 for the outer body bound and larger responses.
@@ -2103,6 +2105,15 @@ choice. The `none` preset can refer to an external server already listening.
 Every preset requires a unique configured port. The probe reserves no port
 for a later start. The writer checks path and port again before commitment
 and inside the transaction. Creating both rows is atomic.
+
+**Request size.** A Godot Web configuration can include paths, ignore
+patterns and command arguments. Its UTF-8 representation can exceed 64 KiB
+even when each field fits. The API and private socket accept up to 256 KiB
+for `project.create` and `registration.attach`. A classified MCP call of
+either tool has another 4 KiB for the JSON-RPC envelope. The other four
+mutations keep the default limits. The CLI reads a configuration file
+of up to 64 KiB before acquiring the lock. The wire limit applies to
+the whole serialized request including the repository settings.
 
 **Changes of parent.** Full authority is required for a registration without
 a parent. The source project can be archived. A destination must be active

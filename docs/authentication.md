@@ -434,7 +434,9 @@ worktree-control projects list --data-dir /tmp/wtc-example/data --state-dir /tmp
 
 Omit both `--repository` and `--preset` to create only the project.
 Use `projects attach PROJECT_ID --name NAME --repository PATH` for another
-repository. Without `--port`, the controller selects a configured port
+repository. For a Godot Web registration, use `--preset godot-web` and
+optionally `--godot-web-config FILE`. The CLI accepts up to 64 KiB of
+UTF-8 JSON in this file. Without `--port`, the controller selects a port
 from 3000 through 3999. Registration does not start a development server.
 
 | Former entry point | Operation | Operator command after `worktree-control projects` |

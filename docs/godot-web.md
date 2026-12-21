@@ -131,7 +131,8 @@ with the standard `Web` preset configuration.
 
 On the integration branch, register the repository with
 `worktree-control projects create --name Game --repository /path/to/game --preset godot-web --godot-web-config godot-web.json`.
-Use the returned registration ID for the `project godot-web` and
+The CLI accepts a configuration file of up to 64 KiB. Use the
+returned registration ID for the `project godot-web` and
 `project rebuild-web` commands below.
 
 The release candidate uses these commands with the JSON shown above.
