@@ -32,8 +32,14 @@ const operatorEmail = "operator@fixture.invalid";
 const fixturePasswords = [maintainerPassword, readerPassword, operatorPassword, recoveredPassword];
 const PROVIDER_REVISION = /^[0-9a-f]{32}$/;
 const ROLE_REVISION = /^[0-9a-f]{32}$/;
-/** The project the fixture registration belongs to; the dashboard heads it with exactly this name. */
-const runtimeProjectName = "Account runtime project";
+/** The fixture registration's name; the account dashboard heads it with exactly this name, one level below its project. */
+const registrationName = "project-a";
+/**
+ * The project the fixture registration belongs to. The fixture creates both with one `project.create` (D3-3b), which
+ * names the project after its registration, so the account dashboard tells them apart only by heading level: the
+ * project is an h2, each of its registrations an h3.
+ */
+const runtimeProjectName = registrationName;
 /** The Knowledge-only project; only the operator holds a legacy Knowledge membership on it. */
 const knowledgeProjectName = "Account knowledge";
 /** The task the local operator seeds there through the CLI, before any browser session. */
@@ -41,6 +47,8 @@ const knowledgeTaskTitle = "Account browser seeded task";
 const knowledgeTaskDescription = "Seeded by the local operator through the Knowledge CLI before any browser session.";
 /** The contract's reader role on one project, sorted. */
 const READER_PERMISSIONS = ["attachments:read", "config:read", "knowledge:read", "logs:read", "project:read", "storage:read", "tests:read"];
+/** The refusal of the removed `identity` command (D3-3b), whatever its action, on stderr. */
+const IDENTITY_REMOVED = "The identity command was removed. Use projects create --name NAME for a project, and the account, role and admin-role commands for accounts and roles.";
 const NOT_FOUND = { error: { category: "not_found", status: 404, reason: "resource_not_found", retry: "none" } };
 const TERMINAL_PHASES = new Set(["passed", "failed", "cancelled", "timed_out", "interrupted"]);
 
@@ -801,8 +809,10 @@ describe("account GUI against the real controller over HTTPS", () => {
   let publicOrigin = "";
   /** The fixture registration: the runtime project of the deferred `/api/runtime/*` routes and their legacy memberships. */
   let registrationId = "";
-  /** The registration's parent project, on which project roles are granted. */
+  /** The registration's parent project, created with it by the fixture's `project.create`; project roles are granted on it. */
   let runtimeProjectId = "";
+  /** The registration's mapping version as `project.create` answered it; nothing moves or detaches it here. */
+  let registrationMappingVersion = 0;
   let maintainerId = "";
   let readerId = "";
   let operatorId = "";
@@ -830,15 +840,28 @@ describe("account GUI against the real controller over HTTPS", () => {
     // Account mode requires --public-url, which the restarts below add; token mode
     // would reject local fixture requests once a public origin is configured.
     fixture = await startControllerFixture(1);
-    registrationId = fixture.projects[0]!.id;
+    // The fixture's one `project.create` answered a registration and its own parent project, never the same ID.
+    const created = fixture.projects[0]!;
+    expect(created).toMatchObject({ id: expect.any(String), projectId: expect.any(String), mappingVersion: expect.any(Number), name: registrationName });
+    expect(created.projectId).not.toBe(created.id);
+    registrationId = created.id;
+    runtimeProjectId = created.projectId;
+    registrationMappingVersion = created.mappingVersion;
     const cli = (args: string[], input?: unknown) => fixture.cliResult(args, input).then(result => {
       expect(result.code, result.stderr).toBe(0);
       return result.stdout.trim() ? JSON.parse(result.stdout) as Record<string, unknown> : {};
     });
 
     await cli(["auth", "provider", "configure", "--input-stdin"], { module: providerModule, origin: publicOrigin, signingSecret: { kind: "generate" } });
-    knowledgeProjectId = ((await cli(["identity", "create-knowledge-project", "--name", knowledgeProjectName])).project as { id: string }).id;
-    runtimeProjectId = ((await cli(["identity", "create-knowledge-project", "--name", runtimeProjectName])).project as { id: string }).id;
+    // The removed `identity` command is refused with its removal on stderr and creates nothing; the full listing below
+    // shows exactly the two projects. The Knowledge-only project is the operator's `projects create` without a repository
+    // (project.create, D3-3b), which answers exactly one active project at revision 1 and no registration.
+    const removed = await fixture.cliResult(["identity", "create-knowledge-project", "--name", knowledgeProjectName]);
+    expect([removed.code, removed.signal, removed.stdout, removed.stderr.trim()]).toEqual([1, null, "", IDENTITY_REMOVED]);
+    const knowledgeCreated = await cli(["projects", "create", "--name", knowledgeProjectName]) as { project: { projectId: string } };
+    knowledgeProjectId = knowledgeCreated.project.projectId;
+    expect(knowledgeCreated).toEqual({ project: { projectId: expect.any(String), name: knowledgeProjectName, status: "active", revision: 1 }, registration: null });
+    expect([knowledgeProjectId, registrationId]).not.toContain(runtimeProjectId);
     // Provider readiness alone selects better-auth; a new boot activates it with no account yet.
     expect(await cli(["auth", "mode", "set", "better-auth"])).toMatchObject({ configuredMode: "better-auth", restartRequired: true });
     await fixture.restart(["--public-url", publicOrigin]);
@@ -891,8 +914,8 @@ describe("account GUI against the real controller over HTTPS", () => {
     // runtime routes under test still read the legacy runtime memberships (D3-4, D3-7). The Knowledge membership is kept
     // to show that after the D3-2b cutover it no longer reaches Knowledge, which only a project role does. The stopped,
     // locked fixture installation receives them through the store's own writers, never a raw insert and never a project
-    // role. The registration's parent project has no production writer before D3-3: the same stopped pass maps the
-    // registration to the runtime project, and project roles are granted later only by role grant.
+    // role. The registration already has its parent from `project.create`, and project roles are granted later only by
+    // role grant.
     await fixture.stop();
     const operatorAll = { scope: runtimeScope, role: "operator",
       permissions: ["projects:read", "claims:manage", "runtime:control", "tests:run", "profiles:select", "config:write"], expectedRevision: 0 };
@@ -904,9 +927,7 @@ describe("account GUI against the real controller over HTTPS", () => {
       ],
       // Only the operator holds a knowledge membership.
       knowledge: [{ principalId: operatorId, scope: knowledgeScope, role: "operator", permissions: ["knowledge:read", "knowledge:write"], expectedRevision: 0 }],
-      registrationParents: [{ registrationId, projectId: runtimeProjectId }],
     });
-    expect(seeded.registrationParents).toEqual([{ registrationId, projectId: runtimeProjectId, mappingVersion: expect.any(Number) }]);
     // Each compare-and-set from revision 0 also proves the refused retired writers left no membership behind.
     expect(seeded.runtime.map(({ principalId, role, revision, revokedAt }) => ({ principalId, role, revision, revokedAt }))).toEqual([
       { principalId: maintainerId, role: "operator", revision: 1, revokedAt: null },
@@ -916,18 +937,22 @@ describe("account GUI against the real controller over HTTPS", () => {
     expect(seeded.knowledge).toMatchObject([{ principalId: operatorId, role: "operator", revision: 1, revokedAt: null }]);
     // The browser proofs start from a fresh boot of the provisioned installation.
     await fixture.restart(["--public-url", publicOrigin]);
-    // A legacy membership or a registration's parent implies no project or installation role.
+    // A legacy membership or a project created by the local operator implies no project or installation role.
     for (const id of [maintainerId, readerId, operatorId]) {
       expect((await cli(["account", "get", id])).account).toMatchObject({ roles: { installation: [], projects: [] }, adminRevision: "0" });
     }
     for (const id of [runtimeProjectId, knowledgeProjectId]) {
       expect(await cli(["role", "list", id])).toEqual({ projectId: id, revision: "0", items: [], nextCursor: null });
     }
-    // The full-authority local read shows the mapping: the registration is the runtime project's only one, not a parentless item.
+    // The full-authority local read shows the mapping `project.create` wrote: the registration is the runtime project's
+    // only one, not a parentless item, and the Knowledge project has none.
     const projects = await cli(["projects", "list"]) as { items: Array<{ projectId: string | null; name: string; registrations: Array<{ registrationId: string; name: string }> }>; nextCursor: string | null };
     expect(projects.nextCursor).toBeNull();
     expect(projects.items.filter(item => item.projectId === null)).toEqual([]);
-    expect(projects.items.find(item => item.projectId === runtimeProjectId)).toMatchObject({ name: runtimeProjectName, registrations: [{ registrationId, name: "project-a" }] });
+    expect(projects.items.map(item => item.projectId).sort()).toEqual([knowledgeProjectId, runtimeProjectId].sort());
+    expect(projects.items.find(item => item.projectId === runtimeProjectId)).toMatchObject({ name: runtimeProjectName,
+      registrations: [{ registrationId, name: registrationName, mappingVersion: registrationMappingVersion }] });
+    expect(projects.items.find(item => item.projectId === knowledgeProjectId)).toMatchObject({ name: knowledgeProjectName, registrations: [] });
     // Real Knowledge content, written by the live local operator through the content CLI on its private socket before
     // any browser session exists, so no dashboard request competes with it. It grants no role either.
     const written = await cli(["knowledge", "create_task", "--json",
@@ -1243,7 +1268,7 @@ describe("account GUI against the real controller over HTTPS", () => {
     const page = await browser!.newPage();
     const seen = recordRuntimeRequests(page);
     const { main, alternate, port } = fixture.projects[0]!;
-    const heading = () => page.getByRole("heading", { name: runtimeProjectName, exact: true });
+    const heading = () => page.getByRole("heading", { name: runtimeProjectName, exact: true, level: 2 });
     const status = () => operation(page, "project.status", { projectId: runtimeProjectId, compact: false });
     const worktrees = () => operation(page, "project.worktrees", { projectId: runtimeProjectId });
     try {
@@ -1272,14 +1297,14 @@ describe("account GUI against the real controller over HTTPS", () => {
       fromPage(listed!); fromPage(shown!);
       // The reloaded tab continues its binding on the list and on the project's status.
       expect([listed!.session, shown!.session]).toEqual([binding, binding]);
-      const registration = { registrationId, name: "project-a", port, phase: "stopped", claim: "none" };
+      const registration = { registrationId, name: registrationName, port, phase: "stopped", claim: "none", mappingVersion: registrationMappingVersion };
       expect(listed!.body).toMatchObject({ nextCursor: null, items: [{ projectId: runtimeProjectId, name: runtimeProjectName, status: "active", registrationsTruncated: false, registrations: [registration] }] });
       expect((listed!.body as { items: unknown[] }).items).toHaveLength(1);
       const statusBody = { projectId: runtimeProjectId, name: runtimeProjectName, status: "active", writable: false, compact: false, registrationsTruncated: false,
         registrations: [{ ...registration, managedServer: expect.any(Boolean) }] };
       expect(shown!.body).toMatchObject(statusBody);
       await pwExpect(heading()).toBeVisible();
-      await pwExpect(page.getByRole("heading", { name: "project-a", exact: true })).toBeVisible();
+      await pwExpect(page.getByRole("heading", { name: registrationName, exact: true, level: 3 })).toBeVisible();
 
       // The real identity and the reader's exact rights, with no installation permission and no wider project right.
       const described = await operation(page, "session.describe");
@@ -1323,7 +1348,7 @@ describe("account GUI against the real controller over HTTPS", () => {
       expect(refreshed.session).toEqual(binding);
       expect(refreshed.body).toEqual({ items: [], nextCursor: null });
       await pwExpect(heading()).toHaveCount(0);
-      await pwExpect(page.getByRole("heading", { name: "project-a", exact: true })).toHaveCount(0);
+      await pwExpect(page.getByRole("heading", { name: registrationName, exact: true, level: 3 })).toHaveCount(0);
       await pwExpect(page.getByRole("button", { name: "Load worktrees" })).toHaveCount(0);
       await pwExpect(page.getByText(alternate)).toHaveCount(0);
       // A status refusal seen while that list ran asks for one more list; the direct reads below wait for it.
