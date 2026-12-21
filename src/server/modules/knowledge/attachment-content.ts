@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync } from "node:fs";
 
-import { attachmentObjectPath, InvalidAttachmentObject } from "@/server/attachment-objects";
+import { InvalidAttachmentObject, readableAttachmentObjectPath } from "@/server/attachment-objects";
 import { isCanonicalKnowledgeBase64, knowledgeAttachmentDecodedBytes, type KnowledgeAttachmentRequest } from "@/shared/contracts/knowledge-attachment-operations";
 import type {
   KnowledgeAttachment,
@@ -23,12 +23,13 @@ import { KnowledgeError } from "./knowledge-error";
  * rows 7.33–7.37 of the dispositions (`attachments`, `attachment_policy`,
  * `check_attachment_batch`, `attachment`, `create_attachment`).
  *
- * The same top-level DTOs and invariants as `KnowledgeAttachmentService` and
- * `KnowledgeService.dispatch`, which stay unchanged, but no authorization,
- * legacy idempotency (`knowledge_idempotency` is never read or written) or
- * change notification: the runner authorized the project, owns retention,
- * replay and notifications, and lends its retained results through
- * `scope.retry`.
+ * Production runs only these operations. They keep the top-level DTOs and
+ * invariants of the retired `KnowledgeAttachmentService`, which now survives
+ * only as the test fixture `./legacy-attachment-fixture` that suites compare
+ * against, but no authorization, legacy idempotency (`knowledge_idempotency`
+ * is never read or written) or change notification: the runner authorized
+ * the project, owns retention, replay and notifications, and lends its
+ * retained results through `scope.retry`.
  *
  * An upload validates the author, the active project, the target, the
  * filename and media type, the canonical base64 payload, every limit (from
@@ -40,6 +41,9 @@ import { KnowledgeError } from "./knowledge-error";
  * the admission callback calls `scope.recheck` and repeats the same three
  * checks against the current rows. A published object is immutable and is
  * never removed, also when a later step refuses (see `publishAttachmentObject`).
+ *
+ * Reads only observe storage: a download never creates, narrows or syncs a
+ * directory, so the runner may repeat it (read and release) without effects.
  */
 
 /** What the operations runner lends one Knowledge attachment call. */
@@ -174,6 +178,13 @@ function checkBatch(store: KnowledgeStore, limits: KnowledgeAttachmentLimits, in
  * (0 to 10 MiB, checked before any allocation; Hub import stores zero-byte
  * files) and hash; it is read with bounded reads from one descriptor that is
  * the inode checked.
+ *
+ * The lookup changes nothing on disk (`readableAttachmentObjectPath`). An
+ * object root or shard that is group- or other-writable, as older releases
+ * left it under umask 002, gives "Unsafe attachment object path." and keeps
+ * its mode, while a publication or a backup narrows the same owned directory
+ * to 0700. A missing root, shard or object gives "Attachment integrity check
+ * failed." and nothing is created.
  */
 function download(store: KnowledgeStore, objectDirectory: string, input: Input<"attachment">) {
   const attachment = store.getAttachment(input.projectId, input.attachmentId);
@@ -297,7 +308,7 @@ function readObject(objectDirectory: string, attachment: KnowledgeAttachment): B
   // Zero-byte objects are valid on reads: Hub import stores them; only new uploads are non-empty.
   if (!Number.isSafeInteger(size) || size < 0 || size > DOWNLOAD_BYTES) throw corrupt();
   let path: string;
-  try { path = attachmentObjectPath(objectDirectory, { sha256, size }); } catch (error) {
+  try { path = readableAttachmentObjectPath(objectDirectory, { sha256, size }); } catch (error) {
     if (error instanceof InvalidAttachmentObject) throw unsafe();
     if (missing(error)) throw corrupt();
     throw error;

@@ -1,11 +1,13 @@
 // test-tier: heavy (durable SQLite stores and attachment objects)
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync, renameSync } from "node:fs";
+import * as fs from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync, renameSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { attachmentObjectPath } from "@/server/attachment-objects";
 import { tokenModeIdentity } from "@/server/infrastructure/sqlite/fixtures/token-mode-identity";
 import { SqliteStateStore } from "@/server/infrastructure/sqlite/sqlite-state-store";
 import { ownedFixtureDatabase } from "@/server/unmanaged-sqlite-fixture";
@@ -36,9 +38,11 @@ const LIMITS: KnowledgeAttachmentLimits = { fileBytes: 16, projectBytes: 64, pro
 type Actor = KnowledgeOperationsMutationContext["actor"];
 const AGENT: Actor = { principalId: "agent-1", authenticationMethod: "agent_token" };
 
+vi.mock("node:fs", async importOriginal => ({ ...await importOriginal<typeof import("node:fs")>() }));
 const stores: SqliteStateStore[] = [];
 const directories: string[] = [];
 afterEach(() => {
+  vi.restoreAllMocks();
   for (const store of stores.splice(0)) store.close();
   for (const directory of directories.splice(0)) rmSync(directory, { recursive: true, force: true });
 });
@@ -462,5 +466,95 @@ describe("knowledge.attachments, knowledge.attachment_policy and knowledge.attac
     damage(f, path, value);
     const error = knowledgeRefusal(() => run(f, download(value.id), scope()), "invalid_request");
     expect(error.message).toBe(message);
+  });
+
+  /** The object directory and everything under it as lstat sees it (without atime), never following a link. */
+  function tree(root: string, name = ".", entries: object[] = []): object[] {
+    let info;
+    try { info = lstatSync(join(root, name)); } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return entries; throw error; }
+    entries.push({ name, mode: info.mode, ino: info.ino, nlink: info.nlink, size: info.size, mtime: info.mtimeMs, ctime: info.ctimeMs });
+    if (info.isDirectory()) for (const child of readdirSync(join(root, name)).sort()) tree(root, join(name, child), entries);
+    return entries;
+  }
+  /**
+   * Downloads twice, as the runner's read and release phases call it, and
+   * proves neither created, narrowed, linked, wrote or synced anything.
+   */
+  function observed(f: ReturnType<typeof fixture>, id: string) {
+    const spied = fs as unknown as Record<string, (...args: unknown[]) => unknown>;
+    const before = tree(f.objects), outcomes: unknown[] = [];
+    const spies = ["mkdirSync", "mkdtempSync", "chmodSync", "fchmodSync", "fsyncSync", "linkSync", "writeSync", "rmSync", "renameSync", "unlinkSync", "symlinkSync"]
+      .map(name => vi.spyOn(spied, name));
+    for (let phase = 0; phase < 2; phase++) {
+      try { outcomes.push(run(f, download(id), scope())); } catch (error) { outcomes.push(error); }
+    }
+    for (const spy of spies) expect(spy).not.toHaveBeenCalled();
+    vi.restoreAllMocks();
+    expect(tree(f.objects)).toEqual(before);
+    return outcomes;
+  }
+  const unsafePath = (outcome: unknown) => {
+    expect(outcome).toBeInstanceOf(KnowledgeError);
+    expect(outcome).toMatchObject({ code: "invalid_request", message: "Unsafe attachment object path." });
+  };
+
+  it("downloads repeatedly without changing the object directory", () => {
+    const f = fixture();
+    const { value } = stored(f);
+    const outcomes = observed(f, value.id);
+    expect(outcomes).toEqual([0, 1].map(() => ({ attachment: value, disposition: "attachment", dataBase64: b64("evidence") })));
+  });
+
+  it("downloads an empty imported object repeatedly without changing it", () => {
+    const f = fixture();
+    const empty: KnowledgeAttachment = { id: "imported-empty", projectId: A, recordKind: "task", recordId: TASK, filename: "empty.txt", mediaType: "application/octet-stream",
+      size: 0, sha256: sha(""), createdBy: "agent-1", createdAt: NOW };
+    publishKnowledgeAttachment(f.objects, { sha256: empty.sha256, size: 0 }, Buffer.alloc(0));
+    f.store.saveAttachment(empty, f.context(A));
+    expect(observed(f, empty.id)).toEqual([0, 1].map(() => ({ attachment: empty, disposition: "attachment", dataBase64: "" })));
+  });
+
+  it.each<[string, number, number]>([
+    ["a 0775 object root", 0o775, 0o700],
+    ["a 0775 shard", 0o700, 0o775],
+    ["a 0775 root and shard", 0o775, 0o775],
+    ["a sticky 01777 root", 0o1777, 0o700],
+  ])("refuses %s as an unsafe path without narrowing it", (_name, rootMode, shardMode) => {
+    const f = fixture();
+    const { value, path } = stored(f);
+    chmodSync(f.objects, rootMode); chmodSync(dirname(path), shardMode);
+    for (const outcome of observed(f, value.id)) unsafePath(outcome);
+    expect(lstatSync(f.objects).mode & 0o7777).toBe(rootMode);
+    expect(lstatSync(dirname(path)).mode & 0o7777).toBe(shardMode);
+  });
+
+  it("refuses an object root replaced by a symbolic link without touching its target", () => {
+    const f = fixture();
+    const { value } = stored(f);
+    const moved = `${f.objects}-moved`;
+    renameSync(f.objects, moved); chmodSync(moved, 0o775); symlinkSync(moved, f.objects);
+    for (const outcome of observed(f, value.id)) unsafePath(outcome);
+    expect(lstatSync(moved).mode & 0o777).toBe(0o775);
+  });
+
+  it.each<[string, (f: ReturnType<typeof fixture>, path: string) => void]>([
+    ["object directory", f => rmSync(f.objects, { recursive: true })],
+    ["shard", (_f, path) => rmSync(dirname(path), { recursive: true })],
+  ])("reports a missing %s as an integrity failure without creating it", (_name, remove) => {
+    const f = fixture();
+    const { value, path } = stored(f);
+    remove(f, path);
+    for (const outcome of observed(f, value.id)) expect(outcome).toMatchObject({ code: "invalid_request", message: "Attachment integrity check failed." });
+    expect(existsSync(dirname(path))).toBe(false);
+  });
+
+  it("reads a legacy 0775 root and shard after a backup source lookup narrowed them", () => {
+    const f = fixture();
+    const { value, path } = stored(f);
+    chmodSync(f.objects, 0o775); chmodSync(dirname(path), 0o775);
+    for (const outcome of observed(f, value.id)) unsafePath(outcome);
+    expect(attachmentObjectPath(f.objects, { sha256: value.sha256, size: value.size })).toBe(path);
+    for (const directory of [f.objects, dirname(path)]) expect(lstatSync(directory).mode & 0o777).toBe(0o700);
+    expect(observed(f, value.id)).toEqual([0, 1].map(() => ({ attachment: value, disposition: "attachment", dataBase64: b64("evidence") })));
   });
 });
