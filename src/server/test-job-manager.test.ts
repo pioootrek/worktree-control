@@ -23,6 +23,8 @@ function resolved(environment: Record<string, string> = {}): ResolvedTestEnviron
   };
 }
 
+/** A complete, clean source observation of a fixture worktree, shared by every suite in this file. */
+const cleanSource = (): TestSourceObservation => ({ observedAt: new Date().toISOString(), head: "aaa", branch: "main", dirty: false, statusDigest: "empty", statusEntries: 0, complete: true, errorCode: null });
 const directories: string[] = [];
 const managers: TestJobManager[] = [];
 
@@ -72,7 +74,6 @@ describe("TestJobManager", () => {
       store.close();
     }
   },15_000);
-  const cleanSource = (): TestSourceObservation => ({ observedAt: new Date().toISOString(), head: "aaa", branch: "main", dirty: false, statusDigest: "empty", statusEntries: 0, complete: true, errorCode: null });
 
   it("blocks all new execution after uncertain remote process recovery without signalling unknown processes", async () => {
     const { store, project, manager, worktree, command } = fixture();
