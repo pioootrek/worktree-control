@@ -15,7 +15,7 @@ import { AuthenticationService, ProviderAdminError } from "../server/modules/aut
 import { SystemGitWorktreeReader } from "../server/git-worktrees";
 import {
   isAccountProviderInput, isAccountTokenLabel, isReleasedAccountProviderResult, isReleasedAccountResult, isReleasedKnowledgeAttachmentResult,
-  isReleasedKnowledgeContentResult, isReleasedRoleResult, isReleasedTokenResult, OperationError, publicError, releaseError, sessionDescribe,
+  isReleasedKnowledgeContentResult, isReleasedRoleResult, isReleasedTokenResult, MAX_PROJECT_REGISTRATIONS, OperationError, publicError, releaseError, sessionDescribe,
   type AccountOperationId, type AccountProviderOperationId, type AuthenticationContext, type ReadReleaseResult,
 } from "../server/modules/operations";
 import { accountId as releasedAccountIdOf, authenticationModes, effectStates, errorCategories, errorCategoryStatus, installationPermissions, isRoleRevision,
@@ -26,6 +26,9 @@ import { OperatorSessionFileError, readOperatorSession, type OperatorSessionFile
 import type { KnowledgeContentName } from "../shared/contracts/knowledge-content";
 import { isKnowledgeAttachmentName, knowledgeAttachmentResponseBytes, type KnowledgeAttachmentName } from "../shared/contracts/knowledge-attachment-operations";
 import { loadAttachmentLimits } from "../server/modules/knowledge";
+import { parseProjectMutation, type ProjectMutationId, type ProjectMutationInput, type ProjectMutationRequest } from "../shared/contracts/project-mutations";
+import { parseProjectMutationResult } from "../shared/contracts/project-mutation-results";
+import { createOfflineProjectMutations, type OfflineProjectMutations } from "./project-mutation-offline";
 
 /** Only the already released operator DTO is accepted. Unknown fields are errors, never echoed. */
 const description = z.object({
@@ -163,8 +166,11 @@ function replyDecoder(success: Validator) {
 
 const registrationId = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$/);
 const projectIdText = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$/);
+/** A registration's observed mapping version: a positive safe integer, or null for a row not stamped yet. Required. */
+const mappingVersion = z.number().int().positive().max(Number.MAX_SAFE_INTEGER).nullable();
 const registrationSummary = z.object({ registrationId, name: z.string(), port: z.number().int(),
-  phase: z.enum(["stopped", "starting", "running", "stopping", "failed"]), worktreePath: z.string().nullable(), claim: z.enum(["none", "own", "other"]) }).strict();
+  phase: z.enum(["stopped", "starting", "running", "stopping", "failed"]), worktreePath: z.string().nullable(), claim: z.enum(["none", "own", "other"]),
+  mappingVersion }).strict();
 const registrationStatus = registrationSummary.extend({ selectedWorktreePath: z.string().nullable(), startedAt: z.string().nullable(), managedServer: z.boolean(),
   launch: z.object({ executable: z.string(), args: z.array(z.string()) }).strict().optional(),
   claimHolder: z.object({ kind: z.enum(["human", "agent"]), accountId: projectIdText.nullable() }).strict().optional() }).strict();
@@ -248,7 +254,8 @@ export async function runSessionDescribe(args: string[], paths: AppPaths, write:
     release: (runtime, context, options) => runtime.runner.readRelease<Record<string, never>, SessionDescription, SessionDescription>(sessionDescribe, context, {}, options) }, paths, write);
 }
 
-const PROJECTS_USAGE = "Usage: projects list [--limit N] [--cursor CURSOR] | projects status PROJECT_ID [--compact] | projects worktrees PROJECT_ID [--data-dir PATH] [--state-dir PATH]";
+const PROJECTS_USAGE = "Usage: projects list [--limit N] [--cursor CURSOR] | projects status PROJECT_ID [--compact] [--after-registration-id ID]"
+  + " | projects worktrees PROJECT_ID [--data-dir PATH] [--state-dir PATH]";
 
 /** The project reads (D2a) through the same lock-first selection as session describe. */
 export function parseProjectsCommand(args: string[]): { operation: "project.list" | "project.status" | "project.worktrees"; input: Record<string, unknown> } {
@@ -267,18 +274,53 @@ export function parseProjectsCommand(args: string[]): { operation: "project.list
   }
   if ((verb === "status" || verb === "worktrees") && rest[0] !== undefined && !rest[0].startsWith("--")) {
     const [projectId, ...flags] = rest;
-    if (verb === "status" && (flags.length === 0 || (flags.length === 1 && flags[0] === "--compact"))) {
-      return { operation: "project.status", input: flags.length ? { projectId, compact: true } : { projectId } };
-    }
     if (verb === "worktrees" && flags.length === 0) return { operation: "project.worktrees", input: { projectId } };
+    if (verb === "status") {
+      // Each flag at most once, in either order; the boundary is validated by the operation on every path.
+      const input: Record<string, unknown> = { projectId };
+      for (let i = 0; i < flags.length; i++) {
+        const flag = flags[i];
+        if (flag === "--compact" && input.compact === undefined) { input.compact = true; continue; }
+        const value = flags[i + 1];
+        if (flag !== "--after-registration-id" || input.afterRegistrationId !== undefined || value === undefined || value.startsWith("--")) throw usage();
+        input.afterRegistrationId = value; i++;
+      }
+      return { operation: "project.status", input };
+    }
   }
   throw usage();
 }
 
+/**
+ * Whether a `project.status` reply answers exactly this request: the strict
+ * DTO of the requested project, in the requested form (summary entries when
+ * `compact`, detail entries otherwise), its registrations strictly ascending
+ * by ID and all after the requested boundary, and `registrationsTruncated`
+ * only on a full page of 16. A reply about another project or page is never
+ * printed as this one's.
+ */
+function answersStatusRequest(input: Record<string, unknown>, value: unknown): boolean {
+  if (!projectStatus.safeParse(value).success) return false;
+  const answer = value as { projectId: string; compact: boolean; registrations: Array<{ registrationId: string }>; registrationsTruncated: boolean };
+  const compact = input.compact === true;
+  if (answer.projectId !== input.projectId || answer.compact !== compact) return false;
+  const entry = compact ? registrationSummary : registrationStatus;
+  if (!answer.registrations.every(registration => entry.safeParse(registration).success)) return false;
+  const after = input.afterRegistrationId;
+  if (after !== undefined && (typeof after !== "string" || !registrationId.safeParse(after).success)) return false;
+  let previous = typeof after === "string" ? after : null;
+  for (const { registrationId: id } of answer.registrations) {
+    if (previous !== null && id <= previous) return false;
+    previous = id;
+  }
+  return !answer.registrationsTruncated || answer.registrations.length === MAX_PROJECT_REGISTRATIONS;
+}
+
 export async function runProjectsCommand(args: string[], paths: AppPaths, write: (line: string) => void = console.log): Promise<void> {
   const { operation, input } = parseProjectsCommand(args);
-  const success = operation === "project.list" ? projectList : operation === "project.status" ? projectStatus : projectWorktrees;
-  await runLockFirstRead({ path: `/api/operations/${operation}`, input, success: zodValidator(success), bound: true, release(runtime, context, options) {
+  const success: Validator = operation === "project.list" ? zodValidator(projectList)
+    : operation === "project.status" ? value => answersStatusRequest(input, value) : zodValidator(projectWorktrees);
+  await runLockFirstRead({ path: `/api/operations/${operation}`, input, success, bound: true, release(runtime, context, options) {
     const registered = runtime.registry.get(operation);
     if (!registered) return Promise.resolve({ status: "refused" as const, error: publicError(new OperationError("not_found", "operation_not_found")) });
     return registered.kind === "query" ? runtime.runner.queryRelease(registered, context, input, options) : runtime.runner.readRelease(registered, context, input, options);
@@ -597,7 +639,8 @@ export type AccountProviderSeams = Pick<AuthenticationAdministrationOptions, "lo
 
 /** One retained mutation of the lock-first CLI. */
 interface LockFirstMutation {
-  operation: `knowledge.${KnowledgeOperationCommandName}` | "account.create" | "account.disable" | TokenMutationId | RoleMutationId | AccountProviderOperationId;
+  operation: `knowledge.${KnowledgeOperationCommandName}` | "account.create" | "account.disable" | TokenMutationId | RoleMutationId | AccountProviderOperationId
+    | ProjectMutationId;
   input: Record<string, unknown>;
   /** Sent as the `Idempotency-Key` header, or to the offline runner, which refuses it without retention. */
   key?: string;
@@ -614,6 +657,14 @@ interface LockFirstMutation {
    * answer waits until that administration was disposed and the store closed.
    */
   provider?: AccountProviderSeams;
+  /**
+   * Project and registration mutations only (D3-3b). Offline, the command's
+   * own Git reader and the offline project mutation options
+   * (`createOfflineProjectMutations`) are composed on this store under the
+   * held lock; a committed detach's deferred preview cleanup is awaited, and
+   * the reader closed, before the store closes.
+   */
+  projects?: true;
 }
 
 /**
@@ -638,8 +689,10 @@ async function runLockFirstMutation(mutation: LockFirstMutation, paths: AppPaths
     if (!(error instanceof ControllerAlreadyRunningError)) throw notSubmitted("unavailable", "offline_lock_unavailable");
     let result: unknown;
     try {
+      // The project mutation paths (D3-3b) are not in the admin socket's path union yet; each is `/api/operations/<ID>` like the rest.
+      const path = `/api/operations/${operation}` as AdminSocketReply["path"];
       result = await requestAdminSocket(paths.adminSocketPath, input, socketTimeoutMs, mutation.maxResponseBytes ?? OPERATIONS_RESPONSE_BYTES,
-        { path: `/api/operations/${operation}`, decode: mutationReplyDecoder(mutation.success), ...(key !== undefined ? { idempotencyKey: key } : {}) });
+        { path, decode: mutationReplyDecoder(mutation.success), ...(key !== undefined ? { idempotencyKey: key } : {}) });
     } catch (cause) {
       if (cause instanceof SessionDescribeError) throw cause;
       const code = (cause as NodeJS.ErrnoException).code;
@@ -655,6 +708,9 @@ async function runLockFirstMutation(mutation: LockFirstMutation, paths: AppPaths
   }
   if (mutation.provider !== undefined) return runOfflineProviderMutation(mutation, mutation.provider, paths, lock, output);
   let store: SqliteStateStore | null = null;
+  // Project mutations only: the command's own Git reader and offline composition, ended before the store closes.
+  let git: SystemGitWorktreeReader | null = null;
+  let projects: OfflineProjectMutations | null = null;
   try {
     try { assertBackupHandoffCompleted(paths.databasePath); }
     catch (error) {
@@ -664,12 +720,16 @@ async function runLockFirstMutation(mutation: LockFirstMutation, paths: AppPaths
     store = SqliteStateStore.open(paths.databasePath, lock);
     const activeMode = await store.admission.run(() => store!.getAuthenticationPolicy().mode);
     const attachments = mutation.attachments ? offlineAttachments(paths) : undefined;
+    if (mutation.projects) {
+      git = new SystemGitWorktreeReader();
+      projects = createOfflineProjectMutations({ store, git, stateDirectory: paths.stateDirectory });
+    }
     // No retention offline: the composition gets no idempotency store and no fingerprint key.
     const runtime = buildOfflineOperationsRuntime({ store, controllerLock: lock, activeMode, now: Date.now,
       logs: { controller() {} }, requestBudget: new AuthenticationRequestBudget(16, 4),
       projectReads: { placement: { statusSummary: () => ({ phase: "stopped", worktreePath: null, startedAt: null }) }, git: { listTrees: async () => [], worktreeDirty: async () => false } },
       eligibility: { controllerEligible: () => true, providerSessionEligible: () => false },
-      ...(attachments !== undefined ? { attachments } : {}) });
+      ...(attachments !== undefined ? { attachments } : {}), ...(projects !== null ? { projectMutations: projects.options } : {}) });
     const minted = await runtime.mintOffline({});
     if (!minted.ok) throw new SessionDescribeError(minted.error);
     if (!runtime.supported) throw localFailure("unknown_mode");
@@ -690,6 +750,9 @@ async function runLockFirstMutation(mutation: LockFirstMutation, paths: AppPaths
       || error instanceof SecurityFenceError || error instanceof UpgradeError) throw error;
     throw localFailure("offline_unavailable");
   } finally {
+    // The runner released every hold. A committed detach's targeted preview cleanup is awaited here; it never rejects.
+    await projects?.settle();
+    try { git?.close(); } catch { /* The reader's admission holds no process; closing it only refuses later reads. */ }
     try { await closeOfflineStore(store, lock); }
     catch {
       retainAuthenticationOwnership({ store, lock });
@@ -1191,4 +1254,56 @@ export async function runRoleCommand(command: "role" | "admin-role", args: strin
     if (!registered || registered.kind !== "read") return Promise.resolve({ status: "refused" as const, error: publicError(new OperationError("not_found", "operation_not_found")) });
     return runtime.runner.readRelease(registered, context, input, options);
   } }, paths, output.write);
+}
+
+// projects create|archive|restore|attach|detach|move (D3-3b): the project and registration mutations -----
+
+/** The request ceiling of `project.create` and `registration.attach` on the private socket, in bytes of the JSON input. */
+export const PROJECT_MUTATION_REQUEST_BYTES = 256 * 1024;
+
+/** Whether a reply is exactly what the operation releases for this input (`parseProjectMutationResult`); never transforms it. */
+function answersProjectMutation<N extends ProjectMutationId>(operation: N, input: ProjectMutationInput<N>): Validator {
+  return value => {
+    try { parseProjectMutationResult(operation, input, value); return true; } catch { return false; }
+  };
+}
+
+/**
+ * One project or registration mutation, lock-first through
+ * `runLockFirstMutation`, after the command's strict parsing. The input is
+ * validated again here by the shared contract (`parseProjectMutation`) and
+ * sent as its fresh copy: a refusal is `invalid_request`/`invalid_input`, and
+ * a `project.create` or `registration.attach` input above
+ * {@link PROJECT_MUTATION_REQUEST_BYTES} is `payload_too_large`/
+ * `request_too_large`, both `not_started` and before the lock is taken.
+ *
+ * - Online, while a controller owns the lock: one request to its private
+ *   socket, with the key as the `Idempotency-Key` header and no credential.
+ *   A reply is printed only when it is exactly the operation's answer to this
+ *   input (`parseProjectMutationResult`); any other 200 reply, a broken
+ *   connection or a timeout after submission is `admin_outcome_unknown`. It
+ *   is never resent and never runs offline.
+ * - Offline, under the held lock: the offline store without retention, so a
+ *   key is refused as `idempotency_unavailable` before any effect. Git
+ *   discovery, launch commands and the Godot Web validator are the
+ *   controller's kinds; the registration hold, the settlement and the
+ *   deferred detach cleanup are `createOfflineProjectMutations`'s. No server,
+ *   export, queue or worker starts, and no process is stopped.
+ *
+ * Output is `createThreadsCreateOutput`'s: the DTO on standard output, a
+ * refusal on standard error, a failed write after a commit reported as
+ * committed.
+ */
+export async function runProjectMutationCommand(command: ProjectMutationRequest & { idempotencyKey?: string }, paths: AppPaths,
+  output: ThreadsCreateOutput, socketTimeoutMs = 15_000): Promise<void> {
+  const { operation, idempotencyKey } = command;
+  let input: ProjectMutationInput<typeof operation>;
+  try { input = parseProjectMutation(operation, command.input); }
+  catch { throw notSubmitted("invalid_request", "invalid_input"); }
+  if ((operation === "project.create" || operation === "registration.attach")
+    && Buffer.byteLength(JSON.stringify(input), "utf8") > PROJECT_MUTATION_REQUEST_BYTES) {
+    throw notSubmitted("payload_too_large", "request_too_large");
+  }
+  await runLockFirstMutation({ operation, input: input as Record<string, unknown>, key: idempotencyKey, success: answersProjectMutation(operation, input),
+    projects: true }, paths, output, socketTimeoutMs);
 }

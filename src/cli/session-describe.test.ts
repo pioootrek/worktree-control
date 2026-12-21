@@ -647,9 +647,16 @@ describe("projects CLI mount (D2a)", () => {
     expect(parseProjectsCommand(["list", "--limit", "5", "--cursor", "abc"])).toEqual({ operation: "project.list", input: { limit: 5, cursor: "abc" } });
     expect(parseProjectsCommand(["status", "project-a"])).toEqual({ operation: "project.status", input: { projectId: "project-a" } });
     expect(parseProjectsCommand(["status", "project-a", "--compact"])).toEqual({ operation: "project.status", input: { projectId: "project-a", compact: true } });
+    expect(parseProjectsCommand(["status", "project-a", "--after-registration-id", "r-1"]))
+      .toEqual({ operation: "project.status", input: { projectId: "project-a", afterRegistrationId: "r-1" } });
+    for (const args of [["status", "project-a", "--compact", "--after-registration-id", "r-1"], ["status", "project-a", "--after-registration-id", "r-1", "--compact"]]) {
+      expect(parseProjectsCommand(args), args.join(" ")).toEqual({ operation: "project.status", input: { projectId: "project-a", compact: true, afterRegistrationId: "r-1" } });
+    }
     expect(parseProjectsCommand(["worktrees", "project-a"])).toEqual({ operation: "project.worktrees", input: { projectId: "project-a" } });
     for (const args of [[], ["list", "--limit"], ["list", "--limit", "x"], ["list", "--limit", "1", "--limit", "2"], ["list", "--other", "1"], ["status"],
-      ["status", "--compact"], ["status", "a", "--other"], ["worktrees", "a", "--compact"], ["remove", "a"]]) {
+      ["status", "--compact"], ["status", "a", "--other"], ["worktrees", "a", "--compact"], ["remove", "a"],
+      ["status", "a", "--compact", "--compact"], ["status", "a", "--after-registration-id"], ["status", "a", "--after-registration-id", "--compact"],
+      ["status", "a", "--after-registration-id", "r", "--after-registration-id", "s"], ["status", "a", "r"], ["worktrees", "a", "--after-registration-id", "r"]]) {
       expect(() => parseProjectsCommand(args), args.join(" ")).toThrow(/Usage: projects/);
     }
   });
@@ -669,13 +676,22 @@ describe("projects CLI mount (D2a)", () => {
     const db = ownedFixtureDatabase(seeded);
     db.prepare("UPDATE project_mapping_clock SET value=value+1 WHERE singleton=1").run();
     db.prepare("UPDATE projects SET parent_project_id='project-a',mapping_version=(SELECT value FROM project_mapping_clock WHERE singleton=1) WHERE id=?").run(registration);
+    const mappingVersion = (db.prepare("SELECT mapping_version AS v FROM projects WHERE id=?").get(registration) as { v: number }).v;
     seeded.close();
+    expect(mappingVersion).toBeGreaterThan(0);
     const run = async (args: string[]) => { await runProjectsCommand(args, f.paths, f.write); return JSON.parse(f.lines.pop()!); };
     const offlineList = await run(["list"]), offlineStatus = await run(["status", "project-a"]), offlineWorktrees = await run(["worktrees", "project-a"]);
     expect(offlineList).toEqual({ nextCursor: null, items: [{ projectId: "project-a", name: "Alpha", status: "active", registrationsTruncated: false,
-      registrations: [{ registrationId: registration, name: "alpha", port: 7411, phase: "stopped", worktreePath: null, claim: "none" }] }] });
+      registrations: [{ registrationId: registration, name: "alpha", port: 7411, phase: "stopped", worktreePath: null, claim: "none", mappingVersion }] }] });
     expect(offlineStatus).toMatchObject({ projectId: "project-a", revision: 1, writable: true, compact: false,
-      registrations: [{ registrationId: registration, launch: { executable: "node", args: ["server.js"] }, managedServer: true }] });
+      registrations: [{ registrationId: registration, launch: { executable: "node", args: ["server.js"] }, managedServer: true, mappingVersion }] });
+    // Both forms continue after a boundary: one past the only registration is an empty last page.
+    const compact = await run(["status", "project-a", "--compact"]);
+    expect(compact).toMatchObject({ compact: true, registrationsTruncated: false, registrations: [offlineList.items[0].registrations[0]] });
+    for (const extra of [[], ["--compact"]]) {
+      expect(await run(["status", "project-a", ...extra, "--after-registration-id", registration]), extra.join(" "))
+        .toMatchObject({ projectId: "project-a", compact: extra.length > 0, registrations: [], registrationsTruncated: false });
+    }
     // A path that is no Git repository: discovery is unavailable, and nothing about why is released.
     expect(offlineWorktrees).toEqual({ projectId: "project-a", registrationsTruncated: false,
       registrations: [{ registrationId: registration, discovery: "unavailable", worktrees: [], worktreesTruncated: false }] });
@@ -691,8 +707,70 @@ describe("projects CLI mount (D2a)", () => {
     cleanup.push(() => server.close());
     expect(await run(["list"])).toEqual(offlineList);
     expect(await run(["status", "project-a"])).toEqual(offlineStatus);
+    expect(await run(["status", "project-a", "--compact"])).toEqual(compact);
+    expect(await run(["status", "project-a", "--after-registration-id", registration])).toMatchObject({ registrations: [], registrationsTruncated: false });
     expect(await run(["worktrees", "project-a"])).toEqual(offlineWorktrees);
     await expect(runProjectsCommand(["status", "missing"], f.paths, f.write)).rejects.toMatchObject({ error: operationError("resource_not_found", "not_found", "none", 404) });
+  });
+
+  it("prints a status page only when it answers the requested project, form and boundary", async () => {
+    const f = fixture("token");
+    owner(f);
+    let next: unknown = null;
+    const requests: Array<{ url: string | undefined; body: unknown; authorization: string | undefined }> = [];
+    const fake = createServer((request, response) => {
+      const chunks: Buffer[] = [];
+      request.on("data", chunk => chunks.push(chunk));
+      request.on("end", () => {
+        requests.push({ url: request.url, body: JSON.parse(Buffer.concat(chunks).toString("utf8")), authorization: request.headers.authorization });
+        response.writeHead(200, { "Content-Type": "application/json" }); response.end(JSON.stringify(next));
+      });
+    });
+    await new Promise<void>(resolve => fake.listen(f.paths.adminSocketPath, resolve));
+    cleanup.push(() => { fake.closeAllConnections(); return new Promise<void>(resolve => fake.close(() => resolve())); });
+    const summary = (id: string, mappingVersion: number | null = 3) => ({ registrationId: id, name: id, port: 4100, phase: "stopped", worktreePath: null, claim: "none", mappingVersion });
+    const detail = (id: string) => ({ ...summary(id), selectedWorktreePath: null, startedAt: null, managedServer: false });
+    const page = (registrations: unknown[], extra: Record<string, unknown> = {}) => ({ projectId: "project-a", name: "Alpha", status: "active", revision: 2,
+      writable: true, compact: true, registrations, registrationsTruncated: false, ...extra });
+    const full = Array.from({ length: 16 }, (_, index) => summary(`r-${String(index + 10)}`));
+    const accepted: ReadonlyArray<[name: string, args: string[], body: unknown]> = [
+      ["a compact page after the boundary", ["--compact", "--after-registration-id", "r-1"], page([summary("r-2"), summary("r-3", null)])],
+      ["a full truncated page", ["--compact", "--after-registration-id", "r-0"], page(full, { registrationsTruncated: true })],
+      ["a detail page", ["--after-registration-id", "r-1"], page([detail("r-2")], { compact: false })],
+    ];
+    for (const [name, args, body] of accepted) {
+      next = body;
+      await runProjectsCommand(["status", "project-a", ...args], f.paths, f.write);
+      expect(JSON.parse(f.lines.pop()!), name).toEqual(body);
+    }
+    // The boundary goes to the operation as sent; no credential is ever presented.
+    expect(requests.map(request => [request.url, request.body, request.authorization])).toEqual([
+      ["/api/operations/project.status", { projectId: "project-a", compact: true, afterRegistrationId: "r-1" }, undefined],
+      ["/api/operations/project.status", { projectId: "project-a", compact: true, afterRegistrationId: "r-0" }, undefined],
+      ["/api/operations/project.status", { projectId: "project-a", afterRegistrationId: "r-1" }, undefined],
+    ]);
+    const rejected: ReadonlyArray<[name: string, args: string[], body: unknown]> = [
+      ["another project", ["--compact"], page([], { projectId: "project-b" })],
+      ["the other form", ["--compact"], page([], { compact: false })],
+      ["detail entries for a compact request", ["--compact"], page([detail("r-2")])],
+      ["summary entries for a detail request", [], page([summary("r-2")], { compact: false })],
+      ["an entry at the boundary", ["--compact", "--after-registration-id", "r-2"], page([summary("r-2")])],
+      ["an entry before the boundary", ["--compact", "--after-registration-id", "r-2"], page([summary("r-1")])],
+      ["entries out of order", ["--compact"], page([summary("r-3"), summary("r-2")])],
+      ["a repeated entry", ["--compact"], page([summary("r-2"), summary("r-2")])],
+      ["a truncated page that is not full", ["--compact"], page([summary("r-2")], { registrationsTruncated: true })],
+      ["an empty truncated page", ["--compact"], page([], { registrationsTruncated: true })],
+      ["a missing mapping version", ["--compact"], page([{ ...summary("r-2"), mappingVersion: undefined }])],
+      ["a zero mapping version", ["--compact"], page([summary("r-2", 0)])],
+      ["a fractional mapping version", ["--compact"], page([summary("r-2", 1.5)])],
+      ["an unsafe mapping version", ["--compact"], page([summary("r-2", Number.MAX_SAFE_INTEGER + 1)])],
+      ["a project revision in place of the mapping version", ["--compact"], page([{ ...summary("r-2"), revision: 2 }])],
+    ];
+    for (const [name, args, body] of rejected) {
+      next = body;
+      await expect(runProjectsCommand(["status", "project-a", ...args], f.paths, f.write), name).rejects.toMatchObject({ error: operationError("admin_invalid_response") });
+    }
+    expect(f.lines).toEqual([]);
   });
 });
 
