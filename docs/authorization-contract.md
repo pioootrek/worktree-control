@@ -26,7 +26,8 @@ private unix socket and configured HTTPS worker listener, through the MCP
 operations namespace, and through lock-first `session describe` on the CLI. The
 [project reads](#project-reads-d2a) `project.list`, `project.status` and
 `project.worktrees` are served on the same surfaces except the worker listener, and
-through the CLI as `projects list|status|worktrees`. Only the exact raw operation path can succeed. Aliases entering
+through the CLI as `projects list|status|worktrees`. The [project wait](#waits)
+adds `projects wait` on the online socket. Only the exact raw operation path can succeed. Aliases entering
 `/api/operations` or `/mcp/operations` through dot segments, encoded path syntax,
 backslashes or duplicate slashes receive the new not-found envelope on all three
 listeners through normal request dispatch, for every method. On unix and worker the fixed
@@ -345,6 +346,7 @@ explicit deferral; these are source references, not claims of completed runs.
 | Neighbour check / rule | Preservation / difference | Named assertion or deferral |
 | --- | --- | --- |
 | `src/cli/auth-management.ts:43` parse before ownership | Only `describe`, no path selector | rejects path-selection switches before ownership |
+| `projects wait` online operator | Parse before ownership. Release an acquired lock immediately. A live controller gets one request with a 35 s socket deadline. | `src/cli/project-wait.test.ts` covers the offline refusal, lock release, saved session and both reply shapes. |
 | `src/cli/index.ts:172` handoff before ordinary opening | Check after lock, before constructor | pending/unreadable restore handoff stops before store construction |
 | `src/cli/auth-management.ts:47` atomic acquire, typed live-owner refusal | Same primitive, no socket probe | lock taken: missing/stale/reset/timeout fails exactly; another offline owner |
 | `src/cli/auth-management.ts:65` ordinary store fence/upgrade admission | Same constructor, one store | ordinary store opening keeps its fence refusal; `upgrade-required offline command preserves the diagnostic, never enables writes, and releases both locks` (D1a-10-upgrade-CLI closed) |
@@ -1868,8 +1870,10 @@ controller runs managed servers, and the CLI command uses its own Git reader.
 | `project.list` | read | `collection(project:read)` | API, unix, MCP (`project_list`), CLI `projects list` |
 | `project.status` | read | `project:read` on `project` | API, unix, MCP (`project_status`), CLI `projects status` |
 | `project.worktrees` | query | `project:read` on `project` | API, unix, MCP (`project_worktrees`), CLI `projects worktrees` |
+| [`project.wait`](#waits) (D3-3c) | bounded stream | `project:read` on `project` | API, unix, MCP (`project_wait`), online CLI `projects wait` |
 
-All three declare `excludedListeners: ["worker"]`. `H` in the dispositions is
+The first three operations exclude the worker. The wait also excludes
+offline execution. `H` in the dispositions is
 the API on TCP and the unix socket, never the worker listener, so the worker path
 parser refuses them as `not_found`/`operation_not_found` and the runner refuses
 a worker context as `operation_not_registered`. In `legacy` or another unknown
@@ -3319,6 +3323,10 @@ the same canonical answer before the synchronous network write.
 `projectId`, an opaque `cursor` of 1–128 well-formed UTF-16 code units
 without C0, DEL or C1 controls, and optional
 `timeoutMs` (default 10000, range 1–20000). It takes no idempotency key.
+The input parser rejects any malformed field, including an out-of-range
+timeout, with `invalid_request`/`invalid_project_wait`. The runner's
+`invalid_wait_timeout` check applies to the duration returned by the
+operation after parsing.
 The [client procedure](authentication.md#wait-for-a-project-change-integration-branch)
 uses a never-issued cursor for the initial observation. Subsequent waits
 observe the compact project state, including registrations beyond the
@@ -3336,6 +3344,8 @@ it identifies the durable principal. The controller epoch changes on
 restart, invalidating all previously issued project cursors. A further
 limit of 16 simultaneous `project.wait` calls leaves capacity for other
 requests on a listener with 32 slots.
+The initial observation consumes a slot too. At capacity, even a request
+with a new cursor can receive `busy`/`too_many_waiters`.
 
 On API, unix and MCP, only a valid `project.wait` request adds its wait
 duration to the usual ten-second request budget. The maximum total is

@@ -1,6 +1,6 @@
 ---
 audience: "contributors implementing the controller and user interface"
-last_reviewed: "2026-12-20"
+last_reviewed: "2026-12-21"
 source_of_truth: "runtime, persistence, configuration, and distribution decisions"
 status: "active"
 ---
@@ -1006,6 +1006,7 @@ worktree-control config mcp
 worktree-control projects create --name <name> [--repository <path> [--port <port>] [--preset auto|node|django|none|godot-web]]
 worktree-control projects list
 worktree-control projects status <project-id> [--compact] [--after-registration-id <registration-id>]
+worktree-control projects wait <project-id> --cursor <cursor> [--timeout-ms <ms>]
 worktree-control projects worktrees <project-id>
 worktree-control projects attach <project-id> --name <name> --repository <path>
 worktree-control projects move <registration-id> --destination-project <project-id> --expected-mapping-version <version>
@@ -1017,7 +1018,11 @@ worktree-control service status|start|stop|restart|open|url|uninstall
 ```
 
 On the integration branch, [project reads](authentication.md#replace-old-browser-and-cli-reads-integration-branch)
-use the local operator's private socket or offline lock. The release
+use the local operator's private socket or offline lock. The
+[project wait](authentication.md#wait-for-a-project-change-integration-branch)
+requires a running controller. When the CLI acquires the lock itself,
+it releases the lock and reports `controller_unavailable` without opening
+the database. The release
 candidate used `project list [--json]` for its dashboard snapshot.
 
 Project mutations share `ControlService` with HTTP and MCP. When the user

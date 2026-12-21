@@ -165,13 +165,17 @@ worktree resource URIs, plus `worktree-switcher://projects` with a filtered list
 Resource reads use the same application policy and allowlists as their tools;
 worktree discovery rechecks authority after Git returns.
 
-`get_project_status_compact` wraps the safe scoped status in a versioned envelope
+On the release candidate, `get_project_status_compact` wraps the safe scoped status in a versioned envelope
 with `epoch`, `cursor`, `observedAt` and `retryAfterMs`. It reads no Git, logs,
 global capacity or test queue. Its cursor binds project, principal, credential
 and MCP session, and changes only with the visible projection. A cursor grants
 no authority and cannot be used to read another project.
 
-Scoped `wait_for_status_change` accepts exactly one of `projectId` or `runId`,
+On the integration branch, use [`project_wait`](authentication.md#wait-for-a-project-change-integration-branch)
+on `/mcp/operations` for the project. Scoped `wait_for_status_change` on
+`/mcp` now requires `runId` and rejects `projectId`.
+
+On the release candidate, scoped `wait_for_status_change` accepts exactly one of `projectId` or `runId`,
 plus `cursor` and optional `timeoutMs` (default 10 seconds, maximum 20). A run
 target needs `tests:run` and the run's original principal and credential.
 It shares the existing 128-global/four-per-session/64-target waiter limits and
@@ -458,7 +462,7 @@ the source attribution, comparisons, reason codes, and process outcome. Only an
 explicit in-memory tail read, defaulting to 40 and allowing at most 100 lines
 within 16 KiB.
 
-`wait_for_status_change` accepts exactly one project or run and a previous
+The release candidate's `wait_for_status_change` accepts exactly one project or run and a previous
 cursor. It samples compact state only while waiters exist, every second, with a
 10-second default and 20-second maximum. Limits are 128 global waiters, four per
 MCP session, and 64 targets. Timeout returns no repeated snapshot and includes
