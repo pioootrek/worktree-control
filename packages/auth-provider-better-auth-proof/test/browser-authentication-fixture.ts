@@ -1,4 +1,5 @@
 import { request as httpRequest, type OutgoingHttpHeaders } from "node:http";
+import { isIP, type Server, type Socket } from "node:net";
 import { join } from "node:path";
 import { expect } from "vitest";
 import type { ControlService } from "@/server/control-service";
@@ -25,6 +26,24 @@ export function aroundBrowser(run: () => Promise<BrowserLifetimeOf>): BrowserLif
   result.catch(() => undefined);
   return { result, settled: lifetime.then(value => value.settled, () => undefined) };
 }
+/**
+ * Gives every connection of a fixture listener on a Unix socket the explicit
+ * trusted fixture peer as its remote address. A Unix peer has no IP, and the
+ * operations cookie route takes the client IP it hands the provider only from
+ * `socket.remoteAddress` (`authenticationProviderHeaders`, with no fixture
+ * input): without this, every cookie request there is refused before its body
+ * with 503 `unavailable`/`database_unavailable` (effect `null`), so no mint,
+ * credential check or runner decision is ever reached. The browser adapter
+ * already uses the same peer through its explicit `trustedFixturePeer`.
+ * Production listeners are TCP and keep their real peer; nothing here reaches
+ * production, and the route still refuses a peer that is not an IP.
+ */
+export function trustFixturePeer(server: Server, peer: string): void {
+  if (!isIP(peer)) throw new Error("Invalid fixture peer.");
+  server.prependListener("connection", (socket: Socket) => {
+    Object.defineProperty(socket, "remoteAddress", { configurable: true, value: peer });
+  });
+}
 export async function browserFixture(faults: ProofFaultInjection = {}, options = {}, maxInFlight = 8, factors?: ProviderFactorOptions, transport: typeof TRANSPORT_LIMITS = TRANSPORT_LIMITS, unreleasedSessions?: number, sessionPolicy?: typeof SESSION_POLICY) {
   const f = await strictProof(faults, options, undefined, factors, unreleasedSessions, sessionPolicy);
   const { subject } = await f.runtime.provisionLocal({ principalId: f.human.principalId, email: HUMAN_EMAIL, name: "Human", password: HUMAN_PASSWORD, actor: "test" });
@@ -46,6 +65,8 @@ export async function browserFixture(faults: ProofFaultInjection = {}, options =
     webRoot: f.root, host: "127.0.0.1", port: 0, accessToken: "fixture",
     operations, publicOrigin: ORIGIN, operationsCookieBoundary: { origin: ORIGIN, cookieBytes: transport.cookieBytes } };
   const http = createControllerServer(httpOptions);
+  // The same explicit peer for the operations cookie route on this Unix listener (see `trustFixturePeer`).
+  trustFixturePeer(http.server, peer);
   const socketPath = join(f.root, "browser.sock");
   await new Promise<void>((resolve, reject) => { http.server.once("error", reject); http.server.listen(socketPath, resolve); });
   const project = await f.run(() => seedKnowledgeProject(f.store, "Browser grant"));

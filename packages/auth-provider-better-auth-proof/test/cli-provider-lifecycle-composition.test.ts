@@ -16,7 +16,7 @@ import { AuthenticationService, loadAuthenticationProvider, type AuthenticationP
 import { IdentityService, OPERATOR_PRINCIPAL_ID, type ProviderSessionActor } from "@/server/modules/identity";
 import { LegacyKnowledgeContentService } from "@/server/modules/knowledge/legacy-content-fixture";
 import { cliFixture } from "./cli-provider-fixture";
-import { BrowserClient, refusedWith } from "./browser-authentication-fixture";
+import { BrowserClient, refusedWith, trustFixturePeer } from "./browser-authentication-fixture";
 import { lifetimeOperations } from "./isolated-browser-composition";
 import { providerAuthority, RETIRED_KNOWLEDGE_ROUTE } from "./legacy-knowledge-probes";
 import { ORIGIN, HUMAN_EMAIL, HUMAN_PASSWORD, PROVIDER_ENTRY, count, readCommitted } from "./fixture";
@@ -121,6 +121,8 @@ async function compositionFixture(options: { beforeLoad?(): Promise<void>; after
       mcpStatus: () => ({ phase: "disabled" as const, endpoint: null, transport: "streamable-http" as const, network: "loopback" as const, authentication: "bearer" as const, activeSessions: 0 }),
       webRoot: files.root, host: "127.0.0.1", port: 0, accessToken: "fixture", maintenance: () => maintenance,
       operations, publicOrigin: ORIGIN, operationsCookieBoundary: { origin: ORIGIN, cookieBytes: CONTROLLER_AUTHENTICATION_POLICY.limits.cookieBytes } });
+    // The adapter's explicit peer, also for the operations cookie route on this Unix listener (see `trustFixturePeer`).
+    trustFixturePeer(server.server, peer);
     await new Promise<void>((resolve, reject) => { server.server.once("error", reject); server.server.listen(socket, resolve); });
     listening = true;
     return { client: new BrowserClient(socket), close: async () => { listening = false; await server.close(); } };
