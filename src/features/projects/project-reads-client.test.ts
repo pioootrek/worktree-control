@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   ProjectReadError, describeSession, isKnowledgeOperationName, isKnowledgeWrite, isProjectMutationId, knowledgeOperation, listAllProjects, projectMutation,
-  projectRegistrations, projectStatus, projectWorktrees, type ProjectReadCredential,
+  projectRegistrations, projectStatus, projectWorktrees, type ProjectMutationId, type ProjectReadCredential,
 } from "./project-reads-client";
 
 const INSTALLATION_TOKEN = `wsi_${"0123abcd-".repeat(4)}_${"a".repeat(64)}`;
@@ -1074,6 +1074,85 @@ describe("project reads client: project mutations", () => {
     expect(await projectMutation(session, "registration.move", moveInput())).toEqual(movedAnswer());
     expect(sent(fetch).headers.has("Idempotency-Key")).toBe(false);
     expect(sent(fetch).init.credentials).toBe("same-origin");
+  });
+
+  /**
+   * One request and success of each of the six mutations, as the controller's projection releases them, and an
+   * answer that disagrees with the request in one field.
+   */
+  const SIX: readonly (readonly [ProjectMutationId, Record<string, unknown>, () => unknown, () => unknown])[] = [
+    ["project.create", { name: "Solo" },
+      () => ({ project: { projectId: "p-solo", name: "Solo", status: "active", revision: 1 }, registration: null }),
+      () => ({ project: { projectId: "p-solo", name: "Other", status: "active", revision: 1 }, registration: null })],
+    ["project.archive", { projectId: "alpha", expectedRevision: 3 },
+      () => ({ project: { projectId: "alpha", name: "Alpha", status: "archived", revision: 4 } }),
+      () => ({ project: { projectId: "alpha", name: "Alpha", status: "archived", revision: 5 } })],
+    ["project.restore", { projectId: "alpha", expectedRevision: 3 },
+      () => ({ project: { projectId: "alpha", name: "Alpha", status: "active", revision: 4 } }),
+      () => ({ project: { projectId: "alpha", name: "Alpha", status: "archived", revision: 4 } })],
+    ["registration.attach", { projectId: "alpha", name: "Web", repositoryPath: "/work/web", port: 3100 },
+      () => ({ registration: { registrationId: "r-web", projectId: "alpha", name: "Web", port: 3100, mappingVersion: 1 } }),
+      () => ({ registration: { registrationId: "r-web", projectId: "alpha", name: "Web", port: 3101, mappingVersion: 1 } })],
+    ["registration.detach", { registrationId: "reg-a", expectedMappingVersion: 3 },
+      () => ({ registrationId: "reg-a", projectId: null, detached: true }),
+      () => ({ registrationId: "reg-b", projectId: null, detached: true })],
+    ["registration.move", moveInput(), () => movedAnswer(), () => movedAnswer({ projectId: "alpha" })],
+  ];
+
+  it("sends each of the six mutations to its own operation once, with the raw input and its key, and delivers the checked result", async () => {
+    expect(SIX.map(([operation]) => operation)).toEqual(["project.create", "project.archive", "project.restore", "registration.attach", "registration.detach", "registration.move"]);
+    for (const credential of [installation, session, open]) {
+      for (const [operation, input, answer] of SIX) {
+        const fetch = stub(json(200, answer()));
+        await expect(projectMutation(credential, operation, input, { idempotencyKey: KEY }), operation).resolves.toEqual(answer());
+        expect(fetch).toHaveBeenCalledTimes(1);
+        const request = sent(fetch);
+        expect(request.path).toBe(`/api/operations/${operation}`);
+        expect(request.init.body).toBe(JSON.stringify(input));
+        expect(request.headers.get("Idempotency-Key")).toBe(KEY);
+        expect(request.headers.has("Coordination-Session")).toBe(false);
+        expect(request.headers.get("Authorization")).toBe(credential === installation ? `Bearer ${INSTALLATION_TOKEN}` : null);
+        expect(request.init).toMatchObject({ method: "POST", mode: "same-origin", cache: "no-store", redirect: "error",
+          credentials: credential === session ? "same-origin" : "omit" });
+      }
+    }
+  });
+
+  it("delivers no success of any mutation that disagrees with its request, after one request and with the effect unknown", async () => {
+    for (const [operation, input, , disagreeing] of SIX) {
+      const fetch = stub(json(200, disagreeing()));
+      const error = await refused(projectMutation(installation, operation, input, { idempotencyKey: KEY }), 0, "mismatched_response");
+      expect(error.effect, operation).toBe("unknown");
+      expect(fetch).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it("keeps each mutation's released conflict definite and never repeats it", async () => {
+    for (const [operation, input] of SIX) {
+      const fetch = stub(mutationRefusal("conflict", 409, "revision_conflict", "none", "not_started"));
+      const error = await refused(projectMutation(installation, operation, input, { idempotencyKey: KEY }), 409, "revision_conflict");
+      expect([error.category, error.retry, error.effect]).toEqual(["conflict", "none", "not_started"]);
+      expect(fetch).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it("allows create and attach a Godot Web configuration above the listener's 64 KiB default", async () => {
+    const godotWeb = {
+      exporter: { kind: "command", command: ["godot", ...Array.from({ length: 31 }, () => "\u20ac".repeat(512))], outputDirectory: "build" },
+      watch: { paths: Array.from({ length: 16 }, () => "a".repeat(240)), ignore: Array.from({ length: 64 }, () => "b".repeat(240)) },
+    };
+    const registration = { repositoryPath: `/${"\u20ac".repeat(4095)}`, launchPreset: "godot-web", godotWeb };
+    const cases: readonly (readonly [ProjectMutationId, Record<string, unknown>, unknown])[] = [
+      ["project.create", { name: "Game", registration },
+        { project: { projectId: "p-game", name: "Game", status: "active", revision: 1 }, registration: { registrationId: "r-game", projectId: "p-game", name: "Game", port: 3000, mappingVersion: 1 } }],
+      ["registration.attach", { projectId: "alpha", name: "Game", ...registration },
+        { registration: { registrationId: "r-game", projectId: "alpha", name: "Game", port: 3000, mappingVersion: 1 } }],
+    ];
+    for (const [operation, input, answer] of cases) {
+      const fetch = stub(json(200, answer));
+      await expect(projectMutation(installation, operation, input, { idempotencyKey: KEY }), operation).resolves.toEqual(answer);
+      expect(new TextEncoder().encode(String(sent(fetch).init.body)).byteLength).toBeGreaterThan(64 * 1024);
+    }
   });
 
   it("refuses an input or key it will not send, without a request", async () => {

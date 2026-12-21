@@ -168,10 +168,9 @@ import { knowledgeAttachmentAnswer } from "@/features/knowledge/knowledge-attach
  * request here does; after the request was sent its outcome is unknown to
  * the caller.
  *
- * `legacyKnowledgeTransport`
- * prepares the same exclusive credential for the deferred legacy route and
- * checks the tab handle; it sends nothing. `tabCoordinationEnd` gives the
- * handle's end signal alone, never its port.
+ * Nothing here sends to the retired `/api/knowledge` route: every request is
+ * `POST /api/operations/{id}`. `tabCoordinationEnd` gives the handle's end
+ * signal alone, never its port.
  */
 
 export type {
@@ -1190,19 +1189,6 @@ export async function projectMutation<N extends ProjectMutationId>(credential: P
       throw sentWriteFailure(error);
     }
   }, true);
-}
-
-/**
- * The exclusive credential of `credential` for the deferred legacy Knowledge
- * route, after the same grammar check as every read and the tab handle's
- * scope and liveness checks; `live` tells whether the handle is still live.
- * Nothing is sent and the binding is never presented there.
- */
-export function legacyKnowledgeTransport(credential: ProjectReadCredential, tab: TabCoordination):
-  { headers: Record<string, string>; credentials: RequestCredentials; live: () => boolean } {
-  const prepared = prepare(credential);
-  const port = portFor(tab, prepared);
-  return { headers: { ...prepared.headers }, credentials: prepared.credentials, live: () => port.live };
 }
 
 /**

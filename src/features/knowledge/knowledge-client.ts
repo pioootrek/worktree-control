@@ -1,7 +1,7 @@
-import { isLegacyKnowledgeOperation, type KnowledgeFailure, type KnowledgeInput, type KnowledgeOperation, type KnowledgePage } from "@/shared/contracts/knowledge";
+import { type KnowledgeFailure, type KnowledgeInput, type KnowledgeOperation, type KnowledgePage } from "@/shared/contracts/knowledge";
 import type { TabCoordination } from "@/features/coordination/tab-coordination";
 import {
-  checkTabCoordination, describeSession, isKnowledgeOperationName, isKnowledgeWrite, knowledgeOperation, legacyKnowledgeTransport, listAllProjects,
+  checkTabCoordination, describeSession, isKnowledgeOperationName, isKnowledgeWrite, knowledgeOperation, listAllProjects,
   ProjectReadError, projectStatus, tabCoordinationEnd, type ProjectReadCredential, type SessionDescription,
 } from "@/features/projects/project-reads-client";
 
@@ -14,12 +14,12 @@ import {
  * through the project reads client, with its credential checks, the bounds
  * of each operation and the tab's coordination binding; project discovery
  * and the project header use `project.list` and `project.status`, and the
- * identity `session.describe`. Only the three project writes still deferred
- * to D3-3 (`isLegacyKnowledgeOperation`: archive, restore and runtime
- * linking) use the legacy `/api/knowledge` route, with their original
- * request shape and allowances, never queued. A refusal is never retried on
- * another route, credential or mode, and a submitted write is never sent
- * again by this client.
+ * identity `session.describe`. Nothing goes to the retired `/api/knowledge`
+ * route (D3-3b): project archive and restore are project mutations
+ * (`projectMutation` of the project reads client), runtime linking was
+ * removed, and their old names are refused here before anything is sent. A
+ * refusal is never retried on another route, credential or mode, and a
+ * submitted write is never sent again by this client.
  *
  * A credential belongs to one mounted session (`createKnowledgeSession`): the
  * dashboard credential and tab handle it was made with, and the callback it
@@ -302,95 +302,6 @@ function viewFailure(session: Session, error: unknown, write: boolean, signal: A
   return new KnowledgeClientError({ code: error.reason, error: "Knowledge request failed." }, error.status, error.reason);
 }
 
-const FAILURE_CODE = /^[a-z][a-z0-9_]{0,63}$/;
-/** The media type the legacy route answers with; a refusal in any other is not the route's own. */
-const JSON_TYPE = /^application\/json(?:\s*;\s*charset=utf-8)?$/i;
-const MAX_FAILURE_TEXT = 1000;
-const MAX_VIOLATIONS = 100;
-
-/** Whether a legacy refusal body is one the route releases: an object with a code in its grammar. */
-function releasedLegacyFailure(value: unknown): boolean {
-  return typeof value === "object" && value !== null && !Array.isArray(value)
-    && typeof (value as { code?: unknown }).code === "string" && FAILURE_CODE.test((value as { code: string }).code);
-}
-
-/** The fields of a legacy refusal the views read, each checked; nothing else is kept. */
-function legacyFailure(value: unknown): KnowledgeFailure {
-  const body = typeof value === "object" && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : {};
-  const failure: KnowledgeFailure = {
-    code: typeof body.code === "string" && FAILURE_CODE.test(body.code) ? body.code : "request_failed",
-    error: typeof body.error === "string" && body.error.length <= MAX_FAILURE_TEXT ? body.error : "Knowledge request failed.",
-  };
-  if (typeof body.currentRevision === "number" && Number.isSafeInteger(body.currentRevision) && body.currentRevision >= 1) failure.currentRevision = body.currentRevision;
-  const details = body.details;
-  if (typeof details === "object" && details !== null && !Array.isArray(details)) {
-    const { violations, recovery } = details as Record<string, unknown>;
-    if (Array.isArray(violations) && violations.length <= MAX_VIOLATIONS && violations.every(item => typeof item === "object" && item !== null && !Array.isArray(item))
-      && typeof recovery === "string" && recovery.length <= MAX_FAILURE_TEXT) {
-      failure.details = { violations: violations.map(item => ({ ...(item as object) })) as NonNullable<KnowledgeFailure["details"]>["violations"], recovery };
-    }
-  }
-  return failure;
-}
-
-/**
- * One deferred project write on `/api/knowledge`, as before D3-2b: `{
- * operation, input }` with the key inside the input and the route's own
- * request and response allowances (64 KiB). Every deferred operation is a
- * write. Only the credential is the session's, exclusively, and only while
- * its tab handle is live.
- *
- * A sent write's refusal rules its effect out only when it is definite: the
- * route's own (its JSON media type and a body in its grammar) and not a
- * server failure. Any other refusal, a 401 included, is a
- * `KnowledgeWriteOutcomeError` with the effect `unknown`; a 401 still reports
- * the lost login. An answer after the tab handle ended delivers nothing and
- * reports no lost login: the write keeps `committed` for a valid success,
- * `unknown` for any other answer except a definite refusal.
- */
-async function legacyRequest<T>(session: Session, operation: string, input: unknown, signal: AbortSignal | undefined): Promise<T> {
-  let transport: ReturnType<typeof legacyKnowledgeTransport>;
-  try { transport = legacyKnowledgeTransport(session.credential, session.tab); } catch (error) { throw viewFailure(session, error, false, signal); }
-  const uncertain = (reason: string, effect: KnowledgeWriteOutcomeError["effect"] = "unknown") => new KnowledgeWriteOutcomeError(reason, effect, 0);
-  let response: Response;
-  try {
-    response = await fetch("/api/knowledge", {
-      method: "POST", mode: "same-origin", cache: "no-store", credentials: transport.credentials, redirect: "error", referrerPolicy: "strict-origin",
-      headers: transport.headers, body: JSON.stringify({ operation, input }), signal,
-    });
-  } catch (error) {
-    if (signal?.aborted) throw signal.reason ?? error;
-    throw uncertain("transport_failed");
-  }
-  let value: unknown;
-  try { value = await response.json(); } catch {
-    if (signal?.aborted) throw signal.reason;
-    value = undefined;
-  }
-  const success = response.status === 200 && typeof value === "object" && value !== null && !Array.isArray(value);
-  // A torn or foreign refusal (another media type or body) is not the route's own.
-  const released = !response.ok && JSON_TYPE.test(response.headers.get("Content-Type") ?? "") && releasedLegacyFailure(value);
-  const definite = released && response.status < 500;
-  // An answer that arrives after the tab handle ended belongs to no current view: nothing of it is delivered.
-  if (!transport.live()) throw definite ? localFailure("coordination_ended") : uncertain("coordination_ended", success ? "committed" : "unknown");
-  // HTTP status is authoritative even if an expired-session answer has no JSON body.
-  if (response.status === 401) {
-    session.lost(signal);
-    // Only the route's own refusal shows that a sent write was refused before its effect.
-    if (!definite) throw new KnowledgeWriteOutcomeError("malformed_error", "unknown", 401);
-    throw new KnowledgeClientError({ ...legacyFailure(value), code: "invalid_credential" }, 401);
-  }
-  if (!response.ok) {
-    const failure = legacyFailure(value);
-    if (response.status >= 500) throw new KnowledgeWriteOutcomeError(failure.code, "unknown", response.status);
-    // A torn or foreign refusal of a sent write cannot show that nothing was written.
-    if (!released) throw new KnowledgeWriteOutcomeError("malformed_error", "unknown", response.status);
-    throw new KnowledgeClientError(failure, response.status);
-  }
-  if (!success) throw uncertain("malformed_response");
-  return value as T;
-}
-
 const IDEMPOTENCY_FIELD = "idempotencyKey";
 
 /**
@@ -402,12 +313,13 @@ const IDEMPOTENCY_FIELD = "idempotencyKey";
  * checked copy the project reads client delivers: a download is `{
  * attachment, dataBase64, disposition }` whose bytes have the attachment's
  * size and digest. `project` and `projects` are not operations here: use
- * `knowledgeProject` and `knowledgeProjects`.
+ * `knowledgeProject` and `knowledgeProjects`. Any other name outside the
+ * closed list, a retired project write included, is `unsupported_operation`
+ * before any request.
  */
 export async function knowledgeRequest<T, K extends KnowledgeOperation = KnowledgeOperation>(token: KnowledgeCredential, operation: K, input: KnowledgeInput<K>, signal?: AbortSignal): Promise<T> {
   const session = sessionOf(token);
-  // Every deferred operation is a write: sent at once, never queued.
-  if (isLegacyKnowledgeOperation(operation)) return legacyRequest<T>(session, operation, input, signal);
+  // `project`, `projects` and the retired project writes (`archive_project`, `restore_project`, `link_runtime`) are never sent.
   if (!isKnowledgeOperationName(operation)) throw localFailure("unsupported_operation");
   const write = isKnowledgeWrite(operation);
   if (typeof input !== "object" || input === null || Array.isArray(input)) throw localFailure("invalid_input");

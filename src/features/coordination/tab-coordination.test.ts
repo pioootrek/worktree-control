@@ -40,6 +40,15 @@ const item = (projectId: string) => ({ projectId, name: `${projectId} project`, 
 const FIRST_PAGE = Array.from({ length: 100 }, (_, index) => item(`p${String(index).padStart(4, "0")}`));
 const statusBody = { projectId: "alpha", name: "Alpha", status: "active", revision: 1, writable: true, compact: false, registrations: [], registrationsTruncated: false };
 const worktreesBody = { projectId: "alpha", registrations: [], registrationsTruncated: false };
+const registrationDetail = (registrationId: string) => ({
+  registrationId, name: `${registrationId} app`, port: 3000, phase: "stopped", worktreePath: null, claim: "none", mappingVersion: 1,
+  selectedWorktreePath: null, startedAt: null, managedServer: false, launch: { executable: "pnpm", args: ["dev"] },
+});
+/** A full first `project.status` page: the most registrations one page releases. */
+const REGISTRATIONS = Array.from({ length: 16 }, (_, index) => registrationDetail(`r${String(index).padStart(4, "0")}`));
+const archiveInput = { projectId: "alpha", expectedRevision: 1 };
+const archived = { project: { projectId: "alpha", name: "Alpha", status: "archived", revision: 2 } };
+const MUTATION_KEY = "archive-1";
 
 const sessionId = (n: number) => `${String(n).padStart(8, "0")}-0000-4000-8000-${String(n).padStart(12, "0")}`;
 const secretOf = (n: number) => `wcs_${sessionId(n)}_${n.toString(16).padStart(64, "0")}`;
@@ -69,6 +78,8 @@ class Server {
   token: string | null = INSTALLATION_TOKEN;
   capacity = true;
   pages = 1;
+  /** `project.status` pages: 1, or a full truncated page and then an empty last one. */
+  statusPages = 1;
   next = 1;
   readonly sessions = new Map<string, { id: string; owner: string; live: boolean }>();
   readonly calls: Call[] = [];
@@ -116,8 +127,16 @@ class Server {
         if (this.pages === 1) return json(200, { items: [item("alpha")], nextCursor: null });
         return cursor === undefined ? json(200, { items: FIRST_PAGE, nextCursor: "c1" }) : json(200, { items: [item("q0000")], nextCursor: null });
       }
-      case "project.status": return json(200, statusBody);
+      case "project.status": {
+        if (this.statusPages === 1) return json(200, statusBody);
+        const after = (JSON.parse(call.body) as { afterRegistrationId?: string }).afterRegistrationId;
+        return json(200, after === undefined ? { ...statusBody, registrations: REGISTRATIONS, registrationsTruncated: true } : statusBody);
+      }
       case "project.worktrees": return json(200, worktreesBody);
+      case "project.archive": {
+        const input = JSON.parse(call.body) as { projectId: string; expectedRevision: number };
+        return json(200, { project: { projectId: input.projectId, name: "Alpha", status: "archived", revision: input.expectedRevision + 1 } });
+      }
     }
     return json(404, {});
   }
@@ -1039,5 +1058,177 @@ describe("tab coordination: capacity after a binding", () => {
     expect((await failure(again.reads, again.reads.projectStatus(credential, "alpha", undefined, other))).reason).toBe("transport_failed");
     await again.reads.projectStatus({ kind: "installation", token: OTHER_TOKEN }, "alpha", undefined, other);
     expect(again.server.presented()).toEqual([["coordination.renew", secretOf(7)], ["coordination.open", null], ["project.status", secretOf(8)]]);
+  });
+});
+
+describe("tab coordination: project mutations and paged registrations (D3-3b)", () => {
+  const scoped = (tabs: Tabs, mode: "account" | "token" | "open") =>
+    mode === "account" ? tabs.beginTabCoordination("account", "ada") : tabs.beginTabCoordination(mode);
+  const credentialOf = (mode: "account" | "token" | "open") => mode === "account" ? session : mode === "token" ? installation : open;
+  const mutations = (server: Server) => server.ops().filter(op => op === "project.archive").length;
+
+  it("presents the tab's binding with the original credential alone and the key in its header, and sends the mutation once", async () => {
+    for (const mode of ["token", "account", "open"] as const) {
+      const { server, tabs, reads } = await setup({ mode });
+      const tab = scoped(tabs, mode);
+      await expect(reads.projectMutation(credentialOf(mode), "project.archive", archiveInput, { idempotencyKey: MUTATION_KEY, tab })).resolves.toEqual(archived);
+      expect(server.presented()).toEqual(mode === "account"
+        ? [["coordination.open", null], ["session.describe", secretOf(1)], ["project.archive", secretOf(1)]]
+        : [["coordination.open", null], ["project.archive", secretOf(1)]]);
+      const call = server.calls.at(-1)!;
+      expect(call.body).toBe(JSON.stringify(archiveInput));
+      expect(call.headers.get("idempotency-key")).toBe(MUTATION_KEY);
+      expect(call.headers.get("authorization")).toBe(mode === "token" ? `Bearer ${INSTALLATION_TOKEN}` : null);
+      expect(call.init.credentials).toBe(mode === "account" ? "same-origin" : "omit");
+      await flush();
+      expect(mutations(server)).toBe(1);
+    }
+  });
+
+  it("a stale refusal of a sent mutation discards the binding as coordination_lost with its released effect, and is never resent", async () => {
+    for (const reason of ["invalid_coordination_session", "coordination_session_not_live", "coordination_session_changed"]) {
+      for (const effect of ["not_started", "committed"]) {
+        const { server, tabs, reads } = await setup({ mode: "token" });
+        const tab = tabs.beginTabCoordination("token");
+        await reads.projectStatus(installation, "alpha", undefined, tab);
+        server.overrides.push(call => call.op === "project.archive" ? refusal("unauthenticated", 401, reason, "reauthenticate", effect) : undefined);
+        const error = await failure(reads, reads.projectMutation(installation, "project.archive", archiveInput, { idempotencyKey: MUTATION_KEY, tab }));
+        // Retryable by the person, never a lost login, and never repeated by the client.
+        expect([error.status, error.reason, error.category, error.retry, error.effect]).toEqual([0, "coordination_lost", "unavailable", "retry", effect]);
+        await flush();
+        expect(server.presented()).toEqual([["coordination.open", null], ["project.status", secretOf(1)], ["project.archive", secretOf(1)]]);
+        // The next read opens a fresh session for itself; the mutation is not sent with it.
+        await reads.projectStatus(installation, "alpha", undefined, tab);
+        expect(server.presented().slice(3)).toEqual([["coordination.open", null], ["project.status", secretOf(2)]]);
+        expect(mutations(server)).toBe(1);
+      }
+    }
+  });
+
+  it("a stale refusal of an account tab's mutation is not a lost login: the next read confirms a new binding for the same account", async () => {
+    const { server, tabs, reads } = await setup({ mode: "account" });
+    const tab = tabs.beginTabCoordination("account", "ada");
+    await reads.projectStatus(session, "alpha", undefined, tab);
+    server.invalidate();
+    const error = await failure(reads, reads.projectMutation(session, "project.archive", archiveInput, { idempotencyKey: MUTATION_KEY, tab }));
+    expect([error.status, error.reason]).toEqual([0, "coordination_lost"]);
+    await reads.projectStatus(session, "alpha", undefined, tab);
+    expect(server.presented().slice(3)).toEqual([
+      ["project.archive", secretOf(1)], ["coordination.open", null], ["session.describe", secretOf(2)], ["project.status", secretOf(2)],
+    ]);
+    expect(mutations(server)).toBe(1);
+  });
+
+  it("a mutation that shares a failed open with a read is never sent and carries none of the open's effect", async () => {
+    const { server, tabs, reads } = await setup({ mode: "token" });
+    const gate = deferred<Response>();
+    let opens = 0;
+    server.overrides.push(call => call.op === "coordination.open" && opens++ === 0 ? held(call.init, gate.promise) : undefined);
+    const tab = tabs.beginTabCoordination("token");
+    const read = reads.projectStatus(installation, "alpha", undefined, tab);
+    const write = reads.projectMutation(installation, "project.archive", archiveInput, { idempotencyKey: MUTATION_KEY, tab });
+    await flush();
+    gate.resolve(refusal("outcome_unknown", 409, "coordination_outcome_unknown", "inspect_first", "unknown"));
+    expect((await failure(reads, read)).reason).toBe("coordination_outcome_unknown");
+    const error = await failure(reads, write);
+    expect([error.status, error.reason, error.effect]).toEqual([409, "coordination_outcome_unknown", "not_started"]);
+    expect(server.ops()).toEqual(["coordination.open"]);
+    // Nothing is sent again on its own: a later read opens its own session, and the mutation stays unsent.
+    await reads.projectStatus(installation, "alpha", undefined, tab);
+    await flush();
+    expect(server.ops()).toEqual(["coordination.open", "coordination.open", "project.status"]);
+  });
+
+  it("a sibling's lost login stops the reopen a mutation waits on and rejects it unsent with that refusal", async () => {
+    const { server, tabs, reads } = await setup({ mode: "token" });
+    const tab = tabs.beginTabCoordination("token");
+    await reads.projectStatus(installation, "alpha", undefined, tab);
+    const gate = deferred<Response>();
+    server.overrides.push(call => {
+      if (call.op === "project.worktrees") return gate.promise;
+      if (call.op === "project.list") return stale();
+      if (call.op === "coordination.open") return held(call.init);
+      return undefined;
+    });
+    const sibling = reads.projectWorktrees(installation, "alpha", undefined, tab);
+    await flush();
+    const reader = reads.listAllProjects(installation, undefined, tab);
+    reader.catch(() => undefined);
+    for (let i = 0; i < 50 && !server.ops().includes("coordination.open", 1); i++) await flush();
+    const reopen = server.calls.at(-1)!;
+    expect(reopen.op).toBe("coordination.open");
+    const write = reads.projectMutation(installation, "project.archive", archiveInput, { idempotencyKey: MUTATION_KEY, tab });
+    write.catch(() => undefined);
+    await flush();
+    gate.resolve(refusal("unauthenticated", 401, "invalid_credential", "reauthenticate"));
+    const lost = await failure(reads, sibling);
+    expect([lost.status, lost.reason, lost.effect]).toEqual([401, "invalid_credential", null]);
+    await expect(write).rejects.toBe(lost);
+    await expect(reader).rejects.toBe(lost);
+    expect(reopen.init.signal?.aborted).toBe(true);
+    expect(mutations(server)).toBe(0);
+  });
+
+  it("a mutation answered after the tab handle ended keeps the effect committed and delivers nothing", async () => {
+    const { server, tabs, reads } = await setup({ mode: "token" });
+    const gate = deferred<Response>();
+    server.overrides.push(call => call.op === "project.archive" ? gate.promise : undefined);
+    const tab = tabs.beginTabCoordination("token");
+    const write = reads.projectMutation(installation, "project.archive", archiveInput, { idempotencyKey: MUTATION_KEY, tab });
+    for (let i = 0; i < 50 && !server.ops().includes("project.archive"); i++) await flush();
+    tabs.endTabCoordination();
+    gate.resolve(json(200, archived));
+    const error = await failure(reads, write);
+    expect([error.status, error.reason, error.effect]).toEqual([0, "coordination_ended", "committed"]);
+    await flush();
+    expect(server.ops()).toEqual(["coordination.open", "project.archive"]);
+  });
+
+  it("an account tab without capacity never sends a mutation unbound; a token tab that never held a binding sends it unbound once", async () => {
+    const account = await setup({ mode: "account" });
+    account.server.capacity = false;
+    const refused = await failure(account.reads, account.reads.projectMutation(session, "project.archive", archiveInput,
+      { idempotencyKey: MUTATION_KEY, tab: account.tabs.beginTabCoordination("account", "ada") }));
+    expect([refused.status, refused.reason, refused.retry, refused.effect]).toEqual([0, "coordination_capacity", "retry", null]);
+    expect(account.server.ops()).toEqual(["coordination.open"]);
+
+    const token = await setup({ mode: "token" });
+    token.server.capacity = false;
+    await expect(token.reads.projectMutation(installation, "project.archive", archiveInput,
+      { idempotencyKey: MUTATION_KEY, tab: token.tabs.beginTabCoordination("token") })).resolves.toEqual(archived);
+    expect(token.server.presented()).toEqual([["coordination.open", null], ["project.archive", null]]);
+  });
+
+  it("a refresh after a mutation reads every registration page under the same binding and writes nothing more", async () => {
+    const { server, tabs, reads } = await setup({ mode: "token" });
+    server.statusPages = 2;
+    const tab = tabs.beginTabCoordination("token");
+    await reads.projectMutation(installation, "project.archive", archiveInput, { idempotencyKey: MUTATION_KEY, tab });
+    const refreshed = await reads.projectRegistrations(installation, "alpha", { tab });
+    expect(refreshed.registrations.map(entry => entry.registrationId)).toEqual(REGISTRATIONS.map(entry => entry.registrationId));
+    expect(refreshed.registrationsTruncated).toBe(false);
+    await flush();
+    expect(server.presented()).toEqual([
+      ["coordination.open", null], ["project.archive", secretOf(1)], ["project.status", secretOf(1)], ["project.status", secretOf(1)],
+    ]);
+    expect(JSON.parse(server.calls[2]!.body)).toEqual({ projectId: "alpha", compact: false });
+    expect(JSON.parse(server.calls[3]!.body)).toEqual({ projectId: "alpha", compact: false, afterRegistrationId: "r0015" });
+    expect(mutations(server)).toBe(1);
+  });
+
+  it("restarts a paged registration read once from its first page after a stale refusal of a later page", async () => {
+    const { server, tabs, reads } = await setup({ mode: "token" });
+    server.statusPages = 2;
+    server.overrides.push(call => {
+      if (call.op === "project.status" && call.headers.get("coordination-session") === secretOf(1) && JSON.parse(call.body).afterRegistrationId) server.invalidate();
+      return undefined;
+    });
+    const result = await reads.projectRegistrations(installation, "alpha", { tab: tabs.beginTabCoordination("token") });
+    expect(result.registrations).toHaveLength(16);
+    expect(server.presented()).toEqual([
+      ["coordination.open", null], ["project.status", secretOf(1)], ["project.status", secretOf(1)],
+      ["coordination.open", null], ["project.status", secretOf(2)], ["project.status", secretOf(2)],
+    ]);
+    expect(JSON.parse(server.calls[4]!.body)).toEqual({ projectId: "alpha", compact: false });
   });
 });
