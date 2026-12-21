@@ -290,6 +290,12 @@ interface MutationPlan<I> {
   decision: ProviderDecision | null;
   /** `knowledge.create_attachment` (D3-2c): its declared admitted effect gets `recheckAttachment` and must use it. */
   attachment: boolean;
+  /**
+   * D3-3a, `mutationRelease` only: the definition's `acquire`, read once before
+   * the first admission and bound to the definition; `null` for every other
+   * call. `run()` keeps its own step 2 and never reads this.
+   */
+  acquire: ((input: I, signal: AbortSignal | undefined) => unknown) | null;
 }
 
 /** The captured release of one `mutationRelease` call and its one answer. */
@@ -483,6 +489,14 @@ const FINGERPRINT_VERSION = "hmac-sha256:v1:";
 const ATTACHMENT_UPLOAD = "knowledge.create_attachment";
 const ATTACHMENT_BATCH = "knowledge.check_attachment_batch";
 /**
+ * D3-3a: the project mutations whose admitted effect with a declared commit
+ * point needs SQL-free preparation first (Git discovery, port selection),
+ * held as the lease of `acquire`. Only these may bring `acquire` to
+ * `mutationRelease`; any other `acquire` there, and `acquire` with any other
+ * effect shape, stays `internal`/`invalid_operation` before any reservation.
+ */
+const PROJECT_ACQUIRE: ReadonlySet<string> = new Set(["project.create", "registration.attach", "registration.move", "registration.detach"]);
+/**
  * What every retry lookup decides on the current and on the record's
  * resolution, whatever the batch definition declares: the batch's own
  * requirement in the dispositions (row 7.35) over the slots both operations
@@ -649,6 +663,36 @@ function principalKey(authority: CurrentAuthority): string {
 
 function isLease(value: unknown): value is Lease {
   return typeof value === "object" && value !== null && typeof (value as { release?: unknown }).release === "function";
+}
+
+/**
+ * The validated lease of a delivery's `acquire` (D3-3a): its `release` is read
+ * once, here, and later called with the lease as receiver, so a lease cannot
+ * swap the method it was validated with. `null` for anything else, including
+ * a lease whose `release` cannot be read. Never throws.
+ */
+function heldLease(value: unknown): Lease | null {
+  let release: unknown;
+  try {
+    if (typeof value !== "object" || value === null) return null;
+    release = (value as { release?: unknown }).release;
+  } catch { return null; }
+  if (typeof release !== "function") return null;
+  return { release: () => Reflect.apply(release as () => unknown, value, []) as void };
+}
+
+/**
+ * A lease that resolved after its delivery stopped waiting for it (the
+ * request's signal aborted first). The runner owns it from that moment and
+ * releases it at once, exactly once; nobody waits for the answer. Never throws.
+ */
+function releaseLate(value: unknown): void {
+  const lease = heldLease(value);
+  if (!lease) return;
+  try {
+    const returned: unknown = lease.release();
+    if (isThenable(returned)) absorb(returned);
+  } catch { /* unconfirmed, as decision W: a release that throws counts as done by nobody */ }
 }
 
 /** Settles with the promise, or with `null` once the signal aborts. A late rejection is always handled. */
@@ -1528,17 +1572,30 @@ export class OperationRunner {
    * refusal. A provider effect with `acquire` is `internal`/`invalid_operation`,
    * and one without the runtime's `providerDecision`
    * `internal`/`provider_decision_unavailable`. `admittedOnly` (for
-   * `mutationRelease`) also refuses an `acquire` and an idle effect as
+   * `mutationRelease`) also refuses an idle effect as
    * `internal`/`invalid_operation`; it accepts admitted and provider effects.
+   * There it accepts `acquire` only for an ID in `PROJECT_ACQUIRE` with an
+   * admitted effect that declares its commit point (D3-3a), capturing the
+   * method once; every other `acquire` is `internal`/`invalid_operation`.
    */
   private mutationPlan<I, R, P extends object>(operation: MutationOperation<I, R, P>, raw: unknown, idempotencyKey: string | undefined,
     admittedOnly: boolean): MutationPlan<I> {
     const plan = effectPlan(operation.effect);
-    if (plan.mode === "provider" && operation.acquire !== undefined) throw new OperationError("internal", "invalid_operation");
+    const method: unknown = operation.acquire;
+    const id: unknown = operation.id;
+    if (plan.mode === "provider" && method !== undefined) throw new OperationError("internal", "invalid_operation");
     // D3-2c: the upload checks its authority around its commit point inside one admitted phase, so any other shape fails closed.
-    const attachment = operation.id === ATTACHMENT_UPLOAD;
+    const attachment = id === ATTACHMENT_UPLOAD;
     if (attachment && (plan.mode !== "admitted" || plan.commitPoint !== "declared")) throw new OperationError("internal", "invalid_operation");
-    if (admittedOnly && (plan.mode === "idle" || operation.acquire !== undefined)) throw new OperationError("internal", "invalid_operation");
+    if (admittedOnly && plan.mode === "idle") throw new OperationError("internal", "invalid_operation");
+    let acquire: MutationPlan<I>["acquire"] = null;
+    if (admittedOnly && method !== undefined) {
+      // D3-3a: a wait before a synchronous admitted declared effect of the project mutations, nothing else.
+      if (typeof id !== "string" || !PROJECT_ACQUIRE.has(id) || plan.mode !== "admitted" || plan.commitPoint !== "declared" || typeof method !== "function") {
+        throw new OperationError("internal", "invalid_operation");
+      }
+      acquire = (value, signal) => Reflect.apply(method as (i: I, s: AbortSignal | undefined) => unknown, operation, [value, signal]);
+    }
     let decision: ProviderDecision | null = null;
     if (plan.mode === "provider") {
       // Fail closed: without the borrow's decision seam a provider effect could never decide on the borrow.
@@ -1563,8 +1620,8 @@ export class OperationRunner {
     const refs = this.references(operation, input);
     const transitions = transitionSlots(operation.transitions, refs);
     // A trusted coordination definition is an admitted effect without a wait or transitions (checked when it was made).
-    if (gate.coordination && (plan.mode !== "admitted" || operation.acquire !== undefined || transitions)) throw new OperationError("internal", "invalid_operation");
-    return { plan, gate, store, print, secret, input, refs, transitions, decision, attachment };
+    if (gate.coordination && (plan.mode !== "admitted" || method !== undefined || transitions)) throw new OperationError("internal", "invalid_operation");
+    return { plan, gate, store, print, secret, input, refs, transitions, decision, attachment, acquire };
   }
 
   /**
@@ -1677,8 +1734,13 @@ export class OperationRunner {
         // Unconfirmed: the record may stay `reserved` until the next start's repair; no immediate retry is promised.
       }
     };
-    /** A delivery's refusal before the effect: the reservation back first, then the refusal inside this phase. */
+    /**
+     * A delivery's refusal before the effect, inside this phase: a held lease
+     * released (D3-3a; once, a failed release stays unconfirmed and the
+     * refusal stands), then the reservation back, then the refusal.
+     */
     const refuseBeforeEffect = (release: MutationDelivery<P>, guard: PhaseGuard, error: unknown): void => {
+      releaseLease();
       giveBack();
       release.outcome = this.refuseIn(release, guard, error, "not_started");
     };
@@ -1775,7 +1837,14 @@ export class OperationRunner {
       // 2. Optional SQL-free wait (for example a project lock) outside admission.
       //    Ownership is recorded the moment the acquire resolves, inside the
       //    callback, so a failed re-admission still releases it exactly once.
-      //    A delivery refused `acquire` before any admission.
+      //    A delivery reaches here with `acquire` only for a project mutation (D3-3a).
+      /**
+       * D3-3a: a delivery's rejected `acquire` or invalid lease, latched here
+       * outside admission and answered only inside phase 3, after its fresh
+       * policy, revalidation, decision and resolution check; never carried
+       * across that phase's refusal.
+       */
+      const waited: { failure: OperationError | null } = { failure: null };
       if (!delivery && operation.acquire) {
         const acquire = operation.acquire.bind(operation);
         await admission.idle(async () => {
@@ -1783,6 +1852,27 @@ export class OperationRunner {
           if (!isLease(lease)) throw new OperationError("internal", "invalid_lease");
           state.lease = lease;
         });
+      } else if (delivery && planned.acquire) {
+        // A caller already gone never starts the wait (as `stage`). Otherwise `acquire` runs once, outside
+        // admission, and the wait ends at an abort even while it is pending: a lease that resolves later is
+        // released at once by `releaseLate`. The deadline adds no timer; phase 3 applies it.
+        if (signal?.aborted) throw cancelled();
+        const acquire = planned.acquire;
+        let abandoned = false;
+        await admission.idle(async () => {
+          let pending: Promise<unknown>;
+          try { pending = Promise.resolve(acquire(input, signal)); } catch (error) { pending = Promise.reject(error); }
+          let settled: { value: unknown } | null;
+          try { settled = signal ? await untilAbort(pending, signal) : { value: await pending }; } catch (error) {
+            waited.failure = classifyBeforeCommit(error);
+            return;
+          }
+          if (!settled) { abandoned = true; pending.then(releaseLate, () => undefined); return; }
+          const lease = heldLease(settled.value);
+          if (!lease) { waited.failure = new OperationError("internal", "invalid_lease", { effect: "not_started" }); return; }
+          state.lease = lease;
+        }, { signal });
+        if (abandoned) throw cancelled();
       }
       if (signal?.aborted) throw cancelled();
 
@@ -1962,6 +2052,8 @@ export class OperationRunner {
           let admitted = true;
           try {
             const phase = this.recheck(context, gate, refs, initial.resources, signal, guard?.check);
+            // D3-3a: the wait's latched failure, only after this phase's fresh policy and decision passed; the effect never runs.
+            if (waited.failure) throw waited.failure;
             state.resources = phase.resources;
             if (plan.commitPoint === "entry") cross(phase.resources);
             if (plan.mode === "admitted") {
@@ -2247,8 +2339,19 @@ export class OperationRunner {
    * release policy's refusals, a refused admission whose callback never ran
    * and a failed `stage` are returned as `refused` without a write.
    *
-   * Only an admitted or a provider effect without `acquire` is accepted;
-   * anything else is `internal`/`invalid_operation` before any reservation. A
+   * Only an admitted or a provider effect without `acquire` is accepted, and
+   * (D3-3a) an admitted effect with a declared commit point and `acquire` of
+   * `project.create`, `registration.attach`, `registration.move` or
+   * `registration.detach`; anything else is `internal`/`invalid_operation`
+   * before any reservation. Such an `acquire` runs once, after a fresh owned
+   * reservation and never for a replay, outside admission; its wait ends at
+   * an abort (`request_cancelled`, returned), and a lease that arrives later
+   * is released at once. Its rejection or an invalid lease is answered only in
+   * phase 3, after that phase's fresh policy and decision on an unchanged
+   * resolution, which answer instead when they refuse; the effect never runs.
+   * The validated lease is held through the effect, finalization and the
+   * confirmation of transitions, and released exactly once on every path,
+   * before the reservation is given back and a refusal is written. A
    * provider effect's handler runs outside admission: its `commit()` applies a
    * fresh release policy on the borrow, and a refusal before its commit point
    * is written only after re-admission, in a reserved phase that takes a fresh
