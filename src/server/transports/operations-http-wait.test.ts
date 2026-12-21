@@ -15,8 +15,10 @@ import { createOperationsHttp, OPERATIONS_HTTP_LIMITS, operationsWaitExtensionMs
  * and the runner's deadline grow once by the normalized `timeoutMs`, from the
  * request's start (default 10 s + 10 s, at most 10 s + 20 s). The body read,
  * every other request and an explicit `limits.deadlineMs` keep their
- * ordinary bound. The runner is a stub; `runner.wait-release.test.ts` covers
- * the release itself.
+ * ordinary bound. The timer samples the global `performance` clock, which the
+ * fake clock below replaces together with `setTimeout`, or alone to stand for
+ * a callback that has not run yet. The runner is a stub;
+ * `runner.wait-release.test.ts` covers the release itself.
  */
 const NOW = 1_000_000;
 const DEADLINE = OPERATIONS_HTTP_LIMITS.deadlineMs;
@@ -285,7 +287,8 @@ describe("project.wait on the operations HTTP listeners (D3-3c)", () => {
 
   it.each(["api", "unix"] as const)("%s: a bound wait records qualifying use when it starts and settles, and gives its lease back after the response", async listener => {
     const t = await fixture();
-    const headers = listener === "api" ? { "Coordination-Session": "secret" } : { "Coordination-Session": "secret", "Coordination-Operator": OPERATOR };
+    const headers: Record<string, string> = listener === "api"
+      ? { "Coordination-Session": "secret" } : { "Coordination-Session": "secret", "Coordination-Operator": OPERATOR };
     expect(await t.post(listener, "project.wait", WAIT, headers)).toMatchObject({ status: 200, body: ANSWER });
     await until(() => t.lease.release.mock.calls.length === 1);
     expect(t.presentations).toEqual([{ kind: "active", secret: "secret" }]);
@@ -317,8 +320,13 @@ describe("project.wait on the operations HTTP listeners (D3-3c)", () => {
 });
 
 describe("project.wait request timer (D3-3c)", () => {
-  /** Only the adapter's and the body reader's timers are faked; sockets and `setImmediate` stay real. */
-  const fake = () => { vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] }); };
+  /**
+   * The adapter's and the body reader's timers and the sampled monotonic clock are faked together; sockets and
+   * `setImmediate` stay real.
+   */
+  const fake = () => { vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] }); };
+  /** Only the sampled clock is faked: it moves while the real timers, armed for seconds, cannot have run. */
+  const fakeClock = () => { vi.useFakeTimers({ toFake: ["performance"] }); };
 
   it.each([
     ["the default wait", WAIT, DEADLINE + PROJECT_WAIT_DEFAULT_MS],
@@ -370,6 +378,47 @@ describe("project.wait request timer (D3-3c)", () => {
     expect(t.calls[0].options.signal.aborted).toBe(true);
     vi.useRealTimers();
     await sent.reply;
+  });
+
+  it("refuses to extend a wait dispatched after the original deadline, before its callback could run, and expires it now", async () => {
+    const t = await fixture();
+    t.behave(hold);
+    fakeClock();
+    const started = Date.now();
+    const sent = t.send("api", "project.wait", undefined);
+    sent.call.write(`{"projectId":"project-a",`);
+    await until(() => t.counts.eligible === 1);
+    // The clock passed the ordinary deadline; the real 10 s callback has not run.
+    vi.advanceTimersByTime(DEADLINE);
+    sent.call.end(`"cursor":"unobserved","timeoutMs":${PROJECT_WAIT_MAX_MS}}`);
+    await until(() => t.calls.length === 1);
+    // No extension of either the timer or the release deadline, and the wait starts already stopped.
+    expect(t.calls[0].options.deadline).toBe(NOW + DEADLINE);
+    expect(t.calls[0].connected).toBe(false);
+    expect(t.calls[0].options.signal.aborted).toBe(true);
+    vi.useRealTimers();
+    expect(await sent.reply).toMatchObject({ status: 503, body: { error: cancelled } });
+    expect(Date.now() - started).toBeLessThan(5_000);
+  });
+
+  it("ends a wait dispatched just before the deadline at its total from the start, by the sampled clock alone", async () => {
+    const t = await fixture();
+    t.behave(hold);
+    fakeClock();
+    const sent = t.send("api", "project.wait", undefined);
+    sent.call.write(`{"projectId":"project-a",`);
+    await until(() => t.counts.eligible === 1);
+    vi.advanceTimersByTime(DEADLINE - 1);
+    sent.call.end(`"cursor":"unobserved","timeoutMs":1}`);
+    await until(() => t.calls.length === 1);
+    expect(t.calls[0].options.deadline).toBe(NOW + DEADLINE + 1);
+    // The real timer, armed for the 2 ms left, runs repeatedly; while the sampled clock stands still it only re-arms.
+    await new Promise<void>(resolve => { setTimeout(resolve, 50); });
+    expect(t.calls[0].options.signal.aborted).toBe(false);
+    vi.advanceTimersByTime(2);
+    await until(() => t.calls[0].options.signal.aborted);
+    vi.useRealTimers();
+    expect(await sent.reply).toMatchObject({ status: 503, body: { error: cancelled } });
   });
 
   it("never extends the body read of a wait", async () => {

@@ -19,6 +19,7 @@ import {
   KNOWLEDGE_ATTACHMENT_MANIFEST_FILES, KNOWLEDGE_ATTACHMENT_MAX_DEPTH, knowledgeAttachmentRequestBytes, knowledgeAttachmentResponseBytes,
 } from "@/shared/contracts/knowledge-attachment-operations";
 import { acquireLargeOperation, isLargeOperation } from "./operations-large-body";
+import { startOperationsRequestTimer } from "./operations-request-timer";
 import { parseProjectWait } from "@/shared/contracts/project-wait";
 
 /**
@@ -105,8 +106,9 @@ const PROJECT_WAIT_OPERATION = "project.wait";
  * 10 s, at most 20 s), otherwise 0. The listener adds it once to the end of
  * the request's original deadline, never resetting elapsed time, so a wait
  * request lasts at most its own wait plus the ordinary deadline (30 s by
- * default). An invalid input keeps the ordinary deadline and is refused by
- * the runner. Never throws.
+ * default), measured from its start (`startOperationsRequestTimer`). An
+ * invalid input keeps the ordinary deadline and is refused by the runner.
+ * Never throws.
  */
 export function operationsWaitExtensionMs(operation: string, body: unknown): number {
   if (operation !== PROJECT_WAIT_OPERATION) return 0;
@@ -456,29 +458,16 @@ export function createOperationsHttp(options: {
     response.once("finish", finished); response.once("close", closed);
     if (response.writableFinished || response.destroyed) closed();
     let timedOut = false;
-    // The ordinary deadline. A valid `project.wait` extends it once (`extendDeadline`): when this timer
-    // fires, a second one runs for the extension, so elapsed time is never reset or read from a clock.
-    let extension = 0;
-    const expire = () => {
-      if (extension > 0) {
-        const more = extension;
-        extension = 0;
-        timer = setTimeout(expire, more); timer.unref();
-        return;
-      }
-      timedOut = true; cancel();
-    };
-    let timer = setTimeout(expire, limits.deadlineMs); timer.unref();
+    // The ordinary deadline, measured on a monotonic clock from this request's start. A valid `project.wait`
+    // extends it once (`extendDeadline`) without resetting the elapsed time; a delayed callback adds nothing.
+    const timer = startOperationsRequestTimer({ deadlineMs: limits.deadlineMs, expire: () => { timedOut = true; cancel(); } });
     // An explicit `limits.deadlineMs` (a fixture's) stays the request's hard total, a wait's included.
     const hardDeadline = options.limits?.deadlineMs !== undefined;
-    let extended = false;
-    /** Adds `ms` to this request's deadline at most once, before it expired; returns what was added. */
-    const extendDeadline = (ms: number): number => {
-      if (hardDeadline || extended || timedOut || abort.signal.aborted || !Number.isSafeInteger(ms) || ms <= 0) return 0;
-      extended = true;
-      extension = ms;
-      return ms;
-    };
+    /**
+     * Adds `ms` to this request's deadline at most once, before it expired or was cancelled; returns what was
+     * added. A request whose original deadline already elapsed gains nothing and expires now.
+     */
+    const extendDeadline = (ms: number): number => (hardDeadline || abort.signal.aborted ? 0 : timer.extend(ms));
     const connected = () => !abort.signal.aborted && !response.destroyed && !response.writableEnded;
     // Set before this request's one response write begins, and when a delivery failed; never cleared.
     // Once set, nothing more is written, also from the outer catch: a failed write is terminated, never replaced.
@@ -702,7 +691,8 @@ export function createOperationsHttp(options: {
           return;
         }
         // `project.wait` alone takes the wait release, and only its actual wait extends the deadline:
-        // the timer and the runner's absolute deadline by the same normalized `timeoutMs`.
+        // the timer and the runner's absolute deadline by the same normalized `timeoutMs`, or both by nothing
+        // when the original deadline already elapsed (the request then expires now).
         const wait = operation.kind === "stream" && operation.id === PROJECT_WAIT_OPERATION;
         const releaseDeadline = wait ? deadline + extendDeadline(operationsWaitExtensionMs(operation.id, body)) : deadline;
         const releaseOptions = {
@@ -745,7 +735,7 @@ export function createOperationsHttp(options: {
         await completed;
         // After the actual work and the response's finish or close, whatever the outcome.
         for (const release of leases.splice(0)) release();
-        clearTimeout(timer);
+        timer.stop();
         cancellations.delete(cancel);
         request.off("aborted", cancel); request.off("error", cancel);
         response.off("finish", finished); response.off("close", closed);

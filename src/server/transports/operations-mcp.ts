@@ -1,5 +1,4 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { performance } from "node:perf_hooks";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { CallToolRequestSchema, CancelledNotificationSchema, InitializeRequestSchema, JSONRPCNotificationSchema, JSONRPCRequestSchema, JSONRPCResultResponseSchema,
@@ -18,6 +17,7 @@ import { COORDINATION_OPERATOR_HEADER, COORDINATION_SESSION_HEADER, fallbackFail
 import { KNOWLEDGE_ATTACHMENT_MCP_TOOLS } from "./knowledge-attachment-mcp-tools";
 import { KNOWLEDGE_CONTENT_MCP_TOOLS } from "./knowledge-content-mcp-tools";
 import { acquireLargeOperation, isLargeOperation } from "./operations-large-body";
+import { startOperationsRequestTimer } from "./operations-request-timer";
 import { parseOperationsPath } from "./operations-path";
 import { PROJECT_MUTATION_MCP_TOOLS } from "./project-mcp-tools";
 import { OPERATIONS_MCP_RESOURCE_TEMPLATES, projectResourceContents, projectResourceListInput, projectResourceListing, projectResourceTarget,
@@ -667,9 +667,10 @@ function writeEmptyResponse(response: ServerResponse): void {
  *
  * `project_wait` (D3-3c) is released by `runner.waitRelease` alone, which the
  * runtime's runner must offer. It is the one request whose timer and release
- * deadline grow, by the wait's normalized `timeoutMs`, once the SDK dispatched
- * its call; the body read and every other request keep `deadlineMs`, and an
- * explicit `limits.deadlineMs` is never extended.
+ * deadline grow, by the wait's normalized `timeoutMs` measured from the
+ * request's start, once the SDK dispatched its call and only while the
+ * original deadline has not elapsed; the body read and every other request
+ * keep `deadlineMs`, and an explicit `limits.deadlineMs` is never extended.
  */
 export function createOperationsMcp(options: {
   runtime: OperationsHttpRuntime;
@@ -762,20 +763,16 @@ export function createOperationsMcp(options: {
     request.once("aborted", cancel); request.once("error", cancel);
     response.once("finish", finish); response.once("close", closed);
     if (response.destroyed || response.writableFinished) closed();
-    const expire = () => { timedOut = true; cancel(); };
-    // The request's one timer, from a monotonic clock. Only an actual project wait extends it (`extendForWait`).
-    const startedAt = performance.now();
-    let timer = setTimeout(expire, limits.deadlineMs); timer.unref();
+    // The request's one timer, measured on a monotonic clock from its start. Only an actual project wait extends it.
+    const timer = startOperationsRequestTimer({ deadlineMs: limits.deadlineMs, expire: () => { timedOut = true; cancel(); } });
     /**
      * Extends the timer of an actual `project_wait` by its normalized `timeoutMs`, measured from this request's
      * start: the elapsed time is never reset, so the whole request stays within `deadlineMs` plus the wait (at most
-     * 10 + 20 seconds by default). Nothing after the deadline fired or the request was cancelled.
+     * 10 + 20 seconds by default). Nothing after the deadline fired or the request was cancelled, and nothing once
+     * the original deadline elapsed, even before its callback ran: the request then expires now. Returns what was
+     * added, which the release deadline adds as well.
      */
-    const extendForWait = (waitMs: number) => {
-      if (waitMs <= 0 || timedOut || abort.signal.aborted) return;
-      clearTimeout(timer);
-      timer = setTimeout(expire, Math.max(0, startedAt + limits.deadlineMs + waitMs - performance.now())); timer.unref();
-    };
+    const extendForWait = (waitMs: number): number => (abort.signal.aborted ? 0 : timer.extend(waitMs));
     const connected = () => !wired && !abort.signal.aborted && !response.destroyed && !response.writableEnded;
     // Set just before the presented mint of a strict JSON-RPC notification (no ID) with a supplied handle, so header
     // faults and an initialize carrying a handle, refused before mint, keep their 401.
@@ -1320,8 +1317,7 @@ export function createOperationsMcp(options: {
         // staged once outside admission and written only by a last admitted phase that reproduces it. Every refusal
         // is a JSON-RPC -32000 error with the request's ID over HTTP 200, written directly inside the admitted phase
         // that established it, as for a mutation: no staged refusal and no expected canonical text.
-        const waitMs = waitAllowance(first.arguments);
-        extendForWait(waitMs);
+        const waitMs = extendForWait(waitAllowance(first.arguments));
         const released = await runtime.runner.waitRelease(target, minted.context, first.arguments, {
           ...releaseOptions, deadline: deadline + waitMs,
           stage(value: object) { return stageAnswer(valueOf(value).deliver); },
@@ -1380,7 +1376,7 @@ export function createOperationsMcp(options: {
           for (const give of leases.splice(0)) give();
           // The large slot last, once: the response and every piece of this request's work have settled.
           largeSlot?.(); largeSlot = undefined;
-          clearTimeout(timer); cancellations.delete(cancel);
+          timer.stop(); cancellations.delete(cancel);
           request.off("aborted", cancel); request.off("error", cancel);
           response.off("finish", finish); response.off("close", closed);
         }
