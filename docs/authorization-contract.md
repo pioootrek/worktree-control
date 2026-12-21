@@ -2426,6 +2426,14 @@ carry the same input, including the same choice of optional fields.
 Retention stores the public attachment metadata and resolved resources.
 Downloaded bytes never enter the retained result.
 
+**Download failures.** A missing or foreign metadata row gives
+`not_found` / `resource_not_found`. For an authorized download with a
+metadata row, an unsafe storage path gives `unavailable` /
+`attachment_storage_unsafe`. A missing object, invalid size or digest,
+or a mismatch between the file and its metadata gives `internal` /
+`attachment_integrity`. Both storage failures omit the path. See
+[storage checks and recovery](knowledge-evidence.md#application-operations).
+
 **Transport limits.** The table gives UTF-8 bytes for the input and the
 serialized result before MCP framing. The ordinary input limit is 64 KiB
 on the API and MCP and 16 KiB on the private socket. A 10 MiB file needs
@@ -2464,10 +2472,17 @@ Before taking a place, the API and MCP check the credential under the
 listener's current authentication policy. The API first resolves a
 browser session within its existing request budget. MCP applies this
 check before buffering beyond 260 KiB or, for a smaller request, when it
-identifies a tool with a large response. This preliminary check creates
+identifies a list, batch check, download or upload. This check creates
 no coordination session, records no activity and grants no access to the
 operation. After parsing the body the listener checks current credentials
 and any presented binding again through the ordinary request path.
+
+The preliminary check needs immediate access to the database. If another
+operation holds exclusive access or a waiter is already queued, the
+listener can return `busy` / `admission_refused` before allocating a
+place. This can happen even with a valid credential and both places
+free. Both this refusal and `listener_capacity` return HTTP 503 with
+`Retry-After: 1`. Neither starts the upload.
 
 ### Account administration (D3-1a)
 
