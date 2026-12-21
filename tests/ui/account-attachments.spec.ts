@@ -55,6 +55,7 @@ const FILES: readonly FixtureAttachment[] = [plan, runLog, report];
 const notFound = () => publicError("not_found", 404, "resource_not_found", "none", null);
 const forbidden = () => publicError("forbidden", 403, "permission_denied", "none", null);
 const unauthenticatedRead = publicError("unauthenticated", 401, "invalid_credential", "reauthenticate", null);
+const temporarilyUnavailable = () => publicError("unavailable", 503, "temporarily_unavailable", "retry", null);
 
 /** The controller for one memory and one task with the stored `files`; a refusal for anything the views should not send. */
 function attachmentKnowledge(files: readonly FixtureAttachment[] = FILES, limits: KnowledgeAttachmentLimits = FIXTURE_ATTACHMENT_LIMITS) {
@@ -126,7 +127,9 @@ const attachmentsToggle = (page: Page) => page.getByRole("button", { name: en("k
 const attachmentsSection = (page: Page) => page.locator("section").filter({ has: attachmentsToggle(page) }).last();
 const capacity = (page: Page) => page.locator("details").filter({ has: page.locator("summary", { hasText: en("attachmentCapacity.title") }) });
 const capacityToggle = (page: Page) => capacity(page).locator("summary");
-const stateRefresh = (page: Page) => page.locator("section").filter({ has: page.getByRole("heading", { name: "Current state", exact: true }) }).getByRole("button", { name: "Refresh", exact: true });
+/** The task's current-state panel, labelled by its own heading, and the Refresh it offers only after a failed read. */
+const stateRegion = (page: Page) => page.getByRole("region", { name: en("taskState.panel"), exact: true });
+const stateRefresh = (page: Page) => stateRegion(page).getByRole("button", { name: en("knowledge.refresh"), exact: true });
 /** A preview or download failure: the answer is not the listed file, or it could not be read. */
 const escapeRegExp = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 const DOCUMENT_FAILURE = new RegExp(`^(${escapeRegExp(en("knowledge.documentFailed"))}|${escapeRegExp(en("knowledge.documentInvalid"))})`);
@@ -224,10 +227,13 @@ for (const [quota, limits] of [
 
 test("access lost between openings: the reopened attachment list and capacity show the denial, nothing read before, once each, and keep the session", async ({ page }) => {
   let denied = false;
+  // The task's current state stays unreadable, a temporary failure, until the final retry allows it: its own Refresh is then the barrier.
+  let stateReadable = false;
   const answer = attachmentKnowledge();
   const fixture = await mountAccount(page, {
     preAuthenticated: true, search: taskLink, projects: projects(),
-    knowledge: call => denied && ["attachments", "attachment_policy", "attachment"].includes(call.operation) ? forbidden() : answer(call),
+    knowledge: call => call.operation === "task_state" && !stateReadable ? temporarilyUnavailable()
+      : denied && ["attachments", "attachment_policy", "attachment"].includes(call.operation) ? forbidden() : answer(call),
   });
   await expect(page.getByRole("heading", { name: task.title, exact: true })).toBeVisible();
   await capacityToggle(page).click();
@@ -253,7 +259,14 @@ test("access lost between openings: the reopened attachment list and capacity sh
   await expect(downloadButton(page, report)).toHaveCount(0);
 
   // A later read, answered, is the barrier: neither denial was repeated meanwhile, here or on another route.
+  await expect(stateRegion(page).getByRole("status")).toHaveText(en("taskState.unavailable"));
+  await expect(stateRefresh(page)).toBeVisible();
+  stateReadable = true;
   await Promise.all([page.waitForResponse(response => answeredAt(response, knowledgePath("task_state"), 200)), stateRefresh(page).click()]);
+  await expect(stateRegion(page).getByText(en("taskState.missing"), { exact: true })).toBeVisible();
+  await expect(stateRegion(page).getByRole("button", { name: en("taskState.goToHistory"), exact: true })).toBeVisible();
+  await expect(stateRegion(page).getByText(en("taskState.unavailable"), { exact: true })).toHaveCount(0);
+  await expect(stateRefresh(page)).toHaveCount(0);
   expect(calls(fixture, "attachment_policy")).toHaveLength(2);
   expect(calls(fixture, "attachments")).toHaveLength(2);
   expect(calls(fixture, "attachment")).toEqual([]);
