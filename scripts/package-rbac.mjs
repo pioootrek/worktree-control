@@ -4244,7 +4244,7 @@ try {
     tokenEvidence.modeBoundary.push({ label: fresh ? "fresh" : "upgraded", tokenMode, betterAuth });
     if (!fresh) currentAgentCredential = renewed;
   });
-  await step("project-mutations-installed-on-every-surface", () => projectMutationsInstalled({ installationToken: installation.token, agentToken: roleAgent.token }));
+  await step("project-registration-writes-installed-on-every-surface", () => projectMutationsInstalled({ installationToken: installation.token, agentToken: roleAgent.token }));
   roleFixture = { projectId: knowledge.id, neighbourId: neighbourKnowledge.id, agent: roleAgent, otherAgentId: oldAgent.id, usage: credentialUsage(roleAgent.id), offlineRevision: null };
   assert.deepEqual(roleFixture.usage.map(row => [row.id, row.status]), [[roleAgent.credentialId, "active"]], "The role agent holds exactly its one ordinary token.");
   await step("protected-rbac-selection-and-real-restart", async () => {
