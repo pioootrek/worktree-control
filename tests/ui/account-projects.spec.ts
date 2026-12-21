@@ -548,7 +548,7 @@ test("Manage projects: long names fit the dialog at 320 and 390 px in English an
           const text = (element.textContent ?? "").replace(/\s+/g, " ").trim().slice(0, 60);
           const tag = `<${element.tagName.toLowerCase()}${slot ? ` data-slot="${slot}"` : ""} class="${element.getAttribute("class") ?? ""}">`;
           return `${tag} overflow-x ${getComputedStyle(element).overflowX}, scrollWidth ${element.scrollWidth} > clientWidth ${element.clientWidth}: "${text}"`;
-        }), `${locale} at ${viewport.width} px`).toEqual([]);
+        })), `${locale} at ${viewport.width} px`).toEqual([]);
       expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(0);
       await confirm.scrollIntoViewIfNeeded();
       await expect(confirm).toBeInViewport();
