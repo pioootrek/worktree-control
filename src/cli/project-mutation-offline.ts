@@ -2,9 +2,10 @@ import type { DatabaseAdmission } from "../server/database-admission";
 import type { SystemGitWorktreeReader } from "../server/git-worktrees";
 import type { ConfiguredProjectMutationOptions } from "../server/bootstrap/operations-runtime";
 import type { GodotWebServiceOptions } from "../server/modules/godot-web";
-import { hasUnconfirmedRemoteExecution, type RemoteConnectionStore } from "../server/modules/remote-verification";
+import type { RemoteConnectionStore } from "../server/modules/remote-verification";
 import type { StateStore } from "../server/state-store";
 import { createGodotWebRuntime } from "./godot-web-runtime";
+import { remoteExecutionSettled, type ReconciledReceipts } from "./remote-execution-settlement";
 
 /**
  * What the offline composition reads from the store it is given: the one
@@ -20,6 +21,13 @@ export interface OfflineProjectMutationConfig {
   git: Pick<SystemGitWorktreeReader, "canonicalRepositoryPath" | "list" | "observe">;
   /** The installation's state directory: Godot Web keeps its generations under `<stateDirectory>/godot-web`, as the controller does. */
   stateDirectory: string;
+  /**
+   * The audited reconciliations the trusted recovery policy verified before
+   * the runner ran, under the held lock and outside admission
+   * (`readReconciledReceipts`). Settlement recognizes only those receipts,
+   * unchanged.
+   */
+  reconciled: ReconciledReceipts;
 }
 
 export interface OfflineProjectMutations {
@@ -50,11 +58,13 @@ const noRuntime = (): never => { throw new Error("No controller runtime offline.
  *   refused once `settle` began. The singleton lock already excludes every
  *   other owner, so nothing else can hold or start the registration.
  * - Settlement, last before the commit point of a move or detach, refuses a
- *   durable queued or running test run of the registration, and a remote
- *   execution whose cleanup is unconfirmed (`hasUnconfirmedRemoteExecution`)
- *   when its local run belongs to the registration or cannot be read. No
- *   runtime work outside the store can exist offline. Nothing is cancelled,
- *   interrupted, stopped or marked.
+ *   durable queued or running test run of the registration, and, over the
+ *   receipts read then, a remote execution whose cleanup is unconfirmed
+ *   (`remoteExecutionSettled`) when its local run belongs to the registration
+ *   or cannot be read. A reconciliation counts only as `config.reconciled`
+ *   recognizes it, as the controller's settlement does. No runtime work
+ *   outside the store can exist offline. Nothing is cancelled, interrupted,
+ *   stopped or marked.
  * - A committed detach defers its cleanup: `settle` removes the
  *   registration's own Godot Web generations (`GodotWebService.forget`) once
  *   a fresh admitted read confirms no registration has the ID, as the
@@ -64,7 +74,8 @@ const noRuntime = (): never => { throw new Error("No controller runtime offline.
  * - Change notifications go nowhere: no listener or dashboard exists.
  */
 export function createOfflineProjectMutations(config: OfflineProjectMutationConfig): OfflineProjectMutations {
-  const { store, git } = config;
+  const { store, git, reconciled } = config;
+  if (typeof reconciled?.has !== "function") throw new TypeError("Offline project mutations need the pre-assessed reconciled receipts.");
   const preview = createGodotWebRuntime(config.stateDirectory, {
     store, git,
     processes: { statusSummary: noRuntime },
@@ -81,12 +92,7 @@ export function createOfflineProjectMutations(config: OfflineProjectMutationConf
   const registrationSettled = (id: string): boolean => {
     if (typeof id !== "string" || id.length === 0) return false;
     if (store.countTestRuns(["queued", "running"], id) > 0) return false;
-    const run = (runId: string) => store.getTestRun(runId);
-    for (const receipt of store.remoteConnection.receipts()) {
-      if (!hasUnconfirmedRemoteExecution([receipt], run)) continue;
-      const owner = run(receipt.localRunId)?.projectId;
-      if (owner === undefined || owner === id) return false;
-    }
+    if (!remoteExecutionSettled(id, store.remoteConnection.receipts(), runId => store.getTestRun(runId), reconciled)) return false;
     return preview.godotWeb.registrationSettled(id);
   };
 

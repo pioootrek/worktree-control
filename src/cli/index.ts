@@ -15,6 +15,7 @@ import { loadRemoteVerificationConfig, runRemoteVerificationCommand } from "./re
 import { LinuxWorkerRecoveryHost } from "../server/infrastructure/git";
 import { hasUnconfirmedRemoteExecution, WorkerRecoveryService } from "../server/modules/remote-verification";
 import { createRemoteVerificationRuntime } from "./remote-verification-runtime";
+import { assessReconciledReceipts, remoteExecutionSettled } from "./remote-execution-settlement";
 import { controllerRestoreBoundary } from "../server/restore-requests";
 import { parseUserBackupOptions } from "./user-backup-options";
 import { UserSchedules, BackupOperations, RestoreOperations, recoverBackupHandoff, finishBackupHandoff, assertBackupHandoffCompleted } from "../server/modules/backups";
@@ -404,8 +405,12 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
   const devVault = createDevVault(store.devVault, identity, paths, lifecycle);
   const recovery = new WorkerRecoveryService(store.remoteConnection, new LinuxWorkerRecoveryHost(paths.databasePath), identity);
   tests.configurePathAdmission(paths => recovery.assertPathsAvailable(paths));
-  // Remains enforced even if the worker configuration is omitted on restart.
-  if (hasUnconfirmedRemoteExecution(store.remoteConnection.receipts(), id => store.getTestRun(id), receipt => recovery.isReconciled(receipt))) {
+  // Remains enforced even if the worker configuration is omitted on restart. The trusted recovery policy reads the host,
+  // so it assesses the audited receipts once here, under the lock and outside admission; the test admission block and
+  // every registration settlement in this boot recognize only those receipts, unchanged.
+  const startupReceipts = store.remoteConnection.receipts();
+  const reconciledReceipts = assessReconciledReceipts(startupReceipts, receipt => recovery.isReconciled(receipt));
+  if (hasUnconfirmedRemoteExecution(startupReceipts, id => store.getTestRun(id), receipt => reconciledReceipts.has(receipt))) {
     tests.blockAdmission("remote_execution_cleanup_unconfirmed");
   }
   try {
@@ -524,7 +529,10 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
     projectMutations: {
       git, commands, godotWeb,
       acquireRegistration: async id => service.tryAcquireRegistration(id),
-      registrationSettled: id => service.registrationSettled(id),
+      // Also refused while a remote execution of the registration, or of an unknown owner, has unconfirmed cleanup, over
+      // the receipts as they are in the writer's admitted phase: a terminal local run does not settle it.
+      registrationSettled: id => service.registrationSettled(id)
+        && remoteExecutionSettled(id, store.remoteConnection.receipts(), runId => store.getTestRun(runId), reconciledReceipts),
       registrationDetached: (id, repositoryPath) => service.registrationDetached(id, repositoryPath),
       // Called once per affected parent (both on a move). The dashboard refreshes the registration (all of them for a
       // removal or a project's status), and the parent's scoped notification reaches only readers authorized for it.

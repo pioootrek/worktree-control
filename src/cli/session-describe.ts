@@ -29,6 +29,9 @@ import { loadAttachmentLimits } from "../server/modules/knowledge";
 import { parseProjectMutation, type ProjectMutationId, type ProjectMutationInput, type ProjectMutationRequest } from "../shared/contracts/project-mutations";
 import { parseProjectMutationResult } from "../shared/contracts/project-mutation-results";
 import { createOfflineProjectMutations, type OfflineProjectMutations } from "./project-mutation-offline";
+import { readReconciledReceipts } from "./remote-execution-settlement";
+import { LinuxWorkerRecoveryHost } from "../server/infrastructure/git";
+import { WorkerRecoveryService } from "../server/modules/remote-verification";
 
 /** Only the already released operator DTO is accepted. Unknown fields are errors, never echoed. */
 const description = z.object({
@@ -661,8 +664,9 @@ interface LockFirstMutation {
    * Project and registration mutations only (D3-3b). Offline, the command's
    * own Git reader and the offline project mutation options
    * (`createOfflineProjectMutations`) are composed on this store under the
-   * held lock; a committed detach's deferred preview cleanup is awaited, and
-   * the reader closed, before the store closes.
+   * held lock, with the audited reconciliations the trusted recovery policy
+   * verified first, outside admission; a committed detach's deferred preview
+   * cleanup is awaited, and the reader closed, before the store closes.
    */
   projects?: true;
 }
@@ -720,7 +724,10 @@ async function runLockFirstMutation(mutation: LockFirstMutation, paths: AppPaths
     const attachments = mutation.attachments ? offlineAttachments(paths) : undefined;
     if (mutation.projects) {
       git = new SystemGitWorktreeReader();
-      projects = createOfflineProjectMutations({ store, git, stateDirectory: paths.stateDirectory });
+      // Recovery's assessment reads the host, so it runs before the runner, outside admission, on the receipts of one admitted read.
+      const recovery = new WorkerRecoveryService(store.remoteConnection, new LinuxWorkerRecoveryHost(paths.databasePath));
+      const reconciled = await readReconciledReceipts(store, receipt => recovery.isReconciled(receipt));
+      projects = createOfflineProjectMutations({ store, git, stateDirectory: paths.stateDirectory, reconciled });
     }
     // No retention offline: the composition gets no idempotency store and no fingerprint key.
     const runtime = buildOfflineOperationsRuntime({ store, controllerLock: lock, activeMode, now: Date.now,
@@ -1285,7 +1292,9 @@ function answersProjectMutation<N extends ProjectMutationId>(operation: N, input
  *   key is refused as `idempotency_unavailable` before any effect. Git
  *   discovery, launch commands and the Godot Web validator are the
  *   controller's kinds; the registration hold, the settlement and the
- *   deferred detach cleanup are `createOfflineProjectMutations`'s. No server,
+ *   deferred detach cleanup are `createOfflineProjectMutations`'s, and the
+ *   settlement recognizes a reconciliation only as the recovery policy
+ *   verified it before the runner ran (`readReconciledReceipts`). No server,
  *   export, queue or worker starts, and no process is stopped.
  *
  * Output is `createThreadsCreateOutput`'s: the DTO on standard output, a

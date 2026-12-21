@@ -17,6 +17,7 @@ import * as stores from "../server/sqlite-store";
 import { ownedFixtureDatabase } from "../server/unmanaged-sqlite-fixture";
 import * as contracts from "../shared/contracts/project-mutations";
 import { createOfflineProjectMutations, type OfflineProjectMutationStore } from "./project-mutation-offline";
+import { assessReconciledReceipts, type ReconciledReceipts } from "./remote-execution-settlement";
 import { PROJECT_MUTATION_REQUEST_BYTES, runProjectMutationCommand, runProjectsCommand } from "./session-describe";
 
 vi.mock("../shared/contracts/project-mutations", async importOriginal => ({ ...await importOriginal<typeof import("../shared/contracts/project-mutations")>() }));
@@ -182,8 +183,10 @@ describe("project mutation command offline, under the held lock (D3-3b)", () => 
 });
 
 describe("offline project mutation composition (D3-3b)", () => {
-  type Run = { projectId: string; telemetry?: { finalizedAt: string | null; cleanup: string } };
-  function composition(state: { active?: number; receipts?: Partial<WorkerReceiptSummary>[]; runs?: Record<string, Run>; present?: boolean } = {}) {
+  type Run = { projectId: string; phase?: string; telemetry?: { finalizedAt: string | null; cleanup: string } };
+  const none: ReconciledReceipts = assessReconciledReceipts([], () => true);
+  function composition(state: { active?: number; receipts?: Partial<WorkerReceiptSummary>[]; runs?: Record<string, Run>; present?: boolean;
+    reconciled?: ReconciledReceipts } = {}) {
     const root = mkdtempSync(join(tmpdir(), "cli-offline-projects-"));
     cleanup.push(() => rmSync(root, { recursive: true, force: true }));
     const store = {
@@ -195,8 +198,8 @@ describe("offline project mutation composition (D3-3b)", () => {
       admission: { run: async <T>(work: () => T) => work() },
     } as unknown as OfflineProjectMutationStore;
     const git = { canonicalRepositoryPath: vi.fn(), list: vi.fn(), observe: vi.fn() };
-    const built = createOfflineProjectMutations({ store, git: git as never, stateDirectory: root });
-    return { ...built, store, git, root };
+    const built = createOfflineProjectMutations({ store, git: git as never, stateDirectory: root, reconciled: state.reconciled ?? none });
+    return { ...built, store, git, root, state };
   }
 
   it("settlement refuses durable queued or running runs and unconfirmed remote executions of the registration or of an unknown run", () => {
@@ -210,6 +213,65 @@ describe("offline project mutation composition (D3-3b)", () => {
     expect(composition({ receipts: [unconfirmed] }).options.registrationSettled("reg-a")).toBe(false);
     expect(composition({ receipts: [{ ...unconfirmed, cleanup: "confirmed" }], runs: { "run-1": { projectId: "reg-a" } } }).options.registrationSettled("reg-a")).toBe(true);
     expect(composition().options.registrationSettled("")).toBe(false);
+  });
+
+  // An attempt whose controller restarted mid-run: the local run's row is terminal, its cleanup was never confirmed.
+  const interrupted = { assignment: { attemptId: "attempt-1" }, localRunId: "run-1", cleanup: "pending", lastPhase: "running", reportCount: 1 } as unknown as WorkerReceiptSummary;
+  const terminal = { projectId: "reg-a", phase: "failed", telemetry: { finalizedAt: null, cleanup: "unknown" } };
+  const audited = { ...interrupted, recovery: { provenance: { attemptId: "attempt-1" }, audit: { operationId: "op-1", principalId: "owner" } } } as unknown as WorkerReceiptSummary;
+
+  it("a terminal local run after a restart does not settle a remote execution with unconfirmed cleanup; another registration stays free", () => {
+    const c = composition({ receipts: [interrupted], runs: { "run-1": terminal } });
+    expect(c.options.registrationSettled("reg-a")).toBe(false);
+    expect(c.options.registrationSettled("reg-b")).toBe(true);
+    // No durable queued or running run exists: only the receipt refuses it.
+    expect(c.store.countTestRuns).toHaveBeenCalledWith(["queued", "running"], "reg-a");
+  });
+
+  it("an unconfirmed execution whose local run is gone, as after a detach that lost it, refuses every registration", () => {
+    const c = composition({ receipts: [interrupted] });
+    for (const id of ["reg-a", "reg-b", "reg-c"]) expect(c.options.registrationSettled(id)).toBe(false);
+  });
+
+  it("reads the receipts at settlement, not at composition", () => {
+    const c = composition({ runs: { "run-1": terminal } });
+    expect(c.options.registrationSettled("reg-a")).toBe(true);
+    c.state.receipts = [interrupted];
+    expect(c.options.registrationSettled("reg-a")).toBe(false);
+    c.state.receipts = [{ ...interrupted, cleanup: "confirmed" }];
+    expect(c.options.registrationSettled("reg-a")).toBe(true);
+  });
+
+  it("recognizes an audited reconciliation only as the policy verified it, unchanged; an audit alone never settles", () => {
+    const runs = { "run-1": terminal };
+    // No evidence: the audit is present but nothing verified it.
+    expect(composition({ receipts: [audited], runs }).options.registrationSettled("reg-a")).toBe(false);
+    // The policy refused it, or threw.
+    expect(composition({ receipts: [audited], runs, reconciled: assessReconciledReceipts([audited], () => false) }).options.registrationSettled("reg-a")).toBe(false);
+    expect(composition({ receipts: [audited], runs, reconciled: assessReconciledReceipts([audited], () => { throw new Error("host"); }) }).options.registrationSettled("reg-a")).toBe(false);
+    // Verified and unchanged: settled, and another registration is unaffected either way.
+    const verified = assessReconciledReceipts([audited], receipt => receipt === audited);
+    const c = composition({ receipts: [audited], runs, reconciled: verified });
+    expect(c.options.registrationSettled("reg-a")).toBe(true);
+    expect(c.options.registrationSettled("reg-b")).toBe(true);
+    // Any change to the stored receipt after the assessment, or an audit added later, is no longer recognized.
+    c.state.receipts = [{ ...audited, reportCount: 2, cleanup: "unknown" }];
+    expect(c.options.registrationSettled("reg-a")).toBe(false);
+    c.state.receipts = [{ ...audited, recovery: { ...audited.recovery!, audit: { operationId: "op-2", principalId: "owner" } } } as unknown as WorkerReceiptSummary];
+    expect(c.options.registrationSettled("reg-a")).toBe(false);
+    c.state.receipts = [{ ...audited, assignment: { attemptId: "attempt-2" } } as unknown as WorkerReceiptSummary];
+    expect(c.options.registrationSettled("reg-a")).toBe(false);
+    // The same content read again is recognized: the evidence compares content, not object identity.
+    c.state.receipts = [JSON.parse(JSON.stringify(audited)) as WorkerReceiptSummary];
+    expect(c.options.registrationSettled("reg-a")).toBe(true);
+  });
+
+  it("a receipt store that cannot be read at settlement leaves the registration unsettled, and the composition needs the evidence", () => {
+    const c = composition();
+    c.store.remoteConnection.receipts = () => { throw new Error("worker_receipt_metadata_invalid"); };
+    expect(() => c.options.registrationSettled("reg-a")).toThrow("worker_receipt_metadata_invalid");
+    expect(() => createOfflineProjectMutations({ store: c.store, git: c.git as never, stateDirectory: c.root } as never))
+      .toThrow("Offline project mutations need the pre-assessed reconciled receipts.");
   });
 
   it("holds are exclusive per ID, a stale release frees no later hold, and none is granted once settled", async () => {
@@ -266,7 +328,7 @@ describe("project mutation command through the private socket (D3-3b)", () => {
     const store = new RealStore(f.paths.databasePath);
     cleanup.push(() => store.closeAfterDrain());
     const git = new SystemGitWorktreeReader(); cleanup.push(() => git.close());
-    const projects = createOfflineProjectMutations({ store, git, stateDirectory: f.paths.stateDirectory });
+    const projects = createOfflineProjectMutations({ store, git, stateDirectory: f.paths.stateDirectory, reconciled: assessReconciledReceipts([], () => false) });
     cleanup.push(() => projects.settle());
     const retention = await initializeOperationRetention({ store, now: Date.now, logs: { controller: vi.fn() } });
     const server = await listenAdminSocket(f.paths.adminSocketPath, vi.fn(), buildOperationsRuntime({ ...runtimeOptions(store), retention, projectMutations: projects.options }));
