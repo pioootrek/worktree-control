@@ -1,6 +1,7 @@
 // test-tier: heavy (child processes, durable SQLite stores)
 import { maintainSecurityFence } from "../../bootstrap/security-maintenance";
 import { resolveAppPaths } from "../../paths";
+import { createAttachment } from "./fixtures/attachment-content-fixture";
 import { resumeFixtureSecurity } from "./fixtures/protected-security";
 import { fork } from "node:child_process";
 import { once } from "node:events";
@@ -13,7 +14,6 @@ import { acquireControllerLock } from "@/server/controller-lock";
 import { AuthenticationService } from "@/server/modules/authentication";
 import { IdentityService, OPERATOR_PRINCIPAL_ID } from "@/server/modules/identity";
 import { executeLocalHubImport, importKnowledgeProject, type HubImportPlan } from "@/server/modules/knowledge";
-import { KnowledgeAttachmentService } from "@/server/modules/knowledge/legacy-attachment-fixture";
 import { SqliteStateStore } from "./index";
 
 const roots: string[] = [];
@@ -59,7 +59,7 @@ describe("attachment publication process interruption", () => {
         const target = operation === "hub" ? "imported" : metadata.projectId;
         expect(store.exportKnowledgeProject(target)?.attachments ?? []).toHaveLength(0);
         const bytes = Buffer.from("process interruption attachment");
-        if (operation === "upload") new KnowledgeAttachmentService(store, identity, directory).upload(target, "task", metadata.taskId, { filename: "proof.txt", mediaType: "text/plain", data: bytes, idempotencyKey: "upload" }, installation);
+        if (operation === "upload") createAttachment(store, directory, { principalId: installation.principalId, authenticationMethod: "installation_token" }, { projectId: target, recordKind: "task", recordId: metadata.taskId, filename: "proof.txt", mediaType: "text/plain", data: bytes });
         if (operation === "hub") {
           // The interrupted batch stays the operator's, staged and resumable.
           expect(store.getHubImport("crash-batch")).toMatchObject({ status: "staging", actorPrincipalId: OPERATOR_PRINCIPAL_ID, authenticationMethod: "local_lock" });
