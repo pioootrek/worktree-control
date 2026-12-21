@@ -331,6 +331,35 @@ function statusOperation(ports: ProjectReadPorts): ReadOperation<StatusInput, St
   };
 }
 
+// project.wait (D3-3c) ----------------------------------------------------
+
+/**
+ * The compact state `project.wait` observes: the project and a summary of
+ * every registration, sorted by ID, beyond the first page included. Read in
+ * an admitted phase with the same validation as `project.status`. Exported
+ * for `project-wait.ts` only; the module index does not re-export it.
+ */
+export interface CompactProjectState {
+  project: { id: ProjectId; name: string; status: "active" | "archived"; revision: number };
+  registrations: RegistrationSummary[];
+}
+
+export function compactProjectState(ports: Pick<ProjectReadPorts, "catalog" | "placement">, id: ProjectId, now: number): CompactProjectState {
+  const project = projectRow(port(() => ports.catalog.project(id), "project_read_failed"));
+  if (!project || project.id !== id) throw corrupt();
+  return { project, registrations: registrations(ports.catalog, now, project.id).map(registration => summary(placed(ports.placement, registration))) };
+}
+
+/** The first compact `project.status` page of a state, exactly as that read releases it for the same `writable`. */
+export function compactStatusPage(state: CompactProjectState, writable: boolean): ProjectStatusResult & { compact: true; registrations: RegistrationSummary[] } {
+  const listed = bounded(state.registrations);
+  const { project } = state;
+  return pick({
+    projectId: project.id, name: project.name, status: project.status, revision: project.revision, writable, compact: true as const,
+    registrations: listed.items, registrationsTruncated: listed.truncated,
+  }, statusKeys);
+}
+
 // project.worktrees -------------------------------------------------------
 
 interface WorktreesInput { projectId: ProjectId }
