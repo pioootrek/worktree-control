@@ -1,6 +1,5 @@
 import { describe, expect, it } from "vitest";
 import { isKnowledgeContentWrite, knowledgeContentNames } from "@/shared/contracts/knowledge-content";
-import { EXPECTED_KNOWLEDGE_ATTACHMENT_IDS, EXPECTED_KNOWLEDGE_ATTACHMENT_WRITES, EXPECTED_KNOWLEDGE_IDS } from "@/server/modules/operations/knowledge-expectations-fixture";
 import { KNOWLEDGE_ATTACHMENT_MCP_TOOLS } from "./knowledge-attachment-mcp-tools";
 import { KNOWLEDGE_CONTENT_MCP_TOOLS } from "./knowledge-content-mcp-tools";
 import { OPERATIONS_HTTP_LIMITS } from "./operations-http";
@@ -12,11 +11,139 @@ import { isFullAuthorityTool, MCP_IDEMPOTENCY_ARGUMENT, OPERATIONS_MCP_TOOLS, op
  * `knowledge_create_thread`. The descriptors come from
  * `knowledge-content-mcp-tools.ts` and `knowledge-attachment-mcp-tools.ts` and
  * are listed as built, the same frozen objects: the reserved key on writes
- * only and the one `M†` tool are theirs. The attachment IDs are the
- * independent fixture's handwritten list, never the contract's names.
+ * only and the one `M†` tool are theirs.
+ *
+ * The expected operation IDs, writes and tool names below are written out by
+ * hand from dispositions sections 3.8 and 5.7 (rows 7.1 to 7.12, 7.15 to 7.29
+ * and 7.33 to 7.37). They are not derived from the contract, the descriptors,
+ * the catalogue or any other module, so this file imports no operations
+ * module or its test support and each comparison sets two independent
+ * declarations side by side.
  */
-const content = knowledgeContentNames.map(name => `knowledge.${name}`);
-const attachments = EXPECTED_KNOWLEDGE_ATTACHMENT_IDS;
+const CONTENT_IDS: readonly string[] = [
+  "knowledge.approve_memory",
+  "knowledge.archive_memory",
+  "knowledge.check_context_export",
+  "knowledge.create_memory",
+  "knowledge.create_reply",
+  "knowledge.create_task",
+  "knowledge.export_context",
+  "knowledge.history",
+  "knowledge.memories",
+  "knowledge.memory",
+  "knowledge.relations",
+  "knowledge.replies",
+  "knowledge.reply",
+  "knowledge.restore_memory",
+  "knowledge.search",
+  "knowledge.supersede_memory",
+  "knowledge.task",
+  "knowledge.task_context",
+  "knowledge.task_from_thread",
+  "knowledge.task_state",
+  "knowledge.tasks",
+  "knowledge.thread",
+  "knowledge.threads",
+  "knowledge.update_memory",
+  "knowledge.update_task",
+  "knowledge.update_task_state",
+];
+const ATTACHMENT_IDS: readonly string[] = [
+  "knowledge.attachment",
+  "knowledge.attachment_policy",
+  "knowledge.attachments",
+  "knowledge.check_attachment_batch",
+  "knowledge.create_attachment",
+];
+/** All 32 mounted Knowledge operation IDs in UTF-16 code unit order. */
+const KNOWLEDGE_IDS: readonly string[] = [
+  "knowledge.approve_memory",
+  "knowledge.archive_memory",
+  "knowledge.attachment",
+  "knowledge.attachment_policy",
+  "knowledge.attachments",
+  "knowledge.check_attachment_batch",
+  "knowledge.check_context_export",
+  "knowledge.create_attachment",
+  "knowledge.create_memory",
+  "knowledge.create_reply",
+  "knowledge.create_task",
+  "knowledge.create_thread",
+  "knowledge.export_context",
+  "knowledge.history",
+  "knowledge.memories",
+  "knowledge.memory",
+  "knowledge.relations",
+  "knowledge.replies",
+  "knowledge.reply",
+  "knowledge.restore_memory",
+  "knowledge.search",
+  "knowledge.supersede_memory",
+  "knowledge.task",
+  "knowledge.task_context",
+  "knowledge.task_from_thread",
+  "knowledge.task_state",
+  "knowledge.tasks",
+  "knowledge.thread",
+  "knowledge.threads",
+  "knowledge.update_memory",
+  "knowledge.update_task",
+  "knowledge.update_task_state",
+];
+/** All 32 Knowledge MCP tool names in the catalogue's order (by operation ID). */
+const KNOWLEDGE_TOOL_NAMES: readonly string[] = [
+  "knowledge_approve_memory",
+  "knowledge_archive_memory",
+  "knowledge_attachment",
+  "knowledge_attachment_policy",
+  "knowledge_attachments",
+  "knowledge_check_attachment_batch",
+  "knowledge_check_context_export",
+  "knowledge_create_attachment",
+  "knowledge_create_memory",
+  "knowledge_create_reply",
+  "knowledge_create_task",
+  "knowledge_create_thread",
+  "knowledge_export_context",
+  "knowledge_history",
+  "knowledge_memories",
+  "knowledge_memory",
+  "knowledge_relations",
+  "knowledge_replies",
+  "knowledge_reply",
+  "knowledge_restore_memory",
+  "knowledge_search",
+  "knowledge_supersede_memory",
+  "knowledge_task",
+  "knowledge_task_context",
+  "knowledge_task_from_thread",
+  "knowledge_task_state",
+  "knowledge_tasks",
+  "knowledge_thread",
+  "knowledge_threads",
+  "knowledge_update_memory",
+  "knowledge_update_task",
+  "knowledge_update_task_state",
+];
+/** The eleven retained content writes (dispositions 3.8: "mutation"); the other 15 content operations are reads. */
+const CONTENT_WRITES: readonly string[] = [
+  "knowledge.approve_memory",
+  "knowledge.archive_memory",
+  "knowledge.create_memory",
+  "knowledge.create_reply",
+  "knowledge.create_task",
+  "knowledge.restore_memory",
+  "knowledge.supersede_memory",
+  "knowledge.task_from_thread",
+  "knowledge.update_memory",
+  "knowledge.update_task",
+  "knowledge.update_task_state",
+];
+/** The one retained attachment write: the upload. The other four attachment operations are reads. */
+const ATTACHMENT_WRITES: readonly string[] = ["knowledge.create_attachment"];
+/** The one Knowledge operation listed for full authority only. */
+const FULL_AUTHORITY_ONLY: readonly string[] = ["knowledge.approve_memory"];
+
 const KNOWLEDGE_BUILT_TOOLS: readonly OperationsMcpToolDescriptor[] = [...KNOWLEDGE_CONTENT_MCP_TOOLS, ...KNOWLEDGE_ATTACHMENT_MCP_TOOLS];
 const byCodeUnits = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0;
 const toolOf = (operation: string) => {
@@ -28,18 +155,27 @@ const listing = (fullAuthority: boolean) => operationsMcpCatalogue(fullAuthority
 
 describe("operations MCP catalogue with the Knowledge content and attachment tools", () => {
   it("lists each of the 26 content tools, the five attachment tools and the thread write once, sorted by operation ID, without project export or import", () => {
-    expect(content).toHaveLength(26);
-    expect(attachments).toEqual(["knowledge.attachment", "knowledge.attachment_policy", "knowledge.attachments", "knowledge.check_attachment_batch", "knowledge.create_attachment"]);
-    expect(KNOWLEDGE_CONTENT_MCP_TOOLS.map(tool => tool.operation).sort(byCodeUnits)).toEqual([...content].sort(byCodeUnits));
-    expect(KNOWLEDGE_ATTACHMENT_MCP_TOOLS.map(tool => tool.operation)).toEqual([...attachments]);
-    expect(KNOWLEDGE_ATTACHMENT_MCP_TOOLS.map(tool => tool.name)).toEqual(attachments.map(id => `knowledge_${id.slice("knowledge.".length)}`));
+    // The handwritten lists hold together before production is compared with them.
+    expect(CONTENT_IDS).toHaveLength(26);
+    expect(ATTACHMENT_IDS).toHaveLength(5);
+    expect(KNOWLEDGE_IDS).toHaveLength(32);
+    expect(KNOWLEDGE_TOOL_NAMES).toHaveLength(32);
+    expect([...KNOWLEDGE_IDS].sort(byCodeUnits)).toEqual([...CONTENT_IDS, "knowledge.create_thread", ...ATTACHMENT_IDS].sort(byCodeUnits));
+    // The contract's 26 names and the two descriptor modules agree with the handwritten IDs.
+    expect(knowledgeContentNames.map(name => `knowledge.${name}`).sort(byCodeUnits)).toEqual([...CONTENT_IDS]);
+    expect(KNOWLEDGE_CONTENT_MCP_TOOLS.map(tool => tool.operation).sort(byCodeUnits)).toEqual([...CONTENT_IDS]);
+    expect(KNOWLEDGE_ATTACHMENT_MCP_TOOLS.map(tool => tool.operation)).toEqual([...ATTACHMENT_IDS]);
+    expect(KNOWLEDGE_ATTACHMENT_MCP_TOOLS.map(tool => tool.name)).toEqual(["knowledge_attachment", "knowledge_attachment_policy", "knowledge_attachments", "knowledge_check_attachment_batch", "knowledge_create_attachment"]);
     const operations = OPERATIONS_MCP_TOOLS.map(tool => tool.operation);
     expect([...operations].sort(byCodeUnits)).toEqual(operations);
     expect(new Set(operations).size).toBe(operations.length);
     expect(new Set(OPERATIONS_MCP_TOOLS.map(tool => tool.name)).size).toBe(OPERATIONS_MCP_TOOLS.length);
-    expect(operations.filter(operation => operation.startsWith("knowledge."))).toEqual(["knowledge.create_thread", ...content, ...attachments].sort(byCodeUnits));
-    expect(operations.filter(operation => operation.startsWith("knowledge."))).toEqual([...EXPECTED_KNOWLEDGE_IDS]);
-    expect(operations.filter(operation => /attachment/.test(operation))).toEqual([...attachments]);
+    // Exactly the 32 handwritten Knowledge operations, under exactly the 32 handwritten tool names.
+    const knowledge = OPERATIONS_MCP_TOOLS.filter(tool => tool.operation.startsWith("knowledge."));
+    expect(knowledge.map(tool => tool.operation)).toEqual([...KNOWLEDGE_IDS]);
+    expect(knowledge.map(tool => tool.name)).toEqual([...KNOWLEDGE_TOOL_NAMES]);
+    expect(OPERATIONS_MCP_TOOLS.filter(tool => tool.name.startsWith("knowledge_")).map(tool => tool.name)).toEqual([...KNOWLEDGE_TOOL_NAMES]);
+    expect(operations.filter(operation => /attachment/.test(operation))).toEqual([...ATTACHMENT_IDS]);
     expect(operations.filter(operation => /project_export|project_import/.test(operation))).toEqual([]);
     // The existing thread write keeps its own descriptor.
     expect(toolOf("knowledge.create_thread").name).toBe("knowledge_create_thread");
@@ -66,41 +202,51 @@ describe("operations MCP catalogue with the Knowledge content and attachment too
   it("advertises the reserved key on every content write as on the thread write, and on no read", () => {
     const key = toolOf("knowledge.create_thread").inputSchema.properties[MCP_IDEMPOTENCY_ARGUMENT];
     expect(key).toBeDefined();
-    for (const name of knowledgeContentNames) {
-      const schema = toolOf(`knowledge.${name}`).inputSchema;
-      expect(schema.type, name).toBe("object");
-      expect(schema.additionalProperties, name).toBe(false);
-      expect(schema.required ?? [], name).not.toContain(MCP_IDEMPOTENCY_ARGUMENT);
-      if (isKnowledgeContentWrite(name)) expect(schema.properties[MCP_IDEMPOTENCY_ARGUMENT], name).toEqual(key);
-      else expect(Object.prototype.hasOwnProperty.call(schema.properties, MCP_IDEMPOTENCY_ARGUMENT), name).toBe(false);
-    }
-  });
-
-  it("advertises the reserved key on the upload alone among the attachment tools, as on the thread write", () => {
-    const key = toolOf("knowledge.create_thread").inputSchema.properties[MCP_IDEMPOTENCY_ARGUMENT];
-    expect(EXPECTED_KNOWLEDGE_ATTACHMENT_WRITES).toEqual(["knowledge.create_attachment"]);
-    for (const id of attachments) {
+    expect(CONTENT_WRITES).toHaveLength(11);
+    expect(CONTENT_WRITES.every(id => CONTENT_IDS.includes(id))).toBe(true);
+    // The contract's write rule agrees with the handwritten writes.
+    expect(knowledgeContentNames.filter(name => isKnowledgeContentWrite(name)).map(name => `knowledge.${name}`).sort(byCodeUnits)).toEqual([...CONTENT_WRITES]);
+    const keyed: string[] = [];
+    for (const id of CONTENT_IDS) {
       const schema = toolOf(id).inputSchema;
       expect(schema.type, id).toBe("object");
       expect(schema.additionalProperties, id).toBe(false);
       expect(schema.required ?? [], id).not.toContain(MCP_IDEMPOTENCY_ARGUMENT);
-      if (EXPECTED_KNOWLEDGE_ATTACHMENT_WRITES.includes(id)) expect(schema.properties[MCP_IDEMPOTENCY_ARGUMENT], id).toEqual(key);
-      else expect(Object.prototype.hasOwnProperty.call(schema.properties, MCP_IDEMPOTENCY_ARGUMENT), id).toBe(false);
+      if (Object.prototype.hasOwnProperty.call(schema.properties, MCP_IDEMPOTENCY_ARGUMENT)) {
+        expect(schema.properties[MCP_IDEMPOTENCY_ARGUMENT], id).toEqual(key);
+        keyed.push(id);
+      }
     }
+    expect(keyed).toEqual([...CONTENT_WRITES]);
+  });
+
+  it("advertises the reserved key on the upload alone among the attachment tools, as on the thread write", () => {
+    const key = toolOf("knowledge.create_thread").inputSchema.properties[MCP_IDEMPOTENCY_ARGUMENT];
+    expect(key).toBeDefined();
+    const keyed: string[] = [];
+    for (const id of ATTACHMENT_IDS) {
+      const schema = toolOf(id).inputSchema;
+      expect(schema.type, id).toBe("object");
+      expect(schema.additionalProperties, id).toBe(false);
+      expect(schema.required ?? [], id).not.toContain(MCP_IDEMPOTENCY_ARGUMENT);
+      if (Object.prototype.hasOwnProperty.call(schema.properties, MCP_IDEMPOTENCY_ARGUMENT)) {
+        expect(schema.properties[MCP_IDEMPOTENCY_ARGUMENT], id).toEqual(key);
+        keyed.push(id);
+      }
+    }
+    expect(keyed).toEqual([...ATTACHMENT_WRITES]);
   });
 
   it("lists knowledge_approve_memory for full authority only, the one M† Knowledge tool", () => {
     const knowledge = OPERATIONS_MCP_TOOLS.filter(tool => tool.operation.startsWith("knowledge."));
-    expect(knowledge.filter(isFullAuthorityTool).map(tool => tool.operation)).toEqual(["knowledge.approve_memory"]);
+    expect(knowledge.filter(isFullAuthorityTool).map(tool => tool.operation)).toEqual([...FULL_AUTHORITY_ONLY]);
     // The descriptors agree with the catalogue's rule.
-    expect(KNOWLEDGE_BUILT_TOOLS.filter(tool => (tool as { fullAuthorityOnly?: unknown }).fullAuthorityOnly === true).map(tool => tool.operation)).toEqual(["knowledge.approve_memory"]);
-    const approve = toolOf("knowledge.approve_memory").name;
-    expect(operationsMcpCatalogue(true).map(tool => tool.name)).toContain(approve);
-    const other = operationsMcpCatalogue(false).map(tool => tool.name);
-    expect(other).not.toContain(approve);
-    for (const operation of ["knowledge.create_thread", ...content.filter(each => each !== "knowledge.approve_memory"), ...attachments]) {
-      expect(other, operation).toContain(toolOf(operation).name);
-    }
+    expect(KNOWLEDGE_BUILT_TOOLS.filter(tool => (tool as { fullAuthorityOnly?: unknown }).fullAuthorityOnly === true).map(tool => tool.operation)).toEqual([...FULL_AUTHORITY_ONLY]);
+    const knowledgeNames = (fullAuthority: boolean) => operationsMcpCatalogue(fullAuthority).map(tool => tool.name).filter(name => name.startsWith("knowledge_"));
+    // Full authority sees all 32 Knowledge tools; any other caller sees the 31 without knowledge_approve_memory, attachment tools included.
+    expect(knowledgeNames(true)).toEqual([...KNOWLEDGE_TOOL_NAMES]);
+    expect(knowledgeNames(false)).toEqual(KNOWLEDGE_TOOL_NAMES.filter(name => name !== "knowledge_approve_memory"));
+    expect(knowledgeNames(false)).toHaveLength(31);
   });
 
   it("keeps each catalogue listing, with its JSON-RPC envelope, within the 256 KiB response ceiling", () => {
