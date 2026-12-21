@@ -867,9 +867,12 @@ describe("boundary conformance through real listeners", () => {
       expect(f.legacyWrite).not.toHaveBeenCalled(); expect(f.legacy).not.toHaveBeenCalled();
       // D3-3b: each retired legacy path answers 404 not_found before admission, so contention never reaches it and it
       // carries no Retry-After; the still-live legacy write above was refused by admission itself.
+      // Node's client sends a DELETE unchunked, so the driver's default `{}` body would arrive unframed after the
+      // request and break the connection; the DELETE probe sends an empty body, as the other DELETE cases do.
       const admitted = vi.spyOn(f.store.admission, "run");
-      for (const [method, path] of [["POST", "/api/projects"], ["DELETE", "/api/projects/fixture"], ["POST", "/api/knowledge"], ["POST", "/api/identity/admin"]]) {
-        const retired = await f.drivers.api.send({ method, path }).reply;
+      for (const [method, path, body] of [["POST", "/api/projects", "{}"], ["DELETE", "/api/projects/fixture", ""], ["POST", "/api/knowledge", "{}"], ["POST", "/api/identity/admin", "{}"]]) {
+        const retired = await f.drivers.api.send({ method, path, body }).reply
+          .catch((error: unknown) => { throw new Error(`${method} ${path}: ${error instanceof Error ? error.message : String(error)}`, { cause: error }); });
         expect(retired.status, `${method} ${path}`).toBe(404); expect(retired.body, `${method} ${path}`).toEqual({ code: "not_found" });
         expect(retired.headers["retry-after"], `${method} ${path}`).toBeUndefined();
       }
