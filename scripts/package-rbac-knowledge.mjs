@@ -23,16 +23,19 @@ export const KNOWLEDGE_CONTENT_NAMES = Object.freeze([
  * reason. `create_attachment` is their one retained write.
  */
 export const KNOWLEDGE_ATTACHMENT_NAMES = Object.freeze(["attachments", "attachment_policy", "check_attachment_batch", "attachment", "create_attachment"]);
-/** The three operations the legacy `/api/knowledge` route and the legacy `/mcp` tools still serve until D3-3 (`legacyKnowledgeSchemas`). */
-export const REMAINING_LEGACY_KNOWLEDGE = Object.freeze(["archive_project", "restore_project", "link_runtime"]);
 /**
- * The 34 operations retired from both legacy surfaces: thread creation, the two project reads and the content
- * family (D3-2b), and the attachment family (D3-2c).
+ * The three legacy project-lifecycle operations D3-3b retired with the route: `project.archive`, `project.restore` and
+ * `registration.attach` replace them on the operations surfaces.
  */
-export const RETIRED_LEGACY_KNOWLEDGE = Object.freeze(["create_thread", "project", "projects", ...KNOWLEDGE_CONTENT_NAMES, ...KNOWLEDGE_ATTACHMENT_NAMES]);
-assert.equal(KNOWLEDGE_CONTENT_NAMES.length, 26); assert.equal(KNOWLEDGE_ATTACHMENT_NAMES.length, 5); assert.equal(RETIRED_LEGACY_KNOWLEDGE.length, 34);
-assert.equal(new Set(RETIRED_LEGACY_KNOWLEDGE).size, 34, "The retired names are distinct.");
-assert.equal(new Set([...RETIRED_LEGACY_KNOWLEDGE, ...REMAINING_LEGACY_KNOWLEDGE]).size, 37, "The full legacy contract has 37 operations.");
+export const LEGACY_PROJECT_LIFECYCLE = Object.freeze(["archive_project", "restore_project", "link_runtime"]);
+/**
+ * The 37 operations of the legacy Knowledge contract, every one retired from both legacy surfaces: thread creation,
+ * the two project reads and the content family (D3-2b), the attachment family (D3-2c) and the project lifecycle (D3-3b).
+ */
+export const RETIRED_LEGACY_KNOWLEDGE = Object.freeze(["create_thread", "project", "projects", ...KNOWLEDGE_CONTENT_NAMES, ...KNOWLEDGE_ATTACHMENT_NAMES,
+  ...LEGACY_PROJECT_LIFECYCLE]);
+assert.equal(KNOWLEDGE_CONTENT_NAMES.length, 26); assert.equal(KNOWLEDGE_ATTACHMENT_NAMES.length, 5); assert.equal(RETIRED_LEGACY_KNOWLEDGE.length, 37);
+assert.equal(new Set(RETIRED_LEGACY_KNOWLEDGE).size, 37, "The full legacy contract has 37 distinct operations.");
 
 const byCodeUnits = (a, b) => a < b ? -1 : a > b ? 1 : 0;
 /**
@@ -61,10 +64,13 @@ export function withKnowledgeOperationTools(local, fullAuthority) {
   return Object.freeze([...local, ...merged].sort(byCodeUnits));
 }
 
-/** The answers of the legacy surfaces to a retired operation (D3-2b, f376716d): after authentication, before parsing. */
-const RETIRED_HTTP = Object.freeze({ status: 400, body: Object.freeze({ code: "invalid_request", error: "Invalid knowledge operation." }) });
+/**
+ * The answers of the legacy surfaces to a retired operation (D3-3b): /api/knowledge is a retired route, the fixed
+ * 404 after the cookie, credential and boundary refusals and before legacy authentication; the legacy /mcp session
+ * answers every name as an unknown tool.
+ */
+const RETIRED_HTTP = Object.freeze({ status: 404, body: Object.freeze({ code: "not_found" }) });
 const retiredTool = name => [true, [{ type: "text", text: `MCP error -32602: Tool ${name} not found` }]];
-const FORBIDDEN_HTTP = Object.freeze({ status: 403, body: Object.freeze({ code: "knowledge_forbidden", error: "Knowledge access denied." }) });
 
 /**
  * The Knowledge part of the installed acceptance. `ctx` supplies the fixture's own primitives:
@@ -149,46 +155,34 @@ export function createKnowledgeAcceptance(ctx) {
   const legacyRecords = key => observe(db => db.prepare("SELECT count(*) n FROM knowledge_idempotency WHERE idempotency_key=?").get(key).n);
 
   /**
-   * The legacy surfaces after the D3-2b and D3-2c cutovers, for one authenticated caller. Each of the 34 retired
-   * operations is the fixed invalid_request on /api/knowledge and an unknown tool on the legacy /mcp session, which
-   * lists exactly the three remaining Knowledge tools. The positive control is the remaining archive_project on both,
-   * with a revision the project does not have, so a refusal above is the allowlist and not the credential, and the
-   * control can never archive: the installation passes Knowledge authorization and reaches the store, whose
-   * revision_conflict rolls the transaction back (no legacy idempotency record, no history, the project unchanged);
-   * a zero-role agent is the identity service's knowledge_forbidden before the revision is read. Nothing is written.
+   * The legacy surfaces after the D3-3b cutover, for one authenticated caller. Each of the 37 operations is the fixed
+   * 404 of the retired /api/knowledge route and an unknown tool on the legacy /mcp session, which lists no Knowledge
+   * tool. The session's own tools/list is the positive control: the caller holds a working legacy session, so an
+   * unknown tool is the retired name and not the credential. The three lifecycle names are sent with the project's
+   * current revision and a key, the input that would have archived, restored or linked before D3-3b: the project
+   * keeps its status and revision, no legacy idempotency record is retained, and nothing is written.
    * `call(operation, input)` is the caller's /api/knowledge.
    */
   async function legacySurface(label, { client, call, authority, projectId }) {
     const before = knowledgeState(), project = projectRow(projectId);
-    assert.equal(project?.status, "active", `${label}: the control's project is active`);
-    const listed = (await client.listTools()).tools.map(tool => tool.name).filter(name => name.startsWith("knowledge_")).sort(byCodeUnits);
-    assert.deepEqual(listed, REMAINING_LEGACY_KNOWLEDGE.map(name => `knowledge_${name}`).sort(byCodeUnits), `${label}: the legacy session lists only the three remaining Knowledge tools`);
+    assert.equal(project?.status, "active", `${label}: the probes' project is active`);
+    const tools = (await client.listTools()).tools.map(tool => tool.name);
+    assert(tools.length > 0, `${label}: the legacy session lists its tools`);
+    assert.deepEqual(tools.filter(name => name.startsWith("knowledge_")), [], `${label}: the legacy session lists no Knowledge tool`);
+    const key = "installed-legacy-retired-lifecycle";
     for (const name of RETIRED_LEGACY_KNOWLEDGE) {
-      // The allowlist refuses before parsing, so one envelope serves every name.
-      assert.deepEqual(await call(name, { projectId }), RETIRED_HTTP, `${label}: /api/knowledge ${name} is retired`);
-      const tool = await client.callTool({ name: `knowledge_${name}`, arguments: { projectId } });
+      const input = LEGACY_PROJECT_LIFECYCLE.includes(name) ? { projectId, idempotencyKey: key, expectedRevision: project.revision,
+        ...(name === "link_runtime" ? { runtimeProjectId: "installed-retired-registration" } : {}) } : { projectId };
+      // The route is retired before any parsing, so one envelope serves every name and input.
+      assert.deepEqual(await call(name, input), RETIRED_HTTP, `${label}: /api/knowledge ${name} is a retired route`);
+      const tool = await client.callTool({ name: `knowledge_${name}`, arguments: input });
       assert.deepEqual([tool.isError, tool.content], retiredTool(`knowledge_${name}`), `${label}: knowledge_${name} is an unknown legacy tool`);
     }
-    const key = "installed-legacy-stale-archive", stale = { projectId, idempotencyKey: key, expectedRevision: project.revision + 1 };
-    const archived = await call("archive_project", stale);
-    const tool = await client.callTool({ name: "knowledge_archive_project", arguments: stale });
-    assert.equal(tool.isError, true, `${label}: the legacy archive tool refuses the stale revision`);
-    assert.equal(tool.content.length, 1); assert.equal(tool.content[0].type, "text");
-    assert.deepEqual(parseText(tool.content[0].text), archived.body, `${label}: the legacy tool and endpoint give the same refusal`);
-    if (authority === "installation") {
-      assert.equal(archived.status, 409, `${label}: the remaining archive_project is served and reaches the revision check`);
-      assert.deepEqual(Object.keys(archived.body).sort(), ["code", "currentRevision", "error"]);
-      assert.deepEqual([archived.body.code, archived.body.currentRevision, typeof archived.body.error], ["revision_conflict", project.revision, "string"],
-        `${label}: the stale revision is a revision_conflict naming the stored revision`);
-    } else {
-      assert.deepEqual(archived, FORBIDDEN_HTTP, `${label}: a zero-role agent is refused the remaining operation by Knowledge authorization`);
-    }
-    assert.deepEqual(projectRow(projectId), project, `${label}: the project is neither archived nor revised`);
-    assert.equal(legacyRecords(key), 0, `${label}: the refusal retained no legacy idempotency record`);
+    assert.deepEqual(projectRow(projectId), project, `${label}: the project is neither archived, restored nor revised`);
+    assert.equal(legacyRecords(key), 0, `${label}: no legacy idempotency record was retained`);
     assert.deepEqual(knowledgeState(), before, `${label}: the legacy probes wrote nothing`);
-    evidence.legacy.push({ label, retired: RETIRED_LEGACY_KNOWLEDGE.length, http: "400 invalid_request (Invalid knowledge operation.)", mcp: "unknown tool (-32602)",
-      listed: REMAINING_LEGACY_KNOWLEDGE.length, positiveControl: authority === "installation" ? "archive_project with a stale revision: revision_conflict, project unchanged"
-        : "archive_project knowledge_forbidden", written: false });
+    evidence.legacy.push({ label, authority, retired: RETIRED_LEGACY_KNOWLEDGE.length, http: "404 not_found (retired route)", mcp: "unknown tool (-32602)",
+      listed: 0, positiveControl: "the legacy session's tools/list; the lifecycle names with the current revision left the project unchanged", written: false });
   }
 
   // D3-2c attachments ------------------------------------------------------------------------------------------------
