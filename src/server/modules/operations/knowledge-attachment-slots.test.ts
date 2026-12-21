@@ -139,6 +139,9 @@ function observeResponse(response: ServerResponse): void {
  * operations API, the admin socket and the operations MCP listener.
  */
 async function world() {
+  // The probe is hoisted and shared by every case: nothing of the previous one still holds a slot, and its log is cleared before any setup.
+  expect(probe.held(), "a large slot left held by the previous case").toBe(0);
+  probe.reset();
   const root = mkdtempSync(join(tmpdir(), "knowledge-attachment-slots-"));
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
   const paths = resolveAppPaths(join(root, "data"), join(root, "state"));
@@ -195,7 +198,9 @@ async function world() {
     const row = { id, principalId: "bot", kind: "agent_token" as const, label: "fixture", tokenPrefix: `wts_${id}`,
       verifierHash: sha(secret), status: "active" as const, expiresAt: null, createdAt: AT, revokedAt: null, lastUsedAt: null };
     await admitted(() => { store.saveCredential(row, "fixture"); });
-    return { secret, revoke: () => admitted(() => { store.saveCredential({ ...row, status: "revoked", revokedAt: AT }, "fixture"); }) };
+    // Revoked through the store's own revocation, which must find the credential active.
+    const revoke = async () => { expect(await admitted(() => store.revokeCredential(id, AT, "fixture")), `revocation of ${id}`).toBe(true); };
+    return { secret, revoke };
   };
 
   // Read releases held by the test, matched by operation ID, one hold per call; every other call runs unchanged.

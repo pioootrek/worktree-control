@@ -1,5 +1,5 @@
 // test-tier: heavy (durable SQLite stores)
-import { randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -8,7 +8,26 @@ import { AuthenticationRequestBudget } from "./authentication-request-budget";
 import { buildOperationsRuntime, type OperationsRuntimeOptions } from "./operations-runtime";
 import { SqliteStateStore } from "../infrastructure/sqlite/sqlite-state-store";
 import { resolveAppPaths } from "../paths";
-import { hash, iso, none, NOW, presentedBearer, token } from "../modules/operations/adapters/credential-verifier-fixture";
+
+/**
+ * Local credential utilities. Bootstrap is no approved importer of the
+ * operations module (`src/server/modules/operations/unmounted.test.ts`), so
+ * the presented-credential shape is taken from the composition's own check
+ * and the bearer classes follow the acceptance grammar: 105 characters,
+ * `wsi_` or `wts_`, a UUID, `_`, and 64 hexadecimal digits.
+ */
+type Presented = Parameters<Extract<ReturnType<typeof buildOperationsRuntime>, { supported: true }>["largeRequestCredentials"]>[1];
+const NOW = Date.parse("2026-11-18T12:00:00.000Z");
+const iso = (time: number) => new Date(time).toISOString();
+const hash = (secret: string) => createHash("sha256").update(secret, "utf8").digest("hex");
+const token = (prefix: "wts" | "wsi", id: string = randomUUID()) => `${prefix}_${id}_${randomBytes(32).toString("hex")}`;
+const bearerClass = (secret: string) => secret.length !== 105 ? "unrecognized" as const
+  : /^wsi_[0-9a-f-]{36}_[0-9a-f]{64}$/.test(secret) ? "installation_token" as const
+    : /^wts_[0-9a-f-]{36}_[0-9a-f]{64}$/.test(secret) ? "agent_token" as const : "unrecognized" as const;
+const presentedBearer = (secret: string): Presented => ({
+  bearers: [{ class: bearerClass(secret), secret }], providerSession: null, legacySecret: false, browserHeaders: false,
+});
+const none = (): Presented => ({ bearers: [], providerSession: null, legacySecret: false, browserHeaders: false });
 
 /**
  * The credential-only check a large API or MCP request passes before it
@@ -45,7 +64,8 @@ async function fixture(mode: "token" | "better-auth" = "token",
     projectReads: { placement: { statusSummary: () => ({ phase: "stopped", worktreePath: null, startedAt: null }) }, git: { listTrees: async () => [], worktreeDirty: async () => false } },
     requestBudget: new AuthenticationRequestBudget(16, 4) });
   if (!built.supported) throw new Error("expected a supported mode");
-  const revoke = () => store.admission.run(() => { store.saveCredential({ ...credential, status: "revoked", revokedAt: iso(NOW) }, "fixture"); });
+  // Revoked through the store's own revocation, which must find the credential active.
+  const revoke = async () => { expect(await store.admission.run(() => store.revokeCredential(credentialId, iso(NOW), "fixture")), "revocation").toBe(true); };
   return { store, runtime: built, installationSecret, agentSecret, revoke };
 }
 
