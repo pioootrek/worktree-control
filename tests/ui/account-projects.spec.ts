@@ -538,7 +538,10 @@ test("Manage projects: long names fit the dialog at 320 and 390 px in English an
       await expect(confirm).toBeVisible();
       await expect(page.getByRole("dialog").getByRole("heading", { level: 3 })).toContainText("registration-with-a-long-identifier-for-the-dialog-layout");
       // Nothing in the dialog overflows sideways: long names and IDs wrap. Each offender is named, so a failure shows which element and by how much.
+      // The close button's visually hidden name is a 1 px clipped box by design, never visible content; it is the only one skipped.
+      await expect(page.getByRole("dialog").locator(".sr-only")).toHaveText([translate(locale, "common.close")]);
       expect(await page.getByRole("dialog").evaluate(root => [root, ...root.querySelectorAll("*")]
+        .filter(element => !element.matches(".sr-only"))
         .filter(element => element.scrollWidth > element.clientWidth + 1 && getComputedStyle(element).overflowX !== "visible")
         .map(element => {
           const slot = element.getAttribute("data-slot");
