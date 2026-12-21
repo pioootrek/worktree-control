@@ -458,7 +458,7 @@ export async function startControllerFixture(projectCount = 3, projectKinds: Fix
 export async function endpointIdentity(project: FixtureProject, expectedIdentity?: string): Promise<{ identity: string; boot: string; pid: number }> {
   return waitFor(async () => { try { const response = await fetch(`http://127.0.0.1:${project.port}`); if (!response.ok) return null; const identity = await response.json() as { identity: string; boot: string; pid: number }; return expectedIdentity && identity.identity !== expectedIdentity ? null : identity; } catch { return null; } }, 10_000, () => `Project ${project.name} did not become ready${expectedIdentity ? ` as ${expectedIdentity}` : ""}.`);
 }
-export async function endpointUnavailable(project: FixtureProject, timeoutMs = 10_000): Promise<void> {
+export async function endpointUnavailable(project: Pick<FixtureProject, "port" | "name">, timeoutMs = 10_000): Promise<void> {
   await waitFor(() => connectionRefused(project.port), timeoutMs, () => `Project ${project.name} listener closure remained unconfirmed.`);
 }
 async function connectionRefused(port: number): Promise<true | null> {
