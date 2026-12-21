@@ -100,12 +100,52 @@ describe("remote execution settlement of a registration (D3-3b)", () => {
     expect(remoteExecutionSettled("reg-a", [audited], read, assessReconciledReceipts([audited], () => true))).toBe(true);
   });
 
-  it("a local run finalized with confirmed cleanup settles; one blocking receipt among others decides", () => {
-    const finalized = { ...terminal("reg-a"), telemetry: { finalizedAt: "2026-12-01T00:00:00.000Z", cleanup: "confirmed" } } as unknown as TestRun;
-    const read = runs({ "r-1": finalized, "r-2": terminal("reg-b"), "r-3": terminal("reg-a") });
-    expect(remoteExecutionSettled("reg-a", [receipt("a-1", "r-1")], read, none)).toBe(true);
-    expect(remoteExecutionSettled("reg-a", [receipt("a-1", "r-1"), receipt("a-2", "r-2")], read, none)).toBe(true);
-    expect(remoteExecutionSettled("reg-a", [receipt("a-1", "r-1"), receipt("a-2", "r-2"), receipt("a-3", "r-3")], read, none)).toBe(false);
+  // A local run finished with confirmed (or not required) cleanup, before the worker collected it into the receipt.
+  const finalized = (projectId: string, cleanup: string) =>
+    ({ ...terminal(projectId), phase: "passed", telemetry: { finalizedAt: "2026-12-01T00:00:00.000Z", cleanup } }) as unknown as TestRun;
+  const uncollected = (attemptId: string, localRunId: string) => receipt(attemptId, localRunId, { cleanup: null, lastPhase: "running" });
+  const collected = (attemptId: string, localRunId: string, cleanup: string) => receipt(attemptId, localRunId, { cleanup, lastPhase: "succeeded", reportCount: 2 });
+
+  it("before the worker collected a finished local run, its telemetry settles nothing: the owner is refused, another registration is free", () => {
+    for (const cleanup of ["confirmed", "not_required"]) {
+      const read = runs({ "r-1": finalized("reg-a", cleanup) });
+      // The startup admission block, which may read the local run, does not block: only settlement waits for the receipt.
+      expect(hasUnconfirmedRemoteExecution([uncollected("a-1", "r-1")], read)).toBe(false);
+      expect(remoteExecutionSettled("reg-a", [uncollected("a-1", "r-1")], read, none), cleanup).toBe(false);
+      expect(remoteExecutionSettled("reg-b", [uncollected("a-1", "r-1")], read, none), cleanup).toBe(true);
+    }
+  });
+
+  it("after the worker collected it the receipt stands on its own, also once the local run is gone", () => {
+    for (const cleanup of ["confirmed", "not_required"]) {
+      const read = runs({ "r-1": finalized("reg-a", cleanup) });
+      for (const id of ["reg-a", "reg-b"]) expect(remoteExecutionSettled(id, [collected("a-1", "r-1", cleanup)], read, none), cleanup).toBe(true);
+      // A settled receipt needs no local run: none is read, and a detach that removed it leaves nothing unconfirmed.
+      expect(read).not.toHaveBeenCalled();
+      for (const id of ["reg-a", "reg-b"]) expect(remoteExecutionSettled(id, [collected("a-1", "r-1", cleanup)], runs({}), none), cleanup).toBe(true);
+    }
+    // An uncertain outcome with confirmed cleanup is as final; an unknown cleanup collected from the run is not.
+    expect(remoteExecutionSettled("reg-a", [receipt("a-1", "r-1", { cleanup: "confirmed", lastPhase: "uncertain" })], runs({}), none)).toBe(true);
+    expect(remoteExecutionSettled("reg-b", [receipt("a-1", "r-1", { cleanup: "unknown", lastPhase: "uncertain" })], runs({}), none)).toBe(false);
+  });
+
+  it("an uncollected execution whose local run is missing or names no registration refuses every registration", () => {
+    for (const read of [runs({}), runs({ "r-1": { ...finalized("reg-a", "confirmed"), projectId: "" } as TestRun })]) {
+      for (const id of ["reg-a", "reg-b"]) expect(remoteExecutionSettled(id, [uncollected("a-1", "r-1")], read, none)).toBe(false);
+    }
+  });
+
+  it("one blocking receipt among settled ones decides, and only for its own registration", () => {
+    const read = runs({ "r-1": finalized("reg-a", "confirmed"), "r-2": terminal("reg-b"), "r-3": finalized("reg-a", "not_required") });
+    // A receipt of reg-a that stands on its own, and an unconfirmed one of reg-b.
+    expect(remoteExecutionSettled("reg-a", [collected("a-1", "r-1", "confirmed"), receipt("a-2", "r-2")], read, none)).toBe(true);
+    expect(remoteExecutionSettled("reg-b", [collected("a-1", "r-1", "confirmed"), receipt("a-2", "r-2")], read, none)).toBe(false);
+    // An uncollected receipt of reg-a decides for reg-a; reg-c stays free.
+    const mixed = [collected("a-1", "r-1", "confirmed"), receipt("a-2", "r-2"), uncollected("a-3", "r-3")];
+    expect(remoteExecutionSettled("reg-a", mixed, read, none)).toBe(false);
+    expect(remoteExecutionSettled("reg-c", mixed, read, none)).toBe(true);
+    // Only the blocking receipts' local runs were read to attribute them, once per call.
+    expect(read.mock.calls.map(([id]) => id).sort()).toEqual(["r-2", "r-2", "r-2", "r-2", "r-3", "r-3"]);
   });
 
   it("reads each local run at most once per call, refuses an empty ID and lets a failed read reach the caller", () => {

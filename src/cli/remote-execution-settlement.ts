@@ -69,11 +69,23 @@ export async function readReconciledReceipts(
  * Synchronous, in the writer's admitted phase, over the receipts as they are
  * now: whether no remote execution with unconfirmed cleanup
  * (`hasUnconfirmedRemoteExecution`, with only `reconciled` as the recognized
- * reconciliation) belongs to the registration. A receipt is attributed to
- * the registration of its local run; one whose local run cannot be read has
- * an unknown owner and blocks every registration. One attributed to another
- * registration does not block this one. Reads one local run at most once per
- * call; a read that throws reaches the caller, which counts it as unsettled.
+ * reconciliation) belongs to the registration.
+ *
+ * A receipt must stand on its own: its own cleanup, its own finished
+ * admission failure or a recognized reconciliation. The local run's telemetry
+ * never settles it. Between the local run reaching a terminal state with
+ * confirmed (or not required) cleanup and the worker collecting that outcome
+ * into the receipt, only the local run holds the evidence; a move or detach
+ * that removed that run would leave the receipt unconfirmed for good, and
+ * every later boot would block admission. So that interval refuses the owner
+ * until the worker collected it.
+ *
+ * The local run only attributes a blocking receipt: to the registration of
+ * its local run; one whose local run cannot be read, or names no
+ * registration, has an unknown owner and blocks every registration. One
+ * attributed to another registration does not block this one. Reads one
+ * local run at most once per call, and only for a blocking receipt; a read
+ * that throws reaches the caller, which counts it as unsettled.
  */
 export function remoteExecutionSettled(registrationId: string, receipts: readonly WorkerReceiptSummary[],
   run: (runId: string) => TestRun | null, reconciled: ReconciledReceipts): boolean {
@@ -84,8 +96,10 @@ export function remoteExecutionSettled(registrationId: string, receipts: readonl
     return runs.get(runId) ?? null;
   };
   const recognized = (receipt: WorkerReceiptSummary) => reconciled.has(receipt);
+  // No local run is offered: its telemetry must not stand in for the receipt's own evidence.
+  const withoutLocalRun = (): TestRun | null => null;
   for (const receipt of receipts) {
-    if (!hasUnconfirmedRemoteExecution([receipt], local, recognized)) continue;
+    if (!hasUnconfirmedRemoteExecution([receipt], withoutLocalRun, recognized)) continue;
     const owner = local(receipt.localRunId)?.projectId;
     if (typeof owner !== "string" || owner.length === 0 || owner === registrationId) return false;
   }

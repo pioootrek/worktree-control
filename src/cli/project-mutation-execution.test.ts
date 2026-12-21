@@ -233,6 +233,30 @@ describe("offline project mutation composition (D3-3b)", () => {
     for (const id of ["reg-a", "reg-b", "reg-c"]) expect(c.options.registrationSettled(id)).toBe(false);
   });
 
+  it("a local run that finished with confirmed or unneeded cleanup settles nothing until the worker collected it, also after a restart", () => {
+    for (const cleanup of ["confirmed", "not_required"]) {
+      const finished = { projectId: "reg-a", phase: "passed", telemetry: { finalizedAt: "2026-12-01T00:00:00.000Z", cleanup } };
+      const uncollected = { ...interrupted, cleanup: null, lastPhase: "running" } as unknown as WorkerReceiptSummary;
+      const collected = { ...interrupted, cleanup, lastPhase: "succeeded", reportCount: 2 } as unknown as WorkerReceiptSummary;
+      // Before the worker collected it: only the local run holds the evidence, which a detach would remove.
+      const c = composition({ receipts: [uncollected], runs: { "run-1": finished } });
+      expect(c.options.registrationSettled("reg-a"), cleanup).toBe(false);
+      expect(c.options.registrationSettled("reg-b"), cleanup).toBe(true);
+      // Collected: the receipt stands on its own.
+      c.state.receipts = [collected];
+      expect(c.options.registrationSettled("reg-a"), cleanup).toBe(true);
+      // After a restart, with evidence assessed again over the stored receipts, the answer is the same;
+      // once a detach removed the local run, the collected receipt stays settled for everyone.
+      for (const runs of [{ "run-1": finished }, {}] as Record<string, Run>[]) {
+        const restarted = composition({ receipts: [collected], runs, reconciled: assessReconciledReceipts([collected], () => false) });
+        for (const id of ["reg-a", "reg-b"]) expect(restarted.options.registrationSettled(id), cleanup).toBe(true);
+      }
+      // An uncollected receipt whose local run is gone has an unknown owner: every registration is refused.
+      const lost = composition({ receipts: [uncollected], reconciled: assessReconciledReceipts([uncollected], () => false) });
+      for (const id of ["reg-a", "reg-b"]) expect(lost.options.registrationSettled(id), cleanup).toBe(false);
+    }
+  });
+
   it("reads the receipts at settlement, not at composition", () => {
     const c = composition({ runs: { "run-1": terminal } });
     expect(c.options.registrationSettled("reg-a")).toBe(true);
