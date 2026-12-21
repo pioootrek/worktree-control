@@ -100,7 +100,7 @@ async function transports(mode: StoredMode, setup: { humans?: boolean; mcpDeadli
   const runner = built.supported ? built.runner : undefined;
   const releases: Promise<MutationReleaseResult>[] = [];
   const mcpRuntime = built.supported && runner ? { ...built, runner: {
-    readRelease: runner.readRelease.bind(runner), queryRelease: runner.queryRelease.bind(runner),
+    readRelease: runner.readRelease.bind(runner), queryRelease: runner.queryRelease.bind(runner), waitRelease: runner.waitRelease.bind(runner),
     mutationRelease: ((operation, context, raw, options) => {
       const released = runner.mutationRelease(operation, context, raw, options.stage ? { ...options,
         async stage(value: Parameters<NonNullable<typeof options.stage>>[0]) { await options.stage!.call(options, value); hooks.staged?.(); } } : options);

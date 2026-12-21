@@ -41,7 +41,7 @@ class FakePool {
     this.open++;
     const pool = this, mine = new Set<{ resolve: (result: IteratorResult<void>) => void; reject: (error: Error) => void }>();
     let started = false, finished = false;
-    return {
+    const iterator: AsyncIterableIterator<void> = {
       next() {
         if (finished) return Promise.resolve<IteratorResult<void>>(done());
         if (!started) { started = true; return Promise.resolve<IteratorResult<void>>({ done: false, value: undefined }); }
@@ -58,8 +58,9 @@ class FakePool {
         }
         return Promise.resolve(done());
       },
-      [Symbol.asyncIterator]() { return this; },
+      [Symbol.asyncIterator]() { return iterator; },
     };
+    return iterator;
   }
   /** One sampling period: every pending read wakes. */
   tick(): void {
