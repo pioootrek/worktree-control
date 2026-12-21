@@ -9,7 +9,7 @@ import { KNOWLEDGE_PROJECT_ID_GRAMMAR } from "@/server/modules/identity";
 import { resolveAppPaths } from "@/server/paths";
 import { ownedFixtureDatabase, unmanagedFixtureDatabase } from "@/server/unmanaged-sqlite-fixture";
 import { ExclusiveConnectionError } from "./exclusive-connection";
-import { PROJECT_MAPPING_VERSION } from "./mapping-structure-migration";
+import { MAPPING_CLOCK_MAX, PROJECT_MAPPING_VERSION } from "./mapping-structure-migration";
 import { SUPPORTED_SCHEMA_VERSION } from "./migration-registry";
 import { initializeSchema } from "./migrations";
 import {
@@ -180,6 +180,78 @@ describe("project creation storage: create", () => {
       expect(() => writer.create(projectOf("beta"), registrationOf("reg-2", 4101, { launchPreset: "godot-web" }), ACTOR)).toThrow(TypeError);
       expect(() => writer.create(projectOf("beta"), registrationOf("reg-2", 4101, { godotWeb: DEFAULT_GODOT_WEB_CONFIG }), ACTOR)).toThrow(TypeError);
       expect(snapshot(database)).toEqual(before);
+    } finally { database.close(); }
+  });
+
+  it("stores the none preset with the resolver's empty command, on create and on attach, and reads it back", () => {
+    const { database, writer } = world();
+    try {
+      const none = (id: string, port: number) => registrationOf(id, port, { launchPreset: "none", executable: "", args: [] });
+      expect(writer.preflightCreate(projectOf("alpha"), none("reg-none-1", 4100))).toBeNull();
+      const created = writer.create(projectOf("alpha"), none("reg-none-1", 4100), ACTOR);
+      expect(writer.preflightAttach("alpha", none("reg-none-2", 4101))).toBeNull();
+      const attached = writer.attach("alpha", none("reg-none-2", 4101), ACTOR, LATER);
+      expect(attached).toBe(created! + 1);
+      for (const [id, port, version] of [["reg-none-1", 4100, created], ["reg-none-2", 4101, attached]] as const) {
+        const row = registrationRow(database, id);
+        expect(row).toMatchObject({ launch_preset: "none", executable: "", args_json: "[]", godot_web_json: null, port, parent_project_id: "alpha", mapping_version: version });
+        expect(mapProject(row)).toMatchObject({ id, launchPreset: "none", executable: "", args: [], godotWeb: null, port });
+      }
+      expect(audits(database).map(row => (row.details_json as { registration: { launchPreset: string } }).registration.launchPreset)).toEqual(["none", "none"]);
+    } finally { database.close(); }
+  });
+
+  it("guards the command per preset: none takes no command, a managed preset a nonempty executable, and auto is never stored", () => {
+    const { database, writer } = world();
+    try {
+      writer.create(projectOf("alpha"), null, ACTOR);
+      const before = snapshot(database);
+      for (const registration of [
+        registrationOf("reg-1", 4100, { launchPreset: "none", executable: "/usr/bin/node", args: [] }),
+        registrationOf("reg-1", 4100, { launchPreset: "none", executable: "", args: ["server.js"] }),
+        registrationOf("reg-1", 4100, { launchPreset: "none", executable: "", args: [""] }),
+        registrationOf("reg-1", 4100, { launchPreset: "none", executable: " ", args: [] }),
+        registrationOf("reg-1", 4100, { launchPreset: "none", executable: "", args: [], godotWeb: DEFAULT_GODOT_WEB_CONFIG }),
+        registrationOf("reg-1", 4100, { launchPreset: "none", executable: null as unknown as string, args: [] }),
+        registrationOf("reg-1", 4100, { launchPreset: "node", executable: "", args: [] }),
+        registrationOf("reg-1", 4100, { launchPreset: "django", executable: "", args: ["manage.py"] }),
+        registrationOf("reg-1", 4100, { launchPreset: "godot-web", godotWeb: DEFAULT_GODOT_WEB_CONFIG, executable: "" }),
+        registrationOf("reg-1", 4100, { launchPreset: "auto" as NewRegistration["launchPreset"] }),
+      ]) {
+        expect(() => writer.preflightCreate(projectOf("beta"), registration)).toThrow(TypeError);
+        expect(() => writer.create(projectOf("beta"), registration, ACTOR)).toThrow(TypeError);
+        expect(() => writer.preflightAttach("alpha", registration)).toThrow(TypeError);
+        expect(() => writer.attach("alpha", registration, ACTOR, LATER)).toThrow(TypeError);
+      }
+      expect(snapshot(database)).toEqual(before);
+      // Every managed preset with a nonempty executable is accepted, empty arguments included.
+      for (const [index, preset] of (["node", "django"] as const).entries()) {
+        expect(writer.attach("alpha", registrationOf(`reg-${preset}`, 4200 + index, { launchPreset: preset, executable: "python3", args: [] }), ACTOR, LATER)).toBeGreaterThan(0);
+      }
+      expect(writer.attach("alpha", registrationOf("reg-godot", 4300, { launchPreset: "godot-web", godotWeb: DEFAULT_GODOT_WEB_CONFIG }), ACTOR, LATER)).toBeGreaterThan(0);
+    } finally { database.close(); }
+  });
+
+  it("bounds a registration name at 80 code units, the registration input bound, and a project name at 120", () => {
+    const { database, writer } = world();
+    try {
+      writer.create(projectOf("alpha"), null, ACTOR);
+      const before = snapshot(database);
+      for (const name of ["n".repeat(81), "ż".repeat(81), " padded", ""]) {
+        const registration = registrationOf("reg-1", 4100, { name });
+        expect(() => writer.preflightCreate(projectOf("beta"), registration)).toThrow(TypeError);
+        expect(() => writer.create(projectOf("beta"), registration, ACTOR)).toThrow(TypeError);
+        expect(() => writer.preflightAttach("alpha", registration)).toThrow(TypeError);
+        expect(() => writer.attach("alpha", registration, ACTOR, LATER)).toThrow(TypeError);
+      }
+      expect(snapshot(database)).toEqual(before);
+      // The project and its first registration share one name of at most 80; a project alone takes 120.
+      const shared = "n".repeat(80);
+      writer.create(projectOf("beta", { name: shared }), registrationOf("reg-1", 4100, { name: shared }), ACTOR);
+      expect(registrationRow(database, "reg-1").name).toBe(shared);
+      writer.attach("alpha", registrationOf("reg-2", 4101, { name: "ż".repeat(80) }), ACTOR, LATER);
+      expect(registrationRow(database, "reg-2").name).toBe("ż".repeat(80));
+      expect(writer.create(projectOf("gamma", { name: "n".repeat(120) }), null, ACTOR)).toBeNull();
     } finally { database.close(); }
   });
 
@@ -398,6 +470,85 @@ describe("project creation storage: limits and inventory", () => {
       rawRegistrations(database, 1, null, PROJECT_CREATION_REGISTRATION_LIMIT);
       expect(() => writer.inventory()).toThrow("Registration inventory exceeds its limit.");
     } finally { database.close(); }
+  });
+});
+
+describe("project creation storage: the mapping clock", () => {
+  const setClock = (database: Database.Database, value: number) =>
+    database.prepare("UPDATE project_mapping_clock SET value=? WHERE singleton=1").run(value);
+
+  it("issues the clock's last stamp on create and on attach, then refuses every registration write as exhausted and writes nothing", () => {
+    for (const write of ["create", "attach"] as const) {
+      const { database, writer } = world();
+      try {
+        writer.create(projectOf("alpha"), null, ACTOR);
+        setClock(database, MAPPING_CLOCK_MAX - 1);
+        const last = registrationOf("reg-last", 4100);
+        expect(write === "create" ? writer.preflightCreate(projectOf("beta"), last) : writer.preflightAttach("alpha", last)).toBeNull();
+        const version = write === "create" ? writer.create(projectOf("beta"), last, ACTOR) : writer.attach("alpha", last, ACTOR, LATER);
+        expect(version).toBe(MAPPING_CLOCK_MAX);
+        expect(clock(database)).toBe(MAPPING_CLOCK_MAX);
+        expect(registrationRow(database, "reg-last")).toMatchObject({ incarnation: MAPPING_CLOCK_MAX, mapping_version: MAPPING_CLOCK_MAX });
+        expect(new ProjectDirectoryQueries(database).registration("reg-last" as RegistrationId))
+          .toEqual({ id: "reg-last", projectId: write === "create" ? "beta" : "alpha", incarnation: MAPPING_CLOCK_MAX, mappingVersion: MAPPING_CLOCK_MAX });
+
+        const before = snapshot(database);
+        const over = registrationOf("reg-over", 4101);
+        expect(writer.preflightCreate(projectOf("gamma"), over)).toBe("mapping_clock_exhausted");
+        expect(() => writer.create(projectOf("gamma"), over, ACTOR)).toThrowError(conflict("mapping_clock_exhausted"));
+        expect(writer.preflightAttach("alpha", over)).toBe("mapping_clock_exhausted");
+        expect(() => writer.attach("alpha", over, ACTOR, LATER)).toThrowError(conflict("mapping_clock_exhausted"));
+        // The step's own stamp trigger refuses at the same value: the bound is the step's.
+        expect(() => rawRegistrations(database, 1, null)).toThrow("project mapping clock exhausted");
+        expect(snapshot(database)).toEqual(before);
+        expect(database.inTransaction).toBe(false);
+
+        // ID and parent refusals still come first; the registration count, path and port after.
+        expect(writer.preflightCreate(projectOf("alpha"), over)).toBe("project_exists");
+        expect(writer.preflightCreate(projectOf("gamma"), registrationOf("reg-last", 4101))).toBe("registration_exists");
+        expect(writer.preflightAttach("absent", over)).toBe("project_not_found");
+        expect(writer.preflightAttach("alpha", registrationOf("reg-over", 4100, { repositoryPath: "/synthetic/reg-last" }))).toBe("mapping_clock_exhausted");
+
+        // A project alone does not touch the clock and stays allowed.
+        expect(writer.preflightCreate(projectOf("gamma"), null)).toBeNull();
+        expect(writer.create(projectOf("gamma"), null, ACTOR)).toBeNull();
+        expect(clock(database)).toBe(MAPPING_CLOCK_MAX);
+        expect(snapshot(database).registrations).toEqual(before.registrations);
+      } finally { database.close(); }
+    }
+  });
+
+  it("treats a missing or malformed clock as a fault, not a refusal, and writes nothing", () => {
+    const corruptions: Array<[string, string]> = [
+      ["a missing row", "DROP TRIGGER project_mapping_clock_delete; DELETE FROM project_mapping_clock"],
+      ["a real value", "DROP TRIGGER project_mapping_clock_advance; PRAGMA ignore_check_constraints=ON; UPDATE project_mapping_clock SET value=1.5; PRAGMA ignore_check_constraints=OFF"],
+      ["a text value", "DROP TRIGGER project_mapping_clock_advance; PRAGMA ignore_check_constraints=ON; UPDATE project_mapping_clock SET value='x'; PRAGMA ignore_check_constraints=OFF"],
+      ["a negative value", "DROP TRIGGER project_mapping_clock_advance; PRAGMA ignore_check_constraints=ON; UPDATE project_mapping_clock SET value=-1; PRAGMA ignore_check_constraints=OFF"],
+    ];
+    for (const [label, sql] of corruptions) {
+      const { database, writer } = world();
+      try {
+        writer.create(projectOf("alpha"), null, ACTOR);
+        database.exec(sql);
+        const before = snapshot(database);
+        const registration = registrationOf("reg-1", 4100);
+        for (const attempt of [
+          () => writer.preflightCreate(projectOf("beta"), registration), () => writer.create(projectOf("beta"), registration, ACTOR),
+          () => writer.preflightAttach("alpha", registration), () => writer.attach("alpha", registration, ACTOR, LATER),
+        ]) {
+          let thrown: unknown;
+          try { attempt(); } catch (error) { thrown = error; }
+          expect(thrown, label).toBeInstanceOf(Error);
+          expect(thrown, label).not.toBeInstanceOf(TypeError);
+          expect((thrown as Error).name, label).not.toBe("ProjectCreationConflict");
+          expect((thrown as Error).message, label).toBe("Malformed stored mapping clock.");
+        }
+        expect(snapshot(database), label).toEqual(before);
+        expect(database.inTransaction, label).toBe(false);
+        // A project alone never reads the clock.
+        expect(writer.preflightCreate(projectOf("beta"), null), label).toBeNull();
+      } finally { database.close(); }
+    }
   });
 });
 

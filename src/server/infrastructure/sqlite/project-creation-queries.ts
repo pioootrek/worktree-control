@@ -21,10 +21,10 @@ import { schemaTarget } from "./migration-registry";
  * {@link ProjectCreationConflict} with the same code, writing nothing. Call
  * within an admitted core phase.
  *
- * It reads the step-51 mapping columns, so construction passes the schema
- * gate at that step. The step module itself is not imported: the entry-point
- * guard confines its importers. The tests pin the constants below to the
- * step's and the readers' own.
+ * It reads the step-51 mapping columns and clock, so construction passes the
+ * schema gate at that step. The step module itself is not imported: the
+ * entry-point guard confines its importers. The tests pin the constants below,
+ * and the clock bound by behaviour, to the step's and the readers' own.
  */
 export const PROJECT_CREATION_MAPPING_VERSION = 51;
 /** As `PROJECT_LIST_LIMIT`: the listing of every project refuses more. */
@@ -43,11 +43,16 @@ export interface NewRegistration {
   /** The discovered worktree the registration starts with. */
   readonly selectedWorktreePath: string;
   readonly port: number;
-  /** The final preset, as command resolution chose it. */
-  readonly launchPreset: LaunchPreset;
+  /** The final preset, as command resolution chose it; `auto` is resolved and never stored. */
+  readonly launchPreset: Exclude<LaunchPreset, "auto">;
   /** Present exactly when the preset is `godot-web`. */
   readonly godotWeb: GodotWebConfig | null;
-  /** The final launch command, resolved for this registration's ID. */
+  /**
+   * The final launch command, resolved for this registration's ID. The `none`
+   * preset has no managed server: its executable is the empty string and its
+   * arguments are empty, as the launch resolver returns them. Every other
+   * preset has a nonempty executable.
+   */
   readonly executable: string;
   readonly args: readonly string[];
 }
@@ -71,11 +76,18 @@ export interface RegistrationPlacement { readonly port: number; readonly reposit
  * - `repository_registered`: a registration stores this exact repository path.
  * - `port_registered`: a registration stores this port. Says nothing about
  *   whether a process listens on it.
+ * - `mapping_clock_exhausted`: the step-51 mapping clock has issued its last
+ *   stamp (`Number.MAX_SAFE_INTEGER`), so no registration can be stamped
+ *   again. Checked only when a registration is written: after the ID, parent
+ *   and project-count checks, before the registration count, repository and
+ *   port. Creating a project alone stays allowed. A clock row that is
+ *   missing or not a safe integer from 0 to that bound is a fault: the check
+ *   throws a plain `Error`, never a refusal.
  */
 export type ProjectCreationRefusal =
   | "project_exists" | "registration_exists" | "project_not_found" | "project_archived"
   | "project_limit" | "project_registration_limit" | "registration_limit"
-  | "repository_registered" | "port_registered";
+  | "repository_registered" | "port_registered" | "mapping_clock_exhausted";
 
 /** Thrown by a write whose check fails inside its transaction; nothing was written. */
 export class ProjectCreationConflict extends Error {
@@ -88,8 +100,13 @@ export class ProjectCreationConflict extends Error {
 /** As the operations contract's ID grammar and `KNOWLEDGE_PROJECT_ID_GRAMMAR`. */
 const ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$/;
 const INSTANT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
-const NAME_LIMIT = 120, PATH_LIMIT = 4096, TEXT_LIMIT = 4096, ARGS_LIMIT = 256;
-const PRESETS: ReadonlySet<string> = new Set<LaunchPreset>(["auto", "node", "django", "none", "godot-web"]);
+/** Project names as `PROJECT_NAME_MAX_LENGTH`, registration names as `REGISTRATION_NAME_MAX_LENGTH`. */
+const PROJECT_NAME_LIMIT = 120, REGISTRATION_NAME_LIMIT = 80;
+const PATH_LIMIT = 4096, TEXT_LIMIT = 4096, ARGS_LIMIT = 256;
+/** The stored presets: `auto` names no command and is resolved before any write. */
+const PRESETS: ReadonlySet<string> = new Set<LaunchPreset>(["node", "django", "none", "godot-web"]);
+/** As step 51's `MAPPING_CLOCK_MAX`: its stamp trigger refuses once the clock holds this value. */
+const MAPPING_CLOCK_LIMIT = Number.MAX_SAFE_INTEGER;
 
 const fail = (what: string): never => { throw new TypeError(`Expected ${what}.`); };
 const id = (value: unknown, what: string): string => typeof value === "string" && ID.test(value) ? value : fail(what);
@@ -98,8 +115,8 @@ const instant = (value: unknown): string => {
   const time = Date.parse(value);
   return Number.isFinite(time) && new Date(time).toISOString() === value ? value : fail("a canonical ISO instant");
 };
-const trimmedName = (value: unknown): string =>
-  typeof value === "string" && value.length >= 1 && value.length <= NAME_LIMIT && value.trim() === value ? value : fail("a trimmed name");
+const trimmedName = (value: unknown, limit: number): string =>
+  typeof value === "string" && value.length >= 1 && value.length <= limit && value.trim() === value ? value : fail("a trimmed name");
 const text = (value: unknown, what: string): string =>
   typeof value === "string" && value.length >= 1 && value.length <= TEXT_LIMIT && !value.includes("\0") ? value : fail(what);
 /** Absolute and lexically normal: no trailing separator, `.` or `..` segment. Symlinks are the boundary's. */
@@ -111,7 +128,7 @@ function project(input: KnowledgeProject): KnowledgeProject {
   if (input.status !== "active" || input.revision !== 1) fail("a new active project at revision 1");
   const createdAt = instant(input.createdAt);
   if (instant(input.updatedAt) !== createdAt) fail("a project created and updated at one instant");
-  return { id: id(input.id, "a project ID"), name: trimmedName(input.name), status: "active", revision: 1, createdAt, updatedAt: createdAt };
+  return { id: id(input.id, "a project ID"), name: trimmedName(input.name, PROJECT_NAME_LIMIT), status: "active", revision: 1, createdAt, updatedAt: createdAt };
 }
 
 function registration(input: NewRegistration): NewRegistration {
@@ -123,11 +140,15 @@ function registration(input: NewRegistration): NewRegistration {
   const godotWeb = input.godotWeb === null ? null : godotWebConfigSchema.parse(input.godotWeb);
   if (!Array.isArray(input.args) || input.args.length > ARGS_LIMIT) fail("bounded launch arguments");
   const args = input.args.map(argument => typeof argument === "string" && argument.length <= TEXT_LIMIT && !argument.includes("\0") ? argument : fail("a launch argument"));
+  // As the launch resolver: `none` runs nothing, every managed preset runs a named executable.
+  const executable = input.launchPreset === "none"
+    ? (input.executable === "" && args.length === 0 ? "" : fail("no launch command with the none preset"))
+    : text(input.executable, "an executable");
   return {
-    id: id(input.id, "a registration ID"), name: trimmedName(input.name),
+    id: id(input.id, "a registration ID"), name: trimmedName(input.name, REGISTRATION_NAME_LIMIT),
     repositoryPath: canonicalPath(input.repositoryPath, "a canonical repository path"),
     selectedWorktreePath: canonicalPath(input.selectedWorktreePath, "a canonical worktree path"),
-    port, launchPreset: input.launchPreset, godotWeb, executable: text(input.executable, "an executable"), args,
+    port, launchPreset: input.launchPreset, godotWeb, executable, args,
   };
 }
 
@@ -235,10 +256,24 @@ export class ProjectCreationQueries {
   }
 
   private placementRefusal(attached: NewRegistration): ProjectCreationRefusal | null {
+    if (this.clockExhausted()) return "mapping_clock_exhausted";
     if (this.bounded("SELECT 1 FROM projects", [], PROJECT_CREATION_REGISTRATION_LIMIT) >= PROJECT_CREATION_REGISTRATION_LIMIT) return "registration_limit";
     if (this.database.prepare("SELECT 1 FROM projects WHERE repository_path=? LIMIT 1").get(attached.repositoryPath)) return "repository_registered";
     if (this.database.prepare("SELECT 1 FROM projects WHERE port=? LIMIT 1").get(attached.port)) return "port_registered";
     return null;
+  }
+
+  /**
+   * Whether the mapping clock has issued its last stamp, so the step-51 stamp
+   * trigger would refuse the next registration. A missing or malformed clock
+   * row throws: it is a fault, not a refusal.
+   */
+  private clockExhausted(): boolean {
+    const rows = this.database.prepare("SELECT value,typeof(value) AS type FROM project_mapping_clock WHERE singleton=1").all() as
+      Array<{ value: unknown; type: unknown }>;
+    const value = rows.length === 1 && rows[0].type === "integer" ? rows[0].value : undefined;
+    if (!Number.isSafeInteger(value) || (value as number) < 0) throw new Error("Malformed stored mapping clock.");
+    return value === MAPPING_CLOCK_LIMIT;
   }
 
   /** Whether a project, registration or remote identity holds the ID. */
