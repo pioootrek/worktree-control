@@ -26,9 +26,10 @@ import { absorb, isThenable } from "./synchronous";
  * ...) and has the ID `knowledge.<suffix>`. Input is validated once by
  * `parseKnowledgeAttachment`; the parsed request is the operation's input and
  * is handed unchanged to `ports.execute` (bootstrap: the attachment service
- * over the owner's store, translating only `KnowledgeError` to
- * `OperationError` and passing every other throw, the runner's own included,
- * unchanged). The upload's idempotency key is the runner's request key, not
+ * over the owner's store, translating only a `KnowledgeError` and the
+ * module's typed `KnowledgeAttachmentFault` to a fixed `OperationError` and
+ * passing every other throw, the runner's own included, unchanged). The
+ * upload's idempotency key is the runner's request key, not
  * an input field: the runner owns replay.
  *
  * Section 3.8 as implemented here:
@@ -88,7 +89,8 @@ export interface KnowledgeAttachmentPorts {
   changed(projectId: ProjectId, operationId: string): void;
   /**
    * The attachment service over the store. Throws `OperationError` for a
-   * translated `KnowledgeError` and passes every other throw unchanged.
+   * translated `KnowledgeError` or `KnowledgeAttachmentFault` and passes
+   * every other throw unchanged.
    */
   execute(request: KnowledgeAttachmentRequest, scope: KnowledgeAttachmentScope): object;
 }
