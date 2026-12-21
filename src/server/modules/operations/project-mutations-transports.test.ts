@@ -369,16 +369,25 @@ describe("project and registration mutations on the mounted transports (D3-3b)",
     holdsSettled(w);
   }, 30_000);
 
-  it("better-auth: authority is what an admin issued: roles from role.grant and a token from account.token_issue; each revocation stops the next write on API and MCP, and a committed key replays only while its grant stands", async () => {
+  it("better-auth: authority is what an admin issued: roles from role.grant and a token from account.token_issue; each revocation stops the next write on API and MCP, a committed key replays only while its grant stands, and no role is granted on an archived project", async () => {
     const w = await world("better-auth");
     const ada = await w.person("ada", { admin: true }), bob = await w.person("bob");
     await w.f.agent("bot");
-    /** An admin role change on B at the current revision, answered 200. */
-    const role = async (operation: "role.grant" | "role.revoke", accountId: string, name: string) => {
+    /** An admin role change on B at the current revision, as answered. */
+    const roleChange = async (operation: "role.grant" | "role.revoke", accountId: string, name: string) => {
       const listed = await w.post("api", "role.list", { projectId: B }, { cookie: ada });
       expect(listed.status).toBe(200);
-      const changed = await w.post("api", operation, { projectId: B, accountId, role: name, expectedRevision: (listed.body as { revision: string }).revision }, { cookie: ada });
-      expect(changed, `${operation} ${accountId} ${name}`).toMatchObject({ status: 200, body: { changed: true } });
+      return w.post("api", operation, { projectId: B, accountId, role: name, expectedRevision: (listed.body as { revision: string }).revision }, { cookie: ada });
+    };
+    /** An admin role change on B at the current revision, answered 200. */
+    const role = async (operation: "role.grant" | "role.revoke", accountId: string, name: string) => {
+      expect(await roleChange(operation, accountId, name), `${operation} ${accountId} ${name}`).toMatchObject({ status: 200, body: { changed: true } });
+    };
+    /** The admin's own archive or restore of B: the installation role holds the maintainer permissions on every project. */
+    const adaProject = async (operation: "project.archive" | "project.restore", expectedRevision: number, key: string) => {
+      const status = operation === "project.archive" ? "archived" : "active";
+      expect(await w.post("api", operation, { projectId: B, expectedRevision }, { cookie: ada, key }), `${operation} ${expectedRevision}`)
+        .toEqual({ status: 200, body: { project: { projectId: B, name: B, status, revision: expectedRevision + 1 } } });
     };
     const issued = await w.post("api", "account.token_issue", { accountId: "bot" }, { cookie: ada });
     expect(issued.status).toBe(200);
@@ -408,11 +417,21 @@ describe("project and registration mutations on the mounted transports (D3-3b)",
     expect(await w.post("api", "project.archive", archiveB, { cookie: bob, key: "bob-archive" })).toEqual(MASKED);
     expect(await w.post("api", "project.restore", { projectId: B, expectedRevision: 2 }, { cookie: bob, key: "bob-restore" })).toEqual(MASKED);
     expect(await w.durable()).toEqual(before);
-    // Granted again: the same key replays the original answer, and the restore runs.
+    // No role is granted on an archived project: the admin's grant is refused before any effect, with no write.
+    expect(await roleChange("role.grant", "bob", "maintainer")).toEqual(refusal("conflict", 409, "project_archived"));
+    expect(await w.durable()).toEqual(before);
+    // The admin restores B herself, and only then grants the role again.
+    await adaProject("project.restore", 2, "ada-restore");
     await role("role.grant", "bob", "maintainer");
+    // Granted again: the same key replays the original archive answer and changes nothing; B stays active.
+    before = await w.durable();
+    expect(before.projects.find(row => row.id === B)).toEqual({ id: B, name: B, status: "active", revision: 3 });
     expect(await w.post("api", "project.archive", archiveB, { cookie: bob, key: "bob-archive" })).toEqual(archived);
-    expect(await w.post("api", "project.restore", { projectId: B, expectedRevision: 2 }, { cookie: bob, key: "bob-restore" }))
-      .toEqual({ status: 200, body: { project: { projectId: B, name: B, status: "active", revision: 3 } } });
+    expect(await w.durable()).toEqual(before);
+    // Archived again by the admin, B is restored by the maintainer at its current revision under the once refused key.
+    await adaProject("project.archive", 3, "ada-archive");
+    expect(await w.post("api", "project.restore", { projectId: B, expectedRevision: 4 }, { cookie: bob, key: "bob-restore" }))
+      .toEqual({ status: 200, body: { project: { projectId: B, name: B, status: "active", revision: 5 } } });
 
     // The revoked token and the ended provider session are no credential: refused before any operation, on every transport.
     expect(await w.post("api", "account.token_revoke", { accountId: "bot", tokenId }, { cookie: ada })).toMatchObject({ status: 200, body: { changed: true } });
@@ -421,13 +440,14 @@ describe("project and registration mutations on the mounted transports (D3-3b)",
     w.f.provider.store.evidenceRows.delete(session.sessionId);
     before = await w.durable();
     const unauthenticated = { status: 401, body: { error: { category: "unauthenticated" } } };
-    expect(await w.post("api", "project.archive", { projectId: B, expectedRevision: 3 }, { secret: token, key: "bot-late" })).toMatchObject(unauthenticated);
-    expect(await w.tool("project.archive", { projectId: B, expectedRevision: 3 }, { secret: token, key: "bot-late" })).toMatchObject(unauthenticated);
-    expect(await w.post("api", "project.archive", { projectId: B, expectedRevision: 3 }, { cookie: bob, key: "bob-late" }))
+    expect(await w.post("api", "project.archive", { projectId: B, expectedRevision: 5 }, { secret: token, key: "bot-late" })).toMatchObject(unauthenticated);
+    expect(await w.tool("project.archive", { projectId: B, expectedRevision: 5 }, { secret: token, key: "bot-late" })).toMatchObject(unauthenticated);
+    expect(await w.post("api", "project.archive", { projectId: B, expectedRevision: 5 }, { cookie: bob, key: "bob-late" }))
       .toEqual(refusal("unauthenticated", 401, "invalid_credential", null, "reauthenticate"));
     expect(await w.durable()).toEqual(before);
-    expect(await w.all("SELECT id,status,revision FROM knowledge_projects WHERE id=?", B)).toEqual([{ id: B, status: "active", revision: 3 }]);
+    expect(await w.all("SELECT id,status,revision FROM knowledge_projects WHERE id=?", B)).toEqual([{ id: B, status: "active", revision: 5 }]);
     expect((await w.f.records()).filter(record => !record.includes("account:ada"))).toEqual(["bob-archive account:bob completed", "bob-restore account:bob completed"]);
+    expect((await w.f.records()).filter(record => record.startsWith("ada-"))).toEqual(["ada-archive account:ada completed", "ada-restore account:ada completed"]);
   }, 30_000);
 });
 
