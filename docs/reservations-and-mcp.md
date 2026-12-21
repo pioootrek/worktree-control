@@ -1,6 +1,6 @@
 ---
 audience: "product owner and contributors discussing agent coordination"
-last_reviewed: "2026-12-20"
+last_reviewed: "2026-12-21"
 source_of_truth: "implemented reservation and local MCP integration design"
 status: "active"
 ---
@@ -11,7 +11,10 @@ Decision state: the reservation model and local MCP integration are implemented.
 
 The tool lists below describe the release candidate. On the **authorization
 integration branch**, the five identity and project read tools and the three
-project resources have left `/mcp`. Use the
+project resources have left `/mcp`. Use
+[project_wait](authentication.md#wait-for-a-project-change-integration-branch)
+for a project change. The original `wait_for_status_change` accepts a
+test run ID only. See the
 [project reads on the operations listener](authentication.md#project-resources-on-mcp-integration-branch).
 The original session still owns reservations. Only calls on that session
 count toward automatic renewal. To keep a claim, use `renew_project_claim`
@@ -112,9 +115,10 @@ does not receive direct filesystem, Git, process, or persistence access.
 
 On the integration branch, use the configured `/mcp/operations` connection
 for [Knowledge content](authentication.md#use-knowledge-content-integration-branch).
-Use `project_list` and `project_status` for project discovery. The original
-`/mcp` connection still serves attachment tools, project archive and restore,
-and runtime linking. A session ID belongs to one endpoint. If a write loses
+Use `project_list` and `project_status` for discovery, and the same endpoint
+for attachments, project management and registration changes. Keep the
+original `/mcp` connection for claims and test runs.
+A session ID belongs to one endpoint. If a write loses
 its response, check its outcome before changing clients.
 
 The primary local transport is MCP Streamable HTTP on a dedicated loopback-only
