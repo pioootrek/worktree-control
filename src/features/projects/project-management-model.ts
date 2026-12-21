@@ -426,36 +426,73 @@ function canonical(value: unknown): string {
 
 /**
  * One idempotency key per intent: the operation with exactly the same input.
- * A repeated attempt of the same intent after an unknown outcome reuses its
- * key, so the controller can replay the first result; any change of input
- * is another intent with a fresh key.
+ * Any change of input is another intent with a fresh key.
+ *
+ * A failure that leaves the intent's effect open (`keepKey`: an unknown
+ * outcome, a request still in progress, a change saved before a refusal)
+ * holds its key. From then on every failed attempt of that exact intent
+ * keeps the key, whatever it reports (a busy controller, a conflict), and is
+ * reported as `unknown` when it would otherwise say that nothing changed: the
+ * earlier attempt is still unconfirmed, and only the same key lets the
+ * controller recognize it instead of applying it again. The key is dropped
+ * only when an attempt succeeds, or with the dialog session (`clear`, or the
+ * session's end). A definitive failure of an intent whose key is not held
+ * drops the key, so the user's next decision is a new attempt.
  */
 export class IntentKeys {
-  readonly #keys = new Map<string, string>();
+  readonly #keys = new Map<string, { key: string; held: boolean }>();
   readonly #generate: () => string;
   constructor(generate: () => string = randomKey) { this.#generate = generate; }
   keyFor(operation: ProjectMutationId, input: object): string {
-    const intent = `${operation} ${canonical(input)}`;
-    let key = this.#keys.get(intent);
-    if (key === undefined) {
-      key = this.#generate();
-      this.#keys.set(intent, key);
+    const intent = intentOf(operation, input);
+    let entry = this.#keys.get(intent);
+    if (entry === undefined) {
+      entry = { key: this.#generate(), held: false };
+      this.#keys.set(intent, entry);
     }
-    return key;
+    return entry.key;
   }
+  /** Whether the intent's key outlives any failure: an earlier attempt's effect is still open. */
+  held(operation: ProjectMutationId, input: object): boolean {
+    return this.#keys.get(intentOf(operation, input))?.held ?? false;
+  }
+  /**
+   * A failed attempt of the intent: holds the key when the failure leaves the effect open, keeps a held key
+   * whatever the failure, otherwise forgets it. Returns the failure as the dialog reports it.
+   */
+  failed(operation: ProjectMutationId, input: object, failure: MutationFailure): MutationFailure {
+    const intent = intentOf(operation, input);
+    const entry = this.#keys.get(intent);
+    if (entry === undefined) return failure;
+    if (!entry.held && !failure.keepKey) {
+      this.#keys.delete(intent);
+      return failure;
+    }
+    entry.held = true;
+    if (failure.keepKey) return failure;
+    return UNCONFIRMED_AGAIN.has(failure.kind) ? { ...failure, kind: "unknown", keepKey: true, refresh: true } : { ...failure, keepKey: true, refresh: true };
+  }
+  /** The attempt succeeded: the next decision of the same input is a new intent. */
   forget(operation: ProjectMutationId, input: object): void {
-    this.#keys.delete(`${operation} ${canonical(input)}`);
+    this.#keys.delete(intentOf(operation, input));
   }
   clear(): void { this.#keys.clear(); }
 }
+
+const intentOf = (operation: ProjectMutationId, input: object) => `${operation} ${canonical(input)}`;
+
+/** Failures that would tell the user nothing changed, which a held intent cannot claim of its earlier attempt. */
+const UNCONFIRMED_AGAIN: ReadonlySet<FailureKind> = new Set(["retryable", "failed", "conflict"]);
 
 // Failures ----------------------------------------------------------------------
 
 /**
  * What a failure means to the dialog:
  * - `session`: the login is gone (401), whatever the effect;
- * - `committed`: refused after the change was saved;
- * - `unknown`: the outcome cannot be told; refresh before deciding again;
+ * - `committed`: refused after the change was saved; the key is kept;
+ * - `unknown`: the outcome cannot be told, or an attempt under the same key is
+ *   still in progress (`request_in_progress`); the key is kept; refresh before
+ *   deciding again;
  * - `conflict`: the state differs from the request; refresh, decide again;
  * - `access`: the target is not visible or not manageable (403, 404);
  * - `freshLogin`: the controller wants a recent sign-in;
@@ -469,20 +506,27 @@ export interface MutationFailure {
   kind: FailureKind;
   /** The released or client reason, a fixed machine-readable code; null when none can be told. */
   reason: string | null;
-  /** Keep the intent's key: the request may have reached the controller with an effect it could not report. */
+  /**
+   * Keep the intent's key: the request may have reached the controller with an effect it could not report, or
+   * its effect was saved. An identical retry must present the same key, so it is recognized, never applied twice.
+   */
   keepKey: boolean;
   /** Read the current state again before anything else is decided. */
   refresh: boolean;
 }
 
 const REASON = /^[a-z][a-z0-9_]{0,63}$/;
+/** Refusals under a key whose earlier attempt may still take or have taken effect, whatever category they carry. */
+const UNCERTAIN_REASONS: ReadonlySet<string> = new Set(["request_in_progress", "previous_attempt_outcome_unknown"]);
 
 export function classifyMutationFailure(error: unknown): MutationFailure {
   if (!(error instanceof ProjectReadError)) return { kind: "unknown", reason: null, keepKey: true, refresh: true };
   const reason = REASON.test(error.reason) ? error.reason : null;
   if (error.status === 401) return { kind: "session", reason, keepKey: true, refresh: false };
-  if (error.effect === "committed" || error.effect === "cleanup_unconfirmed") return { kind: "committed", reason, keepKey: false, refresh: true };
-  if (error.effect === "unknown" || error.category === "outcome_unknown") return { kind: "unknown", reason, keepKey: true, refresh: true };
+  if (error.effect === "committed" || error.effect === "cleanup_unconfirmed") return { kind: "committed", reason, keepKey: true, refresh: true };
+  if (error.effect === "unknown" || error.category === "outcome_unknown" || UNCERTAIN_REASONS.has(error.reason)) {
+    return { kind: "unknown", reason, keepKey: true, refresh: true };
+  }
   if (error.category === "login_stale") return { kind: "freshLogin", reason, keepKey: false, refresh: false };
   if (error.status === 403 || error.status === 404) return { kind: "access", reason, keepKey: false, refresh: true };
   if (error.category === "conflict" || error.category === "claim_held" || error.category === "gone") return { kind: "conflict", reason, keepKey: false, refresh: true };

@@ -52,9 +52,13 @@ import { useI18n } from "@/i18n/provider";
  * key. A request is sent once; nothing is repeated automatically. A 401 ends
  * the session through `onSessionLost`. A conflict, a refused target (403,
  * 404), a committed refusal and an unknown outcome read the state again and
- * leave the next decision to the user; after an unknown outcome the same
- * intent keeps its key. While a request is pending the dialog cannot be
- * closed and its actions are disabled.
+ * leave the next decision to the user. After an unknown outcome, a request
+ * still in progress or a change saved before a refusal, the same intent keeps
+ * its key through every later failure (a busy controller included) until an
+ * attempt succeeds or the dialog session ends, so an identical retry is
+ * recognized and never applied twice; another input is another intent. While
+ * a request is pending the dialog cannot be closed and its actions are
+ * disabled.
  *
  * Isolation. All state belongs to one dialog session: closing the dialog,
  * another coordination handle or another credential kind discards drafts,
@@ -265,12 +269,12 @@ function ManagementSession({ credential, coordination, onSessionLost, onChanged,
       await readAndApply(detailTarget(outcome.view), "all", refresh);
     } catch (error) {
       if (!mounted.current) return;
-      const failure = classifyMutationFailure(error);
+      // The key of an intent whose earlier attempt is unconfirmed survives every later failure of that intent.
+      const failure = keys.failed(operation, input, classifyMutationFailure(error));
       if (failure.kind === "session") {
         onSessionLost();
         return;
       }
-      if (!failure.keepKey) keys.forget(operation, input);
       setNotice({ tone: "failure", failure });
       if (failure.kind === "committed" || failure.kind === "unknown") onChanged();
       if (failure.refresh) await readAndApply(detailTarget(current.current), "all", refresh);

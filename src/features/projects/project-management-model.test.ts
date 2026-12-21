@@ -5,7 +5,7 @@ import { parseProjectMutation } from "@/shared/contracts/project-mutations";
 import {
   IntentKeys, classifyMutationFailure, combineHints, confirmBlockers, confirmRequest, createHint, initialView, locateRegistration, manageHint,
   moveDestinations, observeRegistration, parsePort, reasonKey, reconcileView, reviewAgain, validateAttach, validateCreate,
-  type ConfirmView, type ManagementSnapshot, type RegistrationDraft,
+  type ConfirmView, type ManagementSnapshot, type MutationFailure, type RegistrationDraft,
 } from "./project-management-model";
 
 const P = (value: string) => value as ProjectId;
@@ -204,6 +204,62 @@ describe("idempotency keys", () => {
     expect(keys.keyFor("registration.detach", { registrationId: "r1", expectedMappingVersion: 3 })).not.toBe(first);
   });
 
+  const failure = (kind: MutationFailure["kind"], keepKey: boolean, reason: string | null = null): MutationFailure =>
+    ({ kind, reason, keepKey, refresh: kind !== "retryable" && kind !== "failed" && kind !== "invalid" });
+
+  it("drops the key of a definitive first failure, so the next decision is a new attempt", () => {
+    let counter = 0;
+    const keys = new IntentKeys(() => `k${++counter}`);
+    const input = { registrationId: "r1", expectedMappingVersion: 3 };
+    const first = keys.keyFor("registration.detach", input);
+    const conflict = failure("conflict", false, "registration_busy");
+    expect(keys.failed("registration.detach", input, conflict)).toBe(conflict);
+    expect(keys.held("registration.detach", input)).toBe(false);
+    expect(keys.keyFor("registration.detach", input)).not.toBe(first);
+  });
+
+  it("keeps an unconfirmed intent's key through every later failure until an attempt succeeds", () => {
+    let counter = 0;
+    const keys = new IntentKeys(() => `k${++counter}`);
+    const input = { name: "Docs", registration: { repositoryPath: "/srv/docs", launchPreset: "auto" } };
+    const key = keys.keyFor("project.create", input);
+    expect(keys.failed("project.create", input, failure("unknown", true, "transport_failed"))).toMatchObject({ kind: "unknown", keepKey: true });
+    expect(keys.held("project.create", input)).toBe(true);
+    // A request still in progress, a busy controller, a conflict and an unclassified refusal: none of them confirms
+    // the earlier attempt, so each keeps the key, is reported as unknown and reads the state again.
+    expect(keys.failed("project.create", input, failure("unknown", true, "request_in_progress"))).toMatchObject({ kind: "unknown", keepKey: true });
+    for (const [kind, reason] of [["retryable", "busy"], ["conflict", "port_registered"], ["failed", "unexpected"]] as const) {
+      expect(keys.failed("project.create", input, failure(kind, false, reason))).toEqual({ kind: "unknown", reason, keepKey: true, refresh: true });
+      expect(keys.keyFor("project.create", { registration: { launchPreset: "auto", repositoryPath: "/srv/docs" }, name: "Docs" })).toBe(key);
+    }
+    // A refusal that asks something of the user keeps its own kind, and the key.
+    expect(keys.failed("project.create", input, failure("freshLogin", false, "fresh_login_required"))).toMatchObject({ kind: "freshLogin", keepKey: true, refresh: true });
+    expect(keys.keyFor("project.create", input)).toBe(key);
+    // Another input is another intent with its own key, which a definitive failure drops as before.
+    const other = { name: "Docs 2" };
+    const otherKey = keys.keyFor("project.create", other);
+    expect(otherKey).not.toBe(key);
+    keys.failed("project.create", other, failure("invalid", false, "invalid_input"));
+    expect(keys.keyFor("project.create", other)).not.toBe(otherKey);
+    expect(keys.keyFor("project.create", input)).toBe(key);
+    // A confirmed success ends the intent: the same input later is a new decision.
+    keys.forget("project.create", input);
+    expect(keys.held("project.create", input)).toBe(false);
+    expect(keys.keyFor("project.create", input)).not.toBe(key);
+  });
+
+  it("holds the key after a change saved before a refusal, and loses every key with the session", () => {
+    let counter = 0;
+    const keys = new IntentKeys(() => `k${++counter}`);
+    const input = { name: "Notes" };
+    const key = keys.keyFor("project.create", input);
+    keys.failed("project.create", input, classifyMutationFailure(new ProjectReadError(503, "coordination_lost", "unavailable", null, "committed")));
+    expect(keys.keyFor("project.create", input)).toBe(key);
+    keys.clear();
+    expect(keys.held("project.create", input)).toBe(false);
+    expect(keys.keyFor("project.create", input)).not.toBe(key);
+  });
+
   it("generates keys in the runner's grammar", () => {
     expect(new IntentKeys().keyFor("project.create", { name: "x" })).toMatch(/^[0-9a-f]{48}$/);
   });
@@ -217,10 +273,16 @@ describe("mutation failures", () => {
     expect(classifyMutationFailure(error(401, "account_changed", "unauthenticated", "committed")).kind).toBe("session");
   });
 
-  it("refreshes and keeps the key when the outcome is unknown, and refreshes without it after a committed refusal", () => {
+  it("refreshes and keeps the key when the outcome is unknown, an attempt is in progress or a refusal came after the change was saved", () => {
     expect(classifyMutationFailure(error(0, "transport_failed", null, "unknown"))).toEqual({ kind: "unknown", reason: "transport_failed", keepKey: true, refresh: true });
     expect(classifyMutationFailure(error(409, "outcome_unknown", "outcome_unknown", "unknown")).keepKey).toBe(true);
-    expect(classifyMutationFailure(error(0, "coordination_lost", "unavailable", "committed"))).toMatchObject({ kind: "committed", keepKey: false, refresh: true });
+    // The runner's answer to a key whose record is reserved or started: no effect of this request, but the first may still apply.
+    expect(classifyMutationFailure(error(409, "request_in_progress", "conflict", "not_started"))).toEqual({
+      kind: "unknown", reason: "request_in_progress", keepKey: true, refresh: true,
+    });
+    expect(classifyMutationFailure(error(409, "previous_attempt_outcome_unknown", "conflict", "not_started"))).toMatchObject({ kind: "unknown", keepKey: true });
+    expect(classifyMutationFailure(error(0, "coordination_lost", "unavailable", "committed"))).toEqual({ kind: "committed", reason: "coordination_lost", keepKey: true, refresh: true });
+    expect(classifyMutationFailure(error(409, "cleanup_pending", "conflict", "cleanup_unconfirmed"))).toMatchObject({ kind: "committed", keepKey: true });
     expect(classifyMutationFailure(new Error("late"))).toMatchObject({ kind: "unknown", keepKey: true });
   });
 

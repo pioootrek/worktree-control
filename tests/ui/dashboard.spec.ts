@@ -2,7 +2,7 @@ import { expect, test, type Page, type Route } from "@playwright/test";
 import { translate, type TranslationKey } from "../../src/i18n/messages";
 import type { CoordinationFixture } from "./coordination-fixture";
 import {
-  dashboardFixture, FIXTURE_INSTALLATION_TOKEN, isProjectMutation, mountDashboard, testRunFixture,
+  dashboardFixture, FIXTURE_INSTALLATION_TOKEN, isProjectMutation, mountDashboard, mutationRefusal, testRunFixture,
   type FixtureMutations, type FixtureOperationCall, type FixtureRegistry, type MutationOutcome,
 } from "./dashboard-fixture";
 import { openPreferences, openSystemDialog, selectLanguage } from "./shell-actions";
@@ -1954,6 +1954,80 @@ test("a running registration's detach is refused as busy and not resent; once it
   expect(calls.map(call => call.body)).toEqual([{ registrationId: "web", expectedMappingVersion: 1 }, { registrationId: "web", expectedMappingVersion: 1 }]);
   // The definite refusal dropped its key: the later decision is a new attempt.
   expect(calls[0]!.idempotencyKey).not.toBe(calls[1]!.idempotencyKey);
+  expectMutationTransport(operations, coordination);
+  expect(retired).toEqual([]);
+  expect(errors).toEqual([]);
+});
+
+test("an unconfirmed create keeps its key through a request in progress and a busy controller; a manual retry creates one project", async ({ page }) => {
+  const registry: FixtureRegistry = {};
+  const retired = recordRetiredProjectRoutes(page);
+  const { operations, mutations, coordination, errors } = await mountDashboard(page, dashboardFixture(), { registry });
+  await expect(page.locator('[data-project-id="web"]')).toBeVisible();
+  await openSystemDialog(page, "project.manage");
+  await dialogButton(page, "add.trigger").click();
+  await expect(viewHeading(page, en("add.trigger"))).toBeFocused();
+  await manageDialog(page).getByLabel(en("add.name"), { exact: true }).fill("Fixture Docs");
+  await manageDialog(page).getByLabel(en("add.repositoryPath"), { exact: true }).fill("/fixture/docs");
+  const creates = () => mutationCalls(operations, "project.create");
+  /** One manual attempt of the same create, answered by `outcome`; settled once the form is ready again. */
+  const attempt = async (outcome: MutationOutcome | null, reason: string, kind: TranslationKey = "projectManage.failure.unknown") => {
+    const sent = creates().length;
+    if (outcome !== null) once(mutations, outcome);
+    await dialogButton(page, "add.submit").click();
+    await expect.poll(() => creates().length).toBe(sent + 1);
+    await expect(manageDialog(page).getByText(en(kind))).toBeVisible();
+    await expect(manageDialog(page).getByText(en("projectManage.reasonCode", { reason }))).toBeVisible();
+    await expect(dialogButton(page, "add.submit")).toBeEnabled();
+  };
+
+  // The connection drops: the page cannot tell whether the controller created the project.
+  await attempt("abort", "transport_failed");
+  // The first attempt still runs under its key: the runner refuses the same key as in progress, which confirms nothing.
+  await attempt(mutationRefusal("conflict", 409, "request_in_progress"), "request_in_progress");
+  // Admission refuses before any lookup; the earlier attempt is still unconfirmed, so this is no "nothing changed".
+  await attempt(mutationRefusal("busy", 503, "busy", "retry"), "busy");
+  await expect(manageDialog(page).getByText(en("projectManage.failure.retryable"))).toHaveCount(0);
+  // The controller applies the change and the answer is lost again.
+  await attempt({ commit: true, deliver: "abort" }, "transport_failed");
+  expect(registry.projects!.filter(project => project.name === "Fixture Docs")).toHaveLength(1);
+  // Nothing went out on its own; the user retries exactly the same change, which the controller recognizes by its key.
+  expect(creates()).toHaveLength(4);
+  await dialogButton(page, "add.submit").click();
+  await expectDone(page, "projectManage.done.createdWithRegistration", { name: "Fixture Docs", port: 3001 });
+  await expect(viewHeading(page, "Fixture Docs")).toBeVisible();
+
+  const calls = creates();
+  expect(calls.map(call => call.body)).toEqual(Array.from({ length: 5 }, () => ({ name: "Fixture Docs", registration: { repositoryPath: "/fixture/docs", launchPreset: "auto" } })));
+  expect(new Set(calls.map(call => call.idempotencyKey)).size).toBe(1);
+  expect([...mutations.committed.entries()]).toEqual([[calls[0]!.idempotencyKey, "project.create"]]);
+  expect(registry.projects!.filter(project => project.name === "Fixture Docs")).toHaveLength(1);
+
+  // A refusal after the change was saved keeps the key too: the identical retry replays the creation, never repeats it.
+  await dialogButton(page, "projectManage.back").click();
+  await dialogButton(page, "add.trigger").click();
+  await manageDialog(page).getByRole("switch", { name: en("projectManage.withRepository") }).click();
+  await manageDialog(page).getByLabel(en("add.name"), { exact: true }).fill("Notes only");
+  await attempt({ commit: true, deliver: mutationRefusal("unavailable", 503, "coordination_lost", "none", "committed") }, "coordination_lost",
+    "projectManage.failure.committed");
+  await dialogButton(page, "add.submit").click();
+  await expectDone(page, "projectManage.done.created", { name: "Notes only" });
+  const notes = creates().slice(5);
+  expect(notes.map(call => call.body)).toEqual([{ name: "Notes only" }, { name: "Notes only" }]);
+  expect(notes[1]!.idempotencyKey).toBe(notes[0]!.idempotencyKey);
+  expect(registry.projects!.filter(project => project.name === "Notes only")).toHaveLength(1);
+
+  // A confirmed success ended both intents; another input is another intent under its own key.
+  await dialogButton(page, "projectManage.back").click();
+  await dialogButton(page, "add.trigger").click();
+  await manageDialog(page).getByRole("switch", { name: en("projectManage.withRepository") }).click();
+  await manageDialog(page).getByLabel(en("add.name"), { exact: true }).fill("Notes two");
+  await dialogButton(page, "add.submit").click();
+  await expectDone(page, "projectManage.done.created", { name: "Notes two" });
+  const keys = creates().map(call => call.idempotencyKey);
+  expect(keys).toHaveLength(8);
+  expect(new Set(keys).size).toBe(3);
+  expect(mutations.committed.size).toBe(3);
   expectMutationTransport(operations, coordination);
   expect(retired).toEqual([]);
   expect(errors).toEqual([]);
