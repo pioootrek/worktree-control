@@ -43,18 +43,18 @@ import {
   validatePublicControllerBackend,
 } from "./controller-addresses";
 import { writeCliLine } from "./output";
-import { cliInformation } from "./help";
+import { cliInformation, removedCommandRefusal } from "./help";
 import { runAuthCommand } from "./auth-management";
 import { isProviderCommandArgs, parseProviderArguments } from "./auth-provider-input";
 import { retainAuthenticationOwnership } from "../server/bootstrap/authentication-administration";
 import { ProviderAdminError, providerAdminErrorBody } from "../server/modules/authentication";
 import { bootstrapInstallationToken, bootstrapServiceInstallationToken } from "./first-run-token";
-import { runIdentityCommand } from "./identity-management";
 import { parseSandboxArgs, runSandboxCommand } from "./sandbox";
 import { runBackupCommand } from "./backup-management";
 import { runBackupMonitor } from "./backup-monitor";
 import { pairingUrl } from "./pairing-url";
 import { assertProjectAction, openProjectGateway, runDoctorCommand, runProjectCommand } from "./project-management";
+import { isProjectsMutation, runProjectsMutationCommand } from "./project-mutations";
 import { controllerAccessToken, localDashboardEndpoint, publicDashboardEndpoint, readServiceAccess, removeServiceAccess, writeServiceAccess } from "./service-access";
 import { mcpConfigToken } from "./mcp-config";
 import { mcpDiagnosticsAdminHandler } from "../server/mcp-diagnostics-admin";
@@ -118,6 +118,9 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
   }
   const locale = systemLocale(process.env);
   const command = process.argv[2] && !process.argv[2].startsWith("-") ? process.argv[2] : "start";
+  // A removed command (`identity`) is refused before any path, handoff check, lock, store, socket or network request.
+  const removed = removedCommandRefusal(process.argv.slice(2));
+  if (removed !== null) throw new Error(removed);
   if (command === "session" && isCoordinationCommand(process.argv.slice(3))) {
     // The operator coordination session (D1c-2), routed before every other parser: online only, through
     // the running controller's private socket, with its own path options and no offline fallback. Its
@@ -126,10 +129,19 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
     await runCoordinationCommand(process.argv.slice(3), sessionOutput);
     return;
   }
+  if (command === "projects" && isProjectsMutation(process.argv.slice(3))) {
+    // The six project and registration writes (D3-3b), lock-first with their own path options. Parsing, the
+    // bounded Godot Web configuration read and the shared input parse precede any lock, socket or store; a
+    // failed standard output after the outcome is reported with effect committed.
+    sessionOutput = createThreadsCreateOutput();
+    await runProjectsMutationCommand(process.argv.slice(3), sessionOutput);
+    return;
+  }
   if (command === "session" || command === "projects") sessionOutput = createSessionDescribeOutput();
-  // The legacy `project list` is removed (`projects list` replaces it), with no alias: an unknown
-  // project action is refused before any path, handoff check, lock, store or controller request.
-  if (command === "project") assertProjectAction(process.argv.slice(3), locale);
+  // The legacy `project list`, `add` and `remove` are removed (`projects list`, `create`, `attach` and `detach`
+  // replace them), with no alias: an unknown project action is refused before any path, handoff check, lock,
+  // store or controller request.
+  if (command === "project") assertProjectAction(process.argv.slice(3));
   if (command === "knowledge" && process.argv[3] === "threads" && process.argv[4] === "create") {
     // The operations thread write (D2b-2), routed before the legacy Knowledge parser and its pre-lock
     // handoff check: lock-first, with this finite command's output handling. Option values are opaque.
@@ -224,7 +236,7 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
   const paths = knowledgeArgs
     ? resolveAppPaths(knowledgeArgs.dataDir, knowledgeArgs.stateDir)
     : resolveAppPaths(option("--data-dir"), option("--state-dir"));
-  if (["remote-verification", "knowledge", "auth", "identity", "backup", "project", "doctor"].includes(command) || (command === "config" && process.argv[3] === "mcp")) assertBackupHandoffCompleted(paths.databasePath);
+  if (["remote-verification", "knowledge", "auth", "backup", "project", "doctor"].includes(command) || (command === "config" && process.argv[3] === "mcp")) assertBackupHandoffCompleted(paths.databasePath);
   if (command === "mcp" && process.argv[3] === "diagnostics") {
     if (withoutPathOptions(process.argv.slice(4)).length) throw new Error("Usage: mcp diagnostics [--data-dir PATH] [--state-dir PATH]");
     const result = await requestAdminSocket(paths.adminSocketPath, { command: "mcp-diagnostics" }, 5000, 64 * 1024);
@@ -261,10 +273,6 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
   }
   if (command === "vault") {
     await runDevVaultCommand(withoutPathOptions(process.argv.slice(3)), { write: writeCliLine });
-    return;
-  }
-  if (command === "identity") {
-    await runIdentityCommand(withoutPathOptions(process.argv.slice(3)), paths, { write: writeCliLine });
     return;
   }
   if (command === "backup") {

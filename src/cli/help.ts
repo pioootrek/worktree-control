@@ -19,7 +19,13 @@ export const CLI_HELP = [
   "                     operator_session_retained, check that no session command runs, delete operator-session.json and run session open;",
   "                     an empty .operator-session.lock directory left by a stopped command is removed the same way; a lost open answer",
   "                     needs only a new open (the unused session expires)",
-  "  projects           Operator project reads as JSON, lock-first like session describe: list [--limit N --cursor C], status ID [--compact], worktrees ID",
+  "  projects           Operator projects as JSON, lock-first like session describe: reads list [--limit N --cursor C],",
+  "                     status ID [--compact] [--after-registration-id ID], worktrees ID; writes create --name NAME [--repository PATH],",
+  "                     attach PROJECT_ID --name NAME --repository PATH, archive|restore PROJECT_ID --expected-revision N,",
+  "                     move REGISTRATION_ID --destination-project PROJECT_ID --expected-mapping-version N,",
+  "                     detach REGISTRATION_ID --expected-mapping-version N; with a repository also [--port N] [--preset PRESET]",
+  "                     [--godot-web-config FILE] (for godot-web); every write takes [--idempotency-key KEY]; a lost answer never",
+  "                     runs offline, and offline a key is refused before any write",
   "  account            Operator account administration as JSON, lock-first (better-auth mode only): list [--limit N --cursor ID], get ID,",
   "                     create human|agent [--idempotency-key KEY], disable ID [--idempotency-key KEY],",
   "                     token-issue ACCOUNT_ID [--label TEXT] [--expires-at ISO] [--idempotency-key KEY] (prints the new agent token once,",
@@ -35,14 +41,12 @@ export const CLI_HELP = [
   "                     grant|revoke ACCOUNT_ID --expected-revision REV [--idempotency-key KEY]; REV is account get's adminRevision;",
   "                     offline, a key is refused before any write",
   "  backup             Installation backups: create, restore, now, list, status, monitor, remote, export-project, import-project, user-cleanup",
-  "  project            Registered projects: add <path>, remove <id>, godot-web <id>, rebuild-web <id>",
+  "  project            Registered projects: godot-web <id>, rebuild-web <id>",
   "  doctor             Check Node.js, Git and the application state",
   "  test-run           Local operator, one exact run via the private admin socket: inspect <run-id>, stop <run-id> --reason TEXT [--wait-seconds N]",
   "  knowledge          Project knowledge operations and Hub imports",
   "    threads create   Operator thread write as JSON, lock-first: --project ID --title TEXT (--body TEXT | --body-file PATH|-) [--idempotency-key KEY]",
   "                     Without a key, repeating it after an uncertain answer can create a second thread; offline, a key is refused before any write",
-  "  identity           Legacy installation administration in token and open modes only (refused in better-auth):",
-  "                     create-knowledge-project",
   "  vault              DEV-only encrypted vault, JSON on stdin, for an exact agent token: submitting a request and listing your own",
   "                     requests need no grant; reading or writing a profile needs an existing vault grant for that request;",
   "                     every owner operation (imports, updates, approvals, listing, audit, signed reads) is refused: no owner session exists",
@@ -76,9 +80,25 @@ export const CLI_HELP = [
   "rotate-runtime-credential; use account token-issue and token-revoke (better-auth mode).",
   "See docs/authentication.md, \"Retire owner sessions\".",
   "The legacy project list command is removed; use projects list.",
+  "The legacy project add and remove commands are removed; use projects create, attach and detach.",
+  "The identity command is removed with its last action, create-knowledge-project; use projects create.",
   "",
   "Guides: README.md and docs/ in the installed package.",
 ].join("\n");
+
+/**
+ * The refusal of the removed `identity` command, whatever its action: owner, agent, token,
+ * grant and role actions went earlier, `create-knowledge-project` with D3-3b.
+ */
+export const IDENTITY_REMOVED = "The identity command was removed. Use projects create --name NAME for a project, and the account, role and admin-role commands for accounts and roles.";
+
+/**
+ * The refusal of a removed top-level command, or null. The entry calls it before any path,
+ * handoff check, lock, store, socket or network request: nothing is dispatched or aliased.
+ */
+export function removedCommandRefusal(args: readonly string[]): string | null {
+  return args[0] === "identity" ? IDENTITY_REMOVED : null;
+}
 
 const HELP = new Set(["help", "--help", "-h"]);
 const VERSION = new Set(["--version", "-v"]);

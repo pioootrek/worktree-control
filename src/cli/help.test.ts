@@ -8,13 +8,12 @@ import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
 
 import packageJson from "../../package.json";
-import { translate } from "../i18n/messages";
 import type { AppPaths } from "../server/paths";
 import { projectRoles } from "../shared/contracts/operations";
 import { parseProviderArguments } from "./auth-provider-input";
-import { CLI_HELP, cliInformation } from "./help";
-import { runIdentityCommand } from "./identity-management";
-import { assertProjectAction } from "./project-management";
+import { CLI_HELP, cliInformation, IDENTITY_REMOVED, removedCommandRefusal } from "./help";
+import { assertProjectAction, PROJECT_USAGE, REMOVED_PROJECT_ACTIONS } from "./project-management";
+import { isProjectsMutation, parseProjectsMutationCommand } from "./project-mutations";
 import { parseAccountCommand, parseRoleCommand } from "./session-describe";
 import { COORDINATION_USAGE, isCoordinationCommand, parseCoordinationCommand } from "./coordination-command";
 import { OPERATOR_SESSION_FILE_NAME, OPERATOR_SESSION_GUARD_NAME } from "./coordination-file";
@@ -41,7 +40,7 @@ describe("CLI help and version", () => {
   it("lists every real top-level command once", () => {
     const commands = CLI_HELP.split("\n").filter((line) => /^ {2}\S/.test(line)).map((line) => line.trim().split(/\s{2,}/)[0]);
     expect(commands).toEqual([
-      "start", "service", "auth", "session describe", "session open|renew|close", "projects", "account", "role", "admin-role", "backup", "project", "doctor", "test-run", "knowledge", "identity", "vault", "remote-verification",
+      "start", "service", "auth", "session describe", "session open|renew|close", "projects", "account", "role", "admin-role", "backup", "project", "doctor", "test-run", "knowledge", "vault", "remote-verification",
       "sandbox", "upgrade", "config mcp", "config path", "mcp diagnostics", "help, --help, -h", "--version, -v",
     ]);
   });
@@ -51,7 +50,9 @@ describe("CLI help and version", () => {
     for (const stale of ["signed owner approval", "Local owner provisioning", "via the owner socket", "requires a private owner session", "Owners, agents"]) {
       expect(CLI_HELP).not.toContain(stale);
     }
-    expect(CLI_HELP).toMatch(/^ {2}identity {11}Legacy installation administration in token and open modes only \(refused in better-auth\)/m);
+    // The identity command is gone with its last action; help names it only as removed.
+    expect(CLI_HELP).not.toMatch(/^ {2}identity /m);
+    expect(CLI_HELP).toContain("The identity command is removed with its last action, create-knowledge-project; use projects create.");
     expect(CLI_HELP).toContain("every owner operation (imports, updates, approvals, listing, audit, signed reads) is refused: no owner session exists");
     expect(CLI_HELP).toContain("worker recovery inspect/reconcile is unavailable without an owner session");
     // Open mode resolves every offline caller to anonymous installation authority; only token mode needs the installation token.
@@ -69,35 +70,29 @@ describe("CLI help and version", () => {
     expect(CLI_HELP).not.toMatch(/D3-|later release|planned/i);
   });
 
-  it("lists as removed only identity commands the CLI really refuses, before any path or lock", async () => {
-    // Unused paths: an unknown action is refused before the service file, lock or database is read.
-    const paths = {} as AppPaths;
-    for (const retired of ["bootstrap-owner", "recover-owner", "renew-owner", "create-agent", "list-agents", "revoke-agent", "list-agent-tokens"]) {
+  it("lists as removed only identity commands the CLI really refuses, before any path or lock", () => {
+    // A pure refusal: the entry calls it before the service file, lock or database is read.
+    for (const retired of ["bootstrap-owner", "recover-owner", "renew-owner", "create-agent", "list-agents", "revoke-agent", "list-agent-tokens",
+      "create-knowledge-project"]) {
       expect(CLI_HELP).toContain(retired);
-      const refusal = await runIdentityCommand([retired], paths).then(() => null, (error: unknown) => error as Error);
-      expect(refusal?.message).toMatch(/^Available identity commands: /);
-      expect(refusal?.message.split(": ")[1]!.split(", ")).not.toContain(retired);
+      expect(removedCommandRefusal(["identity", retired, "--name", "x"]), retired).toBe(IDENTITY_REMOVED);
+      expect(IDENTITY_REMOVED).not.toContain(retired);
+    }
+    expect(removedCommandRefusal(["identity"])).toBe(IDENTITY_REMOVED);
+    // Only the removed command: every other command keeps its own handling.
+    for (const args of [[], ["projects", "create"], ["project", "godot-web"], ["account", "list"], ["--data-dir", "identity"]]) {
+      expect(removedCommandRefusal(args), args.join(" ")).toBeNull();
     }
   });
 
-  it("names the retired grant, role and access commands only as removed, each one refused before any path or lock", async () => {
-    const paths = {} as AppPaths;
+  it("names the retired grant, role and access commands only as removed, each one refused before any path or lock", () => {
     const removedIdentity = ["grant-knowledge", "list-knowledge-grants", "revoke-knowledge-grant", "set-knowledge-role", "list-knowledge-roles",
       "revoke-knowledge-role", "set-runtime-delegation", "revoke-runtime-delegation", "list-runtime-access"];
     const removed = CLI_HELP.slice(CLI_HELP.indexOf("Legacy grants and roles are retired:"));
-    let available: string[] = [];
     for (const retired of removedIdentity) {
       expect(removed).toContain(retired);
-      const refusal = await runIdentityCommand([retired], paths).then(() => null, (error: unknown) => error as Error);
-      expect(refusal?.message).toMatch(/^Available identity commands: /);
-      available = refusal!.message.split(": ")[1]!.split(", ");
-      expect(available).not.toContain(retired);
+      expect(removedCommandRefusal(["identity", retired]), retired).toBe(IDENTITY_REMOVED);
     }
-    // The identity line names exactly the commands the CLI still parses.
-    const identity = CLI_HELP.split("\n").findIndex((text) => text.startsWith("  identity "));
-    const described = CLI_HELP.split("\n").slice(identity, identity + 2).join(" ");
-    for (const action of available) expect(described).toContain(action.replace(/^(issue|rotate)-runtime-credential$/, "runtime-credential"));
-    for (const retired of removedIdentity) expect(described).not.toContain(retired);
     // The provider access commands are refused by the parser and no longer offered with their arguments.
     for (const area of ["knowledge-access", "runtime-access"]) {
       for (const args of [[area, "list", "--principal-id", "p"], [area, "set", "--input-stdin"], [area, "revoke", "--input-stdin"]]) {
@@ -111,7 +106,7 @@ describe("CLI help and version", () => {
     expect(CLI_HELP).not.toMatch(/Knowledge projects,\s+grants and roles/);
   });
 
-  it("describes the account token verbs the CLI parses and names the legacy token commands only as removed, each refused before any path or lock (D3-1c)", async () => {
+  it("describes the account token verbs the CLI parses and names the legacy token commands only as removed, each refused before any path or lock (D3-1c)", () => {
     const lines = CLI_HELP.split("\n");
     const start = lines.findIndex((text) => text.startsWith("  account "));
     const account = lines.slice(start, lines.findIndex((text) => text.startsWith("  role "))).join(" ");
@@ -121,21 +116,14 @@ describe("CLI help and version", () => {
     }
     expect(parseAccountCommand(["token-issue", "a", "--label", "l", "--expires-at", "2030-01-01T00:00:00.000Z", "--idempotency-key", "k"]).operation).toBe("account.token_issue");
     expect(parseAccountCommand(["token-revoke", "a", "t", "--idempotency-key", "k"]).operation).toBe("account.token_revoke");
-    // The identity line offers only the Knowledge project command; the token commands appear only in the removed list.
-    const identity = lines.findIndex((text) => text.startsWith("  identity "));
-    const described = lines.slice(identity, identity + 2).join(" ");
+    // No identity line remains; the token commands appear only in the removed list.
+    expect(lines.findIndex((text) => text.startsWith("  identity "))).toBe(-1);
     const removed = CLI_HELP.slice(CLI_HELP.indexOf("Legacy token commands are removed:"));
-    expect(described).toContain("create-knowledge-project");
-    const paths = {} as AppPaths;
     for (const retired of ["issue-agent-token", "revoke-token", "issue-runtime-credential", "rotate-runtime-credential"]) {
-      expect(described).not.toContain(retired);
       expect(removed).toContain(retired);
-      const refusal = await runIdentityCommand([retired], paths).then(() => null, (error: unknown) => error as Error);
-      expect(refusal?.message, retired).toMatch(/^Available identity commands: /);
-      expect(refusal?.message.split(": ")[1]!.split(", "), retired).not.toContain(retired);
+      expect(removedCommandRefusal(["identity", retired]), retired).toBe(IDENTITY_REMOVED);
     }
     expect(removed).toContain("use account token-issue and token-revoke (better-auth mode)");
-    expect(described).not.toMatch(/runtime-credential|no sponsor/);
   });
 
   it("describes account enroll and recover with protected input only and names the provider forms only as removed, each refused by the parser", () => {
@@ -170,25 +158,56 @@ describe("CLI help and version", () => {
     }
   });
 
-  it("offers the project actions the CLI parses and names the legacy project list only as removed (D3-1e)", () => {
+  it("offers the project actions the CLI parses and names the legacy list, add and remove only as removed (D3-1e, D3-3b)", () => {
     const lines = CLI_HELP.split("\n");
     const project = lines.find((text) => text.startsWith("  project "))!;
-    for (const action of ["add <path>", "remove <id>", "godot-web <id>", "rebuild-web <id>"]) {
+    for (const action of ["godot-web <id>", "rebuild-web <id>"]) {
       expect(project).toContain(action);
-      expect(() => assertProjectAction([action.split(" ")[0]!], "en"), action).not.toThrow();
+      expect(PROJECT_USAGE).toContain(action);
+      expect(() => assertProjectAction([action.split(" ")[0]!]), action).not.toThrow();
     }
-    expect(project).not.toMatch(/\blist\b/);
+    expect(project).not.toMatch(/\b(list|add|remove)\b/);
+    expect(PROJECT_USAGE).not.toMatch(/\b(list|add|remove)\b/);
     expect(lines.find((text) => text.startsWith("  projects "))).toContain("list [--limit N --cursor C]");
     expect(CLI_HELP).toContain("The legacy project list command is removed; use projects list.");
-    // No alias: list, its old flags and any other unknown action get the project usage, in both locales.
-    for (const args of [["list"], ["list", "--json"], ["projects"], [], ["--json"]]) {
-      for (const locale of ["en", "pl"] as const) {
-        expect(() => assertProjectAction(args, locale), args.join(" ")).toThrow(translate(locale, "cli.project.commands"));
+    expect(CLI_HELP).toContain("The legacy project add and remove commands are removed; use projects create, attach and detach.");
+    // No alias: list, its old flags and any other unknown action get the project usage.
+    for (const args of [["list"], ["list", "--json"], ["projects"], [], ["--json"], ["create"], ["detach"]]) {
+      expect(() => assertProjectAction(args), args.join(" ")).toThrow(PROJECT_USAGE);
+    }
+    // The removed registration actions name their replacement, whatever follows them.
+    for (const [action, message] of Object.entries(REMOVED_PROJECT_ACTIONS)) {
+      for (const args of [[action], [action, "/srv/app", "--port", "3000"], [action, "project-1"]]) {
+        expect(() => assertProjectAction(args), args.join(" ")).toThrow(message);
       }
     }
-    // The usage the refusal prints no longer offers the removed action.
-    expect(translate("en", "cli.project.commands").split(": ")[1]!.split(", ")).not.toContain("list");
-    expect(translate("pl", "cli.project.commands").split(": ")[1]!.split(", ")).not.toContain("list");
+    expect(REMOVED_PROJECT_ACTIONS.add).toContain("projects create --name NAME --repository PATH");
+    expect(REMOVED_PROJECT_ACTIONS.remove).toContain("projects detach REGISTRATION_ID --expected-mapping-version N");
+  });
+
+  it("describes exactly the projects write verbs and flags the CLI parses (D3-3b)", () => {
+    const lines = CLI_HELP.split("\n");
+    const start = lines.findIndex((text) => text.startsWith("  projects "));
+    const block = lines.slice(start, lines.findIndex((text) => text.startsWith("  account "))).join(" ").replace(/\s+/g, " ");
+    for (const text of ["create --name NAME [--repository PATH]", "attach PROJECT_ID --name NAME --repository PATH",
+      "archive|restore PROJECT_ID --expected-revision N", "move REGISTRATION_ID --destination-project PROJECT_ID --expected-mapping-version N",
+      "detach REGISTRATION_ID --expected-mapping-version N", "[--port N] [--preset PRESET] [--godot-web-config FILE]",
+      "[--idempotency-key KEY]", "status ID [--compact] [--after-registration-id ID]", "a lost answer never runs offline",
+      "offline a key is refused before any write"]) {
+      expect(block, text).toContain(text);
+    }
+    // Parsed forms only: a help-listed verb that the parser refuses would be a broken promise.
+    const parsed = [
+      ["create", "--name", "n"], ["create", "--name", "n", "--repository", "/r", "--port", "3000", "--preset", "godot-web", "--godot-web-config", "/c"],
+      ["attach", "p", "--name", "n", "--repository", "/r", "--port", "3000", "--preset", "node"], ["archive", "p", "--expected-revision", "1"],
+      ["restore", "p", "--expected-revision", "1"], ["move", "r", "--destination-project", "p", "--expected-mapping-version", "1"],
+      ["detach", "r", "--expected-mapping-version", "1", "--idempotency-key", "k"],
+    ];
+    expect(parsed.map((args) => parseProjectsMutationCommand(args, "/cwd").operation)).toEqual([
+      "project.create", "project.create", "registration.attach", "project.archive", "project.restore", "registration.move", "registration.detach",
+    ]);
+    for (const verb of ["create", "attach", "archive", "restore", "move", "detach"]) expect(isProjectsMutation([verb])).toBe(true);
+    for (const verb of ["list", "status", "worktrees", "add", "remove", undefined]) expect(isProjectsMutation(verb === undefined ? [] : [verb])).toBe(false);
   });
 
   it("names exactly the remote-verification actions the CLI parses", async () => {
@@ -286,7 +305,7 @@ describe("CLI help and version", () => {
     expect(readdirSync(home)).toEqual([]);
   }, 60_000);
 
-  it("refuses the removed project list before any path, lock, store or controller request (D3-1e)", async () => {
+  it("refuses the removed project list, add and remove and identity before any path, lock, store or controller request (D3-1e, D3-3b)", async () => {
     const root = mkdtempSync(join(tmpdir(), "worktree-control-project-list-"));
     directories.push(root);
     const home = join(root, "home");
@@ -301,13 +320,18 @@ describe("CLI help and version", () => {
     const run = (args: string[]) => exec(process.execPath, ["--import", "tsx", join(repositoryRoot, "src/cli/index.ts"), ...args], {
       cwd: repositoryRoot, env: environment, encoding: "utf8", timeout: 30_000,
     }).then(() => null, (error: { code?: number; stdout?: string; stderr?: string }) => error);
-    const results = await Promise.all([
-      ["project", "list"], ["project", "list", "--json"],
-      ["project", "list", "--json", "--data-dir", join(root, "explicit-data"), "--state-dir", join(root, "explicit-state")],
-    ].map(run));
-    for (const result of results) {
-      expect(result).toMatchObject({ code: 1, stdout: "" });
-      expect(result?.stderr).toBe(`${translate("en", "cli.project.commands")}\n`);
+    const explicit = ["--data-dir", join(root, "explicit-data"), "--state-dir", join(root, "explicit-state")];
+    const cases: Array<[string[], string]> = [
+      [["project", "list"], PROJECT_USAGE], [["project", "list", "--json"], PROJECT_USAGE], [["project", "list", "--json", ...explicit], PROJECT_USAGE],
+      [["project", "add", join(root, "repository"), "--port", "3000", ...explicit], REMOVED_PROJECT_ACTIONS.add!],
+      [["project", "remove", "project-1", ...explicit], REMOVED_PROJECT_ACTIONS.remove!],
+      [["identity", "create-knowledge-project", "--name", "Fixture", ...explicit], IDENTITY_REMOVED],
+      [["identity", "bootstrap-owner"], IDENTITY_REMOVED],
+    ];
+    const results = await Promise.all(cases.map(([args]) => run(args)));
+    for (const [index, result] of results.entries()) {
+      expect(result, cases[index]![0].join(" ")).toMatchObject({ code: 1, stdout: "" });
+      expect(result?.stderr, cases[index]![0].join(" ")).toBe(`${cases[index]![1]}\n`);
     }
     // No data, state, lock, store or socket directory was created or read into existence.
     expect(readdirSync(root)).toEqual(["home"]);
