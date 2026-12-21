@@ -52,7 +52,10 @@ afterEach(async () => {
 
 const ORIGIN = "https://controller.test";
 const PROVIDER_TOOLS = ["account_enroll", "account_recover"];
-/** D3-2b: the Knowledge tools come from the independent fixture; knowledge_approve_memory is M† like the account and role tools. */
+/**
+ * D3-2b and D3-2c: the Knowledge tools, the five attachment tools included, come from the independent fixture;
+ * knowledge_approve_memory is M† like the account and role tools.
+ */
 const ORDINARY_TOOLS = [...EXPECTED_KNOWLEDGE_AGENT_TOOLS, "project_list", "project_status", "project_worktrees", "session_describe"];
 const FULL_TOOLS = ["account_create", "account_disable", "account_enroll", "account_get", "account_list", "account_recover", "account_token_issue", "account_token_revoke",
   "admin_role_grant", "admin_role_revoke", ...EXPECTED_KNOWLEDGE_TOOLS, "project_list", "project_status", "project_worktrees", "role_grant", "role_list", "role_revoke", "session_describe"];
@@ -251,9 +254,9 @@ function databaseBytes(f: KnowledgeFixture): string {
 }
 
 describe("provider account operations: routing and the MCP catalogue", () => {
-  it("declares one strict M† descriptor per operation, in the registry's order: 44 tools for full authority, 30 for everyone else", async () => {
+  it("declares one strict M† descriptor per operation, in the registry's order: 49 tools for full authority, 35 for everyone else", async () => {
     const w = await world("open");
-    expect(FULL_TOOLS).toHaveLength(44); expect(ORDINARY_TOOLS).toHaveLength(30);
+    expect(FULL_TOOLS).toHaveLength(49); expect(ORDINARY_TOOLS).toHaveLength(35);
     expectCatalogueIsRegistryWithoutProtocol(w.composed.registry.idsOn("mcp"));
     expect(ACCOUNT_PROVIDER_OPERATION_IDS.map(toolOf)).toEqual(PROVIDER_TOOLS);
     expect(operationsMcpCatalogue(true).map(tool => tool.name)).toEqual(FULL_TOOLS);

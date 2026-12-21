@@ -25,7 +25,7 @@ import { createOperationsHttp, OPERATIONS_HTTP_LIMITS, type OperationsHttpRuntim
 import { createOperationsMcp, OPERATIONS_MCP_REQUEST_ENVELOPE_BYTES, withoutIdempotencyArgument } from "@/server/transports/operations-mcp";
 import type { OperationRetention } from "@/server/bootstrap/operation-retention";
 import { answer, knowledgeFixture, type GrantRows, type KnowledgeFixture, type StoredMode } from "./knowledge-writes-fixture";
-import { EXPECTED_KNOWLEDGE_CONTENT_WRITES, EXPECTED_KNOWLEDGE_TOOLS } from "./knowledge-expectations-fixture";
+import { EXPECTED_KNOWLEDGE_ATTACHMENT_WRITES, EXPECTED_KNOWLEDGE_CONTENT_WRITES, EXPECTED_KNOWLEDGE_TOOLS } from "./knowledge-expectations-fixture";
 import { NOW, presentedBearer } from "./adapters/credential-verifier-fixture";
 import type { IdempotencyStore, MutationReleaseResult } from "./runner";
 
@@ -520,7 +520,8 @@ describe("knowledge.create_thread on MCP", () => {
     const t = await transports("token");
     const c = await t.client(t.f.installationSecret);
     // The installation has full authority in token mode, so the M† account (D3-1a), role (D3-1b), token (D3-1c) and provider account (D3-1d) tools are listed too,
-    // with all 27 Knowledge tools (D3-2b: the 26 content tools and knowledge_create_thread, approve_memory included) from the independent fixture list.
+    // with all 32 Knowledge tools (D3-2b: the 26 content tools and knowledge_create_thread, approve_memory included; D3-2c: the five
+    // attachment tools) from the independent fixture list.
     expect((await c.listTools()).tools.map(each => each.name)).toEqual(["account_create", "account_disable", "account_enroll", "account_get", "account_list", "account_recover", "account_token_issue", "account_token_revoke", "admin_role_grant", "admin_role_revoke",
       ...EXPECTED_KNOWLEDGE_TOOLS, "project_list", "project_status", "project_worktrees", "role_grant", "role_list", "role_revoke", "session_describe"]);
     const described = (await c.listTools()).tools.find(each => each.name === "knowledge_create_thread")!;
@@ -646,10 +647,13 @@ describe("knowledge.create_thread on MCP", () => {
       "knowledge.create_task": { projectId: "project-a", title: "Title", description: "Description", priority: "next" },
       "knowledge.task_from_thread": { projectId: "project-a", threadId: "th-1", title: "Title", description: "Description" },
       "knowledge.update_task": { projectId: "project-a", taskId: "tk-1", expectedRevision: 1, title: "Title", description: "Description", priority: "now", status: "done" },
-      "knowledge.update_task_state": { projectId: "project-a", taskId: "tk-1", expectedRevision: 1, state: TASK_STATE, status: "in_progress" } };
+      "knowledge.update_task_state": { projectId: "project-a", taskId: "tk-1", expectedRevision: 1, state: TASK_STATE, status: "in_progress" },
+      // D3-2c: the one attachment write, the upload; the other four attachment operations are reads.
+      "knowledge.create_attachment": { projectId: "project-a", recordKind: "memory", recordId: "m-1", filename: "notes.txt", mediaType: "text/plain", dataBase64: "aGk=" } };
     const mutations = t.built.registry.idsOn("mcp").filter(id => t.built.supported && t.built.registry.get(id)?.kind === "mutation");
-    for (const id of ["coordination.close", "coordination.open", "coordination.renew", "knowledge.create_thread", ...EXPECTED_KNOWLEDGE_CONTENT_WRITES]) expect(mutations, id).toContain(id);
-    expect(Object.keys(valid)).toHaveLength(25);
+    for (const id of ["coordination.close", "coordination.open", "coordination.renew", "knowledge.create_thread", ...EXPECTED_KNOWLEDGE_CONTENT_WRITES,
+      ...EXPECTED_KNOWLEDGE_ATTACHMENT_WRITES]) expect(mutations, id).toContain(id);
+    expect(Object.keys(valid)).toHaveLength(26);
     expect(Object.keys(valid).sort()).toEqual(mutations);
     for (const id of mutations) {
       const operation = t.built.registry.get(id)!;

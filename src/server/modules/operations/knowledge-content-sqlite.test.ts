@@ -13,6 +13,7 @@ import type { KnowledgeContentTaskStateView, TaskCurrentState, TaskStateInput } 
 import { OPERATOR_PRINCIPAL_ID } from "@/shared/contracts/operator-provenance";
 import { none, NOW } from "./adapters/credential-verifier-fixture";
 import type { AuthenticationContext } from "./authentication-context";
+import { EXPECTED_KNOWLEDGE_ATTACHMENT_IDS, EXPECTED_KNOWLEDGE_ATTACHMENT_WRITES } from "./knowledge-expectations-fixture";
 import { answer, knowledgeFixture, type GrantRows, type KnowledgeFixture, type Mode } from "./knowledge-writes-fixture";
 import type { AnyOperation } from "./operation";
 import { canonicalJson } from "./release";
@@ -432,12 +433,19 @@ describe("Knowledge content operations mounted in the production composition (D3
     return { result, writes };
   };
 
-  it("registers all 26 beside knowledge.create_thread in every supported mode, on every listener but the worker, and nothing when unsupported", async () => {
+  it("registers all 26 beside knowledge.create_thread and the five attachment operations in every supported mode, on every listener but the worker, and nothing when unsupported", async () => {
     for (const mode of ["open", "token", "better-auth"] as const) {
       const f = await knowledgeFixture(mode, { grants }); fixtures.push(f);
       const built = buildOperationsRuntime(f.runtimeOptions());
       if (!built.supported) throw new Error(`expected ${mode} to be supported`);
-      expect(built.registry.ids().filter(id => id.startsWith("knowledge.")), mode).toEqual([...ids, "knowledge.create_thread"].sort());
+      // D3-2c: the five attachment operations, from the independent fixture, are the only other Knowledge registrations.
+      expect(built.registry.ids().filter(id => id.startsWith("knowledge.")), mode).toEqual([...ids, "knowledge.create_thread", ...EXPECTED_KNOWLEDGE_ATTACHMENT_IDS].sort());
+      for (const id of EXPECTED_KNOWLEDGE_ATTACHMENT_IDS) {
+        const kind = EXPECTED_KNOWLEDGE_ATTACHMENT_WRITES.includes(id) ? "mutation" : "read";
+        expect(built.registry.get(id), id).toMatchObject({ id, kind, excludedListeners: ["worker"] });
+        for (const listener of ["api", "mcp", "unix", "offline"] as const) expect(built.registry.availableOn(id, listener), `${mode} ${id} ${listener}`).toBe(true);
+        expect(built.registry.availableOn(id, "worker"), `${mode} ${id} worker`).toBe(false);
+      }
       for (const name of knowledgeContentNames) {
         const id = `knowledge.${name}`, operation = built.registry.get(id);
         expect(operation, id).toMatchObject({ id, kind: isKnowledgeContentWrite(name) ? "mutation" : "read", excludedListeners: ["worker"] });

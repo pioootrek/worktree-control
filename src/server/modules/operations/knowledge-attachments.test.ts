@@ -1,6 +1,7 @@
-import { readdirSync, readFileSync } from "node:fs";
-import { join, relative, sep } from "node:path";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, relative, sep } from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { KnowledgeAttachmentScope } from "@/server/modules/knowledge";
 import {
   isKnowledgeAttachmentWrite, knowledgeAttachmentNames, type KnowledgeAttachmentName, type KnowledgeAttachmentRequest,
@@ -12,6 +13,7 @@ import { OperationError } from "./errors";
 import {
   createKnowledgeAttachmentOperations, isReleasedKnowledgeAttachmentResult, KNOWLEDGE_ATTACHMENT_RETAINED_BYTES, type KnowledgeAttachmentPorts,
 } from "./knowledge-attachments";
+import { EXPECTED_KNOWLEDGE_ATTACHMENT_IDS } from "./knowledge-expectations-fixture";
 import { knowledgeRecordRef } from "./knowledge-record";
 import {
   OperationRegistry, type AdmittedCommitScope, type AnyOperation, type AttachmentRetry, type MutationOperation, type PhaseScope, type ReadOperation,
@@ -217,6 +219,8 @@ describe("knowledge attachments: definitions", () => {
     const registry = new OperationRegistry();
     for (const op of Object.values(harness().operations)) registry.register(op);
     expect(registry.ids()).toEqual([...knowledgeAttachmentNames].map(name => `knowledge.${name}`).sort());
+    // The independent handwritten list of dispositions 3.8 (rows 7.33 to 7.37), never the contract's names.
+    expect(registry.ids()).toEqual([...EXPECTED_KNOWLEDGE_ATTACHMENT_IDS]);
     for (const name of knowledgeAttachmentNames) {
       expect(registry.availableOn(`knowledge.${name}`, "worker")).toBe(false);
       for (const listener of ["api", "mcp", "unix", "offline"] as const) expect(registry.availableOn(`knowledge.${name}`, listener)).toBe(true);
@@ -699,19 +703,64 @@ describe("knowledge attachments: the released-result check of the operator CLI",
   });
 });
 
-describe("knowledge attachments: unmounted", () => {
-  it("is constructed by no production file besides its own module and the public index", () => {
+/**
+ * Every production source file under `root` that names the attachment
+ * definitions' constructor, relative to `root` with `/` separators, with the
+ * number of its calls (the name followed by an opening parenthesis). Tests,
+ * fixtures and dependency trees are skipped.
+ */
+function constructors(root: string): [path: string, calls: number][] {
+  const found: [string, number][] = [];
+  const walk = (directory: string) => {
+    for (const entry of readdirSync(directory, { withFileTypes: true })) {
+      const path = join(directory, entry.name);
+      if (entry.isDirectory()) { if (entry.name !== "node_modules") walk(path); continue; }
+      if (!/\.(ts|tsx|mjs|js)$/.test(entry.name) || /\.test\.|fixture/.test(entry.name)) continue;
+      const text = readFileSync(path, "utf8");
+      if (text.includes("createKnowledgeAttachmentOperations")) found.push([relative(root, path).split(sep).join("/"), text.split(/createKnowledgeAttachmentOperations\s*\(/).length - 1]);
+    }
+  };
+  walk(root);
+  return found.sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0));
+}
+
+describe("knowledge attachments: one production registration (D3-2c)", () => {
+  const temporary: string[] = [];
+  afterEach(() => { for (const path of temporary.splice(0)) rmSync(path, { recursive: true, force: true }); });
+
+  it("is constructed once, by the composition alone, besides its own module and the public index", () => {
     const root = join(import.meta.dirname, "..", "..", "..");
-    const found: string[] = [];
-    const walk = (directory: string) => {
-      for (const entry of readdirSync(directory, { withFileTypes: true })) {
-        const path = join(directory, entry.name);
-        if (entry.isDirectory()) { if (entry.name !== "node_modules") walk(path); continue; }
-        if (!/\.(ts|tsx|mjs|js)$/.test(entry.name) || /\.test\.|fixture/.test(entry.name)) continue;
-        if (readFileSync(path, "utf8").includes("createKnowledgeAttachmentOperations")) found.push(relative(root, path).split(sep).join("/"));
-      }
-    };
-    walk(root);
-    expect(found.sort()).toEqual(["server/modules/operations/index.ts", "server/modules/operations/knowledge-attachments.ts"]);
+    const found = constructors(root);
+    expect(found.map(([path]) => path)).toEqual([
+      "server/bootstrap/operations-runtime.ts", "server/modules/operations/index.ts", "server/modules/operations/knowledge-attachments.ts",
+    ]);
+    // The composition calls the constructor exactly once and registers that one result; the index only re-exports it.
+    expect(found).toContainEqual(["server/bootstrap/operations-runtime.ts", 1]);
+    expect(found).toContainEqual(["server/modules/operations/index.ts", 0]);
+    const composition = readFileSync(join(root, "server", "bootstrap", "operations-runtime.ts"), "utf8");
+    const bound = /const (\w+) = createKnowledgeAttachmentOperations\(/.exec(composition);
+    expect(bound, "the composition binds the one construction").not.toBeNull();
+    const registrations = composition.split(new RegExp(`for \\(const operation of Object\\.values\\(${bound![1]}\\)\\) registry\\.register\\(operation\\);`)).length - 1;
+    expect(registrations).toBe(1);
+  });
+
+  it("would catch a second production construction and ignore tests and fixtures", () => {
+    const root = mkdtempSync(join(tmpdir(), "knowledge-attachment-constructors-")); temporary.push(root);
+    const write = (path: string, text: string) => { mkdirSync(dirname(join(root, path)), { recursive: true }); writeFileSync(join(root, path), text); };
+    const call = "createKnowledgeAttachmentOperations(ports);\n";
+    write("server/bootstrap/operations-runtime.ts", call);
+    write("server/modules/operations/knowledge-attachments-sqlite.test.ts", call);
+    write("server/modules/operations/knowledge-writes-fixture.ts", call);
+    write("server/modules/operations/node_modules/copy.ts", call);
+    expect(constructors(root)).toEqual([["server/bootstrap/operations-runtime.ts", 1]]);
+    write("server/bootstrap/operations-runtime.ts", call + call);
+    expect(constructors(root)).toEqual([["server/bootstrap/operations-runtime.ts", 2]]);
+    write("server/bootstrap/operations-runtime.ts", call);
+    for (const extra of ["server/http-server.ts", "server/transports/operations-mcp.ts", "cli/index.ts", "server/bootstrap/offline-operations-runtime.ts"]) {
+      write(extra, call);
+      expect(constructors(root).map(([path]) => path), extra).toContain(extra);
+      rmSync(join(root, extra));
+    }
+    expect(constructors(root)).toEqual([["server/bootstrap/operations-runtime.ts", 1]]);
   });
 });

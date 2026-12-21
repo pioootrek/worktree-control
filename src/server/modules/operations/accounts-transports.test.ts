@@ -49,7 +49,10 @@ const ACCOUNT_TOOLS = ["account_create", "account_disable", "account_get", "acco
 const PROVIDER_TOOLS = ["account_enroll", "account_recover"];
 const TOKEN_TOOLS = ["account_token_issue", "account_token_revoke"];
 const ADMIN_ROLE_TOOLS = ["admin_role_grant", "admin_role_revoke"], ROLE_TOOLS = ["role_grant", "role_list", "role_revoke"];
-/** D3-2b: every Knowledge tool but the M† knowledge_approve_memory, then the project reads and describe. */
+/**
+ * D3-2b and D3-2c: every Knowledge tool but the M† knowledge_approve_memory, the five attachment tools included, then the
+ * project reads and describe.
+ */
 const PROJECT_TOOLS = ["project_list", "project_status", "project_worktrees"];
 const OTHER_TOOLS = [...EXPECTED_KNOWLEDGE_AGENT_TOOLS, ...PROJECT_TOOLS, "session_describe"];
 /** Every tool a full-authority caller sees, in the registry's order: the Knowledge tools with approval. */
@@ -192,8 +195,8 @@ describe("account operations: routing and the MCP catalogue", () => {
     expect(OPERATIONS_MCP_TOOLS.filter(isFullAuthorityTool).map(tool => tool.operation))
       .toEqual(["account.create", "account.disable", "account.enroll", "account.get", "account.list", "account.recover",
         "account.token_issue", "account.token_revoke", "admin_role.grant", "admin_role.revoke", "knowledge.approve_memory", "role.grant", "role.list", "role.revoke"]);
-    expect(FULL_TOOLS).toHaveLength(44);
-    expect(OTHER_TOOLS).toHaveLength(30);
+    expect(FULL_TOOLS).toHaveLength(49);
+    expect(OTHER_TOOLS).toHaveLength(35);
     expect(FULL_TOOLS.filter(name => !OTHER_TOOLS.includes(name))).toEqual([...ACCOUNT_TOOLS.slice(0, 2), PROVIDER_TOOLS[0], ...ACCOUNT_TOOLS.slice(2), PROVIDER_TOOLS[1],
       ...TOKEN_TOOLS, ...ADMIN_ROLE_TOOLS, "knowledge_approve_memory", ...ROLE_TOOLS]);
     expect(ACCOUNT_OPERATION_IDS.map(toolOf)).toEqual(ACCOUNT_TOOLS);

@@ -591,8 +591,9 @@ describe("knowledge content: reply parents of imported reply IDs", () => {
     expect(await w.call(bot, "task_state", input("task_state", { taskId: FOREIGN.task }), undefined, mounted)).toEqual(notFound("task_state"));
     expect(await w.snapshot()).toEqual(settled);
 
-    // D3-2b retired the legacy envelope of every content name, thread creation and the two project reads: the service refuses
-    // each as invalid_request before it parses input, authorizes or touches the store, so its object map is never served again.
+    // D3-2b retired the legacy envelope of every content name, thread creation and the two project reads, and D3-2c the five
+    // attachment names: the service refuses each as invalid_request before it parses input, authorizes or touches the store,
+    // so its object map is never served again.
     let touched = 0, authorized = 0;
     const untouchable = new Proxy({}, { get() { touched++; throw new Error("store reached"); } });
     const legacyService = new KnowledgeService(untouchable as never, { authorizeKnowledge: () => { authorized++; } } as never);
@@ -600,8 +601,9 @@ describe("knowledge content: reply parents of imported reply IDs", () => {
       try { legacyService.execute({ operation, input: raw }, {} as never); } catch (error) { return error; }
       return "answered";
     };
-    // Sibling control: a name the legacy envelope still serves reaches its input parse and is refused there, with another message.
-    const parsed = refusal("attachments", {});
+    // Sibling control: a name the legacy envelope still serves (archive_project, until D3-3) reaches its input parse and is
+    // refused there, with another message.
+    const parsed = refusal("archive_project", {});
     expect(parsed).toBeInstanceOf(KnowledgeError);
     expect(parsed).toMatchObject({ code: "invalid_request" });
     for (const operation of RETIRED_LEGACY_KNOWLEDGE_OPERATIONS) {
