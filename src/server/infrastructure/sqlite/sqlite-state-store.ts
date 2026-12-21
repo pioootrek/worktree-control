@@ -76,6 +76,7 @@ import { ProjectCatalogQueries, ProjectDirectoryQueries, type KnowledgeRecordKin
 import { KnowledgeQueries } from "./knowledge-queries";
 import { KnowledgeThreadWriterQueries } from "./knowledge-thread-writer";
 import { ProjectCreationQueries, type NewRegistration } from "./project-creation-queries";
+import { RegistrationTransitionQueries } from "./registration-transition-queries";
 import type { KnowledgeTaskStateView, TaskCurrentState } from "@/shared/contracts/knowledge-task-state";
 import type { TaskStateFacts } from "@/server/modules/knowledge";
 import { mapProject, type ProjectRow } from "./project-mapping";
@@ -560,11 +561,15 @@ export class SqliteStateStore implements StateStore, AuthenticationStore, Identi
     }
   }
 
-  removeProject(projectId: string, actor: string): void {
+  /**
+   * Removes the registration and its cascading rows. `now` defaults to the
+   * current instant; the detach writer passes its own inside its transaction,
+   * where this transaction becomes a savepoint.
+   */
+  removeProject(projectId: string, actor: string, now = new Date().toISOString()): void {
     const project = this.getProject(projectId);
     if (!project) throw new Error("Nie znaleziono projektu.");
     this.assertProjectRemovalAllowed(projectId);
-    const now = new Date().toISOString();
     this.database.transaction(() => {
       const cancellationRequestedAttempts = this.database.prepare(`
         UPDATE remote_verification_attempts
@@ -1169,6 +1174,29 @@ export class SqliteStateStore implements StateStore, AuthenticationStore, Identi
       preflightAttach: (projectId: string, registration: NewRegistration) => writer.preflightAttach(projectId, registration),
       create: (project: KnowledgeProject, registration: NewRegistration | null, actor: string) => writer.create(project, registration, actor),
       attach: (projectId: string, registration: NewRegistration, actor: string, now: string) => writer.attach(projectId, registration, actor, now),
+    };
+  }
+
+  /**
+   * The write port of the operations `registration.move` and
+   * `registration.detach` (D3-3a) on this owner's core connection: the
+   * synchronous preflight that returns the fixed refusal the write would
+   * throw (a null destination means detach), the move (a new parent and the
+   * next mapping version, compare-and-set on the observed one) and the detach
+   * (this store's `removeProject` inside the writer's transaction). Both
+   * re-check the preflight in one immediate transaction and audit as the
+   * given verified actor. Call within an admitted core phase; validation,
+   * authorization, timestamps and idempotency belong to the operation. It
+   * writes no grant, project revision or mapping journal row.
+   */
+  registrationTransitionWriter() {
+    const writer = new RegistrationTransitionQueries(this.database, (registrationId, actor, now) => this.removeProject(registrationId, actor, now));
+    return {
+      preflight: (id: string, expectedMappingVersion: number, destinationProjectId: string | null, now: string): string | null =>
+        writer.preflight(id, expectedMappingVersion, destinationProjectId, now),
+      move: (id: string, expectedMappingVersion: number, destinationProjectId: string, actor: string, now: string): number =>
+        writer.move(id, expectedMappingVersion, destinationProjectId, actor, now),
+      detach: (id: string, expectedMappingVersion: number, actor: string, now: string): void => writer.detach(id, expectedMappingVersion, actor, now),
     };
   }
 
