@@ -206,20 +206,6 @@ export class ControlService {
     if (!this.humanRuntime) return Promise.reject(new RuntimeAccessDenied());
     return this.humanRuntime.execute(value, actor, options, deliver);
   }
-  scopedCompactProjectStatus(actor: AuthenticatedPrincipal, session: ScopedSession, projectId: string) {
-    // Cursor/wait binding remains the established machine session contract.
-    if (actor.authenticationMethod === "provider_session") throw new RuntimeAccessDenied();
-    const status = this.requireScopedRuntime().compactProjectStatus(actor, session, projectId);
-    return this.statusQueries.scopedProject(status, JSON.stringify([actor.principalId, actor.credentialId, session.owner]));
-  }
-  waitForScopedStatusChange(actor: AuthenticatedPrincipal, session: ScopedSession,
-    input: { projectId: string; cursor: string; timeoutMs?: number }, signal?: AbortSignal, sessionClosed?: () => boolean) {
-    if (actor.authenticationMethod === "provider_session") throw new RuntimeAccessDenied();
-    return this.statusQueries.wait({ kind: "scoped-project", id: input.projectId, read: () => {
-      if (sessionClosed?.()) throw new Error("STATUS_CLOSED");
-      return this.scopedCompactProjectStatus(actor, session, input.projectId);
-    } }, input.cursor, session.owner, input.timeoutMs, signal);
-  }
   scopedWorktrees(actor: AuthenticatedPrincipal, projectId: string, signal?: AbortSignal) { return this.requireScopedRuntime().worktrees(actor, projectId, signal); }
   claimScopedProject(actor: AuthenticatedPrincipal, session: ScopedSession, input: ScopedClaimRequest, existingLeaseToken?: string) {
     return this.requireScopedRuntime().claim(actor, session, input, existingLeaseToken);
@@ -379,9 +365,9 @@ export class ControlService {
   statusWaitDiagnostics(owner?: string) { return this.statusQueries.diagnostics(owner); }
   cancelStatusWaits(owner: string) { this.statusQueries.cancelSession(owner); }
 
-  waitForStatusChange(input: { projectId?: string; runId?: string; cursor: string; timeoutMs?: number }, owner: string, signal?: AbortSignal) {
-    const target = input.projectId ? { kind: "project" as const, id: input.projectId } : { kind: "run" as const, id: input.runId! };
-    return this.statusQueries.wait(target, input.cursor, owner, input.timeoutMs, signal);
+  /** Legacy run wait only (D3-3c): a project change is `project.wait` on the operation surfaces. */
+  waitForStatusChange(input: { runId: string; cursor: string; timeoutMs?: number }, owner: string, signal?: AbortSignal) {
+    return this.statusQueries.wait({ kind: "run", id: input.runId }, input.cursor, owner, input.timeoutMs, signal);
   }
 
   /**

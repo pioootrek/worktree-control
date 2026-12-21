@@ -821,21 +821,19 @@ export class McpRuntime {
       annotations: { readOnlyHint: true, idempotentHint: true },
     }, async ({ runId }) => jsonContent(await english(() => this.service.compactTestRunStatus(runId))));
 
+    // The project target left this wait for `project.wait` on /mcp/operations (D3-3c). The strict
+    // object refuses projectId, alone or beside runId, in input validation: never a dispatch.
     server.registerTool("wait_for_status_change", {
-      description: "Wait up to 20 seconds for one compact project or test status cursor to change.",
-      inputSchema: {
-        projectId: z.string().uuid().optional(),
-        runId: z.string().uuid().optional(),
+      description: "Wait up to 20 seconds for one compact test run status cursor to change. A project change is project.wait.",
+      inputSchema: z.object({
+        runId: z.string().uuid(),
         cursor: z.string().min(1).max(128),
         timeoutMs: z.number().int().min(1).max(20_000).optional(),
-      },
+      }).strict(),
       annotations: { readOnlyHint: true, idempotentHint: true },
-    }, async ({ projectId, runId, cursor, timeoutMs }, extra) => {
-      if ((projectId ? 1 : 0) + (runId ? 1 : 0) !== 1) throw new Error("Exactly one of projectId or runId is required.");
-      return jsonContent(await english(() => this.service.waitForStatusChange(
-        { projectId, runId, cursor, timeoutMs }, owner(), extra.signal,
-      )));
-    });
+    }, async ({ runId, cursor, timeoutMs }, extra) => jsonContent(await english(() => this.service.waitForStatusChange(
+      { runId, cursor, timeoutMs }, owner(), extra.signal,
+    ))));
 
     server.registerTool("cancel_test_run", {
       description: "Cancel a queued or active test run created by this MCP session.",
