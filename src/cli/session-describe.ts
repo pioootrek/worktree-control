@@ -241,13 +241,6 @@ function offlineAttachments(paths: AppPaths) {
   return { objectDirectory: paths.knowledgeAttachmentDirectory, limits: loadAttachmentLimits(paths.dataDirectory) };
 }
 
-/**
- * The socket path of an operation. `AdminSocketReply["path"]` does not list
- * the five attachment operations yet (`admin-socket.ts` is outside this
- * change); the operation ID is still one the registry defines.
- */
-const operationPath = (operation: string): AdminSocketReply["path"] => `/api/operations/${operation}` as AdminSocketReply["path"];
-
 /** Lock alone selects the path. A failed owner request can never become an offline invocation. */
 export async function runSessionDescribe(args: string[], paths: AppPaths, write: (line: string) => void = console.log): Promise<void> {
   if (args.length !== 1 || args[0] !== "describe") throw new Error("Usage: session describe [--data-dir PATH] [--state-dir PATH]");
@@ -592,7 +585,7 @@ export async function runKnowledgeOperation(request: KnowledgeOperationRequest, 
     return;
   }
   // A read retains nothing: the command refuses a key as a usage error before anything is submitted.
-  await runLockFirstRead({ path: operationPath(operation), input, success, maxResponseBytes, ...attachments, release(runtime, context, options) {
+  await runLockFirstRead({ path: `/api/operations/${operation}`, input, success, maxResponseBytes, ...attachments, release(runtime, context, options) {
     const registered = runtime.registry.get(operation);
     if (!registered || registered.kind !== "read") return Promise.resolve({ status: "refused" as const, error: publicError(new OperationError("not_found", "operation_not_found")) });
     return runtime.runner.readRelease(registered, context, input, options);
@@ -646,7 +639,7 @@ async function runLockFirstMutation(mutation: LockFirstMutation, paths: AppPaths
     let result: unknown;
     try {
       result = await requestAdminSocket(paths.adminSocketPath, input, socketTimeoutMs, mutation.maxResponseBytes ?? OPERATIONS_RESPONSE_BYTES,
-        { path: operationPath(operation), decode: mutationReplyDecoder(mutation.success), ...(key !== undefined ? { idempotencyKey: key } : {}) });
+        { path: `/api/operations/${operation}`, decode: mutationReplyDecoder(mutation.success), ...(key !== undefined ? { idempotencyKey: key } : {}) });
     } catch (cause) {
       if (cause instanceof SessionDescribeError) throw cause;
       const code = (cause as NodeJS.ErrnoException).code;
