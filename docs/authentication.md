@@ -479,6 +479,11 @@ detachment. Detaching removes registration data including test runs.
 It preserves the project, grants, Knowledge and Knowledge history.
 Archive the project separately if needed.
 
+If cleanup of a remote test is still unconfirmed, the controller and
+offline CLI both refuse to move or detach its registration. If the
+local run is missing and ownership is unclear, the refusal applies to
+all registrations. Restarting alone cannot confirm cleanup.
+
 For online retries supply `--idempotency-key KEY` on the first attempt
 and reuse it with exactly the same command. Offline writes cannot use
 a key. Check the current state before repeating an unkeyed command

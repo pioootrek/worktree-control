@@ -2154,6 +2154,15 @@ must be retired before moving its registration. An old runtime link cannot
 assign the new parent. The audit records the change and the upgrade journal
 keeps its original entries.
 
+**Remote verification.** The controller and offline CLI also check current
+worker receipts before a move or detach. A terminal local run can still
+have unconfirmed remote cleanup. That blocks a change to its registration.
+If the run no longer identifies a registration, the uncertainty blocks
+all moves and detachments. The existing recovery policy verifies audited
+reconciliations under the controller lock, outside database admission.
+Only unchanged receipts retain that confirmation during the controller
+session or offline command. A change to a receipt requires a new assessment.
+
 **Retained size.** A move can return an older registration name longer than
 the current input limit. It must fit in 131072 UTF-16 code units and its
 JSON string must fit in 224 KiB. That leaves 32 KiB of the 256 KiB budget
