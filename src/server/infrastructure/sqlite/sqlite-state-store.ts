@@ -75,6 +75,7 @@ import { OperationIdempotencyQueries } from "./operation-idempotency-queries";
 import { ProjectCatalogQueries, ProjectDirectoryQueries, type KnowledgeRecordKind, type ProjectId, type RegistrationId } from "./project-directory-queries";
 import { KnowledgeQueries } from "./knowledge-queries";
 import { KnowledgeThreadWriterQueries } from "./knowledge-thread-writer";
+import { ProjectCreationQueries, type NewRegistration } from "./project-creation-queries";
 import type { KnowledgeTaskStateView, TaskCurrentState } from "@/shared/contracts/knowledge-task-state";
 import type { TaskStateFacts } from "@/server/modules/knowledge";
 import { mapProject, type ProjectRow } from "./project-mapping";
@@ -1144,6 +1145,30 @@ export class SqliteStateStore implements StateStore, AuthenticationStore, Identi
       principal: (id: string) => writer.principal(id),
       createThread: (thread: Parameters<KnowledgeThreadWriterQueries["createThread"]>[0], author: Parameters<KnowledgeThreadWriterQueries["createThread"]>[1]) =>
         writer.createThread(thread, author),
+    };
+  }
+
+  /**
+   * The write port of the operations `project.create` and
+   * `registration.attach` (D3-3a) on this owner's core connection: the
+   * bounded inventory of every registration's port and repository path, the
+   * synchronous preflights that return the fixed refusal the write would
+   * throw, and the creation (a new Knowledge project at revision 1, with or
+   * without a new registration) and attachment (a new registration of an
+   * existing active project) transactions, which re-check the preflight, set
+   * the parent in the registration's INSERT and audit as the given verified
+   * actor. Call within an admitted core phase; validation, authorization, IDs,
+   * timestamps and idempotency belong to the operation. It writes no grant
+   * and no runtime link.
+   */
+  projectCreationWriter() {
+    const writer = new ProjectCreationQueries(this.database);
+    return {
+      inventory: () => writer.inventory(),
+      preflightCreate: (project: KnowledgeProject, registration: NewRegistration | null) => writer.preflightCreate(project, registration),
+      preflightAttach: (projectId: string, registration: NewRegistration) => writer.preflightAttach(projectId, registration),
+      create: (project: KnowledgeProject, registration: NewRegistration | null, actor: string) => writer.create(project, registration, actor),
+      attach: (projectId: string, registration: NewRegistration, actor: string, now: string) => writer.attach(projectId, registration, actor, now),
     };
   }
 
