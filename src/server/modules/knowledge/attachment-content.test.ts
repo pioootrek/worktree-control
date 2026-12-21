@@ -486,7 +486,7 @@ describe("knowledge.attachments, knowledge.attachment_policy and knowledge.attac
     damage(f, path, value);
     const error = faultRefusal(() => run(f, download(value.id), scope()), kind);
     // The fault names no storage path, digest or record.
-    expect(JSON.stringify({ message: error.message, ...error })).not.toMatch(new RegExp(`${value.sha256.slice(0, 8)}|${value.id}|attachments/`, "i"));
+    expect(JSON.stringify({ ...error, message: error.message })).not.toMatch(new RegExp(`${value.sha256.slice(0, 8)}|${value.id}|attachments/`, "i"));
   });
 
   /** The object directory and everything under it as lstat sees it (without atime), never following a link. */
