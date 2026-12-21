@@ -3,9 +3,12 @@ import type { ProjectId, ProjectStatusResult, RegistrationSummary } from "./oper
 
 /**
  * Input contract of `project.wait` on the operations surface (D3-3c;
- * dispositions row 1.5). Unmounted and browser-safe: it imports only types
- * from `operations.ts`, and nothing in the product reads it yet. The result
- * projection belongs to the operation.
+ * dispositions row 1.5). Browser-safe: it imports only types from
+ * `operations.ts`, and no builtin, server or CLI path. Its production
+ * importers are exactly the operation, the API and unix listener, the MCP
+ * catalogue and the CLI command; no browser code reads it
+ * (`src/server/modules/operations/unmounted.test.ts`). The result projection
+ * belongs to the operation.
  *
  * - `projectId` is exact and untrimmed, in the grammar of `operations.ts`.
  * - `cursor` is opaque and untrimmed: 1 to 128 UTF-16 code units, well
