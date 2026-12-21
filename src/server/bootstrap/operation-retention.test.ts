@@ -256,20 +256,20 @@ describe("composition", () => {
     requestBudget: new AuthenticationRequestBudget(16, 4), provider: null,
     eligibility: { controllerEligible: () => true, providerSessionEligible: () => false }, listeners: { unix: () => true } });
 
-  it("gives the store and key to the runner only, and keeps the registry at the fifty-eight production operations", async () => {
+  it("gives the store and key to the runner only, and keeps the registry at the fifty-nine production operations", async () => {
     const paths = installation();
     const { store, retention } = await start(paths, T0);
     const built = buildOperationsRuntime({ ...options(store), retention });
     if (!built.supported) throw new Error("expected supported mode");
     // D3-2b and D3-2c: the 26 Knowledge content operations and the five attachment operations join knowledge.create_thread
-    // (independently declared fixture). D3-3b: the six project and registration mutations, registered without options too.
+    // (independently declared fixture). D3-3b: the six project and registration mutations, registered without options too. D3-3c: project.wait.
     checkKnowledgeExpectations();
     const expected = ["account.create", "account.disable", "account.enroll", "account.get", "account.list",
       "account.recover", "account.token_issue", "account.token_revoke", "admin_role.grant", "admin_role.revoke",
       "coordination.close", "coordination.open", "coordination.renew", ...EXPECTED_KNOWLEDGE_IDS, "project.archive", "project.create", "project.list",
-      "project.restore", "project.status", "project.worktrees", "registration.attach", "registration.detach", "registration.move",
+      "project.restore", "project.status", "project.wait", "project.worktrees", "registration.attach", "registration.detach", "registration.move",
       "role.grant", "role.list", "role.revoke", "session.describe"];
-    expect(expected).toHaveLength(58);
+    expect(expected).toHaveLength(59);
     expect([...built.registry.ids()].sort()).toEqual(expected);
     expect("fingerprintKey" in built.runtime).toBe(false);
     expect("idempotency" in built.runtime).toBe(false);
