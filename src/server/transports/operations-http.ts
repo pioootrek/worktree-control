@@ -114,6 +114,17 @@ const KNOWLEDGE_ATTACHMENT_LARGE_REQUESTS = Object.freeze(["create_attachment", 
 /** The attachment operations whose released result exceeds the default ceiling: a download, a listing and a manifest report. */
 const KNOWLEDGE_ATTACHMENT_LARGE_RESPONSES = Object.freeze(["attachment", "attachments", "check_attachment_batch"] as const);
 /**
+ * Raw request ceiling of the two mutations that carry a registration, and so
+ * a bounded Godot Web configuration (D3-3b): `project.create` and
+ * `registration.attach`. Their input is at most 64 Ki UTF-16 code units of
+ * text (`PROJECT_MUTATION_MAX_TEXT_UNITS`) in 512 nodes, so its JSON escapes
+ * and UTF-8 can exceed API's 64 KiB and unix's 16 KiB. The other four project
+ * mutations carry IDs and versions only and keep the listener defaults.
+ */
+const PROJECT_REGISTRATION_BODY_BYTES = 256 * 1024;
+const PROJECT_REGISTRATION_WRITES = Object.freeze(["project.create", "registration.attach"] as const);
+
+/**
  * A manifest's shape: at most 10,000 entries of at most five fields each,
  * plus 16 for the envelope (five top-level fields and seven of the evidence
  * today), within the default depth.
@@ -131,6 +142,12 @@ const KNOWLEDGE_ATTACHMENT_BATCH_JSON: OperationsJsonCeiling = Object.freeze({ m
  * other operation keeps the defaults. The attachment allowances come from the
  * shared contract and stay local to their operations; each of those
  * operations also holds a large slot (`operations-large-body.ts`).
+ *
+ * `localOperationBodyBytes` is the same kind of raw ceiling, granted on API
+ * and unix only: the worker listener keeps its default, and the MCP adapter,
+ * which reads `operationBodyBytes` alone, keeps its own envelope ceiling.
+ * Both of its entries stay at the ordinary 256 KiB operation allowance, so
+ * neither takes a large slot. The default JSON shape fits their inputs.
  */
 export const OPERATIONS_HTTP_LIMITS = Object.freeze({ bodyBytes: 64 * 1024, unixBodyBytes: 16 * 1024,
   operationBodyBytes: Object.freeze(Object.fromEntries<number>([
@@ -138,6 +155,8 @@ export const OPERATIONS_HTTP_LIMITS = Object.freeze({ bodyBytes: 64 * 1024, unix
       .map((name): [string, number] => [`knowledge.${name}`, KNOWLEDGE_WRITE_BODY_BYTES]),
     ...KNOWLEDGE_ATTACHMENT_LARGE_REQUESTS.map((name): [string, number] => [`knowledge.${name}`, knowledgeAttachmentRequestBytes(name)]),
   ])) as Readonly<Record<string, number>>,
+  localOperationBodyBytes: Object.freeze(Object.fromEntries<number>(PROJECT_REGISTRATION_WRITES
+    .map((id): [string, number] => [id, PROJECT_REGISTRATION_BODY_BYTES]))) as Readonly<Record<string, number>>,
   operationJson: Object.freeze(Object.fromEntries<OperationsJsonCeiling>([
     ...KNOWLEDGE_CONTENT_SHAPED_WRITES.map((name): [string, OperationsJsonCeiling] => [`knowledge.${name}`, KNOWLEDGE_CONTENT_JSON]),
     ["knowledge.check_attachment_batch", KNOWLEDGE_ATTACHMENT_BATCH_JSON],
@@ -227,9 +246,16 @@ function retryAfterOf(value: unknown): number | undefined {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 1 && value <= MAX_RETRY_AFTER_SECONDS ? value : undefined;
 }
 
-/** The body ceiling of one validated operation path on an HTTP listener. */
-export function operationsBodyLimit(limits: Pick<typeof OPERATIONS_HTTP_LIMITS, "bodyBytes" | "unixBodyBytes" | "operationBodyBytes">, listener: string, operation: string): number {
+/**
+ * The body ceiling of one validated operation path on an HTTP listener: an
+ * `operationBodyBytes` allowance on any listener, a `localOperationBodyBytes`
+ * one on API and unix only, or the listener default. Own names only.
+ */
+export function operationsBodyLimit(limits: Pick<typeof OPERATIONS_HTTP_LIMITS, "bodyBytes" | "unixBodyBytes" | "operationBodyBytes">
+  & { readonly localOperationBodyBytes?: Readonly<Record<string, number>> }, listener: string, operation: string): number {
   if (Object.prototype.hasOwnProperty.call(limits.operationBodyBytes, operation)) return limits.operationBodyBytes[operation];
+  const local = limits.localOperationBodyBytes;
+  if ((listener === "api" || listener === "unix") && local !== undefined && Object.prototype.hasOwnProperty.call(local, operation)) return local[operation];
   return listener === "unix" ? Math.min(limits.bodyBytes, limits.unixBodyBytes) : limits.bodyBytes;
 }
 
