@@ -3,36 +3,47 @@ import { resolveAppPaths } from "../server/paths";
 import {
   isKnowledgeContentWrite, KNOWLEDGE_CONTENT_MAX_DEPTH, KNOWLEDGE_CONTENT_MAX_NODES, knowledgeContentNames, type KnowledgeContentName,
 } from "../shared/contracts/knowledge-content";
+import {
+  isKnowledgeAttachmentName, isKnowledgeAttachmentWrite, KNOWLEDGE_ATTACHMENT_MANIFEST_FILES, KNOWLEDGE_ATTACHMENT_MAX_DEPTH,
+  knowledgeAttachmentNames, knowledgeAttachmentRequestBytes, type KnowledgeAttachmentName,
+} from "../shared/contracts/knowledge-attachment-operations";
 import { knowledgeInputRefusal, readBoundedText, runKnowledgeOperation, type ThreadsCreateOutput } from "./session-describe";
 
 /**
  * `knowledge <name> [--json JSON | --input-file PATH|-] [--idempotency-key KEY]`
- * on the operations surface (D3-2b): the 26 Knowledge content operations and
- * `knowledge.create_thread`, lock-first like `knowledge threads create`. While
- * a controller owns the lock the request goes to its private socket; otherwise
- * one offline store runs it under the held lock. A failed owner request never
- * becomes an offline invocation, and no credential is read or sent: the
- * socket's peer and the held lock are the operator.
+ * on the operations surface: the 26 Knowledge content operations and
+ * `knowledge.create_thread` (D3-2b) and the five attachment operations
+ * (D3-2c), lock-first like `knowledge threads create`. While a controller
+ * owns the lock the request goes to its private socket; otherwise one offline
+ * store runs it under the held lock. A failed owner request never becomes an
+ * offline invocation, and no credential is read or sent: the socket's peer
+ * and the held lock are the operator.
  *
  * - The input is one strict JSON object, read before the lock: `--json`
- *   verbatim, or a file (`-`: standard input) bounded while it is read. Its
- *   serialized form is bounded by the private socket's ceiling of the
- *   operation on every path: 256 KiB for a write, 16 KiB for a read. The
- *   operation's own `parse` stays the one validation of its content: an
- *   embedded `idempotencyKey` or attribution is refused there.
+ *   verbatim, or a file (`-`: standard input) bounded while it is read. No
+ *   field may repeat at any level. Its serialized form is bounded by the
+ *   private socket's ceiling of the operation on every path
+ *   (`knowledgeOperationInputBytes`): 256 KiB for a content write, 16 KiB for
+ *   a read, the upload's 14,100,000 bytes and the manifest's 4 MiB. Nesting
+ *   and fields stay within the ceiling the transports parse that operation
+ *   with (`knowledgeOperationJsonCeiling`). The operation's own `parse` stays
+ *   the one validation of its content: an embedded `idempotencyKey` or
+ *   attribution is refused there, the upload's top-level key included.
  * - A write takes the optional `--idempotency-key`, sent as the
  *   `Idempotency-Key` header or handed to the offline runner, which refuses it
- *   without retention (`idempotency_unavailable`) before any effect. A read
- *   takes none: a key is a usage error before anything is submitted.
+ *   without retention (`idempotency_unavailable`) before any effect. Among the
+ *   attachment operations only `create_attachment` is a write. A read takes
+ *   none: a key is a usage error before anything is submitted. The retry keys
+ *   of a manifest (`check_attachment_batch`) stay in its entries.
  * - A socket reply is printed only when it is exactly the DTO the operation
  *   releases for this request: the definition's own projection and release
  *   allowlist over the input's resources must reproduce it unchanged. Any
  *   other 200 is `admin_invalid_response` for a read and an unknown outcome
- *   for a write, never retried.
+ *   for a write, never retried. The reply is bounded by the operation's own
+ *   result ceiling (`knowledgeOperationResponseBytes` in `session-describe`).
  * - `knowledge project` and `knowledge projects` are removed: `projects status`
- *   and `projects list` replace them. The attachment operations and
- *   `archive_project`, `restore_project` and `link_runtime` stay on the legacy
- *   command until their own steps.
+ *   and `projects list` replace them. `archive_project`, `restore_project` and
+ *   `link_runtime` stay on the legacy command until D3-3.
  */
 
 /** The flags of a Knowledge operation command; each takes exactly the next argument, verbatim. */
@@ -41,21 +52,56 @@ const FLAGS: readonly string[] = Object.freeze(["--json", "--input-file", "--ide
 export const KNOWLEDGE_WRITE_INPUT_BYTES = 256 * 1024;
 /** The private socket's ordinary request ceiling, which every Knowledge read has, enforced on every path. */
 export const KNOWLEDGE_READ_INPUT_BYTES = 16 * 1024;
+/**
+ * The field ceiling the transports parse a manifest with: five fields for
+ * each of at most 10,000 entries, plus 16 for the envelope and evidence.
+ */
+export const KNOWLEDGE_ATTACHMENT_BATCH_FIELDS = KNOWLEDGE_ATTACHMENT_MANIFEST_FILES * 5 + 16;
+/** The transports' default JSON ceiling, which every other attachment input is parsed with. */
+const ORDINARY_JSON = Object.freeze({ maxDepth: KNOWLEDGE_ATTACHMENT_MAX_DEPTH, maxFields: 128 });
 /** The removed project reads and their replacements. */
 const REMOVED: Readonly<Record<string, string>> = Object.freeze({
   project: "knowledge project was removed. Use: projects status PROJECT_ID [--compact]",
   projects: "knowledge projects was removed. Use: projects list [--limit N] [--cursor CURSOR]",
 });
 
-export type KnowledgeOperationName = KnowledgeContentName | "create_thread";
+export type KnowledgeOperationName = KnowledgeContentName | "create_thread" | KnowledgeAttachmentName;
 export type KnowledgeOperationId = `knowledge.${KnowledgeOperationName}`;
 
-const USAGE = `Usage: knowledge <${["create_thread", ...knowledgeContentNames].join("|")}> [--json JSON | --input-file PATH|-]`
+const USAGE = `Usage: knowledge <${["create_thread", ...knowledgeContentNames, ...knowledgeAttachmentNames].join("|")}> [--json JSON | --input-file PATH|-]`
   + " [--idempotency-key KEY (writes only)] [--data-dir PATH] [--state-dir PATH]";
 
 const isContentName = (name: unknown): name is KnowledgeContentName =>
   typeof name === "string" && (knowledgeContentNames as readonly string[]).includes(name);
-const isOperationName = (name: unknown): name is KnowledgeOperationName => name === "create_thread" || isContentName(name);
+const isOperationName = (name: unknown): name is KnowledgeOperationName =>
+  name === "create_thread" || isContentName(name) || isKnowledgeAttachmentName(name);
+/** Whether the named operation is a retained write: the thread write, the eleven content writes and the upload. */
+const isWrite = (name: KnowledgeOperationName): boolean =>
+  name === "create_thread" || (isKnowledgeAttachmentName(name) ? isKnowledgeAttachmentWrite(name) : isKnowledgeContentWrite(name));
+
+/**
+ * The private socket's request ceiling of `knowledge.<name>`, in UTF-8 bytes,
+ * enforced on every path: the upload's and the manifest's own allowances
+ * from the shared attachment contract; 256 KiB for every other write; the
+ * ordinary 16 KiB for every other read, the attachment list, policy and
+ * download included.
+ */
+export function knowledgeOperationInputBytes(name: KnowledgeOperationName): number {
+  if (name === "create_attachment" || name === "check_attachment_batch") return knowledgeAttachmentRequestBytes(name);
+  return isWrite(name) ? KNOWLEDGE_WRITE_INPUT_BYTES : KNOWLEDGE_READ_INPUT_BYTES;
+}
+
+/**
+ * The strict JSON ceiling the input of `knowledge.<name>` is parsed with: a
+ * content input keeps the content parser's own; an attachment input has the
+ * ceiling the transports parse it with, the manifest's 50,016 fields or the
+ * default 128, within eight levels.
+ */
+export function knowledgeOperationJsonCeiling(name: KnowledgeOperationName): { readonly maxDepth: number; readonly maxFields: number } {
+  if (name === "check_attachment_batch") return { maxDepth: KNOWLEDGE_ATTACHMENT_MAX_DEPTH, maxFields: KNOWLEDGE_ATTACHMENT_BATCH_FIELDS };
+  if (isKnowledgeAttachmentName(name)) return ORDINARY_JSON;
+  return { maxDepth: KNOWLEDGE_CONTENT_MAX_DEPTH, maxFields: KNOWLEDGE_CONTENT_MAX_NODES };
+}
 
 /** The operation name of `args` (after `knowledge`): the first argument that is neither a known flag nor its value. */
 function commandName(args: readonly string[]): string | undefined {
@@ -79,7 +125,7 @@ export function isKnowledgeOperationsCommand(args: readonly string[]): boolean {
 /** Whether `args` (after `knowledge`) name a retained write, so its output reports a failed write as committed. */
 export function isKnowledgeOperationsMutation(args: readonly string[]): boolean {
   const name = commandName(args);
-  return name === "create_thread" || (isContentName(name) && isKnowledgeContentWrite(name));
+  return isOperationName(name) && isWrite(name);
 }
 
 /**
@@ -125,7 +171,7 @@ export function parseKnowledgeOperationCommand(args: readonly string[]): Knowled
   }
   if (!isOperationName(name)) throw usage();
   if (values.has("--json") && values.has("--input-file")) throw usage();
-  const write = name === "create_thread" || isKnowledgeContentWrite(name);
+  const write = isWrite(name);
   if (!write && values.has("--idempotency-key")) throw usage();
   return {
     name, operation: `knowledge.${name}`, write,
@@ -140,16 +186,18 @@ const refusal = knowledgeInputRefusal;
 
 /**
  * The input object of `command`, before the lock: `{}` without a source. The
- * text is bounded by the operation's ceiling as it is read, then parsed as
- * strict JSON (no duplicate field; nesting and fields within the widest
- * ceiling the transports parse with, the content parser's own), must be an
- * object, and its serialization must fit the same ceiling. Never echoes a
- * byte of the input or the file name.
+ * text is bounded by the operation's ceiling as it is read
+ * (`knowledgeOperationInputBytes`), then parsed as strict JSON (no duplicate
+ * field; nesting and fields within `knowledgeOperationJsonCeiling`), must be
+ * an object, and its serialization must fit the same ceiling. Without a
+ * `name` the content ceilings of a write or a read apply. Never echoes a byte
+ * of the input or the file name.
  */
-export async function readKnowledgeOperationInput(command: Pick<KnowledgeOperationCommand, "write" | "source">,
+export async function readKnowledgeOperationInput(command: Pick<KnowledgeOperationCommand, "write" | "source"> & { name?: KnowledgeOperationName },
   stdin?: AsyncIterable<unknown> & { destroy?(): void }): Promise<Record<string, unknown>> {
-  const { write, source } = command;
-  const limit = write ? KNOWLEDGE_WRITE_INPUT_BYTES : KNOWLEDGE_READ_INPUT_BYTES;
+  const { write, source, name } = command;
+  const limit = name !== undefined ? knowledgeOperationInputBytes(name) : write ? KNOWLEDGE_WRITE_INPUT_BYTES : KNOWLEDGE_READ_INPUT_BYTES;
+  const ceiling = name !== undefined ? knowledgeOperationJsonCeiling(name) : { maxDepth: KNOWLEDGE_CONTENT_MAX_DEPTH, maxFields: KNOWLEDGE_CONTENT_MAX_NODES };
   const tooLarge = () => refusal(write, "payload_too_large", "request_too_large");
   let text: string;
   if (source === null) text = "{}";
@@ -164,7 +212,7 @@ export async function readKnowledgeOperationInput(command: Pick<KnowledgeOperati
     }, stdin);
   }
   let value: unknown;
-  try { value = parseStrictProviderJson(text, { maxDepth: KNOWLEDGE_CONTENT_MAX_DEPTH, maxFields: KNOWLEDGE_CONTENT_MAX_NODES }); }
+  try { value = parseStrictProviderJson(text, ceiling); }
   catch { throw refusal(write, "invalid_request", "invalid_json"); }
   if (value === null || typeof value !== "object" || Array.isArray(value)) throw refusal(write, "invalid_request", "invalid_input");
   if (Buffer.byteLength(JSON.stringify(value), "utf8") > limit) throw tooLarge();
@@ -182,7 +230,7 @@ export async function runKnowledgeOperationCommand(args: readonly string[], outp
   stdin?: AsyncIterable<unknown> & { destroy?(): void }, socketTimeoutMs = 15_000): Promise<void> {
   const command = parseKnowledgeOperationCommand(args);
   const paths = resolveAppPaths(command.dataDir, command.stateDir);
-  const input = await readKnowledgeOperationInput(command, stdin);
+  const input = await readKnowledgeOperationInput({ name: command.name, write: command.write, source: command.source }, stdin);
   await runKnowledgeOperation({ name: command.name, write: command.write, input,
     ...(command.idempotencyKey !== undefined ? { idempotencyKey: command.idempotencyKey } : {}) }, paths, output, socketTimeoutMs);
 }

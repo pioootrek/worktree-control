@@ -28,6 +28,34 @@ describe("knowledge CLI global paths", () => {
   });
 });
 
+describe("knowledge legacy route after D3-2c", () => {
+  const roots: string[] = [];
+  afterEach(() => { roots.splice(0).forEach(root => rmSync(root, { recursive: true, force: true })); });
+  const paths = () => {
+    const root = mkdtempSync(join(tmpdir(), "knowledge-legacy-cli-")); roots.push(root);
+    return { root, paths: resolveAppPaths(join(root, "data"), join(root, "state")) };
+  };
+
+  it("refuses the five attachment operations before any credential, file or request", async () => {
+    const { paths: p } = paths(), request = vi.spyOn(globalThis, "fetch");
+    for (const name of ["attachments", "attachment_policy", "check_attachment_batch", "attachment", "create_attachment"]) {
+      await expect(runKnowledgeCommand([name, "--input-file", "/nonexistent/input.json"], p, { environment: {} }), name)
+        .rejects.toThrow(`knowledge ${name} runs on the operations surface, through the private socket or the controller lock.`);
+    }
+    expect(request).not.toHaveBeenCalled();
+    request.mockRestore();
+  });
+
+  it("bounds an input file at the route's one 64 KiB envelope, the attachment allowance removed", async () => {
+    const { root, paths: p } = paths(), file = join(root, "input.json"), request = vi.spyOn(globalThis, "fetch");
+    writeFileSync(file, `{"projectId":"p","pad":"${"x".repeat(64 * 1024)}"}`);
+    await expect(runKnowledgeCommand(["archive_project", "--input-file", file], p, { environment: {} }))
+      .rejects.toThrow("limit_exceeded: Knowledge input exceeds the maximum operation size.");
+    expect(request).not.toHaveBeenCalled();
+    request.mockRestore();
+  });
+});
+
 describe("knowledge plan-import CLI", () => {
   const report = { formatVersion: 1, planId: "plan", planHash: "hash" } as HubImportPlan;
 

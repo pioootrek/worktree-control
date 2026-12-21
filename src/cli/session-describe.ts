@@ -14,8 +14,8 @@ import { AuthenticationRequestBudget } from "../server/bootstrap/authentication-
 import { AuthenticationService, ProviderAdminError } from "../server/modules/authentication";
 import { SystemGitWorktreeReader } from "../server/git-worktrees";
 import {
-  isAccountProviderInput, isAccountTokenLabel, isReleasedAccountProviderResult, isReleasedAccountResult, isReleasedKnowledgeContentResult,
-  isReleasedRoleResult, isReleasedTokenResult, OperationError, publicError, releaseError, sessionDescribe,
+  isAccountProviderInput, isAccountTokenLabel, isReleasedAccountProviderResult, isReleasedAccountResult, isReleasedKnowledgeAttachmentResult,
+  isReleasedKnowledgeContentResult, isReleasedRoleResult, isReleasedTokenResult, OperationError, publicError, releaseError, sessionDescribe,
   type AccountOperationId, type AccountProviderOperationId, type AuthenticationContext, type ReadReleaseResult,
 } from "../server/modules/operations";
 import { accountId as releasedAccountIdOf, authenticationModes, effectStates, errorCategories, errorCategoryStatus, installationPermissions, isRoleRevision,
@@ -24,6 +24,8 @@ import { AUTH_CLI_ACTOR } from "./auth-management";
 import { AccountProviderInputError, isAccountProviderVerb, parseAccountProviderArguments, readAccountProviderInput, type AccountProviderSource } from "./account-provider-input";
 import { OperatorSessionFileError, readOperatorSession, type OperatorSessionFile } from "./coordination-file";
 import type { KnowledgeContentName } from "../shared/contracts/knowledge-content";
+import { isKnowledgeAttachmentName, knowledgeAttachmentResponseBytes, type KnowledgeAttachmentName } from "../shared/contracts/knowledge-attachment-operations";
+import { loadAttachmentLimits } from "../server/modules/knowledge";
 
 /** Only the already released operator DTO is accepted. Unknown fields are errors, never echoed. */
 const description = z.object({
@@ -217,9 +219,34 @@ interface LockFirstRead {
    * offline path never reads the file.
    */
   bound?: true;
+  /** Online only: the operation's own result ceiling on the socket, in bytes; absent, the default {@link OPERATIONS_RESPONSE_BYTES}. */
+  maxResponseBytes?: number;
+  /** Offline only: compose the installation's Knowledge attachment storage ({@link offlineAttachments}). */
+  attachments?: true;
   /** Release through the offline runner; `commit` emits inside admission. */
   release(runtime: OfflineRuntime, context: AuthenticationContext, options: { eligible(): boolean; connected(): boolean; deadline: number; commit(value: unknown): void }): Promise<ReadReleaseResult>;
 }
+
+/** The private socket's default result ceiling, which every operation has unless it declares its own. */
+export const OPERATIONS_RESPONSE_BYTES = 256 * 1024;
+
+/**
+ * The installation's Knowledge attachment storage, as the controller composes
+ * it: its object directory and the installed policy, read under the held
+ * lock. Only an attachment command composes it, so every other offline
+ * command keeps reading neither; a policy file that cannot be read refuses
+ * the command (`offline_unavailable`) before the runtime is built.
+ */
+function offlineAttachments(paths: AppPaths) {
+  return { objectDirectory: paths.knowledgeAttachmentDirectory, limits: loadAttachmentLimits(paths.dataDirectory) };
+}
+
+/**
+ * The socket path of an operation. `AdminSocketReply["path"]` does not list
+ * the five attachment operations yet (`admin-socket.ts` is outside this
+ * change); the operation ID is still one the registry defines.
+ */
+const operationPath = (operation: string): AdminSocketReply["path"] => `/api/operations/${operation}` as AdminSocketReply["path"];
 
 /** Lock alone selects the path. A failed owner request can never become an offline invocation. */
 export async function runSessionDescribe(args: string[], paths: AppPaths, write: (line: string) => void = console.log): Promise<void> {
@@ -267,8 +294,9 @@ export async function runProjectsCommand(args: string[], paths: AppPaths, write:
 
 /**
  * One read, lock-first: the private socket while a controller owns the lock
- * (response bounded at 256 KiB, 15 s), otherwise the offline store under the
- * held lock. A failed owner request never becomes an offline invocation.
+ * (response bounded by the read's own ceiling, 256 KiB by default, 15 s),
+ * otherwise the offline store under the held lock. A failed owner request
+ * never becomes an offline invocation.
  */
 async function runLockFirstRead(read: LockFirstRead, paths: AppPaths, write: (line: string) => void): Promise<void> {
   let outputFailed = false;
@@ -284,7 +312,7 @@ async function runLockFirstRead(read: LockFirstRead, paths: AppPaths, write: (li
     const decode = replyDecoder(read.success);
     let result: unknown;
     try {
-      result = await requestAdminSocket(paths.adminSocketPath, read.input, 15_000, 256 * 1024, presented === null
+      result = await requestAdminSocket(paths.adminSocketPath, read.input, 15_000, read.maxResponseBytes ?? OPERATIONS_RESPONSE_BYTES, presented === null
         ? { path: read.path, decode }
         : { path: read.path, coordination: { secret: presented.secret, operator: presented },
           decode(status, value, headers) {
@@ -313,11 +341,13 @@ async function runLockFirstRead(read: LockFirstRead, paths: AppPaths, write: (li
     }
     store = SqliteStateStore.open(paths.databasePath, lock);
     const activeMode = await store.admission.run(() => store!.getAuthenticationPolicy().mode);
+    const attachments = read.attachments ? offlineAttachments(paths) : undefined;
     git = new SystemGitWorktreeReader();
     const runtime = buildOfflineOperationsRuntime({ store, controllerLock: lock, activeMode, now: Date.now,
       logs: { controller() {} }, requestBudget: new AuthenticationRequestBudget(16, 4),
       projectReads: { placement: { statusSummary: () => ({ phase: "stopped", worktreePath: null, startedAt: null }) }, git },
-      eligibility: { controllerEligible: () => true, providerSessionEligible: () => false } });
+      eligibility: { controllerEligible: () => true, providerSessionEligible: () => false },
+      ...(attachments !== undefined ? { attachments } : {}) });
     const minted = await runtime.mintOffline({});
     if (!minted.ok) throw new SessionDescribeError(minted.error);
     if (!runtime.supported) throw localFailure("unknown_mode");
@@ -498,9 +528,24 @@ export function knowledgeInputRefusal(write: boolean, category: "invalid_request
   return new SessionDescribeError(publicError(new OperationError(category, reason, { effect: write ? "not_started" : null })));
 }
 
+/** Every operation of `knowledge <name>`: the content family, the thread write and the attachment family. */
+export type KnowledgeOperationCommandName = KnowledgeContentName | "create_thread" | KnowledgeAttachmentName;
+
+/**
+ * The private socket's result ceiling of `knowledge.<name>`, in bytes: an
+ * attachment operation's own from the shared contract (2 MiB for the list,
+ * 8 MiB for the manifest report, 14,100,000 for the download, 256 KiB for
+ * the policy and the upload), the default 256 KiB for every other.
+ */
+export function knowledgeOperationResponseBytes(name: KnowledgeOperationCommandName): number {
+  return isKnowledgeAttachmentName(name) ? knowledgeAttachmentResponseBytes(name) : OPERATIONS_RESPONSE_BYTES;
+}
+
 /**
  * Whether a socket reply is exactly what `knowledge.<name>` releases for this
- * input. A content operation is checked by `isReleasedKnowledgeContentResult`:
+ * input. An attachment operation is checked by
+ * `isReleasedKnowledgeAttachmentResult` and a content operation by
+ * `isReleasedKnowledgeContentResult`, the same way:
  * the operation's own parse, its resource slots resolved in the input's
  * project, its projection and its release allowlist must reproduce the reply
  * unchanged, as the runner releases a fresh answer and a replay; a reply
@@ -508,16 +553,17 @@ export function knowledgeInputRefusal(write: boolean, category: "invalid_request
  * definition or port is constructed here. `create_thread` keeps the strict
  * DTO of `knowledge threads create`, in the requested project.
  */
-export function answersKnowledgeRequest(name: KnowledgeContentName | "create_thread", input: Record<string, unknown>, value: unknown): boolean {
+export function answersKnowledgeRequest(name: KnowledgeOperationCommandName, input: Record<string, unknown>, value: unknown): boolean {
   if (name === "create_thread") {
     return isReleasedThreadResult(value) && (value as { thread: { projectId: unknown } }).thread.projectId === input.projectId;
   }
+  if (isKnowledgeAttachmentName(name)) return isReleasedKnowledgeAttachmentResult(name, input, value);
   return isReleasedKnowledgeContentResult(name, input, value);
 }
 
 /** One parsed `knowledge <name>` request, its input already read and bounded. */
 export interface KnowledgeOperationRequest {
-  name: KnowledgeContentName | "create_thread";
+  name: KnowledgeOperationCommandName;
   write: boolean;
   input: Record<string, unknown>;
   idempotencyKey?: string;
@@ -529,18 +575,24 @@ export interface KnowledgeOperationRequest {
  * keyed offline refusal, a committed output failure), a read through
  * `runLockFirstRead` (its read decoder and output handling). Their deadlines
  * apply: 15 s on the socket and for the offline phase. Only the exact answer
- * of this request (`answersKnowledgeRequest`) is ever printed.
+ * of this request (`answersKnowledgeRequest`) is ever printed, bounded on the
+ * socket by the operation's own result ceiling
+ * (`knowledgeOperationResponseBytes`). An attachment operation alone composes
+ * the attachment storage offline; the request ceiling was enforced as the
+ * input was read.
  */
 export async function runKnowledgeOperation(request: KnowledgeOperationRequest, paths: AppPaths, output: ThreadsCreateOutput, socketTimeoutMs = 15_000): Promise<void> {
   const { name, input } = request;
   const operation = `knowledge.${name}` as const;
   const success: Validator = value => answersKnowledgeRequest(name, input, value);
+  const maxResponseBytes = knowledgeOperationResponseBytes(name);
+  const attachments = isKnowledgeAttachmentName(name) ? { attachments: true as const } : {};
   if (request.write) {
-    await runLockFirstMutation({ operation, input, key: request.idempotencyKey, success }, paths, output, socketTimeoutMs);
+    await runLockFirstMutation({ operation, input, key: request.idempotencyKey, success, maxResponseBytes, ...attachments }, paths, output, socketTimeoutMs);
     return;
   }
   // A read retains nothing: the command refuses a key as a usage error before anything is submitted.
-  await runLockFirstRead({ path: `/api/operations/${operation}`, input, success, release(runtime, context, options) {
+  await runLockFirstRead({ path: operationPath(operation), input, success, maxResponseBytes, ...attachments, release(runtime, context, options) {
     const registered = runtime.registry.get(operation);
     if (!registered || registered.kind !== "read") return Promise.resolve({ status: "refused" as const, error: publicError(new OperationError("not_found", "operation_not_found")) });
     return runtime.runner.readRelease(registered, context, input, options);
@@ -552,12 +604,16 @@ export type AccountProviderSeams = Pick<AuthenticationAdministrationOptions, "lo
 
 /** One retained mutation of the lock-first CLI. */
 interface LockFirstMutation {
-  operation: "knowledge.create_thread" | `knowledge.${KnowledgeContentName}` | "account.create" | "account.disable" | TokenMutationId | RoleMutationId | AccountProviderOperationId;
+  operation: `knowledge.${KnowledgeOperationCommandName}` | "account.create" | "account.disable" | TokenMutationId | RoleMutationId | AccountProviderOperationId;
   input: Record<string, unknown>;
   /** Sent as the `Idempotency-Key` header, or to the offline runner, which refuses it without retention. */
   key?: string;
   /** The strict decoder of a 200 reply on the private socket. */
   success: Validator;
+  /** Online only: the operation's own result ceiling on the socket, in bytes; absent, the default {@link OPERATIONS_RESPONSE_BYTES}. */
+  maxResponseBytes?: number;
+  /** Offline only: compose the installation's Knowledge attachment storage ({@link offlineAttachments}). */
+  attachments?: true;
   /**
    * Account provider operations only (D3-1d). Offline, the same guarded
    * provider administration as `auth provider` is composed on this store under
@@ -589,8 +645,8 @@ async function runLockFirstMutation(mutation: LockFirstMutation, paths: AppPaths
     if (!(error instanceof ControllerAlreadyRunningError)) throw notSubmitted("unavailable", "offline_lock_unavailable");
     let result: unknown;
     try {
-      result = await requestAdminSocket(paths.adminSocketPath, input, socketTimeoutMs, 256 * 1024,
-        { path: `/api/operations/${operation}`, decode: mutationReplyDecoder(mutation.success), ...(key !== undefined ? { idempotencyKey: key } : {}) });
+      result = await requestAdminSocket(paths.adminSocketPath, input, socketTimeoutMs, mutation.maxResponseBytes ?? OPERATIONS_RESPONSE_BYTES,
+        { path: operationPath(operation), decode: mutationReplyDecoder(mutation.success), ...(key !== undefined ? { idempotencyKey: key } : {}) });
     } catch (cause) {
       if (cause instanceof SessionDescribeError) throw cause;
       const code = (cause as NodeJS.ErrnoException).code;
@@ -614,11 +670,13 @@ async function runLockFirstMutation(mutation: LockFirstMutation, paths: AppPaths
     }
     store = SqliteStateStore.open(paths.databasePath, lock);
     const activeMode = await store.admission.run(() => store!.getAuthenticationPolicy().mode);
+    const attachments = mutation.attachments ? offlineAttachments(paths) : undefined;
     // No retention offline: the composition gets no idempotency store and no fingerprint key.
     const runtime = buildOfflineOperationsRuntime({ store, controllerLock: lock, activeMode, now: Date.now,
       logs: { controller() {} }, requestBudget: new AuthenticationRequestBudget(16, 4),
       projectReads: { placement: { statusSummary: () => ({ phase: "stopped", worktreePath: null, startedAt: null }) }, git: { listTrees: async () => [], worktreeDirty: async () => false } },
-      eligibility: { controllerEligible: () => true, providerSessionEligible: () => false } });
+      eligibility: { controllerEligible: () => true, providerSessionEligible: () => false },
+      ...(attachments !== undefined ? { attachments } : {}) });
     const minted = await runtime.mintOffline({});
     if (!minted.ok) throw new SessionDescribeError(minted.error);
     if (!runtime.supported) throw localFailure("unknown_mode");
