@@ -987,7 +987,8 @@ wire response for a binding refusal.
 | Authenticated request with a valid RPC ID and a binding refused at mint or the initial witness check | HTTP 200 JSON-RPC error `-32000` with the public refusal in `error.data` | A proxy may retry the original message on HTTP 404 or start reauthorization on HTTP 401. |
 | Authenticated POST notification with a supplied handle refused for its session binding at mint or final release | HTTP 409 operations `{error}` envelope with category `conflict` and the session refusal reason | A notification has no response ID. The conflict tells the client that delivery failed without triggering reauthorization or replay. |
 | Other refusals before SDK dispatch, or other notification refusal | HTTP operations `{error}` envelope at its public status, method refusal uses 405 with `invalid_request` / `method_not_allowed` | No JSON-RPC exchange exists, or a notification has no response ID. |
-| Tool lookup or argument refusal | HTTP 200 tool result with `isError: true`; `{error}` in structuredContent and JSON text | A tool call completed with an application refusal, preserving the public error. |
+| Tool lookup or read/query argument refusal | HTTP 200 tool result with `isError: true` and `{error}` in structuredContent and JSON text | A tool call completed with an application refusal, preserving the public error. |
+| Refused `project_wait` after dispatch | HTTP 200 JSON-RPC error `-32000` with the original ID and public error in `error.data` | The runner writes the refusal directly in the admitted phase that decided it. |
 | Project resource refusal | HTTP 200 JSON-RPC error `-32000`, message = reason, data = public operations error | A denied read supplies no resource contents. |
 | Adapter refusal after SDK dispatch, including final release and response size | HTTP 200 JSON-RPC error `-32000`, message = reason, data = public operations error | Replaces a buffered success without sending stale content; the original ID is retained. |
 | SDK protocol or negotiation refusal | SDK finite JSON-RPC error and HTTP status, subject to the same buffer and admitted witness check | The SDK owns protocol validation, not authentication. |
@@ -1957,7 +1958,7 @@ the same canonical value and only then writes. Discovery runs once.
 **MCP.** Descriptors are explicit, sorted by operation ID and checked against
 `registry.idsOn("mcp")`. Their JSON Schemas only advertise input. The decision
 deferred from the D1a plan is made: no machine-readable schema lives on the
-operation, and its `parse` is the only validation. A project tool's release
+operation, and its `parse` is the only validation. A project read or query
 refusal is a tool result with `isError: true` and the public error. A project
 tool's answer is released by that tool alone, never under the
 `session.describe` witness, so a change of unrelated authority cannot replace
@@ -1976,7 +1977,7 @@ dispatching the tool, such as a negotiation, protocol-version or parameter
 refusal or a notification, runs no project work and is written under the
 `session.describe` witness like initialize.
 
-A project tool's refusal uses the `refusal` delivery: the SDK envelope is built
+A project read or query uses `refusal` delivery. The SDK envelope is built
 outside admission and written inside a fresh phase of the same tool that
 reproduces the same error. A successful read is written only after a fresh
 `readRelease` of the same tool matches the buffered value

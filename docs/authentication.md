@@ -399,16 +399,18 @@ curl --fail-with-body "$WTC_MCP/mcp/operations" \
 JSON
 ```
 
-A tool refusal is a tool result with `isError: true` and the public error as
-`structuredContent`, decided by the tool itself as on HTTP. If authority
-changes between the buffered answer and its write, the request answers a
-JSON-RPC error carrying the fresh public error instead. A project tool call
+For `project_list`, `project_status` and `project_worktrees`, an application
+refusal gives a tool result with `isError: true` and the public error in
+`structuredContent`. If authority changes after the SDK prepares the reply,
+the caller receives a JSON-RPC error carrying the fresh public error.
+[`project_wait`](#wait-for-a-project-change-integration-branch) uses
+JSON-RPC errors for application refusals as well. A targeted project call
 reads neither `session describe` nor the full project list. A call the MCP SDK
 refuses, for example without `text/event-stream` in `Accept` or with an
 unsupported `Mcp-Protocol-Version`, gets the SDK's error and runs no project
-read or Git discovery. The local operator uses the CLI. Like `session describe`,
-it goes through the private socket while a controller owns the lock and reads
-offline otherwise. Offline, every registration reports `phase: "stopped"`:
+read or Git discovery. The three CLI commands below use the private socket
+while a controller owns the lock. They also work offline, where every
+registration reports `phase: "stopped"`.
 
 ```bash
 worktree-control projects list --data-dir /tmp/wtc-example/data --state-dir /tmp/wtc-example/state
@@ -558,6 +560,9 @@ contains the first compact page. If `registrationsTruncated` is true,
 continue with `project_status` using the last registration ID as
 `afterRegistrationId`. A timeout with `changed: false` omits `status`.
 Use `retryAfterMs` to pace the next call. A cursor grants no access.
+On MCP, a refused wait after dispatch returns JSON-RPC error `-32000`
+with the request ID and the public error in `error.data`. A timeout with
+no change is a successful result.
 
 On the controller host, the equivalent command is
 `worktree-control projects wait my-project --cursor unobserved --timeout-ms 10000`.
