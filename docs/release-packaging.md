@@ -177,14 +177,22 @@ for archiving, restoring and linking projects until D3-3.
   created by the installation over HTTP must replay over MCP with one
   history entry. Verify the local operator's author and method for CLI
   writes both with and without a running controller.
+- `attachments` covers the five file operations on each of those three
+  surfaces in every mode. Check the downloaded bytes, replay of a keyed
+  upload and accounting for a committed retry in a batch. Offline, the
+  CLI must refuse both a keyed upload and a batch that names a retry key.
+  The report and retained metadata must omit the file contents.
 - `agent` records the role changes in
   `knowledge-agent-human-and-operator-authority`. An agent with
   the project operator role can write a memory. Approval requires a fresh
   human session or full authority. After revocation, the agent must lose
   both read and replay access while the retained result stays unchanged.
+- In `agent.attachments`, check that the operator can upload, a reader
+  can download but cannot upload or check a batch, and revocation also
+  blocks replay of the operator's earlier upload.
 - For `public-0.1.1`, check both entries of `restored`. The installation
-  must read the restored task over HTTP and MCP. A renewed agent without
-  a project role must get `resource_not_found`.
+  must read the restored task and attachment policy over HTTP and MCP.
+  A renewed agent without a project role must get `resource_not_found`.
 
 Check `evidence.provider` against the [enrollment and recovery contract](authorization-contract.md#human-enrollment-and-recovery-d3-1d)
 in both baselines.
