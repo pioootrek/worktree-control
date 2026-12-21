@@ -68,6 +68,20 @@ const KNOWLEDGE_CONTENT_IMPORTERS: Readonly<Record<string, string>> = Object.fre
 });
 
 /**
+ * The bootstrap ports of the six project and registration mutations (D3-3a).
+ * They reach the module through its public index only. No production file
+ * imports them yet and no production file constructs the operations
+ * ({@link PROJECT_MUTATIONS_FACTORY}); D3-3b mounts both. Their tests stay
+ * exempt while no production file reaches them.
+ */
+const PROJECT_MUTATION_PORTS = "src/server/bootstrap/project-mutations.ts";
+/** The module's factory of the six project mutations (D3-3a). */
+const PROJECT_MUTATIONS_FACTORY = "createProjectMutations";
+/** The only production files that may name {@link PROJECT_MUTATIONS_FACTORY}: its one exported declaration and the public index's one re-export. */
+const PROJECT_MUTATIONS_DEFINITION = "src/server/modules/operations/project-mutations.ts";
+const OPERATIONS_INDEX = "src/server/modules/operations/index.ts";
+
+/**
  * Exact production and mounted-provider proof consumers. No legacy handler
  * imports the module. Each entry covers both the module and the contract, so
  * the narrower D3-1a to D3-1e entries are also held to {@link NARROW_IMPORTERS}.
@@ -115,6 +129,8 @@ const APPROVED_IMPORTERS: Readonly<Record<string, string>> = Object.freeze({
   "src/server/transports/operations-http-knowledge-limits.test.ts": "D3-2b HTTP request allowance test builds its runtime's refusals with the module's public OperationError and publicError; not a production importer",
   "src/server/transports/operations-mcp-knowledge-limits.test.ts": "D3-2b MCP request allowance test builds its runtime's refusals with the module's public OperationError and publicError; not a production importer",
   "tests/ui/account-fixture.ts": "D3-2b account UI fixture derives each fixture role's project permissions from the shared contract's roleDefinitions and projectPermissions; test support, not a production importer",
+  [PROJECT_MUTATION_PORTS]: "D3-3a ports of the six project and registration mutations over the store, imported by no production file and never constructing the operations until D3-3b: the module's public index only",
+  "src/shared/contracts/project-mutations.test.ts": "D3-3a checks the shared project mutation inputs against the shared contract's projectId and registrationId brands; not a production importer",
 });
 /**
  * The D3-1a to D3-1e entries of {@link APPROVED_IMPORTERS}, and the cookie
@@ -139,6 +155,10 @@ const APPROVED_IMPORTERS: Readonly<Record<string, string>> = Object.freeze({
  *
  * D3-2b adds test-only importers: the HTTP and MCP request allowance tests
  * reach the public index alone, the account UI fixture the contract alone.
+ *
+ * D3-3a adds the project mutation ports: the public index only, never the
+ * operation definitions, the projection or the runner behind it. Its shared
+ * project mutation contract test reaches the shared contract alone.
  */
 const NARROW_IMPORTERS: Readonly<Record<string, readonly string[]>> = Object.freeze({
   "packages/auth-provider-better-auth-proof/test/account-lifecycle.test.ts": ["src/server/modules/operations/http-boundary-driver.ts", "src/shared/contracts/operations.ts"],
@@ -172,6 +192,8 @@ const NARROW_IMPORTERS: Readonly<Record<string, readonly string[]>> = Object.fre
   "src/server/transports/operations-http-knowledge-limits.test.ts": ["src/server/modules/operations/index.ts"],
   "src/server/transports/operations-mcp-knowledge-limits.test.ts": ["src/server/modules/operations/index.ts"],
   "tests/ui/account-fixture.ts": ["src/shared/contracts/operations.ts"],
+  [PROJECT_MUTATION_PORTS]: ["src/server/modules/operations/index.ts"],
+  "src/shared/contracts/project-mutations.test.ts": ["src/shared/contracts/operations.ts"],
 });
 /** D1c-2 browser coordination helper: it imports nothing, so neither the module, the contract nor any server path. */
 const TAB_COORDINATION = "src/features/coordination/tab-coordination.ts";
@@ -394,6 +416,47 @@ function narrowViolations(root: string, narrow: Readonly<Record<string, readonly
   return found;
 }
 
+/**
+ * Every production mention of {@link PROJECT_MUTATIONS_FACTORY}: an
+ * identifier (call, reference, property access, import or re-export, aliased
+ * or not, type query) or a string or template part containing the name.
+ * Comments are not mentions. Production is the inventory of the guard on the
+ * ports: every non-test file, the module's own included, and every test file
+ * a production file reaches. Allowed are exactly one exported function
+ * declaration in {@link PROJECT_MUTATIONS_DEFINITION} and exactly one plain,
+ * non-type re-export from `./project-mutations` in {@link OPERATIONS_INDEX};
+ * a missing or second one fails, so a rename cannot leave the check empty.
+ */
+function factoryMentions(root: string): string[] {
+  const found: string[] = [];
+  const allowed = new Map([[PROJECT_MUTATIONS_DEFINITION, 0], [OPERATIONS_INDEX, 0]]);
+  for (const file of createGuard(root, false, PROJECT_MUTATION_PORTS).inventory().files) {
+    const name = relative(root, file).split(sep).join("/");
+    const text = readFileSync(file, "utf8");
+    if (!text.includes(PROJECT_MUTATIONS_FACTORY)) continue;
+    const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, scriptKind(file));
+    const declaration = (node: ts.Identifier) => name === PROJECT_MUTATIONS_DEFINITION && ts.isFunctionDeclaration(node.parent) && node.parent.name === node
+      && (node.parent.modifiers ?? []).some(modifier => modifier.kind === ts.SyntaxKind.ExportKeyword);
+    const reexport = (node: ts.Identifier) => {
+      if (name !== OPERATIONS_INDEX || !ts.isExportSpecifier(node.parent) || node.parent.propertyName || node.parent.name !== node || node.parent.isTypeOnly) return false;
+      const statement = node.parent.parent.parent;
+      return !statement.isTypeOnly && !!statement.moduleSpecifier && ts.isStringLiteral(statement.moduleSpecifier) && statement.moduleSpecifier.text === "./project-mutations";
+    };
+    const mention = (node: ts.Node) => found.push(`${name}: names ${PROJECT_MUTATIONS_FACTORY} at line ${source.getLineAndCharacterOfPosition(node.getStart(source)).line + 1}`);
+    const visit = (node: ts.Node) => {
+      if (ts.isIdentifier(node) && node.text === PROJECT_MUTATIONS_FACTORY) {
+        if (declaration(node) || reexport(node)) allowed.set(name, (allowed.get(name) ?? 0) + 1); else mention(node);
+      } else if ((ts.isStringLiteralLike(node) || ts.isTemplateHead(node) || ts.isTemplateMiddle(node) || ts.isTemplateTail(node)) && node.text.includes(PROJECT_MUTATIONS_FACTORY)) {
+        mention(node);
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(source);
+  }
+  for (const [name, count] of allowed) if (count !== 1) found.push(`${name}: ${count} allowed mentions of ${PROJECT_MUTATIONS_FACTORY} instead of exactly one`);
+  return found;
+}
+
 const repository = resolve(".");
 const temporary: string[] = [];
 afterEach(() => { for (const path of temporary.splice(0)) rmSync(path, { recursive: true, force: true }); });
@@ -576,6 +639,109 @@ describe("authorization contract stays unmounted", () => {
     }
     expect(narrowViolations(tree({ ...modules, [KNOWLEDGE_CONTENT_PORTS]: "export {};\n" }), narrow))
       .toEqual([`${KNOWLEDGE_CONTENT_PORTS}: reaches none of src/server/modules/operations/index.ts`]);
+  }, 30_000);
+
+  it("lets no production file import the project mutation ports, which stay on the module's public index", () => {
+    // Positive: the ports exist (the approved and narrow entries check what they import) and no production file imports them.
+    expect(existsSync(join(repository, PROJECT_MUTATION_PORTS))).toBe(true);
+    expect(createGuard(repository, false, PROJECT_MUTATION_PORTS).violations(ALLOWLIST)).toEqual([]);
+    // Negative controls on temporary trees: every production importer is caught, directly or through a helper.
+    const tree = (files: Readonly<Record<string, string>>) => {
+      const root = mkdtempSync(join(tmpdir(), "project-mutation-ports-")); temporary.push(root);
+      for (const [path, text] of Object.entries(files)) { mkdirSync(dirname(join(root, path)), { recursive: true }); writeFileSync(join(root, path), text); }
+      return root;
+    };
+    const ports = { [PROJECT_MUTATION_PORTS]: 'import type { ProjectMutationPorts } from "../modules/operations";\n' };
+    expect(createGuard(tree(ports), false, PROJECT_MUTATION_PORTS).violations(ALLOWLIST)).toEqual([]);
+    for (const name of [COMPOSITION, "src/server/bootstrap/offline-operations-runtime.ts", "src/cli/index.ts", "src/server/http-server.ts", "src/server/transports/operations-http.ts",
+      "src/server/transports/operations-mcp.ts", "src/cli/session-describe.ts", "src/server/control-service.ts"]) {
+      const root = tree({ ...ports, [name]: 'import { projectMutationPorts } from "@/server/bootstrap/project-mutations";\n' });
+      expect(createGuard(root, false, PROJECT_MUTATION_PORTS).violations(ALLOWLIST), name).toEqual([`${name}: imports @/server/bootstrap/project-mutations`]);
+    }
+    const composed = tree({ ...ports, [COMPOSITION]: 'import "./project-mutations.js";\n' });
+    expect(createGuard(composed, false, PROJECT_MUTATION_PORTS).violations(ALLOWLIST)).toEqual([`${COMPOSITION}: imports ./project-mutations.js`]);
+    const typeOnly = tree({ ...ports, "src/server/bootstrap/helper.ts": 'type P = import("./project-mutations").Ports;\n' });
+    expect(createGuard(typeOnly, false, PROJECT_MUTATION_PORTS).violations(ALLOWLIST)).toEqual(["src/server/bootstrap/helper.ts: imports ./project-mutations"]);
+    // Neighbours with similar names are not the ports.
+    const neighbours = tree({ ...ports, [COMPOSITION]: 'import "@/server/bootstrap/project-mutations-other";\nimport "@/shared/contracts/project-mutations";\n' });
+    expect(createGuard(neighbours, false, PROJECT_MUTATION_PORTS).violations(ALLOWLIST)).toEqual([]);
+    // Its tests stay exempt only while no production file reaches them.
+    const portsTest = "src/server/bootstrap/project-mutations.test.ts";
+    const isolated = tree({ ...ports, [portsTest]: 'import "./project-mutations";\n' });
+    expect(createGuard(isolated, false, PROJECT_MUTATION_PORTS).violations(ALLOWLIST)).toEqual([]);
+    writeFileSync(join(isolated, COMPOSITION), 'import "./project-mutations.test";\n');
+    expect(createGuard(isolated, false, PROJECT_MUTATION_PORTS).violations(ALLOWLIST)).toEqual([`${portsTest}: imports ./project-mutations`]);
+    // An allowlisted loader that names it in text is caught as a computed import.
+    const computed = tree({ ...ports, "src/server/modules/authentication/provider-runtime.ts": 'const name = "project-mutations"; await import(`../../bootstrap/${name}`);\n' });
+    expect(createGuard(computed, false, PROJECT_MUTATION_PORTS).violations(ALLOWLIST))
+      .toEqual(["src/server/modules/authentication/provider-runtime.ts: target name in allowlisted text scan"]);
+    // The narrow check: the public index passes; the definitions, the projection, the runner or the contract do not.
+    const narrow = { [PROJECT_MUTATION_PORTS]: ["src/server/modules/operations/index.ts"] };
+    const modules = {
+      "src/server/modules/operations/index.ts": "export const x = 1;\n", [PROJECT_MUTATIONS_DEFINITION]: "export const m = 1;\n",
+      "src/server/modules/operations/project-mutation-projection.ts": "export const p = 1;\n", "src/server/modules/operations/runner.ts": "export const r = 1;\n",
+      "src/shared/contracts/operations.ts": "export const y = 1;\n", "src/shared/contracts/project-mutations.ts": "export const c = 1;\n",
+    };
+    // The shared project mutation contract is not the operations contract, so the narrow check leaves it to the ports.
+    const allowedImports = 'import type { ProjectMutationPorts } from "../modules/operations";\nimport "@/shared/contracts/project-mutations";\n';
+    expect(narrowViolations(tree({ ...modules, [PROJECT_MUTATION_PORTS]: allowedImports }), narrow)).toEqual([]);
+    for (const specifier of ["../modules/operations/project-mutations", "../modules/operations/project-mutation-projection", "../modules/operations/runner",
+      "@/shared/contracts/operations"]) {
+      const root = tree({ ...modules, [PROJECT_MUTATION_PORTS]: `import "../modules/operations";\nimport "${specifier}";\n` });
+      expect(narrowViolations(root, narrow), specifier).toEqual([`${PROJECT_MUTATION_PORTS}: reaches ${specifier} beyond src/server/modules/operations/index.ts`]);
+    }
+    expect(narrowViolations(tree({ ...modules, [PROJECT_MUTATION_PORTS]: "export {};\n" }), narrow))
+      .toEqual([`${PROJECT_MUTATION_PORTS}: reaches none of src/server/modules/operations/index.ts`]);
+  }, 30_000);
+
+  it("lets no production file construct the project mutations", () => {
+    // Positive: only the definition and the public index name the factory in production.
+    expect(factoryMentions(repository)).toEqual([]);
+    // Negative controls on temporary trees.
+    const tree = (files: Readonly<Record<string, string>>) => {
+      const root = mkdtempSync(join(tmpdir(), "project-mutations-factory-")); temporary.push(root);
+      for (const [path, text] of Object.entries(files)) { mkdirSync(dirname(join(root, path)), { recursive: true }); writeFileSync(join(root, path), text); }
+      return root;
+    };
+    const base = {
+      [PROJECT_MUTATIONS_DEFINITION]: "export function createProjectMutations(ports: unknown) { return ports; }\n",
+      [OPERATIONS_INDEX]: 'export {\n  createProjectMutations,\n  type ProjectMutationPorts,\n} from "./project-mutations";\n',
+      // A comment is not a mention.
+      [PROJECT_MUTATION_PORTS]: '// D3-3b passes these ports to createProjectMutations.\nimport type { ProjectMutationPorts } from "../modules/operations";\n',
+    };
+    expect(factoryMentions(tree(base))).toEqual([]);
+    const cases: ReadonlyArray<readonly [string, string, readonly number[]]> = [
+      [COMPOSITION, 'import { createProjectMutations } from "../modules/operations";\nconst operations = createProjectMutations(ports);\n', [1, 2]],
+      [PROJECT_MUTATION_PORTS, 'import { createProjectMutations as build } from "../modules/operations";\nexport const operations = build;\n', [1]],
+      [PROJECT_MUTATION_PORTS, 'import * as module from "../modules/operations";\nexport const operations = module.createProjectMutations(ports);\n', [2]],
+      [PROJECT_MUTATION_PORTS, 'import * as module from "../modules/operations";\nexport const operations = module["createProjectMutations"](ports);\n', [2]],
+      [PROJECT_MUTATION_PORTS, 'import * as module from "../modules/operations";\nconst key = `createProjectMutations${""}`;\n', [2]],
+      [PROJECT_MUTATION_PORTS, 'import type * as module from "../modules/operations";\ntype Built = ReturnType<typeof module.createProjectMutations>;\n', [2]],
+      ["src/server/bootstrap/helper.ts", 'export { createProjectMutations } from "../modules/operations";\n', [1]],
+      ["src/cli/index.ts", 'const { createProjectMutations } = await import("../server/modules/operations");\n', [1]],
+      // The module's own production files are scanned too.
+      ["src/server/modules/operations/runner.ts", 'import { createProjectMutations } from "./project-mutations";\n', [1]],
+    ];
+    for (const [name, text, lines] of cases) {
+      expect(factoryMentions(tree({ ...base, [name]: text })), `${name}: ${text}`).toEqual(lines.map(line => `${name}: names ${PROJECT_MUTATIONS_FACTORY} at line ${line}`));
+    }
+    // The definition and the index may name it only as the one declaration and the one plain re-export.
+    expect(factoryMentions(tree({ ...base, [PROJECT_MUTATIONS_DEFINITION]: `${base[PROJECT_MUTATIONS_DEFINITION]}export const built = createProjectMutations({});\n` })))
+      .toEqual([`${PROJECT_MUTATIONS_DEFINITION}: names ${PROJECT_MUTATIONS_FACTORY} at line 2`]);
+    expect(factoryMentions(tree({ ...base, [OPERATIONS_INDEX]: 'export { createProjectMutations as build } from "./project-mutations";\nexport { createProjectMutations } from "./other";\n' })))
+      .toEqual([`${OPERATIONS_INDEX}: names ${PROJECT_MUTATIONS_FACTORY} at line 1`, `${OPERATIONS_INDEX}: names ${PROJECT_MUTATIONS_FACTORY} at line 2`,
+        `${OPERATIONS_INDEX}: 0 allowed mentions of ${PROJECT_MUTATIONS_FACTORY} instead of exactly one`]);
+    // A rename or a removed re-export cannot leave the check empty.
+    expect(factoryMentions(tree({ ...base, [PROJECT_MUTATIONS_DEFINITION]: "export function buildProjectMutations() {}\n" })))
+      .toEqual([`${PROJECT_MUTATIONS_DEFINITION}: 0 allowed mentions of ${PROJECT_MUTATIONS_FACTORY} instead of exactly one`]);
+    expect(factoryMentions(tree({ ...base, [OPERATIONS_INDEX]: `${base[OPERATIONS_INDEX]}export { createProjectMutations } from "./project-mutations";\n` })))
+      .toEqual([`${OPERATIONS_INDEX}: 2 allowed mentions of ${PROJECT_MUTATIONS_FACTORY} instead of exactly one`]);
+    // Tests may construct the operations while no production file reaches them.
+    const definitionsTest = "src/server/modules/operations/project-mutations.test.ts";
+    const isolated = tree({ ...base, [definitionsTest]: 'import { createProjectMutations } from "./project-mutations";\ncreateProjectMutations({});\n' });
+    expect(factoryMentions(isolated)).toEqual([]);
+    writeFileSync(join(isolated, COMPOSITION), 'import "../modules/operations/project-mutations.test";\n');
+    expect(factoryMentions(isolated)).toEqual([`${definitionsTest}: names ${PROJECT_MUTATIONS_FACTORY} at line 1`, `${definitionsTest}: names ${PROJECT_MUTATIONS_FACTORY} at line 2`]);
   }, 30_000);
 
   it("text-scans allowlisted production files for computed composition imports", () => {

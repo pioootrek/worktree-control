@@ -52,6 +52,10 @@ export {
   type ProjectCatalogReader, type ProjectReadPorts, type RegistrationPlacementReader, type RepositoryDiscovery, type WorktreeDiscoveryPort, type WorktreeFact,
 } from "./project-reads";
 export {
+  createProjectMutations,
+  type ProjectMutationOperation, type ProjectMutationOperations, type ProjectMutationPorts, type ProjectMutationScope,
+} from "./project-mutations";
+export {
   createKnowledgeWrites, KNOWLEDGE_THREAD_BODY_BYTES, KNOWLEDGE_THREAD_BODY_JSON_BYTES, KNOWLEDGE_THREAD_TITLE_BYTES,
   type KnowledgeThreadWriter, type KnowledgeWritePorts,
 } from "./knowledge-writes";

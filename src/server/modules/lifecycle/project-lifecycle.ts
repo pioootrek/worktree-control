@@ -17,6 +17,12 @@ export interface OperationActor {
   binding?: ReservationBinding;
 }
 
+/** Exclusive hold on one registration for an unmounted move or detach. */
+export interface RegistrationLease {
+  /** Idempotent. Lets queued serialized work, maintenance and scans proceed. */
+  release(): void;
+}
+
 export function leaseTokenHash(token: string): string {
   return createHash("sha256").update(token).digest("hex");
 }
@@ -24,6 +30,12 @@ export function leaseTokenHash(token: string): string {
 /** The facade creates one authority and shares it across application modules. */
 export class ProjectLifecycle {
   private readonly locks = new Map<string, Promise<unknown>>();
+  /**
+   * Marks lock entries that descend from a registration hold. A hold sits at
+   * the root of its project's chain; serialized work queued behind it shares
+   * its state, so maintenance and scans see the hold until it is released.
+   */
+  private readonly registrationHolds = new WeakMap<Promise<unknown>, { released: boolean }>();
   private readonly pendingStarts = new Set<string>();
   private readonly maintenance = new Set<string>();
   private readonly scans = new Set<string>();
@@ -158,8 +170,10 @@ export class ProjectLifecycle {
    */
   async serialized<T>(projectId: string, operation: () => Promise<T>): Promise<T> {
     if (this.closing) throw new Error("Kontroler jest zamykany i nie przyjmuje nowych operacji.");
-    const previous = this.locks.get(projectId) ?? Promise.resolve();
-    const current = previous.catch(() => undefined).then(() => this.admission.run(operation));
+    const previous = this.locks.get(projectId);
+    const current = (previous ?? Promise.resolve()).catch(() => undefined).then(() => this.admission.run(operation));
+    const hold = previous && this.registrationHolds.get(previous);
+    if (hold) this.registrationHolds.set(current, hold);
     this.locks.set(projectId, current);
     try {
       return await this.admission.idle(() => current);
@@ -168,8 +182,39 @@ export class ProjectLifecycle {
     }
   }
 
+  /**
+   * Takes the project lock for a registration move or detach without waiting
+   * and without database admission. Returns null when the controller is
+   * closing, the lock is taken, a start is pending, a maintenance or scan
+   * permit exists, or the runtime is not settled: an active phase, a process
+   * still owned after a failure, or an unreadable status. Serialized work for
+   * the id queues behind the hold and shutdown drain waits for its release;
+   * maintenance and scans are refused meanwhile. The holder must not call
+   * `serialized` for the same id before releasing, and must release on every
+   * exit. Database checks (claims, tests, mappings) remain the caller's.
+   */
+  tryAcquireRegistration(id: string): RegistrationLease | null {
+    if (this.closing || typeof id !== "string" || id.length === 0) return null;
+    if (this.locks.has(id) || this.pendingStarts.has(id)) return null;
+    if (this.hasWorktreePermit(id) || !this.runtimeSettled(id)) return null;
+    let resolveHold!: () => void;
+    const hold = new Promise<void>((resolve) => { resolveHold = resolve; });
+    const state = { released: false };
+    this.registrationHolds.set(hold, state);
+    this.locks.set(id, hold);
+    return Object.freeze({
+      release: () => {
+        if (state.released) return;
+        state.released = true;
+        // Queued successors own the entry now and remove it themselves.
+        if (this.locks.get(id) === hold) this.locks.delete(id);
+        resolveHold();
+      },
+    });
+  }
+
   acquireMaintenance(projectId: string, worktreePath: string): (() => void) | null {
-    if (this.closing) return null;
+    if (this.closing || this.registrationHeld(projectId)) return null;
     const key = this.worktreeKey(projectId, worktreePath);
     if (this.maintenance.has(key) || this.scans.has(key)) return null;
     this.maintenance.add(key);
@@ -177,7 +222,7 @@ export class ProjectLifecycle {
   }
 
   acquireScan(projectId: string, worktreePath: string): (() => void) | null {
-    if (this.closing) return null;
+    if (this.closing || this.registrationHeld(projectId)) return null;
     const key = this.worktreeKey(projectId, worktreePath);
     if (this.maintenance.has(key) || this.scans.has(key)) return null;
     this.scans.add(key);
@@ -207,6 +252,33 @@ export class ProjectLifecycle {
       released = true;
       owners.delete(key);
     };
+  }
+
+  private registrationHeld(projectId: string): boolean {
+    const head = this.locks.get(projectId);
+    const hold = head && this.registrationHolds.get(head);
+    return hold ? !hold.released : false;
+  }
+
+  private hasWorktreePermit(projectId: string): boolean {
+    const prefix = `${projectId}\0`;
+    for (const key of this.maintenance) if (key.startsWith(prefix)) return true;
+    for (const key of this.scans) if (key.startsWith(prefix)) return true;
+    return false;
+  }
+
+  /** Only a stopped or failed runtime without an owned process is settled; any doubt refuses. */
+  private runtimeSettled(projectId: string): boolean {
+    try {
+      if (this.processes.statusSummary) {
+        const summary = this.processes.statusSummary(projectId);
+        return (summary.phase === "stopped" || summary.phase === "failed") && summary.ownsProcess === false;
+      }
+      const snapshot = this.processes.snapshot(projectId);
+      return (snapshot.phase === "stopped" || snapshot.phase === "failed") && snapshot.pid === null;
+    } catch {
+      return false;
+    }
   }
 
   private worktreeKey(projectId: string, worktreePath: string): string {

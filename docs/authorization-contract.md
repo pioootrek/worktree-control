@@ -1,6 +1,6 @@
 ---
 audience: "owner, implementers and reviewers of the authentication and authorization unification"
-last_reviewed: "2026-12-20"
+last_reviewed: "2026-12-21"
 source_of_truth: "shared operations and authorization for the unreleased breaking auth unification, Knowledge task 040062b4"
 status: "active"
 ---
@@ -1599,9 +1599,12 @@ success and every refusal of a mutation only through this entry point.
 **Scope.** It accepts a mutation with an `admitted` effect and no `acquire`,
 with or without `transitions` and `secret`. It also accepts the declared
 [`provider` effect](#human-enrollment-and-recovery-d3-1d) without `acquire`.
-An operation with `acquire` or an
-`idle` effect is `internal`/`invalid_operation` before any reservation, parse
-or handler call (see [Obligations of later slices](#obligations-of-later-slices)).
+The [project mutations](#project-and-registration-writes-d3-3a) introduce
+one exception for preparation. Only `project.create`, `registration.attach`,
+`registration.move` and `registration.detach` may use `acquire`, and only
+with an admitted effect and a declared commit point. Any other use of
+`acquire` and every `idle` effect give `internal`/`invalid_operation` before
+any reservation, parse or handler call.
 A read or query passed to `mutationRelease` is `internal`/`invalid_operation`,
 as is a mutation passed to `readRelease` or `queryRelease`. The listener
 exclusion is checked before the input is parsed, as in `run()`.
@@ -2013,6 +2016,99 @@ projects. The client obtains the catalogue from `project.list`, follows
 its cursors and checks the order and uniqueness of projects and registrations.
 If a page exceeds the HTTP response limit, the client can request a smaller
 page at the same cursor. A targeted read must return the requested project ID.
+
+### Project and registration writes (D3-3a)
+
+The six definitions in this step are exercised through the runner before
+registration on the public listeners. D3-3b switches the clients and removes
+the corresponding legacy handlers. The worker listener is excluded. Each
+operation accepts a key in transport metadata and retains only its result,
+the runner's resource evidence and the usual key metadata. The
+[input contract](../src/shared/contracts/project-mutations.ts) rejects a key
+inside the input and any unrecognized field.
+
+| Operation | Input | Authority and result |
+| --- | --- | --- |
+| `project.create` | `name`, optional `registration` | Installation permission `projects:create`. Return `project` and either its first `registration` or `null`. |
+| `project.archive`, `project.restore` | `projectId`, `expectedRevision` | `project:manage` on that project. Return the updated `project`. |
+| `registration.attach` | `projectId`, `name` and repository settings | `project:manage` on the existing project. Return the new `registration`. |
+| `registration.move` | `registrationId`, `expectedMappingVersion`, `destinationProjectId` | `project:manage` on both the registration's source project and the destination. Return the `registration` under its new parent. |
+| `registration.detach` | `registrationId`, `expectedMappingVersion` | `project:manage` on the registration. Return `registrationId`, the prior `projectId` (possibly null) and `detached: true`. |
+
+A project summary contains `projectId`, `name`, `status` and `revision`.
+A registration summary contains `registrationId`, `projectId`, `name`,
+`port` and `mappingVersion`. Neither includes repository paths, worktree
+paths, commands, environment settings or other registrations. The project
+revision tracks edits to the project. The mapping version identifies the
+registration's current association with a project. Neither value can stand
+in for the other.
+
+**Preparation and delivery.** A fresh attempt starts preparation only
+after the runner has authorized it and, for a keyed request, reserved its
+key. A replay skips preparation. While the handler waits for Git or a port,
+it holds no database admission. The runner rechecks the release policy,
+authority and mappings in the admitted phase before the effect. The same
+checks precede the delivery of a preparation failure. A superseding refusal
+wins and the handler cannot write. The runner releases a valid lease once
+on every exit, including a failed admission. If cancellation ends the wait
+early, a lease arriving later is released on arrival. A successful attempt
+keeps the lease through finalization and transition confirmation.
+
+**Creation.** The first registration shares the project's name. A trimmed
+name can use up to 120 UTF-16 code units for a project alone and 80 for
+a registration. Repository settings include an absolute `repositoryPath`,
+an optional `port` from 1024 through 65535, a `launchPreset` defaulting
+to `auto` and optional `godotWeb` settings for an explicit `godot-web`
+preset. The operation discovers the canonical repository and selects its
+worktree. With no port specified it tries 3000 through 3999 in order.
+Managed servers require a free loopback port, including for an explicit
+choice. The `none` preset can refer to an external server already listening.
+Every preset requires a unique configured port. The probe reserves no port
+for a later start. The writer checks path and port again before commitment
+and inside the transaction. Creating both rows is atomic.
+
+**Changes of parent.** Full authority is required for a registration without
+a parent. The source project can be archived. A destination must be active
+and different from the source. A move changes only the
+`source` mapping and confirms its destination and fresh version. A detach
+confirms removal of the `registration` mapping. The runner checks historical
+and resulting authority on release and replay. Moving back assigns a new
+version, so an earlier move receipt stays ineligible for replay.
+
+**Detach receipts.** As specified under [Expected transitions](#expected-transitions),
+the confirmed result of removal is `null`. While a registration with that
+ID exists, a replay of the original detach returns `resource_changed` after
+the historical permission check. If a later registration with the same ID
+is itself detached, the ID is absent again. A caller still authorized for
+the original project can replay the original receipt with its original key
+and expected mapping version. The receipt describes only that first removal.
+It carries no information about the later parent. A replay performs no
+write and sends no new notification. Creation and attachment generate IDs
+on the server.
+
+**Registration data.** Moving a registration keeps its historical Vault
+data with it, as agreed in `ce8aa214`. Its test history and storage samples
+also follow the registration. An existing Vault prevents detachment.
+Detachment preserves the project, its grants, Knowledge content and Knowledge
+history. The existing registration removal cascades still apply to the
+registration's own records, including its test runs.
+
+**Lifecycle.** Moving and detaching take the existing lifecycle lock without
+waiting. A live or still owned process, pending start, scan or maintenance
+operation prevents the change. The caller must stop the server separately.
+This keeps a failed change of parent from interrupting a running server.
+The writer checks for active claims and pending tests inside admission and
+again in the transaction. An active legacy runtime grant or worker binding
+must be retired before moving its registration. An old runtime link cannot
+assign the new parent. The audit records the change and the upgrade journal
+keeps its original entries.
+
+**Retained size.** A move can return an older registration name longer than
+the current input limit. It must fit in 131072 UTF-16 code units and its
+JSON string must fit in 224 KiB. That leaves 32 KiB of the 256 KiB budget
+for the remaining summary, the two bounded resource slots and transition
+evidence. The size check precedes the commit point. New names fit even if
+every code unit needs a six-byte JSON escape.
 
 ### Knowledge thread write (D2b-2)
 
@@ -3520,13 +3616,10 @@ the CLI owns lock-first socket/offline selection and offline drain before releas
   it when its deadline passes or its caller is gone. The runner does not bound
   a pending `stage` by the deadline, so every later transport that passes
   `stage` keeps this obligation.
-- **Mutation release with `acquire` or an idle effect.** `mutationRelease`
-  refuses both as `internal`/`invalid_operation` before any reservation. A
-  rejected `acquire`, an invalid lease, the abort check after the wait, a
-  failed re-admission and an idle `commit()` happen outside an admitted phase,
-  and D2b-1 defines no delivery for them. The first consumer that needs either
-  must define that delivery, apply the pre-effect policy at the admitted
-  `commit()` recheck of an idle declared effect, and extend the tests.
+- **Further uses of `acquire` and idle effects.** D3-3a defines delivery
+  for the four project mutations that prepare an admitted effect. A new
+  consumer must define and test its delivery. An idle declared effect must
+  also apply the pre-effect policy at the admitted `commit()` recheck.
 - **Background authorization specifications.** Queued or scheduled work keeps
   an immutable authorization specification and an owner reference, never a
   closure over a request.

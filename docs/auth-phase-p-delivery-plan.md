@@ -1,6 +1,6 @@
 ---
 audience: "owner, implementers and reviewers of auth unification"
-last_reviewed: "2026-12-20"
+last_reviewed: "2026-12-21"
 source_of_truth: "P(b) D3 delivery plan implementing the owner-accepted order of revision 5"
 status: "reference"
 ---
@@ -207,6 +207,50 @@ belongs to a different author still fails the identity check on resume
 or replay. Rebuild integration fixtures and check the released baseline
 through the explicit upgrade. The released steps through 49 stay frozen.
 
+## D3-3 delivery boundaries
+
+Start at `9726ac44` with 52 operations mounted. A project owns Knowledge
+and grants. A registration identifies a repository on one machine. Several
+registrations can belong to the same project. Keep the two IDs distinct
+even when upgrading a database where the strings happen to match.
+
+1. **D3-3a, prepare and commit the six mutations.** Exercise the definitions
+   over SQLite before mounting them. Authorize a fresh attempt before Git
+   discovery or port selection. Release database admission during this work.
+   On return, recheck the caller, mappings, deadline and connection before
+   accepting either a result or a refusal. Repeat the path and configured
+   port checks before the declared commit point. Create a project and its
+   optional registration in one transaction. Keep project status revisions
+   separate from registration mapping versions.
+2. **D3-3b, switch callers and retire the old paths.** Mount all six on
+   HTTP, operations MCP and the operator CLI. Both dashboards must be able
+   to reach registrations beyond the first 16 through authorized reads.
+   Show a parentless registration only to full authority. Use the observed
+   mapping version for detach and move. On a conflict, refresh the mapping
+   before the user decides whether to try again.
+3. **D3-3c, wait for a project change.** Bind `project.wait` as a bounded
+   one-event stream on the same three surfaces. Recheck access after the wait
+   and at delivery, including a timeout and the final MCP write. Keep the
+   default wait at 10 seconds and the maximum at 20 seconds. Bound the number
+   of waiters and dispose them on cancellation. Leave the run target with
+   D3-7 and the general event subscription with D3-8.
+
+| Caller or effect | Replacement and verification |
+| --- | --- |
+| `POST /api/projects`, socket and CLI project add, installation dashboard | `project.create` with a registration. Choose an omitted port in the operation. Return a summary without executable, arguments or environment. |
+| `create-knowledge-project` through identity administration | `project.create` without a registration. Both forms require installation permission `projects:create`. |
+| `archive_project` and `restore_project` through legacy Knowledge dispatch | `project.archive` and `project.restore` require `project:manage` and the observed revision. Record the authenticated author in history. |
+| `link_runtime` and the last legacy Knowledge routes and tools | Remove them. Use `registration.attach` for a new registration and `registration.move` for an existing one. Check management rights on both the original and the destination projects, including at release and replay. |
+| Project DELETE, socket and CLI project remove, dashboard removal | `registration.detach` removes only the machine registration. Verify the project, history, grants and content remain. Confirm the removal through the resolver. |
+| `wait_for_status_change` with a project target | `project.wait` uses a project cursor. Retire only the project target from the legacy wait while run waits still depend on it. |
+
+Two runner dependencies move forward. The Git and port checks require
+asynchronous preparation before an admitted mutation can write. The
+existing delivery path refuses mutations with `acquire`. Prove fresh
+authorization after preparation and cleanup of the lease and reservation
+on every exit before enabling these callers. The project wait also needs
+delivery after an idle period before the general stream work in D3-8.
+
 ## Explicit deferrals and exclusions
 
 | Old path / unfinished obligation | Why it remains | Deleting or resolving step |
@@ -322,7 +366,7 @@ past this checkpoint is implied by approving P.
 | Live-credential in-place upgrade not rehearsed | isolated synthetic live-credential rehearsal after D3-1, full released-baseline matrix at F; any real-backup inspection requires its own owner-named source and current AGENTS exception |
 | HTTP read/query refusal outside admission (D2b-1) | D3-1e part 1, the runner delivers operation refusals inside admission. The adapter handles refused admission and release-policy failures. |
 | Already-aborted signal at re-admission (D2b-1) | D3-1a before its first mutation, with exact cancellation and no-effect assertions |
-| Acquire/idle effect delivery (D2b-1) | D3-4 acquire, D3-8 idle streams; no claimed support before consumer tests |
+| Acquire/idle effect delivery (D2b-1) | D3-3 first needs preparation before admitted project writes and bounded one-event delivery. D3-4 covers claim acquisition. D3-8 covers general streams. Verify each with its consumers. |
 | Shutdown between content transaction and completion (D2b-2) | D3-1b checks `fenceRecovery.shutdownBeforeCompletion` in [both installed baselines](release-packaging.md). A retry returns the original result or an unknown outcome without duplicating the write. |
 | Imported history treated as decisions | D3-10 and Knowledge import in D3-2; provenance does not authorize |
 | Worker re-registration / generation-bound installation jobs | D3-12 |
