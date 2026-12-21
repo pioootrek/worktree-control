@@ -576,10 +576,11 @@ async function main() {
       // tools (D3-1b), the two token tools (D3-1c) and the enrollment and recovery tools (D3-1d), which answer
       // accounts_not_enabled outside better-auth mode, the 26 Knowledge content tools beside knowledge_create_thread
       // (D3-2b), knowledge_approve_memory among them for full authority only, and the five Knowledge attachment tools
-      // (D3-2c): 49 in all.
+      // (D3-2c), and the six project and registration mutations (D3-3b), which every caller lists: 55 in all.
       check((await operations.listTools()).tools.map(tool => tool.name).join(",") === ["account_create", "account_disable", "account_enroll", "account_get", "account_list",
         "account_recover", "account_token_issue", "account_token_revoke", "admin_role_grant", "admin_role_revoke", ...KNOWLEDGE_OPERATIONS_TOOLS,
-        "project_list", "project_status", "project_worktrees", "role_grant", "role_list", "role_revoke", "session_describe"].join(","), "Installed operations descriptors differ.");
+        "project_archive", "project_create", "project_list", "project_restore", "project_status", "project_worktrees",
+        "registration_attach", "registration_detach", "registration_move", "role_grant", "role_list", "role_revoke", "session_describe"].join(","), "Installed operations descriptors differ.");
       const notEnabled = effect => JSON.stringify({ error: { category: "unavailable", status: 503, reason: "accounts_not_enabled", retry: "none", effect } });
       const accounts = await operations.callTool({ name: "account_list", arguments: {} });
       check(accounts.isError === true && JSON.stringify(accounts.structuredContent) === notEnabled(null),
