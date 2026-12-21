@@ -47,9 +47,9 @@ const isMutation = (id: string): id is ProjectMutationId => (projectMutationIds 
 /**
  * A stub composition. `mint` succeeds unless `refuseMint`; the describe witness releases `{ fullAuthority }`;
  * `project.status` releases a fixed DTO and records its raw input; a project mutation parses with the real
- * contract, records `{ operation, input, key }` and releases `valueOf(id)` (default `{ operation }`).
+ * contract, records `{ operation, input, key }` and releases `answerOf(id)` (default `{ operation }`; not `valueOf`, which every object inherits).
  */
-async function adapter(options: { fullAuthority?: boolean; refuseMint?: boolean; valueOf?: (id: ProjectMutationId) => object } = {}) {
+async function adapter(options: { fullAuthority?: boolean; refuseMint?: boolean; answerOf?: (id: ProjectMutationId) => object } = {}) {
   const ids = ["session.describe", "project.status", ...projectMutationIds];
   const events: string[] = [];
   const released: Released[] = [];
@@ -85,7 +85,7 @@ async function adapter(options: { fullAuthority?: boolean; refuseMint?: boolean;
         events.push(`mutation:${operation.id}`);
         try { operation.parse(input); } catch { return { status: "refused", error: invalid }; }
         released.push({ operation: operation.id, input, key: release.idempotencyKey });
-        const value = options.valueOf?.(operation.id as ProjectMutationId) ?? { operation: operation.id };
+        const value = options.answerOf?.(operation.id as ProjectMutationId) ?? { operation: operation.id };
         try { await release.stage?.(value); } catch (error) { return { status: "refused", error: publicError(error) }; }
         release.commit(value);
         return { status: "committed" };
@@ -311,7 +311,7 @@ describe("operations MCP project and registration mutations (D3-3b)", () => {
       expect(name.length, label).toBeLessThanOrEqual(STORED_REGISTRATION_NAME_MAX_LENGTH);
       expect(Buffer.byteLength(JSON.stringify(name)), label).toBeLessThanOrEqual(json);
       expect(Buffer.byteLength(JSON.stringify(moved(name))), label).toBeLessThanOrEqual(OPERATIONS_HTTP_LIMITS.responseBytes);
-      const t = await adapter({ valueOf: () => moved(name) });
+      const t = await adapter({ answerOf: () => moved(name) });
       const reply = await t.send(JSON.stringify(call(toolOf("registration.move").name, { ...VALID["registration.move"], [MCP_IDEMPOTENCY_ARGUMENT]: "move-1" }, "x".repeat(128))));
       expect(reply.status, label).toBe(200);
       const result = reply.body.result as { isError?: unknown; structuredContent: unknown; content: { type: string; text: string }[] };
@@ -323,7 +323,7 @@ describe("operations MCP project and registration mutations (D3-3b)", () => {
   });
 
   it("refuses a move answer past the response ceiling as response_too_large instead of truncating it", async () => {
-    const t = await adapter({ valueOf: () => moved("n".repeat(OPERATIONS_HTTP_LIMITS.responseBytes)) });
+    const t = await adapter({ answerOf: () => moved("n".repeat(OPERATIONS_HTTP_LIMITS.responseBytes)) });
     const reply = await t.send(JSON.stringify(call(toolOf("registration.move").name, VALID["registration.move"])));
     expect(reply).toMatchObject({ status: 200, body: { jsonrpc: "2.0", id: 1, error: { code: -32000, data: { category: "payload_too_large", reason: "response_too_large" } } } });
   });
