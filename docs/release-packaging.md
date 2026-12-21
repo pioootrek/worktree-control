@@ -167,9 +167,16 @@ hidden account or role tool or `knowledge_approve_memory` must give the same
 answer as calling an unknown one.
 
 Both catalogues include [`project_wait`](authentication.md#wait-for-a-project-change-integration-branch).
-Verify the first compact page, then reuse the cursor in the same session.
-An unchanged project returns no status page. The old `wait_for_status_change`
-on `/mcp` accepts only test runs.
+Check `evidence.projectWaits` on both baselines. The old
+`wait_for_status_change` on `/mcp` accepts only test runs.
+
+- In `probes`, the first observation returns the compact status page. A
+  second wait on the same session times out with the same cursor and no
+  status page. The report omits the issued cursors.
+- In `recheck`, the agent whose reader role was revoked receives
+  `resource_not_found` over both HTTP and MCP even with its earlier cursor.
+- In `offline`, check that `projects wait` reports `controller_unavailable`
+  in all three modes and leaves no lock behind.
 
 Check `evidence.knowledge` for both baselines. The `catalogue` counts
 include thread creation, 26 other content tools for full authority
