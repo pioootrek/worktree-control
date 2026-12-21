@@ -1,0 +1,31 @@
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import test from 'node:test';
+
+// The benchmark runs on import and needs a built controller and the pinned proxy, so its probes are held here by its
+// source. `pnpm bench:mcp-resources` remains the measurement; this file only keeps it off retired paths.
+const source = await readFile(new URL('./mcp-resource-benchmark.mjs', import.meta.url), 'utf8');
+
+test('the long wait is project_wait on /mcp/operations, never the retired project target of the legacy wait', () => {
+  assert.doesNotMatch(source, /wait_for_status_change/);
+  assert.match(source, /\/mcp\/operations/);
+  const waits = [...source.matchAll(/callTool\(\{ name: 'project_wait', arguments: \{ projectId, cursor: ([^,]+),/g)].map(match => match[1]);
+  assert.deepEqual(waits, ["'measurement-seed'", 'seeded.cursor'], 'One seed and one long wait, the long one on the seed cursor.');
+  assert.equal(source.match(/operations\.c\.callTool\(\{ name: 'project_wait'/g)?.length, 2, 'Both waits use the operations session.');
+  assert.doesNotMatch(source, /ipc\(ownedClient, 'call', \{ name: 'project_wait'/, 'The legacy fixture client never calls project_wait.');
+  assert.match(source, /const projectId = created\.project\.projectId, registrationId = created\.registration\.registrationId;/);
+  assert.match(source, /operations\.t\.terminateSession\(\); await operations\.c\.close\(\);/);
+});
+
+test('the report names its probes under schema version 3', () => {
+  assert.match(source, /const report = \{ schemaVersion: 3, probes: \{ reconnect: 'get_server_capacity', waitSession: '[^']*\/mcp\/operations[^']*', waitCursor: 'project_wait seed[^']*', longWait: `project_wait \$\{LONG_WAIT_MS\} ms timeout[^`]*`, runtimeAfterCallerLoss: /);
+  assert.match(source, /const LONG_WAIT_MS = 20000, SEED_WAIT_MS = 1000;/);
+});
+
+test('owned children get an allowlisted environment with private paths', () => {
+  assert.doesNotMatch(source, /\.\.\.process\.env/);
+  for (const name of ['HOME: home', 'TMPDIR: scratch', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_STATE_HOME', 'XDG_CACHE_HOME', 'WORKTREE_CONTROL_DATA_DIR: data', 'WORKTREE_CONTROL_STATE_DIR: state']) {
+    assert(source.includes(name), `Missing ${name}.`);
+  }
+  assert.match(source, /'git', args, \{ cwd: repo, env \}/);
+});
