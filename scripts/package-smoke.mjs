@@ -17,17 +17,27 @@ const STEP_TIMEOUT = 45_000;
 const SENTINEL = "portable-smoke-secret-must-not-leak";
 const INSTALLATION_TOKEN = /wsi_[0-9a-f-]{36}_[0-9a-f]{64}/g;
 /**
- * D3-2b: the Knowledge tools of /mcp/operations in catalogue order (by operation ID), written out by hand: the 26
- * content operations of dispositions 3.8 and knowledge_create_thread in its sorted place.
+ * The Knowledge tools of /mcp/operations in catalogue order (by operation ID), written out by hand: the 26 content
+ * operations of dispositions 3.8 and knowledge_create_thread (D3-2b), and the five attachment operations of rows 7.33
+ * to 7.37 (D3-2c), each in its sorted place.
  */
 const KNOWLEDGE_OPERATIONS_TOOLS = Object.freeze([
-  "knowledge_approve_memory", "knowledge_archive_memory", "knowledge_check_context_export", "knowledge_create_memory", "knowledge_create_reply",
-  "knowledge_create_task", "knowledge_create_thread", "knowledge_export_context", "knowledge_history", "knowledge_memories", "knowledge_memory",
-  "knowledge_relations", "knowledge_replies", "knowledge_reply", "knowledge_restore_memory", "knowledge_search", "knowledge_supersede_memory",
-  "knowledge_task", "knowledge_task_context", "knowledge_task_from_thread", "knowledge_task_state", "knowledge_tasks", "knowledge_thread",
-  "knowledge_threads", "knowledge_update_memory", "knowledge_update_task", "knowledge_update_task_state",
+  "knowledge_approve_memory", "knowledge_archive_memory", "knowledge_attachment", "knowledge_attachment_policy", "knowledge_attachments",
+  "knowledge_check_attachment_batch", "knowledge_check_context_export", "knowledge_create_attachment", "knowledge_create_memory",
+  "knowledge_create_reply", "knowledge_create_task", "knowledge_create_thread", "knowledge_export_context", "knowledge_history",
+  "knowledge_memories", "knowledge_memory", "knowledge_relations", "knowledge_replies", "knowledge_reply", "knowledge_restore_memory",
+  "knowledge_search", "knowledge_supersede_memory", "knowledge_task", "knowledge_task_context", "knowledge_task_from_thread",
+  "knowledge_task_state", "knowledge_tasks", "knowledge_thread", "knowledge_threads", "knowledge_update_memory", "knowledge_update_task",
+  "knowledge_update_task_state",
 ]);
-if (KNOWLEDGE_OPERATIONS_TOOLS.length !== 27 || new Set(KNOWLEDGE_OPERATIONS_TOOLS).size !== 27) throw new Error("The expected Knowledge tool list is malformed.");
+/** D3-2c: the five attachment tools by hand, in operation-ID order; each must stand in its place in the list above. */
+const KNOWLEDGE_ATTACHMENT_TOOLS = Object.freeze(["knowledge_attachment", "knowledge_attachment_policy", "knowledge_attachments",
+  "knowledge_check_attachment_batch", "knowledge_create_attachment"]);
+if (KNOWLEDGE_OPERATIONS_TOOLS.length !== 32 || new Set(KNOWLEDGE_OPERATIONS_TOOLS).size !== 32
+  || KNOWLEDGE_OPERATIONS_TOOLS.some((name, index) => index > 0 && !(KNOWLEDGE_OPERATIONS_TOOLS[index - 1] < name))
+  || KNOWLEDGE_OPERATIONS_TOOLS.filter(name => name.includes("attachment")).join(",") !== KNOWLEDGE_ATTACHMENT_TOOLS.join(",")) {
+  throw new Error("The expected Knowledge tool list is malformed.");
+}
 const startedAt = Date.now();
 const steps = [];
 let root;
@@ -525,8 +535,9 @@ async function main() {
       await operations.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${mcpPort}/mcp/operations`), { requestInit: { headers: { Authorization: `Bearer ${token}` } } }));
       // The installation is a full-authority caller: it also lists the four account tools (D3-1a), the five role
       // tools (D3-1b), the two token tools (D3-1c) and the enrollment and recovery tools (D3-1d), which answer
-      // accounts_not_enabled outside better-auth mode, and the 26 Knowledge content tools beside
-      // knowledge_create_thread (D3-2b), knowledge_approve_memory among them for full authority only: 44 in all.
+      // accounts_not_enabled outside better-auth mode, the 26 Knowledge content tools beside knowledge_create_thread
+      // (D3-2b), knowledge_approve_memory among them for full authority only, and the five Knowledge attachment tools
+      // (D3-2c): 49 in all.
       check((await operations.listTools()).tools.map(tool => tool.name).join(",") === ["account_create", "account_disable", "account_enroll", "account_get", "account_list",
         "account_recover", "account_token_issue", "account_token_revoke", "admin_role_grant", "admin_role_revoke", ...KNOWLEDGE_OPERATIONS_TOOLS,
         "project_list", "project_status", "project_worktrees", "role_grant", "role_list", "role_revoke", "session_describe"].join(","), "Installed operations descriptors differ.");
@@ -619,7 +630,8 @@ async function main() {
       const result = await client.callTool({ name, arguments: name === "get_identity" || name === "list_projects" ? {} : { projectId: project.id } });
       check(result.isError === true && result.content.length === 1 && result.content[0].text === `MCP error -32602: Tool ${name} not found`, `Removed legacy MCP tool ${name} is not unknown.`);
     }
-    // D3-2b: the Knowledge content tools and knowledge_create_thread live on /mcp/operations only.
+    // D3-2b and D3-2c: the Knowledge content tools, knowledge_create_thread and the five attachment tools live on
+    // /mcp/operations only.
     for (const name of KNOWLEDGE_OPERATIONS_TOOLS) check(!tools.includes(name), `Retired legacy Knowledge MCP tool is still listed: ${name}`);
     const uris = (await client.listResources()).resources.map(resource => resource.uri).sort();
     check(JSON.stringify(uris) === JSON.stringify(["worktree-switcher://capacity", "worktree-switcher://tests/queue"]), "Legacy MCP resources differ.");
