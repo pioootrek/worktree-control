@@ -10,13 +10,13 @@ import { admissionFailureOf, classify, classifyBeforeCommit, OperationError, pub
 import { effectivePermissions, type EffectivePermissions, type GrantsSnapshot } from "./grants";
 import {
   coordinationTrustOf, listenerAllowed, MAX_WAIT_TIMEOUT_MS,
-  type AnyOperation, type CoordinationTrust, type EffectOutcome, type EffectScope, type IdleEffectScope, type Lease, type MutationOperation, type Operation, type PhaseScope,
+  type AnyOperation, type AttachmentRetry, type CoordinationTrust, type EffectOutcome, type EffectScope, type IdleEffectScope, type Lease, type MutationOperation, type Operation, type PhaseScope,
   type ProviderCommitScope, type QueryOperation, type ReadOperation, type Receipt, type StreamOperation, type TransitionResult,
 } from "./operation";
 import { decideForPrincipal } from "./principal";
 import { canonicalJson, createReleaseContext, releaseError, releaseValue, serializeRelease, type ReleaseContext } from "./release";
 import {
-  allOf, authenticated, collectionPermissions, frozenOperationRequirement, isSlotName, sameProject, usesAnyProject,
+  allOf, authenticated, collectionPermissions, frozenOperationRequirement, isSlotName, onProject, sameProject, usesAnyProject,
   type OperationRequirement, type Requirement, type ResolvedResource, type ResolvedResources, type ResourceRef,
 } from "./requirements";
 import {
@@ -288,6 +288,8 @@ interface MutationPlan<I> {
   transitions: readonly string[] | null;
   /** A provider effect's decision seam, captured once before the first admission; `null` for other effects. */
   decision: ProviderDecision | null;
+  /** `knowledge.create_attachment` (D3-2c): its declared admitted effect gets `recheckAttachment` and must use it. */
+  attachment: boolean;
 }
 
 /** The captured release of one `mutationRelease` call and its one answer. */
@@ -471,6 +473,53 @@ const phaseClosed = () => new OperationError("internal", "phase_closed");
 const RECEIPT_TEXT = /^[A-Za-z0-9][A-Za-z0-9._:+-]{0,199}$/;
 const RECEIPT_KEY = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
 const FINGERPRINT_VERSION = "hmac-sha256:v1:";
+
+/**
+ * D3-2c: the upload whose admitted effect checks its authority again around
+ * its commit point (`AdmittedCommitScope.recheckAttachment`), and the
+ * preflight read that may look up that upload's retained results for its own
+ * principal (`PhaseScope.attachmentRetry`). No other operation gets either.
+ */
+const ATTACHMENT_UPLOAD = "knowledge.create_attachment";
+const ATTACHMENT_BATCH = "knowledge.check_attachment_batch";
+/**
+ * What every retry lookup decides on the current and on the record's
+ * resolution, whatever the batch definition declares: the batch's own
+ * requirement in the dispositions (row 7.35) over the slots both operations
+ * share. It covers the upload's `attachments:write`.
+ */
+const ATTACHMENT_RETRY_GATE: OperationRequirement = frozenOperationRequirement({
+  require: allOf(onProject("attachments:read", "project"), onProject("attachments:write", "project"), sameProject("project", "record")),
+});
+
+/** Whether two resolutions name the same references in the same slots, whatever their projects and versions. Never throws. */
+function sameTarget(before: ResolvedResources, after: ResolvedResources): boolean {
+  try {
+    const left = Object.keys(before), right = Object.keys(after);
+    if (left.length !== right.length) return false;
+    return left.every(name => {
+      const a = slotOf(before, name), b = slotOf(after, name);
+      return !!a && !!b && a.ref.kind === b.ref.kind && a.ref.id === b.ref.id;
+    });
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Validated fresh copy of a completed upload's retained result: a plain
+ * JSON-domain object whose only key is `value`. Throws
+ * `internal`/`invalid_idempotency_record`.
+ */
+function retainedUpload(result: unknown): AttachmentRetry {
+  const malformed = () => new OperationError("internal", "invalid_idempotency_record");
+  let copy: unknown;
+  try { copy = serializeRelease(result); } catch { throw malformed(); }
+  if (typeof copy !== "object" || copy === null || Array.isArray(copy)) throw malformed();
+  const keys = Object.keys(copy);
+  if (keys.length !== 1 || keys[0] !== "value") throw malformed();
+  return Object.freeze(copy as { value: unknown });
+}
 
 /**
  * Validated copy of a secret-bearing operation's receipt (`29cf8fa5` delta 7):
@@ -1086,10 +1135,44 @@ export class OperationRunner {
     signal: AbortSignal | undefined, check?: (now: number) => void): P {
     const phase = this.decideOn(this.prepare(context, planned.gate, check), planned.gate, planned.refs);
     const live: Liveness = { open: true };
+    const base = this.scope(phase, signal, live);
+    // D3-2c: only the attachment preflight may look up the upload's retained results, and only while this phase runs.
+    const scope: PhaseScope = operation.id === ATTACHMENT_BATCH
+      ? Object.freeze({ ...base, attachmentRetry: (key: string) => this.attachmentRetry(phase, planned.gate, live, key) })
+      : base;
     let result: R;
-    try { result = operation.read(planned.input, this.scope(phase, signal, live)); } finally { live.open = false; }
+    try { result = operation.read(planned.input, scope); } finally { live.open = false; }
     if (isThenable(result)) { absorb(result); throw new OperationError("internal", "read_not_synchronous"); }
     return releaseValue<P>(synchronous(operation.project(result, phase.release), "projection_not_synchronous"), operation.publicKeys);
+  }
+
+  /**
+   * `PhaseScope.attachmentRetry` of one admitted preflight phase (D3-2c), in
+   * the order documented there. Reads one record of the upload's key space
+   * for this phase's principal, never another operation's or principal's,
+   * and writes nothing. Decides on this phase's prepared permissions and
+   * calls no other adapter (decision Y). Must run inside that admitted phase.
+   */
+  private attachmentRetry(phase: Phase, gate: Gate, live: Liveness, key: unknown): AttachmentRetry | null {
+    if (!live.open) throw phaseClosed();
+    if (typeof key !== "string" || !IDEMPOTENCY_KEY.test(key)) throw new OperationError("invalid_request", "invalid_idempotency_key");
+    this.decided(phase, ATTACHMENT_RETRY_GATE, phase.resources);
+    const store = this.runtime.idempotency;
+    // As the upload itself: without a store or a fingerprint key no keyed upload exists or can be retried.
+    if (!store || !this.#fingerprintKey) throw new OperationError("unavailable", "idempotency_unavailable");
+    const lookup: IdempotencyKey = { operationId: ATTACHMENT_UPLOAD, principal: principalKey(phase.authority), idempotencyKey: key };
+    const record = readRecord(synchronous(store.get({ ...lookup }), "idempotency_store_not_synchronous"));
+    if (!record) return null;
+    // Historical authority first: a caller who lost what the attempt was authorized against learns nothing about it.
+    this.decided(phase, gate.requirement, record.resources);
+    this.decided(phase, ATTACHMENT_RETRY_GATE, record.resources);
+    if (!sameTarget(record.resources, phase.resources)) throw new OperationError("conflict", "idempotency_conflict");
+    if (!sameResolution(record.resources, phase.resources)) throw new OperationError("conflict", "resource_changed");
+    // The preflight is a read: an unknown upload is a conflict to inspect, with no effect of its own (never `outcome_unknown`,
+    // which states an effect of this request). The upload's own replay keeps its answer.
+    if (record.state === "unknown") throw new OperationError("conflict", "previous_attempt_outcome_unknown", { retry: "inspect_first" });
+    if (record.state !== "completed") throw new OperationError("conflict", "request_in_progress");
+    return retainedUpload(record.result);
   }
 
   /**
@@ -1452,6 +1535,9 @@ export class OperationRunner {
     admittedOnly: boolean): MutationPlan<I> {
     const plan = effectPlan(operation.effect);
     if (plan.mode === "provider" && operation.acquire !== undefined) throw new OperationError("internal", "invalid_operation");
+    // D3-2c: the upload checks its authority around its commit point inside one admitted phase, so any other shape fails closed.
+    const attachment = operation.id === ATTACHMENT_UPLOAD;
+    if (attachment && (plan.mode !== "admitted" || plan.commitPoint !== "declared")) throw new OperationError("internal", "invalid_operation");
     if (admittedOnly && (plan.mode === "idle" || operation.acquire !== undefined)) throw new OperationError("internal", "invalid_operation");
     let decision: ProviderDecision | null = null;
     if (plan.mode === "provider") {
@@ -1478,7 +1564,7 @@ export class OperationRunner {
     const transitions = transitionSlots(operation.transitions, refs);
     // A trusted coordination definition is an admitted effect without a wait or transitions (checked when it was made).
     if (gate.coordination && (plan.mode !== "admitted" || operation.acquire !== undefined || transitions)) throw new OperationError("internal", "invalid_operation");
-    return { plan, gate, store, print, secret, input, refs, transitions, decision };
+    return { plan, gate, store, print, secret, input, refs, transitions, decision, attachment };
   }
 
   /**
@@ -1597,7 +1683,7 @@ export class OperationRunner {
       release.outcome = this.refuseIn(release, guard, error, "not_started");
     };
     try {
-      const { plan, gate, store, print, secret, input, refs, transitions, decision } = planned;
+      const { plan, gate, store, print, secret, input, refs, transitions, decision, attachment } = planned;
 
       type First = { kind: "replay"; value: P; record: IdempotencyRecord } | { kind: "fresh"; phase: Phase };
       /** Phase 1 after `prepare`: the reservation, or an answer from an existing record. Must run inside an admitted phase. */
@@ -1708,9 +1794,11 @@ export class OperationRunner {
         refusalByPolicy: boolean;
         /** Provider: a latched failure past the commit point (a refused `recheck()`, a broken decision seam). */
         broken: OperationError | null;
-        /** Provider: a `recheck()` past the commit point succeeded. */
+        /** Provider, and the attachment upload: a check past the commit point succeeded. */
         rechecked: boolean;
-      } = { crossed: false, closed: false, refusal: null, pending: null, refusalByPolicy: false, broken: null, rechecked: false };
+        /** The attachment upload: a `recheckAttachment()` before the commit point succeeded. */
+        prechecked: boolean;
+      } = { crossed: false, closed: false, refusal: null, pending: null, refusalByPolicy: false, broken: null, rechecked: false, prechecked: false };
       /**
        * The only place the commit point is crossed. Callers run it inside an
        * admitted phase, directly after that phase's fresh decision: the
@@ -1733,8 +1821,15 @@ export class OperationRunner {
           // A provider that swallowed a refused commit may have written anyway: the latched refusal keeps
           // its reason, the outcome is unknown.
           state.effect = "unknown";
-          state.outcome = { ok: false, error: plan.mode === "provider" && crossing.refusal
+          state.outcome = { ok: false, error: (plan.mode === "provider" || attachment) && crossing.refusal
             ? crossing.refusal : new OperationError("internal", "commit_point_not_declared", { effect: "unknown" }) };
+          return;
+        }
+        if (attachment && (crossing.broken || !crossing.rechecked)) {
+          // A refused check inside the metadata transaction stands even when the handler swallowed it; a write
+          // without its transaction-entry check is never reported as a success.
+          state.effect = "unknown";
+          state.outcome = { ok: false, error: crossing.broken ?? new OperationError("internal", "attachment_recheck_missing", { effect: "unknown" }) };
           return;
         }
         if (plan.mode === "provider" && (crossing.broken || !crossing.rechecked)) {
@@ -1756,8 +1851,9 @@ export class OperationRunner {
       const fail = (error: unknown): void => {
         crossing.closed = true;
         if (crossing.crossed) {
-          if (plan.mode === "provider") {
+          if (plan.mode === "provider" || attachment) {
             // Every failure past a provider's commit point is unknown; a latched one keeps its reason.
+            // The attachment upload's refused check past its commit point too: its transaction rolled back, the runner cannot know.
             state.outcome = { ok: false, error: crossing.broken ?? error };
             state.effect = "unknown";
             return;
@@ -1771,6 +1867,8 @@ export class OperationRunner {
           state.effect = "unknown";
           return;
         }
+        // The upload's latched refusal by identity, so a refusal of a delivery's release policy stays the policy's.
+        if (attachment && crossing.refusal) throw crossing.refusal;
         throw classifyBeforeCommit(crossing.refusal ?? error);
       };
       const closed = () => new OperationError("internal", "effect_scope_closed");
@@ -1870,8 +1968,53 @@ export class OperationRunner {
               // Synchronous: `commit()` marks the point in this same admitted phase, after this phase's decision.
               const live: Liveness = { open: true };
               const base: EffectScope = { ...this.scope(phase, signal, live), transition };
+              const admittedCommit = (): void => {
+                if (crossing.closed) throw closed();
+                if (crossing.crossed) return;
+                if (attachment) {
+                  // D3-2c: a latched refusal and a missing check before the commit point both keep the point uncrossed.
+                  if (crossing.refusal) throw crossing.refusal;
+                  if (!crossing.prechecked) {
+                    crossing.refusal = classifyBeforeCommit(new OperationError("internal", "attachment_precheck_missing"));
+                    throw crossing.refusal;
+                  }
+                }
+                cross(phase.resources);
+              };
+              /**
+               * `AdmittedCommitScope.recheckAttachment` (D3-2c), synchronous inside this admitted phase. Before
+               * the commit point: the full recheck with this stretch's release policy and the signal, latched as
+               * `crossing.refusal`. Past it: the full recheck against the commit-point resolution without either,
+               * latched as `crossing.broken`. Neither writes a record.
+               */
+              const recheckAttachment = (): void => {
+                if (!live.open) throw phaseClosed();
+                if (crossing.closed) throw closed();
+                if (crossing.refusal) throw crossing.refusal;
+                if (crossing.broken) throw crossing.broken;
+                if (!crossing.crossed) {
+                  try { this.recheck(context, gate, refs, phase.resources, signal, guard?.check); } catch (error) {
+                    const refusal = classifyBeforeCommit(error);
+                    // A refusal of a delivery's release policy stays the policy's (returned, never written).
+                    if (delivery && typeof error === "object" && error !== null && delivery.policy.has(error)) delivery.policy.add(refusal);
+                    crossing.refusal = refusal;
+                    throw refusal;
+                  }
+                  crossing.prechecked = true;
+                  return;
+                }
+                const expected = state.resources ?? phase.resources;
+                try {
+                  if (transitions) this.transitionRecheck(context, gate, refs, transitions, expected, state.reported, undefined);
+                  else this.recheck(context, gate, refs, expected, undefined);
+                } catch (error) {
+                  crossing.broken = classifyBeforeCommit(error);
+                  throw crossing.broken;
+                }
+                crossing.rechecked = true;
+              };
               const scope = plan.commitPoint === "declared"
-                ? Object.freeze({ ...base, commit: (): void => { if (crossing.closed) throw closed(); if (!crossing.crossed) cross(phase.resources); } })
+                ? Object.freeze({ ...base, commit: admittedCommit, ...(attachment ? { recheckAttachment } : {}) })
                 : Object.freeze(base);
               let value: unknown;
               try { value = plan.run(input, scope); } catch (error) { live.open = false; fail(error); return; }

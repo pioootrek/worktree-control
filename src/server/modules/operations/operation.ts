@@ -26,7 +26,37 @@ export interface PhaseScope {
    * `internal`/`phase_closed`.
    */
   authorizePrincipal(principal: StoredPrincipal, requirement: OperationRequirement, resources?: ResolvedResources): Decision;
+  /**
+   * D3-2c: present only in the admitted phase of a read whose ID is
+   * `knowledge.check_attachment_batch` (`run` and every phase of
+   * `readRelease`, a reproducing one included); absent everywhere else. The
+   * retained result of a completed `knowledge.create_attachment` that this
+   * phase's principal made under `key`, or `null` when there is no record.
+   * Synchronous and read-only: it writes no record and never compares the
+   * upload's fingerprint, so the manifest metadata is compared by the caller.
+   *
+   * In this order: the phase still open (`internal`/`phase_closed`), a valid
+   * runner key (`invalid_request`/`invalid_idempotency_key`), the fixed batch
+   * gate on the current resolution (`attachments:read`, `attachments:write`
+   * and `same_project` over the `project` and `record` slots), a store and a
+   * fingerprint key (`unavailable`/`idempotency_unavailable`), the lookup in
+   * the upload's key space for this principal only (a malformed record is
+   * `internal`/`invalid_idempotency_record`), then on a record: this phase's
+   * gate and the fixed gate on the record's resolution (a denial reveals
+   * nothing about it), another target (`conflict`/`idempotency_conflict`),
+   * the same target with a changed mapping (`conflict`/`resource_changed`),
+   * and its state: `reserved` or `started` is `conflict`/`request_in_progress`,
+   * `unknown` is `conflict`/`previous_attempt_outcome_unknown` with retry
+   * `inspect_first` and no effect (this is a read; the upload's own replay
+   * still answers `outcome_unknown`). A
+   * completed record answers a fresh validated copy of its retained
+   * `{ value }` result.
+   */
+  attachmentRetry?(key: string): AttachmentRetry | null;
 }
+
+/** A completed upload's retained result, as `PhaseScope.attachmentRetry` copies it. */
+export type AttachmentRetry = Readonly<{ value: unknown }>;
 
 /**
  * The resulting state of a declared transition slot, as the handler reports
@@ -131,7 +161,37 @@ export interface ReadOperation<Input, InternalResult, PublicResult extends objec
  * the point synchronously, in the same admitted phase as the effect's final
  * check, so the decision it relies on is that phase's fresh decision.
  */
-export interface AdmittedCommitScope extends EffectScope { commit(): void }
+export interface AdmittedCommitScope extends EffectScope {
+  commit(): void;
+  /**
+   * D3-2c: present only for the mutation `knowledge.create_attachment` (whose
+   * effect must be admitted with a declared commit point, otherwise
+   * `internal`/`invalid_operation` before any reservation); absent for every
+   * other operation. A full fresh decision while this admitted phase still
+   * runs synchronously (`internal`/`phase_closed` after it): authority
+   * revalidation, current grants and the resolution of the commit point (before
+   * it: of the admitted effect) unchanged.
+   *
+   * - Before `commit()`: also the request's release policy (for a delivery)
+   *   and cancellation. A refusal is latched: it throws now and on every later
+   *   `recheckAttachment()` or `commit()`, and it is the attempt's answer,
+   *   effect `not_started`, whatever the handler throws afterwards; a handler
+   *   that swallows it and settles successfully is `outcome_unknown` with the
+   *   refusal's reason. `commit()` without a successful check before it is
+   *   refused, latched, as `internal`/`attachment_precheck_missing`.
+   * - After `commit()`: inside the metadata transaction, before its write,
+   *   without the release policy or the signal (the caller's departure changes
+   *   nothing past the commit point). Writes no record. A refusal is latched
+   *   and makes the outcome unknown with its reason, also when the handler
+   *   swallows it; the transaction it throws through rolls back. A handler that
+   *   settles successfully without a successful check after its commit is
+   *   `outcome_unknown`/`attachment_recheck_missing`.
+   *
+   * `commit()` writes the `started` record, so it is called before the
+   * metadata transaction opens, never inside it.
+   */
+  recheckAttachment?(): void;
+}
 
 /**
  * Scope of an idle effect that declares its commit point. `commit()` always
