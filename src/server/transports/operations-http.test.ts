@@ -10,10 +10,12 @@ import { isLargeOperation, OPERATIONS_LARGE_BODY_BYTES } from "./operations-larg
 /**
  * D3-3b: `project.create` and `registration.attach` carry a registration and
  * so a bounded Godot Web configuration. They alone have a 256 KiB raw request
- * ceiling, on API and unix only, chosen from the validated path before the
- * body is read. The worker listener, the MCP allowance map and the other four
- * project mutations keep their ceilings. The runtime is a stub whose mutation
- * release runs the real project mutation contract.
+ * allowance in the shared `operationBodyBytes` map, chosen on API and unix
+ * from the validated path before the body is read (the MCP adapter reads the
+ * same entries; `operations-mcp-projects.test.ts`). The worker listener, which
+ * serves no project mutation, and the other four project mutations keep their
+ * default ceilings. The runtime is a stub whose mutation release runs the real
+ * project mutation contract.
  */
 const KIB = 1024;
 const REGISTRATION_WRITES = ["project.create", "registration.attach"] as const;
@@ -108,25 +110,25 @@ const smallInputs: Record<string, unknown> = {
 const escaped = (value: unknown) => JSON.stringify(value).replace(/[\u0080-\uffff]/g, character => `\\u${character.charCodeAt(0).toString(16).padStart(4, "0")}`);
 
 describe("operations HTTP project registration request allowances (D3-3b)", () => {
-  it("declares 256 KiB for project.create and registration.attach on API and unix only, outside the shared allowance map", () => {
-    expect(Object.keys(OPERATIONS_HTTP_LIMITS.localOperationBodyBytes).sort()).toEqual([...REGISTRATION_WRITES].sort());
-    expect(Object.isFrozen(OPERATIONS_HTTP_LIMITS.localOperationBodyBytes)).toBe(true);
+  it("declares 256 KiB for project.create and registration.attach in the shared allowance map, taken on API and unix, not on worker", () => {
+    expect(Object.isFrozen(OPERATIONS_HTTP_LIMITS.operationBodyBytes)).toBe(true);
+    expect(Object.keys(OPERATIONS_HTTP_LIMITS).includes("localOperationBodyBytes")).toBe(false);
     expect(OTHER_MUTATIONS).toEqual(["project.archive", "project.restore", "registration.detach", "registration.move"]);
+    // Exactly the two registration writes are listed; no other project mutation is.
+    expect(projectMutationIds.filter(id => Object.prototype.hasOwnProperty.call(OPERATIONS_HTTP_LIMITS.operationBodyBytes, id))).toEqual([...REGISTRATION_WRITES]);
     for (const id of projectMutationIds) {
-      // The MCP adapter and every listener read this map: no project mutation is in it.
-      expect(Object.prototype.hasOwnProperty.call(OPERATIONS_HTTP_LIMITS.operationBodyBytes, id), id).toBe(false);
       expect(Object.prototype.hasOwnProperty.call(OPERATIONS_HTTP_LIMITS.operationJson, id), id).toBe(false);
       expect(Object.prototype.hasOwnProperty.call(OPERATIONS_HTTP_LIMITS.operationResponseBytes, id), id).toBe(false);
       expect(operationsJsonLimit(OPERATIONS_HTTP_LIMITS, id), id).toBe(OPERATIONS_HTTP_LIMITS.json);
       expect(isLargeOperation(id), id).toBe(false);
     }
     for (const id of REGISTRATION_WRITES) {
-      expect(OPERATIONS_HTTP_LIMITS.localOperationBodyBytes[id], id).toBe(256 * KIB);
+      expect(OPERATIONS_HTTP_LIMITS.operationBodyBytes[id], id).toBe(256 * KIB);
       expect(operationsBodyLimit(OPERATIONS_HTTP_LIMITS, "api", id), id).toBe(256 * KIB);
       expect(operationsBodyLimit(OPERATIONS_HTTP_LIMITS, "unix", id), id).toBe(256 * KIB);
       expect(operationsBodyLimit(OPERATIONS_HTTP_LIMITS, "worker", id), id).toBe(64 * KIB);
       // Within the ordinary allowance: no large slot.
-      expect(OPERATIONS_HTTP_LIMITS.localOperationBodyBytes[id]).toBeLessThan(OPERATIONS_LARGE_BODY_BYTES);
+      expect(OPERATIONS_HTTP_LIMITS.operationBodyBytes[id]).toBeLessThan(OPERATIONS_LARGE_BODY_BYTES);
     }
     for (const id of OTHER_MUTATIONS) {
       expect(operationsBodyLimit(OPERATIONS_HTTP_LIMITS, "api", id), id).toBe(64 * KIB);
@@ -136,14 +138,14 @@ describe("operations HTTP project registration request allowances (D3-3b)", () =
     // The global and listener defaults are unchanged.
     expect(OPERATIONS_HTTP_LIMITS.bodyBytes).toBe(64 * KIB);
     expect(OPERATIONS_HTTP_LIMITS.unixBodyBytes).toBe(16 * KIB);
-    // Inherited names and a limits object without the map are never allowances.
+    // Inherited names are never allowances, and a map without the entries gives the defaults.
     for (const name of ["toString", "__proto__", "constructor", "hasOwnProperty"]) {
       expect(operationsBodyLimit(OPERATIONS_HTTP_LIMITS, "api", name), name).toBe(64 * KIB);
       expect(operationsBodyLimit(OPERATIONS_HTTP_LIMITS, "unix", name), name).toBe(16 * KIB);
     }
-    const { localOperationBodyBytes: _local, ...withoutLocal } = OPERATIONS_HTTP_LIMITS;
-    void _local;
-    expect(operationsBodyLimit(withoutLocal, "api", "project.create")).toBe(64 * KIB);
+    expect(operationsBodyLimit({ ...OPERATIONS_HTTP_LIMITS, operationBodyBytes: {} }, "api", "project.create")).toBe(64 * KIB);
+    // The worker exception is the two registration writes alone: a Knowledge write keeps its allowance there.
+    expect(operationsBodyLimit(OPERATIONS_HTTP_LIMITS, "worker", "knowledge.create_thread")).toBe(256 * KIB);
   });
 
   it("the largest Godot Web registration is a valid input above the API and unix defaults and within 256 KiB", () => {

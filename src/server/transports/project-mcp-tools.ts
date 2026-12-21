@@ -15,10 +15,12 @@ import {
  * `operations-mcp.ts`, so that inclusion cannot form a cycle.
  *
  * None is `fullAuthorityOnly`: the six rows carry no `agents: false` flag, so
- * an agent account holding `projects:create` or `project:manage` sees and
- * calls them, and the runner decides each call's authority, including the
- * full authority a parentless registration needs, as on every other
- * transport.
+ * all six are listed to every caller, agents included, and the runner decides
+ * each call's authority, including the full authority a parentless
+ * registration needs, as on every other transport. Today no role an agent
+ * can hold grants `projects:create` or `project:manage` (`maintainer` and
+ * `admin` are for humans only), so an agent's call is refused by that
+ * authorization, not by the listing.
  *
  * Each input schema is generated from the shared contract's strict schema
  * exactly as `knowledge-content-mcp-tools.ts` generates the content schemas
@@ -34,8 +36,10 @@ import {
  * name's trimmed length in UTF-16 code units (the advertised one counts the
  * text as sent, in code points), the stricter name bound of a project created
  * with a registration, a Godot Web configuration only beside the `godot-web`
- * preset, and the raw input bounds. The request ceilings are the operations
- * defaults: no allowance is declared for these operations.
+ * preset, and the raw input bounds. `project_create` and
+ * `registration_attach`, which carry a Godot Web configuration, take the
+ * shared 256 KiB request allowance (`OPERATIONS_HTTP_LIMITS.operationBodyBytes`)
+ * plus the MCP envelope; the other four keep the operations defaults.
  */
 
 /** The reserved top-level argument of a mutation tool, as `MCP_IDEMPOTENCY_ARGUMENT`. */
@@ -90,15 +94,48 @@ function deepFreeze<T>(value: T): T {
   return value;
 }
 
+/** Each property schema of a generated object schema, checked to be an object. */
+function propertySchemasOf(id: ProjectMutationId, properties: unknown): Record<string, object> {
+  if (typeof properties !== "object" || properties === null || Array.isArray(properties)) throw new TypeError(`Project mutation schema is not a strict object: ${id}.`);
+  const checked: Record<string, object> = {};
+  for (const [name, property] of Object.entries(properties)) {
+    if (typeof property !== "object" || property === null || Array.isArray(property)) throw new TypeError(`Project mutation schema has an invalid property: ${id}.`);
+    checked[name] = property;
+  }
+  return checked;
+}
+
+/** A generated `required` list, absent or each name one of the checked properties. */
+function requiredOf(id: ProjectMutationId, required: unknown, properties: Readonly<Record<string, object>>): string[] | undefined {
+  if (required === undefined) return undefined;
+  if (!Array.isArray(required)) throw new TypeError(`Project mutation schema has an invalid required list: ${id}.`);
+  const listed: readonly unknown[] = required, names: string[] = [];
+  for (const name of listed) {
+    if (typeof name !== "string" || !Object.prototype.hasOwnProperty.call(properties, name)) throw new TypeError(`Project mutation schema has an invalid required list: ${id}.`);
+    names.push(name);
+  }
+  return names;
+}
+
+/**
+ * The generated schema of one operation with the transport's key added. Its
+ * keywords are kept in their generated order; the four this interface types
+ * (`type`, `properties`, `required`, `additionalProperties`) are validated and
+ * set from their checked values, so the result needs no cast.
+ */
 function inputSchemaOf(id: ProjectMutationId): ProjectMutationToolInputSchema {
   const schema = { ...z.toJSONSchema(projectMutationSchemas[id], { io: "input", target: "draft-2020-12", unrepresentable: "throw", cycles: "throw", reused: "inline" }) } as Record<string, unknown>;
   delete schema.$schema;
-  const properties = schema.properties;
-  if (schema.type !== "object" || schema.additionalProperties !== false || typeof properties !== "object" || properties === null || "$defs" in schema) {
-    throw new TypeError(`Project mutation schema is not a strict object: ${id}.`);
-  }
+  if (schema.type !== "object" || schema.additionalProperties !== false || "$defs" in schema) throw new TypeError(`Project mutation schema is not a strict object: ${id}.`);
+  const properties = propertySchemasOf(id, schema.properties);
   if (Object.prototype.hasOwnProperty.call(properties, IDEMPOTENCY_ARGUMENT)) throw new TypeError(`Project mutation schema names the reserved key: ${id}.`);
-  return deepFreeze({ ...schema, properties: { ...properties, [IDEMPOTENCY_ARGUMENT]: IDEMPOTENCY_KEY_SCHEMA } }) as ProjectMutationToolInputSchema;
+  const required = requiredOf(id, schema.required, properties);
+  const shaped: ProjectMutationToolInputSchema = {
+    ...schema, type: "object", additionalProperties: false,
+    properties: { ...properties, [IDEMPOTENCY_ARGUMENT]: IDEMPOTENCY_KEY_SCHEMA },
+    ...(required === undefined ? {} : { required }),
+  };
+  return deepFreeze(shaped);
 }
 
 const toolName = (id: ProjectMutationId) => id.replace(".", "_") as ToolName<ProjectMutationId>;

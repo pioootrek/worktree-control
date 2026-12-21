@@ -7,7 +7,8 @@ import { STORED_REGISTRATION_NAME_JSON_BYTES, STORED_REGISTRATION_NAME_MAX_LENGT
 import { AUTOMATIC_PORT_RANGE, EXPLICIT_PORT_RANGE } from "../prepare-project-registration";
 import { parseProjectMutation, projectMutationIds, REGISTRATION_PORT_MAX, REGISTRATION_PORT_MIN, type ProjectMutationId } from "@/shared/contracts/project-mutations";
 import { OPERATIONS_HTTP_LIMITS, type OperationsHttpRuntime } from "./operations-http";
-import { createOperationsMcp, MCP_IDEMPOTENCY_ARGUMENT, OPERATIONS_MCP_ENVELOPE_OVERHEAD, OPERATIONS_MCP_TOOLS } from "./operations-mcp";
+import { createOperationsMcp, MCP_IDEMPOTENCY_ARGUMENT, OPERATIONS_MCP_ENVELOPE_OVERHEAD, OPERATIONS_MCP_REQUEST_ENVELOPE_BYTES, OPERATIONS_MCP_TOOLS } from "./operations-mcp";
+import { isLargeOperation, OPERATIONS_LARGE_BODY_BYTES } from "./operations-large-body";
 
 /**
  * D3-3b on `/mcp/operations`: the six project and registration mutations and
@@ -18,10 +19,14 @@ import { createOperationsMcp, MCP_IDEMPOTENCY_ARGUMENT, OPERATIONS_MCP_ENVELOPE_
  * test can show what ran before the release (the runner's own authorization,
  * preparation and commit order are covered by its suites).
  *
- * Sizes: no allowance is declared for these operations, so a call keeps the
- * default 64 KiB request ceiling, and a move's answer with the widest stored
- * name (224 KiB as a JSON string) fits the default response ceiling and the
- * fixed MCP envelope bound.
+ * Sizes: `project_create` and `registration_attach` carry a Godot Web
+ * configuration and take the shared 256 KiB allowance of
+ * `OPERATIONS_HTTP_LIMITS.operationBodyBytes` plus the MCP envelope, keyed by
+ * the exact tool classification and without a large slot. The other four
+ * mutations, and every message that is not a classified call of those two,
+ * keep the default 64 KiB request ceiling. A move's answer with the widest
+ * stored name (224 KiB as a JSON string) fits the default response ceiling
+ * and the fixed MCP envelope bound.
  */
 const KIB = 1024;
 const cleanups: (() => Promise<void>)[] = [];
@@ -49,6 +54,8 @@ async function adapter(options: { fullAuthority?: boolean; refuseMint?: boolean;
   const events: string[] = [];
   const released: Released[] = [];
   const statusInputs: unknown[] = [];
+  // Each large-request credential check: asked only before a large slot is taken.
+  const largeChecks = { count: 0 };
   const operationOf = (id: string) => ({ id, kind: isMutation(id) ? "mutation" : "read",
     parse: (raw: unknown) => isMutation(id) ? parseProjectMutation(id, raw) : raw });
   const invalid = publicError(new OperationError("invalid_request", "invalid_input"));
@@ -58,7 +65,7 @@ async function adapter(options: { fullAuthority?: boolean; refuseMint?: boolean;
       events.push("mint");
       return options.refuseMint ? { ok: false, error: publicError(new OperationError("unauthenticated", "invalid_credential")) } : { ok: true, context: {} };
     },
-    largeRequestCredentials: () => ({ ok: true }),
+    largeRequestCredentials: () => { largeChecks.count++; return { ok: true }; },
     eligible: () => true,
     providerSessionEligibility: () => "eligible",
     runtime: { now: () => Date.now() },
@@ -103,7 +110,7 @@ async function adapter(options: { fullAuthority?: boolean; refuseMint?: boolean;
     });
     call.on("error", error => { if (!answered) reject(error); }); call.end(text);
   });
-  return { events, released, statusInputs, send };
+  return { events, released, statusInputs, largeChecks, send };
 }
 
 const call = (name: string, args: unknown, id: number | string = 1, params: Record<string, unknown> = {}) =>
@@ -126,25 +133,40 @@ const VALID: Readonly<Record<ProjectMutationId, Record<string, unknown>>> = {
   "registration.move": { registrationId: "reg-1", expectedMappingVersion: 7, destinationProjectId: "project-b" },
 };
 
-/** A `project.create` with a Godot Web registration at the largest list shapes, well under the 64 KiB default ceiling. */
-function largeGodotCreate() {
+/**
+ * The largest Godot Web configuration's shape, as in `operations-http.test.ts`: 32 command arguments of 512
+ * characters (non-ASCII), 16 watched and 64 ignored paths of 220.
+ */
+function largestGodotWeb() {
   return {
-    name: "Godot",
-    registration: {
-      repositoryPath: "/srv/godot", port: 3010, launchPreset: "godot-web",
-      godotWeb: {
-        version: 1,
-        exporter: { kind: "command", command: ["godot", ...Array.from({ length: 31 }, (_, index) => `${index}`.padEnd(512, "a"))], outputDirectory: "build/web" },
-        watch: {
-          paths: Array.from({ length: 16 }, (_, index) => `src/${index}`.padEnd(220, "p")),
-          ignore: Array.from({ length: 64 }, (_, index) => `tmp/${index}`.padEnd(220, "i")),
-          debounceMs: 750,
-        },
-        liveReload: true, crossOriginIsolation: true,
-      },
+    version: 1,
+    exporter: { kind: "command", command: ["godot", ...Array.from({ length: 31 }, (_, index) => `${index}`.padEnd(512, "€"))], outputDirectory: "build/web" },
+    watch: {
+      paths: Array.from({ length: 16 }, (_, index) => `src/${index}`.padEnd(220, "p")),
+      ignore: Array.from({ length: 64 }, (_, index) => `tmp/${index}`.padEnd(220, "i")),
+      debounceMs: 750,
     },
+    liveReload: true, crossOriginIsolation: true,
   };
 }
+const LARGE_REGISTRATION = { repositoryPath: "/srv/godot", port: 3010, launchPreset: "godot-web", godotWeb: largestGodotWeb() };
+/** The two registration writes with the largest Godot Web configuration: valid inputs, as the contract parses them. */
+const LARGE: Readonly<Record<"project.create" | "registration.attach", Record<string, unknown>>> = {
+  "project.create": { name: "Godot", registration: LARGE_REGISTRATION },
+  "registration.attach": { projectId: "project-a", name: "Godot", ...LARGE_REGISTRATION },
+};
+const REGISTRATION_WRITES = ["project.create", "registration.attach"] as const;
+const OTHER_MUTATIONS = projectMutationIds.filter(id => !(REGISTRATION_WRITES as readonly string[]).includes(id));
+/** The message's JSON text as a client that escapes every non-ASCII character sends it: six bytes per `€`. */
+const escapedText = (message: unknown) => JSON.stringify(message).replace(/[\u0080-\uffff]/g, character => `\\u${character.charCodeAt(0).toString(16).padStart(4, "0")}`);
+/** `escapedText`, padded with trailing whitespace to exactly `bytes`. */
+const escapedPadded = (message: unknown, bytes: number) => {
+  const text = escapedText(message);
+  const missing = bytes - Buffer.byteLength(text);
+  if (missing < 0) throw new Error("message larger than the padded size");
+  return text + " ".repeat(missing);
+};
+const tooLarge = { status: 413, body: { error: { category: "payload_too_large", reason: "request_too_large" } } };
 
 /** A move answer under the destination with `name`, as the projection releases a stored registration. */
 const moved = (name: string) => ({ registration: { registrationId: "reg-1", projectId: "project-b", name, port: 3001, mappingVersion: 8 } });
@@ -213,27 +235,64 @@ describe("operations MCP project and registration mutations (D3-3b)", () => {
     expect(t.events.filter(event => event.startsWith("mutation:"))).toEqual([]);
   });
 
-  it("keeps the default 64 KiB request ceiling: a large valid Godot Web create passes, one byte past the ceiling is refused before mint", async () => {
+  it("admits the largest valid Godot Web create and attach above 64 KiB, up to 256 KiB plus the envelope, without a large slot", async () => {
     const t = await adapter();
-    const input = largeGodotCreate();
-    // The contract accepts it as given, defaults included, and it fits the default JSON shape.
-    expect(parseProjectMutation("project.create", input)).toEqual(input);
-    const message = call(toolOf("project.create").name, { ...input, [MCP_IDEMPOTENCY_ARGUMENT]: "godot-1" });
-    expect(Buffer.byteLength(JSON.stringify(message))).toBeGreaterThan(32 * KIB);
-    expect(Buffer.byteLength(JSON.stringify(message))).toBeLessThan(OPERATIONS_HTTP_LIMITS.bodyBytes);
-    expect((await t.send(padded(message, OPERATIONS_HTTP_LIMITS.bodyBytes))).body).toMatchObject({ result: { structuredContent: { operation: "project.create" } } });
-    expect(t.released).toEqual([{ operation: "project.create", input, key: "godot-1" }]);
-    // No allowance is declared for any project mutation.
-    for (const id of projectMutationIds) {
+    const outer = 256 * KIB + OPERATIONS_MCP_REQUEST_ENVELOPE_BYTES;
+    // The outer allowance is exactly the large-body threshold: reaching it asks for no large slot.
+    expect(outer).toBe(OPERATIONS_LARGE_BODY_BYTES);
+    for (const [index, id] of REGISTRATION_WRITES.entries()) {
+      expect(OPERATIONS_HTTP_LIMITS.operationBodyBytes[id], id).toBe(256 * KIB);
+      expect(isLargeOperation(id), id).toBe(false);
+      // The contract accepts it as given, defaults included, and it fits the default JSON shape.
+      expect(parseProjectMutation(id, LARGE[id]), id).toEqual(LARGE[id]);
+      const message = call(toolOf(id).name, { ...LARGE[id], [MCP_IDEMPOTENCY_ARGUMENT]: `godot-${index}` }, index + 1);
+      const sent = escapedText(message);
+      // A genuinely large input: past the default ceiling without any padding.
+      expect(Buffer.byteLength(sent), id).toBeGreaterThan(OPERATIONS_HTTP_LIMITS.bodyBytes);
+      expect(JSON.parse(sent), id).toEqual(message);
+      expect((await t.send(sent)).body, id).toMatchObject({ jsonrpc: "2.0", id: index + 1, result: { structuredContent: { operation: id } } });
+      expect((await t.send(escapedPadded(message, outer))).body, id).toMatchObject({ jsonrpc: "2.0", id: index + 1, result: { structuredContent: { operation: id } } });
+    }
+    expect(t.released).toEqual(REGISTRATION_WRITES.flatMap((id, index) => [0, 1].map(() => ({ operation: id, input: LARGE[id], key: `godot-${index}` }))));
+    expect(t.largeChecks.count).toBe(0);
+    // One byte past the outer allowance: refused before mint, for either write.
+    const mints = t.events.filter(event => event === "mint").length;
+    for (const [index, id] of REGISTRATION_WRITES.entries()) {
+      const message = call(toolOf(id).name, { ...LARGE[id], [MCP_IDEMPOTENCY_ARGUMENT]: `godot-${index}` }, index + 1);
+      expect(await t.send(escapedPadded(message, outer + 1)), id).toMatchObject(tooLarge);
+    }
+    expect(t.events.filter(event => event === "mint")).toHaveLength(mints);
+    expect(t.released).toHaveLength(4);
+  });
+
+  it("keeps the default 64 KiB ceiling for the other four mutations and every message that is not a classified create or attach call", async () => {
+    const t = await adapter();
+    for (const id of OTHER_MUTATIONS) {
       expect(Object.prototype.hasOwnProperty.call(OPERATIONS_HTTP_LIMITS.operationBodyBytes, id), id).toBe(false);
+      const message = call(toolOf(id).name, VALID[id]);
+      expect((await t.send(padded(message, OPERATIONS_HTTP_LIMITS.bodyBytes))).body, id).toMatchObject({ result: { structuredContent: { operation: id } } });
+    }
+    expect(t.released.map(each => each.operation)).toEqual(OTHER_MUTATIONS);
+    const mints = t.events.filter(event => event === "mint").length;
+    const create = toolOf("project.create").name;
+    const refused: ReadonlyArray<[string, unknown]> = [
+      ...OTHER_MUTATIONS.map((id): [string, unknown] => [id, call(toolOf(id).name, VALID[id])]),
+      // The allowance is keyed by the exact classification alone: a listing, another tool, a task call or an unknown name has none.
+      ["tools/list", { jsonrpc: "2.0", id: 1, method: "tools/list" }],
+      ["project_status", call("project_status", { projectId: "project-a" })],
+      ["task call", call(create, VALID["project.create"], 1, { task: {} })],
+      ["unknown tool", call("project_creates", VALID["project.create"])],
+      ["notification", { jsonrpc: "2.0", method: "tools/call", params: { name: create, arguments: VALID["project.create"] } }],
+    ];
+    for (const [label, message] of refused) expect(await t.send(padded(message, OPERATIONS_HTTP_LIMITS.bodyBytes + 1)), label).toMatchObject(tooLarge);
+    expect(t.events.filter(event => event === "mint")).toHaveLength(mints);
+    expect(t.released).toHaveLength(OTHER_MUTATIONS.length);
+    expect(t.largeChecks.count).toBe(0);
+    // The other per-operation maps declare nothing for any project mutation.
+    for (const id of projectMutationIds) {
       expect(Object.prototype.hasOwnProperty.call(OPERATIONS_HTTP_LIMITS.operationJson, id), id).toBe(false);
       expect(Object.prototype.hasOwnProperty.call(OPERATIONS_HTTP_LIMITS.operationResponseBytes, id), id).toBe(false);
     }
-    const mints = t.events.filter(event => event === "mint").length;
-    expect(await t.send(padded(message, OPERATIONS_HTTP_LIMITS.bodyBytes + 1)))
-      .toMatchObject({ status: 413, body: { error: { category: "payload_too_large", reason: "request_too_large" } } });
-    expect(t.events.filter(event => event === "mint")).toHaveLength(mints);
-    expect(t.released).toHaveLength(1);
   });
 
   it("delivers a move answer whose stored name is 224 KiB as a JSON string, for every escape class, within the default ceilings", async () => {

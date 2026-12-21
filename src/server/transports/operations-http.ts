@@ -118,11 +118,15 @@ const KNOWLEDGE_ATTACHMENT_LARGE_RESPONSES = Object.freeze(["attachment", "attac
  * a bounded Godot Web configuration (D3-3b): `project.create` and
  * `registration.attach`. Their input is at most 64 Ki UTF-16 code units of
  * text (`PROJECT_MUTATION_MAX_TEXT_UNITS`) in 512 nodes, so its JSON escapes
- * and UTF-8 can exceed API's 64 KiB and unix's 16 KiB. The other four project
- * mutations carry IDs and versions only and keep the listener defaults.
+ * and UTF-8 can exceed the 64 KiB default of API and MCP and unix's 16 KiB.
+ * The other four project mutations carry IDs and versions only and keep the
+ * listener defaults. No project mutation is served on the worker listener,
+ * which keeps its default for these two (`operationsBodyLimit`).
  */
 const PROJECT_REGISTRATION_BODY_BYTES = 256 * 1024;
 const PROJECT_REGISTRATION_WRITES = Object.freeze(["project.create", "registration.attach"] as const);
+/** The allowances the worker listener does not take: it serves no project mutation. */
+const WORKER_DEFAULT_OPERATIONS: ReadonlySet<string> = new Set(PROJECT_REGISTRATION_WRITES);
 
 /**
  * A manifest's shape: at most 10,000 entries of at most five fields each,
@@ -135,7 +139,9 @@ const KNOWLEDGE_ATTACHMENT_BATCH_JSON: OperationsJsonCeiling = Object.freeze({ m
 /**
  * API's existing 64 KiB ceiling; unix's ordinary-command ceiling is stricter.
  * An operation listed in `operationBodyBytes` has that ceiling on API and unix
- * instead, chosen from the validated raw path before the body is read; one
+ * instead, chosen from the validated raw path before the body is read (the
+ * MCP adapter reads the same map, keyed by its exact tool classification, and
+ * adds its envelope allowance); one
  * listed in `operationJson` is parsed with that ceiling instead of `json`; one
  * listed in `operationResponseBytes` may release that much instead of
  * `responseBytes` (`operationsResponseLimit`). The maps are fixed here: every
@@ -143,20 +149,17 @@ const KNOWLEDGE_ATTACHMENT_BATCH_JSON: OperationsJsonCeiling = Object.freeze({ m
  * shared contract and stay local to their operations; each of those
  * operations also holds a large slot (`operations-large-body.ts`).
  *
- * `localOperationBodyBytes` is the same kind of raw ceiling, granted on API
- * and unix only: the worker listener keeps its default, and the MCP adapter,
- * which reads `operationBodyBytes` alone, keeps its own envelope ceiling.
- * Both of its entries stay at the ordinary 256 KiB operation allowance, so
- * neither takes a large slot. The default JSON shape fits their inputs.
+ * The two project registration writes are listed at the ordinary 256 KiB
+ * operation allowance, so neither takes a large slot; the default JSON shape
+ * fits their inputs. The worker listener keeps its default for them.
  */
 export const OPERATIONS_HTTP_LIMITS = Object.freeze({ bodyBytes: 64 * 1024, unixBodyBytes: 16 * 1024,
   operationBodyBytes: Object.freeze(Object.fromEntries<number>([
     ...["create_thread", ...knowledgeContentNames.filter(name => isKnowledgeContentWrite(name))]
       .map((name): [string, number] => [`knowledge.${name}`, KNOWLEDGE_WRITE_BODY_BYTES]),
     ...KNOWLEDGE_ATTACHMENT_LARGE_REQUESTS.map((name): [string, number] => [`knowledge.${name}`, knowledgeAttachmentRequestBytes(name)]),
+    ...PROJECT_REGISTRATION_WRITES.map((id): [string, number] => [id, PROJECT_REGISTRATION_BODY_BYTES]),
   ])) as Readonly<Record<string, number>>,
-  localOperationBodyBytes: Object.freeze(Object.fromEntries<number>(PROJECT_REGISTRATION_WRITES
-    .map((id): [string, number] => [id, PROJECT_REGISTRATION_BODY_BYTES]))) as Readonly<Record<string, number>>,
   operationJson: Object.freeze(Object.fromEntries<OperationsJsonCeiling>([
     ...KNOWLEDGE_CONTENT_SHAPED_WRITES.map((name): [string, OperationsJsonCeiling] => [`knowledge.${name}`, KNOWLEDGE_CONTENT_JSON]),
     ["knowledge.check_attachment_batch", KNOWLEDGE_ATTACHMENT_BATCH_JSON],
@@ -247,15 +250,16 @@ function retryAfterOf(value: unknown): number | undefined {
 }
 
 /**
- * The body ceiling of one validated operation path on an HTTP listener: an
- * `operationBodyBytes` allowance on any listener, a `localOperationBodyBytes`
- * one on API and unix only, or the listener default. Own names only.
+ * The body ceiling of one validated operation path on an HTTP listener: its
+ * `operationBodyBytes` allowance (own names only), or the listener default.
+ * The worker listener keeps its default for the project registration writes,
+ * which it does not serve.
  */
-export function operationsBodyLimit(limits: Pick<typeof OPERATIONS_HTTP_LIMITS, "bodyBytes" | "unixBodyBytes" | "operationBodyBytes">
-  & { readonly localOperationBodyBytes?: Readonly<Record<string, number>> }, listener: string, operation: string): number {
-  if (Object.prototype.hasOwnProperty.call(limits.operationBodyBytes, operation)) return limits.operationBodyBytes[operation];
-  const local = limits.localOperationBodyBytes;
-  if ((listener === "api" || listener === "unix") && local !== undefined && Object.prototype.hasOwnProperty.call(local, operation)) return local[operation];
+export function operationsBodyLimit(limits: Pick<typeof OPERATIONS_HTTP_LIMITS, "bodyBytes" | "unixBodyBytes" | "operationBodyBytes">,
+  listener: string, operation: string): number {
+  const declared = Object.prototype.hasOwnProperty.call(limits.operationBodyBytes, operation)
+    && !(listener === "worker" && WORKER_DEFAULT_OPERATIONS.has(operation));
+  if (declared) return limits.operationBodyBytes[operation];
   return listener === "unix" ? Math.min(limits.bodyBytes, limits.unixBodyBytes) : limits.bodyBytes;
 }
 
