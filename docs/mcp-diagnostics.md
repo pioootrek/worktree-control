@@ -279,9 +279,14 @@ A separate SDK client opens a session on `/mcp/operations` and calls
 It reuses the returned cursor in the same session for a 20-second wait.
 The benchmark checks for a timeout with the same cursor and no status,
 checks that the waiter and sampler have stopped, then deletes that session.
+During this wait, expect one waiter and one target in `statusWaits` and
+zero legacy waiter timers. The extra session counts toward
+`mcp.coordination.live`. The `operations-session-deleted` observation
+records how long cleanup took. Children run with a private home and
+temporary directories and an explicit set of environment variables.
 Version 2 used the former project target of `wait_for_status_change`.
-After the original client
-exits and the lease expires, a new client checks the fixture's capacity
+After the original client exits and the lease expires, a new client
+checks the fixture's capacity
 slot for the `running` phase. Earlier measurements used compact project
 status. Compare runs only when they use the same probes.
 Each run uses its own isolated controller,
@@ -315,6 +320,9 @@ read per second and microbenchmarks 10,000 observation updates plus 1,000
 short-window RSS differences alone are not a causal memory-leak result.
 
 ## Recorded measurements — 2026-10-05
+
+These measurements used the legacy project wait. Its call and timer
+counts differ from those of the version 3 probe described above.
 
 The [raw resource report](measurements/mcp-diagnostics-20261005-resources.json)
 and [queued verification evidence](measurements/mcp-diagnostics-20261005-verification.json)
