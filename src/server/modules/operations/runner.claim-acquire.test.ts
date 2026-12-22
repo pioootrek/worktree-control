@@ -19,7 +19,9 @@ import {
  * predicate on the slot and `same_project` over both, with `liveSession`;
  * the effect declares its commit point and reports the slot changed to the
  * caller's session. `log.events` is one ordered trace of the store
- * transitions, the wait, the effect, the lease release and the one write.
+ * transitions, the wait, the effect, the runner's confirmation of the
+ * reported slot (the first slot resolution after the report, with whether the
+ * preparation was still held), the lease release and the one write.
  */
 
 interface ClaimInput { worktreePath: string }
@@ -41,20 +43,44 @@ const notStarted = (category: string, status: number, reason: string, retry = "n
 const CANCELLED = notStarted("unavailable", 503, "request_cancelled", "retry");
 
 interface Hooks {
-  /** Awaited inside `acquire` after it started and before the worktree check. */
-  wait?: Promise<unknown>;
+  /**
+   * Awaited inside `acquire` after it started and before the worktree check;
+   * a function receives the signal the runner passed to `acquire`.
+   */
+  wait?: Promise<unknown> | ((signal: AbortSignal | undefined) => Promise<unknown>);
   /** Runs inside `acquire` when it starts, before `wait`. */
   started?: () => void;
+  /**
+   * How a worktree outside the discovered set fails: `throw` rejects the
+   * preparation (the default); `verdict` resolves a lease with a false
+   * verdict that the effect refuses before its commit point, as the
+   * registry's claim handler does.
+   */
+  listing?: "throw" | "verdict";
 }
 
 function claimAcquire(state: State, hooks: Hooks = {}, id = "claim.acquire") {
   const { world, idempotency } = state;
   world.resolver.put(SLOT, projectA, { kind: "claim", holder: null });
-  const log = { acquires: 0, effects: 0, releases: 0, releasedInside: [] as boolean[], inputs: [] as object[], events: [] as string[] };
-  const prepared = new WeakMap<object, string>();
+  const log = {
+    acquires: 0, effects: 0, releases: 0, releasedInside: [] as boolean[], inputs: [] as object[], events: [] as string[],
+    signals: [] as (AbortSignal | undefined)[], reported: false,
+  };
+  /** The preparation per input: the listed worktree, or `false` for a false verdict. */
+  const prepared = new WeakMap<object, string | false>();
   const put = idempotency.put.bind(idempotency), giveBack = idempotency.release.bind(idempotency);
   idempotency.put = (storeKey, record) => { log.events.push(`put ${record.state}`); put(storeKey, record); };
   idempotency.release = (storeKey, attempt) => { log.events.push("give back"); giveBack(storeKey, attempt); };
+  // The first slot resolution after the effect reported its transition is the runner's confirmation.
+  const resolve = world.resolver.resolve.bind(world.resolver);
+  world.resolver.resolve = ref => {
+    if (log.reported && ref.kind === SLOT.kind && ref.id === SLOT.id) {
+      log.reported = false;
+      const last = log.inputs.at(-1);
+      log.events.push(`confirm ${last !== undefined && prepared.has(last) ? "prepared" : "dropped"}`);
+    }
+    return resolve(ref);
+  };
   const operation: ClaimAcquire = {
     id, kind: "mutation",
     requirement: {
@@ -69,14 +95,16 @@ function claimAcquire(state: State, hooks: Hooks = {}, id = "claim.acquire") {
     },
     resources: () => ({ registration: { ...REGISTRATION }, slot: { ...SLOT } }),
     transitions: ["slot"],
-    async acquire(value: ClaimInput): Promise<Lease> {
+    async acquire(value: ClaimInput, signal: AbortSignal | undefined): Promise<Lease> {
       log.acquires++;
       log.inputs.push(value);
+      log.signals.push(signal);
       log.events.push("acquire");
       hooks.started?.();
-      await hooks.wait;
-      if (!WORKTREES.includes(value.worktreePath)) throw new OperationError("conflict", "worktree_unavailable");
-      prepared.set(value, value.worktreePath);
+      await (typeof hooks.wait === "function" ? hooks.wait(signal) : hooks.wait);
+      const listed = WORKTREES.includes(value.worktreePath);
+      if (!listed && hooks.listing !== "verdict") throw new OperationError("conflict", "worktree_unavailable");
+      prepared.set(value, listed ? value.worktreePath : false);
       return { release: () => {
         log.releases++;
         log.releasedInside.push(world.admission.admitted);
@@ -93,9 +121,12 @@ function claimAcquire(state: State, hooks: Hooks = {}, id = "claim.acquire") {
       const worktreePath = prepared.get(value);
       const holder = scope.authority.coordinationSession;
       if (worktreePath === undefined || !holder) throw new OperationError("internal", "preparation_missing");
+      // A false verdict of the preparation reaches the handler, which refuses before its commit point.
+      if (worktreePath === false) throw new OperationError("conflict", "worktree_unavailable");
       scope.commit();
       world.resolver.setRelation(SLOT, { kind: "claim", holder });
       scope.transition("slot", { kind: "changed", projectId: projectA, relation: { kind: "claim", holder } });
+      log.reported = true;
       return { registrationId: REGISTRATION.id, worktreePath };
     } },
     retain: true, publicKeys: ["registrationId", "worktreePath"],
@@ -135,7 +166,8 @@ describe("claim.acquire with acquire: a held lease", () => {
     const { operation, log, prepared } = claimAcquire(state);
     const { options, writes } = delivery(world, log, keyed());
     expect(await runner.mutationRelease(operation, alice.context, MAIN, options)).toEqual({ status: "committed" });
-    expect(log.events).toEqual(["put reserved", "acquire", "effect", "put started", "release", "put completed", "commit"]);
+    // The slot is confirmed while the preparation is still held; the lease goes only after that, then the record.
+    expect(log.events).toEqual(["put reserved", "acquire", "effect", "put started", "confirm prepared", "release", "put completed", "commit"]);
     expect(writes).toEqual([commitWrite(RESULT, 4)]);
     expect(runs(world)).toBe(4);
     expect(log).toMatchObject({ acquires: 1, effects: 1, releases: 1, releasedInside: [true] });
@@ -170,6 +202,66 @@ describe("claim.acquire with acquire: a held lease", () => {
     expect(writes).toEqual([refuseWrite(notStarted("conflict", 409, "worktree_unavailable"), 2)]);
     expect(log).toMatchObject({ acquires: 1, effects: 0 });
     expect(holderOf(world)).toBeNull();
+    expect(idempotency.entries.size).toBe(0);
+  });
+
+  it("a false verdict of the preparation reaches the effect, which refuses before its commit point; the lease goes before the reservation", async () => {
+    const state = setup();
+    const { world, alice, runner, idempotency } = state;
+    const { operation, log, prepared } = claimAcquire(state, { listing: "verdict" });
+    const { options, writes } = delivery(world, log, keyed());
+    expect(await runner.mutationRelease(operation, alice.context, { worktreePath: "/elsewhere" }, options)).toEqual({ status: "committed" });
+    expect(log.events).toEqual(["put reserved", "acquire", "effect", "release", "give back", "refuse worktree_unavailable"]);
+    expect(writes).toEqual([refuseWrite(notStarted("conflict", 409, "worktree_unavailable"), 2)]);
+    expect(log).toMatchObject({ acquires: 1, effects: 1, releases: 1, releasedInside: [true] });
+    expect(prepared.has(log.inputs[0])).toBe(false);
+    expect(holderOf(world)).toBeNull();
+    expect(idempotency.entries.size).toBe(0);
+  });
+});
+
+describe("claim.acquire with acquire: a failed listing competing with a denial", () => {
+  const revoke = ({ world, alice }: State) => world.grants.revokeAll(alice.id);
+  const HIDDEN = notStarted("not_found", 404, "resource_not_found");
+
+  it.each<[Hooks["listing"], string[], number]>([
+    ["throw", ["put reserved", "acquire", "give back", "refuse resource_not_found"], 0],
+    ["verdict", ["put reserved", "acquire", "release", "give back", "refuse resource_not_found"], 1],
+  ])("mutationRelease (listing: %s): the failed preparation is latched, phase 3's fresh decision on lost grants answers", async (listing, events, releases) => {
+    const state = setup();
+    const { world, alice, runner, idempotency } = state;
+    const { operation, log } = claimAcquire(state, { listing, started: () => revoke(state) });
+    const { options, writes } = delivery(world, log, keyed());
+    expect(await runner.mutationRelease(operation, alice.context, { worktreePath: "/elsewhere" }, options)).toEqual({ status: "committed" });
+    // The worktree answer never reaches a caller who lost access: not even that the path is not discovered.
+    expect(log.events).toEqual(events);
+    expect(writes).toEqual([refuseWrite(HIDDEN, 2)]);
+    expect(log).toMatchObject({ acquires: 1, effects: 0, releases });
+    expect(holderOf(world)).toBeNull();
+    expect(idempotency.entries.size).toBe(0);
+  });
+
+  it("run() without a delivery propagates a rejected preparation at once, before phase 3 and its decision on lost grants", async () => {
+    const state = setup();
+    const { world, alice, runner, idempotency } = state;
+    const { operation, log } = claimAcquire(state, { started: () => revoke(state) });
+    const before = runs(world);
+    expect(await runner.run(operation, alice.context, { worktreePath: "/elsewhere" }, keyed()))
+      .toEqual({ ok: false, error: notStarted("conflict", 409, "worktree_unavailable") });
+    expect(log.events).toEqual(["put reserved", "acquire", "give back"]);
+    // Phase 1 and the reservation's give-back only; phase 3 never ran.
+    expect(runs(world) - before).toBe(2);
+    expect(log).toMatchObject({ acquires: 1, effects: 0, releases: 0 });
+    expect(idempotency.entries.size).toBe(0);
+  });
+
+  it("run() without a delivery with a false verdict holds the lease into phase 3, whose fresh decision on lost grants answers", async () => {
+    const state = setup();
+    const { world, alice, runner, idempotency } = state;
+    const { operation, log } = claimAcquire(state, { listing: "verdict", started: () => revoke(state) });
+    expect(await runner.run(operation, alice.context, { worktreePath: "/elsewhere" }, keyed())).toEqual({ ok: false, error: HIDDEN });
+    expect(log.events).toEqual(["put reserved", "acquire", "release", "give back"]);
+    expect(log).toMatchObject({ acquires: 1, effects: 0, releases: 1 });
     expect(idempotency.entries.size).toBe(0);
   });
 });
@@ -224,24 +316,46 @@ describe("claim.acquire with acquire: cancellation", () => {
     expect(holderOf(world)).toBeNull();
   });
 
-  it("an abort answered by the preparation's own rejection is request_cancelled, without an unhandled rejection", async () => {
+  it("an abort answered by the preparation's own rejection, on the signal the runner passed it, is request_cancelled; a later admission completes", async () => {
     const state = setup();
     const { world, alice, runner, idempotency } = state;
     const controller = new AbortController();
-    const aborted = new Promise((_resolve, reject) => controller.signal.addEventListener("abort", () => reject(new Error("aborted /secret")), { once: true }));
-    const { operation, log } = claimAcquire(state, { wait: aborted });
+    const heard = { rejected: 0 };
+    // The preparation listens only to the signal it received through the runner, never to the caller's controller.
+    const hooks: Hooks = {
+      wait: received => new Promise((_resolve, reject) => received?.addEventListener("abort", () => {
+        heard.rejected++;
+        reject(new Error("aborted /secret"));
+      }, { once: true })),
+    };
+    const { operation, log } = claimAcquire(state, hooks);
     const { options, writes } = delivery(world, log, { ...keyed(), signal: controller.signal });
     const seen = await unhandledDuring(async () => {
       const pending = runner.mutationRelease(operation, alice.context, MAIN, options);
       for (let index = 0; index < 5; index++) await tick();
+      expect(log.signals).toHaveLength(1);
+      expect(log.signals[0]?.aborted).toBe(false);
       controller.abort();
       expect(await pending).toEqual({ status: "refused", error: CANCELLED });
     });
     expect(seen).toEqual([]);
+    expect(log.signals[0]).toBe(controller.signal);
+    expect(heard.rejected).toBe(1);
     expect(writes).toEqual([]);
     expect(log).toMatchObject({ acquires: 1, effects: 0, releases: 0 });
     expect(idempotency.entries.size).toBe(0);
     expect(holderOf(world)).toBeNull();
+    // Nothing of the cancelled call holds admission or the key: a follow-up under the same key commits.
+    expect(world.admission.admitted).toBe(false);
+    expect(await world.admission.run(() => world.admission.admitted)).toBe(true);
+    hooks.wait = undefined;
+    log.events.length = 0;
+    const next = delivery(world, log, keyed());
+    expect(await runner.mutationRelease(operation, alice.context, MAIN, next.options)).toEqual({ status: "committed" });
+    expect(log.events).toEqual(["put reserved", "acquire", "effect", "put started", "confirm prepared", "release", "put completed", "commit"]);
+    expect(next.writes).toHaveLength(1);
+    expect(next.writes[0]).toMatchObject({ kind: "commit", value: RESULT });
+    expect(holderOf(world)).toEqual(alice.session);
   });
 
   it("a caller gone right after its reservation never starts the preparation", async () => {
