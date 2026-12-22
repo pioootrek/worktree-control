@@ -325,17 +325,28 @@ named deferral.
 
 The security double review of D3-4a was done by two reviewers from
 different model families, a static review and an attack review. None of
-their findings is reachable at the D3-4a head, because the four operations
-are unmounted. Their open items are obligations of the later sub-steps, to
-be met before the operations mount:
+their findings is reachable through a transport at the D3-4a head, because
+the four operation flows are unmounted; schema step 60 itself runs in every
+integration build. Both reviewers re-checked head `7d420e17` and
+recommended merging D3-4a as an unmounted step, with no blocker. The items
+of that re-check are taken in D3-4a: the slot's registration ID in the
+operation contract's grammar, one time domain for every claim instant, test
+isolation and coverage, and wording. The remaining open items are
+obligations of the later sub-steps, to be met before the operations mount:
 
 - **Clock.** An authoritative non-decreasing clock, or a fail-closed rule
   for a clock that moves back, covering reads as well as writes. Today only
   a write earlier than the slot's last write is refused.
-- **One phase time.** The resolver and the handler and store read the clock
-  separately, so one phase can see a claim live in resolution and expired
-  in its effect. The runner's phase time must be passed into claim
-  resolution before mounting.
+- **One phase time.** The runner samples the phase time once, before
+  resolution, and the handler and store share that sample; the resolver
+  samples the clock again at each claim lookup. With a clock that only
+  moves forward, the later lookup can see a claim elapsed that the earlier
+  phase sample still sees live, for example an acquisition resolved over an
+  empty slot that the store, at the phase time, still finds held, answered
+  as `claim_store_disagreed`. The opposite order, live in resolution and
+  elapsed in the effect, needs a clock that moved back (see the item
+  above). The runner's phase time must be passed into claim resolution
+  before mounting.
 - **Exact confirmation.** Transition confirmation must be bound to the
   revision that the store returned, or every slot change must be
   serialized through confirmation by the lifecycle hold. Otherwise a
