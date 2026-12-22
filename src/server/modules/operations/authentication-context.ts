@@ -240,6 +240,19 @@ function ask(path: AcceptedPath, call: () => VerifiedCredential | null): Verifie
   try { return copyVerification(path, call()); } catch { return null; }
 }
 
+/**
+ * The mint-time verification of a presented credential on `path`, in a scope
+ * of its own: the presented secret and the verifier call that reads it live
+ * only here, so no closure a minted context keeps (its `current`) shares a
+ * scope with them. The context keeps the verified copy alone and revalidates
+ * through `verifier.current`, which never receives a secret.
+ */
+function verifyPresented(verifier: CredentialVerifier, path: AcceptedPath, presented: PresentedCredentials): Verified | null {
+  const secret = path === "provider_session" ? presented.providerSession?.secret ?? null
+    : path === "anonymous_installation" ? null : presented.bearers[0]?.secret ?? null;
+  return ask(path, () => verifier.verify(path, secret));
+}
+
 /** Copies and validates one verifier answer for `path`. `null` when anything is malformed or does not fit the path. */
 function copyVerification(path: AcceptedPath, value: VerifiedCredential | null): Verified | null {
   // A verifier is synchronous (decision W): a thenable answer is no answer, and its rejection is absorbed.
@@ -348,9 +361,7 @@ export function createListenerBoundary(options: {
       return mint(mode, listener, current, null, admission.kind);
     }
     if (path === "operator_offline") throw unauthenticated("coordination_listener_excluded");
-    const secret = path === "provider_session" ? presented.providerSession?.secret ?? null
-      : path === "anonymous_installation" ? null : presented.bearers[0]?.secret ?? null;
-    const baseline = ask(path, () => verifier.verify(path, secret));
+    const baseline = verifyPresented(verifier, path, presented);
     if (!baseline) throw unauthenticated("invalid_credential");
     if (baseline.session !== null) throw unauthenticated("coordination_session_conflict");
     const admission = beginCoordination(coordination, parsed, { mode, listener, actor: baseline.actor, identity: baseline.identity });
@@ -385,10 +396,8 @@ export function createListenerBoundary(options: {
         current();
         return mint(mode, listener, current);
       }
-      const secret = path === "provider_session" ? presented.providerSession?.secret ?? null
-        : path === "anonymous_installation" ? null : presented.bearers[0]?.secret ?? null;
       // The baseline is a deep, frozen copy taken once at mint.
-      const baseline = ask(path, () => verifier.verify(path, secret));
+      const baseline = verifyPresented(verifier, path, presented);
       if (!baseline) throw unauthenticated("invalid_credential");
       const current = (): CurrentAuthority => {
         if (!holds(open())) throw listenerClosed();

@@ -1,7 +1,7 @@
 import { types } from "node:util";
 import {
   effectStates, errorCategoryStatus, retryDispositions,
-  type ActorKind, type InstallationPermission, type ProjectId, type ProjectPermission, type PublicOperationError,
+  type ActorKind, type InstallationPermission, type ListenerKind, type ProjectId, type ProjectPermission, type PublicOperationError,
 } from "@/shared/contracts/operations";
 import { isFullAuthority, type CoordinationSessionRef, type CurrentAuthority } from "./authentication-context";
 import { sameSession } from "./coordination-binding";
@@ -26,6 +26,18 @@ export interface Page<T> { items: T[]; nextCursor: string | null }
 export interface ReleaseContext {
   readonly actorKind: ActorKind;
   readonly fullAuthority: boolean;
+  /**
+   * The listener of the deciding phase's revalidated authority (D3-5), for
+   * projections gated by surface (a force-release handle only on the API
+   * and unix listeners). A hint for what to release, never a permission.
+   */
+  readonly listener: ListenerKind;
+  /**
+   * The deciding phase's time (D3-5): the one runtime clock sample its
+   * decision and resolution used. A projection that depends on time (an
+   * expiry, an age) uses it, never a clock of its own.
+   */
+  readonly now: number;
   readonly resources: ResolvedResources;
   /**
    * Whether `session` is exactly the caller's coordination session (ID,
@@ -75,7 +87,7 @@ function decodeCursor(cursor: string): string {
 }
 
 export function createReleaseContext(authority: CurrentAuthority, permissions: EffectivePermissions, resources: ResolvedResources,
-  collectionPermissions: readonly ProjectPermission[] = []): ReleaseContext {
+  collectionPermissions: readonly ProjectPermission[], now: number): ReleaseContext {
   const full = isFullAuthority(authority.actor);
   const session = authority.coordinationSession;
   const required = Object.freeze([...collectionPermissions]);
@@ -87,6 +99,8 @@ export function createReleaseContext(authority: CurrentAuthority, permissions: E
   const context: ReleaseContext = {
     actorKind: authority.actor.kind,
     fullAuthority: full,
+    listener: authority.listener,
+    now,
     resources,
     ownsSession: other => !!other && session !== null && sameSession(other, session),
     can,

@@ -94,12 +94,13 @@ const PROJECT_MUTATIONS_FACTORY = "createProjectMutations";
 const PROJECT_MUTATIONS_DEFINITION = "src/server/modules/operations/project-mutations.ts";
 const OPERATIONS_INDEX = "src/server/modules/operations/index.ts";
 /**
- * The module's factory of the four claim operations (D3-4a). Unmounted: the
- * only production files that may name it are its one exported declaration in
+ * The module's factory of the four claim operations (D3-4a). The only
+ * production files that may name it are its one exported declaration in
  * {@link CLAIM_DEFINITIONS}, the public index's one plain re-export and, in
  * the bootstrap adapter {@link CLAIM_PORTS_ADAPTER}, one plain import from
  * `../modules/operations` and one call inside its exported
- * {@link CLAIM_ADAPTER_FUNCTION}. No composition imports or calls it.
+ * {@link CLAIM_ADAPTER_FUNCTION}. Since D3-5 the composition mounts them
+ * through that adapter function, never through the factory itself.
  */
 const CLAIM_OPERATIONS_FACTORY = "createClaimOperations";
 const CLAIM_DEFINITIONS = "src/server/modules/operations/claims.ts";
@@ -114,21 +115,76 @@ const CLAIM_PORTS = "ClaimPorts";
 /**
  * The D3-4a bootstrap adapter of the claim operations: their ports over the
  * store's claim slot port, the registration row, Git and the project
- * directory, and the resolver's claim reader. Unmounted: no production file
- * imports it ({@link CLAIM_PORTS_ADAPTER_IMPORTERS} is empty), so no
- * composition, transport, CLI command or descriptor reaches the operations.
- * It reaches the module through its public index only.
+ * directory, and the resolver's claim reader. Since D3-5 exactly the
+ * composition imports it ({@link CLAIM_PORTS_ADAPTER_IMPORTERS}), and only
+ * the values in {@link CLAIM_COMPOSITION_IMPORTS}; no transport, CLI command
+ * or descriptor reaches it. It reaches the module through its public index
+ * only.
  */
 const CLAIM_PORTS_ADAPTER = "src/server/bootstrap/claims.ts";
-/** The production importers of {@link CLAIM_PORTS_ADAPTER}: none while the claim operations stay unmounted. */
-const CLAIM_PORTS_ADAPTER_IMPORTERS: Readonly<Record<string, string>> = Object.freeze({});
+/** The one production importer of {@link CLAIM_PORTS_ADAPTER} (D3-5). */
+const CLAIM_PORTS_ADAPTER_IMPORTERS: Readonly<Record<string, string>> = Object.freeze({
+  "src/server/bootstrap/operations-runtime.ts": "D3-5 composition builds the four claim operations once through the adapter function and gives the resolver the adapter's claim reader",
+});
 /** The adapter's function, the one place the claim factory may be called. */
 const CLAIM_ADAPTER_FUNCTION = "claimOperations";
-/** The production composition files that must not name the claim adapter or its exports while it is unmounted. */
+/**
+ * Bootstrap files that may import {@link CLAIM_PORTS_ADAPTER} but need not
+ * (D3-5), each with its reason and the only values it may import: the
+ * runtime lifecycle adapter may share the claim audit actor, so a forced
+ * stop's audit names its actor as a forced claim release does.
+ */
+const CLAIM_ADAPTER_OPTIONAL_IMPORTERS: Readonly<Record<string, { readonly reason: string; readonly values: readonly string[] }>> = Object.freeze({
+  "src/server/bootstrap/runtime-lifecycle.ts": Object.freeze({
+    reason: "D3-5 runtime lifecycle adapter names the actor of a runtime audit as the claim adapter does", values: Object.freeze(["claimAuditActor"]),
+  }),
+});
+/**
+ * The values the composition may import from {@link CLAIM_PORTS_ADAPTER}
+ * (D3-5): the adapter function, called once inside the composition function,
+ * and the resolver's claim reader. Type-only imports are free.
+ */
+const CLAIM_COMPOSITION_IMPORTS = Object.freeze([CLAIM_ADAPTER_FUNCTION, "claimSlotResolution"]);
+/** The production compositions other than the online one that must not name the claim adapter or its exports. */
 const CLAIM_UNMOUNTED_COMPOSITIONS = Object.freeze([
-  "src/server/bootstrap/operations-runtime.ts", "src/server/bootstrap/offline-operations-runtime.ts", "src/server/transports/operations-mcp.ts",
+  "src/server/bootstrap/offline-operations-runtime.ts", "src/server/transports/operations-mcp.ts",
   "src/server/transports/operations-http.ts", "src/cli/index.ts",
 ]);
+/**
+ * The module's factory of the six runtime operations (D3-5): five lifecycle
+ * mutations and the metrics read. Like the project mutations, the only
+ * production files that may name it are its one exported declaration in
+ * {@link RUNTIME_DEFINITIONS}, the public index's one plain re-export and the
+ * composition's one plain import from the public index and one call inside
+ * `buildOperationsRuntime`.
+ */
+const RUNTIME_OPERATIONS_FACTORY = "createRuntimeOperations";
+const RUNTIME_DEFINITIONS = "src/server/modules/operations/runtime.ts";
+/**
+ * The runtime operations' ports (D3-5), an interface of
+ * {@link RUNTIME_DEFINITIONS}. No production file but the definitions and the
+ * public index's type re-export names them: the bootstrap lifecycle adapter
+ * {@link RUNTIME_LIFECYCLE_ADAPTER} supplies them structurally, so no other
+ * file can declare, build or pass them under that name.
+ */
+const RUNTIME_PORTS = "RuntimeOperationPorts";
+/**
+ * The D3-5 bootstrap lifecycle adapter: the runtime ports over the project
+ * lifecycle's registration hold, the claim slot and the runtime effects. It
+ * reaches the module through its public index only, and exactly the
+ * composition imports it ({@link RUNTIME_LIFECYCLE_ADAPTER_IMPORTERS}).
+ */
+const RUNTIME_LIFECYCLE_ADAPTER = "src/server/bootstrap/runtime-lifecycle.ts";
+/** The one production importer of {@link RUNTIME_LIFECYCLE_ADAPTER} (D3-5). */
+const RUNTIME_LIFECYCLE_ADAPTER_IMPORTERS: Readonly<Record<string, string>> = Object.freeze({
+  "src/server/bootstrap/operations-runtime.ts": "D3-5 composition builds the runtime ports once and gives the claim operations the same registration hold",
+});
+/**
+ * The browser-safe shared contracts of the runtime operations (D3-5). They
+ * reach zod and other shared contracts only: no builtin, server, CLI or
+ * feature path.
+ */
+const RUNTIME_CONTRACTS = Object.freeze(["src/shared/contracts/runtime-operations.ts", "src/shared/contracts/runtime-results.ts"]);
 /** The composition's function, the one place the factory may be called. */
 const COMPOSITION_FUNCTION = "buildOperationsRuntime";
 /**
@@ -208,7 +264,14 @@ const APPROVED_IMPORTERS: Readonly<Record<string, string>> = Object.freeze({
   "src/server/transports/operations-mcp-knowledge-limits.test.ts": "D3-2b MCP request allowance test builds its runtime's refusals with the module's public OperationError and publicError; not a production importer",
   "tests/ui/account-fixture.ts": "D3-2b account UI fixture derives each fixture role's project permissions from the shared contract's roleDefinitions and projectPermissions; test support, not a production importer",
   [PROJECT_MUTATION_PORTS]: "D3-3a ports of the six project and registration mutations over the store, imported by the composition alone since D3-3b and never constructing the operations: the module's public index only",
-  [CLAIM_PORTS_ADAPTER]: "D3-4a unmounted bootstrap ports of the four claim operations over the store and Git, and the resolver's claim reader; imported by no production file: the module's public index only",
+  [CLAIM_PORTS_ADAPTER]: "D3-4a bootstrap ports of the four claim operations over the store and Git, and the resolver's claim reader, mounted by the composition since D3-5: the module's public index only",
+  [RUNTIME_LIFECYCLE_ADAPTER]: "D3-5 bootstrap ports of the six runtime operations over the registration hold and the runtime effects, imported by the composition alone and never constructing the operations: the module's public index only",
+  "src/server/modules/runtime/runtime-effects.ts": "D3-5 runtime effects raise the effect point's refusals through the module's public OperationError only",
+  "src/features/account/account-projects.tsx": "D3-5 browser account projects view types its registration controls by the shared contract's ProjectPermission only; never the module or a server path",
+  "src/features/account/account-registration-controls.tsx": "D3-5 browser registration controls type their permissions by the shared contract's ProjectPermission only; never the module or a server path",
+  "src/features/projects/registry-claims.ts": "D3-5 browser registry claim model reads the claim relation of the shared contract's project list items only; never the module or a server path",
+  "src/features/projects/registry-claims.test.ts": "D3-5 registry claim model test types its project list fixtures by the shared contract's ProjectListItem only; not a production importer",
+  "src/server/modules/runtime/runtime-effects.test.ts": "D3-5 runtime effects test checks the effect point's refusals with the module's public OperationError; not a production importer",
   "src/server/bootstrap/claims.composition.test.ts": "D3-4a drives the unmounted claim adapter and the claim operations through the real runner over a real store with the module's public index and its fixtures; not a production importer",
   "src/shared/contracts/project-mutations.test.ts": "D3-3a checks the shared project mutation inputs against the shared contract's projectId and registrationId brands; not a production importer",
   "src/shared/contracts/project-mutation-results.ts": "D3-3b browser-safe decoder of the six project mutation results, shared by the browser client and the CLI, checks IDs with the shared contract's projectId and registrationId only; never the module or a server path",
@@ -259,6 +322,12 @@ const APPROVED_IMPORTERS: Readonly<Record<string, string>> = Object.freeze({
  * contract alone and, like browser code, no builtin and no server or CLI
  * path, and the API, unix and MCP project wait tests, which reach the public
  * index and, for the API and unix test only, the shared contract.
+ *
+ * D3-5 adds the runtime lifecycle adapter and the runtime effects, which
+ * reach the public index alone, and the browser account projects view, its
+ * registration controls and the registry claim model and its test, which
+ * reach the shared contract alone and no builtin, server or CLI path, and
+ * the runtime effects test, which reaches the public index alone.
  */
 const NARROW_IMPORTERS: Readonly<Record<string, readonly string[]>> = Object.freeze({
   "packages/auth-provider-better-auth-proof/test/account-lifecycle.test.ts": ["src/server/modules/operations/http-boundary-driver.ts", "src/shared/contracts/operations.ts"],
@@ -294,6 +363,13 @@ const NARROW_IMPORTERS: Readonly<Record<string, readonly string[]>> = Object.fre
   "tests/ui/account-fixture.ts": ["src/shared/contracts/operations.ts"],
   [PROJECT_MUTATION_PORTS]: ["src/server/modules/operations/index.ts"],
   [CLAIM_PORTS_ADAPTER]: ["src/server/modules/operations/index.ts"],
+  [RUNTIME_LIFECYCLE_ADAPTER]: ["src/server/modules/operations/index.ts"],
+  "src/server/modules/runtime/runtime-effects.ts": ["src/server/modules/operations/index.ts"],
+  "src/features/account/account-projects.tsx": ["src/shared/contracts/operations.ts"],
+  "src/features/account/account-registration-controls.tsx": ["src/shared/contracts/operations.ts"],
+  "src/features/projects/registry-claims.ts": ["src/shared/contracts/operations.ts"],
+  "src/features/projects/registry-claims.test.ts": ["src/shared/contracts/operations.ts"],
+  "src/server/modules/runtime/runtime-effects.test.ts": ["src/server/modules/operations/index.ts"],
   "src/shared/contracts/project-mutations.test.ts": ["src/shared/contracts/operations.ts"],
   "src/shared/contracts/project-mutation-results.ts": ["src/shared/contracts/operations.ts"],
   "src/server/transports/operations-mcp-projects.test.ts": ["src/server/modules/operations/index.ts"],
@@ -568,10 +644,14 @@ interface FactorySpec {
 const PROJECT_MUTATIONS_FACTORY_SPEC: FactorySpec = Object.freeze({
   factory: PROJECT_MUTATIONS_FACTORY, definition: PROJECT_MUTATIONS_DEFINITION, from: "./project-mutations", composed: true,
 });
-/** D3-4a: the claim factory is declared, re-exported and built by its unmounted adapter, never imported or called by a composition. */
+/** D3-4a: the claim factory is declared, re-exported and built by its adapter, never imported or called by a composition (since D3-5 the composition calls the adapter). */
 const CLAIM_OPERATIONS_FACTORY_SPEC: FactorySpec = Object.freeze({
   factory: CLAIM_OPERATIONS_FACTORY, definition: CLAIM_DEFINITIONS, from: "./claims", composed: false,
   adapter: Object.freeze({ file: CLAIM_PORTS_ADAPTER, function: CLAIM_ADAPTER_FUNCTION }),
+});
+/** D3-5: the runtime factory is declared, re-exported, imported by the composition and called once inside its function. */
+const RUNTIME_OPERATIONS_FACTORY_SPEC: FactorySpec = Object.freeze({
+  factory: RUNTIME_OPERATIONS_FACTORY, definition: RUNTIME_DEFINITIONS, from: "./runtime", composed: true,
 });
 
 function factoryMentions(root: string, spec: FactorySpec = PROJECT_MUTATIONS_FACTORY_SPEC): string[] {
@@ -635,50 +715,60 @@ function factoryMentions(root: string, spec: FactorySpec = PROJECT_MUTATIONS_FAC
   return found;
 }
 
+/** An operations' ports interface, its definitions module, the index's re-export specifier and the bootstrap adapter that names it, if any. */
+interface PortsSpec {
+  readonly ports: string;
+  readonly definitions: string;
+  readonly from: string;
+  readonly adapter?: string;
+}
+const CLAIM_PORTS_SPEC: PortsSpec = Object.freeze({ ports: CLAIM_PORTS, definitions: CLAIM_DEFINITIONS, from: "./claims", adapter: CLAIM_PORTS_ADAPTER });
+const RUNTIME_PORTS_SPEC: PortsSpec = Object.freeze({ ports: RUNTIME_PORTS, definitions: RUNTIME_DEFINITIONS, from: "./runtime" });
+
 /**
- * Every production mention of {@link CLAIM_PORTS} outside
- * {@link CLAIM_DEFINITIONS}, which declares and uses them, the bootstrap
- * adapter {@link CLAIM_PORTS_ADAPTER}, which implements them, and the public
- * index, which may name them only in a type re-export from `./claims`: an
- * identifier or a string or template part containing the name. Comments are
- * not mentions. Production is the inventory of {@link factoryMentions}. A
- * definitions module that no longer declares the interface, and an adapter
- * that no longer names it, are error lines, so a rename cannot leave the
- * check empty.
+ * Every production mention of a ports interface outside its definitions
+ * module, which declares and uses it, its bootstrap adapter, if the spec
+ * names one, which implements it, and the public index, which may name it
+ * only in a type re-export from the definitions: an identifier or a string or
+ * template part containing the name. Comments are not mentions. Production is
+ * the inventory of {@link factoryMentions}. A definitions module that no
+ * longer declares the interface, and a named adapter that no longer names
+ * it, are error lines, so a rename cannot leave the check empty.
  */
-function claimPortsMentions(root: string): string[] {
+function portsMentions(root: string, spec: PortsSpec = CLAIM_PORTS_SPEC): string[] {
   const found: string[] = [];
+  const { ports, definitions, adapter } = spec;
   let declared = 0, adapted = 0;
   for (const file of createGuard(root, false, PROJECT_MUTATION_PORTS).inventory().files) {
     const name = relative(root, file).split(sep).join("/");
     const text = readFileSync(file, "utf8");
-    if (!text.includes(CLAIM_PORTS)) continue;
+    if (!text.includes(ports)) continue;
     const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, scriptKind(file));
     const reexport = (node: ts.Identifier) => {
       if (name !== OPERATIONS_INDEX || !ts.isExportSpecifier(node.parent) || node.parent.propertyName || node.parent.name !== node) return false;
       const statement = node.parent.parent.parent;
       return (node.parent.isTypeOnly || statement.isTypeOnly) && !!statement.moduleSpecifier && ts.isStringLiteral(statement.moduleSpecifier)
-        && statement.moduleSpecifier.text === "./claims";
+        && statement.moduleSpecifier.text === spec.from;
     };
     const visit = (node: ts.Node) => {
-      const named = ts.isIdentifier(node) ? node.text === CLAIM_PORTS
-        : (ts.isStringLiteralLike(node) || ts.isTemplateHead(node) || ts.isTemplateMiddle(node) || ts.isTemplateTail(node)) && node.text.includes(CLAIM_PORTS);
+      const named = ts.isIdentifier(node) ? node.text === ports
+        : (ts.isStringLiteralLike(node) || ts.isTemplateHead(node) || ts.isTemplateMiddle(node) || ts.isTemplateTail(node)) && node.text.includes(ports);
       if (named) {
-        if (name === CLAIM_DEFINITIONS) {
+        if (name === definitions) {
           if (ts.isIdentifier(node) && ts.isInterfaceDeclaration(node.parent) && node.parent.name === node
             && (node.parent.modifiers ?? []).some(modifier => modifier.kind === ts.SyntaxKind.ExportKeyword)) declared += 1;
-        } else if (name === CLAIM_PORTS_ADAPTER) {
+        } else if (name === adapter) {
           if (ts.isIdentifier(node)) adapted += 1;
         } else if (!(ts.isIdentifier(node) && reexport(node))) {
-          found.push(`${name}: names ${CLAIM_PORTS} at line ${source.getLineAndCharacterOfPosition(node.getStart(source)).line + 1}`);
+          found.push(`${name}: names ${ports} at line ${source.getLineAndCharacterOfPosition(node.getStart(source)).line + 1}`);
         }
       }
       ts.forEachChild(node, visit);
     };
     visit(source);
   }
-  if (declared !== 1) found.push(`${CLAIM_DEFINITIONS}: ${declared} exported declarations of ${CLAIM_PORTS} instead of exactly one`);
-  if (adapted === 0) found.push(`${CLAIM_PORTS_ADAPTER}: names ${CLAIM_PORTS} nowhere`);
+  if (declared !== 1) found.push(`${definitions}: ${declared} exported declarations of ${ports} instead of exactly one`);
+  if (adapter !== undefined && adapted === 0) found.push(`${adapter}: names ${ports} nowhere`);
   return found;
 }
 
@@ -709,6 +799,104 @@ function offlineCompositionUses(root: string): string[] {
   // Each type-only specifier appears once among the literals; a second literal of it is another kind of use.
   for (const specifier of typeOnly) if (literals.filter(each => each === specifier).length !== 1) found.push(`${OFFLINE_PROJECT_MUTATIONS}: reaches ${specifier} beyond a type-only import`);
   if (reached === 0) found.push(`${OFFLINE_PROJECT_MUTATIONS}: does not import the composition`);
+  return found;
+}
+
+/**
+ * How a file, the composition by default, uses a bootstrap adapter it
+ * imports (D3-5), as text lines; empty when it imports the adapter only
+ * through import declarations whose value names are plain, unaliased members
+ * of `values` (type-only imports are free) and reaches it through no other
+ * specifier (no re-export, side-effect, default, namespace or dynamic
+ * import). With a `call`, the file also calls it exactly once, directly
+ * inside the exported {@link COMPOSITION_FUNCTION}, and references the
+ * imported binding nowhere else; a property of that name (an option key, a
+ * member access) is not a reference. A file that does not import the adapter
+ * is an error line, so the check cannot pass empty.
+ */
+function compositionAdapterUses(root: string, adapter: string, values: readonly string[], call: string | null, file = COMPOSITION): string[] {
+  const path = join(root, file);
+  if (!existsSync(path)) return [`${file}: missing`];
+  const guard = createGuard(root, false, adapter), text = readFileSync(path, "utf8");
+  const source = ts.createSourceFile(path, text, ts.ScriptTarget.Latest, true, scriptKind(path));
+  const found: string[] = [];
+  const line = (node: ts.Node) => source.getLineAndCharacterOfPosition(node.getStart(source)).line + 1;
+  const reaching = analyse(path, text).literals.filter(specifier => guard.reaches(path, specifier));
+  if (reaching.length === 0) return [`${file}: does not import ${adapter}`];
+  let declared = 0, calls = 0;
+  const imported = new Set<ts.Identifier>();
+  /** The import declarations reaching the adapter: their names are checked here, never counted as mentions below. */
+  const adapterImports = new Set<ts.ImportDeclaration>();
+  for (const statement of source.statements) {
+    if (ts.isExportDeclaration(statement) && statement.moduleSpecifier && ts.isStringLiteral(statement.moduleSpecifier) && guard.reaches(path, statement.moduleSpecifier.text)) {
+      found.push(`${file}: re-exports ${statement.moduleSpecifier.text} at line ${line(statement)}`);
+      declared += 1;
+    }
+    if (!ts.isImportDeclaration(statement) || !ts.isStringLiteral(statement.moduleSpecifier) || !guard.reaches(path, statement.moduleSpecifier.text)) continue;
+    declared += 1;
+    adapterImports.add(statement);
+    const clause = statement.importClause, from = statement.moduleSpecifier.text;
+    if (!clause) { found.push(`${file}: imports ${from} for its side effects at line ${line(statement)}`); continue; }
+    if (clause.phaseModifier === ts.SyntaxKind.TypeKeyword) continue;
+    if (clause.name) found.push(`${file}: imports ${from} by default at line ${line(statement)}`);
+    const bindings = clause.namedBindings;
+    if (bindings && ts.isNamespaceImport(bindings)) found.push(`${file}: imports ${from} as a namespace at line ${line(statement)}`);
+    if (bindings && ts.isNamedImports(bindings)) {
+      for (const element of bindings.elements) {
+        if (element.isTypeOnly) continue;
+        if (element.propertyName || !values.includes(element.name.text)) found.push(`${file}: imports ${element.propertyName?.text ?? element.name.text} from ${from} at line ${line(element)}`);
+        else imported.add(element.name);
+      }
+    }
+  }
+  // Every literal reaching the adapter is one of the declarations above; another one is a dynamic import or require.
+  if (reaching.length !== declared) found.push(`${file}: reaches ${adapter} beyond its import declarations`);
+  if (call === null) return found;
+  /** A name that is a property or member, never a reference to the imported binding: `{ name?: T }`, `{ name: value }`, `x.name`, `{ name: local } = x`. */
+  const propertyName = (node: ts.Identifier) => {
+    const parent = node.parent;
+    return ((ts.isPropertySignature(parent) || ts.isPropertyDeclaration(parent) || ts.isPropertyAssignment(parent) || ts.isMethodDeclaration(parent)
+      || ts.isMethodSignature(parent) || ts.isGetAccessorDeclaration(parent) || ts.isSetAccessorDeclaration(parent)) && parent.name === node)
+      || (ts.isPropertyAccessExpression(parent) && parent.name === node) || (ts.isBindingElement(parent) && parent.propertyName === node)
+      || (ts.isQualifiedName(parent) && parent.right === node);
+  };
+  const visit = (node: ts.Node) => {
+    const checkedImport = !!node.parent && ts.isImportSpecifier(node.parent) && adapterImports.has(node.parent.parent.parent.parent as ts.ImportDeclaration);
+    if (ts.isIdentifier(node) && node.text === call && !imported.has(node) && !checkedImport && !propertyName(node)) {
+      let around: ts.Node | undefined = node.parent;
+      while (around && !ts.isFunctionLike(around)) around = around.parent;
+      const direct = ts.isCallExpression(node.parent) && node.parent.expression === node && !!around && ts.isFunctionDeclaration(around)
+        && around.name?.text === COMPOSITION_FUNCTION && ts.isSourceFile(around.parent) && (around.modifiers ?? []).some(modifier => modifier.kind === ts.SyntaxKind.ExportKeyword);
+      if (direct) calls += 1; else found.push(`${file}: names ${call} at line ${line(node)}`);
+    } else if ((ts.isStringLiteralLike(node) || ts.isTemplateHead(node) || ts.isTemplateMiddle(node) || ts.isTemplateTail(node)) && node.text.includes(call)) {
+      found.push(`${file}: names ${call} at line ${line(node)}`);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(source);
+  if (calls !== 1) found.push(`${file}: ${calls} calls of ${call} inside ${COMPOSITION_FUNCTION} instead of exactly one`);
+  return found;
+}
+
+/**
+ * Every literal specifier of a browser-safe runtime contract (D3-5) that does
+ * not resolve to zod or to a shared contract, as text lines; builtins and
+ * server, CLI and feature paths among them.
+ */
+function runtimeContractImports(root: string): string[] {
+  const guard = createGuard(root);
+  const real = realOrSelf(root);
+  const found: string[] = [];
+  for (const name of RUNTIME_CONTRACTS) {
+    const path = join(root, name);
+    if (!existsSync(path)) { found.push(`${name}: missing`); continue; }
+    for (const specifier of analyse(path, readFileSync(path, "utf8")).literals) {
+      if (specifier === "zod") continue;
+      const file = guard.fileOf(path, specifier);
+      const local = file === null ? null : relative(real, realOrSelf(file)).split(sep).join("/");
+      if (local === null || !/^src\/shared\/contracts\/[^/]+\.ts$/.test(local)) found.push(`${name}: imports ${specifier}`);
+    }
+  }
   return found;
 }
 
@@ -1199,10 +1387,10 @@ describe("authorization contract stays unmounted", () => {
     expect(factoryMentions(isolated)).toEqual(names(definitionsTest, 1, 2));
   }, 30_000);
 
-  it("keeps the claim operations unmounted: only the definition, the public index and the bootstrap adapter name the factory or the ports", () => {
-    // Positive: in production the factory is declared and re-exported once, built only by its adapter, and nothing composes it.
+  it("builds the claim operations only through their adapter: only the definition, the public index and the bootstrap adapter name the factory or the ports", () => {
+    // Positive: in production the factory is declared and re-exported once and built only by its adapter, which the composition calls (D3-5).
     expect(factoryMentions(repository, CLAIM_OPERATIONS_FACTORY_SPEC)).toEqual([]);
-    expect(claimPortsMentions(repository)).toEqual([]);
+    expect(portsMentions(repository)).toEqual([]);
     // Negative controls on temporary trees.
     const tree = (files: Readonly<Record<string, string>>) => {
       const root = mkdtempSync(join(tmpdir(), "claim-operations-factory-")); temporary.push(root);
@@ -1217,17 +1405,17 @@ describe("authorization contract stays unmounted", () => {
       [COMPOSITION]: '// Later: createClaimOperations over ClaimPorts.\nexport function buildOperationsRuntime() {}\n',
     };
     expect(factoryMentions(tree(base), CLAIM_OPERATIONS_FACTORY_SPEC)).toEqual([]);
-    expect(claimPortsMentions(tree(base))).toEqual([]);
+    expect(portsMentions(tree(base))).toEqual([]);
     const names = (name: string, ...lines: number[]) => lines.map(line => `${name}: names ${CLAIM_OPERATIONS_FACTORY} at line ${line}`);
     const ports = (name: string, ...lines: number[]) => lines.map(line => `${name}: names ${CLAIM_PORTS} at line ${line}`);
     const composed = `import { createClaimOperations } from "../modules/operations";\nexport function ${COMPOSITION_FUNCTION}(ports: unknown) {\n  return createClaimOperations(ports as never);\n}\n`;
-    // Even the composition's plain import and call, which mounting the project mutations allows, mount nothing here yet.
+    // The composition mounts the claims through the adapter function: even its plain import and call of the factory are mentions.
     expect(factoryMentions(tree({ ...base, [COMPOSITION]: composed }), CLAIM_OPERATIONS_FACTORY_SPEC)).toEqual(names(COMPOSITION, 1, 3));
     for (const name of ["src/server/bootstrap/offline-operations-runtime.ts", "src/server/bootstrap/claims-helper.ts", "src/server/transports/operations-mcp.ts",
       "src/server/transports/operations-http.ts", "src/cli/index.ts", "src/server/modules/operations/runner.ts"]) {
       expect(factoryMentions(tree({ ...base, [name]: 'import { createClaimOperations } from "@/server/modules/operations";\n' }), CLAIM_OPERATIONS_FACTORY_SPEC), name)
         .toEqual(names(name, 1));
-      expect(claimPortsMentions(tree({ ...base, [name]: 'import type { ClaimPorts } from "@/server/modules/operations";\n' })), name).toEqual(ports(name, 1));
+      expect(portsMentions(tree({ ...base, [name]: 'import type { ClaimPorts } from "@/server/modules/operations";\n' })), name).toEqual(ports(name, 1));
     }
     expect(factoryMentions(tree({ ...base, "src/server/bootstrap/helper.ts": 'const key = "createClaimOperations";\n' }), CLAIM_OPERATIONS_FACTORY_SPEC))
       .toEqual(names("src/server/bootstrap/helper.ts", 1));
@@ -1241,36 +1429,37 @@ describe("authorization contract stays unmounted", () => {
     expect(factoryMentions(adapter('import type { ClaimPorts } from "../modules/operations";\nexport function claimOperations(ports: ClaimPorts) { return ports; }\n'), CLAIM_OPERATIONS_FACTORY_SPEC))
       .toEqual([`${CLAIM_PORTS_ADAPTER}: 0 allowed imports of ${CLAIM_OPERATIONS_FACTORY} instead of exactly one`,
         `${CLAIM_PORTS_ADAPTER}: 0 allowed calls of ${CLAIM_OPERATIONS_FACTORY} instead of exactly one`]);
-    expect(claimPortsMentions(adapter(`import { createClaimOperations } from "../modules/operations";\nexport function ${CLAIM_ADAPTER_FUNCTION}(ports: never) {\n  return createClaimOperations(ports);\n}\n`)))
+    expect(portsMentions(adapter(`import { createClaimOperations } from "../modules/operations";\nexport function ${CLAIM_ADAPTER_FUNCTION}(ports: never) {\n  return createClaimOperations(ports);\n}\n`)))
       .toEqual([`${CLAIM_PORTS_ADAPTER}: names ${CLAIM_PORTS} nowhere`]);
     // The index names the ports in a type re-export from the definitions only; a value re-export or another source is a mention.
-    expect(claimPortsMentions(tree({ ...base, [OPERATIONS_INDEX]: 'export { createClaimOperations, ClaimPorts } from "./claims";\n' }))).toEqual(ports(OPERATIONS_INDEX, 1));
-    expect(claimPortsMentions(tree({ ...base, [OPERATIONS_INDEX]: 'export { createClaimOperations } from "./claims";\nexport type { ClaimPorts } from "./other";\n' })))
+    expect(portsMentions(tree({ ...base, [OPERATIONS_INDEX]: 'export { createClaimOperations, ClaimPorts } from "./claims";\n' }))).toEqual(ports(OPERATIONS_INDEX, 1));
+    expect(portsMentions(tree({ ...base, [OPERATIONS_INDEX]: 'export { createClaimOperations } from "./claims";\nexport type { ClaimPorts } from "./other";\n' })))
       .toEqual(ports(OPERATIONS_INDEX, 2));
     // A rename or a removed re-export cannot leave either check empty.
     expect(factoryMentions(tree({ ...base, [CLAIM_DEFINITIONS]: "export interface ClaimPorts {}\nexport function buildClaims() {}\n" }), CLAIM_OPERATIONS_FACTORY_SPEC))
       .toEqual([`${CLAIM_DEFINITIONS}: 0 allowed declarations of ${CLAIM_OPERATIONS_FACTORY} instead of exactly one`]);
     expect(factoryMentions(tree({ ...base, [OPERATIONS_INDEX]: "export {};\n" }), CLAIM_OPERATIONS_FACTORY_SPEC))
       .toEqual([`${OPERATIONS_INDEX}: 0 allowed re-exports of ${CLAIM_OPERATIONS_FACTORY} instead of exactly one`]);
-    expect(claimPortsMentions(tree({ ...base, [CLAIM_DEFINITIONS]: "export interface Ports {}\nexport function createClaimOperations() {}\n" })))
+    expect(portsMentions(tree({ ...base, [CLAIM_DEFINITIONS]: "export interface Ports {}\nexport function createClaimOperations() {}\n" })))
       .toEqual([`${CLAIM_DEFINITIONS}: 0 exported declarations of ${CLAIM_PORTS} instead of exactly one`]);
     // Tests may construct the operations while no production file reaches them.
     const definitionsTest = "src/server/modules/operations/claims.test.ts";
     const isolated = tree({ ...base, [definitionsTest]: 'import { createClaimOperations, type ClaimPorts } from "./claims";\ncreateClaimOperations({} as ClaimPorts);\n' });
     expect(factoryMentions(isolated, CLAIM_OPERATIONS_FACTORY_SPEC)).toEqual([]);
-    expect(claimPortsMentions(isolated)).toEqual([]);
+    expect(portsMentions(isolated)).toEqual([]);
     writeFileSync(join(isolated, "src/server/http-server.ts"), 'import "./modules/operations/claims.test";\n');
     expect(factoryMentions(isolated, CLAIM_OPERATIONS_FACTORY_SPEC)).toEqual(names(definitionsTest, 1, 2));
-    expect(claimPortsMentions(isolated)).toEqual(ports(definitionsTest, 1, 2));
+    expect(portsMentions(isolated)).toEqual(ports(definitionsTest, 1, 2));
   }, 30_000);
 
-  it("keeps the claim adapter unmounted: no production file imports it and no composition names it", () => {
-    // Positive: the adapter exists, imports the module's public index only, and nothing in production reaches it.
+  it("mounts the claim adapter through the composition alone: one import of its function and reader, one call inside the composition function", () => {
+    // Positive: the adapter exists, imports the module's public index only, and only the composition reaches it in production.
     expect(existsSync(join(repository, CLAIM_PORTS_ADAPTER))).toBe(true);
     const guard = createGuard(repository, false, CLAIM_PORTS_ADAPTER);
     // The text scan of the allowlisted non-literal importers matches the word "claims" in files that never name the adapter's path
     // (their computed imports load other modules); every other finding is an import of the adapter.
-    const found = guard.violations(ALLOWLIST, CLAIM_PORTS_ADAPTER_IMPORTERS);
+    const optional = Object.fromEntries(Object.entries(CLAIM_ADAPTER_OPTIONAL_IMPORTERS).map(([name, { reason }]) => [name, reason]));
+    const found = guard.violations(ALLOWLIST, { ...CLAIM_PORTS_ADAPTER_IMPORTERS, ...optional });
     const textScan = found.filter(line => line.endsWith(": target name in allowlisted text scan"));
     expect(found.filter(line => !textScan.includes(line))).toEqual([]);
     for (const line of textScan) {
@@ -1278,30 +1467,196 @@ describe("authorization contract stays unmounted", () => {
       expect(Object.prototype.hasOwnProperty.call(ALLOWLIST, name), name).toBe(true);
       expect(readFileSync(join(repository, name), "utf8").includes("bootstrap/claims"), name).toBe(false);
     }
+    expect(guard.invalidImporters(CLAIM_PORTS_ADAPTER_IMPORTERS)).toEqual([]);
+    expect(compositionAdapterUses(repository, CLAIM_PORTS_ADAPTER, CLAIM_COMPOSITION_IMPORTS, CLAIM_ADAPTER_FUNCTION)).toEqual([]);
+    // An optional importer imports only its listed values, if it imports the adapter at all.
+    for (const [name, { values }] of Object.entries(CLAIM_ADAPTER_OPTIONAL_IMPORTERS)) {
+      expect(compositionAdapterUses(repository, CLAIM_PORTS_ADAPTER, values, null, name).filter(line => line !== `${name}: does not import ${CLAIM_PORTS_ADAPTER}`), name)
+        .toEqual([]);
+    }
     for (const name of CLAIM_UNMOUNTED_COMPOSITIONS) {
       const text = readFileSync(join(repository, name), "utf8");
       for (const needle of ["bootstrap/claims", "./claims", "claimPorts", "claimOperations", "claimSlotResolution", "createClaimOperations", "ClaimPorts"]) {
         expect(text.includes(needle), `${name} names ${needle}`).toBe(false);
       }
     }
-    // Negative controls on temporary trees: a composition, a transport or a helper importing the adapter is caught.
+    // Negative controls on temporary trees: a transport or a helper importing the adapter is caught, and so is any other use by the composition.
     const tree = (files: Readonly<Record<string, string>>) => {
       const root = mkdtempSync(join(tmpdir(), "claim-ports-adapter-")); temporary.push(root);
       for (const [path, text] of Object.entries(files)) { mkdirSync(dirname(join(root, path)), { recursive: true }); writeFileSync(join(root, path), text); }
       return root;
     };
-    const adapter = { [CLAIM_PORTS_ADAPTER]: 'import type { ClaimPorts } from "../modules/operations";\nexport const claimPorts = (): ClaimPorts => null as never;\n' };
-    expect(createGuard(tree(adapter), false, CLAIM_PORTS_ADAPTER).violations(ALLOWLIST, CLAIM_PORTS_ADAPTER_IMPORTERS)).toEqual([]);
-    expect(createGuard(tree({ ...adapter, [COMPOSITION]: 'import { claimPorts } from "./claims";\n' }), false, CLAIM_PORTS_ADAPTER)
-      .violations(ALLOWLIST, CLAIM_PORTS_ADAPTER_IMPORTERS)).toEqual([`${COMPOSITION}: imports ./claims`]);
-    expect(createGuard(tree({ ...adapter, "src/server/transports/operations-mcp.ts": 'import "@/server/bootstrap/claims";\n' }), false, CLAIM_PORTS_ADAPTER)
+    const adapter = { [CLAIM_PORTS_ADAPTER]: 'import type { ClaimPorts } from "../modules/operations";\nexport const claimPorts = (): ClaimPorts => null as never;\n'
+      + "export const claimOperations = () => claimPorts();\nexport const claimSlotResolution = () => null;\nexport interface ClaimPortOptions { git: unknown }\n" };
+    const mounted = 'import { claimOperations, claimSlotResolution, type ClaimPortOptions } from "./claims";\n'
+      + `export function ${COMPOSITION_FUNCTION}(options: ClaimPortOptions) {\n  claimSlotResolution();\n  return claimOperations();\n}\n`;
+    const uses = (composition: string) => compositionAdapterUses(tree({ ...adapter, [COMPOSITION]: composition }), CLAIM_PORTS_ADAPTER, CLAIM_COMPOSITION_IMPORTS, CLAIM_ADAPTER_FUNCTION);
+    const ok = tree({ ...adapter, [COMPOSITION]: mounted });
+    expect(createGuard(ok, false, CLAIM_PORTS_ADAPTER).violations(ALLOWLIST, CLAIM_PORTS_ADAPTER_IMPORTERS)).toEqual([]);
+    expect(createGuard(ok, false, CLAIM_PORTS_ADAPTER).invalidImporters(CLAIM_PORTS_ADAPTER_IMPORTERS)).toEqual([]);
+    expect(uses(mounted)).toEqual([]);
+    // An option key or a member access of the adapter function's name is a property, not a reference.
+    expect(uses(mounted.replace("(options: ClaimPortOptions) {", "(options: { claimOperations?: ClaimPortOptions }) {\n  void options.claimOperations;")
+      .replace("export function", "interface Options { claimOperations?: unknown }\nexport function"))).toEqual([]);
+    // The runtime lifecycle adapter may import the audit actor, and nothing else.
+    const lifecycle = (text: string) => compositionAdapterUses(tree({ ...adapter, [COMPOSITION]: mounted, [RUNTIME_LIFECYCLE_ADAPTER]: text }), CLAIM_PORTS_ADAPTER,
+      CLAIM_ADAPTER_OPTIONAL_IMPORTERS[RUNTIME_LIFECYCLE_ADAPTER].values, null, RUNTIME_LIFECYCLE_ADAPTER);
+    expect(lifecycle('import { claimAuditActor } from "./claims";\nexport const actor = claimAuditActor;\n')).toEqual([]);
+    expect(lifecycle('import { claimAuditActor, claimPorts } from "./claims";\n')).toEqual([`${RUNTIME_LIFECYCLE_ADAPTER}: imports claimPorts from ./claims at line 1`]);
+    expect(lifecycle("export {};\n")).toEqual([`${RUNTIME_LIFECYCLE_ADAPTER}: does not import ${CLAIM_PORTS_ADAPTER}`]);
+    // A composition that no longer imports the adapter is a stale approval and a missing mount, not an empty pass.
+    expect(createGuard(tree({ ...adapter, [COMPOSITION]: `export function ${COMPOSITION_FUNCTION}() {}\n` }), false, CLAIM_PORTS_ADAPTER)
+      .invalidImporters(CLAIM_PORTS_ADAPTER_IMPORTERS)).toEqual([`${COMPOSITION}: approved importer must be a real inventory file importing the module`]);
+    expect(uses(`export function ${COMPOSITION_FUNCTION}() {}\n`)).toEqual([`${COMPOSITION}: does not import ${CLAIM_PORTS_ADAPTER}`]);
+    // The ports, an alias, a namespace, a default, a side-effect import, a re-export or a dynamic import are caught.
+    expect(uses(`import { claimPorts, claimOperations } from "./claims";\nexport function ${COMPOSITION_FUNCTION}() {\n  return claimOperations(claimPorts());\n}\n`))
+      .toEqual([`${COMPOSITION}: imports claimPorts from ./claims at line 1`]);
+    expect(uses(`import { claimOperations as build } from "./claims";\nexport function ${COMPOSITION_FUNCTION}() {\n  return build();\n}\n`))
+      .toEqual([`${COMPOSITION}: imports claimOperations from ./claims at line 1`, `${COMPOSITION}: 0 calls of claimOperations inside ${COMPOSITION_FUNCTION} instead of exactly one`]);
+    expect(uses(`import * as claims from "./claims";\nimport { claimOperations } from "./claims";\nexport function ${COMPOSITION_FUNCTION}() {\n  return claimOperations();\n}\n`))
+      .toEqual([`${COMPOSITION}: imports ./claims as a namespace at line 1`]);
+    expect(uses(`import claims, { claimOperations } from "./claims";\nexport function ${COMPOSITION_FUNCTION}() {\n  return claimOperations();\n}\n`))
+      .toEqual([`${COMPOSITION}: imports ./claims by default at line 1`]);
+    expect(uses(`import "./claims";\n${mounted}`)).toEqual([`${COMPOSITION}: imports ./claims for its side effects at line 1`]);
+    expect(uses(`${mounted}export { claimPorts } from "./claims";\n`)).toEqual([`${COMPOSITION}: re-exports ./claims at line 6`]);
+    expect(uses(`${mounted}const later = import("./claims");\n`)).toEqual([`${COMPOSITION}: reaches ${CLAIM_PORTS_ADAPTER} beyond its import declarations`]);
+    // The adapter function is called once, directly inside the exported composition function; a reference, a second call or a call elsewhere is caught.
+    expect(uses(`${mounted}const again = claimOperations;\n`)).toEqual([`${COMPOSITION}: names claimOperations at line 6`]);
+    expect(uses(mounted.replace("  return claimOperations();", "  claimOperations();\n  return claimOperations();")))
+      .toEqual([`${COMPOSITION}: 2 calls of claimOperations inside ${COMPOSITION_FUNCTION} instead of exactly one`]);
+    expect(uses(mounted.replace("  return claimOperations();", "  return [0].map(() => claimOperations());")))
+      .toEqual([`${COMPOSITION}: names claimOperations at line 4`, `${COMPOSITION}: 0 calls of claimOperations inside ${COMPOSITION_FUNCTION} instead of exactly one`]);
+    expect(uses(`import { claimOperations } from "./claims";\nfunction ${COMPOSITION_FUNCTION}() {\n  return claimOperations();\n}\n`))
+      .toEqual([`${COMPOSITION}: names claimOperations at line 3`, `${COMPOSITION}: 0 calls of claimOperations inside ${COMPOSITION_FUNCTION} instead of exactly one`]);
+    expect(createGuard(tree({ ...adapter, [COMPOSITION]: mounted, "src/server/transports/operations-mcp.ts": 'import "@/server/bootstrap/claims";\n' }), false, CLAIM_PORTS_ADAPTER)
       .violations(ALLOWLIST, CLAIM_PORTS_ADAPTER_IMPORTERS)).toEqual(["src/server/transports/operations-mcp.ts: imports @/server/bootstrap/claims"]);
+    expect(createGuard(tree({ ...adapter, [COMPOSITION]: mounted, "src/server/bootstrap/helper.ts": 'export { claimOperations } from "./claims";\n' }), false, CLAIM_PORTS_ADAPTER)
+      .violations(ALLOWLIST, CLAIM_PORTS_ADAPTER_IMPORTERS)).toEqual(["src/server/bootstrap/helper.ts: imports ./claims"]);
     // Its tests may import it while no production file reaches them.
     const test = "src/server/bootstrap/claims.composition.test.ts";
-    const isolated = tree({ ...adapter, [test]: 'import { claimPorts } from "./claims";\n' });
+    const isolated = tree({ ...adapter, [COMPOSITION]: mounted, [test]: 'import { claimPorts } from "./claims";\n' });
     expect(createGuard(isolated, false, CLAIM_PORTS_ADAPTER).violations(ALLOWLIST, CLAIM_PORTS_ADAPTER_IMPORTERS)).toEqual([]);
     writeFileSync(join(isolated, "src/server/http-server.ts"), 'import "./bootstrap/claims.composition.test";\n');
     expect(createGuard(isolated, false, CLAIM_PORTS_ADAPTER).violations(ALLOWLIST, CLAIM_PORTS_ADAPTER_IMPORTERS)).toEqual([`${test}: imports ./claims`]);
+  }, 30_000);
+
+  it("composes the runtime operations once: only the definition, the public index and the composition name the factory, and no file but the definition and the index the ports", () => {
+    // Positive: in production the factory is declared, re-exported, imported by the composition and called once inside its function.
+    expect(factoryMentions(repository, RUNTIME_OPERATIONS_FACTORY_SPEC)).toEqual([]);
+    expect(portsMentions(repository, RUNTIME_PORTS_SPEC)).toEqual([]);
+    // Negative controls on temporary trees.
+    const tree = (files: Readonly<Record<string, string>>) => {
+      const root = mkdtempSync(join(tmpdir(), "runtime-operations-factory-")); temporary.push(root);
+      for (const [path, text] of Object.entries(files)) { mkdirSync(dirname(join(root, path)), { recursive: true }); writeFileSync(join(root, path), text); }
+      return root;
+    };
+    const composed = `import { createRuntimeOperations } from "../modules/operations";\nimport { runtimeLifecycle } from "./runtime-lifecycle";\n`
+      + `export function ${COMPOSITION_FUNCTION}(options: never) {\n  return createRuntimeOperations(runtimeLifecycle(options));\n}\n`;
+    const base = {
+      [RUNTIME_DEFINITIONS]: `export interface ${RUNTIME_PORTS} { start(): void }\nexport function ${RUNTIME_OPERATIONS_FACTORY}(ports: ${RUNTIME_PORTS}) { return ports; }\n`,
+      [OPERATIONS_INDEX]: `export {\n  ${RUNTIME_OPERATIONS_FACTORY},\n  type ${RUNTIME_PORTS},\n} from "./runtime";\n`,
+      [RUNTIME_LIFECYCLE_ADAPTER]: "// Supplies the RuntimeOperationPorts of createRuntimeOperations structurally.\nexport function runtimeLifecycle(options: never) { return options; }\n",
+      [COMPOSITION]: composed,
+    };
+    expect(factoryMentions(tree(base), RUNTIME_OPERATIONS_FACTORY_SPEC)).toEqual([]);
+    expect(portsMentions(tree(base), RUNTIME_PORTS_SPEC)).toEqual([]);
+    const names = (name: string, ...lines: number[]) => lines.map(line => `${name}: names ${RUNTIME_OPERATIONS_FACTORY} at line ${line}`);
+    const ports = (name: string, ...lines: number[]) => lines.map(line => `${name}: names ${RUNTIME_PORTS} at line ${line}`);
+    const missing = (name: string, kind: string) => `${name}: 0 allowed ${kind}s of ${RUNTIME_OPERATIONS_FACTORY} instead of exactly one`;
+    // The lifecycle adapter neither builds the operations nor names their ports; nor does any transport, CLI command or other bootstrap file.
+    for (const name of [RUNTIME_LIFECYCLE_ADAPTER, "src/server/bootstrap/offline-operations-runtime.ts", "src/server/transports/operations-mcp.ts",
+      "src/server/transports/operations-http.ts", "src/cli/index.ts", "src/server/modules/runtime/runtime-effects.ts"]) {
+      expect(factoryMentions(tree({ ...base, [name]: `import { ${RUNTIME_OPERATIONS_FACTORY} } from "@/server/modules/operations";\n` }), RUNTIME_OPERATIONS_FACTORY_SPEC), name)
+        .toEqual(names(name, 1));
+      expect(portsMentions(tree({ ...base, [name]: `import type { ${RUNTIME_PORTS} } from "@/server/modules/operations";\n` }), RUNTIME_PORTS_SPEC), name).toEqual(ports(name, 1));
+    }
+    // An alias, a second call, a call outside the composition function or a type re-export of the factory is a mention.
+    expect(factoryMentions(tree({ ...base, [COMPOSITION]: `${composed}const again = ${RUNTIME_OPERATIONS_FACTORY};\n` }), RUNTIME_OPERATIONS_FACTORY_SPEC)).toEqual(names(COMPOSITION, 6));
+    expect(factoryMentions(tree({ ...base, [COMPOSITION]: composed.replace("  return ", `  ${RUNTIME_OPERATIONS_FACTORY}(runtimeLifecycle(options));\n  return `) }),
+      RUNTIME_OPERATIONS_FACTORY_SPEC)).toEqual([`${COMPOSITION}: 2 allowed calls of ${RUNTIME_OPERATIONS_FACTORY} instead of exactly one`]);
+    expect(factoryMentions(tree({ ...base, [COMPOSITION]: composed.replace(`export function ${COMPOSITION_FUNCTION}`, "export function other") }), RUNTIME_OPERATIONS_FACTORY_SPEC))
+      .toEqual([...names(COMPOSITION, 4), missing(COMPOSITION, "call")]);
+    expect(factoryMentions(tree({ ...base, [OPERATIONS_INDEX]: `export { type ${RUNTIME_OPERATIONS_FACTORY} } from "./runtime";\n` }), RUNTIME_OPERATIONS_FACTORY_SPEC))
+      .toEqual([...names(OPERATIONS_INDEX, 1), missing(OPERATIONS_INDEX, "re-export")]);
+    // The index names the ports in a type re-export from the definitions only.
+    expect(portsMentions(tree({ ...base, [OPERATIONS_INDEX]: `export { ${RUNTIME_OPERATIONS_FACTORY}, ${RUNTIME_PORTS} } from "./runtime";\n` }), RUNTIME_PORTS_SPEC))
+      .toEqual(ports(OPERATIONS_INDEX, 1));
+    expect(portsMentions(tree({ ...base, [COMPOSITION]: `${composed}const key = "${RUNTIME_PORTS}";\n` }), RUNTIME_PORTS_SPEC)).toEqual(ports(COMPOSITION, 6));
+    // A rename, a removed re-export or a dropped mount cannot leave either check empty.
+    const withoutComposition = Object.fromEntries(Object.entries(base).filter(([name]) => name !== COMPOSITION));
+    expect(factoryMentions(tree(withoutComposition), RUNTIME_OPERATIONS_FACTORY_SPEC)).toEqual([missing(COMPOSITION, "import"), missing(COMPOSITION, "call")]);
+    expect(factoryMentions(tree({ ...base, [RUNTIME_DEFINITIONS]: `export interface ${RUNTIME_PORTS} {}\nexport function buildRuntime() {}\n` }), RUNTIME_OPERATIONS_FACTORY_SPEC))
+      .toEqual([missing(RUNTIME_DEFINITIONS, "declaration")]);
+    expect(portsMentions(tree({ ...base, [RUNTIME_DEFINITIONS]: `export interface Ports {}\nexport function ${RUNTIME_OPERATIONS_FACTORY}() {}\n` }), RUNTIME_PORTS_SPEC))
+      .toEqual([`${RUNTIME_DEFINITIONS}: 0 exported declarations of ${RUNTIME_PORTS} instead of exactly one`]);
+    // Tests may construct the operations while no production file reaches them.
+    const definitionsTest = "src/server/modules/operations/runtime.test.ts";
+    const isolated = tree({ ...base, [definitionsTest]: `import { ${RUNTIME_OPERATIONS_FACTORY}, type ${RUNTIME_PORTS} } from "./runtime";\n${RUNTIME_OPERATIONS_FACTORY}({} as ${RUNTIME_PORTS});\n` });
+    expect(factoryMentions(isolated, RUNTIME_OPERATIONS_FACTORY_SPEC)).toEqual([]);
+    expect(portsMentions(isolated, RUNTIME_PORTS_SPEC)).toEqual([]);
+    writeFileSync(join(isolated, "src/server/http-server.ts"), 'import "./modules/operations/runtime.test";\n');
+    expect(factoryMentions(isolated, RUNTIME_OPERATIONS_FACTORY_SPEC)).toEqual(names(definitionsTest, 1, 2));
+    expect(portsMentions(isolated, RUNTIME_PORTS_SPEC)).toEqual(ports(definitionsTest, 1, 2));
+  }, 30_000);
+
+  it("mounts the runtime lifecycle adapter through the composition alone: one import and one call of runtimeLifecycle inside the composition function", () => {
+    expect(existsSync(join(repository, RUNTIME_LIFECYCLE_ADAPTER))).toBe(true);
+    const guard = createGuard(repository, false, RUNTIME_LIFECYCLE_ADAPTER);
+    const found = guard.violations(ALLOWLIST, RUNTIME_LIFECYCLE_ADAPTER_IMPORTERS);
+    const textScan = found.filter(line => line.endsWith(": target name in allowlisted text scan"));
+    expect(found.filter(line => !textScan.includes(line))).toEqual([]);
+    for (const line of textScan) {
+      const name = line.slice(0, line.indexOf(":"));
+      expect(Object.prototype.hasOwnProperty.call(ALLOWLIST, name), name).toBe(true);
+      expect(readFileSync(join(repository, name), "utf8").includes("bootstrap/runtime-lifecycle"), name).toBe(false);
+    }
+    expect(guard.invalidImporters(RUNTIME_LIFECYCLE_ADAPTER_IMPORTERS)).toEqual([]);
+    // The one hold chain: the composition builds the ports once and gives the claims their hold, so it never builds a second hold adapter.
+    expect(compositionAdapterUses(repository, RUNTIME_LIFECYCLE_ADAPTER, ["runtimeLifecycle"], "runtimeLifecycle")).toEqual([]);
+    for (const name of CLAIM_UNMOUNTED_COMPOSITIONS) {
+      const text = readFileSync(join(repository, name), "utf8");
+      // The CLI passes the composition's `runtimeLifecycle` option, a property of that name; it never imports the adapter (the guard above).
+      for (const needle of ["runtime-lifecycle", "registrationHold", RUNTIME_OPERATIONS_FACTORY]) {
+        expect(text.includes(needle), `${name} names ${needle}`).toBe(false);
+      }
+    }
+    // Negative controls on temporary trees.
+    const tree = (files: Readonly<Record<string, string>>) => {
+      const root = mkdtempSync(join(tmpdir(), "runtime-lifecycle-adapter-")); temporary.push(root);
+      for (const [path, text] of Object.entries(files)) { mkdirSync(dirname(join(root, path)), { recursive: true }); writeFileSync(join(root, path), text); }
+      return root;
+    };
+    const adapter = { [RUNTIME_LIFECYCLE_ADAPTER]: "export const runtimeLifecycle = (options: unknown) => options;\nexport const registrationHold = () => null;\n" };
+    const mounted = `import { runtimeLifecycle } from "./runtime-lifecycle";\nexport function ${COMPOSITION_FUNCTION}(options: unknown) {\n  return runtimeLifecycle(options);\n}\n`;
+    const uses = (composition: string) => compositionAdapterUses(tree({ ...adapter, [COMPOSITION]: composition }), RUNTIME_LIFECYCLE_ADAPTER, ["runtimeLifecycle"], "runtimeLifecycle");
+    expect(uses(mounted)).toEqual([]);
+    expect(createGuard(tree({ ...adapter, [COMPOSITION]: mounted }), false, RUNTIME_LIFECYCLE_ADAPTER).violations(ALLOWLIST, RUNTIME_LIFECYCLE_ADAPTER_IMPORTERS)).toEqual([]);
+    expect(uses(mounted.replace("{ runtimeLifecycle }", "{ registrationHold, runtimeLifecycle }")))
+      .toEqual([`${COMPOSITION}: imports registrationHold from ./runtime-lifecycle at line 1`]);
+    expect(uses(mounted.replace("  return runtimeLifecycle(options);", "  runtimeLifecycle(options);\n  return runtimeLifecycle(options);")))
+      .toEqual([`${COMPOSITION}: 2 calls of runtimeLifecycle inside ${COMPOSITION_FUNCTION} instead of exactly one`]);
+    expect(uses(`export function ${COMPOSITION_FUNCTION}() {}\n`)).toEqual([`${COMPOSITION}: does not import ${RUNTIME_LIFECYCLE_ADAPTER}`]);
+    expect(createGuard(tree({ ...adapter, [COMPOSITION]: mounted, "src/server/transports/operations-http.ts": 'import { runtimeLifecycle } from "../bootstrap/runtime-lifecycle";\n' }),
+      false, RUNTIME_LIFECYCLE_ADAPTER).violations(ALLOWLIST, RUNTIME_LIFECYCLE_ADAPTER_IMPORTERS))
+      .toEqual(["src/server/transports/operations-http.ts: imports ../bootstrap/runtime-lifecycle"]);
+  }, 30_000);
+
+  it("keeps the runtime contracts browser-safe: they reach zod and other shared contracts only", () => {
+    expect(runtimeContractImports(repository)).toEqual([]);
+    const root = mkdtempSync(join(tmpdir(), "runtime-contracts-")); temporary.push(root);
+    const write = (path: string, text: string) => { mkdirSync(dirname(join(root, path)), { recursive: true }); writeFileSync(join(root, path), text); };
+    write("src/shared/contracts/claims.ts", "export const c = 1;\n");
+    write("src/server/paths.ts", "export const p = 1;\n");
+    write("src/features/projects/model.ts", "export const m = 1;\n");
+    const [operations, results] = RUNTIME_CONTRACTS;
+    write(operations, 'import { z } from "zod";\nimport { c } from "./claims";\n');
+    write(results, 'import type { c } from "@/shared/contracts/claims";\n');
+    expect(runtimeContractImports(root)).toEqual([]);
+    write(results, 'import "node:fs";\nimport { p } from "../../server/paths";\nimport { m } from "@/features/projects/model";\nimport "zod/v4";\n');
+    expect(runtimeContractImports(root)).toEqual([`${results}: imports node:fs`, `${results}: imports ../../server/paths`,
+      `${results}: imports @/features/projects/model`, `${results}: imports zod/v4`]);
+    rmSync(join(root, operations));
+    expect(runtimeContractImports(root)[0]).toEqual(`${operations}: missing`);
   }, 30_000);
 
   it("text-scans allowlisted production files for computed composition imports", () => {

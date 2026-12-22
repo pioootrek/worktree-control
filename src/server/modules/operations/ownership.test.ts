@@ -99,13 +99,13 @@ describe("schedule_owner", () => {
   it("filters items by durable owner at release", () => {
     const { world: fixture, alice } = world();
     const authority = alice.context.revalidate();
-    const release = createReleaseContext(authority, effectivePermissions(authority.actor, fixture.grants), Object.freeze(Object.create(null)));
+    const release = createReleaseContext(authority, effectivePermissions(authority.actor, fixture.grants), Object.freeze(Object.create(null)), [], fixture.clock.now);
     expect(release.owns({ kind: "account", accountId: alice.id })).toBe(true);
     for (const owner of [{ kind: "account", accountId: A("bob") }, { kind: "installation" }, { kind: "operator" }, null] as (StoredPrincipal | null)[]) {
       expect(release.owns(owner)).toBe(false);
     }
     const full = fixture.operator().revalidate();
-    expect(createReleaseContext(full, effectivePermissions(full.actor, fixture.grants), Object.freeze(Object.create(null))).owns({ kind: "operator" })).toBe(true);
+    expect(createReleaseContext(full, effectivePermissions(full.actor, fixture.grants), Object.freeze(Object.create(null)), [], fixture.clock.now).owns({ kind: "operator" })).toBe(true);
   });
 });
 

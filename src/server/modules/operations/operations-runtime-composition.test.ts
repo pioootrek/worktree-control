@@ -503,10 +503,19 @@ describe("real operations composition under strict admission", () => {
     checkKnowledgeExpectations();
     // D3-3c: the one project wait, a bounded stream, excluded from the worker and offline listeners.
     const projectWait = "project.wait";
-    const all = [...accounts, roles[0], roles[1], ...coordination, ...EXPECTED_KNOWLEDGE_IDS, projectMutations[0], projectMutations[1], "project.list",
+    // D3-5: the four claim operations and the six runtime operations (five lifecycle mutations and the metrics read), all
+    // excluded from the worker and offline listeners; the two forced ones are human-only and excluded from MCP as well.
+    const claims = ["claim.acquire", "claim.force_release", "claim.release", "claim.renew"];
+    const runtimeMutations = ["runtime.force_stop", "runtime.restart", "runtime.start", "runtime.stop", "runtime.switch"];
+    const runtimeMetrics = "runtime.metrics";
+    const runtimeOperations = [runtimeMutations[0], runtimeMetrics, ...runtimeMutations.slice(1)];
+    const sessionless = [...claims, ...runtimeOperations];
+    const humanOnly = ["claim.force_release", "runtime.force_stop"];
+    expect(sessionless).toHaveLength(10);
+    const all = [...accounts, roles[0], roles[1], ...claims, ...coordination, ...EXPECTED_KNOWLEDGE_IDS, projectMutations[0], projectMutations[1], "project.list",
       projectMutations[2], "project.status", projectWait, "project.worktrees", projectMutations[3], projectMutations[4], projectMutations[5],
-      roles[2], roles[3], roles[4], "session.describe"];
-    expect(all).toHaveLength(59);
+      roles[2], roles[3], roles[4], ...runtimeOperations, "session.describe"];
+    expect(all).toHaveLength(69);
     expect([...all].sort()).toEqual(all);
     expect(c.registry.ids()).toEqual(all);
     for (const id of EXPECTED_KNOWLEDGE_IDS) {
@@ -514,6 +523,11 @@ describe("real operations composition under strict admission", () => {
       expect(c.registry.get(id)?.kind, id).toBe(kind);
     }
     for (const id of projectMutations) expect(c.registry.get(id)?.kind, id).toBe("mutation");
+    for (const id of [...claims, ...runtimeMutations]) expect(c.registry.get(id)?.kind, id).toBe("mutation");
+    expect(c.registry.get(runtimeMetrics)?.kind).toBe("read");
+    for (const id of sessionless) {
+      expect([...(c.registry.get(id)?.excludedListeners ?? [])].sort(), id).toEqual(humanOnly.includes(id) ? ["mcp", "offline", "worker"] : ["offline", "worker"]);
+    }
     expect(c.registry.get(projectWait)?.kind).toBe("stream");
     expect([...(c.registry.get(projectWait)?.excludedListeners ?? [])].sort()).toEqual(["offline", "worker"]);
     // Every stream in the registry is the project wait.
@@ -533,11 +547,17 @@ describe("real operations composition under strict admission", () => {
       // and recovery included), token and role administration are HTTP (API and unix), MCP and CLI operations; the worker
       // listener serves describe only. On MCP the account and role tools and knowledge.approve_memory are M†: the request
       // adapter lists and dispatches them for full authority only, so the registry does not exclude the listener. The coordination operations exclude
-      // exactly the worker and offline listeners: no worker binding and no offline session (D1c-2). So does the project wait (D3-3c).
-      const offlineExcluded = [...coordination, projectWait];
-      const expected = listener === "worker" ? ["session.describe"] : listener === "offline" ? all.filter(id => !offlineExcluded.includes(id)) : all;
-      expect(expected).toHaveLength(listener === "worker" ? 1 : listener === "offline" ? 55 : 59);
-      for (const id of offlineExcluded) expect(availableOn(id, listener)).toBe(listener !== "worker" && listener !== "offline");
+      // exactly the worker and offline listeners: no worker binding and no offline session (D1c-2). So do the project wait (D3-3c)
+      // and the ten claim and runtime operations (D3-5), of which the forced claim release and runtime stop also exclude MCP.
+      const offlineExcluded = [...coordination, projectWait, ...sessionless];
+      const expected = listener === "worker" ? ["session.describe"] : listener === "offline" ? all.filter(id => !offlineExcluded.includes(id))
+        : listener === "mcp" ? all.filter(id => !humanOnly.includes(id)) : all;
+      expect(expected).toHaveLength(listener === "worker" ? 1 : listener === "offline" ? 55 : listener === "mcp" ? 67 : 69);
+      for (const id of offlineExcluded) {
+        expect(availableOn(id, listener), `${id} ${listener}`).toBe(listener !== "worker" && listener !== "offline" && !(listener === "mcp" && humanOnly.includes(id)));
+      }
+      // Eight of the ten are on MCP.
+      if (listener === "mcp") expect(sessionless.filter(id => availableOn(id, listener))).toHaveLength(8);
       expect([...accounts, ...roles, ...EXPECTED_KNOWLEDGE_IDS].every(id => all.includes(id))).toBe(true);
       for (const id of [...EXPECTED_KNOWLEDGE_CONTENT_IDS, ...EXPECTED_KNOWLEDGE_ATTACHMENT_IDS, ...projectMutations]) {
         expect(availableOn(id, listener), `${id} ${listener}`).toBe(listener !== "worker");
@@ -613,7 +633,7 @@ describe("project and registration mutations (D3-3b)", () => {
     const built = f.build({ projectMutations: configured });
     for (const id of projectMutationIds) expect(built.registry.get(id)?.kind, id).toBe("mutation");
     expect(built.registry.ids()).toEqual(f.composition!.registry.ids());
-    expect(built.registry.ids()).toHaveLength(59);
+    expect(built.registry.ids()).toHaveLength(69);
     // Both runtime hooks are required on configured options; a missing or non-function one fails the composition.
     for (const projectMutations of [
       { ...configured, registrationSettled: undefined }, { ...configured, registrationDetached: undefined },

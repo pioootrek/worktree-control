@@ -241,16 +241,28 @@ describe("claim.acquire with acquire: a failed listing competing with a denial",
     expect(idempotency.entries.size).toBe(0);
   });
 
-  it("run() without a delivery propagates a rejected preparation at once, before phase 3 and its decision on lost grants", async () => {
+  it("run() without a delivery latches a rejected preparation too: phase 3's fresh decision on lost grants answers (D3-5)", async () => {
     const state = setup();
     const { world, alice, runner, idempotency } = state;
     const { operation, log } = claimAcquire(state, { started: () => revoke(state) });
     const before = runs(world);
+    expect(await runner.run(operation, alice.context, { worktreePath: "/elsewhere" }, keyed())).toEqual({ ok: false, error: HIDDEN });
+    expect(log.events).toEqual(["put reserved", "acquire", "give back"]);
+    // Phase 1, phase 3 (whose decision refuses) and the reservation's give-back.
+    expect(runs(world) - before).toBe(3);
+    expect(log).toMatchObject({ acquires: 1, effects: 0, releases: 0 });
+    expect(idempotency.entries.size).toBe(0);
+  });
+
+  it("run() without a delivery answers a rejected preparation with its own refusal once phase 3's fresh decision allows (D3-5)", async () => {
+    const state = setup();
+    const { world, alice, runner, idempotency } = state;
+    const { operation, log } = claimAcquire(state);
+    const before = runs(world);
     expect(await runner.run(operation, alice.context, { worktreePath: "/elsewhere" }, keyed()))
       .toEqual({ ok: false, error: notStarted("conflict", 409, "worktree_unavailable") });
     expect(log.events).toEqual(["put reserved", "acquire", "give back"]);
-    // Phase 1 and the reservation's give-back only; phase 3 never ran.
-    expect(runs(world) - before).toBe(2);
+    expect(runs(world) - before).toBe(3);
     expect(log).toMatchObject({ acquires: 1, effects: 0, releases: 0 });
     expect(idempotency.entries.size).toBe(0);
   });
@@ -485,9 +497,13 @@ describe("claim.acquire with acquire: the allowlist stays exact", () => {
   const provider = { mode: "provider", commitPoint: "declared", run: async (_value: ClaimInput, scope: ProviderCommitScope) => { scope.commit(); return RESULT; } };
 
   it.each<[string, (operation: ClaimAcquire) => unknown]>([
-    ["claim.renew with acquire", operation => ({ ...operation, id: "claim.renew" })],
-    ["claim.release with acquire", operation => ({ ...operation, id: "claim.release" })],
-    ["claim.force_release with acquire", operation => ({ ...operation, id: "claim.force_release" })],
+    // D3-5: a release brings `acquire` only with its entry commit point, a lifecycle mutation only with an idle declared effect.
+    ["claim.release with acquire and a declared commit point", operation => ({ ...operation, id: "claim.release" })],
+    ["claim.force_release with acquire and a declared commit point", operation => ({ ...operation, id: "claim.force_release" })],
+    ["claim.renew with acquire and an entry commit point", operation => ({ ...operation, id: "claim.renew", effect: entry })],
+    ["runtime.start with acquire and an admitted effect", operation => ({ ...operation, id: "runtime.start" })],
+    ["runtime.stop with acquire and an idle entry effect", operation => ({ ...operation, id: "runtime.stop", effect: idle })],
+    ["a look-alike lifecycle ID with an idle declared effect", operation => ({ ...operation, id: "runtimes.start", effect: { ...idle, commitPoint: "declared" } })],
     ["a look-alike ID", operation => ({ ...operation, id: "claims.acquire" })],
     ["claim.acquire with an idle effect", operation => ({ ...operation, effect: idle })],
     ["claim.acquire with an admitted effect without a declared commit point", operation => ({ ...operation, effect: entry })],

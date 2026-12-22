@@ -27,7 +27,7 @@ export {
   listenerAllowed, MAX_WAIT_TIMEOUT_MS, OperationRegistry,
   type AdmittedCommitScope, type AnyOperation, type EffectOutcome, type EffectScope, type FinalizeScope, type IdleCommitScope, type IdleEffectScope,
   type Lease, type MutationOperation, type Operation, type OperationEffect, type PhaseScope, type ProviderCommitScope, type QueryOperation, type ReadOperation, type Receipt,
-  type ReceiptValue, type StreamOperation, type TransitionResult,
+  type ReceiptValue, type RecheckPhase, type StreamOperation, type TransitionResult,
 } from "./operation";
 export { decideForPrincipal, type PrincipalDecisionInput } from "./principal";
 export {
@@ -39,7 +39,7 @@ export {
   type IntentOrigin, type OperationRequirement, type PredicateName, type Requirement, type ResolvedResource, type ResolvedResources, type ResourceKind,
   type ResourceRef, type ResourceRelation, type StoredPrincipal,
 } from "./requirements";
-export { copyResolution, resolveAll, sameRelation, sameResolution, type ResourceResolver } from "./resolver";
+export { copyResolution, resolveAll, sameRelation, sameResolution, type ResolutionTime, type ResourceResolver } from "./resolver";
 export {
   OperationRunner, receiptValue,
   type IdempotencyKey, type IdempotencyRecord, type IdempotencyState, type IdempotencyStore, type OperationObserver, type OperationRuntime, type ProviderDecisionPhase,
@@ -93,6 +93,11 @@ export {
   type ClaimAcquireAnswer, type ClaimAcquireRequest, type ClaimForceReleaseRequest, type ClaimHolderRef, type ClaimOperation, type ClaimOperations,
   type ClaimPorts, type ClaimPreparation, type ClaimReleaseAnswer, type ClaimReleaseRequest, type ClaimRenewAnswer, type ClaimRenewRequest, type StoredClaimAnswer,
 } from "./claims";
+export {
+  createRuntimeOperations, RUNTIME_METRICS_MAX_ROWS,
+  type RuntimeClaimPin, type RuntimeEffectGate, type RuntimeEffectResult, type RuntimeLiveClaim, type RuntimeMetricsOperation, type RuntimeMutation,
+  type RuntimeOperationPorts, type RuntimeOperations, type RuntimeOutcomeValue, type RuntimeSlotSwitch, type RuntimeStepInput, type RuntimeTargetInput,
+} from "./runtime";
 export { CoalescingWorktreeDiscovery, WORKTREE_DISCOVERY_LIMITS, type WorktreeDiscoveryLimits, type WorktreeGit } from "./adapters/worktree-discovery";
 export { InstallationVerifier, type InstallationPolicy, type InstallationPolicyReader, type InstallationVerifierOptions } from "./adapters/installation-verifier";
 export { AgentTokenVerifier, type AgentCredentialReader, type AgentCredentialRecord, type AgentTokenVerifierOptions } from "./adapters/agent-token-verifier";

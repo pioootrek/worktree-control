@@ -11,7 +11,7 @@ import { admissionFailureOf, classify, classifyBeforeCommit, OperationError, pub
 import { effectivePermissions, type EffectivePermissions, type GrantsSnapshot } from "./grants";
 import {
   coordinationTrustOf, listenerAllowed, MAX_WAIT_TIMEOUT_MS,
-  type AnyOperation, type AttachmentRetry, type CoordinationTrust, type EffectOutcome, type EffectScope, type IdleEffectScope, type Lease, type MutationOperation, type Operation, type PhaseScope,
+  type AnyOperation, type AttachmentRetry, type CoordinationTrust, type EffectOutcome, type EffectScope, type IdleEffectScope, type Lease, type RecheckPhase, type MutationOperation, type Operation, type PhaseScope,
   type ProviderCommitScope, type QueryOperation, type ReadOperation, type Receipt, type StreamOperation, type TransitionResult,
 } from "./operation";
 import { decideForPrincipal } from "./principal";
@@ -535,8 +535,32 @@ const ATTACHMENT_BATCH = "knowledge.check_attachment_batch";
  * effect shape, stays `internal`/`invalid_operation` before any reservation.
  */
 const ACQUIRING_MUTATIONS: ReadonlySet<string> = new Set([
-  "project.create", "registration.attach", "registration.move", "registration.detach", "claim.acquire",
+  "project.create", "registration.attach", "registration.move", "registration.detach", "claim.acquire", "claim.renew",
 ]);
+/**
+ * D3-5: the claim releases, whose admitted effect commits at entry and which
+ * hold the registration's lifecycle coordination (the lease of `acquire`)
+ * through their store write and the confirmation of their transitions, so
+ * every change of a claim slot is serialized with runtime effects. Only these
+ * bring `acquire` to `mutationRelease` with an entry commit point.
+ */
+const ENTRY_ACQUIRING_MUTATIONS: ReadonlySet<string> = new Set(["claim.release", "claim.force_release"]);
+/**
+ * D3-5: the runtime lifecycle mutations. Their effect is idle (process
+ * stops, spawns and readiness waits outside admission) under the
+ * registration's lifecycle coordination, held as the lease of `acquire`.
+ * Only these bring an idle effect, and `acquire` with it, to
+ * `mutationRelease`, and every one declares its commit point (the stops too,
+ * so that their refusals before the signal are `not_started`).
+ */
+const LIFECYCLE_MUTATIONS: Readonly<Record<string, "declared">> = Object.freeze({
+  "runtime.start": "declared", "runtime.restart": "declared", "runtime.switch": "declared", "runtime.stop": "declared", "runtime.force_stop": "declared",
+});
+/** Whether `id` is a lifecycle mutation whose effect has the shape that mutation is admitted with. */
+function lifecycleShape(id: unknown, plan: EffectPlan): boolean {
+  if (typeof id !== "string" || !Object.prototype.hasOwnProperty.call(LIFECYCLE_MUTATIONS, id)) return false;
+  return plan.mode === "idle" && plan.commitPoint === LIFECYCLE_MUTATIONS[id];
+}
 /**
  * What every retry lookup decides on the current and on the record's
  * resolution, whatever the batch definition declares: the batch's own
@@ -605,12 +629,15 @@ export function receiptValue(value: unknown): Receipt {
 /** Validated copy of a reported transition result; `null` when malformed. */
 function copyTransitionResult(value: unknown): TransitionResult | null {
   if (typeof value !== "object" || value === null) return null;
-  const { kind, projectId, relation } = value as Record<string, unknown>;
+  const { kind, projectId, relation, version } = value as Record<string, unknown>;
   if (kind === "unchanged" || kind === "removed") return Object.freeze({ kind });
   // `null` is the explicit parentless state; an absent, empty or non-string project is malformed.
   if (kind !== "changed" || (projectId !== null && (typeof projectId !== "string" || projectId.length === 0))) return null;
+  // Exact confirmation (D3-5): a version, when reported, is the resolver version the store returned.
+  if (version !== undefined && (!Number.isSafeInteger(version) || (version as number) < 0)) return null;
   const copied = copyRelation(relation);
-  return copied === undefined ? null : Object.freeze({ kind, projectId: projectId as ProjectId | null, relation: copied });
+  if (copied === undefined) return null;
+  return Object.freeze({ kind, projectId: projectId as ProjectId | null, relation: copied, ...(version !== undefined ? { version: version as number } : {}) });
 }
 
 /** Validated copy of a record's confirmed transitions; throws when malformed. */
@@ -675,6 +702,8 @@ function matchesReport(result: TransitionResult, now: ResolvedResource | null, b
   if (result.kind === "removed") return now === null;
   if (!now) return false;
   if (result.kind === "unchanged") return now.version === before.version && now.projectId === before.projectId;
+  // A reported version is exact: only the store's own write is confirmed, never a later one in its place.
+  if (result.version !== undefined && now.version !== result.version) return false;
   return now.version !== before.version && now.projectId === result.projectId && sameRelation(now.relation, result.relation);
 }
 
@@ -934,13 +963,14 @@ export class OperationRunner {
     const { authority, permissions, now, projects, credential } = prepared;
     const decision = decideWith({ authority, requirement, resources, permissions, now, projects, credential });
     if (!decision.allowed) throw new OperationError(decision.category, decision.reason);
-    const release = createReleaseContext(authority, decision.permissions, resources, collectionPermissions(requirement.require));
+    const release = createReleaseContext(authority, decision.permissions, resources, collectionPermissions(requirement.require), now);
     return { ...prepared, resources, permissions: decision.permissions, release };
   }
 
   /** Resolution after everything resource-independent, then only `decideWith` (decision Y). */
   private decideOn(prepared: Prepared, gate: Gate, refs: Readonly<Record<string, ResourceRef>>): Phase {
-    const resources = resolveAll(this.runtime.resolver, refs);
+    // D3-5: resolved at this phase's own time, the sample its decision, handler and store share.
+    const resources = resolveAll(this.runtime.resolver, refs, { now: prepared.now });
     return this.decided(prepared, gate.requirement, resources);
   }
 
@@ -1055,7 +1085,7 @@ export class OperationRunner {
   private transitionRelease(prepared: Prepared, gate: Gate, refs: Readonly<Record<string, ResourceRef>>,
     commit: ResolvedResources, confirmed: Readonly<Record<string, ResolvedResource | null>>): ReleaseContext {
     const declared = new Set(Object.keys(confirmed));
-    const current = resolveAllowingMissing(this.runtime.resolver, refs, declared);
+    const current = resolveAllowingMissing(this.runtime.resolver, refs, declared, { now: prepared.now });
     const historical = this.decided(prepared, gate.requirement, commit);
     const removed = new Set([...declared].filter(name => confirmed[name] === null));
     const resulting = resultingResolution(commit, confirmed);
@@ -1079,10 +1109,10 @@ export class OperationRunner {
    * `conflict`/`resource_changed`. Must run inside an admitted phase.
    */
   private transitionRecheck(context: AuthenticationContext, gate: Gate, refs: Readonly<Record<string, ResourceRef>>, slots: readonly string[],
-    commit: ResolvedResources, reported: ReadonlyMap<string, TransitionResult>, signal: AbortSignal | undefined): void {
+    commit: ResolvedResources, reported: ReadonlyMap<string, TransitionResult>, signal: AbortSignal | undefined): { now: number; current: ResolvedResources } {
     const prepared = this.prepare(context, gate);
     const declared = new Set(slots);
-    const current = resolveAllowingMissing(this.runtime.resolver, refs, declared);
+    const current = resolveAllowingMissing(this.runtime.resolver, refs, declared, { now: prepared.now });
     this.decided(prepared, gate.requirement, commit);
     const confirmed = Object.create(null) as Record<string, ResolvedResource | null>;
     let mismatch = false;
@@ -1097,6 +1127,7 @@ export class OperationRunner {
     this.decided(prepared, { ...gate.requirement, require: withoutTransitions(gate.requirement.require, declared, removed) }, resulting);
     if (mismatch || !sameResolution(resulting, current)) throw new OperationError("conflict", "resource_changed");
     if (signal?.aborted) throw cancelled();
+    return { now: prepared.now, current };
   }
 
   /**
@@ -1112,7 +1143,10 @@ export class OperationRunner {
         const descriptor = Object.getOwnPropertyDescriptor(refs, name);
         subset[name] = (descriptor && "value" in descriptor ? descriptor.value : undefined) as ResourceRef;
       }
-      const current = resolveAllowingMissing(this.runtime.resolver, subset, new Set(slots));
+      // One clock sample of this completion phase for every slot it confirms (D3-5).
+      const now: unknown = synchronous(this.runtime.now(), "runtime_not_synchronous");
+      if (typeof now !== "number") return null;
+      const current = resolveAllowingMissing(this.runtime.resolver, subset, new Set(slots), { now });
       const confirmed = Object.create(null) as Record<string, ResolvedResource | null>;
       for (const name of slots) {
         const result = reported.get(name), now = slotOf(current, name) ?? null, before = slotOf(commit, name);
@@ -1656,13 +1690,18 @@ export class OperationRunner {
     // D3-2c: the upload checks its authority around its commit point inside one admitted phase, so any other shape fails closed.
     const attachment = id === ATTACHMENT_UPLOAD;
     if (attachment && (plan.mode !== "admitted" || plan.commitPoint !== "declared")) throw new OperationError("internal", "invalid_operation");
-    if (admittedOnly && plan.mode === "idle") throw new OperationError("internal", "invalid_operation");
+    // D3-5: an idle effect reaches a delivery only as a lifecycle mutation of exactly its admitted shape, with its `acquire`.
+    const lifecycle = lifecycleShape(id, plan);
+    if (admittedOnly && plan.mode === "idle" && (!lifecycle || typeof method !== "function")) throw new OperationError("internal", "invalid_operation");
     let acquire: MutationPlan<I>["acquire"] = null;
     if (admittedOnly && method !== undefined) {
-      // D3-3a, D3-4: a wait before a synchronous admitted declared effect of the acquiring mutations, nothing else.
-      if (typeof id !== "string" || !ACQUIRING_MUTATIONS.has(id) || plan.mode !== "admitted" || plan.commitPoint !== "declared" || typeof method !== "function") {
-        throw new OperationError("internal", "invalid_operation");
-      }
+      // D3-3a, D3-4: a wait before a synchronous admitted declared effect of the acquiring mutations; D3-5: before the
+      // admitted entry effect of a claim release, and before the idle effect of a lifecycle mutation. Nothing else.
+      const shaped = typeof id === "string" && (
+        (ACQUIRING_MUTATIONS.has(id) && plan.mode === "admitted" && plan.commitPoint === "declared")
+        || (ENTRY_ACQUIRING_MUTATIONS.has(id) && plan.mode === "admitted" && plan.commitPoint === "entry")
+        || lifecycle);
+      if (!shaped || typeof method !== "function") throw new OperationError("internal", "invalid_operation");
       acquire = (value, signal) => Reflect.apply(method as (i: I, s: AbortSignal | undefined) => unknown, operation, [value, signal]);
     }
     let decision: ProviderDecision | null = null;
@@ -1762,6 +1801,8 @@ export class OperationRunner {
     } = { effect: "not_started", final: "pending", givenBack: false, reported: new Map() };
     /** Refusals produced by `recheck()` of this attempt, recognized by identity when a handler rethrows one. */
     const refusals = new WeakSet<object>();
+    /** Those of them a delivery's release policy caused (D3-5): answered as the policy's, returned and never written. */
+    const policyRefusals = new WeakSet<object>();
     /**
      * Releases a held lease exactly once. `false` when the release threw or
      * returned a thenable (decision W): its rejection is absorbed and the
@@ -1909,17 +1950,24 @@ export class OperationRunner {
       //    callback, so a failed re-admission still releases it exactly once.
       //    A delivery reaches here with `acquire` only for an acquiring mutation (D3-3a, D3-4).
       /**
-       * D3-3a: a delivery's rejected `acquire` or invalid lease, latched here
-       * outside admission and answered only inside phase 3, after its fresh
-       * policy, revalidation, decision and resolution check; never carried
-       * across that phase's refusal.
+       * D3-3a: a delivery's rejected `acquire` or invalid lease (D3-5: on the
+       * direct path as well), latched here outside admission and answered only
+       * inside phase 3, after its fresh policy, revalidation, decision and
+       * resolution check; never carried across that phase's refusal.
        */
       const waited: { failure: OperationError | null } = { failure: null };
       if (!delivery && operation.acquire) {
+        // D3-5: on the direct path too, a rejected wait or an invalid lease is latched and answered only in phase 3,
+        // after that phase's fresh decision on an unchanged resolution, which answers instead when it refuses (a
+        // caller whose grants were revoked during the wait learns nothing of the preparation's verdict).
         const acquire = operation.acquire.bind(operation);
         await admission.idle(async () => {
-          const lease = await acquire(input, signal);
-          if (!isLease(lease)) throw new OperationError("internal", "invalid_lease");
+          let lease: unknown;
+          try { lease = await acquire(input, signal); } catch (error) {
+            waited.failure = classifyBeforeCommit(error);
+            return;
+          }
+          if (!isLease(lease)) { waited.failure = new OperationError("internal", "invalid_lease", { effect: "not_started" }); return; }
           state.lease = lease;
         });
       } else if (delivery && planned.acquire) {
@@ -2046,20 +2094,53 @@ export class OperationRunner {
        * commit-point resolution. Past the commit point, declared transition slots follow the
        * release rules (`transitionRecheck`), so the effect's own reported steps do not refuse it.
        */
-      const recheck = (): Promise<void> => {
-        if (crossing.closed) return Promise.reject(closed());
+      /**
+       * One fresh decision of an idle effect between its steps, synchronous, inside an admitted phase:
+       * against the commit-point resolution (before it: of the admitted effect), declared transition slots
+       * following the release rules past the commit point. Before the commit point a delivery's release
+       * policy applies too (D3-5); a refusal it caused stays the policy's. Returns the phase's time and its
+       * current resolution.
+       */
+      const decideAgain = (): RecheckPhase => {
         const expected = state.resources ?? initial.resources;
-        const pending = admission.run(() => {
-          if (transitions && crossing.crossed) this.transitionRecheck(context, gate, refs, transitions, expected, state.reported, signal);
-          else this.recheck(context, gate, refs, expected, signal);
+        if (transitions && crossing.crossed) {
+          const { now, current } = this.transitionRecheck(context, gate, refs, transitions, expected, state.reported, signal);
+          return Object.freeze({ now, resources: current });
+        }
+        const guard = delivery && !crossing.crossed ? this.guard(delivery) : undefined;
+        const phase = this.recheck(context, gate, refs, expected, signal, guard?.check);
+        return Object.freeze({ now: phase.now, resources: phase.resources });
+      };
+      /** A refusal of `recheck()` or `decideNow()`, recognized by identity when a handler rethrows it. */
+      const recheckRefusal = (error: unknown): OperationError => {
+        const refusal = classifyBeforeCommit(cancellationOr(error, "not_started", signal));
+        refusals.add(refusal);
+        if (delivery && typeof error === "object" && error !== null && delivery.policy.has(error)) policyRefusals.add(refusal);
+        return refusal;
+      };
+      const recheck = <T>(read?: (phase: RecheckPhase) => T): Promise<T | undefined> => {
+        if (crossing.closed) return Promise.reject(closed());
+        if (read !== undefined && typeof read !== "function") return Promise.reject(new OperationError("internal", "invalid_recheck_read"));
+        const pending = admission.run((): T | undefined => {
+          const phase = decideAgain();
           if (crossing.closed) throw closed();
-        }, { signal }).catch((error: unknown) => {
-          const refusal = classifyBeforeCommit(cancellationOr(error, "not_started", signal));
-          refusals.add(refusal);
-          throw refusal;
-        });
+          // D3-5: a synchronous read of what this fresh decision allowed, in the same admitted phase.
+          return read ? synchronous(read(phase), "recheck_read_not_synchronous") : undefined;
+        }, { signal }).catch((error: unknown) => { throw recheckRefusal(error); });
         pending.catch(() => undefined);
         return pending;
+      };
+      /**
+       * `IdleEffectScope.decideNow` (D3-5): the same fresh decision, synchronously on the caller's stack, for
+       * the caller's own synchronous admitted section immediately before an irreversible step. A new clock
+       * sample every call; nothing awaits between it and the caller's step.
+       */
+      const decideNow = (): { readonly now: number } => {
+        if (crossing.closed) throw closed();
+        let phase: RecheckPhase;
+        try { phase = decideAgain(); } catch (error) { throw recheckRefusal(error); }
+        if (crossing.closed) throw closed();
+        return Object.freeze({ now: phase.now });
       };
       /**
        * `ProviderCommitScope.commit`, on the provider's borrow: a fresh decision of the full recheck
@@ -2224,17 +2305,20 @@ export class OperationRunner {
               }
               return;
             }
-            // Idle: `commit()` always re-enters admission and decides again before crossing.
+            // Idle: `commit()` always re-enters admission and decides again before crossing. For a delivery
+            // (D3-5, the lifecycle mutations) that decision applies a fresh release policy as well.
             const commit = (): Promise<void> => {
               if (crossing.closed) return Promise.reject(closed());
               if (crossing.crossed) return Promise.resolve();
               if (!crossing.pending) {
                 const pending = admission.run(() => {
-                  const fresh = this.recheck(context, gate, refs, initial.resources, signal);
+                  const policy = delivery ? this.guard(delivery) : undefined;
+                  const fresh = this.recheck(context, gate, refs, initial.resources, signal, policy?.check);
                   if (crossing.closed) throw closed();
                   cross(fresh.resources);
                 }, { signal }).catch((error: unknown) => {
                   crossing.refusal = classifyBeforeCommit(cancellationOr(error, "not_started", signal));
+                  crossing.refusalByPolicy = !!delivery && typeof error === "object" && error !== null && delivery.policy.has(error);
                   throw crossing.refusal;
                 });
                 pending.catch(() => undefined);
@@ -2243,17 +2327,46 @@ export class OperationRunner {
               return crossing.pending;
             };
             // An idle effect runs outside admission: `authorizePrincipal` is closed from the start.
-            const base: IdleEffectScope = { ...this.scope(phase, signal, { open: false }), transition, recheck };
+            const base: IdleEffectScope = {
+              ...this.scope(phase, signal, { open: false }), transition, recheck: recheck as IdleEffectScope["recheck"], decideNow,
+            };
             const scope = plan.commitPoint === "declared" ? Object.freeze({ ...base, commit }) : Object.freeze(base);
+            if (!delivery) {
+              await idleWithCompletion(admission, async () => {
+                let value: R;
+                try { value = (await plan.run(input, scope)) as R; } catch (error) { fail(error); return; }
+                settle(value);
+              }, { deadlineMs: this.deadline });
+              return;
+            }
+            // D3-5, a delivery of a lifecycle mutation: as a provider's handler, a refusal before the commit point
+            // is answered only after re-admission, on a fresh policy and decision, with the lease released and the
+            // reservation given back before the write. A refusal the release policy caused stays the policy's.
+            const held: { refusal: { error: unknown; byPolicy: boolean } | null } = { refusal: null };
+            admitted = false;
             await idleWithCompletion(admission, async () => {
               let value: R;
-              try { value = (await plan.run(input, scope)) as R; } catch (error) { fail(error); return; }
+              try { value = (await plan.run(input, scope)) as R; } catch (error) {
+                const byPolicy = crossing.refusal ? crossing.refusalByPolicy : typeof error === "object" && error !== null && policyRefusals.has(error);
+                try { fail(error); } catch (refusal) { held.refusal = { error: refusal, byPolicy }; }
+                return;
+              }
               settle(value);
             }, { deadlineMs: this.deadline });
+            admitted = true;
+            guard = this.guard(delivery);
+            const late = held.refusal;
+            if (late) {
+              let answer: unknown = late.error;
+              try { this.recheck(context, gate, refs, initial.resources, signal, guard.check); } catch (error) { answer = error; }
+              if (answer === late.error && late.byPolicy && typeof answer === "object" && answer !== null) delivery.policy.add(answer);
+              refuseBeforeEffect(delivery, guard, answer);
+            }
           } catch (error) {
             if (!delivery || !guard) throw error;
-            // A delivery runs admitted and provider effects only. Outside a provider's handler this is still an
-            // admitted stretch with its own guard; a failed re-admission writes nothing and returns the refusal.
+            // A delivery runs admitted, provider and (D3-5, the lifecycle mutations) idle effects. Outside their
+            // handlers this is still an admitted stretch with its own guard; a failed re-admission writes nothing
+            // and returns the refusal.
             if (state.effect === "not_started") {
               if (!admitted) throw error;
               refuseBeforeEffect(delivery, guard, error);
