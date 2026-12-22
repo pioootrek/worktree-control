@@ -1252,8 +1252,9 @@ API, worker and unix session description.
   store. With it the resolver also resolves `project_claim` and `claim` as
   described under
   [Claims and multi-step effects](#claims-and-multi-step-effects). Both
-  lookups are pure reads at one clock reading and never collect expired
-  state. A malformed answer, an elapsed claim reported as live or a slot of
+  lookups are pure reads and never collect expired state. Each lookup reads
+  the clock once, separately from the runner's own sample of the phase's
+  `now`, so one phase can see a claim expire between the two readings. A malformed answer, an elapsed claim reported as live or a slot of
   another registration is `internal`, never an empty slot. The controller
   composition constructs the resolver without a claim reader.
 
@@ -2993,8 +2994,10 @@ admits only these keys.
   on every path. The bootstrap adapter reads the registration's repository
   in its own admitted phase, lists its worktrees through Git outside
   admission, and accepts only the exact path of a listed worktree that Git
-  does not report as prunable. A failed listing is
-  `unavailable`/`worktree_discovery_failed` with `retry`. The verdict is
+  does not report as prunable; no path is normalized on either side. A
+  failed listing is `unavailable`/`worktree_discovery_failed` with `retry`,
+  not `conflict`/`worktree_unavailable`, because membership was never
+  determined. The verdict is
   answered only in the admitted phase, after the fresh decision. A live holder of another session is refused by the decision as
   `claim_held`/`claim_held_by_another_session`. Before the commit point the
   effect then refuses, in this order: a stale `expectedMappingVersion`
@@ -3002,7 +3005,9 @@ admits only these keys.
   current mapping version), an archived parent project
   (`conflict`/`project_archived`), a slot that the caller's session already
   holds (`conflict`/`claim_already_held`), an unreleased legacy reservation
-  of the registration (`claim_held`/`claim_held_by_another_session`) and a
+  of the registration (`claim_held`/`claim_held_by_another_session`; every
+  unreleased row counts, including one past its legacy expiry, deliberately
+  until the cutover) and a
   worktree that the preparation reported unavailable
   (`conflict`/`worktree_unavailable`). Each
   of these refusals is `not_started`. Authorization always uses the
@@ -3024,10 +3029,21 @@ admits only these keys.
 - **Store answer.** Past the commit point the store's answer must be exactly
   the success that the decision predicted: the requested registration and
   claim, the computed expiry, a slot version above the commit point's for
-  acquire and both releases and the same version for renew. Any other
-  answer is `outcome_unknown`/`claim_store_disagreed` with effect `unknown`.
-  The SQLite store repeats the claim ID, liveness and, except for a forced
-  release, the full holder comparison inside its own compare-and-set.
+  acquire and both releases and the same version for renew. An answer that
+  contradicts the decision (a refusal such as `not_live`, `another_holder`
+  or held by another, another registration, claim, expiry or version, or a
+  thenable) is `outcome_unknown`/`claim_store_disagreed` with effect
+  `unknown`. A failure that the bootstrap adapter throws instead keeps its
+  own reason and is released as `outcome_unknown` with effect `unknown`:
+  `claim_clock_reversal` when the store refuses a time earlier than the
+  slot's last write, `unexpected_claim_answer` for a malformed or unknown
+  store answer, and `invalid_audit_actor` for an actor it cannot record. A
+  plain exception from the store past the commit point is
+  `outcome_unknown`/`effect_interrupted`. Before the commit point a failing
+  read port is `internal` (`claim_read_failed`, `claim_slot_read_failed` or
+  `project_read_failed`) with effect `not_started`. The SQLite store repeats
+  the claim ID, liveness and, except for a forced release, the full holder
+  comparison inside its own compare-and-set.
 - **Replay.** A release receipt replayed after a successor acquired the slot
   is `conflict`/`resource_changed`; while the slot is still empty it returns
   the historical receipt. An acquisition receipt replayed after the claim
@@ -3123,14 +3139,28 @@ also binds this digest to the server's admission facts. An operation with
 the [live-session requirement](#live-session-requirement-d3-4a) binds it to
 the complete session reference (ID, session generation and binding) taken
 from the phase's revalidated authority, never from client input (D3-4
-decision L6). The key namespace does not change, so another session of the
-same principal that sends the same key and input gets
-`conflict`/`idempotency_conflict` and never the first session's result.
-Because the requirement is decided before the record answers (see below),
-a second session that replays the key of a `claim.renew` or `claim.release`
-whose claim the first session holds gets
-`claim_held`/`claim_held_by_another_session` first. The text itself is
-never stored, and the same input under another key never matches.
+decision L6). The key namespace does not change, so the record is shared,
+but another session never receives the first session's result. The
+requirement is decided before the record answers (see below), so the answer
+that an authorized second session of the same principal gets for a reused
+key depends on the operation:
+
+- a completed `claim.acquire` key: its record's commit-point slot was empty,
+  so the decision passes and the fingerprint differs:
+  `conflict`/`idempotency_conflict`;
+- a `claim.renew` key while the claim is live: the current holder check
+  fails first, `claim_held`/`claim_held_by_another_session`; once the claim
+  is released or expired the instance no longer resolves,
+  `not_found`/`resource_not_found`;
+- a `claim.release` key: the record's commit-point resolution still names
+  the first session as holder, so the historical ownership check fails with
+  `claim_held`/`claim_held_by_another_session`, even when the slot is empty
+  by then.
+
+D3-4 decision L6 states only the first answer; the other two follow from
+this order and keep its rule that no other session gets the receipt. The
+text itself is never stored, and the same input under another key never
+matches.
 A key on any operation without retention is
 `invalid_request`/`idempotency_not_supported`. Without a store it is
 `unavailable`/`idempotency_unavailable`. Reads and streams never take a key.
@@ -3585,16 +3615,25 @@ absent claim.
   neither does a claim ID presented with another registration, a sibling
   under the same parent project included. A claim is live while
   `now < expiresAt`; at its expiry instant it no longer is.
-- The slot's version is monotone and never reused for a registration ID.
-  Acquisition, release, force release and expiry change it; renewal does
-  not. The version identifies who holds which worktree, and renewal only
+- The slot's positive versions are never reused for a registration ID;
+  version 0 is the exception below. Acquisition, release, force release and
+  expiry change the version; renewal does not. The version identifies who holds which worktree, and renewal only
   moves the instant at which it changes to empty, so a background renewal
   cannot invalidate the holder's own operations in flight. A claim that
   appears or ends between phases therefore fails the unchanged-resolution
-  rule. A registration without a slot row has version 0. When a slot is
-  removed with its registration, a floor keeps every later new slot above
-  the removed slot's versions, so a registration recreated with the same ID
-  does not repeat them.
+  rule. A registration without a slot row has version 0, in every
+  incarnation of its ID, so version 0 can repeat. When a slot is removed
+  with its registration, a floor keeps every later new slot above the
+  removed slot's revisions, so the positive versions of a registration
+  recreated with the same ID do not repeat them.
+- Clock. The store refuses a write whose time is earlier than the slot's
+  last recorded write and writes nothing. Reads are pure and follow the
+  time they are given. If the clock moves back across an expiry before any
+  write collected it, a read again reports the earlier live revision, and a
+  renewal at that time is accepted. The version is therefore monotone only
+  while the supplied clock does not run backward; a rollback rule for reads
+  is a later obligation (see the
+  [delivery plan](auth-phase-p-delivery-plan.md#d3-4-delivery-boundaries)).
   A `claim` instance has the constant version 1 for its whole life.
 - `same_project` binds the slots to one project: `registration` and `slot`
   for `claim.acquire`, `slot` and `claim` for the other three. A claim of
@@ -3760,6 +3799,15 @@ The unmounted claim definitions (D3-4a) also exclude `worker` and `offline`:
 `claim.acquire`, `claim.renew` and `claim.release` exclude exactly those
 two, as their live-session requirement demands, and `claim.force_release`
 excludes `mcp`, `worker` and `offline`, so it is online only.
+
+The human-only rule for `claim.force_release` is enforced in two ways,
+depending on the mode. This applies the existing decision `fb1567d5` and is
+not a new decision. In better-auth mode it is enforced by identity:
+`agents: false` together with `runtime:administer`. In open and token mode it
+is enforced by surface only. The `api` and `unix` listeners are admitted;
+`mcp`, `worker` and `offline` are excluded. The reason is that in those modes
+every caller with installation authority on the API listener is the same
+actor as the dashboard.
 
 - `OperationRegistry.availableOn(id, listener)` and `idsOn(listener)` let a
   transport register only what it may serve. An unknown ID is not available.
