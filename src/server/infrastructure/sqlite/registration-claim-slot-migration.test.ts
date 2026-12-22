@@ -524,9 +524,15 @@ describe("schema step 60: registration claim slots", () => {
     expect(run(database, "UPDATE registration_claim_floor SET singleton=2")).toBe(M.floor);
     expect(run(database, "UPDATE registration_claim_floor SET revision=8")).toBe("accepted");
     expect(floor(database)).toBe(8);
-    // The removal mark: set while absent or cleared while present, alone; a text registration ID.
+    // The removal mark: set while absent or cleared while present, alone, as non-empty text.
     expect(run(database, "UPDATE registration_claim_floor SET removing='reg-a',revision=9")).toBe(M.floor);
-    for (const value of ["", 1]) expect(run(database, "UPDATE registration_claim_floor SET removing=?", value), String(value)).toMatch(CHECK);
+    expect(run(database, "UPDATE registration_claim_floor SET removing=?", "")).toMatch(CHECK);
+    expect(run(database, "UPDATE registration_claim_floor SET removing=X'6162'")).toMatch(CHECK);
+    // A number is no exception: the column's TEXT affinity stores 1 as the text '1' before the CHECK runs, so it is a mark like any other.
+    expect(run(database, "UPDATE registration_claim_floor SET removing=?", 1)).toBe("accepted");
+    expect(database.prepare("SELECT typeof(removing) AS type,removing FROM registration_claim_floor").get()).toEqual({ type: "text", removing: "1" });
+    expect(run(database, "UPDATE registration_claim_floor SET removing=NULL")).toBe("accepted");
+    expect(mark(database)).toBeNull();
     expect(run(database, "UPDATE registration_claim_floor SET removing='reg-a'")).toBe("accepted");
     expect(run(database, "UPDATE registration_claim_floor SET removing='reg-b'")).toBe(M.floor);
     // A mark at rest is refused by validation, and it refuses the next removal of a registration with a slot.
