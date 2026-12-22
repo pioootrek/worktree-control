@@ -26,8 +26,8 @@ import { rewindClaimSlots } from "./fixtures/schema-rewind";
  * a removed registration's versions from repeating. The step's metadata and
  * coverage, the fresh structure, the shape of both row kinds and of every
  * holder binding (with boundary controls on both sides of every rule), the
- * guards against every direct writer, the cascade with the registration, the
- * fence on both tables, the quarantine's and the upgrade's release,
+ * guards against every direct writer, the cascade with the registration and
+ * its removal mark, the rebuild of `projects`, the fence on both tables, the quarantine's and the upgrade's release,
  * validation, recognition, interruption and the synthetic rewind. The claim
  * slot queries' reads and writes are tested in claim-slot-queries.test.ts.
  */
@@ -45,11 +45,28 @@ const triggers = (database: Database.Database) => new Map((database.prepare("SEL
   .map(row => [row.name, row.sql]));
 const count = (database: Database.Database) => database.prepare("SELECT count(*) FROM registration_claim_slots").pluck().get() as number;
 const floor = (database: Database.Database) => database.prepare("SELECT revision FROM registration_claim_floor WHERE singleton=1").pluck().get() as number;
+const mark = (database: Database.Database) => database.prepare("SELECT removing FROM registration_claim_floor WHERE singleton=1").pluck().get() as string | null;
 
-/** A database at `target` (default: step 60), with stand-ins for the fence's functions so covered rows can be written outside an owner. */
-const at = (target: number = CLAIM_SLOT_VERSION, database = unmanagedFixtureDatabase(":memory:")) => {
+/** The serialized image of a fresh database at each target, built once: most cases start from a copy instead of migrating again. */
+const images = new Map<number, Buffer>();
+const migrate = (database: Database.Database, target: number) => initializeSchema(database, true, current => { inspectSchema(current, target); }, { target });
+/**
+ * A database at `target` (default: step 60), with stand-ins for the fence's
+ * functions so covered rows can be written outside an owner: a copy of the
+ * target's image, or `database` migrated in place.
+ */
+const at = (target: number = CLAIM_SLOT_VERSION, database?: Database.Database) => {
+  if (database) migrate(database, target);
+  else {
+    let image = images.get(target);
+    if (!image) {
+      const built = unmanagedFixtureDatabase(":memory:");
+      try { migrate(built, target); image = built.serialize(); } finally { built.close(); }
+      images.set(target, image);
+    }
+    database = unmanagedFixtureDatabase(image);
+  }
   databases.push(database);
-  initializeSchema(database, true, current => { inspectSchema(current, target); }, { target });
   database.pragma("foreign_keys=ON");
   return database;
 };
@@ -130,9 +147,18 @@ describe("schema step 60: registration claim slots", () => {
       "security_registration_claim_slots_insert", "security_registration_claim_slots_update", "security_registration_claim_slots_delete",
     ]);
     expect(claimSlotTriggers.map(trigger => trigger.name)).toEqual([
-      "registration_claim_slots_insert", "registration_claim_slots_update", "registration_claim_slots_delete", "registration_claim_slots_retire",
-      "registration_claim_floor_insert", "registration_claim_floor_delete", "registration_claim_floor_update",
+      "registration_claim_slots_insert", "registration_claim_slots_update", "registration_claim_slots_removing", "registration_claim_slots_delete",
+      "registration_claim_slots_retire", "registration_claim_slots_removed", "registration_claim_floor_insert", "registration_claim_floor_delete",
+      "registration_claim_floor_update",
     ]);
+    // Only the two removal triggers are on `projects`, and no other trigger of the step names it: a rename re-reads every trigger body.
+    const table = (sql: string) => /^CREATE TRIGGER \w+ (?:BEFORE|AFTER) (?:INSERT|UPDATE|DELETE) ON (\w+)/.exec(sql)?.[1];
+    expect(claimSlotTriggers.filter(trigger => table(trigger.sql) === "projects").map(trigger => trigger.name))
+      .toEqual(["registration_claim_slots_removing", "registration_claim_slots_removed"]);
+    for (const trigger of [...claimSlotFenceTriggers, ...claimSlotTriggers]) {
+      expect(table(trigger.sql), trigger.name).toBeDefined();
+      if (table(trigger.sql) !== "projects") expect(trigger.sql, trigger.name).not.toMatch(/\bprojects\b/);
+    }
     expect(securityTriggersAt(60)).toEqual([...securityTriggersAt(59), ...claimSlotFenceTriggers]);
     const at60 = schemaTriggersAt(60);
     expect(at60.filter(trigger => trigger.step === 60)).toEqual([...claimSlotFenceTriggers, ...claimSlotTriggers].map(trigger => ({ ...trigger, step: 60 })));
@@ -158,7 +184,7 @@ describe("schema step 60: registration claim slots", () => {
     const database = at();
     expect(inspectSchema(database)).toEqual({ version: 60, fresh: false });
     expect(count(database)).toBe(0);
-    expect(database.prepare("SELECT * FROM registration_claim_floor").all()).toEqual([{ singleton: 1, revision: 0 }]);
+    expect(database.prepare("SELECT * FROM registration_claim_floor").all()).toEqual([{ singleton: 1, revision: 0, removing: null }]);
     expect(database.prepare("SELECT name,checksum FROM schema_migrations WHERE version=60").get()).toEqual({ name: claimSlotMigration.name, checksum: claimSlotChecksum });
     expect(triggers(database)).toEqual(new Map(schemaTriggersAt(60).map(trigger => [trigger.name, trigger.sql])));
     const columns = database.prepare("PRAGMA table_info(registration_claim_slots)").all() as Array<{ name: string; type: string; notnull: number; pk: number; dflt_value: unknown }>;
@@ -211,7 +237,7 @@ describe("schema step 60: registration claim slots", () => {
     expect(inspectSchema(database)).toEqual({ version: 60, fresh: false });
     expect(Object.keys(after).sort()).toEqual([...Object.keys(before), "registration_claim_floor", "registration_claim_slots"].sort());
     expect(after.registration_claim_slots).toEqual({});
-    expect(database.prepare("SELECT * FROM registration_claim_floor").all()).toEqual([{ singleton: 1, revision: 0 }]);
+    expect(database.prepare("SELECT * FROM registration_claim_floor").all()).toEqual([{ singleton: 1, revision: 0, removing: null }]);
     for (const table of Object.keys(before).filter(name => name !== "schema_migrations")) expect(after[table], table).toEqual(before[table]);
     for (const [key, row] of Object.entries(before.schema_migrations)) expect(after.schema_migrations[key], key).toEqual(row);
     expect(Object.keys(after.schema_migrations).length).toBe(Object.keys(before.schema_migrations).length + 1);
@@ -371,6 +397,8 @@ describe("schema step 60: registration claim slots", () => {
     // A lower deletion leaves the floor as it is.
     expect(database.prepare("DELETE FROM projects WHERE id='reg-c'").run().changes).toBe(1);
     expect(floor(database)).toBe(7);
+    // Each removal cleared its mark.
+    expect(mark(database)).toBeNull();
     // The same ID again: a new incarnation whose first slot must exceed the floor.
     registration(database, "reg-a");
     expect(insert(database, active("reg-a", "agent_token", { revision: 7 }))).toBe(M.reused);
@@ -385,6 +413,52 @@ describe("schema step 60: registration claim slots", () => {
     expect(run(database, "UPDATE registration_claim_floor SET singleton=2")).toBe(M.floor);
     expect(run(database, "UPDATE registration_claim_floor SET revision=8")).toBe("accepted");
     expect(floor(database)).toBe(8);
+    // The removal mark: set while absent or cleared while present, alone; a text registration ID.
+    expect(run(database, "UPDATE registration_claim_floor SET removing='reg-a',revision=9")).toBe(M.floor);
+    for (const value of ["", 1]) expect(run(database, "UPDATE registration_claim_floor SET removing=?", value), String(value)).toMatch(CHECK);
+    expect(run(database, "UPDATE registration_claim_floor SET removing='reg-a'")).toBe("accepted");
+    expect(run(database, "UPDATE registration_claim_floor SET removing='reg-b'")).toBe(M.floor);
+    // A mark at rest is refused by validation, and it refuses the next removal of a registration with a slot.
+    expect(refusal(() => validateDatabase(database, 60))).toBe(invariant("claim slot floor"));
+    expect(run(database, "DELETE FROM projects WHERE id='reg-a'")).toBe(M.floor);
+    expect(stored(database, "reg-a")).toMatchObject({ revision: 8 });
+    expect(run(database, "UPDATE registration_claim_floor SET removing=NULL")).toBe("accepted");
+    expect(() => validateDatabase(database, 60)).not.toThrow();
+    expect(floor(database)).toBe(8);
+  });
+
+  it("lets `projects` be rebuilt (copy, drop, rename) with slots present, and keeps both guards once its triggers are back", () => {
+    const database = at();
+    registration(database, "reg-a"); registration(database, "reg-b", 4101); registration(database, "reg-c", 4102);
+    // reg-a: active at 3 (elapsed version 4); reg-b: active at 5 (6); reg-c: no slot.
+    expect(insert(database, active("reg-a", "agent_token", { revision: 3 }))).toBe("accepted");
+    expect(insert(database, active("reg-b", "provider_session", { revision: 5 }))).toBe("accepted");
+    const rows = (table: string, key: string) => database.prepare(`SELECT * FROM ${table} ORDER BY ${key}`).all();
+    const before = { projects: rows("projects", "id"), slots: rows("registration_claim_slots", "registration_id") };
+    // The rebuild of the older migration fixtures (verification-project-migration.test.ts), with foreign keys off as SQLite's procedure has it.
+    const sql = database.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='projects'").pluck().get() as string;
+    const indexes = database.prepare("SELECT sql FROM sqlite_master WHERE type='index' AND tbl_name='projects' AND sql IS NOT NULL").pluck().all() as string[];
+    database.pragma("foreign_keys=OFF");
+    database.exec(sql.replace(/^CREATE TABLE "?\w+"?/, "CREATE TABLE projects_old"));
+    expect(refusal(() => database.exec("INSERT INTO projects_old SELECT * FROM projects; DROP TABLE projects; ALTER TABLE projects_old RENAME TO projects;"))).toBe("accepted");
+    for (const index of indexes) database.exec(index);
+    database.pragma("foreign_keys=ON");
+    expect({ projects: rows("projects", "id"), slots: rows("registration_claim_slots", "registration_id") }).toEqual(before);
+    expect(database.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
+    // The table's triggers went with it, step 51's and the two removal triggers; recognition refuses the database until they are back.
+    const missing = schemaTriggersAt(60).filter(trigger => !triggers(database).has(trigger.name));
+    expect(missing.filter(trigger => trigger.step === 60).map(trigger => trigger.name)).toEqual(["registration_claim_slots_removing", "registration_claim_slots_removed"]);
+    expect(refusal(() => inspectSchema(database))).toMatch(RECOGNITION);
+    for (const trigger of missing) database.exec(trigger.sql);
+    expect(inspectSchema(database)).toEqual({ version: 60, fresh: false });
+    // A direct deletion is still refused; one statement removing several registrations marks each in turn
+    // (SQLite deletes row by row, the cascade included), takes their slots and raises the floor.
+    expect(run(database, "DELETE FROM registration_claim_slots WHERE registration_id='reg-a'")).toBe(M.delete);
+    expect(database.prepare("DELETE FROM projects WHERE id IN ('reg-a','reg-b','reg-c')").run().changes).toBe(3);
+    expect(count(database)).toBe(0);
+    expect(floor(database)).toBe(6);
+    expect(mark(database)).toBeNull();
+    expect(() => validateDatabase(database, 60)).not.toThrow();
   });
 
   it("is fenced: every insert, update and deletion of a slot or the floor calls the transaction's epoch, and fails without it", () => {
@@ -404,10 +478,11 @@ describe("schema step 60: registration claim slots", () => {
     calls = 0; const first = epoch(); insert(database, row); expect(calls).toBe(1); expect(epoch()).not.toBe(first);
     calls = 0; database.prepare(CLEAR).run(2, T0 + 1, "reg-a"); expect(calls).toBe(1);
     calls = 0; database.prepare("UPDATE registration_claim_floor SET revision=1").run(); expect(calls).toBe(1);
-    // Removing a registration with a slot calls it twice more than one without: the slot's deletion and the floor's advance.
+    // Removing a registration with a slot calls it four times more than one without: the floor's mark,
+    // the slot's deletion, the floor's advance and the mark's clearing.
     registration(database, "reg-x", 4109);
     calls = 0; database.prepare("DELETE FROM projects WHERE id='reg-x'").run(); const baseline = calls;
-    calls = 0; database.prepare("DELETE FROM projects WHERE id='reg-a'").run(); expect(calls).toBe(baseline + 2);
+    calls = 0; database.prepare("DELETE FROM projects WHERE id='reg-a'").run(); expect(calls).toBe(baseline + 4);
     expect(floor(database)).toBe(3);
     for (const value of observed) expect(value).toMatch(/^[0-9a-f]{64}$/);
     // A statement that changes no row does not advance the fence.

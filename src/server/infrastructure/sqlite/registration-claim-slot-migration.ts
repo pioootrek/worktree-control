@@ -18,7 +18,8 @@ import {
  *
  * `registration_claim_slots`: at most one row per registration
  * (`projects.id`), created by its first acquisition and removed with its
- * registration (`ON DELETE CASCADE`; a direct deletion is refused). A row has
+ * registration (`ON DELETE CASCADE`; a direct deletion is refused, see the
+ * removal mark below). A row has
  * one of two shapes, which a CHECK keeps coherent with an explicit NULL test
  * for every column:
  *
@@ -29,8 +30,8 @@ import {
  *   operations' `sameSession` compares: session ID and generation, and the
  *   binding: the credential path, ID and generation, or for the local
  *   operator the installation, mode and policy generation). No foreign key to
- *   `coordination_sessions`, no verifier, token, hash, owner string or
- *   permission is stored: a session that ends simply stops renewing.
+ *   the session table, no verifier, token, hash, owner string or permission
+ *   is stored: a session that ends simply stops renewing.
  * - inactive: every instance and holder column NULL; the revision stays.
  *
  * Times are integer epoch milliseconds. A claim is live at `now` exactly when
@@ -54,6 +55,18 @@ import {
  * raises the floor to at least its `revision + 1` (the highest version it
  * could have shown), and a new slot's first revision must exceed the floor.
  * The floor is global: a slot created after any removal starts above it.
+ *
+ * The floor row also carries the removal mark, `removing`: NULL at rest, and
+ * the registration ID while that registration's row is being deleted. Two
+ * triggers on `projects` set it before the deletion (only for a registration
+ * with a slot) and clear it after; the cascade between them deletes the slot,
+ * and the slot's deletion guard accepts exactly the marked registration. No
+ * trigger body of the step names `projects`: SQLite re-reads every trigger
+ * when a table is renamed, so a body naming `projects` would make the usual
+ * rebuild of `projects` (copy, drop, rename) fail while `projects` is
+ * missing. The two triggers on `projects` go with its table in such a rebuild,
+ * like that table's own triggers from step 51, and recognition refuses the
+ * database until they are created again.
  *
  * Both tables are fenced from their first migration (the step-54 epoch body,
  * as steps 55, 57, 58 and 59 add it). The guards hold against application
@@ -191,9 +204,10 @@ const claimIndex = "CREATE UNIQUE INDEX registration_claim_slots_claim ON regist
 const expiryIndex = "CREATE INDEX registration_claim_slots_expiry ON registration_claim_slots(expires_at) WHERE claim_id IS NOT NULL";
 const floorTable = `CREATE TABLE registration_claim_floor (
   singleton INTEGER PRIMARY KEY CHECK(singleton=1),
-  revision INTEGER NOT NULL CHECK(${integerCheck("revision", 0)})
+  revision INTEGER NOT NULL CHECK(${integerCheck("revision", 0)}),
+  removing TEXT CHECK(${nullable("removing", "typeof(removing)='text' AND length(CAST(removing AS BLOB))>0")})
 )`;
-/** The floor's one row, written before any trigger exists (no fence epoch is needed yet). */
+/** The floor's one row, unmarked, written before any trigger exists (no fence epoch is needed yet). */
 const floorRow = "INSERT INTO registration_claim_floor(singleton,revision) VALUES(1,0)";
 
 /** The refusals of the guard triggers, as SQLite reports them. */
@@ -207,7 +221,7 @@ export const CLAIM_SLOT_GUARD_MESSAGES = Object.freeze({
   empty: "an empty claim slot changes only by an acquisition",
   delete: "a claim slot is removed only with its registration",
   floorRow: "the claim slot floor has one row",
-  floor: "the claim slot floor only advances",
+  floor: "the claim slot floor only advances, or sets or clears its removal mark alone",
 });
 const M = CLAIM_SLOT_GUARD_MESSAGES;
 const FLOOR = "(SELECT revision FROM registration_claim_floor WHERE singleton=1)";
@@ -227,14 +241,27 @@ const EMPTY = (row: "NEW" | "OLD") => `${row}.claim_id IS NULL`;
  *   instance, holder and revision and with no earlier renewal or expiry, a
  *   change between active and inactive advances the revision by exactly one,
  *   and an inactive row changes only by becoming active.
- * - `registration_claim_slots_delete`: a slot is deleted only by the cascade
- *   of its registration's deletion, which runs after the registration row is
- *   gone; any other deletion is refused.
+ * - `registration_claim_slots_removing` (on `projects`): before a
+ *   registration with a slot is deleted, the floor's removal mark names it.
+ *   SQLite deletes row by row: this trigger, the row, the foreign key cascade,
+ *   then the AFTER triggers, so a statement deleting several registrations
+ *   marks each in turn. A stale mark refuses the deletion (the floor guard).
+ * - `registration_claim_slots_delete`: a slot is deleted only while the mark
+ *   names its registration, that is by the cascade of that registration's
+ *   deletion; any other deletion is refused, including a cascade that no
+ *   delete trigger on `projects` announced.
  * - `registration_claim_slots_retire`: after a deletion, the floor rises to
  *   the slot's `revision + 1` when it is lower.
+ * - `registration_claim_slots_removed` (on `projects`): after the deletion,
+ *   the mark is cleared.
  * - `registration_claim_floor_insert`, `registration_claim_floor_delete`,
- *   `registration_claim_floor_update`: the floor keeps its one row and only
- *   advances.
+ *   `registration_claim_floor_update`: the floor keeps its one row; an update
+ *   either advances the revision and keeps the mark, or keeps the revision and
+ *   sets an absent mark or clears a present one.
+ *
+ * A direct write of the mark followed by a direct deletion passes the guards:
+ * like `DROP TRIGGER`, that is a deliberate rewrite, not an application
+ * defect, and validation refuses a mark at rest.
  */
 export const claimSlotTriggers: ReadonlyArray<{ name: string; sql: string }> = Object.freeze([
   { name: "registration_claim_slots_insert", sql: `CREATE TRIGGER registration_claim_slots_insert BEFORE INSERT ON registration_claim_slots BEGIN`
@@ -248,14 +275,19 @@ export const claimSlotTriggers: ReadonlyArray<{ name: string; sql: string }> = O
     + ` OR ${CLAIM_ACTIVE_IMMUTABLE_COLUMNS.map(column => `NEW.${column} IS NOT OLD.${column}`).join(" OR ")}`
     + ` OR NOT ifnull(NEW.renewed_at>=OLD.renewed_at AND NEW.expires_at>=OLD.expires_at,0));`
     + ` SELECT RAISE(ABORT,'${M.revision}') WHERE (${ACTIVE("OLD")}) IS NOT (${ACTIVE("NEW")}) AND NOT ifnull(NEW.revision=OLD.revision+1,0); END` },
+  { name: "registration_claim_slots_removing", sql: `CREATE TRIGGER registration_claim_slots_removing BEFORE DELETE ON projects BEGIN`
+    + ` UPDATE registration_claim_floor SET removing=OLD.id WHERE singleton=1 AND EXISTS(SELECT 1 FROM registration_claim_slots WHERE registration_id=OLD.id); END` },
   { name: "registration_claim_slots_delete", sql: `CREATE TRIGGER registration_claim_slots_delete BEFORE DELETE ON registration_claim_slots BEGIN`
-    + ` SELECT RAISE(ABORT,'${M.delete}') WHERE EXISTS(SELECT 1 FROM projects WHERE id=OLD.registration_id); END` },
+    + ` SELECT RAISE(ABORT,'${M.delete}') WHERE NOT EXISTS(SELECT 1 FROM registration_claim_floor WHERE singleton=1 AND removing=OLD.registration_id); END` },
   { name: "registration_claim_slots_retire", sql: `CREATE TRIGGER registration_claim_slots_retire AFTER DELETE ON registration_claim_slots BEGIN`
     + ` UPDATE registration_claim_floor SET revision=OLD.revision+1 WHERE singleton=1 AND revision<OLD.revision+1; END` },
+  { name: "registration_claim_slots_removed", sql: `CREATE TRIGGER registration_claim_slots_removed AFTER DELETE ON projects BEGIN`
+    + ` UPDATE registration_claim_floor SET removing=NULL WHERE singleton=1 AND removing=OLD.id; END` },
   { name: "registration_claim_floor_insert", sql: `CREATE TRIGGER registration_claim_floor_insert BEFORE INSERT ON registration_claim_floor BEGIN SELECT RAISE(ABORT,'${M.floorRow}'); END` },
   { name: "registration_claim_floor_delete", sql: `CREATE TRIGGER registration_claim_floor_delete BEFORE DELETE ON registration_claim_floor BEGIN SELECT RAISE(ABORT,'${M.floorRow}'); END` },
   { name: "registration_claim_floor_update", sql: `CREATE TRIGGER registration_claim_floor_update BEFORE UPDATE ON registration_claim_floor`
-    + ` WHEN NOT ifnull(NEW.singleton=OLD.singleton AND NEW.revision>OLD.revision,0) BEGIN SELECT RAISE(ABORT,'${M.floor}'); END` },
+    + ` WHEN NOT ifnull(NEW.singleton=OLD.singleton AND ((NEW.revision>OLD.revision AND NEW.removing IS OLD.removing)`
+    + ` OR (NEW.revision=OLD.revision AND (NEW.removing IS NULL) IS NOT (OLD.removing IS NULL))),0) BEGIN SELECT RAISE(ABORT,'${M.floor}'); END` },
 ]);
 
 /** The step's tables and indexes, in the order it creates them. */
@@ -312,7 +344,9 @@ export function releaseClaimSlots(database: Database.Database, at: number): numb
  * Validation from step 60 (see `validateDatabase`): the name of the first
  * rule a database breaks, or null.
  *
- * - `claim slot floor`: not exactly one floor row, or one outside its CHECKs.
+ * - `claim slot floor`: not exactly one floor row, one outside its CHECKs, or
+ *   one with a removal mark (a mark lives only within a registration's
+ *   deletion).
  * - `claim slot shape`: a slot row that the table's CHECKs would refuse
  *   (written with the checks ignored), every check evaluated with a NULL
  *   result counted as a failure: its shape (active or inactive), the holder's
@@ -331,7 +365,7 @@ export function releaseClaimSlots(database: Database.Database, at: number): numb
  */
 export function claimSlotViolation(database: Database.Database): string | null {
   schemaTarget(CLAIM_SLOT_VERSION);
-  const floors = database.prepare(`SELECT ifnull(singleton=1 AND ${integerCheck("revision", 0)},0) AS ok FROM registration_claim_floor LIMIT 2`).all() as Array<{ ok: number }>;
+  const floors = database.prepare(`SELECT ifnull(singleton=1 AND ${integerCheck("revision", 0)} AND removing IS NULL,0) AS ok FROM registration_claim_floor LIMIT 2`).all() as Array<{ ok: number }>;
   if (floors.length !== 1 || floors[0].ok !== 1) return "claim slot floor";
   if (database.prepare(`SELECT 1 FROM registration_claim_slots WHERE NOT (${CLAIM_SLOT_ROW_CHECK}) LIMIT 1`).get()) return "claim slot shape";
   const texts = database.prepare(`SELECT CAST(worktree_path AS BLOB) AS path,CAST(reason AS BLOB) AS reason,
