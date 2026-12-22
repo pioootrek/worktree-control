@@ -556,9 +556,10 @@ describe("claims over the real store", () => {
     const claimId = await acquire(world, world.as(alice));
     world.clock.now = start + 15;
     await world.writesNothing([regA.id], async () => {
-      // `slot` resolves before `claim`, so its read is the reported failure.
-      expect(await world.run("renew", world.as(alice), { registrationId: regA.id, claimId })).toMatchObject(refusal("internal", "claim_slot_read_failed"));
-      expect(await world.run("release", world.as(alice), { registrationId: regA.id, claimId })).toMatchObject(refusal("internal", "claim_slot_read_failed"));
+      // `resolveAll` reports the first failing slot in code-unit order of the slot names: `claim` sorts before `slot`,
+      // so the claim instance's read is the reported failure (acquire's `registration` resolves and its `slot` fails).
+      expect(await world.run("renew", world.as(alice), { registrationId: regA.id, claimId })).toMatchObject(refusal("internal", "claim_read_failed"));
+      expect(await world.run("release", world.as(alice), { registrationId: regA.id, claimId })).toMatchObject(refusal("internal", "claim_read_failed"));
     });
     world.clock.now = start + 25;
     expect(world.slotRow(regA.id)).toMatchObject({ claim_id: claimId });
