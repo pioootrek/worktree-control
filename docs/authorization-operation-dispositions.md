@@ -283,27 +283,35 @@ worker listener or offline: `C` means the online unix socket.
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | `claim.acquire` | mutation | `registration` (input `registrationId`), `slot` (the same registration) | `allOf(claims:manage on registration, claim_holder_if_claimed on slot, same_project(registration, slot))` | `coordination`, `claim_holder_if_claimed`, `expected_transition` | `liveSession` | declared: a stale `expectedMappingVersion`, an archived project, a slot the caller's session already holds, an unreleased legacy reservation or an unavailable worktree is refused before the slot write; a foreign holder is refused by the decision | yes | H M C (online unix only) | Only reserves: it never starts a server. A session never adopts another session's claim. Input `registrationId`, `worktreePath` (checked in a preparation outside admission: the exact path of a worktree in the registration's Git listing that Git does not report as prunable, otherwise `conflict`/`worktree_unavailable`; a failed listing is `unavailable`/`worktree_discovery_failed`, retryable), optional `reason` (at most 240 characters, stored, never released), `ttlSeconds` (30 to 1800, default 1800), optional `expectedMappingVersion`. Declares the slot's transition to the new holder. Receipt `registrationId`, `claimId`, `worktreePath`, `expiresAt`. |
 | `claim.renew` | mutation | `slot` (input `registrationId`), `claim` (inputs `registrationId` and `claimId`) | `allOf(claims:manage on claim, claim_holder on claim, same_project(slot, claim))` | `coordination` | `liveSession` | declared: an archived project is refused before the extension | yes | H M C (online unix only) | `ttlSeconds` 30 to 1800, default 1800. The new expiry is the later of the current expiry and now plus the TTL: renewal never shortens a claim. It keeps the slot version, so it declares no transition. Receipt as `claim.acquire`. Keys are optional, as on the account surface today. Automatic renewal from a session is a background-authorization obligation, not an operation, and D3-4a does not build it. |
-| `claim.release` | mutation | as `claim.renew` | `allOf(claims:manage on claim, claim_holder on claim, same_project(slot, claim))` | `coordination`, `expected_transition` | `liveSession` | entry: the instance and ownership are decided before the effect | yes | H M C (online unix only) | Does not stop the server. Declares `claim` removed and `slot` changed to no holder, so the receipt is deliverable. A replay after a successor acquired the slot is `conflict`/`resource_changed`; while the slot is empty it returns the receipt. Allowed on an archived project. Receipt `registrationId`, `claimId`, `released: true`. |
+| `claim.release` | mutation | as `claim.renew` | `allOf(claims:manage on claim, claim_holder on claim, same_project(slot, claim))` | `coordination`, `expected_transition` | `liveSession` | entry: the instance and ownership are decided before the effect | yes | H M C (online unix only) | Does not stop the server. Declares `claim` removed and `slot` changed to no holder, so the receipt is deliverable. A replay returns the receipt only while the slot still has the empty version the release confirmed; any other state, another empty version left by a successor's acquire and release included, is `conflict`/`resource_changed`. This assumes confirmation preceded the successor's write ([delivery plan](auth-phase-p-delivery-plan.md#d3-4-delivery-boundaries), exact confirmation). Allowed on an archived project. Receipt `registrationId`, `claimId`, `released: true`. |
 | `claim.force_release` | mutation | as `claim.renew` | `allOf(runtime:administer on claim, same_project(slot, claim))` | `expected_transition` | `agents: false` | entry: the removal has no typed refusal | yes | H C (online unix only); M excluded (owner decision `fb1567d5`) | Only a human breaks a claim: on `H` (the dashboard) and `C`; never on `M`, in any mode, because in open and token mode the dashboard and MCP share the installation actor and the rule is enforced by listener (owner decision `fb1567d5`). An agent blocked by a claim waits for its expiry. Separate and audited. The only way to remove another session's claim. It does not stop the server and does not kill an unverified foreign process. Same transitions and receipt as `claim.release`; allowed on an archived project. Online only in D3-4: with the controller stopped nothing renews, so every claim ends within its TTL. |
 
 Rules shared by the four rows (D3-4 lead decisions L1 to L9):
 
 - A claim ID of another registration, a sibling under the same parent
-  project included, does not resolve. Renew and both releases therefore
-  answer `not_found`/`resource_not_found` before any effect, as for a
-  released, expired, superseded or unknown claim ID.
-- The slot version is monotone and never reused. Acquisition, release,
-  force release and expiry change it; renewal keeps it.
+  project included, does not resolve. A fresh call of renew or of either
+  release therefore answers `not_found`/`resource_not_found` before any
+  effect, as for a released, expired, superseded or unknown claim ID. A
+  completed release key can still replay its receipt after its instance
+  was removed.
+- Acquisition, release, force release and expiry change the slot version;
+  renewal keeps it. Positive versions are not reused for a registration ID,
+  across its recreation too, while the clock does not run backward;
+  version 0 (no slot row) can repeat. The qualifications are in the
+  [contract](authorization-contract.md#claims-and-multi-step-effects).
 - Inputs are strict. No owner, session, start, response mode, force or token
   field exists. Receipts never carry the holder, the reason or session facts.
 - Acquire and renew refuse an archived parent project with
   `conflict`/`project_archived`, as the project mutations do. Both releases
   and expiry stay possible.
-- While the registration has an unreleased legacy reservation, acquire
-  refuses as held by another session, `not_started`. Every unreleased row
+- An unreleased legacy reservation of the registration vetoes acquisition,
+  independently of the new slot: acquire refuses as held by another
+  session, `not_started`, even when the new slot is empty. It is not
+  necessarily the first refusal reported; the order is in the contract.
+  Every unreleased row
   counts, of any kind, including one whose legacy expiry has passed; this
   is deliberately fail-closed until the cutover. A legacy reservation is
-  never mapped to an empty slot or converted into a session-held claim.
+  never converted into a session-held claim.
   The cutover step releases the legacy reservations, guards the legacy
   table and switches every reader in one head, so the two stores never both
   issue claims.
@@ -547,7 +555,7 @@ identified by the registration ID, D3-4 decision L1):
 | --- | --- |
 | No claim | anyone holding the permission |
 | A claim held by the caller's coordination session | the caller |
-| A claim held by another session | nobody, until it is released, expires, or is force-released by a human (`claim.force_release`, `runtime:administer`, dashboard or CLI only, `fb1567d5`) |
+| A claim held by another session | nobody, until it is released, expires, or is force-released by a human (`claim.force_release`, `runtime:administer`, on the API and online unix listeners only, `fb1567d5`) |
 
 Full authority does not pass the predicate: protection of foreign claims is the
 point. "No claim required" never means "a foreign reservation can be ignored".
