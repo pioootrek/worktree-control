@@ -1806,7 +1806,9 @@ for deadlines and transport behavior.
 Step 60 adds `registration_claim_slots` and the one-row
 `registration_claim_floor`, the storage of the unmounted
 [claim operations](authorization-contract.md#claims-d3-4a-unmounted). No
-controller composition reads or writes them yet. The step leaves
+ordinary claim operation is mounted, so no controller composition acquires,
+renews or releases a claim through them yet. Schema creation, validation and
+maintenance (the quarantine and the explicit upgrade) already access them. The step leaves
 `reservations`, `human_runtime_leases` and every legacy writer unchanged.
 
 A registration has at most one slot row, keyed by its ID. The first
@@ -1818,25 +1820,40 @@ facts that `sameSession` compares. It has no foreign key to
 `coordination_sessions` and stores no verifier, token, hash, owner string or
 grant. An empty row keeps the registration, its revision and the time of
 its last write. Row checks keep the expiry between 30 s and 1800 s after the
-latest renewal, bound every time to the last instant that a receipt's ISO
-text can carry, keep the stored values within what the claim contract can
-read back, and keep the holder fields consistent with the binding path.
-Claim IDs are unique, and the insert and activation guards refuse another
-slot's claim ID before any conflict clause could replace that slot.
+latest renewal and every stored time an integer from 0 to
+9999-12-31T23:59:59.999Z, the claim code's one time domain
+([contract](authorization-contract.md#claims-d3-4a-unmounted)). They keep
+the registration ID within the operation contract's ID grammar, 1 to 160
+ASCII characters; `projects` keeps its wider historical IDs, so a
+registration whose ID is outside the grammar cannot get a slot. They bound
+the worktree path and the reason by code points and bytes, without NUL or
+control characters, with an absolute path and a trimmed reason, and keep the
+holder fields consistent with the binding path. SQL cannot count UTF-16 code
+units: database validation and the store's queries also require each stored
+text to be well-formed UTF-8 within the contract's UTF-16 length, so a value
+that passes the CHECKs alone, such as a path of astral characters longer
+than 2048 UTF-16 code units, is refused there. A claim ID is unique among
+the rows that hold an instance, elapsed ones included until a write clears
+them, and the insert and activation guards refuse another slot's claim ID
+before any conflict clause could replace that slot.
 
 Each slot has a monotone revision. Triggers allow an insert only by an
 acquisition above the floor, stamp an acquisition with the write's time,
 keep a row's registration, refuse a write earlier than the row's last one,
 keep the instance, holder and revision of an active claim and never let it
 shorten, accept a renewal only before the current expiry, and advance the
-revision by one when the holder changes. A slot is deleted only with its registration:
-triggers on `projects` set a removal mark on the floor row before such a
+revision by one when the holder changes. Through the supported writers a
+slot is deleted only with its registration: triggers on `projects` set a removal mark on the floor row before such a
 registration is deleted and clear it afterwards, and the slot's deletion
 guard accepts only the marked registration. No step-60 trigger body names
-`projects`, so a rebuild of that table keeps working. The deletion raises
-the floor above the slot's revision. The floor row cannot be added or
-removed; an update either advances its revision or sets or clears the mark
-alone. Validation refuses a mark at rest.
+`projects`, so a rebuild of that table keeps working. A direct write of
+the mark followed by a direct deletion passes the guards, as a deliberate
+rewrite like `DROP TRIGGER` would. The deletion sets the floor to the larger
+of its revision and the slot's revision plus one, so deleting a slot below
+the floor leaves it unchanged. The floor row cannot be added or removed; an
+update either advances the revision and keeps the mark as it is, or keeps
+the revision and sets an absent mark or clears a present one. Validation
+refuses a mark at rest.
 
 `ClaimSlotQueries`, reached through `SqliteStateStore.claimSlots()`, is the
 ordinary claim port: the only path that acquires, renews or releases a
@@ -1847,7 +1864,11 @@ schema recognition and database validation read them.
 port write runs in its own immediate transaction on the owned connection,
 with a compare-and-set on the registration and the revision, and refuses
 without writing when the caller's time is earlier than the row's last
-write. A claim is live while `now < expiresAt`. Reads are pure: they never
+write. Every time a port method accepts lies in the same time domain as
+the stored times; an acquisition or a renewal whose new expiry would pass
+its last instant is refused without writing, so a live claim stays
+readable, releasable and collectable up to its expiry. A claim is live
+while `now < expiresAt`. Reads are pure: they never
 collect and report the state at the time the caller supplies. Only a write
 that applies to the slot collects an elapsed claim, storing the next
 revision for it: an acquisition after its live-holder and legacy-occupancy
@@ -1856,10 +1877,11 @@ ID it names. An acquisition stores the empty version plus one, or one more
 than the floor for a new row. A release, a forced release and the
 collection of an elapsed claim store the next revision. A renewal keeps the
 revision and the claim; it updates only the renewal time, the time of the
-last write and the expiry, which never moves earlier. While the
-registration has an unreleased row in `reservations`, an acquisition refuses
-as held by another, and `readSlot` reports the same fact as
-`legacyOccupied`. Every unreleased row counts, of any kind and including one
+last write and the expiry, which never moves earlier. An unreleased row of
+the registration in `reservations` vetoes an acquisition, independently of
+the slot: it refuses as held by another even when the slot is empty, after
+the store's clock and live-holder checks. `readSlot` reports the same fact
+as `legacyOccupied`, alongside the slot's own state. Every unreleased row counts, of any kind and including one
 whose legacy expiry has passed; this is deliberate until the cutover. That read is the store's only use of the legacy table. In
 the other direction a live slot does not yet block a legacy claim.
 
