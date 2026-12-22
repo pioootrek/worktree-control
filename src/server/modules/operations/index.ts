@@ -1,6 +1,8 @@
 /**
  * Unified authorization contract (Knowledge task 040062b4, contract v1).
- * Unmounted: no production route, tool or command imports this module yet.
+ * The public API of the module: only the approved importers that
+ * `unmounted.test.ts` lists (transports, CLI commands, compositions and
+ * bootstrap adapters) import it, through this index.
  * See docs/authorization-contract.md.
  */
 export {

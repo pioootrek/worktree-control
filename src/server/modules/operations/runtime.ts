@@ -25,8 +25,10 @@ import { absorb, isThenable } from "./synchronous";
  * The six runtime operations of the operations surface (D3-5; dispositions
  * sections 3.4 and 4.1, owner decisions `42019833` and `fb1567d5`):
  * `runtime.start`, `runtime.restart`, `runtime.stop`, `runtime.switch`,
- * `runtime.force_stop` and `runtime.metrics`. Definitions only: bootstrap
- * builds them over its lifecycle adapter, and no transport is mounted here.
+ * `runtime.force_stop` and `runtime.metrics`. The composition builds them
+ * once over bootstrap's lifecycle adapter and registers them for the API,
+ * unix and MCP listeners (never `runtime.force_stop` on MCP) and the online
+ * CLI; never the worker or an offline context.
  *
  * A claim is protection, not permission. The four ordinary mutations need
  * `runtime:control` on the registration and `claim_holder_if_claimed` on its

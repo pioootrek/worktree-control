@@ -19,9 +19,11 @@ import { absorb, isThenable } from "./synchronous";
 /**
  * The four claim operations of the operations surface (D3-4a; dispositions
  * section 3.3, lead decisions L1 to L7 and amendment 1): `claim.acquire`,
- * `claim.renew`, `claim.release` and `claim.force_release`. Unmounted in
- * D3-4a: bootstrap does not build them yet, and no transport, descriptor or
- * CLI verb names them.
+ * `claim.renew`, `claim.release` and `claim.force_release`. Mounted since
+ * D3-5: the composition builds them once through the bootstrap claim adapter
+ * and registers them for the API, unix and MCP listeners (never
+ * `claim.force_release` on MCP) and the online CLI; never the worker or an
+ * offline context.
  *
  * A claim reserves the managed server of one registration for one
  * coordination session. It never starts, stops, moves or selects a server and
