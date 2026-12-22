@@ -528,8 +528,9 @@ describe("schema step 60: registration claim slots", () => {
     expect(run(database, "UPDATE registration_claim_floor SET removing='reg-a',revision=9")).toBe(M.floor);
     expect(run(database, "UPDATE registration_claim_floor SET removing=?", "")).toMatch(CHECK);
     expect(run(database, "UPDATE registration_claim_floor SET removing=X'6162'")).toMatch(CHECK);
-    // A number is no exception: the column's TEXT affinity stores 1 as the text '1' before the CHECK runs, so it is a mark like any other.
-    expect(run(database, "UPDATE registration_claim_floor SET removing=?", 1)).toBe("accepted");
+    // A number is no exception: the column's TEXT affinity stores it as text before the CHECK runs, so it is a mark like any other.
+    // The integer is an SQL literal: better-sqlite3 binds a JavaScript number as a REAL, which TEXT affinity would render '1.0'.
+    expect(run(database, "UPDATE registration_claim_floor SET removing=1")).toBe("accepted");
     expect(database.prepare("SELECT typeof(removing) AS type,removing FROM registration_claim_floor").get()).toEqual({ type: "text", removing: "1" });
     expect(run(database, "UPDATE registration_claim_floor SET removing=NULL")).toBe("accepted");
     expect(mark(database)).toBeNull();
