@@ -323,11 +323,79 @@ named deferral.
    7 for D3-5, 1 for D3-6, 4 for D3-7, 3 for D3-8 and 2 for D3-12. The
    pending decision above can change these owners.
 
+The security double review of D3-4a was done by two reviewers from
+different model families, a static review and an attack review. None of
+their findings is reachable at the D3-4a head, because the four operations
+are unmounted. Their open items are obligations of the later sub-steps, to
+be met before the operations mount:
+
+- **Clock.** An authoritative non-decreasing clock, or a fail-closed rule
+  for a clock that moves back, covering reads as well as writes. Today only
+  a write earlier than the slot's last write is refused.
+- **One phase time.** The resolver and the handler and store read the clock
+  separately, so one phase can see a claim live in resolution and expired
+  in its effect. The runner's phase time must be passed into claim
+  resolution before mounting.
+- **Exact confirmation.** Transition confirmation must be bound to the
+  revision that the store returned, or every slot change must be
+  serialized through confirmation by the lifecycle hold. Otherwise a
+  successor's acquisition and release before confirmation could be
+  confirmed as the earlier receipt.
+- **Audit retention.** The claim audit events need retention. Today they
+  are bounded only per acquisition cycle and removed with their
+  registration.
+- **Discovery cancellation.** An aborted acquisition preparation must stop
+  its Git work.
+- **No claim-only mount.** The operations must not mount before the
+  cutover below. Until then legacy effects cannot see a new claim, and the
+  two stores together could admit two holders.
+- **Legacy expiry.** An unreleased legacy reservation blocks acquisition
+  even after its legacy expiry has passed. The store does not repeat the
+  legacy agent and provider-sidecar expiry rules. This is deliberately
+  fail-closed in D3-4a, and no transitional mount may carry it.
+
+Cutover checklist, in one head:
+
+1. One issuer. Release every unreleased legacy reservation, elapsed rows
+   included. Guard the database against every new legacy writer, make the
+   legacy acquisition fail closed before mounting, and prove that no legacy
+   row can appear after a new slot.
+2. One protection reader for effects. Switch or explicitly deny every
+   legacy reservation check: runtime for agents, provider sessions and
+   humans, configuration, and test enqueue and dispatch. An exact-session
+   bridge compares the server-resolved full binding. Equality of principal,
+   owner string, credential, account or tab is not enough.
+3. Every read and registration transition. Switch project list and status,
+   the legacy dashboard and compact projections, registration move, detach
+   and removal, and the human lease and force paths. An active new claim
+   blocks move and detach where required. Removal must not become an
+   implicit force release that agents can reach.
+4. Human-only break glass. Before registration, test force release for an
+   API installation caller in token mode, anonymous open mode, MCP, the
+   worker, offline and agents, against the accepted rule: in open and token
+   mode the human-only rule holds by surface, because the dashboard is the
+   installation actor on the API listener (owner decision `fb1567d5`).
+5. One phase clock and exact confirmation, as above. Test direct and
+   buffered delivery and replay at the exact expiry, with the clock moving
+   forward and backward.
+6. Legacy expiry parity. Test agent and provider-sidecar expiry and a
+   successor's acquisition at the exact boundary.
+7. Bounded and disclosed history. Add the audit bound. Keep the
+   acquisition's `coordination-session:<id>` actor, the worktree, the
+   expiry, claim IDs and release actors out of any client audit projection
+   unless that exact disclosure is authorized.
+8. Mounting and recovery proof. Only then register the HTTP, MCP and unix
+   surfaces, with force release off MCP, the worker and offline. Test
+   quarantine, the explicit upgrade, registration removal and recreation,
+   successor replay, `outcome_unknown` and schema rewind on synthetic
+   fixtures.
+
 There is never a period in which both stores can issue claims. The cutover
 step releases every active legacy reservation, adds a database guard
 against new unreleased legacy rows and switches every reader in one head.
 Until then an acquisition refuses while the registration has an unreleased
-legacy reservation.
+legacy reservation. Every unreleased row counts, including one whose legacy
+expiry has passed; this is deliberate until the cutover.
 
 ## Explicit deferrals and exclusions
 
