@@ -721,6 +721,52 @@ describe("claim.release and claim.force_release", () => {
     });
   });
 
+  it("follow decision 47 for a forced release of another session's live claim: the installation actor on the API in token and open mode, never an agent, never mcp, worker or offline (K4-01)", async () => {
+    // Dispositions decision 47, row 1.15, owner decision fb1567d5: in open and token mode the dashboard and the CLI keep the
+    // forced release, and on the API the dashboard is the installation actor. Agents never; mcp, worker and offline for nobody.
+    const anonymous = (world: ClaimWorld, listener: "api" | "mcp" | "worker") => {
+      world.fixture.verifier.register(null, "anonymous_installation", "anonymous-installation", { kind: "installation" });
+      return world.fixture.boundary("open", listener).mint(presented());
+    };
+    const allowed: ReadonlyArray<readonly [string, (world: ClaimWorld) => AuthenticationContext]> = [
+      ["token-mode installation on the API", world => world.fixture.installation("api").context],
+      ["open-mode anonymous installation on the API", world => anonymous(world, "api")],
+    ];
+    for (const [name, contextOf] of allowed) {
+      const world = claimWorld();
+      const claimId = await acquired(world, world.alice.context);
+      expect(await world.run("claim.force_release", contextOf(world), { registrationId: REG, claimId }), name)
+        .toEqual({ ok: true, replayed: false, value: { registrationId: REG, claimId, released: true } });
+      expect(world.store.audit, name).toEqual([{ action: "forceRelease", registrationId: REG, claimId, by: { kind: "installation" } }]);
+      expect(world.slot(), name).toMatchObject({ version: 2, relation: { holder: null } });
+    }
+    // Refused rows, against one live claim of Alice's session: nothing is written and the claim stays hers.
+    const world = claimWorld();
+    const claimId = await acquired(world, world.alice.context);
+    const administrators = (["api", "mcp", "worker"] as const).map(listener => {
+      const agent = world.fixture.agent(`admin-agent-${listener}`, listener);
+      // A maintainer holds runtime:administer, as Maria's forced release shows.
+      world.operatorOn(agent.id, "maintainer");
+      return [listener, agent.context] as const;
+    });
+    const refused: ReadonlyArray<readonly [string, AuthenticationContext, ReturnType<typeof refusal>]> = [
+      ...administrators.map(([listener, context]) => [`agent with runtime:administer on ${listener}`, context, listener === "api" ? refusal("forbidden", "human_only") : NOT_REGISTERED] as const),
+      ["token-mode installation on mcp", world.fixture.installation("mcp").context, NOT_REGISTERED],
+      ["token-mode installation on the worker", world.fixture.installation("worker").context, NOT_REGISTERED],
+      ["open-mode anonymous installation on mcp", anonymous(world, "mcp"), NOT_REGISTERED],
+      ["open-mode anonymous installation on the worker", anonymous(world, "worker"), NOT_REGISTERED],
+      ["token-mode offline operator", mintOfflineContext({ mode: "token", lockHeld: () => true }), NOT_REGISTERED],
+      ["open-mode offline operator", mintOfflineContext({ mode: "open", lockHeld: () => true }), NOT_REGISTERED],
+    ];
+    await writesNothing(world, async () => {
+      for (const [name, context, expected] of refused) {
+        expect(await world.run("claim.force_release", context, { registrationId: REG, claimId }), name).toMatchObject(expected);
+      }
+    });
+    expect(world.store.audit).toEqual([]);
+    expect(world.instance(REG, claimId)).toMatchObject({ relation: { holder: world.alice.session } });
+  });
+
   it("count a release only with the requested claim ID and exactly the next slot version, for both releases (finding 07)", async () => {
     for (const id of ["claim.release", "claim.force_release"] as const) {
       for (const wrong of ["claim ID", "version above the next", "unchanged version"] as const) {

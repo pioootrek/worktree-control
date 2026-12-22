@@ -222,8 +222,18 @@ export function claimOperations(store: SqliteStateStore, options: ClaimPortOptio
 /**
  * The claim reader of the resolver (`SqliteResourceResolver`'s second
  * argument): the store's claim slot port, taken at each read, and `now`,
- * which must be the runtime clock the runner reads as `scope.now`, so a
- * claim live at resolution is live in the same phase's effect.
+ * the runtime clock the runner also reads.
+ *
+ * Sharing the clock function does not make the times equal. The runner
+ * captures its phase time (`scope.now`, which the handler and the store's
+ * compare-and-set use) once, while the resolver calls `now` again at each
+ * claim lookup, so within one phase the two values can differ by however far
+ * the clock moved. At the exact expiry boundary that can turn a clean
+ * refusal into `outcome_unknown`/`claim_store_disagreed` (the resolver saw
+ * the claim live, the store at the phase time no longer does), or let a
+ * refused release collect an elapsed claim. Passing the runner's phase `now`
+ * into claim resolution is an obligation of the sub-step that mounts the
+ * claim operations.
  */
 export function claimSlotResolution(store: SqliteStateStore, now: () => number): ClaimSlotResolution {
   if (typeof now !== "function") throw new TypeError("Claim resolution needs the runtime clock.");
