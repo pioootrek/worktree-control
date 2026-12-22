@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { ClaimResultError, claimResultKeys, claimResultOf, parseClaimResult, type ClaimResultFault } from "./claim-results";
-import { CLAIM_INVALID_INPUT, parseClaimInput, type ClaimOperationId } from "./claims";
+import { CLAIM_INSTANT_MAX_MS, CLAIM_INVALID_INPUT, parseClaimInput, type ClaimOperationId } from "./claims";
 
 const R = "reg-1";
 const C = "0b6f3f8e-6c1a-4d2e-9f00-1a2b3c4d5e6f";
@@ -46,6 +46,13 @@ describe("claim result decoders", () => {
         expect(fault(() => claimResultOf(name, { ...valid(name), [field]: null })), `${name}.${field}`).toBe("malformed_result");
       }
     }
+  });
+
+  it("decodes an expiry exactly up to the contract's latest instant", () => {
+    const latest = new Date(CLAIM_INSTANT_MAX_MS).toISOString();
+    expect(claimResultOf("claim.renew", held({ expiresAt: latest })).expiresAt).toBe(latest);
+    expect(claimResultOf("claim.acquire", held({ expiresAt: new Date(0).toISOString() })).expiresAt).toBe("1970-01-01T00:00:00.000Z");
+    expect(fault(() => claimResultOf("claim.renew", held({ expiresAt: new Date(CLAIM_INSTANT_MAX_MS + 1).toISOString() })))).toBe("malformed_result");
   });
 
   it("refuses malformed shapes and values", () => {

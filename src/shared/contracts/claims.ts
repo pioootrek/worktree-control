@@ -65,6 +65,18 @@ export function isClaimId(value: unknown): value is string {
   return typeof value === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(value);
 }
 
+/**
+ * The latest instant a receipt can state, in milliseconds since the epoch:
+ * canonical ISO 8601 text (`Date.prototype.toISOString`, 24 characters, the
+ * form `claim-results.ts` decodes) ends at `9999-12-31T23:59:59.999Z`.
+ */
+export const CLAIM_INSTANT_MAX_MS = 253_402_300_799_999;
+
+/** Whether `value` is an instant a receipt can carry: whole milliseconds since the epoch, from 0 to {@link CLAIM_INSTANT_MAX_MS}. */
+export function isClaimInstant(value: unknown): value is number {
+  return Number.isSafeInteger(value) && (value as number) >= 0 && (value as number) <= CLAIM_INSTANT_MAX_MS;
+}
+
 /** Whether `value` is a worktree path the contract can carry (exact, absolute, no control character). */
 export function isClaimWorktreePath(value: unknown): value is string {
   return typeof value === "string" && value.length >= 1 && value.length <= CLAIM_WORKTREE_PATH_MAX_LENGTH

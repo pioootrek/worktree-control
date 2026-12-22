@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
-  CLAIM_INPUT_MAX_KEYS, CLAIM_INPUT_MAX_TEXT_UNITS, CLAIM_INVALID_INPUT, CLAIM_REASON_MAX_LENGTH, CLAIM_TTL_DEFAULT_SECONDS, CLAIM_WORKTREE_PATH_MAX_LENGTH,
-  claimOperationIds, claimSchemas, isClaimId, parseClaimInput,
+  CLAIM_INPUT_MAX_KEYS, CLAIM_INPUT_MAX_TEXT_UNITS, CLAIM_INSTANT_MAX_MS, CLAIM_INVALID_INPUT, CLAIM_REASON_MAX_LENGTH, CLAIM_TTL_DEFAULT_SECONDS, CLAIM_WORKTREE_PATH_MAX_LENGTH,
+  claimOperationIds, claimSchemas, isClaimId, isClaimInstant, isClaimWorktreePath, parseClaimInput,
   type ClaimOperationId,
 } from "./claims";
 
@@ -99,6 +99,20 @@ describe("claim input contract", () => {
       expect(refused("claim.acquire", at(path)), JSON.stringify(path)).toBe(true);
     }
     expect(refused("claim.acquire", { registrationId: R })).toBe(true);
+  });
+
+  it("shares the path rule with every stored-path check", () => {
+    for (const path of ["/", `/${"a".repeat(CLAIM_WORKTREE_PATH_MAX_LENGTH - 1)}`, "/with space /é"]) expect(isClaimWorktreePath(path), path).toBe(true);
+    for (const path of ["", `/${"a".repeat(CLAIM_WORKTREE_PATH_MAX_LENGTH)}`, "relative", "/tab\there", "/del\u007f", "/c1\u009f", "/lone\udc00", 1, null]) {
+      expect(isClaimWorktreePath(path), JSON.stringify(path)).toBe(false);
+    }
+  });
+
+  it("bounds a receipt's instant to the canonical ISO 8601 domain", () => {
+    expect(new Date(CLAIM_INSTANT_MAX_MS).toISOString()).toBe("9999-12-31T23:59:59.999Z");
+    expect(new Date(CLAIM_INSTANT_MAX_MS + 1).toISOString()).toHaveLength(27);
+    for (const value of [0, 1, CLAIM_INSTANT_MAX_MS]) expect(isClaimInstant(value), String(value)).toBe(true);
+    for (const value of [-1, CLAIM_INSTANT_MAX_MS + 1, Number.MAX_SAFE_INTEGER, 1.5, Number.NaN, "1", null]) expect(isClaimInstant(value), String(value)).toBe(false);
   });
 
   it("trims and bounds the optional reason", () => {

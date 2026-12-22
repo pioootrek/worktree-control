@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { CLAIM_INSTANT_MAX_MS, CLAIM_WORKTREE_PATH_MAX_LENGTH } from "@/shared/contracts/claims";
 import { claimInstanceAddress, claimInstanceRef, claimSlotRef } from "../claim-address";
 import { credentialSession } from "../operations-fixture";
 import { resolveAll } from "../resolver";
@@ -157,6 +158,41 @@ describe("SQLite resolver: claim slots and instances", () => {
     for (const [name, answer, reason] of answers) {
       const resolver = new SqliteResourceResolver(directory, { reader: { readSlot: () => answer as never, readClaim: () => null }, now: () => NOW });
       expect(() => resolver.resolve(slotOf(REG)), name).toThrowError(internal(reason));
+    }
+  });
+
+  it("resolves a stored claim only when the claim contract can express it, at the contract's exact boundaries", () => {
+    const { directory } = world();
+    const live = { claimId: C1, registrationId: REG, worktreePath: "/w", expiresAt: NOW + 1, holder: ALICE, version: 2 };
+    const over = (claim: Record<string, unknown>, now = NOW) => {
+      const reader: ClaimSlotReader = { readSlot: () => ({ registrationId: REG, version: 2, claim }), readClaim: () => claim as never };
+      return new SqliteResourceResolver(directory, { reader, now: () => now });
+    };
+    // Accepted at each edge: the longest path, the latest receipt instant, the contract's ID grammar.
+    for (const [name, claim, now] of [
+      ["longest path", { ...live, worktreePath: `/${"a".repeat(CLAIM_WORKTREE_PATH_MAX_LENGTH - 1)}` }, NOW],
+      ["root path", { ...live, worktreePath: "/" }, NOW],
+      ["latest instant", { ...live, expiresAt: CLAIM_INSTANT_MAX_MS }, CLAIM_INSTANT_MAX_MS - 1],
+    ] as const) {
+      expect(over(claim, now).resolve(slotOf(REG))?.relation, name).toEqual({ kind: "claim", holder: ALICE });
+      expect(over(claim, now).resolve(instanceOf(REG, C1))?.relation, name).toEqual({ kind: "claim", holder: ALICE });
+    }
+    // Refused one step past each edge, the store's looser values included: internal, never an instance or an empty slot.
+    for (const [name, claim, now] of [
+      ["path one unit too long", { ...live, worktreePath: `/${"a".repeat(CLAIM_WORKTREE_PATH_MAX_LENGTH)}` }, NOW],
+      ["relative path", { ...live, worktreePath: "w" }, NOW],
+      ["path with a control character", { ...live, worktreePath: "/w\tx" }, NOW],
+      ["path with a C1 control", { ...live, worktreePath: "/w\u0085" }, NOW],
+      ["path with a lone surrogate", { ...live, worktreePath: "/w\ud800" }, NOW],
+      ["empty path", { ...live, worktreePath: "" }, NOW],
+      ["expiry past the latest receipt instant", { ...live, expiresAt: CLAIM_INSTANT_MAX_MS + 1 }, NOW],
+      ["expiry at the largest safe integer", { ...live, expiresAt: Number.MAX_SAFE_INTEGER }, NOW],
+      ["registration outside the grammar", { ...live, registrationId: "reg a1" }, NOW],
+      ["registration not text", { ...live, registrationId: 7 }, NOW],
+      ["uppercase claim ID", { ...live, claimId: C1.toUpperCase() }, NOW],
+    ] as const) {
+      expect(() => over(claim, now).resolve(slotOf(REG)), name).toThrowError(internal("invalid_stored_claim"));
+      expect(() => over(claim, now).resolve(instanceOf(REG, C1)), name).toThrowError(internal("invalid_stored_claim"));
     }
   });
 

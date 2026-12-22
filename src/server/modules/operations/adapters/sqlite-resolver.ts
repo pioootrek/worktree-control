@@ -1,4 +1,4 @@
-import { isClaimId } from "@/shared/contracts/claims";
+import { isClaimId, isClaimInstant, isClaimWorktreePath } from "@/shared/contracts/claims";
 import { projectId, registrationId, type ProjectId } from "@/shared/contracts/operations";
 import { claimInstanceAddress } from "../claim-address";
 import { copySession, type CoordinationSessionRef } from "../coordination-binding";
@@ -314,14 +314,23 @@ export class SqliteResourceResolver implements ResourceResolver {
     return now;
   }
 
-  /** A live claim the reader answered, validated; anything malformed is `internal`/`invalid_stored_claim`. */
+  /**
+   * A live claim the reader answered, validated against the claim contract;
+   * anything malformed is `internal`/`invalid_stored_claim`. The store is
+   * looser than the contract (its paths may hold control characters, its
+   * instants run to the largest safe integer), so a stored claim the
+   * contract cannot express (a registration ID outside its grammar, a path
+   * outside `isClaimWorktreePath`, an expiry past `CLAIM_INSTANT_MAX_MS`)
+   * never resolves: no receipt of it could be decoded.
+   */
   #storedClaim(value: unknown): StoredClaim {
     const invalid = () => new OperationError("internal", "invalid_stored_claim");
     if (typeof value !== "object" || value === null) throw invalid();
     const claimId = own(value, "claimId"), registration = own(value, "registrationId"), worktreePath = own(value, "worktreePath");
     const expiresAt = own(value, "expiresAt"), version = own(value, "version");
     const holder = copySession(own(value, "holder"));
-    if (!isClaimId(claimId) || !isText(registration) || !isText(worktreePath) || !isStamp(expiresAt) || !isStamp(version) || version === 0 || !holder) throw invalid();
+    if (!isClaimId(claimId) || typeof registration !== "string" || !isRegistrationId(registration) || !isClaimWorktreePath(worktreePath)
+      || !isClaimInstant(expiresAt) || !isStamp(version) || version === 0 || !holder) throw invalid();
     return { claimId, registrationId: registration, expiresAt, holder, version };
   }
 
