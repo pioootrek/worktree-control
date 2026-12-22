@@ -20,8 +20,8 @@ import { useI18n } from "@/i18n/provider";
 import type { ProjectSnapshot } from "@/shared/contracts";
 import { AlertTriangle, Clock, GitBranch, LockKeyhole, Play, RefreshCw, RotateCcw, Server, Square, Unlink, UnlockKeyhole } from "lucide-react";
 import { useState } from "react";
-import { ForceReleaseDialog } from "./confirm-dialog";
-import type { ReserveAction } from "./registration-actions";
+import { ForceReleaseDialog, ForceStopDialog } from "./confirm-dialog";
+import type { ReserveAction, RuntimeAction } from "./registration-actions";
 import type { RegistrationControls } from "./use-registration-actions";
 import { WorktreeOverview } from "./worktree-overview";
 
@@ -56,6 +56,7 @@ export function ProjectCard({
   const heldByOther = view.relation === "other";
   const pin = view.claimWorktreePath;
   const [forceOpen, setForceOpen] = useState(false);
+  const [forceStopOpen, setForceStopOpen] = useState(false);
   const initial = project.selectedWorktreePath ?? worktrees[0]?.path ?? "";
   const [selected, setSelected] = useState(initial);
   const [pendingPath, setPendingPath] = useState<string | null>(null);
@@ -81,7 +82,7 @@ export function ProjectCard({
     }
   };
 
-  const act = async (operation: "start" | "stop" | "restart" | "switch", worktreePath = selected) => {
+  const act = async (operation: RuntimeAction, worktreePath = selected) => {
     setPendingPath(worktreePath);
     setPending(operation);
     try {
@@ -168,10 +169,12 @@ export function ProjectCard({
         {view.relation !== "none" && (
           <Alert variant={heldByOther ? "warning" : "default"} className="mb-4 py-2" data-claim={view.relation}>
             <LockKeyhole aria-hidden />
-            <AlertTitle>{t(heldByOther ? "worktreeLayout.reservationBlocked" : "registration.claimOwnTitle")}</AlertTitle>
+            <AlertTitle>{t(project.launchPreset === "none"
+              ? heldByOther ? "registration.claimOtherNoServer" : "registration.claimOwnNoServer"
+              : heldByOther ? "worktreeLayout.reservationBlocked" : "registration.claimOwnTitle")}</AlertTitle>
             <AlertDescription>
               {pin && <p className="break-words">{t("worktreeLayout.reservedBranch", { branch: worktrees.find((w) => w.path === pin)?.branch ?? t("overview.unknown") })}</p>}
-              <details className="mt-1">
+              <details className="mt-1" onToggle={event => { if (event.currentTarget.open) void controls.load(); }}>
                 <summary className="cursor-pointer">{t("worktreeLayout.reservationDetails")}</summary>
                 <div className="mt-1 space-y-1 break-all text-xs">
                   {pin && <p>{t("project.pinnedTo", { path: pin })}</p>}
@@ -208,7 +211,7 @@ export function ProjectCard({
               <p className="mt-4 text-sm text-destructive">{runtime.error}</p>
             ) : null}
 
-        {section === "worktrees" && <WorktreeOverview snapshots={[snapshot]} rowActions={() => ({ view, ready: controls.ready, pendingPath, busy: isBusy, onOperate: (operation, path) => void act(operation, path), onReserve: (action, path) => void reserve(action, path) })} busy={isBusy} refreshing={metadata?.status === "refreshing"} onRefresh={() => void refreshMetadata()} onOpenLogs={onOpenLogs} />}
+        {section === "worktrees" && <WorktreeOverview snapshots={[snapshot]} rowActions={() => ({ view, ready: controls.ready, pendingPath, busy: isBusy, onOperate: (operation, path) => void act(operation, path), onReserve: (action, path) => void reserve(action, path), onLoadClaim: () => void controls.load() })} busy={isBusy} refreshing={metadata?.status === "refreshing"} onRefresh={() => void refreshMetadata()} onOpenLogs={onOpenLogs} />}
 
         {section !== "worktrees" && <><div className="mt-4 grid gap-4 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-end">
           <div className="min-w-0 space-y-2">
@@ -270,25 +273,41 @@ export function ProjectCard({
         {section !== "worktrees" && <div className="mt-5 flex items-center justify-between gap-3 border-t border-border pt-4">
           <p className="truncate text-xs text-muted-foreground" title={selectedWorktree?.path}>{selectedWorktree?.path ?? t("project.noSelection")}</p>
           {view.relation === "none" ? (
-            <Button size="sm" variant="ghost" onClick={() => void reserve("acquire")} disabled={isBusy || !selected || !controls.ready}>
-              <LockKeyhole aria-hidden />{t("project.reserve")}
-            </Button>
+            // An archived project's claims can only be released: nothing is acquired there.
+            !view.archived && (
+              <Button size="sm" variant="ghost" onClick={() => void reserve("acquire")} disabled={isBusy || !selected || !controls.ready}>
+                <LockKeyhole aria-hidden />{t("project.reserve")}
+              </Button>
+            )
           ) : view.relation === "own" ? (
             <div className="flex shrink-0 items-center gap-1">
-              <Button size="sm" variant="ghost" onClick={() => void reserve("renew")} disabled={isBusy || !view.own || !controls.ready}>
-                <Clock aria-hidden />{t("registration.renew")}
-              </Button>
-              <Button size="sm" variant="ghost" onClick={() => void reserve("release")} disabled={isBusy || !view.own || !controls.ready}>
+              {!view.archived && (
+                <Button size="sm" variant="ghost" onClick={() => void reserve("renew")} disabled={isBusy || !controls.ready}>
+                  <Clock aria-hidden />{t("registration.renew")}
+                </Button>
+              )}
+              <Button size="sm" variant="ghost" onClick={() => void reserve("release")} disabled={isBusy || !controls.ready}>
                 <UnlockKeyhole aria-hidden />{t("project.release")}
               </Button>
             </div>
           ) : (
-            <Button size="sm" variant="ghost" onClick={() => setForceOpen(true)} disabled={isBusy || view.forceClaimId === null || !controls.ready}>
-              <UnlockKeyhole aria-hidden />{t("project.forceRelease")}
-            </Button>
+            // Two separate human-only actions on another session's claim: releasing the claim leaves the server running,
+            // stopping the server leaves the claim held.
+            <div className="flex shrink-0 items-center gap-1">
+              <Button size="sm" variant="ghost" onClick={() => { void controls.load(); setForceOpen(true); }} disabled={isBusy || !controls.ready}>
+                <UnlockKeyhole aria-hidden />{t("project.forceRelease")}
+              </Button>
+              {project.launchPreset !== "none" && hasActiveRuntime && (
+                <Button size="sm" variant="ghost" onClick={() => { void controls.load(); setForceStopOpen(true); }} disabled={isBusy || !controls.ready}>
+                  <Square aria-hidden />{t("registration.forceStop")}
+                </Button>
+              )}
+            </div>
           )}
           <ForceReleaseDialog open={forceOpen} onOpenChange={setForceOpen} holderKind={view.holderKind} name={project.name}
-            disabled={isBusy || view.forceClaimId === null} onConfirm={() => void reserve("force-release")} />
+            disabled={isBusy} onConfirm={() => void reserve("force-release")} />
+          <ForceStopDialog open={forceStopOpen} onOpenChange={setForceStopOpen} holderKind={view.holderKind} name={project.name}
+            disabled={isBusy} onConfirm={() => void act("force-stop", runtime.worktreePath ?? selected)} />
         </div>}
         </div>
       </CardContent>

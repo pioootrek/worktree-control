@@ -218,7 +218,7 @@ export type ProjectReadOperationId = "session.describe" | "project.list" | "proj
 type CoordinationOperationId = "coordination.open" | "coordination.renew";
 
 /** `project.status` in its detail form, all pages: every registration is a detail entry and none is left out. */
-export type ProjectStatusDetail = ProjectStatusResult & { compact: false; registrations: ClaimedRegistrationStatus[] };
+export type ProjectStatusDetail = Omit<ProjectStatusResult, "compact" | "registrations"> & { compact: false; registrations: ClaimedRegistrationStatus[] };
 
 /** The header of one project from the first `project.status` page: no registration is returned. */
 export type ProjectStatusHeader = Pick<ProjectStatusResult, "projectId" | "name" | "status" | "revision" | "writable">;
@@ -1076,7 +1076,7 @@ export async function projectStatus(credential: ProjectReadCredential, projectId
   const options: { compact: false; signal?: AbortSignal; tab?: TabCoordination } = { compact: false };
   if (signal !== undefined) options.signal = signal;
   if (tab !== undefined) options.tab = tab;
-  return await projectRegistrations(credential, projectId, options) as ProjectStatusDetail;
+  return await projectRegistrations(credential, projectId, options) as unknown as ProjectStatusDetail;
 }
 
 /**
@@ -1432,6 +1432,12 @@ export async function runtimeOperation<N extends RuntimeMutationId>(credential: 
   }, true);
 }
 
+/**
+ * The answer bound of `runtime.metrics` alone: a page of 100 registrations with a full 120-point history exceeds the
+ * transport's 256 KiB, while the controller sends up to 1 MiB. No other operation's bound changes.
+ */
+const METRICS_RESPONSE_BYTES = 1024 * 1024;
+
 /** Most `runtime.metrics` pages one read follows: every page but the last is full, so 5,000 registrations at 100 each. */
 const MAX_METRICS_PAGES = 60;
 
@@ -1454,7 +1460,9 @@ export async function runtimeMetrics(credential: ProjectReadCredential, options:
       const request: RuntimeInput<"runtime.metrics"> = { limit, cursor };
       let answer: unknown;
       try {
-        answer = await post(prepared, "runtime.metrics", cursor === null ? { limit } : { limit, cursor }, signal, presentation === undefined ? {} : { presentation });
+        answer = await post(prepared, "runtime.metrics", cursor === null ? { limit } : { limit, cursor }, signal, {
+          ...(presentation === undefined ? {} : { presentation }), responseBytes: METRICS_RESPONSE_BYTES,
+        });
       } catch (error) {
         if (error instanceof ProjectReadError && error.category === "payload_too_large" && error.reason === "response_too_large" && limit > 1) {
           limit = Math.max(1, Math.floor(limit / 2));

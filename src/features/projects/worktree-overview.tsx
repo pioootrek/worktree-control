@@ -32,7 +32,7 @@ function bytes(value: number) {
 
 export function WorktreeOverview({ snapshots, aggregate = false, rowActions, busy, refreshing, onRefresh, onOpenLogs }: {
   snapshots: ProjectSnapshot[]; aggregate?: boolean;
-  rowActions: (snapshot: ProjectSnapshot) => Pick<WorktreeRowActionsProps, "busy" | "pendingPath" | "view" | "ready" | "onOperate" | "onReserve">;
+  rowActions: (snapshot: ProjectSnapshot) => Pick<WorktreeRowActionsProps, "busy" | "pendingPath" | "view" | "ready" | "onOperate" | "onReserve" | "onLoadClaim">;
   busy: boolean; refreshing: boolean; onRefresh: () => void; onOpenLogs: (projectId: string) => void;
 }) {
   const snapshot = snapshots[0];

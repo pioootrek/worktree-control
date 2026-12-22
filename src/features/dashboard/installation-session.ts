@@ -1,5 +1,5 @@
 import type { ControllerDashboardResponse, ProjectSnapshot } from "@/shared/contracts";
-import type { ClaimedRegistrationStatus, ProjectId, ProjectListItem, ProjectReadCredential, ProjectStatusResult, RegistrationSummary, SessionDescription } from "@/features/projects/project-reads-client";
+import type { ProjectId, ProjectListItem, ProjectReadCredential, ProjectStatusResult, RegistrationSummary, SessionDescription } from "@/features/projects/project-reads-client";
 
 /**
  * The installation dashboard's session and its join of the project registry
@@ -158,46 +158,4 @@ export async function expandTruncated(items: readonly ProjectListItem[], read: (
     result[index] = { ...item, registrations: own, registrationsTruncated: own.length !== expanded.registrations.length };
   }
   return result;
-}
-
-/** Most projects whose claim detail one bootstrap reads, one `project.status` each. */
-export const MAX_CLAIM_DETAIL_PROJECTS = 25;
-
-/**
- * Reads, one project at a time and in list order, the detail `project.status` of every project with a
- * claimed registration (`read`: every detail page of that project, under the session's credential and tab
- * binding), for the claim ID, pin, expiry and holder kind that only the detail releases. A parentless
- * registration has no status and carries its own claim fields in the list. Nothing else is read, and at most
- * `MAX_CLAIM_DETAIL_PROJECTS` projects are: the claim of one beyond that shows without detail, and the
- * dashboard then offers no renew, release or force release for it until a later read.
- *
- * The result holds only registrations the list showed under that project. A failure that does not end the
- * bootstrap (a refusal, a changed project, a transport failure) leaves that project without detail; a refused
- * credential or a cancellation ends it, as for the expansion. Resolves null when `stopped`.
- */
-export async function readClaimDetails(items: readonly ProjectListItem[], read: (projectId: string) => Promise<ProjectStatusResult>,
-  options: ExpandOptions): Promise<Map<string, ClaimedRegistrationStatus> | null> {
-  const details = new Map<string, ClaimedRegistrationStatus>();
-  let projects = 0;
-  for (const item of items) {
-    if (item.projectId === null || !item.registrations.some(registration => registration.claim !== "none")) continue;
-    if (projects >= MAX_CLAIM_DETAIL_PROJECTS) break;
-    projects += 1;
-    if (options.stopped()) return null;
-    let status: ProjectStatusResult;
-    try {
-      status = await read(item.projectId);
-    } catch (cause) {
-      if (options.stopped()) return null;
-      if (options.fatal(cause)) throw cause;
-      continue;
-    }
-    if (options.stopped()) return null;
-    if (status.projectId !== item.projectId || status.compact) continue;
-    const listed = new Set(item.registrations.map(registration => registration.registrationId));
-    for (const registration of status.registrations) {
-      if (listed.has(registration.registrationId) && "selectedWorktreePath" in registration) details.set(registration.registrationId, registration);
-    }
-  }
-  return details;
 }

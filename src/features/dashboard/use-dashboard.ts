@@ -6,7 +6,7 @@ import { EMPTY_RESOURCES } from "@/features/runtime/defaults";
 
 import { parseResponse } from "@/features/control-client";
 import { beginTabCoordination, endTabCoordination, type TabCoordination } from "@/features/coordination/tab-coordination";
-import { describeSession, listAllProjects, ProjectReadError, projectRegistrations, projectStatus, runtimeMetrics, type ProjectId, type ProjectReadCredential, type SessionDescription } from "@/features/projects/project-reads-client";
+import { describeSession, listAllProjects, ProjectReadError, projectRegistrations, runtimeMetrics, type ProjectId, type ProjectReadCredential, type SessionDescription } from "@/features/projects/project-reads-client";
 import { NO_VIEWS, registrationViews, type RegistrationViews } from "@/features/projects/registry-claims";
 import { endInstallationDraftSession } from "@/features/knowledge/installation-draft-session";
 import { useI18n } from "@/i18n/provider";
@@ -21,7 +21,7 @@ import type {
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { connectDashboardEvents } from "./dashboard-events";
 import { EMPTY_CAPACITY, EMPTY_MCP_STATUS, EMPTY_TEST_QUEUE } from "./defaults";
-import { aggregateMatchesSession, expandTruncated, installationCredential, joinRegistry, OPEN_ACCESS, readClaimDetails, registrationParents } from "./installation-session";
+import { aggregateMatchesSession, expandTruncated, installationCredential, joinRegistry, OPEN_ACCESS, registrationParents } from "./installation-session";
 
 interface PendingRefresh {
   bootstrap: boolean;
@@ -297,14 +297,8 @@ export function useDashboard(sessionsActive = false) {
         fatal: cause => isAbort(cause) || refusesCredential(cause),
       });
       if (items === null || generation.current !== activeGeneration) return null;
-      // The claim of each registration is the registry's: the detail of a claimed project gives the exact claim, so
-      // a reloaded tab finds its own claim and a human can force the one it saw. A failed detail read only degrades.
-      const details = await readClaimDetails(items, projectId => projectStatus(credential, projectId, signal, coordination), {
-        stopped: () => generation.current !== activeGeneration,
-        fatal: cause => isAbort(cause) || refusesCredential(cause),
-      });
-      if (details === null || generation.current !== activeGeneration) return null;
-      return { items, details, dashboard: aggregate.value };
+      // The claim ID of a registration is read on demand, when an action or a display needs it: nothing is read ahead.
+      return { items, dashboard: aggregate.value };
     };
     const operation = (async () => {
       // A replaced session's loop stops: it never sends a newer session's requests with its own credential.
@@ -348,7 +342,7 @@ export function useDashboard(sessionsActive = false) {
             setRefreshFailure(null);
             setIncompleteProjects(joined.incomplete);
             setRegistryParents(registrationParents(result.items));
-            setRegistryViews(registrationViews(result.items, result.details));
+            setRegistryViews(registrationViews(result.items));
             setData((current) => {
               const resources = new Map(current.projects.map((project) => [project.project.id, project.runtime.resources]));
               return {

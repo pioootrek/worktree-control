@@ -9,8 +9,8 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSepara
 import { Metric } from "@/components/metric";
 import { useI18n } from "@/i18n/provider";
 import type { ProjectSnapshot, Worktree } from "@/shared/contracts";
-import { ForceReleaseDialog } from "./confirm-dialog";
-import type { ReserveAction } from "./registration-actions";
+import { ForceReleaseDialog, ForceStopDialog } from "./confirm-dialog";
+import type { ReserveAction, RuntimeAction } from "./registration-actions";
 import { claimPins, type RegistrationView } from "./registry-claims";
 
 export interface WorktreeRowActionsProps {
@@ -22,15 +22,17 @@ export interface WorktreeRowActionsProps {
   view: RegistrationView;
   /** The session can send claim and runtime operations. */
   ready: boolean;
-  onOperate: (operation: "start" | "stop" | "restart" | "switch", path: string) => void;
+  onOperate: (operation: RuntimeAction, path: string) => void;
   onReserve: (action: ReserveAction, path: string) => void;
+  /** Reads the claim's detail (holder, claim ID) before a confirmation shows it. */
+  onLoadClaim: () => void;
   onOpenLogs: () => void;
   details?: { size: string; measuredAt: string | null; lastLaunch: string; lastCommit: string; mergeUnknown: boolean };
 }
 
-export function WorktreeRowActions({ snapshot, worktree, busy, pendingPath, view, ready, onOperate, onReserve, onOpenLogs, details }: WorktreeRowActionsProps) {
+export function WorktreeRowActions({ snapshot, worktree, busy, pendingPath, view, ready, onOperate, onReserve, onLoadClaim, onOpenLogs, details }: WorktreeRowActionsProps) {
   const { t, locale } = useI18n();
-  const [dialog, setDialog] = useState<"switch" | "details" | "release" | null>(null);
+  const [dialog, setDialog] = useState<"switch" | "details" | "release" | "forceStop" | null>(null);
   const targetDescriptionId = useId();
   const menuTrigger = useRef<HTMLButtonElement>(null);
   const dialogOrigin = useRef<HTMLButtonElement | null>(null);
@@ -87,13 +89,19 @@ export function WorktreeRowActions({ snapshot, worktree, busy, pendingPath, view
           <DropdownMenuItem disabled={blocked} onSelect={() => onOperate("restart", worktree.path)}><RotateCcw aria-hidden />{t("row.restart")}</DropdownMenuItem>
           <DropdownMenuItem disabled={blocked} onSelect={() => onOperate("stop", worktree.path)}><Square aria-hidden />{t("row.stop")}</DropdownMenuItem>
         </> : null}
+        {/* Another session's claim blocks the actions above; a human may stop its server, which leaves the claim held. */}
+        {project.launchPreset !== "none" && heldByOther && located && (running || transitioning) ? <>
+          <DropdownMenuSeparator />
+          <DropdownMenuItem disabled={busy || !ready} onSelect={() => { dialogOrigin.current = menuTrigger.current; onLoadClaim(); setDialog("forceStop"); }}><Square aria-hidden />{t("registration.forceStop")}</DropdownMenuItem>
+        </> : null}
         <DropdownMenuSeparator />
         {pinned && view.relation === "own" ? <>
-          <DropdownMenuItem disabled={busy || !ready || !view.own} onSelect={() => onReserve("renew", worktree.path)}><Clock aria-hidden />{t("registration.renew")}</DropdownMenuItem>
-          <DropdownMenuItem disabled={busy || !ready || !view.own} onSelect={() => onReserve("release", worktree.path)}><UnlockKeyhole aria-hidden />{t("project.release")}</DropdownMenuItem>
+          {/* An archived project's claim can only be released. */}
+          {!view.archived && <DropdownMenuItem disabled={busy || !ready} onSelect={() => onReserve("renew", worktree.path)}><Clock aria-hidden />{t("registration.renew")}</DropdownMenuItem>}
+          <DropdownMenuItem disabled={busy || !ready} onSelect={() => onReserve("release", worktree.path)}><UnlockKeyhole aria-hidden />{t("project.release")}</DropdownMenuItem>
         </> : pinned && heldByOther
-          ? <DropdownMenuItem disabled={busy || !ready || view.forceClaimId === null} onSelect={() => { dialogOrigin.current = menuTrigger.current; setDialog("release"); }}><UnlockKeyhole aria-hidden />{t("project.forceRelease")}</DropdownMenuItem>
-          : <DropdownMenuItem disabled={blocked || view.relation !== "none"} onSelect={() => onReserve("acquire", worktree.path)}><LockKeyhole aria-hidden />{t("project.reserve")}</DropdownMenuItem>}
+          ? <DropdownMenuItem disabled={busy || !ready} onSelect={() => { dialogOrigin.current = menuTrigger.current; onLoadClaim(); setDialog("release"); }}><UnlockKeyhole aria-hidden />{t("project.forceRelease")}</DropdownMenuItem>
+          : <DropdownMenuItem disabled={blocked || view.relation !== "none" || view.archived} onSelect={() => onReserve("acquire", worktree.path)}><LockKeyhole aria-hidden />{t("project.reserve")}</DropdownMenuItem>}
       </DropdownMenuContent>
     </DropdownMenu>
     <AlertDialog open={dialog === "switch"} onOpenChange={(open) => { if (!open) setDialog(null); }}>
@@ -109,8 +117,11 @@ export function WorktreeRowActions({ snapshot, worktree, busy, pendingPath, view
       </AlertDialogContent>
     </AlertDialog>
     <ForceReleaseDialog open={dialog === "release"} onOpenChange={(open) => { if (!open) setDialog(null); }} holderKind={view.holderKind}
-      name={`${project.name} · ${branch}`} disabled={busy || !ready || !pinned || view.forceClaimId === null}
+      name={`${project.name} · ${branch}`} disabled={busy || !ready || !pinned}
       onConfirm={() => onReserve("force-release", worktree.path)} onCloseAutoFocus={restoreDialogFocus} />
+    <ForceStopDialog open={dialog === "forceStop"} onOpenChange={(open) => { if (!open) setDialog(null); }} holderKind={view.holderKind}
+      name={`${project.name} · ${branch}`} disabled={busy || !ready || !located}
+      onConfirm={() => onOperate("force-stop", worktree.path)} onCloseAutoFocus={restoreDialogFocus} />
     <Dialog open={dialog === "details"} onOpenChange={(open) => { if (!open) setDialog(null); }}>
       <DialogContent className="max-h-[90vh] overflow-y-auto" onCloseAutoFocus={restoreDialogFocus}>
         <DialogHeader><DialogTitle className="break-all">{branch}</DialogTitle><DialogDescription>{t("row.detailsDescription")}</DialogDescription></DialogHeader>

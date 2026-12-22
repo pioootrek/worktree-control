@@ -5,7 +5,7 @@ import { AlertTriangle, Clock, LockKeyhole, Play, RefreshCw, RotateCcw, Square, 
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Label } from "@/components/ui/label";
-import { ConfirmDialog, ForceReleaseDialog } from "@/features/projects/confirm-dialog";
+import { ConfirmDialog, ForceReleaseDialog, ForceStopDialog } from "@/features/projects/confirm-dialog";
 import type { RegistrationStatus, RegistrationSummary, RegistrationWorktrees } from "@/features/projects/project-reads-client";
 import type { RuntimeAction } from "@/features/projects/registration-actions";
 import type { RegistrationControls } from "@/features/projects/use-registration-actions";
@@ -38,7 +38,7 @@ export function AccountRegistrationControls({ registration, controls, permission
   const [choice, setChoice] = useState("");
   const [pending, setPending] = useState<string | null>(null);
   const [failure, setFailure] = useState<string | null>(null);
-  const [confirm, setConfirm] = useState<"stop" | "restart" | "switch" | "force" | null>(null);
+  const [confirm, setConfirm] = useState<"stop" | "restart" | "switch" | "force" | "forceStop" | null>(null);
 
   const selectedPath = "selectedWorktreePath" in registration ? registration.selectedWorktreePath : null;
   const targets = useMemo(() => {
@@ -61,6 +61,9 @@ export function AccountRegistrationControls({ registration, controls, permission
   const heldByOther = view.relation === "other";
   const running = registration.phase === "running";
   const transitioning = registration.phase === "starting" || registration.phase === "stopping";
+  // A registration with the `none` preset has no managed server: a claim there protects the worktree only.
+  const noServer = "managedServer" in registration && registration.managedServer === false;
+  const live = running || transitioning;
   const busy = pending !== null || !controls.ready;
   const run = async (name: string, send: () => Promise<void>) => {
     setPending(name);
@@ -74,6 +77,8 @@ export function AccountRegistrationControls({ registration, controls, permission
     }
   };
   const operate = (action: RuntimeAction) => run(action, () => controls.operate(action, target));
+  /** The claim's holder and claim ID are read when a confirmation shows them, never before. */
+  const confirmAfterLoad = (next: "force" | "forceStop") => { void controls.load(); setConfirm(next); };
   const confirmText = (action: "stop" | "restart" | "switch") => t(`accountControls.confirm.${action}`, {
     name: registration.name, worktree: target,
   });
@@ -93,7 +98,7 @@ export function AccountRegistrationControls({ registration, controls, permission
           </div>
         )}
       <div className="flex min-w-0 flex-wrap items-center gap-2">
-        {canClaim && view.relation === "none" && (
+        {canClaim && view.relation === "none" && !view.archived && (
           <Button size="sm" variant="outline" aria-describedby={nameId} disabled={busy || !target} data-claim-action="acquire"
             onClick={() => void run("acquire", () => controls.reserve("acquire", target))}>
             <LockKeyhole aria-hidden className="size-4" />{t("project.reserve")}
@@ -101,23 +106,33 @@ export function AccountRegistrationControls({ registration, controls, permission
         )}
         {canClaim && view.relation === "own" && (
           <>
-            <Button size="sm" variant="outline" aria-describedby={nameId} disabled={busy || !view.own} data-claim-action="renew"
-              onClick={() => void run("renew", () => controls.reserve("renew", target))}>
-              <Clock aria-hidden className="size-4" />{t("registration.renew")}
-            </Button>
-            <Button size="sm" variant="outline" aria-describedby={nameId} disabled={busy || !view.own} data-claim-action="release"
+            {/* An archived project's claim can only be released. */}
+            {!view.archived && (
+              <Button size="sm" variant="outline" aria-describedby={nameId} disabled={busy} data-claim-action="renew"
+                onClick={() => void run("renew", () => controls.reserve("renew", target))}>
+                <Clock aria-hidden className="size-4" />{t("registration.renew")}
+              </Button>
+            )}
+            <Button size="sm" variant="outline" aria-describedby={nameId} disabled={busy} data-claim-action="release"
               onClick={() => void run("release", () => controls.reserve("release", target))}>
               <UnlockKeyhole aria-hidden className="size-4" />{t("project.release")}
             </Button>
           </>
         )}
         {canForce && heldByOther && (
-          <Button size="sm" variant="outline" aria-describedby={nameId} aria-haspopup="dialog" disabled={busy || view.forceClaimId === null} data-claim-action="force-release"
-            onClick={() => setConfirm("force")}>
+          <Button size="sm" variant="outline" aria-describedby={nameId} aria-haspopup="dialog" disabled={busy} data-claim-action="force-release"
+            onClick={() => confirmAfterLoad("force")}>
             <UnlockKeyhole aria-hidden className="size-4" />{t("project.forceRelease")}
           </Button>
         )}
-        {canRun && (
+        {/* Stops another session's server and leaves its claim held; a different act from the forced release above. */}
+        {canForce && heldByOther && live && !noServer && (
+          <Button size="sm" variant="outline" aria-describedby={nameId} aria-haspopup="dialog" disabled={busy} data-runtime-action="force-stop"
+            onClick={() => confirmAfterLoad("forceStop")}>
+            <Square aria-hidden className="size-4" />{t("registration.forceStop")}
+          </Button>
+        )}
+        {canRun && !noServer && (
           <>
             {!running && (
               <Button size="sm" variant="outline" aria-describedby={nameId} disabled={busy || transitioning || heldByOther || !target} data-runtime-action="start"
@@ -144,6 +159,7 @@ export function AccountRegistrationControls({ registration, controls, permission
           </>
         )}
       </div>
+      {noServer && <p className="text-xs text-muted-foreground" data-registration-no-server>{t("accountControls.noServer")}</p>}
       {pending !== null && <p role="status" className="text-xs text-muted-foreground">{t("accountControls.working")}</p>}
       {failure !== null && (
         <Alert variant="destructive" data-registration-failure>
@@ -156,7 +172,9 @@ export function AccountRegistrationControls({ registration, controls, permission
         confirmLabel={t(`row.${confirm === "restart" || confirm === "switch" ? confirm : "stop"}`)} disabled={busy}
         onConfirm={() => { if (confirm === "stop" || confirm === "restart" || confirm === "switch") void operate(confirm); }} />
       <ForceReleaseDialog open={confirm === "force"} onOpenChange={open => { if (!open) setConfirm(null); }} holderKind={view.holderKind} name={registration.name}
-        disabled={busy || view.forceClaimId === null} onConfirm={() => void run("force-release", () => controls.reserve("force-release", target))} />
+        disabled={busy} onConfirm={() => void run("force-release", () => controls.reserve("force-release", target))} />
+      <ForceStopDialog open={confirm === "forceStop"} onOpenChange={open => { if (!open) setConfirm(null); }} holderKind={view.holderKind} name={registration.name}
+        disabled={busy} onConfirm={() => void operate("force-stop")} />
     </div>
   );
 }

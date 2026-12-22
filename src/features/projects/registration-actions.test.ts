@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { TranslationKey } from "@/i18n/messages";
-import { ActionFailure, ActionUnavailable, RuntimeFailed, claimRequest, failureEndsSession, failureMessage, failureNeedsRefresh, runtimeRequest } from "./registration-actions";
+import { ActionFailure, ActionUnavailable, RuntimeFailed, claimRequest, failureEndsSession, failureMessage, failureNeedsRefresh, failureStopsRenewal, runtimeRequest } from "./registration-actions";
 import { emptyView, type RegistrationView } from "./registry-claims";
 
 const view = (patch: Partial<RegistrationView>): RegistrationView => ({ ...emptyView("r1"), mappingVersion: 7, ...patch });
@@ -46,6 +46,30 @@ describe("runtime requests", () => {
     expect(runtimeRequest(view({ mappingVersion: null }), "restart", "")).toEqual({ operation: "runtime.restart", input: { registrationId: "r1" } });
     expect(unavailable(() => runtimeRequest(view({}), "start", ""))).toBe("worktree_required");
     expect(unavailable(() => runtimeRequest(view({}), "switch", ""))).toBe("worktree_required");
+  });
+});
+
+describe("force stop and archived projects", () => {
+  it("force-stops by registration alone, separately from a forced release", () => {
+    expect(runtimeRequest(view({ relation: "other" }), "force-stop", "/wt/a")).toEqual({ operation: "runtime.force_stop", input: { registrationId: "r1", expectedMappingVersion: 7 } });
+    expect(runtimeRequest(view({ relation: "other", forceClaimId: "c2" }), "force-stop", "").operation).not.toBe(
+      claimRequest(view({ relation: "other", forceClaimId: "c2" }), "force-release", "").operation);
+  });
+
+  it("acquires and renews nothing on an archived project, but still releases", () => {
+    expect(unavailable(() => claimRequest(view({ archived: true }), "acquire", "/wt/a"))).toBe("archived");
+    expect(unavailable(() => claimRequest(view({ archived: true, relation: "own", own }), "renew", ""))).toBe("archived");
+    expect(claimRequest(view({ archived: true, relation: "own", own }), "release", "").operation).toBe("claim.release");
+    expect(claimRequest(view({ archived: true, relation: "other", forceClaimId: "c2" }), "force-release", "").operation).toBe("claim.force_release");
+  });
+
+  it("stops the automatic renewal only for a failure that cannot pass", () => {
+    const failure = (kind: "session" | "access" | "freshLogin" | "conflict" | "invalid" | "busy" | "unreachable") =>
+      new ActionFailure({ kind, reason: null, keepKey: false, refresh: false } as never);
+    for (const kind of ["session", "access", "freshLogin", "conflict", "invalid"] as const) expect(failureStopsRenewal(failure(kind))).toBe(true);
+    for (const kind of ["busy", "unreachable"] as const) expect(failureStopsRenewal(failure(kind))).toBe(false);
+    expect(failureStopsRenewal(new ActionUnavailable("archived"))).toBe(true);
+    expect(failureStopsRenewal(new Error("network"))).toBe(false);
   });
 });
 

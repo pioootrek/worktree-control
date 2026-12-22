@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { ProjectListItem } from "@/shared/contracts/operations";
 import type { ClaimedRegistrationStatus } from "./project-reads-client";
-import { claimPins, claimedByOther, emptyView, ownedClaim, registrationViews, viewOf } from "./registry-claims";
+import { applyDetail, claimDetailOf, claimPins, claimedByOther, emptyView, ownedClaim, registrationViews, viewOf } from "./registry-claims";
 
 const registration = (id: string, claim: "none" | "own" | "other", extra: Record<string, unknown> = {}) => ({
   registrationId: id, name: id, port: 3000, phase: "stopped", worktreePath: null, claim, mappingVersion: 4, ...extra,
@@ -62,5 +62,30 @@ describe("registration views", () => {
   it("offers no own claim to a view that is not own", () => {
     const views = registrationViews([item([registration("r1", "other")])]);
     expect(ownedClaim(viewOf(views, "r1"))).toBeNull();
+  });
+});
+
+describe("archived projects and claim details", () => {
+  it("marks the views of an archived project", () => {
+    const archived = { ...item([registration("r1", "own")]), status: "archived" } as ProjectListItem;
+    expect(viewOf(registrationViews([archived]), "r1").archived).toBe(true);
+    expect(viewOf(registrationViews([item([registration("r1", "own")])]), "r1").archived).toBe(false);
+  });
+
+  it("adds a detail's fields only when it states the view's own relation", () => {
+    const own = { claimId: "c9", worktreePath: "/wt/z", expiresAt: "2026-12-22T10:00:00.000Z" };
+    const view = viewOf(registrationViews([item([registration("r1", "own")])]), "r1");
+    expect(view.own).toBeNull();
+    expect(applyDetail(view, claimDetailOf(detail("r1", "own", { ownClaim: own, claimHolder: { kind: "human", accountId: null } })))).toMatchObject({ own, claimWorktreePath: "/wt/z", holderKind: "human" });
+    expect(applyDetail(view, claimDetailOf(detail("r1", "other", { forceReleaseClaimId: "c8" })))).toBe(view);
+    expect(applyDetail(view, undefined)).toBe(view);
+    const none = viewOf(registrationViews([item([registration("r2", "none")])]), "r2");
+    expect(applyDetail(none, claimDetailOf(detail("r2", "own", { ownClaim: own })))).toBe(none);
+  });
+
+  it("names the holder kind of another session's claim from its detail", () => {
+    const view = viewOf(registrationViews([item([registration("r1", "other")])]), "r1");
+    const applied = applyDetail(view, claimDetailOf(detail("r1", "other", { forceReleaseClaimId: "c8", claimHolder: { kind: "operator", accountId: null } })));
+    expect(applied).toMatchObject({ forceClaimId: "c8", holderKind: "operator" });
   });
 });

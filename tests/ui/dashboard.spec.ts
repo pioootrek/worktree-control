@@ -451,7 +451,7 @@ test("row actions target the clicked worktree and confirm switching the running 
   const data = dashboardFixture();
   const initial = data.projects[0].worktrees[0];
   data.projects[0].worktrees.push({ ...initial, path: "/fixture/alternate", branch: "feature/alternate" });
-  const { requests, errors, operations } = await mountDashboard(page, data);
+  const { errors, operations } = await mountDashboard(page, data);
   const alternate = page.locator("tbody tr").filter({ hasText: "feature/alternate" });
   const main = page.locator("[data-worktree-row]").filter({ has: page.getByRole("button", { name: "Actions for main in Fixture Web", exact: true }) });
   await expect(page.locator("[data-operation-target]")).toHaveCount(0);
@@ -553,16 +553,131 @@ test("a row locks, extends and releases a claim as the shared operations, and a 
 
 test("a forced release of another session's claim is confirmed and keyed once per intent", async ({ page }) => {
   const claims: FixtureRegistry["claims"] = { web: { relation: "other", claimId: fixtureClaimId(5), worktreePath: "/fixture/web", expiresAt: "2026-01-01T12:15:00.000Z", holder: "operator" } };
-  const { errors, operations } = await mountDashboard(page, undefined, { registry: { claims } });
+  // The holder's kind comes from the project's detail, read when the confirmation opens.
+  const { errors, operations } = await mountDashboard(page, undefined, { registry: { claims, projects: [WEB_PROJECT] } });
   const row = page.locator("tbody tr");
   const menu = row.getByRole("button", { name: "Actions for main in Fixture Web", exact: true });
   await menu.click();
   await page.getByRole("menuitem", { name: "Force release", exact: true }).click();
   await expect(page.getByRole("alertdialog")).toContainText("an operator");
+  await expect(page.getByRole("alertdialog")).toContainText("The server is not stopped");
   await page.getByRole("alertdialog").getByRole("button", { name: "Force release", exact: true }).click();
   await expect.poll(() => lifecycleCalls(operations)).toEqual([["claim.force_release", { registrationId: "web", claimId: fixtureClaimId(5) }]]);
   expect(operations.find(call => call.operation === "claim.force_release")!.idempotencyKey).toMatch(KEY);
   await expect(row.getByRole("button", { name: "Start", exact: true })).toBeEnabled();
+  expect(errors).toEqual([]);
+});
+
+const WEB_PROJECT = { projectId: "p-web", name: "Web project", registrationIds: ["web"] };
+const OTHER_CLAIM = (holder: "operator" | "agent" = "operator"): NonNullable<FixtureRegistry["claims"]> =>
+  ({ web: { relation: "other", claimId: fixtureClaimId(5), worktreePath: "/fixture/web", expiresAt: "2026-01-01T12:15:00.000Z", holder } });
+const runningFixture = () => {
+  const data = dashboardFixture();
+  data.projects[0].runtime.phase = "running";
+  data.projects[0].runtime.worktreePath = "/fixture/web";
+  return data;
+};
+
+test("a forced stop of another session's server is its own confirmed act: the server stops and the claim stays", async ({ page }) => {
+  const claims = OTHER_CLAIM();
+  const { errors, operations } = await mountDashboard(page, runningFixture(), { registry: { claims, projects: [WEB_PROJECT] } });
+  const row = page.locator("tbody tr");
+  const menu = row.getByRole("button", { name: "Actions for main in Fixture Web", exact: true });
+  await expect(row).toContainText("Running");
+  await menu.click();
+  // Both acts are offered, apart, and the other session's claim blocks the ordinary ones.
+  await expect(page.getByRole("menuitem", { name: "Force release", exact: true })).toBeVisible();
+  await expect(page.getByRole("menuitem", { name: "Restart", exact: true })).toBeDisabled();
+  await expect(page.getByRole("menuitem", { name: "Stop", exact: true })).toBeDisabled();
+  await page.getByRole("menuitem", { name: "Force stop", exact: true }).click();
+  const dialog = page.getByRole("alertdialog");
+  await expect(dialog).toContainText("Force stop the server?");
+  await expect(dialog).toContainText("The claim stays");
+  await expect(dialog).toContainText("an operator");
+  await expect(dialog).not.toContainText("The server is not stopped");
+  await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+  expect(lifecycleCalls(operations)).toEqual([]);
+  await expect(menu).toBeFocused();
+  await menu.click();
+  await page.getByRole("menuitem", { name: "Force stop", exact: true }).click();
+  await dialog.getByRole("button", { name: "Force stop", exact: true }).click();
+  await expect.poll(() => lifecycleCalls(operations)).toEqual([["runtime.force_stop", { registrationId: "web", expectedMappingVersion: 1 }]]);
+  expect(operations.find(call => call.operation === "runtime.force_stop")!.idempotencyKey).toMatch(KEY);
+  await expect(row).toContainText("Stopped");
+  // The claim was not released: the forced release is still the way to free it.
+  await menu.click();
+  await expect(page.getByRole("menuitem", { name: "Force release", exact: true })).toBeVisible();
+  await expect(page.getByRole("menuitem", { name: "Force stop", exact: true })).toHaveCount(0);
+  expect(lifecycleCalls(operations).some(([operation]) => operation === "claim.force_release")).toBe(false);
+  expect(errors).toEqual([]);
+});
+
+test("a forced release of the claim leaves the other session's server running", async ({ page }) => {
+  const { errors, operations } = await mountDashboard(page, runningFixture(), { registry: { claims: OTHER_CLAIM("agent"), projects: [WEB_PROJECT] } });
+  const row = page.locator("tbody tr");
+  const menu = row.getByRole("button", { name: "Actions for main in Fixture Web", exact: true });
+  await menu.click();
+  await page.getByRole("menuitem", { name: "Force release", exact: true }).click();
+  const dialog = page.getByRole("alertdialog");
+  await expect(dialog).toContainText("The server is not stopped");
+  await expect(dialog).toContainText("an agent");
+  await dialog.getByRole("button", { name: "Force release", exact: true }).click();
+  await expect.poll(() => lifecycleCalls(operations)).toEqual([["claim.force_release", { registrationId: "web", claimId: fixtureClaimId(5) }]]);
+  await expect(row).toContainText("Running");
+  await menu.click();
+  await expect(page.getByRole("menuitem", { name: "Stop", exact: true })).toBeEnabled();
+  await expect(page.getByRole("menuitem", { name: "Force stop", exact: true })).toHaveCount(0);
+  expect(errors).toEqual([]);
+});
+
+test("a claim on a project without a managed server offers no server action and says so", async ({ page }) => {
+  const data = dashboardFixture();
+  data.projects[0].project.launchPreset = "none";
+  const { errors, operations } = await mountDashboard(page, data, { registry: { claims: OTHER_CLAIM(), projects: [WEB_PROJECT] } });
+  await expect(page.getByText("Reserved by another session", { exact: true })).toBeVisible();
+  await expect(page.getByText("Project reserved · server operations are blocked")).toHaveCount(0);
+  const menu = page.locator("tbody tr").getByRole("button", { name: "Actions for main in Fixture Web", exact: true });
+  await menu.click();
+  await expect(page.getByRole("menuitem", { name: "Force release", exact: true })).toBeVisible();
+  await expect(page.getByRole("menuitem", { name: "Force stop", exact: true })).toHaveCount(0);
+  expect(lifecycleCalls(operations)).toEqual([]);
+  expect(errors).toEqual([]);
+});
+
+test("an archived project's claim can be released but never locked or extended", async ({ page }) => {
+  const claims: FixtureRegistry["claims"] = { web: { relation: "own", claimId: fixtureClaimId(5), worktreePath: "/fixture/web", expiresAt: "2026-01-01T12:15:00.000Z" } };
+  const { errors, operations } = await mountDashboard(page, undefined, { registry: { claims, projects: [{ ...WEB_PROJECT, status: "archived" }] } });
+  const menu = page.locator("tbody tr").getByRole("button", { name: "Actions for main in Fixture Web", exact: true });
+  await menu.click();
+  await expect(page.getByRole("menuitem", { name: "Extend", exact: true })).toHaveCount(0);
+  await expect(page.getByRole("menuitem", { name: "Lock", exact: true })).toHaveCount(0);
+  await page.getByRole("menuitem", { name: "Release", exact: true }).click();
+  await expect.poll(() => lifecycleCalls(operations)).toEqual([["claim.release", { registrationId: "web", claimId: fixtureClaimId(5) }]]);
+  expect(errors).toEqual([]);
+});
+
+test("an own claim is renewed only by the user's own actions, once, and never by the page itself", async ({ page }) => {
+  const claims: FixtureRegistry["claims"] = { web: { relation: "own", claimId: fixtureClaimId(5), worktreePath: "/fixture/web", expiresAt: "2026-01-01T12:15:00.000Z" } };
+  const { errors, operations } = await mountDashboard(page, undefined, { registry: { claims } });
+  await expect(page.locator("tbody tr")).toContainText("Stopped");
+  // Neither a quiet page nor events the page dispatches itself are work.
+  await page.evaluate(() => {
+    document.dispatchEvent(new Event("visibilitychange"));
+    window.dispatchEvent(new Event("focus"));
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "a", bubbles: true }));
+    document.body.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true }));
+  });
+  await settle();
+  expect(lifecycleCalls(operations)).toEqual([]);
+  // A key press by the user is.
+  await page.keyboard.press("Shift");
+  await expect.poll(() => lifecycleCalls(operations)).toEqual([["claim.renew", { registrationId: "web", claimId: fixtureClaimId(5) }]]);
+  expect(operations.find(call => call.operation === "claim.renew")!.idempotencyKey).toBeNull();
+  // The granted lifetime is long: more work renews nothing, and the answer to the renewal is no work.
+  await page.keyboard.press("Shift");
+  await page.keyboard.press("Shift");
+  await settle();
+  expect(lifecycleCalls(operations)).toHaveLength(1);
   expect(errors).toEqual([]);
 });
 

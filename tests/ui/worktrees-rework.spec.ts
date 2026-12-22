@@ -90,7 +90,8 @@ test("a failed startup belongs to its attempted worktree and a foreign claim blo
   snapshot.runtime.error = "fixture startup failed";
   // The registry releases the relation, the pinned worktree and the holder's kind: never an owner string or a reason.
   const claims = { web: { relation: "other" as const, claimId: fixtureClaimId(1), worktreePath: "/fixture/alternate", expiresAt: "2026-01-01T12:15:00.000Z", holder: "agent" as const } };
-  const { requests } = await mountDashboard(page, data, { registry: { claims } });
+  // The holder is in the detail of the registration's project, read when the claim details open.
+  const { requests } = await mountDashboard(page, data, { registry: { claims, projects: [{ projectId: "p-web", name: "Web project", registrationIds: ["web"] }] } });
   const rows = page.locator("[data-worktree-overview] [data-worktree-row]");
   await expect(rows.filter({ hasText: "main" })).toContainText("Stopped");
   await expect(rows.filter({ hasText: "main" })).not.toContainText("Failed");

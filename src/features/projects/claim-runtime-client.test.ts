@@ -181,6 +181,27 @@ describe("runtimeMetrics", () => {
     expect(fetch).toHaveBeenCalledTimes(2);
   });
 
+  it("accepts a full page of 100 registrations with 120-point histories, above the 256 KiB default and within 1 MiB", async () => {
+    const history = Array.from({ length: 120 }, (_, point) => ({ sampledAt: EXPIRES, rssBytes: 1_000_000 + point }));
+    const full = { ...sample, status: "available", currentRssBytes: 1, peakRssBytes: 2, cpuPercent: 1, processCount: 1, sampledAt: EXPIRES, sampleAgeSeconds: 1, warningThresholdBytes: 3, history };
+    const items = Array.from({ length: 100 }, (_, index) => ({ registrationId: `r${index}`, resources: full }));
+    const text = JSON.stringify({ items, nextCursor: null });
+    expect(new TextEncoder().encode(text).byteLength).toBeGreaterThan(256 * 1024);
+    expect(new TextEncoder().encode(text).byteLength).toBeLessThan(1024 * 1024);
+    const fetch = stub(() => new Response(text, { status: 200, headers: { "Content-Type": "application/json" } }));
+    expect(await runtimeMetrics(installation)).toHaveLength(100);
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("still refuses a metrics answer above 1 MiB, and keeps the 256 KiB bound of every other operation", async () => {
+    stub(() => new Response(`{"items":[],"nextCursor":null,"pad":"${"x".repeat(1024 * 1024)}"}`, { status: 200, headers: { "Content-Type": "application/json" } }));
+    expect((await failureOf(runtimeMetrics(installation))).reason).toBe("malformed_response");
+    const big = `{"registrationId":"r1","pad":"${"x".repeat(300 * 1024)}"}`;
+    stub(() => new Response(big, { status: 200, headers: { "Content-Type": "application/json" } }));
+    const error = await failureOf(runtimeOperation(installation, "runtime.restart", { registrationId: "r1" }, { idempotencyKey: "restart-big" }));
+    expect(error.effect).toBe("unknown");
+  });
+
   it("refuses a repeated registration or a repeated cursor", async () => {
     stub((_body, _init, index) => json(200, { items: [{ registrationId: "r1", resources: sample }], nextCursor: index === 0 ? "c1" : null }));
     expect((await failureOf(runtimeMetrics(installation))).reason).toBe("malformed_response");

@@ -1,4 +1,4 @@
-import type { ClaimRelation, ProjectListItem } from "@/shared/contracts/operations";
+import type { ActorKind, ClaimRelation, ProjectListItem } from "@/shared/contracts/operations";
 import { claimWorktreePathOf, type ClaimedRegistration, type ClaimedRegistrationStatus, type OwnClaim } from "./project-reads-client";
 
 /**
@@ -26,17 +26,19 @@ export interface RegistrationView {
   own: OwnClaim | null;
   forceClaimId: string | null;
   holderKind: HolderKind | null;
+  /** The parent project is archived: its claims may be released but never acquired or renewed. */
+  archived: boolean;
 }
 
 /** Who holds a claim, as the detail form names it. */
-export type HolderKind = "human" | "agent" | "installation" | "operator";
+export type HolderKind = ActorKind;
 
 export type RegistrationViews = ReadonlyMap<string, RegistrationView>;
 export const NO_VIEWS: RegistrationViews = new Map();
 
 /** The view of a registration the registry did not list: no claim, nothing known. */
 export function emptyView(registrationId: string): RegistrationView {
-  return { registrationId, relation: "none", mappingVersion: null, claimWorktreePath: null, own: null, forceClaimId: null, holderKind: null };
+  return { registrationId, relation: "none", mappingVersion: null, claimWorktreePath: null, own: null, forceClaimId: null, holderKind: null, archived: false };
 }
 
 export function viewOf(views: RegistrationViews, registrationId: string): RegistrationView {
@@ -64,11 +66,50 @@ export function registrationViews(items: readonly ProjectListItem[], details: Re
         claimWorktreePath: relation === "none" ? null : source.ownClaim?.worktreePath ?? claimWorktreePathOf(registration),
         own: relation === "own" ? source.ownClaim ?? null : null,
         forceClaimId: relation === "other" ? source.forceReleaseClaimId ?? null : null,
-        holderKind: relation === "none" ? null : "claimHolder" in source ? (source.claimHolder?.kind as HolderKind | undefined) ?? null : null,
+        holderKind: relation === "none" ? null : holderKindOf(source),
+        archived: item.status === "archived",
       });
     }
   }
   return views;
+}
+
+function holderKindOf(source: ClaimedRegistration | ClaimedRegistrationStatus): HolderKind | null {
+  return "claimHolder" in source && source.claimHolder ? source.claimHolder.kind : null;
+}
+
+/** What a detail read adds to a view: the claim relation it describes and the fields only a detail carries. */
+export interface ClaimDetail {
+  relation: ClaimRelation;
+  own: OwnClaim | null;
+  forceClaimId: string | null;
+  holderKind: HolderKind | null;
+  claimWorktreePath: string | null;
+}
+
+export function claimDetailOf(detail: ClaimedRegistrationStatus): ClaimDetail {
+  return {
+    relation: detail.claim,
+    own: detail.ownClaim ?? null,
+    forceClaimId: detail.forceReleaseClaimId ?? null,
+    holderKind: holderKindOf(detail),
+    claimWorktreePath: detail.ownClaim?.worktreePath ?? detail.claimWorktreePath ?? null,
+  };
+}
+
+/**
+ * The view with what a detail read adds (own claim, force target, holder kind, pin), when the detail states the same
+ * claim relation as the view; a detail of another relation changed under the reader and is ignored.
+ */
+export function applyDetail(view: RegistrationView, detail: ClaimDetail | undefined): RegistrationView {
+  if (detail === undefined || detail.relation !== view.relation || view.relation === "none") return view;
+  return {
+    ...view,
+    claimWorktreePath: detail.claimWorktreePath ?? view.claimWorktreePath,
+    own: view.relation === "own" ? detail.own ?? view.own : null,
+    forceClaimId: view.relation === "other" ? detail.forceClaimId ?? view.forceClaimId : null,
+    holderKind: detail.holderKind ?? view.holderKind,
+  };
 }
 
 /** Another session holds the claim: runtime changes and a second claim are refused until it ends or a human breaks it. */

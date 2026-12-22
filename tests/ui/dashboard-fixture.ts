@@ -270,8 +270,9 @@ const sessionBound = (operation: string) => operation !== "claim.force_release";
 
 /** The fixture's claim and runtime counters: claims numbered after the ones a fixture starts with. */
 export interface LifecycleClock { claims: number }
-const CLAIM_EXPIRES_AT = "2026-01-01T12:15:00.000Z";
-const RENEWED_AT = "2026-01-01T12:30:00.000Z";
+// Far ahead of any real clock: a claim of the fixture is never low, so the user's own clicks never renew it unasked.
+const CLAIM_EXPIRES_AT = "2099-01-01T12:15:00.000Z";
+const RENEWED_AT = "2099-01-01T12:30:00.000Z";
 const NO_CAPACITY = { enabled: false, limit: null, used: 0, available: null };
 
 /**
@@ -287,6 +288,9 @@ function decideLifecycle(data: ControllerDashboardResponse, registry: FixtureReg
   if (!snapshot) return refusal("not_found", 404, "resource_not_found");
   const claims = registry.claims ??= {};
   const claim = claims[input.registrationId];
+  // The contract refuses acquire and renew on an archived project; release stays allowed.
+  const archived = (registry.projects ?? []).some(project => project.status === "archived" && project.registrationIds.includes(input.registrationId));
+  if (archived && (operation === "claim.acquire" || operation === "claim.renew")) return refusal("conflict", 409, "project_archived");
   switch (operation) {
     case "claim.acquire": {
       if (claim) return refusal("conflict", 409, claim.relation === "own" ? "claim_held" : "claim_held_by_another_session");
@@ -306,8 +310,14 @@ function decideLifecycle(data: ControllerDashboardResponse, registry: FixtureReg
       return { status: 200, json: { registrationId: input.registrationId, claimId: input.claimId, released: true } };
     }
     default: {
-      if (claim?.relation === "other") return refusal("conflict", 409, "claim_held_by_another_session");
-      if (claim && input.worktreePath !== undefined && claim.worktreePath !== input.worktreePath) return refusal("conflict", 409, "claim_worktree_mismatch");
+      if (operation === "runtime.force_stop") {
+        // A human's force stop ends another session's server and leaves its claim held.
+        if (snapshot.runtime.phase !== "running") return refusal("conflict", 409, "no_managed_server");
+      } else {
+        if (claim?.relation === "other") return refusal("conflict", 409, "claim_held_by_another_session");
+        if (operation === "runtime.switch" && claim?.relation === "own" && input.worktreePath !== undefined) claim.worktreePath = input.worktreePath;
+        else if (claim && input.worktreePath !== undefined && claim.worktreePath !== input.worktreePath) return refusal("conflict", 409, "claim_worktree_mismatch");
+      }
       if (operation === "runtime.stop" || operation === "runtime.restart") {
         if (snapshot.runtime.phase !== "running") return refusal("conflict", 409, "no_managed_server");
       }

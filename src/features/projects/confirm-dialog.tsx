@@ -59,3 +59,26 @@ export function ForceReleaseDialog({ open, onOpenChange, holderKind, name, disab
       {...(disabled === undefined ? {} : { disabled })} onConfirm={onConfirm} {...(onCloseAutoFocus ? { onCloseAutoFocus } : {})} />
   );
 }
+
+/**
+ * The forced stop of the server another session's claim protects (`runtime.force_stop`). It is separate from the
+ * forced release: the server stops and the claim stays held; a process that cannot be confirmed as the server's own is
+ * never killed. The holder may still be working with the server.
+ */
+export function ForceStopDialog({ open, onOpenChange, holderKind, name, disabled, onConfirm, onCloseAutoFocus }: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  holderKind: HolderKind | null;
+  name: string;
+  disabled?: boolean;
+  onConfirm: () => void;
+  onCloseAutoFocus?: (event: Event) => void;
+}) {
+  const { t } = useI18n();
+  const held = holderKind === null ? "" : ` ${t("registration.heldBy", { holder: t(`registration.holder.${holderKind}`) })}`;
+  return (
+    <ConfirmDialog open={open} onOpenChange={onOpenChange} title={t("registration.forceStop")}
+      description={`${t("registration.forceStopConfirm", { name })}${held}`} confirmLabel={t("registration.forceStop")}
+      {...(disabled === undefined ? {} : { disabled })} onConfirm={onConfirm} {...(onCloseAutoFocus ? { onCloseAutoFocus } : {})} />
+  );
+}

@@ -1,6 +1,7 @@
 import type { TabCoordination } from "@/features/coordination/tab-coordination";
 import type { TranslationKey } from "@/i18n/messages";
 import { claimOperation, runtimeOperation, type ProjectReadCredential } from "@/features/projects/project-reads-client";
+import type { ClaimHeldResult, ClaimReleasedResult } from "@/shared/contracts/claims";
 import type { RuntimeMutationId } from "@/shared/contracts/runtime-operations";
 import {
   FAILURE_KEYS, classifyMutationFailure, reasonKey, type IntentKeys, type MutationFailure,
@@ -16,13 +17,14 @@ import { claimedByOther, ownedClaim, type RegistrationView } from "@/features/pr
  */
 
 export type ReserveAction = "acquire" | "renew" | "release" | "force-release";
-export type RuntimeAction = "start" | "stop" | "restart" | "switch";
+/** `force-stop` is `runtime.force_stop`: a human stops the server another session's claim protects; it never releases the claim. */
+export type RuntimeAction = "start" | "stop" | "restart" | "switch" | "force-stop";
 
 /** What an action needs to be sent: the session's credential and the tab's coordination handle. */
 export interface ActionSession { credential: ProjectReadCredential; tab: TabCoordination }
 
 /** Why an action was not sent: the registry view does not hold what the action needs. Nothing was requested. */
-export type Unavailable = "claim_exists" | "claim_unknown" | "claim_not_own" | "claim_not_other" | "worktree_required";
+export type Unavailable = "claim_exists" | "claim_unknown" | "claim_not_own" | "claim_not_other" | "worktree_required" | "archived";
 
 export class ActionUnavailable extends Error {
   readonly reason: Unavailable;
@@ -64,6 +66,8 @@ const CLAIM_OPERATIONS = {
 export function claimRequest(view: RegistrationView, action: ReserveAction, worktreePath: string):
   { operation: (typeof CLAIM_OPERATIONS)[ReserveAction]; input: Record<string, unknown> } {
   const operation = CLAIM_OPERATIONS[action];
+  // The contract refuses acquire and renew on an archived project; release and forced release stay allowed.
+  if ((action === "acquire" || action === "renew") && view.archived) throw new ActionUnavailable("archived");
   if (action === "acquire") {
     if (view.relation !== "none") throw new ActionUnavailable("claim_exists");
     if (!worktreePath) throw new ActionUnavailable("worktree_required");
@@ -87,7 +91,7 @@ export function claimRequest(view: RegistrationView, action: ReserveAction, work
 /** The request of a runtime action: start and switch name the worktree, restart and stop act on the running one. */
 export function runtimeRequest(view: RegistrationView, action: RuntimeAction, worktreePath: string):
   { operation: RuntimeMutationId; input: Record<string, unknown> } {
-  const operation: RuntimeMutationId = `runtime.${action}`;
+  const operation: RuntimeMutationId = action === "force-stop" ? "runtime.force_stop" : `runtime.${action}`;
   const mapping = view.mappingVersion === null ? {} : { expectedMappingVersion: view.mappingVersion };
   if (action === "start" || action === "switch") {
     if (!worktreePath) throw new ActionUnavailable("worktree_required");
@@ -102,14 +106,15 @@ export function runtimeRequest(view: RegistrationView, action: RuntimeAction, wo
  * checked receipt arrived; rejects with `ActionUnavailable` (nothing sent) or `ActionFailure`.
  */
 export async function reserveRegistration(session: ActionSession, keys: IntentKeys, view: RegistrationView, action: ReserveAction,
-  worktreePath: string, signal?: AbortSignal): Promise<void> {
+  worktreePath: string, signal?: AbortSignal): Promise<ClaimHeldResult | ClaimReleasedResult> {
   const { operation, input } = claimRequest(view, action, worktreePath);
   const key = operation === "claim.renew" ? undefined : keys.keyFor(operation, input);
   try {
-    await claimOperation(session.credential, operation, input, {
+    const result = await claimOperation(session.credential, operation, input, {
       ...(key === undefined ? {} : { idempotencyKey: key }), ...(signal === undefined ? {} : { signal }), tab: session.tab,
     });
     if (key !== undefined) keys.forget(operation, input);
+    return result;
   } catch (error) {
     throw failed(keys, key !== undefined, operation, input, error);
   }
@@ -145,6 +150,7 @@ const UNAVAILABLE_KEYS: Readonly<Record<Unavailable, TranslationKey>> = Object.f
   claim_not_own: "registration.unavailable.claimNotOwn",
   claim_not_other: "registration.unavailable.claimNotOther",
   worktree_required: "registration.unavailable.worktree",
+  archived: "registration.unavailable.archived",
 });
 
 /** Explanations of the reasons the claim and runtime operations release; any other reason shows only its kind. */
@@ -192,4 +198,15 @@ export function failureNeedsRefresh(error: unknown): boolean {
 /** Whether the failure is a lost login: the whole session ends. */
 export function failureEndsSession(error: unknown): boolean {
   return error instanceof ActionFailure && error.failure.kind === "session";
+}
+
+/**
+ * Whether a failed renewal ends the automatic renewal of that claim: the login or the permission is gone, the claim
+ * changed or ended, or the request cannot be made. A busy, unreachable or unconfirmed one may be tried again later.
+ */
+export function failureStopsRenewal(error: unknown): boolean {
+  if (error instanceof ActionUnavailable) return true;
+  if (!(error instanceof ActionFailure)) return false;
+  return error.failure.kind === "session" || error.failure.kind === "access" || error.failure.kind === "freshLogin"
+    || error.failure.kind === "conflict" || error.failure.kind === "invalid";
 }

@@ -14,7 +14,8 @@ import {
   type ProjectReadCredential, type RegistrationStatus, type RegistrationSummary, type RegistrationWorktrees,
 } from "@/features/projects/project-reads-client";
 import { ProjectManagementDialog } from "@/features/projects/project-management-dialog";
-import { registrationViews } from "@/features/projects/registry-claims";
+import { registrationViews, type RegistrationView } from "@/features/projects/registry-claims";
+import { useClaimRenewal } from "@/features/projects/use-claim-renewal";
 import { useRegistrationActions, type RegistrationControls } from "@/features/projects/use-registration-actions";
 import { AccountRegistrationControls } from "@/features/account/account-registration-controls";
 import type { ProjectPermission } from "@/shared/contracts/operations";
@@ -480,13 +481,17 @@ function ProjectDetail({ project, credential, coordination, refreshes, onAccessL
   useEffect(() => { if (controlsShown) void loadPermissions(); }, [controlsShown, loadPermissions, refreshes]);
 
   const views = useMemo(() => registrationViews(
-    [{ projectId, name: project.name, status: project.status, registrations: status?.registrations ?? [], registrationsTruncated: false }],
+    [{ projectId, name: project.name, status: status?.status ?? project.status, registrations: status?.registrations ?? [], registrationsTruncated: false }],
     new Map((status?.registrations ?? []).map(entry => [entry.registrationId, entry])),
   ), [project.name, project.status, projectId, status]);
   const [notice, setNotice] = useState<string | null>(null);
-  const controlsFor = useRegistrationActions({
+  const { controlsFor, renewOwn } = useRegistrationActions({
     credential, tab: coordination, views, notify: setNotice, onChanged: () => { void loadStatus(); }, onSessionLost,
   });
+  // Own claims are renewed while the user works in this project's view: an archived project's never, and not once
+  // the account is known to lack `claims:manage`. A refusal ends the renewal of that claim.
+  const mayRenew = useCallback((view: RegistrationView) => !view.archived && (permissions === null || permissions.has("claims:manage")), [permissions]);
+  useClaimRenewal({ views, enabled: true, allowed: mayRenew, renew: renewOwn });
 
   const name = status?.name ?? project.name;
   const archived = (status?.status ?? project.status) === "archived";
@@ -524,14 +529,12 @@ function ProjectDetail({ project, credential, coordination, refreshes, onAccessL
             </Button>
             <p className="min-w-0 text-xs text-muted-foreground">{t("accountProjects.worktreesHint")}</p>
           </div>
-          {!archived && (
-            <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
-              <Button variant="outline" aria-expanded={controlsShown} data-account-controls-toggle onClick={() => setControlsShown(shown => !shown)}>
-                <LockKeyhole aria-hidden className="size-4" />{t(controlsShown ? "accountControls.hide" : "accountControls.show")}
-              </Button>
-              <p className="min-w-0 text-xs text-muted-foreground">{t("accountControls.hint")}</p>
-            </div>
-          )}
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+            <Button variant="outline" aria-expanded={controlsShown} data-account-controls-toggle onClick={() => setControlsShown(shown => !shown)}>
+              <LockKeyhole aria-hidden className="size-4" />{t(controlsShown ? "accountControls.hide" : "accountControls.show")}
+            </Button>
+            <p className="min-w-0 text-xs text-muted-foreground">{t(archived ? "accountControls.hintArchived" : "accountControls.hint")}</p>
+          </div>
           {controlsShown && permissions === null && !permissionsFailed && (
             <p role="status" className="text-sm text-muted-foreground">
               <LoaderCircle className="mr-2 inline size-4 animate-spin motion-reduce:animate-none" aria-hidden />{t("accountControls.loading")}
@@ -556,7 +559,7 @@ function ProjectDetail({ project, credential, coordination, refreshes, onAccessL
                 {status.registrations.map(registration => (
                   <RegistrationItem key={registration.registrationId} registration={registration}
                     controls={controlsFor(registration.registrationId, registration.name)}
-                    permissions={controlsShown && !archived ? permissions : null}
+                    permissions={controlsShown ? permissions : null}
                     worktrees={worktrees?.registrations.find(entry => entry.registrationId === registration.registrationId) ?? null}
                     onDetach={from => onDetach(from, projectId, registration.registrationId)} />
                 ))}
@@ -578,7 +581,7 @@ function ProjectDetail({ project, credential, coordination, refreshes, onAccessL
 function RegistrationItem({ registration, controls, permissions, worktrees, onDetach }: {
   registration: RegistrationStatus | RegistrationSummary;
   controls: RegistrationControls;
-  /** The account's permissions on the project, or null when they are unknown or the project is archived. */
+  /** The account's permissions on the project, or null when they are unknown or not asked for. */
   permissions: ReadonlySet<ProjectPermission> | null;
   worktrees: RegistrationWorktrees | null;
   onDetach: (from: HTMLElement) => void;

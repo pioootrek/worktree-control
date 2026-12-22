@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 
 import type { ControllerDashboardResponse, ProjectSnapshot } from "@/shared/contracts";
 import { ProjectReadError, type ProjectListItem, type ProjectStatusResult, type RegistrationSummary, type SessionDescription } from "@/features/projects/project-reads-client";
-import { aggregateMatchesSession, expandTruncated, installationCredential, joinRegistry, MAX_CLAIM_DETAIL_PROJECTS, MAX_LISTED_REGISTRATIONS, OPEN_ACCESS, readClaimDetails, registrationParents } from "./installation-session";
+import { aggregateMatchesSession, expandTruncated, installationCredential, joinRegistry, MAX_LISTED_REGISTRATIONS, OPEN_ACCESS, registrationParents } from "./installation-session";
 
 const TOKEN = `wsi_11111111-1111-4111-8111-111111111111_${"a".repeat(64)}`;
 
@@ -168,53 +168,5 @@ describe("expandTruncated", () => {
     const result = await expandTruncated(items, read, options);
     expect(read).toHaveBeenCalledTimes(1);
     expect(result).toEqual(items);
-  });
-});
-
-describe("readClaimDetails", () => {
-  const claimed = (id: string) => ({ ...registration(id), claim: "other" }) as RegistrationSummary;
-  const detailed = (id: string) => ({ ...registration(id), claim: "other", selectedWorktreePath: null, startedAt: null, managedServer: false }) as unknown as ProjectStatusResult["registrations"][number];
-  const statusOf = (projectId: string, registrations: ProjectStatusResult["registrations"], compact = false) => ({ projectId, compact, registrations }) as unknown as ProjectStatusResult;
-  const options = { stopped: () => false, fatal: () => false };
-
-  it("reads one detail status per project that holds a claim, and none for the others", async () => {
-    const read = vi.fn(async (projectId: string) => statusOf(projectId, [detailed("r1")]));
-    const details = await readClaimDetails([
-      item("p-claimed", "Claimed", [claimed("r1"), registration("r2")]),
-      item("p-free", "Free", [registration("r3")]),
-      item(null, "Parentless", [claimed("loose")]),
-    ], read, options);
-    expect(read.mock.calls.map(call => call[0])).toEqual(["p-claimed"]);
-    expect([...details!.keys()]).toEqual(["r1"]);
-  });
-
-  it("keeps only detail entries of registrations the list showed, and ignores a compact or foreign answer", async () => {
-    const read = vi.fn(async (projectId: string) => (projectId === "p1"
-      ? statusOf("p1", [detailed("r1"), detailed("stranger")])
-      : projectId === "p2" ? statusOf("p2", [detailed("r2")], true) : statusOf("other", [detailed("r3")])));
-    const details = await readClaimDetails([
-      item("p1", "One", [claimed("r1")]), item("p2", "Two", [claimed("r2")]), item("p3", "Three", [claimed("r3")]),
-    ], read, options);
-    expect([...details!.keys()]).toEqual(["r1"]);
-  });
-
-  it("leaves a project whose read failed without detail, and ends on a fatal failure or a replaced session", async () => {
-    const failing = vi.fn(async (projectId: string) => {
-      if (projectId === "p1") throw new ProjectReadError(503, "unavailable");
-      return statusOf(projectId, [detailed("r2")]);
-    });
-    const list = [item("p1", "One", [claimed("r1")]), item("p2", "Two", [claimed("r2")])];
-    expect([...(await readClaimDetails(list, failing, options))!.keys()]).toEqual(["r2"]);
-    await expect(readClaimDetails(list, failing, { stopped: () => false, fatal: () => true })).rejects.toBeInstanceOf(ProjectReadError);
-    const never = vi.fn(async (projectId: string) => statusOf(projectId, []));
-    expect(await readClaimDetails(list, never, { stopped: () => true, fatal: () => false })).toBeNull();
-    expect(never).not.toHaveBeenCalled();
-  });
-
-  it("reads at most the bounded number of projects", async () => {
-    const read = vi.fn(async (projectId: string) => statusOf(projectId, []));
-    const many = Array.from({ length: MAX_CLAIM_DETAIL_PROJECTS + 5 }, (_, index) => item(`p${index}`, `P${index}`, [claimed(`r${index}`)]));
-    await readClaimDetails(many, read, options);
-    expect(read).toHaveBeenCalledTimes(MAX_CLAIM_DETAIL_PROJECTS);
   });
 });

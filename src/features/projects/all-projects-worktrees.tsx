@@ -60,6 +60,7 @@ export function AllProjectsWorktrees({ snapshots, controlsFor, mutate, setError,
             pendingPath: pending?.projectId === snapshot.project.id ? pending.path : null,
             onOperate: (operation, path) => void request(snapshot, path, current => current.operate(operation, path), true),
             onReserve: (action, path) => void request(snapshot, path, current => current.reserve(action, path), false),
+            onLoadClaim: () => void controls.load(),
           };
         }} />
     </CardContent>

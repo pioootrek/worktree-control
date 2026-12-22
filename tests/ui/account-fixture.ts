@@ -478,9 +478,11 @@ function decideLifecycle(projects: FixtureProject[], clock: { claims: number }, 
   }
   if (!found) return refuse("not_found", 404, "resource_not_found");
   const { project, registration } = found;
-  const needed: ProjectPermission = operation === "claim.force_release" ? "runtime:administer" : operation.startsWith("claim.") ? "claims:manage" : "runtime:control";
+  const needed: ProjectPermission = operation === "claim.force_release" || operation === "runtime.force_stop" ? "runtime:administer"
+    : operation.startsWith("claim.") ? "claims:manage" : "runtime:control";
   if (!permissionsOf(project).includes(needed)) return refuse("forbidden", 403, "permission_denied");
-  if (project.status === "archived") return refuse("conflict", 409, "project_archived");
+  // The contract refuses acquire and renew on an archived project; a release stays allowed.
+  if (project.status === "archived" && (operation === "claim.acquire" || operation === "claim.renew")) return refuse("conflict", 409, "project_archived");
   const clear = () => {
     registration.claim = "none";
     delete registration.claimWorktreePath;
@@ -499,8 +501,9 @@ function decideLifecycle(projects: FixtureProject[], clock: { claims: number }, 
       return { status: 200, json: { registrationId: input.registrationId, claimId, worktreePath: input.worktreePath, expiresAt: CLAIM_EXPIRES_AT } };
     }
     case "claim.renew": {
-      if (registration.claim !== "own" || registration.ownClaim?.claimId !== input.claimId) return refuse("conflict", 409, "resource_not_found");
-      registration.ownClaim = { ...registration.ownClaim, expiresAt: RENEWED_AT };
+      const held = registration.ownClaim;
+      if (registration.claim !== "own" || held === undefined || held.claimId !== input.claimId) return refuse("conflict", 409, "resource_not_found");
+      registration.ownClaim = { ...held, expiresAt: RENEWED_AT };
       return { status: 200, json: { registrationId: input.registrationId, ...registration.ownClaim } };
     }
     case "claim.release": case "claim.force_release": {
@@ -511,8 +514,18 @@ function decideLifecycle(projects: FixtureProject[], clock: { claims: number }, 
       return { status: 200, json: { registrationId: input.registrationId, claimId: input.claimId, released: true } };
     }
     default: {
-      if (registration.claim === "other") return refuse("conflict", 409, "claim_held_by_another_session");
-      if (registration.claim === "own" && input.worktreePath !== undefined && registration.claimWorktreePath !== input.worktreePath) return refuse("conflict", 409, "claim_worktree_mismatch");
+      if (operation === "runtime.force_stop") {
+        // A human's force stop ends another session's server and leaves its claim held.
+        if (registration.phase !== "running") return refuse("conflict", 409, "no_managed_server");
+      } else {
+        if (registration.claim === "other") return refuse("conflict", 409, "claim_held_by_another_session");
+        if (registration.claim === "own" && input.worktreePath !== undefined && registration.claimWorktreePath !== input.worktreePath) {
+          // A switch moves the claim's pin to the destination; any other action must stay on the pinned worktree.
+          if (operation !== "runtime.switch" || registration.ownClaim === undefined) return refuse("conflict", 409, "claim_worktree_mismatch");
+          registration.claimWorktreePath = input.worktreePath;
+          registration.ownClaim = { ...registration.ownClaim, worktreePath: input.worktreePath };
+        }
+      }
       if ((operation === "runtime.stop" || operation === "runtime.restart") && registration.phase !== "running") return refuse("conflict", 409, "no_managed_server");
       if (operation === "runtime.stop" || operation === "runtime.force_stop") {
         registration.phase = "stopped";
