@@ -121,7 +121,7 @@ async function projectsFixture() {
       // writers); its holder, credential and reason are never released.
       const claimed = store.claimSlots().acquire({ registrationId: alpha, claimId: randomUUID(), worktreePath: "/code/alpha", reason: SECRET,
         holder: { id: randomUUID(), generation: 1, binding: { kind: "credential", path: "agent_token", credentialId: SECRET, generation: 1 } },
-        ttlMs: 3_600_000, now: Date.now() });
+        ttlMs: 1_800_000, now: Date.now() });
       if (claimed.outcome !== "acquired") throw new Error(`Fixture claim refused: ${claimed.outcome}`);
       return { installation, ids: { p, q, alpha, beta, loose }, versions };
     } finally { await undo.run(); }

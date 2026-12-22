@@ -64,7 +64,7 @@ export async function runtimeReaderFixture(options: { verification?: boolean; co
   const foreignHolder = Object.freeze({ id: randomUUID(), generation: 1,
     binding: Object.freeze({ kind: "credential" as const, path: "agent_token" as const, credentialId: oldAgentActor.credentialId!, generation: 1 }) });
   const foreignClaim = store.claimSlots().acquire({ registrationId: a.id, claimId: randomUUID(), worktreePath: repoA, reason: SECRET,
-    holder: foreignHolder, ttlMs: 3_600_000, now: Date.now() });
+    holder: foreignHolder, ttlMs: 1_800_000, now: Date.now() });
   if (foreignClaim.outcome !== "acquired") throw new Error(`Fixture claim refused: ${foreignClaim.outcome}`);
   /**
    * A live coordination-session claim on `registrationId` through the same slot writer, for a holder of `kind`: an
@@ -76,7 +76,7 @@ export async function runtimeReaderFixture(options: { verification?: boolean; co
       ? { kind: "local_operator" as const, installationId: "f".repeat(64), actor: "operator" as const, via: "unix" as const, mode: "token" as const, policyGeneration: 0 }
       : { kind: "credential" as const, path: kind === "agent" ? "agent_token" as const : "provider_session" as const, credentialId: randomUUID(), generation: 1 };
     const acquired = store.claimSlots().acquire({ registrationId, claimId: randomUUID(), worktreePath, reason: SECRET,
-      holder: { id: randomUUID(), generation: 1, binding }, ttlMs: 3_600_000, now: Date.now() });
+      holder: { id: randomUUID(), generation: 1, binding }, ttlMs: 1_800_000, now: Date.now() });
     if (acquired.outcome !== "acquired") throw new Error(`Fixture claim refused: ${acquired.outcome}`);
     return acquired.claim.claimId;
   };
