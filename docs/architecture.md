@@ -1917,8 +1917,10 @@ The clock rule protects a caller that has already observed an expiry.
 During the controller's lifetime a live slot remembers the latest sample
 in memory. A read before that bound fails. Once a reader sees the claim
 expire, a restart must not let an earlier clock sample revive it. The
-first observation of expiry therefore records a durable lower bound
-under the security fence. A catalog read batches newly observed expiries
+first observation of expiry therefore records the expiry instant in
+`registration_claim_observations`. The same fenced row records a switch
+time without advancing the renewal time. Each slot has at most one such
+row, removed with the slot. A catalog read batches newly observed expiries
 on the owned connection. Repeated polls of an unchanged live or expired
 claim must not publish a new fence epoch. A failed observation cannot
 authorize an effect on the assumption that the slot is empty.

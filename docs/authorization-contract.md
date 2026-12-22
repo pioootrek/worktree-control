@@ -3058,13 +3058,15 @@ admits only these keys.
   thenable) is `outcome_unknown`/`claim_store_disagreed` with effect
   `unknown`. A failure that the bootstrap adapter throws instead keeps its
   own reason and is released as `outcome_unknown` with effect `unknown`:
-  `claim_clock_reversal` when the store refuses a time earlier than the
-  slot's last write, `unexpected_claim_answer` for a malformed or unknown
+  `claim_clock_reversal` when the write itself refuses a time below the
+  slot's clock bound, `unexpected_claim_answer` for a malformed or unknown
   store answer, and `invalid_audit_actor` for an actor it cannot record. A
   plain exception from the store past the commit point is
   `outcome_unknown`/`effect_interrupted`. Before the commit point a failing
   read port is `internal` (`claim_read_failed`, `claim_slot_read_failed` or
-  `project_read_failed`) with effect `not_started`. Acquire and renew build
+  `project_read_failed`) with effect `not_started`. This includes a clock
+  reversal caught while resolving the slot or the claim. In that case the
+  write never starts. Acquire and renew build
   and decode their receipt before the commit point. A receipt that the
   decoder refuses is `internal`/`invalid_claim_receipt`. Renew refuses a stored claim the contract cannot express as
   `internal`/`invalid_stored_claim`. The SQLite store repeats
