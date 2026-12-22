@@ -93,6 +93,22 @@ const PROJECT_MUTATIONS_FACTORY = "createProjectMutations";
  */
 const PROJECT_MUTATIONS_DEFINITION = "src/server/modules/operations/project-mutations.ts";
 const OPERATIONS_INDEX = "src/server/modules/operations/index.ts";
+/**
+ * The module's factory of the four claim operations (D3-4a). Unmounted: the
+ * only production files that may name it are its one exported declaration in
+ * {@link CLAIM_DEFINITIONS} and the public index's one plain re-export. No
+ * composition imports or calls it yet.
+ */
+const CLAIM_OPERATIONS_FACTORY = "createClaimOperations";
+const CLAIM_DEFINITIONS = "src/server/modules/operations/claims.ts";
+/**
+ * The claim operations' ports (D3-4a), an interface of
+ * {@link CLAIM_DEFINITIONS}. Until a later step adds their bootstrap adapter,
+ * no production file but the definitions and the public index's type
+ * re-export names them, so nothing outside the module can implement, build
+ * or pass them.
+ */
+const CLAIM_PORTS = "ClaimPorts";
 /** The composition's function, the one place the factory may be called. */
 const COMPOSITION_FUNCTION = "buildOperationsRuntime";
 /**
@@ -516,10 +532,29 @@ function narrowViolations(root: string, narrow: Readonly<Record<string, readonly
  * composition (an alias, a reference, a type query, a call elsewhere, an
  * import from another path) is a mention.
  */
-function factoryMentions(root: string): string[] {
+interface FactorySpec {
+  readonly factory: string;
+  readonly definition: string;
+  /** The index's re-export specifier. */
+  readonly from: string;
+  /** Whether the composition imports and calls the factory (mounted). */
+  readonly composed: boolean;
+}
+const PROJECT_MUTATIONS_FACTORY_SPEC: FactorySpec = Object.freeze({
+  factory: PROJECT_MUTATIONS_FACTORY, definition: PROJECT_MUTATIONS_DEFINITION, from: "./project-mutations", composed: true,
+});
+/** D3-4a: the claim factory is declared and re-exported, never imported or called by a composition. */
+const CLAIM_OPERATIONS_FACTORY_SPEC: FactorySpec = Object.freeze({
+  factory: CLAIM_OPERATIONS_FACTORY, definition: CLAIM_DEFINITIONS, from: "./claims", composed: false,
+});
+
+function factoryMentions(root: string, spec: FactorySpec = PROJECT_MUTATIONS_FACTORY_SPEC): string[] {
   const found: string[] = [];
   const composition = COMPOSITION;
-  const slots = [[PROJECT_MUTATIONS_DEFINITION, "declaration"], [OPERATIONS_INDEX, "re-export"], [composition, "import"], [composition, "call"]] as const;
+  const { factory, definition } = spec;
+  const slots: ReadonlyArray<readonly [string, string]> = spec.composed
+    ? [[definition, "declaration"], [OPERATIONS_INDEX, "re-export"], [composition, "import"], [composition, "call"]]
+    : [[definition, "declaration"], [OPERATIONS_INDEX, "re-export"]];
   const allowed = new Map<string, number>(slots.map(([name, kind]): [string, number] => [`${name} ${kind}`, 0]));
   /** The innermost function-like node around `node`, if any. */
   const enclosingFunction = (node: ts.Node): ts.SignatureDeclaration | undefined => {
@@ -529,36 +564,36 @@ function factoryMentions(root: string): string[] {
   for (const file of createGuard(root, false, PROJECT_MUTATION_PORTS).inventory().files) {
     const name = relative(root, file).split(sep).join("/");
     const text = readFileSync(file, "utf8");
-    if (!text.includes(PROJECT_MUTATIONS_FACTORY)) continue;
+    if (!text.includes(factory)) continue;
     const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, scriptKind(file));
-    const declaration = (node: ts.Identifier) => name === PROJECT_MUTATIONS_DEFINITION && ts.isFunctionDeclaration(node.parent) && node.parent.name === node
+    const declaration = (node: ts.Identifier) => name === definition && ts.isFunctionDeclaration(node.parent) && node.parent.name === node
       && (node.parent.modifiers ?? []).some(modifier => modifier.kind === ts.SyntaxKind.ExportKeyword);
     const reexport = (node: ts.Identifier) => {
       if (name !== OPERATIONS_INDEX || !ts.isExportSpecifier(node.parent) || node.parent.propertyName || node.parent.name !== node || node.parent.isTypeOnly) return false;
       const statement = node.parent.parent.parent;
-      return !statement.isTypeOnly && !!statement.moduleSpecifier && ts.isStringLiteral(statement.moduleSpecifier) && statement.moduleSpecifier.text === "./project-mutations";
+      return !statement.isTypeOnly && !!statement.moduleSpecifier && ts.isStringLiteral(statement.moduleSpecifier) && statement.moduleSpecifier.text === spec.from;
     };
     const imported = (node: ts.Identifier) => {
-      if (name !== composition || !ts.isImportSpecifier(node.parent) || node.parent.propertyName || node.parent.name !== node || node.parent.isTypeOnly) return false;
+      if (!spec.composed || name !== composition || !ts.isImportSpecifier(node.parent) || node.parent.propertyName || node.parent.name !== node || node.parent.isTypeOnly) return false;
       const clause = node.parent.parent.parent, statement = clause.parent;
       return clause.phaseModifier === undefined && ts.isStringLiteral(statement.moduleSpecifier) && statement.moduleSpecifier.text === "../modules/operations";
     };
     const called = (node: ts.Identifier) => {
-      if (name !== composition || !ts.isCallExpression(node.parent) || node.parent.expression !== node) return false;
+      if (!spec.composed || name !== composition || !ts.isCallExpression(node.parent) || node.parent.expression !== node) return false;
       const around = enclosingFunction(node);
       return !!around && ts.isFunctionDeclaration(around) && around.name?.text === COMPOSITION_FUNCTION && ts.isSourceFile(around.parent)
         && (around.modifiers ?? []).some(modifier => modifier.kind === ts.SyntaxKind.ExportKeyword);
     };
     const count = (kind: string) => allowed.set(`${name} ${kind}`, (allowed.get(`${name} ${kind}`) ?? 0) + 1);
-    const mention = (node: ts.Node) => found.push(`${name}: names ${PROJECT_MUTATIONS_FACTORY} at line ${source.getLineAndCharacterOfPosition(node.getStart(source)).line + 1}`);
+    const mention = (node: ts.Node) => found.push(`${name}: names ${factory} at line ${source.getLineAndCharacterOfPosition(node.getStart(source)).line + 1}`);
     const visit = (node: ts.Node) => {
-      if (ts.isIdentifier(node) && node.text === PROJECT_MUTATIONS_FACTORY) {
+      if (ts.isIdentifier(node) && node.text === factory) {
         if (declaration(node)) count("declaration");
         else if (reexport(node)) count("re-export");
         else if (imported(node)) count("import");
         else if (called(node)) count("call");
         else mention(node);
-      } else if ((ts.isStringLiteralLike(node) || ts.isTemplateHead(node) || ts.isTemplateMiddle(node) || ts.isTemplateTail(node)) && node.text.includes(PROJECT_MUTATIONS_FACTORY)) {
+      } else if ((ts.isStringLiteralLike(node) || ts.isTemplateHead(node) || ts.isTemplateMiddle(node) || ts.isTemplateTail(node)) && node.text.includes(factory)) {
         mention(node);
       }
       ts.forEachChild(node, visit);
@@ -567,8 +602,50 @@ function factoryMentions(root: string): string[] {
   }
   for (const [name, kind] of slots) {
     const seen = allowed.get(`${name} ${kind}`) ?? 0;
-    if (seen !== 1) found.push(`${name}: ${seen} allowed ${kind}s of ${PROJECT_MUTATIONS_FACTORY} instead of exactly one`);
+    if (seen !== 1) found.push(`${name}: ${seen} allowed ${kind}s of ${factory} instead of exactly one`);
   }
+  return found;
+}
+
+/**
+ * Every production mention of {@link CLAIM_PORTS} outside
+ * {@link CLAIM_DEFINITIONS}, which declares and uses them, and the public
+ * index, which may name them only in a type re-export from `./claims`: an
+ * identifier or a string or template part containing the name. Comments are
+ * not mentions. Production is the inventory of {@link factoryMentions}. A
+ * definitions module that no longer declares the interface is an error line,
+ * so a rename cannot leave the check empty.
+ */
+function claimPortsMentions(root: string): string[] {
+  const found: string[] = [];
+  let declared = 0;
+  for (const file of createGuard(root, false, PROJECT_MUTATION_PORTS).inventory().files) {
+    const name = relative(root, file).split(sep).join("/");
+    const text = readFileSync(file, "utf8");
+    if (!text.includes(CLAIM_PORTS)) continue;
+    const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, scriptKind(file));
+    const reexport = (node: ts.Identifier) => {
+      if (name !== OPERATIONS_INDEX || !ts.isExportSpecifier(node.parent) || node.parent.propertyName || node.parent.name !== node) return false;
+      const statement = node.parent.parent.parent;
+      return (node.parent.isTypeOnly || statement.isTypeOnly) && !!statement.moduleSpecifier && ts.isStringLiteral(statement.moduleSpecifier)
+        && statement.moduleSpecifier.text === "./claims";
+    };
+    const visit = (node: ts.Node) => {
+      const named = ts.isIdentifier(node) ? node.text === CLAIM_PORTS
+        : (ts.isStringLiteralLike(node) || ts.isTemplateHead(node) || ts.isTemplateMiddle(node) || ts.isTemplateTail(node)) && node.text.includes(CLAIM_PORTS);
+      if (named) {
+        if (name === CLAIM_DEFINITIONS) {
+          if (ts.isIdentifier(node) && ts.isInterfaceDeclaration(node.parent) && node.parent.name === node
+            && (node.parent.modifiers ?? []).some(modifier => modifier.kind === ts.SyntaxKind.ExportKeyword)) declared += 1;
+        } else if (!(ts.isIdentifier(node) && reexport(node))) {
+          found.push(`${name}: names ${CLAIM_PORTS} at line ${source.getLineAndCharacterOfPosition(node.getStart(source)).line + 1}`);
+        }
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(source);
+  }
+  if (declared !== 1) found.push(`${CLAIM_DEFINITIONS}: ${declared} exported declarations of ${CLAIM_PORTS} instead of exactly one`);
   return found;
 }
 
@@ -1087,6 +1164,58 @@ describe("authorization contract stays unmounted", () => {
     expect(factoryMentions(isolated)).toEqual([]);
     writeFileSync(join(isolated, COMPOSITION), `${composed}import "../modules/operations/project-mutations.test";\n`);
     expect(factoryMentions(isolated)).toEqual(names(definitionsTest, 1, 2));
+  }, 30_000);
+
+  it("keeps the claim operations unmounted: only the definition and the public index name the factory or the ports", () => {
+    // Positive: in production the factory is declared and re-exported once, and nothing composes it.
+    expect(factoryMentions(repository, CLAIM_OPERATIONS_FACTORY_SPEC)).toEqual([]);
+    expect(claimPortsMentions(repository)).toEqual([]);
+    // Negative controls on temporary trees.
+    const tree = (files: Readonly<Record<string, string>>) => {
+      const root = mkdtempSync(join(tmpdir(), "claim-operations-factory-")); temporary.push(root);
+      for (const [path, text] of Object.entries(files)) { mkdirSync(dirname(join(root, path)), { recursive: true }); writeFileSync(join(root, path), text); }
+      return root;
+    };
+    const base = {
+      [CLAIM_DEFINITIONS]: "export interface ClaimPorts { prepare(): void }\nexport function createClaimOperations(ports: ClaimPorts) { return ports; }\n",
+      [OPERATIONS_INDEX]: 'export {\n  createClaimOperations,\n  type ClaimPorts,\n} from "./claims";\n',
+      // A comment is not a mention.
+      [COMPOSITION]: '// Later: createClaimOperations over ClaimPorts.\nexport function buildOperationsRuntime() {}\n',
+    };
+    expect(factoryMentions(tree(base), CLAIM_OPERATIONS_FACTORY_SPEC)).toEqual([]);
+    expect(claimPortsMentions(tree(base))).toEqual([]);
+    const names = (name: string, ...lines: number[]) => lines.map(line => `${name}: names ${CLAIM_OPERATIONS_FACTORY} at line ${line}`);
+    const ports = (name: string, ...lines: number[]) => lines.map(line => `${name}: names ${CLAIM_PORTS} at line ${line}`);
+    const composed = `import { createClaimOperations } from "../modules/operations";\nexport function ${COMPOSITION_FUNCTION}(ports: unknown) {\n  return createClaimOperations(ports as never);\n}\n`;
+    // Even the composition's plain import and call, which mounting the project mutations allows, mount nothing here yet.
+    expect(factoryMentions(tree({ ...base, [COMPOSITION]: composed }), CLAIM_OPERATIONS_FACTORY_SPEC)).toEqual(names(COMPOSITION, 1, 3));
+    for (const name of ["src/server/bootstrap/offline-operations-runtime.ts", "src/server/bootstrap/claims.ts", "src/server/transports/operations-mcp.ts",
+      "src/server/transports/operations-http.ts", "src/cli/index.ts", "src/server/modules/operations/runner.ts"]) {
+      expect(factoryMentions(tree({ ...base, [name]: 'import { createClaimOperations } from "@/server/modules/operations";\n' }), CLAIM_OPERATIONS_FACTORY_SPEC), name)
+        .toEqual(names(name, 1));
+      expect(claimPortsMentions(tree({ ...base, [name]: 'import type { ClaimPorts } from "@/server/modules/operations";\n' })), name).toEqual(ports(name, 1));
+    }
+    expect(factoryMentions(tree({ ...base, "src/server/bootstrap/helper.ts": 'const key = "createClaimOperations";\n' }), CLAIM_OPERATIONS_FACTORY_SPEC))
+      .toEqual(names("src/server/bootstrap/helper.ts", 1));
+    // The index names the ports in a type re-export from the definitions only; a value re-export or another source is a mention.
+    expect(claimPortsMentions(tree({ ...base, [OPERATIONS_INDEX]: 'export { createClaimOperations, ClaimPorts } from "./claims";\n' }))).toEqual(ports(OPERATIONS_INDEX, 1));
+    expect(claimPortsMentions(tree({ ...base, [OPERATIONS_INDEX]: 'export { createClaimOperations } from "./claims";\nexport type { ClaimPorts } from "./other";\n' })))
+      .toEqual(ports(OPERATIONS_INDEX, 2));
+    // A rename or a removed re-export cannot leave either check empty.
+    expect(factoryMentions(tree({ ...base, [CLAIM_DEFINITIONS]: "export interface ClaimPorts {}\nexport function buildClaims() {}\n" }), CLAIM_OPERATIONS_FACTORY_SPEC))
+      .toEqual([`${CLAIM_DEFINITIONS}: 0 allowed declarations of ${CLAIM_OPERATIONS_FACTORY} instead of exactly one`]);
+    expect(factoryMentions(tree({ ...base, [OPERATIONS_INDEX]: "export {};\n" }), CLAIM_OPERATIONS_FACTORY_SPEC))
+      .toEqual([`${OPERATIONS_INDEX}: 0 allowed re-exports of ${CLAIM_OPERATIONS_FACTORY} instead of exactly one`]);
+    expect(claimPortsMentions(tree({ ...base, [CLAIM_DEFINITIONS]: "export interface Ports {}\nexport function createClaimOperations() {}\n" })))
+      .toEqual([`${CLAIM_DEFINITIONS}: 0 exported declarations of ${CLAIM_PORTS} instead of exactly one`]);
+    // Tests may construct the operations while no production file reaches them.
+    const definitionsTest = "src/server/modules/operations/claims.test.ts";
+    const isolated = tree({ ...base, [definitionsTest]: 'import { createClaimOperations, type ClaimPorts } from "./claims";\ncreateClaimOperations({} as ClaimPorts);\n' });
+    expect(factoryMentions(isolated, CLAIM_OPERATIONS_FACTORY_SPEC)).toEqual([]);
+    expect(claimPortsMentions(isolated)).toEqual([]);
+    writeFileSync(join(isolated, "src/server/http-server.ts"), 'import "./modules/operations/claims.test";\n');
+    expect(factoryMentions(isolated, CLAIM_OPERATIONS_FACTORY_SPEC)).toEqual(names(definitionsTest, 1, 2));
+    expect(claimPortsMentions(isolated)).toEqual(ports(definitionsTest, 1, 2));
   }, 30_000);
 
   it("text-scans allowlisted production files for computed composition imports", () => {
