@@ -37,7 +37,7 @@ a family into PRs does not defer its removal to the end of the release.
 | D3-2 | 4: Knowledge content, approval, then attachments/context exports | D3-1 | ID grammar in create/Hub import; old Knowledge MCP/HTTP/CLI removal including create_thread |
 | D3-3 | 6: project creation, archive, restore and wait, registration attach, detach and move | D3-1, D1c for waits | one project identity, two-project access, port selection, transition receipts and authorization at wait delivery |
 | D3-4 | 7: claims | D1c, D3-3 | session ownership, availability bound, no permission from possession of a claim |
-| D3-5 | 8: runtime lifecycle and metrics | D3-4 | process ownership/capacity, recheck after readiness and each awaited effect |
+| D3-5 | 8: runtime lifecycle and metrics | D3-4a, then a joint cutover with D3-4 | process ownership/capacity, recheck after readiness and each awaited effect |
 | D3-6 | 9: configuration, profiles and presets | D3-4/5 | structural/value split, secret-safe receipts, reservation protection |
 | D3-7 | 10: local tests, cancellation, history/metrics/admin and intent lookup | D1c, D3-6 | queued work outlives transport; truthful outcome and original-intent proof |
 | D3-8 | 11: storage, capacity/settings, logs/diagnostics, Godot, events | read projections from preceding families | separately review long-lived event release, destructive cache work and Godot; remove remaining aggregate consumers |
@@ -291,12 +291,11 @@ legacy holder proof that the old claim issuers create:
 
 A coordination-session claim satisfies none of them. Deleting the old claim
 entry points before `runtime.start` exists (D3-5) would therefore leave
-agent start and stop on `/mcp` without any working path. D3-4a deletes
-nothing and mounts nothing. The cutover step and the revised removal owner
-of the old claim entry points are **pending the owner's decision**. The
-options are a joint cutover with D3-5, a cutover inside D3-4 with a recorded
-gap on the integration branch, or keeping the old MCP claim tools as a
-named deferral.
+agent start and stop on `/mcp` without any working path. D3-4a deleted
+nothing and mounted nothing. On 2026-12-22 the owner chose **variant A**
+and authorized D3-5 (Knowledge replies `f366ddee` and `a39116f5`).
+D3-5 owns the removal of the old claim entry points. The replacement
+operations for claims and runtime control must reach clients together.
 
 1. **D3-4a, unmounted claim operations.** This step adds the strict shared
    input contract and result decoder of `claim.acquire`, `claim.renew`,
@@ -315,13 +314,13 @@ named deferral.
 2. **Later sub-steps.** The lifecycle hold and real delivery, background
    renewal, the read projections (`own`, holder kinds, claim ID), bridges
    for the old runtime, configuration and test paths, mounting, both
-   dashboards, the CLI and the retirement of the old entry points. Their cut
-   is decided after D3-4a. The inventory at `925c7b91` counts 29 old entry
-   points: 26 can be deleted in D3-4, and 3 are deferred (session claim
-   handle disposal and the MCP session claim gauges to D3-8, the
-   `runtimeMutate` client to D3-5). It names 17 deferrals by deleting step:
-   7 for D3-5, 1 for D3-6, 4 for D3-7, 3 for D3-8 and 2 for D3-12. The
-   pending decision above can change these owners.
+   dashboards, the CLI and the retirement of the old entry points. The
+   [joint cutover](#d3-5-joint-cutover) covers these changes.
+   Of the 29 old entry points in the inventory at `925c7b91`, the joint
+   cutover retires 26 claim paths and the `runtimeMutate` client.
+   Session claim handle disposal and MCP session claim gauges belong to
+   D3-8. Of the 17 internal deferrals, 7 belong to D3-5, 1 to D3-6,
+   4 to D3-7, 3 to D3-8 and 2 to D3-12.
 
 The security double review of D3-4a was done by two reviewers from
 different model families, a static review and an attack review. None of
@@ -425,6 +424,37 @@ against new unreleased legacy rows and switches every reader in one head.
 Until then an acquisition refuses while the registration has an unreleased
 legacy reservation. Every unreleased row counts, including one whose legacy
 expiry has passed; this is deliberate until the cutover.
+
+## D3-5 joint cutover
+
+The starting point is `b64eabfb` (PR #213, schema 60, 59 mounted
+operations). The four claim operations and the six runtime operations
+bring the expected total to 69. The [runtime
+dispositions](authorization-operation-dispositions.md#34-runtime) and
+[lifecycle rules](authorization-operation-dispositions.md#41-lifecycle-invariants-and-the-claim-rule)
+govern every client. Check the following sequences on the same revision
+as the D3-4 checklist above.
+
+1. On HTTP, MCP and the online CLI, acquire a discovered worktree and
+   observe that the server remains stopped. Start, restart and stop it
+   explicitly. Check that the claim survives each operation. Start again and release it
+   while the server is running and verify the server continues to run.
+2. With no claim, an authorized caller can start, restart, stop and switch.
+   Recheck the slot immediately before each effect. With a claim, a second
+   session of the same principal cannot act as the holder. A switch moves
+   the holder's claim with the worktree and leaves an empty slot empty.
+3. Keep the existing capacity slot across restart. Check port occupancy,
+   process ownership, loss of authority while awaiting readiness and
+   failure after stopping. Return the actual effect state. A retry must
+   never repeat a completed stop or spawn.
+4. Exercise `runtime.force_stop` and `claim.force_release` independently
+   on the dashboard and online CLI. The first leaves the claim intact.
+   The second leaves the process intact. Neither is available on MCP in
+   any mode. Filter `runtime.metrics` by current project read access.
+5. Exercise the [coordination rules](auth-phase-p-sessions-plan.md)
+   with an idle client. Automatic renewal ends within 15 minutes of the
+   last qualifying activity. A successor can acquire within 45 minutes.
+   Closing a session leaves its claim to expire and preserves the server.
 
 ## Explicit deferrals and exclusions
 
