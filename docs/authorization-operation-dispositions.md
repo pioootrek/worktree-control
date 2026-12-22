@@ -281,7 +281,7 @@ worker listener or offline: `C` means the online unix socket.
 
 | Id | Kind | Resources | Requirement | Needs | Flags | Commit | Retain | Surfaces | Projection and notes |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `claim.acquire` | mutation | `registration` (input `registrationId`), `slot` (the same registration) | `allOf(claims:manage on registration, claim_holder_if_claimed on slot, same_project(registration, slot))` | `coordination`, `claim_holder_if_claimed`, `expected_transition` | `liveSession` | declared: a stale `expectedMappingVersion`, an archived project, a slot the caller's session already holds, an unreleased legacy reservation or an unavailable worktree is refused before the slot write; a foreign holder is refused by the decision | yes | H M C (online unix only) | Only reserves: it never starts a server. A session never adopts another session's claim. Input `registrationId`, `worktreePath` (a discovered worktree of the registration, checked in a preparation outside admission), optional `reason` (at most 240 characters, stored, never released), `ttlSeconds` (30 to 1800, default 1800), optional `expectedMappingVersion`. Declares the slot's transition to the new holder. Receipt `registrationId`, `claimId`, `worktreePath`, `expiresAt`. |
+| `claim.acquire` | mutation | `registration` (input `registrationId`), `slot` (the same registration) | `allOf(claims:manage on registration, claim_holder_if_claimed on slot, same_project(registration, slot))` | `coordination`, `claim_holder_if_claimed`, `expected_transition` | `liveSession` | declared: a stale `expectedMappingVersion`, an archived project, a slot the caller's session already holds, an unreleased legacy reservation or an unavailable worktree is refused before the slot write; a foreign holder is refused by the decision | yes | H M C (online unix only) | Only reserves: it never starts a server. A session never adopts another session's claim. Input `registrationId`, `worktreePath` (checked in a preparation outside admission: the exact path of a worktree in the registration's Git listing that Git does not report as prunable, otherwise `conflict`/`worktree_unavailable`; a failed listing is `unavailable`/`worktree_discovery_failed`, retryable), optional `reason` (at most 240 characters, stored, never released), `ttlSeconds` (30 to 1800, default 1800), optional `expectedMappingVersion`. Declares the slot's transition to the new holder. Receipt `registrationId`, `claimId`, `worktreePath`, `expiresAt`. |
 | `claim.renew` | mutation | `slot` (input `registrationId`), `claim` (inputs `registrationId` and `claimId`) | `allOf(claims:manage on claim, claim_holder on claim, same_project(slot, claim))` | `coordination` | `liveSession` | declared: an archived project is refused before the extension | yes | H M C (online unix only) | `ttlSeconds` 30 to 1800, default 1800. The new expiry is the later of the current expiry and now plus the TTL: renewal never shortens a claim. It keeps the slot version, so it declares no transition. Receipt as `claim.acquire`. Keys are optional, as on the account surface today. Automatic renewal from a session is a background-authorization obligation, not an operation, and D3-4a does not build it. |
 | `claim.release` | mutation | as `claim.renew` | `allOf(claims:manage on claim, claim_holder on claim, same_project(slot, claim))` | `coordination`, `expected_transition` | `liveSession` | entry: the instance and ownership are decided before the effect | yes | H M C (online unix only) | Does not stop the server. Declares `claim` removed and `slot` changed to no holder, so the receipt is deliverable. A replay after a successor acquired the slot is `conflict`/`resource_changed`; while the slot is empty it returns the receipt. Allowed on an archived project. Receipt `registrationId`, `claimId`, `released: true`. |
 | `claim.force_release` | mutation | as `claim.renew` | `allOf(runtime:administer on claim, same_project(slot, claim))` | `expected_transition` | `agents: false` | entry: the removal has no typed refusal | yes | H C (online unix only); M excluded (owner decision `fb1567d5`) | Only a human breaks a claim: on `H` (the dashboard) and `C`; never on `M`, in any mode, because in open and token mode the dashboard and MCP share the installation actor and the rule is enforced by listener (owner decision `fb1567d5`). An agent blocked by a claim waits for its expiry. Separate and audited. The only way to remove another session's claim. It does not stop the server and does not kill an unverified foreign process. Same transitions and receipt as `claim.release`; allowed on an archived project. Online only in D3-4: with the controller stopped nothing renews, so every claim ends within its TTL. |
@@ -300,7 +300,9 @@ Rules shared by the four rows (D3-4 lead decisions L1 to L9):
   `conflict`/`project_archived`, as the project mutations do. Both releases
   and expiry stay possible.
 - While the registration has an unreleased legacy reservation, acquire
-  refuses as held by another session, `not_started`. A legacy reservation is
+  refuses as held by another session, `not_started`. Every unreleased row
+  counts, of any kind, including one whose legacy expiry has passed; this
+  is deliberately fail-closed until the cutover. A legacy reservation is
   never mapped to an empty slot or converted into a session-held claim.
   The cutover step releases the legacy reservations, guards the legacy
   table and switches every reader in one head, so the two stores never both
@@ -583,7 +585,7 @@ invariants below without the predicate.
 | `runtime.stop` | Stops only verified owned process trees. An existing claim stays held. A failed stop leaves cleanup unconfirmed (`cleanup_unconfirmed`). |
 | `runtime.switch` | The destination is a discovered worktree of the same project. The holder's claim moves to the destination atomically with the switch (declared expected transition of `claim`); with no claim none is created. Claim absence is rechecked before each effect as for `runtime.restart`. |
 | `runtime.force_stop` | Stops a run started under another session's claim. Never signals an unverified foreign process; never releases the claim. |
-| `claim.acquire` | Refuses a conflicting holder, a slot the caller's session already holds, an unreleased legacy reservation of the registration and an unavailable worktree. Never starts a server. |
+| `claim.acquire` | Refuses a conflicting holder, a slot the caller's session already holds, an unreleased legacy reservation of the registration (every unreleased row counts, including one past its legacy expiry, deliberately until the cutover) and an unavailable worktree. Never starts a server. |
 | `claim.release`, `claim.force_release` | Do not stop the server. Allowed on an archived project. Force release is audited, human-only and never on MCP (`fb1567d5`); an agent waits for the claim's expiry. |
 | Configuration mutations of section 3.5 | The existing reservation check (a foreign claim refuses the write), the worktree check, the stopped-server precondition where the source states it (environment, selected-profile edit, Godot configuration), the revision compare-and-set, and the recheck immediately before the commit. |
 | `test_run.enqueue` | No claim is required and none is acquired. Existing reservation and worktree rules stay: an enqueue against a worktree reserved by another session is handled exactly as today (`reservationId` and the reservation check). Dispatch rechecks the requester and the queue. |
@@ -1549,7 +1551,12 @@ up are added.
     `runtime.force_stop` are human-only and never on MCP, in every mode; in open
     and token mode the dashboard and the CLI keep them. An agent blocked by
     another session's claim waits for the claim to expire (owner decision
-    `fb1567d5`). Rows 1.11, 1.15.
+    `fb1567d5`). In better-auth mode the rule is enforced by identity
+    (`agents: false` plus `runtime:administer`). In open and token mode it is
+    enforced by surface only: `api` and `unix` are admitted, `mcp`, `worker`
+    and `offline` are excluded. In those modes every caller with installation
+    authority on the API listener is the same actor as the dashboard. Rows
+    1.11, 1.15.
 48. **A switch carries its claim.** When the holder switches a claimed server to
     another worktree, the claim moves with it; an unclaimed switch creates no
     claim. Row 1.12.
