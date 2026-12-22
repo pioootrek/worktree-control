@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { ClaimOperationId } from "@/shared/contracts/claims";
+import { CLAIM_INSTANT_MAX_MS, type ClaimOperationId } from "@/shared/contracts/claims";
 import type { ProjectId } from "@/shared/contracts/operations";
 import { SqliteResourceResolver, type ClaimSlotReader, type ProjectDirectoryReader } from "./adapters/sqlite-resolver";
 import { mintOfflineContext, type AuthenticationContext } from "./authentication-context";
@@ -116,7 +116,7 @@ class MemoryClaimStore implements ClaimSlotReader {
     row.revision += 1;
     row.claim = null;
     this.audit.push({ action, registrationId: request.registrationId, claimId: request.claimId, by: request.by });
-    return { kind: "released" as const, registrationId: request.registrationId, version: row.revision };
+    return { kind: "released" as const, registrationId: request.registrationId, claimId: request.claimId, version: row.revision };
   }
   release(request: ClaimReleaseRequest) { return this.#release("release", request, request.holder); }
   forceRelease(request: ClaimForceReleaseRequest) { return this.#release("forceRelease", request, null); }
@@ -192,6 +192,7 @@ const HELD = refusal("claim_held", "claim_held_by_another_session");
 const NO_SESSION = refusal("unauthenticated", "coordination_session_required");
 const NOT_REGISTERED = refusal("not_found", "operation_not_registered");
 const INVALID = refusal("invalid_request", "invalid_input");
+const DISAGREED = refusal("outcome_unknown", "claim_store_disagreed", "unknown");
 
 /** The value of a successful answer; fails the test otherwise. */
 function valueOf(answer: RunResult<Record<string, unknown>>): Record<string, unknown> {
@@ -410,6 +411,58 @@ describe("claim.acquire", () => {
     }
   });
 
+  it("requires exactly the next version over an existing slot row, and any positive one for a registration's first claim (finding 07)", async () => {
+    // A store that wrote the claim at a version two above the empty one, and answers it consistently: still never a success.
+    const world = claimWorld();
+    const old = await acquired(world, world.alice.context);
+    expect(await world.run("claim.release", world.alice.context, { registrationId: REG, claimId: old })).toMatchObject({ ok: true });
+    expect(world.slot()).toMatchObject({ version: 2, relation: { holder: null } });
+    world.ports.acquire = request => {
+      const answer = world.base.acquire(request);
+      if (answer.kind !== "acquired") throw new Error("the store did not acquire");
+      world.store.rows.get(REG)!.revision += 1;
+      return { kind: "acquired", claim: { ...answer.claim, version: answer.claim.version + 1 } };
+    };
+    expect(await world.run("claim.acquire", world.alice.context, { registrationId: REG, worktreePath: PATH }, "k-skip")).toMatchObject(DISAGREED);
+    expect(world.idempotency.states()).toEqual(["unknown"]);
+    // The same answer at the resolved version itself is never a success either.
+    const same = claimWorld();
+    const first = await acquired(same, same.alice.context);
+    expect(await same.run("claim.release", same.alice.context, { registrationId: REG, claimId: first })).toMatchObject({ ok: true });
+    same.ports.acquire = request => {
+      const answer = same.base.acquire(request);
+      if (answer.kind !== "acquired") throw new Error("the store did not acquire");
+      return { kind: "acquired", claim: { ...answer.claim, version: 2 } };
+    };
+    expect(await same.run("claim.acquire", same.alice.context, { registrationId: REG, worktreePath: PATH })).toMatchObject(DISAGREED);
+    // A registration without a slot row: the store's floor decides the first version, so any positive one counts.
+    const fresh = claimWorld();
+    fresh.ports.acquire = request => {
+      const answer = fresh.base.acquire(request);
+      if (answer.kind !== "acquired") throw new Error("the store did not acquire");
+      fresh.store.rows.get(REG)!.revision = 7;
+      return { kind: "acquired", claim: { ...answer.claim, version: 7 } };
+    };
+    const claimId = await acquired(fresh, fresh.alice.context);
+    expect(fresh.slot()).toMatchObject({ version: 7, relation: { holder: fresh.alice.session } });
+    expect(fresh.instance(REG, claimId)).not.toBeNull();
+  });
+
+  it("states an expiry up to the contract's latest instant, and refuses one past it before the commit point (finding 08)", async () => {
+    const world = claimWorld();
+    // An agent caller: its authority does not depend on the age of a login.
+    world.fixture.clock.now = CLAIM_INSTANT_MAX_MS - 30_000;
+    expect(valueOf(await world.run("claim.acquire", world.robot.context, { registrationId: REG, worktreePath: PATH, ttlSeconds: 30 })))
+      .toMatchObject({ expiresAt: "9999-12-31T23:59:59.999Z" });
+    const late = claimWorld();
+    late.fixture.clock.now = CLAIM_INSTANT_MAX_MS - 29_999;
+    await writesNothing(late, async () => {
+      expect(await late.run("claim.acquire", late.robot.context, { registrationId: REG, worktreePath: PATH, ttlSeconds: 30 }, "k-late")).toMatchObject(refusal("internal", "invalid_clock"));
+    });
+    // Refused before its commit point: nothing is retained under the key.
+    expect(late.idempotency.states()).toEqual([]);
+  });
+
   it("keeps two sibling registrations of one parent independent", async () => {
     const world = claimWorld();
     const first = await acquired(world, world.alice.context);
@@ -546,6 +599,41 @@ describe("claim.renew", () => {
     world.ports.renew = request => ({ kind: "renewed", claim: { claimId: request.claimId, registrationId: request.registrationId, worktreePath: PATH, expiresAt: request.now + 1, version: 1 } });
     expect(await world.run("claim.renew", world.alice.context, { registrationId: REG, claimId })).toMatchObject(refusal("outcome_unknown", "claim_store_disagreed", "unknown"));
   });
+
+  it("never renews a stored claim the contract cannot express, before the commit point (finding 08)", async () => {
+    for (const [name, change] of [
+      ["a path with a control character", { worktreePath: "/repo/a/\u0007bell" }],
+      ["a relative path", { worktreePath: "repo/a" }],
+      ["an expiry past the latest receipt instant", { expiresAt: CLAIM_INSTANT_MAX_MS + 1 }],
+    ] as const) {
+      const world = claimWorld();
+      const claimId = await acquired(world, world.alice.context);
+      world.ports.readClaim = (id, now) => {
+        const current = world.base.readClaim(id, now);
+        return current === null ? null : { ...current, ...change };
+      };
+      await writesNothing(world, async () => {
+        expect(await world.run("claim.renew", world.alice.context, { registrationId: REG, claimId }, `k-${name.replaceAll(" ", "-")}`), name)
+          .toMatchObject(refusal("internal", "invalid_stored_claim"));
+      });
+      expect(world.idempotency.states(), name).toEqual([]);
+    }
+  });
+
+  it("renews to the contract's latest instant and refuses a renewal past it before the commit point (finding 08)", async () => {
+    const world = claimWorld();
+    const claimId = await acquired(world, world.robot.context);
+    const row = world.store.rows.get(REG)!;
+    // The stored claim is live and expressible; only the renewal's own expiry is out of the receipt's domain.
+    row.claim!.expiresAt = CLAIM_INSTANT_MAX_MS - 1;
+    world.fixture.clock.now = CLAIM_INSTANT_MAX_MS - 10_000;
+    await writesNothing(world, async () => {
+      expect(await world.run("claim.renew", world.robot.context, { registrationId: REG, claimId, ttlSeconds: 30 })).toMatchObject(refusal("internal", "invalid_clock"));
+    });
+    world.fixture.clock.now = CLAIM_INSTANT_MAX_MS - 30_000;
+    expect(valueOf(await world.run("claim.renew", world.robot.context, { registrationId: REG, claimId, ttlSeconds: 30 })))
+      .toEqual({ registrationId: REG, claimId, worktreePath: PATH, expiresAt: "9999-12-31T23:59:59.999Z" });
+  });
 });
 
 describe("claim.release and claim.force_release", () => {
@@ -582,24 +670,75 @@ describe("claim.release and claim.force_release", () => {
     });
   });
 
-  it("are not registered on the listeners L4 excludes, in any mode and for full authority too (control 1)", async () => {
+  it("are not registered on the listeners L4 excludes, for a valid input of each operation, in token, better-auth and open mode, full authority too (control 1)", async () => {
     const world = claimWorld();
     const claimId = await acquired(world, world.alice.context);
-    const offline = mintOfflineContext({ mode: "token", lockHeld: () => true });
-    const mcp = [world.fixture.installation("mcp").context, world.fixture.agent("mcp-agent", "mcp").context];
-    const worker = [world.fixture.installation("worker").context, world.fixture.agent("worker-agent", "worker").context];
+    world.fixture.verifier.register(null, "anonymous_installation", "anonymous-installation", { kind: "installation" });
+    const open = (listener: "mcp" | "worker") => world.fixture.boundary("open", listener).mint(presented());
+    const offline = [mintOfflineContext({ mode: "token", lockHeld: () => true }), mintOfflineContext({ mode: "open", lockHeld: () => true })];
+    const mcp = [world.fixture.installation("mcp").context, world.fixture.agent("mcp-agent", "mcp").context, open("mcp")];
+    const worker = [world.fixture.installation("worker").context, world.fixture.agent("worker-agent", "worker").context, open("worker")];
+    // Each input would parse for its operation; only the listener refuses it.
+    const valid: Record<ClaimOperationId, Input> = {
+      "claim.acquire": { registrationId: SIBLING, worktreePath: SIBLING_PATH },
+      "claim.renew": { registrationId: REG, claimId },
+      "claim.release": { registrationId: REG, claimId },
+      "claim.force_release": { registrationId: REG, claimId },
+    };
     await writesNothing(world, async () => {
-      for (const context of [...mcp, ...worker, offline]) {
-        expect(await world.run("claim.force_release", context, { registrationId: REG, claimId })).toMatchObject(NOT_REGISTERED);
+      for (const context of [...mcp, ...worker, ...offline]) {
+        expect(await world.run("claim.force_release", context, valid["claim.force_release"])).toMatchObject(NOT_REGISTERED);
       }
       for (const id of ["claim.acquire", "claim.renew", "claim.release"] as const) {
-        for (const context of [...worker, offline]) expect(await world.run(id, context, { registrationId: REG, claimId, worktreePath: PATH }), id).toMatchObject(NOT_REGISTERED);
+        for (const context of [...worker, ...offline]) expect(await world.run(id, context, valid[id]), id).toMatchObject(NOT_REGISTERED);
       }
     });
+    // No excluded listener reached the preparation.
+    expect(world.leases.prepared).toBe(1);
     for (const id of ["claim.acquire", "claim.renew", "claim.release", "claim.force_release"] as const) {
       expect(world.registry.availableOn(id, "api") && world.registry.availableOn(id, "unix")).toBe(true);
       expect(world.registry.availableOn(id, "mcp")).toBe(id !== "claim.force_release");
       expect(world.registry.availableOn(id, "worker") || world.registry.availableOn(id, "offline")).toBe(false);
+    }
+  });
+
+  it("refuse an excluded listener before the input is parsed: an invalid input there is not registered, not invalid", async () => {
+    const world = claimWorld();
+    const claimId = await acquired(world, world.alice.context);
+    const offline = mintOfflineContext({ mode: "token", lockHeld: () => true });
+    const garbage: unknown[] = [{ registrationId: REG, claimId, worktreePath: PATH, owner: "legacy" }, "not even an object", null];
+    await writesNothing(world, async () => {
+      for (const input of garbage) {
+        for (const context of [world.fixture.installation("mcp").context, world.fixture.installation("worker").context, offline]) {
+          expect(await world.run("claim.force_release", context, input as Input), JSON.stringify(input)).toMatchObject(NOT_REGISTERED);
+        }
+        for (const id of ["claim.acquire", "claim.renew", "claim.release"] as const) {
+          for (const context of [world.fixture.installation("worker").context, offline]) expect(await world.run(id, context, input as Input), id).toMatchObject(NOT_REGISTERED);
+        }
+        // The control: the same input on a listener that serves the operation is refused as invalid.
+        expect(await world.run("claim.force_release", world.maria.context, input as Input), JSON.stringify(input)).toMatchObject(INVALID);
+      }
+    });
+  });
+
+  it("count a release only with the requested claim ID and exactly the next slot version, for both releases (finding 07)", async () => {
+    for (const id of ["claim.release", "claim.force_release"] as const) {
+      for (const wrong of ["claim ID", "version above the next", "unchanged version"] as const) {
+        const world = claimWorld();
+        const claimId = await acquired(world, world.alice.context);
+        // The store released the requested claim; its answer names another claim or another version.
+        const answer = (request: ClaimReleaseRequest | ClaimForceReleaseRequest) => {
+          const stored = id === "claim.release" ? world.base.release(request as ClaimReleaseRequest) : world.base.forceRelease(request);
+          if (stored.kind !== "released") throw new Error("the store did not release");
+          if (wrong === "version above the next") world.store.rows.get(REG)!.revision += 1;
+          const version = wrong === "version above the next" ? stored.version + 1 : wrong === "unchanged version" ? stored.version - 1 : stored.version;
+          return { kind: "released" as const, registrationId: stored.registrationId, claimId: wrong === "claim ID" ? UNKNOWN_CLAIM : stored.claimId, version };
+        };
+        if (id === "claim.release") world.ports.release = answer; else world.ports.forceRelease = answer;
+        const context = id === "claim.release" ? world.alice.context : world.maria.context;
+        expect(await world.run(id, context, { registrationId: REG, claimId }, "k-release"), `${id}: ${wrong}`).toMatchObject(DISAGREED);
+        expect(world.idempotency.states(), `${id}: ${wrong}`).toEqual(["unknown"]);
+      }
     }
   });
 
@@ -673,7 +812,7 @@ describe("claim.release and claim.force_release", () => {
     const world = claimWorld();
     const claimId = await acquired(world, world.alice.context);
     // The store answers a release it did not write: the resolver still finds the instance.
-    world.ports.release = request => ({ kind: "released", registrationId: request.registrationId, version: 2 });
+    world.ports.release = request => ({ kind: "released", registrationId: request.registrationId, claimId: request.claimId, version: 2 });
     expect(await world.run("claim.release", world.alice.context, { registrationId: REG, claimId }, "k-unconfirmed"))
       .toMatchObject(refusal("conflict", "transition_unconfirmed", "committed"));
     expect(world.idempotency.states()).toEqual(["unknown"]);

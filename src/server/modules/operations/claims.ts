@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { claimResultKeys, claimResultOf } from "@/shared/contracts/claim-results";
 import {
-  claimOperationIds, parseClaimInput,
+  claimOperationIds, isClaimInstant, isClaimWorktreePath, parseClaimInput,
   type ClaimHeldResult, type ClaimInput, type ClaimOperationId, type ClaimReleasedResult, type ClaimRequest, type ClaimResults,
 } from "@/shared/contracts/claims";
 import type { ProjectId } from "@/shared/contracts/operations";
@@ -71,14 +71,23 @@ import { absorb, isThenable } from "./synchronous";
  *      parent project, the live claim (`ports.readClaim`), whose expiry the
  *      renewal never shortens: `max(current, now + ttl)`. Then `commit()` and
  *      `ports.renew`; the slot version stays, so no transition.
+ *    - acquire and renew build their receipt before the commit point: an
+ *      expiry past `CLAIM_INSTANT_MAX_MS` (the clock or the stored claim is
+ *      out of the contract's time domain) or a stored worktree path outside
+ *      `isClaimWorktreePath` is `internal` with nothing written, never a
+ *      committed write whose receipt cannot be decoded.
  *    - release and force release commit at entry: every refusal is the
  *      runner's decision (an instance that does not resolve is `not_found`).
  *      Then `ports.release` or `ports.forceRelease`, recording the acting
  *      principal, and both transitions.
  * 3. Past the commit point the store's answer must be exactly the success the
  *    decision predicted: the requested registration and claim, the expiry
- *    computed here, a slot version above the commit point's for acquire and
- *    both releases and the unchanged one for renew. Any other answer (the
+ *    computed here, and the slot version the rule determines: exactly the
+ *    resolved version plus one for both releases (the live claim's row
+ *    revision moves to the empty one above it) and for an acquisition over an
+ *    existing slot row, a positive version for a registration's first claim
+ *    (resolved version 0, where the store's floor decides), and the unchanged
+ *    one for renew. Any other answer (the
  *    store repeats its own holder, liveness and legacy checks in its
  *    compare-and-set) is never a success: `internal`/`claim_store_disagreed`
  *    with an unknown effect, released as `outcome_unknown`. A thenable answer
@@ -110,8 +119,8 @@ export type ClaimRenewAnswer =
   | { readonly kind: "another_holder" }
   | { readonly kind: "not_live" };
 export type ClaimReleaseAnswer =
-  /** `version`: the slot's new, empty version. */
-  | { readonly kind: "released"; readonly registrationId: string; readonly version: number }
+  /** `claimId`: the released claim; `version`: the slot's new, empty version. */
+  | { readonly kind: "released"; readonly registrationId: string; readonly claimId: string; readonly version: number }
   | { readonly kind: "another_holder" }
   | { readonly kind: "not_live" };
 
@@ -287,9 +296,19 @@ function clock(now: number): number {
   return now;
 }
 
-/** Canonical ISO 8601 text of a stored instant; one that cannot be written is never a success. */
-function iso(time: number): string {
-  try { return new Date(time).toISOString(); } catch { throw disagreed(); }
+/**
+ * The receipt of an acquisition or a renewal, built and decoded before the
+ * commit point: an expiry outside the contract's time domain is
+ * `internal`/`invalid_clock` (nothing written), and a receipt the shared
+ * decoder refuses `internal`/`invalid_claim_receipt`.
+ */
+function heldReceipt(id: "claim.acquire" | "claim.renew", value: { registrationId: string; claimId: string; worktreePath: string; expiresAt: number }): ClaimHeldResult {
+  if (!isClaimInstant(value.expiresAt)) throw corrupt("invalid_clock");
+  try {
+    return claimResultOf(id, { registrationId: value.registrationId, claimId: value.claimId, worktreePath: value.worktreePath, expiresAt: new Date(value.expiresAt).toISOString() });
+  } catch {
+    throw corrupt("invalid_claim_receipt");
+  }
 }
 
 /** Acquire and renew refuse an archived parent project, as the project mutations do; a parentless registration has none. */
@@ -350,12 +369,14 @@ function definitions(ports: ClaimPorts): ClaimOperations {
     const ttlMs = input.ttlSeconds * 1000;
     const claimId = randomUUID();
     const expected = { claimId, registrationId: input.registrationId, worktreePath: input.worktreePath, expiresAt: now + ttlMs };
+    const result = heldReceipt("claim.acquire", expected);
     // 2. The commit point, then the store's compare-and-set on the same clock.
     scope.commit();
     const answer = write(() => ports.acquire({ claimId, registrationId: input.registrationId, worktreePath: input.worktreePath, reason: input.reason ?? null, holder, ttlMs, now }));
     const version = storedClaim(answer, "acquired", expected);
-    if (version <= claimSlot.version) throw disagreed();
-    const result = claimResultOf("claim.acquire", { claimId, registrationId: input.registrationId, worktreePath: input.worktreePath, expiresAt: iso(expected.expiresAt) });
+    // An existing slot row moves from its resolved empty version to exactly the next; a first claim starts above the store's floor.
+    // Known gap: confirmation is not bound to the store-returned revision until the lifecycle hold of the next sub-step.
+    if (claimSlot.version > 0 ? version !== claimSlot.version + 1 : version <= 0) throw disagreed();
     scope.transition(SLOT, { kind: "changed", projectId: claimSlot.projectId, relation: { kind: "claim", holder } });
     return result;
   };
@@ -373,15 +394,18 @@ function definitions(ports: ClaimPorts): ClaimOperations {
     if (own(current, "claimId") !== input.claimId || own(current, "registrationId") !== input.registrationId
       || !sameSession(copySession(own(current, "holder")) ?? null, holder) || own(current, "version") !== claimSlot.version
       || !isStamp(currentExpiry) || !(now < currentExpiry) || typeof worktreePath !== "string") throw corrupt("claim_read_inconsistent");
+    // A stored claim the contract cannot express is never renewed: its receipt could not be decoded.
+    if (!isClaimWorktreePath(worktreePath) || !isClaimInstant(currentExpiry)) throw corrupt("invalid_stored_claim");
     const ttlMs = input.ttlSeconds * 1000;
     // Renewal never shortens a claim.
     const expiresAt = Math.max(currentExpiry, now + ttlMs);
+    const result = heldReceipt("claim.renew", { registrationId: input.registrationId, claimId: input.claimId, worktreePath, expiresAt });
     // 2. The commit point, then the store's compare-and-set on the same clock.
     scope.commit();
     const answer = write(() => ports.renew({ registrationId: input.registrationId, claimId: input.claimId, holder, ttlMs, now }));
     // The slot version is unchanged: renewal moves only the instant at which the claim elapses.
     if (storedClaim(answer, "renewed", { claimId: input.claimId, registrationId: input.registrationId, worktreePath, expiresAt }) !== claimSlot.version) throw disagreed();
-    return claimResultOf("claim.renew", { registrationId: input.registrationId, claimId: input.claimId, worktreePath, expiresAt: iso(expiresAt) });
+    return result;
   };
 
   /** Both releases, past their entry commit point. */
@@ -395,8 +419,10 @@ function definitions(ports: ClaimPorts): ClaimOperations {
     const answer = id === "claim.release"
       ? write(() => ports.release({ registrationId, claimId, holder: sessionOf(scope), now, by }))
       : write(() => ports.forceRelease({ registrationId, claimId, now, by }));
-    const version = own(answer, "version");
-    if (own(answer, "kind") !== "released" || own(answer, "registrationId") !== registrationId || !isStamp(version) || version <= claimSlot.version) throw disagreed();
+    // The live claim's row revision is the resolved slot version; its release stores exactly the empty revision above it.
+    // Known gap: confirmation is not bound to the store-returned revision until the lifecycle hold of the next sub-step.
+    if (own(answer, "kind") !== "released" || own(answer, "registrationId") !== registrationId || own(answer, "claimId") !== claimId
+      || own(answer, "version") !== claimSlot.version + 1) throw disagreed();
     const result = claimResultOf(id, { registrationId, claimId, released: true });
     scope.transition(CLAIM, { kind: "removed" });
     scope.transition(SLOT, { kind: "changed", projectId: claimSlot.projectId, relation: { kind: "claim", holder: null } });

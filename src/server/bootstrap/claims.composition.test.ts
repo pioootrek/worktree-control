@@ -24,8 +24,10 @@ import { claimAuditActor, claimOperations, claimSlotResolution } from "./claims"
  * administration port. Credentials and their coordination session references
  * are the operations fixture's verifier (session IDs are UUIDs, as the store
  * requires); idempotency is the fixture's in-memory store. After every
- * refusal the stored slot row and the claim audit rows are compared with
- * their state before the call, not only the error.
+ * refusal the complete claim state is compared with its state before the
+ * call, not only the error: every column of the slot row and of the claim
+ * audit rows of each registration the case touches, every slot row, the
+ * floor, and every legacy reservation and provider-bound lease.
  */
 const roots: string[] = [];
 const closers: Array<() => void> = [];
@@ -56,10 +58,16 @@ function installation() {
   const world = createWorld();
   const clock = world.clock;
 
-  // Git as the adapter sees it: the discovered worktrees of each repository, and a hook inside the wait.
+  // Git as the adapter sees it: one listing of the discovered worktrees of each repository, and a hook inside the wait.
   const trees = new Map<string, Worktree[]>();
   const hooks: { list?: () => void } = {};
-  const git = { list: async (repositoryPath: string) => { hooks.list?.(); return trees.get(repositoryPath) ?? []; } };
+  const git = {
+    listTrees: async (repositoryPath: string, options: { signal: AbortSignal }) => {
+      expect(options.signal).toBeInstanceOf(AbortSignal);
+      hooks.list?.();
+      return trees.get(repositoryPath) ?? [];
+    },
+  };
 
   const idempotency = new MemoryIdempotency();
   const resolver = new SqliteResourceResolver(store.projectDirectoryReader(), claimSlotResolution(store, () => clock.now));
@@ -129,11 +137,30 @@ function installation() {
   const audit = (registrationId: string) => database.prepare(
     "SELECT event_type,actor FROM audit_events WHERE project_id=? AND event_type LIKE 'claim.%' ORDER BY rowid",
   ).all(registrationId) as Array<{ event_type: string; actor: string }>;
-  /** Runs `body` and expects no stored slot or claim audit row of `registrations` to change. */
+  /**
+   * The complete claim state: for each of `registrations`, every column of its
+   * slot row and of its claim audit rows (type, actor, details, time); then
+   * every slot row, the floor, every claim audit row, every legacy
+   * reservation and every provider-bound lease of the installation.
+   */
+  const claimState = (registrations: readonly string[]) => ({
+    touched: registrations.map(id => ({
+      id,
+      slot: database.prepare("SELECT * FROM registration_claim_slots WHERE registration_id=?").get(id) ?? null,
+      audit: database.prepare("SELECT * FROM audit_events WHERE project_id=? AND event_type LIKE 'claim.%' ORDER BY id").all(id),
+    })),
+    slots: database.prepare("SELECT * FROM registration_claim_slots ORDER BY registration_id").all(),
+    floor: database.prepare("SELECT * FROM registration_claim_floor").all(),
+    audit: database.prepare("SELECT * FROM audit_events WHERE event_type LIKE 'claim.%' ORDER BY id").all(),
+    reservations: database.prepare("SELECT * FROM reservations ORDER BY id").all(),
+    leases: database.prepare("SELECT * FROM human_runtime_leases ORDER BY reservation_id").all(),
+  });
+  /** Runs `body` and expects no part of {@link claimState} to change, for `registrations` and for the whole installation. */
   const writesNothing = async <T>(registrations: readonly string[], body: () => Promise<T>): Promise<T> => {
-    const before = JSON.stringify(registrations.map(id => [slotRow(id), audit(id)]));
+    expect(registrations.length).toBeGreaterThan(0);
+    const before = claimState(registrations);
     const result = await body();
-    expect(JSON.stringify(registrations.map(id => [slotRow(id), audit(id)]))).toBe(before);
+    expect(claimState(registrations)).toEqual(before);
     return result;
   };
 
@@ -144,7 +171,7 @@ function installation() {
   role("alice", "operator", "project-a", true); role("maria", "maintainer", "project-a", true); role("carol", "operator", "project-a", true);
   role("robot", "operator", "project-a", true); role("rover", "operator", "project-a", true); role("maria", "maintainer", "project-b", true);
   return { store, database, world, clock, trees, hooks, idempotency, resolver, runner, registry, operations, role, archive, registration,
-    regA, regA2, regB, alice, maria, carol, robot, rover, human, agent, as, run, slotRow, audit, writesNothing };
+    regA, regA2, regB, alice, maria, carol, robot, rover, human, agent, as, run, slotRow, audit, claimState, writesNothing };
 }
 type Installation = ReturnType<typeof installation>;
 
@@ -361,7 +388,8 @@ describe("claims over the real store", () => {
     const world = installation();
     const { alice, regA } = world;
     const claimId = await acquire(world, world.as(alice));
-    await world.writesNothing([regA.id], async () => {
+    // The refused acquisition names regA2; renew and release name regA's live claim.
+    await world.writesNothing([regA.id, world.regA2.id], async () => {
       const bare = world.as(alice, null);
       for (const [operation, input] of [
         ["acquire", { registrationId: world.regA2.id, worktreePath: world.regA2.main }], ["renew", { registrationId: regA.id, claimId }], ["release", { registrationId: regA.id, claimId }],
@@ -404,24 +432,48 @@ describe("claims over the real store", () => {
     expect(world.slotRow(regA.id)).toMatchObject({ claim_id: null });
   });
 
-  it("refuses an unreleased legacy reservation of any kind before the commit point, and acquires after its release", async () => {
+  it("refuses an unreleased legacy reservation of each kind before the commit point, and acquires after its release", async () => {
     const world = installation();
-    const { alice, regA, store } = world;
-    const legacy = [
-      { name: "human-lock", take: () => store.acquireReservation({ projectId: regA.id, worktreePath: regA.main, kind: "human", owner: "legacy-human" }) },
-      { name: "agent-lease", take: () => store.acquireReservation({ projectId: regA.id, worktreePath: regA.main, kind: "agent", owner: "legacy-agent", ttlSeconds: 60,
-        maximumLifetimeSeconds: 120, leaseTokenHash: "b".repeat(64), idempotencyKey: "legacy-key" }) },
-      { name: "provider-bound-lock", take: () => store.acquireReservation({ projectId: regA.id, worktreePath: regA.main, kind: "human", owner: "alice",
-        binding: { principalId: "alice", credentialId: alice.credentialId } }) },
+    const { alice, regA, store, database } = world;
+    const reservation = (id: string) => database.prepare("SELECT kind,owner,provider_bound,released_at FROM reservations WHERE id=?").get(id);
+    const leaseRow = (id: string) => database.prepare("SELECT reservation_id,principal_id FROM human_runtime_leases WHERE reservation_id=?").get(id);
+    // Three distinct legacy kinds, each written by its own production writer and checked as stored before the attempt.
+    const legacy: Array<{ name: string; take: () => { id: string; release: () => void } }> = [
+      { name: "human-lock", take: () => {
+        const { id, owner } = store.acquireReservation({ projectId: regA.id, worktreePath: regA.main, kind: "human", owner: "legacy-human" });
+        expect(reservation(id)).toEqual({ kind: "human", owner: "legacy-human", provider_bound: 0, released_at: null });
+        expect(leaseRow(id)).toBeUndefined();
+        return { id, release: () => store.releaseReservation(regA.id, owner, true) };
+      } },
+      { name: "agent-lease", take: () => {
+        const { id, owner } = store.acquireReservation({ projectId: regA.id, worktreePath: regA.main, kind: "agent", owner: "legacy-agent", ttlSeconds: 60,
+          maximumLifetimeSeconds: 120, leaseTokenHash: "b".repeat(64), idempotencyKey: "legacy-key" });
+        expect(reservation(id)).toEqual({ kind: "agent", owner: "legacy-agent", provider_bound: 0, released_at: null });
+        expect(leaseRow(id)).toBeUndefined();
+        return { id, release: () => store.releaseReservation(regA.id, owner, true) };
+      } },
+      { name: "provider-bound-lease", take: () => {
+        // The provider-bound human runtime lease: the reservation marker and its companion lease row, as the human runtime writes them.
+        const authority = {
+          principalId: "alice", sessionKey: "1".repeat(64), evidenceKey: "2".repeat(64), generation: 1,
+          deadline: new Date(Date.now() + 86_400_000).toISOString(), membershipRevision: 1, permissions: ["projects:read"] as const,
+        };
+        const { id } = store.humanRuntime().claim(authority, { projectId: regA.id, worktreePath: regA.main, reason: "fixture", key: "provider-key", fingerprint: "3".repeat(64), ttlSeconds: 600 });
+        expect(reservation(id)).toEqual({ kind: "human", owner: "human:alice", provider_bound: 1, released_at: null });
+        expect(leaseRow(id)).toEqual({ reservation_id: id, principal_id: "alice" });
+        expect(store.humanRuntime().lease(id)).toMatchObject({ released: false, reservation: { id, projectId: regA.id } });
+        return { id, release: () => store.humanRuntime().release(id, "fixture") };
+      } },
     ];
     for (const { name, take } of legacy) {
-      const owner = take().owner;
+      const held = take();
       await world.writesNothing([regA.id], async () => {
         expect(await world.run("acquire", world.as(alice), { registrationId: regA.id, worktreePath: regA.main }, `k-${name}`), name).toMatchObject(HELD);
       });
       // Refused before its commit point: nothing is retained under the key.
       expect(world.idempotency.states(), name).toEqual([]);
-      store.releaseReservation(regA.id, owner, true);
+      held.release();
+      expect(reservation(held.id), name).toMatchObject({ released_at: expect.any(String) });
     }
     const claimId = await acquire(world, world.as(alice), regA, {}, "k-human-lock");
     expect(world.slotRow(regA.id)).toMatchObject({ claim_id: claimId });
@@ -456,20 +508,42 @@ describe("claims over the real store", () => {
     expect(world.slotRow(regA2.id)).toMatchObject({ claim_id: second, holder_session_id: carol.session.id });
   });
 
-  it("never lets a retained acquisition of a removed registration match a later slot", async () => {
+  it("never lets a retained receipt of a removed registration match the slot of a registration re-created under the same ID", async () => {
     const world = installation();
     const { alice, regA } = world;
     const input = { registrationId: regA.id, worktreePath: regA.main };
     const claimId = valueOf(await world.run("acquire", world.as(alice), input, "k-acquire")).claimId as string;
-    await world.run("release", world.as(alice), { registrationId: regA.id, claimId });
+    expect(valueOf(await world.run("release", world.as(alice), { registrationId: regA.id, claimId }, "k-release"))).toEqual({ registrationId: regA.id, claimId, released: true });
     const shown = world.slotRow(regA.id)!.revision;
     world.store.removeProject(regA.id, "fixture");
     expect(world.slotRow(regA.id)).toBeUndefined();
-    // The registration is gone: the retained receipt is never released again.
-    expect(await world.run("acquire", world.as(alice), input, "k-acquire")).toMatchObject({ ok: false });
-    // A slot created after the removal starts above every version the removed one showed.
-    const next = world.registration("gamma", "project-a");
-    await acquire(world, world.as(alice), next);
-    expect(world.slotRow(next.id)!.revision).toBeGreaterThan(shown);
+    // The registration is gone. The acquisition's record names it outside its declared slots, so its replay is masked;
+    // the release's record declares both of its slots, so its replay resolves them as missing and refuses their change.
+    await world.writesNothing([regA.id, world.regA2.id], async () => {
+      expect(await world.run("acquire", world.as(alice), input, "k-acquire")).toMatchObject(MASKED);
+      expect(await world.run("release", world.as(alice), { registrationId: regA.id, claimId }, "k-release")).toMatchObject(CHANGED);
+    });
+    // Re-created under the same ID through the store's own attachment, with the same discovered worktree.
+    world.trees.set("/code/alpha-again", [worktree(regA.main)]);
+    world.store.projectCreationWriter().attach("project-a", {
+      id: regA.id, name: "alpha-again", repositoryPath: "/code/alpha-again", selectedWorktreePath: regA.main, port: ports++,
+      launchPreset: "node", godotWeb: null, executable: "node", args: [],
+    }, "fixture", AT);
+    expect(world.slotRow(regA.id)).toBeUndefined();
+    const again = await acquire(world, world.as(alice), regA, {}, "k-again");
+    expect(again).not.toBe(claimId);
+    // The re-created slot starts above every version the removed one showed, so no retained receipt can match it.
+    expect(world.slotRow(regA.id)).toMatchObject({ claim_id: again, holder_session_id: alice.session.id });
+    expect(world.slotRow(regA.id)!.revision).toBeGreaterThan(shown);
+    await world.writesNothing([regA.id], async () => {
+      expect(await world.run("acquire", world.as(alice), input, "k-acquire")).toMatchObject(CHANGED);
+      expect(await world.run("release", world.as(alice), { registrationId: regA.id, claimId }, "k-release")).toMatchObject(CHANGED);
+      // The removed registration's claim ID names nothing in the re-created slot.
+      expect(await world.run("release", world.as(alice), { registrationId: regA.id, claimId })).toMatchObject(MASKED);
+    });
+    expect(valueOf(await world.run("release", world.as(alice), { registrationId: regA.id, claimId: again }))).toEqual({ registrationId: regA.id, claimId: again, released: true });
+    await world.writesNothing([regA.id], async () => {
+      expect(await world.run("release", world.as(alice), { registrationId: regA.id, claimId }, "k-release")).toMatchObject(CHANGED);
+    });
   });
 });

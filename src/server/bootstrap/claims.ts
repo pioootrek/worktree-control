@@ -1,9 +1,8 @@
 import { admissionOf, databaseAdmissionFailure } from "../database-admission";
-import type { GitWorktreeReader } from "../git-worktrees";
 import {
   createClaimOperations, OperationError,
   type ClaimAcquireAnswer, type ClaimOperations, type ClaimPorts, type ClaimPreparation, type ClaimReleaseAnswer, type ClaimRenewAnswer,
-  type ClaimSlotResolution, type StoredClaimAnswer, type StoredPrincipal,
+  type ClaimSlotResolution, type StoredClaimAnswer, type StoredPrincipal, type WorktreeGit,
 } from "../modules/operations";
 import type { SqliteStateStore } from "../sqlite-store";
 
@@ -19,8 +18,11 @@ import type { SqliteStateStore } from "../sqlite-store";
  *   transactions, which start outside any transaction and own theirs. It is
  *   taken once per call, never cached across calls.
  * - The registration row (`getProject`) for its repository path, read in its
- *   own admitted phase during `prepare`, and Git (`GitWorktreeReader.list`,
- *   the reader the project mutations' preparation uses) outside admission.
+ *   own admitted phase during `prepare`, and Git outside admission: one
+ *   `git worktree list` (`WorktreeGit.listTrees`, the listing the operations'
+ *   worktree discovery uses), under the request's signal, so an abort stops
+ *   it while it is queued or running. The verdict needs only the exact path
+ *   and the prunable flag, so no tree's status is read.
  * - The project directory (`projectDirectoryReader().project`) for the parent
  *   project's status.
  *
@@ -44,8 +46,8 @@ import type { SqliteStateStore } from "../sqlite-store";
  * principal, never a credential, a session or a secret.
  */
 export interface ClaimPortOptions {
-  /** The controller's Git reader; only `list` is used. */
-  readonly git: Pick<GitWorktreeReader, "list">;
+  /** The controller's Git reader; only `listTrees` is used, never a status read. */
+  readonly git: Pick<WorktreeGit, "listTrees">;
 }
 
 type ClaimSlots = ReturnType<SqliteStateStore["claimSlots"]>;
@@ -122,9 +124,9 @@ function renewal(answer: unknown): ClaimRenewAnswer {
 function release(answer: unknown, forced: boolean): ClaimReleaseAnswer {
   switch (outcomeOf(answer)) {
     case "released": {
-      const registrationId = own(answer, "registrationId"), version = own(answer, "version");
-      if (typeof registrationId !== "string" || !Number.isSafeInteger(version)) throw internal("unexpected_claim_answer");
-      return Object.freeze({ kind: "released" as const, registrationId, version: version as number });
+      const registrationId = own(answer, "registrationId"), claimId = own(answer, "claimId"), version = own(answer, "version");
+      if (typeof registrationId !== "string" || typeof claimId !== "string" || !Number.isSafeInteger(version)) throw internal("unexpected_claim_answer");
+      return Object.freeze({ kind: "released" as const, registrationId, claimId, version: version as number });
     }
     // A forced release has no holder to compare: the store never answers another holder for it.
     case "another_holder": if (forced) throw internal("unexpected_claim_answer"); return Object.freeze({ kind: "another_holder" as const });
@@ -141,7 +143,7 @@ function preparation(worktreeAvailable: boolean): ClaimPreparation {
 /** The ports of the four claim operations over `store`. Construction touches no store method. */
 export function claimPorts(store: SqliteStateStore, options: ClaimPortOptions): ClaimPorts {
   const git = options?.git;
-  if (typeof git?.list !== "function") throw new TypeError("Claim ports need a Git reader.");
+  if (typeof git?.listTrees !== "function") throw new TypeError("Claim ports need a Git reader.");
   const slots = (): ClaimSlots => store.claimSlots();
 
   /** The registration's repository path, or null when it no longer exists. Read in its own admitted phase. */
@@ -166,8 +168,10 @@ export function claimPorts(store: SqliteStateStore, options: ClaimPortOptions): 
       }
       // A removed registration resolves as not found in the admitted phase; its verdict is never reached.
       if (repositoryPath === null) return preparation(false);
+      if (signal?.aborted) throw cancelled();
       let trees: unknown;
-      try { trees = await git.list(repositoryPath); } catch {
+      // Without a request signal the listing still needs one; nothing aborts it.
+      try { trees = await git.listTrees(repositoryPath, { signal: signal ?? new AbortController().signal }); } catch {
         if (signal?.aborted) throw cancelled();
         throw new OperationError("unavailable", "worktree_discovery_failed", { retry: "retry" });
       }
