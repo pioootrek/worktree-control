@@ -344,8 +344,11 @@ be met before the operations mount:
 - **Audit retention.** The claim audit events need retention. Today they
   are bounded only per acquisition cycle and removed with their
   registration.
-- **Discovery cancellation.** An aborted acquisition preparation must stop
-  its Git work.
+- **Discovery cancellation.** Done in D3-4a. The acquisition preparation
+  lists the registration's worktrees with one Git listing under the
+  request's signal and reads no tree's status. An abort removes a listing
+  that is still queued for Git capacity before it starts, and stops one
+  that is running.
 - **No claim-only mount.** The operations must not mount before the
   cutover below. Until then legacy effects cannot see a new claim, and the
   two stores together could admit two holders.
