@@ -1,7 +1,7 @@
 import type Database from "better-sqlite3";
 import { schemaTarget } from "./migration-registry";
 import {
-  CLAIM_HOLDER_COLUMNS, CLAIM_HOLDER_OPERATOR_MODES, CLAIM_INSTANCE_COLUMNS, CLAIM_SLOT_LIMITS, CLAIM_SLOT_MAX_ACTIVE_REVISION, CLAIM_SLOT_MAX_INSTANT, CLAIM_SLOT_MAX_TIME,
+  CLAIM_HOLDER_COLUMNS, CLAIM_HOLDER_OPERATOR_MODES, CLAIM_INSTANCE_COLUMNS, CLAIM_SLOT_LIMITS, CLAIM_SLOT_MAX_ACTIVE_REVISION, CLAIM_SLOT_MAX_INSTANT,
   CLAIM_SLOT_ROW_CHECK, CLAIM_SLOT_VERSION,
 } from "./registration-claim-slot-migration";
 
@@ -19,7 +19,12 @@ import {
  * writing. A write never starts inside an open transaction.
  *
  * Times are integer milliseconds since the epoch, chosen by the caller and
- * never read from a clock here. A claim is live at `now` while its slot is
+ * never read from a clock here, in one domain from 0 to
+ * `CLAIM_SLOT_MAX_INSTANT` (9999-12-31T23:59:59.999Z) for every `now` and
+ * every stored time. An acquisition or renewal whose new expiry would pass
+ * that instant is refused as invalid input (`TypeError`, "Invalid claim slot
+ * expiry.") before its transaction, with nothing written; every other write
+ * and read works at any instant of the domain. A claim is live at `now` while its slot is
  * active and `now < expiresAt`; at equality it has expired. A write whose
  * `now` is earlier than the slot's last recorded write is refused with
  * `clock_reversal` and writes nothing.
@@ -181,17 +186,19 @@ const OPERATOR_MODES: ReadonlySet<string> = new Set(CLAIM_HOLDER_OPERATOR_MODES)
 
 const invalid = (what: string): never => { throw new TypeError(`Invalid claim slot ${what}.`); };
 const malformed = (): never => { throw new Error("Malformed stored claim slot."); };
+/** An instant of the one time domain: an integer from 0 to the last 24-character ISO instant. */
 const time = (value: unknown, what = "time"): number =>
-  Number.isSafeInteger(value) && (value as number) >= 0 && (value as number) <= CLAIM_SLOT_MAX_TIME ? value as number : invalid(what);
-/** A stored expiry: a write time plus at most the longest TTL, so up to the last 24-character ISO instant. */
-const expiry = (value: unknown): number =>
-  Number.isSafeInteger(value) && (value as number) >= 0 && (value as number) <= CLAIM_SLOT_MAX_INSTANT ? value as number : invalid("expiry");
+  Number.isSafeInteger(value) && (value as number) >= 0 && (value as number) <= CLAIM_SLOT_MAX_INSTANT ? value as number : invalid(what);
+/** A new expiry, `now + ttl`, refused when it would pass the domain's end. */
+const newExpiry = (now: number, lifetime: number): number => now + lifetime <= CLAIM_SLOT_MAX_INSTANT ? now + lifetime : invalid("expiry");
 const generation = (value: unknown, minimum: number, what: string): number =>
   Number.isSafeInteger(value) && (value as number) >= minimum ? value as number : invalid(what);
 /** Text of 1 to `limit` UTF-16 code units, without NUL or a lone surrogate. */
 const boundedText = (value: unknown, limit: number, what: string): string =>
   typeof value === "string" && value.length >= 1 && value.length <= limit && !value.includes("\0") && !LONE_SURROGATE.test(value) ? value : invalid(what);
-const registrationId = (value: unknown): string => typeof value === "string" && value.length > 0 && !value.includes("\0") ? value : invalid("registration");
+/** The operation contract's registration ID grammar (`ID_PATTERN` of `src/shared/contracts/operations.ts`), as the step-60 CHECK holds it. */
+const REGISTRATION_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$/;
+const registrationId = (value: unknown): string => typeof value === "string" && REGISTRATION_ID.test(value) ? value : invalid("registration");
 const claimId = (value: unknown): string => typeof value === "string" && CLAIM_ID.test(value) ? value : invalid("claim");
 /** The contract's worktree path (`isClaimWorktreePath`): absolute, 1 to 2048 UTF-16 code units, well-formed, without a control character. */
 const worktree = (value: unknown): string => {
@@ -276,7 +283,7 @@ function slotOf(raw: Record<string, unknown>): SlotRow {
     });
     return { registrationId: registration, revision, changedAt, claim: {
       claimId: claimId(raw.claim_id), worktreePath: worktree(raw.worktree_path), reason: raw.reason === null ? null : reason(raw.reason),
-      acquiredAt: time(raw.acquired_at), renewedAt: time(raw.renewed_at), expiresAt: expiry(raw.expires_at), holder,
+      acquiredAt: time(raw.acquired_at), renewedAt: time(raw.renewed_at), expiresAt: time(raw.expires_at, "expiry"), holder,
     } };
   } catch {
     return malformed();
@@ -344,13 +351,14 @@ export class ClaimSlotQueries implements ClaimSlotPort {
    * reversal, answers a live claim of the same holder or of another (or an
    * unreleased legacy reservation) without a write, then collects an elapsed
    * claim (audited as an expiry) and stores the new live claim at the empty
-   * version plus one, expiring at `now + ttlMs`, with its audit row.
+   * version plus one, expiring at `now + ttlMs`, with its audit row. A
+   * `now + ttlMs` past the time domain's end is refused before the transaction.
    */
   acquire(input: ClaimAcquireInput): ClaimAcquisition {
     this.#outside();
     const registration = registrationId(input.registrationId), claim = claimId(input.claimId);
     const worktreePath = worktree(input.worktreePath), stated = reason(input.reason);
-    const { holder, columns } = holderOf(input.holder), lifetime = ttl(input.ttlMs), now = time(input.now);
+    const { holder, columns } = holderOf(input.holder), lifetime = ttl(input.ttlMs), now = time(input.now), expiresAt = newExpiry(now, lifetime);
     return this.database.transaction((): ClaimAcquisition => {
       if (!this.database.prepare("SELECT 1 FROM projects WHERE id=?").get(registration)) return { outcome: "registration_missing" };
       const row = this.#slot(registration);
@@ -370,7 +378,7 @@ export class ClaimSlotQueries implements ClaimSlotPort {
       if (revision > CLAIM_SLOT_MAX_ACTIVE_REVISION) throw new Error("Claim slot revision exhausted.");
       const values = {
         registration_id: registration, revision, changed_at: now, claim_id: claim, worktree_path: worktreePath, reason: stated,
-        acquired_at: now, renewed_at: now, expires_at: now + lifetime, ...columns,
+        acquired_at: now, renewed_at: now, expires_at: expiresAt, ...columns,
       };
       if (!row) this.database.prepare(INSERT).run(values);
       else this.#change(`UPDATE registration_claim_slots SET revision=@revision,changed_at=@changed_at,${ACTIVATE}
@@ -390,18 +398,20 @@ export class ClaimSlotQueries implements ClaimSlotPort {
    * renewal time `now`; the version stays. An elapsed claim of that ID is
    * collected first and answers `not_live`; so do any other claim ID, another
    * registration's claim and an inactive slot. A live claim of another holder
-   * answers `another_holder` without a write.
+   * answers `another_holder` without a write. A `now + ttlMs` past the time
+   * domain's end is refused before the transaction, even when the kept
+   * expiry would fit.
    */
   renew(input: ClaimRenewInput): ClaimRenewal {
     this.#outside();
     const registration = registrationId(input.registrationId), claim = claimId(input.claimId);
-    const { holder } = holderOf(input.holder), lifetime = ttl(input.ttlMs), now = time(input.now);
+    const { holder } = holderOf(input.holder), lifetime = ttl(input.ttlMs), now = time(input.now), extended = newExpiry(now, lifetime);
     return this.database.transaction((): ClaimRenewal => {
       const current = this.#current(registration, claim, now);
       if (current.outcome !== "live") return current;
       const row = current.row;
       if (!sameHolder(row.claim!.holder, holder)) return { outcome: "another_holder" };
-      const expiresAt = Math.max(row.claim!.expiresAt, now + lifetime);
+      const expiresAt = Math.max(row.claim!.expiresAt, extended);
       this.#change(`UPDATE registration_claim_slots SET renewed_at=@now,changed_at=@now,expires_at=@expiresAt
         WHERE registration_id=@registration AND revision=@revision AND claim_id=@claim`, { now, expiresAt, registration, revision: row.revision, claim });
       const stored = this.#slot(registration);

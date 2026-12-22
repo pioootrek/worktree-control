@@ -1104,8 +1104,9 @@ export class SqliteStateStore implements StateStore, AuthenticationStore, Identi
    * pure reads, and the acquire, renew, release and forced release
    * transactions, which re-read the slot, collect an elapsed claim, compare
    * the claim ID, liveness and (but for a forced release) the full holder,
-   * and answer a refusal instead of writing; each audits on the
-   * registration. Reads within an admitted core phase; every write starts
+   * and answer a refusal instead of writing. Acquisitions, releases, forced
+   * releases and the collection of an elapsed claim audit on the
+   * registration; renewals do not. Reads within an admitted core phase; every write starts
    * outside a transaction and owns its own. Authorization and every refusal
    * before a commit point belong to the operation. No production code
    * composes it yet.

@@ -8,7 +8,7 @@ import {
 import { SUPPORTED_SCHEMA_VERSION } from "./migration-registry";
 import { initializeSchema } from "./migrations";
 import { ProjectCreationQueries, type NewRegistration } from "./project-creation-queries";
-import { CLAIM_SLOT_MAX_TIME } from "./registration-claim-slot-migration";
+import { CLAIM_SLOT_MAX_INSTANT, releaseClaimSlots } from "./registration-claim-slot-migration";
 import { inspectSchema } from "./schema-inspection";
 import { SqliteStateStore } from "./sqlite-state-store";
 
@@ -88,7 +88,7 @@ describe("claim slot queries", () => {
     expect(queries.readClaim("not-a-claim", T)).toBeNull();
     expect(queries.readClaim(claimId().toUpperCase(), T)).toBeNull();
     expect(queries.readClaim("d0000000-0000-1000-8000-000000000001", T)).toBeNull();
-    expect(refusal(() => queries.readSlot("reg-a", CLAIM_SLOT_MAX_TIME + 1))).toBe("TypeError: Invalid claim slot time.");
+    expect(refusal(() => queries.readSlot("reg-a", CLAIM_SLOT_MAX_INSTANT + 1))).toBe("TypeError: Invalid claim slot time.");
     expect(refusal(() => queries.readSlot("reg-a", -1))).toBe("TypeError: Invalid claim slot time.");
     expect(refusal(() => queries.readSlot("reg-a", T + 0.5))).toBe("TypeError: Invalid claim slot time.");
     expect(refusal(() => queries.readClaim(7 as unknown as string, T))).toBe("TypeError: Invalid claim slot claim.");
@@ -349,7 +349,11 @@ describe("claim slot queries", () => {
       ["an unknown credential path", { holder: { ...A, binding: { kind: "credential", path: "worker_token" as "agent_token", credentialId: AGENT_TOKEN, generation: 1 } } }, "holder path"],
       ["an operator in an unknown mode", { holder: { ...B, binding: { ...(B.binding as Extract<ClaimHolder["binding"], { kind: "local_operator" }>), mode: "legacy" as "open" } } }, "holder mode"],
       ["a negative time", { now: -1 }, "time"],
-      ["a time after the last write time", { now: CLAIM_SLOT_MAX_TIME + 1 }, "time"],
+      ["a time after the domain's end", { now: CLAIM_SLOT_MAX_INSTANT + 1 }, "time"],
+      ["an expiry past the domain's end", { now: CLAIM_SLOT_MAX_INSTANT - TTL + 1 }, "expiry"],
+      ["a registration ID with a space", { registrationId: "reg a1" }, "registration"],
+      ["a registration ID with a leading separator", { registrationId: "-reg-a1" }, "registration"],
+      ["a registration ID of 161 characters", { registrationId: `r${"a".repeat(160)}` }, "registration"],
     ];
     for (const [name, overrides, what] of invalid) {
       expect(refusal(() => queries.acquire(acquisition(T, A, overrides))), name).toBe(`TypeError: Invalid claim slot ${what}.`);
@@ -365,6 +369,79 @@ describe("claim slot queries", () => {
     expect(queries.acquire(acquisition(T, A, { registrationId: "reg-b", worktreePath: "/synthetic/reg-b-worktree", ttlMs: CLAIM_TTL_MAX_MS })))
       .toMatchObject({ outcome: "acquired", claim: { expiresAt: T + CLAIM_TTL_MAX_MS } });
     expect(refusal(() => queries.release({ registrationId: "reg-a", claimId: shortest.claimId, holder: A, now: T + 3, by: "x".repeat(201) }))).toBe("TypeError: Invalid claim slot actor.");
+  });
+
+  it("works at every instant of the one time domain up to its last, and refuses only a new expiry past it, writing nothing", () => {
+    // LATE + 1 is the first instant past the earlier sample ceiling; a claim acquired at LATE for the longest TTL expires at END.
+    const END = CLAIM_SLOT_MAX_INSTANT, LATE = END - CLAIM_TTL_MAX_MS;
+    const { database, queries } = world();
+    const onB = acquisition(LATE, A, { registrationId: "reg-b", worktreePath: "/synthetic/reg-b-worktree", ttlMs: CLAIM_TTL_MAX_MS });
+    expect(queries.acquire(onB)).toMatchObject({ outcome: "acquired", claim: { expiresAt: END } });
+    // The maintenance release at LATE + 1 clears the live claim.
+    expect(releaseClaimSlots(database, LATE + 1)).toBe(1);
+    expect(slot(database, "reg-b")).toMatchObject({ revision: 2, changed_at: LATE + 1, claim_id: null });
+    // An acquisition whose expiry would pass END is refused before its transaction; landing on END is accepted.
+    let before = snapshot(database);
+    expect(refusal(() => queries.acquire(acquisition(LATE + 1, A, { ttlMs: CLAIM_TTL_MAX_MS })))).toBe("TypeError: Invalid claim slot expiry.");
+    expect(snapshot(database)).toEqual(before);
+    const first = acquisition(LATE, A, { ttlMs: CLAIM_TTL_MAX_MS });
+    expect(queries.acquire(first)).toMatchObject({ outcome: "acquired", claim: { claimId: first.claimId, expiresAt: END } });
+    // Reads: live at LATE + 1 and END - 1, elapsed at END, out of the domain after it.
+    expect(queries.readSlot("reg-a", LATE + 1)).toMatchObject({ version: 1, claim: { claimId: first.claimId } });
+    expect(queries.readClaim(first.claimId, END - 1)).toMatchObject({ claimId: first.claimId, expiresAt: END });
+    expect(queries.readSlot("reg-a", END)).toEqual({ registrationId: "reg-a", version: 2, claim: null, legacyOccupied: false });
+    expect(queries.readClaim(first.claimId, END)).toBeNull();
+    expect(refusal(() => queries.readSlot("reg-a", END + 1))).toBe("TypeError: Invalid claim slot time.");
+    // A renewal whose now + ttl passes END is refused even though the kept expiry fits; one landing on END is accepted.
+    before = snapshot(database);
+    expect(refusal(() => queries.renew({ registrationId: "reg-a", claimId: first.claimId, holder: A, ttlMs: CLAIM_TTL_MIN_MS, now: END - CLAIM_TTL_MIN_MS + 1 })))
+      .toBe("TypeError: Invalid claim slot expiry.");
+    expect(snapshot(database)).toEqual(before);
+    expect(queries.renew({ registrationId: "reg-a", claimId: first.claimId, holder: A, ttlMs: CLAIM_TTL_MIN_MS, now: END - CLAIM_TTL_MIN_MS }))
+      .toMatchObject({ outcome: "renewed", claim: { expiresAt: END } });
+    // The maintenance release accepts END itself and nothing after it.
+    expect(refusal(() => releaseClaimSlots(database, END + 1))).toBe("TypeError: Invalid claim slot release time.");
+    expect(releaseClaimSlots(database, END)).toBe(1);
+    expect(slot(database)).toMatchObject({ revision: 2, changed_at: END, claim_id: null });
+  });
+
+  it("releases, force-releases and collects a claim at LATE + 1 and at END, the domain's last instant", () => {
+    const END = CLAIM_SLOT_MAX_INSTANT, LATE = END - CLAIM_TTL_MAX_MS;
+    const { database, queries } = world();
+    const onA = (now: number, ttlMs: number) => acquisition(now, A, { ttlMs });
+    const onB = (now: number, ttlMs: number) => acquisition(now, A, { registrationId: "reg-b", worktreePath: "/synthetic/reg-b-worktree", ttlMs });
+    let a = onA(LATE, CLAIM_TTL_MAX_MS), b = onB(LATE, CLAIM_TTL_MAX_MS);
+    queries.acquire(a); queries.acquire(b);
+    expect(queries.release({ registrationId: "reg-a", claimId: a.claimId, holder: A, now: LATE + 1, by: "fixture" })).toMatchObject({ outcome: "released", version: 2 });
+    expect(queries.forceRelease({ registrationId: "reg-b", claimId: b.claimId, now: LATE + 1, by: "human:admin-1" })).toMatchObject({ outcome: "released", version: 2 });
+    // Acquired again at LATE + 1, expiring exactly at END; at END both claims have elapsed, and each release collects its claim.
+    a = onA(LATE + 1, CLAIM_TTL_MAX_MS - 1); b = onB(LATE + 1, CLAIM_TTL_MAX_MS - 1);
+    expect(queries.acquire(a)).toMatchObject({ outcome: "acquired", claim: { expiresAt: END, version: 3 } });
+    expect(queries.acquire(b)).toMatchObject({ outcome: "acquired", claim: { expiresAt: END, version: 3 } });
+    expect(queries.release({ registrationId: "reg-a", claimId: a.claimId, holder: A, now: END, by: "fixture" })).toEqual({ outcome: "not_live" });
+    expect(queries.forceRelease({ registrationId: "reg-b", claimId: b.claimId, now: END, by: "human:admin-1" })).toEqual({ outcome: "not_live" });
+    for (const id of ["reg-a", "reg-b"]) {
+      expect(slot(database, id), id).toMatchObject({ revision: 4, changed_at: END, claim_id: null });
+      expect(audits(database, id).at(-1), id).toMatchObject({ event_type: "claim.expired", actor: CLAIM_EXPIRY_ACTOR, details_json: { version: 4 }, created_at: "9999-12-31T23:59:59.999Z" });
+    }
+  });
+
+  it("gives a slot only to a registration ID in the operation contract's grammar, though a parent may have a wider one", () => {
+    const { database, queries } = world();
+    for (const [index, id] of ["reg a1", "-reg-a1", `r${"a".repeat(160)}`].entries()) {
+      sibling(database, id, 4200 + index, "alpha");
+      const before = snapshot(database);
+      expect(refusal(() => queries.acquire(acquisition(T, A, { registrationId: id }))), id).toBe("TypeError: Invalid claim slot registration.");
+      expect(refusal(() => queries.readSlot(id, T)), id).toBe("TypeError: Invalid claim slot registration.");
+      expect(snapshot(database), id).toEqual(before);
+    }
+    // The longest valid ID round-trips through a write and both reads.
+    const longest = `r${"a".repeat(159)}`;
+    sibling(database, longest, 4210, "alpha");
+    const claim = acquisition(T, A, { registrationId: longest });
+    expect(queries.acquire(claim)).toMatchObject({ outcome: "acquired", claim: { registrationId: longest, version: 1 } });
+    expect(queries.readSlot(longest, T)).toMatchObject({ registrationId: longest, version: 1, claim: { claimId: claim.claimId, registrationId: longest } });
+    expect(queries.readClaim(claim.claimId, T)).toMatchObject({ registrationId: longest });
   });
 
   it("refuses to start a write inside an open transaction", () => {

@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { unmanagedFixtureDatabase } from "../../unmanaged-sqlite-fixture";
 import {
   applyClaimSlotMigration, CLAIM_ACTIVE_IMMUTABLE_COLUMNS, CLAIM_HOLDER_COLUMNS, CLAIM_HOLDER_OPERATOR_MODES, CLAIM_HOLDER_PATHS, CLAIM_INSTANCE_COLUMNS,
-  CLAIM_SLOT_COLUMNS, CLAIM_SLOT_GUARD_MESSAGES, CLAIM_SLOT_LIMITS, CLAIM_SLOT_MAX_ACTIVE_REVISION, CLAIM_SLOT_MAX_INSTANT, CLAIM_SLOT_MAX_REVISION, CLAIM_SLOT_MAX_TIME,
+  CLAIM_SLOT_COLUMNS, CLAIM_SLOT_GUARD_MESSAGES, CLAIM_SLOT_LIMITS, CLAIM_SLOT_MAX_ACTIVE_REVISION, CLAIM_SLOT_MAX_INSTANT, CLAIM_SLOT_MAX_REVISION,
   CLAIM_SLOT_OBJECTS, CLAIM_SLOT_SECURITY_TABLES, CLAIM_SLOT_VERSION, claimSlotChecksum, claimSlotFenceTriggers, claimSlotMigration, claimSlotTriggers,
   claimSlotViolation, releaseClaimSlots,
 } from "./registration-claim-slot-migration";
@@ -79,8 +79,10 @@ const applyStep = (database: Database.Database) => {
 const T0 = 1_766_000_000_000;
 const AT = "2026-12-22T00:00:00.000Z";
 /** A registration with `id`, through every trigger of `projects`. */
-const registration = (database: Database.Database, id: string, port = 4100) => database.prepare(`INSERT INTO projects(id,name,repository_path,port,launch_preset,executable,args_json,
-  healthcheck_path,startup_timeout_ms,created_at,updated_at) VALUES(?,?,?,?,'node','node','[]','/',45000,?,?)`).run(id, `Registration ${id}`, `/synthetic/${id}`, port, AT, AT);
+const REGISTRATION = `INSERT INTO projects(id,name,repository_path,port,launch_preset,executable,args_json,
+  healthcheck_path,startup_timeout_ms,created_at,updated_at) VALUES(?,?,?,?,'node','node','[]','/',45000,?,?)`;
+const registration = (database: Database.Database, id: string, port = 4100, verb = "INSERT") =>
+  database.prepare(REGISTRATION.replace("INSERT", verb)).run(id, `Registration ${id}`, `/synthetic/${id}`, port, AT, AT);
 
 let sequence = 0;
 /** A fresh canonical claim or session ID: a lower-case v4 UUID whose fixed prefix is a letter. */
@@ -105,7 +107,8 @@ const active = (registrationId: string, path: CoordinationSessionPath = "agent_t
 const INSERT = `INSERT INTO registration_claim_slots(${CLAIM_SLOT_COLUMNS.join(",")}) VALUES(${CLAIM_SLOT_COLUMNS.map(column => `@${column}`).join(",")})`;
 const insert = (database: Database.Database, row: Row, verb = "INSERT") => refusal(() => database.prepare(INSERT.replace("INSERT", verb)).run(row));
 /** The statement that makes a slot inactive at `revision`, as a release writes it. */
-const CLEAR = `UPDATE registration_claim_slots SET revision=?,changed_at=?,${[...CLAIM_INSTANCE_COLUMNS, ...CLAIM_HOLDER_COLUMNS].map(column => `${column}=NULL`).join(",")} WHERE registration_id=?`;
+const NULLS = [...CLAIM_INSTANCE_COLUMNS, ...CLAIM_HOLDER_COLUMNS].map(column => `${column}=NULL`).join(",");
+const CLEAR = `UPDATE registration_claim_slots SET revision=?,changed_at=?,${NULLS} WHERE registration_id=?`;
 /** The statement that activates an inactive slot with every column of a row. */
 const ACTIVATE = `UPDATE registration_claim_slots SET ${CLAIM_SLOT_COLUMNS.filter(column => column !== "registration_id").map(column => `${column}=@${column}`).join(",")} WHERE registration_id=@registration_id`;
 const stored = (database: Database.Database, id: string) => database.prepare("SELECT * FROM registration_claim_slots WHERE registration_id=?").get(id) as Row | undefined;
@@ -125,11 +128,10 @@ describe("schema step 60: registration claim slots", () => {
     expect(L).toEqual({ minimumTtl: 30_000, maximumTtl: 1_800_000, worktreePath: 2048, reason: 240 });
     expect(Object.isFrozen(L)).toBe(true);
     expect(Object.isFrozen(M)).toBe(true);
-    // The time domain: the last instant toISOString writes in 24 characters, the receipts' form; a write leaves room for the longest TTL.
+    // The one time domain: up to the last instant toISOString writes in 24 characters, the receipts' form.
     expect(CLAIM_SLOT_MAX_INSTANT).toBe(Date.parse("9999-12-31T23:59:59.999Z"));
     expect(new Date(CLAIM_SLOT_MAX_INSTANT).toISOString()).toBe("9999-12-31T23:59:59.999Z");
     expect(new Date(CLAIM_SLOT_MAX_INSTANT + 1).toISOString()).toHaveLength(27);
-    expect(CLAIM_SLOT_MAX_TIME + L.maximumTtl).toBe(CLAIM_SLOT_MAX_INSTANT);
     expect([CLAIM_SLOT_MAX_REVISION, CLAIM_SLOT_MAX_ACTIVE_REVISION]).toEqual([Number.MAX_SAFE_INTEGER - 1, Number.MAX_SAFE_INTEGER - 2]);
     // The holder mirrors step 59's binding paths, the operator's modes and nothing else.
     expect(CLAIM_HOLDER_PATHS).toEqual(COORDINATION_SESSION_BINDINGS.map(binding => binding.path));
@@ -282,12 +284,17 @@ describe("schema step 60: registration claim slots", () => {
     const edges: Row[] = [
       { claim_id: "c0000000-0000-4000-9000-000000000001" }, { claim_id: "c0000000-0000-4fff-bfff-000000000001" },
       { reason: "a\u00a0reason\u3000here" }, { worktree_path: "/synthetic/\u00fcn\u00efcode\u00a0path" },
-      { changed_at: CLAIM_SLOT_MAX_TIME, acquired_at: CLAIM_SLOT_MAX_TIME, renewed_at: CLAIM_SLOT_MAX_TIME, expires_at: CLAIM_SLOT_MAX_INSTANT },
+      { changed_at: CLAIM_SLOT_MAX_INSTANT - L.maximumTtl, acquired_at: CLAIM_SLOT_MAX_INSTANT - L.maximumTtl, renewed_at: CLAIM_SLOT_MAX_INSTANT - L.maximumTtl, expires_at: CLAIM_SLOT_MAX_INSTANT },
+      { changed_at: CLAIM_SLOT_MAX_INSTANT - L.minimumTtl, acquired_at: CLAIM_SLOT_MAX_INSTANT - L.minimumTtl, renewed_at: CLAIM_SLOT_MAX_INSTANT - L.minimumTtl, expires_at: CLAIM_SLOT_MAX_INSTANT },
     ];
     for (const [index, overrides] of edges.entries()) {
       registration(database, `edge-${index}`, 4500 + index);
       expect(insert(database, active(`edge-${index}`, "agent_token", overrides)), JSON.stringify(overrides)).toBe("accepted");
     }
+    expect(claimSlotViolation(database)).toBeNull();
+    // An inactive slot may record its last write at any instant of the domain, the last one included, and at none after it.
+    expect(run(database, CLEAR, 2, CLAIM_SLOT_MAX_INSTANT + 1, "edge-5")).toMatch(CHECK);
+    expect(run(database, CLEAR, 2, CLAIM_SLOT_MAX_INSTANT, "edge-5")).toBe("accepted");
     expect(claimSlotViolation(database)).toBeNull();
 
     const refused: Array<[string, Row]> = [
@@ -305,13 +312,15 @@ describe("schema step 60: registration claim slots", () => {
       ["an expiry past the longest TTL", { expires_at: T0 + L.maximumTtl + 1 }],
       ["an expiry before the shortest TTL", { expires_at: T0 + L.minimumTtl - 1, renewed_at: T0, acquired_at: T0 }],
       ["a renewal other than the last write", { renewed_at: T0 + 1, expires_at: T0 + 100_000 }],
-      ["an acquisition after the renewal", { acquired_at: T0 + 1, changed_at: T0 + 1 }],
       ["an active revision that cannot be released", { revision: CLAIM_SLOT_MAX_ACTIVE_REVISION + 1 }],
       ["an upper-case claim ID", { claim_id: "C0000000-0000-4000-8000-000000000001" }],
       ["a claim ID of version 1", { claim_id: "c0000000-0000-1000-8000-000000000001" }],
       ["a claim ID of variant c", { claim_id: "c0000000-0000-4000-c000-000000000001" }],
       ["a NUL in the registration ID", { registration_id: "reg\0x" }],
-      ["a write after the last write time", { changed_at: CLAIM_SLOT_MAX_TIME + 1, acquired_at: CLAIM_SLOT_MAX_TIME + 1, renewed_at: CLAIM_SLOT_MAX_TIME + 1, expires_at: CLAIM_SLOT_MAX_TIME + 1 + L.minimumTtl }],
+      // Only the expiry's bound: the renewal keeps the shortest TTL and the expiry stays within the longest.
+      ["an expiry past the domain's end", { changed_at: CLAIM_SLOT_MAX_INSTANT - L.minimumTtl, acquired_at: CLAIM_SLOT_MAX_INSTANT - L.minimumTtl,
+        renewed_at: CLAIM_SLOT_MAX_INSTANT - L.minimumTtl, expires_at: CLAIM_SLOT_MAX_INSTANT + 1 }],
+
       ["an upper-case holder session", { holder_session_id: "C0000000-0000-4000-8000-000000000001" }],
       ["holder generation 0", { holder_session_generation: 0 }],
       ["a negative credential generation", { holder_credential_generation: -1 }],
@@ -359,8 +368,12 @@ describe("schema step 60: registration claim slots", () => {
       registration(database, `grammar-${index}`, 5200 + index);
       expect(insert(database, active(`grammar-${index}`, path, { holder_credential_id: credential })), path).toMatch(CHECK);
     }
-    // An inactive slot keeps no instance or holder column.
-    expect(run(database, "UPDATE registration_claim_slots SET reason='kept' WHERE registration_id='reg-agent_token'")).toMatch(/empty claim slot|CHECK/);
+    // An inactive slot keeps no instance or holder column: a release that keeps the reason passes the guard (revision + 1) and fails the CHECK.
+    const keepsReason = `UPDATE registration_claim_slots SET revision=2,changed_at=?,${NULLS.split(",").filter(term => term !== "reason=NULL").join(",")} WHERE registration_id='reg-reason'`;
+    expect(run(database, keepsReason, T0 + 5)).toMatch(CHECK);
+    expect(stored(database, "reg-reason")).toMatchObject({ revision: 1, reason: "r".repeat(240) });
+    // An inactive slot changes only by an acquisition, before any CHECK.
+    expect(run(database, "UPDATE registration_claim_slots SET reason='kept' WHERE registration_id='reg-agent_token'")).toBe(M.empty);
     expect(claimSlotViolation(database)).toBeNull();
   });
 
@@ -398,6 +411,9 @@ describe("schema step 60: registration claim slots", () => {
     expect(run(database, CLEAR, 1, T0 + 20, "reg-a")).toBe(M.revision);
     expect(run(database, CLEAR, 3, T0 + 20, "reg-a")).toBe(M.revision);
     expect(run(database, CLEAR, 2, T0 + 20, "reg-a")).toBe("accepted");
+    // An inactive slot is not deleted directly either.
+    expect(run(database, "DELETE FROM registration_claim_slots WHERE registration_id='reg-a'")).toBe(M.delete);
+    expect(stored(database, "reg-a")).toMatchObject({ revision: 2, claim_id: null });
     // An empty slot changes only by an acquisition at revision + 1.
     expect(run(database, "UPDATE registration_claim_slots SET changed_at=? WHERE registration_id='reg-a'", T0 + 30)).toBe(M.empty);
     expect(run(database, "UPDATE registration_claim_slots SET revision=1 WHERE registration_id='reg-a'")).toBe(M.empty);
@@ -490,6 +506,75 @@ describe("schema step 60: registration claim slots", () => {
     expect(() => validateDatabase(database, 60)).not.toThrow();
   });
 
+  it("gives a slot only to a registration ID in the operation contract's grammar, though projects keeps wider IDs", () => {
+    const database = at();
+    // Each has a real parent: projects itself does not check the grammar.
+    const outside = ["reg a1", "-reg-a1", `r${"a".repeat(160)}`];
+    for (const [index, id] of outside.entries()) {
+      registration(database, id, 4600 + index);
+      expect(insert(database, active(id)), id).toMatch(CHECK);
+      expect(stored(database, id), id).toBeUndefined();
+    }
+    // The longest valid ID round-trips.
+    const longest = `r${"a".repeat(159)}`;
+    registration(database, longest, 4610);
+    expect(insert(database, active(longest))).toBe("accepted");
+    expect(stored(database, longest)).toMatchObject({ registration_id: longest, revision: 1 });
+    expect(claimSlotViolation(database)).toBeNull();
+    // Written with the checks ignored, each is found by validation.
+    for (const id of outside) {
+      const corrupt = at();
+      registration(corrupt, id);
+      corrupt.exec("PRAGMA ignore_check_constraints=ON");
+      expect(insert(corrupt, active(id)), id).toBe("accepted");
+      corrupt.exec("PRAGMA ignore_check_constraints=OFF");
+      expect(claimSlotViolation(corrupt), id).toBe("claim slot shape");
+      expect(refusal(() => validateDatabase(corrupt, 60)), id).not.toBe("accepted");
+    }
+  });
+
+  // Predictions from reading SQLite's rules, confirmed only by a run: a REPLACE that deletes a parent fires its delete triggers only
+  // with recursive_triggers on; its foreign key cascade runs either way and fires the slot's guards.
+  it("refuses a REPLACE of a parent with a slot without recursive triggers, retires its slots with them, and rolls a removal back whole", () => {
+    /** reg-a (active at 3), reg-b (active at 5), reg-c (no slot). */
+    const world = () => {
+      const database = at();
+      registration(database, "reg-a"); registration(database, "reg-b", 4101); registration(database, "reg-c", 4102);
+      expect(insert(database, active("reg-a", "agent_token", { revision: 3 }))).toBe("accepted");
+      expect(insert(database, active("reg-b", "agent_token", { revision: 5 }))).toBe("accepted");
+      return database;
+    };
+    const epoch = (database: Database.Database) => database.prepare("SELECT epoch FROM security_checkpoint").pluck().get();
+    // recursive_triggers off (the default): no delete trigger marks the parent, so the cascade into its slot is refused and nothing changes.
+    const off = world();
+    const initial = exact(off);
+    for (const verb of ["INSERT OR REPLACE", "REPLACE"]) {
+      expect(refusal(() => registration(off, "reg-a", 4100, verb)), verb).toBe(M.delete);
+      // One new row conflicting with two parents (reg-a's ID, reg-b's port).
+      expect(refusal(() => registration(off, "reg-a", 4101, verb)), verb).toBe(M.delete);
+      expect(exact(off), verb).toEqual(initial);
+    }
+    // recursive_triggers on: each replaced parent is marked, its slot deleted and retired, the mark cleared; the floor takes the maximum.
+    const on = world();
+    on.pragma("recursive_triggers=ON");
+    const before = epoch(on);
+    expect(refusal(() => registration(on, "reg-a", 4101, "INSERT OR REPLACE"))).toBe("accepted");
+    expect(on.prepare("SELECT id,port FROM projects WHERE id IN ('reg-a','reg-b','reg-c') ORDER BY id").all()).toEqual([{ id: "reg-a", port: 4101 }, { id: "reg-c", port: 4102 }]);
+    expect([count(on), floor(on), mark(on)]).toEqual([0, 6, null]);
+    expect(epoch(on)).not.toBe(before);
+    on.pragma("recursive_triggers=OFF");
+    expect(() => validateDatabase(on, 60)).not.toThrow();
+    // A successful removal of several parents, rolled back with its transaction, leaves the whole database as it was.
+    const rolled = world();
+    const whole = exact(rolled);
+    expect(refusal(() => rolled.transaction(() => {
+      expect(rolled.prepare("DELETE FROM projects WHERE id IN ('reg-a','reg-b','reg-c')").run().changes).toBe(3);
+      expect([count(rolled), floor(rolled), mark(rolled)]).toEqual([0, 6, null]);
+      throw new Error("fixture rollback");
+    })())).toBe("fixture rollback");
+    expect(exact(rolled)).toEqual(whole);
+  });
+
   it("goes with its registration and raises the floor, so a registration ID used again never repeats a version", () => {
     const database = at();
     registration(database, "reg-a"); registration(database, "reg-b", 4101); registration(database, "reg-c", 4102);
@@ -580,13 +665,13 @@ describe("schema step 60: registration claim slots", () => {
   });
 
   it("is fenced: every insert, update and deletion of a slot or the floor calls the transaction's epoch, and fails without it", () => {
-    let calls = 0, allow = true;
+    let calls = 0, allow = true, failAt = 0;
     const observed: unknown[] = [];
     const database = new Database(":memory:");
     database.function("worktree_security_pending", () => 0);
     database.function("worktree_security_epoch", (epoch: unknown) => {
       calls++; observed.push(epoch);
-      if (!allow) throw new Error("no fence owner");
+      if (!allow || calls === failAt) throw new Error("no fence owner");
       return randomBytes(32).toString("hex");
     });
     at(60, database);
@@ -614,6 +699,19 @@ describe("schema step 60: registration claim slots", () => {
     expect(run(database, "UPDATE registration_claim_floor SET revision=9")).toMatch(/no fence owner/);
     expect(epoch()).toBe(before);
     expect(database.prepare("SELECT registration_id,revision FROM registration_claim_slots").all()).toEqual([{ registration_id: "reg-b", revision: 4 }]);
+    // A fence failure at any one of a parent removal's calls (the parent's, the mark, the slot's deletion, the floor's advance,
+    // the clearing) rolls the whole removal back: parent, slot, floor, mark and epoch are exactly as before.
+    allow = true;
+    const whole = exact(database);
+    for (let call = 1; call <= baseline + 4; call++) {
+      failAt = call; calls = 0;
+      expect(run(database, "DELETE FROM projects WHERE id='reg-b'"), String(call)).toMatch(/no fence owner/);
+      expect(exact(database), String(call)).toEqual(whole);
+    }
+    failAt = 0; calls = 0;
+    expect(database.prepare("DELETE FROM projects WHERE id='reg-b'").run().changes).toBe(1);
+    expect(calls).toBe(baseline + 4);
+    expect([count(database), floor(database), mark(database)]).toEqual([0, 5, null]);
   });
 
   it("rolls back a step interrupted by its schema transaction, and a slot write with its transaction", () => {
@@ -628,7 +726,11 @@ describe("schema step 60: registration claim slots", () => {
     expect(inspectSchema(database)).toEqual({ version: 60, fresh: false });
     registration(database, "reg-a");
     const epoch = database.prepare("SELECT epoch FROM security_checkpoint").pluck().get();
-    expect(refusal(() => database.transaction(() => { insert(database, active("reg-a")); throw new Error("fixture write fault"); })())).toBe("fixture write fault");
+    expect(refusal(() => database.transaction(() => {
+      expect(insert(database, active("reg-a"))).toBe("accepted");
+      expect(count(database)).toBe(1);
+      throw new Error("fixture write fault");
+    })())).toBe("fixture write fault");
     expect(count(database)).toBe(0);
     expect(database.prepare("SELECT epoch FROM security_checkpoint").pluck().get()).toBe(epoch);
   });
@@ -709,6 +811,10 @@ describe("schema step 60: registration claim slots", () => {
       ["an inactive slot with a holder", "UPDATE registration_claim_slots SET claim_id=NULL,worktree_path=NULL,acquired_at=NULL,renewed_at=NULL,expires_at=NULL"],
       ["an expiry past the longest TTL", `UPDATE registration_claim_slots SET expires_at=renewed_at+${L.maximumTtl + 1}`],
       ["an expiry at the acquisition", "UPDATE registration_claim_slots SET expires_at=acquired_at"],
+      // Only acquired_at <= renewed_at: the renewal stays the last write and keeps the shortest TTL.
+      ["an acquisition after the renewal", "UPDATE registration_claim_slots SET acquired_at=renewed_at+1"],
+      // Only the time bound, on an inactive row.
+      ["a last write past the domain's end", `UPDATE registration_claim_slots SET revision=2,changed_at=${CLAIM_SLOT_MAX_INSTANT + 1},${NULLS}`],
       ["an unknown holder path", "UPDATE registration_claim_slots SET holder_path='worker_token'"],
       ["an operator fact on a credential holder", "UPDATE registration_claim_slots SET holder_mode='open'"],
       ["a real revision", "UPDATE registration_claim_slots SET revision=1.5"],

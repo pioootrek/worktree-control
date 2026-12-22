@@ -35,9 +35,12 @@ import {
  *   is stored: a session that ends simply stops renewing.
  * - inactive: every instance and holder column NULL; the revision stays.
  *
- * Times are integer epoch milliseconds, no later than the last instant the
- * receipts' canonical ISO text can write ({@link CLAIM_SLOT_MAX_INSTANT}). A
- * claim is live at `now` exactly when the row is active and
+ * Times are integer epoch milliseconds in one domain, from 0 to the last
+ * instant the receipts' canonical ISO text can write
+ * ({@link CLAIM_SLOT_MAX_INSTANT}), for every column and every clock sample
+ * (lead Amendment 6): a write may happen at any instant of it, and only a new
+ * expiry past its end is refused, so a live claim stays readable, releasable
+ * and collectable up to its expiry. A claim is live at `now` exactly when the row is active and
  * `now < expires_at`; at the expiry instant it is not, and it is never
  * renewed again. `changed_at` is the time of the row's last write (for an
  * active row its renewal time, and at its acquisition also `acquired_at`); a
@@ -91,13 +94,13 @@ export const CLAIM_SLOT_LIMITS = Object.freeze({
   reason: 240,
 });
 /**
- * The latest stored expiry: the last instant `Date.prototype.toISOString`
+ * The end of the time domain: the last instant `Date.prototype.toISOString`
  * writes in its 24-character form (9999-12-31T23:59:59.999Z), which the claim
- * receipts require. Every stored time is between 0 and this.
+ * receipts require. Every stored time and every clock sample of the claim
+ * slot code is an integer from 0 to this; an acquisition or renewal whose new
+ * expiry would pass it is refused.
  */
 export const CLAIM_SLOT_MAX_INSTANT = 253_402_300_799_999;
-/** The largest stored time but an expiry (the time of a write): every such time plus the longest TTL is at most {@link CLAIM_SLOT_MAX_INSTANT}. */
-export const CLAIM_SLOT_MAX_TIME = CLAIM_SLOT_MAX_INSTANT - CLAIM_SLOT_LIMITS.maximumTtl;
 /** The largest stored revision: an inactive row's version, and the elapsed version of an active row at the next limit. */
 export const CLAIM_SLOT_MAX_REVISION = Number.MAX_SAFE_INTEGER - 1;
 /** The largest revision of an active row, so its release (and its elapsed version) still fits {@link CLAIM_SLOT_MAX_REVISION}. */
@@ -110,7 +113,17 @@ export const claimSlotFenceTriggers: ReadonlyArray<{ name: string; sql: string }
 
 const L = CLAIM_SLOT_LIMITS;
 const list = (values: readonly string[]) => values.map(value => `'${value}'`).join(",");
-const timeCheck = (column: string) => integerCheck(column, 0, String(CLAIM_SLOT_MAX_TIME));
+const timeCheck = (column: string) => integerCheck(column, 0, String(CLAIM_SLOT_MAX_INSTANT));
+/**
+ * The operation contract's registration ID (`ID_PATTERN` of
+ * `src/shared/contracts/operations.ts`): 1 to 160 ASCII characters, a letter
+ * or digit first, then letters, digits, '.', '_', ':' or '-'. `projects`
+ * keeps its historical, wider IDs; a registration outside the grammar cannot
+ * have a slot, as the contract could not address it.
+ */
+const registrationIdCheck = (column: string) => `typeof(${column})='text' AND length(CAST(${column} AS BLOB)) BETWEEN 1 AND 160`
+  + ` AND instr(CAST(${column} AS BLOB),X'00')=0 AND length(${column})=length(CAST(${column} AS BLOB))`
+  + ` AND ${column} GLOB '[A-Za-z0-9]*' AND NOT ${column} GLOB '*[^A-Za-z0-9._:-]*'`;
 const nullable = (column: string, check: string) => `${column} IS NULL OR (${check})`;
 /**
  * Text of 1 to `characters` code points and at most four UTF-8 bytes per
@@ -142,7 +155,7 @@ export const CLAIM_HOLDER_OPERATOR_MODES: readonly string[] = Object.freeze([...
 
 /** The column CHECKs, by column. Every nullable column is checked only when present; the shape CHECK ties them together. */
 const columnChecks: Readonly<Record<string, string>> = Object.freeze({
-  registration_id: `typeof(registration_id)='text' AND length(CAST(registration_id AS BLOB))>0 AND instr(CAST(registration_id AS BLOB),X'00')=0`,
+  registration_id: registrationIdCheck("registration_id"),
   revision: integerCheck("revision", 1, String(CLAIM_SLOT_MAX_REVISION)),
   changed_at: timeCheck("changed_at"),
   claim_id: nullable("claim_id", claimIdCheck("claim_id")),
@@ -151,8 +164,8 @@ const columnChecks: Readonly<Record<string, string>> = Object.freeze({
   reason: nullable("reason", `${boundedText("reason", L.reason)} AND ${noControl("reason")} AND ${trimmed("reason")}`),
   acquired_at: nullable("acquired_at", timeCheck("acquired_at")),
   renewed_at: nullable("renewed_at", timeCheck("renewed_at")),
-  // An expiry is a write time plus at most the longest TTL, so it may pass the largest write time.
-  expires_at: nullable("expires_at", integerCheck("expires_at", 0, String(CLAIM_SLOT_MAX_INSTANT))),
+  // The shape CHECK keeps an active row's renewal at least the shortest TTL before its expiry, so before the domain's end.
+  expires_at: nullable("expires_at", timeCheck("expires_at")),
   holder_session_id: nullable("holder_session_id", uuidCheck("holder_session_id")),
   holder_session_generation: nullable("holder_session_generation", integerCheck("holder_session_generation", 1)),
   holder_path: nullable("holder_path", `typeof(holder_path)='text' AND holder_path IN (${list(CLAIM_HOLDER_PATHS)})`),
@@ -377,7 +390,7 @@ export function applyClaimSlotMigration(database: Database.Database): void {
  */
 export function releaseClaimSlots(database: Database.Database, at: number): number {
   schemaTarget(CLAIM_SLOT_VERSION);
-  if (!Number.isSafeInteger(at) || at < 0 || at > CLAIM_SLOT_MAX_TIME) throw new TypeError("Invalid claim slot release time.");
+  if (!Number.isSafeInteger(at) || at < 0 || at > CLAIM_SLOT_MAX_INSTANT) throw new TypeError("Invalid claim slot release time.");
   return database.prepare(`UPDATE registration_claim_slots SET revision=revision+1,changed_at=max(changed_at,?),
     ${[...CLAIM_INSTANCE_COLUMNS, ...CLAIM_HOLDER_COLUMNS].map(column => `${column}=NULL`).join(",")} WHERE claim_id IS NOT NULL`).run(at).changes;
 }
@@ -394,9 +407,10 @@ export function releaseClaimSlots(database: Database.Database, at: number): numb
  *   result counted as a failure: its shape (active or inactive), the holder's
  *   binding, the contract's grammar of the claim ID (version 4), the worktree
  *   path (absolute, no control character) and the reason (trimmed as the
- *   contract trims it, no control character), no NUL in the registration ID,
- *   the expiry between the shortest and the longest TTL after the renewal,
- *   the time domain of the receipts' ISO text and the revision bounds.
+ *   contract trims it, no control character), the registration ID in the
+ *   operation contract's grammar, the expiry between the shortest and the
+ *   longest TTL after the renewal, every time within the one time domain
+ *   ({@link CLAIM_SLOT_MAX_INSTANT}) and the revision bounds.
  *
  * - `claim slot shape` again: a stored text the claim slot queries cannot
  *   read back although the CHECK admits it. The CHECK bounds code points and
