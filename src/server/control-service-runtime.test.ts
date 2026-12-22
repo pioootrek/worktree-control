@@ -115,11 +115,14 @@ describe("ControlService runtime effects", () => {
     const project = store.addProject({ name: "Broken", repositoryPath: "/code/broken", port: 3217, executable: "pnpm", args: ["run", "dev"] });
     const main = worktree("/code/broken"), other = worktree("/code/broken-other", "other");
     const runtime = stopped();
-    const { processes } = processesOver(runtime, { start: () => {
+    // Only the main worktree misses its dependencies: the switch then starts the other one.
+    const { processes } = processesOver(runtime, { start: (_project, path) => {
+      if (path !== main.path) return;
       Object.assign(runtime, { phase: "failed", pid: null, failure: { code: "missing_dependency", title: "", message: "", technicalDetails: "", suggestion: "" } });
       throw new Error("Dependency missing");
     } });
-    const service = new ControlService(store, { list: vi.fn(async () => [main, other]) } as unknown as GitWorktreeReader, processes);
+    // The launch command is a stub, as in the other cases: the default resolver would refuse the fixture paths, which have no package.json.
+    const service = new ControlService(store, { list: vi.fn(async () => [main, other]) } as unknown as GitWorktreeReader, processes, undefined, { resolve: () => resolved });
     const effects = effectsOf(service, processes, [main, other]);
     const claimId = sessionClaim(store, project.id, main.path);
 
@@ -130,7 +133,7 @@ describe("ControlService runtime effects", () => {
     const gate = allowingGate();
     const moved = await held(service, project.id, () => effects.switch({ registrationId: project.id, worktreePath: other.path, pin: pinOf(store, project.id) }, gate));
     expect(gate.calls).toContain("slot-switched");
-    expect(moved).toMatchObject({ claim: { claimId, worktreePath: other.path } });
+    expect(moved).toMatchObject({ outcome: "completed", spawned: true, claim: { claimId, worktreePath: other.path }, runtime: { phase: "running", worktreePath: other.path } });
     expect(store.claimSlots().readSlot(project.id, Date.now())?.claim).toMatchObject({ claimId, worktreePath: other.path });
     expect(store.getProject(project.id)?.selectedWorktreePath).toBe(other.path);
   });
