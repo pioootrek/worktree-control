@@ -1252,15 +1252,25 @@ API, worker and unix session description.
   store. With it the resolver also resolves `project_claim` and `claim` as
   described under
   [Claims and multi-step effects](#claims-and-multi-step-effects). Both
-  lookups are pure reads and never collect expired state. Each lookup reads
-  the clock once, separately from the runner's own sample of the phase's
-  `now`, so one phase can see a claim expire between the two readings. A malformed answer, an elapsed claim reported as live or a slot of
-  another registration is `internal`, never an empty slot. A stored claim
-  that the claim contract cannot express (a registration ID outside its
-  grammar, a worktree path the contract refuses or an expiry past
-  `CLAIM_INSTANT_MAX_MS`) is `internal`/`invalid_stored_claim`, so no
-  receipt that could not be decoded is ever produced. The controller
-  composition constructs the resolver without a claim reader.
+  lookups are pure reads and never collect expired state. Each lookup
+  first reads the registration; an unknown registration does not resolve,
+  and a stored registration the contract cannot carry is
+  `internal`/`invalid_stored_registration`. Only then does the lookup read
+  the clock, once and separately from the runner's own sample of the
+  phase's `now`, so one phase can see a claim expire between the two
+  readings. A failing clock is `internal` (`claim_clock_failed` or
+  `invalid_claim_clock`), and a reader that throws is
+  `internal`/`claim_slot_read_failed` or `internal`/`claim_read_failed`. A
+  slot answer that is malformed, belongs to another registration or reports
+  an elapsed claim as live is `internal`/`invalid_stored_claim_slot`, never
+  an empty slot. An instance lookup whose claim has elapsed, or belongs to
+  another registration, does not resolve. A claim that a reader returns but
+  that is malformed or that the claim contract cannot express (a
+  registration ID outside its grammar, a worktree path the contract refuses
+  or an expiry past `CLAIM_INSTANT_MAX_MS`) is
+  `internal`/`invalid_stored_claim`, so no receipt that could not be decoded
+  is ever produced. The controller composition constructs the resolver
+  without a claim reader.
 
 D1b adds the idempotency store adapter, `SqliteIdempotencyStore`, over the
 step-53 table. Unlike the two read adapters it writes, and only the controller
@@ -1453,7 +1463,7 @@ it, so no mounted operation reaches this check yet.
 
 - `OperationRequirement.liveSession` is sealed: it is either absent or
   `true`, and `frozenOperationRequirement` throws `TypeError` for any other
-  value. The registry refuses with `TypeError` an operation that carries the
+  value; an explicit `undefined` counts as absent. The registry refuses with `TypeError` an operation that carries the
   flag and can still be reached on the `worker` or `offline` listener,
   because neither has coordination sessions.
 - The runner's `prepare` refuses a request whose revalidated authority
@@ -1469,8 +1479,8 @@ it, so no mounted operation reaches this check yet.
   A presented session that is invalid, closed, expired or changed keeps the
   revalidation's own refusal, for example `coordination_session_not_live`
   or `coordination_session_changed`. The runner treats any value other than
-  an absent flag as requiring a session, so an unsealed definition fails
-  closed.
+  an absent flag (omitted or `undefined`) as requiring a session, so an
+  unsealed definition fails closed.
 - `decideForPrincipal` refuses the flag for every stored principal, which
   never holds a session: after every other denial and after fresh login, the
   answer is `forbidden`/`coordination_session_unavailable`.
@@ -3026,8 +3036,10 @@ admits only these keys.
   unknown or of another registration, a sibling under the same parent
   project included, does not resolve and is `not_found`/`resource_not_found`
   before any effect. `claim.release` refuses a claim of another session as
-  `claim_held`/`claim_held_by_another_session`. `claim.force_release`
-  refuses an agent as `forbidden`/`human_only` and checks no holder. An
+  `claim_held`/`claim_held_by_another_session`. On a listener that is
+  not excluded, and after the visibility checks (an invisible resource is
+  `not_found`), `claim.force_release` refuses an agent as
+  `forbidden`/`human_only`; it checks no holder. An
   archived parent project does not block either release, and it does not
   stop expiry.
 - **Store answer.** Past the commit point the store's answer must be exactly
@@ -3049,18 +3061,31 @@ admits only these keys.
   `outcome_unknown`/`effect_interrupted`. Before the commit point a failing
   read port is `internal` (`claim_read_failed`, `claim_slot_read_failed` or
   `project_read_failed`) with effect `not_started`. Acquire and renew build
-  and decode their receipt before the commit point. An expiry past
-  `CLAIM_INSTANT_MAX_MS`, the last instant a receipt can state
-  (9999-12-31T23:59:59.999Z), is `internal`/`invalid_clock`, and a receipt
-  the decoder refuses is `internal`/`invalid_claim_receipt`; nothing is
-  written. Renew refuses a stored claim the contract cannot express as
+  and decode their receipt before the commit point. A receipt that the
+  decoder refuses is `internal`/`invalid_claim_receipt`. Renew refuses a stored claim the contract cannot express as
   `internal`/`invalid_stored_claim`. The SQLite store repeats
   the claim ID, liveness and, except for a forced release, the full holder
   comparison inside its own compare-and-set.
-- **Replay.** A release receipt replayed after a successor acquired the slot
-  is `conflict`/`resource_changed`; while the slot is still empty it returns
-  the historical receipt. An acquisition receipt replayed after the claim
-  changed hands is `conflict`/`resource_changed` too.
+- **Time domain.** Every instant that the claim code reads or stores, the
+  clock samples of reads, writes, collection and maintenance and every
+  stored time of a slot, is an integer number of milliseconds from 0 to
+  `CLAIM_INSTANT_MAX_MS` (9999-12-31T23:59:59.999Z), the last instant a
+  receipt can state. Clock samples have no separate, lower ceiling. An
+  acquisition or a renewal whose new expiry would pass that instant is
+  `internal`/`invalid_clock` before the commit point, and the store refuses
+  the same write. Such a refusal has no claim effect and leaves no retained
+  result; a keyed call may already have written its idempotency reservation,
+  which is given back before the refusal. A live claim therefore stays
+  readable, releasable and collectable up to its expiry.
+- **Replay.** A release receipt is replayed only while the slot still has
+  the empty version that the release confirmed; then it returns the
+  historical receipt. Any other slot state is `conflict`/`resource_changed`,
+  including another empty version left by a successor that acquired and
+  released in between. An acquisition receipt replayed after the claim
+  changed hands is `conflict`/`resource_changed` too. Both rules assume the
+  confirmation came before the successor's write; binding confirmation to
+  the store's revision is an obligation of a later sub-step (see the
+  [delivery plan](auth-phase-p-delivery-plan.md#d3-4-delivery-boundaries)).
 
 Nothing in this step renews a claim in the background, collects expired
 claims on a timer or releases a claim when its session ends. A claim simply
@@ -3632,7 +3657,8 @@ absent claim.
   version 0 is the exception below. Acquisition, release, force release and
   expiry change the version; renewal does not. The version identifies who holds which worktree, and renewal only
   moves the instant at which it changes to empty, so a background renewal
-  cannot invalidate the holder's own operations in flight. A claim that
+  cannot invalidate the holder's own operations in flight. While the
+  registration continues and the clock does not run backward, a claim that
   appears or ends between phases therefore fails the unchanged-resolution
   rule. A registration without a slot row has version 0, in every
   incarnation of its ID, so version 0 can repeat. When a slot is removed
