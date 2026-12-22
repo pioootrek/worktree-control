@@ -360,6 +360,21 @@ obligations of the later sub-steps, to be met before the operations mount:
   request's signal and reads no tree's status. An abort removes a listing
   that is still queued for Git capacity before it starts, and stops one
   that is running.
+- **Preparation refusal on the direct path.** A `claim.acquire`
+  preparation that rejects reaches the caller differently by path. Through
+  `run()` without a delivery the runner returns the rejection at once,
+  before phase 3, so no fresh decision runs even when the caller's grants
+  were revoked during the wait. Through `mutationRelease` the runner holds
+  the failure and answers only after phase 3, whose fresh decision wins, for
+  example as `not_found`/`resource_not_found`. The real preparation reports
+  an unlisted worktree as a verdict, which waits for phase 3 on both paths.
+  It rejects on cancellation, a failed listing
+  (`unavailable`/`worktree_discovery_failed`), a database admission failure
+  or an internal error. `runner.claim-acquire.test.ts` pins both paths;
+  the behaviour is unchanged in D3-4a. Before mounting, either every
+  transport reaches `claim.acquire` only through the delivery path, shown by
+  a test, or the direct path decides again before it reports the
+  preparation's refusal.
 - **No claim-only mount.** The operations must not mount before the
   cutover below. Until then legacy effects cannot see a new claim, and the
   two stores together could admit two holders.
