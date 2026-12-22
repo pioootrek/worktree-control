@@ -1255,7 +1255,11 @@ API, worker and unix session description.
   lookups are pure reads and never collect expired state. Each lookup reads
   the clock once, separately from the runner's own sample of the phase's
   `now`, so one phase can see a claim expire between the two readings. A malformed answer, an elapsed claim reported as live or a slot of
-  another registration is `internal`, never an empty slot. The controller
+  another registration is `internal`, never an empty slot. A stored claim
+  that the claim contract cannot express (a registration ID outside its
+  grammar, a worktree path the contract refuses or an expiry past
+  `CLAIM_INSTANT_MAX_MS`) is `internal`/`invalid_stored_claim`, so no
+  receipt that could not be decoded is ever produced. The controller
   composition constructs the resolver without a claim reader.
 
 D1b adds the idempotency store adapter, `SqliteIdempotencyStore`, over the
@@ -3028,8 +3032,11 @@ admits only these keys.
   stop expiry.
 - **Store answer.** Past the commit point the store's answer must be exactly
   the success that the decision predicted: the requested registration and
-  claim, the computed expiry, a slot version above the commit point's for
-  acquire and both releases and the same version for renew. An answer that
+  claim, the computed expiry and the slot version. Both releases must
+  answer exactly the next version after the resolved one. An acquisition
+  over an existing slot row must answer exactly the next version too; a
+  registration's first claim may answer any positive version, because the
+  store's floor decides it. Renew must answer the same version. An answer that
   contradicts the decision (a refusal such as `not_live`, `another_holder`
   or held by another, another registration, claim, expiry or version, or a
   thenable) is `outcome_unknown`/`claim_store_disagreed` with effect
@@ -3041,7 +3048,13 @@ admits only these keys.
   plain exception from the store past the commit point is
   `outcome_unknown`/`effect_interrupted`. Before the commit point a failing
   read port is `internal` (`claim_read_failed`, `claim_slot_read_failed` or
-  `project_read_failed`) with effect `not_started`. The SQLite store repeats
+  `project_read_failed`) with effect `not_started`. Acquire and renew build
+  and decode their receipt before the commit point. An expiry past
+  `CLAIM_INSTANT_MAX_MS`, the last instant a receipt can state
+  (9999-12-31T23:59:59.999Z), is `internal`/`invalid_clock`, and a receipt
+  the decoder refuses is `internal`/`invalid_claim_receipt`; nothing is
+  written. Renew refuses a stored claim the contract cannot express as
+  `internal`/`invalid_stored_claim`. The SQLite store repeats
   the claim ID, liveness and, except for a forced release, the full holder
   comparison inside its own compare-and-set.
 - **Replay.** A release receipt replayed after a successor acquired the slot
