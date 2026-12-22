@@ -81,7 +81,7 @@ describe("claim slot queries", () => {
   it("reads a missing registration as null, a registration without a slot as version 0, and an unknown or non-canonical claim ID as null", () => {
     const { queries } = world();
     expect(queries.readSlot("reg-missing", T)).toBeNull();
-    expect(queries.readSlot("reg-a", T)).toEqual({ registrationId: "reg-a", version: 0, claim: null });
+    expect(queries.readSlot("reg-a", T)).toEqual({ registrationId: "reg-a", version: 0, claim: null, legacyOccupied: false });
     expect(Object.isFrozen(queries.readSlot("reg-a", T))).toBe(true);
     expect(queries.readClaim(claimId(), T)).toBeNull();
     expect(queries.readClaim("not-a-claim", T)).toBeNull();
@@ -107,9 +107,9 @@ describe("claim slot queries", () => {
       details_json: { claimId: input.claimId, worktreePath: "/synthetic/reg-a-worktree", expiresAt: T + TTL, version: 1 }, created_at: new Date(T).toISOString() }]);
     expect(JSON.stringify(audits(database))).not.toMatch(new RegExp(`${AGENT_TOKEN}|fixture work|agent_token`));
     // The exact boundary: live one millisecond before the expiry, not at it; the elapsed version is revision + 1.
-    expect(queries.readSlot("reg-a", T + TTL - 1)).toEqual({ registrationId: "reg-a", version: 1, claim });
+    expect(queries.readSlot("reg-a", T + TTL - 1)).toEqual({ registrationId: "reg-a", version: 1, claim, legacyOccupied: false });
     expect(queries.readClaim(input.claimId, T + TTL - 1)).toEqual(claim);
-    expect(queries.readSlot("reg-a", T + TTL)).toEqual({ registrationId: "reg-a", version: 2, claim: null });
+    expect(queries.readSlot("reg-a", T + TTL)).toEqual({ registrationId: "reg-a", version: 2, claim: null, legacyOccupied: false });
     expect(queries.readClaim(input.claimId, T + TTL)).toBeNull();
     // Reads write nothing, at and after the expiry included.
     expect(slot(database)!.revision).toBe(1);
@@ -133,11 +133,11 @@ describe("claim slot queries", () => {
     // Renewals are not audited.
     expect(audits(database).map(row => row.event_type)).toEqual(["claim.acquired"]);
     const expiry = T + 10_000 + TTL;
-    expect(queries.readSlot("reg-a", expiry)).toEqual({ registrationId: "reg-a", version: 2, claim: null });
+    expect(queries.readSlot("reg-a", expiry)).toEqual({ registrationId: "reg-a", version: 2, claim: null, legacyOccupied: false });
     // A renewal at the expiry is too late: the elapsed claim is collected at its elapsed version, audited as an expiry.
     expect(queries.renew({ registrationId: "reg-a", claimId: first.claimId, holder: A, ttlMs: TTL, now: expiry })).toEqual({ outcome: "not_live" });
     expect(slot(database)).toMatchObject({ revision: 2, changed_at: expiry, claim_id: null, holder_session_id: null });
-    expect(queries.readSlot("reg-a", expiry)).toEqual({ registrationId: "reg-a", version: 2, claim: null });
+    expect(queries.readSlot("reg-a", expiry)).toEqual({ registrationId: "reg-a", version: 2, claim: null, legacyOccupied: false });
     const second = acquisition(expiry + 1);
     expect(queries.acquire(second)).toMatchObject({ outcome: "acquired", claim: { claimId: second.claimId, version: 3 } });
     expect(audits(database).map(row => [row.event_type, row.actor, row.details_json])).toEqual([
@@ -161,7 +161,7 @@ describe("claim slot queries", () => {
     expect(queries.release({ registrationId: "reg-a", claimId: first.claimId, holder: A, now: T + 5, by: "agent:fixture" }))
       .toEqual({ outcome: "released", registrationId: "reg-a", claimId: first.claimId, version: 2 });
     expect(slot(database)).toMatchObject({ revision: 2, changed_at: T + 5, claim_id: null, worktree_path: null, reason: null, expires_at: null, holder_path: null });
-    expect(queries.readSlot("reg-a", T + 5)).toEqual({ registrationId: "reg-a", version: 2, claim: null });
+    expect(queries.readSlot("reg-a", T + 5)).toEqual({ registrationId: "reg-a", version: 2, claim: null, legacyOccupied: false });
     expect(queries.readClaim(first.claimId, T + 5)).toBeNull();
     // The released claim stays released.
     expect(queries.release({ registrationId: "reg-a", claimId: first.claimId, holder: A, now: T + 6, by: "agent:fixture" })).toEqual({ outcome: "not_live" });
@@ -245,7 +245,7 @@ describe("claim slot queries", () => {
     expect(queries.renew({ registrationId: "reg-missing", claimId: onA.claimId, holder: A, ttlMs: TTL, now: T + 2 })).toEqual({ outcome: "not_live" });
     expect(snapshot(database)).toEqual(before);
     expect(queries.readClaim(onA.claimId, T + 2)).toMatchObject({ registrationId: "reg-a", version: 1 });
-    expect(queries.readSlot("reg-b", T + 2)).toEqual({ registrationId: "reg-b", version: 2, claim: null });
+    expect(queries.readSlot("reg-b", T + 2)).toEqual({ registrationId: "reg-b", version: 2, claim: null, legacyOccupied: false });
     expect(queries.acquire(acquisition(T, A, { registrationId: "reg-missing" }))).toEqual({ outcome: "registration_missing" });
   });
 
@@ -375,28 +375,33 @@ describe("claim slot queries", () => {
         VALUES('legacy','reg-a','/synthetic/reg-a-worktree','human','fixture',?,0)`).run(AT),
       "an agent lease, already past its expiry": (database: Database.Database) => database.prepare(`INSERT INTO reservations(id,project_id,worktree_path,kind,owner,created_at,
         expires_at,maximum_expires_at,token_hash,idempotency_key) VALUES('legacy','reg-a','/synthetic/reg-a-worktree','agent','agent:mcp:fixture',?,?,?,?,'legacy-key')`)
-        .run(AT, "2026-12-22T00:01:00.000Z", "2026-12-22T00:01:00.000Z", "c".repeat(64)),
+        .run("2026-01-01T00:00:00.000Z", "2026-01-01T00:01:00.000Z", "2026-01-01T00:01:00.000Z", "c".repeat(64)),
       "a provider-bound lease": (database: Database.Database) => database.prepare(`INSERT INTO reservations(id,project_id,worktree_path,kind,owner,created_at,provider_bound)
         VALUES('legacy','reg-a','/synthetic/reg-a-worktree','human','fixture',?,1)`).run(AT),
     };
 
     for (const [name, occupy] of Object.entries(legacy)) {
-      it(`refuses an acquisition while ${name} is unreleased, writes no legacy row, and acquires with a new claim ID once it is released`, () => {
+      it(`reports ${name} in readSlot and refuses an acquisition while it is unreleased, writes no legacy row, and acquires with a new claim ID once it is released`, () => {
         const { database, queries } = world();
+        expect(queries.readSlot("reg-a", T)).toEqual({ registrationId: "reg-a", version: 0, claim: null, legacyOccupied: false });
         occupy(database);
         const before = snapshot(database);
+        expect(queries.readSlot("reg-a", T)).toEqual({ registrationId: "reg-a", version: 0, claim: null, legacyOccupied: true });
         const refused = acquisition(T);
         expect(queries.acquire(refused)).toEqual({ outcome: "held_by_another", version: 0 });
         expect(queries.acquire(acquisition(T + 1, B))).toEqual({ outcome: "held_by_another", version: 0 });
         expect(snapshot(database)).toEqual(before);
         // The sibling has no legacy row and is not blocked.
+        expect(queries.readSlot("reg-b", T)).toMatchObject({ legacyOccupied: false });
         expect(queries.acquire(acquisition(T, A, { registrationId: "reg-b", worktreePath: "/synthetic/reg-b-worktree" })).outcome).toBe("acquired");
         database.prepare("UPDATE reservations SET released_at=?,released_by='fixture' WHERE id='legacy'").run(AT);
+        expect(queries.readSlot("reg-a", T + 2)).toEqual({ registrationId: "reg-a", version: 0, claim: null, legacyOccupied: false });
         const legacyRows = database.prepare("SELECT * FROM reservations ORDER BY rowid").all();
         const next = acquisition(T + 2);
         expect(next.claimId).not.toBe(refused.claimId);
         expect(queries.acquire(next)).toEqual({ outcome: "acquired", claim: expect.objectContaining({ claimId: next.claimId, version: 1 }) });
         expect(queries.readClaim(refused.claimId, T + 2)).toBeNull();
+        expect(queries.readSlot("reg-a", T + 2)).toMatchObject({ version: 1, claim: { claimId: next.claimId }, legacyOccupied: false });
         expect(database.prepare("SELECT * FROM reservations ORDER BY rowid").all()).toEqual(legacyRows);
       });
     }
@@ -408,6 +413,10 @@ describe("claim slot queries", () => {
       legacy["a human lock"](database);
       const before = snapshot(database);
       expect(queries.acquire(acquisition(T + TTL, B))).toEqual({ outcome: "held_by_another", version: 2 });
+      expect(snapshot(database)).toEqual(before);
+      // readSlot reports both facts: the live claim before its expiry and the legacy row, then the elapsed version; it collects nothing.
+      expect(queries.readSlot("reg-a", T + TTL - 1)).toMatchObject({ version: 1, claim: { claimId: first.claimId }, legacyOccupied: true });
+      expect(queries.readSlot("reg-a", T + TTL)).toEqual({ registrationId: "reg-a", version: 2, claim: null, legacyOccupied: true });
       expect(snapshot(database)).toEqual(before);
     });
   });
@@ -421,7 +430,7 @@ describe("claim slot queries", () => {
     expect(slot(database, "reg-b")).toBeUndefined();
     expect(audits(database, "reg-b")).toEqual([]);
     sibling(database, "reg-b", 4101, "alpha");
-    expect(queries.readSlot("reg-b", T + 1)).toEqual({ registrationId: "reg-b", version: 0, claim: null });
+    expect(queries.readSlot("reg-b", T + 1)).toEqual({ registrationId: "reg-b", version: 0, claim: null, legacyOccupied: false });
     // The removed slot was live at 1 and would have elapsed at 2: the new incarnation's first claim is 3.
     expect(queries.acquire(acquisition(T + 1, A, onB))).toMatchObject({ outcome: "acquired", claim: { version: 3 } });
     // The floor is global: a registration that never had a slot also starts above it.

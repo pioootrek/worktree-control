@@ -443,7 +443,11 @@ describe("schema step 60: registration claim slots", () => {
   describe("in the quarantine of auth fence resume and the upgrade's release of running work", () => {
     const quarantine = (database: Database.Database, target = 60, acts?: (database: Database.Database) => void) =>
       initializeSchema(database, false, current => { inspectSchema(current, target); }, { target, acts: current => { quarantineAuthority(current, RECEIPT, "token", target); acts?.(current); } });
-    /** A live slot (reg-live, revision 1), an elapsed one (reg-elapsed, revision 3) and an empty one (reg-empty, revision 2). */
+    /**
+     * A live slot (reg-live, revision 1), an elapsed one (reg-elapsed, revision 3) and an empty one (reg-empty, revision 2).
+     * The quarantine and the act read the wall clock themselves, so the live slot is written at the wall clock and the
+     * assertions only order times against it (a release never moves `changed_at` back), never compare them exactly.
+     */
     const slots = (database: Database.Database) => {
       registration(database, "reg-live"); registration(database, "reg-elapsed", 4101); registration(database, "reg-empty", 4102);
       const now = Date.now();

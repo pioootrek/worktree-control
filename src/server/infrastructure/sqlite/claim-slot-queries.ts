@@ -39,9 +39,10 @@ import {
  * Legacy occupancy (lead decision L9): until the cutover step releases every
  * legacy reservation and guards the legacy table, an acquisition also reads
  * `reservations` and refuses as held by another while the registration has an
- * unreleased row of any kind or expiry (fail closed). This read is the store's
- * only coupling to the legacy table; it never writes a legacy row, and it goes
- * when the legacy table does.
+ * unreleased row of any kind or expiry (fail closed); `readSlot` reports the
+ * same fact as `legacyOccupied`, so the operation can refuse before its
+ * commit point. This read is the store's only coupling to the legacy table;
+ * it never writes a legacy row, and it goes when the legacy table does.
  *
  * Audit: acquisitions, releases, forced releases and the collection of an
  * elapsed claim write one `audit_events` row each (the registration's audit,
@@ -76,8 +77,12 @@ export interface LiveClaim {
   readonly holder: ClaimHolder;
   readonly version: number;
 }
-/** A registration's slot at `now`: its version and its live claim, if any. */
-export interface ClaimSlotState { readonly registrationId: string; readonly version: number; readonly claim: LiveClaim | null }
+/**
+ * A registration's slot at `now`: its version, its live claim, if any, and
+ * whether an unreleased legacy reservation occupies the registration (L9:
+ * any kind, its expiry not evaluated), which refuses every acquisition.
+ */
+export interface ClaimSlotState { readonly registrationId: string; readonly version: number; readonly claim: LiveClaim | null; readonly legacyOccupied: boolean }
 
 export interface ClaimAcquireInput {
   registrationId: string;
@@ -277,6 +282,12 @@ const liveClaim = (row: SlotRow): LiveClaim => Object.freeze({
   holder: row.claim!.holder, version: row.revision,
 });
 const at = (now: number) => new Date(now).toISOString();
+/**
+ * Whether the registration `registration` (an SQL expression) has an
+ * unreleased legacy reservation (L9), whatever its kind or expiry: the
+ * store's only read of `reservations`, by `readSlot` and inside `acquire`.
+ */
+const legacyOccupied = (registration: string) => `EXISTS(SELECT 1 FROM reservations WHERE project_id=${registration} AND released_at IS NULL)`;
 
 export class ClaimSlotQueries implements ClaimSlotPort {
   constructor(private readonly database: Database.Database) {
@@ -285,18 +296,22 @@ export class ClaimSlotQueries implements ClaimSlotPort {
 
   /**
    * The registration's slot at `now`, or null when the registration does not
-   * exist. A pure read, at and after expiry included: an elapsed claim reads
-   * as an empty slot at its elapsed version, and nothing is collected. Throws
-   * on a malformed stored slot, which is never read as an empty one.
+   * exist. A pure read in one statement, at and after expiry included: an
+   * elapsed claim reads as an empty slot at its elapsed version, and nothing
+   * is collected. `legacyOccupied` is the acquisition's own legacy check
+   * (L9), so the operation can refuse before its commit point; the
+   * acquisition still checks again in its transaction. Throws on a malformed
+   * stored slot, which is never read as an empty one.
    */
   readSlot(registration: string, now: number): ClaimSlotState | null {
     const id = registrationId(registration), instant = time(now);
-    const found = this.database.prepare(`SELECT p.id AS registration,s.* FROM projects p
+    const found = this.database.prepare(`SELECT p.id AS registration,${legacyOccupied("p.id")} AS legacy_occupied,s.* FROM projects p
       LEFT JOIN (${SELECT}) s ON s.registration_id=p.id WHERE p.id=?`).get(id) as Record<string, unknown> | undefined;
     if (!found) return null;
-    if (found.registration_id === null) return Object.freeze({ registrationId: id, version: 0, claim: null });
+    const occupied = found.legacy_occupied === 1;
+    if (found.registration_id === null) return Object.freeze({ registrationId: id, version: 0, claim: null, legacyOccupied: occupied });
     const row = slotOf(found);
-    return Object.freeze({ registrationId: id, version: versionAt(row, instant), claim: live(row, instant) ? liveClaim(row) : null });
+    return Object.freeze({ registrationId: id, version: versionAt(row, instant), claim: live(row, instant) ? liveClaim(row) : null, legacyOccupied: occupied });
   }
 
   /**
@@ -335,7 +350,7 @@ export class ClaimSlotQueries implements ClaimSlotPort {
         return sameHolder(row.claim!.holder, holder) ? { outcome: "held_by_same_session", claim: liveClaim(row) } : { outcome: "held_by_another", version: row.revision };
       }
       // Legacy occupancy (L9): any unreleased reservation of the registration, whatever its kind or expiry.
-      if (this.database.prepare("SELECT 1 FROM reservations WHERE project_id=? AND released_at IS NULL LIMIT 1").get(registration)) {
+      if (this.database.prepare(`SELECT ${legacyOccupied("?")}`).pluck().get(registration) === 1) {
         return { outcome: "held_by_another", version: row ? versionAt(row, now) : 0 };
       }
       let empty: number;
