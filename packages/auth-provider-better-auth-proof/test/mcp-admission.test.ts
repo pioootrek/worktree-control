@@ -258,7 +258,18 @@ async function mounted(f: StrictProof, timers: boolean) {
     runtimeLifecycle: { service, git, processes, changed, portInUse: async () => false },
   });
   if (!built.supported) throw new Error("expected token mode");
-  const mutations = vi.spyOn(built.runner, "mutationRelease");
+  /** Each `claim.renew` release the adapter's timer sent to the runner: its answer and the delivery callbacks it reached. */
+  const renewalCalls: { result: Promise<unknown>; commit: unknown; refuse: unknown }[] = [];
+  const release = built.runner.mutationRelease;
+  vi.spyOn(built.runner, "mutationRelease").mockImplementation((operation, context, raw, options) => {
+    if (operation.id !== "claim.renew") return release.call(built.runner, operation, context, raw, options);
+    // The runner captures the callbacks once, at the call, with this options object as receiver: wrap them on it first.
+    const commit = vi.fn(options.commit), refuse = vi.fn(options.refuse);
+    Object.assign(options, { commit, refuse });
+    const result = release.call(built.runner, operation, context, raw, options);
+    renewalCalls.push({ result, commit, refuse });
+    return result;
+  });
   const adapter = createOperationsMcp({ runtime: built });
   if (timers) vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   let id = 0;
@@ -271,8 +282,7 @@ async function mounted(f: StrictProof, timers: boolean) {
     return opened.handle;
   };
   const call = (handle: string, name: string, args: object, bearer = token) => send(bearer, handle, "tools/call", { name, arguments: args });
-  /** The renewal requests the adapter's timer sent to the runner, with the promise of each. */
-  const renewals = () => mutations.mock.calls.flatMap(([operation], index) => operation.id === "claim.renew" ? [mutations.mock.results[index]!.value as Promise<unknown>] : []);
+  const renewals = () => [...renewalCalls];
   /** The registration's claim slot as the store holds it at `at` (by default the controller's now). */
   const slot = (at = now()) => f.run(() => f.store.claimSlots().readSlot(REGISTRATION, at));
   const rotate = () => f.run(() => new AuthenticationService(f.store, iso).rotateToken("fixture").token);
@@ -329,15 +339,28 @@ describe("strict mounted operations admission behind a held provider transaction
       expect(await hold.pending).toBe("provider_failed");
       hold = undefined;
       if (rotated) expect(await rotated).not.toBe(m.token);
-      const outcome = await m.renewals()[0];
+      const renewal = m.renewals()[0]!;
+      const outcome = await renewal.result;
       if (mode === "renew") {
         expect(outcome).toEqual({ status: "committed" });
+        expect(renewal.commit).toHaveBeenCalledOnce();
+        expect(renewal.refuse).not.toHaveBeenCalled();
         expect((await m.slot(observedAt))?.claim).toMatchObject({ claimId, expiresAt: observedAt + 30 * MINUTE });
         expect(m.changed).toHaveBeenCalledTimes(2);
         return;
       }
       // The renewal decided after the change: refused, and nothing written. The slot is the one acquired.
-      expect(outcome).not.toEqual({ status: "committed" });
+      expect(renewal.commit).not.toHaveBeenCalled();
+      if (mode === "revoke") {
+        // The admitted phase revalidated the rotated credential and wrote that refusal: `committed` is the delivered refusal.
+        expect(outcome).toEqual({ status: "committed" });
+        expect(renewal.refuse).toHaveBeenCalledOnce();
+        expect(renewal.refuse).toHaveBeenCalledWith(expect.objectContaining({ category: "unauthenticated", reason: "credential_no_longer_valid", effect: "not_started" }));
+      } else {
+        // The release policy's deadline refused it before any delivery: returned, no callback reached.
+        expect(outcome).toEqual({ status: "refused", error: expect.objectContaining({ category: "unavailable", reason: "release_timed_out", retry: "retry" }) });
+        expect(renewal.refuse).not.toHaveBeenCalled();
+      }
       expect(await m.slot(observedAt)).toEqual(before);
       expect(m.changed).toHaveBeenCalledOnce();
       // No later timer revives it: the scheduler dropped the claim with the refusal.
