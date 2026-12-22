@@ -39,6 +39,11 @@ const configurationActions: RuntimeAction[] = [...all, "profiles:select", "confi
 const SENTINEL = "PRIVATE-ENV-LOG-ERROR-DETAIL";
 /** The identity and project reads that left every legacy /mcp mode with the project family (D3-1e), with no alias. */
 const RETIRED_TOOLS = ["get_identity", "list_projects", "get_project_status", "get_project_status_compact", "list_worktrees"] as const;
+/**
+ * The scoped claim and runtime tools, retired with no alias in the joint cutover (D3-4/D3-5): claims and runtime
+ * control are the `claim_*` and `runtime_*` tools of /mcp/operations, which a coordination session presents.
+ */
+const RETIRED_CLAIM_RUNTIME_TOOLS = ["claim_project", "start_project", "restart_project", "stop_project", "renew_project_claim", "release_project_claim"] as const;
 const METHOD_NOT_FOUND = -32601;
 /** The strict run-only schema of `wait_for_status_change` (D3-3c): a project target never reaches a service. */
 const WAIT_VALIDATION = /^MCP error -32602: Input validation error: Invalid arguments for tool wait_for_status_change: /;
@@ -160,24 +165,24 @@ async function fixture(clock?: ManualMcpClock, verificationOnly = false, realTes
     expectSecretFree(output);
     return { error: result.isError === true, output, value: result.isError ? undefined : JSON.parse(output) };
   };
-  // The project target left wait_for_status_change for project.wait on /mcp/operations (D3-3c), and no
-  // /mcp tool reads a project's status any more. `status` reads the same scoped view through the service
-  // read the wait used to deliver, ControlService.scopedProjectStatus (kept until D3-4), for this client's
-  // credential, authenticated as the /mcp bearer check does, and its own MCP session owner: current
-  // delegation, credential ceiling, expiry and sponsor decide it, and claim "own" means this very session.
-  // A refusal has the fixed `code: message` form of the scoped tools, the same for a foreign and a missing
+  // The project target left wait_for_status_change for project.wait on /mcp/operations (D3-3c), no /mcp tool reads a
+  // project's status any more, and the scoped status view left with the scoped runtime service (D3-4/D3-5). `status`
+  // probes the current authority every remaining scoped tool of this listener checks, for this client's credential,
+  // authenticated as the /mcp bearer check does: current delegation, credential ceiling, expiry and sponsor decide it.
+  // It answers the project and its current actions, or the fixed scoped refusal, the same for a foreign and a missing
   // project. An inactive credential throws in authentication: `runWait` proves the transport's 401.
   const status = async (client: Client, projectId: string) => {
-    const { token, transport } = sessions.get(client)!;
+    const { token } = sessions.get(client)!;
     const actor = identity.authenticateBearer(token);
     try {
-      // As JSON, the form a tool result carried it in.
-      const output = JSON.stringify(service.scopedProjectStatus(actor, { owner: `agent:mcp:${transport.sessionId!}` }, projectId));
+      identity.authorizeRuntime(actor, projectId, "projects:read");
+      const actions = identity.runtimeAccessFor(actor).find(entry => entry.projectId === projectId)?.actions ?? [];
+      const output = JSON.stringify({ id: projectId, actions });
       expectSecretFree(output);
       return { error: false, output, value: JSON.parse(output) };
     } catch (error) {
-      if (!(error instanceof RuntimeAccessDenied || error instanceof ScopedRuntimeError)) throw error;
-      return { error: true, output: `${error.code}: ${error.message}`, value: undefined };
+      if (!(error instanceof RuntimeAccessDenied || error instanceof ScopedRuntimeError || (error instanceof Error && (error as { code?: unknown }).code === "runtime_forbidden"))) throw error;
+      return { error: true, output: "project_access_denied: The project is not accessible.", value: undefined };
     }
   };
   /** The retained run target for a run no credential queued: authenticated sessions get the scoped refusal, inactive bearers a 401. */
@@ -211,9 +216,38 @@ async function fixture(clock?: ManualMcpClock, verificationOnly = false, realTes
     await expect(client.listResourceTemplates()).rejects.toMatchObject({ code: METHOD_NOT_FOUND });
     for (const uri of uris) await expect(client.readResource({ uri })).rejects.toMatchObject({ code: METHOD_NOT_FOUND });
   };
-  const claim = (client: Client, index = 0, extra: Record<string, unknown> = {}) => call(client, "claim_project", {
-    projectId: projects[index].id, worktreePath: projects[index].repositoryPath, reason: "transport verification", idempotencyKey: randomUUID(), ttlSeconds: 120, ...extra,
-  });
+  /**
+   * Each retired claim and runtime tool, with the arguments it once accepted, is an unknown tool for this client: one
+   * answer for own, foreign and missing projects, which reaches no discovery, process or store.
+   */
+  const expectClaimToolsRetired = async (client: Client, projectIds: string[]) => {
+    const names = (await client.listTools().catch(() => ({ tools: [] as Array<{ name: string }> }))).tools.map(tool => tool.name);
+    for (const name of RETIRED_CLAIM_RUNTIME_TOOLS) {
+      expect(names).not.toContain(name);
+      for (const projectId of projectIds) {
+        const input = { projectId, worktreePath: projects[0].repositoryPath, reservationId: randomUUID(), reason: "transport verification", idempotencyKey: randomUUID(), ttlSeconds: 120, start: true };
+        const result = await client.callTool({ name, arguments: input }).then(value => ({ value }), error => ({ error }));
+        if ("error" in result) expect(result.error, name).toMatchObject({ code: METHOD_NOT_FOUND });
+        else expect(result.value, name).toMatchObject({ isError: true, content: [{ type: "text", text: `MCP error -32602: Tool ${name} not found` }] });
+      }
+    }
+  };
+  /**
+   * A live coordination-session claim on project `index` through the store's claim slot writer: the only claim issuer at
+   * schema 61. Its holder is a synthetic agent session that no /mcp session can present. Returns the claim.
+   */
+  const sessionClaim = (index = 0, worktreePath = projects[index].repositoryPath) => {
+    const claimed = store.claimSlots().acquire({ registrationId: projects[index].id, claimId: randomUUID(), worktreePath, reason: SENTINEL,
+      holder: { id: randomUUID(), generation: 1, binding: { kind: "credential", path: "agent_token", credentialId: randomUUID(), generation: 1 } },
+      ttlMs: 600_000, now: Date.now() });
+    if (claimed.outcome !== "acquired") throw new Error(`Fixture claim refused: ${claimed.outcome}`);
+    return claimed.claim;
+  };
+  const releaseSessionClaim = (index: number, claimId: string) => {
+    const released = store.claimSlots().forceRelease({ registrationId: projects[index].id, claimId, now: Date.now(), by: "fixture" });
+    if (released.outcome !== "released") throw new Error(`Fixture release refused: ${released.outcome}`);
+  };
+  const liveClaim = (index = 0) => store.claimSlots().readSlot(projects[index].id, Date.now())?.claim ?? null;
   const configurationClient = async (index = 0, actions = configurationActions, expiresAt?: string) => {
     grant(index, configurationActions, undefined, 1);
     const credential = issue(index, actions, expiresAt);
@@ -224,7 +258,7 @@ async function fixture(clock?: ManualMcpClock, verificationOnly = false, realTes
     try { return db.prepare("SELECT actor, event_type, details_json FROM audit_events WHERE event_type LIKE 'configuration.%' ORDER BY id").all() as Array<{ actor: string; event_type: string; details_json: string }>; }
     finally { db.close(); }
   };
-  return { paths, store, service, identity, authority, agentTokens, installation, installationToken, authentication, projects, agents, issued, clients, processes, runtimes, git, worktrees, presets, enqueue, issue, grant, connect, admin, call, status, runWait, expectProjectWaitRetired, expectRetiredReadsAbsent, claim, base, mcp, configurationClient, audits };
+  return { paths, store, service, identity, authority, agentTokens, installation, installationToken, authentication, projects, agents, issued, clients, processes, runtimes, git, worktrees, presets, enqueue, issue, grant, connect, admin, call, status, runWait, expectProjectWaitRetired, expectRetiredReadsAbsent, expectClaimToolsRetired, sessionClaim, releaseSessionClaim, liveClaim, base, mcp, configurationClient, audits };
 }
 
 describe("scoped runtime HTTP/MCP/CLI boundaries", () => {
@@ -317,10 +351,9 @@ describe("scoped runtime HTTP/MCP/CLI boundaries", () => {
     expect((await f.call(client, "select_environment_profile", {
       projectId, name: "staging", expectedRevision: 2, idempotencyKey: "authorized-config",
     })).value).toMatchObject({ outcome: "completed" });
-    const held = (await f.claim(client)).value;
-    expect((await f.call(client, "stop_project", {
-      projectId, reservationId: held.reservationId, idempotencyKey: "authorized-runtime",
-    })).value).toMatchObject({ outcome: "noop" });
+    // The retired runtime tools draw on no ledger either: unknown tools before any key is allocated (D3-4/D3-5).
+    await f.expectClaimToolsRetired(client, [projectId]);
+    expect(f.processes.stop).not.toHaveBeenCalled();
     // 512 sequential calls: 5.5 s median, 16.6 s maximum in 66 passing CI runs, and two timeouts at 20 s on slow runners.
   }, 60_000);
 
@@ -329,12 +362,9 @@ describe("scoped runtime HTTP/MCP/CLI boundaries", () => {
     const describeIdentity = vi.spyOn(f.identity, "describeIdentity");
     for (const index of [0, 1]) {
       const client = f.clients[index], project = f.projects[index], foreign = f.projects[1 - index];
-      // The effective scope and safe view the retired list, status and identity reads returned: own project only.
+      // The effective scope the retired list, status and identity reads were bounded by: own project only.
       const own = await f.status(client, project.id);
-      expect(own.value).toEqual({
-        id: project.id, name: project.name, port: project.port, actions: all, phase: "stopped", worktreePath: null, claim: "none",
-        selectedWorktreePath: null, startedAt: null, managedServer: true, ownClaim: null,
-      });
+      expect(own.value).toEqual({ id: project.id, actions: all });
       for (const forbidden of [foreign.id, foreign.name, SENTINEL, "PRIVATE_API_KEY", "pnpm", "environment", "logs", "capacity", "tls", f.issued[index].token]) expect(own.output).not.toContain(forbidden);
       f.git.list.mockClear();
       // Foreign and missing projects are indistinguishable, and refused before any discovery.
@@ -343,20 +373,12 @@ describe("scoped runtime HTTP/MCP/CLI boundaries", () => {
       expect(denied.output).toMatch(/^project_access_denied:/);
       // The retired project wait (D3-3c) is no oracle either: one validation refusal for own, foreign and missing.
       await f.expectProjectWaitRetired(client, [project.id, foreign.id, randomUUID()]);
-      const deniedClaim = await f.claim(client, 1 - index, { idempotencyKey: "foreign" });
-      const missingClaim = await f.call(client, "claim_project", { projectId: randomUUID(), worktreePath: foreign.repositoryPath, reason: "transport verification", idempotencyKey: "missing", ttlSeconds: 120 });
-      expect(deniedClaim).toEqual(missingClaim);
-      expect(deniedClaim.output).toMatch(/^project_access_denied:/);
+      // The claim and runtime tools are gone (D3-4/D3-5): own, foreign and missing projects get one unknown-tool answer
+      // that reaches no discovery, no process and no store.
+      await f.expectClaimToolsRetired(client, [project.id, foreign.id, randomUUID()]);
       expect(f.git.list).not.toHaveBeenCalled();
-      // Worktree discovery under the credential's own scope: a discovered path is claimable, an undiscovered one is not.
-      expect((await f.claim(client, index, { worktreePath: `${project.repositoryPath}-undiscovered` })).output).toMatch(/^worktree_unavailable:/);
-      const discovered = await f.claim(client, index);
-      expect(discovered.value).toMatchObject({ projectId: project.id, worktreePath: project.repositoryPath, startRequested: false, leaseHeld: true });
-      expect(f.git.list).toHaveBeenCalledWith(project.repositoryPath);
-      expect(f.git.list).not.toHaveBeenCalledWith(foreign.repositoryPath);
-      expect((await f.call(client, "release_project_claim", { projectId: project.id, reservationId: discovered.value.reservationId })).value).toMatchObject({ released: true });
       const names = (await client.listTools()).tools.map(tool => tool.name);
-      expect(names).toEqual(expect.arrayContaining(["claim_project", "start_project", "restart_project", "stop_project", "wait_for_status_change"]));
+      expect(names).toEqual(expect.arrayContaining(["wait_for_status_change"]));
       for (const name of ["get_runtime_logs", "get_server_capacity", "set_project_environment", "save_environment_profile", "issue_runtime_credential", "set_runtime_delegation"]) expect(names).not.toContain(name);
       await f.expectRetiredReadsAbsent(client, [project.id, foreign.id, randomUUID()]);
       for (const uri of ["worktree-switcher://capacity", "worktree-switcher://tests/queue"]) await expect(client.readResource({ uri })).rejects.toMatchObject({ code: METHOD_NOT_FOUND });
@@ -383,14 +405,15 @@ describe("scoped runtime HTTP/MCP/CLI boundaries", () => {
     for (const name of RETIRED_TOOLS) expect((await f.call(aggregate, name, { projectId: f.projects[0].id })).output).toBe(`MCP error -32602: Tool ${name} not found`);
     expect(describeIdentity).not.toHaveBeenCalled();
     expect(f.processes.start).not.toHaveBeenCalled();
-    expect(f.store.getActiveReservation(f.projects[0].id)).toBeNull();
-    expect(f.store.getActiveReservation(f.projects[1].id)).toBeNull();
+    expect(f.processes.stop).not.toHaveBeenCalled();
+    expect(f.liveClaim(0)).toBeNull();
+    expect(f.liveClaim(1)).toBeNull();
   });
 
   it("refuses the retired project target of the MCP wait in validation, combined targets included, while current authority decides the scoped view and the run target (D3-3c)", async () => {
     const f = await fixture();
     const client = f.clients[0], projectId = f.projects[0].id, foreignId = f.projects[1].id;
-    expect((await f.status(client, projectId)).value).toMatchObject({ id: projectId, phase: "stopped", actions: all });
+    expect((await f.status(client, projectId)).value).toEqual({ id: projectId, actions: all });
     // projectId alone, any timeout, for own, foreign and missing projects: one answer, no waiter, no discovery.
     const retired = await f.expectProjectWaitRetired(client, [projectId, foreignId, randomUUID()]);
     expect(retired).not.toMatch(/project_access_denied/);
@@ -406,11 +429,9 @@ describe("scoped runtime HTTP/MCP/CLI boundaries", () => {
     // The run target remains and refuses a run this credential never queued with the scoped refusal.
     const unknownRun = await f.runWait(client);
     expect(unknownRun.output).toMatch(/^project_access_denied:/);
-    // A change is visible to the authorized view; project.wait on /mcp/operations now delivers it.
+    // A runtime change alters no authority; project.wait on /mcp/operations now delivers it.
     f.runtimes.get(projectId)!.phase = "running";
-    const changed = await f.status(client, projectId);
-    expect(changed.value).toMatchObject({ id: projectId, phase: "running" });
-    expect(changed.output).not.toMatch(/capacity|testQueue|logs|environment/);
+    expect((await f.status(client, projectId)).value).toEqual({ id: projectId, actions: all });
     f.authority.revokeDelegation({ principalId: f.agents[0].id, projectId, expectedRevision: 1 });
     // A fresh read after the revocation is refused at once; no resource view exists to discover instead.
     expect((await f.status(client, projectId)).output).toMatch(/^project_access_denied:/);
@@ -423,20 +444,6 @@ describe("scoped runtime HTTP/MCP/CLI boundaries", () => {
     expect(f.service.statusWaitDiagnostics().waiters).toBe(0);
     // The other credential keeps its own project.
     expect((await f.status(f.clients[1], foreignId)).value).toMatchObject({ id: foreignId, actions: all });
-  });
-
-  it("rechecks authority after asynchronous worktree discovery", async () => {
-    const f = await fixture();
-    const projectId = f.projects[0].id;
-    f.git.list.mockImplementationOnce(async () => {
-      f.authority.revokeDelegation({ principalId: f.agents[0].id, projectId, expectedRevision: 1 });
-      return f.worktrees.get(f.projects[0].repositoryPath)!;
-    });
-    // The claim discovers worktrees, then rechecks: the revocation during discovery refuses it and stores nothing.
-    expect((await f.claim(f.clients[0])).output).toMatch(/^project_access_denied:/);
-    expect(f.git.list).toHaveBeenCalledOnce();
-    expect(f.store.getActiveReservation(projectId)).toBeNull();
-    expect(f.processes.start).not.toHaveBeenCalled();
   });
 
   it("answers the retired identity administration route with a terminal 404 for every action and caller, before authentication, recording no credential usage (D3-3b)", async () => {
@@ -545,133 +552,40 @@ describe("scoped runtime HTTP/MCP/CLI boundaries", () => {
     } finally { db.close(); }
   });
 
-  it("separates read, claim and control rights and binds a lease to its session and credential", async () => {
+  it("retires the scoped claim and runtime tools for every right and lets no session or credential act as a session claim's holder", async () => {
     const f = await fixture();
-    const reader = await f.connect(f.issue(0, ["projects:read"]).token);
-    expect((await f.claim(reader)).error).toBe(true);
-    expect(f.store.getActiveReservation(f.projects[0].id)).toBeNull();
-    const blindClaimant = await f.connect(f.issue(0, ["claims:manage"]).token);
-    expect((await f.status(blindClaimant, f.projects[0].id)).output).toMatch(/^project_access_denied:/);
-    const blindClaim = await f.claim(blindClaimant);
-    expect(blindClaim.value).toMatchObject({ startRequested: false, leaseHeld: true, status: null });
-    expect((await f.call(blindClaimant, "release_project_claim", { projectId: f.projects[0].id, reservationId: blindClaim.value.reservationId })).error).toBe(false);
-    const claimCredential = f.issue(0, ["projects:read", "claims:manage"]);
-    const claimOnly = await f.connect(claimCredential.token);
-    expect((await f.claim(claimOnly, 0, { start: true })).error).toBe(true);
-    expect(f.processes.start).not.toHaveBeenCalled();
-    const held = await f.claim(claimOnly);
-    expect(held.value).toMatchObject({ startRequested: false, leaseHeld: true, status: { phase: "stopped", claim: "own" } });
-    const target = { projectId: f.projects[0].id, reservationId: held.value.reservationId };
-    expect((await f.call(claimOnly, "start_project", { ...target, idempotencyKey: "denied-start" })).error).toBe(true);
-    const otherSession = await f.connect(claimCredential.token);
-    for (const client of [f.clients[0], otherSession]) {
-      for (const name of ["renew_project_claim", "release_project_claim", "start_project"]) expect((await f.call(client, name, { ...target, ...(name === "start_project" ? { idempotencyKey: "stolen" } : {}) })).error).toBe(true);
-      const status = (await f.status(client, target.projectId)).value;
-      expect(status).toMatchObject({ claim: "other", ownClaim: null });
-      expect(JSON.stringify(status)).not.toContain(target.reservationId);
+    // Every right set, read only, claim only and full: the tools are unknown, and neither a claim nor a process appears.
+    for (const actions of [["projects:read"], ["claims:manage"], ["projects:read", "claims:manage"], all] as RuntimeAction[][]) {
+      const client = await f.connect(f.issue(0, actions).token);
+      await f.expectClaimToolsRetired(client, [f.projects[0].id, f.projects[1].id]);
     }
-    expect(f.store.getActiveReservation(target.projectId)?.id).toBe(target.reservationId);
-    expect((await f.call(claimOnly, "release_project_claim", target)).value).toMatchObject({ released: true });
-    const full = await f.claim(f.clients[0], 0, { start: true, idempotencyKey: "explicit-start" });
-    expect(full.value).toMatchObject({ startRequested: true, status: { phase: "running" } });
-    expect(f.processes.start).toHaveBeenCalledOnce();
-    expect((await f.claim(f.clients[0], 0, { start: true, idempotencyKey: "explicit-start" })).value.reservationId).toBe(full.value.reservationId);
-    const operation = { projectId: target.projectId, reservationId: full.value.reservationId, idempotencyKey: "restart" };
-    const restarted = await f.call(f.clients[0], "restart_project", operation);
-    expect(restarted.value).toMatchObject({ outcome: "completed", replayed: false, leaseHeld: true });
-    expect((await f.call(f.clients[0], "restart_project", operation)).value).toMatchObject({ replayed: true, operationId: restarted.value.operationId });
-    expect(f.processes.start).toHaveBeenCalledTimes(2);
-    const stopped = await f.call(f.clients[0], "stop_project", { ...operation, idempotencyKey: "stop" });
-    expect(stopped.value).toMatchObject({ outcome: "completed", leaseHeld: true, runtime: { phase: "stopped" } });
-    expect((await f.call(f.clients[0], "renew_project_claim", { projectId: target.projectId, reservationId: full.value.reservationId, ttlSeconds: 90 })).error).toBe(false);
-    expect((await f.call(f.clients[0], "release_project_claim", { projectId: target.projectId, reservationId: full.value.reservationId })).error).toBe(false);
+    await f.expectClaimToolsRetired(f.clients[0], [f.projects[0].id]);
+    expect(f.liveClaim(0)).toBeNull();
+    expect(f.git.list).not.toHaveBeenCalled();
+    expect(f.processes.start).not.toHaveBeenCalled(); expect(f.processes.stop).not.toHaveBeenCalled();
+    // A live session claim gives no /mcp session, its holder principal's credential included, a way to act on it: the
+    // tools stay unknown, no answer names its ID or holder, and the claim and process stay as they were.
+    const claim = f.sessionClaim();
+    const sameCredential = await f.connect(f.issued[0].token);
+    for (const client of [f.clients[0], sameCredential]) {
+      await f.expectClaimToolsRetired(client, [f.projects[0].id]);
+      const run = await f.runWait(client);
+      for (const secret of [claim.claimId, claim.holder.id, SENTINEL]) expect(run.output).not.toContain(secret);
+    }
+    expect(f.liveClaim(0)?.claimId).toBe(claim.claimId);
+    expect(f.liveClaim(1)).toBeNull();
+    expect(f.processes.start).not.toHaveBeenCalled(); expect(f.processes.stop).not.toHaveBeenCalled();
   });
 
-  it("rejects changed claim retries and preserves the original renewal deadline on identical retries", async () => {
-    vi.useFakeTimers({ toFake: ["Date"] });
-    const clock = new ManualMcpClock(Date.now(), now => vi.setSystemTime(now));
-    const f = await fixture(clock), client = f.clients[0];
-    const input = { idempotencyKey: "short-claim", ttlSeconds: 30, start: false };
-    const acquired = await f.claim(client, 0, input);
-    const projectId = f.projects[0].id;
-    const original = f.store.getActiveReservation(projectId)!;
-    clock.advance(9_000);
-    for (const changed of [{ ttlSeconds: 1800 }, { start: true }]) {
-      const result = await f.claim(client, 0, { ...input, ...changed });
-      expect(result.error).toBe(true);
-      expect(result.output).toContain("idempotency_conflict");
-    }
-    expect((await f.claim(client, 0, input)).value.reservationId).toBe(acquired.value.reservationId);
-    expect(f.store.getActiveReservation(projectId)?.expiresAt).toBe(original.expiresAt);
-    expect(f.processes.start).not.toHaveBeenCalled();
-    clock.advance(2_000);
-    const renewed = f.store.getActiveReservation(projectId)!;
-    expect(renewed.id).toBe(original.id);
-    expect(Date.parse(renewed.expiresAt!)).toBeGreaterThan(Date.parse(original.expiresAt!));
-  });
-
-  it.each(["released", "expired"] as const)("refuses retained runtime successes and failures after the original claim is %s", async mode => {
-    vi.useFakeTimers({ toFake: ["Date"] });
-    const clock = new ManualMcpClock(Date.now(), now => vi.setSystemTime(now));
-    const f = await fixture(clock), client = f.clients[0], projectId = f.projects[0].id;
-    const acquired = await f.claim(client, 0, { start: true });
-    const target = { projectId, reservationId: acquired.value.reservationId };
-    const success = { ...target, idempotencyKey: "retained-success" };
-    expect((await f.call(client, "start_project", success)).value).toMatchObject({ outcome: "noop", leaseHeld: true });
-    f.processes.start.mockRejectedValueOnce(new Error(SENTINEL));
-    const failure = { ...target, idempotencyKey: "retained-failure" };
-    expect((await f.call(client, "restart_project", failure)).value).toMatchObject({ outcome: "failed", leaseHeld: true });
-    for (const [tool, input] of [["start_project", success], ["restart_project", failure]] as const) {
-      expect((await f.call(client, tool, input)).value).toMatchObject({ replayed: true });
-    }
-    const starts = f.processes.start.mock.calls.length, stops = f.processes.stop.mock.calls.length;
-    if (mode === "released") f.store.releaseReservation(projectId, "local-user", true);
-    // Advance wall time without running renewal timers: the session still holds its old handle.
-    else vi.setSystemTime(Date.now() + 121_000);
-    expect(f.store.getActiveReservation(projectId)).toBeNull();
-    for (const [tool, input] of [["start_project", success], ["restart_project", failure]] as const) {
-      const denied = await f.call(client, tool, input);
-      expect(denied.error).toBe(true);
-      expect(denied.output).toMatch(/^claim_stale:/);
-      expect(denied.output).not.toContain("leaseHeld");
-    }
-    expect(f.processes.start).toHaveBeenCalledTimes(starts);
-    expect(f.processes.stop).toHaveBeenCalledTimes(stops);
-  });
-
-  it("reauthorizes receipt/claim replays after delegation revocation and stops automatic renewal without releasing or stopping", async () => {
-    vi.useFakeTimers({ toFake: ["Date"] });
-    const clock = new ManualMcpClock(Date.now(), now => vi.setSystemTime(now));
-    const f = await fixture(clock), client = f.clients[0];
-    const acquired = await f.claim(client, 0, { start: true, idempotencyKey: "claim-replay" });
-    const reservationId = acquired.value.reservationId, projectId = f.projects[0].id;
-    const input = { projectId, reservationId, idempotencyKey: "runtime-replay" };
-    expect((await f.call(client, "start_project", input)).value.outcome).toBe("noop");
-    const lease = f.store.getActiveReservation(projectId)!;
-    f.authority.revokeDelegation({ principalId: f.agents[0].id, projectId, expectedRevision: 1 });
-    expect((await f.call(client, "start_project", input)).error).toBe(true);
-    expect((await f.claim(client, 0, { start: true, idempotencyKey: "claim-replay" })).error).toBe(true);
-    expect((await f.status(client, projectId)).output).toMatch(/^project_access_denied:/);
-    for (const name of ["renew_project_claim", "release_project_claim"]) expect((await f.call(client, name, { projectId, reservationId })).error).toBe(true);
-    clock.advance(45_000);
-    expect(f.store.getActiveReservation(projectId)).toMatchObject({ id: reservationId, expiresAt: lease.expiresAt });
-    expect(f.runtimes.get(projectId)?.phase).toBe("running");
-    expect(f.processes.stop).not.toHaveBeenCalled();
-    clock.advance(80_000);
-    expect(f.store.getActiveReservation(projectId)).toBeNull();
-    expect(f.runtimes.get(projectId)?.phase).toBe("running");
-  });
-
-  it("revokes a rotated credential on the next MCP call and prevents a replacement session adopting its lease", async () => {
+  it("revokes a rotated credential on the next MCP call and gives a replacement session no claim", async () => {
     const f = await fixture(), client = f.clients[0], projectId = f.projects[0].id;
-    const held = await f.claim(client);
+    const held = f.sessionClaim();
     const rotated = f.authority.rotate({ credentialId: f.issued[0].credential.id, projects: [{ projectId, actions: ["projects:read", "claims:manage"] }] });
     await expect(f.runWait(client)).rejects.toMatchObject({ code: 401 });
     const replacement = await f.connect(rotated.token);
-    const status = (await f.status(replacement, projectId)).value;
-    expect(status).toMatchObject({ actions: ["projects:read", "claims:manage"], claim: "other", ownClaim: null });
-    expect((await f.call(replacement, "renew_project_claim", { projectId, reservationId: held.value.reservationId })).error).toBe(true);
-    expect(f.store.getActiveReservation(projectId)?.id).toBe(held.value.reservationId);
+    expect((await f.status(replacement, projectId)).value).toEqual({ id: projectId, actions: ["projects:read", "claims:manage"] });
+    await f.expectClaimToolsRetired(replacement, [projectId]);
+    expect(f.liveClaim()?.claimId).toBe(held.claimId);
     // The removed HTTP revoke-token (D3-1c, row 11.10) left with the whole route (D3-3b): the replacement session keeps working.
     expect((await f.admin({ action: "revoke-token", credentialId: rotated.credential.id })).status).toBe(404);
     expect((await f.status(replacement, projectId)).error).toBe(false);
@@ -692,7 +606,7 @@ describe("scoped runtime HTTP/MCP/CLI boundaries", () => {
     expect((await f.status(f.clients[0], f.projects[0].id)).output).toMatch(/^project_access_denied:/);
     // The second delegation has no expiry and the agent credential is durable.
     clock.advance(240_000);
-    expect((await f.status(f.clients[1], f.projects[1].id)).value).toMatchObject({ id: f.projects[1].id, actions: all });
+    expect((await f.status(f.clients[1], f.projects[1].id)).value).toEqual({ id: f.projects[1].id, actions: all });
     // The sponsor is an account, not a session: it holds no credential at all.
     expect(f.store.listPrincipalCredentials(f.authority.sponsor.id)).toEqual([]);
     f.authority.disableSponsor();
@@ -747,11 +661,11 @@ describe("independent scoped configuration transport boundaries", () => {
     expect((await f.call(profiles, "set_test_preset_timeout", timeout)).error).toBe(true);
     for (const client of [profiles, config]) {
       expect((await f.status(client, projectId)).output).toMatch(/^project_access_denied:/);
-      expect((await f.claim(client)).error).toBe(true);
+      await f.expectClaimToolsRetired(client, [projectId]);
     }
     expect((await f.call(profiles, "select_environment_profile", { ...select, idempotencyKey: "permitted-select" })).value).toMatchObject({ outcome: "completed", configurationRevision: 3 });
     expect((await f.call(config, "set_test_preset_timeout", { ...timeout, idempotencyKey: "permitted-timeout" })).value).toMatchObject({ outcome: "completed", configurationRevision: 4 });
-    expect(f.store.getActiveReservation(projectId)).toBeNull();
+    expect(f.liveClaim()).toBeNull();
     expect(f.processes.start).not.toHaveBeenCalled();
     expect(f.processes.stop).not.toHaveBeenCalled();
   });
@@ -827,10 +741,9 @@ describe("independent scoped configuration transport boundaries", () => {
     expect(selected).toMatchObject({ schemaVersion: 1, projectId, operation: "select_environment_profile", outcome: "completed", replayed: false, configurationRevision: 3, selectedProfile: "staging" });
     expect((await f.call(client, "select_environment_profile", select)).value).toEqual({ ...selected, replayed: true });
     expect((await f.call(client, "select_environment_profile", { ...select, name: "default" })).output).toMatch(/^idempotency_conflict:/);
-    // Configuration and runtime operations share one key namespace.
-    const runtimeClaim = (await f.claim(client, 0, { idempotencyKey: "runtime-claim" })).value;
-    expect((await f.call(client, "stop_project", { projectId, reservationId: runtimeClaim.reservationId, idempotencyKey: "select" })).output).toMatch(/^idempotency_conflict:/);
-    await f.call(client, "release_project_claim", { projectId, reservationId: runtimeClaim.reservationId });
+    // The runtime tools that once shared this key namespace are gone (D3-4/D3-5); the retained receipt is unaffected.
+    await f.expectClaimToolsRetired(client, [projectId]);
+    expect((await f.call(client, "select_environment_profile", select)).value).toEqual({ ...selected, replayed: true });
     const noOp = (await f.call(client, "select_environment_profile", { ...select, expectedRevision: 3, idempotencyKey: "noop" })).value;
     expect(noOp).toMatchObject({ outcome: "noop", configurationRevision: 3 });
     const stale = { ...select, idempotencyKey: "stale" };
@@ -857,37 +770,44 @@ describe("independent scoped configuration transport boundaries", () => {
     expect(f.audits()).toHaveLength(2);
   });
 
-  it("uses the own claim's worktree and refuses foreign, human, rotated and stale ownership", async () => {
+  it("refuses every scoped configuration write while a session claim is live, whatever lease it names, and needs none without one", async () => {
+    // No /mcp session can hold or present a session claim (D3-4/D3-5), and no legacy lease is an exact-session bridge:
+    // a live claim of any holder refuses the write for every session and credential, and its release restores the
+    // unclaimed path, which needs no reservation. The holder's own legacy writes wait for D3-6/D3-7.
     const f = await fixture(), { client, credential } = await f.configurationClient();
     const projectId = f.projects[0].id, main = f.projects[0].repositoryPath, feature = `${main}-feature`;
     f.worktrees.get(main)!.push({ ...f.worktrees.get(main)![0], path: feature });
     f.store.setSelectedWorktree(projectId, main);
-    const claim = (await f.claim(client, 0, { worktreePath: feature })).value;
+    const claim = f.sessionClaim(0, feature);
     expect(f.store.getProject(projectId)!.selectedWorktreePath).toBe(main);
-    const input = { projectId, worktreePath: feature, presetId: "node:test", timeoutMs: 1000, expectedRevision: 2, idempotencyKey: "own", reservationId: claim.reservationId };
-    expect((await f.call(client, "set_test_preset_timeout", { ...input, worktreePath: main, idempotencyKey: "wrong-path" })).output).toMatch(/^claim_worktree_mismatch:/);
+    const input = { projectId, worktreePath: feature, presetId: "node:test", timeoutMs: 1000, expectedRevision: 2, idempotencyKey: "unnamed" };
     const sameCredential = await f.connect(credential.token);
     f.authority.delegate({ principalId: f.agents[1].id, projectId, actions: configurationActions, expectedRevision: 0 });
     const foreign = f.authority.issue({ principalId: f.agents[1].id, label: "foreign", projects: [{ projectId, actions: configurationActions }] });
-    for (const other of [sameCredential, await f.connect(foreign.token)]) {
-      expect((await f.call(other, "set_test_preset_timeout", input)).output).toMatch(/^claim_not_owned:/);
-      expect((await f.call(other, "set_test_preset_timeout", { projectId, worktreePath: feature, presetId: "node:test", timeoutMs: 1000, expectedRevision: 2, idempotencyKey: "no-claim" })).output).toMatch(/^claim_required:/);
+    let attempt = 0;
+    for (const session of [client, sameCredential, await f.connect(foreign.token)]) {
+      expect((await f.call(session, "set_test_preset_timeout", { ...input, idempotencyKey: `unnamed-${++attempt}` })).output).toMatch(/^claim_required:/);
+      // The claim's own ID is no lease of this session.
+      expect((await f.call(session, "set_test_preset_timeout", { ...input, reservationId: claim.claimId, idempotencyKey: `named-${attempt}` })).output).toMatch(/^claim_not_owned:/);
+      expect((await f.call(session, "select_environment_profile", { projectId, name: "staging", expectedRevision: 2, idempotencyKey: `select-${attempt}` })).output).toMatch(/^claim_required:/);
     }
-    expect((await f.call(client, "set_test_preset_timeout", input)).value).toMatchObject({ outcome: "completed", configurationRevision: 3 });
-    const select = { projectId, name: "staging", expectedRevision: 3, idempotencyKey: "profile", reservationId: claim.reservationId };
+    expect(f.store.getProjectConfigurationRevision(projectId)).toBe(2);
+    expect(f.audits()).toEqual([]);
+    expect(f.liveClaim()?.claimId).toBe(claim.claimId);
+    // Released, the same writes need no reservation; an owned runtime still refuses a profile change.
+    f.releaseSessionClaim(0, claim.claimId);
+    expect((await f.call(client, "set_test_preset_timeout", { ...input, idempotencyKey: "released" })).value).toMatchObject({ outcome: "completed", configurationRevision: 3 });
+    const select = { projectId, name: "staging", expectedRevision: 3, idempotencyKey: "profile" };
     f.runtimes.get(projectId)!.phase = "running";
     expect((await f.call(client, "select_environment_profile", select)).output).toMatch(/^runtime_active:/);
     f.runtimes.get(projectId)!.phase = "stopped";
     expect((await f.call(client, "select_environment_profile", { ...select, idempotencyKey: "stopped" })).value).toMatchObject({ outcome: "completed", configurationRevision: 4 });
+    // A rotated credential is refused at once; a later claim fences its replacement too.
     const rotated = f.authority.rotate({ credentialId: credential.credential.id });
     const replacement = await f.connect(rotated.token);
-    await expect(f.call(client, "set_test_preset_timeout", input)).rejects.toMatchObject({ code: 401 });
-    expect((await f.call(replacement, "set_test_preset_timeout", input)).output).toMatch(/^claim_not_owned:/);
-    f.store.releaseReservation(projectId, "test", true);
-    expect((await f.call(replacement, "set_test_preset_timeout", { ...input, expectedRevision: 4, idempotencyKey: "stale" })).output).toMatch(/^claim_not_owned:/);
-    const held = f.store.acquireReservation({ projectId, worktreePath: main, kind: "human", owner: SENTINEL, reason: SENTINEL });
-    expect((await f.call(replacement, "select_environment_profile", { projectId, name: "default", expectedRevision: 4, idempotencyKey: "human" })).output).toMatch(/^claim_required:/);
-    expect(f.store.getActiveReservation(projectId)?.id).toBe(held.id);
+    await expect(f.call(client, "set_test_preset_timeout", { ...input, idempotencyKey: "released" })).rejects.toMatchObject({ code: 401 });
+    f.sessionClaim(0, main);
+    expect((await f.call(replacement, "select_environment_profile", { projectId, name: "default", expectedRevision: 4, idempotencyKey: "claimed-again" })).output).toMatch(/^claim_required:/);
     expect(f.store.getProjectConfigurationRevision(projectId)).toBe(4);
     expect(f.audits()).toHaveLength(2);
     expect(f.processes.start).not.toHaveBeenCalled();

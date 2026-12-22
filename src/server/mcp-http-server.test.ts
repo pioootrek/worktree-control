@@ -6,7 +6,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import type { DashboardResponse, ProjectSnapshot, Reservation } from "@/shared/contracts";
+import type { DashboardResponse, ProjectSnapshot } from "@/shared/contracts";
 import type { ControlService } from "./control-service";
 import { createMcpControllerServer, type McpControllerServer } from "./mcp-http-server";
 
@@ -24,6 +24,12 @@ const RETIRED_LIFECYCLE_TOOLS = ["knowledge_archive_project", "knowledge_restore
 const RETIRED_ATTACHMENT_TOOLS = [
   "knowledge_attachments", "knowledge_attachment_policy", "knowledge_check_attachment_batch", "knowledge_attachment", "knowledge_create_attachment",
 ] as const;
+
+/**
+ * The legacy claim and runtime tools, retired with no alias in the joint cutover (D3-4/D3-5): `claim_acquire`,
+ * `claim_renew`, `claim_release` and the `runtime_*` tools on /mcp/operations replace them.
+ */
+const RETIRED_CLAIM_RUNTIME_TOOLS = ["claim_project", "start_project", "restart_project", "stop_project", "renew_project_claim", "release_project_claim"] as const;
 
 const projectId = "09ca1e75-1f7a-4bb5-a607-a0af3a785260";
 const reservationId = "a3a76c68-c531-4dc8-838a-88416746a581";
@@ -67,7 +73,6 @@ const snapshot: ProjectSnapshot = {
     logs: [],
     resources: { status: "available", currentRssBytes: 128_000_000, peakRssBytes: 140_000_000, cpuPercent: 12.5, processCount: 3, sampledAt: "2026-08-29T00:00:05.000Z", sampleAgeSeconds: 0, warningThresholdBytes: null, history: [] },
   },
-  reservation: null,
   storage: [{
     worktreePath: "/code/web",
     status: "available",
@@ -186,38 +191,13 @@ describe("MCP loopback server", () => {
     await client.close().catch(() => undefined);
   });
 
-  it("authenticates clients, exposes project tools, and keeps lease tokens out of tool results", async () => {
-    const reservation: Reservation = {
-      id: reservationId,
-      projectId,
-      worktreePath: "/code/web",
-      kind: "agent",
-      owner: "agent:mcp:test",
-      reason: "Test",
-      createdAt: "2026-08-29T00:00:00.000Z",
-      expiresAt: "2026-08-29T00:30:00.000Z",
-      maximumExpiresAt: "2026-08-29T08:00:00.000Z",
-    };
+  it("authenticates clients, exposes project tools, and never presents a lease or reaches a retired claim or runtime path", async () => {
     const capacity = { enabled: true, limit: 2, used: 1, available: 1, holders: [{ projectId, projectName: "Web", phase: "running" as const }] };
     const testQueue = { limit: 1, running: 0, queued: 0 };
     const dashboard = vi.fn(async (): Promise<DashboardResponse> => ({ projects: [snapshot], capacity, testQueue }));
-    const projectSummaries = vi.fn(() => [{ project: snapshot.project, runtime: snapshot.runtime, reservation: snapshot.reservation }]);
+    const projectSummaries = vi.fn(() => [{ project: snapshot.project, runtime: snapshot.runtime }]);
     const projectSnapshot = vi.fn(async () => snapshot);
     const waitForStatusChange = vi.fn(() => ({ changed: false, epoch: "epoch", cursor: "run-cursor", retryAfterMs: 1000 }));
-    const claimProject = vi.fn(async () => ({
-      reservation,
-      leaseToken: "never-return-this-lease-secret",
-      snapshot: { ...snapshot, reservation },
-      operationError: null,
-      operationErrorCode: null,
-    }));
-    const releaseAgentClaim = vi.fn();
-    const operateClaimedRuntime = vi.fn(async (_projectId, _reservationId, action) => ({
-      schemaVersion: 1 as const, operationId: "runtime-operation", action, projectId, reservationId,
-      outcome: "completed" as const, replayed: false, observedAt: "2026-09-08T00:00:00.000Z", port: 3000,
-      claimedWorktreePath: "/code/web", runtime: { phase: "running" as const, worktreePath: "/code/web", startedAt: "2026-09-08T00:00:00.000Z" },
-      error: null, leaseHeld: true, occupiesCapacity: true, capacity: { enabled: true, limit: 2, used: 1, available: 1 },
-    }));
     const setProjectEnvironment = vi.fn(() => ({ ...snapshot.project, environment: { PLAYWRIGHT_E2E: "1" } }));
     const saveEnvironmentProfile = vi.fn(async () => snapshot.project);
     const selectEnvironmentProfile = vi.fn(async () => snapshot.project);
@@ -234,7 +214,6 @@ describe("MCP loopback server", () => {
     const enqueueTest = vi.fn(async () => queuedRun);
     const testRun = vi.fn(() => queuedRun);
     const cancelTest = vi.fn(() => ({ ...queuedRun, phase: "cancelled" as const }));
-    const compactProjectStatus = vi.fn(() => ({ schemaVersion: 1, epoch: "epoch", cursor: "project-cursor", observedAt: "2026-09-08T00:00:00.000Z", retryAfterMs: 5000, status: { projectId } }));
     const compactTestRunStatus = vi.fn(() => ({ schemaVersion: 1, epoch: "epoch", cursor: "run-cursor", observedAt: "2026-09-08T00:00:00.000Z", retryAfterMs: 1000, status: { runId: queuedRun.id } }));
     const service = {
       dashboard,
@@ -245,14 +224,9 @@ describe("MCP loopback server", () => {
       enqueueTest,
       testRun,
       cancelTest,
-      compactProjectStatus,
       compactTestRunStatus,
       runtimeLogs: vi.fn(() => ({ projectId, lines: ["ready"], retainedLines: 1, truncated: false })),
       waitForStatusChange,
-      claimProject,
-      renewAgentClaim: vi.fn(() => reservation),
-      releaseAgentClaim,
-      operateClaimedRuntime,
       setProjectEnvironment,
       saveEnvironmentProfile,
       selectEnvironmentProfile,
@@ -334,12 +308,6 @@ describe("MCP loopback server", () => {
       "configure_godot_web",
       "get_web_export_status",
       "rebuild_web_export",
-      "claim_project",
-      "start_project",
-      "restart_project",
-      "stop_project",
-      "renew_project_claim",
-      "release_project_claim",
     ]);
 
     const capacityResult = await client.callTool({ name: "get_server_capacity", arguments: {} });
@@ -355,7 +323,6 @@ describe("MCP loopback server", () => {
     for (const name of RETIRED_TOOLS) expect(await client.callTool({ name, arguments: { projectId } })).toMatchObject(notFound(name));
     expect(projectSnapshot).toHaveBeenCalledTimes(snapshots);
     expect(projectSummaries).not.toHaveBeenCalled();
-    expect(compactProjectStatus).not.toHaveBeenCalled();
     expect(dashboard).not.toHaveBeenCalled();
     // Only the capacity and queue views stay as resources; the project URIs and both templates are gone.
     expect((await client.listResources()).resources.map(({ uri }) => uri)).toEqual(["worktree-switcher://capacity", "worktree-switcher://tests/queue"]);
@@ -381,7 +348,6 @@ describe("MCP loopback server", () => {
       expect(refused).toMatchObject({ isError: true, content: [{ type: "text", text: expect.stringContaining("Input validation error") }] });
     }
     expect(waitForStatusChange).toHaveBeenCalledTimes(waitsBefore);
-    expect(compactProjectStatus).not.toHaveBeenCalled();
 
     const testPresetsResult = await client.callTool({ name: "list_test_presets", arguments: { projectId } });
     expect(JSON.stringify(testPresetsResult)).toContain("node:test");
@@ -473,46 +439,20 @@ describe("MCP loopback server", () => {
     await client.callTool({ name: "delete_environment_profile", arguments: { projectId, name: "e2e" } });
     expect(deleteEnvironmentProfile).toHaveBeenCalled();
 
-    const claim = await client.callTool({
-      name: "claim_project",
-      arguments: {
-        projectId,
-        worktreePath: "/code/web",
-        reason: "Run tests",
-        idempotencyKey: "test-run-1",
-      },
-    });
-    expect(JSON.stringify(claim)).not.toContain("never-return-this-lease-secret");
-    expect(JSON.stringify(claim)).toContain("leaseHeld");
-    const compactClaim = await client.callTool({
-      name: "claim_project",
-      arguments: { projectId, worktreePath: "/code/web", reason: "Run tests", idempotencyKey: "test-run-compact", responseMode: "compact" },
-    });
-    expect(JSON.stringify(compactClaim)).toContain("project-cursor");
-    expect(JSON.stringify(compactClaim)).not.toContain("never-return-this-lease-secret");
-    // The compact project status survives inside the compact claim, bound to this session's owner.
-    expect(compactProjectStatus).toHaveBeenCalledWith(projectId, expect.stringMatching(/^agent:mcp:/));
-    expect(claimProject).toHaveBeenLastCalledWith(expect.objectContaining({ idempotencyKey: "test-run-compact" }), undefined, false);
-    const firstRestart = await client.callTool({ name: "restart_project", arguments: { projectId, reservationId, idempotencyKey: "restart-1" } });
-    const replayedRestart = await client.callTool({ name: "restart_project", arguments: { projectId, reservationId, idempotencyKey: "restart-1" } });
-    expect(operateClaimedRuntime).toHaveBeenCalledOnce();
-    expect(JSON.stringify(firstRestart)).not.toContain("never-return-this-lease-secret");
-    const replayedText = (replayedRestart as { content: Array<{ type: "text"; text: string }> }).content[0].text;
-    expect(JSON.parse(replayedText)).toMatchObject({ replayed: true, operationId: "runtime-operation" });
-    const conflictingRetry = await client.callTool({ name: "stop_project", arguments: { projectId, reservationId, idempotencyKey: "restart-1" } });
-    expect(conflictingRetry.isError).toBe(true);
-    expect(JSON.stringify(conflictingRetry)).toContain("idempotency key");
-    expect(operateClaimedRuntime).toHaveBeenCalledOnce();
-    await client.callTool({ name: "save_environment_profile", arguments: { projectId, name: "claimed", environment: { PLAYWRIGHT_E2E: "2" } } });
-    expect(saveEnvironmentProfile).toHaveBeenLastCalledWith(projectId, "claimed", { PLAYWRIGHT_E2E: "2" }, {
+    // The claim and runtime tools left this listener (D3-4/D3-5): unknown tools, with the arguments they once accepted,
+    // that leave no claim handle or renewal timer in the session.
+    for (const name of RETIRED_CLAIM_RUNTIME_TOOLS) {
+      expect(await client.callTool({ name, arguments: {
+        projectId, reservationId, worktreePath: "/code/web", reason: "Run tests", idempotencyKey: `retired-${name}`, ttlSeconds: 30, responseMode: "compact",
+      } }), name).toMatchObject(notFound(name));
+    }
+    expect(await controller.diagnosticsSnapshot()).toMatchObject({ claims: 0, renewalTimers: 0 });
+    // Without a claim tool the session never holds a lease to present: later configuration carries none.
+    await client.callTool({ name: "save_environment_profile", arguments: { projectId, name: "unclaimed", environment: { PLAYWRIGHT_E2E: "2" } } });
+    expect(saveEnvironmentProfile).toHaveBeenLastCalledWith(projectId, "unclaimed", { PLAYWRIGHT_E2E: "2" }, {
       owner: expect.stringMatching(/^agent:mcp:/),
-      leaseToken: "never-return-this-lease-secret",
+      leaseToken: undefined,
     });
-    await client.callTool({
-      name: "release_project_claim",
-      arguments: { projectId, reservationId },
-    });
-    expect(releaseAgentClaim).toHaveBeenCalledOnce();
     await client.close();
   });
 });
@@ -559,69 +499,26 @@ describe("bounded MCP diagnostics", () => {
     await expect.poll(async () => (await controller.diagnosticsSnapshot() as { operations: number }).operations).toBe(0);
     await client.close(); await call;
   });
-  it.each(["delete", "policy"] as const)("does not retain or renew a claim that finishes after %s closes its session", async (reason) => {
-    let finish!: () => void;
-    const pending = new Promise<void>(resolve => { finish = resolve; });
-    const reservation = { id: reservationId, projectId, worktreePath: "/code/web" } as Reservation;
-    const claimProject = vi.fn(async () => {
-      await pending;
-      return { reservation, leaseToken: "owned-late-claim-secret", snapshot: { ...snapshot, reservation }, operationError: null, operationErrorCode: null };
-    });
-    const renewAgentClaim = vi.fn();
-    const releaseAgentClaim = vi.fn();
-    const { controller, client, transport } = await setup({ claimProject, renewAgentClaim, releaseAgentClaim });
-    const call = client.callTool({ name: "claim_project", arguments: {
-      projectId, worktreePath: "/code/web", reason: "owned race fixture", idempotencyKey: "late-claim", ttlSeconds: 30,
-    } }).catch(() => undefined);
-    await expect.poll(() => claimProject.mock.calls.length).toBe(1);
-    if (reason === "delete") await transport.terminateSession();
-    else await controller.closeSessions();
-    expect(await controller.diagnosticsSnapshot()).toMatchObject({ logicalSessions: 0, drainingSessions: 1, operations: 1, claims: 0, renewalTimers: 0, lifetimeTimers: 0 });
-    await client.close(); await call;
-    await expect.poll(async () => (await controller.diagnosticsSnapshot() as { openResponses: number }).openResponses).toBe(0);
+  it.each(["delete", "policy"] as const)("holds no claim handle or renewal timer when %s closes a session whose retired claim tools were called", async reason => {
+    // The legacy claim tools and their session handles left this listener (D3-4/D3-5); claims renew on /mcp/operations.
+    const { controller, client, transport } = await setup();
+    for (const name of RETIRED_CLAIM_RUNTIME_TOOLS) {
+      expect(await client.callTool({ name, arguments: { projectId, reservationId, worktreePath: "/code/web", reason: "owned race fixture", idempotencyKey: name, ttlSeconds: 30 } }))
+        .toMatchObject(notFound(name));
+    }
+    expect(await controller.diagnosticsSnapshot()).toMatchObject({ logicalSessions: 1, claims: 0, renewalTimers: 0, operations: 0 });
     const timers = vi.spyOn(globalThis, "setTimeout");
     try {
-      finish();
-      await expect.poll(async () => (await controller.diagnosticsSnapshot() as { operations: number }).operations).toBe(0);
-      expect(await controller.diagnosticsSnapshot()).toMatchObject({ logicalSessions: 0, drainingSessions: 0, claims: 0, renewalTimers: 0, lifetimeTimers: 0, sessions: [], automaticRenewals: 0, automaticRenewalFailures: 0 });
+      if (reason === "delete") await transport.terminateSession();
+      else await controller.closeSessions();
+      await client.close();
+      await expect.poll(async () => (await controller.diagnosticsSnapshot() as { openResponses: number }).openResponses).toBe(0);
+      expect(await controller.diagnosticsSnapshot()).toMatchObject({ logicalSessions: 0, drainingSessions: 0, claims: 0, renewalTimers: 0, lifetimeTimers: 0,
+        sessions: [], automaticRenewals: 0, automaticRenewalFailures: 0 });
       expect(timers.mock.calls.filter(([, delay]) => delay === 10000)).toEqual([]);
-      expect(renewAgentClaim).not.toHaveBeenCalled();
-      // Preserve the accepted mutation and remaining lease TTL, never replay or
-      // release it as an incidental side effect of session cleanup.
-      expect(releaseAgentClaim).not.toHaveBeenCalled();
-      expect(claimProject).toHaveBeenCalledOnce();
     } finally {
       timers.mockRestore();
-      finish();
-      await client.close(); await call;
-    }
-  });
-  it.each(["renew_project_claim", "release_project_claim"] as const)("keeps gauges balanced when %s settles after session close", async name => {
-    let finish!: () => void;
-    const pending = new Promise<void>(resolve => { finish = resolve; });
-    const reservation = { id: reservationId, projectId, worktreePath: "/code/web" } as Reservation;
-    const operation = vi.fn(async () => { await pending; return reservation; });
-    const service = {
-      claimProject: vi.fn(async () => ({ reservation, leaseToken: "owned-settlement-secret", snapshot: { ...snapshot, reservation }, operationError: null, operationErrorCode: null })),
-      renewAgentClaim: name === "renew_project_claim" ? operation : vi.fn(),
-      releaseAgentClaim: name === "release_project_claim" ? operation : vi.fn(),
-    } as unknown as Partial<ControlService>;
-    const { controller, client } = await setup(service);
-    await client.callTool({ name: "claim_project", arguments: { projectId, worktreePath: "/code/web", reason: "owned race fixture", idempotencyKey: "claim", ttlSeconds: 30 } });
-    expect(await controller.diagnosticsSnapshot()).toMatchObject({ claims: 1, renewalTimers: 1 });
-    const call = client.callTool({ name, arguments: { projectId, reservationId } }).catch(() => undefined);
-    await expect.poll(() => operation.mock.calls.length).toBe(1);
-    await controller.closeSessions();
-    expect(await controller.diagnosticsSnapshot()).toMatchObject({ claims: 0, renewalTimers: 0, operations: 1 });
-    try {
-      await client.close(); await call;
-      await expect.poll(async () => (await controller.diagnosticsSnapshot() as { openResponses: number }).openResponses).toBe(0);
-      finish();
-      await expect.poll(async () => (await controller.diagnosticsSnapshot() as { operations: number }).operations).toBe(0);
-      expect(await controller.diagnosticsSnapshot()).toMatchObject({ claims: 0, renewalTimers: 0, lifetimeTimers: 0, drainingSessions: 0, sessions: [] });
-    } finally {
-      finish();
-      await client.close(); await call;
+      await client.close();
     }
   });
   it("cleans a rejected initialize exactly once even before a session ID is assigned", async () => {

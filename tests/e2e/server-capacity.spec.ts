@@ -27,9 +27,12 @@ test("the real dashboard enforces, reuses, and lowers server capacity", async ({
     await page.keyboard.press("Escape");
     await expect(page.getByText("project-b: start completed.", { exact: true })).toBeVisible();
 
-    const rejected = page.waitForResponse((response) => response.url().includes(`/api/projects/${c!.id}/operation`));
+    // The dashboard's runtime.start on /api/operations (D3-5): no free slot is busy/capacity_exhausted, nothing begun.
+    const rejected = page.waitForResponse((response) => response.url().endsWith("/api/operations/runtime.start") && (response.request().postData() ?? "").includes(c!.id));
     await startProject("project-c");
-    expect((await rejected).status()).toBe(409);
+    const refusal = await rejected;
+    expect(refusal.status()).toBe(503);
+    expect(await refusal.json()).toMatchObject({ error: { category: "busy", reason: "capacity_exhausted" } });
     await expect(page.getByRole("alert").filter({ hasText: /limit of 2/i })).toBeVisible();
     await endpointUnavailable(c!);
     expect(await Promise.all([endpointIdentity(a!), endpointIdentity(b!)])).toEqual(before);

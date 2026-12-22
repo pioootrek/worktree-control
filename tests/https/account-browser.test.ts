@@ -788,7 +788,6 @@ function recordKnowledgeRequests(page: Page): { content: string[]; legacy: strin
   return seen;
 }
 
-interface ClaimAnswer { operation: string; projectId: string; claim: { reservationId: string; worktreePath: string }; startRequested: boolean; error: unknown; replayed: boolean }
 /** The scoped run envelope that `enqueue` and `status` answer, and that a changed `wait` carries as `result`. */
 interface TestEnvelope {
   schemaVersion: 1; epoch: string; cursor: string; observedAt: string; retryAfterMs: number | null;
@@ -1157,8 +1156,9 @@ describe("account GUI against the real controller over HTTPS", () => {
         await copy.close();
       }
 
-      // Claim, test and release rights still come from the deferred routes' own authority (D3-4, D3-7): the legacy
-      // operator membership, through the same cookie, on the actual worktree and preset the controller discovers.
+      // Test rights still come from the deferred tests route's own authority (D3-7): the legacy operator membership,
+      // through the same cookie, on the actual worktree and preset the controller discovers. Claims do not: the legacy
+      // claim route is retired (D3-4/D3-5), and a claim on the operations surface needs a project role.
       const presets = await runtime("tests", { operation: "presets", projectId: registrationId });
       expect(presets.status).toBe(200);
       const tree = (presets.body as Array<{ worktreePath: string; presets: Array<{ id: string; timeoutMs: number }> }>).find(entry => entry.worktreePath === main);
@@ -1173,21 +1173,21 @@ describe("account GUI against the real controller over HTTPS", () => {
         return listed.items.find(item => item.projectId === runtimeProjectId)?.registrations.find(entry => entry.registrationId === registrationId)?.claim;
       };
       expect(await claimState(), "no claim before this proof").toBe("none");
-      // A claim this proof took and has not released, and a run it queued that has not finished: a failure below
-      // cancels and releases them, so later tests start from no claim, and then reports the original failure.
-      let held: string | null = null, unfinished: string | null = null;
+      // The retired cookie route: the fixed cookie refusal of a path the browser boundary no longer owns, before any
+      // authority, membership or effect.
+      expect(await runtime("mutate", { operation: "claim", projectId: registrationId, idempotencyKey: randomUUID(), worktreePath: main, reason: "GUI HTTPS proof", ttlSeconds: 1800, start: false }))
+        .toEqual({ status: 401, body: { code: "invalid_credential" } });
+      // Nor does the membership confer a claim on the operations surface, where only a project role does.
+      const refusedClaim = await pagePost(page, "/api/operations/claim.acquire", { registrationId, worktreePath: main, reason: "GUI HTTPS proof" });
+      expect(refusedClaim.status, JSON.stringify(refusedClaim.body)).not.toBe(200);
+      expect(Object.keys(refusedClaim.body as object)).toEqual(["error"]);
+      expect(await claimState(), "no claim was taken").toBe("none");
+      // A run this proof queued that has not finished: a failure below cancels it, so later tests start from an idle
+      // queue, and then reports the original failure.
+      let unfinished: string | null = null;
       try {
-        const claimed = await runtime("mutate", { operation: "claim", projectId: registrationId, idempotencyKey: randomUUID(), worktreePath: main, reason: "GUI HTTPS proof", ttlSeconds: 1800, start: false });
-        const taken = (claimed.body as { claim?: { reservationId?: unknown } } | null)?.claim?.reservationId;
-        held = typeof taken === "string" ? taken : null;
-        expect(claimed).toMatchObject({ status: 200, body: { operation: "claim", projectId: registrationId, claim: { worktreePath: main }, startRequested: false, error: null, replayed: false } });
-        const { reservationId } = (claimed.body as ClaimAnswer).claim;
-        expect(reservationId).toMatch(/^[0-9a-f-]{36}$/);
-        expect(await claimState(), "the claim is held").toBe("other");
-        expect(await runtime("mutate", { operation: "renew", projectId: registrationId, idempotencyKey: randomUUID(), reservationId, ttlSeconds: 1800 }))
-          .toMatchObject({ status: 200, body: { operation: "renew", projectId: registrationId, claim: { reservationId, worktreePath: main }, replayed: false } });
-
-        const enqueued = await runtime("tests", { operation: "enqueue", projectId: registrationId, worktreePath: main, presetId, idempotencyKey: randomUUID(), reservationId });
+        // Unclaimed, the run needs no claim (a live session claim would refuse it until D3-6/D3-7).
+        const enqueued = await runtime("tests", { operation: "enqueue", projectId: registrationId, worktreePath: main, presetId, idempotencyKey: randomUUID() });
         const queuedRun = (enqueued.body as { status?: { runId?: unknown } } | null)?.status?.runId;
         unfinished = typeof queuedRun === "string" ? queuedRun : null;
         expect(enqueued).toMatchObject({ status: 200, body: { schemaVersion: 1, epoch: expect.any(String), cursor: expect.any(String), observedAt: expect.any(String),
@@ -1215,21 +1215,15 @@ describe("account GUI against the real controller over HTTPS", () => {
         }
         unfinished = null;
         expect(envelope.status).toMatchObject({ runId, projectId: registrationId, presetId, worktreePath: main, phase: "passed", exitCode: 0 });
-
-        expect(await runtime("mutate", { operation: "release", projectId: registrationId, idempotencyKey: randomUUID(), reservationId }))
-          .toMatchObject({ status: 200, body: { operation: "release", projectId: registrationId, reservationId, released: true, replayed: false } });
-        held = null;
-        expect(await claimState(), "the clean release left no claim").toBe("none");
+        expect(await claimState(), "the run left no claim").toBe("none");
       } catch (error) {
         // Best effort only: a cleanup failure is noted, never thrown in place of the original failure.
-        const cleanup = async (step: string, input: object, route: "mutate" | "tests") => {
+        if (unfinished) {
           try {
-            const answer = await runtime(route, input);
-            if (answer.status !== 200) console.error(`Cleanup ${step} answered ${answer.status}.`);
-          } catch (cleanupError) { console.error(`Cleanup ${step} failed: ${cleanupError instanceof Error ? cleanupError.message : String(cleanupError)}`); }
-        };
-        if (unfinished) await cleanup("cancel", { operation: "cancel", runId: unfinished, projectId: registrationId }, "tests");
-        if (held) await cleanup("release", { operation: "release", projectId: registrationId, idempotencyKey: randomUUID(), reservationId: held }, "mutate");
+            const answer = await runtime("tests", { operation: "cancel", runId: unfinished, projectId: registrationId });
+            if (answer.status !== 200) console.error(`Cleanup cancel answered ${answer.status}.`);
+          } catch (cleanupError) { console.error(`Cleanup cancel failed: ${cleanupError instanceof Error ? cleanupError.message : String(cleanupError)}`); }
+        }
         throw error;
       }
       // None of it was a dashboard request, and none of it conferred a project role.

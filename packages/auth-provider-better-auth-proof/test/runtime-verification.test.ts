@@ -28,8 +28,8 @@ async function assign(f: Awaited<ReturnType<typeof runtimeReaderFixture>>, permi
   await f.legacy.runtime.set({principalId:principal,scope:{kind:"runtime-project",id:f.a.id},role:"operator",permissions,expectedRevision:revision});
 }
 async function fixture() {
-  const f = await runtimeReaderFixture({verification:true,mutations:true});
-  await f.core(() => f.store.releaseReservation(f.a.id,"local-user",true));
+  const f = await runtimeReaderFixture({verification:true});
+  await f.core(() => f.releaseForeignClaim());
   await f.enroll(); const http = await f.listen();
   expect((await http.human.login(HUMAN_PASSWORD,"runtime-human@fixture.invalid")).status).toBe(200);
   expect((await http.existing.login()).status).toBe(200);
@@ -139,25 +139,28 @@ describe("real provider human finite verification",()=>{
       const run=await f.terminal(queued.status.runId);expect(run.phase).toBe("failed");expect(existsSync(f.marker)).toBe(false);
     }finally{blocker.release();await f.close();}
   });
-  it.each(["new-claim","replacement","release","expiry"])("never attaches claim authority backward at dispatch/replay: %s",async mode=>{
+  // A coordination-session claim (D3-4/D3-5) is never presented on this legacy route: the legacy human lease writers are
+  // retired at schema 61, and no legacy requester is an exact-session bridge, so a live claim of any holder fences it.
+  it.each(["human","agent","operator"] as const)("never attaches claim authority backward: a %s session claim after enqueue fails dispatch and refuses replay",async kind=>{
     const f=await fixture(),blocker=await f.block();try{
       await assign(f,rights);
-      const take=async(key:string)=>{const r=await f.http.human.call("/api/runtime/mutate",{body:{operation:"claim",projectId:f.a.id,worktreePath:f.a.repositoryPath,reason:"test",idempotencyKey:key}});expect(r.status).toBe(200);return(r.body.claim as {reservationId:string}).reservationId;};
-      const id=mode==="new-claim"?undefined:await take("first");
-      const queued=await f.enqueue(id?{reservationId:id}:{});
-      if(mode==="new-claim")await take("second");
-      else if(mode==="expiry")await f.sql("UPDATE human_runtime_leases SET expires_at=? WHERE reservation_id=?",[new Date(Date.now()-1000).toISOString(),id]);
-      else {expect((await f.http.human.call("/api/runtime/mutate",{body:{operation:"release",projectId:f.a.id,reservationId:id,idempotencyKey:"release"}})).status).toBe(200);if(mode==="replacement")await take("second");}
-      expect((await f.call({...f.enqueueInput,...(id?{reservationId:id}:{})})).status).toBe(409);
+      const queued=await f.enqueue();
+      const id=await f.core(()=>f.sessionClaim(kind));
+      expect((await f.call(f.enqueueInput)).status).toBe(409);
+      expect((await f.call({...f.enqueueInput,idempotencyKey:"with-id",reservationId:id})).status).toBe(409);
       blocker.release();expect((await f.terminal(queued.status.runId)).phase).toBe("failed");expect(existsSync(f.marker)).toBe(false);
     }finally{blocker.release();await f.close();}
   });
-  it("accepts only the original session-bound human claim and keeps agent/human owners separate",async()=>{
+  it("refuses every session while a session claim is live, whatever claim ID it names, and runs unclaimed once it is released",async()=>{
     const f=await fixture();try{
-      await assign(f,rights);const r=await f.http.human.call("/api/runtime/mutate",{body:{operation:"claim",projectId:f.a.id,worktreePath:f.a.repositoryPath,reason:"test",idempotencyKey:"claim"}});expect(r.status).toBe(200);
-      const reservationId=(r.body.claim as {reservationId:string}).reservationId;
-      expect((await f.call({...f.enqueueInput,idempotencyKey:"other",reservationId},f.second)).status).toBe(409);
-      const run=await f.enqueue({reservationId});expect((await f.terminal(run.status.runId)).phase).toBe("passed");
+      await assign(f,rights);const id=await f.core(()=>f.sessionClaim("human"));
+      let attempt=0;
+      for(const client of [f.http.human,f.second])for(const extra of [{},{reservationId:id}]){
+        expect((await f.call({...f.enqueueInput,...extra,idempotencyKey:`claimed-${++attempt}`},client)).status).toBe(409);
+      }
+      expect(await f.core(()=>f.store.listTestRuns(f.a.id))).toEqual([]);
+      await f.core(()=>f.releaseClaim(id));
+      const run=await f.enqueue();expect((await f.terminal(run.status.runId)).phase).toBe("passed");
     }finally{await f.close();}
   });
   it("rechecks immediately after source preflight before spawn",async()=>{

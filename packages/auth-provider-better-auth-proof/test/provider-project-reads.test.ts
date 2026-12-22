@@ -36,7 +36,7 @@ import { HUMAN_PASSWORD, ORIGIN, PROVIDER_ENTRY, readCommitted } from "./fixture
  * it is set offline under the lock as the mapping upgrade would, stamped from
  * the mapping clock, and each registration's stamp is the `mappingVersion` the
  * reads release. The one claim on a registration is written by the
- * store's own reservation writer. The controller starts in the production
+ * store's own claim slot writer. The controller starts in the production
  * order (lock, store, account mode, startup policy, browser authentication,
  * operation retention, operations runtime, API listener, private socket); the
  * Git reader and the placement are doubles, Git gated where a test holds it.
@@ -65,7 +65,8 @@ const error = (category: string, status: number, reason: string, retry = "none",
 const hidden = error("not_found", 404, "resource_not_found");
 const EMPTY = { items: [], nextCursor: null };
 const PORTS = { alpha: 7461, beta: 7462, loose: 7463 } as const;
-const REGISTRATION_KEYS = ["claim", "mappingVersion", "name", "phase", "port", "registrationId", "worktreePath"];
+/** A claimed summary also carries the claim's pinned worktree (D3-4/D3-5); its holder needs claims:manage. */
+const REGISTRATION_KEYS = ["claim", "claimWorktreePath", "mappingVersion", "name", "phase", "port", "registrationId", "worktreePath"];
 const ROLE_EVENTS = "SELECT event_type,actor,json_extract(details_json,'$.accountId') account,json_extract(details_json,'$.role') role,json_extract(details_json,'$.projectId') project,json_extract(details_json,'$.authenticationMethod') method FROM controller_audit_events WHERE event_type IN ('role.granted','role.revoked') ORDER BY id";
 
 /** Runs every registered step in reverse order, all of them even when one fails. */
@@ -116,9 +117,12 @@ async function projectsFixture() {
       };
       const alpha = register("alpha", p), beta = register("beta", q), loose = register("loose", null);
       store.updateProjectEnvironment(alpha, { SECRET }, "fixture");
-      // A foreign agent claim through the store's reservation writer; its owner and reason are never released.
-      store.acquireReservation({ projectId: alpha, worktreePath: "/code/alpha", kind: "agent", owner: `agent:mcp:${SECRET}`, reason: SECRET,
-        ttlSeconds: 3600, maximumLifetimeSeconds: 7200, leaseTokenHash: "a".repeat(64), idempotencyKey: "foreign-claim" });
+      // A foreign agent session claim through the store's claim slot writer (schema 61 retired the legacy reservation
+      // writers); its holder, credential and reason are never released.
+      const claimed = store.claimSlots().acquire({ registrationId: alpha, claimId: randomUUID(), worktreePath: "/code/alpha", reason: SECRET,
+        holder: { id: randomUUID(), generation: 1, binding: { kind: "credential", path: "agent_token", credentialId: SECRET, generation: 1 } },
+        ttlMs: 3_600_000, now: Date.now() });
+      if (claimed.outcome !== "acquired") throw new Error(`Fixture claim refused: ${claimed.outcome}`);
       return { installation, ids: { p, q, alpha, beta, loose }, versions };
     } finally { await undo.run(); }
   })();
@@ -316,7 +320,7 @@ function unauthenticated(reply: Reply) {
 /** The granted project's own list item: its one registration with the mapping version the fixture stamped, a foreign claim, nothing of another project. */
 function grantedItem(f: Fixture) {
   return { projectId: f.ids.p, name: "Granted project", status: "active", registrationsTruncated: false,
-    registrations: [expect.objectContaining({ registrationId: f.ids.alpha, name: "alpha", port: PORTS.alpha, phase: "stopped", claim: "other", mappingVersion: f.versions.alpha })] };
+    registrations: [expect.objectContaining({ registrationId: f.ids.alpha, name: "alpha", port: PORTS.alpha, phase: "stopped", claim: "other", claimWorktreePath: "/code/alpha", mappingVersion: f.versions.alpha })] };
 }
 
 describe("D3-1e: provider session project reads on /api/operations", () => {

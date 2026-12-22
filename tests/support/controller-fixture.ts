@@ -8,6 +8,7 @@ import { promisify } from "node:util";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport, StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type { ProjectMutationResults, ProjectMutationSummary } from "../../src/shared/contracts/project-mutations";
+import type { RuntimeReceipt } from "../../src/shared/contracts/runtime-results";
 import type { LegacyAgentCredential, LegacyAgentToken, LegacyAgentTokenInput } from "./legacy-agent-tokens";
 import type { LegacyKnowledgeGrant, LegacyKnowledgeGrantInput } from "./legacy-knowledge-grants";
 
@@ -19,8 +20,8 @@ export type FixtureProjectKind = "node" | "django";
 /**
  * One fixture repository, registered with `project.create` (D3-3b) under a parent project of the same name.
  *
- * - `id` is the registration ID. The deferred runtime paths still address it: `/api/projects/<id>/...`, the legacy
- *   `/mcp` runtime tools, test runs and the dashboard snapshot's `project.id`.
+ * - `id` is the registration ID. The claim and runtime operations (`registrationId`), the remaining
+ *   `/api/projects/<id>/...` settings routes, test runs and the dashboard snapshot's `project.id` address it.
  * - `projectId` is the parent project: Knowledge, roles, `project.status` and the project mutations address it.
  *   It is never the registration ID.
  * - `mappingVersion` is the registration's mapping version as `project.create` answered it. A detach or move takes
@@ -86,6 +87,12 @@ export interface ControllerFixture {
    * retired (D3-3b). Throws unless the answer is one active project of that name and no registration.
    */
   createProject(name: string, key?: string): Promise<ProjectMutationSummary>;
+  /**
+   * One runtime mutation of the installation on `/api/operations` (D3-5; the legacy `/api/projects/<id>/operation`
+   * route is retired): `start` and `switch` name `worktreePath`, `restart` and `stop` act on the server's own.
+   * Unclaimed, so the permission alone decides. Throws unless the receipt is `completed` (or a `noop` stop).
+   */
+  runtime(action: "start" | "restart" | "stop" | "switch", registrationId: string, worktreePath?: string): Promise<RuntimeReceipt>;
   /**
    * Whether `token` opens a session on the legacy `/mcp` listener now: a credential check without any tool,
    * read or write. A live scoped agent token opens one even with nothing registered (its tool methods are then
@@ -302,6 +309,16 @@ export async function startControllerFixture(projectCount = 3, projectKinds: Fix
     }
     return project;
   };
+  const runtime = async (action: "start" | "restart" | "stop" | "switch", registrationId: string, worktreePath?: string): Promise<RuntimeReceipt> => {
+    const targeted = action === "start" || action === "switch";
+    if (targeted !== (worktreePath !== undefined)) throw new Error(`runtime.${action} ${targeted ? "needs" : "takes no"} worktree path.`);
+    const result = await operation<RuntimeReceipt>(`runtime.${action}`, targeted ? { registrationId, worktreePath } : { registrationId });
+    const receipt = result.body as RuntimeReceipt, outcome = result.status === 200 ? receipt.outcome : undefined;
+    if (outcome !== "completed" && !(action === "stop" && outcome === "noop")) {
+      throw new Error(`runtime.${action} did not complete: ${outcome === "failed" ? `failed/${String(receipt.error?.code)}` : refusalOf(result)}.`);
+    }
+    return receipt;
+  };
   try {
     await start(); const projects: FixtureProject[] = [];
     for (let index = 0; index < repositories.length; index += 1) {
@@ -318,7 +335,7 @@ export async function startControllerFixture(projectCount = 3, projectKinds: Fix
       }
       projects.push({ id: registration.registrationId, projectId: project.projectId, mappingVersion: registration.mappingVersion, name, port, kind: kinds[index]!, ...repositories[index]! });
     }
-    const fixture: ControllerFixture = { endpoint, accessUrl, projects, request, requestResult, operation, createProject, installationToken: token, userBackupProjectId, agentPrincipalIds, agentTokens,
+    const fixture: ControllerFixture = { endpoint, accessUrl, projects, request, requestResult, operation, createProject, runtime, installationToken: token, userBackupProjectId, agentPrincipalIds, agentTokens,
       paths: { base, data, state },
       processState: () => ({ pid: lastProcess?.pid, code: lastProcess?.exitCode ?? null, signal: lastProcess?.signalCode ?? null }),
       signal(signal) { if (!child?.kill(signal)) throw new Error("Fixture controller signal was not delivered."); },

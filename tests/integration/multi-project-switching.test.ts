@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
 
+import type { RuntimeReceipt } from "../../src/shared/contracts/runtime-results";
 import { endpointIdentity, startControllerFixture, type ControllerFixture } from "../support/controller-fixture";
 
 interface Dashboard {
@@ -12,13 +13,17 @@ describe("real multi-project switching", () => {
 
   it("switches one of three real Git projects without restarting the others or changing ports", async () => {
     fixture = await startControllerFixture(3);
-    for (const project of fixture.projects) {
-      await fixture.request(`/api/projects/${project.id}/operation`, { method: "POST", body: JSON.stringify({ operation: "start", worktreePath: project.main }) });
-    }
+    const f = fixture;
+    // The runtime operations of the installation, unclaimed (D3-5; the legacy project operation route is retired).
+    const runtime = async (operation: "runtime.start" | "runtime.switch", registrationId: string, worktreePath: string) => {
+      const result = await f.operation<RuntimeReceipt>(operation, { registrationId, worktreePath });
+      expect(result, operation).toMatchObject({ status: 200, body: { registrationId, outcome: "completed", runtime: { phase: "running", worktreePath } } });
+    };
+    for (const project of fixture.projects) await runtime("runtime.start", project.id, project.main);
     const before = await Promise.all(fixture.projects.map((project) => endpointIdentity(project)));
 
     const target = fixture.projects[0]!;
-    await fixture.request(`/api/projects/${target.id}/operation`, { method: "POST", body: JSON.stringify({ operation: "switch", worktreePath: target.alternate }) });
+    await runtime("runtime.switch", target.id, target.alternate);
     const after = await Promise.all(fixture.projects.map((project) => endpointIdentity(project)));
 
     expect(after[0]).toMatchObject({ identity: `${target.name}:alternate` });

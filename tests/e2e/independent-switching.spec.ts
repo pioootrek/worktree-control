@@ -6,9 +6,7 @@ import { dashboardWorktreeRow, selectDashboardProject } from "../support/dashboa
 test("the real dashboard switches one project while two others remain live", async ({ page }) => {
   const fixture = await startControllerFixture(3);
   try {
-    for (const project of fixture.projects) {
-      await fixture.request(`/api/projects/${project.id}/operation`, { method: "POST", body: JSON.stringify({ operation: "start", worktreePath: project.main }) });
-    }
+    for (const project of fixture.projects) await fixture.runtime("start", project.id, project.main);
     const before = await Promise.all(fixture.projects.map((project) => endpointIdentity(project)));
     await page.goto(fixture.accessUrl);
     await expect(page.locator(`[data-project-id="${fixture.projects[0]!.id}"]`)).toBeVisible();
