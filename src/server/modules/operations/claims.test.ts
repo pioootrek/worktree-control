@@ -9,6 +9,7 @@ import {
   type ClaimAcquireRequest, type ClaimForceReleaseRequest, type ClaimPorts, type ClaimReleaseRequest, type ClaimRenewRequest,
 } from "./claims";
 import { sameSession, type CoordinationSessionRef } from "./coordination-binding";
+import { grantAllowed } from "./grants";
 import { OperationRegistry } from "./operation";
 import { createWorld, credentialSession, localOperatorSession, MemoryIdempotency, P, presented } from "./operations-fixture";
 import type { StoredPrincipal } from "./requirements";
@@ -743,14 +744,25 @@ describe("claim.release and claim.force_release", () => {
     // Refused rows, against one live claim of Alice's session: nothing is written and the claim stays hers.
     const world = claimWorld();
     const claimId = await acquired(world, world.alice.context);
-    const administrators = (["api", "mcp", "worker"] as const).map(listener => {
-      const agent = world.fixture.agent(`admin-agent-${listener}`, listener);
-      // A maintainer holds runtime:administer, as Maria's forced release shows.
-      world.operatorOn(agent.id, "maintainer");
-      return [listener, agent.context] as const;
-    });
+    // No agent can hold runtime:administer: maintainer and admin are human-only roles (`roleDefinitions`), so a maintainer
+    // grant to an agent is not an allowed grant and confers nothing, not even visibility (`effectivePermissions`).
+    expect(grantAllowed("maintainer", "agent", { kind: "project", projectId: PROJECT_A })).toBe(false);
+    expect(grantAllowed("admin", "agent", { kind: "installation" })).toBe(false);
+    const agentOn = (name: string, listener: "api" | "mcp" | "worker", role: "operator" | "maintainer") => {
+      const agent = world.fixture.agent(name, listener);
+      world.operatorOn(agent.id, role);
+      return agent.context;
+    };
     const refused: ReadonlyArray<readonly [string, AuthenticationContext, ReturnType<typeof refusal>]> = [
-      ...administrators.map(([listener, context]) => [`agent with runtime:administer on ${listener}`, context, listener === "api" ? refusal("forbidden", "human_only") : NOT_REGISTERED] as const),
+      // Visible (operator on the claim's project, so claims:manage) but an agent: the human-only flag refuses it before any
+      // permission is evaluated, so it never reaches the missing runtime:administer.
+      ["operator agent on the API", agentOn("operator-agent-api", "api", "operator"), refusal("forbidden", "human_only")],
+      // An agent whose only grant is maintainer holds no allowed grant: the project is invisible to it, and masking precedes
+      // the human-only flag, so it learns nothing about the claim.
+      ["agent granted only maintainer on the API", agentOn("maintainer-agent-api", "api", "maintainer"), MASKED],
+      // On an excluded listener nothing about the actor is consulted.
+      ["operator agent on mcp", agentOn("operator-agent-mcp", "mcp", "operator"), NOT_REGISTERED],
+      ["operator agent on the worker", agentOn("operator-agent-worker", "worker", "operator"), NOT_REGISTERED],
       ["token-mode installation on mcp", world.fixture.installation("mcp").context, NOT_REGISTERED],
       ["token-mode installation on the worker", world.fixture.installation("worker").context, NOT_REGISTERED],
       ["open-mode anonymous installation on mcp", anonymous(world, "mcp"), NOT_REGISTERED],
