@@ -23,7 +23,10 @@ export class ScopedVerificationService {
     private readonly verification: VerificationService,
     tests?: VerificationJobs,
     humanDispatch?: (run: TestRun, requester: import("@/server/state-store").HumanTestRunRequester) => void,
+    /** The cutover fence (D3-5): throws while the registration has a live session claim. Required wherever dispatch is configured. */
+    private readonly claimFence?: (projectId: string) => void,
   ) {
+    if (tests?.configureRequesterAuthorizer && typeof claimFence !== "function") throw new TypeError("Scoped test dispatch needs the claim fence.");
     this.dispatchAvailable = !!tests?.configureRequesterAuthorizer;
     tests?.configureRequesterAuthorizer?.((run, requester) => {
       if ("kind" in requester) {
@@ -131,6 +134,8 @@ export class ScopedVerificationService {
 
   private reservation(requester: TestRunRequester, worktreePath: string): void {
     try {
+      // No legacy agent lease is an exact-session bridge: a live session claim refuses.
+      this.claimFence?.(requester.projectId);
       const reservation = this.store.authorizeReservation(requester.projectId, requester.sessionOwner,
         requester.leaseTokenHash ?? undefined, { principalId: requester.principalId, credentialId: requester.credentialId });
       if (requester.reservationId !== (reservation?.id ?? null)

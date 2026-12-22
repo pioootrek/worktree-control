@@ -18,7 +18,7 @@ export class HumanConfigurationService {
     private readonly store: Pick<StateStore, "getProject" | "getActiveReservation" | "getProjectConfigurationRevision"> & HumanConfigurationStore & { admission: DatabaseAdmission },
     private readonly leases: HumanRuntimeStore, private readonly git: Pick<GitWorktreeReader, "list">,
     private readonly processes: Pick<ProcessManager, "snapshot" | "statusSummary">,
-    private readonly lifecycle: Pick<LifecycleAccess, "serialized" | "resolveWorktree">,
+    private readonly lifecycle: Pick<LifecycleAccess, "serialized" | "resolveWorktree"> & Required<Pick<LifecycleAccess, "assertNoSessionClaim">>,
     private readonly discover: (path: string) => TestPreset[]) {}
 
   execute(value: unknown, actor: ProviderSessionActor, options?: DatabaseAdmissionOptions, deliver?: (result: unknown) => void): Promise<unknown> {
@@ -92,6 +92,8 @@ export class HumanConfigurationService {
     return lease.reservation;
   }
   private reservation(intent: HumanConfigurationIntent, action: RuntimeAction) {
+    // Cutover fence (D3-5): a live session claim refuses this legacy write, whatever reservation IDs say.
+    try { this.lifecycle.assertNoSessionClaim(intent.projectId); } catch { throw stale(); }
     let active;
     try { active = this.store.getActiveReservation(intent.projectId); } catch { throw stale(); }
     if (!intent.reservationId) { if (active) throw stale(); return; }

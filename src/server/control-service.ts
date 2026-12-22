@@ -10,7 +10,7 @@ import { DashboardQueryService } from "./modules/dashboard";
 import { EnvironmentService, HumanConfigurationService, ScopedConfigurationService, type ScopedConfigurationSession } from "./modules/environments";
 import type { AuthenticatedPrincipal } from "./modules/identity";
 import { leaseTokenHash, type OperationActor, ProjectLifecycle } from "./modules/lifecycle";
-import { AGENT_LEASE_DEFAULT_SECONDS, AGENT_LEASE_MAX_SECONDS, RuntimeService, ScopedRuntimeService, ScopedRuntimeError, RuntimeAccessDenied, type RuntimeAuthorizer, type ScopedClaimRequest, type ScopedSession } from "./modules/runtime";
+import { AGENT_LEASE_DEFAULT_SECONDS, AGENT_LEASE_MAX_SECONDS, RuntimeEffects, type RuntimeEffectsPorts, RuntimeService, ScopedRuntimeService, ScopedRuntimeError, RuntimeAccessDenied, type RuntimeAuthorizer, type ScopedClaimRequest, type ScopedSession } from "./modules/runtime";
 import { StatusService, type CompactProjectStatus, type CompactTestStatus, type CompactEnvelope, type StatusWaitPool } from "./modules/status";
 import { VerificationService, VerificationHistoryService, ScopedVerificationService } from "./modules/verification";
 import type { RemoteVerificationController } from "./modules/remote-verification";
@@ -157,11 +157,13 @@ export class ControlService {
       this.humanVerification = new HumanVerificationService({
         captureHumanVerificationAuthority: runtimeAuthorizer.captureHumanVerificationAuthority.bind(runtimeAuthorizer),
         validateHumanVerificationAuthority: runtimeAuthorizer.validateHumanVerificationAuthority.bind(runtimeAuthorizer),
-      }, store, store.humanRuntime(), git, testCommands, this.verification, this.statusQueries, !!tests?.configureRequesterAuthorizer);
+      }, store, store.humanRuntime(), git, testCommands, this.verification, this.statusQueries, !!tests?.configureRequesterAuthorizer,
+      projectId => this.lifecycle.assertNoSessionClaim(projectId));
     }
     if (runtimeAuthorizer) {
       this.scopedVerification = new ScopedVerificationService(runtimeAuthorizer, store, git, testCommands, this.verification, tests,
-        this.humanVerification && ((run, requester) => this.humanVerification!.authorizeDispatch(run, requester)));
+        this.humanVerification && ((run, requester) => this.humanVerification!.authorizeDispatch(run, requester)),
+        projectId => this.lifecycle.assertNoSessionClaim(projectId));
       this.scopedRuntime = new ScopedRuntimeService(runtimeAuthorizer, store, git, processes, this.lifecycle, this.runtime, logs);
       this.scopedConfiguration = new ScopedConfigurationService(runtimeAuthorizer, store, git, processes, this.lifecycle,
         worktreePath => testCommands.discover(worktreePath), logs);
@@ -381,6 +383,29 @@ export class ControlService {
    */
   tryAcquireRegistration(id: string): { release(): void } | null {
     return this.lifecycle.tryAcquireRegistration(id);
+  }
+
+  /**
+   * The registration's lifecycle hold for the operations runtime's runtime
+   * and claim effects (D3-5): waits outside admission in the one lock chain
+   * runtime changes, test admission and cache maintenance share. Rejects
+   * with `LifecycleHoldRefused` when closing or aborted.
+   */
+  holdRegistration(id: string, signal?: AbortSignal): Promise<{ release(): void }> {
+    return this.lifecycle.holdRegistration(id, signal);
+  }
+
+  /**
+   * The runtime effects of the operations runtime (D3-5) over this facade's
+   * store, launch resolver and lifecycle coordination (its capacity
+   * included), with the caller's Git reader, process manager, port probe and
+   * change notification. Bootstrap (`runtimeLifecycle`) builds it once.
+   */
+  runtimeEffects(ports: Pick<RuntimeEffectsPorts, "git" | "processes" | "portInUse" | "changed">): RuntimeEffects {
+    return new RuntimeEffects({
+      admission: admissionOf(this.store), store: this.store, commands: this.commands, lifecycle: this.lifecycle,
+      git: ports.git, processes: ports.processes, portInUse: ports.portInUse, changed: ports.changed,
+    });
   }
 
   /**
@@ -748,7 +773,8 @@ export class ControlService {
           throw new Error("Zatrzymaj serwer tego worktree przed usunięciem katalogu .next.");
         }
         const reservation = this.store.getActiveReservation(projectId);
-        if (reservation?.worktreePath === selected.path) {
+        // Cutover (D3-5): a live session claim protects its pinned worktree whatever the legacy projection says.
+        if (reservation?.worktreePath === selected.path || this.lifecycle.sessionClaimWorktree(projectId) === selected.path) {
           throw new Error("Zwolnij blokadę tego worktree przed usunięciem katalogu .next.");
         }
         if (this.storage?.isBusy(projectId, selected.path)) {

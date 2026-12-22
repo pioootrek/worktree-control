@@ -1,2 +1,4 @@
-export { ProjectLifecycle, leaseTokenHash } from "./project-lifecycle";
-export type { LifecycleAccess, OperationActor, RuntimeCapacity, WorktreeMaintenanceAccess } from "./project-lifecycle";
+export { LifecycleHoldRefused, ProjectLifecycle, leaseTokenHash } from "./project-lifecycle";
+export type {
+  LegacyClaimFenceReader, LifecycleAccess, OperationActor, ProjectLifecycleOptions, RegistrationHold, RegistrationLease, RuntimeCapacity, WorktreeMaintenanceAccess,
+} from "./project-lifecycle";

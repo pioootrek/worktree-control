@@ -5,6 +5,7 @@ import {
   type ClaimSlotResolution, type StoredClaimAnswer, type StoredPrincipal, type WorktreeGit,
 } from "../modules/operations";
 import type { SqliteStateStore } from "../sqlite-store";
+import type { Lease } from "../modules/operations";
 
 /**
  * The bootstrap ports of the four claim operations (D3-4a) over the store
@@ -48,7 +49,20 @@ import type { SqliteStateStore } from "../sqlite-store";
 export interface ClaimPortOptions {
   /** The controller's Git reader; only `listTrees` is used, never a status read. */
   readonly git: Pick<WorktreeGit, "listTrees">;
+  /**
+   * The registration's lifecycle hold (`registrationHold` of
+   * `runtime-lifecycle.ts`, over `ProjectLifecycle.holdRegistration`), with
+   * the operations' refusals. `claim.acquire` takes it inside its
+   * preparation, before the Git listing, and the preparation's lease
+   * releases it; the other three claim mutations take it through
+   * `ClaimPorts.hold` in their own `acquire`. Exactly one hold per mutation,
+   * held through the store write and the runner's confirmation.
+   */
+  readonly hold: (registrationId: string, signal: AbortSignal | undefined) => Promise<Lease>;
 }
+
+/** The claim ports with the lifecycle hold of the slot changes (D3-5). */
+export type HeldClaimPorts = ClaimPorts & { hold(registrationId: string, signal: AbortSignal | undefined): Promise<Lease> };
 
 type ClaimSlots = ReturnType<SqliteStateStore["claimSlots"]>;
 
@@ -135,15 +149,30 @@ function release(answer: unknown, forced: boolean): ClaimReleaseAnswer {
   }
 }
 
-/** A preparation without a hold: the claim's own wait holds nothing, so its lease only ends the attempt. */
-function preparation(worktreeAvailable: boolean): ClaimPreparation {
-  return Object.freeze({ worktreeAvailable, release: () => undefined });
+/** A preparation that owns the registration's lifecycle hold; its lease releases it, once. */
+function preparation(worktreeAvailable: boolean, hold: Lease): ClaimPreparation {
+  let released = false;
+  return Object.freeze({ worktreeAvailable, release: () => { if (released) return; released = true; hold.release(); } });
 }
 
 /** The ports of the four claim operations over `store`. Construction touches no store method. */
-export function claimPorts(store: SqliteStateStore, options: ClaimPortOptions): ClaimPorts {
+export function claimPorts(store: SqliteStateStore, options: ClaimPortOptions): HeldClaimPorts {
   const git = options?.git;
   if (typeof git?.listTrees !== "function") throw new TypeError("Claim ports need a Git reader.");
+  const takeHold = options.hold;
+  if (typeof takeHold !== "function") throw new TypeError("Claim ports need the lifecycle hold.");
+  /** The hold as a lease whose release runs at most once and never throws to the runner. */
+  const hold = async (registrationId: string, signal: AbortSignal | undefined): Promise<Lease> => {
+    const lease: unknown = await takeHold(registrationId, signal);
+    const release = own(lease, "release");
+    if (typeof release !== "function") throw internal("lifecycle_hold_failed");
+    let released = false;
+    return Object.freeze({ release: () => {
+      if (released) return;
+      released = true;
+      try { Reflect.apply(release, lease, []); } catch { /* the chain entry is the lifecycle's; a failing release changes nothing here */ }
+    } });
+  };
   const slots = (): ClaimSlots => store.claimSlots();
 
   /** The registration's repository path, or null when it no longer exists. Read in its own admitted phase. */
@@ -157,28 +186,47 @@ export function claimPorts(store: SqliteStateStore, options: ClaimPortOptions): 
       return path;
     }, signal ? { signal } : undefined);
 
-  const ports: ClaimPorts = {
+  /** The verdict of a preparation, computed while the hold is held. */
+  const verdict = async (request: { readonly registrationId: string; readonly worktreePath: string }, signal: AbortSignal | undefined): Promise<boolean> => {
+    if (signal?.aborted) throw cancelled();
+    let repositoryPath: string | null;
+    try { repositoryPath = await repositoryOf(request.registrationId, signal); } catch (error) {
+      // A connection-gate refusal keeps its own classification (busy, unavailable) in the runner.
+      if (error instanceof OperationError || databaseAdmissionFailure(error)) throw error;
+      throw internal("claim_preparation_failed");
+    }
+    // A removed registration resolves as not found in the admitted phase; its verdict is never reached.
+    if (repositoryPath === null) return false;
+    if (signal?.aborted) throw cancelled();
+    let trees: unknown;
+    // Without a request signal the listing still needs one; nothing aborts it.
+    try { trees = await git.listTrees(repositoryPath, { signal: signal ?? new AbortController().signal }); } catch {
+      if (signal?.aborted) throw cancelled();
+      throw new OperationError("unavailable", "worktree_discovery_failed", { retry: "retry" });
+    }
+    if (signal?.aborted) throw cancelled();
+    if (!Array.isArray(trees)) throw internal("invalid_worktree_listing");
+    // The exact discovered path of a worktree Git does not report as prunable, as the lifecycle selects one.
+    return trees.some(tree => own(tree, "path") === request.worktreePath && own(tree, "prunable") === false);
+  };
+
+  const ports: HeldClaimPorts = {
+    hold,
+    /**
+     * Takes the registration's lifecycle hold first (an abort or a closing
+     * controller refuses here), then discovers the worktrees under it; any
+     * refusal releases the hold. The preparation's lease releases it after
+     * the runner's confirmation.
+     */
     async prepare(request: { readonly registrationId: string; readonly worktreePath: string }, signal: AbortSignal | undefined): Promise<ClaimPreparation> {
       if (signal?.aborted) throw cancelled();
-      let repositoryPath: string | null;
-      try { repositoryPath = await repositoryOf(request.registrationId, signal); } catch (error) {
-        // A connection-gate refusal keeps its own classification (busy, unavailable) in the runner.
-        if (error instanceof OperationError || databaseAdmissionFailure(error)) throw error;
-        throw internal("claim_preparation_failed");
+      const held = await hold(request.registrationId, signal);
+      try {
+        return preparation(await verdict(request, signal), held);
+      } catch (error) {
+        held.release();
+        throw error;
       }
-      // A removed registration resolves as not found in the admitted phase; its verdict is never reached.
-      if (repositoryPath === null) return preparation(false);
-      if (signal?.aborted) throw cancelled();
-      let trees: unknown;
-      // Without a request signal the listing still needs one; nothing aborts it.
-      try { trees = await git.listTrees(repositoryPath, { signal: signal ?? new AbortController().signal }); } catch {
-        if (signal?.aborted) throw cancelled();
-        throw new OperationError("unavailable", "worktree_discovery_failed", { retry: "retry" });
-      }
-      if (signal?.aborted) throw cancelled();
-      if (!Array.isArray(trees)) throw internal("invalid_worktree_listing");
-      // The exact discovered path of a worktree Git does not report as prunable, as the lifecycle selects one.
-      return preparation(trees.some(tree => own(tree, "path") === request.worktreePath && own(tree, "prunable") === false));
     },
     projectStatus(projectId: string): "active" | "archived" | null {
       const row: unknown = store.projectDirectoryReader().project(projectId);

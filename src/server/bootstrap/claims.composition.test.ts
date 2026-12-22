@@ -14,7 +14,9 @@ import { resolveAppPaths } from "@/server/paths";
 import { ownedFixtureDatabase } from "@/server/unmanaged-sqlite-fixture";
 import type { Worktree } from "@/shared/contracts";
 import { CLAIM_INSTANT_MAX_MS } from "@/shared/contracts/claims";
+import { ProjectLifecycle } from "@/server/modules/lifecycle";
 import { claimAuditActor, claimOperations, claimSlotResolution } from "./claims";
+import { registrationHold } from "./runtime-lifecycle";
 
 /**
  * D3-4a composition: the unmounted claim adapter (`./claims`) over a real
@@ -51,7 +53,8 @@ function worktree(path: string, prunable = false): Worktree {
   return { path, head: "0".repeat(40), shortHead: "0000000", branch: "main", detached: false, locked: false, prunable, dirty: false };
 }
 
-function installation() {
+/** `slots` wraps the store's claim slot port the adapter writes through (a port fault), never the resolver's reads. */
+function installation(options: { slots?: (port: ReturnType<SqliteStateStore["claimSlots"]>) => ReturnType<SqliteStateStore["claimSlots"]> } = {}) {
   const root = mkdtempSync(join(tmpdir(), "claims-composition-")); roots.push(root);
   const store = new SqliteStateStore(resolveAppPaths(join(root, "data")).databasePath);
   closers.push(() => store.close());
@@ -74,7 +77,17 @@ function installation() {
   const resolver = new SqliteResourceResolver(store.projectDirectoryReader(), claimSlotResolution(store, () => clock.now));
   const runner = new OperationRunner({ ...world.runtime({ idempotency }), admission: store.admission, grants: sqliteGrants(store.accountGrantsReader()), resolver });
   const registry = new OperationRegistry();
-  const built = claimOperations(store, { git });
+  // The controller's one lifecycle coordination: every claim slot change holds the registration through its confirmation.
+  const lifecycle = new ProjectLifecycle(store, { snapshot: () => ({ phase: "stopped", pid: null }) } as never, { now: () => clock.now });
+  const wrap = options.slots;
+  const adapterStore = wrap === undefined ? store : new Proxy(store, {
+    get(target, key) {
+      if (key === "claimSlots") return () => wrap(target.claimSlots());
+      const value: unknown = Reflect.get(target, key, target);
+      return typeof value === "function" ? (value as (...args: unknown[]) => unknown).bind(target) : value;
+    },
+  });
+  const built = claimOperations(adapterStore, { git, hold: registrationHold(lifecycle) });
   const operations = {
     acquire: registry.register(built["claim.acquire"]), renew: registry.register(built["claim.renew"]),
     release: registry.register(built["claim.release"]), force: registry.register(built["claim.force_release"]),
@@ -171,7 +184,7 @@ function installation() {
   const robot = agent("robot"), rover = agent("rover");
   role("alice", "operator", "project-a", true); role("maria", "maintainer", "project-a", true); role("carol", "operator", "project-a", true);
   role("robot", "operator", "project-a", true); role("rover", "operator", "project-a", true); role("maria", "maintainer", "project-b", true);
-  return { store, database, world, clock, trees, hooks, idempotency, resolver, runner, registry, operations, role, archive, registration,
+  return { store, database, world, clock, trees, hooks, idempotency, resolver, runner, registry, operations, role, archive, registration, lifecycle,
     regA, regA2, regB, alice, maria, carol, robot, rover, human, agent, as, run, slotRow, audit, claimState, writesNothing };
 }
 type Installation = ReturnType<typeof installation>;
@@ -494,54 +507,35 @@ describe("claims over the real store", () => {
     expect(world.slotRow(regA.id)).toMatchObject({ claim_id: null });
   });
 
-  it("refuses an unreleased legacy reservation of each kind before the commit point, and acquires after its release", async () => {
+  it("refuses every retired legacy issuer with nothing written, and a session acquisition succeeds (cutover)", async () => {
     const world = installation();
-    const { alice, regA, store, database } = world;
-    const reservation = (id: string) => database.prepare("SELECT kind,owner,provider_bound,released_at FROM reservations WHERE id=?").get(id);
-    const leaseRow = (id: string) => database.prepare("SELECT reservation_id,principal_id FROM human_runtime_leases WHERE reservation_id=?").get(id);
-    // Three distinct legacy kinds, each written by its own production writer and checked as stored before the attempt.
-    const legacy: Array<{ name: string; take: () => { id: string; release: () => void } }> = [
-      { name: "human-lock", take: () => {
-        const { id, owner } = store.acquireReservation({ projectId: regA.id, worktreePath: regA.main, kind: "human", owner: "legacy-human" });
-        expect(reservation(id)).toEqual({ kind: "human", owner: "legacy-human", provider_bound: 0, released_at: null });
-        expect(leaseRow(id)).toBeUndefined();
-        return { id, release: () => store.releaseReservation(regA.id, owner, true) };
-      } },
-      { name: "agent-lease", take: () => {
-        const { id, owner } = store.acquireReservation({ projectId: regA.id, worktreePath: regA.main, kind: "agent", owner: "legacy-agent", ttlSeconds: 60,
-          maximumLifetimeSeconds: 120, leaseTokenHash: "b".repeat(64), idempotencyKey: "legacy-key" });
-        expect(reservation(id)).toEqual({ kind: "agent", owner: "legacy-agent", provider_bound: 0, released_at: null });
-        expect(leaseRow(id)).toBeUndefined();
-        return { id, release: () => store.releaseReservation(regA.id, owner, true) };
-      } },
-      { name: "provider-bound-lease", take: () => {
-        // The provider-bound human runtime lease: the reservation marker and its companion lease row, as the human runtime writes them.
-        const authority = {
-          principalId: "alice", sessionKey: "1".repeat(64), evidenceKey: "2".repeat(64), generation: 1,
-          deadline: new Date(Date.now() + 86_400_000).toISOString(), membershipRevision: 1, permissions: ["projects:read"] as const,
-        };
-        const { id } = store.humanRuntime().claim(authority, { projectId: regA.id, worktreePath: regA.main, reason: "fixture", key: "provider-key", fingerprint: "3".repeat(64), ttlSeconds: 600 });
-        expect(reservation(id)).toEqual({ kind: "human", owner: "human:alice", provider_bound: 1, released_at: null });
-        expect(leaseRow(id)).toEqual({ reservation_id: id, principal_id: "alice" });
-        expect(store.humanRuntime().lease(id)).toMatchObject({ released: false, reservation: { id, projectId: regA.id } });
-        return { id, release: () => store.humanRuntime().release(id, "fixture") };
-      } },
+    const { alice, regA, store } = world;
+    // The three legacy writers of the cutover: the human lock, the agent lease and the provider-bound human runtime lease.
+    // Rows a pre-upgrade database still holds are the store's cutover migration's, covered with the store.
+    const authority = {
+      principalId: "alice", sessionKey: "1".repeat(64), evidenceKey: "2".repeat(64), generation: 1,
+      deadline: new Date(Date.now() + 86_400_000).toISOString(), membershipRevision: 1, permissions: ["projects:read"] as const,
+    };
+    const issuers: Array<{ name: string; issue: () => unknown }> = [
+      { name: "human-lock", issue: () => store.acquireReservation({ projectId: regA.id, worktreePath: regA.main, kind: "human", owner: "legacy-human" }) },
+      { name: "agent-lease", issue: () => store.acquireReservation({ projectId: regA.id, worktreePath: regA.main, kind: "agent", owner: "legacy-agent", ttlSeconds: 60,
+        maximumLifetimeSeconds: 120, leaseTokenHash: "b".repeat(64), idempotencyKey: "legacy-key" }) },
+      { name: "provider-bound-lease", issue: () => store.humanRuntime().claim(authority,
+        { projectId: regA.id, worktreePath: regA.main, reason: "fixture", key: "provider-key", fingerprint: "3".repeat(64), ttlSeconds: 600 }) },
     ];
-    for (const { name, take } of legacy) {
-      const held = take();
-      await world.writesNothing([regA.id], async () => {
-        expect(await world.run("acquire", world.as(alice), { registrationId: regA.id, worktreePath: regA.main }, `k-${name}`), name).toMatchObject(HELD);
-      });
-      // Refused before its commit point: nothing is retained under the key.
-      expect(world.idempotency.states(), name).toEqual([]);
-      held.release();
-      expect(reservation(held.id), name).toMatchObject({ released_at: expect.any(String) });
+    for (const { name, issue } of issuers) {
+      await world.writesNothing([regA.id], async () => { expect(issue, name).toThrow(); });
     }
-    const claimId = await acquire(world, world.as(alice), regA, {}, "k-human-lock");
+    const claimId = await acquire(world, world.as(alice), regA, {}, "k-after-cutover");
+    expect(world.slotRow(regA.id)).toMatchObject({ claim_id: claimId, holder_session_id: alice.session.id });
+    // With a live session claim every retired issuer still refuses and the claim stays as it was.
+    for (const { name, issue } of issuers) {
+      await world.writesNothing([regA.id], async () => { expect(issue, name).toThrow(); });
+    }
     expect(world.slotRow(regA.id)).toMatchObject({ claim_id: claimId });
   });
 
-  it("fails a write whose clock runs backward, never as a success or an absence, and writes nothing", async () => {
+  it("refuses a resolution whose clock runs backward before any effect, never as a success or an absence, and writes nothing", async () => {
     const world = installation();
     const { alice, regA } = world;
     const start = world.clock.now;
@@ -549,15 +543,59 @@ describe("claims over the real store", () => {
     world.clock.now = start + 10;
     expect(await world.run("release", world.as(alice), { registrationId: regA.id, claimId: old })).toMatchObject({ ok: true });
     world.clock.now = start + 5;
+    // The resolver's slot read fails closed on the reversed clock: the runner refuses before the preparation's verdict and the write.
     await world.writesNothing([regA.id], async () => {
-      expect(await world.run("acquire", world.as(alice), { registrationId: regA.id, worktreePath: regA.main })).toMatchObject(refusal("outcome_unknown", "claim_clock_reversal", "unknown"));
+      expect(await world.run("acquire", world.as(alice), { registrationId: regA.id, worktreePath: regA.main }, "k-reversed"))
+        .toMatchObject(refusal("internal", "claim_slot_read_failed"));
     });
+    expect(world.idempotency.states()).toEqual([]);
     world.clock.now = start + 20;
     const claimId = await acquire(world, world.as(alice));
     world.clock.now = start + 15;
     await world.writesNothing([regA.id], async () => {
+      // `slot` resolves before `claim`, so its read is the reported failure.
+      expect(await world.run("renew", world.as(alice), { registrationId: regA.id, claimId })).toMatchObject(refusal("internal", "claim_slot_read_failed"));
+      expect(await world.run("release", world.as(alice), { registrationId: regA.id, claimId })).toMatchObject(refusal("internal", "claim_slot_read_failed"));
+    });
+    world.clock.now = start + 25;
+    expect(world.slotRow(regA.id)).toMatchObject({ claim_id: claimId });
+    expect(await world.run("release", world.as(alice), { registrationId: regA.id, claimId })).toMatchObject({ ok: true });
+  });
+
+  it("fails a write whose store answers a clock reversal past the commit point as an unknown outcome, never a success, and writes nothing", async () => {
+    let fault: "acquire" | "renew" | null = null;
+    const world = installation({
+      slots: port => ({
+        ...port,
+        acquire: input => fault === "acquire" ? { outcome: "clock_reversal" } : port.acquire(input),
+        renew: input => fault === "renew" ? { outcome: "clock_reversal" } : port.renew(input),
+      }),
+    });
+    const { alice, regA } = world;
+    fault = "acquire";
+    await world.writesNothing([regA.id], async () => {
+      expect(await world.run("acquire", world.as(alice), { registrationId: regA.id, worktreePath: regA.main })).toMatchObject(refusal("outcome_unknown", "claim_clock_reversal", "unknown"));
+    });
+    fault = null;
+    const claimId = await acquire(world, world.as(alice));
+    fault = "renew";
+    await world.writesNothing([regA.id], async () => {
       expect(await world.run("renew", world.as(alice), { registrationId: regA.id, claimId })).toMatchObject(refusal("outcome_unknown", "claim_clock_reversal", "unknown"));
     });
+  });
+
+  it("releases the registration's lifecycle hold after every claim mutation, refused ones included", async () => {
+    const world = installation();
+    const { alice, carol, regA, lifecycle } = world;
+    const free = () => { const lease = lifecycle.tryAcquireRegistration(regA.id); expect(lease).not.toBeNull(); lease!.release(); };
+    const claimId = await acquire(world, world.as(alice));
+    free();
+    expect(await world.run("acquire", world.as(carol), { registrationId: regA.id, worktreePath: regA.main })).toMatchObject(HELD);
+    free();
+    expect(await world.run("renew", world.as(alice), { registrationId: regA.id, claimId })).toMatchObject({ ok: true });
+    free();
+    expect(await world.run("release", world.as(alice), { registrationId: regA.id, claimId })).toMatchObject({ ok: true });
+    free();
   });
 
   it("keeps two sibling registrations independent", async () => {

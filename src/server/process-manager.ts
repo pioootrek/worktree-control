@@ -81,18 +81,38 @@ function localAddresses(): string[] {
   return [...addresses];
 }
 
-async function isAddressOpen(host: string, port: number): Promise<boolean> {
+/** Port probe timeout per address. */
+const PORT_PROBE_TIMEOUT_MS = 250;
+
+async function isAddressOpen(host: string, port: number, signal?: AbortSignal): Promise<boolean> {
   return new Promise((resolve) => {
     const socket = createConnection({ host, port });
-    socket.setTimeout(250);
-    socket.once("connect", () => { socket.destroy(); resolve(true); });
-    socket.once("timeout", () => { socket.destroy(); resolve(false); });
-    socket.once("error", () => resolve(false));
+    const done = (open: boolean) => { socket.destroy(); signal?.removeEventListener("abort", abort); resolve(open); };
+    const abort = () => done(false);
+    signal?.addEventListener("abort", abort, { once: true });
+    socket.setTimeout(PORT_PROBE_TIMEOUT_MS);
+    socket.once("connect", () => done(true));
+    socket.once("timeout", () => done(false));
+    socket.once("error", () => done(false));
   });
 }
 
-async function isPortOpen(port: number): Promise<boolean> {
-  const results = await Promise.all(localAddresses().map((host) => isAddressOpen(host, port)));
+/**
+ * Whether anything accepts connections on `port` on a local address: the
+ * probe the manager runs immediately before a spawn, shared with the runtime
+ * effects' preflight before their commit point (D3-5). An occupied port
+ * never proves ownership. Bounded by one 250 ms timeout per address; an
+ * aborted signal answers `false` at once (the caller reports the abort).
+ */
+export async function localPortInUse(port: number, signal?: AbortSignal): Promise<boolean> {
+  if (!Number.isInteger(port) || port < 1 || port > 65_535) throw new TypeError("A port probe needs a TCP port.");
+  if (signal?.aborted) return false;
+  return isPortOpen(port, signal);
+}
+
+/** The manager's own check before a spawn and in readiness, unchanged: no validation, no signal. */
+async function isPortOpen(port: number, signal?: AbortSignal): Promise<boolean> {
+  const results = await Promise.all(localAddresses().map((host) => isAddressOpen(host, port, signal)));
   return results.some(Boolean);
 }
 

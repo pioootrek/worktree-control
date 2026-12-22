@@ -61,7 +61,7 @@ export class ScopedConfigurationService {
     private readonly store: Pick<StateStore, "getProject" | "getProjectConfigurationRevision" | "commitScopedConfiguration">,
     private readonly git: Pick<GitWorktreeReader, "list">,
     private readonly processes: Pick<ProcessManager, "snapshot"> & Partial<Pick<ProcessManager, "statusSummary">>,
-    private readonly lifecycle: Pick<LifecycleAccess, "serialized" | "resolveWorktree" | "requireAgentClaim">,
+    private readonly lifecycle: Pick<LifecycleAccess, "serialized" | "resolveWorktree" | "requireAgentClaim"> & Required<Pick<LifecycleAccess, "assertNoSessionClaim">>,
     private readonly discoverPresets: (worktreePath: string) => TestPreset[],
     private readonly logs: Pick<LogWriter, "controller">,
   ) {}
@@ -157,6 +157,8 @@ export class ScopedConfigurationService {
     // Synchronous from this check through the commit: no await separates decision and write.
     this.check(actor, projectId, ACTION[operation]);
     if (actor.authenticationMethod === "provider_session") throw new RuntimeAccessDenied();
+    // Cutover fence (D3-5): no agent lease is an exact-session bridge, so a live session claim refuses the write.
+    try { this.lifecycle.assertNoSessionClaim(projectId); } catch { throw refusal(claim ? "claim_stale" : "claim_required"); }
     const result = this.store.commitScopedConfiguration({
       projectId, expectedRevision, change,
       claim: claim && { reservationId: claim.reservationId, owner: session.owner, leaseTokenHash: leaseTokenHash(claim.leaseToken), binding: bindingOf(actor), worktreePath },
