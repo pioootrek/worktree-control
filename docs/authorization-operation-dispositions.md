@@ -833,6 +833,27 @@ DTO to fill it.
 | `vault.audit` | who, when, what kind of action, entry id | values, ciphertext, key material: never |
 | `capacity.read`, `test_queue.read` | counts | holder identities: `claims:manage` per project |
 
+#### Claim fields at the joint D3-4 and D3-5 cutover
+
+The [joint cutover](auth-phase-p-delivery-plan.md#d3-5-joint-cutover)
+uses the same registration summary in `project.list`, compact
+`project.status` and the change page of `project.wait`. Compute `own`
+from the full coordination binding at release. Another tab of the same
+account sees `other`. An unbound caller cannot own a claim.
+
+| Field | When to include it | Purpose |
+| --- | --- | --- |
+| `claimWorktreePath` | On a claimed registration visible with `project:read` | Display the reserved worktree even when the running or selected worktree differs |
+| `claimHolder` | Detail only, with `claims:manage` | Show the holder kind and the account ID if known |
+| `ownClaim` | Detail only, with `claims:manage` and the exact owning session | Recover the claim ID, worktree path and ISO expiry after a reload |
+| `forceReleaseClaimId` | Detail only, for `other` with `runtime:administer`, on API or online unix, excluding agent actors | Target the observed claim so a replacement cannot be released by mistake |
+
+Omit unavailable fields. Never include a binding, lease secret, reason or
+another session's expiry. The wait cursor covers only the compact view
+visible to that caller. A renewal that only extends the expiry leaves the
+compact view unchanged. Every mutation checks authority and the current
+claim again, even if the caller just read the details.
+
 ### 4.10 Idempotency key limits
 
 The runner accepts keys of 1 to 128 restricted characters. This page applies
