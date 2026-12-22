@@ -13,7 +13,7 @@ const key = (lease: Lease) => JSON.stringify([lease.sessionId, lease.generation]
 
 export class McpClaimRenewals {
   private readonly scheduler: ClaimRenewal<Context>;
-  private readonly stopSignal = new AbortController();
+  private readonly running = new Set<AbortController>();
   private disposal?: Promise<void>;
 
   constructor(runtime: Runtime) {
@@ -24,18 +24,24 @@ export class McpClaimRenewals {
         if (operation?.kind !== "mutation") return null;
         const input = { registrationId, claimId, ttlSeconds: renewTtlSeconds };
         let renewed: number | null = null;
-        // The deadline applies again inside admission before the effect. A
-        // queued renewal cannot extend the window, even after a timer fired.
-        await runtime.runner.mutationRelease(operation, context, input, {
-          // The scheduler includes the last millisecond. Runner deadlines are exclusive.
-          deadline: Math.min(expiresAt, lastQualifyingActivityAt + RENEWAL_ACTIVITY_WINDOW_MS + 1),
-          signal: this.stopSignal.signal,
-          connected: () => !this.stopSignal.signal.aborted,
-          eligible: () => runtime.eligible() && runtime.runtime.now() >= lastQualifyingActivityAt,
-          refuse() {},
-          commit(value) { renewed = Date.parse(parseClaimResult("claim.renew", input, value).expiresAt); },
-        });
-        return renewed;
+        const controller = new AbortController();
+        this.running.add(controller);
+        try {
+          // The deadline applies again inside admission before the effect. A
+          // queued renewal cannot extend the window, even after a timer fired.
+          await runtime.runner.mutationRelease(operation, context, input, {
+            // The scheduler includes the last millisecond. Runner deadlines are exclusive.
+            deadline: Math.min(expiresAt, lastQualifyingActivityAt + RENEWAL_ACTIVITY_WINDOW_MS + 1),
+            signal: controller.signal,
+            connected: () => !controller.signal.aborted,
+            eligible: () => runtime.eligible() && runtime.runtime.now() >= lastQualifyingActivityAt,
+            refuse() {},
+            commit(value) { renewed = Date.parse(parseClaimResult("claim.renew", input, value).expiresAt); },
+          });
+          return renewed;
+        } finally {
+          this.running.delete(controller);
+        }
       },
     });
   }
@@ -58,8 +64,9 @@ export class McpClaimRenewals {
   }
 
   stop(): void {
-    this.stopSignal.abort();
-    this.disposal ??= this.scheduler.dispose();
+    if (this.disposal) return;
+    this.disposal = this.scheduler.dispose();
+    for (const controller of this.running) controller.abort();
   }
 
   async drain(): Promise<void> { await this.disposal; }

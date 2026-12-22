@@ -467,6 +467,68 @@ describe("online claim and runtime commands", () => {
     assertNoSecret(f);
   });
 
+  it("sends one operation per verb with the bound operator, exact worktree and claim-specific inputs", async () => {
+    const f = fixture();
+    const lock = acquireControllerLock(f.paths.controllerLockPath);
+    cleanup.push(() => lock.release());
+    saveOperatorSession(f.paths.stateDirectory, SAVED);
+    const running = (action: string, worktreePath: string) => ({
+      ...stopped, action, outcome: "completed", runtime: { phase: "running", worktreePath, startedAt: EXPIRES },
+      occupiesCapacity: true, capacity: { enabled: true, limit: 1, used: 1, available: 0 },
+    });
+    const target = { registrationId: "reg", expectedMappingVersion: 3 };
+    const commands = [
+      ["claim", ["acquire", "reg", "--worktree", "/tree", "--ttl-seconds", "300", "--reason", "build", "--expected-mapping-version", "3"],
+        "claim.acquire", { ...target, worktreePath: "/tree", ttlSeconds: 300, reason: "build" }, acquired],
+      ["runtime", ["start", "reg", "--worktree", "/tree", "--expected-mapping-version", "3"],
+        "runtime.start", { ...target, worktreePath: "/tree" }, running("start", "/tree")],
+      ["runtime", ["restart", "reg", "--expected-mapping-version", "3"], "runtime.restart", target, running("restart", "/tree")],
+      ["runtime", ["switch", "reg", "--worktree", "/other", "--expected-mapping-version", "3"],
+        "runtime.switch", { ...target, worktreePath: "/other" }, running("switch", "/other")],
+      ["claim", ["renew", "reg", "--claim-id", OTHER_ID, "--ttl-seconds", "600"],
+        "claim.renew", { ...claim, ttlSeconds: 600 }, { ...acquired, worktreePath: "/other", expiresAt: RENEWED }],
+      ["runtime", ["stop", "reg", "--expected-mapping-version", "3"], "runtime.stop", target, stopped],
+      ["claim", ["release", "reg", "--claim-id", OTHER_ID], "claim.release", claim, { ...claim, released: true }],
+    ] as const;
+    let index = 0;
+    const seen = await controller(f.paths, () => ({ status: 200, body: commands[index++]?.[4] ?? {} }));
+    for (const [family, args, operation, input, receipt] of commands) {
+      const key = "test." + operation;
+      await runRuntimeCommand(family, [...args, "--idempotency-key", key, ...paths(f)], f.output);
+      const request = seen.at(-1)!;
+      expect(request.url).toBe("/api/operations/" + operation);
+      expect(JSON.parse(request.body)).toEqual(input);
+      expect(headerValues(request, "Coordination-Session")).toEqual([SECRET]);
+      expect(headerValues(request, "Coordination-Operator")).toEqual([OPERATOR]);
+      expect(headerValues(request, "Idempotency-Key")).toEqual([key]);
+      expect(JSON.parse(f.lines.at(-1)!)).toEqual(receipt);
+    }
+    expect(seen).toHaveLength(commands.length);
+    expect(readOperatorSession(f.paths.stateDirectory)).toEqual(SAVED);
+    assertNoSecret(f);
+  });
+
+  it.each(["force-stop", "force-release"] as const)("sends %s alone as an unbound online operator even with a malformed session file", async verb => {
+    const f = fixture();
+    const lock = acquireControllerLock(f.paths.controllerLockPath);
+    cleanup.push(() => lock.release());
+    const file = join(f.paths.stateDirectory, OPERATOR_SESSION_FILE_NAME);
+    writeFileSync(file, "invalid session", { mode: 0o600 });
+    const stop = verb === "force-stop";
+    const receipt = stop ? { ...stopped, action: "force_stop" } : { ...claim, released: true };
+    const seen = await controller(f.paths, () => ({ status: 200, body: receipt }));
+    const flags = stop ? ["--expected-mapping-version", "7"] : ["--claim-id", OTHER_ID];
+    await runRuntimeCommand(stop ? "runtime" : "claim", [verb, "reg", ...flags, "--idempotency-key", KEY, ...paths(f)], f.output);
+    expect(seen).toHaveLength(1);
+    const request = seen[0]!;
+    expect(request.url).toBe("/api/operations/" + (stop ? "runtime.force_stop" : "claim.force_release"));
+    expect(JSON.parse(request.body)).toEqual(stop ? { registrationId: "reg", expectedMappingVersion: 7 } : claim);
+    for (const name of ["Coordination-Session", "Coordination-Operator"]) expect(headerValues(request, name)).toEqual([]);
+    expect(headerValues(request, "Idempotency-Key")).toEqual([KEY]);
+    expect(f.lines.map(line => JSON.parse(line))).toEqual([receipt]);
+    expect(readFileSync(file, "utf8")).toBe("invalid session");
+  });
+
   it("never opens an offline database for claims, force actions or metrics", async () => {
     const f = fixture();
     for (const [family, args] of [
