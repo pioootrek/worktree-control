@@ -118,8 +118,8 @@ does not receive direct filesystem, Git, process, or persistence access.
 On the integration branch, use the configured `/mcp/operations` connection
 for [Knowledge content](authentication.md#use-knowledge-content-integration-branch).
 Use `project_list` and `project_status` for discovery, and the same endpoint
-for attachments, project management and registration changes. Keep the
-original `/mcp` connection for claims and test runs.
+for attachments, project management, registration changes, claims and
+server control. Keep the original `/mcp` connection for test runs.
 A session ID belongs to one endpoint. If a write loses
 its response, check its outcome before changing clients.
 

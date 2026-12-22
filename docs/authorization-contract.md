@@ -869,12 +869,13 @@ routing and authentication. API, unix and worker reserve `/mcp/operations` as
 terminal `operation_not_found` for every method. The MCP port likewise refuses
 `/api/operations/...`. The `session_describe` tool returns the current
 authority. The adapter also uses this read internally for protocol metadata.
-The stateful `/mcp` endpoint still owns claims and queued tests. D3-1e
-moves identity and project reads off that endpoint. D3-2b moves Knowledge
-content, including thread creation, to the operations listener. D3-2c moves
-the five attachment tools. The old Knowledge tools cover project archive,
-restore and runtime linking. A request to `/mcp/operations` cannot extend
-a legacy session or renew a claim.
+The stateful `/mcp` endpoint still owns queued tests. A session on
+`/mcp/operations` owns its claims and cannot extend a legacy session.
+Use the same operations session for discovery, reservation and runtime
+control. An acquire receipt starts tracking that session's claim. Replaying
+the receipt leaves the existing renewal timer in place. A qualifying call
+or resource read records activity at admission and settlement. Neither
+discovery, ping nor a renewal keeps the automatic renewal window open.
 
 Each POST owns a fresh SDK `Server` and
 `WebStandardStreamableHTTPServerTransport`, with `sessionIdGenerator: undefined`
@@ -907,13 +908,13 @@ means 80. Host is not used to approve an Origin. Duplicate credentials remain vi
 transport singleton fields, including Accept and MCP protocol version, fail.
 Batches fail before SDK dispatch. GET returns 405 with `Allow: POST, DELETE`.
 
-The adapter declares 56 tool descriptors. Three additional operations
+The adapter declares 64 tool descriptors. Three additional operations
 in the MCP registry serve protocol messages. Initialize calls
 `coordination.open`, a bound ping calls `coordination.renew`, and DELETE
 calls `coordination.close`. They have no tool descriptors.
-Agents in account mode see 42 tools. These cover session description, three
-project reads, one project wait, six project and registration writes and
-31 Knowledge operations.
+Agents in account mode see 50 tools. These cover session description, three
+project reads, one project wait, six project and registration writes,
+31 Knowledge operations, three claim operations and five runtime operations.
 The six writes require permissions held by humans or full authority under
 the current role table. Seeing a tool grants no permission. Calling a hidden account or role
 tool or `knowledge_approve_memory` gives the same answer as calling an unknown
@@ -1081,8 +1082,8 @@ The legacy server has no configured connection or accepted-request limit. Node
 owns its unchanged defaults: 300000 ms request timeout, 60000 ms headers timeout,
 zero maxRequestsPerSocket (unlimited) and no maxConnections. Legacy logical
 sessions retain their governor (64 globally, 32 per credential by default,
-including initializing/draining sessions), idle/absolute/reconnect deadlines,
-claim renewal and cooperative drain. Both MCP endpoints share a limit of
+including initializing/draining sessions), idle/absolute/reconnect deadlines
+and cooperative drain. Both MCP endpoints share a limit of
 64 logical sessions, with up to 32 per account or installation. An
 initialization reservation becomes a counted session on creation. A session
 that loses authority still occupies one slot until its last request settles.
@@ -1136,7 +1137,7 @@ policy or shared owner. Test names identify executable assertions in
 | Reauthentication/session binding (`transports/mcp/mcp-runtime.ts:179`, `:192`) | Fresh mint for each request and fresh authority at final Node write | Verify the credential and the presented handle together, including after a credential change |
 | Connections/request timers (`mcp-http-server.ts:134`, `:187`) | One Node owner with unchanged defaults; no legacy request counter to share | `legacy session capacity is independent; Node connection/request defaults cover both surfaces`; `%s production timeouts remain documented; real slow headers and request expiry refuse before mint` (D1a-10 timing obligation closed) |
 | Logical sessions (`transports/mcp/mcp-runtime.ts:141`, `modules/mcp-sessions/session-limits.ts:28`) | The legacy governor and the operations adapter share a logical session budget | Count a pending initialize and a draining session each once across both routes |
-| Session idle/absolute/reconnect/renewal (`modules/mcp-sessions/session-limits.ts:28`) | Inapplicable: no retained sessions/claims; ten-second request deadline instead | `MCP deadline retains capacity until real work settles; legacy requests retain independent admission`; unchanged `transports/mcp/mcp-session-policy.test.ts` |
+| Session idle/absolute/reconnect/renewal (`modules/mcp-sessions/session-limits.ts:28`) | The binding and the renewal window have separate deadlines. See [claims and session closure](auth-phase-p-sessions-plan.md#claims-and-session-closure) | `MCP deadline retains capacity until real work settles; legacy requests retain independent admission`; unchanged `transports/mcp/mcp-session-policy.test.ts` |
 | Tool/resource work and cleanup (`transports/mcp/mcp-runtime.ts:201`, `:205`) | Adapter owns work through SDK disposal and Node finish/close | `disconnect retains all 32 slots and cookies bypass saturation without work`; `MCP body/DTO ceilings and Node completion retain the production owner`; `negative control: early release admits request 33 while work remains pending` |
 | Response size (no legacy transport ceiling) | 256 KiB DTO and bounded SDK envelope before Node commit | `MCP body/DTO ceilings and Node completion retain the production owner`; adapter `bounds SDK Responses that bypass send while buffering, including across chunks` |
 | Release after async work (legacy reauth at `mcp-http-server.ts:170`) | Full witness recomputed after SDK buffering; no stale success | `post-SDK-buffer release rechecks %s`; `MCP full witness gates post-buffer release for $method`; `negative control: premature SDK success fails exactly with stale result true versus false` |
@@ -1457,8 +1458,8 @@ adapter.
 ### Live-session requirement (D3-4a)
 
 D3-4 lead decision L5. The flag exists on the integration branch. Only the
-three unmounted holder operations of [claims](#claims-and-runtime-d3-4-and-d3-5) carry
-it, so no mounted operation reaches this check yet.
+three holder operations of [claims](#claims-and-runtime-d3-4-and-d3-5) carry
+it. A forced release is independent of the holder session.
 
 - `OperationRequirement.liveSession` is sealed: it is either absent or
   `true`, and `frozenOperationRequirement` throws `TypeError` for any other

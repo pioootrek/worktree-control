@@ -330,7 +330,8 @@ pagination; pass `nextCursor` back as `cursor` for the next page (`limit` 1 to 1
 default 50). Each item has `projectId`, `name`, `status` (`active` or `archived`),
 up to 16 `registrations` sorted by ID and `registrationsTruncated`. A registration
 lists `registrationId`, `mappingVersion`, `name`, `port`, `phase`, `worktreePath` and `claim`
-(`none` or `other`; see [limits](authorization-contract.md#project-reads-d2a)).
+(`none`, `own` or `other`). A live claim adds `claimWorktreePath`, which
+can differ from the selected or running worktree.
 A registration without a project appears only to full authority, as an item with
 `projectId: null`.
 
@@ -339,7 +340,10 @@ write Knowledge there (`writable`), and per registration `selectedWorktreePath`,
 `startedAt` and `managedServer`. `launch` (executable and arguments) appears only
 with `config:read` on the project. `claimHolder` appears only with `claims:manage`
 and an active claim, and names only the holder (`kind`, `accountId`), never the
-claim's reason or times. `{"compact":true}` returns the list's registration
+claim's reason or times. An authorized holder sees the ID, path and expiry
+in `ownClaim`. A human administrator on API or unix can see another
+session's `forceReleaseClaimId`. For parentless registrations these action
+fields appear on the list instead. `{"compact":true}` returns the list's registration
 entries instead. When `registrationsTruncated` is true, call `project.status`
 with the same project ID and the last registration ID in `afterRegistrationId`.
 Repeat until the flag is false. Use `--after-registration-id` in the CLI.
@@ -769,12 +773,12 @@ The panel follows the status pages to show all registrations. Git
 discovery still covers at most the first 16 registrations and returns
 up to 64 worktrees in total.
 
-The account dashboard no longer shows the old claim, runtime, configuration
-and test controls. They depended on legacy memberships that a role grant
-never created. Those actions return with their respective
+Both dashboards use the same [claim and server operations](#reserve-and-operate-a-server-integration-branch).
+The account dashboard checks the current project permissions before
+offering an action. Its configuration and test controls return with their
 [delivery steps](auth-phase-p-delivery-plan.md#explicit-deferrals-and-exclusions).
-The installation dashboard still uses its existing snapshots for reservation
-details, test results and worktree metadata such as default-branch protection.
+The installation dashboard still uses snapshots for test results and
+worktree metadata such as default-branch protection.
 
 ## Use Knowledge content (integration branch)
 
