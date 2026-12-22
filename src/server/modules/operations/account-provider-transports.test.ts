@@ -59,9 +59,13 @@ const PROVIDER_TOOLS = ["account_enroll", "account_recover"];
  */
 const PROJECT_TOOLS = ["project_archive", "project_create", "project_list", "project_restore", "project_status", "project_wait", "project_worktrees",
   "registration_attach", "registration_detach", "registration_move"];
-const ORDINARY_TOOLS = [...EXPECTED_KNOWLEDGE_AGENT_TOOLS, ...PROJECT_TOOLS, "session_describe"];
+/** D3-5: the claim and runtime tools, every caller's (no forced release or stop on MCP), in the registry's order. */
+const CLAIM_TOOLS = ["claim_acquire", "claim_release", "claim_renew"];
+const RUNTIME_TOOLS = ["runtime_metrics", "runtime_restart", "runtime_start", "runtime_stop", "runtime_switch"];
+const ORDINARY_TOOLS = [...CLAIM_TOOLS, ...EXPECTED_KNOWLEDGE_AGENT_TOOLS, ...PROJECT_TOOLS, ...RUNTIME_TOOLS, "session_describe"];
 const FULL_TOOLS = ["account_create", "account_disable", "account_enroll", "account_get", "account_list", "account_recover", "account_token_issue", "account_token_revoke",
-  "admin_role_grant", "admin_role_revoke", ...EXPECTED_KNOWLEDGE_TOOLS, ...PROJECT_TOOLS, "role_grant", "role_list", "role_revoke", "session_describe"];
+  "admin_role_grant", "admin_role_revoke", ...CLAIM_TOOLS, ...EXPECTED_KNOWLEDGE_TOOLS, ...PROJECT_TOOLS, "role_grant", "role_list", "role_revoke", ...RUNTIME_TOOLS,
+  "session_describe"];
 /** Distinctive values that no fixture holds, so any copy of them anywhere is a leak of this suite's input. */
 const PASSWORD = "Transport secret pass 0001";
 const NEW_PASSWORD = "  Transport recovery pass 0002  ";
@@ -257,9 +261,9 @@ function databaseBytes(f: KnowledgeFixture): string {
 }
 
 describe("provider account operations: routing and the MCP catalogue", () => {
-  it("declares one strict M† descriptor per operation, in the registry's order: 56 tools for full authority, 42 for everyone else", async () => {
+  it("declares one strict M† descriptor per operation, in the registry's order: 64 tools for full authority, 50 for everyone else", async () => {
     const w = await world("open");
-    expect(FULL_TOOLS).toHaveLength(56); expect(ORDINARY_TOOLS).toHaveLength(42);
+    expect(FULL_TOOLS).toHaveLength(64); expect(ORDINARY_TOOLS).toHaveLength(50);
     expectCatalogueIsRegistryWithoutProtocol(w.composed.registry.idsOn("mcp"));
     expect(ACCOUNT_PROVIDER_OPERATION_IDS.map(toolOf)).toEqual(PROVIDER_TOOLS);
     expect(operationsMcpCatalogue(true).map(tool => tool.name)).toEqual(FULL_TOOLS);

@@ -522,10 +522,12 @@ describe("knowledge.create_thread on MCP", () => {
     // The installation has full authority in token mode, so the M† account (D3-1a), role (D3-1b), token (D3-1c) and provider account (D3-1d) tools are listed too,
     // with all 32 Knowledge tools (D3-2b: the 26 content tools and knowledge_create_thread, approve_memory included; D3-2c: the five
     // attachment tools) from the independent fixture list, and the project reads beside the six project and registration mutations (D3-3b)
-    // and the project wait after project_status (D3-3c).
+    // and the project wait after project_status (D3-3c), and the three claim and five runtime tools (D3-5; no forced release or stop on MCP).
     expect((await c.listTools()).tools.map(each => each.name)).toEqual(["account_create", "account_disable", "account_enroll", "account_get", "account_list", "account_recover", "account_token_issue", "account_token_revoke", "admin_role_grant", "admin_role_revoke",
+      "claim_acquire", "claim_release", "claim_renew",
       ...EXPECTED_KNOWLEDGE_TOOLS, "project_archive", "project_create", "project_list", "project_restore", "project_status", "project_wait", "project_worktrees",
-      "registration_attach", "registration_detach", "registration_move", "role_grant", "role_list", "role_revoke", "session_describe"]);
+      "registration_attach", "registration_detach", "registration_move", "role_grant", "role_list", "role_revoke",
+      "runtime_metrics", "runtime_restart", "runtime_start", "runtime_stop", "runtime_switch", "session_describe"]);
     const described = (await c.listTools()).tools.find(each => each.name === "knowledge_create_thread")!;
     expect(described.inputSchema).toMatchObject({ required: ["projectId", "title", "body"], additionalProperties: false, properties: { idempotencyKey: { type: "string" } } });
     const first = await c.callTool({ name: "knowledge_create_thread", arguments: { ...input(), idempotencyKey: "m-1" } });
