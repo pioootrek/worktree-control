@@ -1817,15 +1817,19 @@ holder by value: the coordination session ID and generation and the binding
 facts that `sameSession` compares. It has no foreign key to
 `coordination_sessions` and stores no verifier, token, hash, owner string or
 grant. An empty row keeps the registration, its revision and the time of
-its last write. Row checks keep the expiry after the latest renewal and at
-most 1800 s beyond it, at least 30 s after the acquisition, and the holder
-fields consistent with the binding path. Claim IDs are unique.
+its last write. Row checks keep the expiry between 30 s and 1800 s after the
+latest renewal, bound every time to the last instant that a receipt's ISO
+text can carry, keep the stored values within what the claim contract can
+read back, and keep the holder fields consistent with the binding path.
+Claim IDs are unique, and the insert and activation guards refuse another
+slot's claim ID before any conflict clause could replace that slot.
 
 Each slot has a monotone revision. Triggers allow an insert only by an
-acquisition above the floor, keep a row's registration, refuse a write
-earlier than the row's last one, keep the instance, holder and revision of
-an active claim and never let it shorten, and advance the revision by one
-when the holder changes. A slot is deleted only with its registration:
+acquisition above the floor, stamp an acquisition with the write's time,
+keep a row's registration, refuse a write earlier than the row's last one,
+keep the instance, holder and revision of an active claim and never let it
+shorten, accept a renewal only before the current expiry, and advance the
+revision by one when the holder changes. A slot is deleted only with its registration:
 triggers on `projects` set a removal mark on the floor row before such a
 registration is deleted and clear it afterwards, and the slot's deletion
 guard accepts only the marked registration. No step-60 trigger body names
