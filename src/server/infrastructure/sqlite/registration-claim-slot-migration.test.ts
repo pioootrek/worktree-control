@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { unmanagedFixtureDatabase } from "../../unmanaged-sqlite-fixture";
 import {
   applyClaimSlotMigration, CLAIM_ACTIVE_IMMUTABLE_COLUMNS, CLAIM_HOLDER_COLUMNS, CLAIM_HOLDER_OPERATOR_MODES, CLAIM_HOLDER_PATHS, CLAIM_INSTANCE_COLUMNS,
-  CLAIM_SLOT_COLUMNS, CLAIM_SLOT_GUARD_MESSAGES, CLAIM_SLOT_LIMITS, CLAIM_SLOT_MAX_ACTIVE_REVISION, CLAIM_SLOT_MAX_REVISION, CLAIM_SLOT_MAX_TIME,
+  CLAIM_SLOT_COLUMNS, CLAIM_SLOT_GUARD_MESSAGES, CLAIM_SLOT_LIMITS, CLAIM_SLOT_MAX_ACTIVE_REVISION, CLAIM_SLOT_MAX_INSTANT, CLAIM_SLOT_MAX_REVISION, CLAIM_SLOT_MAX_TIME,
   CLAIM_SLOT_OBJECTS, CLAIM_SLOT_SECURITY_TABLES, CLAIM_SLOT_VERSION, claimSlotChecksum, claimSlotFenceTriggers, claimSlotMigration, claimSlotTriggers,
   claimSlotViolation, releaseClaimSlots,
 } from "./registration-claim-slot-migration";
@@ -106,6 +106,8 @@ const INSERT = `INSERT INTO registration_claim_slots(${CLAIM_SLOT_COLUMNS.join("
 const insert = (database: Database.Database, row: Row, verb = "INSERT") => refusal(() => database.prepare(INSERT.replace("INSERT", verb)).run(row));
 /** The statement that makes a slot inactive at `revision`, as a release writes it. */
 const CLEAR = `UPDATE registration_claim_slots SET revision=?,changed_at=?,${[...CLAIM_INSTANCE_COLUMNS, ...CLAIM_HOLDER_COLUMNS].map(column => `${column}=NULL`).join(",")} WHERE registration_id=?`;
+/** The statement that activates an inactive slot with every column of a row. */
+const ACTIVATE = `UPDATE registration_claim_slots SET ${CLAIM_SLOT_COLUMNS.filter(column => column !== "registration_id").map(column => `${column}=@${column}`).join(",")} WHERE registration_id=@registration_id`;
 const stored = (database: Database.Database, id: string) => database.prepare("SELECT * FROM registration_claim_slots WHERE registration_id=?").get(id) as Row | undefined;
 
 describe("schema step 60: registration claim slots", () => {
@@ -123,7 +125,11 @@ describe("schema step 60: registration claim slots", () => {
     expect(L).toEqual({ minimumTtl: 30_000, maximumTtl: 1_800_000, worktreePath: 2048, reason: 240 });
     expect(Object.isFrozen(L)).toBe(true);
     expect(Object.isFrozen(M)).toBe(true);
-    expect(CLAIM_SLOT_MAX_TIME + L.maximumTtl).toBe(Number.MAX_SAFE_INTEGER);
+    // The time domain: the last instant toISOString writes in 24 characters, the receipts' form; a write leaves room for the longest TTL.
+    expect(CLAIM_SLOT_MAX_INSTANT).toBe(Date.parse("9999-12-31T23:59:59.999Z"));
+    expect(new Date(CLAIM_SLOT_MAX_INSTANT).toISOString()).toBe("9999-12-31T23:59:59.999Z");
+    expect(new Date(CLAIM_SLOT_MAX_INSTANT + 1).toISOString()).toHaveLength(27);
+    expect(CLAIM_SLOT_MAX_TIME + L.maximumTtl).toBe(CLAIM_SLOT_MAX_INSTANT);
     expect([CLAIM_SLOT_MAX_REVISION, CLAIM_SLOT_MAX_ACTIVE_REVISION]).toEqual([Number.MAX_SAFE_INTEGER - 1, Number.MAX_SAFE_INTEGER - 2]);
     // The holder mirrors step 59's binding paths, the operator's modes and nothing else.
     expect(CLAIM_HOLDER_PATHS).toEqual(COORDINATION_SESSION_BINDINGS.map(binding => binding.path));
@@ -272,6 +278,17 @@ describe("schema step 60: registration claim slots", () => {
     // A reason: trimmed, 1 to 240 characters.
     registration(database, "reg-reason", 4400);
     expect(insert(database, active("reg-reason", "agent_token", { reason: "r".repeat(240) }))).toBe("accepted");
+    // The contract's grammar at its edges: other variants of a version 4 claim ID, inner spaces the trim keeps, a non-ASCII path, the last write time.
+    const edges: Row[] = [
+      { claim_id: "c0000000-0000-4000-9000-000000000001" }, { claim_id: "c0000000-0000-4fff-bfff-000000000001" },
+      { reason: "a\u00a0reason\u3000here" }, { worktree_path: "/synthetic/\u00fcn\u00efcode\u00a0path" },
+      { changed_at: CLAIM_SLOT_MAX_TIME, acquired_at: CLAIM_SLOT_MAX_TIME, renewed_at: CLAIM_SLOT_MAX_TIME, expires_at: CLAIM_SLOT_MAX_INSTANT },
+    ];
+    for (const [index, overrides] of edges.entries()) {
+      registration(database, `edge-${index}`, 4500 + index);
+      expect(insert(database, active(`edge-${index}`, "agent_token", overrides)), JSON.stringify(overrides)).toBe("accepted");
+    }
+    expect(claimSlotViolation(database)).toBeNull();
 
     const refused: Array<[string, Row]> = [
       ["an active slot without its worktree", { worktree_path: null }],
@@ -288,18 +305,34 @@ describe("schema step 60: registration claim slots", () => {
       ["an expiry past the longest TTL", { expires_at: T0 + L.maximumTtl + 1 }],
       ["an expiry before the shortest TTL", { expires_at: T0 + L.minimumTtl - 1, renewed_at: T0, acquired_at: T0 }],
       ["a renewal other than the last write", { renewed_at: T0 + 1, expires_at: T0 + 100_000 }],
-      ["an acquisition after the renewal", { acquired_at: T0 + 1 }],
+      ["an acquisition after the renewal", { acquired_at: T0 + 1, changed_at: T0 + 1 }],
       ["an active revision that cannot be released", { revision: CLAIM_SLOT_MAX_ACTIVE_REVISION + 1 }],
       ["an upper-case claim ID", { claim_id: "C0000000-0000-4000-8000-000000000001" }],
+      ["a claim ID of version 1", { claim_id: "c0000000-0000-1000-8000-000000000001" }],
+      ["a claim ID of variant c", { claim_id: "c0000000-0000-4000-c000-000000000001" }],
+      ["a NUL in the registration ID", { registration_id: "reg\0x" }],
+      ["a write after the last write time", { changed_at: CLAIM_SLOT_MAX_TIME + 1, acquired_at: CLAIM_SLOT_MAX_TIME + 1, renewed_at: CLAIM_SLOT_MAX_TIME + 1, expires_at: CLAIM_SLOT_MAX_TIME + 1 + L.minimumTtl }],
       ["an upper-case holder session", { holder_session_id: "C0000000-0000-4000-8000-000000000001" }],
       ["holder generation 0", { holder_session_generation: 0 }],
       ["a negative credential generation", { holder_credential_generation: -1 }],
-      ["a real time", { changed_at: T0 + 0.5 }],
+      ["a real time", { expires_at: T0 + L.maximumTtl - 0.5 }],
       ["an unknown holder path", { holder_path: "worker_token" }],
       ["an empty worktree", { worktree_path: "" }],
       ["a worktree over 2048 characters", { worktree_path: `/${"w".repeat(2048)}` }],
       ["a NUL in the worktree", { worktree_path: "/synthetic/\0x" }],
+      ["a relative worktree", { worktree_path: "synthetic/worktree" }],
+      ["a C0 control in the worktree", { worktree_path: "/synthetic/\u001fx" }],
+      ["DEL in the worktree", { worktree_path: "/synthetic/\u007fx" }],
+      ["a C1 control in the worktree", { worktree_path: "/synthetic/\u0085x" }],
       ["a reason with a leading space", { reason: " reason" }],
+      ["a tab in the reason", { reason: "re\tason" }],
+      ["a C1 control in the reason", { reason: "re\u009fason" }],
+      ["a reason with a leading no-break space", { reason: "\u00a0reason" }],
+      ["a reason with a leading en quad", { reason: "\u2000reason" }],
+      ["a reason with a trailing hair space", { reason: "reason\u200a" }],
+      ["a reason with a trailing line separator", { reason: "reason\u2028" }],
+      ["a reason with a trailing ideographic space", { reason: "reason\u3000" }],
+      ["a reason with a leading byte-order mark", { reason: "\ufeffreason" }],
       ["an empty reason", { reason: "" }],
       ["a reason over 240 characters", { reason: "r".repeat(241) }],
       ["an installation token that is not a UUID", { holder_credential_id: AGENT_TOKEN }],
@@ -369,13 +402,91 @@ describe("schema step 60: registration claim slots", () => {
     expect(run(database, "UPDATE registration_claim_slots SET changed_at=? WHERE registration_id='reg-a'", T0 + 30)).toBe(M.empty);
     expect(run(database, "UPDATE registration_claim_slots SET revision=1 WHERE registration_id='reg-a'")).toBe(M.empty);
     const acquisition = active("reg-a", "operator_unix", { revision: 4, changed_at: T0 + 30, acquired_at: T0 + 30, renewed_at: T0 + 30, expires_at: T0 + 30 + L.minimumTtl });
-    const activate = `UPDATE registration_claim_slots SET ${CLAIM_SLOT_COLUMNS.filter(column => column !== "registration_id").map(column => `${column}=@${column}`).join(",")} WHERE registration_id=@registration_id`;
-    expect(refusal(() => database.prepare(activate).run(acquisition))).toBe(M.revision);
-    expect(refusal(() => database.prepare(activate).run({ ...acquisition, revision: 3 }))).toBe("accepted");
+    expect(refusal(() => database.prepare(ACTIVATE).run(acquisition))).toBe(M.revision);
+    expect(refusal(() => database.prepare(ACTIVATE).run({ ...acquisition, revision: 3 }))).toBe("accepted");
     // A direct deletion, of an active or an inactive slot, is refused.
     expect(run(database, "DELETE FROM registration_claim_slots WHERE registration_id='reg-a'")).toBe(M.delete);
     expect(run(database, "DELETE FROM registration_claim_slots")).toBe(M.delete);
     expect(count(database)).toBe(1);
+    expect(() => validateDatabase(database, 60)).not.toThrow();
+  });
+
+  it("never renews an elapsed claim, never leaves less than the shortest TTL at a write, and acquires at the write's time, at each boundary", () => {
+    const database = at();
+    registration(database, "reg-a"); registration(database, "reg-b", 4101);
+    // reg-a: acquired at T0, expiring at E.
+    const E = T0 + L.minimumTtl + 1000;
+    expect(insert(database, active("reg-a", "agent_token", { expires_at: E }))).toBe("accepted");
+    const renew = (time: number, expires: number) =>
+      run(database, "UPDATE registration_claim_slots SET changed_at=?,renewed_at=?,expires_at=? WHERE registration_id='reg-a'", time, time, expires);
+    /** The attempt is refused with `expected`, and the row is as before it. */
+    const refused = (attempt: () => string, expected: RegExp | string) => {
+      const kept = stored(database, "reg-a");
+      const outcome = attempt();
+      if (typeof expected === "string") expect(outcome).toBe(expected); else expect(outcome).toMatch(expected);
+      expect(stored(database, "reg-a")).toEqual(kept);
+    };
+    // A renewal at or after the expiry instant: the claim already reads as its next version, so it is never extended.
+    refused(() => renew(E, E + L.maximumTtl), M.elapsed);
+    refused(() => renew(E + 1, E + 1 + L.maximumTtl), M.elapsed);
+    // A renewal that keeps the expiry must leave at least the shortest TTL: one millisecond more and exactly the shortest are accepted, one less is refused.
+    refused(() => renew(E - L.minimumTtl + 1, E), CHECK);
+    expect(renew(E - L.minimumTtl - 1, E)).toBe("accepted");
+    expect(renew(E - L.minimumTtl, E)).toBe("accepted");
+    refused(() => renew(E - L.minimumTtl + 1, E), CHECK);
+    // One millisecond before the expiry, a renewal with the shortest TTL from then is accepted.
+    expect(renew(E - 1, E - 1 + L.minimumTtl)).toBe("accepted");
+    expect(stored(database, "reg-a")).toMatchObject({ revision: 1, acquired_at: T0, changed_at: E - 1, renewed_at: E - 1, expires_at: E - 1 + L.minimumTtl });
+    // An acquisition is at its write: a first insert and an activation, one millisecond on either side refused, equality accepted.
+    for (const acquired of [T0 - 1, T0 + 1]) {
+      expect(insert(database, active("reg-b", "agent_token", { acquired_at: acquired })), String(acquired)).toBe(M.acquired);
+      expect(stored(database, "reg-b")).toBeUndefined();
+    }
+    expect(insert(database, active("reg-b"))).toBe("accepted");
+    expect(run(database, CLEAR, 2, T0 + 10, "reg-b")).toBe("accepted");
+    const activation = (acquired: number) => active("reg-b", "operator_unix", {
+      revision: 3, changed_at: T0 + 20, acquired_at: acquired, renewed_at: T0 + 20, expires_at: T0 + 20 + L.minimumTtl,
+    });
+    for (const acquired of [T0 + 19, T0 + 21]) {
+      const kept = stored(database, "reg-b");
+      expect(refusal(() => database.prepare(ACTIVATE).run(activation(acquired))), String(acquired)).toBe(M.acquired);
+      expect(stored(database, "reg-b")).toEqual(kept);
+    }
+    expect(refusal(() => database.prepare(ACTIVATE).run(activation(T0 + 20)))).toBe("accepted");
+    expect(() => validateDatabase(database, 60)).not.toThrow();
+  });
+
+  it("refuses a claim ID another slot holds, by an insert or an activation and under every conflict clause, and removes no slot", () => {
+    const database = at();
+    registration(database, "reg-a"); registration(database, "reg-b", 4101);
+    const held = active("reg-a");
+    expect(insert(database, held)).toBe("accepted");
+    const state = () => ({
+      slots: database.prepare("SELECT * FROM registration_claim_slots ORDER BY registration_id").all(),
+      floor: database.prepare("SELECT * FROM registration_claim_floor").all(),
+      epoch: database.prepare("SELECT epoch FROM security_checkpoint").pluck().get(),
+    });
+    // A first slot of reg-b with reg-a's claim ID: REPLACE would otherwise delete reg-a's slot, and no delete trigger fires for it.
+    let before = state();
+    for (const verb of ["INSERT", "INSERT OR REPLACE", "REPLACE", "INSERT OR IGNORE", "INSERT OR FAIL", "INSERT OR ROLLBACK"]) {
+      expect(insert(database, active("reg-b", "agent_token", { claim_id: held.claim_id }), verb), verb).toBe(M.claim);
+      expect(state(), verb).toEqual(before);
+    }
+    // An inactive slot of reg-b activated with reg-a's claim ID.
+    expect(insert(database, active("reg-b"))).toBe("accepted");
+    expect(run(database, CLEAR, 2, T0 + 10, "reg-b")).toBe("accepted");
+    before = state();
+    const activation = active("reg-b", "agent_token", {
+      revision: 3, changed_at: T0 + 20, acquired_at: T0 + 20, renewed_at: T0 + 20, expires_at: T0 + 20 + L.maximumTtl, claim_id: held.claim_id,
+    });
+    for (const verb of ["UPDATE", "UPDATE OR REPLACE", "UPDATE OR IGNORE", "UPDATE OR FAIL", "UPDATE OR ROLLBACK"]) {
+      expect(refusal(() => database.prepare(ACTIVATE.replace("UPDATE", verb)).run(activation)), verb).toBe(M.claim);
+      expect(state(), verb).toEqual(before);
+    }
+    // Another claim ID activates; reg-a's slot is untouched throughout.
+    expect(refusal(() => database.prepare(ACTIVATE).run({ ...activation, claim_id: uuid() }))).toBe("accepted");
+    expect(stored(database, "reg-a")).toEqual(before.slots[0]);
+    expect(count(database)).toBe(2);
     expect(() => validateDatabase(database, 60)).not.toThrow();
   });
 
@@ -610,7 +721,7 @@ describe("schema step 60: registration claim slots", () => {
     // Texts the CHECK admits (code points and bytes) that the queries cannot read back (UTF-16 units, well-formed UTF-8).
     const astral = "\u{1F600}";
     const readable: Array<[string, Row, Row]> = [
-      ["a worktree of 1024 or 1025 astral characters", { worktree_path: astral.repeat(1024) }, { worktree_path: astral.repeat(1025) }],
+      ["a worktree of '/' and 1023 or 1024 astral characters", { worktree_path: `/${astral.repeat(1023)}` }, { worktree_path: `/${astral.repeat(1024)}` }],
       ["a reason of 120 or 121 astral characters", { reason: astral.repeat(120) }, { reason: astral.repeat(121) }],
       ["a provider session ID of 256 or 257 astral characters", { holder_path: "provider_session", holder_credential_id: astral.repeat(256) }, { holder_path: "provider_session", holder_credential_id: astral.repeat(257) }],
     ];
@@ -640,7 +751,7 @@ describe("schema step 60: registration claim slots", () => {
     // Below 60 the rules do not apply.
     const corrupt = at();
     registration(corrupt, "reg-a");
-    insert(corrupt, active("reg-a", "agent_token", { worktree_path: astral.repeat(1025) }));
+    expect(insert(corrupt, active("reg-a", "agent_token", { worktree_path: `/${astral.repeat(1024)}` }))).toBe("accepted");
     expect(() => validateDatabase(corrupt, 59)).not.toThrow();
   });
 

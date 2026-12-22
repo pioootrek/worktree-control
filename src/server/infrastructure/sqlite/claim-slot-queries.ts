@@ -1,7 +1,7 @@
 import type Database from "better-sqlite3";
 import { schemaTarget } from "./migration-registry";
 import {
-  CLAIM_HOLDER_COLUMNS, CLAIM_HOLDER_OPERATOR_MODES, CLAIM_INSTANCE_COLUMNS, CLAIM_SLOT_LIMITS, CLAIM_SLOT_MAX_ACTIVE_REVISION, CLAIM_SLOT_MAX_TIME,
+  CLAIM_HOLDER_COLUMNS, CLAIM_HOLDER_OPERATOR_MODES, CLAIM_INSTANCE_COLUMNS, CLAIM_SLOT_LIMITS, CLAIM_SLOT_MAX_ACTIVE_REVISION, CLAIM_SLOT_MAX_INSTANT, CLAIM_SLOT_MAX_TIME,
   CLAIM_SLOT_ROW_CHECK, CLAIM_SLOT_VERSION,
 } from "./registration-claim-slot-migration";
 
@@ -86,11 +86,11 @@ export interface ClaimSlotState { readonly registrationId: string; readonly vers
 
 export interface ClaimAcquireInput {
   registrationId: string;
-  /** A fresh canonical lower-case UUID, chosen by the operation. */
+  /** A fresh lower-case version 4 UUID, chosen by the operation. */
   claimId: string;
-  /** The exact discovered worktree path, 1 to 2048 characters. */
+  /** The exact discovered worktree path: absolute, 1 to 2048 characters, no control character. */
   worktreePath: string;
-  /** Trimmed, 1 to 240 characters, or null. */
+  /** Trimmed, 1 to 240 characters without a control character, or null. */
   reason: string | null;
   holder: ClaimHolder;
   ttlMs: number;
@@ -160,6 +160,10 @@ const ACTIVATE = [...CLAIM_INSTANCE_COLUMNS, ...CLAIM_HOLDER_COLUMNS].map(column
 const INSERT = `INSERT INTO registration_claim_slots(${SLOT_COLUMNS.join(",")}) VALUES(${SLOT_COLUMNS.map(column => `@${column}`).join(",")})`;
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+/** A claim ID: a lower-case version 4 UUID, the grammar of the contract's `isClaimId` and of the step-60 CHECK. */
+const CLAIM_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+/** C0 controls, DEL and C1 controls: the contract's control set. */
+const CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
 const HEX64 = /^[0-9a-f]{64}$/;
 const AGENT_TOKEN_ID = /^[0-9a-f-]{36}$/;
 /** A UTF-16 surrogate without its pair: SQLite could not store the text as given. */
@@ -179,22 +183,28 @@ const invalid = (what: string): never => { throw new TypeError(`Invalid claim sl
 const malformed = (): never => { throw new Error("Malformed stored claim slot."); };
 const time = (value: unknown, what = "time"): number =>
   Number.isSafeInteger(value) && (value as number) >= 0 && (value as number) <= CLAIM_SLOT_MAX_TIME ? value as number : invalid(what);
-/** A stored expiry: a write time plus at most the longest TTL, so up to the largest safe integer. */
-const expiry = (value: unknown): number => Number.isSafeInteger(value) && (value as number) >= 0 ? value as number : invalid("expiry");
+/** A stored expiry: a write time plus at most the longest TTL, so up to the last 24-character ISO instant. */
+const expiry = (value: unknown): number =>
+  Number.isSafeInteger(value) && (value as number) >= 0 && (value as number) <= CLAIM_SLOT_MAX_INSTANT ? value as number : invalid("expiry");
 const generation = (value: unknown, minimum: number, what: string): number =>
   Number.isSafeInteger(value) && (value as number) >= minimum ? value as number : invalid(what);
 /** Text of 1 to `limit` UTF-16 code units, without NUL or a lone surrogate. */
 const boundedText = (value: unknown, limit: number, what: string): string =>
   typeof value === "string" && value.length >= 1 && value.length <= limit && !value.includes("\0") && !LONE_SURROGATE.test(value) ? value : invalid(what);
 const registrationId = (value: unknown): string => typeof value === "string" && value.length > 0 && !value.includes("\0") ? value : invalid("registration");
-const claimId = (value: unknown): string => typeof value === "string" && UUID.test(value) ? value : invalid("claim");
+const claimId = (value: unknown): string => typeof value === "string" && CLAIM_ID.test(value) ? value : invalid("claim");
+/** The contract's worktree path (`isClaimWorktreePath`): absolute, 1 to 2048 UTF-16 code units, well-formed, without a control character. */
+const worktree = (value: unknown): string => {
+  const path = boundedText(value, CLAIM_SLOT_LIMITS.worktreePath, "worktree");
+  return path.startsWith("/") && !CONTROL.test(path) ? path : invalid("worktree");
+};
 const ttl = (value: unknown): number =>
   Number.isSafeInteger(value) && (value as number) >= CLAIM_TTL_MIN_MS && (value as number) <= CLAIM_TTL_MAX_MS ? value as number : invalid("time to live");
 const actor = (value: unknown): string => boundedText(value, CLAIM_ACTOR_LIMIT, "actor");
 const reason = (value: unknown): string | null => {
   if (value === null || value === undefined) return null;
   const text = boundedText(value, CLAIM_SLOT_LIMITS.reason, "reason");
-  return text.trim() === text ? text : invalid("reason");
+  return text.trim() === text && !CONTROL.test(text) ? text : invalid("reason");
 };
 
 /**
@@ -265,8 +275,7 @@ function slotOf(raw: Record<string, unknown>): SlotRow {
         : { kind: "credential", path: raw.holder_path, credentialId: raw.holder_credential_id, generation: raw.holder_credential_generation },
     });
     return { registrationId: registration, revision, changedAt, claim: {
-      claimId: claimId(raw.claim_id), worktreePath: boundedText(raw.worktree_path, CLAIM_SLOT_LIMITS.worktreePath, "worktree"),
-      reason: raw.reason === null ? null : boundedText(raw.reason, CLAIM_SLOT_LIMITS.reason, "reason"),
+      claimId: claimId(raw.claim_id), worktreePath: worktree(raw.worktree_path), reason: raw.reason === null ? null : reason(raw.reason),
       acquiredAt: time(raw.acquired_at), renewedAt: time(raw.renewed_at), expiresAt: expiry(raw.expires_at), holder,
     } };
   } catch {
@@ -322,7 +331,7 @@ export class ClaimSlotQueries implements ClaimSlotPort {
   readClaim(claim: string, now: number): LiveClaim | null {
     if (typeof claim !== "string") invalid("claim");
     const instant = time(now);
-    if (!UUID.test(claim)) return null;
+    if (!CLAIM_ID.test(claim)) return null;
     const found = this.database.prepare(`${SELECT} WHERE claim_id=?`).get(claim) as Record<string, unknown> | undefined;
     if (!found) return null;
     const row = slotOf(found);
@@ -340,7 +349,7 @@ export class ClaimSlotQueries implements ClaimSlotPort {
   acquire(input: ClaimAcquireInput): ClaimAcquisition {
     this.#outside();
     const registration = registrationId(input.registrationId), claim = claimId(input.claimId);
-    const worktreePath = boundedText(input.worktreePath, CLAIM_SLOT_LIMITS.worktreePath, "worktree"), stated = reason(input.reason);
+    const worktreePath = worktree(input.worktreePath), stated = reason(input.reason);
     const { holder, columns } = holderOf(input.holder), lifetime = ttl(input.ttlMs), now = time(input.now);
     return this.database.transaction((): ClaimAcquisition => {
       if (!this.database.prepare("SELECT 1 FROM projects WHERE id=?").get(registration)) return { outcome: "registration_missing" };

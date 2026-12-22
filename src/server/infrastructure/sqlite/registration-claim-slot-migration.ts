@@ -23,9 +23,10 @@ import {
  * one of two shapes, which a CHECK keeps coherent with an explicit NULL test
  * for every column:
  *
- * - active: a claim instance (`claim_id`, a canonical lower-case UUID unique
- *   among active rows; the canonical `worktree_path`; an optional trimmed
- *   `reason`; `acquired_at`, `renewed_at`, `expires_at`) and its holder, the
+ * - active: a claim instance (`claim_id`, a lower-case version 4 UUID unique
+ *   among active rows; the canonical, absolute `worktree_path`; an optional
+ *   trimmed `reason`; `acquired_at`, `renewed_at`, `expires_at`) and its
+ *   holder, the
  *   coordination session by value (`holder_*`, exactly the facts the
  *   operations' `sameSession` compares: session ID and generation, and the
  *   binding: the credential path, ID and generation, or for the local
@@ -34,11 +35,14 @@ import {
  *   is stored: a session that ends simply stops renewing.
  * - inactive: every instance and holder column NULL; the revision stays.
  *
- * Times are integer epoch milliseconds. A claim is live at `now` exactly when
- * the row is active and `now < expires_at`; at the expiry instant it is not.
- * `changed_at` is the time of the row's last write (for an active row its
- * renewal time); a write whose `now` is earlier is refused by the claim slot
- * queries and by the update guard.
+ * Times are integer epoch milliseconds, no later than the last instant the
+ * receipts' canonical ISO text can write ({@link CLAIM_SLOT_MAX_INSTANT}). A
+ * claim is live at `now` exactly when the row is active and
+ * `now < expires_at`; at the expiry instant it is not, and it is never
+ * renewed again. `changed_at` is the time of the row's last write (for an
+ * active row its renewal time, and at its acquisition also `acquired_at`); a
+ * write whose `now` is earlier is refused by the claim slot queries and by the
+ * update guard.
  *
  * Versions (lead decision L3): `revision` only advances and never repeats
  * for a registration ID. An active row's version is `revision` while it is
@@ -86,8 +90,14 @@ export const CLAIM_SLOT_LIMITS = Object.freeze({
   /** Longest reason, in UTF-16 code units (and code points). */
   reason: 240,
 });
-/** The largest stored time but an expiry (the time of a write): every such time plus the longest TTL stays a safe integer. */
-export const CLAIM_SLOT_MAX_TIME = Number.MAX_SAFE_INTEGER - CLAIM_SLOT_LIMITS.maximumTtl;
+/**
+ * The latest stored expiry: the last instant `Date.prototype.toISOString`
+ * writes in its 24-character form (9999-12-31T23:59:59.999Z), which the claim
+ * receipts require. Every stored time is between 0 and this.
+ */
+export const CLAIM_SLOT_MAX_INSTANT = 253_402_300_799_999;
+/** The largest stored time but an expiry (the time of a write): every such time plus the longest TTL is at most {@link CLAIM_SLOT_MAX_INSTANT}. */
+export const CLAIM_SLOT_MAX_TIME = CLAIM_SLOT_MAX_INSTANT - CLAIM_SLOT_LIMITS.maximumTtl;
 /** The largest stored revision: an inactive row's version, and the elapsed version of an active row at the next limit. */
 export const CLAIM_SLOT_MAX_REVISION = Number.MAX_SAFE_INTEGER - 1;
 /** The largest revision of an active row, so its release (and its elapsed version) still fits {@link CLAIM_SLOT_MAX_REVISION}. */
@@ -109,6 +119,21 @@ const nullable = (column: string, check: string) => `${column} IS NULL OR (${che
  */
 const boundedText = (column: string, characters: number) =>
   `typeof(${column})='text' AND length(CAST(${column} AS BLOB)) BETWEEN 1 AND ${4 * characters} AND instr(CAST(${column} AS BLOB),X'00')=0 AND length(${column}) BETWEEN 1 AND ${characters}`;
+/**
+ * No C0 control (NUL is searched for in the bytes, as GLOB cannot name it),
+ * DEL or C1 control: the contract's control set. GLOB compares code points.
+ */
+const noControl = (column: string) => `NOT (${column} GLOB ('*[' || char(1) || '-' || char(31) || char(127) || '-' || char(159) || ']*'))`;
+/**
+ * The characters JavaScript's `String.prototype.trim` removes that are not
+ * controls: the space separators, U+2028, U+2029 and U+FEFF. With
+ * {@link noControl} a text that neither starts nor ends with one is trimmed
+ * as the contract trims a reason; SQLite's `trim` removes only spaces.
+ */
+const SPACE_CLASS = "'[ ' || char(160,5760) || char(8192) || '-' || char(8202) || char(8232,8233,8239,8287,12288,65279) || ']'";
+const trimmed = (column: string) => `NOT (${column} GLOB (${SPACE_CLASS} || '*')) AND NOT (${column} GLOB ('*' || ${SPACE_CLASS}))`;
+/** A claim ID as the acquisition issues it and the contract accepts it: a lower-case version 4 UUID (version digit 4, variant 8, 9, a or b). */
+const claimIdCheck = (column: string) => `${uuidCheck(column)} AND substr(${column},15,1)='4' AND substr(${column},20,1) IN ('8','9','a','b')`;
 
 /** The holder's binding paths: the session paths, the operator's last. */
 export const CLAIM_HOLDER_PATHS: readonly CoordinationSessionPath[] = Object.freeze(COORDINATION_SESSION_BINDINGS.map(binding => binding.path));
@@ -117,16 +142,17 @@ export const CLAIM_HOLDER_OPERATOR_MODES: readonly string[] = Object.freeze([...
 
 /** The column CHECKs, by column. Every nullable column is checked only when present; the shape CHECK ties them together. */
 const columnChecks: Readonly<Record<string, string>> = Object.freeze({
-  registration_id: `typeof(registration_id)='text' AND length(CAST(registration_id AS BLOB))>0`,
+  registration_id: `typeof(registration_id)='text' AND length(CAST(registration_id AS BLOB))>0 AND instr(CAST(registration_id AS BLOB),X'00')=0`,
   revision: integerCheck("revision", 1, String(CLAIM_SLOT_MAX_REVISION)),
   changed_at: timeCheck("changed_at"),
-  claim_id: nullable("claim_id", uuidCheck("claim_id")),
-  worktree_path: nullable("worktree_path", boundedText("worktree_path", L.worktreePath)),
-  reason: nullable("reason", `${boundedText("reason", L.reason)} AND reason=trim(reason)`),
+  claim_id: nullable("claim_id", claimIdCheck("claim_id")),
+  // The contract's worktree path: absolute, without a control character.
+  worktree_path: nullable("worktree_path", `${boundedText("worktree_path", L.worktreePath)} AND substr(worktree_path,1,1)='/' AND ${noControl("worktree_path")}`),
+  reason: nullable("reason", `${boundedText("reason", L.reason)} AND ${noControl("reason")} AND ${trimmed("reason")}`),
   acquired_at: nullable("acquired_at", timeCheck("acquired_at")),
   renewed_at: nullable("renewed_at", timeCheck("renewed_at")),
   // An expiry is a write time plus at most the longest TTL, so it may pass the largest write time.
-  expires_at: nullable("expires_at", integerCheck("expires_at", 0)),
+  expires_at: nullable("expires_at", integerCheck("expires_at", 0, String(CLAIM_SLOT_MAX_INSTANT))),
   holder_session_id: nullable("holder_session_id", uuidCheck("holder_session_id")),
   holder_session_generation: nullable("holder_session_generation", integerCheck("holder_session_generation", 1)),
   holder_path: nullable("holder_path", `typeof(holder_path)='text' AND holder_path IN (${list(CLAIM_HOLDER_PATHS)})`),
@@ -175,15 +201,15 @@ const holderCheck = `holder_session_id IS NOT NULL AND holder_session_generation
  * The shape CHECK. Inactive: every instance and holder column NULL. Active:
  * every instance column but the reason present, a revision that can still be
  * released, the acquisition no later than the renewal, the renewal the row's
- * last write and strictly before the expiry, the expiry at most the longest
- * TTL after the renewal and at least the shortest after the acquisition, and
- * the holder.
+ * last write, the expiry at least the shortest and at most the longest TTL
+ * after the renewal (so a claim always has at least the shortest TTL left at
+ * its last write), and the holder.
  */
 const shapeCheck = [
   `(${[...CLAIM_INSTANCE_COLUMNS, ...CLAIM_HOLDER_COLUMNS].map(column => `${column} IS NULL`).join(" AND ")})`,
   `(${["claim_id", "worktree_path", "acquired_at", "renewed_at", "expires_at"].map(column => `${column} IS NOT NULL`).join(" AND ")}`
-    + ` AND revision<=${CLAIM_SLOT_MAX_ACTIVE_REVISION} AND acquired_at<=renewed_at AND renewed_at=changed_at AND renewed_at<expires_at`
-    + ` AND expires_at<=renewed_at+${L.maximumTtl} AND acquired_at+${L.minimumTtl}<=expires_at AND ${holderCheck})`,
+    + ` AND revision<=${CLAIM_SLOT_MAX_ACTIVE_REVISION} AND acquired_at<=renewed_at AND renewed_at=changed_at`
+    + ` AND renewed_at+${L.minimumTtl}<=expires_at AND expires_at<=renewed_at+${L.maximumTtl} AND ${holderCheck})`,
 ].join(" OR ");
 /**
  * Every CHECK of a slot row as one expression, each check's NULL counted as a
@@ -213,11 +239,14 @@ const floorRow = "INSERT INTO registration_claim_floor(singleton,revision) VALUE
 /** The refusals of the guard triggers, as SQLite reports them. */
 export const CLAIM_SLOT_GUARD_MESSAGES = Object.freeze({
   insert: "a claim slot is created once per registration by an acquisition",
+  claim: "a claim ID names one active claim slot",
   reused: "a claim slot revision is never reused",
+  acquired: "a claim is acquired at the time of its write",
   registration: "a claim slot keeps its registration",
   clock: "a claim slot records no write earlier than its last",
   revision: "a claim slot revision advances by one when its holder changes",
   active: "an active claim keeps its instance, holder and revision and never shortens",
+  elapsed: "an elapsed claim is never renewed",
   empty: "an empty claim slot changes only by an acquisition",
   delete: "a claim slot is removed only with its registration",
   floorRow: "the claim slot floor has one row",
@@ -234,13 +263,20 @@ const EMPTY = (row: "NEW" | "OLD") => `${row}.claim_id IS NULL`;
  *
  * - `registration_claim_slots_insert`: a second row of a registration is
  *   refused before any conflict resolution (so `INSERT OR REPLACE` cannot
- *   rewrite a slot), and so is an inactive new row or a revision at or below
- *   the floor (a missing floor refuses too).
+ *   rewrite a slot), and so is an inactive new row, a claim ID another slot
+ *   holds (the second unique key: without this, `INSERT OR REPLACE` would
+ *   delete that slot, and with `recursive_triggers` off no delete trigger
+ *   would refuse it or raise the floor), a revision at or below the floor (a
+ *   missing floor refuses too) and an acquisition time other than the write's.
  * - `registration_claim_slots_update`: the registration never changes, the
- *   last write time never goes back, an active row stays active only with its
- *   instance, holder and revision and with no earlier renewal or expiry, a
- *   change between active and inactive advances the revision by exactly one,
- *   and an inactive row changes only by becoming active.
+ *   last write time never goes back, an inactive row changes only by becoming
+ *   active, an active row stays active only with its instance, holder and
+ *   revision, with no earlier renewal or expiry and with a renewal strictly
+ *   before its old expiry (a claim elapsed at its expiry instant already
+ *   reads as the next version), an activation takes no claim ID another slot
+ *   holds (the update's `OR REPLACE` as for the insert) and is acquired at
+ *   its write, and a change between active and inactive advances the
+ *   revision by exactly one.
  * - `registration_claim_slots_removing` (on `projects`): before a
  *   registration with a slot is deleted, the floor's removal mark names it.
  *   SQLite deletes row by row: this trigger, the row, the foreign key cascade,
@@ -266,7 +302,9 @@ const EMPTY = (row: "NEW" | "OLD") => `${row}.claim_id IS NULL`;
 export const claimSlotTriggers: ReadonlyArray<{ name: string; sql: string }> = Object.freeze([
   { name: "registration_claim_slots_insert", sql: `CREATE TRIGGER registration_claim_slots_insert BEFORE INSERT ON registration_claim_slots BEGIN`
     + ` SELECT RAISE(ABORT,'${M.insert}') WHERE EXISTS(SELECT 1 FROM registration_claim_slots WHERE registration_id=NEW.registration_id) OR ${EMPTY("NEW")};`
-    + ` SELECT RAISE(ABORT,'${M.reused}') WHERE NOT ifnull(NEW.revision>${FLOOR},0); END` },
+    + ` SELECT RAISE(ABORT,'${M.claim}') WHERE EXISTS(SELECT 1 FROM registration_claim_slots WHERE claim_id=NEW.claim_id);`
+    + ` SELECT RAISE(ABORT,'${M.reused}') WHERE NOT ifnull(NEW.revision>${FLOOR},0);`
+    + ` SELECT RAISE(ABORT,'${M.acquired}') WHERE NOT ifnull(NEW.acquired_at=NEW.changed_at,0); END` },
   { name: "registration_claim_slots_update", sql: `CREATE TRIGGER registration_claim_slots_update BEFORE UPDATE ON registration_claim_slots BEGIN`
     + ` SELECT RAISE(ABORT,'${M.registration}') WHERE NEW.registration_id IS NOT OLD.registration_id;`
     + ` SELECT RAISE(ABORT,'${M.clock}') WHERE NOT ifnull(NEW.changed_at>=OLD.changed_at,0);`
@@ -274,6 +312,10 @@ export const claimSlotTriggers: ReadonlyArray<{ name: string; sql: string }> = O
     + ` SELECT RAISE(ABORT,'${M.active}') WHERE ${ACTIVE("OLD")} AND ${ACTIVE("NEW")} AND (NEW.revision IS NOT OLD.revision`
     + ` OR ${CLAIM_ACTIVE_IMMUTABLE_COLUMNS.map(column => `NEW.${column} IS NOT OLD.${column}`).join(" OR ")}`
     + ` OR NOT ifnull(NEW.renewed_at>=OLD.renewed_at AND NEW.expires_at>=OLD.expires_at,0));`
+    + ` SELECT RAISE(ABORT,'${M.elapsed}') WHERE ${ACTIVE("OLD")} AND ${ACTIVE("NEW")} AND NOT ifnull(NEW.renewed_at<OLD.expires_at,0);`
+    + ` SELECT RAISE(ABORT,'${M.claim}') WHERE ${EMPTY("OLD")} AND ${ACTIVE("NEW")}`
+    + ` AND EXISTS(SELECT 1 FROM registration_claim_slots WHERE claim_id=NEW.claim_id AND registration_id IS NOT NEW.registration_id);`
+    + ` SELECT RAISE(ABORT,'${M.acquired}') WHERE ${EMPTY("OLD")} AND ${ACTIVE("NEW")} AND NOT ifnull(NEW.acquired_at=NEW.changed_at,0);`
     + ` SELECT RAISE(ABORT,'${M.revision}') WHERE (${ACTIVE("OLD")}) IS NOT (${ACTIVE("NEW")}) AND NOT ifnull(NEW.revision=OLD.revision+1,0); END` },
   { name: "registration_claim_slots_removing", sql: `CREATE TRIGGER registration_claim_slots_removing BEFORE DELETE ON projects BEGIN`
     + ` UPDATE registration_claim_floor SET removing=OLD.id WHERE singleton=1 AND EXISTS(SELECT 1 FROM registration_claim_slots WHERE registration_id=OLD.id); END` },
@@ -350,8 +392,11 @@ export function releaseClaimSlots(database: Database.Database, at: number): numb
  * - `claim slot shape`: a slot row that the table's CHECKs would refuse
  *   (written with the checks ignored), every check evaluated with a NULL
  *   result counted as a failure: its shape (active or inactive), the holder's
- *   binding, the expiry after the acquisition and within the longest TTL of
- *   the renewal, and the revision bounds.
+ *   binding, the contract's grammar of the claim ID (version 4), the worktree
+ *   path (absolute, no control character) and the reason (trimmed as the
+ *   contract trims it, no control character), no NUL in the registration ID,
+ *   the expiry between the shortest and the longest TTL after the renewal,
+ *   the time domain of the receipts' ISO text and the revision bounds.
  *
  * - `claim slot shape` again: a stored text the claim slot queries cannot
  *   read back although the CHECK admits it. The CHECK bounds code points and

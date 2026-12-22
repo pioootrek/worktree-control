@@ -8,6 +8,7 @@ import {
 import { SUPPORTED_SCHEMA_VERSION } from "./migration-registry";
 import { initializeSchema } from "./migrations";
 import { ProjectCreationQueries, type NewRegistration } from "./project-creation-queries";
+import { CLAIM_SLOT_MAX_TIME } from "./registration-claim-slot-migration";
 import { inspectSchema } from "./schema-inspection";
 import { SqliteStateStore } from "./sqlite-state-store";
 
@@ -86,6 +87,8 @@ describe("claim slot queries", () => {
     expect(queries.readClaim(claimId(), T)).toBeNull();
     expect(queries.readClaim("not-a-claim", T)).toBeNull();
     expect(queries.readClaim(claimId().toUpperCase(), T)).toBeNull();
+    expect(queries.readClaim("d0000000-0000-1000-8000-000000000001", T)).toBeNull();
+    expect(refusal(() => queries.readSlot("reg-a", CLAIM_SLOT_MAX_TIME + 1))).toBe("TypeError: Invalid claim slot time.");
     expect(refusal(() => queries.readSlot("reg-a", -1))).toBe("TypeError: Invalid claim slot time.");
     expect(refusal(() => queries.readSlot("reg-a", T + 0.5))).toBe("TypeError: Invalid claim slot time.");
     expect(refusal(() => queries.readClaim(7 as unknown as string, T))).toBe("TypeError: Invalid claim slot claim.");
@@ -296,6 +299,28 @@ describe("claim slot queries", () => {
     expect(queries.acquire(acquisition(T + 20, B)).outcome).toBe("acquired");
   });
 
+  // A documented limitation, not a guarantee (review finding 05): the clock policy is a later D3-4 sub-step. Reads are pure
+  // and take the caller's `now`; the only clock rule the store has is that a write earlier than the slot's last write is refused.
+  it("has a known limitation until the clock policy: after an observed expiry, an earlier clock reads the live claim again, and only a write before the last write is refused", () => {
+    const { database, queries } = world();
+    const first = acquisition(T);
+    queries.acquire(first);
+    const before = snapshot(database);
+    // At the expiry instant a pure read shows the empty version, and collects nothing.
+    expect(queries.readSlot("reg-a", T + TTL)).toEqual({ registrationId: "reg-a", version: 2, claim: null, legacyOccupied: false });
+    expect(queries.readClaim(first.claimId, T + TTL)).toBeNull();
+    // A later read with a clock one millisecond earlier shows the live claim at its version again.
+    expect(queries.readSlot("reg-a", T + TTL - 1)).toMatchObject({ version: 1, claim: { claimId: first.claimId, version: 1 } });
+    expect(queries.readClaim(first.claimId, T + TTL - 1)).toMatchObject({ claimId: first.claimId, version: 1 });
+    expect(snapshot(database)).toEqual(before);
+    // A renewal at that clock is accepted today: it is not earlier than the slot's last write (the acquisition at T).
+    expect(queries.renew({ registrationId: "reg-a", claimId: first.claimId, holder: A, ttlMs: TTL, now: T + TTL - 1 }).outcome).toBe("renewed");
+    // A write earlier than the last write is refused, and writes nothing.
+    const renewed = snapshot(database);
+    expect(queries.release({ registrationId: "reg-a", claimId: first.claimId, holder: A, now: T + TTL - 2, by: "fixture" })).toEqual({ outcome: "clock_reversal" });
+    expect(snapshot(database)).toEqual(renewed);
+  });
+
   it("accepts a time to live from 30 000 to 1 800 000 milliseconds and refuses anything else, and every malformed input, before a write", () => {
     const { database, queries } = world();
     expect(CLAIM_TTL_MIN_MS).toBe(30_000);
@@ -306,7 +331,13 @@ describe("claim slot queries", () => {
     }
     const invalid: Array<[string, Partial<ClaimAcquireInput>, string]> = [
       ["an upper-case claim ID", { claimId: claimId().toUpperCase() }, "claim"],
+      ["a claim ID of version 1", { claimId: "d0000000-0000-1000-8000-000000000001" }, "claim"],
+      ["a claim ID of variant c", { claimId: "d0000000-0000-4000-c000-000000000001" }, "claim"],
       ["an empty worktree", { worktreePath: "" }, "worktree"],
+      ["a relative worktree", { worktreePath: "synthetic/reg-a-worktree" }, "worktree"],
+      ["a C1 control in the worktree", { worktreePath: "/synthetic/\u0085" }, "worktree"],
+      ["a tab in the reason", { reason: "fixture\twork" }, "reason"],
+      ["a reason with a leading no-break space", { reason: "\u00a0reason" }, "reason"],
       ["a worktree of 2049 characters", { worktreePath: `/${"w".repeat(2048)}` }, "worktree"],
       ["a NUL in the worktree", { worktreePath: "/synthetic/\0" }, "worktree"],
       ["an untrimmed reason", { reason: " reason" }, "reason"],
@@ -318,6 +349,7 @@ describe("claim slot queries", () => {
       ["an unknown credential path", { holder: { ...A, binding: { kind: "credential", path: "worker_token" as "agent_token", credentialId: AGENT_TOKEN, generation: 1 } } }, "holder path"],
       ["an operator in an unknown mode", { holder: { ...B, binding: { ...(B.binding as Extract<ClaimHolder["binding"], { kind: "local_operator" }>), mode: "legacy" as "open" } } }, "holder mode"],
       ["a negative time", { now: -1 }, "time"],
+      ["a time after the last write time", { now: CLAIM_SLOT_MAX_TIME + 1 }, "time"],
     ];
     for (const [name, overrides, what] of invalid) {
       expect(refusal(() => queries.acquire(acquisition(T, A, overrides))), name).toBe(`TypeError: Invalid claim slot ${what}.`);
@@ -350,8 +382,8 @@ describe("claim slot queries", () => {
       ["an operator fact on a credential holder", "UPDATE registration_claim_slots SET holder_mode='open'"],
       ["an expiry past the longest TTL", "UPDATE registration_claim_slots SET expires_at=renewed_at+1800001"],
       ["an inactive slot that keeps its holder", "UPDATE registration_claim_slots SET claim_id=NULL,worktree_path=NULL,acquired_at=NULL,renewed_at=NULL,expires_at=NULL"],
-      // Admitted by the CHECK (1025 code points) but 2050 UTF-16 code units: the queries cannot read it back.
-      ["a worktree the queries cannot read back", `UPDATE registration_claim_slots SET worktree_path='${"\u{1F600}".repeat(1025)}'`],
+      // Admitted by the CHECK (1025 code points) but 2049 UTF-16 code units: the queries cannot read it back.
+      ["a worktree the queries cannot read back", `UPDATE registration_claim_slots SET worktree_path='/${"\u{1F600}".repeat(1024)}'`],
     ];
     for (const [name, sql] of corruptions) {
       const { database, queries } = world();
@@ -375,7 +407,8 @@ describe("claim slot queries", () => {
         VALUES('legacy','reg-a','/synthetic/reg-a-worktree','human','fixture',?,0)`).run(AT),
       "an agent lease, already past its expiry": (database: Database.Database) => database.prepare(`INSERT INTO reservations(id,project_id,worktree_path,kind,owner,created_at,
         expires_at,maximum_expires_at,token_hash,idempotency_key) VALUES('legacy','reg-a','/synthetic/reg-a-worktree','agent','agent:mcp:fixture',?,?,?,?,'legacy-key')`)
-        .run("2026-01-01T00:00:00.000Z", "2026-01-01T00:01:00.000Z", "2026-01-01T00:01:00.000Z", "c".repeat(64)),
+        // Expired a minute before T, the earliest clock any case below passes.
+        .run(new Date(T - 120_000).toISOString(), new Date(T - 60_000).toISOString(), new Date(T - 60_000).toISOString(), "c".repeat(64)),
       "a provider-bound lease": (database: Database.Database) => database.prepare(`INSERT INTO reservations(id,project_id,worktree_path,kind,owner,created_at,provider_bound)
         VALUES('legacy','reg-a','/synthetic/reg-a-worktree','human','fixture',?,1)`).run(AT),
     };
@@ -385,6 +418,10 @@ describe("claim slot queries", () => {
         const { database, queries } = world();
         expect(queries.readSlot("reg-a", T)).toEqual({ registrationId: "reg-a", version: 0, claim: null, legacyOccupied: false });
         occupy(database);
+        // The precondition: the legacy row is unreleased, and the agent lease is already past its expiry at T.
+        const legacyRow = database.prepare("SELECT expires_at,released_at FROM reservations WHERE id='legacy'").get() as { expires_at: string | null; released_at: string | null };
+        expect(legacyRow.released_at).toBeNull();
+        if (name === "an agent lease, already past its expiry") expect(Date.parse(legacyRow.expires_at ?? "")).toBeLessThanOrEqual(T);
         const before = snapshot(database);
         expect(queries.readSlot("reg-a", T)).toEqual({ registrationId: "reg-a", version: 0, claim: null, legacyOccupied: true });
         const refused = acquisition(T);
