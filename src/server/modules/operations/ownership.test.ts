@@ -293,6 +293,31 @@ describe("stored full-authority principals and fresh login (C0b)", () => {
     }
   });
 
+  it("no stored principal satisfies liveSession, in any mode; masking and fresh login answer first", () => {
+    const { alice, resolve, decideIn } = stored();
+    const inA = resolve({ project: { kind: "project", id: projectA } });
+    const inB = resolve({ project: { kind: "project", id: projectB } });
+    const live: OperationRequirement = { require: onProject("project:read", "project"), liveSession: true };
+    const liveOnly: OperationRequirement = { require: authenticated(), liveSession: true };
+    const sessionUnavailable = { allowed: false, category: "forbidden", reason: "coordination_session_unavailable" };
+    const principals: [string, StoredPrincipal][] = [
+      ["installation", { kind: "installation" }], ["operator", { kind: "operator" }], ["account", { kind: "account", accountId: alice.id }],
+    ];
+    for (const mode of modes) {
+      for (const [name, principal] of principals) {
+        const label = `${name} in ${mode}`;
+        const holdsNothing = name === "installation" && mode === "better-auth";
+        expect(decideIn(mode, principal, { require: live.require }, inA).allowed, label).toBe(!holdsNothing);
+        expect(decideIn(mode, principal, live, inA), label).toEqual(holdsNothing ? notFoundDecision : sessionUnavailable);
+        expect(decideIn(mode, principal, liveOnly), label).toEqual(holdsNothing ? unavailable : sessionUnavailable);
+        expect(decideIn(mode, principal, live), label).toEqual(notFoundDecision);
+        expect(decideIn(mode, principal, live, inB), label).toEqual(name === "account" || holdsNothing ? notFoundDecision : sessionUnavailable);
+        // Both flags: fresh login keeps its answer.
+        expect(decideIn(mode, principal, { ...live, freshLogin: true }, inA), label).toEqual(holdsNothing ? notFoundDecision : freshUnavailable);
+      }
+    }
+  });
+
   it("through the runner: a live installation is exempt from fresh login, the same installation stored is not, and better-auth gives it nothing", async () => {
     const { world: fixture, runner } = world();
     const robot = fixture.agent("robot", "worker");

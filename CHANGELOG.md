@@ -104,7 +104,7 @@ pre-1.0: the CLI, configuration and data model may change between minor versions
   prints a notice. The backup catalogue accepts and protects
   `pre-upgrade-v<n>-<UUID>` and `pre-establishment-v<n>-<UUID>`; operators
   remove them. See
-  [the unreleased upgrade procedure](docs/package-trial.md#unreleased-integration-build-the-explicit-upgrade-to-schema-57).
+  [the unreleased upgrade procedure](docs/package-trial.md#unreleased-integration-build-the-explicit-upgrade-to-schema-60).
 
 - In a Node.js project, an invalid `scripts/worktree-control-presets.json` now
   fails Node.js preset discovery. Before, only Godot projects read the file.

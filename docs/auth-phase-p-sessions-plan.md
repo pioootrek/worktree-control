@@ -1,6 +1,6 @@
 ---
 audience: "owner, implementers and reviewers of coordination and MCP lifecycle"
-last_reviewed: "2026-12-20"
+last_reviewed: "2026-12-22"
 source_of_truth: "P(a) D1c proposal and reconciliation of task 48284853 with auth revision 5"
 status: "reference"
 ---
@@ -357,6 +357,16 @@ outcomes remain unknown. The claims family wires these effects and proves
 the bound; D1c alone cannot be marked as having proved production lease
 availability. The owner rule still excludes force-release/force-stop from MCP
 in every mode.
+
+D3-4 decisions refine this. A claim reserves the managed server of one
+registration, and each registration has one claim slot. The slot stores its
+holder by value: the session ID, session generation and binding facts that
+`sameSession` compares, without a reference to the session row, a verifier
+or a token. A claim's TTL is not capped at its session's lifetime. When the
+session ends, renewal stops and the claim expires within one TTL, at most
+30 minutes. D3-4a builds no background renewal; it is part of a later D3-4
+step. The unmounted D3-4a definitions are in the
+[contract](authorization-contract.md#claims-d3-4a-unmounted).
 
 ## Capacity proposal
 

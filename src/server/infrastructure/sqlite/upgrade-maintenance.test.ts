@@ -137,9 +137,9 @@ const backups = (paths: AppPaths, calls: string[] = []): UpgradeBackup => async 
 const apply = (paths: AppPaths, expect: string, backup: UpgradeBackup = backups(paths)) => applySqliteUpgrade(paths, { expect }, backup, TARGET);
 /**
  * What an ordinary opening (the store, as the controller start opens it, at the
- * supported 59) answers at a point of the upgrade at the test target 50: a
+ * supported 60) answers at a point of the upgrade at the test target 50: a
  * fence refusal while the witness is pending, otherwise `upgrade_required`
- * (a database at 50 is never current at 59).
+ * (a database at 50 is never current at 60).
  */
 const ordinary = (paths: AppPaths) => { try { new SqliteStateStore(paths.databasePath).close(); return "opened"; } catch (error) { return (error as { code?: string }).code ?? (error as Error).message; } };
 async function failure(operation: () => Promise<unknown> | unknown) {
@@ -339,7 +339,7 @@ describe("explicit offline upgrade: plan and act mechanism", () => {
     expect(() => upgradePlanHash({ ...plan(), acts: new Array(1) as UpgradePlan["acts"] })).toThrowError(expect.objectContaining({ code: "upgrade_plan_invalid" }));
     expect(structuralSteps(50, 50)).toEqual([]);
     expect(() => structuralSteps(48, 50)).toThrowError(expect.objectContaining({ code: "upgrade_step_mismatch" }));
-    // Step 51 is a known structural step since C2a, step 52 since C3a, step 53 since D1b, step 54 since S1-2, step 55 since S1-4, step 56 since S2-1, step 57 since D3-1a, step 58 since D3-1b and step 59 since D1c-1; a step above the highest known one is not.
+    // Step 51 is a known structural step since C2a, step 52 since C3a, step 53 since D1b, step 54 since S1-2, step 55 since S1-4, step 56 since S2-1, step 57 since D3-1a, step 58 since D3-1b, step 59 since D1c-1 and step 60 since D3-4a; a step above the highest known one is not.
     expect(structuralSteps(49, 51).map(step => step.version)).toEqual([50, 51]);
     expect(structuralSteps(49, 52).map(step => step.version)).toEqual([50, 51, 52]);
     expect(structuralSteps(49, 53).map(step => step.version)).toEqual([50, 51, 52, 53]);
@@ -349,7 +349,8 @@ describe("explicit offline upgrade: plan and act mechanism", () => {
     expect(structuralSteps(49, 57).map(step => step.version)).toEqual([50, 51, 52, 53, 54, 55, 56, 57]);
     expect(structuralSteps(49, 58).map(step => step.version)).toEqual([50, 51, 52, 53, 54, 55, 56, 57, 58]);
     expect(structuralSteps(49, 59).map(step => step.version)).toEqual([50, 51, 52, 53, 54, 55, 56, 57, 58, 59]);
-    expect(() => structuralSteps(49, 60)).toThrowError(expect.objectContaining({ code: "upgrade_step_mismatch" }));
+    expect(structuralSteps(49, 60).map(step => step.version)).toEqual([50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60]);
+    expect(() => structuralSteps(49, 61)).toThrowError(expect.objectContaining({ code: "upgrade_step_mismatch" }));
   });
   it("lets a registered domain propose, validate, execute and describe acts in order, every act, decision and review covered by the hash", () => {
     const executed: string[] = [];

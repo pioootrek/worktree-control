@@ -88,11 +88,16 @@ export {
   type RoleAdministrationStore, type RoleChangeRequest, type RoleOperationId, type RoleOperationPorts,
 } from "./role-administration";
 export { createCoordinationOperations, type CoordinationOperations } from "./coordination";
+export {
+  createClaimOperations,
+  type ClaimAcquireAnswer, type ClaimAcquireRequest, type ClaimForceReleaseRequest, type ClaimHolderRef, type ClaimOperation, type ClaimOperations,
+  type ClaimPorts, type ClaimPreparation, type ClaimReleaseAnswer, type ClaimReleaseRequest, type ClaimRenewAnswer, type ClaimRenewRequest, type StoredClaimAnswer,
+} from "./claims";
 export { CoalescingWorktreeDiscovery, WORKTREE_DISCOVERY_LIMITS, type WorktreeDiscoveryLimits, type WorktreeGit } from "./adapters/worktree-discovery";
 export { InstallationVerifier, type InstallationPolicy, type InstallationPolicyReader, type InstallationVerifierOptions } from "./adapters/installation-verifier";
 export { AgentTokenVerifier, type AgentCredentialReader, type AgentCredentialRecord, type AgentTokenVerifierOptions } from "./adapters/agent-token-verifier";
 export { CompositeCredentialVerifier, type CompositeCredentialVerifierOptions } from "./adapters/composite-credential-verifier";
 export { sqliteGrants, type AccountGrantsReader } from "./adapters/sqlite-grants";
-export { SqliteResourceResolver } from "./adapters/sqlite-resolver";
+export { SqliteResourceResolver, type ClaimSlotReader, type ClaimSlotResolution } from "./adapters/sqlite-resolver";
 export { fingerprintKeyId, IDEMPOTENCY_RECORD_BYTES, SqliteIdempotencyStore, type IdempotencyStorePort, type SqliteIdempotencyStoreOptions, type StoredIdempotencyRow } from "./adapters/sqlite-idempotency";
 export { ProviderSessionVerifier } from "./adapters/provider-session-verifier";

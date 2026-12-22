@@ -83,13 +83,13 @@ const used = (path: CoordinationSessionPath = "agent_token", overrides: Row = {}
 const CHECK = /CHECK constraint failed/;
 
 describe("schema step 59: coordination sessions", () => {
-  it("is the supported version, with its name, checksum, structural step and limits", () => {
+  it("is an explicit target below the supported 60, with its name, checksum, structural step and limits", () => {
     expect(COORDINATION_SESSION_VERSION).toBe(59);
-    expect(SUPPORTED_SCHEMA_VERSION).toBe(59);
-    expect(schemaTarget(undefined)).toBe(59);
+    // Step 60 is the supported version; it is pinned in registration-claim-slot-migration.test.ts.
+    expect(SUPPORTED_SCHEMA_VERSION).toBe(60);
     expect(schemaTarget(59)).toBe(59);
     expect(upgradeTarget(59)).toBe(59);
-    expect(() => schemaTarget(60)).toThrow("Unsupported schema target.");
+    expect(() => schemaTarget(61)).toThrow("Unsupported schema target.");
     expect(coordinationSessionMigration.name).toBe("coordination-sessions");
     expect(coordinationSessionChecksum).toBe(createHash("sha256").update(`59\0coordination-sessions\0${coordinationSessionMigration.sql}`).digest("hex"));
     expect(structuralSteps(58, 59)).toEqual([{ version: 59, name: coordinationSessionMigration.name, checksum: coordinationSessionChecksum }]);
@@ -116,8 +116,8 @@ describe("schema step 59: coordination sessions", () => {
 
   it("fences its table from the start, adds its guards as the step's own and changes no trigger below 59", () => {
     expect(COORDINATION_SESSION_SECURITY_TABLES).toEqual(["coordination_sessions"]);
-    expect(SECURITY_COVERAGE.at(-1)).toEqual({ version: 59, tables: COORDINATION_SESSION_SECURITY_TABLES, triggers: coordinationSessionFenceTriggers });
-    expect(STEP_TRIGGERS.at(-1)).toEqual({ version: 59, triggers: coordinationSessionTriggers });
+    expect(SECURITY_COVERAGE.find(step => step.version === 59)).toEqual({ version: 59, tables: COORDINATION_SESSION_SECURITY_TABLES, triggers: coordinationSessionFenceTriggers });
+    expect(STEP_TRIGGERS.find(step => step.version === 59)).toEqual({ version: 59, triggers: coordinationSessionTriggers });
     expect(coordinationSessionFenceTriggers.map(trigger => trigger.name)).toEqual(["security_coordination_sessions_insert", "security_coordination_sessions_update", "security_coordination_sessions_delete"]);
     expect(coordinationSessionTriggers.map(trigger => trigger.name)).toEqual(["coordination_sessions_insert", "coordination_sessions_update"]);
     expect(securityTriggersAt(59)).toEqual([...securityTriggersAt(58), ...coordinationSessionFenceTriggers]);

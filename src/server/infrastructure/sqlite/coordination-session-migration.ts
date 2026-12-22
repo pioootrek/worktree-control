@@ -113,7 +113,7 @@ export const coordinationSessionFenceTriggers: ReadonlyArray<{ name: string; sql
 const MAX_SAFE = String(Number.MAX_SAFE_INTEGER);
 const list = (values: readonly string[]) => values.map(value => `'${value}'`).join(",");
 /** An integer stored as an integer (never a real or text) from `minimum` to `maximum` (the largest safe integer by default). */
-const integerCheck = (column: string, minimum: number, maximum = MAX_SAFE) => `typeof(${column})='integer' AND ${column} BETWEEN ${minimum} AND ${maximum}`;
+export const integerCheck = (column: string, minimum: number, maximum = MAX_SAFE) => `typeof(${column})='integer' AND ${column} BETWEEN ${minimum} AND ${maximum}`;
 /** A time: integer epoch milliseconds from 0 to {@link COORDINATION_SESSION_MAX_TIME}. */
 const timeCheck = (column: string) => integerCheck(column, 0, String(COORDINATION_SESSION_MAX_TIME));
 /** A NULL, or the check of `column`. */
@@ -133,11 +133,11 @@ const nullable = (column: string, check: string) => `${column} IS NULL OR (${che
  */
 const asciiText = (column: string, bytes: string) => `typeof(${column})='text' AND length(CAST(${column} AS BLOB)) ${bytes} AND instr(CAST(${column} AS BLOB),X'00')=0 AND length(${column})=length(CAST(${column} AS BLOB))`;
 /** Exactly 64 lower-case hex digits (a SHA-256 or the installation ID). */
-const hex64Check = (column: string) => `${asciiText(column, "=64")} AND NOT ${column} GLOB '*[^0-9a-f]*'`;
+export const hex64Check = (column: string) => `${asciiText(column, "=64")} AND NOT ${column} GLOB '*[^0-9a-f]*'`;
 const HEX = "[0-9a-f]";
 const UUID_GLOB = [8, 4, 4, 4, 12].map(count => HEX.repeat(count)).join("-");
 /** A canonical lower-case UUID: 8-4-4-4-12 lower-case hex digits. */
-const uuidCheck = (column: string) => `${asciiText(column, "=36")} AND ${column} GLOB '${UUID_GLOB}'`;
+export const uuidCheck = (column: string) => `${asciiText(column, "=36")} AND ${column} GLOB '${UUID_GLOB}'`;
 /** An account ID as the operations contracts define it: 1 to 160 ASCII characters, a letter or digit first, then letters, digits, '.', '_', ':' or '-'. */
 const accountIdCheck = (column: string) => `${asciiText(column, "BETWEEN 1 AND 160")} AND ${column} GLOB '[A-Za-z0-9]*' AND NOT ${column} GLOB '*[^A-Za-z0-9._:-]*'`;
 /** The agent token verifier's credential ID: 36 characters from lower-case hex and '-'. */
@@ -150,8 +150,9 @@ const anonymousIdCheck = (column: string) => `${asciiText(column, `=${ANONYMOUS_
  * session ID, and the bound of every credential ID. The NUL is searched for in
  * the bytes, before the character count, which stops at the first NUL.
  */
-const providerSessionIdCheck = (column: string) => `typeof(${column})='text' AND length(CAST(${column} AS BLOB)) BETWEEN 1 AND ${CREDENTIAL_ID_BYTES} AND instr(CAST(${column} AS BLOB),X'00')=0 AND length(${column}) BETWEEN 1 AND ${PROVIDER_SESSION_ID_LIMIT}`;
-const credentialIdChecks: Readonly<Record<CoordinationSessionPath, ((column: string) => string) | null>> = Object.freeze({
+export const providerSessionIdCheck = (column: string) => `typeof(${column})='text' AND length(CAST(${column} AS BLOB)) BETWEEN 1 AND ${CREDENTIAL_ID_BYTES} AND instr(CAST(${column} AS BLOB),X'00')=0 AND length(${column}) BETWEEN 1 AND ${PROVIDER_SESSION_ID_LIMIT}`;
+/** Each path's credential ID CHECK, as its verifier issues the ID; none for the operator, who presents no credential. */
+export const credentialIdChecks: Readonly<Record<CoordinationSessionPath, ((column: string) => string) | null>> = Object.freeze({
   anonymous_installation: anonymousIdCheck, installation_token: uuidCheck, provider_session: providerSessionIdCheck, agent_token: agentTokenIdCheck, operator_unix: null,
 });
 

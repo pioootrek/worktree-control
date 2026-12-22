@@ -1,4 +1,7 @@
+import { isClaimId, isClaimInstant, isClaimWorktreePath } from "@/shared/contracts/claims";
 import { projectId, registrationId, type ProjectId } from "@/shared/contracts/operations";
+import { claimInstanceAddress } from "../claim-address";
+import { copySession, type CoordinationSessionRef } from "../coordination-binding";
 import { OperationError } from "../errors";
 import { knowledgeRecordAddress, type KnowledgeRecordRefKind } from "../knowledge-record";
 import type { ResolvedResource, ResourceRef } from "../requirements";
@@ -30,6 +33,50 @@ export interface ProjectDirectoryReader {
     readonly projectId: unknown; readonly kind: unknown; readonly id: unknown; readonly mappingVersion?: unknown;
   } | null;
 }
+
+/**
+ * The registration claim slots of schema step 60 (D3-4a, lead decisions L1 to
+ * L3), read synchronously on the controller's owned connection. Structurally
+ * the read side of the SQLite claim slot store
+ * (`src/server/infrastructure/sqlite/claim-slot-queries.ts`). Both lookups are
+ * pure reads that evaluate expiry at `now` (`now < expiresAt` is live) and
+ * never collect anything; this adapter opens nothing itself and validates
+ * everything it reads.
+ *
+ * - `readSlot`: the slot of a registration at `now`. The store answers
+ *   `null` when the registration does not exist, and a version-0 object
+ *   without a claim when it exists but has no slot row yet. The resolver
+ *   looks the registration up first, so here either answer reads as the
+ *   empty slot at version 0. `version` is the slot's version at `now`: an
+ *   instance read at or after its expiry has already moved to the empty
+ *   revision above it. `claim` is the live claim, or `null`.
+ * - `readClaim`: the live claim with this ID at `now`, of whichever
+ *   registration, or `null` (released, expired, superseded or unknown).
+ */
+export interface ClaimSlotReader {
+  readSlot(registrationId: string, now: number): { readonly registrationId: unknown; readonly version: unknown; readonly claim: unknown } | null;
+  readClaim(claimId: string, now: number): {
+    readonly claimId: unknown; readonly registrationId: unknown; readonly worktreePath: unknown;
+    readonly expiresAt: unknown; readonly holder: unknown; readonly version: unknown;
+  } | null;
+}
+
+/** The claim reader and the clock at which the resolver evaluates expiry (the runtime's own clock). */
+export interface ClaimSlotResolution {
+  readonly reader: ClaimSlotReader;
+  now(): number;
+}
+
+/**
+ * The version of every `claim` resolution. A claim ID is issued fresh for
+ * one acquisition and never reused, its registration never changes, and its
+ * holder is fixed for its life; renewal only moves its expiry. Its project
+ * mapping follows the registration's parent, which the `slot` and
+ * `registration` resolutions of the same operation version. So one constant
+ * changes whenever the instance changes (never); once it is released or
+ * expired the reference is not found.
+ */
+export const CLAIM_INSTANCE_VERSION = 1;
 
 /**
  * The version of every `project` resolution. A project resolves to itself:
@@ -71,6 +118,9 @@ const PROJECT_STATUSES: readonly unknown[] = Object.freeze(["active", "archived"
 const isText = (value: unknown): value is string => typeof value === "string" && value.length > 0;
 const isStamp = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) >= 0;
 
+/** A live claim as the claim reader answers it, validated. */
+interface StoredClaim { claimId: string; registrationId: string; expiresAt: number; holder: CoordinationSessionRef; version: number }
+
 /** Data value of an own property, never an accessor and never anything inherited. */
 function own(source: object, key: string): unknown {
   const descriptor = Object.getOwnPropertyDescriptor(source, key);
@@ -97,10 +147,12 @@ function storedProjectId(value: unknown, reason: string): ProjectId {
 
 /**
  * `ResourceResolver` over the SQLite project directory, for the kinds
- * `project`, `registration` and `knowledge_record` only. Every other kind throws
+ * `project`, `registration` and `knowledge_record`, and with a claim reader
+ * (`ClaimSlotResolution`, D3-4a) also `project_claim` and `claim`. Every other
+ * kind, and both claim kinds without a claim reader, throws
  * `internal`/`resource_kind_unsupported`: it fails closed and never answers
  * `not_found`, so an operation that names such a kind cannot be mistaken for
- * one on a missing resource (those kinds arrive with slice 4).
+ * one on a missing resource (the other kinds arrive with slice 4).
  *
  * - `registration`: the `projects` row. Its project is its parent
  *   (`parent_project_id`); `null` is a parentless registration, a resolved
@@ -116,6 +168,38 @@ function storedProjectId(value: unknown, reason: string): ProjectId {
  *   operations on an archived project (reading it, restoring it) must be able
  *   to name it. Whether an operation accepts an archived project is that
  *   operation's state rule, not a resolution.
+ * - `project_claim` (D3-4a, L1 and L3): the claim slot of the registration
+ *   whose ID is the reference ID. It resolves exactly when the registration
+ *   resolves, to the registration's parent as the `registration` branch does
+ *   (`null` for a parentless one, visible to full authority only), with a
+ *   `claim` relation whose holder is the live claim's full session reference,
+ *   or `null` for an empty or elapsed slot. Its version is the slot's version
+ *   at the clock of this lookup (0 without a slot row). A live claim must be
+ *   of that registration, carry the slot's version and be unexpired at that
+ *   clock; anything else the reader answers (a slot of another registration,
+ *   a negative or non-integer version, a malformed holder) is `internal`,
+ *   never an empty slot.
+ * - `claim` (D3-4a, L1 and amendment 1): the ID is the canonical encoding of
+ *   `claimInstanceRef` (registration, claim ID); any other ID is
+ *   `internal`/`invalid_resource_reference`. It resolves only while that
+ *   exact claim is live at the clock of this lookup and belongs to that
+ *   registration, and the registration resolves: to the registration's
+ *   parent, with {@link CLAIM_INSTANCE_VERSION} and a `claim` relation naming
+ *   its holder. A released, expired, superseded or unknown claim, and a claim
+ *   of another registration (a sibling under the same parent included), is
+ *   `null`. A malformed answer is `internal`.
+ *
+ *   Each claim lookup reads the clock again, once, after the registration
+ *   resolved; a sample outside the claim time domain (0 to
+ *   `CLAIM_INSTANT_MAX_MS`) is `internal`/`invalid_claim_clock`. Sharing the
+ *   runtime clock function with the runner does not make the times equal:
+ *   the runner captures its phase time (`scope.now`, used by the handler and
+ *   the store's compare-and-set) once, earlier, so within one phase the two
+ *   samples can differ by however far the clock moved. At the exact expiry
+ *   boundary a claim this lookup saw live can be elapsed at the phase time,
+ *   or the reverse after a clock rollback. Passing the runner's phase `now`
+ *   into claim resolution is an obligation of the sub-step that mounts the
+ *   claim operations.
  * - `knowledge_record`: the ID is the canonical encoding of `knowledgeRecordRef`
  *   (project, kind, record ID); any other ID is `internal`/
  *   `invalid_resource_reference`. The record is looked up in its kind's own
@@ -146,12 +230,17 @@ function storedProjectId(value: unknown, reason: string): ProjectId {
  */
 export class SqliteResourceResolver implements ResourceResolver {
   readonly #reader: ProjectDirectoryReader;
+  readonly #claims: ClaimSlotResolution | undefined;
 
-  constructor(reader: ProjectDirectoryReader) {
+  constructor(reader: ProjectDirectoryReader, claims?: ClaimSlotResolution) {
     if (typeof reader?.registration !== "function" || typeof reader.project !== "function" || typeof reader.projects !== "function") {
       throw new TypeError("Invalid project directory reader.");
     }
+    if (claims !== undefined && (typeof claims?.reader?.readSlot !== "function" || typeof claims.reader.readClaim !== "function" || typeof claims.now !== "function")) {
+      throw new TypeError("Invalid claim slot reader.");
+    }
     this.#reader = reader;
+    this.#claims = claims;
   }
 
   resolve(ref: ResourceRef): ResolvedResource | null {
@@ -162,6 +251,8 @@ export class SqliteResourceResolver implements ResourceResolver {
       case "registration": return this.#registration(id);
       case "project": return this.#project(id);
       case "knowledge_record": return this.#knowledgeRecord(id);
+      case "project_claim": return this.#claimSlot(id);
+      case "claim": return this.#claimInstance(id);
       default: throw new OperationError("internal", "resource_kind_unsupported");
     }
   }
@@ -217,6 +308,89 @@ export class SqliteResourceResolver implements ResourceResolver {
     const project = this.#projectRow(row);
     if (project.id !== id) throw new OperationError("internal", "invalid_stored_project");
     return Object.freeze({ ref: Object.freeze({ kind: "project" as const, id }), projectId: project.id, version: PROJECT_VERSION, relation: null });
+  }
+
+  /** The claim reader; without one both claim kinds stay unsupported (production construction before the slot store is mounted). */
+  #claimReader(): ClaimSlotResolution {
+    const claims = this.#claims;
+    if (!claims) throw new OperationError("internal", "resource_kind_unsupported");
+    return claims;
+  }
+
+  /** The clock of one claim lookup: an instant of the claim time domain (`isClaimInstant`), otherwise `internal`. */
+  #claimClock(claims: ClaimSlotResolution): number {
+    const now: unknown = read(() => claims.now(), "claim_clock_failed");
+    if (!isClaimInstant(now)) throw new OperationError("internal", "invalid_claim_clock");
+    return now;
+  }
+
+  /**
+   * A live claim the reader answered, validated against the claim contract;
+   * anything malformed is `internal`/`invalid_stored_claim`. The step-60
+   * store already keeps worktree paths and instants within the contract's
+   * grammars; this adapter checks every field again rather than trust the
+   * reader, so an answer the contract cannot express (a registration ID
+   * outside its grammar, a path outside `isClaimWorktreePath`, an expiry
+   * outside `isClaimInstant`) never resolves: no receipt of it could be
+   * decoded. A registration row itself fails earlier, as
+   * `invalid_stored_registration`, and a reader that throws is
+   * `claim_slot_read_failed` or `claim_read_failed`.
+   */
+  #storedClaim(value: unknown): StoredClaim {
+    const invalid = () => new OperationError("internal", "invalid_stored_claim");
+    if (typeof value !== "object" || value === null) throw invalid();
+    const claimId = own(value, "claimId"), registration = own(value, "registrationId"), worktreePath = own(value, "worktreePath");
+    const expiresAt = own(value, "expiresAt"), version = own(value, "version");
+    const holder = copySession(own(value, "holder"));
+    if (!isClaimId(claimId) || typeof registration !== "string" || !isRegistrationId(registration) || !isClaimWorktreePath(worktreePath)
+      || !isClaimInstant(expiresAt) || !isStamp(version) || version === 0 || !holder) throw invalid();
+    return { claimId, registrationId: registration, expiresAt, holder, version };
+  }
+
+  #claimSlot(id: string): ResolvedResource | null {
+    const claims = this.#claimReader();
+    const registration = this.#registration(id);
+    if (registration === null) return null;
+    const now = this.#claimClock(claims);
+    const row: unknown = read(() => claims.reader.readSlot(id, now), "claim_slot_read_failed");
+    const invalid = () => new OperationError("internal", "invalid_stored_claim_slot");
+    let version = 0;
+    let holder: CoordinationSessionRef | null = null;
+    if (row !== null) {
+      if (typeof row !== "object") throw invalid();
+      const stored = own(row, "version"), claim = own(row, "claim");
+      if (own(row, "registrationId") !== id || !isStamp(stored)) throw invalid();
+      version = stored;
+      if (claim !== null) {
+        // An elapsed or foreign claim is never reported as an empty slot: the reader must have moved the version itself.
+        const live = this.#storedClaim(claim);
+        if (live.registrationId !== id || live.version !== version || !(now < live.expiresAt)) throw invalid();
+        holder = live.holder;
+      }
+    }
+    return Object.freeze({
+      ref: Object.freeze({ kind: "project_claim" as const, id }), projectId: registration.projectId, version,
+      relation: Object.freeze({ kind: "claim" as const, holder }),
+    });
+  }
+
+  #claimInstance(encoded: string): ResolvedResource | null {
+    const claims = this.#claimReader();
+    const address = claimInstanceAddress(encoded);
+    if (address === null) throw new OperationError("internal", "invalid_resource_reference");
+    const registration = this.#registration(address.registrationId);
+    if (registration === null) return null;
+    const now = this.#claimClock(claims);
+    const row: unknown = read(() => claims.reader.readClaim(address.claimId, now), "claim_read_failed");
+    if (row === null) return null;
+    const live = this.#storedClaim(row);
+    if (live.claimId !== address.claimId) throw new OperationError("internal", "invalid_stored_claim");
+    // Another registration's claim, or one no longer live at this clock, is not this instance.
+    if (live.registrationId !== address.registrationId || !(now < live.expiresAt)) return null;
+    return Object.freeze({
+      ref: Object.freeze({ kind: "claim" as const, id: encoded }), projectId: registration.projectId, version: CLAIM_INSTANCE_VERSION,
+      relation: Object.freeze({ kind: "claim" as const, holder: live.holder }),
+    });
   }
 
   #knowledgeRecord(encoded: string): ResolvedResource | null {

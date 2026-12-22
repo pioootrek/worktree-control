@@ -19,10 +19,21 @@ export const resourceKinds: readonly ResourceKind[] = Object.freeze([
 /**
  * A typed reference. Kinds added by the slice 4 contract extensions:
  *
- * - `project_claim`: the claim slot of one project; its ID is the project ID.
- *   It resolves while the project exists, to that project, with a `claim`
- *   relation whose holder is `null` when no claim exists. Absence of a claim is
- *   therefore a resolved, versioned fact, never a missing resource.
+ * - `project_claim`: the claim slot of one managed registration; its ID is the
+ *   registration ID (D3-4 decision L1). It resolves while the registration
+ *   exists, to the registration's current parent project (or to no project,
+ *   as a parentless `registration` does), with a `claim` relation whose holder
+ *   is `null` when no live claim exists. Absence of a claim is therefore a
+ *   resolved, versioned fact, never a missing resource.
+ * - `claim`: one claim instance of one registration, identified by the pair
+ *   of registration ID and claim ID (fresh for every acquisition); the
+ *   canonical encoding of that pair is the one `claim-address.ts` produces.
+ *   It resolves only while that exact instance is live (not released, not
+ *   expired, not superseded) and belongs to that registration, to the
+ *   registration's current parent project, with a `claim` relation naming
+ *   its holder. A released, expired, superseded or unknown claim ID is not
+ *   found, and so is a claim ID presented with another registration, a
+ *   sibling under the same parent project included.
  * - `schedule`: an export schedule, execution or artifact, with its durable owner.
  * - `remote_request`: a remote verification request, with its stored submitter.
  * - `test_intent`: a saved original test-run intent, with its origin.
@@ -140,6 +151,21 @@ export interface OperationRequirement {
   agents?: false;
   /** Requires a human login within the fresh-login window, from provider evidence. */
   freshLogin?: true;
+  /**
+   * Requires a live active coordination session (D3-4 decision L5). Every
+   * decision point of the operation (first admission, the recheck before an
+   * effect, a buffered release, the replay of a retained result) refuses with
+   * `unauthenticated`/`coordination_session_required` when the revalidated
+   * authority carries no coordination session, after the authority
+   * revalidation, the listener exclusion, the release policy and the account
+   * gate, and before the grants, any resolution or any record lookup. A
+   * presented session that is invalid, closed, expired or changed keeps the
+   * revalidation's own refusal. A keyed request's fingerprint also binds the
+   * complete session reference (decision L6). Such an operation is never
+   * registered on a listener without coordination sessions (`worker`,
+   * `offline`).
+   */
+  liveSession?: true;
 }
 
 // Every constructor returns a frozen value, so a requirement shared by an operation cannot be changed by a holder.
@@ -211,10 +237,12 @@ export function frozenOperationRequirement(value: unknown): OperationRequirement
   const source = value as Record<string, unknown>;
   if (source.agents !== undefined && source.agents !== false) throw new TypeError("`agents` is either absent or false.");
   if (source.freshLogin !== undefined && source.freshLogin !== true) throw new TypeError("`freshLogin` is either absent or true.");
+  if (source.liveSession !== undefined && source.liveSession !== true) throw new TypeError("`liveSession` is either absent or true.");
   return Object.freeze({
     require: frozenRequirement(source.require),
     ...(source.agents === false ? { agents: false as const } : {}),
     ...(source.freshLogin === true ? { freshLogin: true as const } : {}),
+    ...(source.liveSession === true ? { liveSession: true as const } : {}),
   });
 }
 

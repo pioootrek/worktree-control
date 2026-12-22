@@ -40,9 +40,9 @@ const SESSION_COOKIE = "__Secure-wtc.session_token";
 /**
  * The explicit upgrade names its pre-upgrade backup after the database's source schema (upgrade-maintenance.ts:
  * `pre-upgrade-v<source schema>-<UUID>`). Here every upgrade follows fence establishment or `auth fence resume`,
- * which leave the structure at the current step with the marker pending, so the source schema is 59.
+ * which leave the structure at the current step with the marker pending, so the source schema is 60.
  */
-const PRE_UPGRADE_BACKUP = /\/pre-upgrade-v59-[0-9a-f-]{36}$/;
+const PRE_UPGRADE_BACKUP = /\/pre-upgrade-v60-[0-9a-f-]{36}$/;
 const children = new Map();
 const output = [], cookiesSeen = new Set();
 const counts = { boots: 0, killed: 0, graceful: 0 };

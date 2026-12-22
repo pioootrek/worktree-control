@@ -21,11 +21,11 @@ vi.mock("node:crypto", async original => ({ ...await original<typeof import("nod
 /*
  * The upgrade through its bootstrap composition: the real createControllerBackup
  * writes the pre-upgrade backup into the operator's directory, at the
- * supported target 59 (named explicitly, as the composition's tests do). A full
+ * supported target 60 (named explicitly, as the composition's tests do). A full
  * upgrade cycle flushes files several times: each such test has an explicit
  * 30 s timeout, since the hosted runner is about twice as slow as a workstation.
  */
-const TARGET = 59;
+const TARGET = 60;
 const CYCLE = 30_000;
 const roots: string[] = [];
 afterEach(() => { vi.restoreAllMocks(); for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
@@ -57,12 +57,12 @@ function installation() {
   createFencedAt49(paths.databasePath);
   return paths;
 }
-/** Schema 59 with the marker pending, as an operator reaches it: `auth fence resume` at target 59. */
+/** Schema 60 with the marker pending, as an operator reaches it: `auth fence resume` at target 60. */
 function pendingAtTarget() {
   const paths = installation();
   rmSync(witnessFile(paths));
   const preflight = maintainSqliteSecurityFence(paths, { action: "inspect" }, HANDOFF, TARGET).preflight;
-  expect(maintainSqliteSecurityFence(paths, { action: "resume", expect: preflight, mode: "token" }, HANDOFF, TARGET)).toMatchObject({ trusted: true, quarantined: true, schemaVersion: 59 });
+  expect(maintainSqliteSecurityFence(paths, { action: "resume", expect: preflight, mode: "token" }, HANDOFF, TARGET)).toMatchObject({ trusted: true, quarantined: true, schemaVersion: 60 });
   return paths;
 }
 /** The tree is a valid private backup at the target ceiling holding `schemaVersion`; returns its manifest. */
@@ -97,14 +97,14 @@ describe("upgrade bootstrap composition", () => {
     expect(files(paths)).toEqual(before);
   }, CYCLE);
 
-  it("backs up a schema-59 source whose marker a resume set to pending, at the target ceiling", async () => {
+  it("backs up a schema-60 source whose marker a resume set to pending, at the target ceiling", async () => {
     const paths = pendingAtTarget(), directory = join(temporary(), "backups");
     const inspection = inspectUpgrade(paths, undefined, TARGET);
-    expect(inspection).toMatchObject({ state: "upgrade_needed", schemaVersion: 59, marker: "pending", planHash: expect.stringMatching(/^[0-9a-f]{64}$/) });
+    expect(inspection).toMatchObject({ state: "upgrade_needed", schemaVersion: 60, marker: "pending", planHash: expect.stringMatching(/^[0-9a-f]{64}$/) });
     const result = await applyUpgrade(paths, { expect: inspection.planHash! }, OPTIONS(directory), TARGET);
-    expect(result).toMatchObject({ state: "current", alreadyApplied: false, schemaVersion: 59 });
-    expect(readdirSync(directory)).toEqual([expect.stringMatching(/^pre-upgrade-v59-[0-9a-f-]{36}$/)]);
-    validTree(result.backup!, 59);
+    expect(result).toMatchObject({ state: "current", alreadyApplied: false, schemaVersion: 60 });
+    expect(readdirSync(directory)).toEqual([expect.stringMatching(/^pre-upgrade-v60-[0-9a-f-]{36}$/)]);
+    validTree(result.backup!, 60);
   }, CYCLE);
 
   describe("a failed pre-upgrade backup", () => {

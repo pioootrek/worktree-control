@@ -46,6 +46,9 @@ const denied = (category: "forbidden", reason: string): Decision => Object.freez
  * fresh-login requirement: a requirement with `freshLogin` is never allowed
  * for any stored principal kind in any mode. Every other denial (masking
  * first) answers before it; otherwise it is `forbidden`/`fresh_login_unavailable`.
+ * Likewise a requirement with `liveSession` (D3-4 decision L5) is never
+ * allowed: after every other denial, fresh login included, it is
+ * `forbidden`/`coordination_session_unavailable`.
  *
  * An account is evaluated as the kind the grants store records for it now;
  * an unknown or disabled account holds nothing and is never allowed: a
@@ -93,12 +96,14 @@ export function decideForPrincipal(input: PrincipalDecisionInput): Decision {
   }
   const authority: CurrentAuthority = Object.freeze({ actor, mode: input.mode, listener: input.listener, evidence: null, coordinationSession: null });
   // Fresh login is decided here, after every other part, so the live exemption of full authority never applies to a stored principal.
-  const { freshLogin, ...rest } = requirement;
+  // A live coordination session is never held by a stored principal; the flag is decided last as well.
+  const { freshLogin, liveSession, ...rest } = requirement;
   const decision = decideWith({
     authority, requirement: Object.freeze(rest), resources: input.resources, now: input.now, projects: input.projects, credential: null, permissions,
   });
   if (!decision.allowed) return decision;
   if (unavailable) return denied("forbidden", "principal_unavailable");
   if (freshLogin) return denied("forbidden", "fresh_login_unavailable");
+  if (liveSession) return denied("forbidden", "coordination_session_unavailable");
   return decision;
 }

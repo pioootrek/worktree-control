@@ -1,6 +1,6 @@
 ---
 audience: "owner, implementers and reviewers of the authentication and authorization unification"
-last_reviewed: "2026-12-21"
+last_reviewed: "2026-12-22"
 source_of_truth: "shared operations and authorization for the unreleased breaking auth unification, Knowledge task 040062b4"
 status: "active"
 ---
@@ -1247,6 +1247,30 @@ API, worker and unix session description.
   publication advances that revision in the transaction that replaces the
   relations. Other project changes, including archival, can also invalidate
   a pending relation history read.
+- D3-4a lets `SqliteResourceResolver` take an optional claim reader and
+  clock (`ClaimSlotResolution`), the read side of the step-60 claim slot
+  store. With it the resolver also resolves `project_claim` and `claim` as
+  described under
+  [Claims and multi-step effects](#claims-and-multi-step-effects). Both
+  lookups are pure reads and never collect expired state. Each lookup
+  first reads the registration; an unknown registration does not resolve,
+  and a stored registration the contract cannot carry is
+  `internal`/`invalid_stored_registration`. Only then does the lookup read
+  the clock, once and separately from the runner's own sample of the
+  phase's `now`, so one phase can see a claim expire between the two
+  readings. A failing clock is `internal` (`claim_clock_failed` or
+  `invalid_claim_clock`), and a reader that throws is
+  `internal`/`claim_slot_read_failed` or `internal`/`claim_read_failed`. A
+  slot answer that is malformed, belongs to another registration or reports
+  an elapsed claim as live is `internal`/`invalid_stored_claim_slot`, never
+  an empty slot. An instance lookup whose claim has elapsed, or belongs to
+  another registration, does not resolve. A claim that a reader returns but
+  that is malformed or that the claim contract cannot express (a
+  registration ID outside its grammar, a worktree path the contract refuses
+  or an expiry past `CLAIM_INSTANT_MAX_MS`) is
+  `internal`/`invalid_stored_claim`, so no receipt that could not be decoded
+  is ever produced. The controller composition constructs the resolver
+  without a claim reader.
 
 D1b adds the idempotency store adapter, `SqliteIdempotencyStore`, over the
 step-53 table. Unlike the two read adapters it writes, and only the controller
@@ -1280,7 +1304,9 @@ of these forms:
   `worker_assignment`, `claim_holder_if_claimed`, `schedule_owner`,
   `request_submitter` or `intent_origin`.
 
-The `agents: false` and `freshLogin` flags complete the requirement.
+The `agents: false`, `freshLogin` and `liveSession` flags complete the
+requirement. The runner, not `decideWith`, decides `liveSession` (see
+[Live-session requirement](#live-session-requirement-d3-4a)).
 
 `decide` computes the effective permissions from a grants snapshot and then
 runs `decideWith`. `decideWith` takes permissions computed beforehand, calls no
@@ -1390,7 +1416,9 @@ caller cannot see exists:
 Decision Y. In every admitted phase that decides, the runner first does
 everything that can fail independently of the referenced resources:
 authority revalidation and the listener exclusion, the clock
-(`OperationRuntime.now`), the grants snapshot (`OperationRuntime.grants`), the
+(`OperationRuntime.now`), the release policy, the account-mode gate
+(OPEN-19), the [live-session requirement](#live-session-requirement-d3-4a),
+the grants snapshot (`OperationRuntime.grants`), the
 effective permissions, which make every `GrantsSnapshot` call, and, only for a
 requirement with an `any_project` part, the current project list
 (`ResourceResolver.listProjects`). Only then does `resolveAll` run its three
@@ -1426,6 +1454,38 @@ both records. Each resolution carries a version. The version changes whenever th
 mapping or relation changes and is never reused for the same reference,
 including after delete and recreate. That is an obligation of every resolver
 adapter.
+
+### Live-session requirement (D3-4a)
+
+D3-4 lead decision L5. The flag exists on the integration branch. Only the
+three unmounted holder operations of [claims](#claims-d3-4a-unmounted) carry
+it, so no mounted operation reaches this check yet.
+
+- `OperationRequirement.liveSession` is sealed: it is either absent or
+  `true`, and `frozenOperationRequirement` throws `TypeError` for any other
+  value; an explicit `undefined` counts as absent. The registry refuses with `TypeError` an operation that carries the
+  flag and can still be reached on the `worker` or `offline` listener,
+  because neither has coordination sessions.
+- The runner's `prepare` refuses a request whose revalidated authority
+  carries no coordination session with
+  `unauthenticated`/`coordination_session_required`. Every decision point
+  that prepares checks it: first admission, the phase after `acquire`,
+  `recheck()`, the idle and provider commit and recheck, the transition
+  recheck, the release, a buffered release and a direct or buffered replay.
+  In each phase it follows authority revalidation, the listener exclusion,
+  the clock, the release policy and the account-mode gate. It precedes the
+  grants snapshot, any resolution and any idempotency record lookup. Input
+  and key refusals found before the first admission keep their precedence.
+  A presented session that is invalid, closed, expired or changed keeps the
+  revalidation's own refusal, for example `coordination_session_not_live`
+  or `coordination_session_changed`. The runner treats any value other than
+  an absent flag (omitted or `undefined`) as requiring a session, so an
+  unsealed definition fails closed.
+- `decideForPrincipal` refuses the flag for every stored principal, which
+  never holds a session: after every other denial and after fresh login, the
+  answer is `forbidden`/`coordination_session_unavailable`.
+- A keyed request of such an operation binds its fingerprint to the session
+  (see [Idempotency](#idempotency)).
 
 ## Operations and the runner
 
@@ -2890,6 +2950,148 @@ the other input fields can check password guesses without paying the cost
 of the provider's password hash. Expiry ends replay eligibility. It cannot
 erase records already copied into a snapshot.
 
+### Claims (D3-4a, unmounted)
+
+D3-4 lead decisions L1 to L9 with amendments 1 and 2, under owner decisions
+`42019833` (a claim is protection, not permission) and `fb1567d5` (only a
+human breaks a claim, never on MCP). `createClaimOperations(ports)` in
+`claims.ts` builds four frozen definitions over bootstrap ports:
+`claim.acquire`, `claim.renew`, `claim.release` and `claim.force_release`.
+They are unmounted. `src/server/bootstrap/claims.ts` implements the ports
+over the store's claim slot port, Git and the project directory, and
+supplies the resolver's claim reader, but no composition, transport or CLI
+command imports it. The production resolver has no claim reader, and no
+transport, MCP descriptor or CLI verb names the operations. The registry
+still holds 59 operations, and `unmounted.test.ts` pins the factory, its
+ports and the adapter. No old claim or reservation path is removed or
+switched.
+
+A claim reserves the managed server of one registration for one
+coordination session. It never starts, stops, moves or selects a server.
+The holder is the phase's revalidated coordination session, passed by value
+as its complete reference (ID, session generation and binding). No input
+names a holder, an owner, a session or a token. The resources are `slot`,
+the registration's `project_claim`, and `claim`, one live instance addressed
+by registration ID and claim ID (see
+[Claims and multi-step effects](#claims-and-multi-step-effects)).
+
+| Operation | Requirement | Commit | Transitions | Excluded listeners |
+| --- | --- | --- | --- | --- |
+| `claim.acquire` | `allOf(claims:manage on registration, claim_holder_if_claimed on slot, same_project(registration, slot))`, `liveSession` | declared, after the `acquire` preparation | `slot` changed to the new holder | `worker`, `offline` |
+| `claim.renew` | `allOf(claims:manage on claim, claim_holder on claim, same_project(slot, claim))`, `liveSession` | declared | none | `worker`, `offline` |
+| `claim.release` | as `claim.renew` | entry | `claim` removed, `slot` changed to no holder | `worker`, `offline` |
+| `claim.force_release` | `allOf(runtime:administer on claim, same_project(slot, claim))`, `agents: false` | entry | as `claim.release` | `mcp`, `worker`, `offline` |
+
+All four declare `retain`. `claim.force_release` has no offline form in
+D3-4: with the controller stopped nothing renews, so every claim ends
+within its TTL.
+
+The [shared input contract](../src/shared/contracts/claims.ts) is strict.
+Acquire takes `registrationId`, `worktreePath` (an exact absolute path of 1
+to 2048 UTF-16 code units without control characters), an optional `reason`
+(trimmed, 1 to 240 code units without control characters), `ttlSeconds` (an
+integer from 30 to 1800, default 1800) and an optional
+`expectedMappingVersion` (a positive safe integer). Renew takes
+`registrationId`, `claimId` (the lowercase version-4 UUID the acquisition
+issued) and `ttlSeconds` with the same bounds and default. Both releases
+take `registrationId` and `claimId`. Any other field, including the legacy
+`owner`, `start`, `responseMode`, `force`, `token` and `reservationId`, and
+any bound violation is `invalid_request`/`invalid_input`. Acquire and renew
+return `{registrationId, claimId, worktreePath, expiresAt}` with `expiresAt`
+as ISO 8601 text. Both releases return `{registrationId, claimId,
+released: true}`. The holder, the reason and every session fact stay out of
+receipts, and the [result decoder](../src/shared/contracts/claim-results.ts)
+admits only these keys.
+
+- **Acquire.** `ports.prepare` runs outside admission and returns a verdict
+  with a lease that the runner holds through the effect and releases once
+  on every path. The bootstrap adapter reads the registration's repository
+  in its own admitted phase, lists its worktrees through Git outside
+  admission, and accepts only the exact path of a listed worktree that Git
+  does not report as prunable; no path is normalized on either side. A
+  failed listing is `unavailable`/`worktree_discovery_failed` with `retry`,
+  not `conflict`/`worktree_unavailable`, because membership was never
+  determined. The verdict is
+  answered only in the admitted phase, after the fresh decision. A live holder of another session is refused by the decision as
+  `claim_held`/`claim_held_by_another_session`. Before the commit point the
+  effect then refuses, in this order: a stale `expectedMappingVersion`
+  (`conflict`/`mapping_version_conflict`, compared with the registration's
+  current mapping version), an archived parent project
+  (`conflict`/`project_archived`), a slot that the caller's session already
+  holds (`conflict`/`claim_already_held`), an unreleased legacy reservation
+  of the registration (`claim_held`/`claim_held_by_another_session`; every
+  unreleased row counts, including one past its legacy expiry, deliberately
+  until the cutover) and a
+  worktree that the preparation reported unavailable
+  (`conflict`/`worktree_unavailable`). Each
+  of these refusals is `not_started`. Authorization always uses the
+  registration's current parent.
+- **Renew.** An archived parent project is `conflict`/`project_archived`. The
+  effect reads the live claim again. A read that disagrees with the
+  resolution is `internal`/`claim_read_inconsistent` before the commit
+  point. The new expiry is `max(current expiry, now + ttl)`, so renewal
+  never shortens a claim, and the slot version stays the same.
+- **Release and force release.** Both commit at entry, so every refusal is
+  the runner's decision. A claim ID that is released, expired, superseded,
+  unknown or of another registration, a sibling under the same parent
+  project included, does not resolve and is `not_found`/`resource_not_found`
+  before any effect. `claim.release` refuses a claim of another session as
+  `claim_held`/`claim_held_by_another_session`. On a listener that is
+  not excluded, and after the visibility checks (an invisible resource is
+  `not_found`), `claim.force_release` refuses an agent as
+  `forbidden`/`human_only`; it checks no holder. An
+  archived parent project does not block either release, and it does not
+  stop expiry.
+- **Store answer.** Past the commit point the store's answer must be exactly
+  the success that the decision predicted: the requested registration and
+  claim, the computed expiry and the slot version. Both releases must
+  answer exactly the next version after the resolved one. An acquisition
+  over an existing slot row must answer exactly the next version too; a
+  registration's first claim may answer any positive version, because the
+  store's floor decides it. Renew must answer the same version. An answer that
+  contradicts the decision (a refusal such as `not_live`, `another_holder`
+  or held by another, another registration, claim, expiry or version, or a
+  thenable) is `outcome_unknown`/`claim_store_disagreed` with effect
+  `unknown`. A failure that the bootstrap adapter throws instead keeps its
+  own reason and is released as `outcome_unknown` with effect `unknown`:
+  `claim_clock_reversal` when the store refuses a time earlier than the
+  slot's last write, `unexpected_claim_answer` for a malformed or unknown
+  store answer, and `invalid_audit_actor` for an actor it cannot record. A
+  plain exception from the store past the commit point is
+  `outcome_unknown`/`effect_interrupted`. Before the commit point a failing
+  read port is `internal` (`claim_read_failed`, `claim_slot_read_failed` or
+  `project_read_failed`) with effect `not_started`. Acquire and renew build
+  and decode their receipt before the commit point. A receipt that the
+  decoder refuses is `internal`/`invalid_claim_receipt`. Renew refuses a stored claim the contract cannot express as
+  `internal`/`invalid_stored_claim`. The SQLite store repeats
+  the claim ID, liveness and, except for a forced release, the full holder
+  comparison inside its own compare-and-set.
+- **Time domain.** Every instant that the claim code reads or stores, the
+  clock samples of reads, writes, collection and maintenance and every
+  stored time of a slot, is an integer number of milliseconds from 0 to
+  `CLAIM_INSTANT_MAX_MS` (9999-12-31T23:59:59.999Z), the last instant a
+  receipt can state. Clock samples have no separate, lower ceiling. An
+  acquisition or a renewal whose new expiry would pass that instant is
+  `internal`/`invalid_clock` before the commit point, and the store refuses
+  the same write. Such a refusal has no claim effect and leaves no retained
+  result; a keyed call may already have written its idempotency reservation,
+  which is given back before the refusal. A live claim therefore stays
+  readable, releasable and collectable up to its expiry.
+- **Replay.** A release receipt is replayed only while the slot still has
+  the empty version that the release confirmed; then it returns the
+  historical receipt. Any other slot state is `conflict`/`resource_changed`,
+  including another empty version left by a successor that acquired and
+  released in between. An acquisition receipt replayed after the claim
+  changed hands is `conflict`/`resource_changed` too. Both rules assume the
+  confirmation came before the successor's write; binding confirmation to
+  the store's revision is an obligation of a later sub-step (see the
+  [delivery plan](auth-phase-p-delivery-plan.md#d3-4-delivery-boundaries)).
+
+Nothing in this step renews a claim in the background, collects expired
+claims on a timer or releases a claim when its session ends. A claim simply
+stops resolving at its expiry. Storage is schema step 60
+([architecture](architecture.md#registration-claim-slots-schema-step-60-integration-branch-only)).
+
 ### Commit point
 
 Decision N. The operation definition fixes the commit point through
@@ -2971,8 +3173,32 @@ object keys sorted by code unit, where `-0` is `0`. Key order therefore never
 matters, and a `Date` is never equal to its string. The stored fingerprint is
 a keyed digest of the operation ID and that text, `hmac-sha256:v1:<hex>`
 (`29cf8fa5` delta 7). [Coordination open](#coordination-authority-d1c-1)
-also binds this digest to the server's admission facts. The text itself is
-never stored, and the same input under another key never matches.
+also binds this digest to the server's admission facts. An operation with
+the [live-session requirement](#live-session-requirement-d3-4a) binds it to
+the complete session reference (ID, session generation and binding) taken
+from the phase's revalidated authority, never from client input (D3-4
+decision L6). The key namespace does not change, so the record is shared,
+but another session never receives the first session's result. The
+requirement is decided before the record answers (see below), so the answer
+that an authorized second session of the same principal gets for a reused
+key depends on the operation:
+
+- a completed `claim.acquire` key: its record's commit-point slot was empty,
+  so the decision passes and the fingerprint differs:
+  `conflict`/`idempotency_conflict`;
+- a `claim.renew` key while the claim is live: the current holder check
+  fails first, `claim_held`/`claim_held_by_another_session`; once the claim
+  is released or expired the instance no longer resolves,
+  `not_found`/`resource_not_found`;
+- a `claim.release` key: the record's commit-point resolution still names
+  the first session as holder, so the historical ownership check fails with
+  `claim_held`/`claim_held_by_another_session`, even when the slot is empty
+  by then.
+
+D3-4 decision L6 states only the first answer; the other two follow from
+this order and keep its rule that no other session gets the receipt. The
+text itself is never stored, and the same input under another key never
+matches.
 A key on any operation without retention is
 `invalid_request`/`idempotency_not_supported`. Without a store it is
 `unavailable`/`idempotency_unavailable`. Reads and streams never take a key.
@@ -3412,13 +3638,49 @@ is not exempt, and a caller without a coordination session only passes an
 absent claim.
 
 - Absence is a resolved fact, never a missing resource. Resource kind
-  `project_claim` is the claim slot of one project; its identifier is the
-  project identifier. It resolves while the project exists, to that project,
-  with a `claim` relation whose holder is `null` when no claim exists. Its
-  version changes whenever the claim changes, so a claim that appears between
-  phases also fails the unchanged-resolution rule.
-- `same_project("project", "claim")` binds the slots to one project. A claim of
+  `project_claim` is the claim slot of one managed registration (D3-4
+  decision L1); its identifier is the registration ID. It resolves while the
+  registration exists, to the registration's current parent project, or to
+  no project for a parentless registration, with a `claim` relation whose
+  holder is `null` when no live claim exists.
+- Resource kind `claim` is one claim instance, identified by the pair
+  registration ID and claim ID. `claim-address.ts` defines the one canonical
+  encoding of the pair in the reference ID; any other spelling is
+  `internal`/`invalid_resource_reference`. It resolves only while that exact
+  instance is live and belongs to that registration, to the registration's
+  current parent project, with a `claim` relation that names the holder. A
+  released, expired, superseded or unknown claim ID does not resolve, and
+  neither does a claim ID presented with another registration, a sibling
+  under the same parent project included. A claim is live while
+  `now < expiresAt`; at its expiry instant it no longer is.
+- The slot's positive versions are never reused for a registration ID;
+  version 0 is the exception below. Acquisition, release, force release and
+  expiry change the version; renewal does not. The version identifies who holds which worktree, and renewal only
+  moves the instant at which it changes to empty, so a background renewal
+  cannot invalidate the holder's own operations in flight. While the
+  registration continues and the clock does not run backward, a claim that
+  appears or ends between phases therefore fails the unchanged-resolution
+  rule. A registration without a slot row has version 0, in every
+  incarnation of its ID, so version 0 can repeat. When a slot is removed
+  with its registration, a floor keeps every later new slot above the
+  removed slot's revisions, so the positive versions of a registration
+  recreated with the same ID do not repeat them.
+- Clock. The store refuses a write whose time is earlier than the slot's
+  last recorded write and writes nothing. Reads are pure and follow the
+  time they are given. If the clock moves back across an expiry before any
+  write collected it, a read again reports the earlier live revision, and a
+  renewal at that time is accepted. The version is therefore monotone only
+  while the supplied clock does not run backward; a rollback rule for reads
+  is a later obligation (see the
+  [delivery plan](auth-phase-p-delivery-plan.md#d3-4-delivery-boundaries)).
+  A `claim` instance has the constant version 1 for its whole life.
+- `same_project` binds the slots to one project: `registration` and `slot`
+  for `claim.acquire`, `slot` and `claim` for the other three. A claim of
   another project is `not_found`, even when both are visible.
+- The SQLite resolver reads both kinds through an optional claim reader and
+  the runtime's clock. Without that reader both kinds stay
+  `internal`/`resource_kind_unsupported`, which is the production
+  composition today.
 - The scope of an `idle` effect has `recheck()`: it re-enters admission,
   revalidates authority, reads current grants, re-resolves every resource and
   requires the resolution of the commit point unchanged and the request not
@@ -3505,7 +3767,9 @@ evidence, so it never passes a session predicate, `intent_origin` or fresh
 login. A requirement with `freshLogin` is never allowed for any stored
 principal kind in any mode: masking and every other denial answer first,
 then `principal_unavailable` for a principal that holds nothing, and otherwise
-`forbidden`/`fresh_login_unavailable`. A live full-authority caller stays
+`forbidden`/`fresh_login_unavailable`. A requirement with `liveSession` is
+never allowed either: after every other denial and after fresh login it is
+`forbidden`/`coordination_session_unavailable`. A live full-authority caller stays
 exempt from fresh login, and `session.describe` reports it as `exempt`. A
 malformed principal is `forbidden`/`invalid_principal`.
 `authorizePrincipal` works only while the admitted phase runs synchronously;
@@ -3570,6 +3834,19 @@ must declare `retain`.
 Owner decision `fb1567d5`. An operation may declare `excludedListeners`. In
 open and token mode the dashboard and MCP share the installation actor, so
 `claim.force_release` and `runtime.force_stop` exclude `mcp` in every mode.
+The unmounted claim definitions (D3-4a) also exclude `worker` and `offline`:
+`claim.acquire`, `claim.renew` and `claim.release` exclude exactly those
+two, as their live-session requirement demands, and `claim.force_release`
+excludes `mcp`, `worker` and `offline`, so it is online only.
+
+The human-only rule for `claim.force_release` is enforced in two ways,
+depending on the mode. This applies the existing decision `fb1567d5` and is
+not a new decision. In better-auth mode it is enforced by identity:
+`agents: false` together with `runtime:administer`. In open and token mode it
+is enforced by surface only. The `api` and `unix` listeners are admitted;
+`mcp`, `worker` and `offline` are excluded. The reason is that in those modes
+every caller with installation authority on the API listener is the same
+actor as the dashboard.
 
 - `OperationRegistry.availableOn(id, listener)` and `idsOn(listener)` let a
   transport register only what it may serve. An unknown ID is not available.
@@ -3738,10 +4015,13 @@ the CLI owns lock-first socket/offline selection and offline drain before releas
 - **Coordination sessions and leases.** [D1c-1](#coordination-authority-d1c-1)
   covers the session store and operations. [D1c-2](auth-phase-p-sessions-plan.md#d1c-2-wire-and-admission-decisions)
   binds them to the transports and shares admission between MCP endpoints.
-- **Resolver adapter for the new kinds.** A `project_claim` resolves while its
-  project exists and carries a `claim` relation with a `null` holder when no
-  claim exists; its version changes with every claim change. `schedule`,
-  `remote_request` and `test_intent` carry their stored principal or origin.
+- **Resolver adapter for the new kinds.** D3-4a adds `project_claim` and
+  `claim` to the SQLite resolver behind an optional claim reader (see
+  [Claims and multi-step effects](#claims-and-multi-step-effects)). The
+  composition that mounts the claim operations must pass the store's claim
+  reader and the runtime's own clock, the clock the runner reads as the
+  phase's `now`. `schedule`, `remote_request` and `test_intent` carry their
+  stored principal or origin and still have no adapter.
 - **Store adapter for transitions and receipts.** Done in D1b: a `completed`
   record keeps its confirmed transitions (a removed slot as a JSON `null`), and
   the fingerprint key file and its rotation (D6) are the adapter's.
@@ -3756,8 +4036,10 @@ the CLI owns lock-first socket/offline selection and offline drain before releas
   a pending `stage` by the deadline, so every later transport that passes
   `stage` keeps this obligation.
 - **Further uses of `acquire` and idle effects.** D3-3a defines delivery
-  for the four project mutations that prepare an admitted effect. A new
-  consumer must define and test its delivery. An idle declared effect must
+  for the four project mutations that prepare an admitted effect. D3-4a
+  adds `claim.acquire` to the runner's private allowlist
+  `ACQUIRING_MUTATIONS`, with tests of its own, while the operation stays
+  unmounted. A new consumer must define and test its delivery. An idle declared effect must
   also apply the pre-effect policy at the admitted `commit()` recheck.
 - **Background authorization specifications.** Queued or scheduled work keeps
   an immutable authorization specification and an owner reference, never a
@@ -3790,7 +4072,9 @@ the CLI owns lock-first socket/offline selection and offline drain before releas
   [SQLite adapters](#sqlite-adapters)): the grants snapshot, and a resolver for
   the `registration`, `project` and `knowledge_record` kinds. The store exposes their read
   ports for the mounted operations. Every other resource kind has
-  no resolver and answers `internal`. The SQLite idempotency store (D1b) is
+  no resolver and answers `internal`. The resolver can also read
+  `project_claim` and `claim` when it is given a claim reader, which no
+  production composition does yet. The SQLite idempotency store (D1b) is
   composed by the controller only. All three mounted mutations declare
   `retain`. The offline CLI has no idempotency store. The installation-token, anonymous,
   agent-token and provider-session verifiers exist, with a composite that
@@ -3905,6 +4189,20 @@ the CLI owns lock-first socket/offline selection and offline drain before releas
   not before the grants snapshot is mounted, and the release stays blocked on
   conforming IDs, prevention and an approved repair procedure. The upgrade does
   not remap them, and the grammar is not widened.
+- The claims family (D3-4). D3-4a adds, unmounted: the shared claim input
+  contract and result decoder, the four
+  [claim definitions](#claims-d3-4a-unmounted), the
+  [live-session requirement](#live-session-requirement-d3-4a), the
+  session-bound fingerprint, `claim.acquire` in the runner's acquiring
+  allowlist, the resolver branches of `project_claim` and `claim`,
+  [schema step 60](architecture.md#registration-claim-slots-schema-step-60-integration-branch-only)
+  with its claim slot store, and the bootstrap adapter from that store to
+  the claim ports. Not implemented: composition of the adapter, the claim
+  reader in the production resolver, mounting on any listener, MCP descriptors, CLI verbs, the claim projections of
+  `project.list` and `project.status` (`own`, holder kind, claim ID),
+  background renewal, the lifecycle hold, bridges for the old runtime,
+  configuration and test paths, both dashboards, and the retirement of the
+  old claim and reservation entry points.
 - The project resource views in row 1.R moved
   to the operations listener. The test queue and capacity resources remain
   on the legacy endpoint until D3-7 and D3-8 respectively.

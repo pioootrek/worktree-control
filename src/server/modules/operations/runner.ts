@@ -5,6 +5,7 @@ import {
   currentAuthorityWithCredential, isListenerClosure, matchesCoordinationPurpose, mintedListener,
   type AuthenticationContext, type CoordinationPurpose, type CredentialRef, type CurrentAuthority,
 } from "./authentication-context";
+import { copySession } from "./coordination-binding";
 import { decideWith } from "./decide";
 import { admissionFailureOf, classify, classifyBeforeCommit, OperationError, publicError } from "./errors";
 import { effectivePermissions, type EffectivePermissions, type GrantsSnapshot } from "./grants";
@@ -503,6 +504,14 @@ function cancelled(): OperationError { return new OperationError("unavailable", 
 const notRegistered = () => new OperationError("not_found", "operation_not_registered");
 /** The context's coordination presentation does not fit the operation (the same reason a revalidation gives). */
 const purposeMismatch = () => new OperationError("unauthenticated", "coordination_purpose_mismatch");
+/** D3-4 decision L5: an operation that needs a live coordination session, called without one. */
+const sessionRequired = () => new OperationError("unauthenticated", "coordination_session_required");
+/**
+ * Whether an operation's requirement needs a live coordination session
+ * (`OperationRequirement.liveSession`). Fails closed: anything but an absent
+ * flag (only `true` registers) needs one.
+ */
+const needsSession = (requirement: OperationRequirement): boolean => requirement.liveSession !== undefined;
 const phaseClosed = () => new OperationError("internal", "phase_closed");
 const RECEIPT_TEXT = /^[A-Za-z0-9][A-Za-z0-9._:+-]{0,199}$/;
 const RECEIPT_KEY = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
@@ -517,13 +526,17 @@ const FINGERPRINT_VERSION = "hmac-sha256:v1:";
 const ATTACHMENT_UPLOAD = "knowledge.create_attachment";
 const ATTACHMENT_BATCH = "knowledge.check_attachment_batch";
 /**
- * D3-3a: the project mutations whose admitted effect with a declared commit
- * point needs SQL-free preparation first (Git discovery, port selection),
- * held as the lease of `acquire`. Only these may bring `acquire` to
+ * The mutations whose admitted effect with a declared commit point needs
+ * SQL-free preparation first, held as the lease of `acquire`: the project
+ * mutations (D3-3a: Git discovery, port selection) and `claim.acquire`
+ * (D3-4 decision L4: the requested worktree checked against the
+ * registration's discovered worktrees). Only these may bring `acquire` to
  * `mutationRelease`; any other `acquire` there, and `acquire` with any other
  * effect shape, stays `internal`/`invalid_operation` before any reservation.
  */
-const PROJECT_ACQUIRE: ReadonlySet<string> = new Set(["project.create", "registration.attach", "registration.move", "registration.detach"]);
+const ACQUIRING_MUTATIONS: ReadonlySet<string> = new Set([
+  "project.create", "registration.attach", "registration.move", "registration.detach", "claim.acquire",
+]);
 /**
  * What every retry lookup decides on the current and on the record's
  * resolution, whatever the batch definition declares: the batch's own
@@ -817,17 +830,41 @@ export class OperationRunner {
 
   /**
    * The fingerprint a keyed request is reserved and compared under. Unchanged
-   * for every operation without a trusted admission binding; for
-   * `coordination.open`, the keyed digest of the input's fingerprint and the
-   * canonical admission facts of this phase's verified authority (D1c-1). A
-   * throw, a thenable or anything but non-empty text refuses the admission.
-   * Must run inside an admitted phase.
+   * for every operation without a trusted admission binding or a live-session
+   * requirement. For `coordination.open`, the keyed digest of the input's
+   * fingerprint and the canonical admission facts of this phase's verified
+   * authority (D1c-1); a throw, a thenable or anything but non-empty text
+   * refuses the admission. For an operation whose requirement carries
+   * `liveSession` (D3-4 decision L6), the keyed digest of the input's
+   * fingerprint and the complete coordination session reference of this
+   * phase's revalidated authority (ID, session generation and binding, the
+   * facts `sameSession` compares), never anything the client sent, so another
+   * session of the same principal under the same key never receives this
+   * session's result. The key namespace is unchanged. The comparison comes
+   * after the requirement is decided (`admitFirst`): with declared
+   * transitions, on the record's own commit-point resolution before the
+   * fingerprint; without them, on the current resolution first and then on
+   * the record's. So the second session's answer depends on the operation:
+   * `conflict`/`idempotency_conflict` only once those decisions pass (a
+   * completed `claim.acquire`, whose commit-point slot was empty); for
+   * `claim.renew` the current holder check refuses first (`claim_held`, or
+   * `not_found` once the instance no longer resolves); for `claim.release`
+   * the historical ownership check refuses with `claim_held`. Must run inside
+   * an admitted phase, after `prepare`.
    */
-  private boundPrint(operationId: string, print: string, trust: CoordinationTrust | undefined, authority: CurrentAuthority): string {
+  private boundPrint(operationId: string, print: string, gate: Gate, authority: CurrentAuthority): string {
+    const trust = gate.coordination;
     const admission = trust?.admission;
-    if (!admission) return print;
-    const facts: unknown = synchronous(Reflect.apply(admission, trust, [authority]), "admission_not_synchronous");
-    if (typeof facts !== "string" || facts.length === 0) throw new OperationError("internal", "invalid_admission_facts");
+    if (admission) {
+      const facts: unknown = synchronous(Reflect.apply(admission, trust, [authority]), "admission_not_synchronous");
+      if (typeof facts !== "string" || facts.length === 0) throw new OperationError("internal", "invalid_admission_facts");
+      return this.fingerprint(operationId, `${print}\u0000${facts}`);
+    }
+    if (!needsSession(gate.requirement)) return print;
+    // `prepare` refused a request without a session already; a malformed reference fails closed the same way.
+    const session = copySession(authority.coordinationSession);
+    if (!session) throw sessionRequired();
+    const facts = canonicalJson(["live-session-v1", session.id, session.generation, { ...session.binding }]);
     return this.fingerprint(operationId, `${print}\u0000${facts}`);
   }
 
@@ -869,6 +906,10 @@ export class OperationRunner {
     // the grants, any resolution, decision, record lookup, reservation or replay. Every actor, the
     // operator and the installation included, gets the same answer outside better-auth mode.
     if (gate.accounts && authority.mode !== "better-auth") throw accountsNotEnabled();
+    // D3-4 decision L5, at every decision point that prepares (admission, recheck, release, replay): an operation that
+    // needs a live coordination session refuses a request without one before the grants, any resolution or record lookup.
+    // A presented session that is no longer valid was already refused by the revalidation above, with its own reason.
+    if (needsSession(gate.requirement) && !authority.coordinationSession) throw sessionRequired();
     const grants: GrantsSnapshot = synchronous(this.runtime.grants(), "runtime_not_synchronous");
     const permissions = effectivePermissions(authority.actor, grants);
     const projects = usesAnyProject(gate.requirement.require) ? this.projects() : undefined;
@@ -1602,9 +1643,9 @@ export class OperationRunner {
    * `internal`/`provider_decision_unavailable`. `admittedOnly` (for
    * `mutationRelease`) also refuses an idle effect as
    * `internal`/`invalid_operation`; it accepts admitted and provider effects.
-   * There it accepts `acquire` only for an ID in `PROJECT_ACQUIRE` with an
-   * admitted effect that declares its commit point (D3-3a), capturing the
-   * method once; every other `acquire` is `internal`/`invalid_operation`.
+   * There it accepts `acquire` only for an ID in `ACQUIRING_MUTATIONS` with an
+   * admitted effect that declares its commit point (D3-3a, D3-4), capturing
+   * the method once; every other `acquire` is `internal`/`invalid_operation`.
    */
   private mutationPlan<I, R, P extends object>(operation: MutationOperation<I, R, P>, raw: unknown, idempotencyKey: string | undefined,
     admittedOnly: boolean): MutationPlan<I> {
@@ -1618,8 +1659,8 @@ export class OperationRunner {
     if (admittedOnly && plan.mode === "idle") throw new OperationError("internal", "invalid_operation");
     let acquire: MutationPlan<I>["acquire"] = null;
     if (admittedOnly && method !== undefined) {
-      // D3-3a: a wait before a synchronous admitted declared effect of the project mutations, nothing else.
-      if (typeof id !== "string" || !PROJECT_ACQUIRE.has(id) || plan.mode !== "admitted" || plan.commitPoint !== "declared" || typeof method !== "function") {
+      // D3-3a, D3-4: a wait before a synchronous admitted declared effect of the acquiring mutations, nothing else.
+      if (typeof id !== "string" || !ACQUIRING_MUTATIONS.has(id) || plan.mode !== "admitted" || plan.commitPoint !== "declared" || typeof method !== "function") {
         throw new OperationError("internal", "invalid_operation");
       }
       acquire = (value, signal) => Reflect.apply(method as (i: I, s: AbortSignal | undefined) => unknown, operation, [value, signal]);
@@ -1780,8 +1821,9 @@ export class OperationRunner {
       const admitFirst = (prepared: Prepared): First => {
         if (store && idempotencyKey !== undefined) {
           // The principal namespace is unchanged; `coordination.open` also binds the fingerprint to this phase's
-          // verified admission facts, so another binding under the same key is an idempotency conflict.
-          const bound = this.boundPrint(operation.id, print, gate.coordination, prepared.authority);
+          // verified admission facts, and a live-session operation to this phase's complete session reference, so
+          // another binding or another session under the same key is an idempotency conflict.
+          const bound = this.boundPrint(operation.id, print, gate, prepared.authority);
           const key: IdempotencyKey = Object.freeze({ operationId: operation.id, principal: principalKey(prepared.authority), idempotencyKey });
           const lookup = () => readRecord(synchronous(store.get({ ...key }), "idempotency_store_not_synchronous"));
           const existing = (record: IdempotencyRecord, replay: () => P): never | P => {
@@ -1865,7 +1907,7 @@ export class OperationRunner {
       // 2. Optional SQL-free wait (for example a project lock) outside admission.
       //    Ownership is recorded the moment the acquire resolves, inside the
       //    callback, so a failed re-admission still releases it exactly once.
-      //    A delivery reaches here with `acquire` only for a project mutation (D3-3a).
+      //    A delivery reaches here with `acquire` only for an acquiring mutation (D3-3a, D3-4).
       /**
        * D3-3a: a delivery's rejected `acquire` or invalid lease, latched here
        * outside admission and answered only inside phase 3, after its fresh
@@ -2368,9 +2410,9 @@ export class OperationRunner {
    * and a failed `stage` are returned as `refused` without a write.
    *
    * Only an admitted or a provider effect without `acquire` is accepted, and
-   * (D3-3a) an admitted effect with a declared commit point and `acquire` of
-   * `project.create`, `registration.attach`, `registration.move` or
-   * `registration.detach`; anything else is `internal`/`invalid_operation`
+   * (D3-3a, D3-4) an admitted effect with a declared commit point and
+   * `acquire` of `project.create`, `registration.attach`, `registration.move`,
+   * `registration.detach` or `claim.acquire`; anything else is `internal`/`invalid_operation`
    * before any reservation. Such an `acquire` runs once, after a fresh owned
    * reservation and never for a replay, outside admission; its wait ends at
    * an abort (`request_cancelled`, returned), and a lease that arrives later

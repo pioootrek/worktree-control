@@ -11,6 +11,7 @@ import { idempotencyFenceTriggers } from "../idempotency-fence-migration";
 import { ownerContinuityFenceTriggers, ownerContinuityTriggers } from "../owner-continuity-migration";
 import { roleRevisionFenceTriggers, roleRevisionTriggers } from "../role-revision-migration";
 import { coordinationSessionFenceTriggers, coordinationSessionTriggers } from "../coordination-session-migration";
+import { claimSlotFenceTriggers, claimSlotTriggers } from "../registration-claim-slot-migration";
 import { securityTriggersAt } from "../security-coverage";
 import type Database from "better-sqlite3";
 import { rebuildTable } from "../verification-project-migration";
@@ -43,10 +44,22 @@ function step55Definitions(): Record<OperatorRebuiltTable, string> {
 }
 
 /**
- * Removes step 59 from a synthetic fixture; a no-op below it. Its triggers go
+ * Removes step 60 from a synthetic fixture; a no-op below it. Its triggers go
+ * first, then its tables (the indexes go with the slot table), with any slots
+ * in them: nothing refers to a slot, and the registrations they name stay.
+ */
+export function rewindClaimSlots(database: Database.Database): void {
+  if (!database.prepare("SELECT 1 FROM schema_migrations WHERE version=60").get()) return;
+  for (const trigger of [...claimSlotTriggers, ...claimSlotFenceTriggers]) database.exec(`DROP TRIGGER IF EXISTS ${trigger.name}`);
+  database.exec("DROP TABLE registration_claim_slots; DROP TABLE registration_claim_floor; DELETE FROM schema_migrations WHERE version=60");
+}
+
+/**
+ * Removes step 59 (and 60 above it) from a synthetic fixture; a no-op below it. Its triggers go
  * first, then its table, with any sessions in it: nothing else refers to one.
  */
 export function rewindCoordinationSessions(database: Database.Database): void {
+  rewindClaimSlots(database);
   if (!database.prepare("SELECT 1 FROM schema_migrations WHERE version=59").get()) return;
   for (const trigger of [...coordinationSessionTriggers, ...coordinationSessionFenceTriggers]) database.exec(`DROP TRIGGER IF EXISTS ${trigger.name}`);
   database.exec("DROP TABLE coordination_sessions; DELETE FROM schema_migrations WHERE version=59");
