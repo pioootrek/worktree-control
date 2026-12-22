@@ -514,7 +514,6 @@ export function dashboardFixture(): ControllerDashboardResponse {
         phase: "stopped", pid: null, worktreePath: null, startedAt: null, error: null, failure: null, logs: ["fixture ready"],
         resources: { status: "idle", currentRssBytes: null, peakRssBytes: null, cpuPercent: null, processCount: null, sampledAt: null, sampleAgeSeconds: null, warningThresholdBytes: null, history: [] },
       },
-      reservation: null,
       worktrees: [{ path: worktreePath, head: "abcdef123456", shortHead: "abcdef1", branch: "main", detached: false, locked: false, prunable: false, dirty: false }],
       storage: [],
       testPresets: [{ worktreePath, presets: [{ id: "node:test", name: "test", adapter: "node", profile: "unit", timeoutMs: 30_000 }], error: null }],

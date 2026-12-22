@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import type { Project, Reservation } from "@/shared/contracts";
-import type { ScopedProjectStatus } from "@/shared/contracts/runtime-access";
+import type { Project } from "@/shared/contracts";
+import type { ScopedTestRunStatus } from "@/shared/contracts/scoped-verification";
 import { directAdmission } from "@/server/database-admission";
 import { StatusService } from "./status-service";
 
@@ -11,10 +11,8 @@ const project = {
   environment: { SECRET: "do-not-leak" },
 } as unknown as Project;
 
-function fixture(reservation: Reservation | null = null, onResume = () => {}) {
-  let phase: "stopped" | "running" = "stopped";
-  let globalUsed = 0;
-  let globalRunning = 0;
+function fixture(onResume = () => {}) {
+  let phase: "running" | "passed" = "passed";
   const store = {
     admission: { ...directAdmission, idle: async <T>(operation: () => Promise<T>) => {
       const result = await operation();
@@ -22,13 +20,12 @@ function fixture(reservation: Reservation | null = null, onResume = () => {}) {
       return result;
     } },
     getProject: vi.fn(() => project),
-    getEffectiveReservation: vi.fn(() => reservation),
     getTestRunStatus: vi.fn(() => ({
       id: "run", projectId: project.id, presetId: "node:test", worktreePath: "/code/web",
       worktreeHead: "queued-head", worktreeBranch: "main", worktreeDirty: false,
-      phase: "passed" as const, queuePosition: null, queuedAt: "2026-09-08T00:00:00.000Z",
-      startedAt: "2026-09-08T00:00:01.000Z", finishedAt: "2026-09-08T00:00:02.000Z",
-      exitCode: 0, signal: null, error: null,
+      phase, queuePosition: null, queuedAt: "2026-09-08T00:00:00.000Z",
+      startedAt: "2026-09-08T00:00:01.000Z", finishedAt: phase === "passed" ? "2026-09-08T00:00:02.000Z" : null,
+      exitCode: phase === "passed" ? 0 : null, signal: null, error: null,
       source: {
         version: 1 as const, scope: "git-observations" as const,
         enqueue: { observedAt: "2026-09-08T00:00:00.000Z", head: "queued-head", branch: "main", dirty: false, statusDigest: "clean", statusEntries: 0, complete: true, errorCode: null },
@@ -38,37 +35,31 @@ function fixture(reservation: Reservation | null = null, onResume = () => {}) {
         attribution: "observed_match" as const, reasonCodes: [], processOutcome: "passed" as const,
       },
     })),
-    countTestRuns: vi.fn(() => 0),
-    getTestQueueSettings: vi.fn(() => ({ limit: 1 })),
   };
   const processes = {
-    statusSummary: vi.fn(() => ({ phase, worktreePath: phase === "running" ? "/code/web" : null, startedAt: null, failureCode: null, ownsProcess: phase === "running" })),
     logTail: vi.fn((_projectId: string, limit: number) => ({ lines: ["a", "b", "secret-ish detail"].slice(-limit), retainedLines: 3, truncated: limit < 3 })),
   };
-  const service = new StatusService(store, processes,
-    () => ({ enabled: true, limit: 2, used: globalUsed, available: 2 - globalUsed, holders: [] }),
-    () => ({ limit: 1, running: globalRunning, queued: 0 }));
-  return {
-    service, store, processes,
-    setPhase(value: "stopped" | "running") { phase = value; },
-    setGlobalCounts(value: number) { globalUsed = value; globalRunning = value; },
-  };
+  const service = new StatusService(store, processes);
+  return { service, store, processes, setPhase(value: "running" | "passed") { phase = value; } };
 }
 
 afterEach(() => vi.useRealTimers());
 
 describe("StatusService", () => {
-  const safeStatus: ScopedProjectStatus = { id: project.id, name: "Web", port: 3000, actions: ["projects:read"],
-    phase: "stopped", worktreePath: null, claim: "none", selectedWorktreePath: null, startedAt: null, managedServer: true, ownClaim: null };
+  const safeStatus: ScopedTestRunStatus = {
+    runId: "run", projectId: project.id, presetId: "node:test", worktreePath: "/code/web", phase: "queued",
+    queuedAt: "2026-09-08T00:00:00.000Z", startedAt: null, finishedAt: null, exitCode: null, errorCode: null,
+    source: { queuedHead: "queued-head", preflightHead: null, finishHead: null, attribution: "pending", processOutcome: null },
+  };
 
   it.each(["change", "timeout"])("refuses a scoped %s result revoked while completion waits for re-admission", async outcome => {
     vi.useFakeTimers();
     let active = true;
-    const { service } = fixture(null, () => { active = false; });
+    const { service } = fixture(() => { active = false; });
     const status = { ...safeStatus };
-    const target = { kind: "scoped-project" as const, id: project.id, read: () => {
+    const target = { kind: "scoped-run" as const, id: safeStatus.runId, read: () => {
       if (!active) throw new Error("revoked");
-      return service.scopedProject(status, "credential-session");
+      return service.scopedTest(status, "credential-session");
     } };
     const cursor = target.read().cursor;
     const waiting = service.wait(target, cursor, "session", outcome === "change" ? 10_000 : 50);
@@ -84,11 +75,11 @@ describe("StatusService", () => {
     vi.useFakeTimers();
     const { service, store, processes } = fixture();
     let active = true;
-    const one = { kind: "scoped-project" as const, id: project.id, read: () => {
+    const one = { kind: "scoped-run" as const, id: safeStatus.runId, read: () => {
       if (!active) throw new Error("revoked");
-      return service.scopedProject(safeStatus, "one");
+      return service.scopedTest(safeStatus, "one");
     } };
-    const two = { kind: "scoped-project" as const, id: project.id, read: () => service.scopedProject(safeStatus, "two") };
+    const two = { kind: "scoped-run" as const, id: safeStatus.runId, read: () => service.scopedTest(safeStatus, "two") };
     const waits = [service.wait(one, one.read().cursor, "session"),
       ...Array.from({ length: 3 }, () => service.wait(two, two.read().cursor, "session"))];
     const firstDenied = expect(waits[0]).rejects.toThrow("revoked");
@@ -97,10 +88,10 @@ describe("StatusService", () => {
     await firstDenied;
     expect(service.diagnostics().waiters).toBe(3);
     expect(store.getProject).not.toHaveBeenCalled();
-    expect(store.countTestRuns).not.toHaveBeenCalled();
-    expect(processes.statusSummary).not.toHaveBeenCalled();
-    const installation = service.project(project.id, "session");
-    const final = service.wait({ kind: "project", id: project.id }, installation.cursor, "session");
+    expect(store.getTestRunStatus).not.toHaveBeenCalled();
+    expect(processes.logTail).not.toHaveBeenCalled();
+    const installation = service.test("run");
+    const final = service.wait({ kind: "run", id: "run" }, installation.cursor, "session");
     await expect(service.wait(two, two.read().cursor, "session")).resolves.toMatchObject({ errorCode: "status_wait_busy" });
     const settled = Promise.allSettled([...waits.slice(1), final]);
     service.cancelSession("session");
@@ -109,50 +100,30 @@ describe("StatusService", () => {
     service.close();
   });
 
-  it("returns an allowlisted stable compact project projection", () => {
-    const reservation = {
-      id: "reservation", projectId: project.id, worktreePath: "/code/web", kind: "agent",
-      owner: "agent:mcp:raw-session", reason: "private reason", createdAt: "2026-09-08T00:00:00.000Z",
-      expiresAt: "2099-09-08T00:00:00.000Z", maximumExpiresAt: "2099-09-08T01:00:00.000Z",
-    } as Reservation;
-    const { service } = fixture(reservation);
-    const first = service.project(project.id, "agent:mcp:raw-session");
-    const second = service.project(project.id, "agent:mcp:raw-session");
-    expect(first.cursor).toBe(second.cursor);
-    expect(first.status.reservation).toMatchObject({ ownerRelation: "self", ownerLabel: expect.stringMatching(/^agent-/) });
-    expect(JSON.stringify(first)).not.toContain("raw-session");
-    expect(JSON.stringify(first)).not.toContain("private reason");
-    expect(JSON.stringify(first)).not.toContain("do-not-leak");
+  it("leaves project status to the operations registry", () => {
+    const { service } = fixture();
+    expect("project" in service).toBe(false);
+    expect("scopedProject" in service).toBe(false);
     service.close();
   });
 
-  it("waits for meaningful state and tears down on change", async () => {
+  it("waits for the run to finish and tears down on change", async () => {
     vi.useFakeTimers();
     const { service, setPhase } = fixture();
-    const current = service.project(project.id, "session");
-    const waiting = service.wait({ kind: "project", id: project.id }, current.cursor, "session", 10_000);
     setPhase("running");
+    const current = service.test("run");
+    const waiting = service.wait({ kind: "run", id: "run" }, current.cursor, "session", 10_000);
+    setPhase("passed");
     await vi.advanceTimersByTimeAsync(1_000);
-    await expect(waiting).resolves.toMatchObject({ changed: true, result: { status: { runtimePhase: "running" } } });
-    service.close();
-  });
-
-  it("does not change a project cursor for unrelated global usage", () => {
-    const { service, setGlobalCounts } = fixture();
-    const first = service.project(project.id, "session");
-    setGlobalCounts(1);
-    const second = service.project(project.id, "session");
-    expect(second.status.serverCapacity.used).toBe(1);
-    expect(second.status.testQueue.running).toBe(1);
-    expect(second.cursor).toBe(first.cursor);
+    await expect(waiting).resolves.toMatchObject({ changed: true, result: { status: { phase: "passed" } } });
     service.close();
   });
 
   it("times out quietly and releases its timer", async () => {
     vi.useFakeTimers();
     const { service } = fixture();
-    const current = service.project(project.id, "session");
-    const waiting = service.wait({ kind: "project", id: project.id }, current.cursor, "session", 50);
+    const current = service.test("run");
+    const waiting = service.wait({ kind: "run", id: "run" }, current.cursor, "session", 50);
     await vi.advanceTimersByTimeAsync(50);
     await expect(waiting).resolves.toMatchObject({ changed: false, cursor: current.cursor });
     expect(vi.getTimerCount()).toBe(0);
@@ -162,15 +133,15 @@ describe("StatusService", () => {
   it("cleans up already-aborted and subsequently cancelled waits", async () => {
     vi.useFakeTimers();
     const { service } = fixture();
-    const current = service.project(project.id, "session");
+    const current = service.test("run");
     const alreadyAborted = new AbortController();
     alreadyAborted.abort();
-    await expect(service.wait({ kind: "project", id: project.id }, current.cursor, "session", 10_000, alreadyAborted.signal))
+    await expect(service.wait({ kind: "run", id: "run" }, current.cursor, "session", 10_000, alreadyAborted.signal))
       .rejects.toThrow("STATUS_WAIT_CANCELLED");
     expect(vi.getTimerCount()).toBe(0);
 
     const controller = new AbortController();
-    const waiting = service.wait({ kind: "project", id: project.id }, current.cursor, "session", 10_000, controller.signal);
+    const waiting = service.wait({ kind: "run", id: "run" }, current.cursor, "session", 10_000, controller.signal);
     controller.abort();
     await expect(waiting).rejects.toThrow("STATUS_WAIT_CANCELLED");
     expect(vi.getTimerCount()).toBe(0);
@@ -180,8 +151,8 @@ describe("StatusService", () => {
   it("rejects outstanding waits on close and releases limits", async () => {
     vi.useFakeTimers();
     const { service } = fixture();
-    const current = service.project(project.id, "session");
-    const waiting = service.wait({ kind: "project", id: project.id }, current.cursor, "session", 10_000);
+    const current = service.test("run");
+    const waiting = service.wait({ kind: "run", id: "run" }, current.cursor, "session", 10_000);
     service.close();
     await expect(waiting).rejects.toThrow("STATUS_CLOSED");
     expect(vi.getTimerCount()).toBe(0);
@@ -190,11 +161,12 @@ describe("StatusService", () => {
   it("cleans up when the post-registration recheck fails", async () => {
     vi.useFakeTimers();
     const { service, store } = fixture();
-    const current = service.project(project.id, "session");
-    store.getProject
-      .mockImplementationOnce(() => project)
+    const current = service.test("run");
+    const run = store.getTestRunStatus();
+    store.getTestRunStatus
+      .mockReturnValueOnce(run)
       .mockImplementationOnce(() => { throw new Error("query failed"); });
-    await expect(service.wait({ kind: "project", id: project.id }, current.cursor, "session", 10_000))
+    await expect(service.wait({ kind: "run", id: "run" }, current.cursor, "session", 10_000))
       .rejects.toThrow("query failed");
     expect(vi.getTimerCount()).toBe(0);
     service.close();
@@ -203,12 +175,12 @@ describe("StatusService", () => {
   it("bounds waits per session without retaining the rejected waiter", async () => {
     vi.useFakeTimers();
     const { service } = fixture();
-    const current = service.project(project.id, "session");
+    const current = service.test("run");
     const controllers = Array.from({ length: 4 }, () => new AbortController());
     const waits = controllers.map((controller) => service.wait(
-      { kind: "project", id: project.id }, current.cursor, "session", 10_000, controller.signal,
+      { kind: "run", id: "run" }, current.cursor, "session", 10_000, controller.signal,
     ));
-    await expect(service.wait({ kind: "project", id: project.id }, current.cursor, "session", 10_000))
+    await expect(service.wait({ kind: "run", id: "run" }, current.cursor, "session", 10_000))
       .resolves.toMatchObject({ changed: false, errorCode: "status_wait_busy", retryAfterMs: 2_000 });
     controllers.forEach((controller) => controller.abort());
     await Promise.allSettled(waits);
@@ -219,15 +191,14 @@ describe("StatusService", () => {
   it("shares one target projection per sampling tick", async () => {
     vi.useFakeTimers();
     const { service, store, processes } = fixture();
-    const first = service.project(project.id, "session-a");
+    const first = service.test("run");
     const waits = ["session-a", "session-b"].map((session) => service.wait(
-      { kind: "project", id: project.id }, first.cursor, session, 10_000,
+      { kind: "run", id: "run" }, first.cursor, session, 10_000,
     ));
-    store.getProject.mockClear();
-    processes.statusSummary.mockClear();
+    store.getTestRunStatus.mockClear();
     await vi.advanceTimersByTimeAsync(1_000);
-    expect(store.getProject).toHaveBeenCalledOnce();
-    expect(processes.statusSummary).toHaveBeenCalledOnce();
+    expect(store.getTestRunStatus).toHaveBeenCalledOnce();
+    expect(processes.logTail).not.toHaveBeenCalled();
     service.close();
     await Promise.allSettled(waits);
   });
@@ -263,9 +234,9 @@ describe("StatusService", () => {
 
 it("reports owned waiter timers and the shared sampler until settlement", async () => {
   const { service } = fixture();
-  const current = service.project(project.id, "session");
+  const current = service.test("run");
   const abort = new AbortController();
-  const waiting = service.wait({ kind: "project", id: project.id }, current.cursor, "session", 20000, abort.signal);
+  const waiting = service.wait({ kind: "run", id: "run" }, current.cursor, "session", 20000, abort.signal);
   expect(service.diagnostics()).toEqual({ waiters: 1, targets: 1, samplerTimers: 1, waiterTimers: 1 });
   expect(service.diagnostics("session")).toEqual({ waiters: 1, waiterTimers: 1 });
   expect(service.diagnostics("another-session")).toEqual({ waiters: 0, waiterTimers: 0 });

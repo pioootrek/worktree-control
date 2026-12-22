@@ -54,6 +54,33 @@ function fixture(options: DashboardQueryOptions = {}) {
 }
 
 describe("DashboardQueryService", () => {
+  it("keeps claims and the legacy occupancy placeholder out of all aggregate reads", async () => {
+    const { project, service, store } = fixture();
+    try {
+      const claimId = "d0000000-0000-4000-8000-000000000001";
+      const result = store.claimSlots().acquire({
+        registrationId: project.id, claimId, worktreePath: "/code/claimed-elsewhere", reason: "private reason",
+        holder: { id: "d0000000-0000-4000-8000-000000000002", generation: 1,
+          binding: { kind: "credential", path: "provider_session", credentialId: "private-session", generation: 1 } },
+        ttlMs: 60_000, now: Date.now(),
+      });
+      expect(result.outcome).toBe("acquired");
+      const active = vi.spyOn(store, "getActiveReservation");
+      const effective = vi.spyOn(store, "getEffectiveReservation");
+      const snapshots = [
+        (await service.dashboard()).projects[0], (await service.projectSnapshot(project)), await service.refresh(project),
+        service.projectSummaries()[0], service.live([project.id], ["runtime", "tests", "storage", "controller"]).projects[0],
+      ];
+      for (const snapshot of snapshots) {
+        expect(snapshot).not.toHaveProperty("reservation");
+        expect(snapshot.runtime).toHaveProperty("resources");
+        expect(JSON.stringify(snapshot)).not.toMatch(/claimed-elsewhere|private-session|private reason|d0000000/);
+      }
+      expect(active).not.toHaveBeenCalled();
+      expect(effective).not.toHaveBeenCalled();
+    } finally { store.close(); }
+  });
+
   it("includes the full retained history and quiet presets beyond twenty runs in both projections", async () => {
     const { project, service, store } = fixture();
     for (let index = 0; index < 50; index++) {

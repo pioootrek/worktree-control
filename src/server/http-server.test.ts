@@ -30,7 +30,7 @@ async function fixture(options: {
   const dashboard = vi.fn(async () => ({ projects: [], capacity, testQueue }));
   const dashboardLive = vi.fn(() => ({ projects: [], capacity, testQueue }));
   const refreshProjectMetadata = vi.fn(async () => ({
-    project: { id: "project-1" }, runtime: { error: null }, reservation: null,
+    project: { id: "project-1" }, runtime: { error: null },
     worktrees: [], storage: [], testPresets: [], testRuns: [],
   }));
   const addProject = vi.fn(async () => ({ id: "project-1" }));
@@ -432,10 +432,13 @@ describe("controller access boundary", () => {
     expect(dashboard).not.toHaveBeenCalled();
     expect((await response.json()).version).toMatchObject({ revision: 0 });
 
-    const invalid = await fetch(`${base}/api/dashboard/live?section=metadata`, {
-      headers: { "X-Worktree-Control-Token": "test-access-token" },
-    });
-    expect(invalid.status).toBe(400);
+    for (const sections of ["section=metadata", "section=reservation", "section=runtime&section=reservation"]) {
+      const invalid = await fetch(`${base}/api/dashboard/live?${sections}`, {
+        headers: { "X-Worktree-Control-Token": "test-access-token" },
+      });
+      expect(invalid.status).toBe(400);
+    }
+    expect(dashboardLive).toHaveBeenCalledOnce();
   });
 
   it("validates and authorizes explicit metadata refresh", async () => {

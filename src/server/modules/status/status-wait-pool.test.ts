@@ -14,19 +14,15 @@ type StatusProcesses = ConstructorParameters<typeof StatusService>[1];
 function legacy(pool?: StatusWaitPool) {
   const store = {
     getProject: vi.fn(() => undefined),
-    getEffectiveReservation: vi.fn(() => null),
     getTestRunStatus: vi.fn((id: string) => ({
       id, projectId: "project", presetId: "node:test", worktreePath: "/code/web", worktreeHead: null,
       phase: "running", queuePosition: null, queuedAt: "2026-12-01T00:00:00.000Z",
       startedAt: null, finishedAt: null, exitCode: null, signal: null, error: null,
       source: { attribution: "unknown", queueComparison: "unknown", executionComparison: "unknown", processOutcome: null, reasonCodes: [] },
     })),
-    countTestRuns: vi.fn(() => 0),
-    getTestQueueSettings: vi.fn(() => ({ limit: 1 })),
   };
-  const processes = { statusSummary: vi.fn(), logTail: vi.fn() };
-  const service = new StatusService(store as unknown as StatusStore, processes as unknown as StatusProcesses,
-    () => ({ enabled: true, limit: 2, used: 0, available: 2, holders: [] }), () => ({ limit: 1, running: 0, queued: 0 }), pool);
+  const processes = { logTail: vi.fn() };
+  const service = new StatusService(store as unknown as StatusStore, processes as unknown as StatusProcesses, pool);
   const wait = (runId: string, session: string, signal?: AbortSignal) =>
     service.wait({ kind: "run", id: runId }, service.test(runId).cursor, session, 20_000, signal);
   return { service, store, wait };

@@ -237,7 +237,7 @@ function localizedDashboard(dashboard: DashboardResponse, locale: "pl" | "en"): 
 function parseLiveQuery(url: URL): { projectIds: string[]; sections: DashboardSection[] } {
   const projectIds = [...new Set(url.searchParams.getAll("project"))];
   const sections = [...new Set(url.searchParams.getAll("section"))] as DashboardSection[];
-  const allowed: DashboardSection[] = ["runtime", "reservation", "tests", "storage", "controller"];
+  const allowed: DashboardSection[] = ["runtime", "tests", "storage", "controller"];
   if (projectIds.length > 128 || projectIds.some((id) => !id || id.length > 160)) throw new Error("Nieprawidłowa lista projektów.");
   if (sections.length === 0 || sections.some((section) => !allowed.includes(section))) throw new Error("Nieprawidłowy zakres odświeżenia.");
   return { projectIds, sections };
