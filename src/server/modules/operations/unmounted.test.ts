@@ -96,19 +96,39 @@ const OPERATIONS_INDEX = "src/server/modules/operations/index.ts";
 /**
  * The module's factory of the four claim operations (D3-4a). Unmounted: the
  * only production files that may name it are its one exported declaration in
- * {@link CLAIM_DEFINITIONS} and the public index's one plain re-export. No
- * composition imports or calls it yet.
+ * {@link CLAIM_DEFINITIONS}, the public index's one plain re-export and, in
+ * the bootstrap adapter {@link CLAIM_PORTS_ADAPTER}, one plain import from
+ * `../modules/operations` and one call inside its exported
+ * {@link CLAIM_ADAPTER_FUNCTION}. No composition imports or calls it.
  */
 const CLAIM_OPERATIONS_FACTORY = "createClaimOperations";
 const CLAIM_DEFINITIONS = "src/server/modules/operations/claims.ts";
 /**
  * The claim operations' ports (D3-4a), an interface of
- * {@link CLAIM_DEFINITIONS}. Until a later step adds their bootstrap adapter,
- * no production file but the definitions and the public index's type
- * re-export names them, so nothing outside the module can implement, build
- * or pass them.
+ * {@link CLAIM_DEFINITIONS}. No production file but the definitions, the
+ * public index's type re-export and the bootstrap adapter
+ * {@link CLAIM_PORTS_ADAPTER} names them, so nothing else can implement,
+ * build or pass them.
  */
 const CLAIM_PORTS = "ClaimPorts";
+/**
+ * The D3-4a bootstrap adapter of the claim operations: their ports over the
+ * store's claim slot port, the registration row, Git and the project
+ * directory, and the resolver's claim reader. Unmounted: no production file
+ * imports it ({@link CLAIM_PORTS_ADAPTER_IMPORTERS} is empty), so no
+ * composition, transport, CLI command or descriptor reaches the operations.
+ * It reaches the module through its public index only.
+ */
+const CLAIM_PORTS_ADAPTER = "src/server/bootstrap/claims.ts";
+/** The production importers of {@link CLAIM_PORTS_ADAPTER}: none while the claim operations stay unmounted. */
+const CLAIM_PORTS_ADAPTER_IMPORTERS: Readonly<Record<string, string>> = Object.freeze({});
+/** The adapter's function, the one place the claim factory may be called. */
+const CLAIM_ADAPTER_FUNCTION = "claimOperations";
+/** The production composition files that must not name the claim adapter or its exports while it is unmounted. */
+const CLAIM_UNMOUNTED_COMPOSITIONS = Object.freeze([
+  "src/server/bootstrap/operations-runtime.ts", "src/server/bootstrap/offline-operations-runtime.ts", "src/server/transports/operations-mcp.ts",
+  "src/server/transports/operations-http.ts", "src/cli/index.ts",
+]);
 /** The composition's function, the one place the factory may be called. */
 const COMPOSITION_FUNCTION = "buildOperationsRuntime";
 /**
@@ -188,6 +208,8 @@ const APPROVED_IMPORTERS: Readonly<Record<string, string>> = Object.freeze({
   "src/server/transports/operations-mcp-knowledge-limits.test.ts": "D3-2b MCP request allowance test builds its runtime's refusals with the module's public OperationError and publicError; not a production importer",
   "tests/ui/account-fixture.ts": "D3-2b account UI fixture derives each fixture role's project permissions from the shared contract's roleDefinitions and projectPermissions; test support, not a production importer",
   [PROJECT_MUTATION_PORTS]: "D3-3a ports of the six project and registration mutations over the store, imported by the composition alone since D3-3b and never constructing the operations: the module's public index only",
+  [CLAIM_PORTS_ADAPTER]: "D3-4a unmounted bootstrap ports of the four claim operations over the store and Git, and the resolver's claim reader; imported by no production file: the module's public index only",
+  "src/server/bootstrap/claims.composition.test.ts": "D3-4a drives the unmounted claim adapter and the claim operations through the real runner over a real store with the module's public index and its fixtures; not a production importer",
   "src/shared/contracts/project-mutations.test.ts": "D3-3a checks the shared project mutation inputs against the shared contract's projectId and registrationId brands; not a production importer",
   "src/shared/contracts/project-mutation-results.ts": "D3-3b browser-safe decoder of the six project mutation results, shared by the browser client and the CLI, checks IDs with the shared contract's projectId and registrationId only; never the module or a server path",
   "src/server/transports/operations-mcp-projects.test.ts": "D3-3b MCP project mutation tool test builds its runtime's refusals with the module's public OperationError and publicError; not a production importer",
@@ -271,6 +293,7 @@ const NARROW_IMPORTERS: Readonly<Record<string, readonly string[]>> = Object.fre
   "src/server/transports/operations-mcp-knowledge-limits.test.ts": ["src/server/modules/operations/index.ts"],
   "tests/ui/account-fixture.ts": ["src/shared/contracts/operations.ts"],
   [PROJECT_MUTATION_PORTS]: ["src/server/modules/operations/index.ts"],
+  [CLAIM_PORTS_ADAPTER]: ["src/server/modules/operations/index.ts"],
   "src/shared/contracts/project-mutations.test.ts": ["src/shared/contracts/operations.ts"],
   "src/shared/contracts/project-mutation-results.ts": ["src/shared/contracts/operations.ts"],
   "src/server/transports/operations-mcp-projects.test.ts": ["src/server/modules/operations/index.ts"],
@@ -539,21 +562,26 @@ interface FactorySpec {
   readonly from: string;
   /** Whether the composition imports and calls the factory (mounted). */
   readonly composed: boolean;
+  /** An unmounted bootstrap adapter that may import the factory once and call it once inside its exported function. */
+  readonly adapter?: { readonly file: string; readonly function: string };
 }
 const PROJECT_MUTATIONS_FACTORY_SPEC: FactorySpec = Object.freeze({
   factory: PROJECT_MUTATIONS_FACTORY, definition: PROJECT_MUTATIONS_DEFINITION, from: "./project-mutations", composed: true,
 });
-/** D3-4a: the claim factory is declared and re-exported, never imported or called by a composition. */
+/** D3-4a: the claim factory is declared, re-exported and built by its unmounted adapter, never imported or called by a composition. */
 const CLAIM_OPERATIONS_FACTORY_SPEC: FactorySpec = Object.freeze({
   factory: CLAIM_OPERATIONS_FACTORY, definition: CLAIM_DEFINITIONS, from: "./claims", composed: false,
+  adapter: Object.freeze({ file: CLAIM_PORTS_ADAPTER, function: CLAIM_ADAPTER_FUNCTION }),
 });
 
 function factoryMentions(root: string, spec: FactorySpec = PROJECT_MUTATIONS_FACTORY_SPEC): string[] {
   const found: string[] = [];
   const composition = COMPOSITION;
-  const { factory, definition } = spec;
-  const slots: ReadonlyArray<readonly [string, string]> = spec.composed
-    ? [[definition, "declaration"], [OPERATIONS_INDEX, "re-export"], [composition, "import"], [composition, "call"]]
+  const { factory, definition, adapter } = spec;
+  /** The file that may import and call the factory, and the exported function the call must sit in. */
+  const builder = spec.composed ? { file: composition, function: COMPOSITION_FUNCTION } : adapter;
+  const slots: ReadonlyArray<readonly [string, string]> = builder
+    ? [[definition, "declaration"], [OPERATIONS_INDEX, "re-export"], [builder.file, "import"], [builder.file, "call"]]
     : [[definition, "declaration"], [OPERATIONS_INDEX, "re-export"]];
   const allowed = new Map<string, number>(slots.map(([name, kind]): [string, number] => [`${name} ${kind}`, 0]));
   /** The innermost function-like node around `node`, if any. */
@@ -574,14 +602,14 @@ function factoryMentions(root: string, spec: FactorySpec = PROJECT_MUTATIONS_FAC
       return !statement.isTypeOnly && !!statement.moduleSpecifier && ts.isStringLiteral(statement.moduleSpecifier) && statement.moduleSpecifier.text === spec.from;
     };
     const imported = (node: ts.Identifier) => {
-      if (!spec.composed || name !== composition || !ts.isImportSpecifier(node.parent) || node.parent.propertyName || node.parent.name !== node || node.parent.isTypeOnly) return false;
+      if (!builder || name !== builder.file || !ts.isImportSpecifier(node.parent) || node.parent.propertyName || node.parent.name !== node || node.parent.isTypeOnly) return false;
       const clause = node.parent.parent.parent, statement = clause.parent;
       return clause.phaseModifier === undefined && ts.isStringLiteral(statement.moduleSpecifier) && statement.moduleSpecifier.text === "../modules/operations";
     };
     const called = (node: ts.Identifier) => {
-      if (!spec.composed || name !== composition || !ts.isCallExpression(node.parent) || node.parent.expression !== node) return false;
+      if (!builder || name !== builder.file || !ts.isCallExpression(node.parent) || node.parent.expression !== node) return false;
       const around = enclosingFunction(node);
-      return !!around && ts.isFunctionDeclaration(around) && around.name?.text === COMPOSITION_FUNCTION && ts.isSourceFile(around.parent)
+      return !!around && ts.isFunctionDeclaration(around) && around.name?.text === builder.function && ts.isSourceFile(around.parent)
         && (around.modifiers ?? []).some(modifier => modifier.kind === ts.SyntaxKind.ExportKeyword);
     };
     const count = (kind: string) => allowed.set(`${name} ${kind}`, (allowed.get(`${name} ${kind}`) ?? 0) + 1);
@@ -609,16 +637,18 @@ function factoryMentions(root: string, spec: FactorySpec = PROJECT_MUTATIONS_FAC
 
 /**
  * Every production mention of {@link CLAIM_PORTS} outside
- * {@link CLAIM_DEFINITIONS}, which declares and uses them, and the public
+ * {@link CLAIM_DEFINITIONS}, which declares and uses them, the bootstrap
+ * adapter {@link CLAIM_PORTS_ADAPTER}, which implements them, and the public
  * index, which may name them only in a type re-export from `./claims`: an
  * identifier or a string or template part containing the name. Comments are
  * not mentions. Production is the inventory of {@link factoryMentions}. A
- * definitions module that no longer declares the interface is an error line,
- * so a rename cannot leave the check empty.
+ * definitions module that no longer declares the interface, and an adapter
+ * that no longer names it, are error lines, so a rename cannot leave the
+ * check empty.
  */
 function claimPortsMentions(root: string): string[] {
   const found: string[] = [];
-  let declared = 0;
+  let declared = 0, adapted = 0;
   for (const file of createGuard(root, false, PROJECT_MUTATION_PORTS).inventory().files) {
     const name = relative(root, file).split(sep).join("/");
     const text = readFileSync(file, "utf8");
@@ -637,6 +667,8 @@ function claimPortsMentions(root: string): string[] {
         if (name === CLAIM_DEFINITIONS) {
           if (ts.isIdentifier(node) && ts.isInterfaceDeclaration(node.parent) && node.parent.name === node
             && (node.parent.modifiers ?? []).some(modifier => modifier.kind === ts.SyntaxKind.ExportKeyword)) declared += 1;
+        } else if (name === CLAIM_PORTS_ADAPTER) {
+          if (ts.isIdentifier(node)) adapted += 1;
         } else if (!(ts.isIdentifier(node) && reexport(node))) {
           found.push(`${name}: names ${CLAIM_PORTS} at line ${source.getLineAndCharacterOfPosition(node.getStart(source)).line + 1}`);
         }
@@ -646,6 +678,7 @@ function claimPortsMentions(root: string): string[] {
     visit(source);
   }
   if (declared !== 1) found.push(`${CLAIM_DEFINITIONS}: ${declared} exported declarations of ${CLAIM_PORTS} instead of exactly one`);
+  if (adapted === 0) found.push(`${CLAIM_PORTS_ADAPTER}: names ${CLAIM_PORTS} nowhere`);
   return found;
 }
 
@@ -1166,8 +1199,8 @@ describe("authorization contract stays unmounted", () => {
     expect(factoryMentions(isolated)).toEqual(names(definitionsTest, 1, 2));
   }, 30_000);
 
-  it("keeps the claim operations unmounted: only the definition and the public index name the factory or the ports", () => {
-    // Positive: in production the factory is declared and re-exported once, and nothing composes it.
+  it("keeps the claim operations unmounted: only the definition, the public index and the bootstrap adapter name the factory or the ports", () => {
+    // Positive: in production the factory is declared and re-exported once, built only by its adapter, and nothing composes it.
     expect(factoryMentions(repository, CLAIM_OPERATIONS_FACTORY_SPEC)).toEqual([]);
     expect(claimPortsMentions(repository)).toEqual([]);
     // Negative controls on temporary trees.
@@ -1179,6 +1212,7 @@ describe("authorization contract stays unmounted", () => {
     const base = {
       [CLAIM_DEFINITIONS]: "export interface ClaimPorts { prepare(): void }\nexport function createClaimOperations(ports: ClaimPorts) { return ports; }\n",
       [OPERATIONS_INDEX]: 'export {\n  createClaimOperations,\n  type ClaimPorts,\n} from "./claims";\n',
+      [CLAIM_PORTS_ADAPTER]: `import { createClaimOperations, type ClaimPorts } from "../modules/operations";\nexport function ${CLAIM_ADAPTER_FUNCTION}(ports: ClaimPorts) {\n  return createClaimOperations(ports);\n}\n`,
       // A comment is not a mention.
       [COMPOSITION]: '// Later: createClaimOperations over ClaimPorts.\nexport function buildOperationsRuntime() {}\n',
     };
@@ -1189,7 +1223,7 @@ describe("authorization contract stays unmounted", () => {
     const composed = `import { createClaimOperations } from "../modules/operations";\nexport function ${COMPOSITION_FUNCTION}(ports: unknown) {\n  return createClaimOperations(ports as never);\n}\n`;
     // Even the composition's plain import and call, which mounting the project mutations allows, mount nothing here yet.
     expect(factoryMentions(tree({ ...base, [COMPOSITION]: composed }), CLAIM_OPERATIONS_FACTORY_SPEC)).toEqual(names(COMPOSITION, 1, 3));
-    for (const name of ["src/server/bootstrap/offline-operations-runtime.ts", "src/server/bootstrap/claims.ts", "src/server/transports/operations-mcp.ts",
+    for (const name of ["src/server/bootstrap/offline-operations-runtime.ts", "src/server/bootstrap/claims-helper.ts", "src/server/transports/operations-mcp.ts",
       "src/server/transports/operations-http.ts", "src/cli/index.ts", "src/server/modules/operations/runner.ts"]) {
       expect(factoryMentions(tree({ ...base, [name]: 'import { createClaimOperations } from "@/server/modules/operations";\n' }), CLAIM_OPERATIONS_FACTORY_SPEC), name)
         .toEqual(names(name, 1));
@@ -1197,6 +1231,18 @@ describe("authorization contract stays unmounted", () => {
     }
     expect(factoryMentions(tree({ ...base, "src/server/bootstrap/helper.ts": 'const key = "createClaimOperations";\n' }), CLAIM_OPERATIONS_FACTORY_SPEC))
       .toEqual(names("src/server/bootstrap/helper.ts", 1));
+    // The adapter builds the operations once, inside its exported function only; an alias, a second call or a call elsewhere is a mention.
+    const adapter = (text: string) => tree({ ...base, [CLAIM_PORTS_ADAPTER]: text });
+    const header = 'import { createClaimOperations, type ClaimPorts } from "../modules/operations";\n';
+    expect(factoryMentions(adapter(`${header}export function ${CLAIM_ADAPTER_FUNCTION}(ports: ClaimPorts) {\n  return createClaimOperations(ports);\n}\nconst again = createClaimOperations;\n`),
+      CLAIM_OPERATIONS_FACTORY_SPEC)).toEqual(names(CLAIM_PORTS_ADAPTER, 5));
+    expect(factoryMentions(adapter(`${header}export function other(ports: ClaimPorts) {\n  return createClaimOperations(ports);\n}\n`), CLAIM_OPERATIONS_FACTORY_SPEC))
+      .toEqual([...names(CLAIM_PORTS_ADAPTER, 3), `${CLAIM_PORTS_ADAPTER}: 0 allowed calls of ${CLAIM_OPERATIONS_FACTORY} instead of exactly one`]);
+    expect(factoryMentions(adapter('import type { ClaimPorts } from "../modules/operations";\nexport function claimOperations(ports: ClaimPorts) { return ports; }\n'), CLAIM_OPERATIONS_FACTORY_SPEC))
+      .toEqual([`${CLAIM_PORTS_ADAPTER}: 0 allowed imports of ${CLAIM_OPERATIONS_FACTORY} instead of exactly one`,
+        `${CLAIM_PORTS_ADAPTER}: 0 allowed calls of ${CLAIM_OPERATIONS_FACTORY} instead of exactly one`]);
+    expect(claimPortsMentions(adapter(`import { createClaimOperations } from "../modules/operations";\nexport function ${CLAIM_ADAPTER_FUNCTION}(ports: never) {\n  return createClaimOperations(ports);\n}\n`)))
+      .toEqual([`${CLAIM_PORTS_ADAPTER}: names ${CLAIM_PORTS} nowhere`]);
     // The index names the ports in a type re-export from the definitions only; a value re-export or another source is a mention.
     expect(claimPortsMentions(tree({ ...base, [OPERATIONS_INDEX]: 'export { createClaimOperations, ClaimPorts } from "./claims";\n' }))).toEqual(ports(OPERATIONS_INDEX, 1));
     expect(claimPortsMentions(tree({ ...base, [OPERATIONS_INDEX]: 'export { createClaimOperations } from "./claims";\nexport type { ClaimPorts } from "./other";\n' })))
@@ -1216,6 +1262,46 @@ describe("authorization contract stays unmounted", () => {
     writeFileSync(join(isolated, "src/server/http-server.ts"), 'import "./modules/operations/claims.test";\n');
     expect(factoryMentions(isolated, CLAIM_OPERATIONS_FACTORY_SPEC)).toEqual(names(definitionsTest, 1, 2));
     expect(claimPortsMentions(isolated)).toEqual(ports(definitionsTest, 1, 2));
+  }, 30_000);
+
+  it("keeps the claim adapter unmounted: no production file imports it and no composition names it", () => {
+    // Positive: the adapter exists, imports the module's public index only, and nothing in production reaches it.
+    expect(existsSync(join(repository, CLAIM_PORTS_ADAPTER))).toBe(true);
+    const guard = createGuard(repository, false, CLAIM_PORTS_ADAPTER);
+    // The text scan of the allowlisted non-literal importers matches the word "claims" in files that never name the adapter's path
+    // (their computed imports load other modules); every other finding is an import of the adapter.
+    const found = guard.violations(ALLOWLIST, CLAIM_PORTS_ADAPTER_IMPORTERS);
+    const textScan = found.filter(line => line.endsWith(": target name in allowlisted text scan"));
+    expect(found.filter(line => !textScan.includes(line))).toEqual([]);
+    for (const line of textScan) {
+      const name = line.slice(0, line.indexOf(":"));
+      expect(Object.prototype.hasOwnProperty.call(ALLOWLIST, name), name).toBe(true);
+      expect(readFileSync(join(repository, name), "utf8").includes("bootstrap/claims"), name).toBe(false);
+    }
+    for (const name of CLAIM_UNMOUNTED_COMPOSITIONS) {
+      const text = readFileSync(join(repository, name), "utf8");
+      for (const needle of ["bootstrap/claims", "./claims", "claimPorts", "claimOperations", "claimSlotResolution", "createClaimOperations", "ClaimPorts"]) {
+        expect(text.includes(needle), `${name} names ${needle}`).toBe(false);
+      }
+    }
+    // Negative controls on temporary trees: a composition, a transport or a helper importing the adapter is caught.
+    const tree = (files: Readonly<Record<string, string>>) => {
+      const root = mkdtempSync(join(tmpdir(), "claim-ports-adapter-")); temporary.push(root);
+      for (const [path, text] of Object.entries(files)) { mkdirSync(dirname(join(root, path)), { recursive: true }); writeFileSync(join(root, path), text); }
+      return root;
+    };
+    const adapter = { [CLAIM_PORTS_ADAPTER]: 'import type { ClaimPorts } from "../modules/operations";\nexport const claimPorts = (): ClaimPorts => null as never;\n' };
+    expect(createGuard(tree(adapter), false, CLAIM_PORTS_ADAPTER).violations(ALLOWLIST, CLAIM_PORTS_ADAPTER_IMPORTERS)).toEqual([]);
+    expect(createGuard(tree({ ...adapter, [COMPOSITION]: 'import { claimPorts } from "./claims";\n' }), false, CLAIM_PORTS_ADAPTER)
+      .violations(ALLOWLIST, CLAIM_PORTS_ADAPTER_IMPORTERS)).toEqual([`${COMPOSITION}: imports ./claims`]);
+    expect(createGuard(tree({ ...adapter, "src/server/transports/operations-mcp.ts": 'import "@/server/bootstrap/claims";\n' }), false, CLAIM_PORTS_ADAPTER)
+      .violations(ALLOWLIST, CLAIM_PORTS_ADAPTER_IMPORTERS)).toEqual(["src/server/transports/operations-mcp.ts: imports @/server/bootstrap/claims"]);
+    // Its tests may import it while no production file reaches them.
+    const test = "src/server/bootstrap/claims.composition.test.ts";
+    const isolated = tree({ ...adapter, [test]: 'import { claimPorts } from "./claims";\n' });
+    expect(createGuard(isolated, false, CLAIM_PORTS_ADAPTER).violations(ALLOWLIST, CLAIM_PORTS_ADAPTER_IMPORTERS)).toEqual([]);
+    writeFileSync(join(isolated, "src/server/http-server.ts"), 'import "./bootstrap/claims.composition.test";\n');
+    expect(createGuard(isolated, false, CLAIM_PORTS_ADAPTER).violations(ALLOWLIST, CLAIM_PORTS_ADAPTER_IMPORTERS)).toEqual([`${test}: imports ./claims`]);
   }, 30_000);
 
   it("text-scans allowlisted production files for computed composition imports", () => {
