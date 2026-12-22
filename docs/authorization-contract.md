@@ -426,7 +426,11 @@ under its own deadlines and keeps any ownership it already acquired.
 
 `coordination.renew` requires a live session and returns
 `{sessionId, expiresAt}`. Retrying later can extend the deadline again.
-Neither renewal nor discovery counts as qualifying activity.
+Neither `coordination.renew` nor discovery counts as qualifying activity.
+An explicit `claim.renew` request is application use of the bound session
+on API, unix and MCP. It extends only the named claim. It does not keep
+the automatic renewal window open for the session's claims. The MCP
+scheduler calls the runner directly and records no session activity.
 `coordination.close` returns `{sessionId, closedAt}` and can authenticate the
 original presentation during the bounded retention of its close receipt.
 Only that operation can use the receipt, and it can only return the original
