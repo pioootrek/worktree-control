@@ -503,6 +503,14 @@ function cancelled(): OperationError { return new OperationError("unavailable", 
 const notRegistered = () => new OperationError("not_found", "operation_not_registered");
 /** The context's coordination presentation does not fit the operation (the same reason a revalidation gives). */
 const purposeMismatch = () => new OperationError("unauthenticated", "coordination_purpose_mismatch");
+/** D3-4 decision L5: an operation that needs a live coordination session, called without one. */
+const sessionRequired = () => new OperationError("unauthenticated", "coordination_session_required");
+/**
+ * Whether an operation's requirement needs a live coordination session
+ * (`OperationRequirement.liveSession`). Fails closed: anything but an absent
+ * flag (only `true` registers) needs one.
+ */
+const needsSession = (requirement: OperationRequirement): boolean => requirement.liveSession !== undefined;
 const phaseClosed = () => new OperationError("internal", "phase_closed");
 const RECEIPT_TEXT = /^[A-Za-z0-9][A-Za-z0-9._:+-]{0,199}$/;
 const RECEIPT_KEY = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
@@ -869,6 +877,10 @@ export class OperationRunner {
     // the grants, any resolution, decision, record lookup, reservation or replay. Every actor, the
     // operator and the installation included, gets the same answer outside better-auth mode.
     if (gate.accounts && authority.mode !== "better-auth") throw accountsNotEnabled();
+    // D3-4 decision L5, at every decision point that prepares (admission, recheck, release, replay): an operation that
+    // needs a live coordination session refuses a request without one before the grants, any resolution or record lookup.
+    // A presented session that is no longer valid was already refused by the revalidation above, with its own reason.
+    if (needsSession(gate.requirement) && !authority.coordinationSession) throw sessionRequired();
     const grants: GrantsSnapshot = synchronous(this.runtime.grants(), "runtime_not_synchronous");
     const permissions = effectivePermissions(authority.actor, grants);
     const projects = usesAnyProject(gate.requirement.require) ? this.projects() : undefined;

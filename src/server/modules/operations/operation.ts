@@ -369,6 +369,12 @@ export interface StreamOperation<Input, InternalEvent, PublicEvent extends objec
 export type AnyOperation = Operation<any, any, any> | QueryOperation<any, any, any, any> | StreamOperation<any, any, any>;
 
 const OPERATION_ID = /^[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)+$/;
+/**
+ * Listeners on which no coordination session exists: the worker listener
+ * refuses every presentation and an offline context never holds one. An
+ * operation whose requirement carries `liveSession` must exclude both.
+ */
+const SESSIONLESS_LISTENERS: readonly ListenerKind[] = Object.freeze(["worker", "offline"]);
 const PUBLIC_KEY = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
 
 /**
@@ -383,9 +389,14 @@ function sealed<T extends AnyOperation>(operation: T): T {
   if (typeof operation.parse !== "function" || typeof operation.resources !== "function") throw new TypeError("An operation needs parse and resources.");
   const keys: unknown = operation.publicKeys;
   if (!Array.isArray(keys) || !keys.every(key => typeof key === "string" && PUBLIC_KEY.test(key))) throw new TypeError("Invalid public key allowlist.");
-  const fields: Record<string, unknown> = { requirement: frozenOperationRequirement(operation.requirement), publicKeys: Object.freeze([...keys]) };
+  const requirement = frozenOperationRequirement(operation.requirement);
+  const fields: Record<string, unknown> = { requirement, publicKeys: Object.freeze([...keys]) };
   const excluded = frozenListeners(operation.excludedListeners);
   if (excluded) fields.excludedListeners = excluded;
+  // D3-4 decision L5: an operation that needs a live coordination session is never reachable where no session can exist.
+  if (requirement.liveSession === true && SESSIONLESS_LISTENERS.some(listener => listenerAllowed({ excludedListeners: excluded }, listener))) {
+    throw new TypeError("An operation that needs a live coordination session excludes the worker and offline listeners.");
+  }
   const accounts: unknown = operation.requiresAccounts;
   if (accounts !== undefined && accounts !== true) throw new TypeError("`requiresAccounts` is either absent or true.");
   // The value read and checked here is the one registered, whatever an accessor would answer later.
