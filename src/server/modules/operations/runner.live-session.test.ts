@@ -104,12 +104,18 @@ const flagged = (): OperationRequirement => ({ require: onProject("runtime:contr
 const plain = (): OperationRequirement => ({ require: onProject("runtime:control", "registration") });
 
 describe("liveSession: the requirement grammar and the registry", () => {
-  it("is a sealed flag: true is kept and frozen, absence adds nothing, anything else is refused", () => {
+  it("is a sealed flag: true is kept and frozen, absence (omitted or undefined) adds nothing, anything else is refused", () => {
     const require = onProject("runtime:control", "registration");
     const sealed = frozenOperationRequirement({ require, liveSession: true });
     expect(sealed).toEqual({ require, liveSession: true });
     expect(Object.isFrozen(sealed)).toBe(true);
     expect(Object.keys(frozenOperationRequirement({ require }))).toEqual(["require"]);
+    // An explicit `undefined` is an absent flag, exactly like omission: no key, and no listener exclusion needed.
+    const unset = frozenOperationRequirement({ require, liveSession: undefined });
+    expect(Object.keys(unset)).toEqual(["require"]);
+    expect(unset).toStrictEqual(frozenOperationRequirement({ require }));
+    const { operation: unflagged } = write({ require, liveSession: undefined });
+    expect(() => new OperationRegistry().register({ ...unflagged, excludedListeners: undefined })).not.toThrow();
     expect(frozenOperationRequirement({ require, agents: false, freshLogin: true, liveSession: true })).toEqual({ require, agents: false, freshLogin: true, liveSession: true });
     for (const value of [false, "true", 1, null, {}]) {
       expect(() => frozenOperationRequirement({ require, liveSession: value }), String(value)).toThrow(TypeError);
