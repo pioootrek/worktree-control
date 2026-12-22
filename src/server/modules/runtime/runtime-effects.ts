@@ -1,6 +1,6 @@
 import type { DatabaseAdmission } from "@/server/database-admission";
 import type { LaunchCommandResolver } from "@/server/launch-command";
-import type { ClaimHolder, ClaimSlotPort, StoredPrincipal } from "@/server/state-store";
+import type { ClaimHolder, ClaimSlotPort } from "@/server/state-store";
 import type { Project, RuntimePhase, RuntimeResourceMetrics, RuntimeSnapshot, ServerCapacityStatus } from "@/shared/contracts";
 import type { ProjectLifecycle } from "../lifecycle";
 import { OperationError } from "../operations";

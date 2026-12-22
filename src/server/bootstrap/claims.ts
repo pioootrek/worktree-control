@@ -8,9 +8,10 @@ import type { SqliteStateStore } from "../sqlite-store";
 import type { Lease } from "../modules/operations";
 
 /**
- * The bootstrap ports of the four claim operations (D3-4a) over the store
- * owner's connection. UNMOUNTED in D3-4a: no composition, transport, CLI
- * command or descriptor imports this file; only its tests build it.
+ * The bootstrap ports of the four claim operations (D3-4a, mounted with the
+ * runtime operations in D3-5) over the store owner's connection. The
+ * operations composition (`operations-runtime.ts`) builds them with the
+ * runtime lifecycle's hold and change notification.
  *
  * Sources:
  *
@@ -286,8 +287,8 @@ export function claimPorts(store: SqliteStateStore, options: ClaimPortOptions): 
 }
 
 /**
- * The four claim operations over {@link claimPorts}. Unmounted in D3-4a:
- * the composition does not call this yet, so no registry holds them.
+ * The four claim operations over {@link claimPorts}, as the operations
+ * composition registers them.
  */
 export function claimOperations(store: SqliteStateStore, options: ClaimPortOptions): ClaimOperations {
   return createClaimOperations(claimPorts(store, options));
@@ -305,9 +306,9 @@ export function claimOperations(store: SqliteStateStore, options: ClaimPortOptio
  * the clock moved. At the exact expiry boundary that can turn a clean
  * refusal into `outcome_unknown`/`claim_store_disagreed` (the resolver saw
  * the claim live, the store at the phase time no longer does), or let a
- * refused release collect an elapsed claim. Passing the runner's phase `now`
- * into claim resolution is an obligation of the sub-step that mounts the
- * claim operations.
+ * refused release collect an elapsed claim. The mounted composition still
+ * passes the shared clock function, not the runner's phase `now`; closing
+ * that gap remains open.
  */
 export function claimSlotResolution(store: SqliteStateStore, now: () => number): ClaimSlotResolution {
   if (typeof now !== "function") throw new TypeError("Claim resolution needs the runtime clock.");
