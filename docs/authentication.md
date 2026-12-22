@@ -1,6 +1,6 @@
 ---
 audience: "people running Worktree Control and choosing how callers authenticate"
-last_reviewed: "2026-12-21"
+last_reviewed: "2026-12-22"
 source_of_truth: "authentication modes, identities, optional account mode and protected recovery for the 0.2.0 release candidate"
 status: "active"
 ---
@@ -1501,7 +1501,7 @@ prefix. Rotate the token if it may have leaked.
 These notes describe the move from installations created before modes existed
 (schema 25). For `0.1.1` to `0.2.0`, follow
 [Upgrade from 0.1.1 to 0.2.0](package-trial.md#upgrade-from-011-to-020). The
-unreleased integration build's explicit upgrade to schema 59 is described in
+unreleased integration build's explicit upgrade to schema 60 is described in
 [The explicit upgrade (unreleased integration build)](#the-explicit-upgrade-unreleased-integration-build).
 
 Upgrading an existing installation keeps it in `legacy` mode. The pairing link,
@@ -1558,15 +1558,15 @@ Existing routes retain their authentication. Responses describe authority as
 an informational hint; every later operation must authorize again.
 
 
-The unreleased `integration/auth-unification` build runs schema 59. An
+The unreleased `integration/auth-unification` build runs schema 60. An
 ordinary start never migrates an existing database. Check which of these
 four states applies before starting the controller.
 
 | State | Recognised by | Ordinary opening | Operator runs |
 | --- | --- | --- | --- |
-| Current | trusted fence, schema 59, upgrade marker `complete` | admitted | ordinary start |
-| Upgrade needed | trusted fence, and schema below 59 or marker `pending` | `upgrade_required` | `upgrade inspect`, then `upgrade apply --expect <plan hash> --backup-dir <dir>` |
-| Pre-fence (the public `0.1.1` package) | no fence | `security_fence_establishment_required` | `auth fence inspect`, then `auth fence establish --expect <hash> --backup-dir <dir>` to reach structure 59 with a pending marker. Continue with the upgrade. |
+| Current | trusted fence, schema 60, upgrade marker `complete` | admitted | ordinary start |
+| Upgrade needed | trusted fence, and schema below 60 or marker `pending` | `upgrade_required` | `upgrade inspect`, then `upgrade apply --expect <plan hash> --backup-dir <dir>` |
+| Pre-fence (the public `0.1.1` package) | no fence | `security_fence_establishment_required` | `auth fence inspect`, then `auth fence establish --expect <hash> --backup-dir <dir>` to reach structure 60 with a pending marker. Continue with the upgrade. |
 | Fenced | an unresolved or mismatched witness, or an unacknowledged restore | `security_fence_recovery_required` | `auth fence inspect`, then `auth fence resume`; then upgrade needed |
 
 Check the inspection's `nextStep` before using the command in the table.
@@ -1580,10 +1580,10 @@ before admitting a current installation. Until then, `upgrade inspect` reports
 with the same paths. Running `upgrade apply` would fail with
 `upgrade_wrong_state`. Confirmation never changes the schema.
 
-A fresh installation is created at schema 59 with the marker `complete`. A
-schema-59 database without a marker row is corrupt and refused by the database
+A fresh installation is created at schema 60 with the marker `complete`. A
+schema-60 database without a marker row is corrupt and refused by the database
 validation, never treated as needing the upgrade. A database an earlier
-integration build completed at schema 50 through 58 is upgrade needed, but
+integration build completed at schema 50 through 59 is upgrade needed, but
 `upgrade inspect` and `upgrade apply` refuse it as `upgrade_intermediate_schema`
 before any plan or backup: such a database is disposable.
 
@@ -2873,7 +2873,7 @@ backup before this explicit adoption. On the integration branch `--backup-dir`
 is required (one non-blank directory, made absolute; refused for `inspect` and
 `resume`): establishment first writes `pre-establishment-v<source schema>-<UUID>`
 there and accepts it only as this run's copy of this source, then migrates the
-structure to schema 59 with the upgrade marker `pending`. For a trusted fence,
+structure to schema 60 with the upgrade marker `pending`. For a trusted fence,
 the command checks for an [operator ID collision](#operator-id-collisions)
 before returning `changed: false`. It takes no backup and writes nothing to
 the directory. After establishment, resume or a trusted no-op, `nextStep` is
@@ -3081,12 +3081,12 @@ Release-candidate evidence, Linux x64 only:
   baseline runs the same account flow on a new installation. Both passed on the
   candidate. See [release packaging](release-packaging.md).
   On the integration branch the `public-0.1.1` fixture needs fence establishment
-  first. At schema 59 with a pending marker, ordinary openings fail with
+  first. At schema 60 with a pending marker, ordinary openings fail with
   `upgrade_required`. The explicit upgrade converts its sole active owner to
   a human admin. The harness checks refusal of the old credentials and uses
   provider enrollment for that human. After quarantine of the converted
   database, the next upgrade must leave the admin grant absent. The `fresh`
-  fixture starts at schema 59 with a complete marker and checks that the
+  fixture starts at schema 60 with a complete marker and checks that the
   first enrolled human has no implicit admin grant.
 - **Production composition and browser.** The production-composition suite
   passed on the candidate. The account browser tests (fixture UI and a real
