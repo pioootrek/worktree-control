@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { AccountApiError, authStatus, getSession, isSessionLoss, parseBrowserSession, signIn, signOut } from "./account-client";
 import * as runtimeClient from "./runtime-client";
 
-const { isRuntimeSessionLoss, RuntimeApiError, runtimeMutate, testPresets } = runtimeClient;
+const { isRuntimeSessionLoss, RuntimeApiError, testPresets } = runtimeClient;
 
 function jsonResponse(status: number, body: unknown): Response {
   return new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
@@ -108,19 +108,13 @@ describe("runtime client", () => {
     expect("runtimeRead" in runtimeClient).toBe(false);
   });
 
-  it("posts a mutation to its cookie route", async () => {
-    const stub = stubFetch(jsonResponse(200, { operation: "stop", receipt: { outcome: "completed" } }));
-    await runtimeMutate({ operation: "stop", projectId: "p", reservationId: "r", idempotencyKey: "k" });
-    const [path, init] = stub.mock.calls[0] as [string, RequestInit];
-    expect(path).toBe("/api/runtime/mutate");
-    expect(init.credentials).toBe("same-origin");
-    expect(init.headers).toEqual({ "Content-Type": "application/json" });
-    expect(JSON.parse(String(init.body))).toEqual({ operation: "stop", projectId: "p", reservationId: "r", idempotencyKey: "k" });
+  it("no longer offers the retired runtime mutation; claims and runtime control use the operations client", () => {
+    expect("runtimeMutate" in runtimeClient).toBe(false);
   });
 
   it("maps denial codes without reinterpreting them", async () => {
     stubFetch(jsonResponse(403, { code: "project_access_denied", error: "denied" }));
-    const cause = await runtimeMutate({ operation: "stop", projectId: "p", reservationId: "r", idempotencyKey: "k" }).catch(error => error);
+    const cause = await testPresets("p").catch(error => error);
     expect(cause).toBeInstanceOf(RuntimeApiError);
     expect(cause.status).toBe(403);
     expect(cause.code).toBe("project_access_denied");

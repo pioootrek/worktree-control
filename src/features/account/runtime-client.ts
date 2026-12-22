@@ -1,4 +1,3 @@
-import type { RuntimeMutateRequest, RuntimeMutateResult } from "@/shared/contracts/runtime-mutate";
 import type { HumanVerificationRequest } from "@/shared/contracts/human-verification";
 import type { HumanConfigurationRequest } from "@/shared/contracts/human-configuration";
 import type {
@@ -9,11 +8,11 @@ import type {
 import type { ScopedTestRunStatus } from "@/shared/contracts/scoped-verification";
 
 /**
- * Cookie-authenticated scoped runtime routes: mutations, tests and
- * configuration. Project reads moved to the shared operations client
- * (`@/features/projects/project-reads-client`); `/api/runtime/read` is retired.
- * No dashboard view mounts these routes today: the account Projects tab is
- * read-only, and the routes stay covered by their HTTPS and provider tests.
+ * Cookie-authenticated scoped runtime routes: tests and configuration.
+ * Project reads, claims and runtime control moved to the shared operations
+ * client (`@/features/projects/project-reads-client`); `/api/runtime/read` and
+ * `/api/runtime/mutate` are retired. No dashboard view mounts these routes
+ * today, and they stay covered by their HTTPS and provider tests.
  * Authority is entirely server-owned: the caller sends resource/intent DTOs
  * only and presents the backend's denial codes honestly instead of inferring
  * rights.
@@ -51,9 +50,6 @@ async function call<T>(path: string, body: unknown, signal?: AbortSignal): Promi
   return value as T;
 }
 
-export function runtimeMutate(request: RuntimeMutateRequest, signal?: AbortSignal): Promise<RuntimeMutateResult> {
-  return call("/api/runtime/mutate", request, signal);
-}
 /** Server response per configuration operation; keeps panels free of casts so a shape drift fails typecheck. */
 export interface HumanConfigurationResultMap {
   profiles: ScopedEnvironmentProfiles;

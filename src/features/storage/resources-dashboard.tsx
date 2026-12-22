@@ -19,15 +19,18 @@ import type { ProjectSnapshot } from "@/shared/contracts";
 import { restoreDetailFocus, type DetailReturnTarget } from "@/features/detail-return-focus";
 import { bytes, cacheBlock, currentMetrics, runtimeActive, storageRows, sumKnown, type StorageRow } from "./resource-summary";
 import { McpSessionsPanel } from "@/features/mcp/mcp-sessions-panel";
+import { viewOf, type RegistrationViews } from "@/features/projects/registry-claims";
 import type { McpDiagnosticsRead } from "@/features/mcp/session-summary";
 import { WorktreeStoragePanel } from "./worktree-storage-panel";
 
 const ALL = "__all__";
 const descending = (a: number | null, b: number | null) => a === null ? b === null ? 0 : 1 : b === null ? -1 : b - a;
 
-export function ResourcesDashboard({ snapshots, aggregate, mutate, setError, view, setView, diagnostics, refreshDiagnostics }: {
+export function ResourcesDashboard({ snapshots, aggregate, mutate, setError, view, setView, diagnostics, refreshDiagnostics, views }: {
   view: string; setView: (value: string) => void; diagnostics: McpDiagnosticsRead; refreshDiagnostics: () => void;
   snapshots: ProjectSnapshot[]; aggregate: boolean; mutate: Mutate; setError: (error: string | null) => void;
+  /** The registry's view of each registration's claim: the worktree it pins blocks the cache's deletion. */
+  views: RegistrationViews;
 }) {
   const { t, locale } = useI18n();
   const [query, setQuery] = useState("");
@@ -72,7 +75,7 @@ export function ResourcesDashboard({ snapshots, aggregate, mutate, setError, vie
     try { await mutate(`/api/projects/${row.snapshot.project.id}/storage/${remove ? "cache" : "refresh"}`, remove ? { worktreePath: path, cache: "next" } : { worktreePath: path }, t(remove ? "storage.deleted" : "storage.refreshQueued"), remove ? "DELETE" : "POST"); }
     catch (cause) { setError(`${row.snapshot.project.name}: ${cause instanceof Error ? cause.message : String(cause)}`); throw cause; }
   };
-  const block = selectedRow ? cacheBlock(selectedRow) : null;
+  const block = selectedRow ? cacheBlock(selectedRow, viewOf(views, selectedRow.snapshot.project.id).claimWorktreePath) : null;
   const blockText = block === "active" ? t("storage.stopBeforeDelete") : block === "reserved" ? t("storage.releaseBeforeDelete") : block === "scanning" ? t("storage.waitBeforeDelete") : block === "tests" ? t("resourceView.testsBlock") : block === "missing" ? t("resourceView.missingBlock") : null;
   const details = (kind: string, key: string, name: string) => <Button size="sm" variant="ghost" data-detail-identity={JSON.stringify([kind, key])} aria-label={t("resourceView.detailsFor", { name })} onClick={(event) => { focusReturn.current = { button: event.currentTarget, identity: event.currentTarget.dataset.detailIdentity! }; setSelection({ kind, key }); }}>{t("row.details")}</Button>;
   const range = (items: typeof diskRows) => items.slice(currentPage * 10, currentPage * 10 + 10);

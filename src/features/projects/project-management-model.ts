@@ -6,7 +6,7 @@ import type { TranslationKey } from "@/i18n/messages";
 import { projectId as parseProjectId, registrationId as parseRegistrationId } from "@/shared/contracts/operations";
 import {
   ProjectReadError,
-  type ProjectId, type ProjectListItem, type ProjectMutationId, type ProjectStatusResult, type RegistrationId, type RegistrationSummary,
+  type ProjectId, type ProjectListItem, type ProjectStatusResult, type RegistrationId, type RegistrationSummary,
   type SessionDescription,
 } from "@/features/projects/project-reads-client";
 
@@ -443,7 +443,7 @@ export class IntentKeys {
   readonly #keys = new Map<string, { key: string; held: boolean }>();
   readonly #generate: () => string;
   constructor(generate: () => string = randomKey) { this.#generate = generate; }
-  keyFor(operation: ProjectMutationId, input: object): string {
+  keyFor(operation: string, input: object): string {
     const intent = intentOf(operation, input);
     let entry = this.#keys.get(intent);
     if (entry === undefined) {
@@ -453,14 +453,14 @@ export class IntentKeys {
     return entry.key;
   }
   /** Whether the intent's key outlives any failure: an earlier attempt's effect is still open. */
-  held(operation: ProjectMutationId, input: object): boolean {
+  held(operation: string, input: object): boolean {
     return this.#keys.get(intentOf(operation, input))?.held ?? false;
   }
   /**
    * A failed attempt of the intent: holds the key when the failure leaves the effect open, keeps a held key
    * whatever the failure, otherwise forgets it. Returns the failure as the dialog reports it.
    */
-  failed(operation: ProjectMutationId, input: object, failure: MutationFailure): MutationFailure {
+  failed(operation: string, input: object, failure: MutationFailure): MutationFailure {
     const intent = intentOf(operation, input);
     const entry = this.#keys.get(intent);
     if (entry === undefined) return failure;
@@ -473,13 +473,13 @@ export class IntentKeys {
     return UNCONFIRMED_AGAIN.has(failure.kind) ? { ...failure, kind: "unknown", keepKey: true, refresh: true } : { ...failure, keepKey: true, refresh: true };
   }
   /** The attempt succeeded: the next decision of the same input is a new intent. */
-  forget(operation: ProjectMutationId, input: object): void {
+  forget(operation: string, input: object): void {
     this.#keys.delete(intentOf(operation, input));
   }
   clear(): void { this.#keys.clear(); }
 }
 
-const intentOf = (operation: ProjectMutationId, input: object) => `${operation} ${canonical(input)}`;
+const intentOf = (operation: string, input: object) => `${operation} ${canonical(input)}`;
 
 /** Failures that would tell the user nothing changed, which a held intent cannot claim of its earlier attempt. */
 const UNCONFIRMED_AGAIN: ReadonlySet<FailureKind> = new Set(["retryable", "failed", "conflict"]);

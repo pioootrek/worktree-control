@@ -501,7 +501,7 @@ describe("project reads client: project.status", () => {
       status({ registrations: [summary("reg-a")] }),
       status({ registrations: [detail("reg-a", { claimHolder: { kind: "agent", accountId: "bot" } })] }),
       status({ registrations: [detail("reg-a", { claim: "other", claimHolder: { kind: "agent", accountId: "bot", reason: "deploy" } })] }),
-      status({ registrations: [detail("reg-a", { claim: "other", claimHolder: { kind: "operator", accountId: null } })] }),
+      status({ registrations: [detail("reg-a", { claim: "other", claimHolder: { kind: "robot", accountId: null } })] }),
       status({ registrations: [detail("reg-a", { launch: { executable: "pnpm", args: ["dev"], env: { SECRET: "x" } } })] }),
       status({ registrations: [detail("reg-a", { launch: { executable: "pnpm", args: [1] } })] }),
       status({ registrations: [detail("reg-a", { launch: null })] }),
@@ -998,7 +998,7 @@ describe("project reads client: every registration through project.status pages"
     ];
     for (const handler of scenarios) {
       stub(handler);
-      await refused(projectRegistrations(installation, "alpha"), 0, "malformed_response");
+      await refused(projectRegistrations(installation, "alpha", { compact: true }), 0, "malformed_response");
     }
   });
 
@@ -1262,5 +1262,74 @@ describe("project reads client: project mutations", () => {
     const fetch = stub(() => { controller.abort(reason); return json(200, created()); });
     await expect(projectMutation(installation, "project.create", createInput(), { signal: controller.signal })).rejects.toBe(reason);
     expect(fetch).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("project reads client: claim fields (D3-4)", () => {
+  const CLAIM = "0a1b2c3d-0000-4000-8000-000000000001";
+  const own = { claimId: CLAIM, worktreePath: "/work/main", expiresAt: "2030-01-01T00:10:00.000Z" };
+  const holder = { kind: "operator", accountId: null };
+
+  it("reads the pin of a claimed registration from a list entry and nothing for an unclaimed one", async () => {
+    stub(page([item("alpha", [summary("a", { claim: "other", claimWorktreePath: "/work/x" }), summary("b", { claim: "own" }), summary("c")])]));
+    const [listed] = await listAllProjects(session);
+    expect(listed!.registrations.map(registration => (registration as { claimWorktreePath?: string }).claimWorktreePath)).toEqual(["/work/x", undefined, undefined]);
+    for (const entry of [summary("a", { claimWorktreePath: "/work/x" }), summary("a", { claim: "other", claimWorktreePath: "relative" }), summary("a", { claim: "other", claimWorktreePath: 3 })]) {
+      stub(page([item("alpha", [entry])]));
+      await refused(listAllProjects(session), 0, "malformed_response");
+    }
+  });
+
+  it("reads the own claim and the force target of a detail only for the relation that owns them", async () => {
+    stub(json(200, status({ registrations: [
+      detail("reg-a", { claim: "own", ownClaim: own, claimWorktreePath: "/work/main", claimHolder: { kind: "human", accountId: null } }),
+      detail("reg-b", { claim: "other", forceReleaseClaimId: CLAIM, claimHolder: holder }),
+      detail("reg-c", { claim: "other", claimHolder: holder }),
+    ] })));
+    const result = await projectStatus(installation, "alpha");
+    expect(result.registrations[0]).toMatchObject({ ownClaim: own, claimWorktreePath: "/work/main" });
+    expect(result.registrations[1]).toMatchObject({ forceReleaseClaimId: CLAIM, claimHolder: holder });
+    expect("ownClaim" in result.registrations[1]!).toBe(false);
+    expect("forceReleaseClaimId" in result.registrations[2]!).toBe(false);
+  });
+
+  it("refuses a claim field on the wrong relation or in a malformed form", async () => {
+    const holderOf = (claim: string) => ({ claim, claimHolder: { kind: "agent", accountId: null } });
+    const cases: Record<string, unknown>[] = [
+      { claim: "none", ownClaim: own },
+      { ...holderOf("other"), ownClaim: own },
+      { ...holderOf("own"), forceReleaseClaimId: CLAIM },
+      { claim: "none", forceReleaseClaimId: CLAIM },
+      { ...holderOf("other"), forceReleaseClaimId: "not-a-claim" },
+      { ...holderOf("own"), ownClaim: { ...own, claimId: "x" } },
+      { ...holderOf("own"), ownClaim: { ...own, worktreePath: "relative" } },
+      { ...holderOf("own"), ownClaim: { ...own, expiresAt: "tomorrow" } },
+      { ...holderOf("own"), ownClaim: { ...own, owner: "me" } },
+    ];
+    for (const extra of cases) {
+      stub(json(200, status({ registrations: [detail("reg-a", extra)] })));
+      await refused(projectStatus(installation, "alpha"), 0, "malformed_response");
+    }
+  });
+
+  it("accepts every holder kind the controller names", async () => {
+    for (const kind of ["human", "agent", "installation", "operator"]) {
+      stub(json(200, status({ registrations: [detail("reg-a", { claim: "other", claimHolder: { kind, accountId: null } })] })));
+      expect((await projectStatus(installation, "alpha")).registrations[0]).toMatchObject({ claimHolder: { kind } });
+    }
+  });
+
+  it("releases the claim fields on a parentless list entry alone, never on a compact or a project entry", async () => {
+    const loose = (id: string, extra: Record<string, unknown>) => ({ ...parentless(id), registrations: [summary(id, extra)] });
+    stub(page([item("alpha"), loose("loose-a", { claim: "own", ownClaim: own }), loose("loose-b", { claim: "other", forceReleaseClaimId: CLAIM })]));
+    const result = await listAllProjects(installation);
+    expect(result[1]!.registrations[0]).toMatchObject({ ownClaim: own });
+    expect(result[2]!.registrations[0]).toMatchObject({ forceReleaseClaimId: CLAIM });
+    stub(page([item("alpha", [summary("a", { claim: "own", ownClaim: own })])]));
+    await refused(listAllProjects(installation), 0, "malformed_response");
+    stub(page([loose("loose-c", { claim: "none", ownClaim: own })]));
+    await refused(listAllProjects(installation), 0, "malformed_response");
+    stub(json(200, status({ compact: true, registrations: [summary("reg-a", { claim: "own", ownClaim: own })] })));
+    await refused(projectRegistrations(installation, "alpha", { compact: true }), 0, "malformed_response");
   });
 });

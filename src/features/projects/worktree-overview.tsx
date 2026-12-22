@@ -12,6 +12,7 @@ import { WorktreeRowActions, type WorktreeRowActionsProps } from "./worktree-row
 import { RuntimeBadge } from "@/features/runtime/runtime-badge";
 import { useI18n } from "@/i18n/provider";
 import type { ProjectSnapshot, RuntimePhase } from "@/shared/contracts";
+import { claimPins } from "./registry-claims";
 import { filterWorktrees, worktreeInsights, worktreeSorts, type WorktreeFilter, type WorktreeSort } from "./worktree-insights";
 
 const SORT_KEY = "worktree-list-sort-v1";
@@ -31,7 +32,7 @@ function bytes(value: number) {
 
 export function WorktreeOverview({ snapshots, aggregate = false, rowActions, busy, refreshing, onRefresh, onOpenLogs }: {
   snapshots: ProjectSnapshot[]; aggregate?: boolean;
-  rowActions: (snapshot: ProjectSnapshot) => Pick<WorktreeRowActionsProps, "busy" | "pendingPath" | "onOperate" | "onReserve">;
+  rowActions: (snapshot: ProjectSnapshot) => Pick<WorktreeRowActionsProps, "busy" | "pendingPath" | "view" | "ready" | "onOperate" | "onReserve">;
   busy: boolean; refreshing: boolean; onRefresh: () => void; onOpenLogs: (projectId: string) => void;
 }) {
   const snapshot = snapshots[0];
@@ -43,7 +44,7 @@ export function WorktreeOverview({ snapshots, aggregate = false, rowActions, bus
   const [page, setPage] = useState(0);
   // Only advances when a dashboard snapshot changes, without an additional polling timer.
   const now = new Date().getTime();
-  const rows = snapshots.flatMap((entry) => worktreeInsights(entry, now));
+  const rows = snapshots.flatMap((entry) => worktreeInsights(entry, now, rowActions(entry).view.claimWorktreePath));
   const sort = useSyncExternalStore(subscribe, readSort, () => "launched-desc" as WorktreeSort);
   const changeSort = (value: WorktreeSort) => {
     try { window.localStorage.setItem(SORT_KEY, value); window.dispatchEvent(new Event(SORT_KEY)); } catch { /* Storage unavailable. */ }
@@ -121,6 +122,7 @@ export function WorktreeOverview({ snapshots, aggregate = false, rowActions, bus
         <TableBody className="max-md:block max-md:space-y-2 max-md:p-2">{visible.map(({ snapshot: rowSnapshot, worktree: w, running, bytes: size, lastLaunch, lastCommit, inactive: idle, measuredAt, measurementStatus }) => {
           // A failed start belongs only to the worktree path recorded by the runtime.
           const phase: RuntimePhase = rowSnapshot.runtime.worktreePath === w.path ? rowSnapshot.runtime.phase : "stopped";
+          const actions = rowActions(rowSnapshot);
           return <TableRow key={JSON.stringify([rowSnapshot.project.id, w.path])} data-worktree-row className={`${running ? "bg-primary/[0.04]" : ""} max-md:block max-md:w-full max-md:rounded-md max-md:border max-md:bg-card/40`}>
             <TableCell className="min-w-0 whitespace-normal py-3 align-top max-md:block max-md:px-3 max-md:pb-1">
               {aggregate ? <p className="break-words text-xs text-muted-foreground"><span className="sr-only">{t("aggregate.project")}: </span>{rowSnapshot.project.name}</p> : null}
@@ -132,10 +134,10 @@ export function WorktreeOverview({ snapshots, aggregate = false, rowActions, bus
                 <Badge variant="outline" className={w.dirty ? "text-warning-foreground" : "text-muted-foreground"}>{w.dirty ? t("project.dirty") : t("project.clean")}</Badge>
                 {w.isDefaultBranch ? <Badge variant="secondary">{t("overview.defaultBranch")}</Badge> : w.merged === true ? <Badge variant="secondary" title={t("overview.mergedInto", { branch: w.mergedInto ?? "?" })}><GitMerge aria-hidden />{t("overview.filter.merged")}</Badge> : null}
                 {idle ? <Badge variant="outline"><Clock3 aria-hidden />{t("overview.filter.inactive")}</Badge> : null}
-                {w.locked || rowSnapshot.reservation?.worktreePath === w.path ? <Badge variant="outline"><ShieldCheck aria-hidden />{t("overview.reserved")}</Badge> : null}
+                {w.locked || claimPins(actions.view, w.path) ? <Badge variant="outline"><ShieldCheck aria-hidden />{t("overview.reserved")}</Badge> : null}
               </div>
             </TableCell>
-            <TableCell className="whitespace-normal align-top max-md:block max-md:px-3 max-md:pb-3 max-md:pt-2"><WorktreeRowActions snapshot={rowSnapshot} worktree={w} onOpenLogs={() => onOpenLogs(rowSnapshot.project.id)} details={{ size: size === null ? t("overview.unknown") : bytes(size), measuredAt: measuredAt ? `${date(measuredAt)} · ${measurementStatus}` : null, lastLaunch: date(lastLaunch), lastCommit: date(lastCommit), mergeUnknown: w.merged == null }} {...rowActions(rowSnapshot)} /></TableCell>
+            <TableCell className="whitespace-normal align-top max-md:block max-md:px-3 max-md:pb-3 max-md:pt-2"><WorktreeRowActions snapshot={rowSnapshot} worktree={w} onOpenLogs={() => onOpenLogs(rowSnapshot.project.id)} details={{ size: size === null ? t("overview.unknown") : bytes(size), measuredAt: measuredAt ? `${date(measuredAt)} · ${measurementStatus}` : null, lastLaunch: date(lastLaunch), lastCommit: date(lastCommit), mergeUnknown: w.merged == null }} {...actions} /></TableCell>
           </TableRow>;
         })}
         {!visible.length ? <TableRow className="max-md:block"><TableCell colSpan={3} className="h-24 text-center text-muted-foreground max-md:block">{t("project.noMatchingWorktrees")}</TableCell></TableRow> : null}

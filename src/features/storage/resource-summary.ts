@@ -28,10 +28,14 @@ export function bytes(value: number | null) {
   return `${value.toFixed(value >= 100 || unit === 0 ? 0 : 1)} ${units[unit]}`;
 }
 
-export function cacheBlock(row: StorageRow): "active" | "reserved" | "scanning" | "tests" | "missing" | null {
+/**
+ * Why the row's worktree cache cannot be deleted now, or null. `claimPin` is the worktree an active claim of the
+ * registration pins, from the registry (`RegistrationView.claimWorktreePath`); null when none was released.
+ */
+export function cacheBlock(row: StorageRow, claimPin: string | null = null): "active" | "reserved" | "scanning" | "tests" | "missing" | null {
   if (row.worktree.prunable) return "missing";
   if (runtimeActive(row.snapshot) && row.snapshot.runtime.worktreePath === row.worktree.path) return "active";
-  if (row.snapshot.reservation?.worktreePath === row.worktree.path) return "reserved";
+  if (claimPin === row.worktree.path) return "reserved";
   if (["pending", "scanning"].includes(row.storage.status)) return "scanning";
   if (row.snapshot.testRuns.some((run) => run.worktreePath === row.worktree.path && ["queued", "running"].includes(run.phase))) return "tests";
   return null;

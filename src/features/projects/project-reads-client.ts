@@ -19,6 +19,10 @@ import {
   parseProjectMutation, projectMutationIds, type ProjectMutationId, type ProjectMutationInput, type ProjectMutationResults,
 } from "@/shared/contracts/project-mutations";
 import { ProjectMutationResultError, parseProjectMutationResult } from "@/shared/contracts/project-mutation-results";
+import { claimOperationIds, isClaimId, isClaimWorktreePath, parseClaimInput, type ClaimInput, type ClaimOperationId, type ClaimResults } from "@/shared/contracts/claims";
+import { ClaimResultError, parseClaimResult } from "@/shared/contracts/claim-results";
+import { parseRuntimeInput, runtimeMutationIds, type RuntimeInput, type RuntimeMutationId, type RuntimeOperationId } from "@/shared/contracts/runtime-operations";
+import { RuntimeResultError, parseRuntimeResult, type RuntimeMetricsItem, type RuntimeResults } from "@/shared/contracts/runtime-results";
 import { knowledgeThreadContentConfirms, knowledgeWriteConfirmationFault } from "@/features/knowledge/knowledge-write-confirmation";
 import { knowledgeAttachmentAnswer } from "@/features/knowledge/knowledge-attachment-answers";
 
@@ -177,6 +181,23 @@ import { knowledgeAttachmentAnswer } from "@/features/knowledge/knowledge-attach
  * request here does; after the request was sent its outcome is unknown to
  * the caller.
  *
+ * Claims and runtime (D3-4, D3-5). `claimOperation` sends one of the four claim
+ * operations and `runtimeOperation` one of the five runtime mutations, each
+ * with the same single-send, key and checked-answer rules as a project
+ * mutation; the shared `parseClaimInput` and `parseRuntimeInput` bound their
+ * input. A claim operation acts for a coordination session, so it is never
+ * sent unbound: a missing handle is `coordination_required` and a capacity
+ * refusal is `coordination_capacity`, both before anything is sent. Only the
+ * human-only `claim.force_release` may go unbound. A claim never starts a
+ * server and a start never acquires a claim; a receipt whose outcome is
+ * `failed` is a delivered answer the caller explains. `runtimeMetrics` reads
+ * every registration's resource sample across the `runtime.metrics` pages
+ * (cursor-following, halving a page the transport refuses as too large). A
+ * list or detail registration may carry the claim's pin (`claimWorktreePath`),
+ * and a detail (or, for a parentless registration only, a list entry) the own
+ * claim and the force-release target; each is validated against the claim
+ * relation and none is ever guessed.
+ *
  * Nothing here sends to the retired `/api/knowledge` route: every request is
  * `POST /api/operations/{id}`. `tabCoordinationEnd` gives the handle's end
  * signal alone, never its port.
@@ -197,7 +218,7 @@ export type ProjectReadOperationId = "session.describe" | "project.list" | "proj
 type CoordinationOperationId = "coordination.open" | "coordination.renew";
 
 /** `project.status` in its detail form, all pages: every registration is a detail entry and none is left out. */
-export type ProjectStatusDetail = ProjectStatusResult & { compact: false; registrations: RegistrationStatus[] };
+export type ProjectStatusDetail = ProjectStatusResult & { compact: false; registrations: ClaimedRegistrationStatus[] };
 
 /** The header of one project from the first `project.status` page: no registration is returned. */
 export type ProjectStatusHeader = Pick<ProjectStatusResult, "projectId" | "name" | "status" | "revision" | "writable">;
@@ -436,7 +457,7 @@ const IDEMPOTENCY_HEADER = "Idempotency-Key";
  * refusal's effect state; `idempotencyKey` adds `Idempotency-Key`; `serialized` is the body when already encoded;
  * `responseBytes` is the operation's own answer bound, when it has one.
  */
-async function post(prepared: Prepared, operation: ProjectReadOperationId | CoordinationOperationId | KnowledgeOperationId | ProjectMutationId, input: object,
+async function post(prepared: Prepared, operation: ProjectReadOperationId | CoordinationOperationId | KnowledgeOperationId | ProjectMutationId | ClaimOperationId | RuntimeOperationId, input: object,
   signal: AbortSignal | undefined,
   options: { presentation?: string; mutation?: boolean; idempotencyKey?: string; serialized?: string; responseBytes?: number } = {}): Promise<unknown> {
   checkAborted(signal);
@@ -717,10 +738,16 @@ function portFor(tab: TabCoordination, prepared: Prepared): CoordinationPort {
  * of the handle after it succeeded keeps the effect `committed`. A
  * coordination refusal of what `run` sent keeps the effect it released; a
  * failure before `run` was called is `not_started` if it carries an effect.
+ * With `required` (a claim write) the request is never unbound: a missing
+ * handle is `coordination_required` and a capacity refusal is
+ * `coordination_capacity`, in both cases before anything was sent.
  */
 async function coordinated<T>(prepared: Prepared, tab: TabCoordination | undefined, signal: AbortSignal | undefined,
-  run: (presentation: string | undefined) => Promise<T>, once = false): Promise<T> {
-  if (tab === undefined) return run(undefined);
+  run: (presentation: string | undefined) => Promise<T>, once = false, required = false): Promise<T> {
+  if (tab === undefined) {
+    if (required) throw localError("coordination_required");
+    return run(undefined);
+  }
   const port = portFor(tab, prepared);
   const establish = establisher(prepared, port);
   const credential = { headers: prepared.headers, credentials: prepared.credentials };
@@ -745,7 +772,7 @@ async function coordinated<T>(prepared: Prepared, tab: TabCoordination | undefin
     if (outcome.kind === "capacity") {
       if (presented) throw coordinationLost();
       // An account tab, or a tab that has held or adopted a binding, never reads unbound.
-      if (port.scope === "account" || !outcome.unbound) throw capacityExhausted();
+      if (required || port.scope === "account" || !outcome.unbound) throw capacityExhausted();
       try {
         return settled(await run(undefined));
       } catch (error) {
@@ -776,21 +803,69 @@ async function coordinated<T>(prepared: Prepared, tab: TabCoordination | undefin
 
 const SUMMARY_KEYS = ["registrationId", "name", "port", "phase", "worktreePath", "claim", "mappingVersion"];
 
-function parseSummary(value: unknown, extra: readonly string[] = [], optional: readonly string[] = []): { summary: RegistrationSummary; raw: Record<string, unknown> } {
-  const raw = exact(value, [...SUMMARY_KEYS, ...extra], optional);
-  return {
-    raw,
-    summary: {
-      registrationId: registrationIdOf(raw.registrationId), name: text(raw.name), port: port(raw.port),
-      phase: oneOf(raw.phase, PHASES), worktreePath: nullableText(raw.worktreePath), claim: oneOf(raw.claim, CLAIMS),
-      mappingVersion: mappingVersion(raw.mappingVersion),
-    },
+/** A registration the way the browser client reads it: the contract's summary plus the claim's pin when released. */
+export type ListedRegistration = RegistrationSummary & {
+  /** The worktree an active claim pins; present only for a claimed registration. Never a guess from the selected path. */
+  claimWorktreePath?: string;
+};
+
+function parseSummary(value: unknown, extra: readonly string[] = [], optional: readonly string[] = []): { summary: ListedRegistration; raw: Record<string, unknown> } {
+  const raw = exact(value, [...SUMMARY_KEYS, ...extra], [...optional, "claimWorktreePath"]);
+  const summary: ListedRegistration = {
+    registrationId: registrationIdOf(raw.registrationId), name: text(raw.name), port: port(raw.port),
+    phase: oneOf(raw.phase, PHASES), worktreePath: nullableText(raw.worktreePath), claim: oneOf(raw.claim, CLAIMS),
+    mappingVersion: mappingVersion(raw.mappingVersion),
   };
+  // The pin belongs to an active claim and is a path the claim contract accepts.
+  if (has(raw, "claimWorktreePath")) {
+    if (summary.claim === "none" || !isClaimWorktreePath(raw.claimWorktreePath)) throw malformed();
+    summary.claimWorktreePath = raw.claimWorktreePath;
+  }
+  return { raw, summary };
 }
 
-function parseStatusRegistration(value: unknown, fullAuthority: boolean): RegistrationStatus {
-  const { summary, raw } = parseSummary(value, ["selectedWorktreePath", "startedAt", "managedServer"], ["launch", "claimHolder"]);
-  const detail: RegistrationStatus = {
+/** The worktree the registration's active claim pins, or null when none was released (never the selected path). */
+export function claimWorktreePathOf(registration: RegistrationSummary): string | null {
+  return (registration as ListedRegistration).claimWorktreePath ?? null;
+}
+
+/**
+ * The caller's own claim on a registration, released by `project.status` detail (and by `project.list` for a
+ * parentless registration, which has no status) to a holder of `claims:manage` (D3-4/D3-5). It is how a reloaded
+ * tab finds the claim its coordination session holds: the claim's ID for `claim.renew` and `claim.release`, the
+ * worktree it pins and its expiry.
+ */
+export interface OwnClaim { claimId: string; worktreePath: string; expiresAt: string }
+
+/** The claim fields a detail entry, or a parentless list entry, carries beyond the summary. */
+export interface ClaimFields {
+  /** Present only for `claim: "own"`. */
+  ownClaim?: OwnClaim;
+  /** Present only for `claim: "other"`, to a caller that may force its release: the exact claim the caller saw. */
+  forceReleaseClaimId?: string;
+}
+
+/** A `project.status` detail entry with the claim fields the controller releases to a claim holder or administrator. */
+export type ClaimedRegistrationStatus = RegistrationStatus & ClaimFields & {
+  /** The claim's pin, as on the summary. */
+  claimWorktreePath?: string;
+};
+
+/** A registration read from `project.list` or compact `project.status`, which may carry the pin and, if parentless, the claim fields. */
+export type ClaimedRegistration = ListedRegistration & ClaimFields;
+
+/** Who holds a claim, as the detail form names it. */
+const HOLDER_KINDS = ["human", "agent", "installation", "operator"] as const;
+
+function parseOwnClaim(value: unknown): OwnClaim {
+  const claim = exact(value, ["claimId", "worktreePath", "expiresAt"]);
+  if (!isClaimId(claim.claimId) || !isClaimWorktreePath(claim.worktreePath)) throw malformed();
+  return { claimId: claim.claimId, worktreePath: claim.worktreePath, expiresAt: canonicalInstant(claim.expiresAt) };
+}
+
+function parseStatusRegistration(value: unknown, fullAuthority: boolean): ClaimedRegistrationStatus {
+  const { summary, raw } = parseSummary(value, ["selectedWorktreePath", "startedAt", "managedServer"], ["launch", "claimHolder", "ownClaim", "forceReleaseClaimId"]);
+  const detail: ClaimedRegistrationStatus = {
     ...summary, selectedWorktreePath: nullableText(raw.selectedWorktreePath),
     startedAt: raw.startedAt === null ? null : instant(raw.startedAt), managedServer: bool(raw.managedServer),
   };
@@ -803,11 +878,36 @@ function parseStatusRegistration(value: unknown, fullAuthority: boolean): Regist
   if (has(raw, "claimHolder")) {
     if (summary.claim === "none") throw malformed();
     const holder = exact(raw.claimHolder, ["kind", "accountId"]);
+    // The contract's `ClaimHolder` lists every kind the controller names; the closed list above is the browser's own check.
     detail.claimHolder = {
-      kind: oneOf<ClaimHolder["kind"]>(holder.kind, ["human", "agent"]), accountId: holder.accountId === null ? null : accountIdOf(holder.accountId),
+      kind: oneOf<string>(holder.kind, HOLDER_KINDS) as ClaimHolder["kind"], accountId: holder.accountId === null ? null : accountIdOf(holder.accountId),
     };
   } else if (fullAuthority && summary.claim !== "none") throw mismatched();
+  parseClaimFields(summary, raw, detail);
   return detail;
+}
+
+/**
+ * The own claim belongs to an own relation and the force target to another's claim; nothing else carries either.
+ * A controller that does not release them yet is not an error: the dashboard then offers no renew, release or force.
+ */
+function parseClaimFields(summary: ListedRegistration, raw: Record<string, unknown>, target: ClaimFields): void {
+  if (has(raw, "ownClaim")) {
+    if (summary.claim !== "own") throw malformed();
+    target.ownClaim = parseOwnClaim(raw.ownClaim);
+  }
+  if (has(raw, "forceReleaseClaimId")) {
+    if (summary.claim !== "other" || !isClaimId(raw.forceReleaseClaimId)) throw malformed();
+    target.forceReleaseClaimId = raw.forceReleaseClaimId;
+  }
+}
+
+/** A parentless list entry: the summary with the claim fields of a detail entry, which it has no status to carry. */
+function parseParentlessRegistration(value: unknown): ClaimedRegistration {
+  const { summary, raw } = parseSummary(value, [], ["ownClaim", "forceReleaseClaimId"]);
+  const entry: ClaimedRegistration = { ...summary };
+  parseClaimFields(summary, raw, entry);
+  return entry;
 }
 
 // project.list ---------------------------------------------------------------
@@ -819,7 +919,9 @@ function parseListPage(value: unknown, limit: number, fullAuthority: boolean): {
   const body = exact(value, ["items", "nextCursor"]);
   const items = array(body.items, limit).map(entry => {
     const raw = exact(entry, LIST_ITEM_KEYS);
-    const registrations = array(raw.registrations, MAX_PROJECT_REGISTRATIONS).map(registration => parseSummary(registration).summary);
+    // Only a parentless registration carries claim fields in the list: it has no `project.status` to read them from.
+    const registrations = array(raw.registrations, MAX_PROJECT_REGISTRATIONS)
+      .map(registration => (raw.projectId === null ? parseParentlessRegistration(registration) : parseSummary(registration).summary));
     ascending(registrations.map(registration => registration.registrationId));
     const truncated = bool(raw.registrationsTruncated);
     registrationBound(registrations, truncated);
@@ -1220,6 +1322,159 @@ export async function projectMutation<N extends ProjectMutationId>(credential: P
       throw sentWriteFailure(error);
     }
   }, true);
+}
+
+// Claims (D3-4) ---------------------------------------------------------------
+
+/** Own names of the four claim operations only. */
+export function isClaimOperationId(operation: unknown): operation is ClaimOperationId {
+  return typeof operation === "string" && (claimOperationIds as readonly string[]).includes(operation);
+}
+
+/** The checked copy of a claim success for the parsed request, or the fault it names. */
+function claimAnswer<N extends ClaimOperationId>(operation: N, request: ClaimInput<N>, answer: unknown): ClaimResults[N] {
+  try { return parseClaimResult(operation, request, answer); } catch (error) {
+    throw error instanceof ClaimResultError && error.reason === "mismatched_result" ? mismatched() : malformed();
+  }
+}
+
+/**
+ * One claim operation on the operations surface: `claim.acquire`, `claim.renew`,
+ * `claim.release` or `claim.force_release`, as `POST /api/operations/<id>`
+ * under the same credential, bounds, single send and idempotency key rules as
+ * a project mutation. The input must pass the shared `parseClaimInput` and
+ * never carries `idempotencyKey`. The three operations of the holder need a
+ * live coordination session (`liveSession`): they are never sent unbound, so a
+ * missing handle is `coordination_required` and a capacity refusal of the
+ * tab's session is `coordination_capacity`, both before anything is sent.
+ * `claim.force_release` needs no session of its own and, as a human act of
+ * the dashboard, may be sent unbound after a capacity refusal. A success is
+ * delivered only as the checked copy of `parseClaimResult` for the parsed
+ * request; any other 200 answer is `malformed_response` or
+ * `mismatched_response` with the effect `unknown`, as is an unclassified
+ * failure after sending.
+ */
+export async function claimOperation<N extends ClaimOperationId>(credential: ProjectReadCredential, operation: N, input: object,
+  options: { idempotencyKey?: string; signal?: AbortSignal; tab?: TabCoordination } = {}): Promise<ClaimResults[N]> {
+  const prepared = prepare(credential);
+  if (!isClaimOperationId(operation)) throw localError("unknown_operation");
+  const raw = plainInput(input);
+  if (Object.prototype.hasOwnProperty.call(raw, "idempotencyKey")) throw localError("invalid_input");
+  const { idempotencyKey: key, signal, tab } = options;
+  if (key !== undefined && (typeof key !== "string" || !IDEMPOTENCY_KEY.test(key))) throw localError("invalid_idempotency_key");
+  let serialized: string;
+  // The parsed body as sent: the answer is confirmed against it, never against `raw`, which the caller may change.
+  let request: ClaimInput<N>;
+  try { serialized = JSON.stringify(raw); request = parseClaimInput(operation, JSON.parse(serialized)); } catch { throw localError("invalid_input"); }
+  if (new TextEncoder().encode(serialized).byteLength > PROJECT_MUTATION_BODY_BYTES) throw localError("request_too_large");
+  const sessionBound = operation !== "claim.force_release";
+  return coordinated(prepared, tab, signal, async presentation => {
+    try {
+      const answer = await post(prepared, operation, raw, signal, {
+        ...(presentation === undefined ? {} : { presentation }), mutation: true, ...(key === undefined ? {} : { idempotencyKey: key }), serialized,
+      });
+      return claimAnswer(operation, request, answer);
+    } catch (error) {
+      throw sentWriteFailure(error);
+    }
+  }, true, sessionBound);
+}
+
+// Runtime lifecycle (D3-5) ----------------------------------------------------
+
+/** Own names of the five runtime mutations only. */
+export function isRuntimeMutationId(operation: unknown): operation is RuntimeMutationId {
+  return typeof operation === "string" && (runtimeMutationIds as readonly string[]).includes(operation);
+}
+
+/** The checked copy of a runtime success for the parsed request, or the fault it names. */
+function runtimeAnswer<N extends RuntimeOperationId>(operation: N, request: RuntimeInput<N>, answer: unknown): RuntimeResults[N] {
+  try { return parseRuntimeResult(operation, request, answer); } catch (error) {
+    throw error instanceof RuntimeResultError && error.reason === "mismatched_result" ? mismatched() : malformed();
+  }
+}
+
+/**
+ * One runtime lifecycle mutation (`runtime.start`, `runtime.restart`,
+ * `runtime.stop`, `runtime.switch` or `runtime.force_stop`) on the operations
+ * surface, under the same credential, bounds, single send and idempotency key
+ * rules as a project mutation. The input must pass the shared
+ * `parseRuntimeInput`. A claim is never acquired or required by it: it only
+ * respects a claim another session holds, which the controller refuses as
+ * `claim_held`. The request presents the tab's binding when it has one. A
+ * success is delivered only as the checked copy of `parseRuntimeResult` for
+ * the parsed request; any other 200 answer is `malformed_response` or
+ * `mismatched_response` with the effect `unknown`, as is an unclassified
+ * failure after sending. A receipt whose outcome is `failed` is a success of
+ * the request: the caller reads its `error` code.
+ */
+export async function runtimeOperation<N extends RuntimeMutationId>(credential: ProjectReadCredential, operation: N, input: object,
+  options: { idempotencyKey?: string; signal?: AbortSignal; tab?: TabCoordination } = {}): Promise<RuntimeResults[N]> {
+  const prepared = prepare(credential);
+  if (!isRuntimeMutationId(operation)) throw localError("unknown_operation");
+  const raw = plainInput(input);
+  if (Object.prototype.hasOwnProperty.call(raw, "idempotencyKey")) throw localError("invalid_input");
+  const { idempotencyKey: key, signal, tab } = options;
+  if (key !== undefined && (typeof key !== "string" || !IDEMPOTENCY_KEY.test(key))) throw localError("invalid_idempotency_key");
+  let serialized: string;
+  let request: RuntimeInput<N>;
+  try { serialized = JSON.stringify(raw); request = parseRuntimeInput(operation, JSON.parse(serialized)); } catch { throw localError("invalid_input"); }
+  if (new TextEncoder().encode(serialized).byteLength > PROJECT_MUTATION_BODY_BYTES) throw localError("request_too_large");
+  return coordinated(prepared, tab, signal, async presentation => {
+    try {
+      const answer = await post(prepared, operation, raw, signal, {
+        ...(presentation === undefined ? {} : { presentation }), mutation: true, ...(key === undefined ? {} : { idempotencyKey: key }), serialized,
+      });
+      return runtimeAnswer(operation, request, answer);
+    } catch (error) {
+      throw sentWriteFailure(error);
+    }
+  }, true);
+}
+
+/** Most `runtime.metrics` pages one read follows: every page but the last is full, so 5,000 registrations at 100 each. */
+const MAX_METRICS_PAGES = 60;
+
+/**
+ * Every registration's resource sample (`runtime.metrics`), across all pages, as `POST /api/operations/runtime.metrics`
+ * under the credential and, with `tab`, the tab's binding like any read. Pages follow the cursor each one returned,
+ * never repeating a cursor or a registration, and a page the transport refuses as too large is asked for again, at the
+ * same cursor, with half the page size. The answer is delivered only as the checked copy `parseRuntimeResult` gives.
+ */
+export async function runtimeMetrics(credential: ProjectReadCredential, options: { signal?: AbortSignal; tab?: TabCoordination } = {}): Promise<RuntimeMetricsItem[]> {
+  const prepared = prepare(credential);
+  const { signal, tab } = options;
+  return coordinated(prepared, tab, signal, async presentation => {
+    const result: RuntimeMetricsItem[] = [];
+    const seen = new Set<string>();
+    const cursors = new Set<string>();
+    let cursor: string | null = null, limit = MAX_PAGE_SIZE;
+    for (let pages = 0; ; pages++) {
+      if (pages >= MAX_METRICS_PAGES + 8) throw localError("too_many_pages");
+      const request: RuntimeInput<"runtime.metrics"> = { limit, cursor };
+      let answer: unknown;
+      try {
+        answer = await post(prepared, "runtime.metrics", cursor === null ? { limit } : { limit, cursor }, signal, presentation === undefined ? {} : { presentation });
+      } catch (error) {
+        if (error instanceof ProjectReadError && error.category === "payload_too_large" && error.reason === "response_too_large" && limit > 1) {
+          limit = Math.max(1, Math.floor(limit / 2));
+          continue;
+        }
+        throw error;
+      }
+      const page = runtimeAnswer("runtime.metrics", request, answer);
+      for (const item of page.items) {
+        if (seen.has(item.registrationId)) throw malformed();
+        seen.add(item.registrationId);
+        result.push(item);
+      }
+      if (result.length > MAX_CATALOG_REGISTRATIONS) throw localError("too_many_registrations");
+      if (page.nextCursor === null) return result;
+      if (cursors.has(page.nextCursor)) throw malformed();
+      cursors.add(page.nextCursor);
+      cursor = page.nextCursor;
+    }
+  });
 }
 
 /**

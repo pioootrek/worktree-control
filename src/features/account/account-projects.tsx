@@ -1,7 +1,7 @@
 "use client";
 
-import { useCallback, useEffect, useId, useRef, useState } from "react";
-import { AlertTriangle, LoaderCircle, RefreshCw, Settings2, Unlink } from "lucide-react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { AlertTriangle, LoaderCircle, LockKeyhole, RefreshCw, Settings2, Unlink } from "lucide-react";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -9,19 +9,30 @@ import { Label } from "@/components/ui/label";
 import { useI18n } from "@/i18n/provider";
 import type { TranslationKey } from "@/i18n/messages";
 import {
-  listAllProjects, ProjectReadError, projectStatus, projectWorktrees,
+  describeSession, listAllProjects, ProjectReadError, projectStatus, projectWorktrees,
   type DiscoveredWorktree, type ProjectId, type ProjectListItem, type ProjectStatusDetail, type ProjectWorktreesResult,
   type ProjectReadCredential, type RegistrationStatus, type RegistrationSummary, type RegistrationWorktrees,
 } from "@/features/projects/project-reads-client";
 import { ProjectManagementDialog } from "@/features/projects/project-management-dialog";
+import { registrationViews } from "@/features/projects/registry-claims";
+import { useRegistrationActions, type RegistrationControls } from "@/features/projects/use-registration-actions";
+import { AccountRegistrationControls } from "@/features/account/account-registration-controls";
+import type { ProjectPermission } from "@/shared/contracts/operations";
 import type { TabCoordination } from "@/features/coordination/tab-coordination";
 
 /**
  * The account-mode Projects tab: a view of the shared project reads
  * (`project.list`, `project.status`, `project.worktrees`) on the session
  * cookie. Nothing here grants or infers an action: the reads carry no
- * actions, and claims, runtime control, tests and configuration are not
- * available to accounts on this surface yet.
+ * actions. Claims and managed-server control (D3-4/D3-5) are the shared
+ * `claim.*` and `runtime.*` operations, sent by `AccountRegistrationControls`
+ * on the same cookie and the tab's coordination session. They are offered only
+ * where `session.describe` lists the permission for this project (read only
+ * when the account asks to see the controls, and again on a manual refresh
+ * while they are shown), each stop, restart, switch and
+ * forced release asks first, and the controller decides every request again.
+ * Tests and configuration are not available to accounts on this surface yet.
+ * Renewal is explicit: nothing here renews a claim because the page is visible.
  *
  * Project and registration writes belong to the shared project management
  * dialog. "Manage projects" opens it on the selected project, or to create one
@@ -445,6 +456,38 @@ function ProjectDetail({ project, credential, coordination, refreshes, onAccessL
     setDiscovery({ result: outcome.value, failure: null, loading: false });
   };
 
+  // What `session.describe` says the account holds on this project: a hint that decides which controls show.
+  const [permissions, setPermissions] = useState<ReadonlySet<ProjectPermission> | null>(null);
+  const [controlsShown, setControlsShown] = useState(false);
+  const [permissionsFailed, setPermissionsFailed] = useState(false);
+  const readPermissions = useCallback(async () => {
+    const outcome = await read(signal => describeSession(credential, signal));
+    if (!outcome) return;
+    if (!outcome.ok) {
+      if (outcome.failure === "session") onSessionLost();
+      else setPermissionsFailed(true);
+      return;
+    }
+    setPermissionsFailed(false);
+    const description = outcome.value;
+    const entry = description.projects.find(item => item.projectId === projectId);
+    // A project the truncated description does not list gets no controls; it is never guessed.
+    setPermissions(description.fullAuthority
+      ? new Set<ProjectPermission>(["claims:manage", "runtime:control", "runtime:administer"])
+      : new Set(entry?.permissions ?? []));
+  }, [credential, onSessionLost, projectId, read]);
+  const loadPermissions = useCoalesced(readPermissions);
+  useEffect(() => { if (controlsShown) void loadPermissions(); }, [controlsShown, loadPermissions, refreshes]);
+
+  const views = useMemo(() => registrationViews(
+    [{ projectId, name: project.name, status: project.status, registrations: status?.registrations ?? [], registrationsTruncated: false }],
+    new Map((status?.registrations ?? []).map(entry => [entry.registrationId, entry])),
+  ), [project.name, project.status, projectId, status]);
+  const [notice, setNotice] = useState<string | null>(null);
+  const controlsFor = useRegistrationActions({
+    credential, tab: coordination, views, notify: setNotice, onChanged: () => { void loadStatus(); }, onSessionLost,
+  });
+
   const name = status?.name ?? project.name;
   const archived = (status?.status ?? project.status) === "archived";
   const worktrees = discovery.result;
@@ -481,6 +524,24 @@ function ProjectDetail({ project, credential, coordination, refreshes, onAccessL
             </Button>
             <p className="min-w-0 text-xs text-muted-foreground">{t("accountProjects.worktreesHint")}</p>
           </div>
+          {!archived && (
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+              <Button variant="outline" aria-expanded={controlsShown} data-account-controls-toggle onClick={() => setControlsShown(shown => !shown)}>
+                <LockKeyhole aria-hidden className="size-4" />{t(controlsShown ? "accountControls.hide" : "accountControls.show")}
+              </Button>
+              <p className="min-w-0 text-xs text-muted-foreground">{t("accountControls.hint")}</p>
+            </div>
+          )}
+          {controlsShown && permissions === null && !permissionsFailed && (
+            <p role="status" className="text-sm text-muted-foreground">
+              <LoaderCircle className="mr-2 inline size-4 animate-spin motion-reduce:animate-none" aria-hidden />{t("accountControls.loading")}
+            </p>
+          )}
+          {controlsShown && permissionsFailed && (
+            <Alert variant="destructive" data-account-controls-failed>
+              <AlertTriangle aria-hidden /><AlertDescription>{t("accountControls.failed")}</AlertDescription>
+            </Alert>
+          )}
           {discovery.loading && <p role="status" className="text-sm text-muted-foreground">{t("accountProjects.worktreesLoading")}</p>}
           {worktreesFailure && (
             <Alert variant={worktreesFailure === "changed" || worktreesFailure === "busy" ? "warning" : "destructive"} data-worktrees-failure={worktreesFailure}>
@@ -494,11 +555,14 @@ function ProjectDetail({ project, credential, coordination, refreshes, onAccessL
               <ul className="grid min-w-0 gap-3" aria-label={t("accountProjects.registrations")}>
                 {status.registrations.map(registration => (
                   <RegistrationItem key={registration.registrationId} registration={registration}
+                    controls={controlsFor(registration.registrationId, registration.name)}
+                    permissions={controlsShown && !archived ? permissions : null}
                     worktrees={worktrees?.registrations.find(entry => entry.registrationId === registration.registrationId) ?? null}
                     onDetach={from => onDetach(from, projectId, registration.registrationId)} />
                 ))}
               </ul>
             )}
+          {notice && <p role="status" className="text-sm" data-registration-notice>{notice}</p>}
           {/* The status lists every registration; a discovery covers only the first 16, as the notice says. */}
           {worktrees?.registrationsTruncated && (
             <p className="text-sm text-muted-foreground" data-worktree-registrations-truncated>
@@ -511,8 +575,11 @@ function ProjectDetail({ project, credential, coordination, refreshes, onAccessL
   );
 }
 
-function RegistrationItem({ registration, worktrees, onDetach }: {
+function RegistrationItem({ registration, controls, permissions, worktrees, onDetach }: {
   registration: RegistrationStatus | RegistrationSummary;
+  controls: RegistrationControls;
+  /** The account's permissions on the project, or null when they are unknown or the project is archived. */
+  permissions: ReadonlySet<ProjectPermission> | null;
   worktrees: RegistrationWorktrees | null;
   onDetach: (from: HTMLElement) => void;
 }) {
@@ -549,6 +616,7 @@ function RegistrationItem({ registration, worktrees, onDetach }: {
         {detail?.startedAt && field(t("accountProjects.startedAt"), new Intl.DateTimeFormat(locale, { dateStyle: "short", timeStyle: "short" }).format(new Date(detail.startedAt)))}
       </dl>
       {worktrees && <WorktreeList name={registration.name} entry={worktrees} />}
+      <AccountRegistrationControls registration={registration} controls={controls} permissions={permissions} worktrees={worktrees} nameId={nameId} />
     </li>
   );
 }

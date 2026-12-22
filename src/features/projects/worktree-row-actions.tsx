@@ -1,7 +1,7 @@
 "use client";
 
 import { useId, useRef, useState } from "react";
-import { ExternalLink, Info, LoaderCircle, LockKeyhole, MoreHorizontal, Play, RefreshCw, RotateCcw, ScrollText, Square, UnlockKeyhole } from "lucide-react";
+import { Clock, ExternalLink, Info, LoaderCircle, LockKeyhole, MoreHorizontal, Play, RefreshCw, RotateCcw, ScrollText, Square, UnlockKeyhole } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -9,32 +9,41 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSepara
 import { Metric } from "@/components/metric";
 import { useI18n } from "@/i18n/provider";
 import type { ProjectSnapshot, Worktree } from "@/shared/contracts";
+import { ForceReleaseDialog } from "./confirm-dialog";
+import type { ReserveAction } from "./registration-actions";
+import { claimPins, type RegistrationView } from "./registry-claims";
 
 export interface WorktreeRowActionsProps {
   snapshot: ProjectSnapshot;
   worktree: Worktree;
   busy: boolean;
   pendingPath: string | null;
+  /** The registry's view of the registration's claim; nothing of a claim comes from the snapshot. */
+  view: RegistrationView;
+  /** The session can send claim and runtime operations. */
+  ready: boolean;
   onOperate: (operation: "start" | "stop" | "restart" | "switch", path: string) => void;
-  onReserve: (action: "acquire" | "release" | "force-release", path: string) => void;
+  onReserve: (action: ReserveAction, path: string) => void;
   onOpenLogs: () => void;
   details?: { size: string; measuredAt: string | null; lastLaunch: string; lastCommit: string; mergeUnknown: boolean };
 }
 
-export function WorktreeRowActions({ snapshot, worktree, busy, pendingPath, onOperate, onReserve, onOpenLogs, details }: WorktreeRowActionsProps) {
+export function WorktreeRowActions({ snapshot, worktree, busy, pendingPath, view, ready, onOperate, onReserve, onOpenLogs, details }: WorktreeRowActionsProps) {
   const { t, locale } = useI18n();
   const [dialog, setDialog] = useState<"switch" | "details" | "release" | null>(null);
   const targetDescriptionId = useId();
   const menuTrigger = useRef<HTMLButtonElement>(null);
   const dialogOrigin = useRef<HTMLButtonElement | null>(null);
-  const { project, runtime, reservation } = snapshot;
+  const { project, runtime } = snapshot;
+  // Only another session's claim blocks the server; the claim this session holds protects it from others.
+  const heldByOther = view.relation === "other";
   const branch = worktree.branch ?? "detached HEAD";
   const located = runtime.worktreePath === worktree.path;
   const running = runtime.phase === "running";
   const transitioning = runtime.phase === "starting" || runtime.phase === "stopping";
   const progress = transitioning ? located : busy && pendingPath === worktree.path;
-  const blocked = busy || !!reservation || worktree.prunable;
-  const pinned = reservation?.worktreePath === worktree.path;
+  const blocked = busy || heldByOther || !ready || worktree.prunable;
+  const pinned = claimPins(view, worktree.path);
   const from = snapshot.worktrees.find((w) => w.path === runtime.worktreePath)?.branch ?? runtime.worktreePath ?? "—";
   const openServer = () => {
     // Build a fresh origin: dashboard pairing query parameters must never be forwarded.
@@ -54,7 +63,7 @@ export function WorktreeRowActions({ snapshot, worktree, busy, pendingPath, onOp
   };
 
   return <div className="flex flex-wrap items-center justify-end gap-1.5 max-md:justify-start">
-    {project.launchPreset !== "none" && <Button size="sm" variant="outline" aria-describedby={targetDescriptionId} disabled={progress || (running && located ? busy : blocked)} title={reservation ? t("row.reserved") : undefined}
+    {project.launchPreset !== "none" && <Button size="sm" variant="outline" aria-describedby={targetDescriptionId} disabled={progress || (running && located ? busy : blocked)} title={heldByOther ? t("row.reserved") : undefined}
       onClick={(event) => {
         if (running && located) openServer();
         else if (running) { dialogOrigin.current = event.currentTarget; setDialog("switch"); }
@@ -67,7 +76,8 @@ export function WorktreeRowActions({ snapshot, worktree, busy, pendingPath, onOp
     </Button>}
     <span id={targetDescriptionId} className="sr-only">{t("worktreeLayout.actionTarget", { project: project.name, branch })}</span>
     {located && runtime.phase === "failed" ? <Button size="sm" variant="outline" aria-label={t("worktreeLayout.serverFailureLogsFor", { project: project.name, branch })} onClick={onOpenLogs}><ScrollText aria-hidden />{t("worktreeLayout.serverFailureLogs")}</Button> : null}
-    {reservation && !(running && located) ? <span className="text-xs text-muted-foreground">{t("row.reserved")}</span> : null}
+    {heldByOther && !(running && located) ? <span className="text-xs text-muted-foreground">{t("row.reserved")}</span> : null}
+    {pinned && view.relation === "own" ? <span className="text-xs text-muted-foreground">{t("registration.rowOwn")}</span> : null}
     <DropdownMenu>
       <DropdownMenuTrigger asChild><Button ref={menuTrigger} variant="ghost" size="icon-sm" aria-label={t("worktreeLayout.moreForProject", { branch, project: project.name })}><MoreHorizontal aria-hidden /></Button></DropdownMenuTrigger>
       <DropdownMenuContent align="end">
@@ -78,23 +88,29 @@ export function WorktreeRowActions({ snapshot, worktree, busy, pendingPath, onOp
           <DropdownMenuItem disabled={blocked} onSelect={() => onOperate("stop", worktree.path)}><Square aria-hidden />{t("row.stop")}</DropdownMenuItem>
         </> : null}
         <DropdownMenuSeparator />
-        {pinned ? <DropdownMenuItem disabled={busy} onSelect={() => { if (reservation.kind === "agent") { dialogOrigin.current = menuTrigger.current; setDialog("release"); } else onReserve("release", worktree.path); }}><UnlockKeyhole aria-hidden />{t(reservation.kind === "agent" ? "project.forceRelease" : "project.release")}</DropdownMenuItem>
-          : <DropdownMenuItem disabled={blocked} onSelect={() => onReserve("acquire", worktree.path)}><LockKeyhole aria-hidden />{t("project.reserve")}</DropdownMenuItem>}
+        {pinned && view.relation === "own" ? <>
+          <DropdownMenuItem disabled={busy || !ready || !view.own} onSelect={() => onReserve("renew", worktree.path)}><Clock aria-hidden />{t("registration.renew")}</DropdownMenuItem>
+          <DropdownMenuItem disabled={busy || !ready || !view.own} onSelect={() => onReserve("release", worktree.path)}><UnlockKeyhole aria-hidden />{t("project.release")}</DropdownMenuItem>
+        </> : pinned && heldByOther
+          ? <DropdownMenuItem disabled={busy || !ready || view.forceClaimId === null} onSelect={() => { dialogOrigin.current = menuTrigger.current; setDialog("release"); }}><UnlockKeyhole aria-hidden />{t("project.forceRelease")}</DropdownMenuItem>
+          : <DropdownMenuItem disabled={blocked || view.relation !== "none"} onSelect={() => onReserve("acquire", worktree.path)}><LockKeyhole aria-hidden />{t("project.reserve")}</DropdownMenuItem>}
       </DropdownMenuContent>
     </DropdownMenu>
-    <AlertDialog open={dialog === "switch" || dialog === "release"} onOpenChange={(open) => { if (!open) setDialog(null); }}>
+    <AlertDialog open={dialog === "switch"} onOpenChange={(open) => { if (!open) setDialog(null); }}>
       <AlertDialogContent onCloseAutoFocus={restoreDialogFocus}>
         <AlertDialogHeader>
-          <AlertDialogTitle>{dialog === "release" ? t("project.forceRelease") : t("row.switchTitle", { branch })}</AlertDialogTitle>
-          <AlertDialogDescription className="break-all">{dialog === "release" ? t("project.forceReleaseConfirm") : t("row.switchDescription", { from, to: branch, port: project.port })}</AlertDialogDescription>
+          <AlertDialogTitle>{t("row.switchTitle", { branch })}</AlertDialogTitle>
+          <AlertDialogDescription className="break-all">{t("row.switchDescription", { from, to: branch, port: project.port })}</AlertDialogDescription>
         </AlertDialogHeader>
         <AlertDialogFooter>
           <AlertDialogCancel>{t("common.cancel")}</AlertDialogCancel>
-          <AlertDialogAction disabled={dialog === "release" ? busy || !pinned : blocked || !running || located}
-            onClick={() => dialog === "release" ? onReserve("force-release", worktree.path) : onOperate("switch", worktree.path)}>{t(dialog === "release" ? "project.forceRelease" : "row.switch")}</AlertDialogAction>
+          <AlertDialogAction disabled={blocked || !running || located} onClick={() => onOperate("switch", worktree.path)}>{t("row.switch")}</AlertDialogAction>
         </AlertDialogFooter>
       </AlertDialogContent>
     </AlertDialog>
+    <ForceReleaseDialog open={dialog === "release"} onOpenChange={(open) => { if (!open) setDialog(null); }} holderKind={view.holderKind}
+      name={`${project.name} · ${branch}`} disabled={busy || !ready || !pinned || view.forceClaimId === null}
+      onConfirm={() => onReserve("force-release", worktree.path)} onCloseAutoFocus={restoreDialogFocus} />
     <Dialog open={dialog === "details"} onOpenChange={(open) => { if (!open) setDialog(null); }}>
       <DialogContent className="max-h-[90vh] overflow-y-auto" onCloseAutoFocus={restoreDialogFocus}>
         <DialogHeader><DialogTitle className="break-all">{branch}</DialogTitle><DialogDescription>{t("row.detailsDescription")}</DialogDescription></DialogHeader>

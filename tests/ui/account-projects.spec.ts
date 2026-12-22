@@ -2,7 +2,7 @@ import { expect, test, type Page } from "@playwright/test";
 
 import { translate, type TranslationKey } from "../../src/i18n/messages";
 import {
-  ADMIN_INSTALLATION_PERMISSIONS, FIXTURE_PROJECT_ID, fixtureRegistration, mountAccount, rolePermissions,
+  ADMIN_INSTALLATION_PERMISSIONS, FIXTURE_PROJECT_ID, fixtureClaimId, fixtureRegistration, mountAccount, rolePermissions,
   type AccountFixture, type FixtureProject, type MutationOutcome, type ProjectMutationCall,
 } from "./account-fixture";
 
@@ -558,5 +558,119 @@ test("Manage projects: long names fit the dialog at 320 and 390 px in English an
     }
   }
   expect(fixture.mutationCalls).toEqual([]);
+  expect(fixture.errors).toEqual([]);
+});
+
+// ---------------------------------------------------------------------------
+// Claims and managed-server control from the account Projects tab (D3-4/D3-5). The controls are offered only on
+// request, which reads `session.describe` for the account's permissions on the project; each action is the shared
+// `claim.*` or `runtime.*` operation under the cookie and the tab's binding, with one idempotency key per intent
+// (none for a renewal). A claim only reserves: it never starts the server. Stop, restart, switch and a forced
+// release ask first, and a failure shows fixed localized text, never the controller's.
+// ---------------------------------------------------------------------------
+
+const showControls = async (page: Page) => {
+  await page.locator("[data-account-controls-toggle]").click();
+  await expect(tabRegistration(page, "web").locator('[data-registration-controls="web"]')).toBeVisible();
+};
+const controlsOf = (page: Page) => tabRegistration(page, "web").locator('[data-registration-controls="web"]');
+const lifecycle = (fixture: AccountFixture) => fixture.lifecycleCalls.map(call => [call.operation, call.body]);
+
+test("Claims and control: nothing is read or offered until asked, then a claim only reserves and the server runs on its own operations", async ({ page }) => {
+  const fixture = await mountAccount(page, { preAuthenticated: true });
+  await expect(tabRegistration(page, "web")).toBeVisible();
+  await expect(page.locator("[data-registration-controls]")).toHaveCount(0);
+  await expect(page.getByRole("button", { name: en("project.reserve"), exact: true })).toHaveCount(0);
+  expect(fixture.lifecycleCalls).toEqual([]);
+
+  await showControls(page);
+  const controls = controlsOf(page);
+  await expect(controls.getByLabel(en("accountControls.target"), { exact: true })).toHaveValue("/fixture/web");
+  await controls.getByRole("button", { name: en("project.reserve"), exact: true }).click();
+  await expect(controls.getByRole("button", { name: en("registration.renew"), exact: true })).toBeVisible();
+  const claimId = fixtureClaimId(101);
+  expect(lifecycle(fixture)).toEqual([["claim.acquire", { registrationId: "web", worktreePath: "/fixture/web", expectedMappingVersion: 1 }]]);
+  // The claim started nothing: the server is still stopped, and only the user's Start changes that.
+  await expect(tabRegistration(page, "web")).toContainText(en("phase.stopped"));
+  const secrets = new Set(fixture.coordination.sessions.map(session => session.secret));
+  const acquire = fixture.lifecycleCalls[0]!;
+  expect(acquire).toMatchObject({ authorization: null, productToken: null });
+  expect(acquire.idempotencyKey).toMatch(KEY);
+  expect(secrets.has(acquire.coordination ?? "")).toBe(true);
+
+  await controls.getByRole("button", { name: en("registration.renew"), exact: true }).click();
+  await expect.poll(() => fixture.lifecycleCalls.length).toBe(2);
+  expect(lifecycle(fixture)[1]).toEqual(["claim.renew", { registrationId: "web", claimId }]);
+  expect(fixture.lifecycleCalls[1]!.idempotencyKey).toBeNull();
+
+  await controls.getByRole("button", { name: en("row.start"), exact: true }).click();
+  await expect(tabRegistration(page, "web")).toContainText(en("phase.running"));
+  expect(lifecycle(fixture)[2]).toEqual(["runtime.start", { registrationId: "web", worktreePath: "/fixture/web", expectedMappingVersion: 1 }]);
+
+  // A stop asks first.
+  await controls.getByRole("button", { name: en("row.stop"), exact: true }).click();
+  const confirmation = page.getByRole("alertdialog");
+  await expect(confirmation).toContainText(en("accountControls.confirm.stop", { name: "web" }));
+  await confirmation.getByRole("button", { name: en("common.cancel"), exact: true }).click();
+  expect(fixture.lifecycleCalls).toHaveLength(3);
+  await controls.getByRole("button", { name: en("row.stop"), exact: true }).click();
+  await confirmation.getByRole("button", { name: en("row.stop"), exact: true }).click();
+  await expect(tabRegistration(page, "web")).toContainText(en("phase.stopped"));
+  expect(lifecycle(fixture)[3]).toEqual(["runtime.stop", { registrationId: "web", expectedMappingVersion: 1 }]);
+
+  await controls.getByRole("button", { name: en("project.release"), exact: true }).click();
+  await expect(controls.getByRole("button", { name: en("project.reserve"), exact: true })).toBeVisible();
+  expect(lifecycle(fixture)[4]).toEqual(["claim.release", { registrationId: "web", claimId }]);
+  expect(fixture.errors).toEqual([]);
+});
+
+test("Claims and control: a reader's role offers none of it", async ({ page }) => {
+  const fixture = await mountAccount(page, {
+    preAuthenticated: true,
+    projects: [{ projectId: FIXTURE_PROJECT_ID, name: "Fixture Web", status: "active", registrations: [fixtureRegistration("web")], permissions: rolePermissions("reader") }],
+  });
+  await expect(tabRegistration(page, "web")).toBeVisible();
+  await showControls(page);
+  await expect(controlsOf(page)).toHaveCount(0);
+  await expect(tabRegistration(page, "web").locator('[data-registration-controls="none"]')).toContainText(en("accountControls.readOnly"));
+  await expect(page.getByRole("button", { name: en("row.start"), exact: true })).toHaveCount(0);
+  expect(fixture.lifecycleCalls).toEqual([]);
+});
+
+test("Claims and control: another session's claim blocks the server and only a confirmed forced release by an administrator frees it", async ({ page }) => {
+  const held = fixtureRegistration("web", {
+    claim: "other", claimWorktreePath: "/fixture/web", forceReleaseClaimId: fixtureClaimId(7), claimHolder: { kind: "agent", accountId: null },
+  });
+  const fixture = await mountAccount(page, {
+    preAuthenticated: true,
+    projects: [{ projectId: FIXTURE_PROJECT_ID, name: "Fixture Web", status: "active", registrations: [held] }],
+  });
+  await expect(tabRegistration(page, "web")).toContainText(en("accountProjects.claim.other"));
+  await showControls(page);
+  const controls = controlsOf(page);
+  await expect(controls.getByRole("button", { name: en("row.start"), exact: true })).toBeDisabled();
+  await expect(controls.getByRole("button", { name: en("project.reserve"), exact: true })).toHaveCount(0);
+  await controls.getByRole("button", { name: en("project.forceRelease"), exact: true }).click();
+  const confirmation = page.getByRole("alertdialog");
+  await expect(confirmation).toContainText(en("registration.holder.agent"));
+  await confirmation.getByRole("button", { name: en("common.cancel"), exact: true }).click();
+  expect(fixture.lifecycleCalls).toEqual([]);
+  await controls.getByRole("button", { name: en("project.forceRelease"), exact: true }).click();
+  await confirmation.getByRole("button", { name: en("project.forceRelease"), exact: true }).click();
+  await expect(controls.getByRole("button", { name: en("project.reserve"), exact: true })).toBeVisible();
+  expect(lifecycle(fixture)).toEqual([["claim.force_release", { registrationId: "web", claimId: fixtureClaimId(7) }]]);
+  expect(fixture.lifecycleCalls[0]!.idempotencyKey).toMatch(KEY);
+  expect(fixture.errors).toEqual([]);
+});
+
+test("Claims and control: a refused start shows fixed localized text, never the controller's words", async ({ page }) => {
+  const fixture = await mountAccount(page, { preAuthenticated: true });
+  await showControls(page);
+  fixture.lifecycleOverride = () => ({
+    status: 409, json: { error: { category: "conflict", status: 409, reason: "capacity_exhausted", retry: "none", effect: "not_started" } },
+  });
+  await controlsOf(page).getByRole("button", { name: en("row.start"), exact: true }).click();
+  await expect(controlsOf(page).getByRole("alert")).toContainText(en("registration.reason.capacity"));
+  await expect(tabRegistration(page, "web")).toContainText(en("phase.stopped"));
   expect(fixture.errors).toEqual([]);
 });

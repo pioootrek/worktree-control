@@ -29,9 +29,11 @@ describe("resource summary", () => {
     snapshot.runtime.phase = "running"; snapshot.runtime.worktreePath = row.worktree.path;
     expect(cacheBlock(row)).toBe("active");
     snapshot.runtime.phase = "stopped";
-    snapshot.reservation = { id: "r", projectId: "web", worktreePath: row.worktree.path, owner: "agent", kind: "agent", reason: null, createdAt: "2026-01-01", expiresAt: null, maximumExpiresAt: null };
-    expect(cacheBlock(row)).toBe("reserved");
-    snapshot.reservation = null; row.storage.status = "scanning";
+    // The pin is the registry's claim pin; a claim whose pin was not released protects nothing the browser can name.
+    expect(cacheBlock(row, row.worktree.path)).toBe("reserved");
+    expect(cacheBlock(row, "/another/worktree")).toBeNull();
+    expect(cacheBlock(row, null)).toBeNull();
+    row.storage.status = "scanning";
     expect(cacheBlock(row)).toBe("scanning");
     row.storage.status = "available"; snapshot.testRuns = [testRunFixture({ phase: "queued" })];
     expect(cacheBlock(row)).toBe("tests");
