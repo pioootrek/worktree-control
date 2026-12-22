@@ -5,6 +5,7 @@ import {
   currentAuthorityWithCredential, isListenerClosure, matchesCoordinationPurpose, mintedListener,
   type AuthenticationContext, type CoordinationPurpose, type CredentialRef, type CurrentAuthority,
 } from "./authentication-context";
+import { copySession } from "./coordination-binding";
 import { decideWith } from "./decide";
 import { admissionFailureOf, classify, classifyBeforeCommit, OperationError, publicError } from "./errors";
 import { effectivePermissions, type EffectivePermissions, type GrantsSnapshot } from "./grants";
@@ -825,17 +826,33 @@ export class OperationRunner {
 
   /**
    * The fingerprint a keyed request is reserved and compared under. Unchanged
-   * for every operation without a trusted admission binding; for
-   * `coordination.open`, the keyed digest of the input's fingerprint and the
-   * canonical admission facts of this phase's verified authority (D1c-1). A
-   * throw, a thenable or anything but non-empty text refuses the admission.
-   * Must run inside an admitted phase.
+   * for every operation without a trusted admission binding or a live-session
+   * requirement. For `coordination.open`, the keyed digest of the input's
+   * fingerprint and the canonical admission facts of this phase's verified
+   * authority (D1c-1); a throw, a thenable or anything but non-empty text
+   * refuses the admission. For an operation whose requirement carries
+   * `liveSession` (D3-4 decision L6), the keyed digest of the input's
+   * fingerprint and the complete coordination session reference of this
+   * phase's revalidated authority (ID, session generation and binding, the
+   * facts `sameSession` compares), never anything the client sent: another
+   * session of the same principal under the same key is
+   * `conflict`/`idempotency_conflict` and never receives this session's
+   * result. The key namespace is unchanged. Must run inside an admitted phase,
+   * after `prepare`.
    */
-  private boundPrint(operationId: string, print: string, trust: CoordinationTrust | undefined, authority: CurrentAuthority): string {
+  private boundPrint(operationId: string, print: string, gate: Gate, authority: CurrentAuthority): string {
+    const trust = gate.coordination;
     const admission = trust?.admission;
-    if (!admission) return print;
-    const facts: unknown = synchronous(Reflect.apply(admission, trust, [authority]), "admission_not_synchronous");
-    if (typeof facts !== "string" || facts.length === 0) throw new OperationError("internal", "invalid_admission_facts");
+    if (admission) {
+      const facts: unknown = synchronous(Reflect.apply(admission, trust, [authority]), "admission_not_synchronous");
+      if (typeof facts !== "string" || facts.length === 0) throw new OperationError("internal", "invalid_admission_facts");
+      return this.fingerprint(operationId, `${print}\u0000${facts}`);
+    }
+    if (!needsSession(gate.requirement)) return print;
+    // `prepare` refused a request without a session already; a malformed reference fails closed the same way.
+    const session = copySession(authority.coordinationSession);
+    if (!session) throw sessionRequired();
+    const facts = canonicalJson(["live-session-v1", session.id, session.generation, { ...session.binding }]);
     return this.fingerprint(operationId, `${print}\u0000${facts}`);
   }
 
@@ -1792,8 +1809,9 @@ export class OperationRunner {
       const admitFirst = (prepared: Prepared): First => {
         if (store && idempotencyKey !== undefined) {
           // The principal namespace is unchanged; `coordination.open` also binds the fingerprint to this phase's
-          // verified admission facts, so another binding under the same key is an idempotency conflict.
-          const bound = this.boundPrint(operation.id, print, gate.coordination, prepared.authority);
+          // verified admission facts, and a live-session operation to this phase's complete session reference, so
+          // another binding or another session under the same key is an idempotency conflict.
+          const bound = this.boundPrint(operation.id, print, gate, prepared.authority);
           const key: IdempotencyKey = Object.freeze({ operationId: operation.id, principal: principalKey(prepared.authority), idempotencyKey });
           const lookup = () => readRecord(synchronous(store.get({ ...key }), "idempotency_store_not_synchronous"));
           const existing = (record: IdempotencyRecord, replay: () => P): never | P => {
