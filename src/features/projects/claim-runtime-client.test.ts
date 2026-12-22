@@ -129,13 +129,17 @@ describe("runtimeOperation", () => {
     expect(result.error).toEqual({ code: "cleanup_unconfirmed" });
   });
 
-  it("refuses a receipt of another registration or action as an unknown effect", async () => {
+  it("refuses a receipt of another action as malformed and of another registration as mismatched, both with an unknown effect", async () => {
+    // A receipt must name the operation's own action: any other action is structurally malformed.
     stub(() => json(200, receipt("restart")));
-    const other = await failureOf(runtimeOperation(installation, "runtime.stop", { registrationId: "r1" }));
-    expect(other.reason).toBe("mismatched_response");
-    expect(other.effect).toBe("unknown");
+    const wrongAction = await failureOf(runtimeOperation(installation, "runtime.stop", { registrationId: "r1" }));
+    expect(wrongAction.reason).toBe("malformed_response");
+    expect(wrongAction.effect).toBe("unknown");
+    // A well-formed receipt of the right action for another registration is a mismatch with the request.
     stub(() => json(200, receipt("stop", { registrationId: "r2" })));
-    expect((await failureOf(runtimeOperation(installation, "runtime.stop", { registrationId: "r1" }))).reason).toBe("mismatched_response");
+    const wrongRegistration = await failureOf(runtimeOperation(installation, "runtime.stop", { registrationId: "r1" }));
+    expect(wrongRegistration.reason).toBe("mismatched_response");
+    expect(wrongRegistration.effect).toBe("unknown");
   });
 
   it("requires a worktree for start and switch, and sends nothing for an invalid input", async () => {
