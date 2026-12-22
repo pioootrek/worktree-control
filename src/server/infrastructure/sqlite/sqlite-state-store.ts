@@ -12,6 +12,7 @@ import { HumanAccountQueries } from "./human-account-queries";
 import { AccountAdministrationQueries, type AccountAuditAuthor, type AccountDisableChange, type AccountTokenIssue, type AccountTokenRevocation } from "./account-administration-queries";
 import { RoleAdministrationQueries, type RoleChange } from "./role-administration-queries";
 import { CoordinationSessionQueries, type CoordinationRow, type CoordinationSessionPort } from "./coordination-session-queries";
+import { ClaimSlotQueries, type ClaimAcquireInput, type ClaimForceReleaseInput, type ClaimReleaseInput, type ClaimRenewInput, type ClaimSlotPort } from "./claim-slot-queries";
 import type { KnowledgeRoleBinding, KnowledgePermission } from "@/shared/contracts/authorization";
 import { DevVaultQueries } from "./dev-vault-queries";
 import type { DevVaultStore } from "@/server/modules/dev-vault";
@@ -1094,6 +1095,30 @@ export class SqliteStateStore implements StateStore, AuthenticationStore, Identi
       counts: (now: number) => queries.counts(now),
       inventory: (now: number) => queries.inventory(now),
       invalidate: (rows: readonly CoordinationRow[]) => queries.invalidate(rows),
+    };
+  }
+
+  /**
+   * The claim slot port (D3-4a) on this owner's core connection: the
+   * registration's slot and the exact live claim at a caller's `now`, both
+   * pure reads, and the acquire, renew, release and forced release
+   * transactions, which re-read the slot, collect an elapsed claim, compare
+   * the claim ID, liveness and (but for a forced release) the full holder,
+   * and answer a refusal instead of writing; each audits on the
+   * registration. Reads within an admitted core phase; every write starts
+   * outside a transaction and owns its own. Authorization and every refusal
+   * before a commit point belong to the operation. No production code
+   * composes it yet.
+   */
+  claimSlots(): ClaimSlotPort {
+    const queries = new ClaimSlotQueries(this.database);
+    return {
+      readSlot: (registrationId: string, now: number) => queries.readSlot(registrationId, now),
+      readClaim: (claimId: string, now: number) => queries.readClaim(claimId, now),
+      acquire: (input: ClaimAcquireInput) => queries.acquire(input),
+      renew: (input: ClaimRenewInput) => queries.renew(input),
+      release: (input: ClaimReleaseInput) => queries.release(input),
+      forceRelease: (input: ClaimForceReleaseInput) => queries.forceRelease(input),
     };
   }
 
