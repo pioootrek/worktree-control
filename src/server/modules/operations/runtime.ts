@@ -196,7 +196,7 @@ export interface RuntimeOperationPorts {
 }
 
 /** The most rows `ports.metrics()` may answer; more is `internal`/`invalid_runtime_metrics`. */
-export const RUNTIME_METRICS_MAX_ROWS = 4096;
+export const RUNTIME_METRICS_MAX_ROWS = 5000;
 
 export type RuntimeMutation<N extends RuntimeMutationId> = MutationOperation<RuntimeInput<N>, RuntimeEffectResult, RuntimeReceipt>;
 interface MetricsEntry { readonly key: string; readonly projectId: ProjectId | null; readonly item: { registrationId: string; resources: RuntimeMetricsSample } }
