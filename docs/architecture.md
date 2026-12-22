@@ -1859,7 +1859,8 @@ revision and the claim; it updates only the renewal time, the time of the
 last write and the expiry, which never moves earlier. While the
 registration has an unreleased row in `reservations`, an acquisition refuses
 as held by another, and `readSlot` reports the same fact as
-`legacyOccupied`. That read is the store's only use of the legacy table. In
+`legacyOccupied`. Every unreleased row counts, of any kind and including one
+whose legacy expiry has passed; this is deliberate until the cutover. That read is the store's only use of the legacy table. In
 the other direction a live slot does not yet block a legacy claim.
 
 Acquisitions, releases, forced releases and collections each write one
