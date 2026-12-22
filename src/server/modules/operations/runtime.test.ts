@@ -173,6 +173,11 @@ const refusal = (category: string, reason: string, effect: string | null = "not_
 const HELD = refusal("claim_held", "claim_held_by_another_session");
 const NOT_REGISTERED = refusal("not_found", "operation_not_registered");
 const INVALID = refusal("invalid_request", "invalid_input");
+/** A read's refusal carries no effect state. */
+const NOT_REGISTERED_READ = refusal("not_found", "operation_not_registered", null);
+const INVALID_READ = refusal("invalid_request", "invalid_input", null);
+/** Past the commit point an unverifiable fact is an unknown outcome: `outcome_unknown`, to be inspected before a retry. */
+const UNKNOWN = (reason: string) => ({ ok: false, error: expect.objectContaining({ category: "outcome_unknown", reason, retry: "inspect_first", effect: "unknown" }) });
 const MASKED = refusal("not_found", "resource_not_found");
 
 function valueOf(answer: RunResult<Record<string, unknown>>): Record<string, unknown> {
@@ -246,7 +251,7 @@ describe("runtime operations: definitions", () => {
         ["runtime.restart", { registrationId: REG, expectedMappingVersion: 0 }], ["runtime.force_stop", { registrationId: REG, force: true }],
         ["runtime.start", { registrationId: REG, worktreePath: "relative/path" }], ["runtime.metrics", { limit: 101 }], ["runtime.metrics", { limit: 10, extra: 1 }],
       ] as const) {
-        expect(await world.run(id, world.maria.context, input), `${id} ${JSON.stringify(input)}`).toMatchObject(INVALID);
+        expect(await world.run(id, world.maria.context, input), `${id} ${JSON.stringify(input)}`).toMatchObject(id === "runtime.metrics" ? INVALID_READ : INVALID);
       }
     });
     expect(world.log.holds).toBe(0);
@@ -309,8 +314,13 @@ describe("runtime operations: claim protection", () => {
     const world = runtimeWorld();
     world.slots.claim(REG, world.alice.session);
     await stepsNothing(world, async () => {
-      // An agent never, even with runtime:administer; an operator lacks the permission.
-      expect(await world.run("runtime.force_stop", world.robot.context, { registrationId: REG })).toMatchObject(refusal("forbidden", "human_only"));
+      // An agent never. One that can see the project (operator) is refused as human_only before its permissions are
+      // evaluated; one whose only grant is a human-only role (maintainer, never counted for an agent) cannot see the
+      // project at all and is masked first. An operator lacks the permission.
+      const visible = world.fixture.agent("visible-agent", "api");
+      world.grant(visible.id, "operator");
+      expect(await world.run("runtime.force_stop", visible.context, { registrationId: REG })).toMatchObject(refusal("forbidden", "human_only"));
+      expect(await world.run("runtime.force_stop", world.robot.context, { registrationId: REG })).toMatchObject(MASKED);
       expect(await world.run("runtime.force_stop", world.bob.context, { registrationId: REG })).toMatchObject({ ok: false, error: expect.objectContaining({ category: "forbidden" }) });
       for (const context of [world.fixture.installation("mcp").context, world.fixture.agent("mcp-agent", "mcp").context, world.fixture.installation("worker").context,
         mintOfflineContext({ mode: "token", lockHeld: () => true })]) {
@@ -330,7 +340,9 @@ describe("runtime operations: claim protection", () => {
     await stepsNothing(world, async () => {
       for (const id of runtimeOperationIds) {
         const input = id === "runtime.metrics" ? {} : target(id);
-        for (const context of [world.fixture.installation("worker").context, offline]) expect(await world.run(id, context, input), id).toMatchObject(NOT_REGISTERED);
+        for (const context of [world.fixture.installation("worker").context, offline]) {
+          expect(await world.run(id, context, input), id).toMatchObject(id === "runtime.metrics" ? NOT_REGISTERED_READ : NOT_REGISTERED);
+        }
       }
     });
     for (const id of runtimeOperationIds) {
@@ -396,7 +408,7 @@ describe("runtime operations: the effect point", () => {
     ]) {
       const world = runtimeWorld();
       world.behaviour.answer = answer;
-      expect(await world.run("runtime.restart", world.alice.context, { registrationId: REG })).toMatchObject(refusal("internal", "runtime_result_invalid", "unknown"));
+      expect(await world.run("runtime.restart", world.alice.context, { registrationId: REG })).toMatchObject(UNKNOWN("runtime_result_invalid"));
       expect(world.log.released).toBe(world.log.holds);
     }
   });
@@ -456,7 +468,7 @@ describe("runtime operations: switch moves the claim exactly", () => {
       world.slots.claim(REG, world.alice.session);
       world.behaviour.switched = switched;
       expect(await world.run("runtime.switch", world.alice.context, { registrationId: REG, worktreePath: PATH_TWO }))
-        .toMatchObject(refusal("internal", "claim_store_disagreed", "unknown"));
+        .toMatchObject(UNKNOWN("claim_store_disagreed"));
       expect(world.log.released).toBe(world.log.holds);
     }
   });
