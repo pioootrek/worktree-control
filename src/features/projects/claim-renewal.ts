@@ -54,6 +54,9 @@ export interface ClaimRenewerOptions {
   now?: () => number;
 }
 
+/** What was learned about one claim of a registration: which claim it was, and when. */
+interface Stamp { claimId: string; at: number }
+
 export class ClaimRenewer {
   readonly #options: ClaimRenewerOptions;
   readonly #now: () => number;
@@ -63,32 +66,50 @@ export class ClaimRenewer {
   #stopped = false;
   /** Claims that were due at the last action and wait for a free slot. */
   readonly #waiting = new Set<string>();
-  readonly #inFlight = new Set<string>();
+  /** Registrations with a request on, with the claim it renews (empty when the registry did not name it). */
+  readonly #inFlight = new Map<string, string>();
   /** Registrations whose renewal ended, with the claim it ended for. */
   readonly #blocked = new Map<string, string>();
-  readonly #renewedAt = new Map<string, number>();
-  readonly #retryAt = new Map<string, number>();
+  readonly #renewedAt = new Map<string, Stamp>();
+  readonly #retryAt = new Map<string, Stamp>();
+  /**
+   * Counts how often what was learned about a registration was dropped because its claim changed. A reply that was
+   * asked for before that is stale and teaches nothing about the claim that follows.
+   */
+  readonly #epoch = new Map<string, number>();
 
   constructor(options: ClaimRenewerOptions) {
     this.#options = options;
     this.#now = options.now ?? Date.now;
   }
 
-  /** The registry's current views. A claim that is no longer own, or another claim, forgets what was known of it. */
+  /**
+   * The registry's current views. What was learned about a claim that is gone, no longer own or replaced by another
+   * claim is dropped, so it never suppresses the one that follows; a reply still on its way for the old claim is ignored.
+   */
   setViews(views: RegistrationViews): void {
     this.#views = views;
     this.#lastConsidered = Number.NEGATIVE_INFINITY;
+    const ids = new Set([...this.#blocked.keys(), ...this.#renewedAt.keys(), ...this.#retryAt.keys(), ...this.#inFlight.keys()]);
+    for (const id of ids) {
+      const view = views.get(id);
+      const known = view?.own?.claimId;
+      const gone = view === undefined || view.relation !== "own";
+      // A claim whose ID was not known when it was learned about is not told apart from the one that follows it.
+      const replaced = (claimId: string | undefined) => known !== undefined && claimId !== undefined && claimId !== "" && claimId !== known;
+      // A refusal of a claim with no known ID is let go as soon as the ID is known.
+      const blocked = this.#blocked.get(id);
+      if (gone || (blocked !== undefined && known !== undefined && blocked !== known) || replaced(this.#renewedAt.get(id)?.claimId)
+        || replaced(this.#retryAt.get(id)?.claimId) || replaced(this.#inFlight.get(id))) this.#forget(id);
+    }
     for (const id of this.#waiting) if (views.get(id)?.relation !== "own") this.#waiting.delete(id);
-    for (const map of [this.#blocked, this.#renewedAt, this.#retryAt] as const) {
-      for (const id of map.keys()) {
-        const view = views.get(id);
-        if (view === undefined || view.relation !== "own") map.delete(id);
-      }
-    }
-    for (const [id, claim] of this.#blocked) {
-      const known = views.get(id)?.own?.claimId;
-      if (known !== undefined && known !== claim) this.#blocked.delete(id);
-    }
+  }
+
+  #forget(id: string): void {
+    this.#blocked.delete(id);
+    this.#renewedAt.delete(id);
+    this.#retryAt.delete(id);
+    this.#epoch.set(id, (this.#epoch.get(id) ?? 0) + 1);
   }
 
   /** One significant user action. Records it and renews what is due. */
@@ -108,15 +129,22 @@ export class ClaimRenewer {
   #due(view: RegistrationView, now: number): boolean {
     const id = view.registrationId;
     if (view.relation !== "own" || this.#blocked.has(id) || !this.#options.allowed(view)) return false;
-    if ((this.#retryAt.get(id) ?? 0) > now) return false;
+    if ((this.#retryAt.get(id)?.at ?? 0) > now) return false;
     const expiresAt = view.own ? Date.parse(view.own.expiresAt) : Number.NaN;
-    return renewalDue(now, this.#lastActivity, Number.isNaN(expiresAt) ? null : expiresAt, this.#renewedAt.get(id) ?? null);
+    return renewalDue(now, this.#lastActivity, Number.isNaN(expiresAt) ? null : expiresAt, this.#renewedAt.get(id)?.at ?? null);
+  }
+
+  /** Whether a retry time passed since the set was last looked at: that claim is eligible again and must not wait for the pace. */
+  #retryElapsed(now: number): boolean {
+    for (const { at } of this.#retryAt.values()) if (at > this.#lastConsidered && at <= now) return true;
+    return false;
   }
 
   /** The claims due now that no request is on, the nearest expiry first; at most what free slots can take. */
   #consider(): void {
     const now = this.#now();
-    if (now - this.#lastConsidered < CONSIDER_EVERY_MS && this.#waiting.size === 0) return;
+    // The whole set is looked at once a second at most, however many claims wait; only a retry that just came due is let through.
+    if (now - this.#lastConsidered < CONSIDER_EVERY_MS && !this.#retryElapsed(now)) return;
     this.#lastConsidered = now;
     const due: { view: RegistrationView; expires: number }[] = [];
     for (const view of this.#views.values()) {
@@ -146,16 +174,18 @@ export class ClaimRenewer {
 
   async #renew(view: RegistrationView): Promise<void> {
     const id = view.registrationId;
-    this.#inFlight.add(id);
+    const claimId = view.own?.claimId ?? "";
+    const epoch = this.#epoch.get(id) ?? 0;
+    this.#inFlight.set(id, claimId);
     try {
       await this.#options.renew(id);
-      if (this.#stopped) return;
-      this.#renewedAt.set(id, this.#now());
+      if (this.#stopped || (this.#epoch.get(id) ?? 0) !== epoch) return;
+      this.#renewedAt.set(id, { claimId, at: this.#now() });
       this.#retryAt.delete(id);
     } catch (error) {
-      if (this.#stopped) return;
-      if (this.#options.stops(error)) this.#blocked.set(id, view.own?.claimId ?? "");
-      else this.#retryAt.set(id, this.#now() + RETRY_AFTER_MS);
+      if (this.#stopped || (this.#epoch.get(id) ?? 0) !== epoch) return;
+      if (this.#options.stops(error)) this.#blocked.set(id, claimId);
+      else this.#retryAt.set(id, { claimId, at: this.#now() + RETRY_AFTER_MS });
     } finally {
       this.#inFlight.delete(id);
       this.#next();

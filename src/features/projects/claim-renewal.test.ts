@@ -133,6 +133,73 @@ describe("ClaimRenewer", () => {
     expect(calls).toEqual(["r1", "r1"]);
   });
 
+  it("retries at the exact minute even when the set was looked at a millisecond before", async () => {
+    const { renewer, calls, clock, settle } = setup();
+    renewer.setViews(views(ownView("r1", T0 + MINUTE)));
+    renewer.activity();
+    await settle(0, new Error("busy"));
+    clock.now = T0 + RETRY_AFTER_MS - 1;
+    renewer.activity();
+    expect(calls).toEqual(["r1"]);
+    // The pace of the scans does not hold back a claim whose retry time has just come.
+    clock.now = T0 + RETRY_AFTER_MS;
+    renewer.activity();
+    expect(calls).toEqual(["r1", "r1"]);
+  });
+
+  describe("a claim that replaces another", () => {
+    it("is not held back by the renewal or the retry time of the claim before it", async () => {
+      const { renewer, calls, clock, settle } = setup();
+      renewer.setViews(views(ownView("r1", T0 + MINUTE, "c1")));
+      renewer.activity();
+      await settle(0);
+      // The old claim was renewed; a successor under the same registration is its own claim, due on its own expiry.
+      renewer.setViews(views(ownView("r1", T0 + MINUTE, "c2")));
+      clock.now = T0 + CONSIDER_EVERY_MS;
+      renewer.activity();
+      expect(calls).toEqual(["r1", "r1"]);
+      await settle(1, new Error("busy"));
+      renewer.setViews(views(ownView("r1", T0 + MINUTE, "c3")));
+      clock.now = T0 + 2 * CONSIDER_EVERY_MS;
+      renewer.activity();
+      expect(calls).toEqual(["r1", "r1", "r1"]);
+    });
+
+    it("ignores a late reply that was asked for the claim before it", async () => {
+      const { renewer, calls, clock, settle } = setup();
+      renewer.setViews(views(ownView("r1", T0 + MINUTE, "c1")));
+      renewer.activity();
+      renewer.setViews(views(ownView("r1", T0 + MINUTE, "c2")));
+      // The old request ends in a terminal refusal after the successor appeared: the successor is not blocked by it.
+      await settle(0, new TypeError("refused"));
+      clock.now = T0 + CONSIDER_EVERY_MS;
+      renewer.activity();
+      expect(calls).toEqual(["r1", "r1"]);
+      // Nor does a late success or a late transient failure make it look renewed or retried.
+      renewer.setViews(views(ownView("r1", T0 + MINUTE, "c3")));
+      await settle(1);
+      clock.now = T0 + 2 * CONSIDER_EVERY_MS;
+      renewer.activity();
+      expect(calls).toEqual(["r1", "r1", "r1"]);
+      renewer.setViews(views(ownView("r1", T0 + MINUTE, "c4")));
+      await settle(2, new Error("busy"));
+      clock.now = T0 + 3 * CONSIDER_EVERY_MS;
+      renewer.activity();
+      expect(calls).toHaveLength(4);
+    });
+
+    it("keeps what it learned about the same claim across views that only move its expiry", async () => {
+      const { renewer, calls, clock, settle } = setup();
+      renewer.setViews(views(ownView("r1", T0 + MINUTE, "c1")));
+      renewer.activity();
+      await settle(0);
+      renewer.setViews(views(ownView("r1", T0 + MINUTE, "c1")));
+      clock.now = T0 + CONSIDER_EVERY_MS;
+      renewer.activity();
+      expect(calls).toEqual(["r1"]);
+    });
+  });
+
   it("asks nothing for a claim the permission or the project forbids", () => {
     const { renewer, calls } = setup({ allowed: view => view.registrationId !== "archived" });
     renewer.setViews(views(ownView("archived", T0 + MINUTE), ownView("ok", T0 + MINUTE)));
@@ -177,6 +244,21 @@ describe("ClaimRenewer", () => {
       renewer.setViews(views(...[...many(4).values()].filter(view => view.registrationId !== "r001"), { ...emptyView("r001") }));
       await settle(0, new TypeError("refused"));
       expect(calls).toEqual(["r003", "r002", "r000"]);
+    });
+
+    it("keeps scanning at that pace while claims wait for a slot", () => {
+      let looked = 0;
+      const { renewer, clock } = setup({ allowed: () => { looked += 1; return true; } });
+      renewer.setViews(many(6));
+      renewer.activity();
+      const afterFirst = looked;
+      expect(afterFirst).toBeGreaterThan(0);
+      clock.now = T0 + 500;
+      for (let index = 0; index < 20; index++) renewer.activity();
+      expect(looked).toBe(afterFirst);
+      clock.now = T0 + CONSIDER_EVERY_MS;
+      renewer.activity();
+      expect(looked).toBeGreaterThan(afterFirst);
     });
 
     it("looks at the whole set at most once a second for a burst of actions, but again when the views change", () => {
