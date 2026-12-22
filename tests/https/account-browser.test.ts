@@ -47,6 +47,8 @@ const knowledgeTaskTitle = "Account browser seeded task";
 const knowledgeTaskDescription = "Seeded by the local operator through the Knowledge CLI before any browser session.";
 /** The contract's reader role on one project, sorted. */
 const READER_PERMISSIONS = ["attachments:read", "config:read", "knowledge:read", "logs:read", "project:read", "storage:read", "tests:read"];
+/** The contract's operator role on one project, sorted: claims and runtime control, never `runtime:administer`. */
+const OPERATOR_PERMISSIONS = [...READER_PERMISSIONS, "attachments:write", "claims:manage", "knowledge:write", "profiles:select", "runtime:control", "tests:run"].sort();
 /** The refusal of the removed `identity` command (D3-3b), whatever its action, on stderr. */
 const IDENTITY_REMOVED = "The identity command was removed. Use projects create --name NAME for a project, and the account, role and admin-role commands for accounts and roles.";
 const NOT_FOUND = { error: { category: "not_found", status: 404, reason: "resource_not_found", retry: "none" } };
@@ -788,6 +790,47 @@ function recordKnowledgeRequests(page: Page): { content: string[]; legacy: strin
   return seen;
 }
 
+/**
+ * One claim or runtime operation the page sent (`claim.*`, `runtime.*` on the operations surface): its operation name,
+ * its coordination presentation reduced to a binding at once, whether it carried an idempotency key (never the key),
+ * its request body (the operation input; no credential travels in it) and the status it was answered with. No other
+ * header and no answer body is read.
+ */
+interface ClaimSent { operation: string; session: Presentation; keyed: boolean; input: string | null; status: Promise<number | null> }
+function recordClaimOperations(page: Page): ClaimSent[] {
+  const sent: ClaimSent[] = [];
+  page.on("request", request => {
+    const path = new URL(request.url()).pathname;
+    if (!path.startsWith(`${OPERATIONS}claim.`) && !path.startsWith(`${OPERATIONS}runtime.`)) return;
+    const headers = request.headers();
+    sent.push({ operation: path.slice(OPERATIONS.length), session: presentationOf(headers[COORDINATION_HEADER]), keyed: "idempotency-key" in headers,
+      input: request.postData(), status: request.response().then(response => response ? response.status() : null).catch(() => null) });
+  });
+  return sent;
+}
+/**
+ * Best-effort cleanup only: releases the registration's claim that this tab's own binding holds, as the holder must,
+ * through the bound `project.status` that names its claim ID and one keyed `claim.release`. Only a short outcome comes
+ * back, never the secret, the claim ID or an answer body.
+ */
+const releaseOwnClaim = (page: Page, projectId: string, registration: string) => page.evaluate(async ({ key, project, target, idempotencyKey }) => {
+  let secret: unknown = null;
+  try { secret = (JSON.parse(sessionStorage.getItem(key) ?? "null") as { secret?: unknown } | null)?.secret ?? null; } catch { secret = null; }
+  if (typeof secret !== "string") return "no stored binding";
+  const held = secret;
+  const send = (id: string, body: object, extra: Record<string, string> = {}) => fetch(`/api/operations/${id}`, {
+    method: "POST", mode: "same-origin", credentials: "same-origin", cache: "no-store", redirect: "error",
+    headers: { "Content-Type": "application/json", Accept: "application/json", "Coordination-Session": held, ...extra }, body: JSON.stringify(body),
+  });
+  const status = await send("project.status", { projectId: project, compact: false });
+  if (status.status !== 200) return `project.status answered ${status.status}`;
+  const detail = await status.json() as { registrations?: Array<{ registrationId?: unknown; ownClaim?: { claimId?: unknown } }> };
+  const claimId = detail.registrations?.find(entry => entry.registrationId === target)?.ownClaim?.claimId;
+  if (typeof claimId !== "string") return "no own claim";
+  const released = await send("claim.release", { registrationId: target, claimId }, { "Idempotency-Key": idempotencyKey });
+  return released.status === 200 ? "released" : `claim.release answered ${released.status}`;
+}, { key: COORDINATION_STORAGE_KEY, project: projectId, target: registration, idempotencyKey: randomUUID() });
+
 /** The scoped run envelope that `enqueue` and `status` answer, and that a changed `wait` carries as `result`. */
 interface TestEnvelope {
   schemaVersion: 1; epoch: string; cursor: string; observedAt: string; retryAfterMs: number | null;
@@ -1014,6 +1057,13 @@ describe("account GUI against the real controller over HTTPS", () => {
   const signedOut = async (page: Page) => {
     expect(await operation(page, "project.list", { limit: 100 })).toMatchObject({ status: 401, body: { error: { category: "unauthenticated", status: 401 } } });
   };
+  /** The full-authority local read of the registration's claim relation: `other` for any held claim, else `none`. */
+  const claimState = async () => {
+    const result = await fixture.cliResult(["projects", "list"]);
+    expect(result.code, result.stderr).toBe(0);
+    const listed = JSON.parse(result.stdout) as { items: Array<{ projectId: string | null; registrations: Array<{ registrationId: string; claim: string }> }> };
+    return listed.items.find(item => item.projectId === runtimeProjectId)?.registrations.find(entry => entry.registrationId === registrationId)?.claim;
+  };
 
   it("runs the password session lifecycle with real cookies and binds each tab's project reads", async () => {
     // The test owns one context, so the second tab and the `window.open` copy share the first tab's cookies. The context
@@ -1165,13 +1215,6 @@ describe("account GUI against the real controller over HTTPS", () => {
       const presetId = tree?.presets.find(preset => /(?:^|:)test$/.test(preset.id))?.id;
       expect(presetId, "the fixture's passing test preset on its main worktree").toBeTruthy();
 
-      // The full-authority local read of the registration's claim relation: `other` for any held claim, else `none`.
-      const claimState = async () => {
-        const result = await fixture.cliResult(["projects", "list"]);
-        expect(result.code, result.stderr).toBe(0);
-        const listed = JSON.parse(result.stdout) as { items: Array<{ projectId: string | null; registrations: Array<{ registrationId: string; claim: string }> }> };
-        return listed.items.find(item => item.projectId === runtimeProjectId)?.registrations.find(entry => entry.registrationId === registrationId)?.claim;
-      };
       expect(await claimState(), "no claim before this proof").toBe("none");
       // The retired cookie route: the fixed cookie refusal of a path the browser boundary no longer owns, before any
       // authority, membership or effect.
@@ -1584,4 +1627,178 @@ describe("account GUI against the real controller over HTTPS", () => {
       await page.close();
     }
   }, 240_000);
+
+  it("takes, extends and releases a claim from the account panel under a project operator role, and starts nothing", async () => {
+    // The first proof shows the maintainer's legacy operator membership confers no claim. Here the live operator grants
+    // that account the contract's operator role on the runtime project, and the account's own Projects panel takes,
+    // extends and releases the registration's claim with the tab's binding. The role has no `runtime:administer`, so no
+    // forced action is offered, and nothing in the flow starts the managed server. This proof runs last: the operator
+    // proof's restart leaves the provider's sign-in rate limit room for its one sign-in.
+    const page = await browser!.newPage();
+    const runtimeSeen = recordRuntimeRequests(page);
+    const claimSent = recordClaimOperations(page);
+    const { main, alternate, port } = fixture.projects[0]!;
+    const roles = async () => {
+      const result = await fixture.cliResult(["role", "list", runtimeProjectId]);
+      expect(result.code, result.stderr).toBe(0);
+      return JSON.parse(result.stdout) as { projectId: string; revision: string; items: unknown[]; nextCursor: string | null };
+    };
+    /** The registration as an unbound `project.status` of the same cookie releases it: no binding, so never `own`. */
+    const unboundRegistration = async () => {
+      const read = await operation(page, "project.status", { projectId: runtimeProjectId, compact: false });
+      expect(read.status, "the unbound project.status").toBe(200);
+      const { registrations } = read.body as { registrations: Array<Record<string, unknown>> };
+      expect(registrations).toHaveLength(1);
+      return registrations[0]!;
+    };
+    const sentInput = (sent: ClaimSent) => JSON.parse(sent.input ?? "null") as unknown;
+    const item = page.locator(`[data-project-registration="${registrationId}"]`);
+    const controls = item.locator(`[data-registration-controls="${registrationId}"]`);
+    const action = (name: string) => controls.getByRole("button", { name, exact: true });
+    const absent = async (names: readonly string[]) => { for (const name of names) await pwExpect(action(name), name).toHaveCount(0); };
+    const claimField = item.locator("div", { has: page.locator("dt", { hasText: /^Claim$/ }) }).locator("dd");
+    const notice = page.locator("[data-registration-notice]");
+    const FORCED = ["Force release", "Force stop"];
+    const RUNNING = ["Stop", "Restart", "Switch"];
+    // Cleanup state: the role this proof granted and has not revoked yet, and whether its tab may hold a claim. A
+    // failure releases the claim as its holder and revokes the role, then reports the original failure.
+    let grantedRevision: string | null = null;
+    let mayHold = false;
+    try {
+      const before = await roles();
+      expect(before, "no project role before this proof").toMatchObject({ projectId: runtimeProjectId, items: [], nextCursor: null });
+      expect(await claimState(), "no claim before this proof").toBe("none");
+      const grant = await fixture.cliResult(["role", "grant", runtimeProjectId, maintainerId, "operator", "--expected-revision", before.revision]);
+      expect(grant.code, grant.stderr).toBe(0);
+      const granted = JSON.parse(grant.stdout) as { revision: string };
+      grantedRevision = granted.revision;
+      expect(granted).toEqual({ projectId: runtimeProjectId, accountId: maintainerId, role: "operator", granted: true, changed: true,
+        revision: expect.stringMatching(ROLE_REVISION) });
+
+      await page.goto(publicOrigin);
+      await signIn(page, maintainerEmail, maintainerPassword);
+      await onProjects(page);
+      await pwExpect(page.getByRole("heading", { name: runtimeProjectName, exact: true, level: 2 })).toBeVisible();
+      await pwExpect(page.getByRole("heading", { name: registrationName, exact: true, level: 3 })).toBeVisible();
+      // Exactly the operator role's rights on the project, and no installation permission.
+      const described = await operation(page, "session.describe");
+      expect(described).toMatchObject({ status: 200, body: { actor: { kind: "human", accountId: maintainerId }, mode: "better-auth", listener: "api",
+        fullAuthority: false, installationPermissions: [], projectsTruncated: false } });
+      expect((described.body as { projects: Array<{ projectId: string; permissions: string[] }> }).projects
+        .map(({ projectId, permissions }) => ({ projectId, permissions: [...permissions].sort() }))).toEqual([{ projectId: runtimeProjectId, permissions: OPERATOR_PERMISSIONS }]);
+      await pwExpect(claimField).toHaveText("none");
+      // Nothing is offered or sent until the account asks for the controls.
+      await pwExpect(item.locator("[data-registration-controls]")).toHaveCount(0);
+      await pwExpect(page.getByRole("button", { name: "Lock", exact: true })).toHaveCount(0);
+
+      // The discovered worktrees become targets; the controls read the role's permissions when asked.
+      await page.getByRole("button", { name: "Load worktrees", exact: true }).click();
+      await pwExpect(page.getByText(alternate).first()).toBeVisible();
+      const toggle = page.locator("[data-account-controls-toggle]");
+      await pwExpect(toggle).toHaveText("Claims and server control");
+      await toggle.click();
+      await pwExpect(toggle).toHaveAttribute("aria-expanded", "true");
+      await pwExpect(controls).toBeVisible({ timeout: 15_000 });
+      const target = controls.getByLabel("Worktree", { exact: true });
+      await pwExpect(target.locator("option")).toHaveCount(2);
+      await target.selectOption(main);
+      await pwExpect(target).toHaveValue(main);
+      // Unclaimed and stopped: the role offers a claim and a start, no holder action and nothing forced.
+      await pwExpect(action("Lock")).toBeEnabled();
+      await pwExpect(action("Start")).toBeEnabled();
+      await absent(["Extend", "Release", ...FORCED, ...RUNNING]);
+      expect(claimSent, "nothing was sent before the account acted").toEqual([]);
+
+      // The claim: one keyed acquisition of the chosen worktree, under the tab's binding.
+      mayHold = true;
+      await action("Lock").click();
+      await pwExpect(notice).toHaveText(`${registrationName}: lock acquired.`, { timeout: 15_000 });
+      await pwExpect(action("Release")).toBeVisible({ timeout: 15_000 });
+      // The holder's actions: extend and release; a start is still the holder's own choice, and nothing is forced.
+      await pwExpect(action("Extend")).toBeEnabled();
+      await pwExpect(action("Release")).toBeEnabled();
+      await pwExpect(action("Start")).toBeEnabled();
+      await absent(["Lock", ...FORCED, ...RUNNING]);
+      await pwExpect(claimField).toHaveText(`own · person ${maintainerId}`);
+      const stored = await tabStorage(page, maintainerId);
+      expect(stored.entry, "the tab stores its binding").toMatchObject({ scope: "account", account: true, sessionId: expect.stringMatching(SESSION_ID), digest: expect.stringMatching(DIGEST) });
+      const entry = stored.entry as Exclude<TabStorage["entry"], null | "malformed">;
+      const binding: Binding = { sessionId: entry.sessionId!, digest: entry.digest! };
+      expect(claimSent.map(sent => [sent.operation, sent.session, sent.keyed, sentInput(sent)])).toEqual([
+        ["claim.acquire", binding, true, { registrationId, worktreePath: main, expectedMappingVersion: registrationMappingVersion }],
+      ]);
+      expect(await claimSent[0]!.status, "the acquisition was answered").toBe(200);
+      // The controller holds the claim for the tab's session, not for the account: an unbound read of the same cookie
+      // sees another session's claim on the chosen worktree, held by this human, with no claim ID to act on.
+      expect(await claimState(), "the claim is held").toBe("other");
+      const held = await unboundRegistration();
+      expect(held).toMatchObject({ registrationId, phase: "stopped", claim: "other", claimWorktreePath: main, claimHolder: { kind: "human", accountId: maintainerId } });
+      for (const key of ["ownClaim", "forceReleaseClaimId"]) expect(held, key).not.toHaveProperty(key);
+      // A claim only reserves: the server is still stopped and its port closed.
+      await pwExpect(item).toContainText("Stopped");
+      expect(await portOpen(port), "the claim started no server").toBe(false);
+
+      // The holder extends its claim: one unkeyed renewal of the same claim under the same binding.
+      await action("Extend").click();
+      await pwExpect(notice).toHaveText(`${registrationName}: claim extended.`, { timeout: 15_000 });
+      await pwExpect(action("Release")).toBeEnabled();
+      const claimId = (sentInput(claimSent[1]!) as { claimId?: unknown } | null)?.claimId;
+      expect(claimId, "the renewal names the claim").toEqual(expect.stringMatching(SESSION_ID));
+      expect(claimSent.slice(1).map(sent => [sent.operation, sent.session, sent.keyed, sentInput(sent)])).toEqual([
+        ["claim.renew", binding, false, { registrationId, claimId }],
+      ]);
+      expect(await claimSent[1]!.status, "the renewal was answered").toBe(200);
+      expect(await claimState(), "the claim is still held").toBe("other");
+
+      // The holder releases it: one keyed release of the same claim; the panel offers a new claim again.
+      await action("Release").click();
+      await pwExpect(notice).toHaveText(`${registrationName}: lock released.`, { timeout: 15_000 });
+      await pwExpect(action("Lock")).toBeEnabled({ timeout: 15_000 });
+      await absent(["Extend", "Release", ...FORCED, ...RUNNING]);
+      await pwExpect(claimField).toHaveText("none");
+      expect(claimSent.slice(2).map(sent => [sent.operation, sent.session, sent.keyed, sentInput(sent)])).toEqual([
+        ["claim.release", binding, true, { registrationId, claimId }],
+      ]);
+      expect(await claimSent[2]!.status, "the release was answered").toBe(200);
+      expect(await claimState(), "the release cleared the claim").toBe("none");
+      mayHold = false;
+      const cleared = await unboundRegistration();
+      expect(cleared).toMatchObject({ registrationId, phase: "stopped", claim: "none" });
+      for (const key of ["claimWorktreePath", "claimHolder", "ownClaim", "forceReleaseClaimId"]) expect(cleared, key).not.toHaveProperty(key);
+      expect(await portOpen(port), "the flow started no server").toBe(false);
+      // Only those three claim operations, no runtime operation, and no deferred runtime route.
+      expect(claimSent.map(sent => sent.operation)).toEqual(["claim.acquire", "claim.renew", "claim.release"]);
+      expect(runtimeSeen).toEqual([]);
+
+      // The live operator revokes the role again; the account is left with no project role.
+      const revoke = await fixture.cliResult(["role", "revoke", runtimeProjectId, maintainerId, "operator", "--expected-revision", granted.revision]);
+      expect(revoke.code, revoke.stderr).toBe(0);
+      grantedRevision = null;
+      expect(JSON.parse(revoke.stdout)).toEqual({ projectId: runtimeProjectId, accountId: maintainerId, role: "operator", granted: false, changed: true,
+        revision: expect.stringMatching(ROLE_REVISION) });
+      expect(await roles()).toMatchObject({ projectId: runtimeProjectId, items: [], nextCursor: null });
+      expect(await fixture.cliResult(["account", "get", maintainerId]).then(result => JSON.parse(result.stdout)))
+        .toMatchObject({ account: { roles: { installation: [], projects: [] } } });
+      await seesNoProject(page, maintainerId);
+      await signOut(page);
+      await signedOut(page);
+    } catch (error) {
+      // Best effort only: a cleanup failure is noted, never thrown in place of the original failure.
+      if (mayHold) {
+        try {
+          const outcome = await releaseOwnClaim(page, runtimeProjectId, registrationId);
+          if (outcome !== "released") console.error(`Cleanup release: ${outcome}.`);
+        } catch (cleanupError) { console.error(`Cleanup release failed: ${cleanupError instanceof Error ? cleanupError.message : String(cleanupError)}`); }
+      }
+      if (grantedRevision !== null) {
+        try {
+          const revoked = await fixture.cliResult(["role", "revoke", runtimeProjectId, maintainerId, "operator", "--expected-revision", grantedRevision]);
+          if (revoked.code !== 0) console.error(`Cleanup revoke exited with ${String(revoked.code)}.`);
+        } catch (cleanupError) { console.error(`Cleanup revoke failed: ${cleanupError instanceof Error ? cleanupError.message : String(cleanupError)}`); }
+      }
+      throw error;
+    } finally {
+      await page.close();
+    }
+  }, 120_000);
 });
