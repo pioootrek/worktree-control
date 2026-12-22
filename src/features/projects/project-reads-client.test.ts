@@ -998,7 +998,7 @@ describe("project reads client: every registration through project.status pages"
     ];
     for (const handler of scenarios) {
       stub(handler);
-      await refused(projectRegistrations(installation, "alpha", { compact: true }), 0, "malformed_response");
+      await refused(projectRegistrations(installation, "alpha"), 0, "malformed_response");
     }
   });
 
