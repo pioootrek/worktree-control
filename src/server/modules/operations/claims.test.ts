@@ -140,6 +140,7 @@ function claimWorld() {
       return { worktreeAvailable: worktrees.get(request.registrationId)?.has(request.worktreePath) ?? false, release: () => { leases.released++; } };
     },
     projectStatus: id => directory.statuses.get(id) ?? null,
+    legacyOccupied: id => { store.reads++; return store.legacy.has(id); },
     readClaim: (claimId, now) => store.readClaim(claimId, now),
     acquire: request => store.acquire(request),
     renew: request => store.renew(request),
@@ -149,7 +150,8 @@ function claimWorld() {
   /** The ports the definitions use; a case may replace one store answer. */
   const ports: ClaimPorts = { ...base };
   const definitions = createClaimOperations({
-    prepare: (request, signal) => ports.prepare(request, signal), projectStatus: id => ports.projectStatus(id), readClaim: (id, now) => ports.readClaim(id, now),
+    prepare: (request, signal) => ports.prepare(request, signal), projectStatus: id => ports.projectStatus(id),
+    legacyOccupied: (id, now) => ports.legacyOccupied(id, now), readClaim: (id, now) => ports.readClaim(id, now),
     acquire: request => ports.acquire(request), renew: request => ports.renew(request), release: request => ports.release(request),
     forceRelease: request => ports.forceRelease(request),
   });
@@ -190,6 +192,12 @@ const HELD = refusal("claim_held", "claim_held_by_another_session");
 const NO_SESSION = refusal("unauthenticated", "coordination_session_required");
 const NOT_REGISTERED = refusal("not_found", "operation_not_registered");
 const INVALID = refusal("invalid_request", "invalid_input");
+
+/** The value of a successful answer; fails the test otherwise. */
+function valueOf(answer: RunResult<Record<string, unknown>>): Record<string, unknown> {
+  if (!answer.ok) throw new Error(`refused: ${JSON.stringify(answer.error)}`);
+  return answer.value;
+}
 
 /** Acquires the slot for `context` and returns the claim ID; fails the test otherwise. */
 async function acquired(world: ClaimWorld, context: AuthenticationContext, input: Input = {}, key?: string): Promise<string> {
@@ -263,7 +271,7 @@ describe("claim.acquire", () => {
     const world = claimWorld();
     const answer = await world.run("claim.acquire", world.alice.context, { registrationId: REG, worktreePath: PATH, reason: " review " });
     expect(answer).toMatchObject({ ok: true, replayed: false });
-    const value = (answer as { value: Record<string, unknown> }).value;
+    const value = valueOf(answer);
     expect(Object.keys(value)).toEqual(["registrationId", "claimId", "worktreePath", "expiresAt"]);
     expect(value).toEqual({ registrationId: REG, claimId: expect.stringMatching(/^[0-9a-f-]{36}$/), worktreePath: PATH, expiresAt: iso(NOW + 1800 * 1000) });
     // The store holds the full session reference by value and the trimmed reason; the receipt holds neither.
@@ -354,8 +362,34 @@ describe("claim.acquire", () => {
     expect(world.slot(LOOSE)).toMatchObject({ projectId: null, relation: { holder: installation.session } });
   });
 
-  it("never counts a store answer that contradicts the decision as a success (legacy occupancy, L9)", async () => {
+  it("refuses an unreleased legacy reservation as held by another session before its commit point (L9)", async () => {
     const world = claimWorld();
+    world.store.legacy.add(REG);
+    await writesNothing(world, async () => {
+      expect(await world.run("claim.acquire", world.alice.context, { registrationId: REG, worktreePath: PATH }, "k-legacy")).toMatchObject(HELD);
+    });
+    // Refused before the commit point: the reservation was given back, nothing is retained under the key.
+    expect(world.idempotency.states()).toEqual([]);
+    expect(world.leases).toEqual({ prepared: 1, released: 1 });
+    // A sibling of the same parent is not occupied; once the legacy reservation is released, the same key acquires.
+    expect(await world.run("claim.acquire", world.bob.context, { registrationId: SIBLING, worktreePath: SIBLING_PATH })).toMatchObject({ ok: true });
+    world.store.legacy.delete(REG);
+    expect(await world.run("claim.acquire", world.alice.context, { registrationId: REG, worktreePath: PATH }, "k-legacy")).toMatchObject({ ok: true });
+    // An answer that is not a boolean is never an allowance.
+    for (const answer of [undefined, 1, "false", null, Promise.resolve(false)]) {
+      const fresh = claimWorld();
+      fresh.ports.legacyOccupied = () => answer as never;
+      await writesNothing(fresh, async () => {
+        expect(await fresh.run("claim.acquire", fresh.alice.context, { registrationId: REG, worktreePath: PATH }), String(answer))
+          .toMatchObject({ ok: false, error: expect.objectContaining({ category: "internal", effect: "not_started" }) });
+      });
+    }
+  });
+
+  it("never counts a store answer that contradicts the decision as a success", async () => {
+    const world = claimWorld();
+    // A legacy reservation taken after the occupancy read: only the store's compare-and-set sees it.
+    world.ports.legacyOccupied = () => false;
     world.store.legacy.add(REG);
     const answer = await world.run("claim.acquire", world.alice.context, { registrationId: REG, worktreePath: PATH }, "k-legacy");
     expect(answer).toMatchObject(refusal("outcome_unknown", "claim_store_disagreed", "unknown"));
@@ -461,7 +495,7 @@ describe("claims: the live coordination session", () => {
     // The first session itself replays its receipt.
     expect(await world.run("claim.acquire", world.aliceWith(world.alice.session), input, "k-acquire")).toEqual({ ...firstAnswer, replayed: true });
     // Once the slot is empty again, the answer is the same: never the first session's receipt, never a claim it did not take.
-    const claimId = (firstAnswer as { value: { claimId: string } }).value.claimId;
+    const claimId = valueOf(firstAnswer).claimId as string;
     expect(await world.run("claim.release", world.aliceWith(world.alice.session), { registrationId: REG, claimId })).toMatchObject({ ok: true });
     await writesNothing(world, async () => {
       expect(await world.run("claim.acquire", world.aliceWith(otherSession), input, "k-acquire")).toMatchObject(refusal("conflict", "idempotency_conflict"));
@@ -481,7 +515,7 @@ describe("claim.renew", () => {
     world.fixture.clock.now = NOW + 600_000;
     const longer = await world.run("claim.renew", world.alice.context, { registrationId: REG, claimId });
     expect(longer).toMatchObject({ ok: true, value: { expiresAt: iso(NOW + 600_000 + 1_800_000) } });
-    expect(Object.keys((longer as { value: object }).value)).toEqual(["registrationId", "claimId", "worktreePath", "expiresAt"]);
+    expect(Object.keys(valueOf(longer))).toEqual(["registrationId", "claimId", "worktreePath", "expiresAt"]);
     expect(world.slot()?.version).toBe(before?.version);
     expect(world.store.writes).toEqual(["acquire", "renew", "renew"]);
   });
@@ -623,7 +657,7 @@ describe("claim.release and claim.force_release", () => {
     const world = claimWorld();
     const input = { registrationId: REG, worktreePath: PATH };
     const first = await world.run("claim.acquire", world.alice.context, input, "k-acquire");
-    const claimId = (first as { value: { claimId: string } }).value.claimId;
+    const claimId = valueOf(first).claimId as string;
     // Renewal does not change the slot version, so the receipt still replays.
     expect(await world.run("claim.renew", world.alice.context, { registrationId: REG, claimId })).toMatchObject({ ok: true });
     expect(await world.run("claim.acquire", world.alice.context, input, "k-acquire")).toEqual({ ...first, replayed: true });

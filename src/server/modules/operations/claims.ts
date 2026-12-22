@@ -60,8 +60,11 @@ import { absorb, isThenable } from "./synchronous";
  *    - acquire, before its commit point: the caller's session, a stale
  *      `expectedMappingVersion` (`conflict`/`mapping_version_conflict`), an
  *      archived parent project (`conflict`/`project_archived`), a slot this
- *      session already holds (`conflict`/`claim_already_held`), the
- *      preparation's verdict (`conflict`/`worktree_unavailable`). Then a new
+ *      session already holds (`conflict`/`claim_already_held`), an
+ *      unreleased legacy reservation of the registration
+ *      (`ports.legacyOccupied`, lead decision L9:
+ *      `claim_held`/`claim_held_by_another_session`), the preparation's
+ *      verdict (`conflict`/`worktree_unavailable`). Then a new
  *      claim ID, `commit()`, `ports.acquire`, and the transition of `slot` to
  *      the new holder.
  *    - renew, before its commit point: the caller's session, an archived
@@ -159,6 +162,13 @@ export interface ClaimPorts {
   prepare(request: { readonly registrationId: string; readonly worktreePath: string }, signal: AbortSignal | undefined): Promise<ClaimPreparation>;
   /** The stored status of a project, or `null` when it has none. */
   projectStatus(projectId: ProjectId): "active" | "archived" | null;
+  /**
+   * Whether the registration still has an unreleased legacy reservation at
+   * `now` (lead decision L9), read in the admitted phase before the commit
+   * point. Anything but a boolean is `internal`; `true` refuses the
+   * acquisition as held by another session, with nothing written.
+   */
+  legacyOccupied(registrationId: string, now: number): boolean;
   /** The live claim with this ID at `now`, as the resolver's claim reader answers it, or `null`. */
   readClaim(claimId: string, now: number): {
     readonly claimId: unknown; readonly registrationId: unknown; readonly worktreePath: unknown;
@@ -331,8 +341,12 @@ function definitions(ports: ClaimPorts): ClaimOperations {
       if (sameSession(relation.holder, holder)) throw new OperationError("conflict", "claim_already_held");
       throw new OperationError("claim_held", "claim_held_by_another_session");
     }
-    if (!attempt.worktreeAvailable) throw new OperationError("conflict", "worktree_unavailable");
     const now = clock(scope.now);
+    // L9: an unreleased legacy reservation holds the registration for someone else; refused before any write.
+    const occupied: unknown = port(() => ports.legacyOccupied(input.registrationId, now), "claim_slot_read_failed");
+    if (occupied === true) throw new OperationError("claim_held", "claim_held_by_another_session");
+    if (occupied !== false) throw corrupt("invalid_legacy_occupancy");
+    if (!attempt.worktreeAvailable) throw new OperationError("conflict", "worktree_unavailable");
     const ttlMs = input.ttlSeconds * 1000;
     const claimId = randomUUID();
     const expected = { claimId, registrationId: input.registrationId, worktreePath: input.worktreePath, expiresAt: now + ttlMs };
@@ -443,7 +457,8 @@ function definitions(ports: ClaimPorts): ClaimOperations {
 
 /** The four frozen definitions over bootstrap's ports, keyed by full operation ID. */
 export function createClaimOperations(ports: ClaimPorts): ClaimOperations {
-  if (typeof ports?.prepare !== "function" || typeof ports.projectStatus !== "function" || typeof ports.readClaim !== "function"
+  if (typeof ports?.prepare !== "function" || typeof ports.projectStatus !== "function" || typeof ports.legacyOccupied !== "function"
+    || typeof ports.readClaim !== "function"
     || typeof ports.acquire !== "function" || typeof ports.renew !== "function" || typeof ports.release !== "function" || typeof ports.forceRelease !== "function") {
     throw new TypeError("Invalid claim ports.");
   }
@@ -451,6 +466,7 @@ export function createClaimOperations(ports: ClaimPorts): ClaimOperations {
   const bound: ClaimPorts = Object.freeze({
     prepare: ports.prepare.bind(ports),
     projectStatus: ports.projectStatus.bind(ports),
+    legacyOccupied: ports.legacyOccupied.bind(ports),
     readClaim: ports.readClaim.bind(ports),
     acquire: ports.acquire.bind(ports),
     renew: ports.renew.bind(ports),
