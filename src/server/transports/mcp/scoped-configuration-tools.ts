@@ -43,7 +43,7 @@ export function registerScopedConfigurationTools(server: McpServer, service: Sco
   }, async input => jsonContent(await safe(() => service.scopedEnvironmentProfiles(actor, input))));
 
   server.registerTool("select_environment_profile", {
-    description: "Select an existing environment profile for future managed-server starts (profiles:select). Requires expectedRevision; a changed selection requires a stopped server and never restarts it. Pass reservationId when the project is claimed by this session.",
+    description: "Select an existing environment profile for future managed-server starts (profiles:select). Requires expectedRevision; a changed selection requires a stopped server and never restarts it. Changes are blocked while a claim is active.",
     inputSchema: selectScopedEnvironmentProfileSchema,
     annotations: { destructiveHint: true, idempotentHint: true },
   }, async input => jsonContent(await mutation("select_environment_profile", input,
@@ -56,7 +56,7 @@ export function registerScopedConfigurationTools(server: McpServer, service: Sco
   }, async input => jsonContent(await safe(() => service.scopedProjectConfiguration(actor, input))));
 
   server.registerTool("set_test_preset_timeout", {
-    description: "Set a project-wide timeout override (1–86400000 ms, or null to remove it) for a preset discovered in the given worktree (config:write). Applies to future enqueues only. Requires expectedRevision; pass reservationId when the project is claimed by this session.",
+    description: "Set a project-wide timeout override (1–86400000 ms, or null to remove it) for a preset discovered in the given worktree (config:write). Applies to future enqueues only. Requires expectedRevision. Changes are blocked while a claim is active.",
     inputSchema: setScopedTestPresetTimeoutSchema,
     annotations: { destructiveHint: true, idempotentHint: true },
   }, async input => jsonContent(await mutation("set_test_preset_timeout", input,

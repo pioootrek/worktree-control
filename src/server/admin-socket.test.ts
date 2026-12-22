@@ -7,6 +7,9 @@ import type { Socket } from "node:net";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { AdminRequestError, listenAdminSocket, requestAdminSocket } from "./admin-socket";
+import { claimOperationIds } from "../shared/contracts/claims";
+import { runtimeOperationIds } from "../shared/contracts/runtime-operations";
+import type { OperationsHttpRuntime } from "./transports/operations-http";
 import { parseProviderAdminCommand } from "./modules/authentication";
 
 const cleanups: Array<() => void | Promise<void>> = [];
@@ -19,6 +22,33 @@ function directory(): string {
 }
 
 describe("admin socket", () => {
+  it("routes the four claim and six runtime commands to the unix operations listener, never the legacy handler", async () => {
+    const path = join(directory(), "state", "admin.sock");
+    const legacy = vi.fn();
+    const ids = [...claimOperationIds, ...runtimeOperationIds];
+    const release = (operation: { id: string }, _context: unknown, _input: unknown, options: { commit(value: object): void }) => {
+      options.commit({ operation: operation.id });
+      return { status: "committed" };
+    };
+    const runtime = {
+      supported: true, eligible: () => true, runtime: { now: Date.now },
+      mint: async (listener: string) => ({ ok: listener === "unix", context: {} }),
+      registry: { idsOn: () => ids, get: (id: string) => ({ id, kind: id === "runtime.metrics" ? "read" : "mutation" }) },
+      runner: { readRelease: vi.fn(release), mutationRelease: vi.fn(release) },
+    };
+    const admin = await listenAdminSocket(path, legacy, runtime as unknown as OperationsHttpRuntime);
+    cleanups.push(() => admin.close());
+    for (const id of ids) {
+      const result = await requestAdminSocket(path, {}, 5_000, 1024, {
+        path: `/api/operations/${id}`, decode: (status, body) => ({ status, body }),
+      });
+      expect(result).toEqual({ status: 200, body: { operation: id } });
+    }
+    expect(runtime.runner.readRelease).toHaveBeenCalledOnce();
+    expect(runtime.runner.mutationRelease).toHaveBeenCalledTimes(9);
+    expect(legacy).not.toHaveBeenCalled();
+  });
+
   it("refuses duplicate protected provider JSON keys before application dispatch", async () => {
     const root = directory(), path = join(root, "state", "admin.sock");
     let dispatched = false;

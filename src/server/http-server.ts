@@ -53,23 +53,6 @@ function requiredString(record: JsonRecord, key: string, max: number): string {
   return value;
 }
 
-function optionalString(record: JsonRecord, key: string, max: number): string | undefined {
-  const value = record[key];
-  if (value === undefined) return undefined;
-  if (typeof value !== "string" || value.length > max) throw new Error(`Nieprawidłowe pole ${key}.`);
-  return value;
-}
-
-function parseOperation(value: unknown): {
-  operation: "start" | "stop" | "restart" | "switch";
-  worktreePath?: string;
-} {
-  const record = strictRecord(value, ["operation", "worktreePath"]);
-  const operation = record.operation;
-  if (operation !== "start" && operation !== "stop" && operation !== "restart" && operation !== "switch") throw new Error("Nieprawidłowa operacja.");
-  return { operation, worktreePath: optionalString(record, "worktreePath", 4096) };
-}
-
 function parseTlsSettings(value: unknown): {
   mode: "off" | "generated" | "custom";
   keyPath: string | null;
@@ -190,21 +173,6 @@ function parseCacheDeletion(value: unknown): { worktreePath: string; cache: "nex
   return { worktreePath: requiredString(record, "worktreePath", 4096), cache: record.cache };
 }
 
-function parseReservation(value: unknown): {
-  action: "acquire" | "release" | "force-release";
-  worktreePath?: string;
-  reason?: string;
-} {
-  const record = strictRecord(value, ["action", "worktreePath", "reason"]);
-  const action = record.action;
-  if (action !== "acquire" && action !== "release" && action !== "force-release") throw new Error("Nieprawidłowa operacja blokady.");
-  return {
-    action,
-    worktreePath: optionalString(record, "worktreePath", 4096),
-    reason: optionalString(record, "reason", 240),
-  };
-}
-
 async function readRequestJson(request: IncomingMessage, limit = JSON_LIMIT): Promise<unknown> {
   let size = 0;
   const chunks: Buffer[] = [];
@@ -303,14 +271,15 @@ function localizedLive(response: DashboardLiveResponse, locale: "pl" | "en"): Da
  *   without one, and the legacy Knowledge envelope `/api/knowledge`, whose last cases
  *   `archive_project`, `restore_project` and `link_runtime` are `project.archive`,
  *   `project.restore`, `registration.attach` and `registration.move`.
+ * - D3-4/5: claim and runtime handlers, including both project subpaths and runtime metrics.
  *
  * The pathname is derived exactly as the legacy router derives it, so every spelling that once
- * reached a handler is refused. The match is exact: `/api/projects/<id>/...` subpaths and
+ * reached a handler is refused. The remaining project subpaths and
  * `GET /api/directories` stay on the legacy router.
  */
-const RETIRED_API_PATHS: ReadonlySet<string> = new Set(["/api/identity", "/api/runtime/read", "/api/projects", "/api/identity/admin", "/api/knowledge"]);
-/** D3-3b: `DELETE /api/projects/<id>`, replaced by `registration.detach`. One segment only, as the legacy route matched it. */
-const RETIRED_PROJECT_PATH = /^\/api\/projects\/[^/]+$/;
+const RETIRED_API_PATHS: ReadonlySet<string> = new Set(["/api/identity", "/api/runtime/read", "/api/runtime/mutate", "/api/metrics", "/api/projects", "/api/identity/admin", "/api/knowledge"]);
+/** D3-3b: `DELETE /api/projects/<id>`, replaced by `registration.detach`. D3-4/5 also retire the reservation and operation handlers. */
+const RETIRED_PROJECT_PATH = /^\/api\/projects\/[^/]+(?:\/(?:operation|reservation))?$/;
 
 function retiredApiPath(request: IncomingMessage): boolean {
   let pathname: string;
@@ -548,17 +517,6 @@ export function createControllerServer(options: {
           json(response, 401, { error: localizeServerMessage("Brak prawidłowego klucza dostępu.", locale) });
           return;
         }
-        const revalidateRuntime = () => {
-          if (options.maintenance?.()) throw new BackupError("backup_busy", 503);
-          const current = authenticateRuntime(request);
-          if (!current || current.kind !== runtimeAuthentication.kind
-            || (runtimeAuthentication.kind !== "legacy" && (current.kind === "legacy"
-              || current.actor.principalId !== runtimeAuthentication.actor.principalId
-              || current.actor.credentialId !== runtimeAuthentication.actor.credentialId
-              || current.actor.authenticationMethod !== runtimeAuthentication.actor.authenticationMethod))) {
-            throw new IdentityError("invalid_credential", "The runtime credential is no longer active.");
-          }
-        };
         if (request.headers.origin && !hasValidOrigin(request, options.publicOrigin)) {
           json(response, 403, { error: localizeServerMessage("Odrzucono żądanie z obcego originu.", locale) });
           return;
@@ -577,10 +535,6 @@ export function createControllerServer(options: {
             ...options.service.dashboardLive(query.projectIds, query.sections),
             version: options.events.version(),
           }, locale));
-          return;
-        }
-        if (request.method === "GET" && url.pathname === "/api/metrics") {
-          json(response, 200, options.service.runtimeMetrics());
           return;
         }
         if (request.method === "GET" && url.pathname === "/api/directories") {
@@ -669,21 +623,6 @@ export function createControllerServer(options: {
           );
           options.events.publish({ kinds: ["tests"], projectIds: [run.projectId] });
           json(response, 202, { run });
-          return;
-        }
-        const operationMatch = url.pathname.match(/^\/api\/projects\/([^/]+)\/operation$/);
-        if (request.method === "POST" && operationMatch) {
-          const input = parseOperation(await readJson(request));
-          const projectId = decodeURIComponent(operationMatch[1]);
-          try {
-            await options.service.operate(projectId, input.operation, input.worktreePath, { owner: "local-user", revalidate: revalidateRuntime });
-          } finally {
-            // Refresh subscribers after partial effects too (for example, a stopped restart).
-            // This invalidation carries no result; response authority is checked separately.
-            options.events.publish({ kinds: ["runtime", "reservation"], projectIds: [projectId] });
-          }
-          revalidateRuntime();
-          json(response, 200, { ok: true });
           return;
         }
         const godotWebMatch = url.pathname.match(/^\/api\/projects\/([^/]+)\/godot-web(\/rebuild)?$/);
@@ -806,27 +745,6 @@ export function createControllerServer(options: {
           const input = parseCacheDeletion(await readJson(request));
           const result = await options.service.deleteWorktreeCache(decodeURIComponent(cacheMatch[1]), input.worktreePath, input.cache);
           json(response, 200, result);
-          return;
-        }
-        const reservationMatch = url.pathname.match(/^\/api\/projects\/([^/]+)\/reservation$/);
-        if (request.method === "POST" && reservationMatch) {
-          const projectId = decodeURIComponent(reservationMatch[1]);
-          const input = parseReservation(await readJson(request));
-          if (input.action === "acquire") {
-            if (!input.worktreePath) throw new Error("Wybierz worktree do zablokowania.");
-            await options.service.reserve({
-              projectId,
-              worktreePath: input.worktreePath,
-              kind: "human",
-              owner: "local-user",
-              reason: input.reason,
-            }, revalidateRuntime);
-          } else {
-            await options.service.release(projectId, input.action === "force-release", revalidateRuntime);
-          }
-          options.events.publish({ kinds: ["reservation", "runtime"], projectIds: [projectId] });
-          revalidateRuntime();
-          json(response, 200, { ok: true });
           return;
         }
         json(response, 404, { error: localizeServerMessage("Nie znaleziono endpointu.", locale) });

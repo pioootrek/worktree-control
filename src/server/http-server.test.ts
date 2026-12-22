@@ -143,7 +143,7 @@ describe("controller access boundary", () => {
     })).status).toBe(401);
   });
 
-  it("answers the retired identity and runtime read routes with a terminal 404 for every method and credential, before authentication, admission or any service (D3-1e)", async () => {
+  it("answers retired identity, claim and runtime routes with a terminal 404 before authentication, admission or any service", async () => {
     const actor = {
       principalId: "agent-1", principalKind: "agent" as const,
       credentialId: "credential-1", authenticationMethod: "agent_token" as const,
@@ -173,7 +173,7 @@ describe("controller access boundary", () => {
       ["pairing token and scoped bearer", { "X-Worktree-Control-Token": "test-access-token", Authorization: "Bearer scoped-token" }],
       ["foreign origin", { Authorization: "Bearer scoped-token", Origin: "https://attacker.invalid" }],
     ];
-    const retired = ["/api/identity", "/api/identity?principal=agent-1", "/api/runtime/read", "/api/runtime/read?operation=list-projects"];
+    const retired = ["/api/runtime/mutate", "/api/metrics", "/api/projects/id/reservation", "/api/projects/id/operation", "/api/identity", "/api/identity?principal=agent-1", "/api/runtime/read", "/api/runtime/read?operation=list-projects"];
     for (const path of retired) for (const method of ["GET", "HEAD", "POST", "PUT", "DELETE", "PATCH"]) for (const [name, headers] of credentials) {
       const label = `${method} ${path} with ${name}`;
       const body = method === "GET" || method === "HEAD" ? undefined : JSON.stringify({ operation: "list-projects" });
@@ -186,7 +186,7 @@ describe("controller access boundary", () => {
     }
     // Contention cannot reach them either: the answer needs no admission.
     busy = true;
-    for (const path of ["/api/identity", "/api/runtime/read"]) {
+    for (const path of retired) {
       expect((await fetch(`${base}${path}`, { headers: { Authorization: "Bearer scoped-token" } })).status, path).toBe(404);
     }
     expect(run).not.toHaveBeenCalled();
@@ -196,14 +196,14 @@ describe("controller access boundary", () => {
     expect(dashboard).not.toHaveBeenCalled();
 
     // A provider cookie keeps its fixed terminal refusal on the retired paths, before the 404.
-    for (const path of ["/api/identity", "/api/runtime/read"]) for (const method of ["GET", "POST"]) {
+    for (const path of retired) for (const method of ["GET", "POST"]) {
       const refused = await fetch(`${base}${path}`, { method, headers: { Cookie: "__Secure-wtc.session_token=fixture", Authorization: "Bearer scoped-token" } });
       expect(refused.status, `${method} ${path}`).toBe(401);
       expect(await refused.json(), `${method} ${path}`).toEqual({ code: "invalid_credential" });
     }
     expect(run).not.toHaveBeenCalled();
     // Contention on a supported route is still reported as such, never as an invalid credential.
-    const contended = await fetch(`${base}/api/metrics`, { headers: { "X-Worktree-Control-Token": "test-access-token" } });
+    const contended = await fetch(`${base}/api/dashboard`, { headers: { "X-Worktree-Control-Token": "test-access-token" } });
     expect(contended.status).toBe(503);
     expect(await contended.json()).toMatchObject({ code: "database_busy" });
     expect(run).toHaveBeenCalledOnce();
@@ -222,11 +222,11 @@ describe("controller access boundary", () => {
     // Equivalent evidence through supported surfaces: the scoped credential still opens no runtime
     // API, the pairing token still does. Identity administration itself was retired (D3-3b).
     expect((await fetch(`${base}/api/dashboard`, { headers: { Authorization: "Bearer scoped-token" } })).status).toBe(401);
-    expect((await fetch(`${base}/api/metrics`, { headers: { "X-Worktree-Control-Token": "test-access-token" } })).status).toBe(200);
-    expect(runtimeMetrics).toHaveBeenCalledOnce();
+    expect((await fetch(`${base}/api/dashboard`, { headers: { "X-Worktree-Control-Token": "test-access-token" } })).status).toBe(200);
+    expect(runtimeMetrics).not.toHaveBeenCalled();
     expect(run).toHaveBeenCalled();
     expect(createKnowledgeProject).not.toHaveBeenCalled();
-    expect(dashboard).not.toHaveBeenCalled();
+    expect(dashboard).toHaveBeenCalledOnce();
     for (const [name, spy] of Object.entries(readers)) expect(spy, name).not.toHaveBeenCalled();
   });
 
@@ -420,17 +420,6 @@ describe("controller access boundary", () => {
     expect(response.status).toBe(200);
     expect(response.headers.get("content-type")).toBe("text/event-stream");
     controller.abort();
-  });
-
-  it("serves lightweight runtime metrics without rediscovering worktrees", async () => {
-    const { base, dashboard, runtimeMetrics } = await fixture();
-    const response = await fetch(`${base}/api/metrics`, {
-      headers: { "X-Worktree-Control-Token": "test-access-token" },
-    });
-    expect(response.status).toBe(200);
-    expect(await response.json()).toEqual({ projects: [] });
-    expect(runtimeMetrics).toHaveBeenCalledOnce();
-    expect(dashboard).not.toHaveBeenCalled();
   });
 
   it("serves bounded authenticated live sections without invoking the full dashboard", async () => {

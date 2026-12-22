@@ -12,6 +12,7 @@ import { OperationError, publicError } from "../server/modules/operations";
 import { resolveAppPaths, type AppPaths } from "../server/paths";
 import { SqliteStateStore } from "../server/sqlite-store";
 import { runCoordinationCommand } from "./coordination-command";
+import { runRuntimeCommand } from "./runtime-commands";
 import {
   OPERATOR_SESSION_FILE_NAME, OPERATOR_SESSION_GUARD_NAME, readOperatorSession, saveOperatorSession, type OperatorSessionFile,
 } from "./coordination-file";
@@ -431,5 +432,50 @@ describe("projects and session describe beside the operator session file (D1c-2)
     await runProjectsCommand(["list"], f.paths, f.output.write);
     expect(f.lines.map(line => JSON.parse(line))).toEqual([list]);
     expect(existsSync(f.paths.adminSocketPath)).toBe(false);
+  });
+});
+
+describe("online claim and runtime commands", () => {
+  const paths = (f: ReturnType<typeof fixture>) => ["--data-dir", f.paths.dataDirectory, "--state-dir", f.paths.stateDirectory];
+  const claim = { registrationId: "reg", claimId: OTHER_ID };
+  const acquired = { ...claim, worktreePath: "/tree", expiresAt: EXPIRES };
+  const stopped = { registrationId: "reg", action: "stop", outcome: "noop", error: null,
+    runtime: { phase: "stopped", worktreePath: null, startedAt: null },
+    occupiesCapacity: false, capacity: { enabled: false, limit: null, used: 0, available: null } };
+
+  it("requires a saved session for claims and uses it on ordinary lifecycle calls, keeping it off force requests", async () => {
+    const f = fixture();
+    const lock = acquireControllerLock(f.paths.controllerLockPath);
+    cleanup.push(() => lock.release());
+    const seen = await controller(f.paths, ({ url }) => ({ status: 200, body: url?.endsWith("force_release")
+      ? { ...claim, released: true } : url?.endsWith(".stop") ? stopped : acquired }));
+    const acquire = () => runRuntimeCommand("claim", ["acquire", "reg", "--worktree", "/tree", "--idempotency-key", KEY, ...paths(f)], f.output);
+    expect(await rejection(acquire())).toMatchObject({ error: { reason: "operator_session_missing", effect: "not_started" } });
+    expect(seen).toHaveLength(0);
+    await runRuntimeCommand("runtime", ["stop", "reg", ...paths(f)], f.output);
+    saveOperatorSession(f.paths.stateDirectory, SAVED);
+    await acquire();
+    await runRuntimeCommand("runtime", ["stop", "reg", ...paths(f)], f.output);
+    await runRuntimeCommand("claim", ["force-release", "reg", "--claim-id", OTHER_ID, ...paths(f)], f.output);
+    expect(seen.map(request => request.url)).toEqual(["/api/operations/runtime.stop", "/api/operations/claim.acquire",
+      "/api/operations/runtime.stop", "/api/operations/claim.force_release"]);
+    expect(seen.map(request => headerValues(request, "Coordination-Session"))).toEqual([[], [SECRET], [SECRET], []]);
+    expect(seen.map(request => headerValues(request, "Coordination-Operator"))).toEqual([[], [OPERATOR], [OPERATOR], []]);
+    expect(headerValues(seen[1]!, "Idempotency-Key")).toEqual([KEY]);
+    expect(JSON.parse(seen[1]!.body)).toEqual({ registrationId: "reg", worktreePath: "/tree", ttlSeconds: 1800 });
+    expect(readOperatorSession(f.paths.stateDirectory)).toEqual(SAVED);
+    assertNoSecret(f);
+  });
+
+  it("never opens an offline database for claims, force actions or metrics", async () => {
+    const f = fixture();
+    for (const [family, args] of [
+      ["claim", ["renew", "reg", "--claim-id", OTHER_ID]], ["claim", ["force-release", "reg", "--claim-id", OTHER_ID]],
+      ["runtime", ["start", "reg", "--worktree", "/tree"]], ["runtime", ["force-stop", "reg"]], ["runtime", ["metrics"]],
+    ] as const) {
+      expect(await rejection(runRuntimeCommand(family, [...args, ...paths(f)], f.output))).toMatchObject({ error: { reason: "controller_unavailable" } });
+      expect(existsSync(f.paths.databasePath)).toBe(false);
+      expect(existsSync(f.paths.controllerLockPath)).toBe(false);
+    }
   });
 });

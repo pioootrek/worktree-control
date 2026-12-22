@@ -268,10 +268,10 @@ describe("operations MCP catalogue with the Knowledge content and attachment too
     expect(unfrozen).toEqual([]);
   });
 
-  it("lists 56 tools for full authority and 42 otherwise: 49 and 35 before D3-3b, plus the six project mutations and project_wait", () => {
-    expect(OPERATIONS_MCP_TOOLS).toHaveLength(49 + 6 + 1);
-    expect(operationsMcpCatalogue(true)).toHaveLength(49 + 6 + 1);
-    expect(operationsMcpCatalogue(false)).toHaveLength(35 + 6 + 1);
+  it("lists 64 tools for full authority and 50 otherwise", () => {
+    expect(OPERATIONS_MCP_TOOLS).toHaveLength(64);
+    expect(operationsMcpCatalogue(true)).toHaveLength(64);
+    expect(operationsMcpCatalogue(false)).toHaveLength(50);
     // Every other caller sees exactly the catalogue without the 14 handwritten M† operations, in the same order.
     expect(ALL_FULL_AUTHORITY_ONLY).toHaveLength(14);
     expect(OPERATIONS_MCP_TOOLS.filter(isFullAuthorityTool).map(tool => tool.operation)).toEqual([...ALL_FULL_AUTHORITY_ONLY]);
@@ -473,5 +473,23 @@ describe("operations MCP catalogue with project_wait (D3-3c)", () => {
     expect(JSON.stringify(OPERATIONS_MCP_RESOURCE_TEMPLATES)).not.toMatch(/wait/);
     expect(projectResourceTarget(`${PROJECTS_RESOURCE_URI}/project-a/wait`)).toBeNull();
     expect(projectResourceTarget(`${PROJECTS_RESOURCE_URI}/project-a/status`)).toEqual({ operation: "project.status", input: { projectId: "project-a" } });
+  });
+});
+
+describe("claim and lifecycle tools", () => {
+  it.each([true, false])("advertises only the eight ordinary operations with fullAuthority=%s", full => {
+    const tools = operationsMcpCatalogue(full).filter(tool => /^(claim|runtime)\./.test(tool.operation));
+    expect(tools.map(tool => tool.name)).toEqual(["claim_acquire", "claim_release", "claim_renew",
+      "runtime_metrics", "runtime_restart", "runtime_start", "runtime_stop", "runtime_switch"]);
+    for (const { name, operation, inputSchema } of tools) {
+      expect(name).toBe(operation.replace(".", "_"));
+      expect(inputSchema.additionalProperties).toBe(false);
+      expect(Object.hasOwn(inputSchema.properties, MCP_IDEMPOTENCY_ARGUMENT)).toBe(name !== "runtime_metrics");
+      expect(inputSchema.required ?? []).not.toContain(MCP_IDEMPOTENCY_ARGUMENT);
+      for (const field of ["force", "owner", "reservationId", "start", "token"]) expect(inputSchema.properties).not.toHaveProperty(field);
+    }
+    for (const id of ["claim.acquire", "runtime.start", "runtime.switch"]) {
+      expect(toolOf(id).inputSchema.required).toEqual(["registrationId", "worktreePath"]);
+    }
   });
 });

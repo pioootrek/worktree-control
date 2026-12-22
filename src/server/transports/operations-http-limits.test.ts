@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 import {
   isKnowledgeContentWrite, KNOWLEDGE_CONTENT_MAX_DEPTH, KNOWLEDGE_CONTENT_MAX_NODES, knowledgeContentNames, parseKnowledgeContent,
 } from "@/shared/contracts/knowledge-content";
+import { RUNTIME_METRICS_MAX_LIMIT } from "@/shared/contracts/runtime-operations";
+import { runtimeResultOf, RUNTIME_METRICS_HISTORY_MAX } from "@/shared/contracts/runtime-results";
 import { TASK_STATE_MAX_BYTES, TASK_STATE_MAX_SOURCES } from "@/shared/contracts/knowledge-task-state";
 import { parseStrictJson } from "./authentication-http-boundary";
 import {
@@ -71,6 +73,23 @@ function largestMemory(operation: "create_memory" | "update_memory") {
 const flat = (fields: number) => Object.fromEntries(Array.from({ length: fields }, (_, index) => [`f${index}`, index]));
 /** `levels` nested containers. */
 const nested = (levels: number): unknown => levels <= 1 ? {} : { next: nested(levels - 1) };
+
+it("fits a complete page of runtime histories without raising the default read ceiling", () => {
+  const sampledAt = "2026-12-22T13:00:00.000Z";
+  const max = Number.MAX_SAFE_INTEGER;
+  const resources = {
+    status: "available", currentRssBytes: max, peakRssBytes: max, cpuPercent: 100, processCount: max,
+    sampledAt, sampleAgeSeconds: max, warningThresholdBytes: max,
+    history: Array.from({ length: RUNTIME_METRICS_HISTORY_MAX }, () => ({ sampledAt, rssBytes: max })),
+  };
+  const page = runtimeResultOf("runtime.metrics", {
+    items: Array.from({ length: RUNTIME_METRICS_MAX_LIMIT }, (_, index) => ({ registrationId: String(index).padStart(160, "r"), resources })),
+    nextCursor: "c".repeat(512),
+  });
+  const bytes = Buffer.byteLength(JSON.stringify(page));
+  expect(bytes).toBeGreaterThan(OPERATIONS_HTTP_LIMITS.responseBytes);
+  expect(bytes).toBeLessThanOrEqual(operationsResponseLimit(OPERATIONS_HTTP_LIMITS, "runtime.metrics"));
+});
 
 describe("operations HTTP per-operation request allowances", () => {
   it("declares 256 KiB raw for knowledge.create_thread, the 11 content writes and the two project registration writes, and the attachment upload and manifest their own", () => {
@@ -223,8 +242,9 @@ describe("operations HTTP per-operation request allowances", () => {
       }
     });
 
-    it("declares larger responses for the download, the listing and the manifest report only", () => {
-      expect(Object.keys(OPERATIONS_HTTP_LIMITS.operationResponseBytes).sort()).toEqual(Object.keys(attachmentResponses).sort());
+    it("declares larger responses for the download, the listing, the manifest report and runtime metrics", () => {
+      expect(Object.keys(OPERATIONS_HTTP_LIMITS.operationResponseBytes).sort()).toEqual([...Object.keys(attachmentResponses), "runtime.metrics"].sort());
+      expect(operationsResponseLimit(OPERATIONS_HTTP_LIMITS, "runtime.metrics")).toBe(MIB);
       expect(Object.isFrozen(OPERATIONS_HTTP_LIMITS.operationResponseBytes)).toBe(true);
       for (const [operation, bytes] of Object.entries(attachmentResponses)) {
         expect(OPERATIONS_HTTP_LIMITS.operationResponseBytes[operation], operation).toBe(bytes);
@@ -240,7 +260,7 @@ describe("operations HTTP per-operation request allowances", () => {
 
     it("lets a tighter fixture ceiling bound every operation and never lowers a declared allowance otherwise", () => {
       const tight = { ...OPERATIONS_HTTP_LIMITS, responseBytes: 32 };
-      for (const operation of [...Object.keys(attachmentResponses), "project.status", undefined]) {
+      for (const operation of [...Object.keys(attachmentResponses), "runtime.metrics", "project.status", undefined]) {
         expect(operationsResponseLimit(tight, operation), String(operation)).toBe(32);
       }
       // A fixture tighter than one allowance but not the default: still the tighter of the two.

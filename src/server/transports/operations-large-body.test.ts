@@ -36,7 +36,7 @@ describe("large operations", () => {
     ]);
     expect([...OPERATIONS_LARGE_OPERATIONS].sort()).toEqual([...derived].sort());
     expect([...OPERATIONS_LARGE_OPERATIONS].sort()).toEqual([
-      "knowledge.attachment", "knowledge.attachments", "knowledge.check_attachment_batch", "knowledge.create_attachment",
+      "knowledge.attachment", "knowledge.attachments", "knowledge.check_attachment_batch", "knowledge.create_attachment", "runtime.metrics",
     ]);
     expect(Object.isFrozen(OPERATIONS_LARGE_OPERATIONS)).toBe(true);
   });

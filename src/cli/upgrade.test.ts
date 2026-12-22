@@ -23,7 +23,7 @@ vi.mock("../server/bootstrap/upgrade-maintenance", async original => {
 });
 const inspectUpgrade = vi.mocked(composition.inspectUpgrade), applyUpgrade = vi.mocked(composition.applyUpgrade);
 
-const TARGET = 60;
+const TARGET = 61;
 const HASH = "a".repeat(64);
 const roots: string[] = [];
 beforeEach(() => { inspectUpgrade.mockClear(); applyUpgrade.mockClear(); });
@@ -167,6 +167,7 @@ describe("upgrade CLI runner: through the composition", () => {
     expect(output).toMatchObject({ state: "upgrade_needed", schemaVersion: 49, target: TARGET, planHash: expect.stringMatching(/^[0-9a-f]{64}$/), acts: expect.any(Array) });
     // The plan stays in its file: none of its own fields is printed.
     const plan = inspectUpgrade.mock.results[0]!.value.plan as Record<string, unknown>;
+    expect((plan.steps as { version: number }[]).map(step => step.version)).toEqual([50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61]);
     expect(output.plan).toBeUndefined();
     for (const field of ["binding", "installation"]) expect(inspected.lines.join("\n")).not.toContain(plan[field] as string);
     for (const key of ["binding", "installation", "steps"]) expect(inspected.lines.join("\n")).not.toContain(`"${key}"`);

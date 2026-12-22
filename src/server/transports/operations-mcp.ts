@@ -1,3 +1,7 @@
+import { runtimeExtensionMs } from "./runtime-limits";
+import { claimSchemas, CLAIM_WORKTREE_PATH_MAX_LENGTH } from "@/shared/contracts/claims";
+import { runtimeSchemas } from "@/shared/contracts/runtime-operations";
+import { McpClaimRenewals } from "./mcp-claim-renewals";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
@@ -106,7 +110,7 @@ const KNOWLEDGE_ATTACHMENT_TOOLS: readonly OperationsMcpToolDescriptor[] = KNOWL
 const PROJECT_MUTATION_TOOLS: readonly OperationsMcpToolDescriptor[] = PROJECT_MUTATION_MCP_TOOLS;
 /** A registration ID, as the contract's ID grammar: an exclusive keyset anchor of `project_status`. */
 const REGISTRATION_ID_SCHEMA = Object.freeze({ type: "string" as const, pattern: "^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$" });
-/** The one bounded wait of this catalogue (D3-3c): routed to `waitRelease`, and the only call whose deadline grows. */
+/** The one bounded wait of this catalogue (D3-3c): routed to `waitRelease`, with its own timeout allowance. */
 const PROJECT_WAIT_OPERATION = "project.wait";
 
 function deepFreeze<T>(value: T): T {
@@ -293,9 +297,39 @@ const LOCAL_TOOLS = Object.freeze([
     inputSchema: Object.freeze({ type: "object" as const, properties: Object.freeze({}), additionalProperties: false }),
   }),
 ]);
+// A closed list even for full authority. Neither human-only force action
+// has a tool, so an unrecognized name never reaches the registry.
+const lifecycleSchemas = { ...claimSchemas, ...runtimeSchemas };
+function lifecycleTool(operation: Exclude<keyof typeof lifecycleSchemas, "claim.force_release" | "runtime.force_stop">,
+  description: string): OperationsMcpToolDescriptor {
+  const schema = z.toJSONSchema(lifecycleSchemas[operation], { io: "input", target: "draft-2020-12", reused: "inline" });
+  if (schema.type !== "object" || schema.additionalProperties !== false || !schema.properties || schema.$defs) {
+    throw new TypeError("Expected a strict lifecycle input schema.");
+  }
+  const properties = { ...schema.properties } as Record<string, object>;
+  // Zod custom refinements have no JSON Schema representation. Advertise the
+  // path and identifier constraints while retaining the shared parser as authority.
+  if (properties.worktreePath) properties.worktreePath = { ...properties.worktreePath, pattern: "^/", maxLength: CLAIM_WORKTREE_PATH_MAX_LENGTH };
+  if (properties.claimId) properties.claimId = { ...properties.claimId, format: "uuid", description: "The lowercase version 4 UUID from claim_acquire." };
+  if (operation !== "runtime.metrics") properties[MCP_IDEMPOTENCY_ARGUMENT] = IDEMPOTENCY_KEY_SCHEMA;
+  return deepFreeze({ name: operation.replace(".", "_"), operation, description, inputSchema: {
+    type: "object" as const, additionalProperties: false, properties, ...(schema.required ? { required: [...schema.required] } : {}),
+  } });
+}
+const RUNTIME_CONTROL = "Requires runtime:control. Creates no claim. If claimed, only the holding session can act.";
+const LIFECYCLE_TOOLS = [
+  lifecycleTool("claim.acquire", "Reserve a registration on an exact discovered worktree for this session. Requires claims:manage. Does not start or switch the server. TTL 30 to 1800 seconds, default 1800. Use the returned claimId for renewal and release."),
+  lifecycleTool("claim.renew", "Extend this session's active claim. Requires claims:manage. TTL 30 to 1800 seconds, default 1800. Never shortens the claim."),
+  lifecycleTool("claim.release", "Release this session's active claim without stopping the server. Requires claims:manage."),
+  lifecycleTool("runtime.start", "Start on an exact discovered worktree. " + RUNTIME_CONTROL),
+  lifecycleTool("runtime.restart", "Restart the managed server, retaining its capacity and any claim. " + RUNTIME_CONTROL),
+  lifecycleTool("runtime.stop", "Stop the managed server, retaining any claim. " + RUNTIME_CONTROL),
+  lifecycleTool("runtime.switch", "Switch to an exact discovered worktree, moving this session's claim if held. " + RUNTIME_CONTROL),
+  lifecycleTool("runtime.metrics", "Read a page of resource samples for the registrations you can read. Pass nextCursor as cursor for the next page."),
+];
 /** The local descriptors, the Knowledge content and attachment tools and the project mutation tools, in one order by operation ID (UTF-16 code units). */
 export const OPERATIONS_MCP_TOOLS: readonly OperationsMcpToolDescriptor[] = Object.freeze(
-  [...LOCAL_TOOLS, ...KNOWLEDGE_CONTENT_TOOLS, ...KNOWLEDGE_ATTACHMENT_TOOLS, ...PROJECT_MUTATION_TOOLS].sort((a, b) => a.operation < b.operation ? -1 : a.operation > b.operation ? 1 : 0));
+  [...LOCAL_TOOLS, ...LIFECYCLE_TOOLS, ...KNOWLEDGE_CONTENT_TOOLS, ...KNOWLEDGE_ATTACHMENT_TOOLS, ...PROJECT_MUTATION_TOOLS].sort((a, b) => a.operation < b.operation ? -1 : a.operation > b.operation ? 1 : 0));
 type ToolDescriptor = OperationsMcpToolDescriptor;
 /** Whether a descriptor is an `M†` tool, listed and dispatched for full authority only. */
 export function isFullAuthorityTool(tool: ToolDescriptor): boolean {
@@ -666,11 +700,9 @@ function writeEmptyResponse(response: ServerResponse): void {
  * `Allow: POST, DELETE`. A request without a handle stays unbound as before.
  *
  * `project_wait` (D3-3c) is released by `runner.waitRelease` alone, which the
- * runtime's runner must offer. It is the one request whose timer and release
- * deadline grow, by the wait's normalized `timeoutMs` measured from the
- * request's start, once the SDK dispatched its call and only while the
- * original deadline has not elapsed; the body read and every other request
- * keep `deadlineMs`, and an explicit `limits.deadlineMs` is never extended.
+ * runtime's runner must offer. After SDK dispatch the wait receives its
+ * normalized timeout and lifecycle writes receive a bounded readiness
+ * allowance. Explicit deadlines and body read deadlines are never extended.
  */
 export function createOperationsMcp(options: {
   runtime: OperationsHttpRuntime;
@@ -701,6 +733,7 @@ export function createOperationsMcp(options: {
   const baseEnvelopeBytes = 3 * limits.responseBytes + OPERATIONS_MCP_ENVELOPE_OVERHEAD;
   // Every tool shares one path and the bounded read precedes parsing, so the outer ceiling is the largest declared one.
   const outerBodyBytes = Math.max(limits.bodyBytes, ...Object.values(limits.operationBodyBytes).map(bytes => bytes + OPERATIONS_MCP_REQUEST_ENVELOPE_BYTES));
+  const renewals = runtime.supported ? new McpClaimRenewals(runtime) : undefined;
   const accepted = new Set<Promise<void>>(), cancellations = new Set<() => void>();
   // Outstanding bound requests by session, generation and typed RPC ID. Each accepted request registers at most one
   // entry and only its owner removes it, after the request fully settled, so the map never outgrows `maxInFlight`.
@@ -763,16 +796,11 @@ export function createOperationsMcp(options: {
     request.once("aborted", cancel); request.once("error", cancel);
     response.once("finish", finish); response.once("close", closed);
     if (response.destroyed || response.writableFinished) closed();
-    // The request's one timer, measured on a monotonic clock from its start. Only an actual project wait extends it.
+    // The request's one timer, measured on a monotonic clock from its start. Only a project wait or runtime effect can extend it.
     const timer = startOperationsRequestTimer({ deadlineMs: limits.deadlineMs, expire: () => { timedOut = true; cancel(); } });
-    /**
-     * Extends the timer of an actual `project_wait` by its normalized `timeoutMs`, measured from this request's
-     * start: the elapsed time is never reset, so the whole request stays within `deadlineMs` plus the wait (at most
-     * 10 + 20 seconds by default). Nothing after the deadline fired or the request was cancelled, and nothing once
-     * the original deadline elapsed, even before its callback ran: the request then expires now. Returns what was
-     * added, which the release deadline adds as well.
-     */
-    const extendForWait = (waitMs: number): number => (abort.signal.aborted ? 0 : timer.extend(waitMs));
+    // Extend once, without resetting elapsed time. The release deadline
+    // receives the same allowance, or zero if the request has expired.
+    const extendDeadline = (ms: number): number => (abort.signal.aborted ? 0 : timer.extend(ms));
     const connected = () => !wired && !abort.signal.aborted && !response.destroyed && !response.writableEnded;
     // Set just before the presented mint of a strict JSON-RPC notification (no ID) with a supplied handle, so header
     // faults and an initialize carrying a handle, refused before mint, keep their 401.
@@ -871,11 +899,17 @@ export function createOperationsMcp(options: {
       return { ok: true, context: minted.context, lease };
     };
     /** Qualifying use before any work: a failure refuses the request; cancellation and the deadline keep their own answers. */
+    let activityAt = 0;
+    let claimActivity = true;
     const startActivity = async (lease: HeldLease) => {
       const stopped = () => timedOut ? new OperationError("unavailable", "request_timed_out", { retry: "retry" })
         : new OperationError("unavailable", "request_cancelled", { retry: "retry" });
       if (abort.signal.aborted) throw stopped();
-      try { await lease.activity(abort.signal); } catch (error) {
+      activityAt = runtime.supported ? runtime.runtime.now() : 0;
+      try {
+        await lease.activity(abort.signal);
+        if (claimActivity) renewals?.activity(lease, activityAt);
+      } catch (error) {
         if (abort.signal.aborted) throw stopped();
         throw error;
       }
@@ -925,7 +959,10 @@ export function createOperationsMcp(options: {
         if (!closer || closer.kind !== "mutation") { refuse(failure("not_found", "operation_not_found")); return; }
         const released = await runtime.runner.mutationRelease(closer, minted.context, {}, { ...releaseOptions,
           // The close receipt, confirmed under fresh authority, answers an empty 200 in one write.
-          commit() { transmit(() => { writeEmptyResponse(response); }); } });
+          commit() {
+            if (minted.lease) renewals?.close(minted.lease);
+            transmit(() => { writeEmptyResponse(response); });
+          } });
         if (released.status === "commit_failed") abandonDelivery();
         else if (released.status === "refused") refuse(released.error);
         return;
@@ -1252,6 +1289,8 @@ export function createOperationsMcp(options: {
       // An accepted tool call or resource read of a bound request records qualifying use before any work; a
       // listing does not. A failure refuses the request, and the handler is abandoned unanswered.
       if (lease && (hint || resource?.method === "read")) {
+        // A renewal alone must not keep this session's other claims alive.
+        claimActivity = target.id !== "claim.renew";
         await startActivity(lease);
         qualified = lease;
       }
@@ -1292,8 +1331,14 @@ export function createOperationsMcp(options: {
         const { input, key } = withoutIdempotencyArgument(first.arguments);
         const released = await runtime.runner.mutationRelease(target, minted.context, input, {
           ...releaseOptions, idempotencyKey: key as string | undefined,
+          deadline: deadline + (options.limits?.deadlineMs === undefined ? extendDeadline(runtimeExtensionMs(target.id)) : 0),
           stage: stageWithinCeiling,
-          commit: commitStaged,
+          commit(value) {
+            commitStaged();
+            if (lease && (target.id === "claim.acquire" || target.id === "claim.release")) {
+              renewals?.receipt(lease, minted.context, target.id, input, value, activityAt);
+            }
+          },
         });
         // The one delivery attempt failed: its outcome is unknown to the caller, and nothing more is written.
         if (released.status === "commit_failed") abandonDelivery();
@@ -1322,7 +1367,7 @@ export function createOperationsMcp(options: {
         // is a JSON-RPC -32000 error with the request's ID over HTTP 200, written directly inside the admitted phase
         // that established it, as for a mutation: no staged refusal and no expected canonical text. An oversized
         // answer is a failed stage, as for a mutation: returned as refused and written by `refuse`, never an isError result.
-        const waitMs = extendForWait(waitAllowance(first.arguments));
+        const waitMs = extendDeadline(waitAllowance(first.arguments));
         const released = await runtime.runner.waitRelease(target, minted.context, first.arguments, {
           ...releaseOptions, deadline: deadline + waitMs,
           stage: stageWithinCeiling,
@@ -1371,7 +1416,13 @@ export function createOperationsMcp(options: {
       finally {
         // Qualifying use at settlement, once and best effort: a failure leaves the start's record, which is
         // never later than the actual use.
-        if (qualified) { try { await qualified.activity(); } catch { /* Conservative: the start's record stands. */ } }
+        if (qualified && runtime.supported) {
+          try {
+            const at = runtime.runtime.now();
+            await qualified.activity();
+            if (claimActivity) renewals?.activity(qualified, at);
+          } catch { /* Conservative: the start's record stands. */ }
+        }
         // A close that never settles retains ownership. A rejection must still
         // wait for real Node completion and remove every request-owned resource.
         try { await completed; }
@@ -1403,7 +1454,7 @@ export function createOperationsMcp(options: {
       const forget = () => { accepted.delete(work); }; void work.then(forget, forget);
       return work;
     },
-    stop() { closing = true; for (const cancel of cancellations) cancel(); },
-    async drain() { await Promise.allSettled([...accepted]); },
+    stop() { closing = true; renewals?.stop(); for (const cancel of cancellations) cancel(); },
+    async drain() { await Promise.allSettled([...accepted, renewals?.drain()]); },
   };
 }

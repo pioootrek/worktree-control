@@ -12,7 +12,6 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import * as serverTransport from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import type { Reservation } from "@/shared/contracts";
 import type { McpCoordinationDiagnostics } from "@/shared/contracts/mcp-diagnostics";
 import { AuthenticationRequestBudget } from "../../bootstrap/authentication-request-budget";
 import { activateCoordinationSessions } from "../../bootstrap/coordination-activation";
@@ -45,10 +44,6 @@ vi.mock("@modelcontextprotocol/sdk/server/streamableHttp.js", async importOrigin
 const poll = <T>(read: () => T | Promise<T>) => expect.poll(read, { timeout: 10_000, interval: 20 });
 const token = "shared-budget-fixture-secret";
 const agentToken = "wsa_shared-budget-fixture-agent-secret";
-const projectId = "09ca1e75-1f7a-4bb5-a607-a0af3a785260";
-const reservationId = "a3a76c68-c531-4dc8-838a-88416746a581";
-const reservation = { id: reservationId, projectId, worktreePath: "/code/web" } as Reservation;
-const claimArguments = { projectId, worktreePath: "/code/web", reason: "owned budget fixture", idempotencyKey: "claim-1", responseMode: "compact" };
 const OriginalTransport = serverTransport.StreamableHTTPServerTransport;
 
 const controllers: McpControllerServer[] = [];
@@ -68,10 +63,6 @@ type FixtureService = Record<string, unknown>;
 function fixtureService(overrides: FixtureService = {}): FixtureService {
   return {
     remoteVerificationEnabled: vi.fn(() => false),
-    claimProject: vi.fn(async () => ({ reservation, leaseToken: "owned-budget-lease-secret", snapshot: null, operationError: null, operationErrorCode: null })),
-    compactProjectStatus: vi.fn(() => ({ status: { projectId } })),
-    renewAgentClaim: vi.fn(() => reservation),
-    releaseAgentClaim: vi.fn(async () => undefined),
     serverCapacity: vi.fn(() => ({ enabled: false, limit: 0, used: 0, available: 0, holders: [] })),
     executeKnowledge: vi.fn(() => ({ projects: [] })),
     ...overrides,
@@ -526,8 +517,7 @@ describe("shared budget revocation", () => {
     const { endpoint, clock, snapshot } = await listen(service, { operations: operationsRuntime(budget.legacyCoordination) });
     const { client, transport } = await connect(endpoint);
     await poll(async () => (await snapshot()).sseResponses).toBe(1);
-    await client.callTool({ name: "claim_project", arguments: claimArguments });
-    expect((await snapshot()).renewalTimers).toBe(1);
+    expect((await snapshot()).renewalTimers).toBe(0);
     const call = client.callTool({ name: "get_server_capacity", arguments: {} });
     await poll(async () => (await snapshot()).operations).toBe(1);
     const sessionId = transport.sessionId!;
@@ -544,10 +534,9 @@ describe("shared budget revocation", () => {
     await routed.text();
     expect(await snapshot()).toMatchObject({ logicalSessions: 0, drainingSessions: 1, operations: 1, renewalTimers: 0, closeReasons: { "authentication-policy": 1 } });
     expect(budget.leases[0].released).toBe(0);
-    // Only the bounded drain timer remains: the deadline and the claim renewal timer stopped.
+    // Only the bounded drain timer remains: the session deadline stopped.
     expect(clock.pendingTimers).toBe(1);
     clock.advance(119_000);
-    expect(service.renewAgentClaim).not.toHaveBeenCalled();
     expect(budget.leases[0].released).toBe(0);
 
     hold.resolve();
@@ -556,7 +545,6 @@ describe("shared budget revocation", () => {
     await poll(() => budget.leases[0].released).toBe(1);
     await poll(async () => (await snapshot()).admission.admittedSessions).toBe(0);
     expect(clock.pendingTimers).toBe(0);
-    expect(service.releaseAgentClaim).not.toHaveBeenCalled();
     budget.leases[0].onRevoked();
     expect(budget.leases[0].released).toBe(1);
   });

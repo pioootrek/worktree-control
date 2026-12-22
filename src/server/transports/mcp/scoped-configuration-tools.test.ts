@@ -126,21 +126,12 @@ describe("scoped configuration MCP tools", () => {
     expect(f.store.getProject(f.project.id)!.testPresetTimeouts).toEqual({ "node:test": 60_000 });
   });
 
-  it("refuses a claimed operation from a session that does not hold the claim", async () => {
+  it("does not accept an old reservation ID as authority on this listener", async () => {
     const f = await fixture(["claims:manage", "config:write"]);
-    const holder = await f.connect();
-    const claim = await f.call(holder, "claim_project", { projectId: f.project.id, worktreePath: "/code/config", reason: "config", idempotencyKey: "claim" });
-    const reservationId = claim.value.reservationId as string;
+    const client = await f.connect();
     const request = { projectId: f.project.id, worktreePath: "/code/config", presetId: "node:test", timeoutMs: 5, expectedRevision: 2, idempotencyKey: "k" };
-    const other = await f.connect();
-    expect((await f.call(other, "set_test_preset_timeout", { ...request, reservationId })).text).toMatch(/^claim_not_owned:/);
-    // Same key with a different claim context conflicts instead of silently running unclaimed.
-    expect((await f.call(other, "set_test_preset_timeout", request)).text).toMatch(/^idempotency_conflict:/);
-    expect((await f.call(other, "set_test_preset_timeout", { ...request, idempotencyKey: "unclaimed" })).text).toMatch(/^claim_required:/);
-    expect((await f.call(holder, "set_test_preset_timeout", request)).text).toMatch(/^claim_required:/);
-    expect((await f.call(holder, "set_test_preset_timeout", { ...request, idempotencyKey: "own", reservationId })).value).toMatchObject({ outcome: "completed" });
-    await f.call(holder, "release_project_claim", { projectId: f.project.id, reservationId });
-    // The receipt of a claimed operation is not released once that claim is gone.
-    expect((await f.call(holder, "set_test_preset_timeout", { ...request, idempotencyKey: "own", reservationId })).text).toMatch(/^claim_not_owned:/);
+    const denied = await f.call(client, "set_test_preset_timeout", { ...request, reservationId: "00000000-0000-4000-8000-000000000001" });
+    expect(denied.text).toMatch(/^claim_(not_owned|required):/);
+    expect((await f.call(client, "set_test_preset_timeout", request)).text).toMatch(/^idempotency_conflict:/);
   });
 });
