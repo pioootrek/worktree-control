@@ -120,6 +120,66 @@ describe("createClaimRenewal", () => {
     expect(renewal.size()).toBe(RENEWAL_MAX_TRACKED / 2 - 1);
   });
 
+  it("keeps the timer and the minted context when the same claim of the same session is tracked again, so replays never defer a renewal", async () => {
+    const { renewal, requests, timers, advance } = scheduler();
+    expect(renewal.track(entry())).toBe(true);
+    const [timer] = [...timers.keys()];
+    for (const minute of [3, 6, 9, 9.5]) {
+      await advance(T0 + minute * MINUTE);
+      expect(renewal.track(entry({ context: `replay-${minute}`, lastQualifyingActivityAt: T0 + minute * MINUTE }))).toBe(true);
+      expect([...timers.keys()]).toEqual([timer]);
+    }
+    // A malformed replay changes nothing and is refused.
+    expect(renewal.track(entry({ ttlSeconds: 10 }))).toBe(false);
+    await advance(T0 + 10 * MINUTE);
+    expect(requests).toHaveLength(1);
+    expect(requests[0]).toMatchObject({ context: "minted-context", lastQualifyingActivityAt: T0 + 9.5 * MINUTE });
+    expect(renewal.size()).toBe(1);
+  });
+
+  it("merges only a later expiry on a replay, and starts no second renewal while one is in flight", async () => {
+    let finish!: (value: number) => void;
+    const { renewal, requests, advance } = scheduler(() => new Promise<number>(resolve => { finish = resolve; }));
+    renewal.track(entry());
+    renewal.track(entry({ expiresAt: T0 + 20 * MINUTE }));
+    const firing = advance(T0 + 10 * MINUTE);
+    for (let i = 0; i < 5; i += 1) await Promise.resolve();
+    expect(requests).toHaveLength(1);
+    expect(requests[0]!.expiresAt).toBe(T0 + 30 * MINUTE);
+    expect(renewal.track(entry({ expiresAt: T0 + 31 * MINUTE }))).toBe(true);
+    for (let i = 0; i < 5; i += 1) await Promise.resolve();
+    expect(requests).toHaveLength(1);
+    finish(T0 + 40 * MINUTE);
+    await firing;
+    for (let i = 0; i < 20; i += 1) await Promise.resolve();
+    expect(renewal.size()).toBe(1);
+    renewal.activity("session-1:1", T0 + 10 * MINUTE);
+    await advance(T0 + 20 * MINUTE);
+    expect(requests).toHaveLength(2);
+    expect(requests[1]!.expiresAt).toBe(T0 + 40 * MINUTE);
+  });
+
+  it("renews a newly tracked stale receipt within a third of its remaining lifetime", async () => {
+    const { renewal, requests, clock, advance } = scheduler(() => T0 + 60 * MINUTE);
+    clock.now = T0 + 24 * MINUTE;
+    // A replayed acquisition receipt: the claim expires in six minutes, its holder was active a minute ago.
+    expect(renewal.track(entry({ lastQualifyingActivityAt: T0 + 23 * MINUTE }))).toBe(true);
+    await advance(T0 + 26 * MINUTE - 1);
+    expect(requests).toHaveLength(0);
+    await advance(T0 + 26 * MINUTE);
+    expect(requests).toHaveLength(1);
+    expect(requests[0]!.expiresAt).toBe(T0 + 30 * MINUTE);
+  });
+
+  it("replaces a tracked claim reported for another session", async () => {
+    const { renewal, requests, advance } = scheduler();
+    renewal.track(entry());
+    expect(renewal.track(entry({ sessionId: "session-2:1", context: "other-context" }))).toBe(true);
+    expect(renewal.size()).toBe(1);
+    await advance(T0 + 10 * MINUTE);
+    expect(requests.map(request => request.context)).toEqual(["other-context"]);
+  });
+
   it("disposes: clears every timer, refuses new entries and waits for renewals in flight", async () => {
     let finish!: (value: number) => void;
     const { renewal, timers, advance } = scheduler(() => new Promise<number>(resolve => { finish = resolve; }));

@@ -74,7 +74,7 @@ describe("runtime lifecycle ports", () => {
       ["restart", { registrationId: "reg", pin, actor: "installation" }],
       ["switch", { registrationId: "reg", pin, actor: "operator", worktreePath: "/x" }],
       ["stop", { registrationId: "reg", pin }],
-      ["forceStop", { registrationId: "reg" }],
+      ["forceStop", { registrationId: "reg", actor: "account:alice" }],
     ]);
     calls.length = 0;
     expect(await refusal(ports.start({ registrationId: "reg", pin, by: { kind: "account", accountId: "" } as never, worktreePath: "/w" }, gate)))

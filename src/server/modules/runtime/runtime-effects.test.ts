@@ -40,6 +40,8 @@ interface Options {
   switchAnswer?: unknown;
   startFails?: { code: string; owned: boolean };
   stopFails?: boolean;
+  /** The audit write throws. */
+  evidenceFails?: boolean;
 }
 
 function harness(options: Options = {}) {
@@ -55,7 +57,13 @@ function harness(options: Options = {}) {
     },
   };
   const rechecks: unknown[] = [];
+  const audits: Array<{ type: string; actor: string; details: unknown }> = [];
   const store = {
+    recordProjectEvent: (_id: string, type: string, actor: string, details: unknown) => {
+      admitted("recordProjectEvent");
+      if (options.evidenceFails) throw new Error("audit unavailable");
+      audits.push({ type, actor, details });
+    },
     getProject: (id: string) => { admitted("getProject"); return id === REG ? stored : null; },
     listProjects: () => { admitted("listProjects"); return [stored]; },
     updateProjectLaunch: (_id: string, launch: Partial<Project>) => { admitted("updateProjectLaunch"); events.push("launch"); stored = { ...stored, ...launch }; },
@@ -138,7 +146,7 @@ function harness(options: Options = {}) {
     },
     slotSwitched(answer) { events.push("slot-switched"); switched.push(answer); },
   };
-  return { effects, gate, admission, events, state, rechecks, decisions, refusals, switched, capacity: () => capacityHeld, stored: () => stored };
+  return { effects, gate, admission, events, state, rechecks, decisions, refusals, switched, audits, capacity: () => capacityHeld, stored: () => stored };
 }
 
 const steps = (events: string[]) => events.filter(event => event !== "changed");
@@ -380,6 +388,36 @@ describe("runtime.switch", () => {
       expect(await refused(moved.effects.switch({ registrationId: REG, worktreePath: OTHER, pin: EMPTY }, moved.gate))).toMatchObject({ category: "internal", reason });
       expect(moved.events.some(event => event.startsWith("spawn") || event === "slot-switched")).toBe(false);
     }
+  });
+});
+
+describe("runtime evidence", () => {
+  it("records each successful launch in the launch history with its actor, and nothing for a failed one", async () => {
+    const h = harness();
+    await h.effects.start({ registrationId: REG, worktreePath: MAIN, pin: EMPTY, actor: "account:alice" }, h.gate);
+    expect(h.audits).toEqual([{ type: "worktree.launched", actor: "account:alice", details: { worktreePath: MAIN } }]);
+    const switched = harness({ phase: "running", owned: true, worktreePath: MAIN });
+    await switched.effects.switch({ registrationId: REG, worktreePath: OTHER, pin: HELD }, switched.gate);
+    expect(switched.audits).toEqual([{ type: "worktree.launched", actor: "operations:runtime", details: { worktreePath: OTHER } }]);
+    const failed = harness({ startFails: { code: "startup_timeout", owned: false } });
+    await failed.effects.start({ registrationId: REG, worktreePath: MAIN, pin: EMPTY }, failed.gate);
+    expect(failed.audits).toEqual([]);
+  });
+
+  it("audits a force stop that ran with its actor and outcome, not a noop, and never lets a failed audit change the outcome", async () => {
+    const h = harness({ phase: "running", owned: true });
+    await h.effects.forceStop({ registrationId: REG, actor: "account:maria" }, h.gate);
+    expect(h.audits).toEqual([{ type: "runtime.force_stopped", actor: "account:maria", details: { outcome: "completed", errorCode: null } }]);
+    const failing = harness({ phase: "running", owned: true, stopFails: true });
+    await failing.effects.forceStop({ registrationId: REG, actor: "account:maria" }, failing.gate);
+    expect(failing.audits).toEqual([{ type: "runtime.force_stopped", actor: "account:maria", details: { outcome: "failed", errorCode: "cleanup_unconfirmed" } }]);
+    const idle = harness();
+    await idle.effects.forceStop({ registrationId: REG, actor: "account:maria" }, idle.gate);
+    expect(idle.audits).toEqual([]);
+    const unaudited = harness({ phase: "running", owned: true, evidenceFails: true });
+    expect(await unaudited.effects.forceStop({ registrationId: REG, actor: "account:maria" }, unaudited.gate)).toMatchObject({ outcome: "completed", stopped: true });
+    const unrecorded = harness({ evidenceFails: true });
+    expect(await unrecorded.effects.start({ registrationId: REG, worktreePath: MAIN, pin: EMPTY }, unrecorded.gate)).toMatchObject({ outcome: "completed", spawned: true });
   });
 });
 

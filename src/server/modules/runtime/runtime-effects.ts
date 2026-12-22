@@ -137,6 +137,8 @@ export interface RuntimeEffectsPorts {
     listProjects(): Project[];
     updateProjectLaunch(id: string, launch: Pick<Project, "tlsMode" | "tlsKeyPath" | "tlsCertPath" | "tlsCaPath" | "executable" | "args">, actor?: string): unknown;
     setSelectedWorktree(id: string, path: string, actor?: string): unknown;
+    /** Audit evidence: `worktree.launched` (the launch history) and `runtime.force_stopped`. */
+    recordProjectEvent(projectId: string, eventType: string, actor: string, details: unknown): void;
     claimSlots(): Pick<ClaimSlotPort, "readSlot" | "recheck" | "switchWorktree">;
   };
   /** The Git listing only; never a status read. */
@@ -236,9 +238,17 @@ export class RuntimeEffects {
     return this.#stopOperation(input.registrationId, input.pin, gate, "stop");
   }
 
-  /** `runtime.force_stop`: declared as stop, no claim predicate. Never signals an unverified process, never releases a claim. */
-  async forceStop(input: { registrationId: string }, gate: RuntimeEffectGate): Promise<RuntimeEffectResult> {
-    return this.#stopOperation(input.registrationId, null, gate, "force_stop");
+  /**
+   * `runtime.force_stop`: declared as stop, no claim predicate. Never signals
+   * an unverified process, never releases a claim. A stop step that ran is
+   * audited as `runtime.force_stopped` with its actor and outcome.
+   */
+  async forceStop(input: { registrationId: string; actor?: string }, gate: RuntimeEffectGate): Promise<RuntimeEffectResult> {
+    const result = await this.#stopOperation(input.registrationId, null, gate, "force_stop");
+    if (result.stopped) {
+      await this.#evidence(input.registrationId, "runtime.force_stopped", input.actor, { outcome: result.outcome, errorCode: result.error?.code ?? null });
+    }
+    return result;
   }
 
   /**
@@ -397,6 +407,8 @@ export class RuntimeEffects {
       const code = this.#failureCode(registrationId);
       return { failure: code && LAUNCH_FAILURES.has(code) ? code : "launch_failed", spawned };
     }
+    // The launch history (`listWorktreeLaunches`, the worktree's last launch) records each successful start.
+    await this.#evidence(registrationId, "worktree.launched", actor, { worktreePath });
     this.#changed(registrationId);
     return { failure: null, spawned };
   }
@@ -498,6 +510,13 @@ export class RuntimeEffects {
     } catch {
       return null;
     }
+  }
+
+  /** Optional evidence of a step that already happened: a failed write never changes its outcome. */
+  async #evidence(registrationId: string, eventType: string, actor: string | undefined, details: Record<string, unknown>): Promise<void> {
+    try {
+      await this.#admitted(() => this.#ports.store.recordProjectEvent(registrationId, eventType, actor ?? DEFAULT_ACTOR, details));
+    } catch { /* evidence only */ }
   }
 
   #changed(registrationId: string): void {

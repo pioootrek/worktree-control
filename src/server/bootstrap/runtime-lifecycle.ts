@@ -25,8 +25,9 @@ export { localPortInUse };
  *   lifecycle capacity, with this controller's Git reader, process manager,
  *   the port probe below and the change notification. The definitions pass
  *   the acting stored principal (`by`); the audit actor of the launch and
- *   selection writes of a start, restart or switch and of a switch's move
- *   is {@link claimAuditActor} of it (`account:<ID>`, `installation`, `operator`), computed before the
+ *   selection writes, the launch history of a start, restart or switch, a
+ *   switch's move and the audit of a force stop is {@link claimAuditActor}
+ *   of it (`account:<ID>`, `installation`, `operator`), computed before the
  *   effect starts, so a principal the store cannot record refuses with
  *   `internal`/`invalid_audit_actor` and nothing done.
  */
@@ -119,7 +120,8 @@ export function runtimeLifecycle(options: RuntimeLifecycleOptions): RuntimeLifec
     // A stop writes nothing to audit: the acting principal is not needed.
     stop: async (input, gate) => effects.stop({ registrationId: input.registrationId, pin: input.pin }, gate),
     switch: async (input, gate) => effects.switch(target(input), gate),
-    forceStop: async (input, gate) => effects.forceStop({ registrationId: input.registrationId }, gate),
+    // A force stop is audited with its actor.
+    forceStop: async (input, gate) => effects.forceStop({ registrationId: input.registrationId, actor: claimAuditActor(input.by) }, gate),
     metrics: () => effects.metrics(),
     ...(publish ? { changed: publish } : {}),
   } satisfies RuntimeLifecyclePorts);

@@ -14,6 +14,13 @@
  *   most 45 minutes after its last qualifying activity.
  * - A tracked claim is renewed at a third of its TTL after it was tracked or
  *   last renewed, so the 15-minute window always sees at least one renewal.
+ *   A newly tracked claim is first renewed no later than a third of its
+ *   remaining lifetime, so a stale receipt (a replayed acquisition near its
+ *   expiry) still renews in time.
+ * - Tracking the same claim of the same session again (a replayed receipt)
+ *   keeps its timer, its renewal in flight and its minted context; it only
+ *   merges the later expiry and the later activity, so repeated replays
+ *   never defer a renewal.
  *
  * The scheduler holds no authority. `renew` is the caller's: it runs
  * `claim.renew` through the operations runner under the session's current
@@ -71,10 +78,12 @@ export interface ClaimRenewalOptions<Context> {
 
 export interface ClaimRenewal<Context> {
   /**
-   * Tracks a claim (replacing an earlier entry of the same registration and
-   * claim). False, with nothing tracked, when the entry is malformed, past
-   * its renewal window or expiry, the scheduler is disposed, or the bound is
-   * reached.
+   * Tracks a claim. Again for a claim already tracked for the same session,
+   * it keeps the timer, any renewal in flight and the first context, and
+   * merges only the later expiry and activity (true unless the entry is
+   * malformed); for another session it replaces the entry. Otherwise false,
+   * with nothing tracked, when the entry is malformed, past its renewal
+   * window or expiry, the scheduler is disposed, or the bound is reached.
    */
   track(entry: ClaimRenewalEntry<Context>): boolean;
   /** Records qualifying activity of a session at `at`; activity never moves back. */
@@ -173,7 +182,7 @@ export function createClaimRenewal<Context>(options: ClaimRenewalOptions<Context
       item.inFlight = false;
       if (tracked.get(key) !== item) return;
       if (disposed || typeof next !== "number" || !Number.isSafeInteger(next) || next < item.entry.expiresAt) { drop(key); return; }
-      item.entry = Object.freeze({ ...item.entry, expiresAt: next, lastQualifyingActivityAt: last });
+      item.entry = Object.freeze({ ...item.entry, expiresAt: next, lastQualifyingActivityAt: Math.max(item.entry.lastQualifyingActivityAt, last) });
       let settledAt: number;
       try { settledAt = clock(); } catch { drop(key); return; }
       item.dueAt = settledAt + Math.floor(plan.ttlSeconds * 1000 / 3);
@@ -189,12 +198,27 @@ export function createClaimRenewal<Context>(options: ClaimRenewalOptions<Context
       let at: number;
       try { at = clock(); } catch { return false; }
       const plan = claimRenewalPlan({ now: at, lastQualifyingActivityAt: entry.lastQualifyingActivityAt, expiresAt: entry.expiresAt, ttlSeconds: entry.ttlSeconds });
-      if (!plan.renew) return false;
       const key = keyOf(entry.registrationId, entry.claimId);
-      if (!tracked.has(key) && tracked.size >= RENEWAL_MAX_TRACKED) return false;
+      const existing = tracked.get(key);
+      if (existing && existing.entry.sessionId === entry.sessionId) {
+        if (!plan.renew && plan.reason === "invalid") return false;
+        // A replayed receipt of the same claim: the timer, the flight and the minted context stay; later facts merge.
+        const activityAt = Math.min(entry.lastQualifyingActivityAt, at);
+        existing.entry = Object.freeze({
+          ...existing.entry,
+          expiresAt: Math.max(existing.entry.expiresAt, entry.expiresAt),
+          lastQualifyingActivityAt: Math.max(existing.entry.lastQualifyingActivityAt, activityAt),
+        });
+        activityOf.set(entry.sessionId, Math.max(activityOf.get(entry.sessionId) ?? activityAt, activityAt));
+        return true;
+      }
+      if (!plan.renew) return false;
+      if (!existing && tracked.size >= RENEWAL_MAX_TRACKED) return false;
       drop(key);
+      // A third of the TTL, and never later than a third of the remaining lifetime of a stale receipt.
+      const firstDelay = Math.min(Math.floor(entry.ttlSeconds * 1000 / 3), Math.floor((entry.expiresAt - at) / 3));
       const item: Tracked<Context> = {
-        entry: Object.freeze({ ...entry }), dueAt: at + Math.floor(entry.ttlSeconds * 1000 / 3), timer: undefined, inFlight: false,
+        entry: Object.freeze({ ...entry }), dueAt: at + firstDelay, timer: undefined, inFlight: false,
       };
       tracked.set(key, item);
       activityOf.set(entry.sessionId, Math.max(activityOf.get(entry.sessionId) ?? entry.lastQualifyingActivityAt, entry.lastQualifyingActivityAt));
