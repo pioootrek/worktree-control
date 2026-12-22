@@ -187,6 +187,9 @@ describe("types", () => {
     expectTypeOf<Extract<ProjectWaitResult, { changed: true }>["status"]>()
       .toEqualTypeOf<ProjectStatusResult & { compact: true; registrations: RegistrationSummary[] }>();
     expectTypeOf<Extract<ProjectWaitResult, { changed: true }>["status"]["compact"]>().toEqualTypeOf<true>();
+    type Compact = Extract<ProjectWaitResult, { changed: true }>["status"]["registrations"][number];
+    expectTypeOf<Compact["claimWorktreePath"]>().toEqualTypeOf<string | undefined>();
+    expectTypeOf<Extract<keyof Compact, "claimHolder" | "ownClaim" | "forceReleaseClaimId" | "holder" | "expiresAt">>().toEqualTypeOf<never>();
     expectTypeOf<ProjectWaitResult["projectId"]>().toEqualTypeOf<ProjectId>();
     expectTypeOf<Extract<ProjectWaitResult, { changed: false }>["status"]>().toEqualTypeOf<undefined>();
   });

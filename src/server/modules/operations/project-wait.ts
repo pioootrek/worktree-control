@@ -27,7 +27,7 @@ import { absorb, isThenable } from "./synchronous";
  * first at once, then one per sampling period); each wakeup carries only the
  * input and the binding. Every observation reads the catalog and placement
  * inside the runner's admitted phase for that event: `projectEvent` samples
- * at `ports.now()` and withholds an unchanged state, and `wait.answer`
+ * at the release decision's time and withholds an unchanged state, and `wait.answer`
  * samples at the phase's `now` for the final decision (after a timeout,
  * after the event and again after MCP staging). Nothing is stored and no
  * scope or authority is retained.
@@ -55,8 +55,6 @@ export interface ProjectWaitPool {
 export interface ProjectWaitPorts {
   catalog: ProjectCatalogReader;
   placement: RegistrationPlacementReader;
-  /** Milliseconds since the epoch; claims are evaluated at it. */
-  now(): number;
   pool: ProjectWaitPool;
 }
 
@@ -89,21 +87,13 @@ function currentEpoch(pool: ProjectWaitPool): string {
   return epoch;
 }
 
-function clock(ports: ProjectWaitPorts): number {
-  let now: unknown;
-  try { now = ports.now(); } catch { throw new OperationError("internal", "clock_unavailable"); }
-  if (isThenable(now)) { absorb(now); throw new OperationError("internal", "clock_unavailable"); }
-  if (!Number.isSafeInteger(now) || (now as number) < 0) throw new OperationError("internal", "clock_unavailable");
-  return now as number;
-}
-
 /**
  * One observation inside an admitted phase: a fresh result, `changed` when
  * the cursor issued now differs from the caller's. Only a change carries
  * `status`, the first compact `project.status` page.
  */
 function observe(ports: ProjectWaitPorts, input: ProjectWaitInput, binding: string, now: number, release: ReleaseContext): ProjectWaitResult {
-  const state = compactProjectState(ports, input.projectId, now);
+  const state = compactProjectState(ports, input.projectId, now, release);
   const { project } = state;
   const writable = release.can("knowledge:write", project.id);
   const epoch = currentEpoch(ports.pool);
@@ -175,7 +165,7 @@ export type ProjectWaitOperation = StreamOperation<ProjectWaitInput, ProjectWait
 /** The frozen `project.wait` definition over bootstrap's ports. */
 export function createProjectWait(ports: ProjectWaitPorts): ProjectWaitOperation {
   if (typeof ports?.catalog?.project !== "function" || typeof ports.catalog.registrations !== "function"
-    || typeof ports.placement?.statusSummary !== "function" || typeof ports.now !== "function" || typeof ports.pool?.openProject !== "function") {
+    || typeof ports.placement?.statusSummary !== "function" || typeof ports.pool?.openProject !== "function") {
     throw new TypeError("Invalid project wait ports.");
   }
   // A separate object: the final-decision `answer` is part of the wait contract (D3-3c).
@@ -206,7 +196,7 @@ export function createProjectWait(ports: ProjectWaitPorts): ProjectWaitOperation
     },
     publicKeys,
     projectEvent(tick, release) {
-      const result = observe(ports, tick.input, tick.binding, clock(ports), release);
+      const result = observe(ports, tick.input, tick.binding, release.now, release);
       return result.changed ? result : null;
     },
     wait,

@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { ProcessManager } from "@/server/process-manager";
 import { ownedFixtureDatabase, unmanagedFixtureDatabase } from "@/server/unmanaged-sqlite-fixture";
 import { SqliteStateStore } from "@/server/infrastructure/sqlite/sqlite-state-store";
+import { COORDINATION_FIRST_USE_MS } from "@/server/infrastructure/sqlite/coordination-session-queries";
 import { AccountGrantsQueries } from "@/server/infrastructure/sqlite/account-grants-queries";
 import { ProjectCatalogQueries, ProjectDirectoryQueries } from "@/server/infrastructure/sqlite/project-directory-queries";
 import { initializeSchema } from "@/server/infrastructure/sqlite/migrations";
@@ -17,10 +18,10 @@ import { GitCommandCapacityError } from "@/server/git-worktrees";
 import { CoalescingWorktreeDiscovery, WORKTREE_DISCOVERY_LIMITS, type WorktreeGit } from "./adapters/worktree-discovery";
 import { sqliteGrants } from "./adapters/sqlite-grants";
 import { SqliteResourceResolver } from "./adapters/sqlite-resolver";
-import type { AuthenticationContext } from "./authentication-context";
+import { mintOfflineContext, type AuthenticationContext } from "./authentication-context";
 import { OperationRegistry, type Operation } from "./operation";
 import type { ProjectListResult, ProjectStatusResult } from "@/shared/contracts/operations";
-import { createWorld } from "./operations-fixture";
+import { A, createWorld, credentialSession, localOperatorSession, presented } from "./operations-fixture";
 import { createProjectReads, MAX_PROJECT_REGISTRATIONS, MAX_PROJECT_WORKTREES, PROJECT_WORKTREES_TIMEOUT_MS } from "./project-reads";
 import { OperationRunner, type RunResult } from "./runner";
 
@@ -36,6 +37,8 @@ afterEach(() => {
   for (const close of closers.splice(0)) close();
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
+const CLAIM_ID = "c0000000-0000-4000-8000-000000000001";
+const HOLDER = credentialSession("d0000000-0000-4000-8000-000000000001", "provider_session", "provider-holder");
 const AT = "2026-11-16T00:00:00.000Z";
 let ports = 7100;
 
@@ -73,7 +76,9 @@ function fixture(processes?: ProcessManager) {
   const discovery = new CoalescingWorktreeDiscovery(git);
   const placement = processes ?? { statusSummary: vi.fn((id: string) => id === ids.alpha
     ? { phase: "running", worktreePath: "/code/alpha-feature", startedAt: AT } : { phase: "stopped", worktreePath: null, startedAt: null }) };
-  const reads = createProjectReads({ catalog: store.projectCatalogReader(), placement, discovery });
+  const catalog = store.projectCatalogReader();
+  const observations = vi.spyOn(catalog, "registrations");
+  const reads = createProjectReads({ catalog, placement, discovery });
   const registry = new OperationRegistry();
   const list = registry.register(reads.list), status = registry.register(reads.status), worktrees = registry.register(reads.worktrees);
   const runner = new OperationRunner({ ...world.runtime(), grants: sqliteGrants(new AccountGrantsQueries(database)),
@@ -92,9 +97,18 @@ function fixture(processes?: ProcessManager) {
     alpha: register("alpha", "project-a"), alpha2: register("alpha2", "project-a"), beta: register("beta", "project-b"),
     archived: register("old", "project-archived"), parentless: register("loose", null), broken: register("broken", "project-b", "/code/broken"),
   };
-  store.saveRemotePrincipal({ id: "agent-holder", kind: "agent", status: "active" }, "fixture");
-  store.acquireReservation({ projectId: ids.alpha, worktreePath: "/code/alpha", kind: "human", owner: "local-user", reason: "private holder reason" });
-  database.prepare("UPDATE reservations SET principal_id='agent-holder' WHERE project_id=?").run(ids.alpha);
+  const sessions = store.coordinationSessions(), now = world.clock.now;
+  sessions.create({
+    ...sessions.policy(), id: HOLDER.id, generation: 1, verifier: "b".repeat(64), mode: "better-auth",
+    listener: "api", actorKind: "human", accountId: "holder", path: "provider_session", credentialId: "provider-holder", credentialGeneration: 1,
+    createdAt: now, firstUsedAt: null, lastActivityAt: null, expiresAt: now + COORDINATION_FIRST_USE_MS, closedAt: null, retainUntil: null,
+  }, now);
+  const acquire = (registrationId: string, claimId: string, holder: typeof HOLDER, worktreePath: string) => {
+    const result = store.claimSlots().acquire({ registrationId, claimId, holder, worktreePath, now: world.clock.now, ttlMs: 60_000, reason: "private holder reason" });
+    if (result.outcome !== "acquired") throw new Error(result.outcome);
+    return result.claim;
+  };
+  acquire(ids.alpha, CLAIM_ID, HOLDER, "/code/alpha");
 
   const grant = (account: string, role: string, projectId: string | null) => database.prepare("INSERT INTO account_grants(account_id,role,scope_kind,project_id,granted_at) VALUES(?,?,?,?,?)")
     .run(account, role, projectId === null ? "installation" : "project", projectId, AT);
@@ -109,7 +123,7 @@ function fixture(processes?: ProcessManager) {
     if (role) grant(name, role, projectId);
     return world.human(name).context;
   };
-  return { store, database, world, git, gates, tree, discovery, placement, registry, runner, list, status, worktrees, ids, agent, human, grant, revoke, reparent: (id: string, to: string | null) => reparent(database, id, to) };
+  return { store, database, world, acquire, observations, git, gates, tree, discovery, placement, registry, runner, list, status, worktrees, ids, agent, human, grant, revoke, reparent: (id: string, to: string | null) => reparent(database, id, to) };
 }
 type Fixture = ReturnType<typeof fixture>;
 const notFound = { ok: false, error: { category: "not_found", status: 404, reason: "resource_not_found", retry: "none", effect: null } };
@@ -190,7 +204,7 @@ describe("project reads (D2a)", () => {
     expect(listed).toEqual({ ok: true, replayed: false, value: { nextCursor: null, items: [{
       projectId: "project-a", name: "Name project-a", status: "active", registrationsTruncated: false,
       registrations: [
-        { registrationId: f.ids.alpha, name: "alpha", port: expect.any(Number), phase: "running", worktreePath: "/code/alpha-feature", claim: "other", mappingVersion: expect.any(Number) },
+        { registrationId: f.ids.alpha, name: "alpha", port: expect.any(Number), phase: "running", worktreePath: "/code/alpha-feature", claim: "other", claimWorktreePath: "/code/alpha", mappingVersion: expect.any(Number) },
         { registrationId: f.ids.alpha2, name: "alpha2", port: expect.any(Number), phase: "stopped", worktreePath: null, claim: "none", mappingVersion: expect.any(Number) },
       ].sort((l, r) => (l.registrationId < r.registrationId ? -1 : 1)),
     }] } });
@@ -239,11 +253,13 @@ describe("project reads (D2a)", () => {
     expect(reader.value).toMatchObject({ projectId: "project-a", status: "active", revision: 1, writable: false, compact: false });
     expect(alpha(reader.value).launch).toEqual({ executable: "node", args: ["--secret-flag", "alpha"] });
     expect(alpha(reader.value)).not.toHaveProperty("claimHolder");
+    expect(alpha(reader.value)).not.toHaveProperty("forceReleaseClaimId");
+    expect(alpha(operator.value)).not.toHaveProperty("forceReleaseClaimId");
     expect(operator.value.writable).toBe(true);
     // Holder identity only: never the claim's reason, owner string or times.
-    expect(alpha(operator.value).claimHolder).toEqual({ kind: "human", accountId: "agent-holder" });
+    expect(alpha(operator.value).claimHolder).toEqual({ kind: "human", accountId: "holder" });
     expect(JSON.stringify(operator.value)).not.toMatch(/private holder reason|expiresAt|createdAt/);
-    expect(alpha(maintainer.value)).toMatchObject({ claim: "other", selectedWorktreePath: null, startedAt: AT, managedServer: true, phase: "running" });
+    expect(alpha(maintainer.value)).toMatchObject({ claim: "other", forceReleaseClaimId: CLAIM_ID, selectedWorktreePath: null, startedAt: AT, managedServer: true, phase: "running" });
     // The serialized DTO carries no owner string, token hash or credential.
     expect(JSON.stringify(maintainer.value)).not.toMatch(/local-user|token_hash|credential/);
   });
@@ -257,7 +273,104 @@ describe("project reads (D2a)", () => {
     const compact = await f.runner.run(f.status, f.human("maint", "maintainer"), { projectId: "project-a", compact: true });
     if (!compact.ok) throw new Error(compact.error.reason);
     expect(compact.value.compact).toBe(true);
-    for (const entry of compact.value.registrations) expect(Object.keys(entry).sort()).toEqual(["claim", "mappingVersion", "name", "phase", "port", "registrationId", "worktreePath"]);
+    for (const entry of compact.value.registrations) expect(Object.keys(entry).sort()).toEqual(["claim", ...(entry.claim === "none" ? [] : ["claimWorktreePath"]), "mappingVersion", "name", "phase", "port", "registrationId", "worktreePath"]);
+  });
+
+  it("recovers an instance only in the owning tab and only with claims:manage", async () => {
+    const f = fixture();
+    f.human("holder", "operator");
+    const detail = async (session: typeof HOLDER | null) => {
+      f.world.verifier.register("cookie-holder", "provider_session", "provider-holder", { kind: "human", accountId: A("holder") }, { session });
+      const caller = f.world.boundary("better-auth", "api").mint(presented({ providerSession: { secret: "cookie-holder" }, browserHeaders: true }));
+      const status = await f.runner.run(f.status, caller, { projectId: "project-a" });
+      const list = await f.runner.run(f.list, caller, {});
+      if (!status.ok || !list.ok) throw new Error("expected visible project");
+      const entry = status.value.registrations.find(row => row.registrationId === f.ids.alpha)!;
+      const summary = list.value.items[0].registrations.find(row => row.registrationId === f.ids.alpha)!;
+      expect(summary.claim).toBe(entry.claim);
+      expect(summary.claimWorktreePath).toBe("/code/alpha");
+      expect(summary).not.toHaveProperty("ownClaim");
+      expect(summary).not.toHaveProperty("forceReleaseClaimId");
+      expect(JSON.stringify(entry)).not.toMatch(/provider-holder|private holder reason|binding|d0000000/);
+      return entry;
+    };
+    const owner = await detail(HOLDER);
+    expect(owner).toMatchObject({ claim: "own", claimHolder: { kind: "human", accountId: "holder" },
+      ownClaim: { claimId: CLAIM_ID, worktreePath: "/code/alpha", expiresAt: new Date(f.world.clock.now + 60_000).toISOString() } });
+    expect(owner).not.toHaveProperty("forceReleaseClaimId");
+    for (const other of [null, { ...HOLDER, generation: 2 }, { ...HOLDER, id: "another-tab" }]) {
+      const row = await detail(other);
+      expect(row.claim).toBe("other");
+      expect(JSON.stringify(row)).not.toMatch(/ownClaim|claimId|expiresAt|forceReleaseClaimId/);
+    }
+    f.revoke("holder");
+    f.grant("holder", "reader", "project-a");
+    const downgraded = await detail(HOLDER);
+    expect(downgraded.claim).toBe("own");
+    expect(downgraded).not.toHaveProperty("ownClaim");
+    expect(downgraded).not.toHaveProperty("claimHolder");
+  });
+
+  it("limits the parentless recovery exception to full authority and gates forced release by listener", async () => {
+    const f = fixture();
+    const credential = "a0000000-0000-4000-8000-000000000001";
+    const holder = credentialSession("a0000000-0000-4000-8000-000000000002", "installation_token", credential);
+    const claim = f.acquire(f.ids.parentless, "c0000000-0000-4000-8000-000000000002", holder, "/code/loose");
+    f.world.verifier.register("installation-owner", "installation_token", credential, { kind: "installation" }, { session: holder });
+    const owner = f.world.boundary("token", "api").mint(presented({ bearers: [{ class: "installation_token", secret: "installation-owner" }] }));
+    const loose = async (context: AuthenticationContext) => {
+      const list = await f.runner.run(f.list, context, {});
+      if (!list.ok) throw new Error(list.error.reason);
+      const item = list.value.items.find(entry => entry.projectId === null)?.registrations[0];
+      if (item) expect(item).not.toHaveProperty("claimHolder");
+      return item;
+    };
+    expect(await loose(owner)).toMatchObject({ claim: "own", ownClaim: { claimId: claim.claimId, worktreePath: claim.worktreePath,
+      expiresAt: new Date(claim.expiresAt).toISOString() } });
+    for (const caller of [f.world.operator(), f.world.installation("api").context]) {
+      expect(await loose(caller)).toMatchObject({ claim: "other", forceReleaseClaimId: claim.claimId });
+    }
+    const mcp = f.world.installation("mcp").context;
+    for (const context of [mcp, mintOfflineContext({ mode: "token", lockHeld: () => true })]) {
+      const row = await loose(context);
+      expect(row?.claim).toBe("other");
+      expect(row).not.toHaveProperty("forceReleaseClaimId");
+      expect(row).not.toHaveProperty("ownClaim");
+    }
+    expect(await loose(f.human("admin", "admin", null))).toBeUndefined();
+    const status = await f.runner.run(f.status, mcp, { projectId: "project-a" });
+    expect(status.ok).toBe(true);
+    expect(JSON.stringify(status)).not.toMatch(/forceReleaseClaimId|expiresAt|ownClaim/);
+  });
+
+  it("reports all four holder kinds and omits unavailable account identities", async () => {
+    const f = fixture();
+    const id = (suffix: string) => `b0000000-0000-4000-8000-00000000000${suffix}`;
+    f.acquire(f.ids.beta, id("1"), localOperatorSession(id("2")), "/code/beta");
+    f.acquire(f.ids.broken, id("3"), credentialSession(id("4"), "installation_token", id("5")), "/code/broken");
+    f.acquire(f.ids.alpha2, id("6"), credentialSession(id("7"), "agent_token", id("8")), "/code/alpha2");
+    const kinds = [];
+    for (const projectId of ["project-a", "project-b"]) {
+      const status = await f.runner.run(f.status, f.world.operator(), { projectId });
+      if (!status.ok) throw new Error(status.error.reason);
+      for (const row of status.value.registrations) if ("claimHolder" in row) kinds.push(row.claimHolder);
+    }
+    expect(kinds).toEqual(expect.arrayContaining([{ kind: "installation", accountId: null }, { kind: "operator", accountId: null },
+      { kind: "agent", accountId: null }, { kind: "human", accountId: "holder" }]));
+  });
+
+  it("rechecks placement at the release time after a claim expires during discovery", async () => {
+    const f = fixture();
+    f.world.clock.now += 59_999;
+    const initial = f.world.clock.now;
+    f.git.listTrees.mockImplementation(async path => {
+      f.world.clock.now = initial + 1;
+      return [f.tree(path, "main")];
+    });
+    const found = await f.runner.run(f.worktrees, f.world.installation("api").context, { projectId: "project-a" });
+    expect(found).toMatchObject({ ok: true, value: { projectId: "project-a" } });
+    expect(f.observations.mock.calls.map(([at]) => at)).toEqual([new Date(initial).toISOString(), new Date(initial + 1).toISOString()]);
+    expect(() => f.store.claimSlots().readSlot(f.ids.alpha, initial)).toThrow("clock reversal");
   });
 
   it("validates input with the operation's own parse on every call", async () => {

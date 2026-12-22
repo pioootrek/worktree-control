@@ -305,7 +305,7 @@ export function buildOperationsRuntime(options: OperationsRuntimeOptions) {
   if (configuredPool !== undefined && (typeof configuredPool?.epoch !== "string" || typeof configuredPool.openProject !== "function")) {
     throw new TypeError("Invalid project wait pool.");
   }
-  registry.register(createProjectWait({ catalog, placement, now, pool: configuredPool ?? new StatusWaitPool() }));
+  registry.register(createProjectWait({ catalog, placement, pool: configuredPool ?? new StatusWaitPool() }));
   // The project and registration mutations (D3-3b): the six D3-3a definitions over bootstrap's ports, in every supported
   // mode; each excludes the worker listener. Without configured options they stay registered and refuse unavailable.
   const configuredMutations = options.projectMutations;
