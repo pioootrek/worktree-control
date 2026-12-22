@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import type { Project, RuntimePhase } from "@/shared/contracts";
 import { OperationError } from "../operations";
-import { RuntimeEffects, type RuntimeClaimPin, type RuntimeEffectGate } from "./index";
+import { RUNTIME_METRICS_ROW_LIMIT, RuntimeEffects, type RuntimeClaimPin, type RuntimeEffectGate } from "./index";
 
 /**
  * D3-5: the runtime effects of the operations runtime over fakes of the
@@ -42,6 +42,8 @@ interface Options {
   stopFails?: boolean;
   /** The audit write throws. */
   evidenceFails?: boolean;
+  /** How many registrations the store lists (one by default). */
+  registrations?: number;
 }
 
 function harness(options: Options = {}) {
@@ -65,7 +67,10 @@ function harness(options: Options = {}) {
       audits.push({ type, actor, details });
     },
     getProject: (id: string) => { admitted("getProject"); return id === REG ? stored : null; },
-    listProjects: () => { admitted("listProjects"); return [stored]; },
+    listProjects: () => {
+      admitted("listProjects");
+      return options.registrations === undefined ? [stored] : Array.from({ length: options.registrations }, (_, index) => ({ ...stored, id: `reg-${index}` }));
+    },
     updateProjectLaunch: (_id: string, launch: Partial<Project>) => { admitted("updateProjectLaunch"); events.push("launch"); stored = { ...stored, ...launch }; },
     setSelectedWorktree: (_id: string, path: string) => { admitted("setSelectedWorktree"); events.push(`select:${path}`); stored = { ...stored, selectedWorktreePath: path }; },
     claimSlots: () => ({
@@ -431,6 +436,18 @@ describe("runtime.metrics and the live claim", () => {
     expect(rows[0]).toMatchObject({ registrationId: REG, resources: { status: "idle" } });
     expect(rows[0]!.resources.history).toHaveLength(120);
     expect(rows[0]!.resources.history[0]).toMatchObject({ sampledAt: "t30" });
+  });
+
+  it("samples the registration catalog's whole limit and refuses more instead of dropping the last ones", async () => {
+    expect(RUNTIME_METRICS_ROW_LIMIT).toBe(5000);
+    for (const count of [4097, RUNTIME_METRICS_ROW_LIMIT]) {
+      const h = harness({ registrations: count });
+      const rows = await h.admission.run(() => h.effects.metrics());
+      expect(rows).toHaveLength(count);
+      expect(rows.at(-1)).toMatchObject({ registrationId: `reg-${count - 1}` });
+    }
+    const over = harness({ registrations: RUNTIME_METRICS_ROW_LIMIT + 1 });
+    expect(await refused(over.admission.run(() => over.effects.metrics()))).toMatchObject({ category: "internal", reason: "runtime_metrics_limit_exceeded" });
   });
 
   it("answers the slot's live claim as the pin source", () => {

@@ -154,8 +154,12 @@ export interface RuntimeEffectsPorts {
 
 /** History points a metrics sample may carry. */
 const METRICS_HISTORY_LIMIT = 120;
-/** Registrations one metrics read samples. */
-const METRICS_ROW_LIMIT = 4096;
+/**
+ * Registrations one metrics read samples: the registration catalog's limit
+ * (`PROJECT_CATALOG_REGISTRATION_LIMIT`, `PROJECT_CREATION_REGISTRATION_LIMIT`).
+ * More is refused, never truncated, so the last registrations are never silently left out.
+ */
+export const RUNTIME_METRICS_ROW_LIMIT = 5000;
 const FAILURE_CODE = /^[a-z][a-z0-9_]{0,63}$/;
 const LAUNCH_FAILURES: ReadonlySet<string> = new Set([
   "port_in_use", "missing_dev_script", "missing_dependency", "invalid_arguments", "missing_executable", "resource_limit",
@@ -310,11 +314,16 @@ export class RuntimeEffects {
     return Object.freeze({ claimId: claim.claimId, worktreePath: claim.worktreePath, version: claim.version, holder: claim.holder });
   }
 
-  /** `runtime.metrics`: synchronous, inside the read's admitted phase. Every registration, bounded. */
+  /**
+   * `runtime.metrics`: synchronous, inside the read's admitted phase. Every
+   * registration, at most {@link RUNTIME_METRICS_ROW_LIMIT}; more is
+   * `internal`/`runtime_metrics_limit_exceeded`.
+   */
   metrics(): readonly RuntimeMetricsSample[] {
+    const projects = this.#ports.store.listProjects();
+    if (projects.length > RUNTIME_METRICS_ROW_LIMIT) throw internal("runtime_metrics_limit_exceeded");
     const rows: RuntimeMetricsSample[] = [];
-    for (const project of this.#ports.store.listProjects()) {
-      if (rows.length >= METRICS_ROW_LIMIT) break;
+    for (const project of projects) {
       const resources = this.#ports.processes.snapshot(project.id).resources;
       rows.push(Object.freeze({
         registrationId: project.id,
