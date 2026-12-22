@@ -59,6 +59,15 @@ export interface ClaimPortOptions {
    * held through the store write and the runner's confirmation.
    */
   readonly hold: (registrationId: string, signal: AbortSignal | undefined) => Promise<Lease>;
+  /**
+   * The registration's change notification (the composition passes the
+   * runtime lifecycle's `changed`), called once with the registration ID
+   * after each fresh successful store write: `acquired`, `renewed`, and
+   * `released` of a release or a forced release. Never for a refusal, a
+   * replay (the runner never reaches the port) or a clock reversal. A throw
+   * or a rejected promise is absorbed: a notification never decides.
+   */
+  readonly changed?: (registrationId: string) => unknown;
 }
 
 /** The claim ports with the lifecycle hold of the slot changes (D3-5). */
@@ -174,6 +183,23 @@ export function claimPorts(store: SqliteStateStore, options: ClaimPortOptions): 
     } });
   };
   const slots = (): ClaimSlots => store.claimSlots();
+  const publish = options.changed;
+  if (publish !== undefined && typeof publish !== "function") throw new TypeError("The claim change notification must be a function.");
+  /** Total: a failing or rejecting notification changes nothing here. */
+  const notify = (registrationId: string): void => {
+    if (!publish) return;
+    try {
+      const returned: unknown = publish(registrationId);
+      if (typeof returned === "object" && returned !== null && typeof (returned as { then?: unknown }).then === "function") {
+        Promise.resolve(returned).catch(() => undefined);
+      }
+    } catch { /* best effort */ }
+  };
+  /** Publishes the registration of a fresh success, after the answer was mapped (an unexpected answer publishes nothing). */
+  const published = <T extends { readonly kind: string }>(registrationId: string, success: string, answer: T): T => {
+    if (answer.kind === success) notify(registrationId);
+    return answer;
+  };
 
   /** The registration's repository path, or null when it no longer exists. Read in its own admitted phase. */
   const repositoryOf = (registrationId: string, signal: AbortSignal | undefined): Promise<string | null> =>
@@ -242,19 +268,19 @@ export function claimPorts(store: SqliteStateStore, options: ClaimPortOptions): 
       return occupied;
     },
     readClaim: (claimId: string, now: number) => slots().readClaim(claimId, now),
-    acquire: request => acquisition(slots().acquire({
+    acquire: request => published(request.registrationId, "acquired", acquisition(slots().acquire({
       registrationId: request.registrationId, claimId: request.claimId, worktreePath: request.worktreePath, reason: request.reason,
       holder: request.holder, ttlMs: request.ttlMs, now: request.now,
-    })),
-    renew: request => renewal(slots().renew({
+    }))),
+    renew: request => published(request.registrationId, "renewed", renewal(slots().renew({
       registrationId: request.registrationId, claimId: request.claimId, holder: request.holder, ttlMs: request.ttlMs, now: request.now,
-    })),
-    release: request => release(slots().release({
+    }))),
+    release: request => published(request.registrationId, "released", release(slots().release({
       registrationId: request.registrationId, claimId: request.claimId, holder: request.holder, now: request.now, by: claimAuditActor(request.by),
-    }), false),
-    forceRelease: request => release(slots().forceRelease({
+    }), false)),
+    forceRelease: request => published(request.registrationId, "released", release(slots().forceRelease({
       registrationId: request.registrationId, claimId: request.claimId, now: request.now, by: claimAuditActor(request.by),
-    }), true),
+    }), true)),
   };
   return Object.freeze(ports);
 }

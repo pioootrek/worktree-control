@@ -9,5 +9,5 @@ export { sameHumanRuntimeAuthority, HumanRuntimeService, type HumanRuntimeAuthor
 
 export {
   RuntimeEffects,
-  type RuntimeClaimPin, type RuntimeEffectAction, type RuntimeEffectGate, type RuntimeEffectResult, type RuntimeEffectsPorts, type RuntimeMetricsSample, type RuntimeProcesses,
+  type RuntimeClaimPin, type RuntimeEffectAction, type RuntimeEffectGate, type RuntimeEffectResult, type RuntimeSlotSwitchAnswer, type RuntimeEffectsPorts, type RuntimeMetricsSample, type RuntimeProcesses,
 } from "./runtime-effects";

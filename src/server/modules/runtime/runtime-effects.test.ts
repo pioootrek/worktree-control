@@ -288,15 +288,38 @@ describe("runtime.stop and runtime.force_stop", () => {
   it("decides and compares the pin in the admitted section that signals the owned tree; the claim is never touched", async () => {
     const h = harness({ phase: "running", owned: true, worktreePath: MAIN });
     expect(await h.effects.stop({ registrationId: REG, pin: HELD }, h.gate)).toMatchObject({ action: "stop", outcome: "completed", stopped: true, claim: { claimId: "c1" }, slotVersion: 4 });
-    expect(steps(h.events)).toEqual(["decide", "store-recheck", `stop:${REG}`]);
+    expect(steps(h.events)).toEqual(["commit", "decide", "store-recheck", `stop:${REG}`]);
   });
 
-  it("answers noop without a decision when no owned process exists, and failed on an unconfirmed cleanup", async () => {
+  it("answers noop without committing or deciding when no owned process exists, and failed on an unconfirmed cleanup", async () => {
     const idle = harness();
     expect(await idle.effects.stop({ registrationId: REG, pin: EMPTY }, idle.gate)).toMatchObject({ outcome: "noop", stopped: false });
     expect(idle.events).toEqual([]);
+    const forced = harness();
+    expect(await forced.effects.forceStop({ registrationId: REG }, forced.gate)).toMatchObject({ outcome: "noop", stopped: false, spawned: false });
+    expect(forced.events).toEqual([]);
     const failing = harness({ phase: "running", owned: true, stopFails: true });
     expect(await failing.effects.stop({ registrationId: REG, pin: EMPTY }, failing.gate)).toMatchObject({ outcome: "failed", error: { code: "cleanup_unconfirmed" } });
+  });
+
+  it("signals nothing when the commit point refuses, and commits before the stop of a server still starting", async () => {
+    for (const action of ["stop", "force_stop"] as const) {
+      const h = harness({ phase: "running", owned: true });
+      h.refusals.commit = new OperationError("forbidden", "permission_denied");
+      const run = action === "stop" ? h.effects.stop({ registrationId: REG, pin: EMPTY }, h.gate) : h.effects.forceStop({ registrationId: REG }, h.gate);
+      expect(await refused(run), action).toBe(h.refusals.commit);
+      expect(steps(h.events), action).toEqual(["commit"]);
+    }
+    const starting = harness({ phase: "starting", owned: false });
+    expect(await starting.effects.stop({ registrationId: REG, pin: EMPTY }, starting.gate)).toMatchObject({ stopped: true });
+    expect(steps(starting.events).slice(0, 2)).toEqual(["commit", "decide"]);
+  });
+
+  it("refuses a gate without a commit point before signalling anything", async () => {
+    const h = harness({ phase: "running", owned: true });
+    const gate = { ...h.gate, commit: undefined } as unknown as RuntimeEffectGate;
+    expect(await refused(h.effects.stop({ registrationId: REG, pin: EMPTY }, gate))).toMatchObject({ category: "internal", reason: "commit_point_missing" });
+    expect(h.events.some(event => event.startsWith("stop:"))).toBe(false);
   });
 
   it("signals nothing when the last decision refuses or the store disagrees", async () => {
@@ -311,7 +334,7 @@ describe("runtime.stop and runtime.force_stop", () => {
   it("force stops with the last decision and no pin comparison", async () => {
     const h = harness({ phase: "running", owned: true });
     expect(await h.effects.forceStop({ registrationId: REG }, h.gate)).toMatchObject({ action: "force_stop", outcome: "completed", claim: null, slotVersion: 0 });
-    expect(steps(h.events)).toEqual(["decide", `stop:${REG}`]);
+    expect(steps(h.events)).toEqual(["commit", "decide", `stop:${REG}`]);
     expect(h.rechecks).toEqual([]);
   });
 });
@@ -332,6 +355,20 @@ describe("runtime.switch", () => {
     const h = harness({ switchAnswer: { outcome: "switched", version: 3, claim: null } });
     expect(await h.effects.switch({ registrationId: REG, worktreePath: OTHER, pin: EMPTY }, h.gate)).toMatchObject({ outcome: "completed", claim: null, slotVersion: 3, stopped: false });
     expect(h.switched).toEqual([{ slotVersion: 3, claim: null }]);
+  });
+
+  it("moves the claim without a slotSwitched report when the gate has none, and rethrows the report's refusal before any start", async () => {
+    const plain = harness({ phase: "running", owned: true, worktreePath: MAIN });
+    const gate: RuntimeEffectGate = { signal: undefined, commit: plain.gate.commit, recheck: plain.gate.recheck, decideNow: plain.gate.decideNow };
+    expect(await plain.effects.switch({ registrationId: REG, worktreePath: OTHER, pin: HELD }, gate))
+      .toMatchObject({ outcome: "completed", claim: { claimId: "c1", worktreePath: OTHER, version: 5 }, slotVersion: 5, spawned: true });
+    const disagreed = new OperationError("internal", "claim_store_disagreed");
+    const h = harness({ phase: "running", owned: true, worktreePath: MAIN });
+    const refusing: RuntimeEffectGate = { ...h.gate, slotSwitched: () => { throw disagreed; } };
+    expect(await refused(h.effects.switch({ registrationId: REG, worktreePath: OTHER, pin: HELD }, refusing))).toBe(disagreed);
+    expect(h.events).toContain(`switch:${OTHER}`);
+    expect(h.events.some(event => event.startsWith("spawn"))).toBe(false);
+    expect(h.capacity()).toBe(false);
   });
 
   it("refuses an unavailable destination before the commit point, and never starts when the store's move disagrees", async () => {

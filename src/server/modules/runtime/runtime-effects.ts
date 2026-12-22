@@ -1,6 +1,6 @@
 import type { DatabaseAdmission } from "@/server/database-admission";
 import type { LaunchCommandResolver } from "@/server/launch-command";
-import type { ClaimHolder, ClaimSlotPort } from "@/server/state-store";
+import type { ClaimHolder, ClaimSlotPort, StoredPrincipal } from "@/server/state-store";
 import type { Project, RuntimePhase, RuntimeResourceMetrics, RuntimeSnapshot, ServerCapacityStatus } from "@/shared/contracts";
 import type { ProjectLifecycle } from "../lifecycle";
 import { OperationError } from "../operations";
@@ -28,8 +28,11 @@ import { OperationError } from "../operations";
  * a store answer that disagrees with an allowing decision is
  * `internal`/`claim_store_disagreed`, nothing spawned or signalled.
  *
- * Refusals before the commit point of the declared operations (start,
- * restart, switch), all with nothing changed:
+ * Every mutation declares its commit point (`gate.commit()`, once, after its
+ * own preflight refusals and before its first irreversible step). A stop or
+ * force stop with no owned process tree and no transition in progress
+ * returns `noop` without committing; the definitions commit it on a fresh
+ * decision. Refusals before the commit point, all with nothing changed:
  *
  * | Reason | Category |
  * | --- | --- |
@@ -68,17 +71,27 @@ export interface RuntimeClaimPin {
   readonly worktreePath: string | null;
 }
 
-/** What the operation definitions hand an effect; see the operations writer's `RuntimeEffectGate`. */
+/** The store's answer to the claim move of a switch, as `slotSwitched` takes it. */
+export interface RuntimeSlotSwitchAnswer {
+  readonly slotVersion: number;
+  readonly claim: { readonly claimId: string; readonly worktreePath: string; readonly version: number } | null;
+}
+
+/** What the operation definitions hand an effect; structurally the operations module's `RuntimeEffectGate`. */
 export interface RuntimeEffectGate {
   readonly signal: AbortSignal | undefined;
-  /** Declared operations only: the commit point, a fresh decision. */
-  commit?(): Promise<void>;
+  /** The commit point, once, a fresh decision; after the preflight refusals and before the first irreversible step. */
+  commit(): Promise<void>;
   /** A fresh decision in its own admitted phase, between steps. */
   recheck(): Promise<void>;
   /** A synchronous fresh decision at a new clock sample; call only inside an admitted synchronous section. */
-  decideNow(): { now: number };
-  /** `runtime.switch` only: the store's answer of the claim's move, reported at once. */
-  slotSwitched(answer: { slotVersion: number; claim: { claimId: string; worktreePath: string; version: number } | null }): void;
+  decideNow(): { readonly now: number };
+  /**
+   * `runtime.switch` only: the store's answer of the claim's move, reported
+   * synchronously right after the store answered, before any further gate
+   * call. Absent on the other gates; may throw (`claim_store_disagreed`).
+   */
+  slotSwitched?(answer: RuntimeSlotSwitchAnswer): void;
 }
 
 export type RuntimeEffectAction = "start" | "restart" | "stop" | "switch" | "force_stop";
@@ -217,13 +230,13 @@ export class RuntimeEffects {
     return this.#result(registrationId, "restart", done.failure ? "failed" : "completed", done.failure, { stopped: done.stopped, spawned: done.spawned, pin });
   }
 
-  /** `runtime.stop`: entry commit point. Stops only the verified owned process tree; the claim stays. */
+  /** `runtime.stop`: declared, committed right before the stop step. Stops only the verified owned process tree; the claim stays. */
   async stop(input: { registrationId: string; pin: RuntimeClaimPin }, gate: RuntimeEffectGate): Promise<RuntimeEffectResult> {
     this.#pinFor(input.registrationId, input.pin);
     return this.#stopOperation(input.registrationId, input.pin, gate, "stop");
   }
 
-  /** `runtime.force_stop`: entry commit point, no claim predicate. Never signals an unverified process, never releases a claim. */
+  /** `runtime.force_stop`: declared as stop, no claim predicate. Never signals an unverified process, never releases a claim. */
   async forceStop(input: { registrationId: string }, gate: RuntimeEffectGate): Promise<RuntimeEffectResult> {
     return this.#stopOperation(input.registrationId, null, gate, "force_stop");
   }
@@ -259,7 +272,7 @@ export class RuntimeEffects {
         const { version, claim } = answer as { version: unknown; claim: unknown };
         if (!Number.isSafeInteger(version) || (version as number) < 0) throw internal("claim_store_disagreed");
         const movedClaim = claim === null ? null : this.#claimOf(claim);
-        gate.slotSwitched({ slotVersion: version as number, claim: movedClaim });
+        gate.slotSwitched?.(Object.freeze({ slotVersion: version as number, claim: movedClaim }));
         return { version: version as number, claim: movedClaim };
       });
       this.#changed(registrationId);
@@ -304,8 +317,10 @@ export class RuntimeEffects {
   async #stopOperation(registrationId: string, pin: RuntimeClaimPin | null, gate: RuntimeEffectGate, action: "stop" | "force_stop"): Promise<RuntimeEffectResult> {
     const server = await this.#admitted(() => this.#server(registrationId));
     if (!server.owned && server.phase !== "starting" && server.phase !== "stopping") {
+      // Nothing to stop and nothing touched: the definitions commit the noop on a fresh decision.
       return this.#result(registrationId, action, "noop", null, { stopped: false, spawned: false, pin });
     }
+    await this.#commit(gate);
     const failure = await this.#stopStep(registrationId, pin, gate);
     return this.#result(registrationId, action, failure ? "failed" : "completed", failure, { stopped: true, spawned: false, pin });
   }

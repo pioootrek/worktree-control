@@ -165,12 +165,12 @@ describe("claim adapter: acquisition preparation", () => {
   it("keeps a listing failure without an abort a retryable discovery failure, and a malformed listing internal", async () => {
     for (const failure of [new Error("git failed"), "not an error"]) {
       const { store } = storeDouble();
-      const { git, hold: freeHold } = gitOver(new GitCommandAdmission(), () => Promise.reject(failure));
+      const { git } = gitOver(new GitCommandAdmission(), () => Promise.reject(failure));
       expect(await refusal(claimPorts(store, { git, hold: freeHold }).prepare(request, new AbortController().signal)))
         .toMatchObject({ category: "unavailable", reason: "worktree_discovery_failed", retry: "retry" });
     }
     const { store } = storeDouble();
-    const { git, hold: freeHold } = gitOver(new GitCommandAdmission(), async () => ({ length: 1, 0: tree(WORKTREE) }) as unknown as readonly unknown[]);
+    const { git } = gitOver(new GitCommandAdmission(), async () => ({ length: 1, 0: tree(WORKTREE) }) as unknown as readonly unknown[]);
     expect(await refusal(claimPorts(store, { git, hold: freeHold }).prepare(request, undefined))).toMatchObject({ category: "internal", reason: "invalid_worktree_listing" });
   });
 
@@ -195,6 +195,13 @@ describe("claim adapter: acquisition preparation", () => {
   it("refuses a Git reader without listTrees at construction", () => {
     const { store } = storeDouble();
     expect(() => claimPorts(store, { git: { list: async () => [] } as unknown as Git, hold: freeHold })).toThrow(TypeError);
+  });
+
+  it("refuses a change notification that is not a function at construction", () => {
+    const { store } = storeDouble();
+    const { git } = gitOver(new GitCommandAdmission(), async () => []);
+    expect(() => claimPorts(store, { git, hold: freeHold, changed: "publish" as never })).toThrow(TypeError);
+    expect(() => claimPorts(store, { git, hold: freeHold, changed: undefined })).not.toThrow();
   });
 
   it("refuses construction without the lifecycle hold", () => {

@@ -54,7 +54,10 @@ function worktree(path: string, prunable = false): Worktree {
 }
 
 /** `slots` wraps the store's claim slot port the adapter writes through (a port fault), never the resolver's reads. */
-function installation(options: { slots?: (port: ReturnType<SqliteStateStore["claimSlots"]>) => ReturnType<SqliteStateStore["claimSlots"]> } = {}) {
+function installation(options: {
+  slots?: (port: ReturnType<SqliteStateStore["claimSlots"]>) => ReturnType<SqliteStateStore["claimSlots"]>;
+  changed?: (registrationId: string) => unknown;
+} = {}) {
   const root = mkdtempSync(join(tmpdir(), "claims-composition-")); roots.push(root);
   const store = new SqliteStateStore(resolveAppPaths(join(root, "data")).databasePath);
   closers.push(() => store.close());
@@ -87,7 +90,7 @@ function installation(options: { slots?: (port: ReturnType<SqliteStateStore["cla
       return typeof value === "function" ? (value as (...args: unknown[]) => unknown).bind(target) : value;
     },
   });
-  const built = claimOperations(adapterStore, { git, hold: registrationHold(lifecycle) });
+  const built = claimOperations(adapterStore, { git, hold: registrationHold(lifecycle), ...(options.changed ? { changed: options.changed } : {}) });
   const operations = {
     acquire: registry.register(built["claim.acquire"]), renew: registry.register(built["claim.renew"]),
     release: registry.register(built["claim.release"]), force: registry.register(built["claim.force_release"]),
@@ -596,6 +599,46 @@ describe("claims over the real store", () => {
     free();
     expect(await world.run("release", world.as(alice), { registrationId: regA.id, claimId })).toMatchObject({ ok: true });
     free();
+  });
+
+  it("publishes the registration once after each fresh successful write, never for a refusal, a replay or a clock reversal", async () => {
+    const published: string[] = [];
+    let fault = false;
+    const world = installation({
+      changed: id => { published.push(id); },
+      slots: port => ({ ...port, renew: input => fault ? { outcome: "clock_reversal" } : port.renew(input) }),
+    });
+    const { alice, carol, maria, regA } = world;
+    const claimId = await acquire(world, world.as(alice), regA, {}, "acquire-once");
+    expect(published).toEqual([regA.id]);
+    // A replay under the same key never reaches the store, a refusal writes nothing: neither publishes.
+    expect(await world.run("acquire", world.as(alice), { registrationId: regA.id, worktreePath: regA.main }, "acquire-once")).toMatchObject({ ok: true, replayed: true });
+    expect(await world.run("acquire", world.as(carol), { registrationId: regA.id, worktreePath: regA.main })).toMatchObject(HELD);
+    expect(published).toEqual([regA.id]);
+    world.clock.now += 20 * MINUTE;
+    expect(await world.run("renew", world.as(alice), { registrationId: regA.id, claimId })).toMatchObject({ ok: true });
+    expect(published).toEqual([regA.id, regA.id]);
+    fault = true;
+    expect(await world.run("renew", world.as(alice), { registrationId: regA.id, claimId })).toMatchObject(refusal("outcome_unknown", "claim_clock_reversal", "unknown"));
+    fault = false;
+    expect(published).toEqual([regA.id, regA.id]);
+    expect(await world.run("release", world.as(alice), { registrationId: regA.id, claimId })).toMatchObject({ ok: true });
+    expect(published).toEqual([regA.id, regA.id, regA.id]);
+    const forced = await acquire(world, world.as(carol));
+    expect(await world.run("force", world.as(maria), { registrationId: regA.id, claimId: forced })).toMatchObject({ ok: true });
+    expect(published).toEqual([regA.id, regA.id, regA.id, regA.id, regA.id]);
+  });
+
+  it("never lets a failing or rejecting change notification decide a claim write", async () => {
+    for (const changed of [() => { throw new Error("listener failed"); }, () => Promise.reject(new Error("listener rejected"))]) {
+      const world = installation({ changed });
+      const { alice, regA } = world;
+      const claimId = await acquire(world, world.as(alice));
+      expect(world.slotRow(regA.id)).toMatchObject({ claim_id: claimId });
+      expect(await world.run("renew", world.as(alice), { registrationId: regA.id, claimId })).toMatchObject({ ok: true });
+      expect(await world.run("release", world.as(alice), { registrationId: regA.id, claimId })).toMatchObject({ ok: true, value: { released: true } });
+      expect(world.slotRow(regA.id)).toMatchObject({ claim_id: null });
+    }
   });
 
   it("keeps two sibling registrations independent", async () => {
