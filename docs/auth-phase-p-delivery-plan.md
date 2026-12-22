@@ -1,6 +1,6 @@
 ---
 audience: "owner, implementers and reviewers of auth unification"
-last_reviewed: "2026-12-21"
+last_reviewed: "2026-12-22"
 source_of_truth: "P(b) D3 delivery plan implementing the owner-accepted order of revision 5"
 status: "reference"
 ---
@@ -271,6 +271,64 @@ page. Views that display registrations follow the remaining pages.
 - Reject a project target on the old MCP tool, including a request that
   supplies both target IDs. Keep a positive test for a run target.
 
+## D3-4 delivery boundaries
+
+Start at `925c7b91` with 59 operations mounted. A claim reserves the managed
+server of one registration for one coordination session. It never starts,
+stops, moves or selects a server (owner decision `42019833`), and only a
+human breaks another session's claim, never on MCP (`fb1567d5`). The lead's
+D3-4 decisions L1 to L9 and their two amendments fix the cut below.
+
+**Dependency discovered in D3-4.** The old runtime paths accept only a
+legacy holder proof that the old claim issuers create:
+
+- `/mcp` `start_project`, `restart_project` and `stop_project` need a claim
+  that `claim_project` stored in the MCP session;
+- `/api/runtime/mutate` start, restart and stop need the provider-bound
+  human lease of its own `claim` operation;
+- the installation dashboard acts as `local-user`, whose lock only
+  `POST /api/projects/:id/reservation` creates.
+
+A coordination-session claim satisfies none of them. Deleting the old claim
+entry points before `runtime.start` exists (D3-5) would therefore leave
+agent start and stop on `/mcp` without any working path. D3-4a deletes
+nothing and mounts nothing. The cutover step and the revised removal owner
+of the old claim entry points are **pending the owner's decision**. The
+options are a joint cutover with D3-5, a cutover inside D3-4 with a recorded
+gap on the integration branch, or keeping the old MCP claim tools as a
+named deferral.
+
+1. **D3-4a, unmounted claim operations.** This step adds the strict shared
+   input contract and result decoder of `claim.acquire`, `claim.renew`,
+   `claim.release` and `claim.force_release`, their four definitions over
+   bootstrap ports, and the sealed `liveSession` requirement with its
+   refusal `unauthenticated`/`coordination_session_required`. It also binds
+   the request fingerprint of such an operation to the session, adds
+   `claim.acquire` to the runner's acquiring allowlist, and lets the
+   resolver read `project_claim` (the registration's slot) and `claim` (the
+   instance addressed by registration ID and claim ID). Schema step 60
+   adds `registration_claim_slots` and `registration_claim_floor` with
+   their slot store. Composition tests run on synthetic SQLite. No
+   production composition builds the operations, no reader is switched, no
+   client changes and the registry stays at 59 operations. See the
+   [contract](authorization-contract.md#claims-d3-4a-unmounted).
+2. **Later sub-steps.** The lifecycle hold and real delivery, background
+   renewal, the read projections (`own`, holder kinds, claim ID), bridges
+   for the old runtime, configuration and test paths, mounting, both
+   dashboards, the CLI and the retirement of the old entry points. Their cut
+   is decided after D3-4a. The inventory at `925c7b91` counts 29 old entry
+   points: 26 can be deleted in D3-4, and 3 are deferred (session claim
+   handle disposal and the MCP session claim gauges to D3-8, the
+   `runtimeMutate` client to D3-5). It names 17 deferrals by deleting step:
+   7 for D3-5, 1 for D3-6, 4 for D3-7, 3 for D3-8 and 2 for D3-12. The
+   pending decision above can change these owners.
+
+There is never a period in which both stores can issue claims. The cutover
+step releases every active legacy reservation, adds a database guard
+against new unreleased legacy rows and switches every reader in one head.
+Until then an acquisition refuses while the registration has an unreleased
+legacy reservation.
+
 ## Explicit deferrals and exclusions
 
 | Old path / unfinished obligation | Why it remains | Deleting or resolving step |
@@ -384,7 +442,7 @@ past this checkpoint is implied by approving P.
 | Live-credential in-place upgrade not rehearsed | isolated synthetic live-credential rehearsal after D3-1, full released-baseline matrix at F; any real-backup inspection requires its own owner-named source and current AGENTS exception |
 | HTTP read/query refusal outside admission (D2b-1) | D3-1e part 1, the runner delivers operation refusals inside admission. The adapter handles refused admission and release-policy failures. |
 | Already-aborted signal at re-admission (D2b-1) | D3-1a before its first mutation, with exact cancellation and no-effect assertions |
-| Acquire/idle effect delivery (D2b-1) | D3-3 first needs preparation before admitted project writes and bounded one-event delivery. D3-4 covers claim acquisition. D3-8 covers general streams. Verify each with its consumers. |
+| Acquire/idle effect delivery (D2b-1) | D3-3 first needs preparation before admitted project writes and bounded one-event delivery. D3-4a adds claim acquisition to the acquiring allowlist, unmounted; its delivery is verified when it mounts. D3-8 covers general streams. Verify each with its consumers. |
 | Shutdown between content transaction and completion (D2b-2) | D3-1b checks `fenceRecovery.shutdownBeforeCompletion` in [both installed baselines](release-packaging.md). A retry returns the original result or an unknown outcome without duplicating the write. |
 | Imported history treated as decisions | D3-10 and Knowledge import in D3-2; provenance does not authorize |
 | Worker re-registration / generation-bound installation jobs | D3-12 |
