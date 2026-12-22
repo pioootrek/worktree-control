@@ -271,6 +271,8 @@ const APPROVED_IMPORTERS: Readonly<Record<string, string>> = Object.freeze({
   "src/features/account/account-registration-controls.tsx": "D3-5 browser registration controls type their permissions by the shared contract's ProjectPermission only; never the module or a server path",
   "src/features/projects/registry-claims.ts": "D3-5 browser registry claim model reads the claim relation of the shared contract's project list items only; never the module or a server path",
   "src/features/projects/registry-claims.test.ts": "D3-5 registry claim model test types its project list fixtures by the shared contract's ProjectListItem only; not a production importer",
+  "src/features/projects/force-target.test.ts": "D3-5 forced-action target test types its project list fixtures by the shared contract's ProjectListItem only; not a production importer",
+  "packages/auth-provider-better-auth-proof/test/runtime-mutate.test.ts": "D3-5 provider proof drives the runtime and claim operations on the mounted operations surface through the test-only boundary driver; not a production importer",
   "src/server/modules/runtime/runtime-effects.test.ts": "D3-5 runtime effects test checks the effect point's refusals with the module's public OperationError; not a production importer",
   "src/server/bootstrap/claims.composition.test.ts": "D3-4a drives the unmounted claim adapter and the claim operations through the real runner over a real store with the module's public index and its fixtures; not a production importer",
   "src/shared/contracts/project-mutations.test.ts": "D3-3a checks the shared project mutation inputs against the shared contract's projectId and registrationId brands; not a production importer",
@@ -325,9 +327,11 @@ const APPROVED_IMPORTERS: Readonly<Record<string, string>> = Object.freeze({
  *
  * D3-5 adds the runtime lifecycle adapter and the runtime effects, which
  * reach the public index alone, and the browser account projects view, its
- * registration controls and the registry claim model and its test, which
- * reach the shared contract alone and no builtin, server or CLI path, and
- * the runtime effects test, which reaches the public index alone.
+ * registration controls, the registry claim model and its test and the
+ * forced-action target test, which reach the shared contract alone and no
+ * builtin, server or CLI path, the runtime effects test, which reaches the
+ * public index alone, and the runtime mutation provider proof, which
+ * reaches the test-only boundary driver alone.
  */
 const NARROW_IMPORTERS: Readonly<Record<string, readonly string[]>> = Object.freeze({
   "packages/auth-provider-better-auth-proof/test/account-lifecycle.test.ts": ["src/server/modules/operations/http-boundary-driver.ts", "src/shared/contracts/operations.ts"],
@@ -369,6 +373,8 @@ const NARROW_IMPORTERS: Readonly<Record<string, readonly string[]>> = Object.fre
   "src/features/account/account-registration-controls.tsx": ["src/shared/contracts/operations.ts"],
   "src/features/projects/registry-claims.ts": ["src/shared/contracts/operations.ts"],
   "src/features/projects/registry-claims.test.ts": ["src/shared/contracts/operations.ts"],
+  "src/features/projects/force-target.test.ts": ["src/shared/contracts/operations.ts"],
+  "packages/auth-provider-better-auth-proof/test/runtime-mutate.test.ts": ["src/server/modules/operations/http-boundary-driver.ts"],
   "src/server/modules/runtime/runtime-effects.test.ts": ["src/server/modules/operations/index.ts"],
   "src/shared/contracts/project-mutations.test.ts": ["src/shared/contracts/operations.ts"],
   "src/shared/contracts/project-mutation-results.ts": ["src/shared/contracts/operations.ts"],
