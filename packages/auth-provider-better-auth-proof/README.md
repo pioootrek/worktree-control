@@ -218,7 +218,7 @@ fixtures and mocks; finite-job cases run a real short Node process.
 | HTTP | Commit/rollback wait, single mutation and receipt replay, queued revocation, malformed 400, initial and body-read re-admission contention 503 with Retry-After (Knowledge, vault, backups and user backups) | Broader route inventory |
 | MCP | Actual in-memory request wrapper, commit/rollback wait, current identity after revocation, policy closure prevents queued installation mutations; actual HTTP initial and post-body contention preserve Retry-After, post-body queued revocation | Complete SDK HTTP session and broader tool/resource matrix |
 | Finite-job cancellation | Cancellation admitted after the preflight read remains terminal; no stale queued checkpoint or process spawn | Broader preparation/error interleavings |
-| Automatic renewal | See the separate mounted MCP tests for the activity limit, replay and successor claims | Complete SDK HTTP session lifecycle remains separate |
+| Automatic renewal | A held provider transaction queues the renewal. Rotation, the activity deadline or expiry prevents the queued write | Complete SDK HTTP session lifecycle remains separate |
 | Remote controller | Poll/report wait on commit/rollback, exact report replay, current worker grant at delivery; actual MCP submit/cancel and queued grant revocation; worker expiry at HTTP body-read re-admission; installed listener closes in CLI fixture | Remote worker cleanup/reboot failures; CLI ownership failures below |
 | Remote worker | Current-state ACK merge retains cancellation and a real running report appended during upload; SQL-free network phase, receipt before preparation, ordered terminal outbox; reopened strict owner refuses interrupted execution and retains cleanup block | Real crash/reboot and signed owner-recovery host acceptance under provider contention |
 | Workspace preparation | Real preparation adapter, committed recovery provenance before mock Git effect, SQL-free wait and mapping revocation after re-admission | Dependency-installation and all cleanup/refusal paths under strict contention |
@@ -264,8 +264,11 @@ The bounded acceptance checklist is:
 - **Mounted renewal (D3-5).** The core suite
   `src/server/transports/operations-mcp-renewal.test.ts` checks the binding,
   replay of the original acquisition and the activity deadline. It checks
-  that stale callbacks cannot renew a successor claim. This replaces the
-  old lease and server-tool cases.
+  that stale callbacks cannot renew a successor claim.
+  In `mcp-admission.test.ts` a real provider transaction holds the connection
+  while automatic renewal waits. The test compares normal renewal with token
+  rotation, inactivity and expiry. It also queues a token rotation before
+  the server reports readiness and checks that retry cannot start it twice.
 - **Regression coverage:** `mcp-http-admission.test.ts`'s `preserves
   Retry-After` case invokes the actual installed `/mcp` listener. It authenticates,
   waits for body bytes without admission, then times out re-admission behind
