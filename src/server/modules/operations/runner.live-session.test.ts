@@ -1,8 +1,11 @@
+import { createHmac } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import type { AccountId, ListenerKind } from "@/shared/contracts/operations";
 import type { AuthenticationContext } from "./authentication-context";
+import type { CoordinationSessionRef } from "./coordination-binding";
 import { OperationRegistry, type AdmittedCommitScope, type IdleCommitScope, type MutationOperation, type ReadOperation } from "./operation";
-import { A, createWorld, credentialSession, MemoryIdempotency, presented } from "./operations-fixture";
+import { A, createWorld, credentialSession, FIXTURE_FINGERPRINT_KEY, MemoryIdempotency, presented } from "./operations-fixture";
+import { canonicalJson } from "./release";
 import { frozenOperationRequirement, onProject, type OperationRequirement } from "./requirements";
 import { OperationRunner, type OperationRuntime } from "./runner";
 import { answer, projectA, recordingDelivery, REGISTRATION, type WriteInput, type WriteResult } from "./runner-fixture";
@@ -324,12 +327,27 @@ describe("liveSession: later decision points", () => {
 });
 
 describe("liveSession: the session-bound fingerprint (decision L6)", () => {
-  type Pair = (state: ReturnType<typeof setup>) => { first: AuthenticationContext; second: AuthenticationContext; secondSessionId: string };
+  /**
+   * The fingerprint the runner stores for a keyed live-session request,
+   * computed independently from its definition: the keyed digest of the
+   * input's keyed digest (operation ID and canonical input) and the
+   * domain-tagged session reference.
+   */
+  const digest = (operationId: string, text: string) =>
+    `hmac-sha256:v1:${createHmac("sha256", FIXTURE_FINGERPRINT_KEY).update(operationId, "utf8").update("\u0000", "utf8").update(text, "utf8").digest("hex")}`;
+  const sessionPrint = (operationId: string, raw: unknown, session: CoordinationSessionRef) => digest(operationId,
+    `${digest(operationId, canonicalJson(raw))}\u0000${canonicalJson(["live-session-v1", session.id, session.generation, { ...session.binding }])}`);
+  type Pair = (state: ReturnType<typeof setup>) => {
+    first: AuthenticationContext; second: AuthenticationContext; firstSession: CoordinationSessionRef; secondSession: CoordinationSessionRef;
+  };
   const pairs: [string, Pair][] = [
-    ["two sessions of one account", state => ({ first: state.alice.context, second: state.aliceAgain().context, secondSessionId: "session-alice-2" })],
+    ["two sessions of one account", state => {
+      const again = state.aliceAgain();
+      return { first: state.alice.context, second: again.context, firstSession: state.alice.session, secondSession: again.session };
+    }],
     ["two installation tokens, which share the installation principal", state => {
       const one = state.world.installation("api"), two = state.world.installation("api");
-      return { first: one.context, second: two.context, secondSessionId: two.session.id };
+      return { first: one.context, second: two.context, firstSession: one.session, secondSession: two.session };
     }],
   ];
   const cases: [string, boolean, Pair][] = pairs.flatMap(([name, pair]) => [false, true].map((transitions): [string, boolean, Pair] => [name, transitions, pair]));
@@ -337,10 +355,19 @@ describe("liveSession: the session-bound fingerprint (decision L6)", () => {
   it.each(cases)("%s under one key: the other session is an idempotency conflict, the same session replays (transitions: %s)", async (_name, transitions, pair) => {
     const state = setup();
     const { runner, idempotency } = state;
-    const { first, second, secondSessionId } = pair(state);
+    const { first, second, firstSession, secondSession } = pair(state);
     const { operation, log } = write(flagged(), { transitions });
     expect(await runner.run(operation, first, { n: 1 }, keyed())).toEqual({ ok: true, value: { value: 1 }, replayed: false });
     const [[storeKey, stored]] = [...idempotency.entries];
+    // The first reservation keeps the digest bound to the first session's reference, not the second's (same input,
+    // principal and key), and the fingerprint field carries no session identifier in clear.
+    expect(stored.fingerprint).toBe(sessionPrint(operation.id, { n: 1 }, firstSession));
+    expect(stored.fingerprint).not.toBe(sessionPrint(operation.id, { n: 1 }, secondSession));
+    expect(stored.fingerprint).toMatch(/^hmac-sha256:v1:[0-9a-f]{64}$/);
+    for (const session of [firstSession, secondSession]) {
+      expect(stored.fingerprint).not.toContain(session.id);
+      if (session.binding.kind === "credential") expect(stored.fingerprint).not.toContain(session.binding.credentialId);
+    }
     expect(await runner.run(operation, second, { n: 1 }, keyed()))
       .toEqual({ ok: false, error: answer("conflict", 409, "idempotency_conflict", "none", "not_started") });
     // The first session's record is untouched and still replays for it alone.
@@ -353,10 +380,6 @@ describe("liveSession: the session-bound fingerprint (decision L6)", () => {
     expect(await runner.run(operation, first, { n: 2 }, keyed()))
       .toEqual({ ok: false, error: answer("conflict", 409, "idempotency_conflict", "none", "not_started") });
     expect(log.effects).toBe(2);
-    // The record holds a keyed digest, never the session's facts in clear.
-    const text = JSON.stringify([...idempotency.entries]);
-    expect(text).not.toContain(secondSessionId);
-    expect(stored.fingerprint).toMatch(/^hmac-sha256:v1:[0-9a-f]{64}$/);
   });
 
   it("keeps the key namespace: the flag binds the fingerprint, not the store key", async () => {
