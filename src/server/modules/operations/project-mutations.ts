@@ -136,7 +136,7 @@ interface Attempt {
   changed: boolean;
 }
 
-/** The mutations that prepare outside admission (the runner's `PROJECT_ACQUIRE`). */
+/** The mutations that prepare outside admission (the runner's `ACQUIRING_MUTATIONS`). */
 const ACQUIRING: ReadonlySet<ProjectMutationId> = new Set<ProjectMutationId>(["project.create", "registration.attach", "registration.detach", "registration.move"]);
 
 const REQUIREMENTS: Readonly<Record<ProjectMutationId, OperationRequirement>> = Object.freeze({

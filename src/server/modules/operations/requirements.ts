@@ -25,11 +25,15 @@ export const resourceKinds: readonly ResourceKind[] = Object.freeze([
  *   as a parentless `registration` does), with a `claim` relation whose holder
  *   is `null` when no live claim exists. Absence of a claim is therefore a
  *   resolved, versioned fact, never a missing resource.
- * - `claim`: one claim instance; its ID is the claim ID, fresh for every
- *   acquisition. It resolves only while that exact instance is live (not
- *   released, not expired, not superseded), to the registration's current
- *   parent project, with a `claim` relation naming its holder. A released,
- *   expired, superseded or unknown claim ID is not found.
+ * - `claim`: one claim instance of one registration, identified by the pair
+ *   of registration ID and claim ID (fresh for every acquisition); the
+ *   canonical encoding of that pair is the one `claim-address.ts` produces.
+ *   It resolves only while that exact instance is live (not released, not
+ *   expired, not superseded) and belongs to that registration, to the
+ *   registration's current parent project, with a `claim` relation naming
+ *   its holder. A released, expired, superseded or unknown claim ID is not
+ *   found, and so is a claim ID presented with another registration, a
+ *   sibling under the same parent project included.
  * - `schedule`: an export schedule, execution or artifact, with its durable owner.
  * - `remote_request`: a remote verification request, with its stored submitter.
  * - `test_intent`: a saved original test-run intent, with its origin.
