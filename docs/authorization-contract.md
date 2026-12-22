@@ -1920,10 +1920,13 @@ of shared waiters, and replay after a committed effect with no response.
 `project.list`, `project.status` and `project.worktrees` are the first product
 reads (`src/server/modules/operations/project-reads.ts`). Bootstrap builds them
 over three ports and registers them beside `session.describe`. The ports are the
-store's write-free project catalog (`projectCatalogReader()`), the process
+store's project catalog (`projectCatalogReader()`), the process
 manager's in-memory placement, and a bounded, coalescing worktree discovery over
 the controller's Git reader. Offline, placement is always `stopped`, because no
 controller runs managed servers, and the CLI command uses its own Git reader.
+The catalog has one exception to write-free reads at the joint cutover.
+It records a [first observation of claim expiry](architecture.md#claim-cutover-schema-step-61-integration-branch-only)
+so a clock rollback after restart cannot revive an expired claim.
 
 | Operation | Kind | Requirement | Surfaces |
 | --- | --- | --- | --- |
@@ -1962,11 +1965,12 @@ registrations add `selectedWorktreePath`, `startedAt` and `managedServer`. Gated
 fields are absent, never null, when not released:
 
 - `launch` (`executable`, `args`): only with `config:read` on the project.
-- `claimHolder` (`kind`, `accountId`): the holder's identity only, with
-  `claims:manage`, and only for an active claim. `accountId` is the claim's
-  stored principal when it is a contract ID, otherwise null. The claim's
-  reason, owner string, times, lease token hash, credential and idempotency key
-  are never read into the operation (the catalog query does not select them).
+- `claimHolder` (`kind`, `accountId`) requires `claims:manage` and an
+  active claim. A missing account ID stays null. The
+  [claim field allowlist](authorization-operation-dispositions.md#claim-fields-at-the-joint-d3-4-and-d3-5-cutover)
+  also governs the worktree pin, the holder's own claim details and the
+  target of a forced release. No client receives a coordination binding,
+  credential, owner string, reason or another holder's expiry.
 
 The mapping version is a positive safe integer. An older registration
 without a recorded version returns `null`. Clients cannot move or detach
@@ -1989,12 +1993,12 @@ not within the call's status budget of 6 s (its `dirty` is null), and
 `unavailable` when the listing failed or was malformed.
 Nothing about a cause is released.
 
-**Claim relation.** The relation is `none` without an active claim and `other`
-with one. `own` needs the caller's coordination session as the holder. Stored
-claims carry no coordination holder, so no
-caller of this surface sees `own`, and no session adopts a claim. The active
-claim is evaluated in the read's own predicate, with the expiry rules that
-`expireReservations` applies before a write, without writing.
+**Claim relation.** The relation is `none` without an active claim.
+Only the exact coordination session that holds the live claim sees
+`own`. Every other reader sees `other`, including a second session of
+the same account. Resolve the slot at the phase time and check ownership
+again at release. The compact view of `project.wait` uses that same
+relation for both its cursor and its reply.
 
 **Bounds.** Page size 1 to 100, default 50; the cursor is the release context's
 opaque key cursor (`p:<project>` or `r:<registration>`), at most 512 characters.
@@ -3654,8 +3658,9 @@ absent claim.
   under the same parent project included. A claim is live while
   `now < expiresAt`; at its expiry instant it no longer is.
 - The slot's positive versions are never reused for a registration ID;
-  version 0 is the exception below. Acquisition, release, force release and
-  expiry change the version; renewal does not. The version identifies who holds which worktree, and renewal only
+  version 0 is the exception below. Acquisition, release, force release,
+  expiry and a switch with a live claim change the version. Renewal keeps
+  the version. The version identifies who holds which worktree, and renewal only
   moves the instant at which it changes to empty, so a background renewal
   cannot invalidate the holder's own operations in flight. While the
   registration continues and the clock does not run backward, a claim that
@@ -3665,14 +3670,11 @@ absent claim.
   with its registration, a floor keeps every later new slot above the
   removed slot's revisions, so the positive versions of a registration
   recreated with the same ID do not repeat them.
-- Clock. The store refuses a write whose time is earlier than the slot's
-  last recorded write and writes nothing. Reads are pure and follow the
-  time they are given. If the clock moves back across an expiry before any
-  write collected it, a read again reports the earlier live revision, and a
-  renewal at that time is accepted. The version is therefore monotone only
-  while the supplied clock does not run backward; a rollback rule for reads
-  is a later obligation (see the
-  [delivery plan](auth-phase-p-delivery-plan.md#d3-4-delivery-boundaries)).
+- Clock. At the joint cutover the resolver and the effect use the same
+  sample within each admitted phase. A later phase samples again.
+  The store refuses a time before its lower bound for the slot. The
+  [step 61 clock rule](architecture.md#claim-cutover-schema-step-61-integration-branch-only)
+  keeps an observed expiry effective across restart.
   A `claim` instance has the constant version 1 for its whole life.
 - `same_project` binds the slots to one project: `registration` and `slot`
   for `claim.acquire`, `slot` and `claim` for the other three. A claim of
