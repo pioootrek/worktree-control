@@ -555,6 +555,12 @@ export async function mountDashboard(
     operationApi?: FixtureOperationApi;
     /** Runs once the fixture's routes are installed and before the first navigation, e.g. to add a route of its own. */
     beforeGoto?: () => Promise<void>;
+    /**
+     * Holds the answer of an admitted claim or runtime call after the store applied it and before the page hears of it:
+     * the effect happened and was recorded when the request arrived, only its response is late. Resolves once the
+     * answer may be delivered; it is never called for a refused presentation or an input outside the contract.
+     */
+    holdLifecycleAnswer?: (call: FixtureOperationCall, decided: { status: number; json: unknown }) => Promise<void> | void;
   } = {},
 ) {
   const accessToken = options.accessToken ?? FIXTURE_INSTALLATION_TOKEN;
@@ -654,7 +660,9 @@ export async function mountDashboard(
       errors.push(`Operation ${operation} request outside the contract ${JSON.stringify(call.body).slice(0, 256)}`);
       return reply(mutationRefusal("invalid_request", 400, "invalid_input"));
     }
-    return reply(decideLifecycle(data, registry, lifecycleClock, operation, input));
+    const decided = decideLifecycle(data, registry, lifecycleClock, operation, input);
+    await options.holdLifecycleAnswer?.(call, decided);
+    return reply(decided);
   }
   /** One admitted or refused mutation: see the function comment. Refusals before the store retain nothing. */
   async function answerMutation(route: Route, operation: ProjectMutationId, call: FixtureOperationCall, refused: OperationAnswer | null) {

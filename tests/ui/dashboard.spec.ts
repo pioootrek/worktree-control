@@ -1768,58 +1768,79 @@ for (const outcome of ["success", "refusal"] as const) {
   for (const next of ["the same token", "another token"] as const) {
     test(`a held action's late ${outcome} after signing in again with ${next} reaches nothing of the new session`, async ({ page }) => {
       const nextToken = next === "the same token" ? FIXTURE_INSTALLATION_TOKEN : SECOND_INSTALLATION_TOKEN;
+      const oldBearer = `Bearer ${FIXTURE_INSTALLATION_TOKEN}`;
       const sent: Array<{ path: string; credentials: string[] }> = [];
       page.on("request", request => {
         const { pathname } = new URL(request.url());
         const headers = request.headers();
         if (pathname.startsWith("/api/")) sent.push({ path: pathname, credentials: [headers["x-worktree-control-token"], headers.authorization].filter((value): value is string => typeof value === "string") });
       });
-      const { operations, requests, errors } = await mountDashboard(page, undefined, { acceptedTokens: [FIXTURE_INSTALLATION_TOKEN, SECOND_INSTALLATION_TOKEN] });
+      // A late success is an accepted start whose answer is late: the request reaches the controller while the session
+      // lives, the store applies it, and only the response is held back. A late refusal is held as a request, then refused.
+      let releaseAnswer: () => void = () => undefined;
+      const answerGate = new Promise<void>(resolve => { releaseAnswer = resolve; });
+      let decidedStatus: number | null = null;
+      const { operations, requests, errors } = await mountDashboard(page, undefined, {
+        acceptedTokens: [FIXTURE_INSTALLATION_TOKEN, SECOND_INSTALLATION_TOKEN],
+        holdLifecycleAnswer: async (call, decided) => {
+          if (outcome !== "success" || call.operation !== "runtime.start") return;
+          decidedStatus = decided.status;
+          await answerGate;
+        },
+      });
       const card = page.locator('[data-project-id="web"]');
       await expect(card).toBeVisible();
       const held: Route[] = [];
-      await page.route("**/api/operations/runtime.start", route => {
-        if (held.length > 0) return route.fallback();
-        held.push(route);
-      });
+      if (outcome === "refusal") {
+        await page.route("**/api/operations/runtime.start", route => {
+          if (held.length > 0) return route.fallback();
+          held.push(route);
+        });
+      }
+      const startCalls = () => operations.filter(call => call.operation === "runtime.start");
       await page.getByRole("button", { name: "Start", exact: true }).click();
-      await expect.poll(() => held.length).toBe(1);
-      expect(held[0].request().headers().authorization).toBe(`Bearer ${FIXTURE_INSTALLATION_TOKEN}`);
+      if (outcome === "success") {
+        // The controller received, admitted and applied the start under the live session, and has not answered.
+        await expect.poll(() => decidedStatus).toBe(200);
+        expect(startCalls().map(call => call.authorization)).toEqual([oldBearer]);
+      } else {
+        await expect.poll(() => held.length).toBe(1);
+        expect(held[0].request().headers().authorization).toBe(oldBearer);
+      }
 
       await openPreferences(page);
       await page.getByRole("menuitem", { name: "Sign out", exact: true }).click();
       await expect(card).toHaveCount(0);
       const signedOut = { operations: operations.length, sent: sent.length };
+      // The request of the old session was counted before it ended, and it is the only start there will be.
+      expect(startCalls()).toHaveLength(outcome === "success" ? 1 : 0);
       await page.getByLabel("Access token", { exact: true }).fill(nextToken);
       await page.getByRole("button", { name: "Sign in", exact: true }).click();
       await expect(card).toBeVisible();
 
-      // The old session's action settles only now: the fixture applies the start, or the server refuses it.
-      const settled = page.waitForEvent("requestfinished", request => new URL(request.url()).pathname === "/api/operations/runtime.start");
-      if (outcome === "success") await held[0].fallback();
+      // The old session's answer arrives only now: the controller's 200 for the start it applied, or its refusal.
+      const answered = page.waitForResponse(response => new URL(response.url()).pathname === "/api/operations/runtime.start");
+      if (outcome === "success") releaseAnswer();
       else await held[0].fulfill({ status: 409, json: { error: { category: "conflict", status: 409, reason: "capacity_exhausted", retry: "none", effect: "not_started", detail: STALE_ACTION_FAILURE } } });
-      await settled;
+      expect((await answered).status()).toBe(outcome === "success" ? 200 : 409);
       // A refresh of the new session that starts after the old answer arrived; whatever that answer caused precedes it.
       await page.evaluate(() => window.dispatchEvent(new Event("focus")));
       const after = () => operations.slice(signedOut.operations);
-      const oldBearer = `Bearer ${FIXTURE_INSTALLATION_TOKEN}`;
-      const newSession = () => after().filter(call => call.operation !== "runtime.start");
-      await expect.poll(() => newSession().length).toBe(4);
+      await expect.poll(() => after().length).toBe(4);
 
-      // Only the new session's bootstrap and its focus refresh: the late success read nothing, with either token.
+      // Only the new session's bootstrap and its focus refresh: the late answer made no read and sent nothing, with either token.
       const bearer = `Bearer ${nextToken}`;
-      expect(newSession().map(call => [call.operation, call.authorization])).toEqual([
+      expect(after().map(call => [call.operation, call.authorization])).toEqual([
         ["session.describe", bearer], ["project.list", bearer], ["session.describe", bearer], ["project.list", bearer],
       ]);
-      // The held start is the old session's own request, sent before it ended with its own credential and binding. The
-      // fixture records it only when it is released (a success); the refusal never reaches the fixture. It is never repeated
-      // or sent again by the new session, and its binding is not one the new session presents.
-      const late = after().filter(call => call.operation === "runtime.start");
-      expect(late.map(call => call.authorization)).toEqual(outcome === "success" ? [oldBearer] : []);
-      expect(operations.filter(call => call.operation === "runtime.start")).toHaveLength(outcome === "success" ? 1 : 0);
-      if (late[0]) {
-        expect(late[0].coordination).not.toBeNull();
-        expect(newSession().map(call => call.coordination)).not.toContain(late[0].coordination);
+      // No second start, and none under the new session; the old session's binding is not one the new session presents.
+      expect(startCalls()).toHaveLength(outcome === "success" ? 1 : 0);
+      if (outcome === "success") {
+        const early = startCalls()[0]!;
+        expect(operations.indexOf(early)).toBeLessThan(signedOut.operations);
+        expect(early.coordination).not.toBeNull();
+        expect(after().map(call => call.coordination)).not.toContain(early.coordination);
+        expect(after().every(call => call.coordination !== early.coordination)).toBe(true);
       }
       if (nextToken !== FIXTURE_INSTALLATION_TOKEN) {
         expect(sent.slice(signedOut.sent).filter(request => request.credentials.some(value => value.includes(FIXTURE_INSTALLATION_TOKEN)))).toEqual([]);
@@ -1829,8 +1850,9 @@ for (const outcome of ["success", "refusal"] as const) {
       await expect(page.getByText(STALE_ACTION_FAILURE)).toHaveCount(0);
       await expect(page.getByText(translate("en", "dashboard.operationError"), { exact: true })).toHaveCount(0);
       await expect(page.locator("[data-refresh-failure]")).toHaveCount(0);
-      // The server's own outcome stands: the new session's read shows the started server only after a success.
+      // The server's own outcome stands: the new session reads the server the accepted start began, and only then.
       await expect(page.getByRole("button", { name: outcome === "success" ? "Open" : "Start", exact: true })).toBeVisible();
+      if (outcome === "success") await expect(page.getByRole("button", { name: "Start", exact: true })).toHaveCount(0);
 
       // The new session acts and reports with its own credential.
       await page.getByRole("button", { name: translate("en", "metadata.refresh"), exact: true }).click();
