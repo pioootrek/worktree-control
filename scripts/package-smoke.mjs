@@ -451,11 +451,11 @@ async function main() {
     await refuseRemovedRegistrationCommands(runtimeEnv, createdRegistration.registrationId);
     return { project: createdProject, registration: createdRegistration };
   });
-  // A fresh installation is created at schema 59 with a complete upgrade marker and no plan hash: nothing to upgrade.
-  await step("fresh-schema-59-marker-complete", async () => {
+  // A fresh installation is created at schema 60 with a complete upgrade marker and no plan hash: nothing to upgrade.
+  await step("fresh-schema-60-marker-complete", async () => {
     const inspection = JSON.parse((await run(cliCommand, ["upgrade", "inspect", ...common], { cwd: root, env: runtimeEnv })).stdout);
-    check(inspection.state === "current" && inspection.nextStep === "none" && inspection.schemaVersion === 59 && inspection.marker === "complete"
-      && inspection.appliedPlan === null && inspection.planHash === undefined, "A fresh installation is not current at schema 59 with a complete marker and no plan hash.");
+    check(inspection.state === "current" && inspection.nextStep === "none" && inspection.schemaVersion === 60 && inspection.marker === "complete"
+      && inspection.appliedPlan === null && inspection.planHash === undefined, "A fresh installation is not current at schema 60 with a complete marker and no plan hash.");
   });
   // The legacy runtime surfaces address the fixture by its registration ID; the operations project reads and resources
   // by its project ID. Neither ID resolves as the other.
