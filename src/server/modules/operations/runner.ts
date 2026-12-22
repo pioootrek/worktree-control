@@ -838,11 +838,19 @@ export class OperationRunner {
    * `liveSession` (D3-4 decision L6), the keyed digest of the input's
    * fingerprint and the complete coordination session reference of this
    * phase's revalidated authority (ID, session generation and binding, the
-   * facts `sameSession` compares), never anything the client sent: another
-   * session of the same principal under the same key is
-   * `conflict`/`idempotency_conflict` and never receives this session's
-   * result. The key namespace is unchanged. Must run inside an admitted phase,
-   * after `prepare`.
+   * facts `sameSession` compares), never anything the client sent, so another
+   * session of the same principal under the same key never receives this
+   * session's result. The key namespace is unchanged. The comparison comes
+   * after the requirement is decided (`admitFirst`): with declared
+   * transitions, on the record's own commit-point resolution before the
+   * fingerprint; without them, on the current resolution first and then on
+   * the record's. So the second session's answer depends on the operation:
+   * `conflict`/`idempotency_conflict` only once those decisions pass (a
+   * completed `claim.acquire`, whose commit-point slot was empty); for
+   * `claim.renew` the current holder check refuses first (`claim_held`, or
+   * `not_found` once the instance no longer resolves); for `claim.release`
+   * the historical ownership check refuses with `claim_held`. Must run inside
+   * an admitted phase, after `prepare`.
    */
   private boundPrint(operationId: string, print: string, gate: Gate, authority: CurrentAuthority): string {
     const trust = gate.coordination;
