@@ -6,11 +6,13 @@ import {
   CLAIM_ACQUIRER_PREFIX, CLAIM_EXPIRY_ACTOR, CLAIM_TTL_MAX_MS, CLAIM_TTL_MIN_MS, ClaimSlotQueries, type ClaimAcquireInput, type ClaimHolder,
 } from "./claim-slot-queries";
 import { CLAIM_AUDIT_LIMIT, claimCutoverChecksum } from "./claim-cutover-migration";
+import { rewindClaimSlots } from "./fixtures/schema-rewind";
 import { SUPPORTED_SCHEMA_VERSION } from "./migration-registry";
 import { initializeSchema } from "./migrations";
 import { ProjectCreationQueries, type NewRegistration } from "./project-creation-queries";
 import { CLAIM_SLOT_MAX_INSTANT, releaseClaimSlots } from "./registration-claim-slot-migration";
 import { inspectSchema } from "./schema-inspection";
+import { schemaTriggersAt } from "./security-coverage";
 import { SqliteStateStore } from "./sqlite-state-store";
 
 /**
@@ -475,6 +477,31 @@ describe("claim slot queries", () => {
       if (name !== "an inactive slot that keeps its holder") expect(refusal(() => queries.readClaim(first.claimId, T + 1)), name).toBe(message);
       expect(snapshot(database), name).toEqual(before);
     }
+  });
+
+  it("rewinds a populated schema 61 twice to exactly 59 and restores the observation fence on migration", () => {
+    const { database, queries } = world();
+    const checkSchema = (version: number) => {
+      expect(inspectSchema(database, version)).toEqual({ version, fresh: false });
+      const rows = database.prepare("SELECT name,sql FROM sqlite_master WHERE type='trigger'").all() as { name: string; sql: string }[];
+      expect(new Map(rows.map(row => [row.name, row.sql]))).toEqual(new Map(schemaTriggersAt(version).map(row => [row.name, row.sql])));
+    };
+    const observeExpiry = () => {
+      expect(queries.acquire(acquisition(T)).outcome).toBe("acquired");
+      const before = snapshot(database);
+      expect(queries.readSlot("reg-a", T + TTL)?.claim).toBeNull();
+      const after = snapshot(database);
+      expect(after.clock).toEqual([{ registration_id: "reg-a", observed_at: T + TTL }]);
+      expect(after.epoch).not.toBe(before.epoch);
+    };
+    checkSchema(61);
+    observeExpiry();
+    rewindClaimSlots(database);
+    rewindClaimSlots(database);
+    checkSchema(59);
+    initializeSchema(database, false, undefined, { target: 61 });
+    checkSchema(61);
+    observeExpiry();
   });
 
   it("retires every legacy issuer atomically, releases elapsed and unreleased rows, and keeps released history", () => {
