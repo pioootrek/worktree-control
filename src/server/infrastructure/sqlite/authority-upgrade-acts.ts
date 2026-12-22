@@ -4,6 +4,7 @@ import { schemaTarget } from "./migration-registry";
 import { ACCOUNT_GRANTS_VERSION } from "./account-grants-migration";
 import { OPERATOR_PRINCIPAL_VERSION } from "./operator-principal-migration";
 import { OWNER_CONTINUITY_VERSION } from "./owner-continuity-migration";
+import { CLAIM_SLOT_VERSION, releaseClaimSlots } from "./registration-claim-slot-migration";
 import {
   CANCELLED_ATTEMPT_PHASES, CANCELLED_REQUEST_PHASES, cancelRemoteWork, CREDENTIAL_KINDS, interruptTestRuns, INTERRUPTED_RUN_PHASES, OLD_GRANT_TABLES,
   releaseReservations, REVISED_GRANT_TABLES, revokeCredentials, revokeOldGrants, type OldGrantTable,
@@ -33,6 +34,9 @@ import {
  *    queued and running test runs are interrupted, exactly as the quarantine
  *    does (the product's recovery, unchanged), and the outcome is checked
  *    against the read-only prediction of `test-run-recovery-prediction.ts`.
+ *    From target 60 every active claim slot is released as the quarantine
+ *    releases it (`releaseClaimSlots`), so no slot is live afterwards; an
+ *    upgrade from the released 49 finds the table empty, as step 60 creates it.
  *    Attribution and history stay. This invalidates the work logically; it
  *    does not prove that a remote process stopped.
  * 4. `grant_admin`: one `admin` grant on the installation for the owner, only
@@ -146,6 +150,10 @@ function executeReleaseRunningWork(database: Database.Database, context: Upgrade
   const baseline = recoveryBaseline(database);
   interruptTestRuns(database);
   if (recoveryDisagreements(database, prediction, baseline).length > 0) actFailed(RELEASE_RUNNING_WORK);
+  if (context.target >= CLAIM_SLOT_VERSION) {
+    releaseClaimSlots(database, Date.parse(context.at));
+    if (present(database, "SELECT 1 FROM registration_claim_slots WHERE claim_id IS NOT NULL LIMIT 1")) actFailed(RELEASE_RUNNING_WORK);
+  }
   if (present(database, "SELECT 1 FROM reservations WHERE released_at IS NULL LIMIT 1")
     || present(database, "SELECT 1 FROM remote_verification_requests WHERE phase IN ('pending','assigned') LIMIT 1")
     || present(database, "SELECT 1 FROM remote_verification_attempts WHERE phase IN ('assigned','preparing','running') LIMIT 1")
@@ -185,6 +193,11 @@ const reviewSchema = z.object({
   /** Credentials by kind: active ones are revoked by this plan; revoked ones keep their time (one without a time gets the run's). */
   credentials: z.array(z.object({ kind: z.enum(CREDENTIAL_KINDS), active: count, revoked: count, revokedWithoutTime: count, revokes: count }).strict()),
   reservations: z.object({ active: count, released: count, releases: count }).strict(),
+  /**
+   * From target 60 only: the claim slots, active (live or elapsed) and empty, and the active ones
+   * this plan releases. Below step 60 at the source the table does not exist and every count is 0.
+   */
+  claimSlots: z.object({ active: count, empty: count, releases: count }).strict().optional(),
   remoteRequests: z.object({ phases: byPhase(REQUEST_PHASES), cancels: count }).strict(),
   remoteAttempts: z.object({ phases: byPhase(ATTEMPT_PHASES), cancels: count }).strict(),
   /**
@@ -371,6 +384,10 @@ export function proposeAuthority(database: Database.Database, context: UpgradePr
     return { kind, active: activeOf, revoked: revokedOf, revokedWithoutTime: withoutTime, revokes: activeOf };
   });
   const [activeReservations, releasedReservations] = database.prepare("SELECT count(CASE WHEN released_at IS NULL THEN 1 END),count(released_at) FROM reservations").raw().get() as number[];
+  // From target 60: the slots step 60 stores. At a source below it the table does not exist yet (and the step
+  // creates it empty), so the proposal gives the same counts at the source and inside the schema transaction.
+  const [activeSlots, emptySlots] = context.target < CLAIM_SLOT_VERSION || context.schemaVersion < CLAIM_SLOT_VERSION ? [0, 0]
+    : database.prepare("SELECT count(claim_id),count(*)-count(claim_id) FROM registration_claim_slots").raw().get() as number[];
   const phases = <T extends readonly string[]>(table: string, all: T) => {
     const found = new Map((database.prepare(`SELECT phase,count(*) FROM ${table} GROUP BY phase`).raw().all() as Array<[string, number]>));
     return Object.fromEntries(all.map(phase => [phase, found.get(phase) ?? 0])) as Record<T[number], number>;
@@ -393,6 +410,7 @@ export function proposeAuthority(database: Database.Database, context: UpgradePr
   const review: AuthorityReview = {
     grantTables, credentialScopes, credentials,
     reservations: { active: activeReservations, released: releasedReservations, releases: activeReservations },
+    ...(context.target >= CLAIM_SLOT_VERSION ? { claimSlots: { active: activeSlots, empty: emptySlots, releases: activeSlots } } : {}),
     remoteRequests: { phases: requestPhases, cancels: CANCELLED_REQUEST_PHASES.reduce((sum, phase) => sum + requestPhases[phase], 0) },
     remoteAttempts: { phases: attemptPhases, cancels: CANCELLED_ATTEMPT_PHASES.reduce((sum, phase) => sum + attemptPhases[phase], 0) },
     testRuns: { queued, running, unfinishedSummaries: interrupts - queued - running, interrupts, trimmed: new Set(recovery.trimmed).size },
@@ -487,6 +505,9 @@ export function describeAuthority(acts: readonly UpgradeAct[], review: Authority
   if (acts.some(act => act.kind === RELEASE_RUNNING_WORK)) {
     const requests = review.remoteRequests, attempts = review.remoteAttempts, runs = review.testRuns;
     lines.push(`Running work is interrupted: ${review.reservations.releases} active claim(s) or reservation(s) released (${review.reservations.released} already released); ${requests.cancels} remote request(s) cancelled (pending ${requests.phases.pending}, assigned ${requests.phases.assigned}); ${attempts.cancels} remote attempt(s) set to cancel_requested (assigned ${attempts.phases.assigned}, preparing ${attempts.phases.preparing}, running ${attempts.phases.running}).`);
+    if (review.claimSlots) {
+      lines.push(`Claim slots: ${review.claimSlots.releases} active claim(s) released (${review.claimSlots.empty} slot(s) already empty); every released slot advances its version, so no earlier claim is live afterwards.`);
+    }
     lines.push(`Test runs: ${runs.interrupts} interrupted (${runs.queued} queued, ${runs.running} running, ${runs.unfinishedSummaries} with an unfinished summary); history trimming then deletes ${runs.trimmed} old run(s).`);
     lines.push("Attribution and history stay. Interrupting work here does not prove that a remote process stopped.");
   }

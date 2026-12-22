@@ -1,0 +1,354 @@
+import { createHash } from "node:crypto";
+import type Database from "better-sqlite3";
+import { schemaTarget } from "./migration-registry";
+import { epochFenceTriggers } from "./fence-epoch-migration";
+import {
+  COORDINATION_SESSION_BINDINGS, credentialIdChecks, hex64Check, integerCheck, PROVIDER_SESSION_ID_LIMIT, providerSessionIdCheck, uuidCheck, type CoordinationSessionPath,
+} from "./coordination-session-migration";
+
+/**
+ * Step 60 (D3-4a): one claim slot per managed registration. It is provisional
+ * until the release candidate; a database migrated by an unreleased build is
+ * disposable.
+ *
+ * The step creates two tables, their fence triggers and their guards, and
+ * writes one row (the floor's) besides its `schema_migrations` entry. No
+ * legacy table changes: `reservations`, `human_runtime_leases` and their
+ * writers stay as they are, and no reservation is converted into a slot.
+ *
+ * `registration_claim_slots`: at most one row per registration
+ * (`projects.id`), created by its first acquisition and removed with its
+ * registration (`ON DELETE CASCADE`; a direct deletion is refused). A row has
+ * one of two shapes, which a CHECK keeps coherent with an explicit NULL test
+ * for every column:
+ *
+ * - active: a claim instance (`claim_id`, a canonical lower-case UUID unique
+ *   among active rows; the canonical `worktree_path`; an optional trimmed
+ *   `reason`; `acquired_at`, `renewed_at`, `expires_at`) and its holder, the
+ *   coordination session by value (`holder_*`, exactly the facts the
+ *   operations' `sameSession` compares: session ID and generation, and the
+ *   binding: the credential path, ID and generation, or for the local
+ *   operator the installation, mode and policy generation). No foreign key to
+ *   `coordination_sessions`, no verifier, token, hash, owner string or
+ *   permission is stored: a session that ends simply stops renewing.
+ * - inactive: every instance and holder column NULL; the revision stays.
+ *
+ * Times are integer epoch milliseconds. A claim is live at `now` exactly when
+ * the row is active and `now < expires_at`; at the expiry instant it is not.
+ * `changed_at` is the time of the row's last write (for an active row its
+ * renewal time); a write whose `now` is earlier is refused by the claim slot
+ * queries and by the update guard.
+ *
+ * Versions (lead decision L3): `revision` only advances and never repeats
+ * for a registration ID. An active row's version is `revision` while it is
+ * live and `revision + 1` once elapsed; an inactive row's is `revision`; a
+ * registration without a row has version 0. An acquisition stores the empty
+ * version plus one; a release, a forced release, the collection of an elapsed
+ * row and the quarantine store `revision + 1` with the instance cleared; a
+ * renewal changes only `renewed_at`, `expires_at` and `changed_at`.
+ *
+ * `registration_claim_floor`: one row. A registration ID can be used again
+ * after its registration is removed (a new registration with the same ID gets
+ * a new incarnation, `mapping-structure-migration.ts`), and its slot is gone
+ * with the old one. So that no version repeats for that ID, deleting a slot
+ * raises the floor to at least its `revision + 1` (the highest version it
+ * could have shown), and a new slot's first revision must exceed the floor.
+ * The floor is global: a slot created after any removal starts above it.
+ *
+ * Both tables are fenced from their first migration (the step-54 epoch body,
+ * as steps 55, 57, 58 and 59 add it). The guards hold against application
+ * defects, not against a raw rewrite of the file, `DROP TRIGGER` or a restore
+ * of an older database; the quarantine releases every active slot
+ * ({@link releaseClaimSlots}).
+ */
+export const CLAIM_SLOT_VERSION = 60;
+/** The bounds of a claim, as the table's CHECK and the claim slot queries enforce them. */
+export const CLAIM_SLOT_LIMITS = Object.freeze({
+  /** Shortest time to live of an acquisition or renewal, in milliseconds. */
+  minimumTtl: 30_000,
+  /** Longest time to live of an acquisition or renewal, in milliseconds: no expiry is further than this from the last write. */
+  maximumTtl: 1_800_000,
+  /** Longest worktree path, in UTF-16 code units (and code points). */
+  worktreePath: 2048,
+  /** Longest reason, in UTF-16 code units (and code points). */
+  reason: 240,
+});
+/** The largest stored time but an expiry (the time of a write): every such time plus the longest TTL stays a safe integer. */
+export const CLAIM_SLOT_MAX_TIME = Number.MAX_SAFE_INTEGER - CLAIM_SLOT_LIMITS.maximumTtl;
+/** The largest stored revision: an inactive row's version, and the elapsed version of an active row at the next limit. */
+export const CLAIM_SLOT_MAX_REVISION = Number.MAX_SAFE_INTEGER - 1;
+/** The largest revision of an active row, so its release (and its elapsed version) still fits {@link CLAIM_SLOT_MAX_REVISION}. */
+export const CLAIM_SLOT_MAX_ACTIVE_REVISION = Number.MAX_SAFE_INTEGER - 2;
+
+/** Fence coverage added by step 60. The frozen schema-49 list is not extended. */
+export const CLAIM_SLOT_SECURITY_TABLES: readonly string[] = Object.freeze(["registration_claim_floor", "registration_claim_slots"]);
+/** The fence triggers the step adds, one per table and event, with the transaction-epoch body of step 54. */
+export const claimSlotFenceTriggers: ReadonlyArray<{ name: string; sql: string }> = epochFenceTriggers(CLAIM_SLOT_SECURITY_TABLES);
+
+const L = CLAIM_SLOT_LIMITS;
+const list = (values: readonly string[]) => values.map(value => `'${value}'`).join(",");
+const timeCheck = (column: string) => integerCheck(column, 0, String(CLAIM_SLOT_MAX_TIME));
+const nullable = (column: string, check: string) => `${column} IS NULL OR (${check})`;
+/**
+ * Text of 1 to `characters` code points and at most four UTF-8 bytes per
+ * code point, without NUL. The NUL is searched for in the bytes, before the
+ * character count, which stops at the first NUL.
+ */
+const boundedText = (column: string, characters: number) =>
+  `typeof(${column})='text' AND length(CAST(${column} AS BLOB)) BETWEEN 1 AND ${4 * characters} AND instr(CAST(${column} AS BLOB),X'00')=0 AND length(${column}) BETWEEN 1 AND ${characters}`;
+
+/** The holder's binding paths: the session paths, the operator's last. */
+export const CLAIM_HOLDER_PATHS: readonly CoordinationSessionPath[] = Object.freeze(COORDINATION_SESSION_BINDINGS.map(binding => binding.path));
+/** The modes a local operator's binding names, as step 59 accepts them for its path. */
+export const CLAIM_HOLDER_OPERATOR_MODES: readonly string[] = Object.freeze([...COORDINATION_SESSION_BINDINGS.find(binding => binding.path === "operator_unix")!.modes]);
+
+/** The column CHECKs, by column. Every nullable column is checked only when present; the shape CHECK ties them together. */
+const columnChecks: Readonly<Record<string, string>> = Object.freeze({
+  registration_id: `typeof(registration_id)='text' AND length(CAST(registration_id AS BLOB))>0`,
+  revision: integerCheck("revision", 1, String(CLAIM_SLOT_MAX_REVISION)),
+  changed_at: timeCheck("changed_at"),
+  claim_id: nullable("claim_id", uuidCheck("claim_id")),
+  worktree_path: nullable("worktree_path", boundedText("worktree_path", L.worktreePath)),
+  reason: nullable("reason", `${boundedText("reason", L.reason)} AND reason=trim(reason)`),
+  acquired_at: nullable("acquired_at", timeCheck("acquired_at")),
+  renewed_at: nullable("renewed_at", timeCheck("renewed_at")),
+  // An expiry is a write time plus at most the longest TTL, so it may pass the largest write time.
+  expires_at: nullable("expires_at", integerCheck("expires_at", 0)),
+  holder_session_id: nullable("holder_session_id", uuidCheck("holder_session_id")),
+  holder_session_generation: nullable("holder_session_generation", integerCheck("holder_session_generation", 1)),
+  holder_path: nullable("holder_path", `typeof(holder_path)='text' AND holder_path IN (${list(CLAIM_HOLDER_PATHS)})`),
+  holder_credential_id: nullable("holder_credential_id", providerSessionIdCheck("holder_credential_id")),
+  holder_credential_generation: nullable("holder_credential_generation", integerCheck("holder_credential_generation", 0)),
+  holder_installation_id: nullable("holder_installation_id", hex64Check("holder_installation_id")),
+  holder_mode: nullable("holder_mode", `typeof(holder_mode)='text' AND holder_mode IN (${list(CLAIM_HOLDER_OPERATOR_MODES)})`),
+  holder_policy_generation: nullable("holder_policy_generation", integerCheck("holder_policy_generation", 0)),
+});
+
+const COLUMNS = Object.freeze([
+  ["registration_id", "TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE"], ["revision", "INTEGER NOT NULL"], ["changed_at", "INTEGER NOT NULL"],
+  ["claim_id", "TEXT"], ["worktree_path", "TEXT"], ["reason", "TEXT"], ["acquired_at", "INTEGER"], ["renewed_at", "INTEGER"], ["expires_at", "INTEGER"],
+  ["holder_session_id", "TEXT"], ["holder_session_generation", "INTEGER"], ["holder_path", "TEXT"], ["holder_credential_id", "TEXT"],
+  ["holder_credential_generation", "INTEGER"], ["holder_installation_id", "TEXT"], ["holder_mode", "TEXT"], ["holder_policy_generation", "INTEGER"],
+] as const);
+/** Every column of the slot table, in order. */
+export const CLAIM_SLOT_COLUMNS: readonly string[] = Object.freeze(COLUMNS.map(([name]) => name));
+/** The holder's columns: the coordination session reference by value. */
+export const CLAIM_HOLDER_COLUMNS: readonly string[] = Object.freeze(CLAIM_SLOT_COLUMNS.filter(column => column.startsWith("holder_")));
+/** The columns of a claim instance besides its holder; all NULL on an inactive row. */
+export const CLAIM_INSTANCE_COLUMNS: readonly string[] = Object.freeze(["claim_id", "worktree_path", "reason", "acquired_at", "renewed_at", "expires_at"]);
+/** The columns an active row keeps while it stays active: its instance and holder, without the renewal and expiry times. */
+export const CLAIM_ACTIVE_IMMUTABLE_COLUMNS: readonly string[] = Object.freeze(["claim_id", "worktree_path", "reason", "acquired_at", ...CLAIM_HOLDER_COLUMNS]);
+
+/**
+ * One branch of the holder's binding: a credential path names its credential
+ * ID in that verifier's grammar and its generation, and no operator fact; the
+ * operator's path names the installation, mode and policy generation, and no
+ * credential.
+ */
+const holderBranch = (path: CoordinationSessionPath) => {
+  const credential = credentialIdChecks[path];
+  return [
+    `holder_path='${path}'`,
+    credential
+      ? `holder_credential_id IS NOT NULL AND ${credential("holder_credential_id")} AND holder_credential_generation IS NOT NULL`
+        + " AND holder_installation_id IS NULL AND holder_mode IS NULL AND holder_policy_generation IS NULL"
+      : "holder_credential_id IS NULL AND holder_credential_generation IS NULL"
+        + " AND holder_installation_id IS NOT NULL AND holder_mode IS NOT NULL AND holder_policy_generation IS NOT NULL",
+  ].join(" AND ");
+};
+/** The holder of an active row: a session ID and generation and exactly one accepted binding. */
+const holderCheck = `holder_session_id IS NOT NULL AND holder_session_generation IS NOT NULL AND holder_path IS NOT NULL AND (${CLAIM_HOLDER_PATHS.map(path => `(${holderBranch(path)})`).join(" OR ")})`;
+/**
+ * The shape CHECK. Inactive: every instance and holder column NULL. Active:
+ * every instance column but the reason present, a revision that can still be
+ * released, the acquisition no later than the renewal, the renewal the row's
+ * last write and strictly before the expiry, the expiry at most the longest
+ * TTL after the renewal and at least the shortest after the acquisition, and
+ * the holder.
+ */
+const shapeCheck = [
+  `(${[...CLAIM_INSTANCE_COLUMNS, ...CLAIM_HOLDER_COLUMNS].map(column => `${column} IS NULL`).join(" AND ")})`,
+  `(${["claim_id", "worktree_path", "acquired_at", "renewed_at", "expires_at"].map(column => `${column} IS NOT NULL`).join(" AND ")}`
+    + ` AND revision<=${CLAIM_SLOT_MAX_ACTIVE_REVISION} AND acquired_at<=renewed_at AND renewed_at=changed_at AND renewed_at<expires_at`
+    + ` AND expires_at<=renewed_at+${L.maximumTtl} AND acquired_at+${L.minimumTtl}<=expires_at AND ${holderCheck})`,
+].join(" OR ");
+/**
+ * Every CHECK of a slot row as one expression, each check's NULL counted as a
+ * failure: what validation and the claim slot queries evaluate on a stored
+ * row, so a row written with the checks ignored is found.
+ */
+export const CLAIM_SLOT_ROW_CHECK = [...Object.values(columnChecks), shapeCheck].map(check => `ifnull((${check}),0)`).join(" AND ");
+
+/** Keyed by registration ID, without a rowid, so no statement can address a slot other than by its registration. */
+const slotTable = `CREATE TABLE registration_claim_slots (
+${COLUMNS.map(([name, type]) => `  ${name} ${type} CHECK(${columnChecks[name]}),`).join("\n")}
+  CHECK(${shapeCheck}),
+  PRIMARY KEY(registration_id)
+) WITHOUT ROWID`;
+/** Unique live claim IDs, the lookup of `readClaim`. */
+const claimIndex = "CREATE UNIQUE INDEX registration_claim_slots_claim ON registration_claim_slots(claim_id) WHERE claim_id IS NOT NULL";
+/** Active rows by expiry: the claims expiring soonest, for a later renewal job. */
+const expiryIndex = "CREATE INDEX registration_claim_slots_expiry ON registration_claim_slots(expires_at) WHERE claim_id IS NOT NULL";
+const floorTable = `CREATE TABLE registration_claim_floor (
+  singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+  revision INTEGER NOT NULL CHECK(${integerCheck("revision", 0)})
+)`;
+/** The floor's one row, written before any trigger exists (no fence epoch is needed yet). */
+const floorRow = "INSERT INTO registration_claim_floor(singleton,revision) VALUES(1,0)";
+
+/** The refusals of the guard triggers, as SQLite reports them. */
+export const CLAIM_SLOT_GUARD_MESSAGES = Object.freeze({
+  insert: "a claim slot is created once per registration by an acquisition",
+  reused: "a claim slot revision is never reused",
+  registration: "a claim slot keeps its registration",
+  clock: "a claim slot records no write earlier than its last",
+  revision: "a claim slot revision advances by one when its holder changes",
+  active: "an active claim keeps its instance, holder and revision and never shortens",
+  empty: "an empty claim slot changes only by an acquisition",
+  delete: "a claim slot is removed only with its registration",
+  floorRow: "the claim slot floor has one row",
+  floor: "the claim slot floor only advances",
+});
+const M = CLAIM_SLOT_GUARD_MESSAGES;
+const FLOOR = "(SELECT revision FROM registration_claim_floor WHERE singleton=1)";
+const ACTIVE = (row: "NEW" | "OLD") => `${row}.claim_id IS NOT NULL`;
+const EMPTY = (row: "NEW" | "OLD") => `${row}.claim_id IS NULL`;
+
+/**
+ * The step's own triggers, in the order it creates them. Each refusal is
+ * RAISE(ABORT), which no conflict clause can turn into IGNORE or REPLACE.
+ *
+ * - `registration_claim_slots_insert`: a second row of a registration is
+ *   refused before any conflict resolution (so `INSERT OR REPLACE` cannot
+ *   rewrite a slot), and so is an inactive new row or a revision at or below
+ *   the floor (a missing floor refuses too).
+ * - `registration_claim_slots_update`: the registration never changes, the
+ *   last write time never goes back, an active row stays active only with its
+ *   instance, holder and revision and with no earlier renewal or expiry, a
+ *   change between active and inactive advances the revision by exactly one,
+ *   and an inactive row changes only by becoming active.
+ * - `registration_claim_slots_delete`: a slot is deleted only by the cascade
+ *   of its registration's deletion, which runs after the registration row is
+ *   gone; any other deletion is refused.
+ * - `registration_claim_slots_retire`: after a deletion, the floor rises to
+ *   the slot's `revision + 1` when it is lower.
+ * - `registration_claim_floor_insert`, `registration_claim_floor_delete`,
+ *   `registration_claim_floor_update`: the floor keeps its one row and only
+ *   advances.
+ */
+export const claimSlotTriggers: ReadonlyArray<{ name: string; sql: string }> = Object.freeze([
+  { name: "registration_claim_slots_insert", sql: `CREATE TRIGGER registration_claim_slots_insert BEFORE INSERT ON registration_claim_slots BEGIN`
+    + ` SELECT RAISE(ABORT,'${M.insert}') WHERE EXISTS(SELECT 1 FROM registration_claim_slots WHERE registration_id=NEW.registration_id) OR ${EMPTY("NEW")};`
+    + ` SELECT RAISE(ABORT,'${M.reused}') WHERE NOT ifnull(NEW.revision>${FLOOR},0); END` },
+  { name: "registration_claim_slots_update", sql: `CREATE TRIGGER registration_claim_slots_update BEFORE UPDATE ON registration_claim_slots BEGIN`
+    + ` SELECT RAISE(ABORT,'${M.registration}') WHERE NEW.registration_id IS NOT OLD.registration_id;`
+    + ` SELECT RAISE(ABORT,'${M.clock}') WHERE NOT ifnull(NEW.changed_at>=OLD.changed_at,0);`
+    + ` SELECT RAISE(ABORT,'${M.empty}') WHERE ${EMPTY("OLD")} AND ${EMPTY("NEW")};`
+    + ` SELECT RAISE(ABORT,'${M.active}') WHERE ${ACTIVE("OLD")} AND ${ACTIVE("NEW")} AND (NEW.revision IS NOT OLD.revision`
+    + ` OR ${CLAIM_ACTIVE_IMMUTABLE_COLUMNS.map(column => `NEW.${column} IS NOT OLD.${column}`).join(" OR ")}`
+    + ` OR NOT ifnull(NEW.renewed_at>=OLD.renewed_at AND NEW.expires_at>=OLD.expires_at,0));`
+    + ` SELECT RAISE(ABORT,'${M.revision}') WHERE (${ACTIVE("OLD")}) IS NOT (${ACTIVE("NEW")}) AND NOT ifnull(NEW.revision=OLD.revision+1,0); END` },
+  { name: "registration_claim_slots_delete", sql: `CREATE TRIGGER registration_claim_slots_delete BEFORE DELETE ON registration_claim_slots BEGIN`
+    + ` SELECT RAISE(ABORT,'${M.delete}') WHERE EXISTS(SELECT 1 FROM projects WHERE id=OLD.registration_id); END` },
+  { name: "registration_claim_slots_retire", sql: `CREATE TRIGGER registration_claim_slots_retire AFTER DELETE ON registration_claim_slots BEGIN`
+    + ` UPDATE registration_claim_floor SET revision=OLD.revision+1 WHERE singleton=1 AND revision<OLD.revision+1; END` },
+  { name: "registration_claim_floor_insert", sql: `CREATE TRIGGER registration_claim_floor_insert BEFORE INSERT ON registration_claim_floor BEGIN SELECT RAISE(ABORT,'${M.floorRow}'); END` },
+  { name: "registration_claim_floor_delete", sql: `CREATE TRIGGER registration_claim_floor_delete BEFORE DELETE ON registration_claim_floor BEGIN SELECT RAISE(ABORT,'${M.floorRow}'); END` },
+  { name: "registration_claim_floor_update", sql: `CREATE TRIGGER registration_claim_floor_update BEFORE UPDATE ON registration_claim_floor`
+    + ` WHEN NOT ifnull(NEW.singleton=OLD.singleton AND NEW.revision>OLD.revision,0) BEGIN SELECT RAISE(ABORT,'${M.floor}'); END` },
+]);
+
+/** The step's tables and indexes, in the order it creates them. */
+export const CLAIM_SLOT_OBJECTS: readonly string[] = Object.freeze(["registration_claim_floor", "registration_claim_slots", "registration_claim_slots_claim", "registration_claim_slots_expiry"]);
+/**
+ * Every statement of the step, in the order it runs: the floor and its row,
+ * the slot table and its indexes, then the fence triggers and the step's own.
+ */
+const statements = [floorTable, floorRow, slotTable, claimIndex, expiryIndex, ...claimSlotFenceTriggers.map(trigger => trigger.sql), ...claimSlotTriggers.map(trigger => trigger.sql)];
+/** `sql` is the complete text the step executes, in order, and the checksum covers it. */
+export const claimSlotMigration = {
+  version: CLAIM_SLOT_VERSION, name: "registration-claim-slots",
+  sql: statements.map(statement => `${statement};`).join("\n"),
+};
+export const claimSlotChecksum = createHash("sha256")
+  .update(`${claimSlotMigration.version}\0${claimSlotMigration.name}\0${claimSlotMigration.sql}`).digest("hex");
+
+/**
+ * Applies step 60 inside the ordered schema transaction. Safe in ordinary
+ * startup, before the fence registers its epoch function (the floor's row is
+ * written before any trigger exists), and inside the maintenance and upgrade
+ * transactions, whose acts run after it.
+ */
+export function applyClaimSlotMigration(database: Database.Database): void {
+  // A direct call checks the step against the supported version, as initializeSchema's target does.
+  schemaTarget(CLAIM_SLOT_VERSION);
+  if (database.prepare("SELECT 1 FROM schema_migrations WHERE version=60").get()) return;
+  if (!database.inTransaction) throw new Error("Migration 60 requires the ordered schema transaction.");
+  const present = database.prepare("SELECT 1 FROM sqlite_master WHERE name=?");
+  if (CLAIM_SLOT_OBJECTS.some(name => present.get(name)) || [...claimSlotFenceTriggers, ...claimSlotTriggers].some(trigger => present.get(trigger.name))) {
+    throw new Error("Migration 60 found its own table, index or trigger before the step.");
+  }
+  for (const statement of statements) database.exec(statement);
+  database.prepare("INSERT INTO schema_migrations(version,applied_at,name,checksum) VALUES(60,?,?,?)")
+    .run(new Date().toISOString(), claimSlotMigration.name, claimSlotChecksum);
+}
+
+/**
+ * The quarantine's act from step 60, and the upgrade's release of running
+ * work: every active slot, live or elapsed, becomes inactive at its
+ * `revision + 1` (its elapsed version), its last write at `at` unless it
+ * records a later one. Inactive slots stay as they are. Each changed row
+ * advances the fence, so it runs only under an epoch owner. Returns the
+ * number of slots released.
+ */
+export function releaseClaimSlots(database: Database.Database, at: number): number {
+  schemaTarget(CLAIM_SLOT_VERSION);
+  if (!Number.isSafeInteger(at) || at < 0 || at > CLAIM_SLOT_MAX_TIME) throw new TypeError("Invalid claim slot release time.");
+  return database.prepare(`UPDATE registration_claim_slots SET revision=revision+1,changed_at=max(changed_at,?),
+    ${[...CLAIM_INSTANCE_COLUMNS, ...CLAIM_HOLDER_COLUMNS].map(column => `${column}=NULL`).join(",")} WHERE claim_id IS NOT NULL`).run(at).changes;
+}
+
+/**
+ * Validation from step 60 (see `validateDatabase`): the name of the first
+ * rule a database breaks, or null.
+ *
+ * - `claim slot floor`: not exactly one floor row, or one outside its CHECKs.
+ * - `claim slot shape`: a slot row that the table's CHECKs would refuse
+ *   (written with the checks ignored), every check evaluated with a NULL
+ *   result counted as a failure: its shape (active or inactive), the holder's
+ *   binding, the expiry after the acquisition and within the longest TTL of
+ *   the renewal, and the revision bounds.
+ *
+ * - `claim slot shape` again: a stored text the claim slot queries cannot
+ *   read back although the CHECK admits it. The CHECK bounds code points and
+ *   bytes; here the raw bytes of every active row's worktree path, reason and
+ *   provider session ID must be well-formed UTF-8 that round-trips, of 1 to
+ *   2048, 240 and 512 UTF-16 code units, as the queries count them. The table
+ *   holds at most one row per registration.
+ *
+ * A slot without its registration is the foreign key check's. Elapsed active
+ * rows are ordinary: expiry is evaluated at `now`, and a writer collects them.
+ */
+export function claimSlotViolation(database: Database.Database): string | null {
+  schemaTarget(CLAIM_SLOT_VERSION);
+  const floors = database.prepare(`SELECT ifnull(singleton=1 AND ${integerCheck("revision", 0)},0) AS ok FROM registration_claim_floor LIMIT 2`).all() as Array<{ ok: number }>;
+  if (floors.length !== 1 || floors[0].ok !== 1) return "claim slot floor";
+  if (database.prepare(`SELECT 1 FROM registration_claim_slots WHERE NOT (${CLAIM_SLOT_ROW_CHECK}) LIMIT 1`).get()) return "claim slot shape";
+  const texts = database.prepare(`SELECT CAST(worktree_path AS BLOB) AS path,CAST(reason AS BLOB) AS reason,
+    CASE WHEN holder_path='provider_session' THEN CAST(holder_credential_id AS BLOB) END AS credential FROM registration_claim_slots WHERE claim_id IS NOT NULL`)
+    .iterate() as Iterable<{ path: Buffer; reason: Buffer | null; credential: Buffer | null }>;
+  for (const row of texts) {
+    if (!readableText(row.path, L.worktreePath) || (row.reason !== null && !readableText(row.reason, L.reason))
+      || (row.credential !== null && !readableText(row.credential, PROVIDER_SESSION_ID_LIMIT))) return "claim slot shape";
+  }
+  return null;
+}
+
+/** Decodes only well-formed UTF-8 and keeps a leading byte-order mark, so a decoded value re-encodes to its bytes or the bytes are refused. */
+const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+/** Whether stored bytes are well-formed UTF-8 that re-encodes to the same bytes, without NUL, of 1 to `limit` UTF-16 code units. */
+function readableText(bytes: Buffer, limit: number): boolean {
+  let text: string;
+  try { text = utf8.decode(bytes); } catch { return false; }
+  return text.length >= 1 && text.length <= limit && !text.includes("\0") && Buffer.from(text, "utf8").equals(bytes);
+}

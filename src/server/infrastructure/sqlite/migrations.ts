@@ -9,6 +9,7 @@ import { applyOperatorPrincipalMigration } from "./operator-principal-migration"
 import { applyOwnerContinuityMigration } from "./owner-continuity-migration";
 import { applyRoleRevisionMigration } from "./role-revision-migration";
 import { applyCoordinationSessionMigration } from "./coordination-session-migration";
+import { applyClaimSlotMigration } from "./registration-claim-slot-migration";
 import { applyHumanConfigurationMigration } from "./human-configuration-migration";
 import { applyHumanTestRunMigration } from "./human-test-run-migration";
 import { applyHumanRuntimeMigration } from "./human-runtime-migration";
@@ -384,7 +385,7 @@ export interface SchemaInitializationOptions {
   acts?: (database: Database.Database) => void;
   /**
    * The highest step to apply, validated with `schemaTarget`. Defaults to
-   * `SUPPORTED_SCHEMA_VERSION`; a lower explicit target (49 to 58) stops
+   * `SUPPORTED_SCHEMA_VERSION`; a lower explicit target (49 to 59) stops
    * there. The acts and `validateDatabase` run at this version.
    */
   target?: number;
@@ -436,6 +437,7 @@ export function initializeSchema(database: Database.Database, fresh = !database.
       if (target >= 57) applyOwnerContinuityMigration(database, empty);
       if (target >= 58) applyRoleRevisionMigration(database);
       if (target >= 59) applyCoordinationSessionMigration(database);
+      if (target >= 60) applyClaimSlotMigration(database);
       if (options.acts) {
         // Acts begin from a consistent database, so a violation found by the
         // check in validateDatabase below is the acts' own. Nothing repairs it.

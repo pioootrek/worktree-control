@@ -13,6 +13,7 @@ import { applyMappingQuarantine, planMappingQuarantine } from "./mapping-structu
 import { clearAccountGrants } from "./account-grants-migration";
 import { invalidateOperationIdempotency } from "./operation-idempotency-migration";
 import { clearCoordinationSessions, COORDINATION_SESSION_VERSION } from "./coordination-session-migration";
+import { CLAIM_SLOT_VERSION, releaseClaimSlots } from "./registration-claim-slot-migration";
 import { OPERATOR_PRINCIPAL_VERSION, operatorCollision } from "./operator-principal-migration";
 import { operatorCollisionFindings } from "./operator-upgrade-acts";
 import { cancelRemoteWork, interruptTestRuns, releaseReservations, revokeCredentials, revokeOldGrants } from "./authority-reset";
@@ -88,6 +89,9 @@ export function quarantineAuthority(database: Database.Database, receipt: string
   // Step 59: no restored coordination session stands, a local operator's included. No
   // other table refers to one, so its place among these statements does not matter.
   if (version >= COORDINATION_SESSION_VERSION) clearCoordinationSessions(database);
+  // Step 60: no restored claim stands. Every active slot becomes inactive at its elapsed version
+  // (revision + 1), so a version observed before the quarantine never names a live holder again.
+  if (version >= CLAIM_SLOT_VERSION) releaseClaimSlots(database, Date.parse(now));
   // Mode is an explicit protected decision, never a restored selection or fallback.
   // All shared and legacy verifier material is removed; first-run issuance is fresh.
   database.prepare("UPDATE controller_settings SET value_json=?,updated_at=? WHERE key='authentication'")

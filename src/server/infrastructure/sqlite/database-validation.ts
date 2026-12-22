@@ -10,6 +10,7 @@ import { operatorPrincipalViolation } from "./operator-principal-migration";
 import { ownerContinuityViolation } from "./owner-continuity-migration";
 import { roleRevisionViolation } from "./role-revision-migration";
 import { coordinationSessionViolation } from "./coordination-session-migration";
+import { claimSlotViolation } from "./registration-claim-slot-migration";
 
 /** The text of every application invariant refusal; the rule is a fixed name, never a stored value. */
 const invariantMessage = (rule: string) => `SQLite application invariant failed (${rule}); startup stopped.`;
@@ -93,6 +94,13 @@ export function validateDatabase(database: Database.Database, version: number): 
   // and closed rows are ordinary. Nothing is deleted or repaired here.
   if (version >= 59) {
     const rule = coordinationSessionViolation(database);
+    if (rule) fail(rule);
+  }
+  // Step 60: the claim slot floor has its one row, and every claim slot has its shape (active or
+  // inactive, the holder's binding, the expiry after the acquisition, the revision bounds; see
+  // registration-claim-slot-migration.ts). Elapsed active slots are ordinary. Nothing is repaired here.
+  if (version >= 60) {
+    const rule = claimSlotViolation(database);
     if (rule) fail(rule);
   }
   if (version >= 4 && database.prepare(`SELECT 1 FROM reservations WHERE released_at IS NULL AND NOT (

@@ -118,7 +118,7 @@ describe("ordinary human principal migration 42", () => {
     // The stored author is a synthetic label with the offline operator provenance, not a live authorization.
     const human = { id: "fresh-human", kind: "human" as const, status: "active" as const };
     store.accountAdministration().create(human.id, "human", "2026-11-01T00:00:00.000Z", { principalId: OPERATOR_PRINCIPAL_ID, authenticationMethod: "local_lock" });
-    expect(store.schemaVersion()).toBe(59); expect(store.authenticationProviderStorage().storageRevision).toBe(3);
+    expect(store.schemaVersion()).toBe(60); expect(store.authenticationProviderStorage().storageRevision).toBe(3);
     const storage = store.authenticationProviderStorage(), connection = storage.createProviderConnection();
     await storage.borrow(async () => {
       connection.prepare("INSERT INTO authentication_ba_user(id,name,email,emailVerified,createdAt,updatedAt) VALUES('s','Fixture','fixture@invalid.test',0,'2026-11-01T00:00:00.000Z','2026-11-01T00:00:00.000Z')").run([]);
