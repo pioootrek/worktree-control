@@ -1,7 +1,7 @@
 // Owned fixture client, not a proxy. Only private IPC carries session identity.
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
-let client, transport, sessionId;
+let client, transport, sessionId, operations;
 async function connect() {
   transport = new StreamableHTTPClientTransport(new URL(process.env.MCP_FIXTURE_ENDPOINT), {
     sessionId, requestInit: { headers: { Authorization: `Bearer ${process.env.MCP_FIXTURE_TOKEN}` } },
@@ -14,6 +14,17 @@ process.on('message', message => { void (async () => {
   if (message.command === 'disconnect') await client.close();
   else if (message.command === 'reconnect') await connect();
   else if (message.command === 'delete') { await transport.terminateSession(); await client.close(); }
+  else if (message.command === 'open-operations') {
+    // The crash must drop both clients. Only the parent keeps their handles for DELETE.
+    const endpoint = new URL('/mcp/operations', process.env.MCP_FIXTURE_ENDPOINT);
+    const connection = new StreamableHTTPClientTransport(endpoint, {
+      requestInit: { headers: { Authorization: `Bearer ${process.env.MCP_FIXTURE_TOKEN}` } },
+    });
+    operations = new Client({ name: 'owned-resource-operations', version: '1' });
+    await operations.connect(connection);
+    result = connection.sessionId;
+  }
+  else if (message.command === 'operation') result = await operations.callTool(message.args);
   else if (message.command === 'call') result = await client.callTool(message.args);
   else return;
   process.send?.({ id: message.id, result });

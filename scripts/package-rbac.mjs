@@ -29,7 +29,7 @@ const legacyInput = process.argv[2] && !process.argv[2].startsWith("--") ? proce
 const input = legacyInput ? JSON.parse(await readFile(legacyInput, "utf8")) : {};
 const baseline = legacyInput ? "historical-installed" : argument("--baseline") ?? `public-${PUBLIC_BASELINE.version}`;
 assert(["historical-installed", `public-${PUBLIC_BASELINE.version}`, "fresh"].includes(baseline), "Unsupported baseline.");
-const CURRENT_SCHEMA = 60;
+const CURRENT_SCHEMA = 61;
 const reportPath = resolve(argument("--report") ?? join(repository, "dist/rbac-artifacts", `acceptance-${baseline}.json`));
 const digest = bytes => createHash("sha256").update(bytes).digest("hex");
 let oldRoot, oldCli;
@@ -1123,6 +1123,12 @@ async function accountsOverMcp(mode, secret) {
       ...(secret ? { Authorization: `Bearer ${secret}` } : {}) }, body: JSON.stringify({ jsonrpc: "2.0", id: 31, method: "tools/call", params: { name, arguments: args } }) });
     return { status: response.status, body: await response.json() };
   };
+  const unknown = await rpc("no_such_tool", {});
+  assert.equal(unknown.status, 200); assert.deepEqual(mcpError(unknown.body), operationRefusal("operation_not_found", "not_found", 404, "none"));
+  for (const id of FORCE_OPERATIONS) {
+    const input = { registrationId: MISSING_TOKEN, ...(id === "claim.force_release" ? { claimId: MISSING_TOKEN } : {}) };
+    assert.deepEqual(await rpc(MCP_TOOL(id), input), unknown, `mcp/${mode}: ${id} is unknown even on a direct call`);
+  }
   const before = accountState(), provider = providerState();
   if (mode !== "better-auth") {
     for (const id of ACCOUNT_OPERATIONS) {
@@ -1152,8 +1158,6 @@ async function accountsOverMcp(mode, secret) {
     roleEvidence.refusals.push({ surfaces: ["mcp"], mode, actor: "installation", reason: "accounts_not_enabled", keyed: "accounts_not_enabled", inputFirst: "invalid_request", written: false });
     return;
   }
-  const unknown = await rpc("no_such_tool", {});
-  assert.equal(unknown.status, 200); assert.deepEqual(mcpError(unknown.body), operationRefusal("operation_not_found", "not_found", 404, "none"));
   const roles = roleState();
   for (const [id, input] of [...ACCOUNT_OPERATIONS.map(id => [id, accountInputs(MISSING_ACCOUNT)[id]]), ...ROLE_OPERATIONS.map(id => [id, MISSING_ROLE_INPUTS[id]])]) {
     for (const args of [input, { ...input, idempotencyKey: "installed-mcp-account-agent" }, { invalid: true }]) {
@@ -1711,11 +1715,13 @@ async function projectResources(label, client) {
   return { visible, uris: listed.resources.map(resource => resource.uri) };
 }
 /**
- * D3-1e on the legacy /mcp session of one caller: get_identity and the four project read tools are unknown tools, and the
+ * On /mcp, the old identity, project read, claim and runtime tools are unknown tools, and the
  * three project resource forms are unknown resources. An installation session (open or token mode) keeps exactly the
  * capacity and queue resources; an agent session either serves no resources at all or none of the project forms.
  */
-const REMOVED_LEGACY_TOOLS = ["get_identity", "list_projects", "get_project_status", "get_project_status_compact", "list_worktrees"];
+const REMOVED_LEGACY_TOOLS = ["get_identity", "list_projects", "get_project_status", "get_project_status_compact", "list_worktrees",
+  "claim_project", "renew_project_claim", "release_project_claim", "start_project", "restart_project", "stop_project",
+  "claim_force_release", "runtime_force_stop"];
 async function legacyProjectReadsRemoved(label, client, { installation }) {
   const names = (await client.listTools()).tools.map(tool => tool.name);
   const registrationId = observe(db => db.prepare("SELECT id FROM projects ORDER BY id LIMIT 1").get())?.id ?? MISSING_TOKEN;
@@ -1887,46 +1893,35 @@ const ACCOUNT_TOOLS = ["account_create", "account_disable", "account_enroll", "a
 const PROJECT_MUTATION_TOOLS = ["project_archive", "project_create", "project_restore", "registration_attach", "registration_detach", "registration_move"];
 /** The operation IDs of the six mutations, in the same order. */
 const PROJECT_MUTATIONS = PROJECT_MUTATION_TOOLS.map(name => name.replace("_", "."));
-/**
- * The tools every caller lists that are not Knowledge content tools: the thread write, the project and session reads,
- * the six project mutations and, from D3-3c, project_wait, which sorts after project_status (12 tools).
- */
-const LOCAL_OPERATION_TOOLS = ["knowledge_create_thread", "project_archive", "project_create", "project_list", "project_restore", "project_status", "project_wait",
-  "project_worktrees", "registration_attach", "registration_detach", "registration_move", "session_describe"];
-/**
- * The catalogue of a caller without full authority (a better-auth agent): the 12 local tools and, from D3-2b, the
- * Knowledge content tools except the one `M†` tool, knowledge_approve_memory, and from D3-2c the five attachment tools
- * (42 tools, operation-ID order; 31 of them Knowledge tools).
- */
+/** Every caller lists the three ordinary claim tools and the five ordinary runtime tools. */
+const CLAIM_TOOLS = ["claim_acquire", "claim_release", "claim_renew"];
+const RUNTIME_TOOLS = ["runtime_metrics", "runtime_restart", "runtime_start", "runtime_stop", "runtime_switch"];
+const LOCAL_OPERATION_TOOLS = [...CLAIM_TOOLS, "knowledge_create_thread", "project_archive", "project_create", "project_list", "project_restore", "project_status", "project_wait",
+  "project_worktrees", "registration_attach", "registration_detach", "registration_move", ...RUNTIME_TOOLS, "session_describe"];
+/** A better-auth agent lists 50 tools, including all Knowledge tools except approval. */
 const OPERATION_TOOLS = withKnowledgeOperationTools(LOCAL_OPERATION_TOOLS, false);
 /** D3-1b: the five role tools, like the account tools listed to full authority only (`M†`). */
 const ROLE_TOOLS = ["admin_role_grant", "admin_role_revoke", "role_grant", "role_list", "role_revoke"];
-/** The full-authority catalogue without the Knowledge content and attachment tools: the account, role and local tools in operation-ID order (25 tools). */
 const LOCAL_FULL_TOOLS = ["account_create", "account_disable", "account_enroll", "account_get", "account_list", "account_recover", "account_token_issue", "account_token_revoke",
-  "admin_role_grant", "admin_role_revoke", "knowledge_create_thread", "project_archive", "project_create", "project_list", "project_restore", "project_status", "project_wait",
-  "project_worktrees", "registration_attach", "registration_detach", "registration_move", "role_grant", "role_list", "role_revoke", "session_describe"];
+  "admin_role_grant", "admin_role_revoke", ...CLAIM_TOOLS, "knowledge_create_thread", "project_archive", "project_create", "project_list", "project_restore", "project_status", "project_wait",
+  "project_worktrees", "registration_attach", "registration_detach", "registration_move", "role_grant", "role_list", "role_revoke", ...RUNTIME_TOOLS, "session_describe"];
 assert.deepEqual([...ACCOUNT_TOOLS, ...ROLE_TOOLS, ...LOCAL_OPERATION_TOOLS].sort(), LOCAL_FULL_TOOLS);
-/**
- * The full-authority catalogue: every operations tool in operation-ID order, the 26 Knowledge content tools, the five
- * attachment tools, the six project mutations and project_wait included (56 tools; 32 of them Knowledge tools).
- */
+/** Full authority lists 64 tools, including all 32 Knowledge tools. */
 const FULL_TOOLS = withKnowledgeOperationTools(LOCAL_FULL_TOOLS, true);
-assert.equal(LOCAL_FULL_TOOLS.length, 25); assert.equal(LOCAL_OPERATION_TOOLS.length, 12); assert.equal(KNOWLEDGE_CONTENT_TOOLS.length, 26);
+assert.equal(LOCAL_FULL_TOOLS.length, 33); assert.equal(LOCAL_OPERATION_TOOLS.length, 20); assert.equal(KNOWLEDGE_CONTENT_TOOLS.length, 26);
 assert.equal(KNOWLEDGE_ATTACHMENT_TOOLS.length, 5); assert.equal(RETIRED_LEGACY_KNOWLEDGE.length, 37); assert.equal(PROJECT_MUTATION_TOOLS.length, 6);
 assert.deepEqual([...PROJECT_MUTATION_TOOLS].sort(), PROJECT_MUTATION_TOOLS); assert.deepEqual([...LOCAL_OPERATION_TOOLS].sort(), LOCAL_OPERATION_TOOLS);
-assert.equal(FULL_TOOLS.length, 56); assert.equal(OPERATION_TOOLS.length, 42);
+assert.equal(FULL_TOOLS.length, 64); assert.equal(OPERATION_TOOLS.length, 50);
 assert(PROJECT_MUTATION_TOOLS.every(name => FULL_TOOLS.includes(name) && OPERATION_TOOLS.includes(name)), "Every caller lists the six project mutations.");
 /** D3-3c: the one bounded wait, listed to every caller right after project_status (it is not `M†`). */
 const PROJECT_WAIT_TOOL = "project_wait";
 for (const catalogue of [FULL_TOOLS, OPERATION_TOOLS]) {
   assert.equal(catalogue.indexOf(PROJECT_WAIT_TOOL), catalogue.indexOf("project_status") + 1, "project_wait follows project_status in operation-ID order.");
 }
-/**
- * The registry of the installed controller (D3-3c): 59 operations, the 56 MCP tools and the three coordination
- * operations, which have no tool and are served on the protocol only.
- */
-const REGISTRY_OPERATIONS = 59, COORDINATION_OPERATIONS = 3;
-assert.equal(FULL_TOOLS.length + COORDINATION_OPERATIONS, REGISTRY_OPERATIONS);
+/** Coordination runs on the protocol. Force release and force stop are unavailable on MCP in every mode. */
+const FORCE_OPERATIONS = ["claim.force_release", "runtime.force_stop"];
+const REGISTRY_OPERATIONS = 69, COORDINATION_OPERATIONS = 3;
+assert.equal(FULL_TOOLS.length + COORDINATION_OPERATIONS + FORCE_OPERATIONS.length, REGISTRY_OPERATIONS);
 assert.deepEqual(FULL_TOOLS.filter(name => name.startsWith("knowledge_")), KNOWLEDGE_TOOLS, "Full authority lists all 32 Knowledge tools.");
 assert.deepEqual(OPERATION_TOOLS.filter(name => name.startsWith("knowledge_")), KNOWLEDGE_TOOLS.filter(name => !KNOWLEDGE_FULL_AUTHORITY_TOOLS.includes(name)),
   "An agent lists the 31 Knowledge tools without the approval.");
@@ -1936,9 +1931,9 @@ assert.deepEqual(FULL_TOOLS.filter(name => !OPERATION_TOOLS.includes(name)), [..
   "Only the account, role and approval tools are full authority's alone.");
 knowledgeChecks.evidence.catalogue = { full: FULL_TOOLS.length, agent: OPERATION_TOOLS.length, knowledgeTools: { full: KNOWLEDGE_TOOLS.length, agent: KNOWLEDGE_TOOLS.length - 1 },
   contentTools: KNOWLEDGE_CONTENT_TOOLS.length, attachmentTools: KNOWLEDGE_ATTACHMENT_TOOLS.length, retiredLegacy: RETIRED_LEGACY_KNOWLEDGE.length,
-  projectMutationTools: PROJECT_MUTATION_TOOLS.length, registry: { operations: REGISTRY_OPERATIONS, tools: FULL_TOOLS.length, coordination: COORDINATION_OPERATIONS },
+  projectMutationTools: PROJECT_MUTATION_TOOLS.length, registry: { operations: REGISTRY_OPERATIONS, tools: FULL_TOOLS.length, coordination: COORDINATION_OPERATIONS, excludedForce: FORCE_OPERATIONS },
   fullAuthorityOnly: KNOWLEDGE_FULL_AUTHORITY_TOOLS, order: "operation ID" };
-/** The operations catalogue of one MCP caller in `mode`: 56 tools for the installation, 42 for a better-auth agent. */
+/** The operations catalogue of one MCP caller in `mode`: 64 tools for the installation, 50 for a better-auth agent. */
 const mcpToolsFor = mode => mode === "better-auth" ? OPERATION_TOOLS : FULL_TOOLS;
 /** A syntactically valid account ID that names no principal of the fixture. */
 const MISSING_ACCOUNT = "missing-account";
@@ -5092,8 +5087,8 @@ try {
       legacyRegrant: "removed (D3-1b): identity grant-knowledge is refused; access returns only through role.grant (evidence.roles.agent)",
       ownerConvertedToHumanAdmin: humanId, ownerRecovery: "retired: the operator issues the new agent credential with account.token_issue in better-auth; it grants nothing and is refused in token mode" };
   // D3-1a: every surface in every mode answered the account operations as the contract requires.
-  assert.deepEqual(accountEvidence.catalogues, { open: { caller: "installation", tools: 56, accountTools: true }, token: { caller: "installation", tools: 56, accountTools: true },
-    "better-auth": { caller: "agent", tools: 42, accountTools: false } });
+  assert.deepEqual(accountEvidence.catalogues, { open: { caller: "installation", tools: 64, accountTools: true }, token: { caller: "installation", tools: 64, accountTools: true },
+    "better-auth": { caller: "agent", tools: 50, accountTools: false } });
   for (const mode of ["open", "token"]) for (const surface of ["unix", "cli-offline", "worker-tls", "mcp", "api-bearer"]) {
     assert(accountEvidence.refusals.some(entry => entry.mode === mode && entry.surfaces.includes(surface)), `${surface}/${mode} account refusals`);
   }
