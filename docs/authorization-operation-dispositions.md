@@ -848,6 +848,12 @@ account sees `other`. An unbound caller cannot own a claim.
 | `ownClaim` | Detail only, with `claims:manage` and the exact owning session | Recover the claim ID, worktree path and ISO expiry after a reload |
 | `forceReleaseClaimId` | Detail only, for `other` with `runtime:administer`, on API or online unix, excluding agent actors | Target the observed claim so a replacement cannot be released by mistake |
 
+One case has no detail page. A parentless registration has no project ID
+for `project.status`. On that entry alone, `project.list` supplies the same
+gated `ownClaim` or `forceReleaseClaimId` to full authority, subject to the
+same session and listener checks. This lets a dashboard recover after a
+reload. Accounts still cannot see the registration.
+
 Omit unavailable fields. Never include a binding, lease secret, reason or
 another session's expiry. The wait cursor covers only the compact view
 visible to that caller. A renewal that only extends the expiry leaves the
