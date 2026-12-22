@@ -9,6 +9,7 @@ import { ConfirmDialog, ForceReleaseDialog, ForceStopDialog } from "@/features/p
 import type { RegistrationStatus, RegistrationSummary, RegistrationWorktrees } from "@/features/projects/project-reads-client";
 import type { RuntimeAction } from "@/features/projects/registration-actions";
 import type { RegistrationControls } from "@/features/projects/use-registration-actions";
+import { useForceTarget } from "@/features/projects/use-force-target";
 import { useI18n } from "@/i18n/provider";
 import type { ProjectPermission } from "@/shared/contracts/operations";
 
@@ -39,6 +40,7 @@ export function AccountRegistrationControls({ registration, controls, permission
   const [pending, setPending] = useState<string | null>(null);
   const [failure, setFailure] = useState<string | null>(null);
   const [confirm, setConfirm] = useState<"stop" | "restart" | "switch" | "force" | "forceStop" | null>(null);
+  const force = useForceTarget(controls);
 
   const selectedPath = "selectedWorktreePath" in registration ? registration.selectedWorktreePath : null;
   const targets = useMemo(() => {
@@ -77,8 +79,9 @@ export function AccountRegistrationControls({ registration, controls, permission
     }
   };
   const operate = (action: RuntimeAction) => run(action, () => controls.operate(action, target));
-  /** The claim's holder and claim ID are read when a confirmation shows them, never before. */
-  const confirmAfterLoad = (next: "force" | "forceStop") => { void controls.load(); setConfirm(next); };
+  /** The forced release reads its exact target when the confirmation opens; the forced stop reads the holder it names. */
+  const openForce = (next: "force" | "forceStop") => { if (next === "force") force.prepare(); else void controls.load(); setConfirm(next); };
+  const closeConfirm = (open: boolean) => { if (!open) { setConfirm(null); force.reset(); } };
   const confirmText = (action: "stop" | "restart" | "switch") => t(`accountControls.confirm.${action}`, {
     name: registration.name, worktree: target,
   });
@@ -121,14 +124,14 @@ export function AccountRegistrationControls({ registration, controls, permission
         )}
         {canForce && heldByOther && (
           <Button size="sm" variant="outline" aria-describedby={nameId} aria-haspopup="dialog" disabled={busy} data-claim-action="force-release"
-            onClick={() => confirmAfterLoad("force")}>
+            onClick={() => openForce("force")}>
             <UnlockKeyhole aria-hidden className="size-4" />{t("project.forceRelease")}
           </Button>
         )}
         {/* Stops another session's server and leaves its claim held; a different act from the forced release above. */}
         {canForce && heldByOther && live && !noServer && (
           <Button size="sm" variant="outline" aria-describedby={nameId} aria-haspopup="dialog" disabled={busy} data-runtime-action="force-stop"
-            onClick={() => confirmAfterLoad("forceStop")}>
+            onClick={() => openForce("forceStop")}>
             <Square aria-hidden className="size-4" />{t("registration.forceStop")}
           </Button>
         )}
@@ -171,9 +174,10 @@ export function AccountRegistrationControls({ registration, controls, permission
         description={confirmText(confirm === "restart" || confirm === "switch" ? confirm : "stop")}
         confirmLabel={t(`row.${confirm === "restart" || confirm === "switch" ? confirm : "stop"}`)} disabled={busy}
         onConfirm={() => { if (confirm === "stop" || confirm === "restart" || confirm === "switch") void operate(confirm); }} />
-      <ForceReleaseDialog open={confirm === "force"} onOpenChange={open => { if (!open) setConfirm(null); }} holderKind={view.holderKind} name={registration.name}
-        disabled={busy} onConfirm={() => void run("force-release", () => controls.reserve("force-release", target))} />
-      <ForceStopDialog open={confirm === "forceStop"} onOpenChange={open => { if (!open) setConfirm(null); }} holderKind={view.holderKind} name={registration.name}
+      <ForceReleaseDialog open={confirm === "force"} onOpenChange={closeConfirm} target={force} name={registration.name}
+        disabled={busy} onReload={force.prepare}
+        onConfirm={() => { const exact = force.target; if (exact) void run("force-release", () => controls.reserve("force-release", target, exact)); }} />
+      <ForceStopDialog open={confirm === "forceStop"} onOpenChange={closeConfirm} holderKind={view.holderKind} name={registration.name}
         disabled={busy} onConfirm={() => void operate("force-stop")} />
     </div>
   );

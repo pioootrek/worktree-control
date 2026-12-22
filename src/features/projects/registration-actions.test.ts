@@ -63,12 +63,18 @@ describe("force stop and archived projects", () => {
     expect(claimRequest(view({ archived: true, relation: "other", forceClaimId: "c2" }), "force-release", "").operation).toBe("claim.force_release");
   });
 
+  it("explains a confirmation that no longer matches, without a request", () => {
+    expect(failureMessage(new ActionUnavailable("claim_changed"), t)).toBe("registration.unavailable.claimChanged");
+    expect(failureMessage(new ActionUnavailable("session_changed"), t)).toBe("registration.unavailable.sessionChanged");
+  });
+
   it("stops the automatic renewal only for a failure that cannot pass", () => {
     const failure = (kind: "session" | "access" | "freshLogin" | "conflict" | "invalid" | "busy" | "unreachable") =>
       new ActionFailure({ kind, reason: null, keepKey: false, refresh: false } as never);
     for (const kind of ["session", "access", "freshLogin", "conflict", "invalid"] as const) expect(failureStopsRenewal(failure(kind))).toBe(true);
     for (const kind of ["busy", "unreachable"] as const) expect(failureStopsRenewal(failure(kind))).toBe(false);
     expect(failureStopsRenewal(new ActionUnavailable("archived"))).toBe(true);
+    expect(failureStopsRenewal(new ActionUnavailable("session_changed"))).toBe(false);
     expect(failureStopsRenewal(new Error("network"))).toBe(false);
   });
 });

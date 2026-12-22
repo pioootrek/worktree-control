@@ -681,6 +681,118 @@ test("an own claim is renewed only by the user's own actions, once, and never by
   expect(errors).toEqual([]);
 });
 
+/** Asks the page to read the registry again, the way a returning user's focus does. */
+const refreshRegistry = (page: Page, operations: FixtureOperationCall[]) => {
+  const before = operations.filter(call => call.operation === "project.list").length;
+  return page.evaluate(() => window.dispatchEvent(new Event("focus")))
+    .then(() => expect.poll(() => operations.filter(call => call.operation === "project.list").length).toBeGreaterThan(before));
+};
+const statusReads = (operations: FixtureOperationCall[]) => operations.filter(call => call.operation === "project.status").length;
+
+test("a forced release waits for the claim to be read, sends exactly that claim, and reads nothing more on confirm", async ({ page }) => {
+  const claims = OTHER_CLAIM();
+  let release: () => void = () => undefined;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  let gated = true;
+  const { errors, operations } = await mountDashboard(page, undefined, {
+    registry: { claims, projects: [WEB_PROJECT] },
+    operationApi: async (_request, operation) => { if (operation === "project.status" && gated) await gate; return null; },
+  });
+  const menu = page.locator("tbody tr").getByRole("button", { name: "Actions for main in Fixture Web", exact: true });
+  await menu.click();
+  await page.getByRole("menuitem", { name: "Force release", exact: true }).click();
+  const dialog = page.getByRole("alertdialog");
+  // The read is still on its way: the claim is not known, so there is nothing to confirm.
+  await expect(dialog.getByText("Reading the claim that will be released…")).toBeVisible();
+  await expect(dialog.getByRole("button", { name: "Force release", exact: true })).toBeDisabled();
+  gated = false;
+  release();
+  await expect(dialog.getByText("Reading the claim that will be released…")).toHaveCount(0);
+  await expect(dialog).toContainText("an operator");
+  const reads = statusReads(operations);
+  await dialog.getByRole("button", { name: "Force release", exact: true }).click();
+  await expect.poll(() => lifecycleCalls(operations)).toEqual([["claim.force_release", { registrationId: "web", claimId: fixtureClaimId(5) }]]);
+  // Confirming read nothing again: the claim sent is the claim that was shown.
+  expect(statusReads(operations)).toBe(reads);
+  expect(errors).toEqual([]);
+});
+
+test("a forced release whose claim could not be read says so, sends nothing, and goes on after a new read", async ({ page }) => {
+  const claims = OTHER_CLAIM();
+  let failing = true;
+  const { errors, operations } = await mountDashboard(page, undefined, {
+    registry: { claims, projects: [WEB_PROJECT] },
+    operationApi: (_request, operation) => (operation === "project.status" && failing ? { status: 200, json: { unexpected: true } } : null),
+  });
+  const menu = page.locator("tbody tr").getByRole("button", { name: "Actions for main in Fixture Web", exact: true });
+  await menu.click();
+  await page.getByRole("menuitem", { name: "Force release", exact: true }).click();
+  const dialog = page.getByRole("alertdialog");
+  await expect(dialog.getByText("The claim to release could not be read. Nothing was sent.")).toBeVisible();
+  await expect(dialog.getByRole("button", { name: "Force release", exact: true })).toBeDisabled();
+  expect(lifecycleCalls(operations)).toEqual([]);
+  failing = false;
+  await dialog.getByRole("button", { name: "Read again", exact: true }).click();
+  await expect(dialog.getByRole("button", { name: "Force release", exact: true })).toBeEnabled();
+  await dialog.getByRole("button", { name: "Force release", exact: true }).click();
+  await expect.poll(() => lifecycleCalls(operations)).toEqual([["claim.force_release", { registrationId: "web", claimId: fixtureClaimId(5) }]]);
+  expect(errors).toEqual([]);
+});
+
+test("a claim replaced by a successor while the confirmation is open is never sent, until the human reads and confirms again", async ({ page }) => {
+  // A registration of no project carries its force target in the list, so the page sees the successor when it refreshes.
+  const claims = OTHER_CLAIM();
+  const { errors, operations } = await mountDashboard(page, undefined, { registry: { claims } });
+  const menu = page.locator("tbody tr").getByRole("button", { name: "Actions for main in Fixture Web", exact: true });
+  await menu.click();
+  await page.getByRole("menuitem", { name: "Force release", exact: true }).click();
+  const dialog = page.getByRole("alertdialog");
+  await expect(dialog.getByRole("button", { name: "Force release", exact: true })).toBeEnabled();
+  // Another session lets go and a third takes the claim: the same relation, another claim.
+  claims.web = { ...claims.web!, claimId: fixtureClaimId(6), holder: "agent" };
+  await refreshRegistry(page, operations);
+  await expect(dialog.getByText("The claim changed after it was read. Read it again and confirm once more.")).toBeVisible();
+  await expect(dialog.getByRole("button", { name: "Force release", exact: true })).toBeDisabled();
+  expect(lifecycleCalls(operations)).toEqual([]);
+  await dialog.getByRole("button", { name: "Read again", exact: true }).click();
+  await expect(dialog.getByRole("button", { name: "Force release", exact: true })).toBeEnabled();
+  expect(lifecycleCalls(operations)).toEqual([]);
+  await dialog.getByRole("button", { name: "Force release", exact: true }).click();
+  await expect.poll(() => lifecycleCalls(operations)).toEqual([["claim.force_release", { registrationId: "web", claimId: fixtureClaimId(6) }]]);
+  expect(errors).toEqual([]);
+});
+
+test("a claim whose pin moved while the confirmation is open is not sent either", async ({ page }) => {
+  const claims = OTHER_CLAIM();
+  const { errors, operations } = await mountDashboard(page, undefined, { registry: { claims, projects: [WEB_PROJECT] } });
+  const menu = page.locator("tbody tr").getByRole("button", { name: "Actions for main in Fixture Web", exact: true });
+  await menu.click();
+  await page.getByRole("menuitem", { name: "Force release", exact: true }).click();
+  const dialog = page.getByRole("alertdialog");
+  await expect(dialog.getByRole("button", { name: "Force release", exact: true })).toBeEnabled();
+  claims.web = { ...claims.web!, worktreePath: "/fixture/elsewhere" };
+  await refreshRegistry(page, operations);
+  await expect(dialog.getByRole("button", { name: "Force release", exact: true })).toBeDisabled();
+  await expect(dialog.getByText("The claim changed after it was read. Read it again and confirm once more.")).toBeVisible();
+  expect(lifecycleCalls(operations)).toEqual([]);
+  expect(errors).toEqual([]);
+});
+
+test("a successor claim that the page could not see is still refused by the exact claim sent, and nothing else is released", async ({ page }) => {
+  const claims = OTHER_CLAIM();
+  const { operations } = await mountDashboard(page, undefined, { registry: { claims, projects: [WEB_PROJECT] } });
+  const menu = page.locator("tbody tr").getByRole("button", { name: "Actions for main in Fixture Web", exact: true });
+  await menu.click();
+  await page.getByRole("menuitem", { name: "Force release", exact: true }).click();
+  const dialog = page.getByRole("alertdialog");
+  await expect(dialog.getByRole("button", { name: "Force release", exact: true })).toBeEnabled();
+  // The parented list carries no claim ID, so nothing on the page can tell: the controller's exact-claim check must.
+  claims.web = { ...claims.web!, claimId: fixtureClaimId(6) };
+  await dialog.getByRole("button", { name: "Force release", exact: true }).click();
+  await expect.poll(() => lifecycleCalls(operations)).toEqual([["claim.force_release", { registrationId: "web", claimId: fixtureClaimId(5) }]]);
+  expect(claims.web?.claimId).toBe(fixtureClaimId(6));
+});
+
 test("a failed runtime reports its location without claiming it is running", async ({ page }) => {
   const data = dashboardFixture();
   const snapshot = data.projects[0];

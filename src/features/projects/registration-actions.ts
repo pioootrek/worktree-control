@@ -24,7 +24,11 @@ export type RuntimeAction = "start" | "stop" | "restart" | "switch" | "force-sto
 export interface ActionSession { credential: ProjectReadCredential; tab: TabCoordination }
 
 /** Why an action was not sent: the registry view does not hold what the action needs. Nothing was requested. */
-export type Unavailable = "claim_exists" | "claim_unknown" | "claim_not_own" | "claim_not_other" | "worktree_required" | "archived";
+export type Unavailable = "claim_exists" | "claim_unknown" | "claim_not_own" | "claim_not_other" | "worktree_required" | "archived"
+  /** The claim the human confirmed is no longer the registry's: nothing was sent. */
+  | "claim_changed"
+  /** The session the action was prepared under ended: nothing was sent. */
+  | "session_changed";
 
 export class ActionUnavailable extends Error {
   readonly reason: Unavailable;
@@ -151,6 +155,8 @@ const UNAVAILABLE_KEYS: Readonly<Record<Unavailable, TranslationKey>> = Object.f
   claim_not_other: "registration.unavailable.claimNotOther",
   worktree_required: "registration.unavailable.worktree",
   archived: "registration.unavailable.archived",
+  claim_changed: "registration.unavailable.claimChanged",
+  session_changed: "registration.unavailable.sessionChanged",
 });
 
 /** Explanations of the reasons the claim and runtime operations release; any other reason shows only its kind. */
@@ -205,7 +211,8 @@ export function failureEndsSession(error: unknown): boolean {
  * changed or ended, or the request cannot be made. A busy, unreachable or unconfirmed one may be tried again later.
  */
 export function failureStopsRenewal(error: unknown): boolean {
-  if (error instanceof ActionUnavailable) return true;
+  // A session that was replaced is not a reason against the claim: the renewal goes on under the new one.
+  if (error instanceof ActionUnavailable) return error.reason !== "session_changed";
   if (!(error instanceof ActionFailure)) return false;
   return error.failure.kind === "session" || error.failure.kind === "access" || error.failure.kind === "freshLogin"
     || error.failure.kind === "conflict" || error.failure.kind === "invalid";

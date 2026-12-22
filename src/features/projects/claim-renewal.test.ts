@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
-  ACTIVITY_WINDOW_MS, CLAIM_TTL_MS, ClaimRenewer, MAX_SINCE_ACTIVITY_MS, RENEW_WITHIN_MS, RETRY_AFTER_MS, renewalDue,
+  ACTIVITY_WINDOW_MS, CLAIM_TTL_MS, CONSIDER_EVERY_MS, ClaimRenewer, MAX_PARALLEL_RENEWALS, MAX_SINCE_ACTIVITY_MS, RENEW_WITHIN_MS, RETRY_AFTER_MS, renewalDue,
 } from "./claim-renewal";
 import { emptyView, type RegistrationView } from "./registry-claims";
 
@@ -148,5 +148,53 @@ describe("ClaimRenewer", () => {
     await settle(0, new TypeError("late"));
     renewer.activity();
     expect(calls).toEqual(["r1"]);
+  });
+
+  describe("large sets", () => {
+    const many = (count: number) => views(...Array.from({ length: count }, (_, index) => ownView(`r${String(index).padStart(3, "0")}`, T0 + (count - index) * MINUTE / 10)));
+
+    it("sends at most a few renewals at once, nearest expiry first, and the rest follow as slots free", async () => {
+      const { renewer, calls, settle } = setup();
+      renewer.setViews(many(6));
+      renewer.activity();
+      expect(MAX_PARALLEL_RENEWALS).toBe(2);
+      expect(calls).toEqual(["r005", "r004"]);
+      await settle(0);
+      expect(calls).toEqual(["r005", "r004", "r003"]);
+      await settle(1);
+      await settle(2);
+      await settle(3);
+      await settle(4);
+      expect(calls).toEqual(["r005", "r004", "r003", "r002", "r001", "r000"]);
+    });
+
+    it("lets a waiting claim go when it stopped being due, and a terminal refusal does not stall the rest", async () => {
+      const { renewer, calls, settle } = setup();
+      renewer.setViews(many(4));
+      renewer.activity();
+      expect(calls).toEqual(["r003", "r002"]);
+      // r001 is released by the user while it waits; r000 is next.
+      renewer.setViews(views(...[...many(4).values()].filter(view => view.registrationId !== "r001"), { ...emptyView("r001") }));
+      await settle(0, new TypeError("refused"));
+      expect(calls).toEqual(["r003", "r002", "r000"]);
+    });
+
+    it("looks at the whole set at most once a second for a burst of actions, but again when the views change", () => {
+      const { renewer, calls, clock } = setup();
+      renewer.setViews(views(ownView("r1", T0 + RENEW_WITHIN_MS + 300)));
+      renewer.activity();
+      expect(calls).toEqual([]);
+      // 500 ms on, r1 is due, but the same burst is not looked at again yet.
+      clock.now = T0 + 500;
+      renewer.activity();
+      expect(calls).toEqual([]);
+      clock.now = T0 + CONSIDER_EVERY_MS;
+      renewer.activity();
+      expect(calls).toEqual(["r1"]);
+      // New views are looked at at once.
+      renewer.setViews(views(ownView("r1", T0 + RENEW_WITHIN_MS + 300), ownView("r2", T0 + MINUTE)));
+      renewer.activity();
+      expect(calls).toEqual(["r1", "r2"]);
+    });
   });
 });

@@ -11,7 +11,8 @@ import { useI18n } from "@/i18n/provider";
 import type { ProjectSnapshot, Worktree } from "@/shared/contracts";
 import { ForceReleaseDialog, ForceStopDialog } from "./confirm-dialog";
 import type { ReserveAction, RuntimeAction } from "./registration-actions";
-import { claimPins, type RegistrationView } from "./registry-claims";
+import { claimPins, type ForceTarget, type RegistrationView } from "./registry-claims";
+import { useForceTarget } from "./use-force-target";
 
 export interface WorktreeRowActionsProps {
   snapshot: ProjectSnapshot;
@@ -23,20 +24,25 @@ export interface WorktreeRowActionsProps {
   /** The session can send claim and runtime operations. */
   ready: boolean;
   onOperate: (operation: RuntimeAction, path: string) => void;
-  onReserve: (action: ReserveAction, path: string) => void;
-  /** Reads the claim's detail (holder, claim ID) before a confirmation shows it. */
+  /** `target` is the exact claim a forced release confirmed. */
+  onReserve: (action: ReserveAction, path: string, target?: ForceTarget) => void;
+  /** Reads the claim's detail (holder) before a confirmation shows it. */
   onLoadClaim: () => void;
+  /** Reads, once, the exact claim a forced release would break; the session it was read under. */
+  prepareForce: () => Promise<ForceTarget>;
+  owner: unknown;
   onOpenLogs: () => void;
   details?: { size: string; measuredAt: string | null; lastLaunch: string; lastCommit: string; mergeUnknown: boolean };
 }
 
-export function WorktreeRowActions({ snapshot, worktree, busy, pendingPath, view, ready, onOperate, onReserve, onLoadClaim, onOpenLogs, details }: WorktreeRowActionsProps) {
+export function WorktreeRowActions({ snapshot, worktree, busy, pendingPath, view, ready, onOperate, onReserve, onLoadClaim, prepareForce, owner, onOpenLogs, details }: WorktreeRowActionsProps) {
   const { t, locale } = useI18n();
   const [dialog, setDialog] = useState<"switch" | "details" | "release" | "forceStop" | null>(null);
   const targetDescriptionId = useId();
   const menuTrigger = useRef<HTMLButtonElement>(null);
   const dialogOrigin = useRef<HTMLButtonElement | null>(null);
   const { project, runtime } = snapshot;
+  const force = useForceTarget({ view, owner, prepareForce });
   // Only another session's claim blocks the server; the claim this session holds protects it from others.
   const heldByOther = view.relation === "other";
   const branch = worktree.branch ?? "detached HEAD";
@@ -100,7 +106,7 @@ export function WorktreeRowActions({ snapshot, worktree, busy, pendingPath, view
           {!view.archived && <DropdownMenuItem disabled={busy || !ready} onSelect={() => onReserve("renew", worktree.path)}><Clock aria-hidden />{t("registration.renew")}</DropdownMenuItem>}
           <DropdownMenuItem disabled={busy || !ready} onSelect={() => onReserve("release", worktree.path)}><UnlockKeyhole aria-hidden />{t("project.release")}</DropdownMenuItem>
         </> : pinned && heldByOther
-          ? <DropdownMenuItem disabled={busy || !ready} onSelect={() => { dialogOrigin.current = menuTrigger.current; onLoadClaim(); setDialog("release"); }}><UnlockKeyhole aria-hidden />{t("project.forceRelease")}</DropdownMenuItem>
+          ? <DropdownMenuItem disabled={busy || !ready} onSelect={() => { dialogOrigin.current = menuTrigger.current; force.prepare(); setDialog("release"); }}><UnlockKeyhole aria-hidden />{t("project.forceRelease")}</DropdownMenuItem>
           : <DropdownMenuItem disabled={blocked || view.relation !== "none" || view.archived} onSelect={() => onReserve("acquire", worktree.path)}><LockKeyhole aria-hidden />{t("project.reserve")}</DropdownMenuItem>}
       </DropdownMenuContent>
     </DropdownMenu>
@@ -116,9 +122,9 @@ export function WorktreeRowActions({ snapshot, worktree, busy, pendingPath, view
         </AlertDialogFooter>
       </AlertDialogContent>
     </AlertDialog>
-    <ForceReleaseDialog open={dialog === "release"} onOpenChange={(open) => { if (!open) setDialog(null); }} holderKind={view.holderKind}
-      name={`${project.name} · ${branch}`} disabled={busy || !ready || !pinned}
-      onConfirm={() => onReserve("force-release", worktree.path)} onCloseAutoFocus={restoreDialogFocus} />
+    <ForceReleaseDialog open={dialog === "release"} onOpenChange={(open) => { if (!open) { setDialog(null); force.reset(); } }} target={force}
+      name={`${project.name} · ${branch}`} disabled={busy || !ready || !pinned} onReload={force.prepare}
+      onConfirm={() => { if (force.target) onReserve("force-release", worktree.path, force.target); }} onCloseAutoFocus={restoreDialogFocus} />
     <ForceStopDialog open={dialog === "forceStop"} onOpenChange={(open) => { if (!open) setDialog(null); }} holderKind={view.holderKind}
       name={`${project.name} · ${branch}`} disabled={busy || !ready || !located}
       onConfirm={() => onOperate("force-stop", worktree.path)} onCloseAutoFocus={restoreDialogFocus} />

@@ -3,13 +3,17 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import type { TabCoordination } from "@/features/coordination/tab-coordination";
+import { readForceTarget } from "@/features/projects/force-target";
 import { IntentKeys } from "@/features/projects/project-management-model";
 import type { ClaimedRegistrationStatus, ProjectReadCredential } from "@/features/projects/project-reads-client";
 import {
   failureEndsSession, failureMessage, failureNeedsRefresh, operateRegistration, reserveRegistration, ActionUnavailable,
   type ReserveAction, type RuntimeAction,
 } from "@/features/projects/registration-actions";
-import { applyDetail, claimDetailOf, viewOf, type ClaimDetail, type RegistrationView, type RegistrationViews } from "@/features/projects/registry-claims";
+import {
+  agreeingDetails, applyDetail, claimDetailOf, forceTargetStale, viewOf,
+  type ClaimDetail, type ForceTarget, type RegistrationView, type RegistrationViews,
+} from "@/features/projects/registry-claims";
 import { useI18n } from "@/i18n/provider";
 
 /**
@@ -21,9 +25,18 @@ export interface RegistrationControls {
   view: RegistrationView;
   /** The session can send (its credential and the tab's coordination handle exist). */
   ready: boolean;
-  /** Reads the claim's detail (own claim, force target, holder) when the registry's list does not carry it. Never rejects. */
+  /** The session these controls act under, as an opaque identity: a target read under another one is never sent. */
+  owner: unknown;
+  /** Reads the claim's detail (holder) for what is shown when the registry's list does not carry it. Never rejects. */
   load: () => Promise<void>;
-  reserve: (action: ReserveAction, worktreePath: string) => Promise<void>;
+  /**
+   * Reads, once, the exact claim of another session that a forced release would break, for the confirmation that
+   * names it. Rejects when it cannot be read or does not agree with the registry; the target is never read again or
+   * replaced afterwards.
+   */
+  prepareForce: () => Promise<ForceTarget>;
+  /** `target` is required for `force-release`: exactly the claim the human confirmed. */
+  reserve: (action: ReserveAction, worktreePath: string, target?: ForceTarget) => Promise<void>;
   operate: (action: RuntimeAction, worktreePath: string) => Promise<void>;
 }
 
@@ -57,103 +70,176 @@ export interface RegistrationActions {
 
 const NO_DETAILS: ReadonlyMap<string, ClaimDetail> = new Map();
 
+/** What one session of the hook is: its credentials, its intent keys, and the identity that ends with it. */
+interface Scope { credential: ProjectReadCredential; tab: TabCoordination; keys: IntentKeys }
+
 export function useRegistrationActions({ credential, tab, views, notify, onChanged, onSessionLost, resolveDetail }: RegistrationActionsOptions): RegistrationActions {
   const { t } = useI18n();
   // One key per user intent, kept for as long as the session: a held key reaches an identical retry.
-  const session = useMemo(() => (credential && tab ? { credential, tab, keys: new IntentKeys() } : null), [credential, tab]);
-  // What was read about claims on demand, by registration: state for what is shown, a mirror for the actions that read it right after.
-  // They belong to the session that read them: a new session or tab starts with none.
-  const [kept, setKept] = useState<{ owner: unknown; details: ReadonlyMap<string, ClaimDetail> }>({ owner: null, details: NO_DETAILS });
-  const shown = kept.owner === session ? kept.details : NO_DETAILS;
+  const scope = useMemo<Scope | null>(() => (credential && tab ? { credential, tab, keys: new IntentKeys() } : null), [credential, tab]);
+  // The scope that is live now, with the signal that ends its reads. A scope that was replaced (or unmounted) never
+  // changes the page again: no notice, no refresh, no sign-out, no detail kept.
+  const live = useRef<{ scope: Scope | null; controller: AbortController } | null>(null);
+  const isCurrent = useCallback((owner: Scope | null) => owner !== null && live.current?.scope === owner, []);
+  // What was read about claims on demand, by registration: state for what is shown, a mirror for the actions that read it
+  // right after. It belongs to the scope that read it, and only what still agrees with the registry is kept.
+  const [kept, setKept] = useState<{ owner: Scope | null; details: ReadonlyMap<string, ClaimDetail> }>({ owner: null, details: NO_DETAILS });
+  const held = kept.owner === scope ? kept.details : NO_DETAILS;
+  const shown = useMemo(() => agreeingDetails(views, held), [views, held]);
+  if (kept.owner !== scope || shown !== kept.details) setKept({ owner: scope, details: shown });
   const details = useRef<ReadonlyMap<string, ClaimDetail>>(NO_DETAILS);
-  const keep = useCallback((registrationId: string, detail: ClaimDetail | null) => {
+  const latest = useRef({ views, notify, onChanged, onSessionLost, resolveDetail });
+  // The user's own operations in flight: the automatic renewal waits for them instead of competing.
+  const userWork = useRef(0);
+  const idleWaiters = useRef<(() => void)[]>([]);
+  useEffect(() => { latest.current = { views, notify, onChanged, onSessionLost, resolveDetail }; }, [views, notify, onChanged, onSessionLost, resolveDetail]);
+  useEffect(() => { details.current = shown; }, [shown]);
+  useEffect(() => {
+    const controller = new AbortController();
+    live.current = { scope, controller };
+    details.current = NO_DETAILS;
+    return () => {
+      controller.abort();
+      live.current = null;
+      userWork.current = 0;
+      for (const resolve of idleWaiters.current.splice(0)) resolve();
+    };
+  }, [scope]);
+
+  const keep = useCallback((owner: Scope, registrationId: string, detail: ClaimDetail | null) => {
+    if (!isCurrent(owner)) return;
     const next = new Map(details.current);
     if (detail === null) next.delete(registrationId); else next.set(registrationId, detail);
     details.current = next;
-    setKept({ owner: session, details: next });
-  }, [session]);
-  const latest = useRef({ views, notify, onChanged, onSessionLost, resolveDetail });
-  useEffect(() => { latest.current = { views, notify, onChanged, onSessionLost, resolveDetail }; }, [views, notify, onChanged, onSessionLost, resolveDetail]);
-  useEffect(() => { details.current = kept.owner === session ? kept.details : NO_DETAILS; }, [kept, session]);
+    setKept({ owner, details: next });
+  }, [isCurrent]);
 
   const viewNow = useCallback((registrationId: string) => applyDetail(viewOf(latest.current.views, registrationId), details.current.get(registrationId)), []);
 
-  /** Reads the detail of one registration now and keeps it, when the registry can give one. */
-  const read = useCallback(async (registrationId: string) => {
-    const resolve = latest.current.resolveDetail;
-    if (!resolve) return;
-    const detail = await resolve(registrationId);
-    if (detail === null) return;
-    keep(registrationId, claimDetailOf(detail));
-  }, [keep]);
+  /** Counts a user operation while it runs, so the renewal does not compete with it. */
+  const working = useCallback(async <T>(work: () => Promise<T>): Promise<T> => {
+    userWork.current += 1;
+    try { return await work(); } finally {
+      userWork.current = Math.max(0, userWork.current - 1);
+      if (userWork.current === 0) for (const resolve of idleWaiters.current.splice(0)) resolve();
+    }
+  }, []);
+  const whenIdle = useCallback(() => (userWork.current === 0 ? Promise.resolve() : new Promise<void>(resolve => { idleWaiters.current.push(resolve); })), []);
 
-  /** The view an action needs: with the claim ID it names, read on demand when the list did not carry it. */
-  const viewFor = useCallback(async (registrationId: string, action: ReserveAction | RuntimeAction): Promise<RegistrationView> => {
+  /**
+   * Reads the detail of one registration now and keeps it, when the registry can give one; null when it has none (a
+   * registration of no project carries its claim fields in the list). A scope that ended while it was read is refused.
+   */
+  const read = useCallback(async (owner: Scope, registrationId: string): Promise<ClaimDetail | null> => {
+    const resolve = latest.current.resolveDetail;
+    if (!resolve) return null;
+    const detail = await resolve(registrationId, live.current?.controller.signal);
+    if (!isCurrent(owner)) throw new ActionUnavailable("session_changed");
+    if (detail === null) return null;
+    const parsed = claimDetailOf(detail);
+    keep(owner, registrationId, parsed);
+    return parsed;
+  }, [isCurrent, keep]);
+
+  /** The view a renewal or a release needs: with the own claim's ID, read on demand when the list did not carry it. */
+  const viewFor = useCallback(async (owner: Scope, registrationId: string, action: ReserveAction | RuntimeAction): Promise<RegistrationView> => {
     let view = viewNow(registrationId);
-    const needsOwn = (action === "renew" || action === "release") && view.relation === "own" && view.own === null;
-    const needsForce = action === "force-release" && view.relation === "other" && view.forceClaimId === null;
-    if (needsOwn || needsForce) {
-      await read(registrationId);
+    if ((action === "renew" || action === "release") && view.relation === "own" && view.own === null) {
+      await read(owner, registrationId);
       view = viewNow(registrationId);
     }
     return view;
   }, [read, viewNow]);
 
-  /** The registration's claim changed by what was just done: what was read about it is stale. */
-  const forget = useCallback((registrationId: string) => { if (details.current.has(registrationId)) keep(registrationId, null); }, [keep]);
+  /**
+   * The exact claim of another session a forced release would break, read once for the confirmation. A parentless
+   * registration's list entry carries it; any other one's detail does. It must agree with the registry as it is
+   * when the read ends, or it is refused and the human reads it again.
+   */
+  const prepareForce = useCallback((owner: Scope | null, registrationId: string): Promise<ForceTarget> => {
+    if (owner === null) return Promise.reject(new Error(t("dashboard.sessionPending")));
+    return working(() => readForceTarget({
+      owner, registry: () => viewOf(latest.current.views, registrationId), read: () => read(owner, registrationId),
+    }));
+  }, [read, t, working]);
 
-  const run = useCallback(async (registrationId: string, send: () => Promise<void>, success: string) => {
+  /** The registration's claim changed by what was just done: what was read about it is stale. */
+  const forget = useCallback((owner: Scope, registrationId: string) => { if (details.current.has(registrationId)) keep(owner, registrationId, null); }, [keep]);
+
+  const run = useCallback((owner: Scope, registrationId: string, send: () => Promise<void>, success: string) => working(async () => {
     try {
       await send();
     } catch (error) {
-      forget(registrationId);
+      // A session that was replaced meanwhile is not told about it: not signed out, nothing refreshed on its behalf.
+      if (!isCurrent(owner)) throw new Error(t("registration.unavailable.sessionChanged"));
+      forget(owner, registrationId);
       if (failureEndsSession(error)) latest.current.onSessionLost();
       // An unsent action (the registry changed under the dialog) and an unconfirmed one both read the registry again.
       else if (failureNeedsRefresh(error) || error instanceof ActionUnavailable) latest.current.onChanged();
       throw new Error(failureMessage(error, t) ?? t("account.sessionLost"));
     }
-    forget(registrationId);
+    if (!isCurrent(owner)) return;
+    forget(owner, registrationId);
     latest.current.notify(success);
     latest.current.onChanged();
-  }, [forget, t]);
+  }), [forget, isCurrent, t, working]);
 
   const renewOwn = useCallback(async (registrationId: string) => {
-    if (!session) throw new ActionUnavailable("claim_unknown");
+    if (!scope) throw new ActionUnavailable("claim_unknown");
+    // The user's own operations go first; the renewal starts when none is running.
+    await whenIdle();
+    if (!isCurrent(scope)) throw new ActionUnavailable("session_changed");
     try {
-      const view = await viewFor(registrationId, "renew");
-      const result = await reserveRegistration(session, session.keys, view, "renew", "");
+      const view = await viewFor(scope, registrationId, "renew");
+      const result = await reserveRegistration(scope, scope.keys, view, "renew", "");
       // The registry's expiry is out of date from now on; keep the new one for this page.
       if ("expiresAt" in result && view.own) {
-        keep(registrationId, {
-          relation: "own", own: { ...view.own, expiresAt: result.expiresAt }, forceClaimId: null, holderKind: view.holderKind, claimWorktreePath: view.claimWorktreePath,
+        keep(scope, registrationId, {
+          relation: "own", mappingVersion: view.mappingVersion, own: { ...view.own, expiresAt: result.expiresAt }, forceClaimId: null,
+          holderKind: view.holderKind, claimWorktreePath: view.claimWorktreePath,
         });
       }
     } catch (error) {
-      if (failureEndsSession(error)) latest.current.onSessionLost();
-      else if (failureNeedsRefresh(error) || error instanceof ActionUnavailable) latest.current.onChanged();
+      if (isCurrent(scope)) {
+        if (failureEndsSession(error)) latest.current.onSessionLost();
+        else if (failureNeedsRefresh(error) || error instanceof ActionUnavailable) latest.current.onChanged();
+      }
       throw error;
     }
-  }, [keep, session, viewFor]);
+  }, [isCurrent, keep, scope, viewFor, whenIdle]);
 
   /** Controls for one registration, bound to the registry's view as it is when an action is sent. */
   const controlsFor = useCallback((registrationId: string, name: string): RegistrationControls => {
     const unavailable = () => { throw new Error(t("dashboard.sessionPending")); };
     return {
       view: applyDetail(viewOf(views, registrationId), shown.get(registrationId)),
-      ready: session !== null,
-      load: async () => { try { await read(registrationId); } catch { /* the display only misses what was not read; an action reads again and reports */ } },
-      reserve: async (action, worktreePath) => {
-        if (!session) return unavailable();
+      ready: scope !== null,
+      owner: scope,
+      load: async () => { if (scope) try { await read(scope, registrationId); } catch { /* the display only misses what was not read; an action reads again and reports */ } },
+      prepareForce: () => prepareForce(scope, registrationId),
+      reserve: async (action, worktreePath, target) => {
+        if (!scope) return unavailable();
         const success = action === "acquire" ? t("project.reserved", { name }) : action === "renew" ? t("registration.renewed", { name }) : t("project.released", { name });
-        await run(registrationId, async () => { await reserveRegistration(session, session.keys, await viewFor(registrationId, action), action, worktreePath); }, success);
+        await run(scope, registrationId, async () => {
+          if (action === "force-release") {
+            // Exactly the claim the human confirmed: never re-read, never replaced by whatever the registry names now.
+            if (!target) throw new ActionUnavailable("claim_unknown");
+            if (target.owner !== scope || !isCurrent(scope)) throw new ActionUnavailable("session_changed");
+            const registry = viewNow(registrationId);
+            if (forceTargetStale(registry, target)) throw new ActionUnavailable("claim_changed");
+            await reserveRegistration(scope, scope.keys, { ...registry, forceClaimId: target.claimId }, action, worktreePath);
+            return;
+          }
+          await reserveRegistration(scope, scope.keys, await viewFor(scope, registrationId, action), action, worktreePath);
+        }, success);
       },
       operate: async (action, worktreePath) => {
-        if (!session) return unavailable();
+        if (!scope) return unavailable();
         const success = action === "force-stop" ? t("registration.forceStopped", { name }) : t("project.operationDone", { name, operation: t(`operation.${action}`) });
-        await run(registrationId, () => operateRegistration(session, session.keys, viewNow(registrationId), action, worktreePath), success);
+        await run(scope, registrationId, () => operateRegistration(scope, scope.keys, viewNow(registrationId), action, worktreePath), success);
       },
     };
-  }, [read, run, session, shown, t, views, viewFor, viewNow]);
+  }, [isCurrent, prepareForce, read, run, scope, shown, t, views, viewFor, viewNow]);
 
   return { controlsFor, renewOwn };
 }

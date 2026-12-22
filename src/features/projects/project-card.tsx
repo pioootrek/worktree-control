@@ -21,7 +21,9 @@ import type { ProjectSnapshot } from "@/shared/contracts";
 import { AlertTriangle, Clock, GitBranch, LockKeyhole, Play, RefreshCw, RotateCcw, Server, Square, Unlink, UnlockKeyhole } from "lucide-react";
 import { useState } from "react";
 import { ForceReleaseDialog, ForceStopDialog } from "./confirm-dialog";
+import { useForceTarget } from "./use-force-target";
 import type { ReserveAction, RuntimeAction } from "./registration-actions";
+import type { ForceTarget } from "./registry-claims";
 import type { RegistrationControls } from "./use-registration-actions";
 import { WorktreeOverview } from "./worktree-overview";
 
@@ -56,6 +58,7 @@ export function ProjectCard({
   const heldByOther = view.relation === "other";
   const pin = view.claimWorktreePath;
   const [forceOpen, setForceOpen] = useState(false);
+  const force = useForceTarget(controls);
   const [forceStopOpen, setForceStopOpen] = useState(false);
   const initial = project.selectedWorktreePath ?? worktrees[0]?.path ?? "";
   const [selected, setSelected] = useState(initial);
@@ -95,10 +98,10 @@ export function ProjectCard({
     }
   };
 
-  const reserve = async (action: ReserveAction, worktreePath = selected) => {
+  const reserve = async (action: ReserveAction, worktreePath = selected, target?: ForceTarget) => {
     setPending(action);
     try {
-      await controls.reserve(action, worktreePath);
+      await controls.reserve(action, worktreePath, target);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause));
     } finally {
@@ -211,7 +214,7 @@ export function ProjectCard({
               <p className="mt-4 text-sm text-destructive">{runtime.error}</p>
             ) : null}
 
-        {section === "worktrees" && <WorktreeOverview snapshots={[snapshot]} rowActions={() => ({ view, ready: controls.ready, pendingPath, busy: isBusy, onOperate: (operation, path) => void act(operation, path), onReserve: (action, path) => void reserve(action, path), onLoadClaim: () => void controls.load() })} busy={isBusy} refreshing={metadata?.status === "refreshing"} onRefresh={() => void refreshMetadata()} onOpenLogs={onOpenLogs} />}
+        {section === "worktrees" && <WorktreeOverview snapshots={[snapshot]} rowActions={() => ({ view, ready: controls.ready, pendingPath, busy: isBusy, onOperate: (operation, path) => void act(operation, path), onReserve: (action, path, target) => void reserve(action, path, target), onLoadClaim: () => void controls.load(), prepareForce: controls.prepareForce, owner: controls.owner })} busy={isBusy} refreshing={metadata?.status === "refreshing"} onRefresh={() => void refreshMetadata()} onOpenLogs={onOpenLogs} />}
 
         {section !== "worktrees" && <><div className="mt-4 grid gap-4 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-end">
           <div className="min-w-0 space-y-2">
@@ -294,7 +297,7 @@ export function ProjectCard({
             // Two separate human-only actions on another session's claim: releasing the claim leaves the server running,
             // stopping the server leaves the claim held.
             <div className="flex shrink-0 items-center gap-1">
-              <Button size="sm" variant="ghost" onClick={() => { void controls.load(); setForceOpen(true); }} disabled={isBusy || !controls.ready}>
+              <Button size="sm" variant="ghost" onClick={() => { force.prepare(); setForceOpen(true); }} disabled={isBusy || !controls.ready}>
                 <UnlockKeyhole aria-hidden />{t("project.forceRelease")}
               </Button>
               {project.launchPreset !== "none" && hasActiveRuntime && (
@@ -304,8 +307,8 @@ export function ProjectCard({
               )}
             </div>
           )}
-          <ForceReleaseDialog open={forceOpen} onOpenChange={setForceOpen} holderKind={view.holderKind} name={project.name}
-            disabled={isBusy} onConfirm={() => void reserve("force-release")} />
+          <ForceReleaseDialog open={forceOpen} onOpenChange={open => { setForceOpen(open); if (!open) force.reset(); }} target={force} name={project.name}
+            disabled={isBusy} onReload={force.prepare} onConfirm={() => { if (force.target) void reserve("force-release", selected, force.target); }} />
           <ForceStopDialog open={forceStopOpen} onOpenChange={setForceStopOpen} holderKind={view.holderKind} name={project.name}
             disabled={isBusy} onConfirm={() => void act("force-stop", runtime.worktreePath ?? selected)} />
         </div>}

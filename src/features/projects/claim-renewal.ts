@@ -12,6 +12,10 @@ import type { RegistrationView, RegistrationViews } from "@/features/projects/re
  * - It is sent when the claim has 20 minutes or less left, at most one request per registration at a time. The
  *   remaining time is the later of the expiry the registry showed and the renewal this page made (30 minutes from it);
  *   a claim whose expiry is unknown and that this page never renewed counts as due.
+ * - Large sets are bounded: at most `MAX_PARALLEL_RENEWALS` renewals run at once, the claims closest to expiry first; the
+ *   rest wait for the same action's turn and follow as the earlier ones finish, never past the activity window. The
+ *   renewal itself yields to the user's own operations (see `renewOwn`), and a burst of actions looks at the whole set
+ *   at most once a second.
  * - Nothing is stored: a reopened or reloaded tab has no activity until the user acts again. The loss of the
  *   session or of the permission, a claim that changed or ended, and every refusal that cannot succeed later stop the
  *   renewal of that claim for good; a busy or unreachable controller is tried again a minute later, on an action.
@@ -24,6 +28,10 @@ export const CLAIM_TTL_MS = 30 * 60_000;
 export const RENEW_WITHIN_MS = 20 * 60_000;
 /** After a failure that may pass, the same claim is not asked again for this long. */
 export const RETRY_AFTER_MS = 60_000;
+/** Renewals sent at once: a large set is renewed a few at a time, so the user's own operations are never swamped. */
+export const MAX_PARALLEL_RENEWALS = 2;
+/** The whole set is looked at no more often than this while the views stay the same. */
+export const CONSIDER_EVERY_MS = 1000;
 /** No claim is extended beyond this long after the last activity. */
 export const MAX_SINCE_ACTIVITY_MS = ACTIVITY_WINDOW_MS + CLAIM_TTL_MS;
 
@@ -51,7 +59,10 @@ export class ClaimRenewer {
   readonly #now: () => number;
   #views: RegistrationViews = new Map();
   #lastActivity: number | null = null;
+  #lastConsidered = Number.NEGATIVE_INFINITY;
   #stopped = false;
+  /** Claims that were due at the last action and wait for a free slot. */
+  readonly #waiting = new Set<string>();
   readonly #inFlight = new Set<string>();
   /** Registrations whose renewal ended, with the claim it ended for. */
   readonly #blocked = new Map<string, string>();
@@ -66,6 +77,8 @@ export class ClaimRenewer {
   /** The registry's current views. A claim that is no longer own, or another claim, forgets what was known of it. */
   setViews(views: RegistrationViews): void {
     this.#views = views;
+    this.#lastConsidered = Number.NEGATIVE_INFINITY;
+    for (const id of this.#waiting) if (views.get(id)?.relation !== "own") this.#waiting.delete(id);
     for (const map of [this.#blocked, this.#renewedAt, this.#retryAt] as const) {
       for (const id of map.keys()) {
         const view = views.get(id);
@@ -89,17 +102,45 @@ export class ClaimRenewer {
   stop(): void {
     this.#stopped = true;
     this.#inFlight.clear();
+    this.#waiting.clear();
   }
 
+  #due(view: RegistrationView, now: number): boolean {
+    const id = view.registrationId;
+    if (view.relation !== "own" || this.#blocked.has(id) || !this.#options.allowed(view)) return false;
+    if ((this.#retryAt.get(id) ?? 0) > now) return false;
+    const expiresAt = view.own ? Date.parse(view.own.expiresAt) : Number.NaN;
+    return renewalDue(now, this.#lastActivity, Number.isNaN(expiresAt) ? null : expiresAt, this.#renewedAt.get(id) ?? null);
+  }
+
+  /** The claims due now that no request is on, the nearest expiry first; at most what free slots can take. */
   #consider(): void {
     const now = this.#now();
+    if (now - this.#lastConsidered < CONSIDER_EVERY_MS && this.#waiting.size === 0) return;
+    this.#lastConsidered = now;
+    const due: { view: RegistrationView; expires: number }[] = [];
     for (const view of this.#views.values()) {
-      const id = view.registrationId;
-      if (view.relation !== "own" || this.#inFlight.has(id) || this.#blocked.has(id) || !this.#options.allowed(view)) continue;
-      if ((this.#retryAt.get(id) ?? 0) > now) continue;
-      const expiresAt = view.own ? Date.parse(view.own.expiresAt) : Number.NaN;
-      if (!renewalDue(now, this.#lastActivity, Number.isNaN(expiresAt) ? null : expiresAt, this.#renewedAt.get(id) ?? null)) continue;
-      void this.#renew(view);
+      if (this.#inFlight.has(view.registrationId) || !this.#due(view, now)) continue;
+      const expires = view.own ? Date.parse(view.own.expiresAt) : Number.NaN;
+      due.push({ view, expires: Number.isNaN(expires) ? Number.NEGATIVE_INFINITY : expires });
+    }
+    due.sort((a, b) => a.expires - b.expires);
+    this.#waiting.clear();
+    for (const { view } of due) {
+      if (this.#inFlight.size < MAX_PARALLEL_RENEWALS) void this.#renew(view);
+      else this.#waiting.add(view.registrationId);
+    }
+  }
+
+  /** A slot freed: the waiting claims of the same action follow, if they are still due. */
+  #next(): void {
+    if (this.#stopped || this.#waiting.size === 0) return;
+    const now = this.#now();
+    for (const id of [...this.#waiting]) {
+      if (this.#inFlight.size >= MAX_PARALLEL_RENEWALS) return;
+      this.#waiting.delete(id);
+      const view = this.#views.get(id);
+      if (view !== undefined && !this.#inFlight.has(id) && this.#due(view, now)) void this.#renew(view);
     }
   }
 
@@ -117,6 +158,7 @@ export class ClaimRenewer {
       else this.#retryAt.set(id, this.#now() + RETRY_AFTER_MS);
     } finally {
       this.#inFlight.delete(id);
+      this.#next();
     }
   }
 }

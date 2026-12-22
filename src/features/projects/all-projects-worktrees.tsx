@@ -59,8 +59,10 @@ export function AllProjectsWorktrees({ snapshots, controlsFor, mutate, setError,
             busy: pending !== null || refreshing || ["starting", "stopping"].includes(snapshot.runtime.phase),
             pendingPath: pending?.projectId === snapshot.project.id ? pending.path : null,
             onOperate: (operation, path) => void request(snapshot, path, current => current.operate(operation, path), true),
-            onReserve: (action, path) => void request(snapshot, path, current => current.reserve(action, path), false),
+            onReserve: (action, path, target) => void request(snapshot, path, current => current.reserve(action, path, target), false),
             onLoadClaim: () => void controls.load(),
+            prepareForce: controls.prepareForce,
+            owner: controls.owner,
           };
         }} />
     </CardContent>
