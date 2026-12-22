@@ -63,6 +63,7 @@ export class TestJobManager implements AdministrableTestJobs {
   private readonly finalizationObservers = new Map<string, NonNullable<EnqueueTestInput["finalized"]>>();
   private pathAdmission: (paths: string[]) => void = () => undefined;
   private requesterAuthorizer: ((run: TestRun, requester: VerificationRequester) => void) | null = null;
+  private installationFence: ((run: TestRun) => void) | null = null;
   private sourceObserver: TestSourceObserver | null = null;
   private runDirectories: RunDirectories | null = null;
   /** Private directory of each locally spawned run, held until finalization removes it. */
@@ -109,13 +110,25 @@ export class TestJobManager implements AdministrableTestJobs {
     this.requesterAuthorizer = authorize;
   }
 
+  /**
+   * The check of a run without a requester (the installation's own legacy
+   * enqueue, a controller-owned run), at every point a requester is checked:
+   * a replayed enqueue, the preparation and immediately before the spawn. A
+   * throw refuses the run as a requester refusal does. The controller sets it
+   * (D3-5 cutover: a live session claim refuses legacy test runs); the last
+   * configuration wins.
+   */
+  configureInstallationFence(fence: (run: TestRun) => void): void { this.installationFence = fence; }
+
   revalidateRequester(runId: string): void { this.authorizeRequester(this.requireRun(runId)); }
 
   private authorizeRequester(run: TestRun): void {
     const requester = this.store.getHumanTestRunRequester?.(run.id) ?? this.store.getTestRunRequester(run.id);
     if (!requester) {
       if (run.actor.startsWith("human:test:")) throw new Error("Human test attribution is unavailable.");
-      return; // Historical/installation and remote execution retain their existing policy.
+      // Historical/installation and remote execution retain their existing policy, behind the controller's fence.
+      this.installationFence?.(run);
+      return;
     }
     if (!this.requesterAuthorizer) throw new Error("Scoped test authorization is unavailable.");
     this.requesterAuthorizer(run, requester);

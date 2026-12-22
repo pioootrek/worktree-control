@@ -9,8 +9,6 @@ export interface OperationActor {
   owner: string;
   /** Current transport authority, checked in admitted phases after asynchronous waits. */
   revalidate?: () => void;
-  /** Only a shared human operation creates this verifier from the opaque actor and durable lease. */
-  humanClaim?: (projectId: string, reservationId: string) => import("@/shared/contracts").Reservation;
   humanTestReservation?: (projectId: string, worktreePath: string | null) => void;
   leaseToken?: string;
   /** Scoped agent leases also bind the authenticated principal and credential. */
@@ -131,14 +129,6 @@ export class ProjectLifecycle {
     if (reservation && reservation.worktreePath !== worktreePath) {
       throw new Error(`Projekt jest zablokowany na ${basename(reservation.worktreePath)} przez ${reservation.owner}.`);
     }
-  }
-
-  requireBoundClaim(projectId: string, reservationId: string, actor: OperationActor): import("@/shared/contracts").Reservation {
-    if (!actor.humanClaim) return this.requireAgentClaim(projectId, reservationId, actor);
-    if (actor.binding || actor.leaseToken || actor.owner.startsWith("agent:")) throw new ReservationError("claim_stale", "Invalid human claim authority.");
-    const claim = actor.humanClaim(projectId, reservationId);
-    if (claim.kind !== "human" || claim.id !== reservationId || claim.projectId !== projectId) throw new ReservationError("claim_stale", "Stale human claim.");
-    return claim;
   }
 
   requireAgentClaim(projectId: string, reservationId: string, actor: OperationActor): import("@/shared/contracts").Reservation {
@@ -398,7 +388,7 @@ export class ProjectLifecycle {
   }
 }
 
-export type LifecycleAccess = Pick<ProjectLifecycle, "serialized" | "requireProject" | "resolveWorktree" | "assertReservationAllows" | "requireAgentClaim"> & Partial<Pick<ProjectLifecycle, "requireBoundClaim" | "assertNoSessionClaim">>;
+export type LifecycleAccess = Pick<ProjectLifecycle, "serialized" | "requireProject" | "resolveWorktree" | "assertReservationAllows" | "requireAgentClaim"> & Partial<Pick<ProjectLifecycle, "assertNoSessionClaim">>;
 /** The lifecycle coordination of the operations runtime's runtime and claim effects. */
 export type RegistrationHold = Pick<ProjectLifecycle, "holdRegistration">;
 export type RuntimeCapacity = Pick<ProjectLifecycle, "acquireCapacity" | "releaseCapacity" | "capacityStatus" | "isProjectActive">;

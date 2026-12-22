@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { RuntimeSnapshot, TestSourceObservation, Worktree } from "@/shared/contracts";
 import { runtimeActions, type RuntimeAction } from "@/shared/contracts/runtime-access";
 import { ControlService } from "./control-service";
+import { sessionClaimFixture } from "./control-service-runtime-fixture";
 import type { GitWorktreeReader } from "./git-worktrees";
 import { nullLogWriter } from "./log-writer";
 import { IdentityService } from "./modules/identity";
@@ -314,25 +315,19 @@ describe("scoped finite verification", () => {
     expect(final.phase).toBe("cancelled"); expect(final.telemetry?.cleanup).toBe("confirmed");
   });
 
-  it("revalidates reservation binding at enqueue, retained retry and dispatch without claim side effects", async () => {
+  it("refuses scoped test admission while a session claim is live, and a queued run at dispatch once one appears, without claim side effects", async () => {
     const f = fixture();
-    f.store.acquireReservation({ projectId: f.projects[0].id, worktreePath: f.root, kind: "human", owner: "other", reason: SENTINEL });
-    await expect(f.enqueue()).rejects.toThrow(/reservation/);
-    f.store.releaseReservation(f.projects[0].id, "local-user", true);
-    f.grant(0, ["tests:run", "claims:manage"]);
-    const claimedActor = f.issue(0, ["tests:run", "claims:manage"]).actor;
-    // Verification-only projects cannot claim a server; use the established lease adapter to exercise the existing policy.
-    const { leaseTokenHash } = await import("./modules/lifecycle");
-    const reservation = f.store.acquireReservation({ projectId: f.projects[0].id, worktreePath: f.root, kind: "agent", owner: f.session.owner,
-      ttlSeconds: 120, maximumLifetimeSeconds: 1800, leaseTokenHash: leaseTokenHash("lease-secret"), idempotencyKey: "claim",
-      binding: { principalId: claimedActor.principalId, credentialId: claimedActor.credentialId! } });
-    await expect(f.enqueue(f.input, claimedActor)).rejects.toThrow(/reservation/);
+    const registrationId = f.projects[0].id;
+    // Cutover (D3-5): no agent lease is an exact-session bridge, so a live session claim refuses scoped tests, whoever holds it.
+    const claimId = sessionClaimFixture(f.store, registrationId, f.root);
+    await expect(f.enqueue()).rejects.toMatchObject({ code: "claim_stale", message: expect.stringMatching(/reservation/) });
+    expect(f.store.claimSlots().forceRelease({ registrationId, claimId, now: Date.now(), by: "operator" })).toMatchObject({ outcome: "released" });
     const blocker = await f.block();
-    const run = await f.enqueue({ ...f.input, reservationId: reservation.id }, claimedActor);
-    f.store.releaseAgentReservation(f.projects[0].id, reservation.id, f.session.owner, leaseTokenHash("lease-secret"),
-      { principalId: claimedActor.principalId, credentialId: claimedActor.credentialId! });
-    await expect(f.enqueue({ ...f.input, reservationId: reservation.id }, claimedActor)).rejects.toThrow(/reservation/);
+    const run = await f.enqueue();
+    const second = sessionClaimFixture(f.store, registrationId, f.root);
     blocker.release();
     expect((await f.terminal(run.runId)).startedAt).toBeNull();
+    // Refusing never touches the claim.
+    expect(f.store.claimSlots().readSlot(registrationId, Date.now())?.claim).toMatchObject({ claimId: second, worktreePath: f.root });
   });
 });

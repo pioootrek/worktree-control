@@ -10,14 +10,14 @@ import { createGodotWebRuntime } from "@/cli/godot-web-runtime";
 import { webWorktreeKey } from "./launch-command";
 import { buildOperationsRuntime } from "./bootstrap/operations-runtime";
 import { ControlService } from "./control-service";
+import { runtimeStep, sessionClaimFixture, type RuntimeFixtureAction } from "./control-service-runtime-fixture";
 import { DirectoryBrowser } from "./directory-browser";
 import { EventStream } from "./events";
 import { SystemGitWorktreeReader } from "./git-worktrees";
 import { createControllerServer } from "./http-server";
 import { nullLogWriter } from "./log-writer";
 import { ProjectLifecycle } from "./modules/lifecycle";
-import { RuntimeService } from "./modules/runtime";
-import { ProcessManager } from "./process-manager";
+import { localPortInUse, ProcessManager } from "./process-manager";
 import { projectRegistrationFixture } from "./project-registration-fixture";
 import { SqliteStateStore } from "./sqlite-store";
 import { TestJobManager } from "./test-job-manager";
@@ -96,7 +96,10 @@ writeFileSync("exports/web/index.pck", "pck");
     const response = await fetch(`${base}${path}`, { method, headers: { "Content-Type": "application/json", "X-Worktree-Control-Token": "fixture-token" }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
     return { status: response.status, body: await response.json() as Record<string, unknown> };
   };
-  return { root, repository, store, service, processes, tests, call, gitReader, commands, lifecycle, godotWeb, registrations, detached, settled, port: await freePort() };
+  // Runtime steps as the runtime operations take them: the service's effects with the real Git reader and port probe, under the registration hold.
+  const effects = service.runtimeEffects({ git: gitReader, processes, portInUse: localPortInUse });
+  const runtime = (id: string, action: RuntimeFixtureAction, worktreePath?: string) => runtimeStep(service, store, effects, id, action, worktreePath);
+  return { root, repository, store, service, processes, tests, call, gitReader, commands, lifecycle, godotWeb, registrations, detached, settled, runtime, port: await freePort() };
 }
 
 const config = { exporter: { kind: "command", command: ["node", "export.mjs"], outputDirectory: "exports/web" }, watch: { paths: ["game"], debounceMs: 100 } };
@@ -138,10 +141,10 @@ describe("godot-web application workflow", () => {
       return observe(...args);
     });
     try {
-      await f.service.operate(project.id, "start", f.repository);
+      await f.runtime(project.id, "start", f.repository);
       await preflight;
       const runId = f.store.listTestRuns(project.id)[0].id;
-      await f.service.operate(project.id, "stop");
+      await f.runtime(project.id, "stop");
       await vi.waitFor(() => expect(f.store.getTestRun(runId)).toMatchObject({ phase: "cancelled", telemetry: { finalizedAt: null } }));
       expect(f.store.countTestRuns(["queued", "running"], project.id)).toBe(0);
       await f.godotWeb.configure(project.id, null);
@@ -180,7 +183,7 @@ describe("godot-web application workflow", () => {
     expect(f.store.getProject(projectId)).toMatchObject({ launchPreset: "godot-web", godotWeb: { exporter: { kind: "command" } } });
     await expect(f.service.setProjectTls(projectId, { mode: "generated", keyPath: null, certPath: null, caPath: null })).rejects.toThrow("not supported for the godot-web preset");
 
-    await f.service.operate(projectId, "start", f.repository);
+    await f.runtime(projectId, "start", f.repository);
     const preview = `http://127.0.0.1:${f.port}`;
     expect(await (await fetch(`${preview}/`)).text()).toContain("Waiting for the first complete Web export");
     await vi.waitFor(async () => expect((await f.call(`/api/projects/${projectId}/godot-web`)).body.webExport).toMatchObject({ state: "ready" }), { timeout: 20_000, interval: 200 });
@@ -208,7 +211,7 @@ describe("godot-web application workflow", () => {
     expect(snapshot.webExport).toMatchObject({ worktreePath: f.repository, watcher: "watching" });
     expect((await f.call(`/api/projects/${projectId}/godot-web`, { config: null })).status).toBe(400); // running server
 
-    await f.service.operate(projectId, "stop");
+    await f.runtime(projectId, "stop");
     await vi.waitFor(() => expect(f.store.countTestRuns(["queued", "running"], projectId)).toBe(0), { timeout: 20_000 });
     expect(f.service.webExportStatus(projectId)).toMatchObject({ state: "stopped", watcher: "stopped" });
     await expect(fetch(`${preview}/`)).rejects.toThrow();
@@ -226,7 +229,7 @@ describe("godot-web application workflow", () => {
     const f = await fixture({ reports: true });
     const project = { id: await game(f, "Ignored reports", { ...config, watch: { paths: ["."], debounceMs: 100 } }) };
     expect(existsSync(join(f.repository, "reports"))).toBe(false);
-    await f.service.operate(project.id, "start", f.repository);
+    await f.runtime(project.id, "start", f.repository);
     for (let iteration = 1; iteration <= 4; iteration += 1) {
       if (iteration > 1) await f.call(`/api/projects/${project.id}/godot-web/rebuild`, {});
       await vi.waitFor(() => {
@@ -238,13 +241,13 @@ describe("godot-web application workflow", () => {
       expect(f.store.listTestRuns(project.id)).toHaveLength(iteration);
     }
     expect(f.service.webExportStatus(project.id)?.lastFailure).toBeNull();
-    await f.service.operate(project.id, "stop");
+    await f.runtime(project.id, "stop");
   }, 60_000);
 
   it("refuses to detach a running preview or unsettled verification without stopping, cancelling or draining either", async () => {
     const f = await fixture();
     const project = { id: await game(f) };
-    await f.service.operate(project.id, "start", f.repository);
+    await f.runtime(project.id, "start", f.repository);
     await vi.waitFor(() => expect(f.service.webExportStatus(project.id)?.state).toBe("ready"), { timeout: 20_000 });
     await vi.waitFor(() => expect(f.store.countTestRuns(["queued", "running"], project.id)).toBe(0));
     const before = f.processes.snapshot(project.id);
@@ -267,7 +270,7 @@ describe("godot-web application workflow", () => {
     expect((await fetch(`http://127.0.0.1:${f.port}/`)).status).toBe(200);
 
     // The operator stops the preview separately; its own export ends with it, the unrelated run keeps running.
-    await f.service.operate(project.id, "stop");
+    await f.runtime(project.id, "stop");
     await vi.waitFor(() => expect(f.store.getTestRun(exportRunId)?.phase).toBe("cancelled"), { timeout: 20_000 });
     expect(f.store.getTestRun(userRun.id)?.phase).toBe("running");
     expect(await f.registrations.detach(project.id)).toEqual(refused("tests_pending"));
@@ -289,10 +292,11 @@ describe("godot-web application workflow", () => {
     git(f.repository, "worktree", "add", "--quiet", "-b", "feature", linked);
     writeFileSync(join(linked, "game/main.gd"), "feature");
     const project = { id: await game(f) };
-    await f.service.operate(project.id, "start", f.repository);
+    await f.runtime(project.id, "start", f.repository);
     await vi.waitFor(() => expect(f.service.webExportStatus(project.id)?.state).toBe("ready"), { timeout: 20_000, interval: 200 });
-    const claim = await f.service.claimProject({ projectId: project.id, worktreePath: linked, owner: "agent:mcp:fixture", reason: "preview", idempotencyKey: "claim-1" }, undefined, false);
-    expect(claim.operationError).toBeNull();
+    // A session claim moves with the switch to the destination worktree.
+    const claimId = sessionClaimFixture(f.store, project.id, f.repository);
+    expect(await f.runtime(project.id, "switch", linked)).toMatchObject({ outcome: "completed", claim: { claimId, worktreePath: linked } });
     const args = f.store.getProject(project.id)!.args;
     expect(args[args.indexOf("--worktree-key") + 1]).toBe(webWorktreeKey(linked));
     const preview = `http://127.0.0.1:${f.port}`;
@@ -305,19 +309,19 @@ describe("godot-web application workflow", () => {
       expect(await (await fetch(new URL(response.headers.get("location")!, preview))).text()).toContain("<body>feature</body>");
     }, { timeout: 20_000, interval: 200 });
     expect(f.service.webExportStatus(project.id)).toMatchObject({ worktreePath: linked, state: "ready" });
-    await f.service.releaseAgentClaim(project.id, claim.reservation.id, "agent:mcp:fixture", claim.leaseToken);
-    await f.service.operate(project.id, "stop");
+    expect(f.store.claimSlots().forceRelease({ registrationId: project.id, claimId, now: Date.now(), by: "operator" })).toMatchObject({ outcome: "released" });
+    await f.runtime(project.id, "stop");
   }, 60_000);
 
-  it("binds a scoped placement to the claimed worktree like a local claim", async () => {
+  it("binds a claimed start to the claimed worktree like a switch", async () => {
     const f = await fixture();
     const linked = join(f.root, "linked");
     git(f.repository, "worktree", "add", "--quiet", "-b", "feature", linked);
     writeFileSync(join(linked, "game/main.gd"), "scoped");
     const project = { id: await game(f) };
-    // The scoped runtime service places claimed runtimes through this path.
-    const runtime = new RuntimeService(f.store, f.gitReader, f.processes, nullLogWriter, f.commands, f.lifecycle);
-    expect(await runtime.placeClaimed(project.id, linked, "principal:agent", () => undefined)).toBeNull();
+    // A start under a session claim places the server on the claim's worktree.
+    sessionClaimFixture(f.store, project.id, linked);
+    expect(await f.runtime(project.id, "start", linked)).toMatchObject({ outcome: "completed", spawned: true });
     const args = f.store.getProject(project.id)!.args;
     expect(args).toContain("--root");
     expect(args[args.indexOf("--worktree-key") + 1]).toBe(webWorktreeKey(linked));
@@ -328,14 +332,14 @@ describe("godot-web application workflow", () => {
       expect(await (await fetch(new URL(response.headers.get("location")!, preview))).text()).toContain("<body>scoped</body>");
     }, { timeout: 20_000, interval: 200 });
     expect(f.service.webExportStatus(project.id)).toMatchObject({ worktreePath: linked, state: "ready" });
-    await f.service.operate(project.id, "stop");
+    await f.runtime(project.id, "stop");
   }, 60_000);
 
   it("runs creation, runtime events, watcher exports, queue settlement and detach under strict database admission", async () => {
     const f = await fixture({ strict: true });
     const run = <T>(operation: () => T) => f.store.admission.run(operation);
     const projectId = await game(f);
-    expect((await f.call(`/api/projects/${projectId}/operation`, { operation: "start", worktreePath: f.repository })).status).toBe(200);
+    expect(await f.runtime(projectId, "start", f.repository)).toMatchObject({ outcome: "completed" });
     const status = async () => (await f.call(`/api/projects/${projectId}/godot-web`)).body.webExport as { state: string; lastFailure: unknown; current: { runId: string } | null } | null;
     // The session starts from a runtime event and its export settles outside any request.
     await vi.waitFor(async () => expect(await status()).toMatchObject({ state: "ready", lastFailure: null }), { timeout: 20_000, interval: 200 });
@@ -351,7 +355,7 @@ describe("godot-web application workflow", () => {
     const runs = await run(() => f.store.listTestRuns(projectId));
     expect(runs.map((testRun) => testRun.source.processOutcome)).toEqual(["passed", "passed"]);
 
-    expect((await f.call(`/api/projects/${projectId}/operation`, { operation: "stop" })).status).toBe(200);
+    expect(await f.runtime(projectId, "stop")).toMatchObject({ outcome: "completed" });
     await vi.waitFor(async () => expect(await run(() => f.store.countTestRuns(["queued", "running"], projectId))).toBe(0), { timeout: 20_000 });
     await vi.waitFor(async () => expect(await f.settled(projectId)).toBe(true), { timeout: 20_000 });
     expect(await f.registrations.detach(projectId)).toMatchObject({ ok: true, value: { registrationId: projectId, detached: true } });
