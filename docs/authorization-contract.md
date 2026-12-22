@@ -7,7 +7,7 @@ status: "active"
 
 # Authorization contract
 
-**Unreleased breaking change.** The registry contains 59 operations.
+**Unreleased breaking change.** The registry contains 69 operations.
 The original four reads now run alongside [thread creation](#knowledge-thread-write-d2b-2),
 26 other [Knowledge content operations](#knowledge-content-and-approvals-d3-2a),
 five [attachment operations](#knowledge-attachments-d3-2c),
@@ -16,10 +16,11 @@ one [project wait](#waits),
 four [account operations](#account-administration-d3-1a), five
 [role operations](#role-administration-d3-1b), two
 [agent token operations](#agent-tokens-d3-1c), two operations for
-[human enrollment and recovery](#human-enrollment-and-recovery-d3-1d)
-and three [coordination operations](#coordination-authority-d1c-1).
-The last three serve the API, the online unix socket and MCP protocol
-messages. The MCP catalogue contains 56 tool descriptors.
+[human enrollment and recovery](#human-enrollment-and-recovery-d3-1d),
+three [coordination operations](#coordination-authority-d1c-1), and
+[four claim and six runtime operations](#claims-and-runtime-d3-4-and-d3-5).
+The coordination operations serve the API, the online unix socket and MCP protocol
+messages. The MCP catalogue contains 64 tool descriptors for a full-authority caller.
 Only `session.describe` reaches the worker listener. It
 is served through `POST /api/operations/session.describe` on the API listener,
 private unix socket and configured HTTPS worker listener, through the MCP
@@ -1251,14 +1252,12 @@ API, worker and unix session description.
   clock (`ClaimSlotResolution`), the read side of the step-60 claim slot
   store. With it the resolver also resolves `project_claim` and `claim` as
   described under
-  [Claims and multi-step effects](#claims-and-multi-step-effects). Both
-  lookups are pure reads and never collect expired state. Each lookup
-  first reads the registration; an unknown registration does not resolve,
-  and a stored registration the contract cannot carry is
-  `internal`/`invalid_stored_registration`. Only then does the lookup read
-  the clock, once and separately from the runner's own sample of the
-  phase's `now`, so one phase can see a claim expire between the two
-  readings. A failing clock is `internal` (`claim_clock_failed` or
+  [Claims and multi-step effects](#claims-and-multi-step-effects). The
+  resolver reads the registration first. An unknown registration does not
+  resolve, and a stored registration the contract cannot carry is
+  `internal`/`invalid_stored_registration`. Both lookups use the runner's
+  phase time. First observation of expiry advances the stored clock bound
+  without deleting the slot. A failing clock is `internal` (`claim_clock_failed` or
   `invalid_claim_clock`), and a reader that throws is
   `internal`/`claim_slot_read_failed` or `internal`/`claim_read_failed`. A
   slot answer that is malformed, belongs to another registration or reports
@@ -1270,7 +1269,7 @@ API, worker and unix session description.
   or an expiry past `CLAIM_INSTANT_MAX_MS`) is
   `internal`/`invalid_stored_claim`, so no receipt that could not be decoded
   is ever produced. The controller composition constructs the resolver
-  without a claim reader.
+  with the store’s claim reader.
 
 D1b adds the idempotency store adapter, `SqliteIdempotencyStore`, over the
 step-53 table. Unlike the two read adapters it writes, and only the controller
@@ -1458,7 +1457,7 @@ adapter.
 ### Live-session requirement (D3-4a)
 
 D3-4 lead decision L5. The flag exists on the integration branch. Only the
-three unmounted holder operations of [claims](#claims-d3-4a-unmounted) carry
+three unmounted holder operations of [claims](#claims-and-runtime-d3-4-and-d3-5) carry
 it, so no mounted operation reaches this check yet.
 
 - `OperationRequirement.liveSession` is sealed: it is either absent or
@@ -2954,21 +2953,35 @@ the other input fields can check password guesses without paying the cost
 of the provider's password hash. Expiry ends replay eligibility. It cannot
 erase records already copied into a snapshot.
 
-### Claims (D3-4a, unmounted)
+### Claims and runtime (D3-4 and D3-5)
 
-D3-4 lead decisions L1 to L9 with amendments 1 and 2, under owner decisions
-`42019833` (a claim is protection, not permission) and `fb1567d5` (only a
-human breaks a claim, never on MCP). `createClaimOperations(ports)` in
-`claims.ts` builds four frozen definitions over bootstrap ports:
-`claim.acquire`, `claim.renew`, `claim.release` and `claim.force_release`.
-They are unmounted. `src/server/bootstrap/claims.ts` implements the ports
-over the store's claim slot port, Git and the project directory, and
-supplies the resolver's claim reader, but no composition, transport or CLI
-command imports it. The production resolver has no claim reader, and no
-transport, MCP descriptor or CLI verb names the operations. The registry
-still holds 59 operations, and `unmounted.test.ts` pins the factory, its
-ports and the adapter. No old claim or reservation path is removed or
-switched.
+The online controller mounts four claims and six runtime operations
+together. The API and online unix socket serve all ten. MCP serves the
+eight ordinary operations. Neither the worker nor the offline CLI serves
+any. The [surface rules](authorization-operation-dispositions.md#34-runtime)
+apply to every mode. Schema step 61 retires the legacy issuers before
+the controller can accept a new claim.
+
+`createClaimOperations` and `createRuntimeOperations` use the same
+registration lifecycle hold. Each fresh mutation holds it through
+confirmation. A replay uses the retained result after a fresh decision.
+The [runtime inputs](../src/shared/contracts/runtime-operations.ts) name a
+registration and optionally its expected mapping version. Start and
+switch also require a discovered worktree path. No caller supplies a
+holder. Start, restart, stop and switch require `runtime:control` and an
+empty slot or the caller's own claim. Force stop requires a human surface
+and `runtime:administer`. It leaves the claim intact.
+
+Each runtime mutation declares its commit point. Under the hold, the
+adapter checks preconditions before committing and asks for a synchronous
+decision immediately before each irreversible step. The slot check uses
+that decision's time. A switch moves the claim and selection together
+and reports the exact resulting revision before another decision.
+A known failure returns a [receipt](../src/shared/contracts/runtime-results.ts)
+with the observed process and capacity state. A caller with an uncertain
+outcome inspects current state before trying another intent. The read
+`runtime.metrics` pages samples under the caller's current project read
+access.
 
 A claim reserves the managed server of one registration for one
 coordination session. It never starts, stops, moves or selects a server.
@@ -3088,15 +3101,15 @@ admits only these keys.
   historical receipt. Any other slot state is `conflict`/`resource_changed`,
   including another empty version left by a successor that acquired and
   released in between. An acquisition receipt replayed after the claim
-  changed hands is `conflict`/`resource_changed` too. Both rules assume the
-  confirmation came before the successor's write; binding confirmation to
-  the store's revision is an obligation of a later sub-step (see the
-  [delivery plan](auth-phase-p-delivery-plan.md#d3-4-delivery-boundaries)).
+  changed hands is `conflict`/`resource_changed` too. Confirmation compares the
+  store's returned revision with the resolved slot under the lifecycle
+  hold. A successor's revision cannot confirm an earlier effect.
 
-Nothing in this step renews a claim in the background, collects expired
-claims on a timer or releases a claim when its session ends. A claim simply
-stops resolving at its expiry. Storage is schema step 60
-([architecture](architecture.md#registration-claim-slots-schema-step-60-integration-branch-only)).
+The [session rules](auth-phase-p-sessions-plan.md#claims-and-session-closure)
+bound automatic renewal. Ending a session stops renewal and leaves both
+the server and the claim alone. A claim stops resolving at expiry.
+See [schema step 61](architecture.md#claim-cutover-schema-step-61-integration-branch-only)
+for clock persistence, legacy retirement and audit retention.
 
 ### Commit point
 
@@ -3683,8 +3696,7 @@ absent claim.
   another project is `not_found`, even when both are visible.
 - The SQLite resolver reads both kinds through an optional claim reader and
   the runtime's clock. Without that reader both kinds stay
-  `internal`/`resource_kind_unsupported`, which is the production
-  composition today.
+  `internal`/`resource_kind_unsupported`, a state reserved for compositions without the adapter.
 - The scope of an `idle` effect has `recheck()`: it re-enters admission,
   revalidates authority, reads current grants, re-resolves every resource and
   requires the resolution of the commit point unchanged and the request not
@@ -3838,7 +3850,7 @@ must declare `retain`.
 Owner decision `fb1567d5`. An operation may declare `excludedListeners`. In
 open and token mode the dashboard and MCP share the installation actor, so
 `claim.force_release` and `runtime.force_stop` exclude `mcp` in every mode.
-The unmounted claim definitions (D3-4a) also exclude `worker` and `offline`:
+The claim and runtime definitions also exclude `worker` and `offline`:
 `claim.acquire`, `claim.renew` and `claim.release` exclude exactly those
 two, as their live-session requirement demands, and `claim.force_release`
 excludes `mcp`, `worker` and `offline`, so it is online only.
@@ -4040,10 +4052,8 @@ the CLI owns lock-first socket/offline selection and offline drain before releas
   a pending `stage` by the deadline, so every later transport that passes
   `stage` keeps this obligation.
 - **Further uses of `acquire` and idle effects.** D3-3a defines delivery
-  for the four project mutations that prepare an admitted effect. D3-4a
-  adds `claim.acquire` to the runner's private allowlist
-  `ACQUIRING_MUTATIONS`, with tests of its own, while the operation stays
-  unmounted. A new consumer must define and test its delivery. An idle declared effect must
+  for the four project mutations that prepare an admitted effect. The claims
+  and runtime families also acquire the registration hold. A new consumer must define and test its delivery. An idle declared effect must
   also apply the pre-effect policy at the admitted `commit()` recheck.
 - **Background authorization specifications.** Queued or scheduled work keeps
   an immutable authorization specification and an owner reference, never a
@@ -4076,9 +4086,8 @@ the CLI owns lock-first socket/offline selection and offline drain before releas
   [SQLite adapters](#sqlite-adapters)): the grants snapshot, and a resolver for
   the `registration`, `project` and `knowledge_record` kinds. The store exposes their read
   ports for the mounted operations. Every other resource kind has
-  no resolver and answers `internal`. The resolver can also read
-  `project_claim` and `claim` when it is given a claim reader, which no
-  production composition does yet. The SQLite idempotency store (D1b) is
+  no resolver and answers `internal`. The controller supplies the reader for
+  `project_claim` and `claim`. The SQLite idempotency store (D1b) is
   composed by the controller only. All three mounted mutations declare
   `retain`. The offline CLI has no idempotency store. The installation-token, anonymous,
   agent-token and provider-session verifiers exist, with a composite that
@@ -4193,20 +4202,9 @@ the CLI owns lock-first socket/offline selection and offline drain before releas
   not before the grants snapshot is mounted, and the release stays blocked on
   conforming IDs, prevention and an approved repair procedure. The upgrade does
   not remap them, and the grammar is not widened.
-- The claims family (D3-4). D3-4a adds, unmounted: the shared claim input
-  contract and result decoder, the four
-  [claim definitions](#claims-d3-4a-unmounted), the
-  [live-session requirement](#live-session-requirement-d3-4a), the
-  session-bound fingerprint, `claim.acquire` in the runner's acquiring
-  allowlist, the resolver branches of `project_claim` and `claim`,
-  [schema step 60](architecture.md#registration-claim-slots-schema-step-60-integration-branch-only)
-  with its claim slot store, and the bootstrap adapter from that store to
-  the claim ports. Not implemented: composition of the adapter, the claim
-  reader in the production resolver, mounting on any listener, MCP descriptors, CLI verbs, the claim projections of
-  `project.list` and `project.status` (`own`, holder kind, claim ID),
-  background renewal, the lifecycle hold, bridges for the old runtime,
-  configuration and test paths, both dashboards, and the retirement of the
-  old claim and reservation entry points.
+- Until D3-6 and D3-7, legacy configuration writes and test admission
+  cannot establish exact session ownership. They refuse a live claim.
+  A legacy reservation ID never substitutes for the holder binding.
 - The project resource views in row 1.R moved
   to the operations listener. The test queue and capacity resources remain
   on the legacy endpoint until D3-7 and D3-8 respectively.

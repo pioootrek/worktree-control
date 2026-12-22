@@ -310,7 +310,7 @@ operations for claims and runtime control must reach clients together.
    their slot store. Composition tests run on synthetic SQLite. No
    production composition builds the operations, no reader is switched, no
    client changes and the registry stays at 59 operations. See the
-   [contract](authorization-contract.md#claims-d3-4a-unmounted).
+   [contract](authorization-contract.md#claims-and-runtime-d3-4-and-d3-5).
 2. **Later sub-steps.** The lifecycle hold and real delivery, background
    renewal, the read projections (`own`, holder kinds, claim ID), bridges
    for the old runtime, configuration and test paths, mounting, both
@@ -463,8 +463,7 @@ as the D3-4 checklist above.
 | `GET /api/dashboard` in `http-server.ts`, socket `dashboard` in `bootstrap/project-administration.ts` | `project-management.ts` still uses `gateway.dashboard()` for the local `doctor` report | D3-8 removes the aggregate dependency of the local report |
 | `GET /api/dashboard` and `GET /api/dashboard/live` in `http-server.ts` | `reconcile` in `features/dashboard/use-dashboard.ts` still needs the fields listed below | Remove each field with its family. D3-8 deletes the final aggregate endpoints |
 | `GET /api/events` in `http-server.ts` | `connectDashboardEvents` in `dashboard-events.ts` supplies refresh notifications to `useDashboard` | D3-8 replaces the subscription with `events.subscribe`. Events confer no authority |
-| `/api/runtime/mutate`, `/api/runtime/configuration` and `/api/runtime/tests` in `authentication-http.ts` | Human leases, configuration and verification have their own authority and receipts | D3-4 replaces claims, D3-5 runtime effects, D3-6 configuration and D3-7 tests |
-| `ControlService.scopedProjects`, `scopedProjectStatus` and `scopedWorktrees` | Direct service tests cover scoped data disclosure and lease ownership. No HTTP, CLI or MCP caller remains | D3-4 moves the lease assertions to the coordination and claim operations and removes the helpers |
+| `/api/runtime/configuration` and `/api/runtime/tests` in `authentication-http.ts` | The legacy operations refuse a live claim because they cannot prove the exact holder | D3-6 replaces configuration and D3-7 replaces tests |
 | `wait_for_status_change` in `mcp-runtime.ts` and `scoped-runtime-tools.ts` | Only test runs still use this tool after D3-3c moves project waits to `project.wait` | D3-7 moves the run target to `test_run.wait` and removes the tool |
 | Capacity and test queue resources on `/mcp` in `mcp-runtime.ts` and `scoped-diagnostics-tools.ts` | Neither resource is a project read | D3-7 replaces the queue, D3-8 capacity. E removes the empty router and F removes legacy mode |
 | Internal `IdentityService.describeIdentity` calls | `dev-vault-service.ts`, `UserSchedules.authorize` in `src/cli/index.ts` and `remote-verification-controller.ts` recheck existing actors | D3-9, D3-10 and D3-12 replace those readers. D3-1a retired owner sessions and preserved historical author IDs |
@@ -476,8 +475,8 @@ as the D3-4 checklist above.
 
 The installation dashboard uses `session.describe` for the mode and
 `project.list` for visibility, registration name and port. It joins each
-listed registration to its snapshot by `registrationId`. The bootstrap
-does not issue a status request or a Git scan per project. The aggregate
+listed registration to its snapshot by `registrationId`. For claimed registrations, the dashboard
+can request `project.status` for the actions available to this session. The aggregate
 still supplies the following fields.
 
 - D3-3 owns the registration mapping, including registrations without a
@@ -487,8 +486,8 @@ still supplies the following fields.
   Keep worktree metadata used by `worktree-insights.ts` until a
   replacement preserves default-branch protection, merge state and age.
   D3-8 removes the remaining snapshot metadata and discovery diagnostics.
-- D3-4 owns reservation details. D3-5 owns runtime details and resource
-  samples. D3-6 owns configuration and test presets.
+- Claim details come from project reads and resource samples from
+  `runtime.metrics`. D3-6 owns configuration and test presets.
 - D3-7 owns test runs, history and the queue. D3-8 owns storage, capacity,
   Godot web export, MCP status and the listen address of the open-mode banner.
   The listener kind in `session.describe` cannot supply a host and port.

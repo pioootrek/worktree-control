@@ -1807,7 +1807,7 @@ This section describes the D3-4a baseline at step 60. Step 61 changes
 the clock, switch, legacy writer and audit rules described below.
 Step 60 adds `registration_claim_slots` and the one-row
 `registration_claim_floor`, the storage of the initially unmounted
-[claim operations](authorization-contract.md#claims-d3-4a-unmounted).
+[claim operations](authorization-contract.md#claims-and-runtime-d3-4-and-d3-5).
 Schema creation, validation and maintenance (the quarantine and the
 explicit upgrade) already access them. The step leaves
 `reservations`, `human_runtime_leases` and every legacy writer unchanged.
@@ -1823,7 +1823,7 @@ grant. An empty row keeps the registration, its revision and the time of
 its last write. Row checks keep the expiry between 30 s and 1800 s after the
 latest renewal and every stored time an integer from 0 to
 9999-12-31T23:59:59.999Z, the claim code's one time domain
-([contract](authorization-contract.md#claims-d3-4a-unmounted)). They keep
+([contract](authorization-contract.md#claims-and-runtime-d3-4-and-d3-5)). They keep
 the registration ID within the operation contract's ID grammar, 1 to 160
 ASCII characters; `projects` keeps its wider historical IDs, so a
 registration whose ID is outside the grammar cannot get a slot. They bound
