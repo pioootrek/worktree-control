@@ -1,5 +1,5 @@
 import {
-  isClaimId, isClaimWorktreePath, parseClaimInput,
+  isClaimId, isClaimInstant, isClaimWorktreePath, parseClaimInput,
   type ClaimHeldResult, type ClaimInput, type ClaimOperationId, type ClaimReleasedResult, type ClaimResults,
 } from "./claims";
 
@@ -13,8 +13,10 @@ import {
  * - `claimResultOf(operation, value)` checks the shape alone: exactly the
  *   operation's keys (`claimResultKeys`), the registration ID grammar, a
  *   claim ID as the acquisition issues it, a worktree path the input contract
- *   accepts, canonical ISO 8601 text for `expiresAt` and `released: true`. It
- *   returns a fresh copy built field by field.
+ *   accepts, canonical ISO 8601 text of an instant of the claim time domain
+ *   (`isClaimInstant`: from the epoch to `CLAIM_INSTANT_MAX_MS`) for
+ *   `expiresAt` and `released: true`. It returns a fresh copy built field by
+ *   field.
  * - `parseClaimResult(operation, input, value)` also requires agreement with
  *   the request (`input`, parsed again here): the requested registration,
  *   the requested claim for renew and both releases, and the requested
@@ -79,11 +81,12 @@ const registrationIdOf = (value: unknown): string => { ensure(typeof value === "
 const claimIdOf = (value: unknown): string => { ensure(isClaimId(value)); return value as string; };
 const worktreePathOf = (value: unknown): string => { ensure(isClaimWorktreePath(value)); return value as string; };
 
-/** Canonical ISO 8601 text, the form `Date.prototype.toISOString` produces and nothing else. */
+/** Canonical ISO 8601 text, the form `Date.prototype.toISOString` produces and nothing else, of an instant of the claim time domain. */
 function instantOf(value: unknown): string {
   ensure(typeof value === "string" && value.length === 24);
   const time = Date.parse(value as string);
-  ensure(Number.isFinite(time));
+  // Before the epoch is refused too: a canonical 1969 text is 24 characters long, but no claim instant.
+  ensure(isClaimInstant(time));
   ensure(new Date(time).toISOString() === value);
   return value as string;
 }

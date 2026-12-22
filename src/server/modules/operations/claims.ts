@@ -290,9 +290,9 @@ function sessionOf(scope: EffectScope): ClaimHolderRef {
   return session;
 }
 
-/** The phase clock: milliseconds since the epoch as a non-negative safe integer, otherwise `internal`. */
+/** The phase clock: an instant of the claim time domain (`isClaimInstant`, 0 to `CLAIM_INSTANT_MAX_MS`), otherwise `internal`. */
 function clock(now: number): number {
-  if (!isStamp(now)) throw corrupt("invalid_clock");
+  if (!isClaimInstant(now)) throw corrupt("invalid_clock");
   return now;
 }
 

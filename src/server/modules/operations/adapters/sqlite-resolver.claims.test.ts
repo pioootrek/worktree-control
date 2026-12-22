@@ -161,7 +161,7 @@ describe("SQLite resolver: claim slots and instances", () => {
     }
   });
 
-  it("resolves a stored claim only when the claim contract can express it, at the contract's exact boundaries", () => {
+  it("resolves a reader's claim only when the claim contract can express it, at the contract's exact boundaries", () => {
     const { directory } = world();
     const live = { claimId: C1, registrationId: REG, worktreePath: "/w", expiresAt: NOW + 1, holder: ALICE, version: 2 };
     const over = (claim: Record<string, unknown>, now = NOW) => {
@@ -177,16 +177,18 @@ describe("SQLite resolver: claim slots and instances", () => {
       expect(over(claim, now).resolve(slotOf(REG))?.relation, name).toEqual({ kind: "claim", holder: ALICE });
       expect(over(claim, now).resolve(instanceOf(REG, C1))?.relation, name).toEqual({ kind: "claim", holder: ALICE });
     }
-    // Refused one step past each edge, the store's looser values included: internal, never an instance or an empty slot.
+    // Refused one step past each edge, whatever the reader answers: internal, never an instance or an empty slot.
     for (const [name, claim, now] of [
       ["path one unit too long", { ...live, worktreePath: `/${"a".repeat(CLAIM_WORKTREE_PATH_MAX_LENGTH)}` }, NOW],
       ["relative path", { ...live, worktreePath: "w" }, NOW],
       ["path with a control character", { ...live, worktreePath: "/w\tx" }, NOW],
       ["path with a C1 control", { ...live, worktreePath: "/w\u0085" }, NOW],
+      ["path with DEL", { ...live, worktreePath: "/w\u007f" }, NOW],
       ["path with a lone surrogate", { ...live, worktreePath: "/w\ud800" }, NOW],
       ["empty path", { ...live, worktreePath: "" }, NOW],
       ["expiry past the latest receipt instant", { ...live, expiresAt: CLAIM_INSTANT_MAX_MS + 1 }, NOW],
       ["expiry at the largest safe integer", { ...live, expiresAt: Number.MAX_SAFE_INTEGER }, NOW],
+      ["expiry before the epoch", { ...live, expiresAt: -1 }, NOW],
       ["registration outside the grammar", { ...live, registrationId: "reg a1" }, NOW],
       ["registration not text", { ...live, registrationId: 7 }, NOW],
       ["uppercase claim ID", { ...live, claimId: C1.toUpperCase() }, NOW],
@@ -204,13 +206,29 @@ describe("SQLite resolver: claim slots and instances", () => {
     const pending = new SqliteResourceResolver(directory, { reader: { readSlot: () => Promise.resolve(null) as never, readClaim: () => Promise.resolve(null) as never }, now: () => NOW });
     expect(() => pending.resolve(slotOf(REG))).toThrowError(internal("resolver_not_synchronous"));
     expect(() => pending.resolve(instanceOf(REG, C1))).toThrowError(internal("resolver_not_synchronous"));
-    for (const now of [() => Number.NaN, () => -1, () => 1.5, () => { throw new Error("clock"); }]) {
+    for (const now of [() => Number.NaN, () => -1, () => 1.5, () => CLAIM_INSTANT_MAX_MS + 1, () => Number.MAX_SAFE_INTEGER, () => { throw new Error("clock"); }]) {
       const broken = new SqliteResourceResolver(directory, { reader, now });
       expect(() => broken.resolve(slotOf(REG))).toThrowError(expect.objectContaining({ category: "internal" }));
     }
     const { resolver } = world();
     for (const id of [C1, REG, JSON.stringify([REG, "x"]), JSON.stringify(["bad id", C1])]) {
       expect(() => resolver.resolve({ kind: "claim", id }), id).toThrowError(internal("invalid_resource_reference"));
+    }
+  });
+
+  it("reads the clock through the last instant of the claim time domain, and no further", () => {
+    const { directory } = world();
+    const claim = { claimId: C1, registrationId: REG, worktreePath: "/w", expiresAt: CLAIM_INSTANT_MAX_MS, holder: ALICE, version: 2 };
+    const at = (now: number, answer: unknown) => new SqliteResourceResolver(directory, {
+      reader: { readSlot: () => ({ registrationId: REG, version: answer === null ? 3 : 2, claim: answer }), readClaim: () => answer as never }, now: () => now,
+    });
+    // One millisecond before the last instant the claim expiring there is live; at it, it has elapsed; past it the clock is refused.
+    expect(at(CLAIM_INSTANT_MAX_MS - 1, claim).resolve(instanceOf(REG, C1))?.relation).toEqual({ kind: "claim", holder: ALICE });
+    expect(at(CLAIM_INSTANT_MAX_MS, null).resolve(slotOf(REG))).toMatchObject({ version: 3, relation: { holder: null } });
+    expect(at(0, null).resolve(slotOf(REG))).toMatchObject({ version: 3 });
+    for (const now of [CLAIM_INSTANT_MAX_MS + 1, -1]) {
+      expect(() => at(now, null).resolve(slotOf(REG)), String(now)).toThrowError(internal("invalid_claim_clock"));
+      expect(() => at(now, null).resolve(instanceOf(REG, C1)), String(now)).toThrowError(internal("invalid_claim_clock"));
     }
   });
 

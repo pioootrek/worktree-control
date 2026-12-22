@@ -43,10 +43,13 @@ export interface ProjectDirectoryReader {
  * never collect anything; this adapter opens nothing itself and validates
  * everything it reads.
  *
- * - `readSlot`: the slot of a registration, or `null` when the registration
- *   has no slot row yet (version 0). `version` is the slot's version at
- *   `now`: an instance read at or after its expiry has already moved to the
- *   empty revision above it. `claim` is the live claim, or `null`.
+ * - `readSlot`: the slot of a registration at `now`. The store answers
+ *   `null` when the registration does not exist, and a version-0 object
+ *   without a claim when it exists but has no slot row yet. The resolver
+ *   looks the registration up first, so here either answer reads as the
+ *   empty slot at version 0. `version` is the slot's version at `now`: an
+ *   instance read at or after its expiry has already moved to the empty
+ *   revision above it. `claim` is the live claim, or `null`.
  * - `readClaim`: the live claim with this ID at `now`, of whichever
  *   registration, or `null` (released, expired, superseded or unknown).
  */
@@ -186,10 +189,17 @@ function storedProjectId(value: unknown, reason: string): ProjectId {
  *   of another registration (a sibling under the same parent included), is
  *   `null`. A malformed answer is `internal`.
  *
- *   Both claim kinds read the clock once per lookup. The runner reads its
- *   phase clock before it resolves, from the same runtime clock, so a claim
- *   live here is also live at the phase's `now` that the handler and the
- *   store's compare-and-set use.
+ *   Each claim lookup reads the clock again, once, after the registration
+ *   resolved; a sample outside the claim time domain (0 to
+ *   `CLAIM_INSTANT_MAX_MS`) is `internal`/`invalid_claim_clock`. Sharing the
+ *   runtime clock function with the runner does not make the times equal:
+ *   the runner captures its phase time (`scope.now`, used by the handler and
+ *   the store's compare-and-set) once, earlier, so within one phase the two
+ *   samples can differ by however far the clock moved. At the exact expiry
+ *   boundary a claim this lookup saw live can be elapsed at the phase time,
+ *   or the reverse after a clock rollback. Passing the runner's phase `now`
+ *   into claim resolution is an obligation of the sub-step that mounts the
+ *   claim operations.
  * - `knowledge_record`: the ID is the canonical encoding of `knowledgeRecordRef`
  *   (project, kind, record ID); any other ID is `internal`/
  *   `invalid_resource_reference`. The record is looked up in its kind's own
@@ -307,21 +317,24 @@ export class SqliteResourceResolver implements ResourceResolver {
     return claims;
   }
 
-  /** The clock of one claim lookup: milliseconds since the epoch as a non-negative safe integer, otherwise `internal`. */
+  /** The clock of one claim lookup: an instant of the claim time domain (`isClaimInstant`), otherwise `internal`. */
   #claimClock(claims: ClaimSlotResolution): number {
     const now: unknown = read(() => claims.now(), "claim_clock_failed");
-    if (!isStamp(now)) throw new OperationError("internal", "invalid_claim_clock");
+    if (!isClaimInstant(now)) throw new OperationError("internal", "invalid_claim_clock");
     return now;
   }
 
   /**
    * A live claim the reader answered, validated against the claim contract;
-   * anything malformed is `internal`/`invalid_stored_claim`. The store is
-   * looser than the contract (its paths may hold control characters, its
-   * instants run to the largest safe integer), so a stored claim the
-   * contract cannot express (a registration ID outside its grammar, a path
-   * outside `isClaimWorktreePath`, an expiry past `CLAIM_INSTANT_MAX_MS`)
-   * never resolves: no receipt of it could be decoded.
+   * anything malformed is `internal`/`invalid_stored_claim`. The step-60
+   * store already keeps worktree paths and instants within the contract's
+   * grammars; this adapter checks every field again rather than trust the
+   * reader, so an answer the contract cannot express (a registration ID
+   * outside its grammar, a path outside `isClaimWorktreePath`, an expiry
+   * outside `isClaimInstant`) never resolves: no receipt of it could be
+   * decoded. A registration row itself fails earlier, as
+   * `invalid_stored_registration`, and a reader that throws is
+   * `claim_slot_read_failed` or `claim_read_failed`.
    */
   #storedClaim(value: unknown): StoredClaim {
     const invalid = () => new OperationError("internal", "invalid_stored_claim");

@@ -158,7 +158,9 @@ describe("claim adapter: acquisition preparation", () => {
     expect(await refusal(claimPorts(store, { git }).prepare(request, undefined))).toMatchObject({ category: "internal", reason: "invalid_worktree_listing" });
   });
 
-  it("passes the runner's signal from the acquisition's preparation to the listing and keeps no lease after an abort", async () => {
+  // Operation-to-adapter forwarding only: the signal is handed to the definition directly, so this does not show that the runner
+  // forwards its own signal (the runner's side is covered in runner.claim-acquire.test.ts).
+  it("forwards the signal given to the acquisition's preparation to the listing, and gives no lease after an abort", async () => {
     const { store, calls: storeCalls } = storeDouble();
     const { git, calls } = gitOver(new GitCommandAdmission(1), untilAborted);
     const acquire = claimOperations(store, { git })["claim.acquire"];

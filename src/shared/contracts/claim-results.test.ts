@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { ClaimResultError, claimResultKeys, claimResultOf, parseClaimResult, type ClaimResultFault } from "./claim-results";
-import { CLAIM_INSTANT_MAX_MS, CLAIM_INVALID_INPUT, parseClaimInput, type ClaimOperationId } from "./claims";
+import { CLAIM_INSTANT_MAX_MS, CLAIM_INVALID_INPUT, CLAIM_WORKTREE_PATH_MAX_LENGTH, parseClaimInput, type ClaimOperationId } from "./claims";
 
 const R = "reg-1";
 const C = "0b6f3f8e-6c1a-4d2e-9f00-1a2b3c4d5e6f";
@@ -48,11 +48,26 @@ describe("claim result decoders", () => {
     }
   });
 
-  it("decodes an expiry exactly up to the contract's latest instant", () => {
+  it("decodes an expiry exactly within the claim time domain: from the epoch to the contract's latest instant", () => {
     const latest = new Date(CLAIM_INSTANT_MAX_MS).toISOString();
     expect(claimResultOf("claim.renew", held({ expiresAt: latest })).expiresAt).toBe(latest);
     expect(claimResultOf("claim.acquire", held({ expiresAt: new Date(0).toISOString() })).expiresAt).toBe("1970-01-01T00:00:00.000Z");
-    expect(fault(() => claimResultOf("claim.renew", held({ expiresAt: new Date(CLAIM_INSTANT_MAX_MS + 1).toISOString() })))).toBe("malformed_result");
+    // One step outside at each end. One millisecond before the epoch is canonical 24-character text, so only the domain check refuses it.
+    const beforeEpoch = new Date(-1).toISOString();
+    expect(beforeEpoch).toBe("1969-12-31T23:59:59.999Z");
+    for (const expiresAt of [beforeEpoch, new Date(CLAIM_INSTANT_MAX_MS + 1).toISOString()]) {
+      expect(fault(() => claimResultOf("claim.renew", held({ expiresAt }))), expiresAt).toBe("malformed_result");
+      expect(fault(() => claimResultOf("claim.acquire", held({ expiresAt }))), expiresAt).toBe("malformed_result");
+    }
+  });
+
+  it("decodes a worktree path exactly by the contract's path rule, the same boundary values as the predicate's", () => {
+    for (const worktreePath of ["/", `/${"a".repeat(CLAIM_WORKTREE_PATH_MAX_LENGTH - 1)}`, "/with space /é"]) {
+      expect(claimResultOf("claim.acquire", held({ worktreePath })).worktreePath, worktreePath).toBe(worktreePath);
+    }
+    for (const worktreePath of ["", `/${"a".repeat(CLAIM_WORKTREE_PATH_MAX_LENGTH)}`, "relative", "/tab\there", "/del\u007f", "/c1\u009f", "/lone\udc00", 1, null]) {
+      expect(fault(() => claimResultOf("claim.renew", held({ worktreePath }))), JSON.stringify(worktreePath)).toBe("malformed_result");
+    }
   });
 
   it("refuses malformed shapes and values", () => {

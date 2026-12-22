@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { CLAIM_INSTANT_MAX_MS, type ClaimOperationId } from "@/shared/contracts/claims";
+import { CLAIM_INSTANT_MAX_MS, CLAIM_WORKTREE_PATH_MAX_LENGTH, type ClaimOperationId } from "@/shared/contracts/claims";
 import type { ProjectId } from "@/shared/contracts/operations";
 import { SqliteResourceResolver, type ClaimSlotReader, type ProjectDirectoryReader } from "./adapters/sqlite-resolver";
 import { mintOfflineContext, type AuthenticationContext } from "./authentication-context";
@@ -605,6 +605,8 @@ describe("claim.renew", () => {
     for (const [name, change] of [
       ["a path with a control character", { worktreePath: "/repo/a/\u0007bell" }],
       ["a relative path", { worktreePath: "repo/a" }],
+      ["a path one unit too long", { worktreePath: `/${"a".repeat(CLAIM_WORKTREE_PATH_MAX_LENGTH)}` }],
+      ["a path with a lone surrogate", { worktreePath: "/repo/a\udc00" }],
       ["an expiry past the latest receipt instant", { expiresAt: CLAIM_INSTANT_MAX_MS + 1 }],
     ] as const) {
       const world = claimWorld();

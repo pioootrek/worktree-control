@@ -13,6 +13,7 @@ import { A, createWorld, credentialSession, localOperatorSession, MemoryIdempote
 import { resolveAppPaths } from "@/server/paths";
 import { ownedFixtureDatabase } from "@/server/unmanaged-sqlite-fixture";
 import type { Worktree } from "@/shared/contracts";
+import { CLAIM_INSTANT_MAX_MS } from "@/shared/contracts/claims";
 import { claimAuditActor, claimOperations, claimSlotResolution } from "./claims";
 
 /**
@@ -360,7 +361,68 @@ describe("claims over the real store", () => {
     expect(world.slotRow(regA.id)).toMatchObject({ claim_id: successor });
   });
 
-  it("lets only a human with runtime:administer force a release, on the API listener, recorded for audit", async () => {
+  it("refuses both replays once an ordinary successor acquired and released the same registration, though the slot is empty again", async () => {
+    const world = installation();
+    const { alice, carol, regA } = world;
+    const input = { registrationId: regA.id, worktreePath: regA.main };
+    const claimId = valueOf(await world.run("acquire", world.as(alice), input, "k-acquire")).claimId as string;
+    const released = await world.run("release", world.as(alice), { registrationId: regA.id, claimId }, "k-release");
+    expect(valueOf(released)).toEqual({ registrationId: regA.id, claimId, released: true });
+    const confirmed = world.slotRow(regA.id)!;
+    expect(await world.run("release", world.as(alice), { registrationId: regA.id, claimId }, "k-release")).toEqual({ ...released, replayed: true });
+    // An ordinary successor on the same registration: acquires and releases, leaving an empty slot at a later version.
+    const successor = await acquire(world, world.as(carol));
+    expect(await world.run("release", world.as(carol), { registrationId: regA.id, claimId: successor })).toMatchObject({ ok: true });
+    const empty = world.slotRow(regA.id)!;
+    expect(empty).toEqual({ revision: confirmed.revision + 2, claim_id: null, expires_at: null, holder_session_id: null });
+    // The receipt replays only against the confirmed empty version, not against any empty slot.
+    await world.writesNothing([regA.id], async () => {
+      expect(await world.run("release", world.as(alice), { registrationId: regA.id, claimId }, "k-release")).toMatchObject(CHANGED);
+      expect(await world.run("acquire", world.as(alice), input, "k-acquire")).toMatchObject(CHANGED);
+    });
+  });
+
+  it("keeps a claim expiring at the last instant of the claim time domain readable, renewable and releasable before it, and refuses an expiry past it", async () => {
+    const LAST = CLAIM_INSTANT_MAX_MS;
+    const world = installation();
+    const { alice, maria, regA, regA2, regB } = world;
+    // Acquired with the maximum TTL at LAST - TTL: both claims expire exactly at the last instant.
+    world.clock.now = LAST - TTL;
+    const receipt = valueOf(await world.run("acquire", world.as(alice), { registrationId: regA.id, worktreePath: regA.main }));
+    expect(receipt).toMatchObject({ expiresAt: "9999-12-31T23:59:59.999Z" });
+    const held = receipt.claimId as string;
+    const forced = await acquire(world, world.as(alice), regA2);
+    expect(world.slotRow(regA.id)).toMatchObject({ claim_id: held, expires_at: LAST });
+    expect(world.slotRow(regA2.id)).toMatchObject({ claim_id: forced, expires_at: LAST });
+    // A renewal that keeps the expiry within the domain succeeds and keeps it at the last instant.
+    world.clock.now = LAST - TTL + 10_000;
+    expect(valueOf(await world.run("renew", world.as(alice), { registrationId: regA.id, claimId: held, ttlSeconds: 30 })))
+      .toEqual({ registrationId: regA.id, claimId: held, worktreePath: regA.main, expiresAt: "9999-12-31T23:59:59.999Z" });
+    // One millisecond before it: the real port still reads both claims live.
+    world.clock.now = LAST - 1;
+    expect(world.store.claimSlots().readSlot(regA.id, LAST - 1)).toMatchObject({ claim: { claimId: held, expiresAt: LAST } });
+    expect(world.store.claimSlots().readClaim(forced, LAST - 1)).toMatchObject({ claimId: forced, expiresAt: LAST });
+    // A renewal or an acquisition whose new expiry would pass the last instant is refused before the commit point.
+    await world.writesNothing([regA.id, regB.id], async () => {
+      expect(await world.run("renew", world.as(alice), { registrationId: regA.id, claimId: held, ttlSeconds: 30 })).toMatchObject(refusal("internal", "invalid_clock"));
+      expect(await world.run("acquire", world.as(maria), { registrationId: regB.id, worktreePath: regB.main, ttlSeconds: 30 })).toMatchObject(refusal("internal", "invalid_clock"));
+    });
+    expect(world.slotRow(regB.id)).toBeUndefined();
+    // Both releases still work one millisecond before it.
+    expect(valueOf(await world.run("release", world.as(alice), { registrationId: regA.id, claimId: held }))).toEqual({ registrationId: regA.id, claimId: held, released: true });
+    expect(valueOf(await world.run("force", world.as(maria), { registrationId: regA2.id, claimId: forced }))).toEqual({ registrationId: regA2.id, claimId: forced, released: true });
+    expect(world.slotRow(regA.id)).toMatchObject({ claim_id: null });
+    expect(world.slotRow(regA2.id)).toMatchObject({ claim_id: null });
+    // At the last instant itself a fresh acquisition's expiry passes it too: refused, nothing written.
+    world.clock.now = LAST;
+    await world.writesNothing([regA.id], async () => {
+      expect(await world.run("acquire", world.as(alice), { registrationId: regA.id, worktreePath: regA.main, ttlSeconds: 30 })).toMatchObject(refusal("internal", "invalid_clock"));
+    });
+  });
+
+  // Better-auth mode, as every context of this installation: the human-account rule. In open and token mode the installation
+  // actor on the API may force a release too (dispositions decision 47); claims.test.ts pins that table.
+  it("in better-auth mode lets only a human account with runtime:administer force a release, on the API listener, recorded for audit", async () => {
     const world = installation();
     const { alice, carol, maria, robot, regA } = world;
     const claimId = await acquire(world, world.as(alice));

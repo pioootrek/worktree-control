@@ -101,14 +101,17 @@ describe("claim input contract", () => {
     expect(refused("claim.acquire", { registrationId: R })).toBe(true);
   });
 
-  it("shares the path rule with every stored-path check", () => {
+  // Predicate tests: the shared predicates alone. Each consumer runs the same boundary values in its own test (the result decoder
+  // in claim-results.test.ts, the resolver in sqlite-resolver.claims.test.ts, the handler in claims.test.ts), so removing a
+  // check from a consumer fails there.
+  it("predicate isClaimWorktreePath: the path rule at its boundaries", () => {
     for (const path of ["/", `/${"a".repeat(CLAIM_WORKTREE_PATH_MAX_LENGTH - 1)}`, "/with space /é"]) expect(isClaimWorktreePath(path), path).toBe(true);
     for (const path of ["", `/${"a".repeat(CLAIM_WORKTREE_PATH_MAX_LENGTH)}`, "relative", "/tab\there", "/del\u007f", "/c1\u009f", "/lone\udc00", 1, null]) {
       expect(isClaimWorktreePath(path), JSON.stringify(path)).toBe(false);
     }
   });
 
-  it("bounds a receipt's instant to the canonical ISO 8601 domain", () => {
+  it("predicate isClaimInstant: the claim time domain at its boundaries", () => {
     expect(new Date(CLAIM_INSTANT_MAX_MS).toISOString()).toBe("9999-12-31T23:59:59.999Z");
     expect(new Date(CLAIM_INSTANT_MAX_MS + 1).toISOString()).toHaveLength(27);
     for (const value of [0, 1, CLAIM_INSTANT_MAX_MS]) expect(isClaimInstant(value), String(value)).toBe(true);
