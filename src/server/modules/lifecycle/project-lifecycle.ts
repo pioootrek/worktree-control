@@ -15,7 +15,11 @@ export interface OperationActor {
   binding?: ReservationBinding;
 }
 
-/** Exclusive hold on one registration for an unmounted move or detach. */
+/**
+ * Exclusive hold on one registration: a registration hold for an unmounted
+ * move or detach (`tryAcquireRegistration`), or the lifecycle hold of an
+ * operations-runtime mutation (`holdRegistration`).
+ */
 export interface RegistrationLease {
   /** Idempotent. Lets queued serialized work, maintenance and scans proceed. */
   release(): void;
@@ -50,11 +54,15 @@ export function leaseTokenHash(token: string): string {
 export class ProjectLifecycle {
   private readonly locks = new Map<string, Promise<unknown>>();
   /**
-   * Marks lock entries that descend from a registration hold. A hold sits at
-   * the root of its project's chain; serialized work queued behind it shares
-   * its state, so maintenance and scans see the hold until it is released.
+   * The number of granted, unreleased holds per registration: registration
+   * holds (`tryAcquireRegistration`) and lifecycle holds (`holdRegistration`).
+   * Not a lock: the chain in `locks` orders the work. While a registration
+   * counts here, new maintenance and scan permits of it are refused. A hold
+   * counts from its grant to its release, never while it only waits in the
+   * chain, so it neither masks an earlier holder nor fences serialized work
+   * ahead of it (cache deletion takes its maintenance permit inside it).
    */
-  private readonly registrationHolds = new WeakMap<Promise<unknown>, { released: boolean }>();
+  private readonly heldRegistrations = new Map<string, number>();
   private readonly pendingStarts = new Set<string>();
   private readonly maintenance = new Set<string>();
   private readonly scans = new Set<string>();
@@ -221,8 +229,6 @@ export class ProjectLifecycle {
     if (this.closing) throw new Error("Kontroler jest zamykany i nie przyjmuje nowych operacji.");
     const previous = this.locks.get(projectId);
     const current = (previous ?? Promise.resolve()).catch(() => undefined).then(() => this.admission.run(operation));
-    const hold = previous && this.registrationHolds.get(previous);
-    if (hold) this.registrationHolds.set(current, hold);
     this.locks.set(projectId, current);
     try {
       return await this.admission.idle(() => current);
@@ -244,6 +250,16 @@ export class ProjectLifecycle {
    * or once granted) or when `signal` aborts first; a refused hold never
    * blocks its successors. `release` is idempotent and synchronous;
    * shutdown drain waits for it.
+   *
+   * From its grant to its release new maintenance and scan permits of the
+   * registration are refused, as under a registration hold. Permits taken
+   * before the grant stay valid: the hold neither waits for nor refuses
+   * because of them. A storage scan only reads, so refusing a runtime change
+   * for it would deny normal runtime work for a background measurement; cache
+   * deletion, the destructive maintenance of a registration's worktree, runs
+   * as serialized work of the same chain and is over before the grant; and a
+   * remote verification attempt's permits cover its own controller-owned
+   * workspace and source cache, never a worktree the runtime launches from.
    */
   async holdRegistration(id: string, signal?: AbortSignal): Promise<RegistrationLease> {
     if (typeof id !== "string" || id.length === 0) throw new TypeError("A lifecycle hold needs a registration ID.");
@@ -254,13 +270,13 @@ export class ProjectLifecycle {
     let resolveHold!: () => void;
     const held = new Promise<void>((resolve) => { resolveHold = resolve; });
     const current = ready.then(() => held);
-    const inherited = previous && this.registrationHolds.get(previous);
-    if (inherited) this.registrationHolds.set(current, inherited);
     this.locks.set(id, current);
     let released = false, granted = false;
+    let unmark: (() => void) | null = null;
     const release = () => {
       if (released) return;
       released = true;
+      unmark?.();
       resolveHold();
       // Queued successors own the entry once they replaced it. A granted hold that is still the head leaves at once, as
       // a registration hold does; one refused while queued leaves once its predecessors settled.
@@ -277,6 +293,7 @@ export class ProjectLifecycle {
       const outcome = await Promise.race([ready.then(() => "ready" as const), aborted]);
       if (outcome === "aborted" || signal?.aborted) { release(); throw new LifecycleHoldRefused("cancelled"); }
       granted = true;
+      unmark = this.markHeld(id);
       if (this.closing) { release(); throw new LifecycleHoldRefused("closing"); }
     } finally {
       if (onAbort) signal?.removeEventListener("abort", onAbort);
@@ -301,13 +318,14 @@ export class ProjectLifecycle {
     if (this.hasWorktreePermit(id) || !this.runtimeSettled(id)) return null;
     let resolveHold!: () => void;
     const hold = new Promise<void>((resolve) => { resolveHold = resolve; });
-    const state = { released: false };
-    this.registrationHolds.set(hold, state);
+    const unmark = this.markHeld(id);
+    let released = false;
     this.locks.set(id, hold);
     return Object.freeze({
       release: () => {
-        if (state.released) return;
-        state.released = true;
+        if (released) return;
+        released = true;
+        unmark();
         // Queued successors own the entry now and remove it themselves.
         if (this.locks.get(id) === hold) this.locks.delete(id);
         resolveHold();
@@ -357,9 +375,19 @@ export class ProjectLifecycle {
   }
 
   private registrationHeld(projectId: string): boolean {
-    const head = this.locks.get(projectId);
-    const hold = head && this.registrationHolds.get(head);
-    return hold ? !hold.released : false;
+    return this.heldRegistrations.has(projectId);
+  }
+
+  /** Counts a granted hold of `id`; the returned function uncounts it, at most once. */
+  private markHeld(id: string): () => void {
+    this.heldRegistrations.set(id, (this.heldRegistrations.get(id) ?? 0) + 1);
+    let done = false;
+    return () => {
+      if (done) return;
+      done = true;
+      const count = (this.heldRegistrations.get(id) ?? 1) - 1;
+      if (count > 0) this.heldRegistrations.set(id, count); else this.heldRegistrations.delete(id);
+    };
   }
 
   private hasWorktreePermit(projectId: string): boolean {
