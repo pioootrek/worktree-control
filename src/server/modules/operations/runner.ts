@@ -526,13 +526,17 @@ const FINGERPRINT_VERSION = "hmac-sha256:v1:";
 const ATTACHMENT_UPLOAD = "knowledge.create_attachment";
 const ATTACHMENT_BATCH = "knowledge.check_attachment_batch";
 /**
- * D3-3a: the project mutations whose admitted effect with a declared commit
- * point needs SQL-free preparation first (Git discovery, port selection),
- * held as the lease of `acquire`. Only these may bring `acquire` to
+ * The mutations whose admitted effect with a declared commit point needs
+ * SQL-free preparation first, held as the lease of `acquire`: the project
+ * mutations (D3-3a: Git discovery, port selection) and `claim.acquire`
+ * (D3-4 decision L4: the requested worktree checked against the
+ * registration's discovered worktrees). Only these may bring `acquire` to
  * `mutationRelease`; any other `acquire` there, and `acquire` with any other
  * effect shape, stays `internal`/`invalid_operation` before any reservation.
  */
-const PROJECT_ACQUIRE: ReadonlySet<string> = new Set(["project.create", "registration.attach", "registration.move", "registration.detach"]);
+const ACQUIRING_MUTATIONS: ReadonlySet<string> = new Set([
+  "project.create", "registration.attach", "registration.move", "registration.detach", "claim.acquire",
+]);
 /**
  * What every retry lookup decides on the current and on the record's
  * resolution, whatever the batch definition declares: the batch's own
@@ -1631,9 +1635,9 @@ export class OperationRunner {
    * `internal`/`provider_decision_unavailable`. `admittedOnly` (for
    * `mutationRelease`) also refuses an idle effect as
    * `internal`/`invalid_operation`; it accepts admitted and provider effects.
-   * There it accepts `acquire` only for an ID in `PROJECT_ACQUIRE` with an
-   * admitted effect that declares its commit point (D3-3a), capturing the
-   * method once; every other `acquire` is `internal`/`invalid_operation`.
+   * There it accepts `acquire` only for an ID in `ACQUIRING_MUTATIONS` with an
+   * admitted effect that declares its commit point (D3-3a, D3-4), capturing
+   * the method once; every other `acquire` is `internal`/`invalid_operation`.
    */
   private mutationPlan<I, R, P extends object>(operation: MutationOperation<I, R, P>, raw: unknown, idempotencyKey: string | undefined,
     admittedOnly: boolean): MutationPlan<I> {
@@ -1647,8 +1651,8 @@ export class OperationRunner {
     if (admittedOnly && plan.mode === "idle") throw new OperationError("internal", "invalid_operation");
     let acquire: MutationPlan<I>["acquire"] = null;
     if (admittedOnly && method !== undefined) {
-      // D3-3a: a wait before a synchronous admitted declared effect of the project mutations, nothing else.
-      if (typeof id !== "string" || !PROJECT_ACQUIRE.has(id) || plan.mode !== "admitted" || plan.commitPoint !== "declared" || typeof method !== "function") {
+      // D3-3a, D3-4: a wait before a synchronous admitted declared effect of the acquiring mutations, nothing else.
+      if (typeof id !== "string" || !ACQUIRING_MUTATIONS.has(id) || plan.mode !== "admitted" || plan.commitPoint !== "declared" || typeof method !== "function") {
         throw new OperationError("internal", "invalid_operation");
       }
       acquire = (value, signal) => Reflect.apply(method as (i: I, s: AbortSignal | undefined) => unknown, operation, [value, signal]);
@@ -1895,7 +1899,7 @@ export class OperationRunner {
       // 2. Optional SQL-free wait (for example a project lock) outside admission.
       //    Ownership is recorded the moment the acquire resolves, inside the
       //    callback, so a failed re-admission still releases it exactly once.
-      //    A delivery reaches here with `acquire` only for a project mutation (D3-3a).
+      //    A delivery reaches here with `acquire` only for an acquiring mutation (D3-3a, D3-4).
       /**
        * D3-3a: a delivery's rejected `acquire` or invalid lease, latched here
        * outside admission and answered only inside phase 3, after its fresh
@@ -2398,9 +2402,9 @@ export class OperationRunner {
    * and a failed `stage` are returned as `refused` without a write.
    *
    * Only an admitted or a provider effect without `acquire` is accepted, and
-   * (D3-3a) an admitted effect with a declared commit point and `acquire` of
-   * `project.create`, `registration.attach`, `registration.move` or
-   * `registration.detach`; anything else is `internal`/`invalid_operation`
+   * (D3-3a, D3-4) an admitted effect with a declared commit point and
+   * `acquire` of `project.create`, `registration.attach`, `registration.move`,
+   * `registration.detach` or `claim.acquire`; anything else is `internal`/`invalid_operation`
    * before any reservation. Such an `acquire` runs once, after a fresh owned
    * reservation and never for a replay, outside admission; its wait ends at
    * an abort (`request_cancelled`, returned), and a lease that arrives later
