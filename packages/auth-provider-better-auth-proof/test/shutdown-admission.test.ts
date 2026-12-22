@@ -38,7 +38,7 @@ describe("owning service shutdown with strict provider admission", () => {
       await vi.waitFor(() => expect(logs.finishTest).toHaveBeenCalledOnce());
       backup = f.run(() => ({ pending: f.store.backup(destination) })).then(value => value.pending);
       let closed = false; shutdown = service.shutdown().then(() => { closed = true; });
-      await expect(service.operate(project.id, "start", f.root)).rejects.toThrow("zamykany");
+      await expect(service.holdRegistration(project.id)).rejects.toMatchObject({ reason: "closing" });
       expect(() => jobs.enqueue(input)).toThrow("zamknięta");
       await sleep(20); expect(closed).toBe(false);
       expect(existsSync(`${f.path}.owner.lock`)).toBe(true);
@@ -67,7 +67,7 @@ describe("owning service shutdown with strict provider admission", () => {
       expect(existsSync(`${f.path}.owner.lock`)).toBe(true);
       expect(() => new SqliteStateStore(f.path)).toThrow();
       await expect(f.runtime.resolve(new Headers())).rejects.toMatchObject({ code: "provider_disposed" });
-      await expect(service.operate("new-project", "start", f.root)).rejects.toThrow("zamykany");
+      await expect(service.holdRegistration("new-project")).rejects.toMatchObject({ reason: "closing" });
       // Internal core completion remains possible during drain; lifecycle admission is the firewall.
       expect(await f.store.admission.run(() => f.store.listProjects())).toEqual([]);
       hold.resume();
