@@ -1,7 +1,9 @@
+// test-tier: heavy (child processes)
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { sessionClaimFixture } from "@/server/control-service-runtime-fixture";
 import { nullLogWriter } from "@/server/log-writer";
 import { SqliteStateStore } from "@/server/sqlite-store";
 import { ProjectTestCommandResolver } from "@/server/test-command";
@@ -73,15 +75,18 @@ describe("project preset timeouts", () => {
     finally { reopened.close(); }
   });
 
-  it("rejects invalid values and reservation conflicts without changing policy", async () => {
+  it("rejects invalid values and a live session claim without changing policy", async () => {
     const { store, service, projects: [project], paths } = fixture();
     for (const timeout of [0, -1, 0.1, NaN, Infinity, 86_400_001, undefined, "1800000"]) {
       await expect(service.setTestPresetTimeout(project.id, "godot:check", timeout as number)).rejects.toThrow();
     }
     await expect(service.setTestPresetTimeout(project.id, "__proto__", 1000)).rejects.toThrow();
-    store.acquireReservation({ projectId: project.id, worktreePath: paths[0], kind: "human", owner: "someone-else" });
-    await expect(service.setTestPresetTimeout(project.id, "godot:check", 1000, { owner: "agent:test" })).rejects.toThrow();
+    // Cutover (D3-5): a session claim held by another session refuses the legacy configuration write of every actor.
+    const claimId = sessionClaimFixture(store, project.id, paths[0]);
+    await expect(service.setTestPresetTimeout(project.id, "godot:check", 1000, { owner: "agent:test" })).rejects.toMatchObject({ code: "claim_conflict" });
+    await expect(service.setTestPresetTimeout(project.id, "godot:check", 1000)).rejects.toMatchObject({ code: "claim_conflict" });
     expect(store.getProject(project.id)!.testPresetTimeouts).toEqual({});
+    expect(store.claimSlots().readSlot(project.id, Date.now())?.claim).toMatchObject({ claimId, worktreePath: paths[0] });
   });
 
   it("enforces the configured timeout and confirms cleanup of a real queued process", async () => {

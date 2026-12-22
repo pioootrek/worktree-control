@@ -73,6 +73,9 @@ describe("verification-only application workflow", () => {
     const f = fixture(godot);
     const project = { id: await f.registrations.register("Verification", { repositoryPath: f.repository, port: 3210, launchPreset: godot ? "auto" : "none" }) };
     expect(f.store.getProject(project.id)).toMatchObject({ launchPreset: "none", executable: "", args: [], tlsMode: "off" });
+    // Registration selects the repository's own worktree; no refused effect below may change the selection.
+    const selected = f.store.getProject(project.id)?.selectedWorktreePath;
+    expect(selected).toBe(f.repository);
     // The effects of runtime.start, restart and switch refuse before their commit point: no decision, Git, port probe,
     // capacity, selection or process step (D3-5). A stop of a server that is not running is a no-op that touched nothing.
     const refusal = { category: "conflict", reason: "no_managed_server" };
@@ -96,7 +99,7 @@ describe("verification-only application workflow", () => {
     expect(f.portInUse).not.toHaveBeenCalled();
     await expect(f.service.setProjectTls(project.id, { mode: "generated", keyPath: null, certPath: null, caPath: null })).rejects.toThrow("no managed server");
     expect(f.store.claimSlots().readSlot(project.id, Date.now())?.claim ?? null).toBeNull();
-    expect(f.store.getProject(project.id)?.selectedWorktreePath ?? null).toBeNull();
+    expect(f.store.getProject(project.id)?.selectedWorktreePath).toBe(selected);
     expect(f.service.serverCapacity()).toMatchObject({ used: 0, available: 1, holders: [] });
     expect(f.start).not.toHaveBeenCalled(); expect(f.stop).not.toHaveBeenCalled();
     await expect(f.processes.start(f.store.getProject(project.id)!, f.repository)).rejects.toThrow("no managed server");
@@ -112,6 +115,7 @@ describe("verification-only application workflow", () => {
       expect(gate.calls).toEqual([]);
     }
     expect(f.service.serverCapacity()).toMatchObject({ used: 0, available: 1, holders: [] });
+    expect(f.store.getProject(project.id)?.selectedWorktreePath).toBe(selected);
     expect(f.start).toHaveBeenCalledTimes(1); // The direct defensive start above refused before spawn.
     expect(f.stop).not.toHaveBeenCalled();
   });

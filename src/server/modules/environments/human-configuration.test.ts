@@ -56,13 +56,13 @@ describe("human configuration: cutover fence", () => {
     let fenceCalls = 0;
     const { configuration, calls } = service(() => ++fenceCalls > 1);
     expect(await refusal(configuration.execute(select, actor))).toMatchObject({ code: "claim_stale" });
-    expect(calls).toContain("begin");
-    expect(calls).not.toContain("commit");
+    // The intent is stored behind the first fence; the serialized phase's fence refuses before the commit.
+    expect(calls).toEqual(["fence", "begin", "fence"]);
   });
 
-  it("commits with an empty slot", async () => {
+  it("commits with an empty slot, fenced before the intent, in the serialized phase, before the commit and before delivery", async () => {
     const { configuration, calls } = service(() => false);
-    await configuration.execute(select, actor);
-    expect(calls.at(-1)).toBe("commit");
+    expect(await configuration.execute(select, actor)).toMatchObject({ outcome: "completed" });
+    expect(calls).toEqual(["fence", "begin", "fence", "fence", "commit", "fence"]);
   });
 });
