@@ -25,6 +25,11 @@ import { loadProof } from "./fixture";
 import { seedHuman } from "./account-seeds";
 import { pauseProvisioning } from "./strict-fixture";
 
+/**
+ * The live installation-authorized runtime read whose answer shows the active mode's authority: `GET /api/dashboard`,
+ * behind the same runtime authentication as the retired `GET /api/metrics` (D3-5), which every mode now answers 404.
+ */
+const DASHBOARD = "/api/dashboard";
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
 async function listen(server: Server, path: string) {
@@ -112,7 +117,7 @@ describe("restart-only CLI mode selection across real private/public listeners",
       expect(readFileSync(f.paths.serviceAccessPath, "utf8")).toBe(access);
       expect(await mcpConfigToken(f.paths, { environment: {}, processExists: () => false })).toEqual(mode === "open" ? null : mode === "legacy" ? expect.any(String) : INSTALLATION_TOKEN_PLACEHOLDER);
       expect(await mcpConfigToken(f.paths, { environment: {} })).toEqual(mode === "open" ? null : mode === "legacy" ? expect.any(String) : INSTALLATION_TOKEN_PLACEHOLDER);
-      expect((await call(live.httpPath, "/api/metrics")).status).toBe(mode === "open" ? 200 : 401);
+      expect((await call(live.httpPath, DASHBOARD)).status).toBe(mode === "open" ? 200 : 401);
       expect(() => new SqliteStateStore(f.paths.databasePath)).toThrow();
     } finally { await live.shutdown(); }
     expect(existsSync(f.paths.controllerLockPath)).toBe(false); expect(existsSync(`${f.paths.databasePath}.owner.lock`)).toBe(false);
@@ -120,7 +125,7 @@ describe("restart-only CLI mode selection across real private/public listeners",
     const restarted = await boot(f.root, f.paths);
     try {
       expect(await cli(f.paths, ["status"])).toMatchObject({ mode: next, activeMode: next, configuredMode: next, restartRequired: false });
-      expect((await call(restarted.httpPath, "/api/metrics")).status).toBe(next === "open" ? 200 : 401);
+      expect((await call(restarted.httpPath, DASHBOARD)).status).toBe(next === "open" ? 200 : 401);
       expect((await restarted.initialize(next === "token" ? f.token : undefined)).status).toBe(200);
       if (next === "token") expect((await restarted.initialize("legacy-mcp")).status).toBe(401);
     } finally { await restarted.shutdown(); }
@@ -138,7 +143,7 @@ describe("restart-only CLI mode selection across real private/public listeners",
       expect(await cli(f.paths, ["mode", "set", "open"])).toMatchObject({ restartRequired: false, generation: 1 });
       await expect(cli(f.paths, ["mode", "set", "legacy"])).rejects.toThrow("Dostępne tryby");
       await expect(cli(f.paths, ["mode", "set", "better-auth"])).rejects.toThrow("Account authentication");
-      expect((await call(live.httpPath, "/api/metrics")).status).toBe(200);
+      expect((await call(live.httpPath, DASHBOARD)).status).toBe(200);
       expect(live.closeSessions).not.toHaveBeenCalled(); expect(live.disconnect).not.toHaveBeenCalled();
     } finally { await live.shutdown(); }
   });
@@ -153,8 +158,8 @@ describe("restart-only CLI mode selection across real private/public listeners",
       expect((await live.rpc(mode === "token" ? f.token : undefined, "tools/list", {}, session.session)).status).toBe(200);
       const output: string[] = []; await runAuthCommand(["token", "rotate"], f.paths, { write: line => output.push(line) });
       const rotated = JSON.parse(output[0]!) as { token: string };
-      expect((await call(live.httpPath, "/api/metrics", f.token)).status).toBe(mode === "token" ? 401 : 200);
-      expect((await call(live.httpPath, "/api/metrics", rotated.token)).status).toBe(200);
+      expect((await call(live.httpPath, DASHBOARD, f.token)).status).toBe(mode === "token" ? 401 : 200);
+      expect((await call(live.httpPath, DASHBOARD, rotated.token)).status).toBe(200);
       expect(await live.run(() => live.authentication.isCurrentInstallationActor(actor))).toBe(mode === "open");
       expect(live.closeSessions).toHaveBeenCalledOnce(); expect(live.disconnect).toHaveBeenCalledOnce();
       expect((await live.rpc(mode === "token" ? rotated.token : undefined, "tools/list", {}, session.session)).status).toBe(404);

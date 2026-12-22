@@ -152,7 +152,9 @@ describe("real provider human profile selection and timeout-only configuration",
       const id = await take(f); expect((await f.call(input)).status).toBe(409);
       await f.core(() => f.releaseClaim(id));
       await f.revoke(f.human); await assign(f, ["claims:manage", "config:write"], f.human, 2);
-      expect((await f.call(input)).status).toBe(409); expect(await rev(f)).toBe(1); expect(audits(f)).toHaveLength(1);
+      // A regranted membership is a different authority: the receipt's replay is refused as access, never released.
+      expect(await f.call(input)).toMatchObject({ status: 403, body: { code: "project_access_denied" } });
+      expect(await rev(f)).toBe(1); expect(audits(f)).toHaveLength(1);
     } finally { await f.close(); }
   });
   it.each(["revoke", "regrant", "disable", "logout", "expiry", "generation", "configuration", "recovery", "factor-reset"])("rechecks exact original authority after Git idle/readmission: %s", async reason => {

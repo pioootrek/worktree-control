@@ -107,7 +107,8 @@ describe("real shared provider human runtime reader", () => {
       expect(f.load).toHaveBeenCalledOnce();
       // The holder agent's credential keeps its delegated scope; its live session claim is no part of that authority.
       const agentScope = await f.core(() => f.composition.identity.runtimeAccessFor(f.agentActor));
-      expect(agentScope).toEqual([{ projectId: f.a.id, actions: ["projects:read", "claims:manage", "tests:run"] }]);
+      // Neither the seeded credential nor its delegation expires.
+      expect(agentScope).toEqual([{ projectId: f.a.id, actions: ["projects:read", "claims:manage", "tests:run"], expiresAt: null }]);
       expect(JSON.stringify(agentScope)).not.toContain(f.foreignClaim.claimId);
     } finally { await f.close(); }
   });
