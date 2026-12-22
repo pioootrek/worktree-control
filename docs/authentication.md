@@ -534,13 +534,61 @@ cursor from `project_list` back to that tool. The resource URI takes no
 query parameters. A registration with a null project ID has no individual
 resource URI.
 
-Claims, test runs, capacity and the test queue still use the original
-`/mcp` session. Its `projectId` argument for a managed server takes the
-**registration ID**. Check the selected registration in the project response.
-For a registration without a parent, an authorized `list_test_presets` call
-can identify exact worktree paths. A project read on `/mcp/operations` cannot renew
-or prove ownership of a claim. Use `renew_project_claim` on the session
-that acquired it.
+Test runs, capacity and the test queue still use the original `/mcp`
+session. Its `projectId` argument for a managed server takes the
+**registration ID**. For a registration without a parent, an authorized
+`list_test_presets` call can identify exact worktree paths.
+
+### Reserve and operate a server (integration branch)
+
+Use one session on `/mcp/operations`. Take the **registration ID** from
+`project_status` and the exact path from `project_worktrees`. A project
+can have several registrations. Each has a separate server and claim.
+
+1. To reserve the worktree, call `claim_acquire` with `registrationId` and
+   `worktreePath`. Save the returned `claimId`. The server stays as it was.
+   You need `claims:manage` to acquire, renew or release.
+2. To start it, call `runtime_start` with the same registration and path.
+   Use `runtime_switch` to move to another discovered path. It moves your
+   claim too. `runtime_restart` and `runtime_stop` take the registration ID
+   and preserve any claim. These four calls need `runtime:control`.
+   They also work without a claim while the slot is empty.
+3. Use `claim_renew` or `claim_release` with `registrationId` and `claimId`
+   on the acquiring session. A second session of the same account has no
+   holder rights. Releasing leaves a running server up.
+4. Read resource samples with `runtime_metrics`. Pass `nextCursor` as
+   `cursor` to read another page.
+
+Supply a distinct `idempotencyKey` for each write and reuse it only to
+retry that intent. Acquire and renew accept `ttlSeconds` from 30 to 1800,
+default 1800. MCP can renew under current authorization for up to 15
+minutes after qualifying activity. Discovery and keepalive do not count.
+Closing the session stops renewal. An abandoned claim expires within
+45 minutes of the last activity.
+
+On HTTP use the same operations with dotted names under
+`POST /api/operations/`, for example `claim.acquire` and `runtime.start`.
+On the online CLI, first open an operator session with `session open`.
+Use the same operator session file throughout. For example, with the
+registration ID and path in shell variables, run these commands in order.
+
+```sh
+worktree-control claim acquire "$registration" --worktree "$path"
+worktree-control runtime start "$registration" --worktree "$path"
+worktree-control runtime stop "$registration"
+worktree-control claim release "$registration" --claim-id "$claim"
+```
+
+Set `claim` to the ID returned by the first command. The dashboard and
+online CLI also support two separate administrator actions.
+`runtime force-stop` stops a verified managed process and preserves the
+claim. `claim force-release` releases the named claim and preserves the
+process. Neither action is available on MCP.
+
+While a claim is live, legacy configuration and test operations cannot
+use it as proof of ownership, even for the same account. Release the claim
+before using those operations. The older reservation tools and
+`/api/runtime/mutate` are retired on this branch.
 
 ### Wait for a project change (integration branch)
 
@@ -971,11 +1019,11 @@ The HTTP operations are `POST /api/operations/account.list`, `account.get`,
 human needs installation permission `accounts:manage` and a login less
 than ten minutes old for writes. See the [request and response fields](authorization-contract.md#account-administration-d3-1a).
 In `open` and `token`, valid account requests return `accounts_not_enabled`.
-On `/mcp/operations` in those modes, the installation sees 56 tools.
+On `/mcp/operations` in those modes, the installation sees 64 tools.
 All eight account tools return the same refusal. They are `account_list`,
 `account_get`, `account_create`, `account_disable`, `account_enroll`,
 `account_recover`, `account_token_issue` and `account_token_revoke`.
-In `better-auth`, MCP accepts agents only. Agents see 42 tools. Account
+In `better-auth`, MCP accepts agents only. Agents see 50 tools. Account
 and role administration and memory approval are unavailable to them.
 Project management tools appear in the catalogue, but the roles available
 to agents grant neither `projects:create` nor `project:manage`.
@@ -1501,7 +1549,7 @@ prefix. Rotate the token if it may have leaked.
 These notes describe the move from installations created before modes existed
 (schema 25). For `0.1.1` to `0.2.0`, follow
 [Upgrade from 0.1.1 to 0.2.0](package-trial.md#upgrade-from-011-to-020). The
-unreleased integration build's explicit upgrade to schema 60 is described in
+unreleased integration build's explicit upgrade to schema 61 is described in
 [The explicit upgrade (unreleased integration build)](#the-explicit-upgrade-unreleased-integration-build).
 
 Upgrading an existing installation keeps it in `legacy` mode. The pairing link,
@@ -1558,15 +1606,15 @@ Existing routes retain their authentication. Responses describe authority as
 an informational hint; every later operation must authorize again.
 
 
-The unreleased `integration/auth-unification` build runs schema 60. An
+The unreleased `integration/auth-unification` build runs schema 61. An
 ordinary start never migrates an existing database. Check which of these
 four states applies before starting the controller.
 
 | State | Recognised by | Ordinary opening | Operator runs |
 | --- | --- | --- | --- |
-| Current | trusted fence, schema 60, upgrade marker `complete` | admitted | ordinary start |
-| Upgrade needed | trusted fence, and schema below 60 or marker `pending` | `upgrade_required` | `upgrade inspect`, then `upgrade apply --expect <plan hash> --backup-dir <dir>` |
-| Pre-fence (the public `0.1.1` package) | no fence | `security_fence_establishment_required` | `auth fence inspect`, then `auth fence establish --expect <hash> --backup-dir <dir>` to reach structure 60 with a pending marker. Continue with the upgrade. |
+| Current | trusted fence, schema 61, upgrade marker `complete` | admitted | ordinary start |
+| Upgrade needed | trusted fence, and schema below 61 or marker `pending` | `upgrade_required` | `upgrade inspect`, then `upgrade apply --expect <plan hash> --backup-dir <dir>` |
+| Pre-fence (the public `0.1.1` package) | no fence | `security_fence_establishment_required` | `auth fence inspect`, then `auth fence establish --expect <hash> --backup-dir <dir>` to reach structure 61 with a pending marker. Continue with the upgrade. |
 | Fenced | an unresolved or mismatched witness, or an unacknowledged restore | `security_fence_recovery_required` | `auth fence inspect`, then `auth fence resume`; then upgrade needed |
 
 Check the inspection's `nextStep` before using the command in the table.
@@ -1580,8 +1628,8 @@ before admitting a current installation. Until then, `upgrade inspect` reports
 with the same paths. Running `upgrade apply` would fail with
 `upgrade_wrong_state`. Confirmation never changes the schema.
 
-A fresh installation is created at schema 60 with the marker `complete`. A
-schema-60 database without a marker row is corrupt and refused by the database
+A fresh installation is created at schema 61 with the marker `complete`. A
+schema-61 database without a marker row is corrupt and refused by the database
 validation, never treated as needing the upgrade. A database an earlier
 integration build completed at schema 50 through 59 is upgrade needed, but
 `upgrade inspect` and `upgrade apply` refuse it as `upgrade_intermediate_schema`
@@ -2873,7 +2921,7 @@ backup before this explicit adoption. On the integration branch `--backup-dir`
 is required (one non-blank directory, made absolute; refused for `inspect` and
 `resume`): establishment first writes `pre-establishment-v<source schema>-<UUID>`
 there and accepts it only as this run's copy of this source, then migrates the
-structure to schema 60 with the upgrade marker `pending`. For a trusted fence,
+structure to schema 61 with the upgrade marker `pending`. For a trusted fence,
 the command checks for an [operator ID collision](#operator-id-collisions)
 before returning `changed: false`. It takes no backup and writes nothing to
 the directory. After establishment, resume or a trusted no-op, `nextStep` is
@@ -3081,12 +3129,12 @@ Release-candidate evidence, Linux x64 only:
   baseline runs the same account flow on a new installation. Both passed on the
   candidate. See [release packaging](release-packaging.md).
   On the integration branch the `public-0.1.1` fixture needs fence establishment
-  first. At schema 60 with a pending marker, ordinary openings fail with
+  first. At schema 61 with a pending marker, ordinary openings fail with
   `upgrade_required`. The explicit upgrade converts its sole active owner to
   a human admin. The harness checks refusal of the old credentials and uses
   provider enrollment for that human. After quarantine of the converted
   database, the next upgrade must leave the admin grant absent. The `fresh`
-  fixture starts at schema 60 with a complete marker and checks that the
+  fixture starts at schema 61 with a complete marker and checks that the
   first enrolled human has no implicit admin grant.
 - **Production composition and browser.** The production-composition suite
   passed on the candidate. The account browser tests (fixture UI and a real

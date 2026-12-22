@@ -185,9 +185,11 @@ before running the command to include it in the output. Do not commit that outpu
 On the **authorization integration branch**, connect to `/mcp/operations`
 for `session_describe`, `project_list`, `project_status`, `project_worktrees`
 and [`project_wait`](docs/authentication.md#wait-for-a-project-change-integration-branch).
-Use a project ID for these reads. Use the registration ID for claims and test
-runs on the original `/mcp` connection. Keep that session for renewal and
-release. On that connection, `wait_for_status_change` takes a test run ID only.
+Use a project ID for these reads. Use the registration ID on the same
+`/mcp/operations` session to [reserve and operate the server](docs/authentication.md#reserve-and-operate-a-server-integration-branch).
+`claim_acquire` only reserves. Start explicitly with `runtime_start`.
+Test runs still use the original `/mcp` connection, where
+`wait_for_status_change` takes a test run ID only.
 See [project resources and unpaired registrations](docs/authentication.md#project-resources-on-mcp-integration-branch).
 
 On that branch, use `projects create --name NAME` for a project without

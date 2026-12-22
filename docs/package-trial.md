@@ -296,14 +296,14 @@ carries every credential as of the backup, including any you revoked later, so
 rotate its installation token and revoke stale agent tokens before exposing it.
 This is a separate recovery copy, not a rollback of the upgraded installation.
 
-## Unreleased integration build: the explicit upgrade to schema 60
+## Unreleased integration build: the explicit upgrade to schema 61
 
 This section applies only to `integration/auth-unification`. The released
-versions above have their own upgrade instructions. Schema steps 50 to 60
+versions above have their own upgrade instructions. Schema steps 50 to 61
 may still change until the release candidate. Use disposable test data in
 isolated directories for this build.
 
-This build runs schema 60. It never migrates an existing database at an
+This build runs schema 61. It never migrates an existing database at an
 ordinary start: every ordinary opening of the store (`start`, the service,
 `service install`, `auth`, `identity`, `knowledge`, `project`, `doctor`,
 `config mcp`, `remote-verification`, `backup export-project` and
@@ -312,8 +312,8 @@ other one before it writes anything:
 
 | State | Recognised by | Refusal | Next step |
 | --- | --- | --- | --- |
-| Current | trusted fence, schema 60, upgrade marker `complete` | none | start |
-| Upgrade needed | trusted fence, and schema below 60 or marker `pending` | `upgrade_required` | `upgrade inspect`, then `upgrade apply` |
+| Current | trusted fence, schema 61, upgrade marker `complete` | none | start |
+| Upgrade needed | trusted fence, and schema below 61 or marker `pending` | `upgrade_required` | `upgrade inspect`, then `upgrade apply` |
 | Pre-fence (`0.1.1`) | no fence | `security_fence_establishment_required` | `auth fence inspect`, then `auth fence establish` |
 | Fenced | an unresolved or mismatched witness, or an unacknowledged restore | `security_fence_recovery_required` | `auth fence inspect`, then `auth fence resume` |
 
@@ -373,7 +373,7 @@ directories:
    `nextStep: "auth fence establish"`.
 4. `worktree-control auth fence establish --expect <preflight> --backup-dir <dir>`.
    It writes `pre-establishment-v28-<UUID>` into `<dir>` before it changes
-   anything, migrates the structure to 60 with the upgrade marker `pending`,
+   anything, migrates the structure to 61 with the upgrade marker `pending`,
    and reports `nextStep: "upgrade inspect"`. `--backup-dir` is required.
 5. `worktree-control upgrade inspect`: the plan's hash, the operator's lines
    and the review: which registrations and remote identities map to which

@@ -147,7 +147,7 @@ separate temporary prefixes and drives only installed executables:
 | Baseline | Command | What it proves |
 | --- | --- | --- |
 | `public-0.1.1` (default) | `pnpm test:rbac-artifact` | The pinned registry package (schema 28) seeds an owner, an agent, a grant, tokens and Knowledge history. Establishment and upgrade each take a backup. Schema 57 converts the sole active owner to a human admin. Old sessions, agent credentials and grants lose authority. The installation token, mode, principal IDs and history survive. The enrolled former owner manages accounts but cannot disable the last admin. |
-| `fresh` | `pnpm test:rbac-artifact:fresh` | A new schema 60 database starts with a current fence, a complete upgrade marker and no admin. The local operator selects account mode with zero accounts and creates a human and an agent. The human can enroll and sign in. Account management stays unavailable to that person until the operator explicitly grants the first admin role. |
+| `fresh` | `pnpm test:rbac-artifact:fresh` | A new schema 61 database starts with a current fence, a complete upgrade marker and no admin. The local operator selects account mode with zero accounts and creates a human and an agent. The human can enroll and sign in. Account management stays unavailable to that person until the operator explicitly grants the first admin role. |
 | historical installed | `node scripts/package-rbac.mjs <input.json>` | An explicitly fingerprinted installed old package, such as the earlier schema-43 trial |
 
 Both package scripts test the exact `dist/provider-release/` directory. Pass
@@ -325,7 +325,7 @@ checkpoint. Both startup and offline status refuse access until explicit
 recovery and upgrade.
 
 The table describes the script in this checkout, which on the
-`integration/auth-unification` branch targets the unreleased schema 60. The
+`integration/auth-unification` branch targets the unreleased schema 61. The
 `0.2.0` release was accepted with the earlier script, which migrated the
 public `0.1.1` installation to schema 49 at start and preserved its grants and
 tokens.
