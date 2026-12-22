@@ -630,9 +630,11 @@ test("Claims and control: a reader's role offers none of it", async ({ page }) =
     projects: [{ projectId: FIXTURE_PROJECT_ID, name: "Fixture Web", status: "active", registrations: [fixtureRegistration("web")], permissions: rolePermissions("reader") }],
   });
   await expect(tabRegistration(page, "web")).toBeVisible();
-  await showControls(page);
-  await expect(controlsOf(page)).toHaveCount(0);
+  // `showControls` waits for the controls themselves, which a reader must lack: ask for them, then see what is offered instead.
+  await page.locator("[data-account-controls-toggle]").click();
   await expect(tabRegistration(page, "web").locator('[data-registration-controls="none"]')).toContainText(en("accountControls.readOnly"));
+  await expect(controlsOf(page)).toHaveCount(0);
+  await expect(page.getByRole("button", { name: en("project.reserve"), exact: true })).toHaveCount(0);
   await expect(page.getByRole("button", { name: en("row.start"), exact: true })).toHaveCount(0);
   expect(fixture.lifecycleCalls).toEqual([]);
 });

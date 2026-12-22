@@ -583,7 +583,10 @@ test("a forced stop of another session's server is its own confirmed act: the se
   const { errors, operations } = await mountDashboard(page, runningFixture(), { registry: { claims, projects: [WEB_PROJECT] } });
   const row = page.locator("tbody tr");
   const menu = row.getByRole("button", { name: "Actions for main in Fixture Web", exact: true });
-  await expect(row).toContainText("Running");
+  // A running server reads "Ready" in its row (with its Open button), and the other session's claim marks it reserved.
+  await expect(row).toContainText("Ready");
+  await expect(row).toContainText("Reserved");
+  await expect(row.getByRole("button", { name: "Open", exact: true })).toBeVisible();
   await menu.click();
   // Both acts are offered, apart, and the other session's claim blocks the ordinary ones.
   await expect(page.getByRole("menuitem", { name: "Force release", exact: true })).toBeVisible();
@@ -603,7 +606,11 @@ test("a forced stop of another session's server is its own confirmed act: the se
   await dialog.getByRole("button", { name: "Force stop", exact: true }).click();
   await expect.poll(() => lifecycleCalls(operations)).toEqual([["runtime.force_stop", { registrationId: "web", expectedMappingVersion: 1 }]]);
   expect(operations.find(call => call.operation === "runtime.force_stop")!.idempotencyKey).toMatch(KEY);
+  // The server stopped and nothing else changed: the row is stopped and no longer opens a server, and the claim still marks it.
   await expect(row).toContainText("Stopped");
+  await expect(row).not.toContainText("Ready");
+  await expect(row.getByRole("button", { name: "Open", exact: true })).toHaveCount(0);
+  await expect(row).toContainText("Reserved");
   // The claim was not released: the forced release is still the way to free it.
   await menu.click();
   await expect(page.getByRole("menuitem", { name: "Force release", exact: true })).toBeVisible();
@@ -616,6 +623,8 @@ test("a forced release of the claim leaves the other session's server running", 
   const { errors, operations } = await mountDashboard(page, runningFixture(), { registry: { claims: OTHER_CLAIM("agent"), projects: [WEB_PROJECT] } });
   const row = page.locator("tbody tr");
   const menu = row.getByRole("button", { name: "Actions for main in Fixture Web", exact: true });
+  await expect(row).toContainText("Ready");
+  await expect(row).toContainText("Reserved");
   await menu.click();
   await page.getByRole("menuitem", { name: "Force release", exact: true }).click();
   const dialog = page.getByRole("alertdialog");
@@ -623,7 +632,10 @@ test("a forced release of the claim leaves the other session's server running", 
   await expect(dialog).toContainText("an agent");
   await dialog.getByRole("button", { name: "Force release", exact: true }).click();
   await expect.poll(() => lifecycleCalls(operations)).toEqual([["claim.force_release", { registrationId: "web", claimId: fixtureClaimId(5) }]]);
-  await expect(row).toContainText("Running");
+  // The claim is gone from the row and the server it protected is still the running one.
+  await expect(row).not.toContainText("Reserved");
+  await expect(row).toContainText("Ready");
+  await expect(row.getByRole("button", { name: "Open", exact: true })).toBeVisible();
   await menu.click();
   await expect(page.getByRole("menuitem", { name: "Stop", exact: true })).toBeEnabled();
   await expect(page.getByRole("menuitem", { name: "Force stop", exact: true })).toHaveCount(0);
@@ -1578,7 +1590,9 @@ test("the registry joins snapshots by registration ID across parented, parentles
   await page.getByRole("button", { name: "Start", exact: true }).click();
   await page.getByRole("button", { name: "Open", exact: true }).click();
   expect(await page.evaluate(() => (window as unknown as { opened: unknown }).opened)).toEqual(["http://switcher.test:3100/", "_blank", "noopener,noreferrer"]);
-  expect(new Set(operations.map(call => call.operation))).toEqual(new Set(["session.describe", "project.list"]));
+  // The registry reads, and the one start the user asked for: a runtime operation, for the registration the row belongs to.
+  expect(new Set(operations.map(call => call.operation))).toEqual(new Set(["session.describe", "project.list", "runtime.start"]));
+  expect(lifecycleCalls(operations).map(([operation, body]) => [operation, (body as { registrationId: string }).registrationId])).toEqual([["runtime.start", "web"]]);
   expect(errors).toEqual([]);
 });
 
@@ -1787,13 +1801,26 @@ for (const outcome of ["success", "refusal"] as const) {
       await settled;
       // A refresh of the new session that starts after the old answer arrived; whatever that answer caused precedes it.
       await page.evaluate(() => window.dispatchEvent(new Event("focus")));
-      await expect.poll(() => operations.length - signedOut.operations).toBe(4);
+      const after = () => operations.slice(signedOut.operations);
+      const oldBearer = `Bearer ${FIXTURE_INSTALLATION_TOKEN}`;
+      const newSession = () => after().filter(call => call.operation !== "runtime.start");
+      await expect.poll(() => newSession().length).toBe(4);
 
       // Only the new session's bootstrap and its focus refresh: the late success read nothing, with either token.
       const bearer = `Bearer ${nextToken}`;
-      expect(operations.slice(signedOut.operations).map(call => [call.operation, call.authorization])).toEqual([
+      expect(newSession().map(call => [call.operation, call.authorization])).toEqual([
         ["session.describe", bearer], ["project.list", bearer], ["session.describe", bearer], ["project.list", bearer],
       ]);
+      // The held start is the old session's own request, sent before it ended with its own credential and binding. The
+      // fixture records it only when it is released (a success); the refusal never reaches the fixture. It is never repeated
+      // or sent again by the new session, and its binding is not one the new session presents.
+      const late = after().filter(call => call.operation === "runtime.start");
+      expect(late.map(call => call.authorization)).toEqual(outcome === "success" ? [oldBearer] : []);
+      expect(operations.filter(call => call.operation === "runtime.start")).toHaveLength(outcome === "success" ? 1 : 0);
+      if (late[0]) {
+        expect(late[0].coordination).not.toBeNull();
+        expect(newSession().map(call => call.coordination)).not.toContain(late[0].coordination);
+      }
       if (nextToken !== FIXTURE_INSTALLATION_TOKEN) {
         expect(sent.slice(signedOut.sent).filter(request => request.credentials.some(value => value.includes(FIXTURE_INSTALLATION_TOKEN)))).toEqual([]);
       }
