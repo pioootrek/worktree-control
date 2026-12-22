@@ -1,4 +1,12 @@
+import { CLAIM_AUDIT_LIMIT, CLAIM_CUTOVER_VERSION } from "./claim-cutover-migration";
+import type {
+  ClaimCredentialPath, ClaimHolder, LiveClaim, ClaimSlotState, ClaimAcquireInput, ClaimRenewInput, ClaimReleaseInput, ClaimForceReleaseInput,
+  ClaimClockReversal, ClaimAcquisition, ClaimRenewal, ClaimRelease, ClaimForceRelease, ClaimSlotPort, ClaimCheckInput, ClaimSwitchInput, ClaimSwitch,
+} from "@/server/state-store";
+export type { ClaimCredentialPath, ClaimHolderBinding, ClaimHolder, LiveClaim, ClaimSlotState, ClaimAcquireInput, ClaimRenewInput, ClaimReleaseInput,
+  ClaimForceReleaseInput, ClaimClockReversal, ClaimAcquisition, ClaimRenewal, ClaimRelease, ClaimForceRelease, ClaimCheckInput, ClaimSwitchInput, ClaimSwitch, ClaimSlotPort } from "@/server/state-store";
 import type Database from "better-sqlite3";
+import { PROJECT_CREATION_REGISTRATION_LIMIT } from "./project-creation-queries";
 import { schemaTarget } from "./migration-registry";
 import {
   CLAIM_HOLDER_COLUMNS, CLAIM_HOLDER_OPERATOR_MODES, CLAIM_INSTANCE_COLUMNS, CLAIM_SLOT_LIMITS, CLAIM_SLOT_MAX_ACTIVE_REVISION, CLAIM_SLOT_MAX_INSTANT,
@@ -6,54 +14,22 @@ import {
 } from "./registration-claim-slot-migration";
 
 /**
- * The storage side of claims (D3-4a: `claim.acquire`, `claim.renew`,
- * `claim.release`, `claim.force_release`), exposed by the store as a
- * structural port on its owned core connection, over the step-60
- * `registration_claim_slots` table. It opens no connection, runs no
- * authorization and imports no operations code: it answers stored slots and
- * performs the compare-and-set writes. The operation authorizes and decides
- * every refusal before its commit point; each write re-reads, in its own
- * immediate transaction, the registration's slot at the caller's `now`,
- * collects an elapsed claim, compares the exact claim ID, liveness and (but
- * for a forced release) the full holder, and answers a refusal instead of
- * writing. A write never starts inside an open transaction.
+ * One slot per registration on the owner's admitted connection. All effects
+ * compare the caller's phase time in milliseconds against the last committed
+ * change and the latest observation. A live read only advances an in-memory
+ * bound. An observed expiry persists its boundary once, without collecting
+ * the instance or moving its revision. Readers fail closed on clock reversal.
  *
- * Times are integer milliseconds since the epoch, chosen by the caller and
- * never read from a clock here, in one domain from 0 to
- * `CLAIM_SLOT_MAX_INSTANT` (9999-12-31T23:59:59.999Z) for every `now` and
- * every stored time. An acquisition or renewal whose new expiry would pass
- * that instant is refused as invalid input (`TypeError`, "Invalid claim slot
- * expiry.") before its transaction, with nothing written; every other write
- * and read works at any instant of the domain. A claim is live at `now` while its slot is
- * active and `now < expiresAt`; at equality it has expired. A write whose
- * `now` is earlier than the slot's last recorded write is refused with
- * `clock_reversal` and writes nothing.
+ * A registration without a slot reads as version 0. Its first acquisition
+ * exceeds the retirement floor. A switch, acquisition or release increments
+ * the revision. Expiry reads as the next revision until collection stores it.
+ * Renewal keeps the version and never shortens the lease. A switch keeps its
+ * instance, full session binding and expiry. The slot check and selection
+ * write share an immediate transaction.
  *
- * Versions (lead decision L3), never reused for a registration ID: no slot is
- * version 0; a live claim is its slot's revision; an elapsed active slot is
- * `revision + 1`; an inactive slot is its revision. An acquisition takes the
- * empty version plus one (a new slot: one more than the step-60 floor); a
- * release, a forced release and the collection of an elapsed claim store
- * `revision + 1`; a renewal keeps the version and only moves the expiry,
- * never earlier.
- *
- * The holder is a coordination session reference by value: exactly the facts
- * `sameSession` compares. Two references are the same holder when the session
- * ID, the session generation and every binding field are equal.
- *
- * Legacy occupancy (lead decision L9): until the cutover step releases every
- * legacy reservation and guards the legacy table, an acquisition also reads
- * `reservations` and refuses as held by another while the registration has an
- * unreleased row of any kind or expiry (fail closed); `readSlot` reports the
- * same fact as `legacyOccupied`, so the operation can refuse before its
- * commit point. This read is the store's only coupling to the legacy table;
- * it never writes a legacy row, and it goes when the legacy table does.
- *
- * Audit: acquisitions, releases, forced releases and the collection of an
- * elapsed claim write one `audit_events` row each (the registration's audit,
- * which reservations also use; it is removed with its registration). Renewals
- * are not audited. No row names the holder's binding, a credential or the
- * reason.
+ * The bounded registration audit records acquisition, switch, expiry and
+ * release, excluding the reason and credential. No legacy reservation can
+ * be issued at this schema. A residual row would still veto acquisition.
  */
 export { CLAIM_SLOT_VERSION };
 export const CLAIM_TTL_MIN_MS = CLAIM_SLOT_LIMITS.minimumTtl;
@@ -65,86 +41,14 @@ export const CLAIM_ACQUIRER_PREFIX = "coordination-session:";
 /** The longest audit actor a release or forced release may name. */
 export const CLAIM_ACTOR_LIMIT = 200;
 
-/** The credential paths of a holder's binding. */
-export type ClaimCredentialPath = "anonymous_installation" | "installation_token" | "provider_session" | "agent_token";
-/** The holder's binding, structurally the operations' `CoordinationBinding`. */
-export type ClaimHolderBinding =
-  | { readonly kind: "credential"; readonly path: ClaimCredentialPath; readonly credentialId: string; readonly generation: number }
-  | { readonly kind: "local_operator"; readonly installationId: string; readonly actor: "operator"; readonly via: "unix"; readonly mode: "open" | "token" | "better-auth"; readonly policyGeneration: number };
-/** The holder, structurally the operations' `CoordinationSessionRef`. */
-export interface ClaimHolder { readonly id: string; readonly generation: number; readonly binding: ClaimHolderBinding }
-/** One live claim instance. `version` is its slot's revision, constant for the claim's whole life. */
-export interface LiveClaim {
-  readonly claimId: string;
-  readonly registrationId: string;
-  readonly worktreePath: string;
-  readonly expiresAt: number;
-  readonly holder: ClaimHolder;
-  readonly version: number;
-}
-/**
- * A registration's slot at `now`: its version, its live claim, if any, and
- * whether an unreleased legacy reservation occupies the registration (L9:
- * any kind, its expiry not evaluated), which refuses every acquisition.
- */
-export interface ClaimSlotState { readonly registrationId: string; readonly version: number; readonly claim: LiveClaim | null; readonly legacyOccupied: boolean }
-
-export interface ClaimAcquireInput {
-  registrationId: string;
-  /** A fresh lower-case version 4 UUID, chosen by the operation. */
-  claimId: string;
-  /** The exact discovered worktree path: absolute, 1 to 2048 characters, no control character. */
-  worktreePath: string;
-  /** Trimmed, 1 to 240 characters without a control character, or null. */
-  reason: string | null;
-  holder: ClaimHolder;
-  ttlMs: number;
-  now: number;
-}
-export interface ClaimRenewInput { registrationId: string; claimId: string; holder: ClaimHolder; ttlMs: number; now: number }
-export interface ClaimReleaseInput { registrationId: string; claimId: string; holder: ClaimHolder; now: number; by: string }
-export interface ClaimForceReleaseInput { registrationId: string; claimId: string; now: number; by: string }
-
-/** `now` is earlier than the slot's last recorded write; nothing was written. A failure, never an absence. */
-export type ClaimClockReversal = { readonly outcome: "clock_reversal" };
-export type ClaimAcquisition =
-  | { readonly outcome: "acquired"; readonly claim: LiveClaim }
-  /** The same session already holds the slot's live claim; nothing was written. */
-  | { readonly outcome: "held_by_same_session"; readonly claim: LiveClaim }
-  /** Another session holds the live claim, or the registration has an unreleased legacy reservation; nothing was written. */
-  | { readonly outcome: "held_by_another"; readonly version: number }
-  | { readonly outcome: "registration_missing" }
-  | ClaimClockReversal;
-export type ClaimRenewal =
-  | { readonly outcome: "renewed"; readonly claim: LiveClaim }
-  /** No live claim of that ID on that registration: unknown, released, expired, superseded or another registration's. */
-  | { readonly outcome: "not_live" }
-  /** The live claim of that ID on that registration has another holder; nothing was written. */
-  | { readonly outcome: "another_holder" }
-  | ClaimClockReversal;
-export type ClaimRelease =
-  | { readonly outcome: "released"; readonly registrationId: string; readonly claimId: string; readonly version: number }
-  | { readonly outcome: "not_live" }
-  | { readonly outcome: "another_holder" }
-  | ClaimClockReversal;
-export type ClaimForceRelease = Exclude<ClaimRelease, { readonly outcome: "another_holder" }>;
 type ClaimReleased = Extract<ClaimRelease, { readonly outcome: "released" }>;
-
-/** The store's port (`SqliteStateStore.claimSlots()`). */
-export interface ClaimSlotPort {
-  readSlot(registrationId: string, now: number): ClaimSlotState | null;
-  readClaim(claimId: string, now: number): LiveClaim | null;
-  acquire(input: ClaimAcquireInput): ClaimAcquisition;
-  renew(input: ClaimRenewInput): ClaimRenewal;
-  release(input: ClaimReleaseInput): ClaimRelease;
-  forceRelease(input: ClaimForceReleaseInput): ClaimForceRelease;
-}
 
 /** One stored slot, validated; the columns are the snake_case of these fields. */
 interface SlotRow {
   registrationId: string;
   revision: number;
   changedAt: number;
+  observedAt: number | null;
   claim: null | {
     claimId: string;
     worktreePath: string;
@@ -159,7 +63,9 @@ type HolderColumns = Record<typeof CLAIM_HOLDER_COLUMNS[number], string | number
 
 const SLOT_COLUMNS = ["registration_id", "revision", "changed_at", ...CLAIM_INSTANCE_COLUMNS, ...CLAIM_HOLDER_COLUMNS];
 /** Every column, and whether the stored row passes every CHECK of step 60 (a NULL result counted as a failure). */
-const SELECT = `SELECT ${SLOT_COLUMNS.join(",")},(${CLAIM_SLOT_ROW_CHECK}) AS well_formed FROM registration_claim_slots`;
+const SELECT = `SELECT ${SLOT_COLUMNS.join(",")},(${CLAIM_SLOT_ROW_CHECK}) AS well_formed,
+  (SELECT observed_at FROM registration_claim_observations WHERE registration_id=registration_claim_slots.registration_id) AS observed_at
+  FROM registration_claim_slots`;
 const CLEARED = [...CLAIM_INSTANCE_COLUMNS, ...CLAIM_HOLDER_COLUMNS].map(column => `${column}=NULL`).join(",");
 const ACTIVATE = [...CLAIM_INSTANCE_COLUMNS, ...CLAIM_HOLDER_COLUMNS].map(column => `${column}=@${column}`).join(",");
 const INSERT = `INSERT INTO registration_claim_slots(${SLOT_COLUMNS.join(",")}) VALUES(${SLOT_COLUMNS.map(column => `@${column}`).join(",")})`;
@@ -273,15 +179,16 @@ function slotOf(raw: Record<string, unknown>): SlotRow {
   if (raw.well_formed !== 1) malformed();
   try {
     const registration = registrationId(raw.registration_id);
+    const observedAt = raw.observed_at === null ? null : time(raw.observed_at, "observation");
     const revision = generation(raw.revision, 1, "revision"), changedAt = time(raw.changed_at, "change");
-    if (raw.claim_id === null) return { registrationId: registration, revision, changedAt, claim: null };
+    if (raw.claim_id === null) return { registrationId: registration, revision, changedAt, observedAt, claim: null };
     const { holder } = holderOf({
       id: raw.holder_session_id, generation: raw.holder_session_generation,
       binding: raw.holder_path === "operator_unix"
         ? { kind: "local_operator", installationId: raw.holder_installation_id, actor: "operator", via: "unix", mode: raw.holder_mode, policyGeneration: raw.holder_policy_generation }
         : { kind: "credential", path: raw.holder_path, credentialId: raw.holder_credential_id, generation: raw.holder_credential_generation },
     });
-    return { registrationId: registration, revision, changedAt, claim: {
+    return { registrationId: registration, revision, changedAt, observedAt, claim: {
       claimId: claimId(raw.claim_id), worktreePath: worktree(raw.worktree_path), reason: raw.reason === null ? null : reason(raw.reason),
       acquiredAt: time(raw.acquired_at), renewedAt: time(raw.renewed_at), expiresAt: time(raw.expires_at, "expiry"), holder,
     } };
@@ -290,6 +197,7 @@ function slotOf(raw: Record<string, unknown>): SlotRow {
   }
 }
 
+const lowerBound = (row: SlotRow) => Math.max(row.changedAt, row.observedAt ?? 0);
 const live = (row: SlotRow, now: number): boolean => row.claim !== null && now < row.claim.expiresAt;
 /** The slot's version at `now` (L3). */
 const versionAt = (row: SlotRow, now: number): number => row.claim !== null && now >= row.claim.expiresAt ? row.revision + 1 : row.revision;
@@ -305,14 +213,28 @@ const at = (now: number) => new Date(now).toISOString();
  */
 const legacyOccupied = (registration: string) => `EXISTS(SELECT 1 FROM reservations WHERE project_id=${registration} AND released_at IS NULL)`;
 
+function matches(state: ClaimSlotState, input: ClaimCheckInput): boolean {
+  if (state.legacyOccupied || state.version !== input.expectedVersion) return false;
+  if (!state.claim) return input.claimId === null;
+  return state.claim.claimId === input.claimId && input.holder !== null && sameHolder(state.claim.holder, holderOf(input.holder).holder);
+}
+
+// Shared by the owner's short-lived port views. At most one sample per active
+// registration. The durable bound takes over on release, switch or expiry.
+interface Observation { revision: number; now: number }
+const observations = new WeakMap<Database.Database, Map<string, Observation>>();
+
 export class ClaimSlotQueries implements ClaimSlotPort {
+  readonly #seen: Map<string, Observation>;
   constructor(private readonly database: Database.Database) {
-    schemaTarget(CLAIM_SLOT_VERSION);
+    schemaTarget(CLAIM_CUTOVER_VERSION);
+    this.#seen = observations.get(database) ?? new Map<string, Observation>();
+    observations.set(database, this.#seen);
   }
 
   /**
    * The registration's slot at `now`, or null when the registration does not
-   * exist. A pure read in one statement, at and after expiry included: an
+   * exist. The observation advances its clock floor: an
    * elapsed claim reads as an empty slot at its elapsed version, and nothing
    * is collected. `legacyOccupied` is the acquisition's own legacy check
    * (L9), so the operation can refuse before its commit point; the
@@ -327,13 +249,14 @@ export class ClaimSlotQueries implements ClaimSlotPort {
     const occupied = found.legacy_occupied === 1;
     if (found.registration_id === null) return Object.freeze({ registrationId: id, version: 0, claim: null, legacyOccupied: occupied });
     const row = slotOf(found);
+    this.#observe(row, instant);
     return Object.freeze({ registrationId: id, version: versionAt(row, instant), claim: live(row, instant) ? liveClaim(row) : null, legacyOccupied: occupied });
   }
 
   /**
    * The live claim of that exact ID at `now`, or null: an unknown, released,
    * expired or superseded ID, or one outside the canonical grammar, never
-   * resolves. A pure read. Throws on a malformed stored slot.
+   * resolves. Advances its clock floor. Throws on a malformed stored slot.
    */
   readClaim(claim: string, now: number): LiveClaim | null {
     if (typeof claim !== "string") invalid("claim");
@@ -342,6 +265,7 @@ export class ClaimSlotQueries implements ClaimSlotPort {
     const found = this.database.prepare(`${SELECT} WHERE claim_id=?`).get(claim) as Record<string, unknown> | undefined;
     if (!found) return null;
     const row = slotOf(found);
+    this.#observe(row, instant);
     return live(row, instant) ? liveClaim(row) : null;
   }
 
@@ -359,10 +283,10 @@ export class ClaimSlotQueries implements ClaimSlotPort {
     const registration = registrationId(input.registrationId), claim = claimId(input.claimId);
     const worktreePath = worktree(input.worktreePath), stated = reason(input.reason);
     const { holder, columns } = holderOf(input.holder), lifetime = ttl(input.ttlMs), now = time(input.now), expiresAt = newExpiry(now, lifetime);
-    return this.database.transaction((): ClaimAcquisition => {
+    const result = this.database.transaction((): ClaimAcquisition => {
       if (!this.database.prepare("SELECT 1 FROM projects WHERE id=?").get(registration)) return { outcome: "registration_missing" };
       const row = this.#slot(registration);
-      if (row && now < row.changedAt) return { outcome: "clock_reversal" };
+      if (row && now < this.#bound(row)) return { outcome: "clock_reversal" };
       if (row && live(row, now)) {
         return sameHolder(row.claim!.holder, holder) ? { outcome: "held_by_same_session", claim: liveClaim(row) } : { outcome: "held_by_another", version: row.revision };
       }
@@ -390,6 +314,8 @@ export class ClaimSlotQueries implements ClaimSlotPort {
       this.#audit(registration, "claim.acquired", `${CLAIM_ACQUIRER_PREFIX}${holder.id}`, { claimId: claim, worktreePath, expiresAt: stored.claim.expiresAt, version: revision }, now);
       return { outcome: "acquired", claim: liveClaim(stored) };
     }).immediate();
+    if (result.outcome === "acquired") this.#seen.delete(registration);
+    return result;
   }
 
   /**
@@ -433,12 +359,14 @@ export class ClaimSlotQueries implements ClaimSlotPort {
     this.#outside();
     const registration = registrationId(input.registrationId), claim = claimId(input.claimId);
     const { holder } = holderOf(input.holder), now = time(input.now), by = actor(input.by);
-    return this.database.transaction((): ClaimRelease => {
+    const result = this.database.transaction((): ClaimRelease => {
       const current = this.#current(registration, claim, now);
       if (current.outcome !== "live") return current;
       if (!sameHolder(current.row.claim!.holder, holder)) return { outcome: "another_holder" };
       return this.#release(current.row, now, by, "claim.released");
     }).immediate();
+    if (result.outcome === "released") this.#seen.delete(registration);
+    return result;
   }
 
   /**
@@ -451,11 +379,116 @@ export class ClaimSlotQueries implements ClaimSlotPort {
     this.#outside();
     const registration = registrationId(input.registrationId), claim = claimId(input.claimId);
     const now = time(input.now), by = actor(input.by);
-    return this.database.transaction((): ClaimForceRelease => {
+    const result = this.database.transaction((): ClaimForceRelease => {
       const current = this.#current(registration, claim, now);
       if (current.outcome !== "live") return current;
       return this.#release(current.row, now, by, "claim.force_released");
     }).immediate();
+    if (result.outcome === "released") this.#seen.delete(registration);
+    return result;
+  }
+
+  #bound(row: SlotRow): number {
+    const seen = this.#seen.get(row.registrationId);
+    return seen?.revision === row.revision ? Math.max(lowerBound(row), seen.now) : lowerBound(row);
+  }
+
+  // A nested write may still roll back. Never prune an observation on the
+  // strength of uncommitted changes. A revision cannot repeat for this ID.
+  #remember(row: SlotRow, now: number): void {
+    if (now <= lowerBound(row)) return;
+    if (this.#seen.size >= PROJECT_CREATION_REGISTRATION_LIMIT && !this.#seen.has(row.registrationId)) {
+      if (!this.database.inTransaction) {
+        const active = this.database.prepare(`SELECT registration_id,revision FROM registration_claim_slots
+          WHERE claim_id IS NOT NULL LIMIT ?`).all(PROJECT_CREATION_REGISTRATION_LIMIT + 1) as { registration_id: string; revision: number }[];
+        if (active.length > PROJECT_CREATION_REGISTRATION_LIMIT) throw new Error("Claim observation capacity exceeded.");
+        const revisions = new Map(active.map(record => [record.registration_id, record.revision]));
+        for (const [id, seen] of this.#seen) if (revisions.get(id) !== seen.revision) this.#seen.delete(id);
+      }
+      if (this.#seen.size >= PROJECT_CREATION_REGISTRATION_LIMIT) throw new Error("Claim observation capacity exceeded.");
+    }
+    this.#seen.set(row.registrationId, { revision: row.revision, now });
+  }
+
+  /** Read every requested slot once. Only first expirations need a transaction. */
+  catalog(ids: readonly string[], now: number): ReadonlyMap<string, LiveClaim> {
+    const instant = time(now);
+    const rows = this.database.prepare(`${SELECT} WHERE registration_id IN (SELECT value FROM json_each(?))`)
+      .all(JSON.stringify(ids)) as Record<string, unknown>[];
+    const claims = new Map<string, LiveClaim>(), expired: SlotRow[] = [];
+    for (const raw of rows) {
+      const row = slotOf(raw);
+      if (row.claim && !live(row, instant) && lowerBound(row) < row.claim.expiresAt) expired.push(row);
+      else {
+        this.#observe(row, instant);
+        if (live(row, instant)) claims.set(row.registrationId, liveClaim(row));
+      }
+    }
+    if (expired.length) this.database.transaction(() => {
+      for (const row of expired) this.#observe(row, instant);
+    }).immediate();
+    if (!this.database.inTransaction) for (const row of expired) this.#seen.delete(row.registrationId);
+    return claims;
+  }
+
+  #observe(row: SlotRow, now: number): void {
+    if (now < this.#bound(row)) throw new Error("Claim clock reversal.");
+    if (!row.claim) return;
+    if (live(row, now)) {
+      this.#remember(row, now);
+      return;
+    }
+    // Never return absence before the expiry is durable. A failed write
+    // propagates to the caller, which must not proceed as if the slot were free.
+    this.#persist(row, row.claim.expiresAt);
+    if (!this.database.inTransaction) this.#seen.delete(row.registrationId);
+  }
+
+  #persist(row: SlotRow, now: number): void {
+    if (now <= lowerBound(row)) return;
+    if (row.observedAt === null) {
+      this.#change("INSERT INTO registration_claim_observations(registration_id,observed_at) VALUES(@registration,@now)",
+        { registration: row.registrationId, now });
+    } else {
+      this.#change("UPDATE registration_claim_observations SET observed_at=@now WHERE registration_id=@registration AND observed_at=@prior",
+        { registration: row.registrationId, now, prior: row.observedAt });
+    }
+  }
+
+  recheck(input: ClaimCheckInput): boolean {
+    const state = this.readSlot(input.registrationId, input.now);
+    return !!state && matches(state, input);
+  }
+
+  /** Select the worktree and move the pinned instance in one transaction. No implicit renewal. */
+  switchWorktree(input: ClaimSwitchInput): ClaimSwitch {
+    this.#outside();
+    const id = registrationId(input.registrationId), now = time(input.now), path = worktree(input.worktreePath), by = actor(input.by);
+    const result = this.database.transaction((): ClaimSwitch => {
+      const row = this.#slot(id);
+      if (row && now < this.#bound(row)) return { outcome: "clock_reversal" };
+      const state = this.readSlot(id, now);
+      if (!state || !matches(state, input)) return { outcome: "changed" };
+      let claim: LiveClaim | null = null;
+      if (state.claim) {
+        if (state.version >= CLAIM_SLOT_MAX_ACTIVE_REVISION) throw new Error("Claim slot revision exhausted.");
+        this.#persist(row!, now);
+        this.#change(`UPDATE registration_claim_slots SET worktree_path=@path,revision=revision+1
+          WHERE registration_id=@id AND revision=@revision AND claim_id=@claim AND expires_at>@now`,
+          { path, id, revision: state.version, claim: state.claim.claimId, now });
+        const moved = this.#slot(id);
+        if (!moved?.claim || moved.revision !== state.version + 1 || moved.claim.worktreePath !== path
+          || moved.claim.claimId !== state.claim.claimId || !sameHolder(moved.claim.holder, state.claim.holder)
+          || moved.claim.expiresAt !== state.claim.expiresAt) throw new Error("Claim slot was not stored as switched.");
+        claim = liveClaim(moved);
+      }
+      this.#change("UPDATE projects SET selected_worktree_path=@path,updated_at=@at WHERE id=@id", { id, path, at: at(now) });
+      const version = claim?.version ?? state.version;
+      this.#audit(id, claim ? "claim.switched" : "worktree.selected", by, { worktreePath: path, version }, now);
+      return { outcome: "switched", version, claim };
+    }).immediate();
+    if (result.outcome === "switched") this.#seen.delete(id);
+    return result;
   }
 
   /** Writes start outside every transaction: they own theirs. */
@@ -484,7 +517,7 @@ export class ClaimSlotQueries implements ClaimSlotPort {
   #current(registration: string, claim: string, now: number): { outcome: "live"; row: SlotRow } | ClaimClockReversal | { outcome: "not_live" } {
     const row = this.#slot(registration);
     if (!row) return { outcome: "not_live" };
-    if (now < row.changedAt) return { outcome: "clock_reversal" };
+    if (now < this.#bound(row)) return { outcome: "clock_reversal" };
     if (row.claim === null || row.claim.claimId !== claim) return { outcome: "not_live" };
     if (!live(row, now)) {
       this.#collect(row, now);
@@ -519,5 +552,8 @@ export class ClaimSlotQueries implements ClaimSlotPort {
   #audit(registration: string, eventType: string, actorName: string, details: Record<string, unknown>, now: number): void {
     this.database.prepare("INSERT INTO audit_events(project_id,event_type,actor,details_json,created_at) VALUES(?,?,?,?,?)")
       .run(registration, eventType, actorName, JSON.stringify(details), at(now));
+    if (eventType.startsWith("claim.")) this.database.prepare(`DELETE FROM audit_events WHERE id IN (
+      SELECT id FROM audit_events WHERE project_id=? AND event_type GLOB 'claim.*' ORDER BY id DESC LIMIT -1 OFFSET ?)`)
+      .run(registration, CLAIM_AUDIT_LIMIT);
   }
 }

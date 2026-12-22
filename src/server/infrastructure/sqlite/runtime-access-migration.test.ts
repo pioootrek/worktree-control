@@ -1,7 +1,7 @@
 import { ownedFixtureDatabase, unmanagedFixtureDatabase } from "../../unmanaged-sqlite-fixture";
 import { LEGACY_INSTALLATION_ACTOR, seedLegacyAgent, TRUSTED_INSTALLATION } from "./fixtures/legacy-identity";
 import { establishFixtureSecurity, resumeFixtureSecurity } from "./fixtures/protected-security";
-import { openStoreAt49 } from "./fixtures/released-schema";
+import { createFencedDatabase, openStoreAt, openStoreAt49 } from "./fixtures/released-schema";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -26,7 +26,8 @@ afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: 
 function fixture() {
   const root = mkdtempSync(join(tmpdir(), "runtime-access-migration-")); roots.push(root);
   const path = join(root, "state.sqlite3");
-  const store = new SqliteStateStore(path);
+  createFencedDatabase(path, 60);
+  const store = openStoreAt(path, 60);
   // The administrator is the installation actor: owner sessions are retired from step 57 (D3-1a), and the agent is seeded as the retired writer left it.
   const identity = new IdentityService(store, undefined, undefined, undefined, TRUSTED_INSTALLATION, store);
   const owner = LEGACY_INSTALLATION_ACTOR;

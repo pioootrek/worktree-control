@@ -1,3 +1,4 @@
+import { ClaimSlotQueries } from "./claim-slot-queries";
 import type Database from "better-sqlite3";
 import { schemaTarget } from "./migration-registry";
 import { PROJECT_CREATION_MAPPING_VERSION, PROJECT_CREATION_PARENT_REGISTRATION_LIMIT } from "./project-creation-queries";
@@ -40,7 +41,7 @@ export const REGISTRATION_TRANSITION_CLOCK_MAX = Number.MAX_SAFE_INTEGER;
  * - `project_registration_limit`: the destination has
  *   {@link REGISTRATION_TRANSITION_PARENT_REGISTRATION_LIMIT} registrations.
  * - `registration_claimed`: an active claim, read as the project catalog reads
- *   it (unexpired agent claim, provider-bound human claim with a live lease).
+ *   it at the same instant.
  * - `tests_pending`: a queued or running test run of the registration.
  * - `vault_present`: detach only; the registration has a DEV Vault.
  * - `membership_active`, `delegation_active`, `credential_scope_active`,
@@ -95,14 +96,6 @@ const safeCount = (value: unknown): number => {
   return value as number;
 };
 
-/**
- * A registration's active claim, read without writing: the predicate of the
- * project catalog (`ProjectCatalogQueries`), which mirrors the expiry the
- * store applies before every claim read. The tests pin the two together.
- */
-const ACTIVE_CLAIM = `r.released_at IS NULL
-  AND NOT (r.expires_at IS NOT NULL AND r.expires_at <= @now)
-  AND NOT (r.provider_bound=1 AND NOT EXISTS (SELECT 1 FROM human_runtime_leases h WHERE h.reservation_id=r.id AND h.expires_at>@now))`;
 /** Unfinished remote verification phases: `removeProject` cancels these on removal. */
 const OPEN_ATTEMPT = "('assigned','preparing','running','uncertain','cancel_requested')";
 const OPEN_REQUEST = "('pending','assigned')";
@@ -130,7 +123,7 @@ export class RegistrationTransitionQueries {
   /**
    * The first refusal of moving the registration to `destinationProjectId`,
    * or of detaching it when that is null; null when the write would proceed.
-   * Writes nothing. `now` decides claim, delegation and credential expiry.
+   * Records the claim observation. `now` decides claim, delegation and credential expiry.
    */
   preflight(registrationId: string, expectedMappingVersion: number, destinationProjectId: string | null, now: string): RegistrationTransitionRefusal | null {
     return this.refusal(id(registrationId, "a registration ID"), version(expectedMappingVersion),
@@ -210,7 +203,7 @@ export class RegistrationTransitionQueries {
         >= REGISTRATION_TRANSITION_PARENT_REGISTRATION_LIMIT) return "project_registration_limit";
     }
     const parameters = { id: subject, now };
-    if (this.database.prepare(`SELECT 1 FROM reservations r WHERE r.project_id=@id AND ${ACTIVE_CLAIM} LIMIT 1`).get(parameters)) return "registration_claimed";
+    if (new ClaimSlotQueries(this.database).readSlot(subject, Date.parse(now))?.claim) return "registration_claimed";
     if (this.database.prepare("SELECT 1 FROM test_runs WHERE project_id=? AND phase IN ('queued','running') LIMIT 1").get(subject)) return "tests_pending";
     if (destination === null) {
       return this.database.prepare("SELECT 1 FROM dev_environment_vaults WHERE project_id=?").get(subject) ? "vault_present" : null;

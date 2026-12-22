@@ -90,7 +90,7 @@ describe("human runtime schema46 and durable intents",()=>{
   it.each(["checksum","premature","permissions","marker"])("refuses %s corruption before changing the source",mode=>{
     const root=mkdtempSync(join(tmpdir(),"human-runtime-corrupt-")),path=join(root,"state.sqlite3");
     try{
-      const db=unmanagedFixtureDatabase(path);genuine45(db);initializeSchema(db);
+      const db=unmanagedFixtureDatabase(path);genuine45(db);initializeSchema(db,false,undefined,{target:60});
       if(mode==="checksum")db.exec("UPDATE schema_migrations SET checksum='wrong' WHERE version=46");
       if(mode==="premature")db.exec("DELETE FROM schema_migrations WHERE version=46");
       if(mode==="permissions")db.exec(`UPDATE runtime_human_memberships SET role='operator',permissions_json='["env:use"]'`);

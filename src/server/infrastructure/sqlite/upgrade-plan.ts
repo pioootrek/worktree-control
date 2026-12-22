@@ -1,3 +1,4 @@
+import { CLAIM_CUTOVER_VERSION, claimCutoverChecksum, claimCutoverMigration } from "./claim-cutover-migration";
 import { createHash } from "node:crypto";
 import { existsSync, lstatSync, opendirSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
@@ -73,6 +74,7 @@ const STRUCTURAL_STEPS: ReadonlyMap<number, Omit<UpgradeStep, "version">> = new 
   [ROLE_REVISION_VERSION, { name: roleRevisionMigration.name, checksum: roleRevisionChecksum }],
   [COORDINATION_SESSION_VERSION, { name: coordinationSessionMigration.name, checksum: coordinationSessionChecksum }],
   [CLAIM_SLOT_VERSION, { name: claimSlotMigration.name, checksum: claimSlotChecksum }],
+  [CLAIM_CUTOVER_VERSION, { name: claimCutoverMigration.name, checksum: claimCutoverChecksum }],
 ]);
 /**
  * The steps from `source` (exclusive) to `target`, as this code would run them.

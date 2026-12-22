@@ -12,7 +12,7 @@ import { HumanAccountQueries } from "./human-account-queries";
 import { AccountAdministrationQueries, type AccountAuditAuthor, type AccountDisableChange, type AccountTokenIssue, type AccountTokenRevocation } from "./account-administration-queries";
 import { RoleAdministrationQueries, type RoleChange } from "./role-administration-queries";
 import { CoordinationSessionQueries, type CoordinationRow, type CoordinationSessionPort } from "./coordination-session-queries";
-import { ClaimSlotQueries, type ClaimAcquireInput, type ClaimForceReleaseInput, type ClaimReleaseInput, type ClaimRenewInput, type ClaimSlotPort } from "./claim-slot-queries";
+import { ClaimSlotQueries, type ClaimCheckInput, type ClaimSwitchInput, type ClaimAcquireInput, type ClaimForceReleaseInput, type ClaimReleaseInput, type ClaimRenewInput, type ClaimSlotPort } from "./claim-slot-queries";
 import type { KnowledgeRoleBinding, KnowledgePermission } from "@/shared/contracts/authorization";
 import { DevVaultQueries } from "./dev-vault-queries";
 import type { DevVaultStore } from "@/server/modules/dev-vault";
@@ -556,7 +556,8 @@ export class SqliteStateStore implements StateStore, AuthenticationStore, Identi
     })();
   }
 
-  assertProjectRemovalAllowed(projectId: string): void {
+  assertProjectRemovalAllowed(projectId: string, now = new Date().toISOString()): void {
+    if (this.getEffectiveReservation(projectId, now)) throw new ReservationError("claim_conflict", "Registration is claimed.");
     if (this.database.prepare("SELECT 1 FROM dev_environment_vaults WHERE project_id = ?").get(projectId)) {
       throw new Error("Project has an encrypted DEV vault; removal requires a dedicated owner-authorized vault deletion workflow.");
     }
@@ -570,8 +571,8 @@ export class SqliteStateStore implements StateStore, AuthenticationStore, Identi
   removeProject(projectId: string, actor: string, now = new Date().toISOString()): void {
     const project = this.getProject(projectId);
     if (!project) throw new Error("Nie znaleziono projektu.");
-    this.assertProjectRemovalAllowed(projectId);
     this.database.transaction(() => {
+      this.assertProjectRemovalAllowed(projectId, now);
       const cancellationRequestedAttempts = this.database.prepare(`
         UPDATE remote_verification_attempts
         SET phase = 'cancel_requested', version = version + 1, last_reported_at = ?
@@ -776,6 +777,11 @@ export class SqliteStateStore implements StateStore, AuthenticationStore, Identi
       const project = this.getProject(input.projectId);
       const revision = this.getProjectConfigurationRevision(input.projectId);
       if (!project || revision === null) return { status: "project_missing" };
+      if (this.schemaVersion() >= 61) {
+        if (input.claim) return { status: "claim_stale" };
+        if (this.getActiveReservation(input.projectId)) return { status: "claim_required" };
+        return this.applyConfigurationChange(input, project, revision);
+      }
       this.expireReservations(input.projectId);
       const row = this.activeReservationRow(input.projectId);
       if (input.claim === null) {
@@ -832,7 +838,7 @@ export class SqliteStateStore implements StateStore, AuthenticationStore, Identi
   }
 
   beginHumanConfiguration(intent: HumanConfigurationIntent): ScopedConfigurationReceipt | null {
-    this.expireReservations(intent.projectId);
+    if (this.getActiveReservation(intent.projectId) && this.schemaVersion() >= 61) throw new RuntimeAccessDenied();
     return new HumanConfigurationQueries(this.database, this.humanRuntime()).begin(intent);
   }
 
@@ -843,7 +849,7 @@ export class SqliteStateStore implements StateStore, AuthenticationStore, Identi
         ? { kind: request.operation, profileName: request.name }
         : { kind: request.operation, presetId: request.presetId, timeoutMs: request.timeoutMs, overrideLimit: SCOPED_TEST_PRESET_OVERRIDE_LIMIT };
       const queries = new HumanConfigurationQueries(this.database, this.humanRuntime());
-      this.expireReservations(intent.projectId);
+      if (this.getActiveReservation(intent.projectId) && this.schemaVersion() >= 61) throw new RuntimeAccessDenied();
       queries.authorize(intent);
       if (queries.read(intent).state !== "pending") throw new RuntimeAccessDenied();
       const action = change.kind === "select_environment_profile" ? "profiles:select" : "config:write";
@@ -1099,23 +1105,19 @@ export class SqliteStateStore implements StateStore, AuthenticationStore, Identi
   }
 
   /**
-   * The claim slot port (D3-4a) on this owner's core connection: the
-   * registration's slot and the exact live claim at a caller's `now`, both
-   * pure reads, and the acquire, renew, release and forced release
-   * transactions, which re-read the slot, collect an elapsed claim, compare
-   * the claim ID, liveness and (but for a forced release) the full holder,
-   * and answer a refusal instead of writing. Acquisitions, releases, forced
-   * releases and the collection of an elapsed claim audit on the
-   * registration; renewals do not. Reads within an admitted core phase; every write starts
-   * outside a transaction and owns its own. Authorization and every refusal
-   * before a commit point belong to the operation. No production code
-   * composes it yet.
+   * Claim slots on the owner's core connection. Call within an admitted phase.
+   * Reads retain live observations in memory and persist first expirations.
+   * Each mutation owns its transaction, rechecks the slot and records the
+   * change in the registration audit except on renewal. The operation owns
+   * authorization and all refusals before its commit point.
    */
   claimSlots(): ClaimSlotPort {
     const queries = new ClaimSlotQueries(this.database);
     return {
       readSlot: (registrationId: string, now: number) => queries.readSlot(registrationId, now),
       readClaim: (claimId: string, now: number) => queries.readClaim(claimId, now),
+      recheck: (input: ClaimCheckInput) => queries.recheck(input),
+      switchWorktree: (input: ClaimSwitchInput) => queries.switchWorktree(input),
       acquire: (input: ClaimAcquireInput) => queries.acquire(input),
       renew: (input: ClaimRenewInput) => queries.renew(input),
       release: (input: ClaimReleaseInput) => queries.release(input),
@@ -1149,12 +1151,19 @@ export class SqliteStateStore implements StateStore, AuthenticationStore, Identi
   }
 
   /**
-   * Synchronous, write-free project and registration facts for the operations
-   * project reads, on this owner's core connection. Call within an admitted
+   * Synchronous project and registration facts on this owner's connection.
+   * Only first observations of expiry write, in one batch. Call within an admitted
    * core phase in strict mode; validation belongs to the caller.
    */
   projectCatalogReader() {
-    const catalog = new ProjectCatalogQueries(this.database);
+    const catalog = new ProjectCatalogQueries(this.database, holder => {
+      const binding = holder.binding;
+      if (binding.kind !== "credential" || (binding.path !== "agent_token" && binding.path !== "provider_session")) return null;
+      const session = this.coordinationSessions().read(holder.id);
+      if (!session || session.generation !== holder.generation || session.path !== binding.path
+        || session.credentialId !== binding.credentialId || session.credentialGeneration !== binding.generation) return null;
+      return session.accountId;
+    });
     return {
       projects: () => catalog.projects(),
       project: (id: string) => catalog.project(id),
@@ -1528,6 +1537,7 @@ export class SqliteStateStore implements StateStore, AuthenticationStore, Identi
   }
 
   getActiveReservation(projectId: string): Reservation | null {
+    if (this.schemaVersion() >= 61) return this.getEffectiveReservation(projectId, new Date().toISOString());
     this.expireReservations(projectId);
     const row = this.database.prepare(`
       SELECT id, project_id, worktree_path, kind, owner, reason, created_at, expires_at,
@@ -1538,6 +1548,15 @@ export class SqliteStateStore implements StateStore, AuthenticationStore, Identi
   }
 
   getEffectiveReservation(projectId: string, observedAt: string): Reservation | null {
+    if (this.schemaVersion() >= 61) {
+      // Compatibility for cache, test and configuration callers that only
+      // understand reservation presence. No usable ID, owner or session.
+      const slot = this.claimSlots().readSlot(projectId, Date.parse(observedAt));
+      if (slot?.legacyOccupied) throw new ReservationError("claim_stale", "Unexpected legacy reservation.");
+      if (!slot?.claim) return null;
+      return { id: "claimed", projectId, worktreePath: slot.claim.worktreePath, kind: "agent", owner: "claimed",
+        reason: null, createdAt: "1970-01-01T00:00:00.000Z", expiresAt: null, maximumExpiresAt: null };
+    }
     const row = this.database.prepare(`
       SELECT id, project_id, worktree_path, kind, owner, reason, created_at, expires_at,
              maximum_expires_at, token_hash, idempotency_key, released_at, principal_id, credential_id
@@ -1557,7 +1576,13 @@ export class SqliteStateStore implements StateStore, AuthenticationStore, Identi
     return !!this.database.prepare("SELECT 1 FROM reservations WHERE id=? AND provider_bound=1").get(id);
   }
 
+  /** Only versioned baseline fixtures can still exercise the historical writes. */
+  private assertLegacyReservations(): void {
+    if (this.schemaVersion() >= 61) throw new ReservationError("claim_stale", "Legacy reservations are retired.");
+  }
+
   acquireReservation(input: ReservationRequest): Reservation {
+    this.assertLegacyReservations();
     return this.database.transaction(() => {
       this.expireReservations(input.projectId);
       if (input.kind === "agent") {
@@ -1638,6 +1663,7 @@ export class SqliteStateStore implements StateStore, AuthenticationStore, Identi
   authorizeReservation(projectId: string, owner: string, leaseTokenHash?: string, binding?: ReservationBinding | null): Reservation | null {
     const reservation = this.getActiveReservation(projectId);
     if (!reservation) return null;
+    this.assertLegacyReservations();
     const row = this.activeReservationRow(projectId)!;
     if (this.providerBound(row.id)) throw new ReservationError("claim_stale", "Provider-bound claim requires its original human session.");
     if (reservation.owner !== owner) throw new ReservationError("claim_stale", `Projekt jest zablokowany przez ${reservation.owner}.`);
@@ -1655,6 +1681,7 @@ export class SqliteStateStore implements StateStore, AuthenticationStore, Identi
     ttlSeconds: number,
     binding?: ReservationBinding | null,
   ): Reservation {
+    this.assertLegacyReservations();
     return this.database.transaction(() => {
       if (ttlSeconds < 30) throw new Error("Dzierżawa agenta musi trwać co najmniej 30 sekund.");
       this.expireReservations(projectId);
@@ -1673,6 +1700,7 @@ export class SqliteStateStore implements StateStore, AuthenticationStore, Identi
   }
 
   releaseAgentReservation(projectId: string, reservationId: string, owner: string, leaseTokenHash: string, binding?: ReservationBinding | null): void {
+    this.assertLegacyReservations();
     this.database.transaction(() => {
       this.expireReservations(projectId);
       const row = this.activeReservationRow(projectId);
@@ -1685,6 +1713,7 @@ export class SqliteStateStore implements StateStore, AuthenticationStore, Identi
   }
 
   releaseReservation(projectId: string, owner: string, force = false): void {
+    this.assertLegacyReservations();
     this.database.transaction(() => {
       this.expireReservations(projectId);
       const active = this.getActiveReservation(projectId);

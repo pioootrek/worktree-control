@@ -1,3 +1,4 @@
+import { claimCutoverTriggers } from "../claim-cutover-migration";
 import { rmSync } from "node:fs";
 import Sqlite from "better-sqlite3";
 import { initializeSchema } from "../migrations";
@@ -50,6 +51,10 @@ function step55Definitions(): Record<OperatorRebuiltTable, string> {
  */
 export function rewindClaimSlots(database: Database.Database): void {
   if (!database.prepare("SELECT 1 FROM schema_migrations WHERE version=60").get()) return;
+  if (database.prepare("SELECT 1 FROM schema_migrations WHERE version=61").get()) {
+    for (const trigger of claimCutoverTriggers) database.exec(`DROP TRIGGER IF EXISTS ${trigger.name}`);
+    database.exec("DROP INDEX IF EXISTS claim_audit_history; DROP TABLE registration_claim_observations; DELETE FROM schema_migrations WHERE version=61");
+  }
   for (const trigger of [...claimSlotTriggers, ...claimSlotFenceTriggers]) database.exec(`DROP TRIGGER IF EXISTS ${trigger.name}`);
   database.exec("DROP TABLE registration_claim_slots; DROP TABLE registration_claim_floor; DELETE FROM schema_migrations WHERE version=60");
 }

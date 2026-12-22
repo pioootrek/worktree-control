@@ -1,3 +1,4 @@
+import { CLAIM_CUTOVER_VERSION, CLAIM_CLOCK_TABLES, claimClockFenceTriggers, claimCutoverTriggers, switchGuard } from "./claim-cutover-migration";
 import { SECURITY_TABLES, securityTriggers } from "./security-fence-migration";
 import { UPGRADE_MARKER_SECURITY_TABLES, upgradeMarkerTriggers } from "./upgrade-marker-migration";
 import { PROJECT_MAPPING_SECURITY_TABLES, projectMappingFenceTriggers, projectMappingTriggers } from "./mapping-structure-migration";
@@ -32,6 +33,7 @@ export const SECURITY_COVERAGE: ReadonlyArray<{ version: number; tables: readonl
   { version: COORDINATION_SESSION_VERSION, tables: COORDINATION_SESSION_SECURITY_TABLES, triggers: coordinationSessionFenceTriggers },
   // The claim slot floor and the claim slots (step 60), with the transaction-epoch body from the start.
   { version: CLAIM_SLOT_VERSION, tables: CLAIM_SLOT_SECURITY_TABLES, triggers: claimSlotFenceTriggers },
+  { version: CLAIM_CUTOVER_VERSION, tables: CLAIM_CLOCK_TABLES, triggers: claimClockFenceTriggers },
 ];
 
 /**
@@ -69,6 +71,7 @@ export const STEP_TRIGGERS: ReadonlyArray<{ version: number; triggers: ReadonlyA
   { version: ROLE_REVISION_VERSION, triggers: roleRevisionTriggers },
   { version: COORDINATION_SESSION_VERSION, triggers: coordinationSessionTriggers },
   { version: CLAIM_SLOT_VERSION, triggers: claimSlotTriggers },
+  { version: CLAIM_CUTOVER_VERSION, triggers: claimCutoverTriggers },
 ];
 
 /**
@@ -107,5 +110,6 @@ export function securityTriggersAt(version: number): Trigger[] {
 /** Every trigger of a database at `version`, with the step whose definition it has: fence coverage first. */
 export function schemaTriggersAt(version: number): Array<Trigger & { step: number }> {
   return [...effectiveFenceTriggers(version), ...STEP_TRIGGERS.filter(step => step.version <= version)
-    .flatMap(step => step.triggers.map(trigger => ({ ...trigger, step: step.version })))];
+    .flatMap(step => step.triggers.map(trigger => version >= CLAIM_CUTOVER_VERSION && trigger.name === switchGuard.name
+      ? { ...switchGuard, step: CLAIM_CUTOVER_VERSION } : { ...trigger, step: step.version }))];
 }

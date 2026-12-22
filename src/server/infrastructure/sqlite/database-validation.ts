@@ -1,3 +1,4 @@
+import { claimCutoverViolation } from "./claim-cutover-migration";
 import { HumanConfigurationQueries } from "./human-configuration-queries";
 import { HumanRuntimeQueries } from "./human-runtime-queries";
 import { humanRuntimePermissionsSchema, runtimeMembershipSetSchema } from "@/shared/contracts/runtime-memberships";
@@ -94,6 +95,10 @@ export function validateDatabase(database: Database.Database, version: number): 
   // and closed rows are ordinary. Nothing is deleted or repaired here.
   if (version >= 59) {
     const rule = coordinationSessionViolation(database);
+    if (rule) fail(rule);
+  }
+  if (version >= 61) {
+    const rule = claimCutoverViolation(database);
     if (rule) fail(rule);
   }
   // Step 60: the claim slot floor has its one row, and every claim slot has its shape (active or
