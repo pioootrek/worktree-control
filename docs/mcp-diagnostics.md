@@ -16,7 +16,10 @@ On the authorization integration branch, `/mcp` and `/mcp/operations`
 share [logical session limits](auth-phase-p-sessions-plan.md#capacity-proposal).
 Read [shared capacity](#shared-mcp-capacity) to find out why a new connection
 might be refused. The session list and the older `admission` counts cover
-only the legacy `/mcp` governor. A client receiving `Retry-After` should
+only the legacy `/mcp` governor. The renewal and claim counters in
+that view do not measure holders on `/mcp/operations`. On this branch
+read [project status](authentication.md#reserve-and-operate-a-server-integration-branch)
+on the operations session to check a claim. A client receiving `Retry-After` should
 wait for that interval before attempting a new initialize.
 
 ## Local administrative read

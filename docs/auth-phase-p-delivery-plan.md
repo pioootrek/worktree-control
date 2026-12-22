@@ -273,6 +273,11 @@ page. Views that display registrations follow the remaining pages.
 
 ## D3-4 delivery boundaries
 
+This section records the pre-cutover inventory and review at D3-4a.
+The [joint cutover](#d3-5-joint-cutover) takes the remaining obligations
+together. See the [current definitions](authorization-contract.md#claims-and-runtime-d3-4-and-d3-5)
+for the mounted operations.
+
 Start at `925c7b91` with 59 operations mounted. A claim reserves the managed
 server of one registration for one coordination session. It never starts,
 stops, moves or selects a server (owner decision `42019833`), and only a
@@ -433,7 +438,11 @@ bring the expected total to 69. The [runtime
 dispositions](authorization-operation-dispositions.md#34-runtime) and
 [lifecycle rules](authorization-operation-dispositions.md#41-lifecycle-invariants-and-the-claim-rule)
 govern every client. Check the following sequences on the same revision
-as the D3-4 checklist above.
+as the D3-4 checklist above. The focused WTC preset
+`node:test:claim-runtime` runs `pnpm run test:claim-runtime` across the
+store, runner, lifecycle, mounted MCP renewal, input and receipt
+contracts, and CLI. Exercise the installed package and both dashboards
+separately.
 
 1. On HTTP, MCP and the online CLI, acquire a discovered worktree and
    observe that the server remains stopped. Start, restart and stop it

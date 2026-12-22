@@ -17,6 +17,15 @@ An older provider can have the same version but lack that capability.
 In that case enrollment and recovery refuse the change before writing.
 The release candidate also requires an enrolled owner at startup.
 
+On the authorization integration branch, references below to the original
+runtime mutation endpoint, provider-bound leases and legacy server tools
+describe earlier proof stages. The controller now serves
+[claims and runtime operations](../../docs/authorization-contract.md#claims-and-runtime-d3-4-and-d3-5)
+under the same registry as project reads. The provider verifies the
+credential. A claim belongs to the exact coordination session. Use
+`pnpm test:claim-runtime` in the repository root for the focused lifecycle
+tests and the provider proof shards for account-mode integration.
+
 For `0.2.0` the built artifact is attached to the GitHub Release beside the
 Community package; it is never published to npm. The package keeps its
 historical proof name and version `0.0.0`, and its implementation reports
