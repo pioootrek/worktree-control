@@ -226,7 +226,7 @@ export class RecoveryInstallation {
       throw error;
     }
   }
-  /** The installation (local runtime and queue) or, on the broker, the scoped submitting agent. */
+  /** The installation (its queue is served on the operations listener) or, on the broker, the scoped submitting agent. */
   async mcp(as: "installation" | "agent" = "installation", path: "/mcp" | "/mcp/operations" = "/mcp") {
     if (as === "agent" && !this.agentToken) throw new Error("fixture_agent_unavailable");
     const client = new Client({ name: "full-cli-recovery-fixture", version: "1" });
@@ -235,7 +235,7 @@ export class RecoveryInstallation {
       requestInit: { headers: { Authorization: `Bearer ${as === "agent" ? this.agentToken : this.installationToken}` } },
     }), { timeout: 10_000 });
     const names = (await client.listTools(undefined, { timeout: 10_000 })).tools.map(tool => tool.name);
-    const required = path === "/mcp/operations" ? "test_preset_list" : as === "agent" ? "submit_remote_verification" : "run_test";
+    const required = path === "/mcp/operations" ? "test_preset_list" : as === "agent" ? "submit_remote_verification" : "get_server_capacity";
     if (!names.includes(required)) throw new Error("fixture_mcp_tools_missing");
     return mcp;
   }

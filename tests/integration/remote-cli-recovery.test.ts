@@ -5,8 +5,8 @@ import { afterEach, beforeAll, describe, expect, it } from "vitest";
 import { INSTALLATION_PRINCIPAL_ID } from "../../src/server/modules/authentication/contracts";
 import type { RemoteVerificationAttempt, RemoteVerificationRequest } from "../../src/server/modules/remote-verification/contracts";
 import type { RemoteWorkerReport } from "../../src/shared/contracts/remote-verification";
-import type { TestQueueStatus } from "../../src/shared/contracts";
 import type { ConfigurationResult } from "../../src/shared/contracts/configuration-results";
+import type { TestRunQueue } from "../../src/shared/contracts/test-run-results";
 import { waitFor } from "../support/controller-fixture";
 import { identityEnded, observeWorkerTicks, recoveryCommand, RECOVERY_INSPECT_REFUSAL, RECOVERY_RECONCILE_REFUSAL, RemoteCliRecoveryFixture, type RecoveryJournal, type RecoveryMcp } from "../support/remote-cli-recovery-fixture";
 
@@ -47,8 +47,8 @@ async function active(f: RemoteCliRecoveryFixture, client: RecoveryMcp, requestI
 /**
  * The scoped agent submits and reads; it is not the installation and holds no
  * owner session. get_identity left /mcp in D3-1e, so the session proves only
- * that the retired read is gone and that the installation's own queue history
- * is not registered for it; attribution comes from the durable request.
+ * that the retired reads are gone, the test history (D3-7) among them;
+ * attribution comes from the durable request.
  */
 async function submitter(f: RemoteCliRecoveryFixture) {
   const client = await f.broker.mcp("agent");
@@ -148,30 +148,32 @@ it("quarantines a full worker CLI SIGKILL, refuses the retired owner recovery ex
   const refusedBefore = await recoveryRefused(f, attemptId, operationId, before);
   await f.worker.start(false);
   const local = await f.worker.mcp();
-  expect(await local.call<TestQueueStatus>("get_test_queue")).toMatchObject({ admissionBlockReason: "remote_execution_cleanup_unconfirmed", running: 0, queued: 0 });
+  expect(await local.refused("get_test_queue", {}, "Tool get_test_queue not found")).toBe(true);
   // list_worktrees left /mcp with the project family (D3-1e). The fixture knows the human
   // worktree's path; the preset discovery for that exact path proves it is discovered.
   expect(await local.refused("list_worktrees", { projectId: f.worker.projectId }, "Tool list_worktrees not found")).toBe(true);
   expect(await local.refused("list_test_presets", { projectId: f.worker.projectId }, "Tool list_test_presets not found")).toBe(true);
   const operations = await f.worker.mcp("installation", "/mcp/operations");
+  // The queue says that it admits nothing; the reason, the unconfirmed cleanup, stays internal (D3-7).
+  expect(await operations.call<TestRunQueue>("test_queue_read")).toMatchObject({ admissionAvailable: false, running: 0, queued: 0 });
   const presets = await operations.call<ConfigurationResult<"test_preset.list">>("test_preset_list", { registrationId: f.worker.projectId });
   const exact = presets.worktrees.find(entry => entry.worktreePath === f.human);
   expect(exact?.presets.some(preset => preset.id === "node:test")).toBe(true);
-  expect(await local.refused("run_test", { projectId: f.worker.projectId, worktreePath: exact!.worktreePath, presetId: "node:test", idempotencyKey: "blocked-without-remote-config" }, "remote_execution_cleanup_unconfirmed")).toBe(true);
+  expect(await operations.refused("test_run_enqueue", { registrationId: f.worker.projectId, worktreePath: exact!.worktreePath, presetId: "node:test", idempotencyKey: "blocked-without-remote-config" }, "test_queue_blocked")).toBe(true);
   await f.worker.stop();
   await f.worker.start();
   const uncertain = await waitFor(async () => { const current = await status(client, request.id); return current.result?.phase === "uncertain" ? current : null; }, 20_000, () => "fixture_worker_uncertain_report_missing");
   expect(uncertain).toMatchObject({ executionUncertain: true, request: { id: request.id, requestedBy: f.broker.agentPrincipalId }, attempt: { id: attemptId, localRunId: running.result!.localRunId, phase: "uncertain", executedCommitSha: f.sha },
     result: { attemptId, localRunId: running.result!.localRunId, phase: "uncertain" } });
-  const restarted = await f.worker.mcp();
-  expect(await restarted.call<TestQueueStatus>("get_test_queue")).toMatchObject({ admissionBlockReason: "remote_execution_cleanup_unconfirmed" });
+  const restarted = await f.worker.mcp("installation", "/mcp/operations");
+  expect(await restarted.call<TestRunQueue>("test_queue_read")).toMatchObject({ admissionAvailable: false });
   expect((await client.call<RemoteVerificationRequest>("submit_remote_verification", input)).id).toBe(request.id);
   await observeWorkerTicks(); await singleExecution(f, attemptId);
   await f.release(); await f.waitNaturalExit();
   await observeWorkerTicks();
   // Natural orphan exit is not authority to upgrade the immutable outcome or release admission.
   expect((await status(client, request.id)).result).toEqual(uncertain.result);
-  expect(await restarted.call<TestQueueStatus>("get_test_queue")).toMatchObject({ admissionBlockReason: "remote_execution_cleanup_unconfirmed" });
+  expect(await restarted.call<TestRunQueue>("test_queue_read")).toMatchObject({ admissionAvailable: false });
   await f.worker.stop();
   const after = await f.worker.journal(attemptId);
   expect(after).toMatchObject({ blocked: true, recoverable: false, reconciled: false, code: "recovery_same_boot_unconfirmed", lastPhase: "uncertain", audit: null,
@@ -183,7 +185,7 @@ it("quarantines a full worker CLI SIGKILL, refuses the retired owner recovery ex
     refusals: { before: refusedBefore, after: refusedAfter, inspect: RECOVERY_INSPECT_REFUSAL, reconcile: RECOVERY_RECONCILE_REFUSAL },
     ownerRecoveryAvailable: false, actualRebootExecuted: false, interactiveT3AcceptanceExecuted: false });
   await f.evidence("worker-cli-crash", { requestId: request.id, attemptId, localRunId: running.result!.localRunId, executedCommitSha: f.sha,
-    phase: uncertain.result!.phase, admissionBlockReason: "remote_execution_cleanup_unconfirmed", recovery: "refused_owner_retired_d3_12", actualRebootExecuted: false });
+    phase: uncertain.result!.phase, admissionAvailable: false, recovery: "refused_owner_retired_d3_12", actualRebootExecuted: false });
 }, 180_000);
 it("refuses a pending controller restart once fixture teardown begins", async () => {
   const f = await RemoteCliRecoveryFixture.create(value => { fixture = value; });

@@ -3,7 +3,8 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { BackupOverview, BackupOperation, RestoreOperation, RestorePreview } from "../../src/shared/contracts/backups";
-import type { TestRun, ControllerDashboardResponse } from "../../src/shared/contracts";
+import type { ControllerDashboardResponse } from "../../src/shared/contracts";
+import type { TestRunFullStatus } from "../../src/shared/contracts/test-run-results";
 import type { RuntimeReceipt } from "../../src/shared/contracts/runtime-results";
 import { startControllerFixture, waitFor, type ControllerFixture } from "../support/controller-fixture";
 
@@ -100,8 +101,8 @@ describe("operational backups in the packaged controller", () => {
       .toMatchObject({ status: 200, body: { outcome: "completed", runtime: { phase: "running" } } });
     const pids = await f.ownedPids(project);
     expect(pids.length).toBeGreaterThan(0);
-    const mcp = await f.mcp();
-    const run = await mcp.call<TestRun>("run_test", { projectId: project.id, worktreePath: project.main, presetId: "node:test:hold", idempotencyKey: "cancel-on-restore" });
+    const mcp = await f.mcp(undefined, "/mcp/operations");
+    const run = await mcp.call<TestRunFullStatus>("test_run_enqueue", { registrationId: project.id, worktreePath: project.main, presetId: "node:test:hold", idempotencyKey: "cancel-on-restore" });
     await waitFor(async () => (await f.testEvents(project)).some(event => event.event === "start") || null, 10000, () => "Owned finite fixture did not start.");
     const input = { action: "restore", backupId: copy.backupId, idempotencyKey: "whole-installation", confirmation: "replace-entire-installation" };
     const accepted = await f.request<RestoreOperation>("/api/backups", { method: "POST", body: JSON.stringify(input) });
@@ -114,7 +115,7 @@ describe("operational backups in the packaged controller", () => {
     expect(await describeSession(f, f.installationToken)).toMatchObject(installationDescribed);
     for (const pid of pids) expect(() => process.kill(pid, 0)).toThrow();
     expect((await f.testEvents(project)).some(event => event.event === "cancel")).toBe(true);
-    expect(run.id).toBeTruthy();
+    expect(run.runId).toBeTruthy();
     const dashboard = await f.request<ControllerDashboardResponse>("/api/dashboard");
     expect(dashboard.capacity.enabled).toBe(false);
     expect(dashboard.projects[0]?.runtime.phase).toBe("stopped");

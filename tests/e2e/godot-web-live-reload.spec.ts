@@ -8,6 +8,7 @@ import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { expect, test, type Page } from "@playwright/test";
 
+import type { TestRunFullStatus } from "../../src/shared/contracts/test-run-results";
 import { startControllerFixture, waitFor, type ControllerFixture } from "../support/controller-fixture";
 
 /**
@@ -169,12 +170,12 @@ test("a real controller exports through the queue and the browser live-reloads c
     const first = await settled((value) => value.state === "ready" && value.current !== null, "The first export was not published.");
 
     // Every export is a finite job in the shared queue; MCP sees the same state.
-    const mcp = await fixture.mcp();
+    const mcp = await fixture.mcp(), operations = await fixture.mcp(undefined, "/mcp/operations");
     try {
-      const run = await mcp.call<{ presetId: string; phase: string; source: { attribution: string } }>("get_test_run", { runId: first.lastRunId });
+      const run = await operations.call<TestRunFullStatus>("test_run_read", { runId: first.lastRunId });
       expect(run).toMatchObject({ presetId: "godot:web-export", phase: "passed", source: { attribution: "observed_match" } });
       expect((await mcp.call<{ webExport: WebExport }>("get_web_export_status", { projectId: registrationId })).webExport.current?.id).toBe(first.current!.id);
-    } finally { await mcp.close(); }
+    } finally { await operations.close(); await mcp.close(); }
 
     // Headers and isolation on localhost, once the static server has observed the publication.
     await waitFor(async () => (await fetch(`http://127.0.0.1:${port}/`, { redirect: "manual" }).catch(() => null))?.status === 302 ? true : null, 10_000, () => "The static server did not serve the first generation.");
@@ -329,9 +330,9 @@ test("the standard preset exporter runs a real Godot export through the queue an
 
     await fixture.runtime("start", registrationId, repository);
     const first = await settled((current) => current.state === "ready", "The first Godot export was not published.");
-    const mcp = await fixture.mcp();
+    const mcp = await fixture.mcp(undefined, "/mcp/operations");
     try {
-      const run = await mcp.call<{ presetId: string; processOutcome?: string; source: { processOutcome: string } }>("get_test_run", { runId: first.lastRunId });
+      const run = await mcp.call<TestRunFullStatus>("test_run_read", { runId: first.lastRunId });
       await testInfo.attach("first-export-run.json", { body: JSON.stringify(run, null, 2), contentType: "application/json" });
       expect(run).toMatchObject({ presetId: "godot:web-export", source: { processOutcome: "passed" } });
     } finally { await mcp.close(); }

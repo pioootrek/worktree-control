@@ -1,7 +1,7 @@
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { afterEach, expect, it } from "vitest";
-import type { TestQueueStatus } from "../../src/shared/contracts";
+import type { ServerCapacityStatus } from "../../src/shared/contracts";
 import type { McpCoordinationDiagnostics, McpDiagnosticsResponse } from "../../src/shared/contracts/mcp-diagnostics";
 import { startControllerFixture, type ControllerFixture } from "../support/controller-fixture";
 let fixture: ControllerFixture | undefined;
@@ -15,8 +15,8 @@ it("reads bounded MCP observations through the built local admin CLI and reports
   const before = JSON.parse(await fixture.cli(["mcp", "diagnostics"]));
   expect(before.mcp).toMatchObject({ logicalSessions: 0, operations: 0, lifetimeTimers: 0, controllerProcess: { cpuPercent: null } });
   const client = await fixture.mcp();
-  // One completed tool call on a retained legacy read; list_projects left /mcp with the project family (D3-1e).
-  expect(await client.call<TestQueueStatus>("get_test_queue")).toMatchObject({ running: 0, queued: 0 });
+  // One completed tool call on a retained legacy read; the project (D3-1e) and test (D3-7) tools left /mcp.
+  expect(await client.call<ServerCapacityStatus>("get_server_capacity")).toMatchObject({ enabled: false, used: 0 });
   const after = JSON.parse(await fixture.cli(["mcp", "diagnostics"], {}, "flags"));
   expect(after.mcp).toMatchObject({ logicalSessions: 1, operations: 0, lifetimeTimers: 1, sessions: [{ agentState: "unknown", lastClientRequestAt: expect.any(String) }] });
   expect(Buffer.byteLength(JSON.stringify(after))).toBeLessThan(64 * 1024);
