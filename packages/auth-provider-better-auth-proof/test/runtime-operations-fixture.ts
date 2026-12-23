@@ -229,7 +229,7 @@ export async function runtimeFixture(options: { tests?: boolean } = {}) {
   const stopController = async () => { const current = running; running = null; server = undefined; await current?.run(); };
   closes.push(stopController);
 
-  const driver = () => createBoundaryDriver({ kind: "api", localAddress: `127.0.0.${peers++}`, server: server!.server, close: () => server!.close(),
+  const driver = () => createBoundaryDriver({ kind: "api", localAddress: `127.0.0.${peers++}`, get server() { return server!.server; }, close: () => server!.close(),
     legacyPath: "/api/auth/get-session", acceptedCredentials: ["cookie"] });
   /** One browser with its own peer and session cookie on the real listener. */
   const browser = () => {

@@ -193,7 +193,13 @@ describe("live admission of controller work beside the real provider", () => {
     const release = await f.block();
     const queued = await operator!.run("test_run.enqueue", { registrationId: REGISTRATION, worktreePath: f.worktree, presetId: PRESET }, "polled");
     expect(queued).toMatchObject({ status: 200, body: { phase: "queued" } });
-    const { runId, cursor } = queued.body;
+    const { runId } = queued.body;
+    // The receipt precedes the run's queue position; the wait starts from the settled status.
+    const cursor = await vi.waitFor(async () => {
+      const { status, body } = await operator!.run("test_run.read", { runId, compact: true });
+      expect({ status, queuePosition: body.queuePosition }).toEqual({ status: 200, queuePosition: 1 });
+      return body.cursor as string;
+    });
     let settled = false;
     const waiting = operator!.run("test_run.wait", { runId, cursor, timeoutMs: 20_000 }).finally(() => { settled = true; });
     await vi.waitFor(() => expect(f.waiters()).toBe(1));

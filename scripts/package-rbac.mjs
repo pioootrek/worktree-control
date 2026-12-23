@@ -2679,7 +2679,7 @@ async function rolesAgent(admin, humanId) {
     await scopedRepositoryReads("mcp-resource/better-auth reader", resourceRead(tools), projectId, neighbourId);
     const readable = await projectResources("mcp/better-auth reader", tools);
     assert.deepEqual(readable.visible, [projectId], "The reader's resources name exactly its project.");
-    readerUris = readable.uris.filter(uri => uri !== RESOURCE_ROOT);
+    readerUris = readable.uris.filter(uri => uri !== RESOURCE_ROOT && uri !== QUEUE_RESOURCE);
   } finally { await tools.close(); clients.splice(clients.indexOf(tools), 1); }
   assert.deepEqual(await api("knowledge.create_thread", { ...input, title: `${input.title} as reader` }, `${key}-reader`), { status: 403, body: mutationRefusal("permission_denied", "forbidden", 403) },
     "reader holds no knowledge:write.");

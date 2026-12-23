@@ -150,6 +150,21 @@ async function freePort() {
   });
 }
 
+/**
+ * A fetch for an MCP transport that follows the documented initialize rate limit: it waits out `Retry-After` on
+ * exactly the `coordination_initialize_rate` refusal, at most three times. Every other answer passes through as is.
+ */
+async function rateLimitedFetch(url, init) {
+  for (let attempt = 0; ; attempt += 1) {
+    const response = await fetch(url, init);
+    if (response.status !== 503 || attempt === 3) return response;
+    const refusal = await response.clone().json().catch(() => null);
+    const seconds = Number(response.headers.get("retry-after"));
+    if (refusal?.error?.reason !== "coordination_initialize_rate" || !(seconds >= 1 && seconds <= 15)) return response;
+    await new Promise((accept) => setTimeout(accept, seconds * 1_000));
+  }
+}
+
 async function waitFor(task, description, timeout = STEP_TIMEOUT) {
   const deadline = Date.now() + timeout;
   let last;
@@ -999,7 +1014,7 @@ async function main() {
     const { McpError } = await import(pathToFileURL(join(packageRoot, "node_modules", "@modelcontextprotocol", "sdk", "dist", "esm", "types.js")));
     const session = name => ({
       sdk: new Client({ name, version: "1" }),
-      transport: new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${mcpPort}/mcp/operations`), { requestInit: { headers: { Authorization: `Bearer ${token}` } } }),
+      transport: new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${mcpPort}/mcp/operations`), { fetch: rateLimitedFetch, requestInit: { headers: { Authorization: `Bearer ${token}` } } }),
     });
     const holder = session("portable-tester"), other = session("portable-observer");
     const call = async (caller, name, args) => {

@@ -28,6 +28,18 @@ async function fixture() {
     expect(reply.status, JSON.stringify(reply.body)).toBe(200);
     return reply.body as { runId: string; phase: string; cursor: string };
   };
+  /**
+   * An enqueued run behind a blocked queue, with the cursor of its settled status. The receipt precedes the run's
+   * queue position, so a wait on the receipt's cursor answers `changed` at once.
+   */
+  const queued = async (key: string) => {
+    const { runId } = await enqueue(key);
+    return await vi.waitFor(async () => {
+      const { status, body } = await operator!.run("test_run.read", { runId, compact: true });
+      expect({ status, phase: body.phase, queuePosition: body.queuePosition }).toEqual({ status: 200, phase: "queued", queuePosition: 1 });
+      return { runId, cursor: body.cursor as string };
+    });
+  };
   /** One more signed-in human with a role and its own coordination session. */
   const human = async (role?: string) => {
     const [client] = await f.humans(1);
@@ -41,7 +53,7 @@ async function fixture() {
     return reply.body.claimId as string;
   };
   const runs = () => f.core(store => store.listTestRuns(REGISTRATION));
-  return { ...f, operator: operator!, input, enqueue, human, claim, runs };
+  return { ...f, operator: operator!, input, enqueue, queued, human, claim, runs };
 }
 function refused(reply: Reply, status: number, reason: string) {
   expect(reply).toMatchObject({ status, body: { error: { reason } } });
@@ -250,7 +262,7 @@ describe("D3-7: human test runs through /api/operations", () => {
   // A role reduced to reader keeps tests:read, so that wait goes on: see the next test.
   it.each(Object.keys(losses).filter(name => name !== "role reduced to reader"))("ends a parked wait and frees its slot when the caller loses authority: %s", async name => {
     const f = await fixture(); await f.block();
-    const { runId, cursor } = await f.enqueue("waited");
+    const { runId, cursor } = await f.queued("waited");
     const pending = f.operator.run("test_run.wait", { runId, cursor, timeoutMs: 20_000 });
     await vi.waitFor(() => expect(f.waiters()).toBe(1));
     await vi.waitFor(() => expect(f.admission().coreActive).toBe(0));
@@ -261,7 +273,7 @@ describe("D3-7: human test runs through /api/operations", () => {
 
   it("keeps a wait that the remaining role still allows, limits waits per session and frees disconnected ones", async () => {
     const f = await fixture(), release = await f.block();
-    const { runId, cursor } = await f.enqueue("waited");
+    const { runId, cursor } = await f.queued("waited");
     const input = { runId, cursor, timeoutMs: 20_000 };
     const open = Array.from({ length: 4 }, () => f.operator.begin("test_run.wait", input));
     await vi.waitFor(() => expect(f.waiters()).toBe(4));
@@ -281,7 +293,7 @@ describe("D3-7: human test runs through /api/operations", () => {
 
   it("refuses a wait that ended during a provider borrow once a queued revocation commits first", async () => {
     const f = await fixture(); await f.block();
-    const { runId, cursor } = await f.enqueue("borrowed");
+    const { runId, cursor } = await f.queued("borrowed");
     const waiting = f.operator.run("test_run.wait", { runId, cursor, timeoutMs: 300 });
     await vi.waitFor(() => expect(f.waiters()).toBe(1));
     const entered = f.held(), resume = f.held();
