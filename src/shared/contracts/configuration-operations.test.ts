@@ -72,11 +72,14 @@ describe("configuration inputs", () => {
     }
     for (const id of ["profile.select", "preset.timeout_set", "config.environment_structure_set",
       "config.environment_values_set", "profile.structure_save", "test_profile.structure_save"] as const) {
-      for (const expectedRevision of [-1, Number.MAX_SAFE_INTEGER, "0", null, 0.5]) refused(id, { ...inputs[id], expectedRevision });
+      for (const expectedRevision of [-1, Number.MAX_SAFE_INTEGER, "0", null, undefined, 0.5]) refused(id, { ...inputs[id], expectedRevision });
       expect(parseConfigurationInput(id, { ...inputs[id], expectedRevision: Number.MAX_SAFE_INTEGER - 1 }).expectedRevision)
         .toBe(Number.MAX_SAFE_INTEGER - 1);
     }
     refused("profile.select", named);
+    for (const id of ["profile.values_set", "test_profile.values_set"] as const) {
+      refused(id, { ...inputs[id], expectedRevision: 0 });
+    }
     refused("preset.timeout_set", { ...target, worktreePath: "/repo", presetId: "node:test", timeoutMs: 1 });
   });
 

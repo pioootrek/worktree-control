@@ -269,6 +269,10 @@ describe("configuration on the registration lifecycle", () => {
     expect(await f.call("profile.values_set", { ...profile, values: values.values }, writer)).toMatchObject({ ok: true });
     expect(await f.call("profile.structure_save", { ...profile, variableNames: ["OTHER"], expectedRevision: 0 }, editor))
       .toMatchObject(conflict("revision_conflict"));
+    expect(await f.call("config.environment_structure_set", { ...registration, variableNames: [], expectedRevision: 0 }, editor))
+      .toMatchObject(conflict("revision_conflict"));
+    expect(await f.call("test_profile.structure_save", { ...structure, name: "integration", expectedRevision: 0 }, editor))
+      .toMatchObject(conflict("revision_conflict"));
     expect(await f.call("profile.values_read", profile, editor)).toMatchObject({ ok: true, value: { revision: 2, values: values.values } });
   });
 

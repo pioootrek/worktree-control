@@ -3161,7 +3161,8 @@ The value writes and six configuration reads have a 5 MiB allowance on
 their respective request or response and share the large-request budget.
 Structure and TLS requests allow 64 KiB on all three online transports.
 Preset discovery is a query bounded to 64 worktrees, 256 presets and
-64 KiB in total. Worktrees beyond the preset limit are omitted. An empty
+64 KiB in total. The last returned worktree may contain a partial list
+if it reaches the preset limit. Later worktrees are omitted. An empty
 list for a returned worktree means discovery found no presets there.
 Concurrent callers may share discovery. Each release
 resolves the caller's eligibility and effective timeouts again. Until
