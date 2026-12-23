@@ -6,7 +6,7 @@ export type TestRunEntry = TestRunSummaryEntryDto["summary"];
 
 /**
  * One registration's recent runs, read from the registry (D3-7): the newest page of `test_run.history_list` in the
- * dashboard's window, never the aggregate. `runs` is null until a read succeeded; a failed read keeps the last runs
+ * dashboard's window with the older runs that are still active, never the aggregate. `runs` is null until a read succeeded; a failed read keeps the last runs
  * beside its failure (a refusal of access clears them). `truncated` says the page did not cover the whole window.
  */
 export interface TestActivity {

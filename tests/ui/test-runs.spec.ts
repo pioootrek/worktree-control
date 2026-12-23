@@ -1,7 +1,7 @@
 import { expect, test, type Page } from "@playwright/test";
 import { translate, type TranslationKey } from "../../src/i18n/messages";
 import {
-  dashboardFixture, fixtureRunId, mountDashboard, testRunFixture,
+  dashboardFixture, fixtureRunId, fixtureRunTime, mountDashboard, testRunFixture,
   type FixtureDashboard, type FixtureOperationCall, type FixtureTestRuns, type TestRunOutcome,
 } from "./dashboard-fixture";
 import { openSystemDialog } from "./shell-actions";
@@ -176,6 +176,20 @@ test("a paused queue and a cut output are named, and neither is while the queue 
   await openSystemDialog(page, "tests.openSettings");
   await expect(page.locator("[data-test-queue-usage]")).toHaveText(en("tests.queueUsageAvailable", { running: 0, queued: 0, available: 2 }));
   await expect(page.locator("[data-test-queue-blocked]")).toHaveCount(0);
+  expect(errors).toEqual([]);
+});
+
+test("a run that is still active behind a full page of newer runs stays listed, can be cancelled and is read again", async ({ page }) => {
+  const data = dashboardFixture();
+  const old = testRunFixture({ runId: fixtureRunId(900), queuedAt: fixtureRunTime(-600_000), phase: "running", finishedAt: null, processOutcome: "passed", attribution: "pending" });
+  // 51 newer finished runs fill the page. The old one is being cleaned up: it has an outcome and is still running.
+  data.projects[0]!.testRuns = [...Array.from({ length: 51 }, (_, index) => testRunFixture({ runId: fixtureRunId(index + 1), queuedAt: fixtureRunTime(-index * 1_000) })), old];
+  const { tests, errors } = await mountDashboard(page, data);
+  const screen = await openTests(page);
+  await expect(screen.getByRole("button", { name: /^Running\s/ })).toContainText("1");
+  await expect(cancelButtons(page)).toHaveCount(1);
+  await cancelButtons(page).click();
+  await expect.poll(() => tests.calls.filter(call => call.operation === "test_run.cancel").map(call => call.body)).toEqual([{ runId: old.runId }]);
   expect(errors).toEqual([]);
 });
 

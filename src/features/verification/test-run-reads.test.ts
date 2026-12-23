@@ -57,9 +57,11 @@ describe("readTestActivity", () => {
     mocked.answer = async (_operation, input) => input.registrationId === "a"
       ? page([run("1", "running")], { nextCursor: "next" }) : page([run("2", "passed")], { scanLimitReached: input.registrationId === "c" });
     const read = await readTestActivity(["a", "b", "a", "c"], options());
-    expect(mocked.calls.map(call => [call.operation, call.input.registrationId])).toEqual([
+    // One page each; only the two whose page did not cover the window are asked for their pending runs.
+    expect(mocked.calls.filter(call => !call.input.attribution).map(call => [call.operation, call.input.registrationId])).toEqual([
       ["test_run.history_list", "a"], ["test_run.history_list", "b"], ["test_run.history_list", "c"],
     ]);
+    expect(mocked.calls.filter(call => call.input.attribution).map(call => call.input.registrationId).sort()).toEqual(["a", "c"]);
     for (const call of mocked.calls) {
       expect(call.options.tab).toBe(tab);
       expect(call.options).not.toHaveProperty("idempotencyKey");
@@ -68,6 +70,17 @@ describe("readTestActivity", () => {
     expect(read.get("b")).toEqual({ ok: true, value: { runs: [run("2", "passed")], failure: null, truncated: false } });
     // A scan that stopped at its limit may have missed runs, like a next page.
     expect(read.get("c")).toMatchObject({ ok: true, value: { truncated: true } });
+  });
+
+  it("keeps a run that is still active behind a full page of newer ones, once and without finished runs", async () => {
+    const newest = Array.from({ length: 50 }, (_, index) => run(`new-${index}`, index === 0 ? "running" : "passed"));
+    mocked.answer = async (_operation, input) => input.attribution === "pending"
+      ? page([run("new-0", "running"), run("old-queued", "queued"), run("old-lost", "interrupted"), run("old-running", "running")])
+      : page(newest, { nextCursor: "next" });
+    const read = await readTestActivity(["a"], options());
+    expect(read.get("a")).toEqual({ ok: true, value: { runs: [...newest, run("old-queued", "queued"), run("old-running", "running")], failure: null, truncated: true } });
+    // The same window and bound; only the attribution is added.
+    expect(mocked.calls.map(call => call.input)).toEqual([mocked.calls[0]!.input, { ...mocked.calls[0]!.input, attribution: "pending" }]);
   });
 
   it("keeps a failure with its registration alone and rejects the refresh for a fatal one", async () => {

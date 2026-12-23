@@ -18,7 +18,7 @@ import { TelemetryView } from "@/features/telemetry/telemetry-dashboard";
 import { activeRun, type TestRunEntry } from "@/features/verification/test-activity";
 import { TestRunLiveDetail } from "@/features/verification/test-run-detail";
 import { discoveryFailureText } from "@/features/verification/test-run-model";
-import { activityInput } from "@/features/verification/test-run-reads";
+import { readRecentRuns } from "@/features/verification/test-run-reads";
 import { TestRunFailure, testRunFailureMessage, useTestRunSession, type TestRunSession } from "@/features/verification/test-run-session";
 import { executionResult, testDuration } from "@/features/verification/test-results-model";
 import { ownReservation } from "@/features/verification/own-reservation";
@@ -136,11 +136,11 @@ function TestsSection({ id, registration, mayRun, mayAdminister, controls, crede
         owned.current.add(controller);
         try {
           const at = Date.now();
-          const page = await reader.read("test_run.history_list", activityInput(registrationId, at), controller.signal);
+          const recent = await readRecentRuns(input => reader.read("test_run.history_list", input, controller.signal), registrationId, at);
           if (controller.signal.aborted) return;
           if (latest.current.session !== reader) continue;
           setNow(at);
-          setRuns({ runs: page.items.map(item => item.summary), failure: null, truncated: page.nextCursor !== null || page.selection.scanLimitReached });
+          setRuns({ ...recent, failure: null });
         } catch (cause) {
           if (controller.signal.aborted) return;
           if (latest.current.session !== reader) continue;

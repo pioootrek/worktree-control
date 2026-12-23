@@ -1599,6 +1599,19 @@ test("Tests: a refusal of access closes the run's detail and the analysis, drops
   expect(fixture.errors).toEqual([]);
 });
 
+test("Tests: a run that is still active behind a full page of newer runs stays listed and can be cancelled", async ({ page }) => {
+  const old = testRunFixture({ runId: fixtureRunId(900), queuedAt: fixtureRunTime(-600_000), phase: "queued", startedAt: null, finishedAt: null, processOutcome: null, attribution: "pending", exitCode: null });
+  const newer = Array.from({ length: 51 }, (_, index) => testRunFixture({ runId: fixtureRunId(index + 1), queuedAt: fixtureRunTime(-index * 1_000) }));
+  const fixture = await mountAccount(page, { preAuthenticated: true, projects: configuredProjects({ presets: PRESETS }, { testRuns: [...newer, old] }) });
+  await openTests(page);
+  await expect(accountRun(page, old.runId)).toContainText(en("testPhase.queued"));
+  await expect(accountRun(page, newer[50]!.runId)).toHaveCount(0);
+  await expect(testsSection(page).locator("[data-tests-truncated]")).toBeVisible();
+  await accountRun(page, old.runId).getByRole("button", { name: en("tests.cancelFor", { name: "test", branch: "web" }), exact: true }).click();
+  await expect.poll(() => testRunWrites(fixture)).toEqual([["test_run.cancel", { runId: old.runId }]]);
+  expect(fixture.errors).toEqual([]);
+});
+
 test("Tests: the section, its run form and a comparison of two runs fit 320 px in Polish", async ({ page }) => {
   const runs = [1, 2].map(n => testRunFixture({ runId: fixtureRunId(n), queuedAt: fixtureRunTime(-n * 60_000) }));
   const fixture = await mountAccount(page, { preAuthenticated: true, projects: configuredProjects({ presets: PRESETS }, { testRuns: runs }) });
