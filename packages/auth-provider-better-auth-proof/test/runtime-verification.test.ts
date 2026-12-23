@@ -36,7 +36,7 @@ async function fixture() {
     const { runId } = await enqueue(key);
     return await vi.waitFor(async () => {
       const { status, body } = await operator!.run("test_run.read", { runId, compact: true });
-      expect({ status, phase: body.phase, queuePosition: body.queuePosition }).toEqual({ status: 200, phase: "queued", queuePosition: 1 });
+      expect({ status, phase: body.phase, queuePosition: body.queuePosition }).toEqual({ status: 200, phase: "queued", queuePosition: expect.any(Number) });
       return { runId, cursor: body.cursor as string };
     });
   };

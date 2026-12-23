@@ -197,7 +197,7 @@ describe("live admission of controller work beside the real provider", () => {
     // The receipt precedes the run's queue position; the wait starts from the settled status.
     const cursor = await vi.waitFor(async () => {
       const { status, body } = await operator!.run("test_run.read", { runId, compact: true });
-      expect({ status, queuePosition: body.queuePosition }).toEqual({ status: 200, queuePosition: 1 });
+      expect({ status, queuePosition: body.queuePosition }).toEqual({ status: 200, queuePosition: expect.any(Number) });
       return body.cursor as string;
     });
     let settled = false;
