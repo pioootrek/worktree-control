@@ -16,7 +16,7 @@ const full: TestRunFullStatus = {
   },
 };
 const compact: TestRunCompactStatus = { view: "compact", ...base, source: { attribution: "pending", processOutcome: null } };
-const queue = { limit: 2, running: 1, queued: 0, available: 1 };
+const queue = { limit: 2, running: 1, queued: 0, available: 1, admissionAvailable: true };
 const inspect: TestRunResult<"test_run.admin_inspect"> = {
   runId, registrationId: "reg-1", found: true,
   run: {
@@ -36,7 +36,7 @@ const fixtures: Partial<{ [N in TestRunOperationId]: TestRunResult<N> }> = {
   "test_run.enqueue": full,
   "test_run.read": compact,
   "test_run.cancel": full,
-  "test_run.logs": { lines: ["one", "two"] },
+  "test_run.logs": { lines: ["one", "two"], truncated: false },
   "test_run.wait": { changed: true, status: compact },
   "test_run.lookup_intent": { outcome: "found", status: full },
   "test_run.admin_inspect": inspect,
@@ -88,9 +88,11 @@ describe("test-run release DTOs", () => {
   it("bounds counts, codes and text", () => {
     refused("test_queue.read", { ...queue, limit: 17 });
     refused("test_queue.read", { ...queue, running: -1 });
-    refused("test_run.logs", { lines: Array.from({ length: 201 }, () => "x") });
-    refused("test_run.logs", { lines: ["x".repeat(4001)] });
-    refused("test_run.logs", { lines: Array.from({ length: 5 }, () => "x".repeat(4000)) });
+    refused("test_queue.read", { ...queue, admissionAvailable: undefined });
+    refused("test_run.logs", { lines: ["x"] });
+    refused("test_run.logs", { lines: Array.from({ length: 201 }, () => "x"), truncated: true });
+    refused("test_run.logs", { lines: ["x".repeat(4001)], truncated: true });
+    refused("test_run.logs", { lines: Array.from({ length: 5 }, () => "x".repeat(4000)), truncated: true });
     refused("test_run.read", { ...full, source: { ...full.source, reasonCodes: ["Free Text"] } });
     refused("test_run.read", { ...full, worktreePath: "relative" });
     refused("test_run.read", { ...full, queuedAt: "yesterday" });

@@ -3,6 +3,7 @@ import type { TestQueueStatus, TestRunResources, TestRunSummary, TestRunTelemetr
 import {
   decodeTestRunResult, type TestRunCompactStatus, type TestRunFullStatus, type TestRunInspectGrants, type TestRunResult,
 } from "@/shared/contracts/test-run-results";
+import { TEST_RUN_LOGS_MAX_LIMIT } from "@/shared/contracts/test-run-operations";
 import type {
   TestHistoryCoverage, TestHistoryFilter, TestHistoryPage, TestMetrics, TestResourceStatistic, TestRunComparison, TestSummaryEntry,
 } from "@/shared/contracts/verification-history";
@@ -119,15 +120,21 @@ export function testRunLookupResult(found: TestRunFullStatus | "unavailable" | "
     typeof found === "string" ? { outcome: found, releaseSafe: false } : { outcome: "found", status: found });
 }
 
-/** The controller's credential redaction, the newest `limit` lines and its byte bound. */
+/**
+ * The controller's credential redaction, the newest `limit` lines and its byte
+ * bound. The job owner keeps only the newest lines, so a full tail counts as
+ * `truncated` too: earlier output may have been dropped.
+ */
 export function testRunLogsResult(lines: readonly string[], limit: number): TestRunResult<"test_run.logs"> {
-  return decodeTestRunResult("test_run.logs", { lines: boundedLogs(lines, limit).lines });
+  const bounded = boundedLogs(lines, limit, lines.length >= TEST_RUN_LOGS_MAX_LIMIT);
+  return decodeTestRunResult("test_run.logs", { lines: bounded.lines, truncated: bounded.truncated });
 }
 
-/** Counts only, never a run, a requester or the admission block reason. */
-export function testQueueResult(status: TestQueueStatus): TestRunResult<"test_queue.read"> {
+/** Counts and whether the queue takes work; never a run, a requester or the admission block reason. */
+export function testQueueResult(status: TestQueueStatus, admissionAvailable: boolean): TestRunResult<"test_queue.read"> {
   return decodeTestRunResult("test_queue.read", {
     limit: status.limit, running: status.running, queued: status.queued, available: Math.max(0, status.limit - status.running),
+    admissionAvailable,
   });
 }
 

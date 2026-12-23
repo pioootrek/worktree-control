@@ -23,7 +23,7 @@ const base = { runId: RUN, registrationId: "reg", worktreePath: "/tree", presetI
 const full = { view: "full", ...base, signal: null, source: { queuedHead: "abcdef1", preflightHead: null, finishHead: null, attribution: "pending",
   queueComparison: "unknown", executionComparison: "unknown", processOutcome: null, reasonCodes: [] } };
 const compact = { view: "compact", ...base, source: { attribution: "pending", processOutcome: null } };
-const queue = { limit: 2, running: 1, queued: 0, available: 1 };
+const queue = { limit: 2, running: 1, queued: 0, available: 1, admissionAvailable: true };
 const each = <T>(keys: readonly string[], value: T) => Object.fromEntries(keys.map(key => [key, value]));
 const durations = ["queueMs", "prepareMs", "processMs", "cleanupMs", "finalizationMs", "totalMs"];
 const populations = ["completed_execution", "cancelled", "timed_out", "interrupted", "in_progress", "rejected", "other_incomplete"];
@@ -71,7 +71,7 @@ const cases: Record<TestRunOperationId, Case> = {
   "test_run.enqueue": { input: { ...enqueue, args: ["--shard=1/2"], reservationId: OTHER_RUN }, answer: full, wrong: [["another registration", { ...full, registrationId: "other" }],
     ["another worktree", { ...full, worktreePath: "/other" }], ["another preset", { ...full, presetId: "node:lint" }]] },
   "test_run.read": { input: { runId: RUN }, answer: full, wrong: [["another run", { ...full, runId: OTHER_RUN }], ["the other view", compact]] },
-  "test_run.logs": { input: { runId: RUN, limit: 1 }, answer: { lines: ["one"] }, wrong: [["more lines than asked", { lines: ["one", "two"] }]] },
+  "test_run.logs": { input: { runId: RUN, limit: 1 }, answer: { lines: ["one"], truncated: true }, wrong: [["more lines than asked", { lines: ["one", "two"], truncated: false }]] },
   "test_run.cancel": { input: { runId: RUN }, answer: full, wrong: [["another run", { ...full, runId: OTHER_RUN }]] },
   "test_run.wait": { input: { runId: RUN, cursor: CURSOR }, answer: { changed: true, status: compact }, wrong: [["another run", { changed: true, status: { ...compact, runId: OTHER_RUN } }],
     ["a change with the sent cursor", { changed: true, status: { ...compact, cursor: CURSOR } }], ["no change with a new cursor", { changed: false, status: compact }]] },

@@ -106,16 +106,29 @@ describe("test-run logs and queue projections", () => {
   it("redacts controller credentials and bounds the lines", () => {
     const lines = ["first", `authorization: Bearer ${SECRET}`, "x".repeat(5000)];
     const result = testRunLogsResult(lines, 2);
-    expect(Object.keys(result)).toStrictEqual(["lines"]);
+    expect(Object.keys(result)).toStrictEqual(["lines", "truncated"]);
+    expect(result.truncated).toBe(true);
     expect(result.lines).toHaveLength(2);
     expect(result.lines[0]).toBe("authorization: [redacted]");
     expect(result.lines[1]).toHaveLength(4000);
-    expect(testRunLogsResult(Array.from({ length: 200 }, () => "y".repeat(1000)), 200).lines.length).toBeLessThan(16);
+    const large = testRunLogsResult(Array.from({ length: 100 }, () => "y".repeat(1000)), 200);
+    expect(large.lines.length).toBeLessThan(16);
+    expect(large.truncated).toBe(true);
   });
 
-  it("returns counts only", () => {
-    expect(testQueueResult({ limit: 2, running: 3, queued: 1, admissionBlockReason: "remote_execution_cleanup_unconfirmed" }))
-      .toStrictEqual({ limit: 2, running: 3, queued: 1, available: 0 });
+  it("says when output is missing or may be", () => {
+    const lines = (length: number) => Array.from({ length }, (_, index) => `line ${index}`);
+    expect(testRunLogsResult(lines(3), 3)).toStrictEqual({ lines: lines(3), truncated: false });
+    expect(testRunLogsResult(lines(3), 2).truncated).toBe(true);
+    expect(testRunLogsResult(["x".repeat(4001)], 1).truncated).toBe(true);
+    // The job owner keeps the newest 200 lines: a full tail may have lost earlier ones.
+    expect(testRunLogsResult(lines(199), 200).truncated).toBe(false);
+    expect(testRunLogsResult(lines(200), 200)).toStrictEqual({ lines: lines(200), truncated: true });
+  });
+
+  it("returns counts and whether the queue takes work, never the block reason", () => {
+    expect(testQueueResult({ limit: 2, running: 3, queued: 1, admissionBlockReason: "remote_execution_cleanup_unconfirmed" }, false))
+      .toStrictEqual({ limit: 2, running: 3, queued: 1, available: 0, admissionAvailable: false });
   });
 });
 

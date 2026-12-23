@@ -71,6 +71,8 @@ const status = z.discriminatedUnion("view", [fullStatus, compactStatus]);
 const queue = z.strictObject({
   limit: z.number().int().min(TEST_QUEUE_MIN_LIMIT).max(TEST_QUEUE_MAX_LIMIT),
   running: count, queued: count, available: count,
+  // False while the queue takes and starts nothing, whatever `available` says. The reason stays internal.
+  admissionAvailable: z.boolean(),
 });
 
 // Redacted with the controller's credential patterns, 4000 units a line and
@@ -78,6 +80,8 @@ const queue = z.strictObject({
 const logs = z.strictObject({
   lines: z.array(z.string().max(4000)).max(TEST_RUN_LOGS_MAX_LIMIT)
     .refine(lines => new TextEncoder().encode(JSON.stringify(lines)).byteLength <= 16 * 1024),
+  // Older or longer output is, or may be, missing from `lines`.
+  truncated: z.boolean(),
 });
 
 const durationKeys = ["queueMs", "prepareMs", "processMs", "cleanupMs", "finalizationMs", "totalMs"] as const;

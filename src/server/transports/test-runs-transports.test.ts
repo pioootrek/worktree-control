@@ -413,7 +413,7 @@ describe.each(TRANSPORTS)("test runs over %s", transport => {
   it("sets the queue limit without a key and refuses one", async () => {
     const w = await world("token");
     const caller = w.unbound(transport, w.f.installationSecret);
-    expect(released(await caller.call("test_queue.set", { limit: 3 }))).toEqual({ limit: 3, running: 0, queued: 0, available: 3 });
+    expect(released(await caller.call("test_queue.set", { limit: 3 }))).toEqual({ limit: 3, running: 0, queued: 0, available: 3, admissionAvailable: true });
     refusal(w, await caller.call("test_queue.set", { limit: 4 }, "queue-1"), "invalid_request", 400, "idempotency_not_supported");
     refusal(w, await caller.call("test_queue.set", { limit: 17 }), "invalid_request", 400, "invalid_test_run_input");
     expect(released(await caller.call("test_queue.read", {}))).toMatchObject({ limit: 3 });

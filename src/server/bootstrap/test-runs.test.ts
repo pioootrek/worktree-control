@@ -330,6 +330,8 @@ describe("queue refusals", () => {
       ["run_not_found", { category: "not_found", reason: "resource_not_found" }],
       ["not_originating_session", { category: "forbidden", reason: "not_originating_session" }],
       ["queue_full", { category: "busy", reason: "queue_full" }],
+      ["queue_unavailable", { category: "unavailable", reason: "test_queue_blocked" }],
+      ["path_unavailable", { category: "conflict", reason: "worktree_unavailable" }],
       ["authorization_unavailable", { category: "unavailable", reason: "authorization_unavailable" }],
       ["intent_conflict", { category: "conflict", reason: "intent_conflict" }],
       ["run_terminal", { category: "conflict", reason: "run_terminal" }],
@@ -344,6 +346,9 @@ describe("queue refusals", () => {
     f.jobs.blockAdmission("remote_execution_cleanup_unconfirmed");
     expect(await f.direct()).toEqual({ category: "unavailable", reason: "test_queue_blocked" });
     expect(await f.call("test_run.enqueue", f.input, await f.open(), "blocked")).toMatchObject(refusal("unavailable", "test_queue_blocked"));
+    // The queue says that it takes nothing, without the reason, although slots are free.
+    const queue = await f.value<TestRunResult<"test_queue.read">>(f.call("test_queue.read", {}));
+    expect(queue).toEqual({ limit: queue.limit, running: 0, queued: 0, available: queue.limit, admissionAvailable: false });
   });
 });
 
@@ -547,7 +552,7 @@ describe("cancel, stop and reads", () => {
 
   it("sets the limit through the queue and logs it", async () => {
     const f = await fixture();
-    expect(await f.value(f.call("test_queue.set", { limit: 3 }))).toEqual({ limit: 3, running: 0, queued: 0, available: 3 });
+    expect(await f.value(f.call("test_queue.set", { limit: 3 }))).toEqual({ limit: 3, running: 0, queued: 0, available: 3, admissionAvailable: true });
     expect(await f.store.admission.run(() => f.jobs.status().limit)).toBe(3);
     expect(f.logs.controller).toHaveBeenCalledWith("test_queue.updated", { limit: 3 });
   });

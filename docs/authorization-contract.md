@@ -3220,8 +3220,13 @@ confirmed cleanup and a durable final record. The outcomes `unavailable` and
 
 **Reads.** `test_run.read` returns the same safe status to every caller with
 `tests:read`. It has no command, arguments, directory, environment or output.
-`test_run.logs` additionally needs `logs:read`. `test_run.admin_inspect` leaves
-a field out when the caller lacks its permission. `test_run.history_list` may
+`test_run.logs` additionally needs `logs:read` and returns at most 15 KiB of
+the newest 200 lines. `truncated` is true when output is missing or may be.
+The error code of a run is always `test_error`. The reason codes in the full
+status say more about source checks. `test_queue.read` returns counts and
+`admissionAvailable`. When that is false, the queue takes and starts nothing
+even with free slots, and enqueue answers `unavailable`/`test_queue_blocked`.
+`test_run.admin_inspect` leaves a field out when the caller lacks its permission. `test_run.history_list` may
 return up to 1 MiB and shares the large-response budget.
 `test_run.wait` delivers at most one event and shares the
 [wait limits](#waits) with `project.wait`.

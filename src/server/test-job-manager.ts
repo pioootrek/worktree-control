@@ -189,6 +189,8 @@ export class TestJobManager implements RegistryTestJobs {
     };
   }
 
+  acceptsRuns(): boolean { return !this.closed && !this.admissionBlock; }
+
   setLimit(limit: number): TestQueueStatus {
     if (!Number.isInteger(limit) || limit < 1 || limit > 16) throw new Error("Limit równoległych testów musi być liczbą całkowitą od 1 do 16.");
     this.store.setTestQueueSettings({ limit });
@@ -198,9 +200,12 @@ export class TestJobManager implements RegistryTestJobs {
   }
 
   enqueue(input: EnqueueTestInput, commit?: () => void): TestRun {
+    // A registry run is refused with a code, before its commit point.
+    if (input.origin && !this.acceptsRuns()) throw new TestQueueError("queue_unavailable");
     if (this.closed) throw new Error("Kolejka testów jest zamknięta.");
     if (this.admissionBlock) throw new Error(this.admissionBlock);
-    this.pathAdmission([input.worktree.path, input.command.cwd]);
+    try { this.pathAdmission([input.worktree.path, input.command.cwd]); }
+    catch (error) { throw input.origin ? new TestQueueError("path_unavailable") : error; }
     const preparationTimeout = input.preparation?.timeoutMs;
     if (preparationTimeout !== undefined && (!Number.isInteger(preparationTimeout) || preparationTimeout < 1 || preparationTimeout > 30 * 60_000)) throw new Error("invalid_preparation_timeout");
     if (input.origin || input.reauthorize || commit) {
@@ -395,9 +400,12 @@ export class TestJobManager implements RegistryTestJobs {
       run.finishedAt = this.clock.wallNow();
       // Remove it from dispatch before yielding. The preparation flow, when
       // present, owns finalization and keeps the slot until its observer returns.
-      this.persistNow(run);
-      if (!this.preparationPromises.has(run.id)) {
-        void this.finish(run).catch(error => this.recordPersistenceFailure(run, error));
+      try { this.persistNow(run); }
+      finally {
+        // A failed write still closes the log of the run; the failure stays recorded.
+        if (!this.preparationPromises.has(run.id)) {
+          void this.finish(run).catch(error => this.recordPersistenceFailure(run, error));
+        }
       }
       this.onChange(run.projectId);
       return run;
@@ -429,11 +437,13 @@ export class TestJobManager implements RegistryTestJobs {
       const cancellations = await Promise.allSettled(unfinished.map(run => this.admission.run(() => this.cancelAdmitted(run.id))));
       await Promise.allSettled(this.preparationPromises.values());
       await Promise.all([...this.active.values()].map((active) => this.complete(active)));
-      await Promise.all(this.finalizations.values());
+      const finalizations = await Promise.allSettled(this.finalizations.values());
       await this.logMaintenance;
-      if ((this.active.size || this.preparing.size) && !this.persistenceFailure) throw new Error("Nie potwierdzono zakończenia wszystkich grup procesów testowych.");
       const failures = cancellations.filter((result) => result.status === "rejected").map((result) => result.reason);
       if (failures.length) throw new AggregateError(failures, "Nie zakończono poprawnie anulowania zadań testowych.");
+      const unfinalized = finalizations.find(result => result.status === "rejected");
+      if (unfinalized) throw unfinalized.reason;
+      if ((this.active.size || this.preparing.size) && !this.persistenceFailure) throw new Error("Nie potwierdzono zakończenia wszystkich grup procesów testowych.");
       if (this.persistenceFailure) throw this.persistenceFailure;
     } catch (error) {
       const isFence=(failure:unknown,depth=0):boolean=>depth<4 && (failure instanceof AuthenticationProviderError

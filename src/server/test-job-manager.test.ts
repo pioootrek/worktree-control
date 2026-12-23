@@ -697,7 +697,7 @@ describe("TestJobManager registry jobs", () => {
     refused({}, "queue_full");
     queued.mockRestore();
     manager.configurePathAdmission(paths => { if (paths.includes("/tmp/excluded")) throw new Error("path excluded"); });
-    refused({ worktree: worktree("/tmp/excluded") }, /path excluded/);
+    refused({ worktree: worktree("/tmp/excluded") }, "path_unavailable");
     expect(commit).not.toHaveBeenCalled();
     expect(store.listTestRuns()).toEqual([]);
 
@@ -708,8 +708,10 @@ describe("TestJobManager registry jobs", () => {
     expect(commit).toHaveBeenCalledOnce();
     expect(store.getTestRunOrigin(run.id)).not.toBeNull();
 
+    expect(manager.acceptsRuns()).toBe(true);
     manager.blockAdmission("remote_execution_cleanup_unconfirmed");
-    refused({}, /remote_execution_cleanup_unconfirmed/);
+    expect(manager.acceptsRuns()).toBe(false);
+    refused({}, "queue_unavailable");
     expect(commit).toHaveBeenCalledOnce();
   });
 

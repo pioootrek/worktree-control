@@ -37,6 +37,8 @@ function queueFailure(error: unknown): never {
     case "run_not_found": throw missing();
     case "not_originating_session": throw new OperationError("forbidden", error.code);
     case "queue_full": throw new OperationError("busy", error.code);
+    case "queue_unavailable": throw new OperationError("unavailable", "test_queue_blocked");
+    case "path_unavailable": throw conflict("worktree_unavailable");
     case "authorization_unavailable": throw new OperationError("unavailable", error.code);
     default: throw conflict(error.code);
   }
@@ -151,8 +153,8 @@ export function testRunPorts(store: SqliteStateStore, options: TestRunOptions): 
             checkReservation(store, input, identity, identity.now, "commit");
             const project = store.getProject(registrationId);
             if (!project || project.repositoryPath !== repository) throw conflict("resource_changed");
-            // The job manager fails with an untyped error once admission is blocked. Refuse before that.
-            if (jobs.status().admissionBlockReason) throw new OperationError("unavailable", "test_queue_blocked");
+            // Refused before the preset is discovered; the job manager checks again.
+            if (!jobs.acceptsRuns()) throw new OperationError("unavailable", "test_queue_blocked");
             let presets;
             try { presets = commands.discover(worktree.path); }
             catch { throw new OperationError("unavailable", "preset_discovery_unavailable"); }
@@ -210,11 +212,11 @@ export function testRunPorts(store: SqliteStateStore, options: TestRunOptions): 
     setLimit(limit) {
       const queue = jobs.setLimit(limit);
       logs.controller("test_queue.updated", { limit });
-      return testQueueResult(queue);
+      return testQueueResult(queue, jobs.acceptsRuns());
     },
     read(request, grants) {
       switch (request.operation) {
-        case "test_queue.read": return testQueueResult(jobs.status());
+        case "test_queue.read": return testQueueResult(jobs.status(), jobs.acceptsRuns());
         case "test_run.read": return testRunReadResult(source(evidence(request.input.runId)), request.input.compact);
         case "test_run.logs": return testRunLogsResult(evidence(request.input.runId).run.logs, request.input.limit);
         case "test_run.summary": return testRunSummaryResult(registration(request.input.runId), summary(request.input.runId));

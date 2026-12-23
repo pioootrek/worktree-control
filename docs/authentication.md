@@ -747,6 +747,12 @@ and arguments and pass the key as `originalKey`.
 - A not-found answer after rotating the credential does not mean that the run
   never existed. The new credential cannot see the old request.
 
+`test_run_logs` returns the end of the output. If `truncated` is true, earlier
+or longer output is, or may be, missing. If `test_queue_read` returns
+`admissionAvailable: false`, the queue starts nothing even when slots are free.
+The usual cause is an unconfirmed cleanup after a restart, and
+`test_run_admin_inspect` shows the evidence.
+
 Only the session that queued a run can cancel it. A cancelled run can remain
 `running` while the controller cleans up. Check `releaseSafe` before you reuse
 its worktree. To stop a run left by another session, an administrator uses

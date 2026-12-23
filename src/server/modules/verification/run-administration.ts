@@ -1,5 +1,5 @@
 import type { TestRunPrincipal } from "@/server/state-store";
-import { TestQueueError, type AuthorizedTestStop, type RegistryTestJobs } from "./registry-jobs";
+import { TestQueueError, type RegistryTestJobs } from "./registry-jobs";
 import { admitWithRetry, type DatabaseAdmission } from "@/server/database-admission";
 import type { TestRun } from "@/shared/contracts";
 import {
@@ -95,6 +95,12 @@ export interface TestRunAdministrationDependencies {
   log?(event: string, details: Record<string, unknown>): void;
   now?(): number;
   sleep?(ms: number): Promise<void>;
+}
+
+export interface AuthorizedTestStop {
+  /** Outside admission after the registry commit. Rechecks in the same admission as audit and stop. */
+  stopAuthorized(input: { runId: string; reason: string; waitMs: number; requestId: string },
+    actor: TestRunPrincipal, recheck: () => void): Promise<TestRunStopResult>;
 }
 
 /** Internal projections only. The operation must gate command, error, audit and holder fields at release. */

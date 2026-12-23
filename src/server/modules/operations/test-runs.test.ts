@@ -39,7 +39,7 @@ interface StoredRun {
   intent: { origin: NonNullable<TestRunIdentity["origin"]>; mappingVersion: number } | null; identity: TestRunIdentity | null;
 }
 
-const queue = { limit: 2, running: 1, queued: 0, available: 1 };
+const queue = { limit: 2, running: 1, queued: 0, available: 1, admissionAvailable: true };
 const nothing = Object.freeze({ holder: false, config: false, logs: false, audit: false });
 
 const durations = <T>(value: T) => ({ queueMs: value, prepareMs: value, processMs: value, cleanupMs: value, finalizationMs: value, totalMs: value });
@@ -259,7 +259,7 @@ function fixture(options: { configured?: boolean; pool?: StatusWaitPool } = {}) 
         switch (request.operation) {
           case "test_queue.read": return queue;
           case "test_run.read": return request.input.compact ? compact(known(request.input.runId)) : full(known(request.input.runId));
-          case "test_run.logs": return { lines: ["one", "two", "three"].slice(-request.input.limit) };
+          case "test_run.logs": return { lines: ["one", "two", "three"].slice(-request.input.limit), truncated: request.input.limit < 3 };
           case "test_run.summary": return entryOf(request.input.runId, known(request.input.runId).registrationId);
           case "test_run.metrics": return metricsOf(request.input.registrationId);
           case "test_run.compare": return comparisonOf(known(request.input.leftRunId), known(request.input.rightRunId));
@@ -930,7 +930,7 @@ describe("reads", () => {
       ["test_run.compare", { leftRunId: run.runId, rightRunId: second.runId }, comparisonOf(second, run)],
       ["test_run.admin_inspect", { runId: run.runId }, inspectionOf(second)],
       ["test_run.admin_inspect", { runId: run.runId }, { ...inspectionOf(run), run: inspectionOf(second).run }],
-      ["test_run.logs", { runId: run.runId, limit: 1 }, { lines: ["one", "two"] }],
+      ["test_run.logs", { runId: run.runId, limit: 1 }, { lines: ["one", "two"], truncated: false }],
     ];
     for (const [id, input, raw] of cases) {
       f.hooks.read = () => raw;

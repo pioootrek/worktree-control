@@ -162,7 +162,7 @@ describe("test log lifecycle", () => {
     }
   });
 
-  it("acknowledges queued cancellation only after logs and stored state are finalized", async () => {
+  it("stores a queued cancellation at once and acknowledges it only after its log is finalized", async () => {
     const { directory, store, project, logs, manager, enqueue } = fixture();
     let release!: () => void;
     const gate = new Promise<void>((resolve) => { release = resolve; });
@@ -179,7 +179,9 @@ describe("test log lifecycle", () => {
     try {
       await new Promise((resolve) => setImmediate(resolve));
       expect(acknowledged).toBe(false);
-      expect(store.getTestRun(run.id)?.phase).toBe("queued");
+      // The decision is durable at once, so the run can no longer start; the acknowledgement waits for its log.
+      expect(store.getTestRun(run.id)?.phase).toBe("cancelled");
+      expect(manager.registrationSettled(project.id)).toBe(false);
       release();
       expect((await cancelled).phase).toBe("cancelled");
       expect(store.getTestRun(run.id)?.phase).toBe("cancelled");

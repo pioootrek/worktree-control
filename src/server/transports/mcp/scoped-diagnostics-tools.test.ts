@@ -40,8 +40,9 @@ describe("RBAC diagnostic MCP surface", () => {
   });
   it("does not advertise diagnostic tools for an old project-read credential, even after a broader delegation", async () => {
     const f = await fixture(["projects:read"]); f.grant(["projects:read", "logs:read", "capacity:read", "storage:read"]);
-    const names = (await f.client.listTools()).tools.map(tool => tool.name);
-    for (const name of ["get_runtime_logs", "get_project_storage", "get_server_capacity", "get_test_queue"]) expect(names).not.toContain(name);
+    // The test tools left this endpoint (D3-7), so the credential has no tool here and the server declares none.
+    expect(f.client.getServerCapabilities()?.tools).toBeUndefined();
+    await expect(f.client.listTools()).rejects.toMatchObject({ code: -32601 });
     const denied = await fetch(f.url, { method: "POST", headers: { Authorization: `Bearer ${f.issued.token}`, "x-worktree-switcher-token": "old-shared-secret", "content-type": "application/json" }, body: "{}" });
     expect(denied.status).toBe(401);
   });
