@@ -1118,7 +1118,7 @@ const testRunPermissions = (operation: TestRunOperationId): readonly ProjectPerm
   operation === "test_run.logs" ? ["tests:read", "logs:read"] : isTestRunMutation(operation) ? ["tests:run"] : ["tests:read"];
 
 /** Decides one admitted test-run operation: visibility and permission on the run's project, then the shared store. */
-function decideAccountTestRun(projects: FixtureProject[], call: TestRunCall, input: Parameters<typeof decideTestRun>[1], clock: { runs: number }) {
+function decideAccountTestRun(projects: FixtureProject[], call: TestRunCall, input: Parameters<typeof decideTestRun>[1], clock: { runs: number }): ReturnType<typeof decideTestRun> {
   const effect = isTestRunMutation(call.operation) ? "not_started" : null;
   const registrations = projects.flatMap(project => project.registrations.map(registration => ({ project, registration })));
   const { registrationId, runId } = call.body;

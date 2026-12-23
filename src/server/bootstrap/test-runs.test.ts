@@ -224,7 +224,7 @@ describe("reservation rules at the enqueue commit", () => {
     const claimSlots = f.store.claimSlots.bind(f.store);
     vi.spyOn(f.store, "claimSlots").mockImplementation(() => {
       const slots = claimSlots();
-      return { ...slots, readSlot: (id, at) => ({ ...slots.readSlot(id, at), legacyOccupied: true }) };
+      return { ...slots, readSlot: (id, at) => ({ ...slots.readSlot(id, at)!, legacyOccupied: true }) };
     });
     expect(await f.direct()).toEqual(held);
   });
