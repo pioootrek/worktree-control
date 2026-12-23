@@ -197,19 +197,44 @@ export type ValuesDraft = Readonly<Record<string, string | null>>;
 
 /**
  * The values patch of an edit: only names whose literal changed. An empty string and an unset literal are different
- * states (`""` against `null`), so an untouched empty string is never sent and is never unset. A name that has no
- * literal and whose field stays empty is unchanged; unsetting is an explicit choice (`null` in the draft).
+ * states (`""` against `null`), so an untouched empty string is never sent and is never unset, and an edit that
+ * leaves a field empty is the empty string, also for a name that had no literal. A name whose field was never
+ * edited is unchanged; unsetting is an explicit choice (`null` in the draft).
  */
 export function valuesPatch(read: Readonly<Record<string, string>>, draft: ValuesDraft, names: readonly string[]): Record<string, string | null> {
   const patch: Record<string, string | null> = {};
   for (const name of names) {
     if (!Object.prototype.hasOwnProperty.call(draft, name)) continue;
     const before = Object.prototype.hasOwnProperty.call(read, name) ? read[name]! : null;
-    const typed = draft[name]!;
-    const after = typed === null || (before === null && typed === "") ? null : typed;
+    const after = draft[name]!;
     if (after !== before) patch[name] = after;
   }
   return patch;
+}
+
+/** The part of a values edit that a confirmed write settles: `read` is null when the account writes without reading. */
+export interface ValuesEdit { read: Readonly<Record<string, string>> | null; edits: ValuesDraft; draft: string }
+
+/**
+ * A values edit once the write of its draft `submitted` is confirmed with the patch `sent`. The literals sent become
+ * the literals read (an unset one is gone). The edits are cleared when they are still the draft submitted; an edit
+ * made since keeps every change that is not already saved, so a later change is never overwritten by the write that
+ * preceded it. `current` tells the caller whether the draft submitted was still the one shown. The result carries a
+ * new draft identity either way.
+ */
+export function settleValues<T extends ValuesEdit>(state: T, submitted: string, sent: Readonly<Record<string, string | null>>): { next: T; current: boolean } {
+  const has = (record: object, key: string) => Object.prototype.hasOwnProperty.call(record, key);
+  let read: Record<string, string> | null = null;
+  if (state.read !== null) {
+    read = { ...state.read };
+    for (const [name, value] of Object.entries(sent)) { if (value === null) delete read[name]; else read[name] = value; }
+  }
+  const current = state.draft === submitted;
+  const edits: Record<string, string | null> = {};
+  if (!current) {
+    for (const [name, value] of Object.entries(state.edits)) { if (!(has(sent, name) && sent[name] === value)) edits[name] = value; }
+  }
+  return { next: { ...state, read, edits, draft: nextValuesDraft() }, current };
 }
 
 /** Whether a literal the user typed meets the contract: at most 8192 characters, one line, no surrounding space. */
@@ -218,6 +243,18 @@ export const validLiteral = (value: string): boolean => value.length <= 8192 && 
 /** The names of a patch whose literal the controller would refuse as input. */
 export const invalidLiterals = (patch: Readonly<Record<string, string | null>>): string[] =>
   Object.entries(patch).flatMap(([name, value]) => (value !== null && !validLiteral(value) ? [name] : []));
+
+// Revisions ------------------------------------------------------------------------
+
+/**
+ * Whether a write's receipt shows that the write was the only change since `base`, the configuration revision a view
+ * shows. A profile structure save, values write or deletion always changes the configuration, so the controller
+ * advances its revision by exactly one; only `base + 1` lets the view apply the write to what it shows and keep
+ * deciding on the result (an activation carries it as `expectedRevision`). Any other revision means a change made
+ * elsewhere that the view has not seen: the view keeps `base`, so a request carrying it is refused
+ * (`revision_conflict`), and asks for a reload before such a decision.
+ */
+export const ownIncrement = (base: number, receipt: number): boolean => receipt === base + 1;
 
 let drafts = 0;
 /**

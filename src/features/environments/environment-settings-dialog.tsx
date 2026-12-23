@@ -7,7 +7,7 @@ import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import {
-  invalidLiterals, nextValuesDraft, offered, parseVariableNames, sameNames, serverActive, valuesPatch,
+  invalidLiterals, nextValuesDraft, offered, ownIncrement, parseVariableNames, sameNames, serverActive, settleValues, valuesPatch,
   type ConfigurationAccess, type RegistrationConfiguration, type ValuesDraft,
 } from "@/features/configuration/configuration-model";
 import type { ConfigurationSession } from "@/features/configuration/use-configuration-session";
@@ -32,12 +32,15 @@ interface Values { profile: string; read: Record<string, string>; edits: ValuesD
  *   the user asks, for a saved profile's saved names, and are never kept after the dialog closes. An empty field is
  *   the empty string; unsetting a literal is its own explicit control. Only changed names are sent;
  * - activation (`profile.select`, `profiles:select`) carries the revision of the configuration the dialog shows, so
- *   a change made elsewhere since is refused (`revision_conflict`) rather than overridden unseen;
+ *   a change made elsewhere since is refused (`revision_conflict`) rather than overridden unseen. A write of the
+ *   dialog advances that revision only when its receipt is the write's own increment (`ownIncrement`); a receipt
+ *   past it keeps the revision shown and asks for a reload, and activation waits for it;
  * - deletion (`profile.delete`, `config:write`) is offered for neither the default nor the active profile.
  * Nothing restarts the server. A change to the active profile and an activation need a stopped server, which the
  * dialog says before the controller refuses it (`runtime_active`). The draft starts from `config.read` whenever the
  * dialog opens, and again when the user reloads a configuration that changed elsewhere. A refusal is shown inside the
- * dialog, which stays open.
+ * dialog, which stays open. While a request is pending the values cannot be edited, so a confirmed values write
+ * never overwrites an edit made after it was sent.
  */
 export function EnvironmentSettingsDialog({
   name,
@@ -75,6 +78,8 @@ export function EnvironmentSettingsDialog({
    */
   const epoch = useRef(0);
   const valuesRead = useRef<AbortController | null>(null);
+  /** Advanced whenever the draft starts again from `config.read`: a write that answers after it changes nothing shown. */
+  const generation = useRef(0);
   const active = serverActive(phase);
   const mapping = mappingVersion === null ? {} : { expectedMappingVersion: mappingVersion };
   const saved = profiles.find(profile => profile.name === profileName) ?? null;
@@ -91,6 +96,8 @@ export function EnvironmentSettingsDialog({
   const patch = shownValues && saved ? valuesPatch(shownValues.read, shownValues.edits, saved.variableNames) : {};
   const invalid = invalidLiterals(patch);
   const changedElsewhere = Math.max(seen, configuration?.revision ?? 0) > revision;
+  // Values are not edited while any request is pending: its answer may settle or reshape them.
+  const locked = pending !== null;
   const id = (part: string) => `environment-${part}-${registrationId}`;
 
   const dropValues = () => {
@@ -101,6 +108,7 @@ export function EnvironmentSettingsDialog({
   };
 
   const reset = (from: RegistrationConfiguration) => {
+    generation.current += 1;
     dropValues();
     setProfiles(from.environmentProfiles);
     setSelected(from.selectedEnvironmentProfile);
@@ -120,13 +128,27 @@ export function EnvironmentSettingsDialog({
     } finally { setPending(null); }
   };
 
+  /**
+   * Records a confirmed write made on the revision `base` shown in the generation `started`, and tells whether the
+   * write may be applied to what the dialog shows. A reset since means the draft came from a newer read, which the
+   * write must not touch. The revision shown advances only to the write's own increment; any other receipt reveals a
+   * change made elsewhere, so the revision stays and the dialog asks for a reload (`changedElsewhere`).
+   */
+  const confirmed = (base: number, started: number, receipt: number): boolean => {
+    setSeen(value => Math.max(value, receipt));
+    if (started !== generation.current) return false;
+    if (ownIncrement(base, receipt)) setRevision(receipt);
+    return true;
+  };
+
   const saveNames = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     const profile = profileName;
+    const base = revision;
+    const started = generation.current;
     void run("names", async current => {
       const receipt = await current.write("profile.structure_save", { registrationId, ...mapping, name: profile, variableNames: names }, t("environment.saved", { name }));
-      setRevision(receipt.revision);
-      setSeen(value => Math.max(value, receipt.revision));
+      if (!confirmed(base, started, receipt.revision)) return;
       setProfiles(list => [...list.filter(item => item.name !== profile), { name: profile, variableNames: names }].sort((a, b) => a.name.localeCompare(b.name)));
       // Kept names keep their values; a removed name's value is gone and a new one has none yet.
       setValues(state => state && state.profile === profile ? {
@@ -160,42 +182,46 @@ export function EnvironmentSettingsDialog({
     });
   };
 
-  const edit = (variable: string, value: string | null) => setValues(state => state && {
-    ...state, edits: { ...state.edits, [variable]: value }, draft: nextValuesDraft(),
-  });
-  const undo = (variable: string) => setValues(state => {
-    if (!state) return state;
-    const edits = { ...state.edits };
-    delete edits[variable];
-    return { ...state, edits, draft: nextValuesDraft() };
-  });
+  const edit = (variable: string, value: string | null) => {
+    if (locked) return;
+    setValues(state => state && { ...state, edits: { ...state.edits, [variable]: value }, draft: nextValuesDraft() });
+  };
+  const undo = (variable: string) => {
+    if (locked) return;
+    setValues(state => {
+      if (!state) return state;
+      const edits = { ...state.edits };
+      delete edits[variable];
+      return { ...state, edits, draft: nextValuesDraft() };
+    });
+  };
 
   const saveValues = () => {
     if (!shownValues || Object.keys(patch).length === 0 || invalid.length > 0) return;
     const profile = profileName;
     const sent = patch;
     const draft = shownValues.draft;
+    const base = revision;
+    const started = generation.current;
     void run("values", async current => {
       const receipt = await current.write("profile.values_set", { registrationId, ...mapping, name: profile, values: sent },
         t("environment.valuesSaved", { name, profile }), { registrationId, name: profile, draft });
-      setRevision(receipt.revision);
-      setSeen(value => Math.max(value, receipt.revision));
-      setValues(state => {
-        if (!state || state.profile !== profile) return state;
-        const read = { ...state.read };
-        for (const [key, value] of Object.entries(sent)) { if (value === null) delete read[key]; else read[key] = value; }
-        return { ...state, read, edits: {}, draft: nextValuesDraft() };
-      });
+      if (!confirmed(base, started, receipt.revision)) return;
+      // Editing is locked while pending; an edit made anyway keeps its own changes (`settleValues`).
+      setValues(state => (!state || state.profile !== profile ? state : settleValues(state, draft, sent).next));
     });
   };
 
   const activate = () => {
+    // A change seen elsewhere is reviewed first: the revision shown would be refused anyway.
+    if (changedElsewhere) return;
     const profile = profileName;
+    const base = revision;
+    const started = generation.current;
     void run("activate", async current => {
       // The revision of the configuration this dialog shows: a change made elsewhere since is refused, never overridden.
-      const receipt = await current.write("profile.select", { registrationId, ...mapping, name: profile, expectedRevision: revision }, t("environment.selected", { profile }));
-      setRevision(receipt.revision);
-      setSeen(value => Math.max(value, receipt.revision));
+      const receipt = await current.write("profile.select", { registrationId, ...mapping, name: profile, expectedRevision: base }, t("environment.selected", { profile }));
+      if (!confirmed(base, started, receipt.revision)) return;
       setSelected(profile);
     });
   };
@@ -203,10 +229,11 @@ export function EnvironmentSettingsDialog({
   const remove = () => {
     const profile = profileName;
     if (!window.confirm(t("environment.deleteConfirm", { profile }))) return;
+    const base = revision;
+    const started = generation.current;
     void run("delete", async current => {
       const receipt = await current.write("profile.delete", { registrationId, ...mapping, name: profile }, t("environment.deleted", { profile }));
-      setRevision(receipt.revision);
-      setSeen(value => Math.max(value, receipt.revision));
+      if (!confirmed(base, started, receipt.revision)) return;
       setProfiles(list => list.filter(item => item.name !== profile));
       dropValues();
       setProfileName(selected);
@@ -308,14 +335,14 @@ export function EnvironmentSettingsDialog({
                       <div key={variable} className="grid gap-1 sm:grid-cols-[minmax(0,14rem)_minmax(0,1fr)_auto] sm:items-center" data-environment-value={variable}>
                         <Label htmlFor={id(`value-${variable}`)} className="break-all font-mono text-xs">{variable}</Label>
                         <Input id={id(`value-${variable}`)} className="font-mono" autoComplete="off" spellCheck={false}
-                          value={unset ? "" : value} placeholder={t(unset ? "environment.valueUnsetPending" : hasValue ? "environment.emptyValue" : "environment.noValue")}
-                          readOnly={!valuesWritable || unset} aria-invalid={invalid.includes(variable) || undefined}
+                          value={unset ? "" : value} placeholder={t(unset ? "environment.valueUnsetPending" : hasValue || edited ? "environment.emptyValue" : "environment.noValue")}
+                          readOnly={!valuesWritable || unset || locked} aria-invalid={invalid.includes(variable) || undefined}
                           onChange={event => edit(variable, event.target.value)} />
                         {valuesWritable && (unset || edited
-                          ? <Button type="button" size="icon-sm" variant="ghost" onClick={() => undo(variable)}
+                          ? <Button type="button" size="icon-sm" variant="ghost" onClick={() => undo(variable)} disabled={locked}
                               aria-label={t("environment.undoValue", { variable })} title={t("environment.undoValue", { variable })}><Undo2 aria-hidden /></Button>
                           : hasValue
-                            ? <Button type="button" size="icon-sm" variant="ghost" onClick={() => edit(variable, null)}
+                            ? <Button type="button" size="icon-sm" variant="ghost" onClick={() => edit(variable, null)} disabled={locked}
                                 aria-label={t("environment.unsetValue", { variable })} title={t("environment.unsetValue", { variable })}><X aria-hidden /></Button>
                             : <span aria-hidden className="hidden sm:block sm:w-8" />)}
                       </div>
@@ -347,7 +374,7 @@ export function EnvironmentSettingsDialog({
               <Button type="button" variant="destructive" onClick={remove} disabled={pending !== null}>{t("environment.delete")}</Button>
             )}
             {selectable && saved && profileName !== selected && (
-              <Button type="button" variant="secondary" onClick={activate} disabled={pending !== null || active}>{t("environment.activate")}</Button>
+              <Button type="button" variant="secondary" onClick={activate} disabled={pending !== null || active || changedElsewhere}>{t("environment.activate")}</Button>
             )}
             <Button type="button" variant="ghost" onClick={() => close(false)}>{t("common.close")}</Button>
             {structureWritable && (

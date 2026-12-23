@@ -670,7 +670,7 @@ const reshape = (previous: FixtureEnvironmentProfile | undefined, names: readonl
 const serverActive = (phase: string) => phase === "running" || phase === "starting" || phase === "stopping";
 
 /** The writes that need a stopped server, as the controller decides them. */
-function requiresStop(operation: ConfigurationMutationId, input: { name?: unknown }, configuration: FixtureConfiguration): boolean {
+function requiresStop(operation: ConfigurationOperationId, input: { name?: unknown }, configuration: FixtureConfiguration): boolean {
   switch (operation) {
     case "config.environment_structure_set": case "config.environment_values_set": case "config.tls_set": case "profile.select":
       return true;

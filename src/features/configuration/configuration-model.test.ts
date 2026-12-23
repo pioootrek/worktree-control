@@ -2,8 +2,9 @@ import { describe, expect, it } from "vitest";
 
 import type { SessionDescription } from "@/shared/contracts/operations";
 import {
-  accessFrom, accessOf, assignedTestProfile, FULL_ACCESS, invalidLiterals, nextValuesDraft, offered, presetParts, presetsIn,
-  timeoutOverride, tlsApplies, UNKNOWN_ACCESS, validLiteral, valuesPatch, withoutServer, type RegistrationConfiguration,
+  accessFrom, accessOf, assignedTestProfile, FULL_ACCESS, invalidLiterals, nextValuesDraft, offered, ownIncrement, presetParts,
+  presetsIn, settleValues, timeoutOverride, tlsApplies, UNKNOWN_ACCESS, validLiteral, valuesPatch, withoutServer,
+  type RegistrationConfiguration,
 } from "./configuration-model";
 
 const configuration = (extra: Partial<RegistrationConfiguration> = {}): RegistrationConfiguration => ({
@@ -25,14 +26,65 @@ describe("valuesPatch", () => {
     expect(valuesPatch({ EMPTY: "" }, { EMPTY: null }, ["EMPTY"])).toEqual({ EMPTY: null });
   });
 
-  it("leaves a name without a literal alone until something is typed", () => {
-    expect(valuesPatch({}, { NEW: "" }, ["NEW"])).toEqual({});
-    expect(valuesPatch({}, { NEW: null }, ["NEW"])).toEqual({});
+  it("sets an edited empty field of a name without a literal to the empty string, never to unset", () => {
+    // Typing and clearing a field is an edit to "": the contract keeps it apart from an unset literal.
+    expect(valuesPatch({}, { NEW: "" }, ["NEW"])).toEqual({ NEW: "" });
     expect(valuesPatch({}, { NEW: "x" }, ["NEW"])).toEqual({ NEW: "x" });
+  });
+
+  it("leaves a name without a literal alone while it is not edited or is unset", () => {
+    expect(valuesPatch({}, {}, ["NEW"])).toEqual({});
+    expect(valuesPatch({}, { NEW: null }, ["NEW"])).toEqual({});
   });
 
   it("drops an edit that restores the literal read, and names outside the profile", () => {
     expect(valuesPatch({ URL: "http://a" }, { URL: "http://a", OTHER: "x" }, ["URL"])).toEqual({});
+  });
+});
+
+describe("settleValues", () => {
+  it("makes the literals sent the literals read and clears the draft that was submitted", () => {
+    const state = { read: { A: "1", B: "2", E: "" }, edits: { A: "10", B: null, C: "" }, draft: "draft-a" };
+    const { next, current } = settleValues(state, "draft-a", { A: "10", B: null, C: "" });
+    expect(current).toBe(true);
+    expect(next.read).toEqual({ A: "10", C: "", E: "" });
+    expect(next.edits).toEqual({});
+    expect(next.draft).not.toBe("draft-a");
+    expect(state.read).toEqual({ A: "1", B: "2", E: "" });
+  });
+
+  it("keeps an edit made while the write was pending instead of overwriting it", () => {
+    // Submitted A=10 and unset B; meanwhile the user typed A=11, undid B and edited D.
+    const state = { read: { A: "1", B: "2" }, edits: { A: "11", D: "4" }, draft: "draft-b" };
+    const { next, current } = settleValues(state, "draft-a", { A: "10", B: null });
+    expect(current).toBe(false);
+    expect(next.read).toEqual({ A: "10" });
+    expect(next.edits).toEqual({ A: "11", D: "4" });
+    // The later edit is still a change against what was saved; nothing already saved is resent.
+    expect(valuesPatch(next.read, next.edits, ["A", "B", "D"])).toEqual({ A: "11", D: "4" });
+  });
+
+  it("drops a later edit that the write already saved", () => {
+    const { next } = settleValues({ read: { A: "1" }, edits: { A: "10", B: "x" }, draft: "draft-b" }, "draft-a", { A: "10" });
+    expect(next.edits).toEqual({ B: "x" });
+  });
+
+  it("settles a write without reading and keeps nothing it did not see", () => {
+    const blind = settleValues({ read: null, edits: { A: "", B: null }, draft: "draft-a" }, "draft-a", { A: "", B: null });
+    expect(blind.next.read).toBeNull();
+    expect(blind.next.edits).toEqual({});
+    const later = settleValues({ read: null, edits: { A: "y", B: null }, draft: "draft-b" }, "draft-a", { A: "", B: null });
+    expect(later.next.edits).toEqual({ A: "y" });
+  });
+});
+
+describe("ownIncrement", () => {
+  it("accepts only the write's own increment of the revision shown", () => {
+    expect(ownIncrement(3, 4)).toBe(true);
+    // A jump hides a change made elsewhere (for example the active profile); a stale or repeated revision is no proof.
+    expect(ownIncrement(3, 5)).toBe(false);
+    expect(ownIncrement(3, 3)).toBe(false);
+    expect(ownIncrement(3, 2)).toBe(false);
   });
 });
 

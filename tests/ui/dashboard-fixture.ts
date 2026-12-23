@@ -385,6 +385,8 @@ export interface FixtureMutations {
 export interface FixtureConfiguration {
   /** Every configuration request as it arrived, a refused or held one included. */
   calls: FixtureOperationCall[];
+  /** The calls whose answer the fixture delivered, in delivery order (an aborted one is not). */
+  answered: FixtureOperationCall[];
   /**
    * Replaces the decision for one admitted call, with `MutationOutcome`'s meaning (a read's `commit` only delays the
    * store's answer); `null` lets the store decide. It may wait first, so the page sees a pending request.
@@ -396,6 +398,8 @@ export interface FixtureConfiguration {
   peak: Map<string, number>;
   /** The registration's current configuration revision (1 unless a write changed it). */
   revision(registrationId: string): number;
+  /** Another client's write the page never sees: the registration's revision advances by one. */
+  touch(registrationId: string): void;
   /**
    * Answers one configuration request a test's own route has admitted (its credential and coordination decided),
    * from the same store, recording it in `calls`.
@@ -778,8 +782,9 @@ export async function mountDashboard(
     };
   };
   const configuration: FixtureConfiguration = {
-    calls: [], override: null, committed: new Map(), peak: new Map(),
+    calls: [], answered: [], override: null, committed: new Map(), peak: new Map(),
     revision: registrationId => revisions.get(registrationId) ?? 1,
+    touch: registrationId => { revisions.set(registrationId, (revisions.get(registrationId) ?? 1) + 1); },
     async answer(route, operation) {
       const request = route.request();
       let body: unknown = null;
@@ -798,7 +803,8 @@ export async function mountDashboard(
   async function answerConfiguration(route: Route, operation: ConfigurationOperationId, call: FixtureOperationCall, refused: OperationAnswer | null) {
     const mutation = isConfigurationMutation(operation);
     const send = async (answer: OperationAnswer) => {
-      await route.fulfill({ status: answer.status, json: answer.json, ...(answer.headers ? { headers: answer.headers } : {}) }).catch(() => undefined);
+      const delivered = await route.fulfill({ status: answer.status, json: answer.json, ...(answer.headers ? { headers: answer.headers } : {}) }).then(() => true, () => false);
+      if (delivered) configuration.answered.push(call);
     };
     const abort = async () => { await route.abort("connectionreset").catch(() => undefined); };
     const held = (inFlight.get(operation) ?? 0) + 1;

@@ -7,7 +7,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import {
-  invalidLiterals, nextValuesDraft, offered, serverActive, valuesPatch,
+  invalidLiterals, nextValuesDraft, offered, serverActive, settleValues, valuesPatch,
   type ConfigurationAccess, type ValuesDraft,
 } from "@/features/configuration/configuration-model";
 import type { ConfigurationSession } from "@/features/configuration/use-configuration-session";
@@ -33,6 +33,7 @@ const has = (record: object, key: string) => Object.prototype.hasOwnProperty.cal
  * literal is its own explicit control. A variable the read did not show can be added by typing its name; the
  * controller refuses a name the profile does not declare. Values are dropped, and a read still on its way is
  * ignored, when the section closes, the profile name changes, the values are hidden or the session changes.
+ * While a request is pending the values cannot be edited, so a confirmed write never overwrites a later edit.
  * Nothing restarts the server. A refusal is shown here, in fixed localized text. When the read hint is unknown (a
  * registration typed by ID, whose project the account may not see), writing without reading is offered beside the
  * read, and the controller decides both.
@@ -67,6 +68,8 @@ export function AccountProfileValues({ registrationId, mappingVersion, phase, se
     : Object.fromEntries(Object.entries(shown.edits).filter(([name]) => names.includes(name)));
   const invalid = invalidLiterals(patch);
   const mapping = mappingVersion === null ? {} : { expectedMappingVersion: mappingVersion };
+  // Values are not edited while a request is pending: a confirmed write settles them.
+  const locked = pending !== null;
 
   const drop = () => {
     epoch.current += 1;
@@ -107,17 +110,23 @@ export function AccountProfileValues({ registrationId, mappingVersion, phase, se
     setValues({ owner: session?.owner, profile: target, read: null, edits: {}, added: [], draft: nextValuesDraft() });
   };
 
-  const edit = (name: string, value: string | null) => setValues(state => state && { ...state, edits: { ...state.edits, [name]: value }, draft: nextValuesDraft() });
-  const undo = (name: string) => setValues(state => {
-    if (!state) return state;
-    const edits = { ...state.edits };
-    delete edits[name];
-    return { ...state, edits, draft: nextValuesDraft() };
-  });
+  const edit = (name: string, value: string | null) => {
+    if (locked) return;
+    setValues(state => state && { ...state, edits: { ...state.edits, [name]: value }, draft: nextValuesDraft() });
+  };
+  const undo = (name: string) => {
+    if (locked) return;
+    setValues(state => {
+      if (!state) return state;
+      const edits = { ...state.edits };
+      delete edits[name];
+      return { ...state, edits, draft: nextValuesDraft() };
+    });
+  };
 
   const add = () => {
     const name = newName.trim();
-    if (!shown || name === "" || names.includes(name)) return;
+    if (locked || !shown || name === "" || names.includes(name)) return;
     setValues({ ...shown, added: [...shown.added, name], draft: nextValuesDraft() });
     setNewName("");
   };
@@ -127,7 +136,7 @@ export function AccountProfileValues({ registrationId, mappingVersion, phase, se
     if (!session || !shown || Object.keys(patch).length === 0 || invalid.length > 0) return;
     setPending("write");
     setError(null);
-    const { profile, draft } = shown;
+    const { owner, profile, draft } = shown;
     const sent = patch;
     try {
       // The intent is this draft's identity, so a held idempotency key never keeps a literal.
@@ -139,12 +148,12 @@ export function AccountProfileValues({ registrationId, mappingVersion, phase, se
           t("accountConfiguration.valuesSaved", { profile }), { registrationId, name: profile, draft });
       }
       setValues(state => {
-        if (!state || state.draft !== draft) return state;
-        if (state.read === null) return { ...state, edits: {}, added: [], draft: nextValuesDraft() };
-        // What was saved becomes what was read; an unset literal is gone.
-        const next = { ...state.read };
-        for (const [name, value] of Object.entries(sent)) { if (value === null) delete next[name]; else next[name] = value; }
-        return { ...state, read: next, edits: {}, added: [], draft: nextValuesDraft() };
+        if (!state || state.owner !== owner || state.profile !== profile) return state;
+        // What was saved becomes what was read (an unset literal is gone). Editing is locked while pending; an edit
+        // made anyway keeps its own changes, and the names it added stay unless the write made them read literals.
+        const { next, current } = settleValues(state, draft, sent);
+        const added = current ? [] : next.added.filter(name => next.read === null || !has(next.read, name));
+        return { ...next, added };
       });
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause));
@@ -197,15 +206,15 @@ export function AccountProfileValues({ registrationId, mappingVersion, phase, se
                 <Label htmlFor={`${id}-value-${name}`} className="break-all font-mono text-xs">{name}</Label>
                 <div className="flex min-w-0 items-center gap-2">
                   <Input id={`${id}-value-${name}`} value={unset ? "" : value} autoComplete="off" spellCheck={false} className="min-w-0 font-mono"
-                    placeholder={t(unset ? "environment.valueUnsetPending" : known ? "environment.emptyValue" : "environment.noValue")}
-                    readOnly={!writable || unset || pending !== null} aria-invalid={invalid.includes(name) || undefined}
+                    placeholder={t(unset ? "environment.valueUnsetPending" : known || edited ? "environment.emptyValue" : "environment.noValue")}
+                    readOnly={!writable || unset || locked} aria-invalid={invalid.includes(name) || undefined}
                     onChange={event => edit(name, event.target.value)} />
                   {writable && (edited
-                    ? <Button type="button" size="icon-sm" variant="ghost" onClick={() => undo(name)}
+                    ? <Button type="button" size="icon-sm" variant="ghost" onClick={() => undo(name)} disabled={locked}
                         aria-label={t("environment.undoValue", { variable: name })} title={t("environment.undoValue", { variable: name })}><Undo2 aria-hidden /></Button>
                     // Unset is offered for a literal the read showed, and for any name when nothing was read.
                     : (known || shown.read === null) && (
-                      <Button type="button" size="icon-sm" variant="ghost" onClick={() => edit(name, null)}
+                      <Button type="button" size="icon-sm" variant="ghost" onClick={() => edit(name, null)} disabled={locked}
                         aria-label={t("environment.unsetValue", { variable: name })} title={t("environment.unsetValue", { variable: name })}><X aria-hidden /></Button>
                     ))}
                 </div>
@@ -218,10 +227,10 @@ export function AccountProfileValues({ registrationId, mappingVersion, phase, se
               <div className="min-w-0 space-y-1.5 sm:w-64">
                 <Label htmlFor={`${id}-add`}>{t("accountConfiguration.addVariable")}</Label>
                 <Input id={`${id}-add`} value={newName} autoComplete="off" spellCheck={false} className="font-mono" maxLength={128}
-                  onChange={event => setNewName(event.target.value)}
+                  readOnly={locked} onChange={event => setNewName(event.target.value)}
                   onKeyDown={event => { if (event.key === "Enter") { event.preventDefault(); add(); } }} />
               </div>
-              <Button type="button" variant="outline" onClick={add} disabled={newName.trim() === "" || names.includes(newName.trim())}>
+              <Button type="button" variant="outline" onClick={add} disabled={locked || newName.trim() === "" || names.includes(newName.trim())}>
                 <Plus aria-hidden className="size-4" />{t("accountConfiguration.addVariableAction")}
               </Button>
             </div>

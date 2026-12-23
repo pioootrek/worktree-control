@@ -1,6 +1,6 @@
 "use client";
 
-import { Alert, AlertDescription } from "@/components/ui/alert";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
@@ -17,31 +17,41 @@ import type { Mutate } from "@/features/control-client";
  * Queues one discovered preset in one worktree. Presets come from `test_preset.list`; its `enqueueable` flag is
  * advisory, so it explains and never blocks: the controller decides admission. The preset's settings belong to
  * `PresetSettings`; queueing and a settings write never run at once. Queueing itself is still the test route of D3-7.
+ *
+ * A failed enqueue or settings write is shown here, beside the control that sent it, and announced: the panel lives
+ * in a modal dialog, so the dashboard's own error line behind it would be neither seen nor read. The panel is keyed
+ * by its target, so an error never outlives the worktree it was about.
+ *
+ * `discoveryError` means no usable presets (not discovered yet, refused, failed with nothing kept); `discoveryWarning`
+ * means the presets shown are the last ones discovered and may be stale. `configurationFailure` is the fixed text of
+ * the last failed configuration read, so the settings say whether they are unknown or possibly stale.
  */
 export function TestPanel({
   projectId,
   worktreePath,
   presets,
   discoveryError,
+  discoveryWarning,
   configuration,
+  configurationFailure,
   session,
   access,
   mappingVersion,
   onQueued,
   mutate,
-  setError,
 }: {
   projectId: string;
   worktreePath: string;
   presets: DiscoveredPreset[];
   discoveryError: string | null;
+  discoveryWarning: string | null;
   configuration: RegistrationConfiguration | null;
+  configurationFailure: string | null;
   session: ConfigurationSession | null;
   access: ConfigurationAccess;
   mappingVersion: number | null;
   onQueued: () => void;
   mutate: Mutate;
-  setError: (message: string | null) => void;
 }) {
   const { t } = useI18n();
   const [presetId, setPresetId] = useState(presets[0]?.id ?? "");
@@ -50,10 +60,13 @@ export function TestPanel({
   /** A preset setting is being written: queueing waits, so a run never starts on the configuration it replaces. */
   const [settingsPending, setSettingsPending] = useState(false);
   const selectedPreset = presets.find((preset) => preset.id === effectivePresetId) ?? null;
+  /** The last failure of this panel's own requests (an enqueue, a preset write), shown inside the dialog. */
+  const [error, setError] = useState<string | null>(null);
 
   const run = async () => {
     if (pending || settingsPending) return;
     setPending(true);
+    setError(null);
     try {
       await mutate(`/api/projects/${projectId}/tests`, { worktreePath, presetId: effectivePresetId }, t("tests.queuedNotice"));
       onQueued();
@@ -66,7 +79,8 @@ export function TestPanel({
 
   return (
     <section className="space-y-4" aria-label={t("tests.tab")}>
-      {discoveryError ? <Alert variant="destructive"><AlertTriangle aria-hidden /><AlertDescription>{discoveryError}</AlertDescription></Alert> : null}
+      {discoveryError ? <Alert variant="destructive" data-discovery-error><AlertTriangle aria-hidden /><AlertDescription>{discoveryError}</AlertDescription></Alert> : null}
+      {discoveryWarning ? <Alert variant="warning" role="status" data-discovery-stale><AlertTriangle aria-hidden /><AlertTitle>{t("tests.discoveryStale")}</AlertTitle><AlertDescription>{discoveryWarning}</AlertDescription></Alert> : null}
       <div className="grid gap-3 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-end">
         <div className="space-y-2">
           <Label htmlFor={`test-preset-${projectId}`}>{t("tests.preset")}</Label>
@@ -86,10 +100,12 @@ export function TestPanel({
       {selectedPreset ? (
         <details className="space-y-2 rounded-md border bg-muted/50 p-3"><summary className="cursor-pointer text-sm">{t("testView.advanced")}</summary>
           <PresetSettings key={selectedPreset.id} registrationId={projectId} mappingVersion={mappingVersion} worktreePath={worktreePath} preset={selectedPreset}
-            configuration={configuration} session={session} access={access} setError={setError} busy={pending} onPending={setSettingsPending} />
+            configuration={configuration} configurationFailure={configurationFailure} session={session} access={access} setError={setError}
+            busy={pending} onPending={setSettingsPending} />
         </details>
       ) : null}
       {presets.length === 0 && !discoveryError ? <p className="text-sm text-muted-foreground">{t("tests.noPresets")}</p> : null}
+      {error ? <Alert variant="destructive" data-test-panel-error><AlertTriangle aria-hidden /><AlertDescription className="break-words">{error}</AlertDescription></Alert> : null}
     </section>
   );
 }

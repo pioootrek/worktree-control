@@ -1,0 +1,510 @@
+import { expect, test, type Locator, type Page } from "@playwright/test";
+import { translate, type TranslationKey } from "../../src/i18n/messages";
+import {
+  dashboardFixture, fixtureClaimId, FIXTURE_INSTALLATION_TOKEN, isClaimOperation, isConfigurationMutation, isRuntimeMutation, mountDashboard, mutationRefusal,
+  storedLiterals, type FixtureConfiguration, type FixtureDashboard, type FixtureOperationCall, type FixtureRegistry, type FixtureSnapshot,
+} from "./dashboard-fixture";
+
+// Configuration, profiles and presets on the installation dashboard (D3-6). The aggregate carries no configuration:
+// each registration's structure comes from `config.read`, its presets from `test_preset.list`, and literal values only
+// from an explicit values read in the dialog that shows them. Every write is one of the twelve configuration
+// mutations on `/api/operations/<id>` with its own idempotency key; none restarts anything. All data is synthetic.
+
+const en = (key: TranslationKey, values?: Record<string, string | number>) => translate("en", key, values);
+/** The runner's idempotency key grammar. */
+const KEY = /^[A-Za-z0-9._:-]{1,128}$/;
+const settle = (ms = 400) => new Promise(resolve => setTimeout(resolve, ms));
+const card = (page: Page, id = "web") => page.locator(`[data-project-id="${id}"]`);
+const environmentDialog = (page: Page) => page.getByRole("dialog", { name: en("environment.title") });
+const tlsDialog = (page: Page) => page.getByRole("dialog", { name: en("tls.title") });
+const valueField = (dialog: Locator, name: string) => dialog.locator(`[data-environment-value="${name}"] input`);
+const calls = (configuration: FixtureConfiguration, operation: string) => configuration.calls.filter(call => call.operation === operation);
+const answered = (configuration: FixtureConfiguration, operation: string) => configuration.answered.filter(call => call.operation === operation);
+const writes = (configuration: FixtureConfiguration) => configuration.calls.filter(call => isConfigurationMutation(call.operation));
+const writeBodies = (configuration: FixtureConfiguration) => writes(configuration).map(call => [call.operation, call.body]);
+const lifecycleCalls = (operations: FixtureOperationCall[]) => operations.filter(call => isClaimOperation(call.operation) || isRuntimeMutation(call.operation));
+const OTHER_CLAIM = { relation: "other" as const, claimId: fixtureClaimId(7), worktreePath: "/fixture/web", expiresAt: "2099-01-01T12:15:00.000Z" };
+
+// Synthetic literals, distinctive enough that any copy of one on the page or in tab storage is found.
+const API_URL = "https://synthetic.invalid/fixture-api-2b9d";
+const FLAG_ON = "fixture-flag-on-5c1e";
+const FLAG_OFF = "fixture-flag-off-5c1e";
+const STAGING_LITERAL = "fixture-staging-literal-81af";
+
+/** The default fixture with two development profiles: `default` (active) and `staging`, with set, empty and unset names. */
+function profilesFixture(): FixtureDashboard {
+  const data = dashboardFixture();
+  data.projects[0]!.project.environmentProfiles = [
+    { name: "default", environment: { API_URL, EMPTY_ONE: "", FEATURE_FLAG: FLAG_ON, UNSET_ONE: null } },
+    { name: "staging", environment: { STAGING_ONLY: STAGING_LITERAL } },
+  ];
+  return data;
+}
+
+/** A parentless, stopped registration of its own repository, from the default fixture's template. */
+function registration(id: string, port: number): FixtureSnapshot {
+  const snapshot = dashboardFixture().projects[0]!;
+  const path = `/fixture/${id}`;
+  snapshot.project = { ...snapshot.project, id, name: `Fixture ${id}`, repositoryPath: path, port, selectedWorktreePath: path };
+  snapshot.worktrees = snapshot.worktrees.map(worktree => ({ ...worktree, path }));
+  snapshot.testPresets = snapshot.testPresets.map(presets => ({ ...presets, worktreePath: path }));
+  return snapshot;
+}
+
+/** Everything the page holds that a literal could hide in: the document, every field's value and both tab storages. */
+async function exposed(page: Page, literals: readonly string[]): Promise<string[]> {
+  const text = await page.evaluate(() => {
+    const fields = [...document.querySelectorAll("input, textarea")].map(field => (field as HTMLInputElement).value);
+    const storage = [sessionStorage, localStorage].flatMap(store => Object.keys(store).map(key => `${key}=${store.getItem(key)}`));
+    return [document.documentElement.outerHTML, ...fields, ...storage].join("\n");
+  });
+  return literals.filter(literal => text.includes(literal));
+}
+
+/** Opens the card's project settings once, then one of its configuration dialogs, which waits for `config.read`. */
+async function openSettings(page: Page, trigger: TranslationKey, id = "web") {
+  const details = card(page, id).locator("details").filter({ has: page.locator("summary", { hasText: en("worktreeLayout.projectSettings") }) });
+  if (await details.count() > 0 && (await details.first().getAttribute("open")) === null) {
+    await details.first().locator("summary").click();
+  }
+  const button = card(page, id).getByRole("button", { name: en(trigger), exact: true });
+  await expect(button).toBeEnabled();
+  await button.click();
+}
+
+async function chooseProfile(page: Page, dialog: Locator, name: string) {
+  await dialog.getByRole("combobox", { name: en("environment.profile"), exact: true }).click();
+  await page.getByRole("option", { name: new RegExp(`^${name}( · |$)`) }).click();
+}
+
+/** Every write carried one key in the runner's grammar, the bearer and a binding; every read carried no key. */
+function expectTransport(configuration: FixtureConfiguration) {
+  for (const call of configuration.calls) {
+    expect([call.method, call.authorization, call.productToken, call.cookie]).toEqual(["POST", `Bearer ${FIXTURE_INSTALLATION_TOKEN}`, null, null]);
+    expect(call.coordination).not.toBeNull();
+    if (isConfigurationMutation(call.operation)) expect(call.idempotencyKey).toMatch(KEY);
+    else expect(call.idempotencyKey).toBeNull();
+  }
+}
+
+test("the bootstrap reads each registration's structure two at a time and discovers presets only after the cards show", async ({ page }) => {
+  const data = dashboardFixture();
+  data.projects = ["alpha", "beta", "gamma", "delta"].map((id, index) => registration(id, 3001 + index));
+  let release: () => void = () => undefined;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const { configuration, errors } = await mountDashboard(page, data, {
+    // Holds every structure read after the fixture recorded it, so the page's own limit shows in the store.
+    operationApi: async (_request, operation) => { if (operation === "config.read") await gate; return null; },
+  });
+  await expect.poll(() => calls(configuration, "config.read").length).toBeGreaterThanOrEqual(1);
+  await settle();
+  // `config.read` is a large request: at most two are ever in flight, the cards wait for them and nothing is discovered yet.
+  expect(calls(configuration, "config.read").length).toBeLessThanOrEqual(2);
+  expect(calls(configuration, "test_preset.list")).toEqual([]);
+  await expect(page.locator("[data-project-id]")).toHaveCount(0);
+
+  release();
+  await expect(page.locator("[data-project-id]").first()).toBeVisible();
+  await expect.poll(() => calls(configuration, "test_preset.list").length).toBe(4);
+  const structure = calls(configuration, "config.read").slice(0, 4);
+  expect(structure.map(call => (call.body as { registrationId: string }).registrationId).sort()).toEqual(["alpha", "beta", "delta", "gamma"]);
+  expect(configuration.peak.get("config.read")).toBeLessThanOrEqual(2);
+  // Discovery follows every structure read of the bootstrap.
+  const lastStructure = configuration.calls.indexOf(structure.at(-1)!);
+  const firstDiscovery = configuration.calls.indexOf(calls(configuration, "test_preset.list")[0]!);
+  expect(firstDiscovery).toBeGreaterThan(lastStructure);
+  // Only the two structure reads: no literal value was read and nothing was written.
+  expect([...new Set(configuration.calls.map(call => call.operation))].sort()).toEqual(["config.read", "test_preset.list"]);
+  expectTransport(configuration);
+  expect(errors).toEqual([]);
+});
+
+test("values are read only on request, only changed names are written, and no literal outlives the dialog", async ({ page }) => {
+  const data = profilesFixture();
+  const snapshot = data.projects[0]!;
+  const { configuration, operations, errors } = await mountDashboard(page, data);
+  await expect(card(page)).toBeVisible();
+  await openSettings(page, "environment.settings");
+  const dialog = environmentDialog(page);
+  await expect(dialog).toBeVisible();
+  // The dialog shows names from the structure read; no literal reached the page.
+  await expect(dialog.getByLabel(en("environment.variables"), { exact: true })).toHaveValue("API_URL\nEMPTY_ONE\nFEATURE_FLAG\nUNSET_ONE");
+  expect(await exposed(page, storedLiterals(snapshot))).toEqual([]);
+  expect(calls(configuration, "profile.values_read")).toEqual([]);
+
+  await dialog.getByRole("button", { name: en("environment.showValues"), exact: true }).click();
+  await expect(valueField(dialog, "FEATURE_FLAG")).toHaveValue(FLAG_ON);
+  expect(calls(configuration, "profile.values_read").map(call => call.body)).toEqual([{ registrationId: "web", name: "default" }]);
+  await expect(valueField(dialog, "API_URL")).toHaveValue(API_URL);
+  // An empty string is a literal; a name without one says so.
+  await expect(valueField(dialog, "EMPTY_ONE")).toHaveValue("");
+  await expect(valueField(dialog, "EMPTY_ONE")).toHaveAttribute("placeholder", en("environment.emptyValue"));
+  await expect(valueField(dialog, "UNSET_ONE")).toHaveAttribute("placeholder", en("environment.noValue"));
+  // Another profile's literals were never read.
+  expect(await exposed(page, [STAGING_LITERAL])).toEqual([]);
+
+  // One literal changes, one is removed explicitly; the unchanged names are not sent.
+  await valueField(dialog, "FEATURE_FLAG").fill(FLAG_OFF);
+  await dialog.getByRole("button", { name: en("environment.unsetValue", { variable: "API_URL" }), exact: true }).click();
+  await expect(valueField(dialog, "API_URL")).toHaveAttribute("placeholder", en("environment.valueUnsetPending"));
+  await dialog.getByRole("button", { name: en("environment.saveValues"), exact: true }).click();
+  await expect.poll(() => writeBodies(configuration)).toEqual([
+    ["profile.values_set", { registrationId: "web", expectedMappingVersion: 1, name: "default", values: { API_URL: null, FEATURE_FLAG: FLAG_OFF } }],
+  ]);
+  await expect.poll(() => snapshot.project.environmentProfiles[0]!.environment).toEqual({ API_URL: null, EMPTY_ONE: "", FEATURE_FLAG: FLAG_OFF, UNSET_ONE: null });
+  expect(configuration.revision("web")).toBe(2);
+  await expect(valueField(dialog, "FEATURE_FLAG")).toHaveValue(FLAG_OFF);
+
+  // Closed: the literals are gone from the page and the tab, and a reopened dialog shows none until asked again.
+  await page.keyboard.press("Escape");
+  await expect(dialog).toBeHidden();
+  expect(await exposed(page, [API_URL, FLAG_ON, FLAG_OFF, STAGING_LITERAL])).toEqual([]);
+  await openSettings(page, "environment.settings");
+  await expect(dialog.getByRole("button", { name: en("environment.showValues"), exact: true })).toBeVisible();
+  await expect(dialog.locator("[data-environment-value]")).toHaveCount(0);
+  expect(await exposed(page, [FLAG_OFF])).toEqual([]);
+  expect(calls(configuration, "profile.values_read")).toHaveLength(1);
+
+  // Values went only to the values read and write; nothing restarted.
+  expect(configuration.calls.filter(call => JSON.stringify(call.body).includes(FLAG_OFF)).map(call => call.operation)).toEqual(["profile.values_set"]);
+  expect(lifecycleCalls(operations)).toEqual([]);
+  expectTransport(configuration);
+  expect(errors).toEqual([]);
+});
+
+test("names, activation and deletion are structure writes that keep values and protect the default and active profiles", async ({ page }) => {
+  const data = profilesFixture();
+  const snapshot = data.projects[0]!;
+  page.on("dialog", dialog => void dialog.accept());
+  const { configuration, operations, errors } = await mountDashboard(page, data);
+  await expect(card(page)).toBeVisible();
+  await openSettings(page, "environment.settings");
+  const dialog = environmentDialog(page);
+  const names = dialog.getByLabel(en("environment.variables"), { exact: true });
+  const button = (key: TranslationKey) => dialog.getByRole("button", { name: en(key), exact: true });
+  // The default profile is active: neither may be deleted, and it is active already.
+  await expect(button("environment.delete")).toHaveCount(0);
+  await expect(button("environment.activate")).toHaveCount(0);
+
+  // Names alone: a kept name keeps its literal, a removed one loses it, a new one has none.
+  await names.fill("API_URL\nNEW_NAME\nFEATURE_FLAG");
+  await button("environment.saveNames").click();
+  await expect.poll(() => writeBodies(configuration)).toEqual([
+    ["profile.structure_save", { registrationId: "web", expectedMappingVersion: 1, name: "default", variableNames: ["API_URL", "NEW_NAME", "FEATURE_FLAG"] }],
+  ]);
+  await expect.poll(() => snapshot.project.environmentProfiles.find(profile => profile.name === "default")!.environment)
+    .toEqual({ API_URL, NEW_NAME: null, FEATURE_FLAG: FLAG_ON });
+  await expect(button("environment.saveNames")).toBeDisabled();
+
+  // Another saved profile may be deleted and activated; activation carries the revision the dialog shows.
+  await chooseProfile(page, dialog, "staging");
+  await expect(names).toHaveValue("STAGING_ONLY");
+  await expect(button("environment.delete")).toBeVisible();
+  await button("environment.activate").click();
+  await expect.poll(() => writeBodies(configuration).at(-1)).toEqual(["profile.select", { registrationId: "web", expectedMappingVersion: 1, name: "staging", expectedRevision: 2 }]);
+  await expect.poll(() => snapshot.project.selectedEnvironmentProfile).toBe("staging");
+  // Now staging is active and default is the default: neither is offered for deletion.
+  await expect(button("environment.delete")).toHaveCount(0);
+  await expect(button("environment.activate")).toHaveCount(0);
+  await chooseProfile(page, dialog, "default");
+  await expect(button("environment.delete")).toHaveCount(0);
+  await expect(button("environment.activate")).toBeVisible();
+
+  // A new profile is a structure save of its name; deleting it is confirmed and removes only it.
+  await dialog.getByLabel(en("environment.profileName"), { exact: true }).fill("qa");
+  await names.fill("QA_ONLY");
+  await button("environment.saveNames").click();
+  await expect.poll(() => writeBodies(configuration).at(-1)).toEqual(["profile.structure_save", { registrationId: "web", expectedMappingVersion: 1, name: "qa", variableNames: ["QA_ONLY"] }]);
+  await chooseProfile(page, dialog, "qa");
+  await button("environment.delete").click();
+  await expect.poll(() => writeBodies(configuration).at(-1)).toEqual(["profile.delete", { registrationId: "web", expectedMappingVersion: 1, name: "qa" }]);
+  await expect.poll(() => snapshot.project.environmentProfiles.map(profile => profile.name)).toEqual(["default", "staging"]);
+
+  // No write carried a literal and none read one; each write had its own key; nothing restarted or started.
+  expect(calls(configuration, "profile.values_read")).toEqual([]);
+  expect(configuration.calls.some(call => [API_URL, FLAG_ON, STAGING_LITERAL].some(literal => JSON.stringify(call.body).includes(literal)))).toBe(false);
+  expect(new Set(writes(configuration).map(call => call.idempotencyKey)).size).toBe(writes(configuration).length);
+  expect(await exposed(page, storedLiterals(snapshot))).toEqual([]);
+  expect(lifecycleCalls(operations)).toEqual([]);
+  expectTransport(configuration);
+  expect(errors).toEqual([]);
+});
+
+test("a running server blocks the active profile, activation and HTTPS before the controller is asked", async ({ page }) => {
+  const data = profilesFixture();
+  const snapshot = data.projects[0]!;
+  snapshot.runtime = { ...snapshot.runtime, phase: "running", worktreePath: "/fixture/web", startedAt: "2026-01-01T12:00:00.000Z" };
+  const { configuration, operations, errors } = await mountDashboard(page, data);
+  await expect(card(page)).toBeVisible();
+  await openSettings(page, "environment.settings");
+  const dialog = environmentDialog(page);
+  const button = (key: TranslationKey) => dialog.getByRole("button", { name: en(key), exact: true });
+  // Editing the active profile: saving waits for a stopped server, and the dialog says so.
+  await dialog.getByLabel(en("environment.variables"), { exact: true }).fill("API_URL");
+  await expect(dialog.getByText(en("environment.restartHint"), { exact: true })).toBeVisible();
+  await expect(button("environment.saveNames")).toBeDisabled();
+  // Another profile may be edited, but not activated while the server runs.
+  await chooseProfile(page, dialog, "staging");
+  await expect(button("environment.activate")).toBeDisabled();
+  await expect(dialog.getByText(en("environment.stopBeforeActivate"), { exact: true })).toBeVisible();
+  await dialog.getByLabel(en("environment.variables"), { exact: true }).fill("STAGING_ONLY\nSTAGING_EXTRA");
+  await button("environment.saveNames").click();
+  await expect.poll(() => writeBodies(configuration)).toEqual([
+    ["profile.structure_save", { registrationId: "web", expectedMappingVersion: 1, name: "staging", variableNames: ["STAGING_ONLY", "STAGING_EXTRA"] }],
+  ]);
+  await page.keyboard.press("Escape");
+  await expect(dialog).toBeHidden();
+
+  // HTTPS cannot be saved while the server runs.
+  await openSettings(page, "tls.settings");
+  await expect(tlsDialog(page).getByText(en("tls.stopBeforeSave"), { exact: true })).toBeVisible();
+  await expect(tlsDialog(page).getByRole("button", { name: en("common.save"), exact: true })).toBeDisabled();
+  await page.keyboard.press("Escape");
+  expect(writes(configuration)).toHaveLength(1);
+  expect(lifecycleCalls(operations)).toEqual([]);
+  expect(errors).toEqual([]);
+});
+
+const REFUSALS: Array<[string, (data: FixtureDashboard, registry: FixtureRegistry) => void, TranslationKey]> = [
+  ["a server started elsewhere", data => {
+    data.projects[0]!.runtime = { ...data.projects[0]!.runtime, phase: "running", worktreePath: "/fixture/web", startedAt: "2026-01-01T12:00:00.000Z" };
+  }, "configuration.reason.runtimeActive"],
+  ["another session's claim", (_data, registry) => { registry.claims = { web: OTHER_CLAIM }; }, "registration.reason.claimHeld"],
+  ["a claim of this session on another worktree", (data, registry) => {
+    data.projects[0]!.worktrees.push({ ...data.projects[0]!.worktrees[0]!, path: "/fixture/web-alt", branch: "feature/alt" });
+    registry.claims = { web: { relation: "own", claimId: fixtureClaimId(8), worktreePath: "/fixture/web-alt", expiresAt: "2099-01-01T12:15:00.000Z" } };
+  }, "configuration.reason.claimPinsOther"],
+  ["a remapped registration", (_data, registry) => { registry.mappingVersions = { web: 2 }; }, "projectManage.reason.mappingConflict"],
+];
+for (const [label, change, reason] of REFUSALS) {
+  test(`a names write refused for ${label} shows fixed text in the dialog and reads the configuration again`, async ({ page }) => {
+    const data = profilesFixture();
+    const registry: FixtureRegistry = {};
+    const { configuration, operations, errors } = await mountDashboard(page, data, { registry });
+    await expect(card(page)).toBeVisible();
+    await openSettings(page, "environment.settings");
+    const dialog = environmentDialog(page);
+    await expect.poll(() => calls(configuration, "test_preset.list").length).toBe(1);
+    // The controller's state changes behind the page's back; the page still decides on what it read.
+    change(data, registry);
+    const reads = calls(configuration, "config.read").length;
+    await dialog.getByLabel(en("environment.variables"), { exact: true }).fill("API_URL");
+    await dialog.getByRole("button", { name: en("environment.saveNames"), exact: true }).click();
+    const failure = dialog.locator("[data-dialog-failure]");
+    await expect(failure).toContainText(`${en("projectManage.failure.conflict")} ${en(reason)}`);
+    // A conflict reads the current state again; the dialog stays open and nothing changed in the store.
+    await expect.poll(() => calls(configuration, "config.read").length).toBeGreaterThan(reads);
+    await expect(dialog).toBeVisible();
+    expect(configuration.revision("web")).toBe(1);
+    expect(configuration.committed.size).toBe(0);
+    expect(lifecycleCalls(operations)).toEqual([]);
+    expect(errors).toEqual([]);
+  });
+}
+
+test("an activation decided on an outdated configuration is refused, and a reload decides on the current one", async ({ page }) => {
+  const data = profilesFixture();
+  const { configuration, errors } = await mountDashboard(page, data);
+  await expect(card(page)).toBeVisible();
+  await openSettings(page, "environment.settings");
+  const dialog = environmentDialog(page);
+  await chooseProfile(page, dialog, "staging");
+  // Another client changes the configuration meanwhile.
+  configuration.touch("web");
+  await dialog.getByRole("button", { name: en("environment.activate"), exact: true }).click();
+  await expect(dialog.locator("[data-dialog-failure]")).toContainText(`${en("projectManage.failure.conflict")} ${en("configuration.reason.revisionConflict")}`);
+  expect(writeBodies(configuration)).toEqual([["profile.select", { registrationId: "web", expectedMappingVersion: 1, name: "staging", expectedRevision: 1 }]]);
+  // The refresh shows the dialog's state is past; reloading it decides again on the current revision.
+  const changed = dialog.locator("[data-configuration-changed]");
+  await expect(changed).toContainText(en("environment.changedElsewhere"));
+  await changed.getByRole("button", { name: en("environment.reload"), exact: true }).click();
+  await expect(changed).toHaveCount(0);
+  await chooseProfile(page, dialog, "staging");
+  await dialog.getByRole("button", { name: en("environment.activate"), exact: true }).click();
+  await expect.poll(() => writeBodies(configuration).at(-1)).toEqual(["profile.select", { registrationId: "web", expectedMappingVersion: 1, name: "staging", expectedRevision: 2 }]);
+  await expect.poll(() => data.projects[0]!.project.selectedEnvironmentProfile).toBe("staging");
+  // The two attempts were two intents with two keys.
+  expect(new Set(writes(configuration).map(call => call.idempotencyKey)).size).toBe(2);
+  expect(errors).toEqual([]);
+});
+
+test("a values write naming a variable the profile lost is refused as invalid without a refresh", async ({ page }) => {
+  const data = profilesFixture();
+  const snapshot = data.projects[0]!;
+  const { configuration, errors } = await mountDashboard(page, data);
+  await expect(card(page)).toBeVisible();
+  await openSettings(page, "environment.settings");
+  const dialog = environmentDialog(page);
+  await dialog.getByRole("button", { name: en("environment.showValues"), exact: true }).click();
+  await expect(valueField(dialog, "FEATURE_FLAG")).toHaveValue(FLAG_ON);
+  await expect.poll(() => calls(configuration, "test_preset.list").length).toBe(1);
+  // Another client removed the name from the profile.
+  delete snapshot.project.environmentProfiles[0]!.environment.FEATURE_FLAG;
+  const reads = calls(configuration, "config.read").length;
+  await valueField(dialog, "FEATURE_FLAG").fill(FLAG_OFF);
+  await dialog.getByRole("button", { name: en("environment.saveValues"), exact: true }).click();
+  await expect(dialog.locator("[data-dialog-failure]")).toContainText(`${en("projectManage.failure.invalid")} ${en("configuration.reason.unknownVariable")}`);
+  await settle();
+  expect(calls(configuration, "config.read")).toHaveLength(reads);
+  expect(snapshot.project.environmentProfiles[0]!.environment).toEqual({ API_URL, EMPTY_ONE: "", UNSET_ONE: null });
+  expect(errors).toEqual([]);
+});
+
+test("HTTPS settings send typed paths only in custom mode and never restart the server", async ({ page }) => {
+  const data = dashboardFixture();
+  const project = data.projects[0]!.project;
+  const { configuration, operations, requests, errors } = await mountDashboard(page, data);
+  await expect(card(page)).toBeVisible();
+  const dialog = tlsDialog(page);
+  const mode = (key: TranslationKey) => dialog.getByRole("combobox", { name: en("tls.mode"), exact: true }).click()
+    .then(() => page.getByRole("option", { name: en(key), exact: true }).click());
+
+  await openSettings(page, "tls.settings");
+  await mode("tls.custom");
+  await dialog.getByLabel(en("tls.privateKey"), { exact: true }).fill("/fixture/certs/dev-key.pem");
+  await dialog.getByLabel(en("tls.certificate"), { exact: true }).fill("/fixture/certs/dev-cert.pem");
+  await dialog.getByLabel(en("tls.optionalCa"), { exact: true }).fill("/fixture/certs/root-ca.pem");
+  await dialog.getByRole("button", { name: en("common.save"), exact: true }).click();
+  await expect(dialog).toBeHidden();
+  expect(writeBodies(configuration)).toEqual([["config.tls_set", {
+    registrationId: "web", expectedMappingVersion: 1, mode: "custom",
+    keyPath: "/fixture/certs/dev-key.pem", certPath: "/fixture/certs/dev-cert.pem", caPath: "/fixture/certs/root-ca.pem",
+  }]]);
+  await expect.poll(() => [project.tlsMode, project.tlsKeyPath, project.tlsCertPath, project.tlsCaPath]).toEqual(["custom", "/fixture/certs/dev-key.pem", "/fixture/certs/dev-cert.pem", "/fixture/certs/root-ca.pem"]);
+  await expect(page.getByRole("status")).toContainText(en("tls.saved", { name: "Fixture Web" }));
+
+  // The reopened dialog starts from the stored structure, once the refresh after the write delivered it; another mode
+  // sends no paths, whatever was typed.
+  await expect.poll(() => answered(configuration, "config.read").length).toBeGreaterThanOrEqual(2);
+  await expect.poll(() => answered(configuration, "test_preset.list").length).toBeGreaterThanOrEqual(2);
+  await openSettings(page, "tls.settings");
+  await expect(dialog.getByLabel(en("tls.privateKey"), { exact: true })).toHaveValue("/fixture/certs/dev-key.pem");
+  await mode("tls.generated");
+  await dialog.getByRole("button", { name: en("common.save"), exact: true }).click();
+  await expect(dialog).toBeHidden();
+  expect(writeBodies(configuration).at(-1)).toEqual(["config.tls_set", { registrationId: "web", expectedMappingVersion: 1, mode: "generated", keyPath: null, certPath: null, caPath: null }]);
+  await expect.poll(() => [project.tlsMode, project.tlsKeyPath]).toEqual(["generated", null]);
+
+  // No file was browsed, no legacy route was used and nothing restarted.
+  expect(requests).toEqual([]);
+  expect(lifecycleCalls(operations)).toEqual([]);
+  expectTransport(configuration);
+  expect(errors).toEqual([]);
+});
+
+test("HTTPS is not offered for a registration whose launch is not Node", async ({ page }) => {
+  const data = dashboardFixture();
+  data.projects[0]!.project.launchPreset = "django";
+  const { configuration, errors } = await mountDashboard(page, data);
+  await expect(card(page)).toBeVisible();
+  await openSettings(page, "environment.settings");
+  await page.keyboard.press("Escape");
+  await expect(card(page).getByRole("button", { name: en("tls.settings"), exact: true })).toHaveCount(0);
+  expect(writes(configuration)).toEqual([]);
+  expect(errors).toEqual([]);
+});
+
+test("a preset's profile assignment and timeout are structure writes of the discovered worktree", async ({ page }) => {
+  const data = profilesFixture();
+  const project = data.projects[0]!.project;
+  project.testEnvironmentProfiles.push({
+    name: "integration", policy: { mode: "inherit-server-profile", serverProfile: "default" }, environment: { API_TOKEN_NAME: "fixture-test-literal-0c4d" },
+    nodeEnv: "test", requiredVariables: ["API_URL"],
+  });
+  const { configuration, requests, operations, errors } = await mountDashboard(page, data);
+  await expect(card(page)).toBeVisible();
+  await page.getByRole("navigation").getByRole("button", { name: en("dashboard.navTests"), exact: true }).click();
+  await page.getByRole("button", { name: en("tests.run"), exact: true }).click();
+  const dialog = page.getByRole("dialog");
+  // The preset's script and adapter come from its ID.
+  await expect(dialog.getByRole("combobox", { name: en("tests.preset"), exact: true })).toContainText("test · node");
+  await dialog.getByText(en("testView.advanced"), { exact: true }).click();
+  const profile = dialog.getByRole("combobox", { name: en("testProfile.label"), exact: true });
+  await expect(profile).toContainText(en("testProfile.automatic"));
+  await expect(dialog.getByText(en("testProfile.automaticHint"), { exact: true })).toBeVisible();
+
+  // An explicit profile, then the controller's own choice again (none).
+  await profile.click();
+  await page.getByRole("option", { name: "integration", exact: true }).click();
+  await expect.poll(() => writeBodies(configuration)).toEqual([
+    ["test_preset.assign_profile", { registrationId: "web", expectedMappingVersion: 1, presetId: "node:test", name: "integration" }],
+  ]);
+  await expect(dialog.getByText(en("testProfile.inherits", { profile: "default" }), { exact: false })).toBeVisible();
+  await expect.poll(() => project.testPresetProfiles).toEqual({ "node:test": "integration" });
+  const reads = calls(configuration, "config.read").length;
+  await profile.click();
+  await page.getByRole("option", { name: en("testProfile.automatic"), exact: true }).click();
+  await expect.poll(() => writeBodies(configuration).at(-1)).toEqual(["test_preset.assign_profile", { registrationId: "web", expectedMappingVersion: 1, presetId: "node:test", name: null }]);
+  await expect.poll(() => project.testPresetProfiles).toEqual({});
+  await expect.poll(() => calls(configuration, "config.read").length).toBeGreaterThan(reads);
+  await expect(dialog.getByText(en("testProfile.automaticHint"), { exact: true })).toBeVisible();
+
+  // A timeout override carries the worktree it was discovered in and the revision it was decided on.
+  const timeout = dialog.getByLabel(en("presetTimeout.label"), { exact: true });
+  await timeout.fill("0");
+  await expect(dialog.getByText(en("presetTimeout.invalid", { max: 86_400 }), { exact: false })).toBeVisible();
+  await expect(dialog.getByRole("button", { name: en("common.save"), exact: true })).toBeDisabled();
+  await timeout.fill("45");
+  const revision = configuration.revision("web");
+  await dialog.getByRole("button", { name: en("common.save"), exact: true }).click();
+  await expect.poll(() => writeBodies(configuration).at(-1)).toEqual(["preset.timeout_set", {
+    registrationId: "web", expectedMappingVersion: 1, worktreePath: "/fixture/web", presetId: "node:test", timeoutMs: 45_000, expectedRevision: revision,
+  }]);
+  await expect.poll(() => project.testPresetTimeouts).toEqual({ "node:test": 45_000 });
+  // The next discovery reports the override; removing it returns to the discovered default.
+  await expect(dialog.getByText(en("presetTimeout.overrideHint", { seconds: 45 }), { exact: false })).toBeVisible();
+  await dialog.getByRole("button", { name: en("presetTimeout.useDefault"), exact: true }).click();
+  await expect.poll(() => writeBodies(configuration).at(-1)).toMatchObject(["preset.timeout_set", { presetId: "node:test", timeoutMs: null }]);
+  await expect(dialog.getByText(en("presetTimeout.defaultHint", { seconds: 30 }), { exact: false })).toBeVisible();
+  await expect.poll(() => project.testPresetTimeouts).toEqual({});
+
+  // None of it read or wrote a literal, queued a test or touched the server.
+  expect(configuration.calls.some(call => /values_(read|set)$/.test(call.operation))).toBe(false);
+  expect(await exposed(page, ["fixture-test-literal-0c4d", API_URL])).toEqual([]);
+  expect(requests).toEqual([]);
+  expect(lifecycleCalls(operations)).toEqual([]);
+  expectTransport(configuration);
+  expect(errors).toEqual([]);
+});
+
+test("a preset another session's claim would keep out of the queue is flagged as advice only", async ({ page }) => {
+  const { configuration, errors } = await mountDashboard(page, dashboardFixture(), { registry: { claims: { web: OTHER_CLAIM } } });
+  await expect(card(page)).toBeVisible();
+  await page.getByRole("navigation").getByRole("button", { name: en("dashboard.navTests"), exact: true }).click();
+  await page.getByRole("button", { name: en("tests.run"), exact: true }).click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog.locator("[data-preset-not-enqueueable]")).toContainText(en("tests.notEnqueueable"));
+  // Advice only: the run button stays and nothing was written.
+  await expect(dialog.getByRole("button", { name: en("tests.run"), exact: true })).toBeEnabled();
+  expect(writes(configuration)).toEqual([]);
+  expect(errors).toEqual([]);
+});
+
+test("a structure read that fails keeps the card without configuration, and a refused discovery says so", async ({ page }) => {
+  const unavailable = mutationRefusal("unavailable", 503, "temporarily_unavailable", "retry", null);
+  const forbidden = mutationRefusal("forbidden", 403, "forbidden", "none", null);
+  let failStructure = true;
+  const { configuration, errors } = await mountDashboard(page, dashboardFixture(), {
+    operationApi: (_request, operation) => operation === "config.read" && failStructure ? unavailable : operation === "test_preset.list" ? forbidden : null,
+  });
+  await expect(card(page)).toBeVisible();
+  const alert = card(page).locator("[data-configuration-failure]");
+  await expect(alert).toHaveAttribute("data-configuration-failure", "unavailable");
+  await expect(alert).toContainText(en("configuration.unavailable"));
+  await expect(alert).toContainText(en("configuration.read.unavailable"));
+  // Without a structure the configuration dialogs cannot open.
+  await card(page).getByText(en("worktreeLayout.projectSettings"), { exact: true }).click();
+  await expect(card(page).getByRole("button", { name: en("environment.settings"), exact: true })).toBeDisabled();
+  await page.getByRole("navigation").getByRole("button", { name: en("dashboard.navTests"), exact: true }).click();
+  await page.getByRole("button", { name: en("tests.run"), exact: true }).click();
+  await expect(page.getByRole("dialog")).toContainText(en("configuration.read.access"));
+  await page.keyboard.press("Escape");
+
+  // The next bootstrap reads the structure again; the failure is gone.
+  failStructure = false;
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await page.getByRole("navigation").getByRole("button", { name: en("dashboard.navWorktrees"), exact: true }).click();
+  await expect(card(page).locator("[data-configuration-failure]")).toHaveCount(0);
+  expect(calls(configuration, "config.read").length).toBeGreaterThanOrEqual(2);
+  expect(errors).toEqual([]);
+});
