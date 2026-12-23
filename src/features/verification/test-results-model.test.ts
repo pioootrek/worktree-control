@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { dashboardFixture } from "../../../tests/ui/dashboard-fixture";
 import { fixtureRunId, fixtureRunTime, summaryOf, testRunFixture, type FixtureTestRun } from "../../../tests/ui/test-run-fixture";
-import { executionResult, latestTestResults, testResults } from "./test-results-model";
+import { executionResult, latestTestResults, runsAvailability, testResults } from "./test-results-model";
 
 /** The fixture's `web` snapshot with `runs` as the registry's history released them. */
 function snapshotWith(runs: FixtureTestRun[], id = "web") {
@@ -80,6 +80,15 @@ describe("test result presentation", () => {
     expect(testResults([snapshot])[0]).toMatchObject({ freshness: "unknown", reasons: ["current_dirty", "metadata_missing"] });
     snapshot.worktrees = [];
     expect(testResults([snapshot])[0].reasons).toContain("missing_worktree");
+  });
+
+  it("offers counts only once a registration's runs were read", () => {
+    const read = { tests: { runs: [], failure: null } }, pending = { tests: { runs: null, failure: null } }, failed = { tests: { runs: null, failure: "access" as const } };
+    expect(runsAvailability([])).toBe("ready");
+    expect(runsAvailability([failed, pending, read])).toBe("ready");
+    expect(runsAvailability([pending, pending])).toBe("loading");
+    expect(runsAvailability([failed, pending])).toBe("loading");
+    expect(runsAvailability([failed, failed])).toBe("unread");
   });
 
   it("shows nothing for a registration whose runs were not read", () => {

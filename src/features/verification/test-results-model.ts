@@ -64,6 +64,15 @@ export function testResults<S extends Snapshot>(snapshots: readonly S[]) {
 }
 export type TestResult<S extends Snapshot = Snapshot> = ReturnType<typeof testResults<S>>[number];
 
+/**
+ * What the reads of the shown registrations allow: counts and lists once any was read, a loading state while none was
+ * and one is still pending, and the failures alone once every read failed.
+ */
+export function runsAvailability(snapshots: ReadonlyArray<{ tests: Pick<ConfiguredSnapshot["tests"], "runs" | "failure"> }>): "ready" | "loading" | "unread" {
+  if (!snapshots.length || snapshots.some(({ tests }) => tests.runs !== null)) return "ready";
+  return snapshots.some(({ tests }) => tests.failure === null) ? "loading" : "unread";
+}
+
 /** Latest completed, non-cancelled run per registration/worktree/preset. */
 export function latestTestResults<R extends { active: boolean; result: TestResultKind; snapshot: { project: { id: string } }; run: { worktreePath: string; presetId: string } }>(rows: readonly R[]): R[] {
   const latest = new Map<string, R>();

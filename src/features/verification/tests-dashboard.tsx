@@ -22,7 +22,7 @@ import { TestRunDialog, type EnqueueControls } from "./test-run-dialog";
 import { TestRunLiveDetail } from "./test-run-detail";
 import { testReadFailureText } from "./test-run-model";
 import { testRunFailureMessage, type TestRunSession } from "./test-run-session";
-import { latestTestResults, testDuration, testResults, type TestResult } from "./test-results-model";
+import { latestTestResults, runsAvailability, testDuration, testResults, type TestResult } from "./test-results-model";
 
 const ALL = "__all__";
 type Row = TestResult<ConfiguredSnapshot>;
@@ -73,9 +73,8 @@ export function TestsDashboard({ snapshots, aggregate, configuration, enqueue, s
   // A registration whose runs were never read shows no counts; one read before keeps them, possibly stale.
   const unread = snapshots.filter((snapshot) => snapshot.tests.failure !== null && snapshot.tests.runs === null);
   const stale = snapshots.filter((snapshot) => snapshot.tests.failure !== null && snapshot.tests.runs !== null);
-  const loading = snapshots.length > 0 && snapshots.every((snapshot) => snapshot.tests.runs === null && snapshot.tests.failure === null);
-  /** Nothing was ever read: the failures stand alone, without zero counts or an empty list beside them. */
-  const unknown = snapshots.length > 0 && unread.length === snapshots.length;
+  /** Until something was read, the failures and the loading state stand without zero counts or an empty list beside them. */
+  const availability = runsAvailability(snapshots);
   /** Set before the first await: a second click before the re-render sends nothing. */
   const cancelPending = useRef(false);
   const truncated = snapshots.some((snapshot) => snapshot.tests.truncated);
@@ -156,7 +155,7 @@ export function TestsDashboard({ snapshots, aggregate, configuration, enqueue, s
     {stale.length ? <Alert variant="warning" role="status" data-test-runs-failure><AlertTriangle aria-hidden /><AlertDescription>
       <ul className="space-y-1">{stale.map((snapshot) => <li key={snapshot.project.id}>{t("tests.runsFailure", { name: snapshot.project.name })} {testReadFailureText(snapshot.tests.failure!, t)}</li>)}</ul>
     </AlertDescription></Alert> : null}
-    {loading ? <p role="status" className="flex items-center gap-2 rounded-lg border p-4 text-sm text-muted-foreground" data-tests-loading><LoaderCircle className="size-4 animate-spin motion-reduce:animate-none" aria-hidden />{t("testView.loading")}</p> : unknown ? null : <>
+    {availability === "loading" ? <p role="status" className="flex items-center gap-2 rounded-lg border p-4 text-sm text-muted-foreground" data-tests-loading><LoaderCircle className="size-4 animate-spin motion-reduce:animate-none" aria-hidden />{t("testView.loading")}</p> : availability === "unread" ? null : <>
     <div className="grid grid-cols-2 gap-2 lg:grid-cols-4" data-test-metrics>{metrics.map(({ label: text, count, icon: Icon, action, hint, selected: pressed }) => {
       const button = <Button variant="outline" aria-pressed={pressed} className={`h-auto min-h-14 w-full justify-between gap-2 whitespace-normal px-3 py-2 text-left ${pressed ? "border-primary/60 bg-primary/10" : ""}`} onClick={action}><span className="flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground"><Icon className="size-4 shrink-0" aria-hidden />{text}</span><span className="font-semibold tabular-nums">{count}</span></Button>;
       return hint ? <Tooltip key={text}><TooltipTrigger asChild>{button}</TooltipTrigger><TooltipContent>{hint}</TooltipContent></Tooltip> : <div key={text}>{button}</div>;

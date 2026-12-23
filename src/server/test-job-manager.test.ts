@@ -433,6 +433,24 @@ describe("TestJobManager", () => {
     managers.splice(managers.indexOf(manager), 1);
   });
 
+  it("names every failed finalization when it shuts down, so none hides another", async () => {
+    const { store, manager } = fixture();
+    const finalizations = (manager as unknown as { finalizations: Map<string, Promise<void>> }).finalizations;
+    const errors = [new Error("log not closed"), new Error("result not stored")];
+    errors.forEach((error, index) => {
+      const failed = Promise.reject(error);
+      failed.catch(() => undefined);
+      finalizations.set(`run-${index}`, failed);
+    });
+    await expect(manager.shutdown()).rejects.toMatchObject({ errors });
+    finalizations.delete("run-1");
+    await expect(manager.shutdown()).rejects.toBe(errors[0]);
+    finalizations.clear();
+    await manager.shutdown();
+    store.close();
+    managers.splice(managers.indexOf(manager), 1);
+  });
+
   it("deduplicates agent retries by actor and idempotency key", async () => {
     const { store, project, manager, worktree, command } = fixture();
     const input = { projectId: project.id, worktree: worktree("/tmp/a"), command: command(20), environment: resolved(), actor: "agent:mcp:one", idempotencyKey: "attempt-1" };

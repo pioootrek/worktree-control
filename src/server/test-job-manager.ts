@@ -439,9 +439,10 @@ export class TestJobManager implements RegistryTestJobs {
       const finalizations = await Promise.allSettled(this.finalizations.values());
       await this.logMaintenance;
       const failures = cancellations.filter((result) => result.status === "rejected").map((result) => result.reason);
-      const unfinalized = finalizations.filter((result) => result.status === "rejected").map((result) => result.reason);
+      const unfinalized = [...new Set(finalizations.filter((result) => result.status === "rejected").map((result) => result.reason))];
       // Every failure is named, so a fence refusal among them still reaches the branch below.
       if (failures.length) throw new AggregateError([...new Set([...failures, ...unfinalized])], "Nie zakończono poprawnie anulowania zadań testowych.");
+      if (unfinalized.length > 1) throw new AggregateError(unfinalized, "Nie zapisano poprawnie wyników zadań testowych.");
       if (unfinalized.length) throw unfinalized[0];
       if ((this.active.size || this.preparing.size) && !this.persistenceFailure) throw new Error("Nie potwierdzono zakończenia wszystkich grup procesów testowych.");
       if (this.persistenceFailure) throw this.persistenceFailure;
