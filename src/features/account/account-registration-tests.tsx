@@ -55,6 +55,10 @@ export function AccountRegistrationTests({ registration, permissions, controls, 
   const { t } = useI18n();
   const sectionId = useId();
   const [open, setOpen] = useState(false);
+  // Another credential or coordination session mounts the section anew: nothing read, typed or still in flight under
+  // the earlier one reaches it.
+  const [scope, setScope] = useState({ credential, coordination, id: 0 });
+  if (scope.credential !== credential || scope.coordination !== coordination) setScope({ credential, coordination, id: scope.id + 1 });
   if (permissions === null) return null;
   if (!permissions.has("tests:read")) {
     return <p className="text-xs text-muted-foreground" data-registration-tests="none">{t("accountTests.denied")}</p>;
@@ -65,7 +69,7 @@ export function AccountRegistrationTests({ registration, permissions, controls, 
         aria-describedby={nameId} data-tests-toggle onClick={() => setOpen(shown => !shown)}>
         <FlaskConical aria-hidden className="size-4" />{t(open ? "accountTests.hide" : "accountTests.show")}
       </Button>
-      {open && <TestsSection id={sectionId} registration={registration} mayRun={permissions.has("tests:run")}
+      {open && <TestsSection key={scope.id} id={sectionId} registration={registration} mayRun={permissions.has("tests:run")}
         mayAdminister={permissions.has("runtime:administer")} controls={controls}
         credential={credential} coordination={coordination} onSessionLost={onSessionLost} />}
     </div>
@@ -112,15 +116,6 @@ function TestsSection({ id, registration, mayRun, mayAdminister, controls, crede
     credential, tab: coordination, notify: message => { setError(null); setNotice(message); }, onChanged: () => reload.current(), onSessionLost,
   });
   const owner = session?.owner ?? null;
-  // What one session read or was refused is never shown under another, nor with none.
-  const [shownOwner, setShownOwner] = useState(owner);
-  if (shownOwner !== owner) {
-    setShownOwner(owner);
-    setRuns(NO_RUNS);
-    setSelectedId(null);
-    setNotice(null);
-    setError(null);
-  }
   // A read uses the session and texts current when it is sent and answered: a language switch reads nothing again.
   const latest = useRef({ session, t });
   useEffect(() => { latest.current = { session, t }; }, [session, t]);
@@ -243,7 +238,7 @@ function TestsSection({ id, registration, mayRun, mayAdminister, controls, crede
           {t(analysis ? "accountTests.hideAnalysis" : "accountTests.showAnalysis")}
         </Button>
         {analysis && session && <TelemetryView key={registrationId} registrationId={registrationId} presets={null} headingLevel={5}
-          worktrees={registration.worktreePath ? [{ path: registration.worktreePath, branch: null }] : []} session={session} />}
+          worktrees={registration.worktreePath ? [{ path: registration.worktreePath, branch: null }] : []} session={session} onRefused={() => reload.current()} />}
       </div>
       <Sheet open={selected !== null} onOpenChange={isOpen => { if (!isOpen) setSelectedId(null); }}>
         <SheetContent closeLabel={t("common.close")} className="overflow-y-auto data-[side=right]:w-full data-[side=right]:sm:max-w-xl" onCloseAutoFocus={closedDetail}>

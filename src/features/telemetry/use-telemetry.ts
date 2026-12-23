@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { TestRunSession } from "@/features/verification/test-run-session";
 import { fetchTestComparison, fetchTestHistory, fetchTestMetrics, isAbort, latestRequestSlot, telemetryFailure, type TelemetryRequestError } from "./telemetry-client";
 import type { TelemetryComparison, TelemetryEntry, TelemetryMetrics, TelemetryPage } from "./telemetry-types";
@@ -18,10 +18,16 @@ const failure = telemetryFailure;
  * through user actions; there is no timer and no automatic fetch-all. A new session reads everything again.
  *
  * `generation` counts the scopes whose access may differ from the previous one: it advances when the session changes
- * and when a read is refused access. Either clears the selection, the comparison (its request is cancelled) and the
- * page trail, and the view closes a detail it opened under an earlier generation.
+ * and when a read is refused access. Either clears the selection and the comparison (its request is cancelled), and
+ * the view closes a detail it opened under an earlier generation. A refusal of any read, a page or a comparison
+ * included, also drops the summary and the runs already read: both show the refusal until the user reads again.
  */
-export function useTelemetry({ registrationId, session }: { registrationId: string; session: TestRunSession }) {
+export function useTelemetry({ registrationId, session, onRefused }: {
+  registrationId: string;
+  session: TestRunSession;
+  /** Access to the registration's runs was refused here: an owner showing runs of its own reads them again. */
+  onRefused?: () => void;
+}) {
   const access = session;
   const projectId = registrationId;
   const [filters, setFiltersState] = useState<TelemetryFilters>(DEFAULT_FILTERS);
@@ -49,17 +55,28 @@ export function useTelemetry({ registrationId, session }: { registrationId: stri
   }
   // The comparison of a replaced session is never delivered.
   useEffect(() => () => comparisonSlot.cancel(), [comparisonSlot, sessionScope.id]);
-  /** A read refused access: nothing chosen under the earlier access stays, and nothing of it is still read. */
-  const refused = useCallback(() => {
-    comparisonSlot.cancel();
-    setGeneration((current) => current + 1);
-    setSelected([]);
-    setComparison(null);
-    setTrail((current) => (current.index === 0 && current.cursors.length === 1 ? current : firstPage()));
-  }, [comparisonSlot]);
   const scopeKey = JSON.stringify([projectId, filters, sessionScope.id]);
   const metricsKey = JSON.stringify([scopeKey, anchor]);
   const historyKey = JSON.stringify([metricsKey, cursor]);
+
+  /** The refusal of this session, filter and anchor; another key reads again. */
+  const [denial, setDenial] = useState<{ key: string; error: TelemetryRequestError } | null>(null);
+  const denied = denial?.key === metricsKey ? denial.error : null;
+  const latest = useRef({ metricsKey, onRefused });
+  useEffect(() => { latest.current = { metricsKey, onRefused }; });
+  /** A read refused access: nothing read or chosen under the earlier access stays, and nothing of it is still read. */
+  const refused = useCallback((error: TelemetryRequestError) => {
+    metricsSlot.cancel();
+    historySlot.cancel();
+    comparisonSlot.cancel();
+    setDenial({ key: latest.current.metricsKey, error });
+    setMetrics(null);
+    setHistory(null);
+    setGeneration((current) => current + 1);
+    setSelected([]);
+    setComparison(null);
+    latest.current.onRefused?.();
+  }, [comparisonSlot, historySlot, metricsSlot]);
 
   useEffect(() => {
     const request = metricsSlot.begin();
@@ -68,8 +85,8 @@ export function useTelemetry({ registrationId, session }: { registrationId: stri
       (cause) => {
         if (isAbort(cause) || !request.current()) return;
         const error = failure(cause);
-        setMetrics({ key: metricsKey, scope: scopeKey, data: null, error });
-        if (error.kind === "forbidden") refused();
+        if (error.kind === "forbidden") refused(error);
+        else setMetrics({ key: metricsKey, scope: scopeKey, data: null, error });
       },
     );
     return () => metricsSlot.cancel();
@@ -82,8 +99,8 @@ export function useTelemetry({ registrationId, session }: { registrationId: stri
       (cause) => {
         if (isAbort(cause) || !request.current()) return;
         const error = failure(cause);
-        setHistory({ key: historyKey, scope: scopeKey, data: null, error });
-        if (error.kind === "forbidden") refused();
+        if (error.kind === "forbidden") refused(error);
+        else setHistory({ key: historyKey, scope: scopeKey, data: null, error });
       },
     );
     return () => historySlot.cancel();
@@ -132,9 +149,8 @@ export function useTelemetry({ registrationId, session }: { registrationId: stri
     } catch (cause) {
       if (isAbort(cause) || !request.current()) return;
       const error = failure(cause);
-      // A refusal clears the selection; the comparison keeps only the refusal's text, which names no run.
-      if (error.kind === "forbidden") refused();
-      setComparison({ pair, data: null, error });
+      if (error.kind === "forbidden") refused(error);
+      else setComparison({ pair, data: null, error });
     }
   }, [access, comparisonSlot, refused, selected]);
 
@@ -144,8 +160,9 @@ export function useTelemetry({ registrationId, session }: { registrationId: stri
 
   return {
     filters, setFilters, clearFilters, refresh, anchor, filter, generation,
-    metrics: { data: shownMetrics?.data ?? null, error: currentMetrics?.error ?? null, loading: !currentMetrics, stale: !currentMetrics && !!shownMetrics },
-    history: { data: historyPage?.data ?? null, error: historyPage?.error ?? null, loading: !historyPage, pageIndex: trail.index, key: historyKey },
+    metrics: denied ? { data: null, error: denied, loading: false, stale: false }
+      : { data: shownMetrics?.data ?? null, error: currentMetrics?.error ?? null, loading: !currentMetrics, stale: !currentMetrics && !!shownMetrics },
+    history: { data: denied ? null : historyPage?.data ?? null, error: denied ?? historyPage?.error ?? null, loading: !denied && !historyPage, pageIndex: trail.index, key: historyKey },
     goNext, goPrevious,
     selected, toggle, clearSelection,
     comparison, compare, closeComparison,

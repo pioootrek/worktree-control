@@ -174,7 +174,19 @@ test("a paused queue and a cut output are named, and neither is while the queue 
   await page.keyboard.press("Escape");
   await page.reload();
   await openSystemDialog(page, "tests.openSettings");
-  await expect(page.locator("[data-test-queue-usage]")).toBeVisible();
+  await expect(page.locator("[data-test-queue-usage]")).toHaveText(en("tests.queueUsageAvailable", { running: 0, queued: 0, available: 2 }));
   await expect(page.locator("[data-test-queue-blocked]")).toHaveCount(0);
   expect(errors).toEqual([]);
+});
+
+test("runs that were never read are named as unread, without zero counts or an empty list", async ({ page }) => {
+  const data = dashboardFixture();
+  await mountDashboard(page, data, {
+    operationApi: async (_request, operation) => (operation === "test_run.history_list"
+      ? { status: 403, json: { error: { category: "forbidden", status: 403, reason: "permission_denied", retry: "none", effect: null } } } : null),
+  });
+  const screen = await openTests(page);
+  await expect(screen.locator("[data-test-runs-unread]")).toContainText(en("tests.runsUnread", { name: "Fixture Web" }));
+  await expect(screen.locator("[data-test-metrics]")).toHaveCount(0);
+  await expect(screen).not.toContainText(en("testView.noActive"));
 });

@@ -712,6 +712,7 @@ describe("TestJobManager registry jobs", () => {
     manager.blockAdmission("remote_execution_cleanup_unconfirmed");
     expect(manager.acceptsRuns()).toBe(false);
     refused({}, "queue_unavailable");
+    refused({ origin: undefined }, "queue_unavailable");
     expect(commit).toHaveBeenCalledOnce();
   });
 

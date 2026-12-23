@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { dashboardFixture } from "../../../tests/ui/dashboard-fixture";
-import { fixtureRunId, summaryOf, testRunFixture, type FixtureTestRun } from "../../../tests/ui/test-run-fixture";
+import { fixtureRunId, fixtureRunTime, summaryOf, testRunFixture, type FixtureTestRun } from "../../../tests/ui/test-run-fixture";
 import { executionResult, latestTestResults, testResults } from "./test-results-model";
 
 /** The fixture's `web` snapshot with `runs` as the registry's history released them. */
@@ -22,8 +22,8 @@ describe("test result presentation", () => {
 
   it("keeps registration-qualified latest completed results and does not hide failures behind cancellation", () => {
     const failed = testRunFixture({ runId: fixtureRunId(1), phase: "failed", processOutcome: "failed" });
-    const passed = testRunFixture({ runId: fixtureRunId(2), queuedAt: "2026-01-02T12:00:00.000Z" });
-    const cancelled = testRunFixture({ runId: fixtureRunId(3), phase: "cancelled", processOutcome: "cancelled", queuedAt: "2026-01-03T12:00:00.000Z" });
+    const passed = testRunFixture({ runId: fixtureRunId(2), queuedAt: fixtureRunTime(60_000) });
+    const cancelled = testRunFixture({ runId: fixtureRunId(3), phase: "cancelled", processOutcome: "cancelled", queuedAt: fixtureRunTime(120_000) });
     const other = snapshotWith([{ ...failed, runId: fixtureRunId(4) }], "other");
     const latest = latestTestResults(testResults([snapshotWith([failed, passed, cancelled]), other]));
     expect(latest.map((r) => r.run.runId)).toEqual([fixtureRunId(2), fixtureRunId(4)]);

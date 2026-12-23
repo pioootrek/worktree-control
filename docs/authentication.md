@@ -749,7 +749,7 @@ and arguments and pass the key as `originalKey`.
 
 `test_run_logs` returns the end of the output. If `truncated` is true, earlier
 or longer output is, or may be, missing. If `test_queue_read` returns
-`admissionAvailable: false`, the queue starts nothing even when slots are free.
+`admissionAvailable: false`, the queue admits no further run even when slots are free.
 The usual cause is an unconfirmed cleanup after a restart, and
 `test_run_admin_inspect` shows the evidence.
 

@@ -32,7 +32,7 @@ export type TestRunOperations = { readonly [N in ReadId]: Read<N> } & { readonly
 
 const statusKeys = ["view", "runId", "registrationId", "worktreePath", "presetId", "phase", "queuePosition", "queuedAt", "startedAt",
   "finishedAt", "exitCode", "errorCode", "releaseSafe", "cursor", "signal", "source"] as const;
-const queueKeys = ["limit", "running", "queued", "available"] as const;
+const queueKeys = ["limit", "running", "queued", "available", "admissionAvailable"] as const;
 const stopKeys = ["requestId", "runId", "registrationId", "action", "outcome", "reason", "nextStep", "waitedMs", "before", "after", "durableRecord"] as const;
 const lookupKeys = ["outcome", "status", "releaseSafe"] as const;
 const excludedListeners = Object.freeze(["worker", "offline"] as const);
@@ -250,7 +250,7 @@ export function createTestRunOperations(configured: TestRunOperationPorts | unde
     "test_run.lookup_intent": lookup,
     "test_run.wait": wait,
     "test_run.read": read("test_run.read", readRun, run, statusKeys),
-    "test_run.logs": read("test_run.logs", allOf(readRun, onProject("logs:read", "run")), run, ["lines"]),
+    "test_run.logs": read("test_run.logs", allOf(readRun, onProject("logs:read", "run")), run, ["lines", "truncated"]),
     "test_run.summary": read("test_run.summary", readRun, run, ["summary", "detailAvailable"]),
     "test_run.history_list": read("test_run.history_list", readRegistration, registration, ["items", "nextCursor", "order", "selection", "coverage"]),
     "test_run.metrics": read("test_run.metrics", readRegistration, registration,

@@ -6,7 +6,7 @@ import type { EnqueueTestInput } from "./verification-jobs";
 /** Already admitted and authorized by the registry. Never exported to a transport. */
 export interface RegistryTestJobs {
   enqueue(input: EnqueueTestInput, commit: () => void): TestRun;
-  /** False once the queue is closed or its admission is blocked: it takes and starts nothing. */
+  /** False once the queue is closed or its admission is blocked: it admits no further run. */
   acceptsRuns(): boolean;
   cancelIntent(runId: string, session: ClaimHolder, commit: () => void): TestRun;
   /** Live ownership evidence, or null without a record. Reads only. */

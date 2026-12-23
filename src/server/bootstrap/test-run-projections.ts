@@ -3,13 +3,12 @@ import type { TestQueueStatus, TestRunResources, TestRunSummary, TestRunTelemetr
 import {
   decodeTestRunResult, type TestRunCompactStatus, type TestRunFullStatus, type TestRunInspectGrants, type TestRunResult,
 } from "@/shared/contracts/test-run-results";
-import { TEST_RUN_LOGS_MAX_LIMIT } from "@/shared/contracts/test-run-operations";
 import type {
   TestHistoryCoverage, TestHistoryFilter, TestHistoryPage, TestMetrics, TestResourceStatistic, TestRunComparison, TestSummaryEntry,
 } from "@/shared/contracts/verification-history";
 import { boundedLogs } from "../modules/status";
 import {
-  emptyRunResources, nextStep, resolveRun, type TestRunInspection, type TestRunOwnershipEvidence, type TestRunStopResult,
+  emptyRunResources, nextStep, resolveRun, runOutputMayBeCut, type TestRunInspection, type TestRunOwnershipEvidence, type TestRunStopResult,
 } from "../modules/verification";
 import type { TestRunStatusRecord } from "../state-store";
 
@@ -122,11 +121,11 @@ export function testRunLookupResult(found: TestRunFullStatus | "unavailable" | "
 
 /**
  * The controller's credential redaction, the newest `limit` lines and its byte
- * bound. The job owner keeps only the newest lines, so a full tail counts as
- * `truncated` too: earlier output may have been dropped.
+ * bound. The job owner keeps only the newest lines and cuts long ones, so a
+ * full tail or a line of that length counts as `truncated` too.
  */
 export function testRunLogsResult(lines: readonly string[], limit: number): TestRunResult<"test_run.logs"> {
-  const bounded = boundedLogs(lines, limit, lines.length >= TEST_RUN_LOGS_MAX_LIMIT);
+  const bounded = boundedLogs(lines, limit, runOutputMayBeCut(lines));
   return decodeTestRunResult("test_run.logs", { lines: bounded.lines, truncated: bounded.truncated });
 }
 

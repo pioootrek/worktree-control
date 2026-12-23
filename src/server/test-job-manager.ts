@@ -9,12 +9,10 @@ import type { ClaimHolder, StateStore } from "./state-store";
 import { admissionOf, admitWithRetry, type DatabaseAdmission } from "./database-admission";
 
 import { OwnedProcessGroup } from "./owned-process-group";
-import { TestQueueError, type RegistryTestJobs, emptyTelemetry, emptyRunResources, resourceReason, observeRunResources, TEST_RESOURCE_INTERVAL_MS, type RunResourceObservation, type RunResourceOptions, RunTelemetryRecorder, verificationClock, PreparationSession, PreparationError, type VerificationClock, type EnqueueTestInput, administrativeStopAction, type AdministrativeStopAction, type TestRunOwnershipEvidence, RUN_DIRECTORY_CLEANUP_FAILED, RUN_DIRECTORY_REMOVAL_DEADLINE, RUN_DIRECTORY_UNAVAILABLE, withRunDirectory, type RunDirectories } from "./modules/verification";
+import { TestQueueError, type RegistryTestJobs, emptyTelemetry, emptyRunResources, resourceReason, observeRunResources, TEST_RESOURCE_INTERVAL_MS, type RunResourceObservation, type RunResourceOptions, RunTelemetryRecorder, verificationClock, PreparationSession, PreparationError, type VerificationClock, type EnqueueTestInput, administrativeStopAction, type AdministrativeStopAction, type TestRunOwnershipEvidence, RUN_DIRECTORY_CLEANUP_FAILED, RUN_DIRECTORY_REMOVAL_DEADLINE, RUN_DIRECTORY_UNAVAILABLE, withRunDirectory, type RunDirectories, RUN_OUTPUT_LINES, RUN_OUTPUT_LINE_LENGTH } from "./modules/verification";
 import { presetArgumentsOf } from "./test-command";
 import { compareSource, legacySourceEvidence, pendingSourceEvidence, qualifySource, type TestSourceObserver } from "./test-source-attribution";
 
-const MAX_LOG_LINES = 200;
-const MAX_LOG_LINE_LENGTH = 2_000;
 const MAX_QUEUED_RUNS = 100;
 const LOG_PERSISTENCE_INTERVAL_MS = 250;
 const PROCESS_GROUP_CLEANUP_ATTEMPTS = 3;
@@ -201,14 +199,15 @@ export class TestJobManager implements RegistryTestJobs {
 
   enqueue(input: EnqueueTestInput, commit?: () => void): TestRun {
     // A registry run is refused with a code, before its commit point.
-    if (input.origin && !this.acceptsRuns()) throw new TestQueueError("queue_unavailable");
+    const registered = Boolean(input.origin || input.reauthorize || commit);
+    if (registered && !this.acceptsRuns()) throw new TestQueueError("queue_unavailable");
     if (this.closed) throw new Error("Kolejka testów jest zamknięta.");
     if (this.admissionBlock) throw new Error(this.admissionBlock);
     try { this.pathAdmission([input.worktree.path, input.command.cwd]); }
-    catch (error) { throw input.origin ? new TestQueueError("path_unavailable") : error; }
+    catch (error) { throw registered ? new TestQueueError("path_unavailable") : error; }
     const preparationTimeout = input.preparation?.timeoutMs;
     if (preparationTimeout !== undefined && (!Number.isInteger(preparationTimeout) || preparationTimeout < 1 || preparationTimeout > 30 * 60_000)) throw new Error("invalid_preparation_timeout");
-    if (input.origin || input.reauthorize || commit) {
+    if (registered) {
       if (!input.origin || !input.reauthorize || input.preparation) throw new TestQueueError("authorization_unavailable");
       const intent = input.origin.intent;
       // The registry owns receipt replay. Never replay a credential's intent
@@ -440,9 +439,10 @@ export class TestJobManager implements RegistryTestJobs {
       const finalizations = await Promise.allSettled(this.finalizations.values());
       await this.logMaintenance;
       const failures = cancellations.filter((result) => result.status === "rejected").map((result) => result.reason);
-      if (failures.length) throw new AggregateError(failures, "Nie zakończono poprawnie anulowania zadań testowych.");
-      const unfinalized = finalizations.find(result => result.status === "rejected");
-      if (unfinalized) throw unfinalized.reason;
+      const unfinalized = finalizations.filter((result) => result.status === "rejected").map((result) => result.reason);
+      // Every failure is named, so a fence refusal among them still reaches the branch below.
+      if (failures.length) throw new AggregateError([...new Set([...failures, ...unfinalized])], "Nie zakończono poprawnie anulowania zadań testowych.");
+      if (unfinalized.length) throw unfinalized[0];
       if ((this.active.size || this.preparing.size) && !this.persistenceFailure) throw new Error("Nie potwierdzono zakończenia wszystkich grup procesów testowych.");
       if (this.persistenceFailure) throw this.persistenceFailure;
     } catch (error) {
@@ -1051,9 +1051,9 @@ export class TestJobManager implements RegistryTestJobs {
   }
 
   private write(run: TestRun, line: string): void {
-    const bounded = line.slice(0, MAX_LOG_LINE_LENGTH);
+    const bounded = line.slice(0, RUN_OUTPUT_LINE_LENGTH);
     run.logs.push(bounded);
-    if (run.logs.length > MAX_LOG_LINES) run.logs.splice(0, run.logs.length - MAX_LOG_LINES);
+    if (run.logs.length > RUN_OUTPUT_LINES) run.logs.splice(0, run.logs.length - RUN_OUTPUT_LINES);
     this.logs.test(run.id, bounded);
     this.schedulePersistence(run);
     this.notifyOutput(run.projectId);

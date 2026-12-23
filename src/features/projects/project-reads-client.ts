@@ -1653,7 +1653,7 @@ function testRunAnswer<N extends DashboardTestRunOperationId>(operation: N, requ
     if (items.some(item => item.summary.registrationId !== sent.registrationId)) throw mismatched();
   }
   if (operation === "test_run.enqueue" && (got.worktreePath !== sent.worktreePath || got.presetId !== sent.presetId)) throw mismatched();
-  if (operation === "test_run.admin_stop" && got.requestId !== key) throw mismatched();
+  if (operation === "test_run.admin_stop" && key !== undefined && got.requestId !== key) throw mismatched();
   if (operation === "test_run.compare") {
     const left = field(field(got.left, "summary"), "runId") ?? field(got.left, "runId");
     const right = field(field(got.right, "summary"), "runId") ?? field(got.right, "runId");

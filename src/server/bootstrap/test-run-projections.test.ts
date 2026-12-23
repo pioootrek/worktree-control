@@ -121,6 +121,9 @@ describe("test-run logs and queue projections", () => {
     expect(testRunLogsResult(lines(3), 3)).toStrictEqual({ lines: lines(3), truncated: false });
     expect(testRunLogsResult(lines(3), 2).truncated).toBe(true);
     expect(testRunLogsResult(["x".repeat(4001)], 1).truncated).toBe(true);
+    // The job owner cuts a line at 2000 characters.
+    expect(testRunLogsResult(["x".repeat(1999)], 1).truncated).toBe(false);
+    expect(testRunLogsResult(["x".repeat(2000)], 1).truncated).toBe(true);
     // The job owner keeps the newest 200 lines: a full tail may have lost earlier ones.
     expect(testRunLogsResult(lines(199), 200).truncated).toBe(false);
     expect(testRunLogsResult(lines(200), 200)).toStrictEqual({ lines: lines(200), truncated: true });

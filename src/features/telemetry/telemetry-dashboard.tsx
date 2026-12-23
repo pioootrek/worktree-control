@@ -54,15 +54,17 @@ export type AnalysisHeadingLevel = 3 | 5;
  * (a run outside them is still listed under its own path and preset ID). Key it by the registration. Its DOM IDs are
  * its own, so two registrations' analyses can be open on one page; `headingLevel` fits it under the page's outline.
  */
-export function TelemetryView({ registrationId, presets, worktrees, session, headingLevel = 3 }: {
+export function TelemetryView({ registrationId, presets, worktrees, session, headingLevel = 3, onRefused }: {
   registrationId: string;
   presets: Pick<NonNullable<ConfiguredSnapshot["presets"]>, "worktrees"> | null;
   worktrees: readonly { path: string; branch: string | null }[];
   session: TestRunSession;
   headingLevel?: AnalysisHeadingLevel;
+  /** Access was refused by a read of this analysis: an owner showing the registration's runs reads them again. */
+  onRefused?: () => void;
 }) {
   const { t, locale } = useI18n();
-  const state = useTelemetry({ registrationId, session });
+  const state = useTelemetry({ registrationId, session, onRefused });
   const { filters, metrics, history } = state;
   const ids = useId();
   const filtersId = `${ids}-filters`, runsId = `${ids}-runs`;

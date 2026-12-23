@@ -267,6 +267,34 @@ test("permission failures and aggregate scope have explicit states", async ({ pa
   await expect(page.getByRole("heading", { name: "Choose one project" })).toBeVisible();
 });
 
+for (const refusedBy of ["the next page", "a comparison"] as const) {
+  test(`a refusal of access by ${refusedBy} drops the summary, the runs and the selection already read`, async ({ page }) => {
+    let revoked = false;
+    const { reads, handler } = api((read) => {
+      if (revoked) return refusal("forbidden", 403, "permission_denied");
+      if (read.operation === "test_run.history_list") return { json: historyPage(read, [pilotLeft, pilotRight], "page-2") };
+      return standardRoutes(read);
+    });
+    await mountDashboard(page, dashboardFixture(), { operationApi: handler });
+    const screen = await openAnalysis(page, 1440);
+    const rows = screen.locator("[data-analysis-runs] tbody tr");
+    await expect(rows).toHaveCount(2);
+    await expect(screen.locator("[data-analysis-kpis]")).toBeVisible();
+    for (const box of await rows.getByRole("checkbox").all()) await box.check();
+    revoked = true;
+    const before = reads.length;
+    if (refusedBy === "a comparison") await screen.getByRole("button", { name: "Compare", exact: true }).click();
+    else await screen.getByRole("navigation", { name: "Run pages" }).getByRole("button", { name: "Older" }).click();
+    await expect(screen.getByRole("alert").first()).toContainText("This access cannot read this registration's run history.");
+    await expect(screen.locator("[data-analysis-kpis]")).toHaveCount(0);
+    await expect(rows).toHaveCount(0);
+    await expect(screen.locator("[data-analysis-comparison]")).toHaveCount(0);
+    // The refusal is not repeated by itself.
+    await page.waitForTimeout(500);
+    expect(reads.length - before).toBe(1);
+  });
+}
+
 test("mobile layout shows run cards without horizontal scrolling, in Polish", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   const { handler } = api(standardRoutes);

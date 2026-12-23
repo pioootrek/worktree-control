@@ -26,6 +26,7 @@ type StopOutcome = { outcome: TestRunResult<"test_run.admin_stop">["outcome"]; t
 const ADMIN_STOP_WAIT_MS = 10_000;
 const ADMIN_STOP_REASON_MIN = 3;
 const ADMIN_STOP_REASON_MAX = 200;
+const CONTROL = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/;
 
 /**
  * The live part of one run's detail (D3-7): its safe status from `test_run.read`, read when the detail opens and again
@@ -40,14 +41,24 @@ const ADMIN_STOP_REASON_MAX = 200;
  * to the run drops its output too. A switch of language changes the texts only: nothing is read again and nothing
  * loaded is dropped.
  */
-export function TestRunLiveDetail({ session, entry, administer = false, onChanged }: {
+export function TestRunLiveDetail(props: TestRunLiveDetailProps) {
+  // Mounted per session: nothing read, typed or still in flight under an earlier one reaches the next.
+  const owner = props.session?.owner ?? null;
+  const [scope, setScope] = useState({ owner, id: 0 });
+  if (scope.owner !== owner) setScope({ owner, id: scope.id + 1 });
+  return <SessionRunDetail key={scope.id} {...props} />;
+}
+
+interface TestRunLiveDetailProps {
   session: TestRunSession | null;
   entry: Pick<TestRunEntry, "runId" | "phase">;
   /** The viewer holds `runtime:administer` for the run's project; the controller still decides. */
   administer?: boolean;
   /** The run may have changed through this detail (a cancellation), or its access was refused: the owner reads its runs again. */
   onChanged?: () => void;
-}) {
+}
+
+function SessionRunDetail({ session, entry, administer = false, onChanged }: TestRunLiveDetailProps) {
   const { t } = useI18n();
   const [status, setStatus] = useState<Loaded<TestRunFullStatus>>({ state: "idle" });
   const [logs, setLogs] = useState<Loaded<{ lines: string[]; truncated: boolean }>>({ state: "idle" });
@@ -68,22 +79,12 @@ export function TestRunLiveDetail({ session, entry, administer = false, onChange
   /** The stop confirmed from the dialog now open was answered: closing it keeps the focus the answer took. */
   const answeredSinceOpen = useRef(false);
   const reasonId = useId();
-  const owner = session?.owner ?? null;
   // The texts and the owner's callback are read when an answer arrives, so neither starts a read.
-  const latest = useRef({ t, onChanged, owner });
-  useEffect(() => { latest.current = { t, onChanged, owner }; }, [t, onChanged, owner]);
-
-  // Another session, or none: what the previous one read or was refused is never shown under it.
-  const [shownOwner, setShownOwner] = useState(owner);
-  if (shownOwner !== owner) {
-    setShownOwner(owner);
-    setStatus({ state: "idle" });
-    setLogs({ state: "idle" });
-    setCancelError(null);
-    setStopOpen(false);
-    setStopOutcome(null);
-    setStopError(null);
-  }
+  const latest = useRef({ t, onChanged });
+  useEffect(() => { latest.current = { t, onChanged }; }, [t, onChanged]);
+  /** False once the detail closed or its session was replaced: a later answer neither reads nor reports. */
+  const mounted = useRef(false);
+  useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
 
   const readStatus = useCallback(async () => {
     if (!session) return;
@@ -129,7 +130,7 @@ export function TestRunLiveDetail({ session, entry, administer = false, onChange
     return () => { clearTimeout(timer); statusRequest.current?.abort(); };
   }, [readStatus, entry.phase]);
   // An output request belongs to its session and run.
-  useEffect(() => () => logsRequest.current?.abort(), [owner, entry.runId]);
+  useEffect(() => () => logsRequest.current?.abort(), [entry.runId]);
 
   useEffect(() => {
     if (logs.state === "loaded") outputRef.current?.focus({ preventScroll: false });
@@ -143,18 +144,16 @@ export function TestRunLiveDetail({ session, entry, administer = false, onChange
   const active = shown ? activeRun(shown) : activeRun(entry);
   const cancel = async () => {
     if (!session || cancelPending.current) return;
-    const own = session.owner;
     cancelPending.current = true;
     setCancelling(true);
     setCancelError(null);
     try {
       await session.write("test_run.cancel", { runId: entry.runId }, t("tests.cancelRequested"));
-      // A session replaced meanwhile keeps its own status: this answer neither reads nor reports for it.
-      if (latest.current.owner !== own) return;
+      if (!mounted.current) return;
       latest.current.onChanged?.();
       await readStatus();
     } catch (cause) {
-      if (latest.current.owner !== own) return;
+      if (!mounted.current) return;
       setCancelError(testRunFailureMessage(cause, latest.current.t("projectManage.failure.failed")));
       await readStatus();
     } finally {
@@ -164,9 +163,10 @@ export function TestRunLiveDetail({ session, entry, administer = false, onChange
   };
 
   const reason = stopReason.trim();
+  /** As the contract bounds it: a pasted control character or line separator is refused before anything is sent. */
+  const reasonValid = reason.length >= ADMIN_STOP_REASON_MIN && !CONTROL.test(reason);
   const adminStop = async () => {
-    if (!session || stopPending.current || reason.length < ADMIN_STOP_REASON_MIN) return;
-    const own = session.owner;
+    if (!session || stopPending.current || !reasonValid) return;
     stopPending.current = true;
     setStopping(true);
     setStopOutcome(null);
@@ -177,14 +177,14 @@ export function TestRunLiveDetail({ session, entry, administer = false, onChange
       // The same reason repeats an attempt whose outcome is unknown under its key; another reason is a new request.
       const result = await session.write("test_run.admin_stop", { runId: entry.runId, reason, waitMs: ADMIN_STOP_WAIT_MS },
         answer => latest.current.t(adminStopText(answer)));
-      if (latest.current.owner !== own) return;
+      if (!mounted.current) return;
       answeredSinceOpen.current = true;
       setStopOutcome({ outcome: result.outcome, text: adminStopText(result) });
       setStopReason("");
       latest.current.onChanged?.();
       await readStatus();
     } catch (cause) {
-      if (latest.current.owner !== own) return;
+      if (!mounted.current) return;
       setStopError(testRunFailureMessage(cause, latest.current.t("projectManage.failure.failed")));
       await readStatus();
     } finally {
@@ -241,7 +241,7 @@ export function TestRunLiveDetail({ session, entry, administer = false, onChange
     {/* An answer that arrived before the confirmation finished closing keeps the focus: the control that opened it may be gone. */}
     {administer ? <ConfirmDialog open={stopOpen} onOpenChange={setStopOpen} title={t("tests.adminStop.action")}
       description={t("tests.adminStop.confirm", { seconds: ADMIN_STOP_WAIT_MS / 1000 })} confirmLabel={t("tests.adminStop.action")}
-      disabled={!session || stopping || reason.length < ADMIN_STOP_REASON_MIN} onConfirm={() => void adminStop()}
+      disabled={!session || stopping || !reasonValid} onConfirm={() => void adminStop()}
       onCloseAutoFocus={event => { if (answeredSinceOpen.current && stopOutcomeRef.current) { event.preventDefault(); stopOutcomeRef.current.focus(); } }}>
       <div className="space-y-2">
         <Label htmlFor={reasonId}>{t("tests.adminStop.reason")}</Label>

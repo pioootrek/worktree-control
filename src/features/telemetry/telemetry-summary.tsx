@@ -39,11 +39,11 @@ export function TelemetrySummary({ metrics, filters, setFilters, headingLevel = 
     </div>
 
     <div className="grid gap-4 rounded-lg border p-3 md:grid-cols-2">
-      <Distribution title={t("analysis.commandResult")} total={matched} actionLabel={(label) => t("analysis.filterBy", { label })}
+      <Distribution headingLevel={headingLevel === 5 ? 5 : 4} title={t("analysis.commandResult")} total={matched} actionLabel={(label) => t("analysis.filterBy", { label })}
         items={PROCESS_OUTCOMES.map((outcome) => ({ key: outcome, count: metrics.processOutcomes[outcome], tone: commandToneKey[outcome],
           label: outcome === "unknown" ? t("analysis.command.unknown") : t(`testPhase.${outcome}`), selected: filters.processOutcome === outcome,
           onSelect: () => setFilters({ processOutcome: filters.processOutcome === outcome ? null : outcome }) }))} />
-      <Distribution title={t("analysis.sourceCheck")} total={matched} actionLabel={(label) => t("analysis.filterBy", { label })}
+      <Distribution headingLevel={headingLevel === 5 ? 5 : 4} title={t("analysis.sourceCheck")} total={matched} actionLabel={(label) => t("analysis.filterBy", { label })}
         items={ATTRIBUTIONS.map((source) => ({ key: source, count: metrics.sourceAttributions[source], tone: sourceToneKey[source],
           label: t(`analysis.source.${source}`), selected: filters.attribution === source,
           onSelect: () => setFilters({ attribution: filters.attribution === source ? null : source }) }))} />

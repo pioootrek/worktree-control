@@ -71,7 +71,7 @@ const status = z.discriminatedUnion("view", [fullStatus, compactStatus]);
 const queue = z.strictObject({
   limit: z.number().int().min(TEST_QUEUE_MIN_LIMIT).max(TEST_QUEUE_MAX_LIMIT),
   running: count, queued: count, available: count,
-  // False while the queue takes and starts nothing, whatever `available` says. The reason stays internal.
+  // False while the queue admits no further run, whatever `available` says. The reason stays internal.
   admissionAvailable: z.boolean(),
 });
 
