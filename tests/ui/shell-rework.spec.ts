@@ -312,7 +312,7 @@ async function afterHeldAnswer(page: Page) {
 for (const outcome of ["success", "refusal"] as const) {
   test(`a held capacity save's late ${outcome} after a refused credential and a new sign-in leaves the next session's queue dialog alone`, async ({ page }) => {
     const initial = dashboardFixture();
-    const { errors } = await mountDashboard(page, initial);
+    const { errors, tests } = await mountDashboard(page, initial);
     await expect(page.locator('[data-project-id="web"]')).toBeVisible();
     const held: Route[] = [];
     const capacity = recordRequests(page, "/api/settings/capacity", (route, index) => {
@@ -320,8 +320,6 @@ for (const outcome of ["success", "refusal"] as const) {
       return route.fallback();
     });
     await capacity.routed;
-    const queue = recordRequests(page, "/api/settings/test-queue", route => route.fallback());
-    await queue.routed;
     const system = page.getByRole("button", { name: en("layout.system"), exact: true });
 
     await openSystemDialog(page, "capacity.openSettings");
@@ -368,7 +366,9 @@ for (const outcome of ["success", "refusal"] as const) {
     expect(capacity.sent.map(({ token, body }) => ({ token, body }))).toEqual([
       { token: FIXTURE_INSTALLATION_TOKEN, body: { enabled: initial.capacity.enabled, limit: 9 } },
     ]);
-    expect(queue.sent.map(({ token, body }) => ({ token, body }))).toEqual([{ token: FIXTURE_INSTALLATION_TOKEN, body: { limit: 7 } }]);
+    // The queue limit is `test_queue.set` (D3-7), once, with the next session's bearer.
+    expect(tests.calls.filter(call => call.operation === "test_queue.set").map(({ authorization, body }) => ({ authorization, body })))
+      .toEqual([{ authorization: `Bearer ${FIXTURE_INSTALLATION_TOKEN}`, body: { limit: 7 } }]);
     expect(errors).toEqual([]);
   });
 }

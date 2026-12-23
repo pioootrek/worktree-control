@@ -2,7 +2,6 @@ import { EventEmitter } from "node:events";
 import { Readable } from "node:stream";
 import { AuthenticationProviderError, type AuthenticationProviderRuntime, type BrowserRelease } from "@/server/modules/authentication";
 import { directAdmission } from "@/server/database-admission";
-import { ScopedRuntimeError } from "@/server/modules/runtime";
 import { describe, expect, it, vi } from "vitest";
 import { approvedAuthenticationCookies, AuthenticationHttp } from "./authentication-http";
 import { BoundaryError, COOKIE_POLICY, parseStrictJson, readBoundedBody, requestCookies, validateTransportLimits } from "./authentication-http-boundary";
@@ -56,52 +55,22 @@ function adapter(assertAvailable?: () => void) {
   return { value, browser };
 }
 describe("authentication request lifetime and socket peer", () => {
-  it.each([
-    ["tests", "test_environment_denied", 403, "test_environment_denied", undefined],
-    ["tests", "idempotency_conflict", 409, "idempotency_conflict", undefined],
-    ["tests", "test_queue_unavailable", 503, "test_queue_unavailable", undefined],
-    ["tests", "claim_stale", 409, "claim_stale", undefined],
-    ["tests", "test_enqueue_failed", 503, "runtime_read_unavailable", "1"],
-    ["tests", "private_unknown_code", 503, "runtime_read_unavailable", "1"],
-  ] as const)("classifies authenticated %s refusal %s without disclosing details", async (route, code, status, publicCode, retry) => {
-    const execute = vi.fn().mockRejectedValue(new ScopedRuntimeError(code, "private project, profile and capacity-holder details"));
-    const authenticateRequest = vi.fn().mockReturnValue({ result: Promise.resolve({ principalId: "fixture" }), settled: Promise.resolve() });
-    const application = { execute };
-    const value = new AuthenticationHttp({ origin: "https://controller.test", admission: directAdmission, limits,
-      runtime: { authenticateRequest } as never,
-      verification: application as never,
-      status: () => ({ mode: "better-auth", loginAvailable: true }) });
-    const request = incoming("127.0.0.1"), response = outgoing();
-    request.url = `/api/runtime/${route}`;
-    Object.assign(request.headers, { cookie: "__Secure-wtc.session_token=fixture" });
-    expect(await value.handle(request as never, response as never)).toBe(true);
-    expect(authenticateRequest).toHaveBeenCalledOnce();
-    expect(execute).toHaveBeenCalledOnce();
-    expect(response.status).toBe(status);
-    expect(response.body).toEqual({ code: publicCode });
-    expect(response.headers.get("retry-after")).toBe(retry);
-    response.emit("finish");
-  });
-
-  it("claims only the tests route without a cookie and refuses retired routes with a cookie", async () => {
+  it("leaves retired routes to the terminal router and refuses them with a cookie", async () => {
     const f = adapter();
-    const retired = ["/api/runtime/configuration", "/api/runtime/mutate", "/api/runtime/read", "/api/identity", "/api/knowledge", "/api/runtime/unknown"];
-    for (const path of ["/api/runtime/tests", ...retired]) {
+    const retired = ["/api/runtime/tests", "/api/runtime/configuration", "/api/runtime/mutate", "/api/runtime/read", "/api/identity", "/api/knowledge", "/api/runtime/unknown"];
+    for (const path of retired) {
       const request = incoming("127.0.0.1"); request.url = path;
       const response = outgoing();
-      const claimed = !retired.includes(path);
-      expect(await f.value.handle(request as never, response as never), path).toBe(claimed);
-      expect(response.status, path).toBe(claimed ? 401 : 0);
+      expect(await f.value.handle(request as never, response as never), path).toBe(false);
+      expect(response.status, path).toBe(0);
       response.emit("finish");
     }
     // With a provider cookie every unknown route, the retired ones included, is the generic terminal
     // 401 for any method: no provider authentication, no application and no browser operation, so
     // the last legacy Knowledge cases (archive, restore, link_runtime) reach nothing on this route.
-    const execute = vi.fn(), authenticateRequest = vi.fn();
-    const application = { execute };
+    const authenticateRequest = vi.fn();
     const value = new AuthenticationHttp({ origin: "https://controller.test", admission: directAdmission, limits,
       runtime: { authenticateRequest, browser: f.browser } as never,
-      verification: application as never,
       status: () => ({ mode: "better-auth", loginAvailable: true }) });
     for (const path of retired) for (const method of ["POST", "GET"]) {
       const request = incoming("127.0.0.1"); request.url = path; request.method = method;
@@ -113,7 +82,6 @@ describe("authentication request lifetime and socket peer", () => {
       response.emit("finish");
     }
     expect(authenticateRequest).not.toHaveBeenCalled();
-    expect(execute).not.toHaveBeenCalled();
     expect(f.browser).not.toHaveBeenCalled();
   });
   it.each(["maintenance", "provider_configuration_restart_required"] as const)("reports unavailable guarded composition without calling the provider: %s", async code => {

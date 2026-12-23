@@ -343,38 +343,6 @@ export class IdentityService {
     return this.currentRuntimeAccess(actor, this.store.getCredentialForAuthentication(actor.credentialId)!);
   }
 
-  /** Exact opaque session plus current explicit aggregate; no stored machine credential. */
-  captureHumanVerificationAuthority(actor: ProviderSessionActor, projectId: string) {
-    this.requireCurrentAuthentication(actor);
-    if (actor.authenticationMethod !== "provider_session") throw new IdentityError("invalid_credential", "Invalid provider session.");
-    this.authorizeRuntime(actor, projectId, "tests:run");
-    const session = this.providerSessions?.resolveRuntimeSession?.(actor, this.clock());
-    const membership = this.runtimeMemberships?.getRuntimeMembership(actor.principalId, projectId);
-    if (!session || session.principalId !== actor.principalId || !membership
-      || !effectiveHumanRuntimeActions(this.subject(actor), projectId, this.humanRuntimeAuthority(actor, projectId)).length) {
-      throw new IdentityError("runtime_forbidden", RUNTIME_ACCESS_DENIED);
-    }
-    const authority = Object.freeze({ ...session, membershipRevision: membership.revision, permissions: Object.freeze([...membership.permissions]) });
-    const reference = this.providerSessions?.captureRuntimeSession?.(actor, this.clock());
-    if (!reference || reference.sessionKey !== authority.sessionKey) throw new IdentityError("runtime_forbidden", RUNTIME_ACCESS_DENIED);
-    return { authority, reference };
-  }
-
-  validateHumanVerificationAuthority(authority: import("./contracts").HumanRuntimeAuthority,
-    reference: import("./contracts").RetainedProviderSession, projectId: string): void {
-    const principal = this.store.getPrincipal(authority.principalId);
-    const membership = this.runtimeMemberships?.getRuntimeMembership(authority.principalId, projectId);
-    if (!principal || principal.status !== "active" || principal.kind !== "human"
-      || reference.principalId !== authority.principalId || reference.sessionKey !== authority.sessionKey
-      || reference.evidenceKey !== authority.evidenceKey || reference.generation !== authority.generation || reference.deadline !== authority.deadline
-      || !this.providerSessions?.validateRetainedRuntimeSession?.(reference, this.clock())
-      || !membership || membership.revision !== authority.membershipRevision
-      || JSON.stringify(membership.permissions) !== JSON.stringify(authority.permissions)
-      || !effectiveHumanRuntimeActions({ id: principal.id, kind: "human", humanSession: false }, projectId, {
-        providerSession: true, project: this.runtimeAccess?.hasRuntimeProject(projectId) ? { id: projectId } : null, membership,
-      }).includes("tests:run")) throw new IdentityError("runtime_forbidden", RUNTIME_ACCESS_DENIED);
-  }
-
   private humanRuntimeAuthority(actor: AuthenticatedPrincipal, projectId: string) {
     return {
       providerSession: actor.authenticationMethod === "provider_session",

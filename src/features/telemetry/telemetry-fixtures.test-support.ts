@@ -1,14 +1,14 @@
-import type { TestRunSummary } from "@/shared/contracts";
-import type { TestRunComparison, TestSummaryEntry } from "@/shared/contracts/verification-history";
+import type { TelemetryComparison as TestRunComparison, TelemetryEntry as TestSummaryEntry, TelemetrySummary as TestRunSummary } from "./telemetry-types";
 
 /**
  * Field values reproduced from the 2026-10-19 WinPath `node:typecheck` pilot
  * (run 2e5497e3…, observed_match, partial membership_changed). Paths are kept;
- * no credentials or environment values exist in summaries.
+ * no credentials or environment values exist in summaries. The registry addresses
+ * them by registration (D3-7), so the project id became the registration id.
  */
 export function pilotSummary(overrides: Partial<TestRunSummary> = {}): TestRunSummary {
   return {
-    version: 1, runId: "2e5497e3-3228-47d5-b2a6-8363d6294bd6", projectId: "17493a1a-8027-4c7d-81c4-b307541ac845",
+    version: 1, runId: "2e5497e3-3228-47d5-b2a6-8363d6294bd6", registrationId: "17493a1a-8027-4c7d-81c4-b307541ac845",
     presetId: "node:typecheck", worktreePath: "/home/pioootrek/development/win-path-6",
     commandDigest: "e0acbef64a6b6c661820ef910fe16db4c03a7ae897d17f52cb5402419eaa6e89",
     profileDigest: "29c7c772b75b61f12585d60a2ef9eabac615948bac3df27647e584a91486acf6",

@@ -399,7 +399,8 @@ async function main() {
   const dashboardPort = await freePort();
   const mcpPort = await freePort();
   const marker = `portable-${randomUUID()}`;
-  await writeFile(join(fixture, "package.json"), JSON.stringify({ name: "portable-fixture", private: true, scripts: { dev: "node server.mjs" } }, null, 2));
+  await writeFile(join(fixture, "package.json"), JSON.stringify({ name: "portable-fixture", private: true, scripts: { dev: "node server.mjs", test: "node test.mjs" } }, null, 2));
+  await writeFile(join(fixture, "test.mjs"), `console.log(${JSON.stringify(`test ${marker}`)});\n`);
   await writeFile(join(fixture, "server.mjs"), `import {createServer} from "node:http";\nconst marker=${JSON.stringify(marker)};\ncreateServer((_,r)=>{r.setHeader("content-type","application/json");r.end(JSON.stringify({marker,pid:process.pid,cwd:process.cwd()}))}).listen(Number(process.env.PORT),"127.0.0.1");\n`);
   await run("git", ["init", "-q"], { cwd: fixture });
   await run("git", ["-c", "user.name=Portable Smoke", "-c", "user.email=smoke@example.invalid", "-c", "commit.gpgsign=false", "add", "."], { cwd: fixture });
@@ -453,11 +454,11 @@ async function main() {
     await refuseRemovedRegistrationCommands(runtimeEnv, createdRegistration.registrationId);
     return { project: createdProject, registration: createdRegistration };
   });
-  // A fresh installation is created at schema 61 with a complete upgrade marker and no plan hash: nothing to upgrade.
-  await step("fresh-schema-61-marker-complete", async () => {
+  // A fresh installation is created at schema 62 with a complete upgrade marker and no plan hash: nothing to upgrade.
+  await step("fresh-schema-62-marker-complete", async () => {
     const inspection = JSON.parse((await run(cliCommand, ["upgrade", "inspect", ...common], { cwd: root, env: runtimeEnv })).stdout);
-    check(inspection.state === "current" && inspection.nextStep === "none" && inspection.schemaVersion === 61 && inspection.marker === "complete"
-      && inspection.appliedPlan === null && inspection.planHash === undefined, "A fresh installation is not current at schema 61 with a complete marker and no plan hash.");
+    check(inspection.state === "current" && inspection.nextStep === "none" && inspection.schemaVersion === 62 && inspection.marker === "complete"
+      && inspection.appliedPlan === null && inspection.planHash === undefined, "A fresh installation is not current at schema 62 with a complete marker and no plan hash.");
   });
   // The runtime and claim operations address the fixture by its registration ID; the operations project reads and resources
   // by its project ID. Neither ID resolves as the other.
@@ -556,7 +557,12 @@ async function main() {
       ["POST", "/api/identity/admin", { action: "create-knowledge-project", name: "Portable fixture" }],
       ["POST", `/api/projects/${project.id}/operation`, { operation: "start", worktreePath: fixture }],
       ["POST", `/api/projects/${project.id}/reservation`, { operation: "claim" }],
-      ["POST", "/api/runtime/mutate", { operation: "claim", projectId: project.id }], ["GET", "/api/metrics", undefined]]) {
+      ["POST", "/api/runtime/mutate", { operation: "claim", projectId: project.id }], ["GET", "/api/metrics", undefined],
+      ["POST", "/api/runtime/tests", { operation: "run", projectId: project.id, worktreePath: fixture, presetId: "node:test" }],
+      ["POST", "/api/settings/test-queue", { limit: 2 }], ["GET", `/api/projects/${project.id}/tests`, undefined],
+      ["POST", `/api/projects/${project.id}/test-runs`, { worktreePath: fixture, presetId: "node:test" }],
+      ["GET", `/api/projects/${project.id}/test-metrics`, undefined], ["GET", `/api/projects/${project.id}/test-run-comparison`, undefined],
+      ["GET", `/api/test-runs/${randomUUID()}`, undefined], ["POST", `/api/test-runs/${randomUUID()}/cancel`, {}]]) {
       const retired = await fetch(`http://127.0.0.1:${dashboardPort}${path}`, { method, headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
         ...(body === undefined ? {} : { body: JSON.stringify(body) }), signal: AbortSignal.timeout(10_000) });
       check(retired.status === 404 && JSON.stringify(await retired.json()) === JSON.stringify({ code: "not_found" }), `Retired route ${method} ${path} is not a terminal 404.`);
@@ -604,7 +610,8 @@ async function main() {
       // accounts_not_enabled outside better-auth mode, the 26 Knowledge content tools beside knowledge_create_thread
       // (D3-2b), knowledge_approve_memory among them for full authority only, and the five Knowledge attachment tools
       // (D3-2c), the six project and registration mutations (D3-3b) and project_wait right after project_status
-      // (D3-3c), plus the eight ordinary claim and runtime tools (D3-4/5), and 19 configuration tools (D3-6), for 83 in all.
+      // (D3-3c), plus the eight ordinary claim and runtime tools (D3-4/5), 19 configuration tools (D3-6) and 14 test-run and queue
+      // tools (D3-7), for 97 in all.
       check((await operations.listTools()).tools.map(tool => tool.name).join(",") === ["account_create", "account_disable", "account_enroll", "account_get", "account_list",
         "account_recover", "account_token_issue", "account_token_revoke", "admin_role_grant", "admin_role_revoke", "claim_acquire", "claim_release", "claim_renew",
         "config_environment_structure_set", "config_environment_values_read", "config_environment_values_set", "config_read", "config_tls_set",
@@ -612,7 +619,9 @@ async function main() {
         "project_archive", "project_create", "project_list", "project_restore", "project_status", "project_wait", "project_worktrees",
         "registration_attach", "registration_detach", "registration_move", "role_grant", "role_list", "role_revoke",
         "runtime_metrics", "runtime_restart", "runtime_start", "runtime_stop", "runtime_switch", "session_describe",
-        "test_preset_assign_profile", "test_preset_list", "test_profile_delete", "test_profile_list", "test_profile_structure_save", "test_profile_values_read", "test_profile_values_set"].join(","), "Installed operations descriptors differ.");
+        "test_preset_assign_profile", "test_preset_list", "test_profile_delete", "test_profile_list", "test_profile_structure_save", "test_profile_values_read", "test_profile_values_set",
+        "test_queue_read", "test_queue_set", "test_run_admin_inspect", "test_run_admin_stop", "test_run_cancel", "test_run_compare", "test_run_enqueue", "test_run_history_list",
+        "test_run_logs", "test_run_lookup_intent", "test_run_metrics", "test_run_read", "test_run_summary", "test_run_wait"].join(","), "Installed operations descriptors differ.");
       const notEnabled = effect => JSON.stringify({ error: { category: "unavailable", status: 503, reason: "accounts_not_enabled", retry: "none", effect } });
       const accounts = await operations.callTool({ name: "account_list", arguments: {} });
       check(accounts.isError === true && JSON.stringify(accounts.structuredContent) === notEnabled(null),
@@ -662,7 +671,7 @@ async function main() {
     const operations = new Client({ name: "portable-operations-resources", version: "1" });
     try {
       await operations.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${mcpPort}/mcp/operations`), { requestInit: { headers: { Authorization: `Bearer ${token}` } } }));
-      const rootUri = "worktree-switcher://projects";
+      const rootUri = "worktree-switcher://projects", queueUri = "worktree-switcher://tests/queue";
       const listedTool = await operations.callTool({ name: "project_list", arguments: {} });
       check(!listedTool.isError, "Installed project_list failed.");
       const [owner] = listedTool.structuredContent.items;
@@ -670,13 +679,18 @@ async function main() {
         && owner.registrations[0].registrationId === project.id && listedTool.structuredContent.nextCursor === null,
       "The installation does not see the fixture registration under its one project.list project.");
       const listed = await operations.listResources();
-      check(JSON.stringify(listed.resources.map(resource => resource.uri)) === JSON.stringify([rootUri, `${rootUri}/${parent.id}/status`, `${rootUri}/${parent.id}/worktrees`])
-        && listed.nextCursor === undefined, "resources/list must hold the root and the fixture project's two views, without a cursor.");
+      check(JSON.stringify(listed.resources.map(resource => resource.uri)) === JSON.stringify([rootUri, queueUri, `${rootUri}/${parent.id}/status`, `${rootUri}/${parent.id}/worktrees`])
+        && listed.nextCursor === undefined, "resources/list must hold the root, the test queue and the fixture project's two views, without a cursor.");
       const templates = (await operations.listResourceTemplates()).resourceTemplates.map(template => template.uriTemplate).sort();
       check(JSON.stringify(templates) === JSON.stringify([`${rootUri}/{projectId}/status`, `${rootUri}/{projectId}/worktrees`]), "resources/templates/list differs.");
       const read = await operations.readResource({ uri: rootUri });
       check(read.contents.length === 1 && read.contents[0].uri === rootUri && read.contents[0].mimeType === "application/json"
         && read.contents[0].text === listedTool.content[0].text, "The root resource is not the first page of project.list.");
+      // D3-7: the queue resource is the text of test_queue.read.
+      const queueTool = await operations.callTool({ name: "test_queue_read", arguments: {} });
+      const queueRead = await operations.readResource({ uri: queueUri });
+      check(!queueTool.isError && queueRead.contents.length === 1 && queueRead.contents[0].uri === queueUri && queueRead.contents[0].mimeType === "application/json"
+        && queueRead.contents[0].text === queueTool.content[0].text, "The queue resource is not test_queue.read.");
       // The project's views resolve by its project ID and release its one registration.
       const statusRead = await operations.readResource({ uri: `${rootUri}/${parent.id}/status` });
       const status = JSON.parse(statusRead.contents[0].text);
@@ -696,7 +710,7 @@ async function main() {
       };
       for (const uri of [`${rootUri}/missing-project/status`, `${rootUri}/missing-project/worktrees`, `${rootUri}/${project.id}/status`, `${rootUri}/${project.id}/worktrees`,
         `${rootUri}?limit=1`, `${rootUri}/`, `${rootUri}/missing-project`, `${rootUri}/missing-project/status/`, `${rootUri}/missing-project/status?compact=true`,
-        "WORKTREE-SWITCHER://projects", "worktree-switcher://capacity", "worktree-switcher://tests/queue"]) {
+        "WORKTREE-SWITCHER://projects", "worktree-switcher://capacity", `${queueUri}/`]) {
         const error = await refusedRead(uri);
         check(error instanceof McpError && error.code === -32000 && error.message === "MCP error -32000: resource_not_found"
           && JSON.stringify({ error: error.data }) === JSON.stringify(missing), `Installed resource read of ${uri} is not refused like a missing project.`);
@@ -813,15 +827,17 @@ async function main() {
     const error = JSON.parse(refused.stderr.trim().split("\n").at(-1)).error;
     check(error?.category === "invalid_request" && error.reason === "invalid_project_wait", "Installed projects wait did not refuse a timeout over 20 s as invalid_project_wait.");
   });
-  // The legacy /mcp session no longer serves identity, project reads, claims or runtime operations. Capacity and
-  // the test queue keep their resources there until their own families.
+  // The legacy /mcp session no longer serves identity, project reads, claims, runtime operations or, since D3-7, test
+  // runs, their wait and the test queue. Only capacity keeps its resource there until its own family.
   await step("legacy-mcp-project-reads-removed", async () => {
     const { McpError } = await import(pathToFileURL(join(packageRoot, "node_modules", "@modelcontextprotocol", "sdk", "dist", "esm", "types.js")));
     const removed = ["get_identity", "list_projects", "get_project_status", "get_project_status_compact", "list_worktrees",
       "claim_project", "renew_project_claim", "release_project_claim", "start_project", "restart_project", "stop_project",
       "claim_force_release", "runtime_force_stop", "get_project_configuration", "list_test_presets", "set_project_environment",
       "list_environment_profiles", "save_environment_profile", "select_environment_profile", "delete_environment_profile",
-      "list_test_environment_profiles", "save_test_environment_profile", "delete_test_environment_profile", "assign_test_preset_profile", "set_test_preset_timeout"];
+      "list_test_environment_profiles", "save_test_environment_profile", "delete_test_environment_profile", "assign_test_preset_profile", "set_test_preset_timeout",
+      "run_test", "get_test_run", "get_test_run_status", "get_test_run_summary", "get_test_run_logs", "cancel_test_run", "list_test_runs", "get_test_metrics",
+      "compare_test_runs", "get_test_queue", "wait_for_status_change"];
     const tools = (await client.listTools()).tools.map(({ name }) => name);
     for (const name of removed) {
       check(!tools.includes(name), `Removed legacy MCP tool is still listed: ${name}`);
@@ -830,34 +846,16 @@ async function main() {
     }
     // D3-2b and D3-2c: the Knowledge content tools, knowledge_create_thread and the five attachment tools live on
     // /mcp/operations only.
+    for (const name of ["project_wait", "test_run_wait", "test_run_enqueue", "test_queue_read"]) check(!tools.includes(name), `The legacy MCP lists the operations tool ${name}.`);
     for (const name of KNOWLEDGE_OPERATIONS_TOOLS) check(!tools.includes(name), `Retired legacy Knowledge MCP tool is still listed: ${name}`);
     const uris = (await client.listResources()).resources.map(resource => resource.uri).sort();
-    check(JSON.stringify(uris) === JSON.stringify(["worktree-switcher://capacity", "worktree-switcher://tests/queue"]), "Legacy MCP resources differ.");
+    check(JSON.stringify(uris) === JSON.stringify(["worktree-switcher://capacity"]), "Legacy MCP resources differ.");
     check((await client.listResourceTemplates()).resourceTemplates.length === 0, "Legacy MCP still lists project resource templates.");
     // The SDK server sends its McpError's prefixed message, and the SDK client prefixes it again (SDK 1.30.0).
-    for (const uri of ["worktree-switcher://projects", `worktree-switcher://projects/${project.id}/status`, `worktree-switcher://projects/${project.id}/worktrees`]) {
+    for (const uri of ["worktree-switcher://tests/queue", "worktree-switcher://projects", `worktree-switcher://projects/${project.id}/status`, `worktree-switcher://projects/${project.id}/worktrees`]) {
       const outcome = await client.readResource({ uri }).then(value => ({ value }), error => ({ error }));
       check(!("value" in outcome) && outcome.error instanceof McpError && outcome.error.code === -32602 && outcome.error.message === `MCP error -32602: MCP error -32602: Resource ${uri} not found`,
         `Removed legacy MCP resource ${uri} is not unknown.`);
-    }
-  });
-  // D3-3c: the legacy wait keeps only its run target, a strict object; project_wait is not on /mcp. A project target is
-  // refused in input validation, alone or beside a run ID, with either the registration or the project ID: never a
-  // dispatch, so nothing waits.
-  await step("legacy-mcp-wait-run-only", async () => {
-    const tools = (await client.listTools()).tools;
-    check(!tools.some(tool => tool.name === "project_wait"), "The legacy MCP lists project_wait.");
-    const legacyWait = check(tools.find(tool => tool.name === "wait_for_status_change"), "The legacy MCP no longer lists its run wait.");
-    check(JSON.stringify(Object.keys(legacyWait.inputSchema.properties ?? {}).sort()) === JSON.stringify(["cursor", "runId", "timeoutMs"])
-      && JSON.stringify([...(legacyWait.inputSchema.required ?? [])].sort()) === JSON.stringify(["cursor", "runId"]) && legacyWait.inputSchema.additionalProperties === false,
-    "The legacy wait does not take exactly a run target.");
-    for (const args of [{ projectId: project.id, cursor: "unobserved", timeoutMs: 20_000 }, { projectId: parent.id, cursor: "unobserved", timeoutMs: 20_000 },
-      { projectId: project.id, runId: randomUUID(), cursor: "unobserved", timeoutMs: 20_000 }]) {
-      const began = Date.now();
-      const refused = await client.callTool({ name: "wait_for_status_change", arguments: args });
-      check(refused.isError === true && refused.content.length === 1
-        && /^MCP error -32602: Input validation error: Invalid arguments for tool wait_for_status_change: /.test(refused.content[0].text) && Date.now() - began < 4_000,
-      "The legacy wait accepted a project target.");
     }
   });
   await step("mcp-runtime", async () => {
@@ -985,6 +983,84 @@ async function main() {
       check((await status(holder)).claim === "none" && await waitFor(() => health(fixture), "Fixture did not switch back") !== switched, "An unclaimed switch created a claim or retained the process.");
       await runtime("stop", "stop-2");
       await waitFor(stopped, "Fixture did not stop after release");
+    } finally {
+      for (const { sdk, transport } of [other, holder]) {
+        if (transport.sessionId) await transport.terminateSession().catch(() => {});
+        await sdk.close();
+      }
+    }
+  });
+
+  // D3-7: one finite test run through the installed MCP and CLI, on the claimed fixture worktree while its server is
+  // stopped. Only the claim's session may enqueue there and only the enqueuing session may cancel; another session of
+  // the same installation reads the run, waits for it and finds it by its key.
+  await step("mcp-test-runs", async () => {
+    const registrationId = project.id, evidence = `test ${marker}`;
+    const { McpError } = await import(pathToFileURL(join(packageRoot, "node_modules", "@modelcontextprotocol", "sdk", "dist", "esm", "types.js")));
+    const session = name => ({
+      sdk: new Client({ name, version: "1" }),
+      transport: new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${mcpPort}/mcp/operations`), { requestInit: { headers: { Authorization: `Bearer ${token}` } } }),
+    });
+    const holder = session("portable-tester"), other = session("portable-observer");
+    const call = async (caller, name, args) => {
+      const result = await caller.sdk.callTool({ name, arguments: args });
+      check(!result.isError && result.structuredContent, `Installed ${name} failed.`);
+      return result.structuredContent;
+    };
+    const refused = async (caller, name, args, reason) => {
+      const error = await caller.sdk.callTool({ name, arguments: args }).then(() => null, failure => failure);
+      check(error instanceof McpError && error.code === -32000 && error.data?.reason === reason && error.data.effect === "not_started",
+        `Installed ${name} was not refused as ${reason}.`);
+    };
+    const cli = async (operation, input) => {
+      const answer = await runWithInput(cliCommand, ["test-run", operation, "--input-stdin", ...common], input, { cwd: root, env: runtimeEnv });
+      check(answer.code === 0 && !answer.truncated, `Installed CLI ${operation} failed.`);
+      return JSON.parse(answer.stdout);
+    };
+    try {
+      await holder.sdk.connect(holder.transport);
+      await other.sdk.connect(other.transport);
+      const queue = await call(other, "test_queue_read", {});
+      check(queue.running === 0 && queue.queued === 0 && canonicalJson(await cli("test_queue.read", {})) === canonicalJson(queue), "The installed test queue is not idle or differs on the CLI.");
+      const { claimId } = await call(holder, "claim_acquire", { registrationId, worktreePath: fixture, reason: "Portable test verification", ttlSeconds: 300 });
+      const target = { registrationId, worktreePath: fixture, presetId: "node:test" };
+      const enqueue = { ...target, reservationId: claimId, idempotencyKey: "portable-test-1" };
+      await refused(other, "test_run_enqueue", { ...target, reservationId: claimId }, "claim_held_by_another_session");
+      await refused(holder, "test_run_enqueue", target, "reservation_mismatch");
+      const queued = await call(holder, "test_run_enqueue", enqueue);
+      const { runId } = queued;
+      check(queued.view === "full" && queued.registrationId === registrationId && queued.worktreePath === fixture && queued.presetId === "node:test" && queued.releaseSafe === false,
+        "Unexpected installed enqueue receipt.");
+      check(canonicalJson(await call(holder, "test_run_enqueue", enqueue)) === canonicalJson(queued), "A repeated enqueue key did not return its first receipt.");
+      let status = queued;
+      const deadline = Date.now() + STEP_TIMEOUT;
+      while (!status.releaseSafe && Date.now() < deadline) {
+        const answer = await call(other, "test_run_wait", { runId, cursor: status.cursor, timeoutMs: 5_000 });
+        check(answer.changed === (answer.status.cursor !== status.cursor) && answer.status.view === "compact", "Unexpected installed test-run wait answer.");
+        status = answer.status;
+      }
+      check(status.releaseSafe && status.phase === "passed" && status.exitCode === 0, `The installed test run did not pass: ${status.phase}.`);
+      const read = await call(other, "test_run_read", { runId });
+      check(read.phase === "passed" && !JSON.stringify(read).includes(evidence), "The installed run status differs or carries output.");
+      check((await call(other, "test_run_logs", { runId })).lines.some(line => line.includes(evidence)), "The installed run logs miss the fixture output.");
+      const found = await call(other, "test_run_lookup_intent", { ...target, originalKey: enqueue.idempotencyKey });
+      check(found.outcome === "found" && found.status.runId === runId && found.status.releaseSafe === true, "The installed run was not found by its key.");
+      await refused(other, "test_run_cancel", { runId }, "not_originating_session");
+      await refused(holder, "test_run_cancel", { runId }, "run_terminal");
+      const now = Date.now(), window = { from: new Date(now - 60 * 60_000).toISOString(), to: new Date(now + 60_000).toISOString() };
+      const history = await call(other, "test_run_history_list", { registrationId, ...window });
+      check(history.items.length === 1 && history.items[0].summary.runId === runId, "The installed history does not hold exactly the one run.");
+      check(canonicalJson(await cli("test_run.read", { runId })) === canonicalJson(read), "The installed CLI reads another run status.");
+      // The operator holds full authority, so the inspection releases every gated group.
+      const inspected = await cli("test_run.admin_inspect", { runId });
+      check(inspected.runId === runId && inspected.found === true && Array.isArray(inspected.audit) && inspected.audit.length === 0, "The installed inspection differs.");
+      // D3-7 removed the inspect and stop verbs; no alias remains.
+      for (const verb of ["inspect", "stop"]) {
+        const removed = await runWithInput(cliCommand, ["test-run", verb, runId, ...common], {}, { cwd: root, env: runtimeEnv });
+        check(removed.code === 1 && removed.stdout === ""
+          && JSON.parse(removed.stderr.trim().split("\n").at(-1)).error?.reason === "invalid_test_run_input", `The removed test-run ${verb} command was not refused.`);
+      }
+      await call(holder, "claim_release", { registrationId, claimId });
     } finally {
       for (const { sdk, transport } of [other, holder]) {
         if (transport.sessionId) await transport.terminateSession().catch(() => {});

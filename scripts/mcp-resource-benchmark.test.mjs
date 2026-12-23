@@ -20,10 +20,16 @@ test('the long wait is project_wait on /mcp/operations, never the retired projec
 test('the crashed child owns a separate claim session and explicitly starts the fixture', () => {
   assert.doesNotMatch(source, /claim_project|start_project|\.reservation\b/);
   const calls = [...source.matchAll(/ipc\(ownedClient, 'operation', \{ name: '([^']+)'/g)].map(match => match[1]);
-  assert.deepEqual(calls, ['claim_acquire', 'runtime_start']);
+  assert.deepEqual(calls, ['test_run_enqueue', 'test_run_read', 'claim_acquire', 'runtime_start']);
   assert.match(source, /name: 'claim_acquire'.*ttlSeconds: 30/);
   assert.match(source, /\[operationsEndpoint, claimSession\]/);
   assert.match(source, /await relation\(\) === 'none'/);
+});
+
+test('the finite job runs through the test-run operations, never the retired test tools of /mcp', () => {
+  assert.doesNotMatch(source, /'(run_test|get_test_run\w*|cancel_test_run|list_test_runs|get_test_metrics|compare_test_runs|get_test_queue)'/);
+  assert.match(source, /name: 'test_run_enqueue', arguments: \{ registrationId, worktreePath: repo, presetId: 'node:test', idempotencyKey: 'accepted-job' \}/);
+  assert.match(source, /observer\.c\.callTool\(\{ name: 'test_run_read', arguments: \{ runId: run\.runId \} \}\)/, 'Another session reads the finished job.');
 });
 
 test('the report names its probes under schema version 3', () => {

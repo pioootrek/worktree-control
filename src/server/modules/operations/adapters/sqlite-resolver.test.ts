@@ -15,7 +15,10 @@ import { tokenModeIdentity } from "@/server/infrastructure/sqlite/fixtures/token
 import { calculateHubImportPlanHash, type HubImportMapping, type HubImportPlan } from "@/server/modules/knowledge";
 import { executeHubImport } from "@/server/modules/knowledge/hub-import-history-fixture";
 import { resourceKinds, type ResourceKind, type ResourceRef } from "../requirements";
+import { registrationId } from "@/shared/contracts/operations";
+import { canonicalJson } from "../release";
 import { resolveAll, sameResolution } from "../resolver";
+import type { TestRunResolutionPorts } from "../test-run-ports";
 import { KNOWLEDGE_RECORD_KINDS, knowledgeRecordRef, type KnowledgeRecordRefKind } from "../knowledge-record";
 import { KNOWLEDGE_RECORD_VERSION, MAX_LISTED_PROJECTS, PROJECT_VERSION, SqliteResourceResolver, type ProjectDirectoryReader } from "./sqlite-resolver";
 
@@ -332,6 +335,70 @@ const resolvedRecord = (project: string, kind: KnowledgeRecordRefKind, id: strin
   ref: { kind: "knowledge_record", id: JSON.stringify([project, kind, id]) }, projectId: project, version, relation: null,
 });
 const revisionOf = (database: Database.Database, project: string) => database.prepare("SELECT revision FROM knowledge_projects WHERE id=?").pluck().get(project) as number;
+
+describe("SQLite resolver: test runs and enqueue intents", () => {
+  const RUN = "0d5e7a7c-5e8b-4b9e-8f3a-2b7c6d5e4f30";
+  const origin = { id: "session-1", generation: 1, binding: { kind: "credential" as const, path: "agent_token" as const, credentialId: "agent-1", generation: 1 } };
+  const caller = { principal: { kind: "installation" as const }, credential: { credentialId: "agent-1", generation: 1 } };
+  function world(tests: Partial<TestRunResolutionPorts>) {
+    const install = freshInstall(), id = install.register("bound"), parent = install.project("project-a");
+    reparent(install.database, id, parent);
+    const version = () => install.directory.registration(registrationId(id) as never)!.mappingVersion as number;
+    const resolver = new SqliteResourceResolver(install.directory, undefined, { resolveRun: () => null, resolveIntent: () => null, ...tests });
+    return { ...install, id, parent, version, resolver };
+  }
+  const run: ResourceRef = { kind: "test_run", id: RUN };
+
+  it("resolves a run to the current project and version of its registration, with the stored session", () => {
+    const row = { runId: RUN, registrationId: "", origin };
+    const f = world({ resolveRun: () => row });
+    row.registrationId = f.id;
+    expect(f.resolver.resolve(run)).toEqual({ ref: run, projectId: f.parent, version: f.version(), relation: { kind: "test_run", origin } });
+    // The run follows its registration: a move changes the project that decides about it.
+    reparent(f.database, f.id, f.project("project-b"));
+    expect(f.resolver.resolve(run)).toMatchObject({ projectId: "project-b", version: f.version() });
+  });
+
+  it("answers null for an unknown run and for a run whose registration is gone", () => {
+    expect(world({}).resolver.resolve(run)).toBeNull();
+    expect(world({ resolveRun: () => ({ runId: RUN, registrationId: "gone", origin: null }) }).resolver.resolve(run)).toBeNull();
+  });
+
+  it("refuses a row for another run, a malformed registration or session and a failed read as internal", () => {
+    for (const row of [{ runId: "another", registrationId: "reg", origin: null }, { runId: RUN, registrationId: "not valid", origin: null },
+      { runId: RUN, registrationId: "reg", origin: { id: 7 } }]) {
+      expect(() => world({ resolveRun: () => row as never }).resolver.resolve(run), JSON.stringify(row)).toThrow(internal("invalid_stored_test_run"));
+    }
+    expect(() => world({ resolveRun: () => { throw new Error("/private"); } }).resolver.resolve(run)).toThrow(internal("test_run_read_failed"));
+  });
+
+  it("resolves an intent only for a caller, for the exact request and at the mapping version it was accepted under", () => {
+    const stored = { mappingVersion: 0, worktree: "/repo/a" };
+    const f = world({ resolveIntent: address => ({
+      mappingVersion: stored.mappingVersion, result: { outcome: "unavailable", releaseSafe: false },
+      origin: { principal: address.principal, credentialId: address.credential.credentialId, credentialGeneration: address.credential.generation, projectId: null,
+        worktree: stored.worktree, preset: address.presetId, key: address.originalKey, digest: "a".repeat(64), digestVersion: 1 },
+    }) });
+    stored.mappingVersion = f.version();
+    const input = { registrationId: f.id, worktreePath: "/repo/a", presetId: "node:test", originalKey: "key-1" };
+    const intent: ResourceRef = { kind: "test_intent", id: canonicalJson(input) };
+    const at = { now: 1, intentCaller: caller };
+    expect(f.resolver.resolve(intent, at)).toMatchObject({ ref: intent, projectId: f.parent, version: f.version(), relation: { kind: "test_intent", origin: { key: "key-1" } } });
+    expect(f.resolver.resolve(intent, { now: 1 })).toBeNull();
+    stored.worktree = "/repo/other";
+    expect(f.resolver.resolve(intent, at)).toBeNull();
+    stored.worktree = "/repo/a"; stored.mappingVersion++;
+    expect(f.resolver.resolve(intent, at)).toBeNull();
+    expect(() => f.resolver.resolve({ kind: "test_intent", id: "{}" }, at)).toThrow(internal("invalid_resource_reference"));
+  });
+
+  it("answers unavailable, never not found, when the composition has no job queue", () => {
+    const resolver = new SqliteResourceResolver(freshInstall().directory, undefined, null);
+    for (const kind of ["test_run", "test_intent"] as const) {
+      expect(() => resolver.resolve({ kind, id: RUN })).toThrow(expect.objectContaining({ category: "unavailable", reason: "test_runs_unavailable" }));
+    }
+  });
+});
 
 describe("SQLite resolver: Knowledge records", () => {
   it("resolves every kind in its own table to the named project, with the constant version and a relation with its project's revision", () => {

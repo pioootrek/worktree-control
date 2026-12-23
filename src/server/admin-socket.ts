@@ -1,3 +1,4 @@
+import type { TestRunOperationId } from "../shared/contracts/test-run-operations";
 import type { ConfigurationOperationId } from "../shared/contracts/configuration-operations";
 import { decodeProviderJson } from "./authentication-provider-configuration";
 import { chmodSync, lstatSync, mkdirSync, unlinkSync, type Stats } from "node:fs";
@@ -14,8 +15,6 @@ import { ProviderAdminError, providerAdminErrorBody, parseStrictProviderJson } f
 import { createOperationsHttp, fallbackFailure, type OperationsHttpRuntime } from "./transports/operations-http";
 
 const BODY_LIMIT = 16 * 1024;
-/** The retired owner-session identity channel; refused without reaching `execute`. */
-const REMOVED_IDENTITY_ADMIN_COMMAND = "identity-admin";
 /** Project commands carry Godot Web configuration files of up to 64 KiB plus the command envelope. */
 const PROJECT_BODY_LIMIT = 96 * 1024;
 
@@ -81,10 +80,9 @@ export async function listenAdminSocket(
         catch { throw new ProviderAdminError("invalid_input"); }
         const projectCommand = typeof body === "object" && body !== null && "command" in body && body.command === "project";
         if (size > BODY_LIMIT && !projectCommand) throw new ProviderAdminError("invalid_input");
-        // The owner-only identity-admin command was removed with owner
-        // sessions (D3-1a). It is refused here, before any handler, so it
-        // can never fall through to another command's dispatch.
-        if (typeof body === "object" && body !== null && "command" in body && body.command === REMOVED_IDENTITY_ADMIN_COMMAND) {
+        // Retired commands are terminal even when the supplied handler accepts arbitrary input.
+        if (typeof body === "object" && body !== null && "command" in body
+          && (body.command === "identity-admin" || body.command === "test-run-admin")) {
           return reply(404, { error: "Unknown admin operation." });
         }
         provider = typeof body === "object" && body !== null && "command" in body && body.command === "auth-provider";
@@ -203,7 +201,7 @@ function replyHeaders(raw: readonly string[]): AdminReplyHeaders {
 export interface AdminSocketReply {
   path: "/api/operations/session.describe" | "/api/operations/project.list" | "/api/operations/project.status" | "/api/operations/project.worktrees"
     | "/api/operations/project.wait"
-    | `/api/operations/${ClaimOperationId | RuntimeOperationId | ConfigurationOperationId}`
+    | `/api/operations/${ClaimOperationId | RuntimeOperationId | ConfigurationOperationId | TestRunOperationId}`
     | "/api/operations/knowledge.create_thread" | `/api/operations/knowledge.${KnowledgeContentName}`
     | `/api/operations/knowledge.${KnowledgeAttachmentName}`
     | "/api/operations/account.list" | "/api/operations/account.get" | "/api/operations/account.create" | "/api/operations/account.disable"

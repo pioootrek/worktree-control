@@ -1,6 +1,8 @@
+import { TEST_RUN_RESULT_MAX_BYTES } from "@/shared/contracts/test-run-results";
+import { isTestRunOperationId, parseTestRunInput } from "@/shared/contracts/test-run-operations";
 import { configurationLargeReads, configurationStructureWrites, configurationValueWrites, CONFIGURATION_VALUE_BYTES } from "@/shared/contracts/configuration-limits";
 import { isConfigurationOperationId } from "@/shared/contracts/configuration-operations";
-import { RUNTIME_METRICS_RESPONSE_BYTES, runtimeExtensionMs } from "./runtime-limits";
+import { RUNTIME_METRICS_RESPONSE_BYTES, runtimeExtensionMs, TEST_ARGUMENT_BODY_BYTES } from "./runtime-limits";
 import type { ServerResponse, IncomingMessage } from "node:http";
 import { CONTROLLER_TOKEN_HEADER, LEGACY_CONTROLLER_TOKEN_HEADER } from "@/shared/controller-token";
 import { containsProviderCookie } from "@/shared/contracts/authentication";
@@ -92,20 +94,17 @@ export type OperationsHttpRuntime = { supported: false; mint: Mint } | {
   providerSessionEligibility(): ProviderSessionEligibility;
   runtime: Pick<OperationRuntime, "now">;
   registry: Pick<OperationRegistry, "get" | "idsOn">;
-  /** `waitRelease` serves `project.wait` alone (D3-3c); no other stream is mounted here. */
+  /** Only the two one-event waits have a stream mount. */
   runner: Pick<OperationRunner, "readRelease" | "queryRelease" | "mutationRelease" | "waitRelease">;
 };
 
-/**
- * The one bounded wait these listeners serve (D3-3c), on API and unix only.
- * It is released like a read through `OperationRunner.waitRelease`; there is
- * no general stream mount.
- */
-const PROJECT_WAIT_OPERATION = "project.wait";
+export function isOperationsWait(id: string): boolean {
+  return id === "project.wait" || id === "test_run.wait";
+}
 
 /**
  * The deadline extension of one request with a parsed body: the normalized
- * `timeoutMs` of a valid `project.wait` input (`parseProjectWait`: default
+ * `timeoutMs` of a valid project or run wait input (default
  * 10 s, at most 20 s), otherwise 0. The listener adds it once to the end of
  * the request's original deadline, never resetting elapsed time, so a wait
  * request lasts at most its own wait plus the ordinary deadline (30 s by
@@ -114,8 +113,11 @@ const PROJECT_WAIT_OPERATION = "project.wait";
  * Never throws.
  */
 export function operationsWaitExtensionMs(operation: string, body: unknown): number {
-  if (operation !== PROJECT_WAIT_OPERATION) return 0;
-  try { return parseProjectWait(body).timeoutMs; } catch { return 0; }
+  try {
+    if (operation === "test_run.wait") return parseTestRunInput(operation, body).timeoutMs;
+    if (operation === "project.wait") return parseProjectWait(body).timeoutMs;
+  } catch { return 0; }
+  return 0;
 }
 
 /** A strict JSON parse ceiling: container nesting and object fields (`parseStrictJson`). */
@@ -186,6 +188,7 @@ export const OPERATIONS_HTTP_LIMITS = Object.freeze({ bodyBytes: 64 * 1024, unix
     ...["create_thread", ...knowledgeContentNames.filter(name => isKnowledgeContentWrite(name))]
       .map((name): [string, number] => [`knowledge.${name}`, KNOWLEDGE_WRITE_BODY_BYTES]),
     ...KNOWLEDGE_ATTACHMENT_LARGE_REQUESTS.map((name): [string, number] => [`knowledge.${name}`, knowledgeAttachmentRequestBytes(name)]),
+    ["test_run.enqueue", TEST_ARGUMENT_BODY_BYTES], ["test_run.lookup_intent", TEST_ARGUMENT_BODY_BYTES],
     ...configurationValueWrites.map((id): [string, number] => [id, CONFIGURATION_VALUE_BYTES]),
     ...configurationStructureWrites.map((id): [string, number] => [id, 64 * 1024]),
     ...PROJECT_REGISTRATION_WRITES.map((id): [string, number] => [id, PROJECT_REGISTRATION_BODY_BYTES]),
@@ -196,6 +199,7 @@ export const OPERATIONS_HTTP_LIMITS = Object.freeze({ bodyBytes: 64 * 1024, unix
   ])) as Readonly<Record<string, OperationsJsonCeiling>>,
   operationResponseBytes: Object.freeze({
     ...Object.fromEntries(configurationLargeReads.map(id => [id, CONFIGURATION_VALUE_BYTES])),
+    "test_run.history_list": TEST_RUN_RESULT_MAX_BYTES,
     "runtime.metrics": RUNTIME_METRICS_RESPONSE_BYTES, ...Object.fromEntries<number>(KNOWLEDGE_ATTACHMENT_LARGE_RESPONSES
     .map((name): [string, number] => [`knowledge.${name}`, knowledgeAttachmentResponseBytes(name)])) }) as Readonly<Record<string, number>>,
   responseBytes: 256 * 1024, deadlineMs: 10_000, maxInFlight: 32, json: Object.freeze({ maxDepth: 8, maxFields: 128 }) });
@@ -587,7 +591,7 @@ export function createOperationsHttp(options: {
       }
       // Even a misconfigured registry cannot expose coordination-based work or
       // either human-only force operation to the worker listener.
-      if (listener === "worker" && (parsed.operation === PROJECT_WAIT_OPERATION || isConfigurationOperationId(parsed.operation)
+      if (listener === "worker" && (parsed.operation === "project.wait" || isTestRunOperationId(parsed.operation) || isConfigurationOperationId(parsed.operation)
         || parsed.operation.startsWith("claim.") || parsed.operation.startsWith("runtime."))) {
         writeRefusal(failure("not_found", "operation_not_found")); return;
       }
@@ -691,7 +695,7 @@ export function createOperationsHttp(options: {
         const idempotencyKey = typeof header === "string" ? header : undefined;
         if (operation.kind === "mutation") {
           const released = await runtime.runner.mutationRelease(operation, minted.context, body, {
-            eligible: () => !closing && runtime.eligible(), connected, deadline: deadline + extendDeadline(runtimeExtensionMs(operation.id)), signal: abort.signal, idempotencyKey,
+            eligible: () => !closing && runtime.eligible(), connected, deadline: deadline + extendDeadline(runtimeExtensionMs(operation.id, body)), signal: abort.signal, idempotencyKey,
             commit(value: object) {
               written = true;
               const serialized = JSON.stringify(value);
@@ -708,10 +712,10 @@ export function createOperationsHttp(options: {
           else if (released.status === "refused") writeRefusal(released.error);
           return;
         }
-        // `project.wait` alone takes the wait release, and only its actual wait extends the deadline:
+        // Only the two bounded waits use wait release. Each extends the deadline by its actual wait:
         // the timer and the runner's absolute deadline by the same normalized `timeoutMs`, or both by nothing
         // when the original deadline already elapsed (the request then expires now).
-        const wait = operation.kind === "stream" && operation.id === PROJECT_WAIT_OPERATION;
+        const wait = operation.kind === "stream" && isOperationsWait(operation.id);
         const releaseDeadline = wait ? deadline + extendDeadline(operationsWaitExtensionMs(operation.id, body)) : deadline;
         const releaseOptions = {
           eligible: () => !closing && runtime.eligible(), connected, deadline: releaseDeadline, signal: abort.signal, idempotencyKey,

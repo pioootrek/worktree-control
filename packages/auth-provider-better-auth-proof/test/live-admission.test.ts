@@ -7,12 +7,10 @@ import { createControllerBackup } from "@/server/controller-backup";
 import { EventStream } from "@/server/events";
 import { nullLogWriter } from "@/server/log-writer";
 import { resolveControllerAuthentication } from "@/server/modules/authentication";
-import { StatusService } from "@/server/modules/status";
 import { TestJobManager } from "@/server/test-job-manager";
-import { legacySourceEvidence } from "@/server/test-source-attribution";
-import type { TestRun } from "@/shared/contracts";
 import type { ProofFaultInjection } from "../src/index";
-import { cleanupRoots, count, HUMAN_EMAIL, HUMAN_PASSWORD, readCommitted } from "./fixture";
+import { cleanupRoots, count, readCommitted } from "./fixture";
+import { PRESET, REGISTRATION, runtimeFixture } from "./runtime-operations-fixture";
 import { cleanupStrictRoots, gate, pauseProvisioning, pauseThenExpire, sleep, strictProof } from "./strict-fixture";
 import { revokeAgentKnowledgeGrant, revokeSeededToken, seedAgentKnowledgeGrant, seedAgentWithToken, seedKnowledgeProject } from "./account-seeds";
 
@@ -186,28 +184,29 @@ describe("live admission of controller work beside the real provider", () => {
     } finally { events.close(); await f.runtime.dispose(); await f.store.closeAfterDrain(); }
   });
 
-  it("holds no admission during a status long poll, so the provider runs meanwhile", async () => {
-    const f = await strictProof({});
-    try {
-      const project = await f.run(() => f.store.addProject({ name: "Polled", repositoryPath: f.root, port: 3821, executable: "node", args: [] }));
-      // A queued run never changes here: no test job manager exists, so the wait can only time out.
-      const run: TestRun = { id: "bbbbbbbb-2222-4222-8222-bbbbbbbbbbbb", projectId: project.id, worktreePath: f.root, worktreeHead: "a", worktreeBranch: "main",
-        worktreeDirty: false, presetId: "node:test", presetName: "test", adapter: "node", actor: "agent:fixture", phase: "queued", queuePosition: 1,
-        executable: "node", args: [], cwd: f.root, queuedAt: new Date().toISOString(), startedAt: null, finishedAt: null, exitCode: null, signal: null,
-        error: null, logs: [], environmentMode: "clean", environmentProfile: "unit", inheritedServerProfile: null, environmentVariableNames: [], source: legacySourceEvidence() };
-      await f.run(() => f.store.saveTestRun(run));
-      const processes = { statusSummary: () => ({ phase: "stopped" as const, worktreePath: null, startedAt: null, failureCode: null, ownsProcess: false }), logTail: () => ({ lines: [], retainedLines: 0, truncated: false }) };
-      const status = new StatusService(f.store, processes);
-      const initial = await f.run(() => status.test(run.id));
-      let settled = false;
-      const waiting = f.run(() => status.wait({ kind: "run", id: run.id }, initial.cursor, "session", 600)).finally(() => { settled = true; });
-      await sleep(20);
-      const provisioned = await f.runtime.provisionLocal({ principalId: f.human.principalId, email: HUMAN_EMAIL, name: "Human", password: HUMAN_PASSWORD, actor: "test" });
-      expect(provisioned.subject).toBeTruthy();
-      expect(settled).toBe(false);
-      expect(await waiting).toMatchObject({ changed: false });
-      status.close();
-    } finally { await f.runtime.dispose(); await f.store.closeAfterDrain(); }
+  it("holds no admission during a parked test_run.wait, so the provider enrolls and signs in a human meanwhile", async () => {
+    const f = await runtimeFixture({ tests: true });
+    await f.startController();
+    const [operator] = await f.humans(1);
+    await f.grant(operator!.accountId); await operator!.open();
+    // The one queue slot is taken: the run stays queued and the wait has nothing to report.
+    const release = await f.block();
+    const queued = await operator!.run("test_run.enqueue", { registrationId: REGISTRATION, worktreePath: f.worktree, presetId: PRESET }, "polled");
+    expect(queued).toMatchObject({ status: 200, body: { phase: "queued" } });
+    const { runId, cursor } = queued.body;
+    let settled = false;
+    const waiting = operator!.run("test_run.wait", { runId, cursor, timeoutMs: 20_000 }).finally(() => { settled = true; });
+    await vi.waitFor(() => expect(f.waiters()).toBe(1));
+    // The opening and its first read finished: the wait is parked outside admission.
+    await vi.waitFor(() => expect(f.admission()).toMatchObject({ coreActive: 0, queuedCore: 0 }));
+    // account.enroll and the sign-in borrow the one connection for their provider transactions.
+    const [enrolled] = await f.humans(1);
+    expect(enrolled!.accountId).not.toBe(operator!.accountId);
+    expect(settled).toBe(false);
+    expect(f.waiters()).toBe(1);
+    release();
+    expect(await waiting).toMatchObject({ status: 200, body: { changed: true, status: { runId } } });
+    expect(f.waiters()).toBe(0);
   });
 
   it("refuses provider resolution from inside admitted core work instead of deadlocking", async () => {

@@ -80,5 +80,3 @@ export type {
 
 
 export { parseStrictProviderJson } from "./strict-json";
-
-export { ProviderVerificationApplication, type ProviderVerificationPort } from "./provider-verification-application";

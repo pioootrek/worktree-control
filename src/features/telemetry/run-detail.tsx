@@ -6,7 +6,7 @@ import { Button } from "@/components/ui/button";
 import { SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { useI18n } from "@/i18n/provider";
 import { cn } from "@/lib/utils";
-import type { TestSummaryEntry } from "@/shared/contracts/verification-history";
+import type { TelemetryEntry as TestSummaryEntry } from "./telemetry-types";
 import {
   dominantPhase, formatBytes, formatCpu, formatDuration, knownResourceReason, knownSourceReason, phaseSegments, resourceStatus, runFacts, runResources, worktreeLabel,
 } from "./telemetry-model";

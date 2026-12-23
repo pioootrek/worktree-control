@@ -13,7 +13,10 @@ import type { ConfiguredSnapshot } from "@/features/configuration/configuration-
 import { endInstallationDraftSession } from "@/features/knowledge/installation-draft-session";
 import { useI18n } from "@/i18n/provider";
 import { readStoredValue, removeStoredValue, writeStoredValue } from "@/lib/browser-storage";
+import { mergeActivity, mergeQueue, readTestActivity, readTestQueue } from "@/features/verification/test-run-reads";
+import { UNKNOWN_TEST_QUEUE, type TestQueueView } from "@/features/verification/test-activity";
 import type {
+  AggregateProjectSnapshot,
   ControllerDashboardResponse,
   DashboardChangeEvent,
   DashboardLiveResponse,
@@ -22,7 +25,7 @@ import type {
 } from "@/shared/contracts";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { connectDashboardEvents } from "./dashboard-events";
-import { EMPTY_CAPACITY, EMPTY_MCP_STATUS, EMPTY_TEST_QUEUE } from "./defaults";
+import { EMPTY_CAPACITY, EMPTY_MCP_STATUS } from "./defaults";
 import { aggregateMatchesSession, expandTruncated, installationCredential, joinRegistry, OPEN_ACCESS, registrationParents } from "./installation-session";
 
 interface PendingRefresh {
@@ -35,19 +38,28 @@ interface PendingRefresh {
   discover: boolean;
   projectIds: Set<string>;
   sections: Set<DashboardSection>;
+  /**
+   * Read the runs again from the registry (D3-7): every shown registration's, or only `testProjectIds` when it names
+   * some, and the queue. A bootstrap always reads them; the aggregate's live sections never carry them.
+   */
+  tests: boolean;
+  testProjectIds: Set<string>;
   /** A description the open-mode probe just read, used once instead of describing again. */
   session: SessionDescription | null;
 }
 
-const emptyPending = (): PendingRefresh => ({ bootstrap: false, discover: false, projectIds: new Set(), sections: new Set(), session: null });
+const emptyPending = (): PendingRefresh => ({ bootstrap: false, discover: false, projectIds: new Set(), sections: new Set(), tests: false, testProjectIds: new Set(), session: null });
 /** No registry read on screen: no registration has a known parent. */
 const NO_PARENTS: ReadonlyMap<string, ProjectId | null> = new Map();
+/** The aggregate as the controller releases it: no verification data (D3-7). */
+type AggregateAnswer = Omit<ControllerDashboardResponse, "projects" | "testQueue"> & { projects: AggregateProjectSnapshot[] };
 /**
- * What the dashboard shows: the aggregate with each registration's configuration reads (D3-6). The aggregate carries
- * no configuration; `config.read` and `test_preset.list` on the operations surface do, never a literal value.
+ * What the dashboard shows: the aggregate with each registration's configuration reads (D3-6) and its recent runs and
+ * the test queue (D3-7). The aggregate carries neither; `config.read`, `test_preset.list`, `test_run.history_list` and
+ * `test_queue.read` on the operations surface do, never a literal value, a command or output.
  */
-export type DashboardData = Omit<ControllerDashboardResponse, "projects"> & { projects: ConfiguredSnapshot[] };
-const emptyData = (): DashboardData => ({ projects: [], capacity: EMPTY_CAPACITY, testQueue: EMPTY_TEST_QUEUE, mcp: EMPTY_MCP_STATUS });
+export type DashboardData = Omit<AggregateAnswer, "projects"> & { projects: ConfiguredSnapshot[]; testQueue: TestQueueView };
+const emptyData = (): DashboardData => ({ projects: [], capacity: EMPTY_CAPACITY, testQueue: UNKNOWN_TEST_QUEUE, mcp: EMPTY_MCP_STATUS });
 const ACCESS_TOKEN_KEY = "token";
 /**
  * The separate Knowledge credential of earlier versions. Knowledge now reads and writes with the session's own
@@ -142,6 +154,11 @@ export function useDashboard(sessionsActive = false) {
   useEffect(() => {
     discovered.current = new Set(data.projects.filter(project => project.presets !== null || project.presetsFailure !== null).map(project => project.project.id));
   }, [data.projects]);
+  /** The registrations shown, read when a change asks for their runs; mirrors `data`. */
+  const shownProjects = useRef<readonly string[]>([]);
+  useEffect(() => { shownProjects.current = data.projects.map(project => project.project.id); }, [data.projects]);
+  /** The credential and coordination handle the latest bootstrap of a session read with; the runs are read with them. */
+  const sessionBinding = useRef<{ generation: number; credential: ProjectReadCredential; coordination: TabCoordination } | null>(null);
   /** The registry refused the session or answered untrustworthily: nothing is known about projects, which is not "no projects". */
   const [projectsUnavailable, setProjectsUnavailable] = useState(false);
   /** Projects or registrations the joined view cannot show completely. */
@@ -233,13 +250,22 @@ export function useDashboard(sessionsActive = false) {
    * request changes nothing, so a late focus, stream event or action of the old
    * session never sends its token on behalf of the new one.
    */
-  const reconcile = useCallback((accessToken: string, request: { bootstrap?: boolean; discover?: boolean; projectIds?: string[]; sections?: DashboardSection[]; session?: SessionDescription } = {}, owner?: number): Promise<void> => {
+  const reconcile = useCallback((accessToken: string, request: { bootstrap?: boolean; discover?: boolean; projectIds?: string[]; sections?: DashboardSection[]; tests?: boolean; session?: SessionDescription } = {}, owner?: number): Promise<void> => {
     if (owner !== undefined && owner !== generation.current) return Promise.resolve();
     if (request.bootstrap) pending.current.bootstrap = true;
     if (request.bootstrap && request.discover) pending.current.discover = true;
     if (request.session) pending.current.session = request.session;
+    // Runs are the registry's: a "tests" change reads them there, never from the aggregate's live sections.
+    const tests = request.tests === true || (request.sections ?? []).includes("tests");
+    if (tests) {
+      // An earlier request for every registration stays one for every registration.
+      const all = (pending.current.tests && pending.current.testProjectIds.size === 0) || (request.projectIds ?? []).length === 0;
+      pending.current.tests = true;
+      if (all) pending.current.testProjectIds.clear();
+      else for (const id of request.projectIds ?? []) pending.current.testProjectIds.add(id);
+    }
     for (const id of request.projectIds ?? []) pending.current.projectIds.add(id);
-    for (const section of request.sections ?? []) pending.current.sections.add(section);
+    for (const section of request.sections ?? []) if (section !== "tests") pending.current.sections.add(section);
     if (inFlight.current) return inFlight.current;
     const activeGeneration = generation.current;
     // Ends this session: nothing read with the refused credential stays on screen.
@@ -273,7 +299,7 @@ export function useDashboard(sessionsActive = false) {
         void response.body?.cancel().catch(() => undefined);
         throw new AggregateUnauthorized();
       }
-      return parseResponse<ControllerDashboardResponse>(response, t("http.error", { status: response.status }));
+      return parseResponse<AggregateAnswer>(response, t("http.error", { status: response.status }));
     };
     /**
      * The authenticated bootstrap: the session description first, then the
@@ -304,6 +330,7 @@ export function useDashboard(sessionsActive = false) {
       // Knowledge presents this same handle. Repeating it for a refresh of the session keeps the state unchanged, so
       // nothing below it re-renders or remounts.
       setKnowledgeTab(current => current?.generation === activeGeneration && current.coordination === coordination ? current : { generation: activeGeneration, coordination });
+      sessionBinding.current = { generation: activeGeneration, credential, coordination };
       const [listed, aggregate] = await Promise.all([unlessRefused(listAllProjects(credential, signal, coordination)), unlessRefused(readAggregate(signal))]);
       if (generation.current !== activeGeneration) return null;
       if (!listed.ok) throw listed.cause;
@@ -326,9 +353,38 @@ export function useDashboard(sessionsActive = false) {
       if (generation.current !== activeGeneration) return null;
       return { items, joined, reads, credential, coordination, dashboard: aggregate.value };
     };
+    /**
+     * The runs of `ids` and the queue, from the registry (D3-7), with the session's own credential and binding. A
+     * refused credential ends the session and resolves false, as does a replaced session; any other failure is kept
+     * beside what was shown.
+     */
+    const readTests = async (ids: readonly string[], controller: AbortController): Promise<boolean> => {
+      const binding = sessionBinding.current;
+      if (!binding || binding.generation !== activeGeneration) return true;
+      const options = {
+        credential: binding.credential, tab: binding.coordination, signal: controller.signal,
+        fatal: (cause: unknown) => isAbort(cause) || refusesCredential(cause),
+      };
+      try {
+        const [activity, queue] = await Promise.all([readTestActivity(ids, { ...options, now: Date.now() }), readTestQueue(options)]);
+        if (generation.current !== activeGeneration) return false;
+        setData(current => ({
+          ...current,
+          testQueue: mergeQueue(current.testQueue, queue),
+          projects: current.projects.map(project => (activity.has(project.project.id)
+            ? { ...project, tests: mergeActivity(project.tests, activity.get(project.project.id)) } : project)),
+        }));
+        setObservedAt(Date.now());
+        return true;
+      } catch (cause) {
+        if (generation.current !== activeGeneration || isAbort(cause)) throw cause;
+        if (refusesCredential(cause)) { refuseCredential(); controller.abort(); return false; }
+        throw cause;
+      }
+    };
     const operation = (async () => {
       // A replaced session's loop stops: it never sends a newer session's requests with its own credential.
-      while (generation.current === activeGeneration && (pending.current.bootstrap || pending.current.sections.size > 0)) {
+      while (generation.current === activeGeneration && (pending.current.bootstrap || pending.current.sections.size > 0 || pending.current.tests)) {
         const next = pending.current;
         pending.current = emptyPending();
         const controller = new AbortController();
@@ -374,7 +430,7 @@ export function useDashboard(sessionsActive = false) {
               return {
                 ...dashboard,
                 capacity: dashboard.capacity ?? EMPTY_CAPACITY,
-                testQueue: dashboard.testQueue ?? EMPTY_TEST_QUEUE,
+                testQueue: current.testQueue,
                 mcp: dashboard.mcp ?? EMPTY_MCP_STATUS,
                 projects: joined.projects.map((project) => configure({
                   ...project,
@@ -409,6 +465,14 @@ export function useDashboard(sessionsActive = false) {
                 throw cause;
               }
             }
+            // The runs and the queue follow too: every shown registration's, whatever a pending change named.
+            pending.current.tests = false;
+            pending.current.testProjectIds.clear();
+            if (!await readTests(joined.projects.map(({ project }) => project.id), controller)) return;
+          } else if (next.sections.size === 0) {
+            const shown = shownProjects.current;
+            const ids = next.testProjectIds.size ? shown.filter(id => next.testProjectIds.has(id)) : shown;
+            if (!await readTests(ids, controller)) return;
           } else {
             const query = new URLSearchParams();
             for (const projectId of next.projectIds) query.append("project", projectId);
@@ -434,7 +498,6 @@ export function useDashboard(sessionsActive = false) {
             setData((current) => ({
               ...current,
               capacity: capacity ?? current.capacity,
-              testQueue: live.testQueue ?? current.testQueue,
               projects: current.projects.map((snapshot) => {
                 const update = updates.get(snapshot.project.id);
                 if (!update) return snapshot;
@@ -446,14 +509,19 @@ export function useDashboard(sessionsActive = false) {
                   } : snapshot.runtime,
                   lastLaunchedAt: update.lastLaunchedAt ?? snapshot.lastLaunchedAt,
                   storage: update.storage ?? snapshot.storage,
-                  testRuns: update.testRuns ?? snapshot.testRuns,
-                  testHistoryComplete: update.testHistoryComplete ?? snapshot.testHistoryComplete,
                   webExport: update.webExport !== undefined ? update.webExport : snapshot.webExport,
                 };
               }),
             }));
             // A live update does not restore projects a refusal hid; only a bootstrap does.
             setRefreshFailure(current => keepHiding(current, null));
+            if (next.tests) {
+              const shown = shownProjects.current;
+              if (!await readTests(next.testProjectIds.size ? shown.filter(id => next.testProjectIds.has(id)) : shown, controller)) return;
+            } else if (next.sections.has("controller")) {
+              // A controller change may be the queue limit: the queue alone is read again, no registration's runs.
+              if (!await readTests([], controller)) return;
+            }
           }
           setObservedAt(Date.now());
         } catch (cause) {
@@ -737,6 +805,11 @@ export function useDashboard(sessionsActive = false) {
     if (!token || generation.current !== sessionGeneration) return;
     void latestReconcile.current(token, { bootstrap: true, discover: true }, sessionGeneration);
   }, [sessionGeneration, token]);
+  /** Runs or the queue changed through this session's own request: read them again, nothing else. */
+  const refreshTests = useCallback(() => {
+    if (!token || generation.current !== sessionGeneration) return;
+    void latestReconcile.current(token, { tests: true }, sessionGeneration);
+  }, [sessionGeneration, token]);
   const projectsListed = listedSession === sessionGeneration;
   // Stable for the session: a routine refresh, a stream event or a metrics poll changes no Knowledge prop.
   const knowledgeCredential = useMemo(() => (token ? installationCredential(token) : null), [token]);
@@ -832,5 +905,5 @@ export function useDashboard(sessionsActive = false) {
   }, [monitoredProjectIds, sessionsActive, locale, t, token, knowledgeCredential, knowledgeCoordination]);
 
   return { mcpDiagnostics: mcpDiagnostics.credential === token ? mcpDiagnostics : { body: null, receivedAt: 0, loading: false, error: null }, refreshMcpDiagnostics: () => refreshDiagnostics.current?.(), data, observedAt, token, accessRequired, signIn, signOut, knowledge,
-    knowledgeChange, userBackupsSession, sessionGeneration, projectsListed, refreshProjects, refreshConfiguration, loading, projectsUnavailable, incompleteProjects, registryParents, registryViews, refreshFailure, error, notice, notify, dismissNotice: () => setNotice(null), mutate, setError: reportError, runningCount };
+    knowledgeChange, userBackupsSession, sessionGeneration, projectsListed, refreshProjects, refreshConfiguration, refreshTests, loading, projectsUnavailable, incompleteProjects, registryParents, registryViews, refreshFailure, error, notice, notify, dismissNotice: () => setNotice(null), mutate, setError: reportError, runningCount };
 }

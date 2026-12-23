@@ -1,3 +1,4 @@
+import { TEST_RUN_ORIGIN_VERSION, testRunOriginMigration, testRunOriginChecksum } from "./test-run-origin-migration";
 import { CLAIM_CUTOVER_VERSION, claimCutoverChecksum, claimCutoverMigration } from "./claim-cutover-migration";
 import { createHash } from "node:crypto";
 import { existsSync, lstatSync, opendirSync, unlinkSync } from "node:fs";
@@ -75,6 +76,7 @@ const STRUCTURAL_STEPS: ReadonlyMap<number, Omit<UpgradeStep, "version">> = new 
   [COORDINATION_SESSION_VERSION, { name: coordinationSessionMigration.name, checksum: coordinationSessionChecksum }],
   [CLAIM_SLOT_VERSION, { name: claimSlotMigration.name, checksum: claimSlotChecksum }],
   [CLAIM_CUTOVER_VERSION, { name: claimCutoverMigration.name, checksum: claimCutoverChecksum }],
+  [TEST_RUN_ORIGIN_VERSION, { name: testRunOriginMigration.name, checksum: testRunOriginChecksum }],
 ]);
 /**
  * The steps from `source` (exclusive) to `target`, as this code would run them.

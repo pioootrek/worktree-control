@@ -5,7 +5,7 @@ import type { ConfigurationRequest } from "@/shared/contracts/configuration-oper
 import type { ProjectLaunchUpdate } from "@/server/state-store";
 import { HumanRuntimeQueries } from "./human-runtime-queries";
 import { RuntimeMembershipQueries } from "./runtime-membership-queries";
-import type { TestRunRequester, HumanTestRunRequester, VerificationRequester } from "@/server/state-store";
+import type { TestRunOrigin, StoredTestIntent, TestRunRequester, HumanTestRunRequester, VerificationRequester } from "@/server/state-store";
 import { HumanAccountQueries } from "./human-account-queries";
 import { AccountAdministrationQueries, type AccountAuditAuthor, type AccountDisableChange, type AccountTokenIssue, type AccountTokenRevocation } from "./account-administration-queries";
 import { RoleAdministrationQueries, type RoleChange } from "./role-administration-queries";
@@ -767,8 +767,16 @@ export class SqliteStateStore implements StateStore, AuthenticationStore, Identi
 
   getHumanTestRunRequester(id: string): HumanTestRunRequester | null { return this.testRuns.getHumanTestRunRequester(id); }
 
-  saveTestRun(run: TestRun, idempotencyKey?: string, requester?: VerificationRequester): void {
-    return this.testRuns.saveTestRun(run, idempotencyKey, requester);
+  testRunRegistrationId(runId: string): string | null { return this.testRuns.testRunRegistrationId(runId); }
+
+  getTestRunOrigin(runId: string): TestRunOrigin | null { return this.testRuns.getTestRunOrigin(runId); }
+
+  findTestRunIntents(credentialId: string, generation: number, key: string): StoredTestIntent[] {
+    return this.testRuns.findTestRunIntents(credentialId, generation, key);
+  }
+
+  saveTestRun(run: TestRun, idempotencyKey?: string, requester?: VerificationRequester, origin?: TestRunOrigin): void {
+    return this.testRuns.saveTestRun(run, idempotencyKey, requester, origin);
   }
 
   pruneTestSummaryHistory(): number {

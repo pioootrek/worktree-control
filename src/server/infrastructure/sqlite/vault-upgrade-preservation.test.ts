@@ -52,7 +52,7 @@ import { legacyOwnerActor, legacyOwnerAuthority, seedLegacyOwner, seedLegacyOwne
  * Fixtures are synthetic: a new schema-49 database and its own key, data,
  * witness and backup paths in temporary directories.
  */
-const TARGET = 61;
+const TARGET = 62;
 const KEY_ENV = "WORKTREE_CONTROL_DEV_VAULT_KEY_FILE";
 const AAD_DOMAIN = "wtc-dev-vault-v1";
 /** Historical clock of every fixture write that takes one. */
@@ -183,7 +183,7 @@ const parents = (paths: AppPaths) => read(paths, database => Object.fromEntries(
 /** The tables whose rows carry the IDs, provenance and history of the installation. */
 const IDENTITY_TABLES = ["dev_environment_vaults", "projects", "knowledge_projects", "knowledge_project_runtime_links", "knowledge_history", "knowledge_tasks"] as const;
 
-describe("the Vault across the upgrade from schema 49 to 61", () => {
+describe("the Vault across the upgrade from schema 49 to 62", () => {
   it("keeps IDs, provenance, history, the Vault's bytes and the inputs of its AAD, and the same key still decrypts every entry", async () => {
     const { paths, key, keyFile, alpha, beta, knowledge, expected } = installation();
     const before = { rows: vaultRows(paths), exact: read(paths, exact) };
@@ -281,7 +281,7 @@ describe("the Vault across the upgrade from schema 49 to 61", () => {
     expect(attached.map(act => act.basis).sort()).toEqual(["accepted_link", "created_project"]);
     expect(() => missing().key(), "the key was still missing after the upgrade").toThrow("vault_unavailable");
 
-    // 3. The ciphertext rows are byte-identical, as read raw and through the ordinary store's own Vault reader at 61.
+    // 3. The ciphertext rows are byte-identical, as read raw and through the ordinary store's own Vault reader at 62.
     const rows = vaultRows(paths);
     expect(rows).toEqual(before.rows);
     expect(read(paths, exact).dev_environment_vaults).toEqual(before.exact.dev_environment_vaults);

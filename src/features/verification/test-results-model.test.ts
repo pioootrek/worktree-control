@@ -1,83 +1,89 @@
 import { describe, expect, it } from "vitest";
-import { dashboardFixture, testRunFixture } from "../../../tests/ui/dashboard-fixture";
+import { dashboardFixture } from "../../../tests/ui/dashboard-fixture";
+import { fixtureRunId, summaryOf, testRunFixture, type FixtureTestRun } from "../../../tests/ui/test-run-fixture";
 import { executionResult, latestTestResults, testResults } from "./test-results-model";
+
+/** The fixture's `web` snapshot with `runs` as the registry's history released them. */
+function snapshotWith(runs: FixtureTestRun[], id = "web") {
+  const snapshot = structuredClone(dashboardFixture().projects[0]);
+  snapshot.project.id = id;
+  return { ...snapshot, tests: { runs: runs.map(run => summaryOf({ ...run, registrationId: id })), failure: null, truncated: false } };
+}
+const matched = (head: string, overrides: Partial<FixtureTestRun> = {}) =>
+  testRunFixture({ attribution: "observed_match", sourceReasonCodes: [], sourceIdentity: { head, statusDigest: "clean", dirty: false }, ...overrides });
 
 describe("test result presentation", () => {
   it("separates successful execution from a failed queue assessment", () => {
-    const run = testRunFixture({ phase: "failed" });
+    const run = summaryOf(testRunFixture({ phase: "failed" }));
     expect(executionResult(run)).toBe("passed");
     expect(executionResult({ ...run, phase: "running" })).toBe("running");
-    expect(executionResult({ ...run, source: { ...run.source, processOutcome: null } })).toBe("failed");
+    expect(executionResult({ ...run, processOutcome: null })).toBe("failed");
   });
-  it("keeps project-qualified latest completed results and does not hide failures behind cancellation", () => {
-    const data = dashboardFixture();
-    const failed = testRunFixture({ id: "failed", phase: "failed", source: { ...testRunFixture().source, processOutcome: "failed" } });
-    const passed = testRunFixture({ id: "passed", queuedAt: "2026-01-02T12:00:00Z" });
-    data.projects[0].testRuns = [failed, passed, testRunFixture({ id: "cancel", phase: "cancelled", queuedAt: "2026-01-03T12:00:00Z", source: { ...failed.source, processOutcome: "cancelled" } })];
-    const other = structuredClone(data.projects[0]); other.project.id = "other"; other.testRuns = [{ ...failed, id: "other-failure", projectId: "other" }];
-    data.projects.push(other);
-    const latest = latestTestResults(testResults(data.projects));
-    expect(latest.map((r) => r.run.id)).toEqual(["passed", "other-failure"]);
+
+  it("keeps registration-qualified latest completed results and does not hide failures behind cancellation", () => {
+    const failed = testRunFixture({ runId: fixtureRunId(1), phase: "failed", processOutcome: "failed" });
+    const passed = testRunFixture({ runId: fixtureRunId(2), queuedAt: "2026-01-02T12:00:00.000Z" });
+    const cancelled = testRunFixture({ runId: fixtureRunId(3), phase: "cancelled", processOutcome: "cancelled", queuedAt: "2026-01-03T12:00:00.000Z" });
+    const other = snapshotWith([{ ...failed, runId: fixtureRunId(4) }], "other");
+    const latest = latestTestResults(testResults([snapshotWith([failed, passed, cancelled]), other]));
+    expect(latest.map((r) => r.run.runId)).toEqual([fixtureRunId(2), fixtureRunId(4)]);
     expect(latest.filter((r) => r.failed)).toHaveLength(1);
   });
-  it("only calls source current with clean matching evidence and fresh metadata", () => {
-    const snapshot = dashboardFixture().projects[0];
-    const run = testRunFixture();
-    run.source.attribution = "observed_match";
-    const observation = { head: snapshot.worktrees[0].head, branch: "main", dirty: false, observedAt: run.finishedAt!,
-      statusDigest: "clean", statusEntries: 0, complete: true, errorCode: null };
-    run.source.enqueue = { ...observation };
-    run.source.preflight = { ...observation };
-    run.source.finish = { ...observation };
-    snapshot.testRuns = [run];
+
+  it("only calls source current with a clean matching identity and fresh metadata", () => {
+    const snapshot = snapshotWith([]);
+    const head = snapshot.worktrees[0].head;
+    snapshot.tests = { ...snapshot.tests, runs: [summaryOf(matched(head))] };
     expect(testResults([snapshot])[0].freshness).toBe("current");
     snapshot.worktrees[0].dirty = true;
     expect(testResults([snapshot])[0]).toMatchObject({ freshness: "unknown", reasons: ["current_dirty"] });
     snapshot.worktrees[0].dirty = false; snapshot.worktrees[0].head = "new-head";
     expect(testResults([snapshot])[0]).toMatchObject({ freshness: "older", reasons: ["head_changed"] });
-    snapshot.worktrees[0].head = run.source.finish.head!; snapshot.metadata!.status = "stale";
+    snapshot.worktrees[0].head = head; snapshot.metadata!.status = "stale";
     expect(testResults([snapshot])[0]).toMatchObject({ freshness: "unknown", reasons: ["metadata_stale"], sourceAtRun: "observed_match" });
     snapshot.metadata!.status = "fresh"; snapshot.worktrees[0].statusError = "git timeout";
     expect(testResults([snapshot])[0]).toMatchObject({ freshness: "unknown", reasons: ["status_error"] });
-    delete snapshot.worktrees[0].statusError; run.source.finish!.complete = false;
-    expect(testResults([snapshot])[0]).toMatchObject({ freshness: "unknown", reasons: ["incomplete_observation"] });
+    delete snapshot.worktrees[0].statusError;
+    // A run that observed local changes never certifies the source, even at the same HEAD.
+    snapshot.tests = { ...snapshot.tests, runs: [summaryOf(matched(head, { sourceIdentity: { head, statusDigest: "dirty", dirty: true } }))] };
+    expect(testResults([snapshot])[0]).toMatchObject({ freshness: "unknown", reasons: ["observed_dirty"] });
   });
-  it("keeps queued and pre-start observations separate when a run never starts", () => {
-    const snapshot = dashboardFixture().projects[0];
-    const run = testRunFixture({ phase: "failed", startedAt: null, exitCode: null });
-    run.source.attribution = "changed";
-    run.source.processOutcome = null;
-    run.source.preflight = { observedAt: run.finishedAt!, head: "other-head", branch: "main", dirty: false,
-      statusDigest: "clean", statusEntries: 0, complete: true, errorCode: null };
-    snapshot.testRuns = [run];
-    const row = testResults([snapshot])[0];
-    expect(row).toMatchObject({ result: "failed", preflightHead: "other-head", freshness: "older", reasons: ["head_changed", "source_changed"] });
-    expect(row.run.worktreeHead).not.toBe(row.preflightHead);
+
+  it("describes a run that changed before it started by its observed HEAD", () => {
+    const run = testRunFixture({ phase: "failed", startedAt: null, exitCode: null, processOutcome: null, attribution: "changed", sourceIdentity: { head: "other-head", statusDigest: null, dirty: false } });
+    const row = testResults([snapshotWith([run])])[0];
+    expect(row).toMatchObject({ result: "failed", freshness: "older", reasons: ["head_changed", "source_changed"] });
+    expect(row.run.sourceIdentity.head).toBe("other-head");
   });
+
   it("does not describe cancelled pre-start or legacy runs as pending forever", () => {
-    const snapshot = dashboardFixture().projects[0];
-    const cancelled = testRunFixture({ id: "cancelled", phase: "cancelled", startedAt: null, source: { ...testRunFixture().source, attribution: "pending", processOutcome: "cancelled" } });
-    const legacy = testRunFixture({ id: "legacy", source: { ...testRunFixture().source, attribution: "legacy_unknown", processOutcome: null } });
-    snapshot.testRuns = [cancelled, legacy];
-    const rows = testResults([snapshot]);
-    expect(rows.find((row) => row.run.id === "cancelled")).toMatchObject({ result: "cancelled", freshness: "unknown", sourceAtRun: "not_started", reasons: ["not_started"] });
-    expect(rows.find((row) => row.run.id === "legacy")).toMatchObject({ result: "passed", freshness: "unknown", sourceAtRun: "legacy_unknown" });
-    expect(rows.find((row) => row.run.id === "legacy")!.reasons).toContain("legacy_source");
+    const cancelled = testRunFixture({ runId: fixtureRunId(1), phase: "cancelled", startedAt: null, attribution: "pending", processOutcome: "cancelled" });
+    const legacy = testRunFixture({ runId: fixtureRunId(2), attribution: "legacy_unknown", processOutcome: null });
+    const rows = testResults([snapshotWith([cancelled, legacy])]);
+    expect(rows.find((row) => row.run.runId === fixtureRunId(1))).toMatchObject({ result: "cancelled", freshness: "unknown", sourceAtRun: "not_started", reasons: ["not_started"] });
+    expect(rows.find((row) => row.run.runId === fixtureRunId(2))).toMatchObject({ result: "passed", freshness: "unknown", sourceAtRun: "legacy_unknown" });
+    expect(rows.find((row) => row.run.runId === fixtureRunId(2))!.reasons).toContain("legacy_source");
   });
+
+  it("keeps an active run pending, whatever the worktree shows", () => {
+    const snapshot = snapshotWith([testRunFixture({ phase: "running", finishedAt: null, processOutcome: null, exitCode: null, attribution: "pending" })]);
+    snapshot.worktrees[0].dirty = true;
+    expect(testResults([snapshot])[0]).toMatchObject({ result: "running", active: true, freshness: "pending", reasons: [] });
+    expect(latestTestResults(testResults([snapshot]))).toEqual([]);
+  });
+
   it("shows both known local changes and missing current metadata without certifying freshness", () => {
-    const snapshot = dashboardFixture().projects[0];
-    const run = testRunFixture();
-    run.source.attribution = "observed_match";
-    const observation = { observedAt: run.finishedAt!, head: snapshot.worktrees[0].head, branch: "main", dirty: false,
-      statusDigest: "clean", statusEntries: 0, complete: true, errorCode: null };
-    run.source.enqueue = { ...observation };
-    run.source.preflight = { ...observation };
-    run.source.finish = { ...observation };
+    const snapshot = snapshotWith([]);
+    snapshot.tests = { ...snapshot.tests, runs: [summaryOf(matched(snapshot.worktrees[0].head))] };
     snapshot.worktrees[0].dirty = true;
     delete snapshot.metadata;
-    snapshot.testRuns = [run];
     expect(testResults([snapshot])[0]).toMatchObject({ freshness: "unknown", reasons: ["current_dirty", "metadata_missing"] });
     snapshot.worktrees = [];
     expect(testResults([snapshot])[0].reasons).toContain("missing_worktree");
+  });
+
+  it("shows nothing for a registration whose runs were not read", () => {
+    const snapshot = { ...snapshotWith([]), tests: { runs: null, failure: "access" as const, truncated: false } };
+    expect(testResults([snapshot])).toEqual([]);
   });
 });

@@ -3165,10 +3165,66 @@ Preset discovery is a query bounded to 64 worktrees, 256 presets and
 if it reaches the preset limit. Later worktrees are omitted. An empty
 list for a returned worktree means discovery found no presets there.
 Concurrent callers may share discovery. Each release
-resolves the caller's eligibility and effective timeouts again. Until
-D3-7, any live claim blocks legacy test admission, including the holder's.
+resolves the caller's eligibility and effective timeouts again. The
+claim holder can enqueue on its own claimed worktree.
 Only full authority may enqueue with a server profile. The
 result excludes commands, arguments and environment values.
+
+### Local test runs and the queue (D3-7)
+
+The online API, operator socket and MCP mount the 12 `test_run.*`
+operations of [section 3.6](authorization-operation-dispositions.md#36-test-runs)
+together with `test_queue.read` and `test_queue.set`. The worker and
+offline CLI exclude all 14. The
+[input schemas](../src/shared/contracts/test-run-operations.ts) address a
+registration or a run. The [result schemas](../src/shared/contracts/test-run-results.ts)
+are closed. The [operator guide](authentication.md#run-tests-integration-branch)
+maps tools to grants.
+
+**Admission.** `test_run.enqueue` needs `tests:run`, a live coordination
+session and, when the registration is claimed, the claim itself. It takes the
+registration lifecycle hold, checks the discovered worktree and observes the
+source. The declared commit point follows the checks of the claim, preset,
+arguments, environment and queue capacity. A caller that holds the claim
+passes its ID as `reservationId` and must target the claimed worktree. The run,
+its summary and its origin are written in one transaction.
+
+**Dispatch.** An accepted run no longer depends on the request that created
+it. The job owner checks authority again before source preflight and
+immediately before the spawn, inside its own admission.
+
+| State at enqueue | Required at dispatch |
+| --- | --- |
+| Registration unclaimed | The same credential, listener and policy, current `tests:run`, the same parent mapping and still no live claim. The coordination session may have ended. |
+| Claimed by the caller | All of the above, plus the same live session holding the same claim on the same worktree. Renewing the claim does not matter. |
+
+A failed check ends the run without starting a process and records the source
+reason `authorization_refused`. A controller restart
+does not resume queued work. It records the run as interrupted.
+
+**Cancellation and takeover.** `test_run.cancel` accepts only the session that
+enqueued the run and refuses a finished run before its commit point. The
+answer confirms the request. The run finishes after its cleanup. Anyone else
+needs `test_run.admin_stop` with `runtime:administer`, as described in
+[section 4.7](authorization-operation-dispositions.md#47-administrative-stop-and-inspect).
+Both accept an idempotency key. For an administrative stop the key is also the
+audit request ID, and the controller generates one when it is absent.
+
+**Finding a run after a lost answer.** `test_run.lookup_intent` takes the
+original registration, worktree, preset, arguments and key. It compares them
+with the [saved origin](#original-intent) of the run. A new session of the same
+credential can look up a run and still cannot cancel it. Changing the parent
+mapping hides the intent. `releaseSafe` is true only when this one run has
+confirmed cleanup and a durable final record. The outcomes `unavailable` and
+`ambiguous` never prove that work has stopped.
+
+**Reads.** `test_run.read` returns the same safe status to every caller with
+`tests:read`. It has no command, arguments, directory, environment or output.
+`test_run.logs` additionally needs `logs:read`. `test_run.admin_inspect` leaves
+a field out when the caller lacks its permission. `test_run.history_list` may
+return up to 1 MiB and shares the large-response budget.
+`test_run.wait` delivers at most one event and shares the
+[wait limits](#waits) with `project.wait`.
 
 ### Commit point
 
@@ -4117,9 +4173,9 @@ the CLI owns lock-first socket/offline selection and offline drain before releas
 - **Background authorization specifications.** Queued or scheduled work keeps
   an immutable authorization specification and an owner reference, never a
   closure over a request.
-- **The I1 original-intent lookup.** The predicate is implemented; the
-  `test_run.lookup_intent` query, the intent store and its digest adapter are
-  not.
+- **The I1 original-intent lookup.** Met by D3-7:
+  [`test_run.lookup_intent`](#local-test-runs-and-the-queue-d3-7) reads the
+  origin stored in [schema step 62](architecture.md#test-run-origins-schema-step-62-integration-branch-only).
 - **Bootstrap.** It injects an `OperationObserver` that logs stream disposal
   failures.
 - **Provider session transport.** The browser transport resolves the cookie
@@ -4261,12 +4317,9 @@ the CLI owns lock-first socket/offline selection and offline drain before releas
   not before the grants snapshot is mounted, and the release stays blocked on
   conforming IDs, prevention and an approved repair procedure. The upgrade does
   not remap them, and the grammar is not widened.
-- Until D3-7, legacy test admission cannot establish exact session
-  ownership. It refuses a live claim.
-  A legacy reservation ID never substitutes for the holder binding.
-- The project resource views in row 1.R moved
-  to the operations listener. The test queue and capacity resources remain
-  on the legacy endpoint until D3-7 and D3-8 respectively.
+- The project resource views in row 1.R and the test queue moved
+  to the operations listener. The capacity resource remains
+  on the legacy endpoint until D3-8.
 - Moving the 204 current operations onto the registry, as decided in the
   accepted [authorization operation dispositions](authorization-operation-dispositions.md).
 - Admin without `secrets` and reader with `logs:read` do not guarantee

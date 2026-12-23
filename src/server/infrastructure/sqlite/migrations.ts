@@ -1,3 +1,4 @@
+import { applyTestRunOriginMigration } from "./test-run-origin-migration";
 import { applyClaimCutoverMigration } from "./claim-cutover-migration";
 import { applySecurityFenceMigration } from "./security-fence-migration";
 import { applyUpgradeMarkerMigration } from "./upgrade-marker-migration";
@@ -440,6 +441,7 @@ export function initializeSchema(database: Database.Database, fresh = !database.
       if (target >= 59) applyCoordinationSessionMigration(database);
       if (target >= 60) applyClaimSlotMigration(database);
       if (target >= 61) applyClaimCutoverMigration(database);
+      if (target >= 62) applyTestRunOriginMigration(database);
       if (options.acts) {
         // Acts begin from a consistent database, so a violation found by the
         // check in validateDatabase below is the acts' own. Nothing repairs it.

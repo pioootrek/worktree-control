@@ -6,12 +6,12 @@ import { AuthenticationProviderError, type VerifiedProviderSession } from "../mo
 import {
   AgentTokenVerifier, CoalescingWorktreeDiscovery, CompositeCredentialVerifier, createAccountOperations, createAccountProviderOperations, createAccountTokenOperations,
   createConfigurationOperations, createCoordinationOperations, createKnowledgeAttachmentOperations, createKnowledgeContentOperations, createKnowledgeWrites, createListenerBoundary, createProjectMutations, createProjectReads, createProjectWait,
-  createRoleOperations, createRuntimeOperations, InstallationVerifier, OperationError, OperationRegistry, OperationRunner, ProviderSessionVerifier, sessionDescribe,
+  createRoleOperations, createRuntimeOperations, createTestRunOperations, InstallationVerifier, OperationError, OperationRegistry, OperationRunner, ProviderSessionVerifier, sessionDescribe,
   sqliteGrants, SqliteResourceResolver, admissionFailureOf, classify, coordinationFacts, currentAuthorityWithCredential, mintOfflineContext, publicError,
   resolveAcceptance,
   type AccountProviderPort, type Actor, type AuthenticationContext, type CoordinationKind, type CoordinationPresentation, type CoordinationPurpose,
   type CoordinationRow, type ListenerBoundary, type OperationRuntime, type PresentedCredentials,
-  type ProviderDecisionPhase, type RegistrationPlacementReader, type WorktreeGit,
+  type ProviderDecisionPhase, type RegistrationPlacementReader, type TestRunOperationPorts, type WorktreeGit,
 } from "../modules/operations";
 import { StatusWaitPool } from "../modules/status";
 import { authenticationModes, type AuthenticationMode, type ListenerKind, type PublicOperationError } from "../../shared/contracts/operations";
@@ -176,6 +176,8 @@ export interface OperationsRuntimeOptions {
   runtimeLifecycle?: RuntimeLifecycleOptions;
   /** Configuration discovery, notifications and safe Vault metadata (D3-6). */
   configuration?: ConfigurationOptions;
+  /** The online controller's finite job owner and history readers. Partial compositions fail closed. */
+  testRuns?: TestRunOperationPorts;
 }
 
 /** Never substitute an empty claim slot, an idle process or an uncoordinated hold. */
@@ -296,7 +298,7 @@ export function buildOperationsRuntime(options: OperationsRuntimeOptions) {
   };
   const runtime: OperationRuntime = Object.freeze({
     admission: store.admission,
-    resolver: new SqliteResourceResolver(store.projectDirectoryReader(), claimSlotResolution(store, now)),
+    resolver: new SqliteResourceResolver(store.projectDirectoryReader(), claimSlotResolution(store, now), options.testRuns ?? null),
     // sqliteGrants returns a FACTORY, not a snapshot. The runner calls it in each phase.
     grants: sqliteGrants(store.accountGrantsReader()),
     now,
@@ -325,7 +327,10 @@ export function buildOperationsRuntime(options: OperationsRuntimeOptions) {
   if (configuredPool !== undefined && (typeof configuredPool?.epoch !== "string" || typeof configuredPool.openProject !== "function")) {
     throw new TypeError("Invalid project wait pool.");
   }
-  registry.register(createProjectWait({ catalog, placement, pool: configuredPool ?? new StatusWaitPool() }));
+  const pool = configuredPool ?? new StatusWaitPool();
+  registry.register(createProjectWait({ catalog, placement, pool }));
+  const tests = createTestRunOperations(options.testRuns, pool);
+  for (const operation of Object.values(tests)) registry.register(operation);
   // The project and registration mutations (D3-3b): the six D3-3a definitions over bootstrap's ports, in every supported
   // mode; each excludes the worker listener. Without configured options they stay registered and refuse unavailable.
   const configuredMutations = options.projectMutations;

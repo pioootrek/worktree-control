@@ -1,10 +1,10 @@
 import type { WebExportStatus } from "@/shared/contracts/godot-web";
 import type {
   DashboardLiveResponse,
-  DashboardResponse,
+  AggregateDashboardResponse as DashboardResponse,
   DashboardSection,
   Project,
-  ProjectSnapshot,
+  AggregateProjectSnapshot as ProjectSnapshot,
   ProjectSummary,
   Worktree,
   WorktreeMetadataStatus,
@@ -14,10 +14,6 @@ import type { ProcessManager } from "../../process-manager";
 import type { StateStore } from "../../state-store";
 import type { WorktreeStorageManager } from "../../worktree-storage";
 import { redactProject } from "../environments";
-
-// Retention: 50 completed per project; admission: 100 queued and 16 running globally.
-// This bound includes the entire retained set before latest-per-preset grouping.
-const DASHBOARD_TEST_RUN_LIMIT = 200;
 
 const DEFAULT_FRESHNESS_MS = 30_000;
 const DEFAULT_FAILURE_COOLDOWN_MS = 30_000;
@@ -48,12 +44,11 @@ export interface DashboardQueryOptions {
 }
 
 export interface DashboardQueryDependencies {
-  store: Pick<StateStore, "listProjects" | "listWorktreeLaunches" | "listTestRuns">;
+  store: Pick<StateStore, "listProjects" | "listWorktreeLaunches">;
   git: GitWorktreeReader;
   processes: ProcessManager;
   storage?: WorktreeStorageManager;
   capacity(projects?: ProjectSnapshot[]): DashboardResponse["capacity"];
-  testQueue(): DashboardResponse["testQueue"];
   webExport?(projectId: string): WebExportStatus | null;
 }
 
@@ -84,7 +79,6 @@ export class DashboardQueryService {
     return {
       projects,
       capacity: this.dependencies.capacity(projects),
-      testQueue: this.dependencies.testQueue(),
     };
   }
 
@@ -113,14 +107,12 @@ export class DashboardQueryService {
           ...(include("runtime") ? { runtime: this.dependencies.processes.snapshot(project.id) } : {}),
           ...(include("runtime") && project.launchPreset === "godot-web" ? { webExport: this.dependencies.webExport?.(project.id) ?? null } : {}),
           ...(include("storage") ? { storage: this.dependencies.storage?.snapshots(project.id, paths) ?? [] } : {}),
-          ...(include("tests") ? { testRuns: this.dependencies.store.listTestRuns(project.id, DASHBOARD_TEST_RUN_LIMIT), testHistoryComplete: true } : {}),
         };
       });
     return {
       projects,
       ...(include("controller") ? {
         capacity: this.dependencies.capacity(),
-        testQueue: this.dependencies.testQueue(),
       } : {}),
     };
   }
@@ -182,8 +174,6 @@ export class DashboardQueryService {
       worktrees: value.worktrees,
       lastLaunchedAt: this.dependencies.store.listWorktreeLaunches(project.id),
       storage: this.dependencies.storage?.snapshots(project.id, worktreePaths) ?? [],
-      testRuns: this.dependencies.store.listTestRuns(project.id, DASHBOARD_TEST_RUN_LIMIT),
-      testHistoryComplete: true,
       metadata: this.metadataStatus(entry),
       ...(entry.error ? { discoveryError: entry.error } : {}),
       ...(project.launchPreset === "godot-web" ? { webExport: this.dependencies.webExport?.(project.id) ?? null } : {}),

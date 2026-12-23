@@ -81,12 +81,13 @@ const OPERATOR_STEP = `${SQLITE}/operator-principal-migration.ts`, OPERATOR_ACTS
 const OWNER_STEP = `${SQLITE}/owner-continuity-migration.ts`, ACCOUNT_ACTS = `${SQLITE}/account-upgrade-acts.ts`;
 const ROLE_STEP = `${SQLITE}/role-revision-migration.ts`, ROLE_ADMIN = `${SQLITE}/role-administration-queries.ts`;
 const SESSION_STEP = `${SQLITE}/coordination-session-migration.ts`, SESSION_PORT = `${SQLITE}/coordination-session-queries.ts`;
+const ORIGIN_STEP = `${SQLITE}/test-run-origin-migration.ts`;
 const CUTOVER_STEP = `${SQLITE}/claim-cutover-migration.ts`;
 const CLAIM_STEP = `${SQLITE}/registration-claim-slot-migration.ts`, CLAIM_PORT = `${SQLITE}/claim-slot-queries.ts`;
 const AUTHORITY_RESET = `${SQLITE}/authority-reset.ts`, RECOVERY_PREDICTION = `${SQLITE}/test-run-recovery-prediction.ts`, STORED_TEXT = `${SQLITE}/stored-text.ts`;
 const STEP_MODULES = Object.freeze([MARKER_STEP, COVERAGE, MAPPING_STEP, DIRECTORY, MAPPING_ACTS, GRANTS_STEP, GRANTS_READER, AUTHORITY_ACTS, AUTHORITY_RESET, RECOVERY_PREDICTION,
   STORED_TEXT, FENCE_EPOCH_STEP, IDEMPOTENCY_FENCE_STEP, OPERATOR_STEP, OPERATOR_ACTS, OWNER_STEP, ACCOUNT_ACTS, ACCOUNT_ADMIN, ROLE_STEP, ROLE_ADMIN,
-  SESSION_STEP, SESSION_PORT, CLAIM_STEP, CUTOVER_STEP, CLAIM_PORT]);
+  SESSION_STEP, SESSION_PORT, CLAIM_STEP, CUTOVER_STEP, ORIGIN_STEP, CLAIM_PORT]);
 /** Store ports on the owned connection. The catalog and transition queries also use the slot reader. */
 const STORE_PORTS = Object.freeze([DIRECTORY, GRANTS_READER, ACCOUNT_ADMIN, ROLE_ADMIN, SESSION_PORT, CLAIM_PORT]);
 /**
@@ -107,6 +108,7 @@ const STEP_IMPORTS: Readonly<Record<string, Readonly<Record<string, string>>>> =
     [OWNER_STEP]: "lists step 57's fence coverage of the owner continuity record and its guard triggers",
     [ROLE_STEP]: "lists step 58's fence coverage of the role-set revisions and their guard and grant triggers",
     [SESSION_STEP]: "lists step 59's fence coverage of the coordination sessions and their guard triggers",
+    [ORIGIN_STEP]: "lists the origin fence and immutable retention guards",
     [CUTOVER_STEP]: "includes step 61 alongside the claim slot schema",
     [CLAIM_STEP]: "lists step 60's fence coverage of the claim slots and their floor, and their guard triggers" },
   [`${SQLITE}/migrations.ts`]: { [MARKER_STEP]: "applies step 50 when initializeSchema is given the target", [MAPPING_STEP]: "applies step 51 when initializeSchema is given the target",
@@ -114,6 +116,7 @@ const STEP_IMPORTS: Readonly<Record<string, Readonly<Record<string, string>>>> =
     [IDEMPOTENCY_FENCE_STEP]: "applies step 55 when initializeSchema is given the target", [OPERATOR_STEP]: "applies step 56 when initializeSchema is given the target",
     [OWNER_STEP]: "applies step 57 when initializeSchema is given the target", [ROLE_STEP]: "applies step 58 when initializeSchema is given the target",
     [SESSION_STEP]: "applies step 59 when initializeSchema is given the target",
+    [ORIGIN_STEP]: "applies step 62 after claim cutover",
     [CUTOVER_STEP]: "includes step 61 alongside the claim slot schema",
     [CLAIM_STEP]: "applies step 60 when initializeSchema is given the target" },
   [`${SQLITE}/schema-inspection.ts`]: { [MARKER_STEP]: "recognises step 50 by its text and checksum", [COVERAGE]: "builds the expected triggers of each version",
@@ -124,6 +127,7 @@ const STEP_IMPORTS: Readonly<Record<string, Readonly<Record<string, string>>>> =
     [OWNER_STEP]: "recognises step 57's name and checksum at ceiling 57",
     [ROLE_STEP]: "recognises step 58's name and checksum at ceiling 58",
     [SESSION_STEP]: "recognises step 59's name and checksum at ceiling 59",
+    [ORIGIN_STEP]: "recognises origin schema, name and checksum",
     [CUTOVER_STEP]: "includes step 61 alongside the claim slot schema",
     [CLAIM_STEP]: "recognises step 60's name and checksum at ceiling 60" },
   [`${SQLITE}/fixtures/schema-rewind.ts`]: { [MARKER_STEP]: "rewinds synthetic step-50 fixtures", [MAPPING_STEP]: "rewinds synthetic step-51 fixtures", [GRANTS_STEP]: "rewinds synthetic step-52 fixtures",
@@ -131,6 +135,7 @@ const STEP_IMPORTS: Readonly<Record<string, Readonly<Record<string, string>>>> =
     [IDEMPOTENCY_FENCE_STEP]: "rewinds synthetic step-55 fixtures", [OPERATOR_STEP]: "rewinds synthetic step-56 fixtures with the step's own rebuild",
     [OWNER_STEP]: "rewinds synthetic step-57 fixtures that converted no owner", [ROLE_STEP]: "rewinds synthetic step-58 fixtures",
     [SESSION_STEP]: "rewinds synthetic step-59 fixtures",
+    [ORIGIN_STEP]: "rewinds synthetic origins before removing claims",
     [CUTOVER_STEP]: "includes step 61 alongside the claim slot schema",
     [CLAIM_STEP]: "rewinds synthetic step-60 fixtures" },
   [`${SQLITE}/upgrade-plan.ts`]: { [MARKER_STEP]: "names step 50 and its checksum among the structural steps", [MAPPING_STEP]: "names step 51 and its checksum among the structural steps",
@@ -144,6 +149,7 @@ const STEP_IMPORTS: Readonly<Record<string, Readonly<Record<string, string>>>> =
     [ACCOUNT_ACTS]: "registers the step-57 account act domain in the upgrade's registry, after the operator domain",
     [ROLE_STEP]: "names step 58 and its checksum among the structural steps",
     [SESSION_STEP]: "names step 59 and its checksum among the structural steps",
+    [ORIGIN_STEP]: "names step 62 and its checksum among the structural steps",
     [CUTOVER_STEP]: "includes step 61 alongside the claim slot schema",
     [CLAIM_STEP]: "names step 60 and its checksum among the structural steps" },
   [`${SQLITE}/security-fence.ts`]: { [FENCE_EPOCH_STEP]: "registers the step-54 epoch function and the legacy observer only below step 54",
@@ -154,6 +160,7 @@ const STEP_IMPORTS: Readonly<Record<string, Readonly<Record<string, string>>>> =
   [OWNER_STEP]: { [FENCE_EPOCH_STEP]: "adds its fence triggers with step 54's transaction-epoch template" },
   [ROLE_STEP]: { [FENCE_EPOCH_STEP]: "adds its fence triggers with step 54's transaction-epoch template" },
   [SESSION_STEP]: { [FENCE_EPOCH_STEP]: "adds its fence triggers with step 54's transaction-epoch template" },
+  [ORIGIN_STEP]: { [FENCE_EPOCH_STEP]: "fences run origins with the transaction epoch" },
   [CUTOVER_STEP]: { [FENCE_EPOCH_STEP]: "fences claim observations with the transaction epoch",
     [CLAIM_STEP]: "keeps the active holder immutable across worktree switches" },
   [CLAIM_STEP]: { [FENCE_EPOCH_STEP]: "adds its fence triggers with step 54's transaction-epoch template",
@@ -580,26 +587,26 @@ const HANDOFF = { preflight: () => undefined, acknowledge: () => undefined };
 const UNUSED_BACKUP = async (): Promise<never> => { throw new Error("fixture backup must not run"); };
 
 describe("schema entry points", () => {
-  it("supports 61, keeps the fence base at 49 and refuses 62 at every public entry point, before any lock or file", async () => {
-    expect(SUPPORTED_SCHEMA_VERSION).toBe(61);
+  it("supports 62, keeps the fence base at 49 and refuses 63 at every public entry point, before any lock or file", async () => {
+    expect(SUPPORTED_SCHEMA_VERSION).toBe(62);
     expect(SECURITY_FENCE_SCHEMA_VERSION).toBe(49);
-    expect(schemaTarget()).toBe(61);
+    expect(schemaTarget()).toBe(62);
     const root = mkdtempSync(join(tmpdir(), "schema-entry-")); temporary.push(root);
     const paths = resolveAppPaths(join(root, "data"));
     const memory = new Database(":memory:");
     try {
       const refusals = {
-        schemaTarget: () => schemaTarget(62),
-        initializeSchema: () => initializeSchema(memory, undefined, undefined, { target: 62 }),
-        inspectSchema: () => inspectSchema(memory, 62),
-        OwnedSqliteDatabase: () => new OwnedSqliteDatabase(paths.databasePath, true, 62),
-        maintainSqliteSecurityFence: () => maintainSqliteSecurityFence(paths, { action: "inspect" }, HANDOFF, 62),
-        quarantineAuthority: () => quarantineAuthority(memory, "receipt", "token", 62),
-        parseManifest: () => parseManifest({}, 62),
-        upgradeTarget: () => upgradeTarget(62),
-        inspectSqliteUpgrade: () => inspectSqliteUpgrade(paths, 62),
-        applySqliteUpgrade: () => applySqliteUpgrade(paths, { expect: "0".repeat(64) }, UNUSED_BACKUP, 62),
-        establishSqliteSecurityFence: () => establishSqliteSecurityFence(paths, { action: "establish", expect: "0".repeat(64) }, HANDOFF, UNUSED_BACKUP, 62),
+        schemaTarget: () => schemaTarget(63),
+        initializeSchema: () => initializeSchema(memory, undefined, undefined, { target: 63 }),
+        inspectSchema: () => inspectSchema(memory, 63),
+        OwnedSqliteDatabase: () => new OwnedSqliteDatabase(paths.databasePath, true, 63),
+        maintainSqliteSecurityFence: () => maintainSqliteSecurityFence(paths, { action: "inspect" }, HANDOFF, 63),
+        quarantineAuthority: () => quarantineAuthority(memory, "receipt", "token", 63),
+        parseManifest: () => parseManifest({}, 63),
+        upgradeTarget: () => upgradeTarget(63),
+        inspectSqliteUpgrade: () => inspectSqliteUpgrade(paths, 63),
+        applySqliteUpgrade: () => applySqliteUpgrade(paths, { expect: "0".repeat(64) }, UNUSED_BACKUP, 63),
+        establishSqliteSecurityFence: () => establishSqliteSecurityFence(paths, { action: "establish", expect: "0".repeat(64) }, HANDOFF, UNUSED_BACKUP, 63),
       };
       for (const [entry, refusal] of Object.entries(refusals)) expect(message(refusal), entry).toBe(UNSUPPORTED);
       expect(memory.prepare("SELECT count(*) FROM sqlite_master").pluck().get()).toBe(0);

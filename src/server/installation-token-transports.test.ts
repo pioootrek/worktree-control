@@ -43,16 +43,19 @@ async function expectRetiredTools(client: Client, projectId: string) {
   for (const name of [...RETIRED_TOOLS, ...RETIRED_CLAIM_RUNTIME_TOOLS,
     "list_test_presets", "get_project_configuration", "set_project_environment", "list_environment_profiles", "save_environment_profile",
     "select_environment_profile", "delete_environment_profile", "list_test_environment_profiles", "save_test_environment_profile",
-    "delete_test_environment_profile", "assign_test_preset_profile", "set_test_preset_timeout"]) {
+    "delete_test_environment_profile", "assign_test_preset_profile", "set_test_preset_timeout",
+    // The test tools and the shared wait left with the test-run operations (D3-7).
+    "run_test", "get_test_run", "get_test_run_status", "get_test_run_summary", "cancel_test_run", "list_test_runs", "get_test_metrics",
+    "compare_test_runs", "get_test_queue", "wait_for_status_change"]) {
     expect(names).not.toContain(name);
     expect(await client.callTool({ name, arguments: { projectId } })).toMatchObject(notFoundTool(name));
   }
 }
-/** Installation authority keeps the capacity and queue resources only: the project URIs and both templates are unknown. */
+/** Installation authority keeps the capacity resource only: the test queue, the project URIs and both templates are unknown. */
 async function expectInstallationResources(client: Client, projectId: string) {
-  expect((await client.listResources()).resources.map(({ uri }) => uri)).toEqual(["worktree-switcher://capacity", "worktree-switcher://tests/queue"]);
+  expect((await client.listResources()).resources.map(({ uri }) => uri)).toEqual(["worktree-switcher://capacity"]);
   expect((await client.listResourceTemplates()).resourceTemplates).toEqual([]);
-  for (const uri of RETIRED_URIS(projectId)) {
+  for (const uri of ["worktree-switcher://tests/queue", ...RETIRED_URIS(projectId)]) {
     await expect(client.readResource({ uri })).rejects.toMatchObject({ code: -32602, message: expect.stringContaining(`Resource ${uri} not found`) });
   }
 }
@@ -164,7 +167,7 @@ const retiredAdministration = (f: Awaited<ReturnType<typeof setup>>) => [
 describe("installation token mode across transports", () => {
   it("accepts only the installation token for the runtime API and rejects legacy secrets", async () => {
     const f = await setup();
-    // `GET /api/dashboard` is the runtime API probe: `GET /api/dashboard` was retired for `runtime.metrics` (D3-5).
+    // `GET /api/dashboard` is the runtime API probe.
     const dashboard = (headers: Record<string, string>) => fetch(`${f.base}/api/dashboard`, { headers });
 
     expect((await dashboard({ "X-Worktree-Control-Token": f.installationToken })).status).toBe(200);
@@ -240,7 +243,7 @@ describe("installation token mode across transports", () => {
     const client = await f.mcpClient(f.installationToken);
     const describeIdentity = vi.spyOn(f.identity, "describeIdentity");
     const tools = (await client.listTools()).tools.map(({ name }) => name);
-    expect(tools).toEqual(expect.arrayContaining(["wait_for_status_change", "get_runtime_logs", "get_server_capacity"]));
+    expect(tools).toEqual(expect.arrayContaining(["get_runtime_logs", "get_server_capacity"]));
     // Every Knowledge tool left this listener, the lifecycle writes last (D3-2b, D3-2c, D3-3b): an unknown tool, never a dispatch.
     expect(tools.filter(name => name.startsWith("knowledge_"))).toEqual([]);
     const lifecycle = { ...f.lifecycle(), runtimeProjectId: null };
@@ -263,7 +266,10 @@ describe("installation token mode across transports", () => {
     for (const name of [...RETIRED_KNOWLEDGE.map(operation => `knowledge_${operation}`), ...RETIRED_TOOLS, ...RETIRED_CLAIM_RUNTIME_TOOLS,
     "list_test_presets", "get_project_configuration", "set_project_environment", "list_environment_profiles", "save_environment_profile",
     "select_environment_profile", "delete_environment_profile", "list_test_environment_profiles", "save_test_environment_profile",
-    "delete_test_environment_profile", "assign_test_preset_profile", "set_test_preset_timeout"]) {
+    "delete_test_environment_profile", "assign_test_preset_profile", "set_test_preset_timeout",
+    // The test tools and the shared wait left with the test-run operations (D3-7).
+    "run_test", "get_test_run", "get_test_run_status", "get_test_run_summary", "cancel_test_run", "list_test_runs", "get_test_metrics",
+    "compare_test_runs", "get_test_queue", "wait_for_status_change"]) {
       await expect(scoped.callTool({ name, arguments: lifecycle }), name).rejects.toMatchObject({ code: -32601 });
     }
     await expect(scoped.listResources()).rejects.toMatchObject({ code: -32601 });
@@ -364,7 +370,7 @@ describe("installation token mode across transports", () => {
     await client.connect(new StreamableHTTPClientTransport(f.endpoint));
     cleanups.push(() => client.close());
     const anonymousTools = (await client.listTools()).tools.map(({ name }) => name);
-    expect(anonymousTools).toEqual(expect.arrayContaining(["wait_for_status_change", "get_runtime_logs"]));
+    expect(anonymousTools).toEqual(expect.arrayContaining(["get_runtime_logs", "get_server_capacity"]));
     expect(anonymousTools.filter(name => name.startsWith("knowledge_"))).toEqual([]);
     for (const name of RETIRED_LIFECYCLE.map(operation => `knowledge_${operation}`)) {
       expect(await client.callTool({ name, arguments: { ...f.lifecycle(), runtimeProjectId: null } }), name).toMatchObject(notFoundTool(name));

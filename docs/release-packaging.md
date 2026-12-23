@@ -147,7 +147,7 @@ separate temporary prefixes and drives only installed executables:
 | Baseline | Command | What it proves |
 | --- | --- | --- |
 | `public-0.1.1` (default) | `pnpm test:rbac-artifact` | The pinned registry package (schema 28) seeds an owner, an agent, a grant, tokens and Knowledge history. Establishment and upgrade each take a backup. Schema 57 converts the sole active owner to a human admin. Old sessions, agent credentials and grants lose authority. The installation token, mode, principal IDs and history survive. The enrolled former owner manages accounts but cannot disable the last admin. |
-| `fresh` | `pnpm test:rbac-artifact:fresh` | A new schema 61 database starts with a current fence, a complete upgrade marker and no admin. The local operator selects account mode with zero accounts and creates a human and an agent. The human can enroll and sign in. Account management stays unavailable to that person until the operator explicitly grants the first admin role. |
+| `fresh` | `pnpm test:rbac-artifact:fresh` | A new schema 62 database starts with a current fence, a complete upgrade marker and no admin. The local operator selects account mode with zero accounts and creates a human and an agent. The human can enroll and sign in. Account management stays unavailable to that person until the operator explicitly grants the first admin role. |
 | historical installed | `node scripts/package-rbac.mjs <input.json>` | An explicitly fingerprinted installed old package, such as the earlier schema-43 trial |
 
 Both package scripts test the exact `dist/provider-release/` directory. Pass
@@ -160,15 +160,15 @@ schema-43 result does not prove an upgrade from the public `0.1.1` release.
 On the integration branch, `evidence.accounts` records the owner conversion,
 account operations and refusals. Check both the private socket and offline
 CLI. A connected keyed request can replay. Offline use of a key must fail
-before a write. In token and open modes the installation sees 56 tools on
+before a write. In token and open modes the installation sees 97 tools on
 `/mcp/operations`. The eight account and five role tools return
-`accounts_not_enabled`. In account mode the agent sees 42 tools. Calling a
+`accounts_not_enabled`. In account mode the agent sees 83 tools. Calling a
 hidden account or role tool or `knowledge_approve_memory` must give the same
 answer as calling an unknown one.
 
 Both catalogues include [`project_wait`](authentication.md#wait-for-a-project-change-integration-branch).
-Check `evidence.projectWaits` on both baselines. The old
-`wait_for_status_change` on `/mcp` accepts only test runs.
+Check `evidence.projectWaits` on both baselines. Test runs use
+[`test_run_wait`](authentication.md#run-tests-integration-branch).
 
 - In `probes`, check all nine successful observations. Each returns the
   first compact status page. A second wait on the same binding times
@@ -325,7 +325,7 @@ checkpoint. Both startup and offline status refuse access until explicit
 recovery and upgrade.
 
 The table describes the script in this checkout, which on the
-`integration/auth-unification` branch targets the unreleased schema 61. The
+`integration/auth-unification` branch targets the unreleased schema 62. The
 `0.2.0` release was accepted with the earlier script, which migrated the
 public `0.1.1` installation to schema 49 at start and preserved its grants and
 tokens.

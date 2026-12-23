@@ -479,7 +479,7 @@ describe("claim slot queries", () => {
     }
   });
 
-  it("rewinds a populated schema 61 twice to exactly 59 and restores the observation fence on migration", () => {
+  it("rewinds a populated schema 62 twice to exactly 59 and restores the observation fence on migration", () => {
     const { database, queries } = world();
     const checkSchema = (version: number) => {
       expect(inspectSchema(database, version)).toEqual({ version, fresh: false });
@@ -494,7 +494,7 @@ describe("claim slot queries", () => {
       expect(after.clock).toEqual([{ registration_id: "reg-a", observed_at: T + TTL }]);
       expect(after.epoch).not.toBe(before.epoch);
     };
-    checkSchema(61);
+    checkSchema(62);
     observeExpiry();
     rewindClaimSlots(database);
     rewindClaimSlots(database);
@@ -530,7 +530,7 @@ describe("claim slot queries", () => {
     expect(inspectSchema(database).version).toBe(60);
     expect(database.prepare("SELECT count(*) FROM reservations WHERE released_at IS NULL").pluck().get()).toBe(5);
     initializeSchema(database, false);
-    expect(inspectSchema(database).version).toBe(61);
+    expect(inspectSchema(database).version).toBe(62);
     expect(database.prepare("SELECT checksum FROM schema_migrations WHERE version=61").pluck().get()).toBe(claimCutoverChecksum);
     expect(database.prepare("SELECT count(*) FROM reservations WHERE released_at IS NULL").pluck().get()).toBe(0);
     expect(database.prepare("SELECT released_at FROM reservations WHERE id='already'").pluck().get()).toBe("old");

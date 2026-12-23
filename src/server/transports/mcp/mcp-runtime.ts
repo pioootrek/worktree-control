@@ -1,11 +1,7 @@
-import { registerScopedVerificationTools } from "./scoped-verification-tools";
 import type { DevVaultOperations } from "@/server/modules/dev-vault";
 import { registerDevVaultTools } from "./dev-vault-tools";
-import { testHistorySchema, testMetricsSchema, testSummarySchema, testComparisonSchema } from "@/server/modules/verification";
 import type { McpDiagnosticsSnapshot, McpSessionDiagnostics } from "@/shared/contracts/mcp-diagnostics";
 import { registerRemoteVerificationTools } from "./remote-verification-tools";
-import { registerScopedRuntimeTools, type ScopedSessionPort } from "./scoped-runtime-tools";
-import { ScopedRuntimeError } from "../../modules/runtime";
 import { McpDiagnostics, type McpSessionObservation, type McpCloseReason } from "../../mcp-diagnostics";
 import { randomUUID } from "node:crypto";
 import { admissionOf, databaseAdmissionFailure } from "../../database-admission";
@@ -17,7 +13,6 @@ import { ErrorCode, McpError, isInitializeRequest } from "@modelcontextprotocol/
 import * as z from "zod/v4";
 
 import packageJson from "../../../../package.json";
-import { runStatusWaitSchema, testPresetArgsSchema } from "@/shared/contracts/scoped-verification";
 import { localizeServerMessage } from "../../../i18n/server-errors";
 import type { ControlService } from "../../control-service";
 import type { ControllerAuthentication } from "../../modules/identity";
@@ -382,7 +377,6 @@ export class McpRuntime {
     if (sessionId && this.sessions.get(sessionId) === session) this.sessions.delete(sessionId);
     this.initializing.delete(session);
     this.draining.add(session);
-    this.cancelWaits(session);
     this.diagnostics.close(session.observation, "authentication-policy");
     this.announceClosed(session);
     queueMicrotask(() => {
@@ -399,7 +393,6 @@ export class McpRuntime {
     for (const session of sessions) {
       if (!session.closing) session.closeReason = reason;
       session.closing = true;
-      this.cancelWaits(session);
     }
     await Promise.allSettled(sessions.map((session) => session.server.close()));
   }
@@ -422,7 +415,7 @@ export class McpRuntime {
           renewalPolicyState: "none",
           closeDueAt: deadline ? new Date(deadline.at).toISOString() : null,
           closeDueReason: deadline?.reason ?? null,
-          statusWaits: session && !session.closing ? this.service.statusWaitDiagnostics?.(session.owner) ?? null : null,
+          statusWaits: null,
         };
       }),
     };
@@ -551,7 +544,6 @@ export class McpRuntime {
     if (sessionId) this.sessions.delete(sessionId);
     this.initializing.delete(session);
     this.draining.add(session);
-    this.cancelWaits(session);
     this.diagnostics.close(session.observation, reason);
     this.announceClosed(session);
     session.governed.beginDrain(() => { void session.server.close(); });
@@ -571,7 +563,6 @@ export class McpRuntime {
     if (sessionId && this.sessions.get(sessionId) === session) this.sessions.delete(sessionId);
     this.initializing.delete(session);
     this.draining.delete(session);
-    this.cancelWaits(session);
     this.answerPendingCalls(session);
     session.governed.markClosed();
     this.diagnostics.close(session.observation, session.closeReason);
@@ -647,9 +638,6 @@ export class McpRuntime {
       // Only the installation authority continues to the other legacy tools.
       if (session.authentication.kind === "principal") {
         if (actor.principalKind === "agent" && this.service.scopedRuntimeEnabled?.()) {
-          const port = this.scopedPort(session);
-          registerScopedRuntimeTools(server, this.service, actor, port);
-          registerScopedVerificationTools(server, this.service, actor, port);
           registerScopedDiagnosticsTools(server, this.service, actor);
         }
         return server;
@@ -662,29 +650,17 @@ export class McpRuntime {
     // Resource URIs are a stable client contract like tool names, so they keep the
     // `worktree-switcher://` scheme from before the product rename. The project
     // list, status and worktree views moved to the project family on
-    // /mcp/operations (D3-1e); only the capacity and queue views stay here.
+    // /mcp/operations (D3-1e); only the capacity view stays here.
     server.registerResource(
       "server-capacity",
       "worktree-switcher://capacity",
       { description: "Global managed-server capacity and current slot holders", mimeType: "application/json" },
       async (uri) => ({ contents: [{ uri: uri.href, mimeType: "application/json", text: JSON.stringify(await english(() => this.service.serverCapacity()), null, 2) }] }),
     );
-    server.registerResource(
-      "test-queue",
-      "worktree-switcher://tests/queue",
-      { description: "Global test queue limit and current usage", mimeType: "application/json" },
-      async (uri) => ({ contents: [{ uri: uri.href, mimeType: "application/json", text: JSON.stringify(await english(() => this.service.testQueueStatus()), null, 2) }] }),
-    );
-
     server.registerTool("get_server_capacity", {
       description: "Read the global managed-server limit, current usage, available slots, and slot holders.",
       annotations: { readOnlyHint: true, idempotentHint: true },
     }, async () => jsonContent(await english(() => this.service.serverCapacity())));
-
-    server.registerTool("get_test_queue", {
-      description: "Read the global parallel-test limit and current running and queued counts.",
-      annotations: { readOnlyHint: true, idempotentHint: true },
-    }, async () => jsonContent(await english(() => this.service.testQueueStatus())));
 
     server.registerTool("get_runtime_logs", {
       description: "Read a bounded tail of the managed runtime's in-memory logs.",
@@ -697,74 +673,6 @@ export class McpRuntime {
       inputSchema: { projectId: z.string().uuid() },
       annotations: { readOnlyHint: true, idempotentHint: true },
     }, async ({ projectId }) => jsonContent((await english(() => this.service.projectSnapshot(projectId))).storage));
-
-    server.registerTool("run_test", {
-      description: "Queue one discovered test preset for an exact worktree. Runs are globally bounded and serialized per worktree. Optional args are separate argv elements. Check scripts/worktree-control-presets.json in that worktree for the argument allowlist. Presets without one refuse args.",
-      inputSchema: {
-        projectId: z.string().uuid(),
-        worktreePath: z.string().min(1).max(4096),
-        presetId: z.string().min(1).max(160),
-        idempotencyKey: z.string().min(1).max(120),
-        args: testPresetArgsSchema.optional(),
-        responseMode: z.enum(["full", "compact"]).optional(),
-      },
-      annotations: { destructiveHint: true, idempotentHint: true },
-    }, async ({ projectId, worktreePath, presetId, idempotencyKey, args, responseMode }) => {
-      const run = await english(() => this.service.enqueueTest(projectId, worktreePath, presetId, { owner: owner() }, idempotencyKey, args));
-      return jsonContent(responseMode === "compact" ? await english(() => this.service.compactTestRunStatus(run.id)) : run);
-    });
-
-    server.registerTool("get_test_run", {
-      description: "Read one queued, active, or completed test run including its bounded output tail and passive resource summary with sampling quality.",
-      inputSchema: { runId: z.string().uuid() },
-      annotations: { readOnlyHint: true, idempotentHint: true },
-    }, async ({ runId }) => {
-      const run = await english(() => this.service.testRun(runId));
-      return jsonContent({ ...run, error: run.error ? localizeServerMessage(run.error, "en") : null });
-    });
-
-    server.registerTool("list_test_runs", {
-      description: "Page retained compact summaries by enqueue time [from,to], maximum 31 days. Exact filters; up to 50 results, 1000 scanned candidates. Follow nextCursor even on an empty filtered page. Live keyset, not a snapshot; retention can remove rows.",
-      inputSchema: testHistorySchema,
-      annotations: { readOnlyHint: true, idempotentHint: true },
-    }, async input => jsonContent(await english(() => this.service.listTestHistory(input))));
-    server.registerTool("get_test_run_summary", {
-      description: "Read one retained compact summary within a project, including passive resource measurements and quality, even after detailed test-run pruning. No logs or raw command/environment data.",
-      inputSchema: testSummarySchema,
-      annotations: { readOnlyHint: true, idempotentHint: true },
-    }, async input => jsonContent(await english(() => this.service.testRunSummary(input))));
-    server.registerTool("get_test_metrics", {
-      description: "Analyze up to 5000 newest retained candidates in project enqueue window [from,to] (maximum 31 days), before exact filters. Separate outcome/source axes and censored populations; explicit truncation, retention and missing samples. Sampled CPU/RSS peak statistics include quality and sample denominators; runner wait remains unavailable.",
-      inputSchema: testMetricsSchema,
-      annotations: { readOnlyHint: true, idempotentHint: true },
-    }, async input => jsonContent(await english(() => this.service.testMetrics(input))));
-    server.registerTool("compare_test_runs", {
-      description: "Compare two retained summaries in one project. Right-minus-left duration deltas, descriptive sampled resource peak deltas for compatible completed observations, identity differences and comparability caveats; no automatic regression, duplicate or flakiness verdict.",
-      inputSchema: testComparisonSchema,
-      annotations: { readOnlyHint: true, idempotentHint: true },
-    }, async input => jsonContent(await english(() => this.service.compareTestRuns(input))));
-
-    server.registerTool("get_test_run_status", {
-      description: "Read a cheap bounded test phase, placement, process result, and explicitly qualified source summary.",
-      inputSchema: { runId: z.string().uuid() },
-      annotations: { readOnlyHint: true, idempotentHint: true },
-    }, async ({ runId }) => jsonContent(await english(() => this.service.compactTestRunStatus(runId))));
-
-    // The project target left this wait for `project.wait` on /mcp/operations (D3-3c). The shared
-    // strict schema refuses projectId, alone or beside runId, in input validation: never a dispatch.
-    server.registerTool("wait_for_status_change", {
-      description: "Wait up to 20 seconds for one compact test run status cursor to change. A project change is project.wait.",
-      inputSchema: runStatusWaitSchema,
-      annotations: { readOnlyHint: true, idempotentHint: true },
-    }, async ({ runId, cursor, timeoutMs }, extra) => jsonContent(await english(() => this.service.waitForStatusChange(
-      { runId, cursor, timeoutMs }, owner(), extra.signal,
-    ))));
-
-    server.registerTool("cancel_test_run", {
-      description: "Cancel a queued or active test run created by this MCP session.",
-      inputSchema: { runId: z.string().uuid() },
-      annotations: { destructiveHint: true },
-    }, async ({ runId }) => jsonContent(await english(() => this.service.cancelTest(runId, { owner: owner() }))));
 
     server.registerTool("configure_godot_web", {
       description: "Opt a stopped Godot project into the godot-web preset (or pass config null to return to verification-only). Exports use a standard Web preset or a project-owned command and run in the shared test queue.",
@@ -790,22 +698,5 @@ export class McpRuntime {
     }, async ({ projectId }) => jsonContent({ webExport: await english(() => this.service.rebuildWebExport(projectId, { owner: owner() })) }));
 
     return server;
-  }
-
-  private scopedPort(session: McpSession): ScopedSessionPort {
-    const owner = () => {
-      if (!session.owner) throw new ScopedRuntimeError("session_uninitialized", "MCP session is not initialized.");
-      return session.owner;
-    };
-    return {
-      owner,
-      closing: () => session.closing,
-      // A legacy session cannot present a coordination binding to tests.
-      claimToken: () => { throw new ScopedRuntimeError("claim_not_owned", "This listener cannot present a claim."); },
-    };
-  }
-
-  private cancelWaits(session: McpSession): void {
-    if (session.owner) this.service.cancelStatusWaits?.(session.owner);
   }
 }

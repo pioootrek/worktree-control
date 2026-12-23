@@ -11,7 +11,6 @@ import type { TestRun } from "@/shared/contracts";
 import type { HumanTestRunRequester } from "@/server/state-store";
 import { createControllerBackup, restoreControllerBackup } from "@/server/controller-backup";
 import { legacySourceEvidence } from "@/server/test-source-attribution";
-import { IdentityService } from "@/server/modules/identity";
 import { applyHumanPrincipalMigration } from "./human-principal-migration";
 import { applyGodotWebMigration } from "./godot-web-migration";
 import { applyTestRunRequesterMigration } from "./test-run-requester-migration";
@@ -67,13 +66,13 @@ describe("human test attribution schema47",()=>{
       expect(f.store.findTestRunByIdempotency(f.run.actor,"key")?.id).toBe(f.run.id);
     }finally{f.store.close();f.remove();}
   });
-  it("retains typed nonsecret attribution through backup/restore/reopen, without granting provider authority",async()=>{
+  it("retains typed nonsecret attribution through backup/restore/reopen, without becoming a registry origin",async()=>{
     const f=fixture();try{
       f.store.saveTestRun(f.run,"key",f.requester);const backup=join(f.root,"backup");await createControllerBackup(f.store,backup,{applicationVersion:"test",attachmentDirectory:join(f.root,"attachments")});f.store.close();
       const path=join(f.root,"restored.sqlite3");restoreControllerBackup(backup,path);await resumeFixtureSecurity(path);const store=new SqliteStateStore(path);try{
-        expect(store.getHumanTestRunRequester(f.run.id)).toEqual(f.requester);expect(store.schemaVersion()).toBe(61);
-        const identity=new IdentityService(store,undefined,undefined,undefined,undefined,store,undefined,store.runtimeMemberships());
-        expect(()=>identity.validateHumanVerificationAuthority(f.requester.authority,f.requester.reference,f.run.projectId)).toThrow();
+        expect(store.getHumanTestRunRequester(f.run.id)).toEqual(f.requester);expect(store.schemaVersion()).toBe(62);
+        // Recovery evidence only: it never becomes a registry origin, which alone lets a run dispatch.
+        expect(store.getTestRunOrigin(f.run.id)).toBeNull();
       }finally{store.close();}
     }finally{f.store.close();f.remove();}
   });

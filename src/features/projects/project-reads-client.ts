@@ -29,6 +29,8 @@ import {
 } from "@/shared/contracts/configuration-operations";
 import { decodeConfigurationResult, type ConfigurationResult } from "@/shared/contracts/configuration-results";
 import { CONFIGURATION_VALUE_BYTES, configurationLargeReads, configurationValueWrites } from "@/shared/contracts/configuration-limits";
+import { isTestRunOperationId, parseTestRunInput, type TestRunInput, type TestRunOperationId } from "@/shared/contracts/test-run-operations";
+import { decodeTestRunResult, TEST_RUN_RESULT_MAX_BYTES, type TestRunResult } from "@/shared/contracts/test-run-results";
 import { pageLargeRequests, type LargeRequestPriority } from "@/features/projects/large-request-gate";
 import { knowledgeThreadContentConfirms, knowledgeWriteConfirmationFault } from "@/features/knowledge/knowledge-write-confirmation";
 import { knowledgeAttachmentAnswer } from "@/features/knowledge/knowledge-attachment-answers";
@@ -212,6 +214,11 @@ import { knowledgeAttachmentAnswer } from "@/features/knowledge/knowledge-attach
  * value writes, like each `runtime.metrics` page, first take one of the page's two large slots
  * (`large-request-gate.ts`), so this page never sends more large requests than the controller admits; `priority`
  * `low` marks a dashboard's bulk structure refresh, which yields to metrics and to a dialog's own requests.
+ *
+ * Test runs (D3-7). `testRunOperation` sends one of the ten test-run and queue operations a dashboard uses: the reads
+ * under the read rules, and the enqueue, the cancellation and the queue limit under the single-send and key rules of
+ * a project mutation. An enqueue and a cancellation are never sent without the tab's coordination session, which
+ * originates the run and alone may cancel it. Status is the safe DTO; output is read separately.
  *
  * Nothing here sends to the retired `/api/knowledge` route: every request is
  * `POST /api/operations/{id}`. `tabCoordinationEnd` gives the handle's end
@@ -473,7 +480,8 @@ const IDEMPOTENCY_HEADER = "Idempotency-Key";
  * `responseBytes` is the operation's own answer bound, when it has one.
  */
 async function post(prepared: Prepared,
-  operation: ProjectReadOperationId | CoordinationOperationId | KnowledgeOperationId | ProjectMutationId | ClaimOperationId | RuntimeOperationId | ConfigurationOperationId,
+  operation: ProjectReadOperationId | CoordinationOperationId | KnowledgeOperationId | ProjectMutationId | ClaimOperationId | RuntimeOperationId | ConfigurationOperationId
+    | TestRunOperationId,
   input: object,
   signal: AbortSignal | undefined,
   options: { presentation?: string; mutation?: boolean; idempotencyKey?: string; serialized?: string; responseBytes?: number } = {}): Promise<unknown> {
@@ -1580,6 +1588,119 @@ export async function configurationOperation<N extends ConfigurationOperationId>
       throw sentWriteFailure(error);
     }
   }, true));
+}
+
+// Test runs and the test queue (D3-7) ------------------------------------------
+
+/**
+ * The test-run operations a dashboard sends: the three retained mutations and the reads. `test_run.wait`, the intent
+ * lookup and the two administrative operations have no dashboard control and are never sent from here.
+ */
+export const dashboardTestRunOperations = Object.freeze([
+  "test_run.enqueue", "test_run.cancel", "test_queue.set",
+  "test_run.read", "test_run.logs", "test_run.summary", "test_run.history_list", "test_run.metrics", "test_run.compare", "test_queue.read",
+] as const satisfies readonly TestRunOperationId[]);
+export type DashboardTestRunOperationId = (typeof dashboardTestRunOperations)[number];
+export const dashboardTestRunMutations = Object.freeze(["test_run.enqueue", "test_run.cancel", "test_queue.set"] as const satisfies readonly DashboardTestRunOperationId[]);
+export type DashboardTestRunMutationId = (typeof dashboardTestRunMutations)[number];
+export type DashboardTestRunReadId = Exclude<DashboardTestRunOperationId, DashboardTestRunMutationId>;
+
+/** Own names of the dashboard's test-run operations only. */
+export function isDashboardTestRunOperationId(operation: unknown): operation is DashboardTestRunOperationId {
+  return typeof operation === "string" && (dashboardTestRunOperations as readonly string[]).includes(operation) && isTestRunOperationId(operation);
+}
+export function isDashboardTestRunMutationId(operation: unknown): operation is DashboardTestRunMutationId {
+  return typeof operation === "string" && (dashboardTestRunMutations as readonly string[]).includes(operation);
+}
+
+/** The operations acting for the originating coordination session: never sent unbound. */
+const SESSION_BOUND_TEST_OPERATIONS: ReadonlySet<string> = new Set(["test_run.enqueue", "test_run.cancel"]);
+/** The retained writes, which take an idempotency key; the queue limit is an absolute setting and takes none. */
+const KEYED_TEST_OPERATIONS: ReadonlySet<string> = new Set(["test_run.enqueue", "test_run.cancel"]);
+/** Reads whose answer may exceed the transport's 256 KiB, up to the contract's own bound. */
+const LARGE_TEST_ANSWERS: ReadonlySet<string> = new Set(["test_run.history_list", "test_run.metrics", "test_run.compare", "test_run.summary"]);
+
+/** Whether a test-run mutation takes an idempotency key. */
+export function isKeyedTestRunMutation(operation: DashboardTestRunMutationId): boolean {
+  return KEYED_TEST_OPERATIONS.has(operation);
+}
+
+/**
+ * The checked copy of a test-run answer for the parsed request: `decodeTestRunResult` decides its shape, and the
+ * answer must name what was asked: the run of a run request, the registration of a registration request, and for an
+ * enqueue also its worktree and preset. A comparison must name both runs in their order.
+ */
+function testRunAnswer<N extends DashboardTestRunOperationId>(operation: N, request: TestRunInput<N>, answer: unknown): TestRunResult<N> {
+  let result: TestRunResult<N>;
+  try { result = decodeTestRunResult(operation, answer); } catch { throw malformed(); }
+  const sent = request as { runId?: string; registrationId?: string; worktreePath?: string; presetId?: string; leftRunId?: string; rightRunId?: string };
+  const got = result as unknown as Record<string, unknown>;
+  const field = (value: unknown, key: string) => (typeof value === "object" && value !== null && Object.prototype.hasOwnProperty.call(value, key)
+    ? (value as Record<string, unknown>)[key] : undefined);
+  if (sent.runId !== undefined && got.runId !== undefined && got.runId !== sent.runId) throw mismatched();
+  if (operation === "test_run.summary" && field(got.summary, "runId") !== sent.runId) throw mismatched();
+  if (sent.registrationId !== undefined && got.registrationId !== undefined && got.registrationId !== sent.registrationId) throw mismatched();
+  if (sent.registrationId !== undefined && got.selection !== undefined && field(field(got.selection, "filter"), "registrationId") !== sent.registrationId) throw mismatched();
+  if (operation === "test_run.history_list") {
+    const items = got.items as readonly { summary: { registrationId: string } }[];
+    if (items.some(item => item.summary.registrationId !== sent.registrationId)) throw mismatched();
+  }
+  if (operation === "test_run.enqueue" && (got.worktreePath !== sent.worktreePath || got.presetId !== sent.presetId)) throw mismatched();
+  if (operation === "test_run.compare") {
+    const left = field(field(got.left, "summary"), "runId") ?? field(got.left, "runId");
+    const right = field(field(got.right, "summary"), "runId") ?? field(got.right, "runId");
+    if ((left !== undefined && left !== sent.leftRunId) || (right !== undefined && right !== sent.rightRunId)) throw mismatched();
+  }
+  return result;
+}
+
+/**
+ * One test-run or test-queue operation (D3-7: dispositions 3.6 and the queue) as `POST /api/operations/<id>`, under
+ * the same credential, bounds and tab coordination as every other request here. The input must pass the shared
+ * `parseTestRunInput` and never carries `idempotencyKey`; the body sent is the caller's input as serialized once.
+ *
+ * A read never carries a key and is repeated once with a fresh binding after a stale binding refusal, like every
+ * read. A mutation (`test_run.enqueue`, `test_run.cancel`, `test_queue.set`) is sent at most once and reports an
+ * unclassified failure after sending with the effect `unknown`; the two retained writes take at most one key, the
+ * absolute queue limit none. History, metrics, a summary and a comparison may answer up to the contract's 1 MiB. An enqueue and a cancellation
+ * act for the coordination session that originates the run, so they are never sent unbound: a missing handle is
+ * `coordination_required` and a capacity refusal is `coordination_capacity`, both before anything is sent. A
+ * cancellation records the intent only; the run stays running until its cleanup is confirmed. Status answers are the
+ * safe DTO, never output or a command; output is `test_run.logs` alone. An answer is delivered only as the checked
+ * copy `testRunAnswer` gives.
+ */
+export async function testRunOperation<N extends DashboardTestRunOperationId>(credential: ProjectReadCredential, operation: N, input: object,
+  options: { idempotencyKey?: string; signal?: AbortSignal; tab?: TabCoordination } = {}): Promise<TestRunResult<N>> {
+  const prepared = prepare(credential);
+  if (!isDashboardTestRunOperationId(operation)) throw localError("unknown_operation");
+  const raw = plainInput(input);
+  if (Object.prototype.hasOwnProperty.call(raw, "idempotencyKey")) throw localError("invalid_input");
+  const { idempotencyKey: key, signal, tab } = options;
+  const write = isDashboardTestRunMutationId(operation);
+  if (key !== undefined && (!write || !KEYED_TEST_OPERATIONS.has(operation) || typeof key !== "string" || !IDEMPOTENCY_KEY.test(key))) {
+    throw localError("invalid_idempotency_key");
+  }
+  const responseBytes = LARGE_TEST_ANSWERS.has(operation) ? TEST_RUN_RESULT_MAX_BYTES : MAX_RESPONSE_BYTES;
+  let serialized: string;
+  // The parsed body as sent: the answer is confirmed against it, never against `raw`, which the caller may change.
+  let request: TestRunInput<N>;
+  try { serialized = JSON.stringify(raw); request = parseTestRunInput(operation, JSON.parse(serialized)) as TestRunInput<N>; } catch { throw localError("invalid_input"); }
+  if (new TextEncoder().encode(serialized).byteLength > PROJECT_MUTATION_BODY_BYTES) throw localError("request_too_large");
+  if (!write) {
+    return coordinated(prepared, tab, signal, async presentation => testRunAnswer(operation, request, await post(prepared, operation, raw, signal, {
+      ...(presentation === undefined ? {} : { presentation }), serialized, responseBytes,
+    })));
+  }
+  return coordinated(prepared, tab, signal, async presentation => {
+    try {
+      const answer = await post(prepared, operation, raw, signal, {
+        ...(presentation === undefined ? {} : { presentation }), mutation: true, ...(key === undefined ? {} : { idempotencyKey: key }), serialized,
+      });
+      return testRunAnswer(operation, request, answer);
+    } catch (error) {
+      throw sentWriteFailure(error);
+    }
+  }, true, SESSION_BOUND_TEST_OPERATIONS.has(operation));
 }
 
 /**

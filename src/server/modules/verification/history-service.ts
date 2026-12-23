@@ -1,7 +1,7 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import type { StateStore, TestHistoryPosition } from "@/server/state-store";
 import type { TestRunSummary } from "@/shared/contracts";
-import type { TestHistoryFilter, TestHistoryPage, TestMetrics, TestMetricPopulation, TestDurationKey, TestRunComparison } from "@/shared/contracts/verification-history";
+import type { TestHistoryFilter, TestHistoryPage, TestMetrics, TestMetricPopulation, TestDurationKey, TestRunComparison, TestSummaryEntry } from "@/shared/contracts/verification-history";
 import { resourceMetrics, compareResources } from "./resource-statistics";
 import { parseHistoryInput, testComparisonSchema, testHistorySchema, testMetricsSchema, testSummarySchema } from "./history-input";
 
@@ -117,7 +117,15 @@ export class VerificationHistoryService {
 
   compare(input: unknown): TestRunComparison {
     const { projectId, leftRunId, rightRunId } = parseHistoryInput(testComparisonSchema, input);
-    const left = this.summary({ projectId, runId: leftRunId }), right = this.summary({ projectId, runId: rightRunId });
+    return this.compareEntries(this.summary({ projectId, runId: leftRunId }), this.summary({ projectId, runId: rightRunId }));
+  }
+
+  /**
+   * Compare two retained entries the caller has already resolved and
+   * authorized, possibly of different registrations or projects. It reads
+   * nothing; the release projection still decides which fields leave.
+   */
+  compareEntries(left: TestSummaryEntry, right: TestSummaryEntry): TestRunComparison {
     const a = left.summary, b = right.summary;
     const differences = { source: JSON.stringify(a.sourceIdentity) !== JSON.stringify(b.sourceIdentity), command: a.commandDigest !== b.commandDigest,
       profile: a.profileDigest !== b.profileDigest, preset: a.presetId !== b.presetId, worktree: a.worktreePath !== b.worktreePath };

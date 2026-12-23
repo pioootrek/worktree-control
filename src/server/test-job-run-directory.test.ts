@@ -156,7 +156,7 @@ describe("per-run private temporary directory", () => {
     const { root, manager, enqueue, seen, terminal, close } = await fixture();
     const run = enqueue(CHILD("setInterval(() => {}, 1000);"));
     const observed = await seen(run.id);
-    await expect(manager.administrativeStop(run.id)).resolves.toMatchObject({ action: "cancel" });
+    expect(manager.administrativeStopAdmitted(run.id)).toMatchObject({ action: "cancel" });
     await terminal(run.id, "cancelled");
     expect(existsSync(observed.TMPDIR)).toBe(false);
     expect(runDirectoriesIn(root)).toEqual([]);

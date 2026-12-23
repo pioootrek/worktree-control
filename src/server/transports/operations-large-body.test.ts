@@ -39,7 +39,7 @@ describe("large operations", () => {
       "config.environment_values_read", "config.environment_values_set", "config.read",
       "knowledge.attachment", "knowledge.attachments", "knowledge.check_attachment_batch", "knowledge.create_attachment",
       "profile.list", "profile.values_read", "profile.values_set", "runtime.metrics",
-      "test_profile.list", "test_profile.values_read", "test_profile.values_set",
+      "test_profile.list", "test_profile.values_read", "test_profile.values_set", "test_run.history_list",
     ]);
     expect(Object.isFrozen(OPERATIONS_LARGE_OPERATIONS)).toBe(true);
   });

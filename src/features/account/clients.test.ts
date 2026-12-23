@@ -1,9 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { AccountApiError, authStatus, getSession, isSessionLoss, parseBrowserSession, signIn, signOut } from "./account-client";
-import * as runtimeClient from "./runtime-client";
-
-const { isRuntimeSessionLoss, RuntimeApiError, testRunStatus } = runtimeClient;
 
 function jsonResponse(status: number, body: unknown): Response {
   return new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
@@ -100,36 +97,5 @@ describe("account client", () => {
   it("treats only a 401 as session loss, never a 403 denial", () => {
     expect(isSessionLoss(new AccountApiError(403, "origin_forbidden"))).toBe(false);
     expect(isSessionLoss(new Error("network"))).toBe(false);
-  });
-});
-
-describe("runtime client", () => {
-  it("no longer offers the retired runtime read; project reads use the operations client", () => {
-    expect("runtimeRead" in runtimeClient).toBe(false);
-  });
-
-  it("no longer offers the retired runtime mutation; claims and runtime control use the operations client", () => {
-    expect("runtimeMutate" in runtimeClient).toBe(false);
-  });
-
-  it("no longer offers the retired configuration route or preset discovery; both use the operations client", () => {
-    expect("runtimeConfiguration" in runtimeClient).toBe(false);
-    expect("testPresets" in runtimeClient).toBe(false);
-  });
-
-  it("maps denial codes without reinterpreting them", async () => {
-    stubFetch(jsonResponse(403, { code: "project_access_denied", error: "denied" }));
-    const cause = await testRunStatus("r", "p").catch(error => error);
-    expect(cause).toBeInstanceOf(RuntimeApiError);
-    expect(cause.status).toBe(403);
-    expect(cause.code).toBe("project_access_denied");
-    expect(isRuntimeSessionLoss(cause)).toBe(false);
-  });
-
-  it("treats a 401 as session loss", async () => {
-    const stub = stubFetch(jsonResponse(401, { code: "invalid_credential", error: "denied" }));
-    const cause = await testRunStatus("r", "p").catch(error => error);
-    expect((stub.mock.calls[0] as [string])[0]).toBe("/api/runtime/tests");
-    expect(isRuntimeSessionLoss(cause)).toBe(true);
   });
 });

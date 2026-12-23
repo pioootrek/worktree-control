@@ -20,6 +20,7 @@ import { useRegistrationActions, type RegistrationControls } from "@/features/pr
 import { AccountRegistrationControls } from "@/features/account/account-registration-controls";
 import { AccountRegistrationConfiguration } from "@/features/account/account-registration-configuration";
 import { AccountRegistrationValues } from "@/features/account/account-registration-values";
+import { AccountRegistrationTests } from "@/features/account/account-registration-tests";
 import type { ProjectPermission } from "@/shared/contracts/operations";
 import type { TabCoordination } from "@/features/coordination/tab-coordination";
 
@@ -40,8 +41,12 @@ import type { TabCoordination } from "@/features/coordination/tab-coordination";
  * session. It shows with the controls, reads a registration's structure only
  * when the account opens it, discovers presets only on their own request, and
  * reads literal values only inside the environment dialog on request. Nothing
- * there restarts the server. Test runs are not available to accounts on this
- * surface yet.
+ * there restarts the server. Test runs (D3-7) are the shared `test_run.*`
+ * operations, sent by `AccountRegistrationTests` on the same cookie and
+ * coordination session, which originates the runs it enqueues and alone may
+ * cancel them. They show with the controls, read the recent runs only when the
+ * account opens them, and read a run's status and its output separately, in
+ * its detail, on request.
  * An account that holds `secrets:*` without `project:read` sees no project in
  * `project.list`; `AccountRegistrationValues`, below the list whatever it
  * shows, reaches the values of a registration it names by ID without reading
@@ -643,6 +648,8 @@ function RegistrationItem({ registration, controls, permissions, worktrees, cred
       <AccountRegistrationControls registration={registration} controls={controls} permissions={permissions} worktrees={worktrees} nameId={nameId} />
       {/* Unmounted with the controls: hiding them drops everything the section read. */}
       <AccountRegistrationConfiguration registration={registration} permissions={permissions} mappingVersion={controls.view.mappingVersion}
+        credential={credential} coordination={coordination} onSessionLost={onSessionLost} nameId={nameId} />
+      <AccountRegistrationTests registration={registration} permissions={permissions} controls={controls}
         credential={credential} coordination={coordination} onSessionLost={onSessionLost} nameId={nameId} />
     </li>
   );

@@ -2,21 +2,19 @@ import { z } from "zod";
 import type { AuthenticatedPrincipal } from "../identity";
 import { RuntimeAccessDenied, ScopedRuntimeError, type RuntimeAuthorizer } from "../runtime";
 import type { StateStore } from "@/server/state-store";
-import type { ServerCapacityStatus, TestQueueStatus } from "@/shared/contracts";
+import type { ServerCapacityStatus } from "@/shared/contracts";
 
 const id = z.string().min(1).max(160);
 const logs = z.object({ projectId: id, limit: z.number().int().min(1).max(100).default(40) }).strict();
-const runLogs = z.object({ runId: id, projectId: id.optional(), limit: z.number().int().min(1).max(100).default(40) }).strict();
 const storage = z.object({ projectId: id, worktreePath: z.string().min(1).max(4096).optional() }).strict();
 
 /** Cache-only reads. No discovery, filesystem scan, timer, process or new admission budget. */
 export class ScopedDiagnostics {
   constructor(private readonly authority: RuntimeAuthorizer,
-    private readonly store: Pick<StateStore, "getProject" | "getWorktreeStorage" | "getTestRun">,
+    private readonly store: Pick<StateStore, "getProject" | "getWorktreeStorage">,
     private readonly sources: {
       logs(projectId: string, limit: number): { lines: string[]; truncated: boolean };
-      ownRun(actor: AuthenticatedPrincipal, input: { runId: string; projectId?: string }): { projectId: string };
-      capacity(): Pick<ServerCapacityStatus, "enabled" | "limit" | "used" | "available">; queue(): TestQueueStatus;
+      capacity(): Pick<ServerCapacityStatus, "enabled" | "limit" | "used" | "available">;
     }) {}
 
   actions(actor: AuthenticatedPrincipal) {
@@ -30,20 +28,6 @@ export class ScopedDiagnostics {
     const tail = this.sources.logs(input.projectId, input.limit);
     const result = { projectId: input.projectId, ...boundedLogs(tail.lines, input.limit, tail.truncated) };
     this.check(actor, input.projectId, "logs:read");
-    return result;
-  }
-
-  testLogs(actor: AuthenticatedPrincipal, value: unknown) {
-    const input = parse(runLogs, value);
-    const target = { runId: input.runId, ...(input.projectId ? { projectId: input.projectId } : {}) };
-    // Existing original principal/credential attribution and current tests:run are mandatory.
-    const status = this.sources.ownRun(actor, target);
-    this.check(actor, status.projectId, "logs:read");
-    const run = this.store.getTestRun(input.runId);
-    if (!run || run.projectId !== status.projectId) throw new RuntimeAccessDenied();
-    const result = { runId: input.runId, projectId: status.projectId, ...boundedLogs(run.logs, input.limit) };
-    this.sources.ownRun(actor, target);
-    this.check(actor, status.projectId, "logs:read");
     return result;
   }
 
@@ -69,12 +53,6 @@ export class ScopedDiagnostics {
     const { enabled, limit, used, available } = this.sources.capacity();
     this.aggregate(actor);
     return { enabled, limit, used, available };
-  }
-  queue(actor: AuthenticatedPrincipal) {
-    this.aggregate(actor);
-    const { limit, running, queued, admissionBlockReason } = this.sources.queue();
-    this.aggregate(actor);
-    return { limit, running, queued, available: Math.max(0, limit - running), admissionAvailable: !admissionBlockReason };
   }
   private aggregate(actor: AuthenticatedPrincipal) {
     if (actor.principalKind !== "agent" || actor.authenticationMethod !== "agent_token") throw new RuntimeAccessDenied();

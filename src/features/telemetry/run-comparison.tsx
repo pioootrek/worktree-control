@@ -6,7 +6,7 @@ import { Button } from "@/components/ui/button";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { useI18n } from "@/i18n/provider";
 import { cn } from "@/lib/utils";
-import type { TestRunComparison, TestSummaryEntry } from "@/shared/contracts/verification-history";
+import type { TelemetryComparison as TestRunComparison, TelemetryEntry as TestSummaryEntry } from "./telemetry-types";
 import type { TelemetryRequestError } from "./telemetry-client";
 import {
   caveatKey, DURATION_KEYS, formatBytes, formatCpu, formatDuration, formatSignedBytes, formatSignedCpu, formatSignedDuration, relativeChange,

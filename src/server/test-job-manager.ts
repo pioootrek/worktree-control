@@ -1,14 +1,15 @@
 import { AuthenticationProviderError } from "./modules/authentication";
+import { isDeepStrictEqual } from "node:util";
 import { randomUUID } from "node:crypto";
 import { spawn, type ChildProcess } from "node:child_process";
 
 import type { TestQueueStatus, TestRun } from "@/shared/contracts";
 import type { LogWriter } from "./log-writer";
-import type { StateStore, VerificationRequester } from "./state-store";
+import type { ClaimHolder, StateStore } from "./state-store";
 import { admissionOf, admitWithRetry, type DatabaseAdmission } from "./database-admission";
 
 import { OwnedProcessGroup } from "./owned-process-group";
-import { emptyTelemetry, emptyRunResources, resourceReason, observeRunResources, TEST_RESOURCE_INTERVAL_MS, type RunResourceObservation, type RunResourceOptions, RunTelemetryRecorder, verificationClock, PreparationSession, PreparationError, type VerificationClock, type EnqueueTestInput, administrativeStopAction, type AdministrableTestJobs, type AdministrativeStopAction, type TestRunOwnershipEvidence, RUN_DIRECTORY_CLEANUP_FAILED, RUN_DIRECTORY_REMOVAL_DEADLINE, RUN_DIRECTORY_UNAVAILABLE, withRunDirectory, type RunDirectories } from "./modules/verification";
+import { TestQueueError, type RegistryTestJobs, emptyTelemetry, emptyRunResources, resourceReason, observeRunResources, TEST_RESOURCE_INTERVAL_MS, type RunResourceObservation, type RunResourceOptions, RunTelemetryRecorder, verificationClock, PreparationSession, PreparationError, type VerificationClock, type EnqueueTestInput, administrativeStopAction, type AdministrativeStopAction, type TestRunOwnershipEvidence, RUN_DIRECTORY_CLEANUP_FAILED, RUN_DIRECTORY_REMOVAL_DEADLINE, RUN_DIRECTORY_UNAVAILABLE, withRunDirectory, type RunDirectories } from "./modules/verification";
 import { presetArgumentsOf } from "./test-command";
 import { compareSource, legacySourceEvidence, pendingSourceEvidence, qualifySource, type TestSourceObserver } from "./test-source-attribution";
 
@@ -48,7 +49,16 @@ export type { EnqueueTestInput } from "./modules/verification";
  */
 interface RunWrite { latest: TestRun; dirty: boolean; chain: Promise<void> | null }
 
-export class TestJobManager implements AdministrableTestJobs {
+/**
+ * An authorization refusal of an accepted run, as opposed to a source or
+ * preparation failure. The denial itself is not kept: its text can name a
+ * session or a claim holder, and this error reaches the run's record.
+ */
+class DispatchRefusedError extends Error {
+  constructor() { super("Uprawnienia lub rezerwacja zmieniły się przed startem testu."); }
+}
+
+export class TestJobManager implements RegistryTestJobs {
   private readonly telemetry: RunTelemetryRecorder;
   private readonly summaryMaintenance: NodeJS.Timeout;
   private persistenceFailure: unknown = null;
@@ -58,11 +68,11 @@ export class TestJobManager implements AdministrableTestJobs {
   private readonly preparationPromises = new Map<string, Promise<void>>();
   private readonly preparations = new Map<string, NonNullable<EnqueueTestInput["preparation"]>>();
   private readonly preparationSessions = new Map<string, PreparationSession>();
+  private readonly reauthorizers = new Map<string, NonNullable<EnqueueTestInput["reauthorize"]>>();
   private readonly observers = new Map<string, TestSourceObserver>();
   private readonly settlements = new Map<string, NonNullable<EnqueueTestInput["settle"]>>();
   private readonly finalizationObservers = new Map<string, NonNullable<EnqueueTestInput["finalized"]>>();
   private pathAdmission: (paths: string[]) => void = () => undefined;
-  private requesterAuthorizer: ((run: TestRun, requester: VerificationRequester) => void) | null = null;
   private installationFence: ((run: TestRun) => void) | null = null;
   private sourceObserver: TestSourceObserver | null = null;
   private runDirectories: RunDirectories | null = null;
@@ -105,11 +115,6 @@ export class TestJobManager implements AdministrableTestJobs {
   /** Installation recovery exclusions apply at enqueue and again before work. */
   configurePathAdmission(check: (paths: string[]) => void): void { this.pathAdmission = check; }
 
-  configureRequesterAuthorizer(authorize: (run: TestRun, requester: VerificationRequester) => void): void {
-    if (this.requesterAuthorizer) throw new Error("Test requester authorizer is already configured.");
-    this.requesterAuthorizer = authorize;
-  }
-
   /**
    * The check of a run without a requester (the installation's own legacy
    * enqueue, a controller-owned run), at every point a requester is checked:
@@ -120,18 +125,32 @@ export class TestJobManager implements AdministrableTestJobs {
    */
   configureInstallationFence(fence: (run: TestRun) => void): void { this.installationFence = fence; }
 
-  revalidateRequester(runId: string): void { this.authorizeRequester(this.requireRun(runId)); }
+  revalidateRequester(runId: string): void { this.authorizeDispatch(this.requireRun(runId)); }
+
+  private authorizeDispatch(run: TestRun): void {
+    try { this.authorizeRequester(run); } catch { throw new DispatchRefusedError(); }
+  }
 
   private authorizeRequester(run: TestRun): void {
-    const requester = this.store.getHumanTestRunRequester?.(run.id) ?? this.store.getTestRunRequester(run.id);
-    if (!requester) {
-      if (run.actor.startsWith("human:test:")) throw new Error("Human test attribution is unavailable.");
-      // Historical/installation and remote execution retain their existing policy, behind the controller's fence.
-      this.installationFence?.(run);
+    const origin = this.store.getTestRunOrigin(run.id);
+    const reauthorize = this.reauthorizers.get(run.id);
+    if (origin || reauthorize) {
+      // Neither missing evidence nor a missing closure may fall through to the
+      // controller/worker path. A registry decision is always synchronous.
+      if (!origin || !reauthorize) throw new TestQueueError("authorization_unavailable");
+      const result: unknown = reauthorize(run, origin);
+      if (result instanceof Promise) {
+        void result.catch(() => undefined);
+        throw new TestQueueError("authorization_unavailable");
+      }
       return;
     }
-    if (!this.requesterAuthorizer) throw new Error("Scoped test authorization is unavailable.");
-    this.requesterAuthorizer(run, requester);
+    // Historical requester rows remain readable for recovery only. They
+    // cannot supply a registry session or start a new job.
+    if (run.actor.startsWith("human:test:") || this.store.getHumanTestRunRequester?.(run.id) || this.store.getTestRunRequester(run.id)) {
+      throw new TestQueueError("authorization_unavailable");
+    }
+    this.installationFence?.(run);
   }
 
   configureSourceObserver(observer: TestSourceObserver): void {
@@ -178,19 +197,28 @@ export class TestJobManager implements AdministrableTestJobs {
     return this.status();
   }
 
-  enqueue(input: EnqueueTestInput): TestRun {
+  enqueue(input: EnqueueTestInput, commit?: () => void): TestRun {
     if (this.closed) throw new Error("Kolejka testów jest zamknięta.");
     if (this.admissionBlock) throw new Error(this.admissionBlock);
     this.pathAdmission([input.worktree.path, input.command.cwd]);
     const preparationTimeout = input.preparation?.timeoutMs;
     if (preparationTimeout !== undefined && (!Number.isInteger(preparationTimeout) || preparationTimeout < 1 || preparationTimeout > 30 * 60_000)) throw new Error("invalid_preparation_timeout");
-    if (input.idempotencyKey) {
+    if (input.origin || input.reauthorize || commit) {
+      if (!input.origin || !input.reauthorize || input.preparation) throw new TestQueueError("authorization_unavailable");
+      const intent = input.origin.intent;
+      // The registry owns receipt replay. Never replay a credential's intent
+      // by the old printable actor, or enqueue it again after receipt loss.
+      if (intent && this.store.findTestRunIntents(intent.credentialId, intent.credentialGeneration, intent.key).length) {
+        throw new TestQueueError("intent_conflict");
+      }
+    } else if (input.idempotencyKey) {
       const repeated = this.replay(input.actor, input.idempotencyKey, input.projectId, input.worktree.path, input.command.preset.id,
         presetArgumentsOf({ presetId: input.command.preset.id, executable: input.command.executable, args: input.command.args }));
       if (repeated) return repeated;
     }
     if (input.runId && this.store.hasTestRun(input.runId)) throw new Error("Execution identity is already accepted.");
     if (this.store.countTestRuns(["queued"]) >= MAX_QUEUED_RUNS) {
+      if (input.origin) throw new TestQueueError("queue_full");
       throw new Error(`Kolejka testów może zawierać najwyżej ${MAX_QUEUED_RUNS} oczekujących zadań.`);
     }
     const run: TestRun = {
@@ -223,9 +251,11 @@ export class TestJobManager implements AdministrableTestJobs {
       telemetry: { ...emptyTelemetry("observed"), resources: emptyRunResources("pending", this.resourceOptions.intervalMs ?? TEST_RESOURCE_INTERVAL_MS) },
       source: input.sourceObservation ? pendingSourceEvidence(input.sourceObservation) : legacySourceEvidence(),
     };
+    commit?.();
     this.telemetry.mark(run, "queuedAt");
-    try { this.store.saveTestRun(run, input.idempotencyKey, input.requester); }
+    try { this.store.saveTestRun(run, input.idempotencyKey, undefined, input.origin); }
     catch (error) { this.telemetry.forget(run.id); throw error; }
+    if (input.reauthorize) this.reauthorizers.set(run.id, input.reauthorize);
     this.environments.set(run.id, input.environment.environment);
     if (input.preparation) this.preparations.set(run.id, input.preparation);
     if (input.observe) this.observers.set(run.id, input.observe);
@@ -240,14 +270,31 @@ export class TestJobManager implements AdministrableTestJobs {
     return this.requireRun(run.id);
   }
 
-  /** Admitted as one operation; waits for other finalization without holding admission. */
+  /** Legacy/internal callers never cancel a registry run, even with its printable actor. */
   cancel(runId: string, actor: string, revalidate?: () => void): Promise<TestRun> {
     return this.admission.run(() => {
       revalidate?.();
-      return this.cancelAdmitted(runId, run => {
-        if (actor !== "local-user" && run.actor !== actor) throw new Error("Tylko autor testu może go anulować.");
-      });
+      const run = this.requireRun(runId);
+      if (run.actor !== actor || this.store.getTestRunOrigin(runId)) throw new Error("Tylko autor testu może go anulować.");
+      // Read before the cancellation: a staged write hands back the same record, which it then changes.
+      const queued = run.phase === "queued";
+      const cancelled = this.cancelAdmitted(runId);
+      const finishing = this.finalizations.get(runId);
+      // Existing internal callers expect a queued run's log to be closed.
+      if (finishing && queued) return this.admission.idle(async () => { await finishing; return cancelled; });
+      return cancelled;
     });
+  }
+
+  /** The registry already authorized this exact session. No wait, including for a queued log close. */
+  cancelIntent(runId: string, session: ClaimHolder, commit: () => void): TestRun {
+    const origin = this.store.getTestRunOrigin(runId);
+    if (!origin || !isDeepStrictEqual(origin.session, session)) throw new TestQueueError("not_originating_session");
+    const run = this.active.get(runId)?.run ?? this.read(runId);
+    if (!run) throw new TestQueueError("run_not_found");
+    if (run.phase !== "queued" && run.phase !== "running" || this.finalizations.has(runId)) throw new TestQueueError("run_terminal");
+    commit();
+    return this.cancelAdmitted(runId);
   }
 
   /**
@@ -315,36 +362,24 @@ export class TestJobManager implements AdministrableTestJobs {
     return true;
   }
 
-  /**
-   * Protected local-administrator stop of exactly one run. There is no actor
-   * parameter: the owner socket's caller is authorized by the bootstrap, and
-   * this never reuses or impersonates the run's original requester. The
-   * decision and its effect happen in one admitted phase, so a natural exit,
-   * a concurrent cancellation or finalization cannot be overtaken. Only this
-   * manager's own verified process group is ever signalled.
-   */
-  administrativeStop(runId: string): Promise<{ action: AdministrativeStopAction; before: TestRunOwnershipEvidence | null }> {
-    return this.admission.run(async () => {
-      const before = this.administrativeEvidence(runId);
-      const action = before ? administrativeStopAction(before) : "none";
-      if (action === "cancel") await this.cancelAdmitted(runId, () => undefined);
-      if (action === "cleanup_retry") {
-        // Retry only the owned group's cleanup; the recorded stop cause and
-        // process result stay as observed (an exit is never turned into a cancel).
-        const active = this.active.get(runId)!;
-        void this.complete(active);
-        if (this.persistenceFailure) throw this.persistenceFailure;
-        this.onChange(active.run.projectId);
-      }
-      return { action, before };
-    });
+  /** The admitted caller owns authorization and audit. Only a verified owned group can be signalled. */
+  administrativeStopAdmitted(runId: string): { action: AdministrativeStopAction; before: TestRunOwnershipEvidence | null } {
+    const before = this.administrativeEvidence(runId);
+    const action = before ? administrativeStopAction(before) : "none";
+    if (action === "cancel") this.cancelAdmitted(runId);
+    if (action === "cleanup_retry") {
+      // A retry never changes the observed exit or original stop cause.
+      const active = this.active.get(runId)!;
+      void this.complete(active);
+      if (this.persistenceFailure) throw this.persistenceFailure;
+      this.onChange(active.run.projectId);
+    }
+    return { action, before };
   }
 
-  private async cancelAdmitted(runId: string, authorize: (run: TestRun) => void): Promise<TestRun> {
-    const persisted = this.requireRun(runId);
+  private cancelAdmitted(runId: string): TestRun {
     const active = this.active.get(runId);
-    const run = active?.run ?? persisted;
-    authorize(run);
+    const run = active?.run ?? this.requireRun(runId);
     const session = this.preparationSessions.get(runId);
     if (run.phase === "queued" && session) {
       session.cancel();
@@ -358,14 +393,14 @@ export class TestJobManager implements AdministrableTestJobs {
       this.telemetry.mark(run, "stopRequestedAt");
       run.phase = "cancelled";
       run.finishedAt = this.clock.wallNow();
-      const preparation = this.preparationPromises.get(run.id);
-      if (preparation) {
-        this.persistNow(run);
-        this.onChange(run.projectId);
-      } else {
-        await this.admission.idle(() => this.finish(run));
+      // Remove it from dispatch before yielding. The preparation flow, when
+      // present, owns finalization and keeps the slot until its observer returns.
+      this.persistNow(run);
+      if (!this.preparationPromises.has(run.id)) {
+        void this.finish(run).catch(error => this.recordPersistenceFailure(run, error));
       }
-      return this.read(run.id) ?? run;
+      this.onChange(run.projectId);
+      return run;
     }
     if (!active || run.phase !== "running") return run;
     // A timeout that already initiated teardown remains the stop cause, even
@@ -391,7 +426,7 @@ export class TestJobManager implements AdministrableTestJobs {
       // Cancellation is requested synchronously when admission is free, before any exit can race it.
       const listed = this.admission.tryRun(() => this.store.listPendingTestRuns());
       const unfinished = listed.ran ? listed.value : await admitWithRetry(this.admission, () => this.store.listPendingTestRuns(), { reserved: true });
-      const cancellations = await Promise.allSettled(unfinished.map((run) => this.cancel(run.id, "local-user")));
+      const cancellations = await Promise.allSettled(unfinished.map(run => this.admission.run(() => this.cancelAdmitted(run.id))));
       await Promise.allSettled(this.preparationPromises.values());
       await Promise.all([...this.active.values()].map((active) => this.complete(active)));
       await Promise.all(this.finalizations.values());
@@ -509,7 +544,7 @@ export class TestJobManager implements AdministrableTestJobs {
     };
     session?.signal.addEventListener("abort", preparationStopped, { once: true });
     try {
-      await this.admission.run(() => { this.authorizeRequester(run); this.pathAdmission([run.worktreePath, run.cwd]); });
+      await this.admission.run(() => { this.authorizeDispatch(run); this.pathAdmission([run.worktreePath, run.cwd]); });
       if (preparation) {
         const input = await preparation.prepare(session!);
         session!.throwIfAborted();
@@ -582,18 +617,18 @@ export class TestJobManager implements AdministrableTestJobs {
       }
       const failed = await this.admission.run(() => {
         if (this.read(run.id)?.phase !== "queued") return false;
-        run.source.reasonCodes = [...new Set([...run.source.reasonCodes, "source_preflight_failed"])];
+        const cause = session?.signal.aborted ? session.signal.reason : error;
+        const refused = cause instanceof DispatchRefusedError;
+        const code = refused ? "authorization_refused" : cause instanceof PreparationError ? cause.code : "preparation_failed";
+        run.source.reasonCodes = [...new Set([...run.source.reasonCodes, ...(refused ? [code] : ["source_preflight_failed", code])])];
         run.source = qualifySource(run.source);
         this.telemetry.mark(run, "prepareFinishedAt");
-        const cause = session?.signal.aborted ? session.signal.reason : error;
-        const code = cause instanceof PreparationError ? cause.code : "preparation_failed";
-        run.source.reasonCodes = [...new Set([...run.source.reasonCodes, code])];
         run.telemetry!.termination = code === "preparation_cancelled" ? "cancel" : code === "preparation_timeout" ? "timeout" : "rejected";
         run.telemetry!.cleanup = session ? "confirmed" : "not_required";
         if (session?.signal.aborted) this.telemetry.mark(run, "cleanupFinishedAt");
         run.phase = code === "preparation_cancelled" ? "cancelled" : code === "preparation_timeout" ? "timed_out" : "failed";
         run.finishedAt = this.clock.wallNow();
-        run.error = session ? code : `Nie udało się sprawdzić źródła testu: ${String(error)}`;
+        run.error = session ? code : refused ? cause.message : `Nie udało się sprawdzić źródła testu: ${String(error)}`;
         this.persistNow(run);
         return true;
       });
@@ -621,7 +656,7 @@ export class TestJobManager implements AdministrableTestJobs {
    */
   private start(run: TestRun): Promise<void> | undefined {
     if (this.closed || this.read(run.id)?.phase !== "queued") return undefined;
-    this.authorizeRequester(run);
+    this.authorizeDispatch(run);
     this.pathAdmission([run.worktreePath, run.cwd]);
     this.preparationSessions.get(run.id)?.throwIfAborted();
     this.preparations.get(run.id)?.starting?.();
@@ -1028,6 +1063,7 @@ export class TestJobManager implements AdministrableTestJobs {
     const pendingPersistence = this.logPersistence.get(runId);
     if (pendingPersistence) clearTimeout(pendingPersistence);
     this.logPersistence.delete(runId);
+    this.reauthorizers.delete(runId);
     this.environments.delete(runId);
     this.timeouts.delete(runId);
   }

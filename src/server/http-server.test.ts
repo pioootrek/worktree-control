@@ -26,18 +26,17 @@ async function fixture(options: {
   mkdirSync(directory, { recursive: true });
   writeFileSync(join(directory, "index.html"), "<!doctype html><title>Switcher</title>");
   const capacity = { enabled: true, limit: 2, used: 0, available: 2, holders: [] };
-  const testQueue = { limit: 1, running: 0, queued: 0 };
-  const dashboard = vi.fn(async () => ({ projects: [], capacity, testQueue }));
-  const dashboardLive = vi.fn(() => ({ projects: [], capacity, testQueue }));
+  const dashboard = vi.fn(async () => ({ projects: [], capacity }));
+  const dashboardLive = vi.fn(() => ({ projects: [], capacity }));
   const refreshProjectMetadata = vi.fn(async () => ({
     project: { id: "project-1" }, runtime: { error: null },
-    worktrees: [], storage: [], testRuns: [],
+    worktrees: [], storage: [],
   }));
   const addProject = vi.fn(async () => ({ id: "project-1" }));
   const removeProject = vi.fn(async () => ({ id: "project-1", name: "App" }));
   const executeKnowledge = vi.fn(() => ({ ok: true }));
   const setServerCapacity = vi.fn(() => capacity);
-  const setTestQueueLimit = vi.fn(() => testQueue);
+  const setTestQueueLimit = vi.fn();
   const enqueueTest = vi.fn(async () => ({ id: "run-1", phase: "queued" }));
   const cancelTest = vi.fn(async () => ({ id: "run-1", phase: "cancelled" }));
   const testRun = vi.fn(() => ({ id: "run-1", phase: "running" }));
@@ -106,7 +105,6 @@ describe("controller access boundary", () => {
     expect(await response.json()).toEqual({
       projects: [],
       capacity: { enabled: true, limit: 2, used: 0, available: 2, holders: [] },
-      testQueue: { limit: 1, running: 0, queued: 0 },
       mcp: {
         phase: "running",
         endpoint: "http://127.0.0.1:47832/mcp",
@@ -540,36 +538,18 @@ describe("controller access boundary", () => {
     expect(setServerCapacity).toHaveBeenCalledWith({ enabled: true, limit: 2 });
   });
 
-  it("updates the test limit and controls test runs", async () => {
+  it("refuses retired test routes before legacy authentication or dispatch, even with a token", async () => {
     const { base, cancelTest, enqueueTest, setTestQueueLimit, testRun } = await fixture();
-    const headers = { "Content-Type": "application/json", "X-Worktree-Control-Token": "test-access-token" };
-    expect((await fetch(`${base}/api/settings/test-queue`, {
-      method: "POST", headers, body: JSON.stringify({ limit: 3 }),
-    })).status).toBe(200);
-    expect(setTestQueueLimit).toHaveBeenCalledWith(3);
-
-    const queued = await fetch(`${base}/api/projects/project-1/tests`, {
-      method: "POST", headers, body: JSON.stringify({ worktreePath: "/code/web", presetId: "node:test" }),
-    });
-    expect(queued.status).toBe(202);
-    expect(enqueueTest).toHaveBeenCalledWith("project-1", "/code/web", "node:test", undefined, undefined, undefined);
-    expect((await fetch(`${base}/api/projects/project-1/tests`, {
-      method: "POST", headers, body: JSON.stringify({ worktreePath: "/code/web", presetId: "node:qa", args: ["--viewport", "mobile"] }),
-    })).status).toBe(202);
-    expect(enqueueTest).toHaveBeenLastCalledWith("project-1", "/code/web", "node:qa", undefined, undefined, ["--viewport", "mobile"]);
-    for (const args of [[], [""], "--diff", [1], Array.from({ length: 33 }, () => "--a")]) {
-      expect((await fetch(`${base}/api/projects/project-1/tests`, {
-        method: "POST", headers, body: JSON.stringify({ worktreePath: "/code/web", presetId: "node:qa", args }),
-      })).status).toBe(400);
+    for (const path of ["/api/settings/test-queue", "/api/runtime/tests", "/api/projects/project-1/tests", "/api/test-runs/run-1",
+      "/api/test-runs/run-1/cancel", "/api/projects/project-1/test-runs?limit=1", "/api/projects/project-1/test-runs/run-1",
+      "/api/projects/project-1/test-metrics", "/api/projects/project-1/test-run-comparison"]) {
+      for (const method of ["GET", "POST"]) {
+        const response = await fetch(base + path, { method, headers: method === "GET" ? {} : { "X-Worktree-Control-Token": "test-access-token" } });
+        expect(response.status, path).toBe(404);
+        expect(await response.json()).toEqual({ code: "not_found" });
+      }
     }
-    expect(enqueueTest).toHaveBeenCalledTimes(2);
-
-    expect((await fetch(`${base}/api/test-runs/run-1`, { headers })).status).toBe(200);
-    expect(testRun).toHaveBeenCalledWith("run-1");
-    const cancelled = await fetch(`${base}/api/test-runs/run-1/cancel`, { method: "POST", headers, body: "{}" });
-    expect(cancelled.status).toBe(200);
-    expect(await cancelled.json()).toEqual({ run: { id: "run-1", phase: "cancelled" } });
-    expect(cancelTest).toHaveBeenCalledWith("run-1");
+    for (const call of [cancelTest, enqueueTest, setTestQueueLimit, testRun]) expect(call).not.toHaveBeenCalled();
   });
 
   it("queues a storage refresh for an explicit worktree", async () => {

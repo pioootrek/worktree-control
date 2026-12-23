@@ -18,6 +18,7 @@ import {
   type ConfigurationInput, type ConfigurationMutationId, type ConfigurationOperationId,
 } from "../../src/shared/contracts/configuration-operations";
 import { decodeConfigurationResult, type ConfigurationResult } from "../../src/shared/contracts/configuration-results";
+import type { TestRunOperationId } from "../../src/shared/contracts/test-run-operations";
 import {
   isKnowledgeAttachmentName, isKnowledgeAttachmentWrite, knowledgeAttachmentNames, parseKnowledgeAttachment,
 } from "../../src/shared/contracts/knowledge-attachment-operations";
@@ -29,6 +30,7 @@ import {
 } from "../../src/shared/contracts/operations";
 import { accountOperationsFixture, answerAccountOperation, publicError, type AccountOperationsFixture } from "./account-operations-fixture";
 import { createCoordination, isCoordinationOperation, type CoordinationCredential, type CoordinationFixture } from "./coordination-fixture";
+import { admitTestRun, decideTestRun, isTestRunMutation, isTestRunOperation, type FixtureTestRun } from "./test-run-fixture";
 
 /**
  * Static-export fixture for the closed account mode. It stubs the closed
@@ -125,6 +127,13 @@ import { createCoordination, isCoordinationOperation, type CoordinationCredentia
  * instead. Each released answer is checked against the shared result schema,
  * and one the contract refuses is recorded in `errors`. Nothing here starts,
  * stops or restarts a server.
+ *
+ * Test runs (D3-7) run on `/api/operations/test_run.<name>` under the cookie
+ * alone, recorded in `testRunCalls` as they arrive and decided by the shared
+ * test-run fixture (`test-run-fixture.ts`) over each registration's
+ * `testRuns`, after visibility and the operation's permission (`tests:read`,
+ * `logs:read` beside it for the output, `tests:run` for an enqueue or a
+ * cancellation). `testRunOverride` answers one call instead.
  *
  * `coordination.*` is answered by `fixture.coordination` for the current
  * cookie session. Each session object is its own credential identity, so a
@@ -225,6 +234,10 @@ export interface AccountFixture {
   configurationCalls: ConfigurationCall[];
   /** Checked first for every admitted configuration operation; an answer is delivered as given with no effect, null falls through. */
   configurationOverride: ((call: ConfigurationCall) => { status: number; json: unknown } | null) | null;
+  /** Every test-run operation (D3-7), recorded as it arrives (a held or refused one included). */
+  testRunCalls: TestRunCall[];
+  /** Checked first for every admitted test-run operation; an answer is delivered as given with no effect, null falls through. */
+  testRunOverride: ((call: TestRunCall) => { status: number; json: unknown } | null) | null;
   /** Answer (or, without an answer, abort) every held request for a path, or for all paths. Settles once delivered. */
   releaseHeld(path?: string, answer?: { status: number; json: unknown }): Promise<void>;
   establish(): void;
@@ -289,6 +302,9 @@ export interface ConfigurationCall {
   coordination: string | null;
 }
 
+/** One request of a test-run operation as the fixture received it. */
+export interface TestRunCall extends Omit<ConfigurationCall, "operation"> { operation: TestRunOperationId }
+
 /** The six mutations' own IDs. */
 export const isProjectMutation = (operation: string): operation is ProjectMutationId => (projectMutationIds as readonly string[]).includes(operation);
 
@@ -336,6 +352,8 @@ export interface FixtureRegistration extends Omit<RegistrationStatus, "registrat
   discovered?: Omit<RegistrationWorktrees, "registrationId">;
   /** Its stored configuration (D3-6), literals included; `fixtureConfiguration()` when omitted. Never released by a project read. */
   configuration?: FixtureConfiguration;
+  /** Its test runs (D3-7), newest first; none when omitted. Never released by a project read. */
+  testRuns?: FixtureTestRun[];
 }
 
 /** One project the signed-in account may read (`project:read`). */
@@ -1095,6 +1113,39 @@ function defaultKnowledge(call: KnowledgeCall): KnowledgeAnswer {
   return { json: { items: [], nextOffset: null, total: 0, counts: { active: 0, now: 0, next: 0, blocked: 0, done: 0, all: 0 } } };
 }
 
+/** The permissions of each test-run operation the account page sends, beside `project:read`. */
+const testRunPermissions = (operation: TestRunOperationId): readonly ProjectPermission[] =>
+  operation === "test_run.logs" ? ["tests:read", "logs:read"] : isTestRunMutation(operation) ? ["tests:run"] : ["tests:read"];
+
+/** Decides one admitted test-run operation: visibility and permission on the run's project, then the shared store. */
+function decideAccountTestRun(projects: FixtureProject[], call: TestRunCall, input: Parameters<typeof decideTestRun>[1], clock: { runs: number }) {
+  const effect = isTestRunMutation(call.operation) ? "not_started" : null;
+  const registrations = projects.flatMap(project => project.registrations.map(registration => ({ project, registration })));
+  const { registrationId, runId } = call.body;
+  const target = registrations.find(({ registration }) => registration.registrationId === registrationId
+    || registration.testRuns?.some(run => run.runId === runId));
+  if (!target) return publicError("not_found", 404, "resource_not_found", "none", effect);
+  const held = permissionsOf(target.project);
+  if (!testRunPermissions(call.operation).every(permission => held.includes(permission))) return publicError("forbidden", 403, "permission_denied", "none", effect);
+  return decideTestRun(call.operation, input, {
+    snapshots: registrations.map(({ registration }) => {
+      const { presets } = configurationOf(registration);
+      return {
+        project: { id: registration.registrationId }, testRuns: (registration.testRuns ??= []),
+        testPresets: Object.entries(presets).map(([worktreePath, found]) => ({ worktreePath, presets: found })),
+        worktrees: Object.keys(presets).map(path => ({ path, head: "abcdef123456", dirty: false })),
+      };
+    }),
+    queue: { limit: 1, running: 0, queued: 0 },
+    claim: id => {
+      const found = registrations.find(({ registration }) => registration.registrationId === id)?.registration;
+      if (found?.ownClaim) return { relation: "own", claimId: found.ownClaim.claimId, worktreePath: found.ownClaim.worktreePath };
+      return found?.claim === "other" ? { relation: "other", claimId: "", worktreePath: "" } : undefined;
+    },
+    unlisted: new Set(), coordination: call.coordination, clock,
+  });
+}
+
 /** Each simulated cookie session object is one credential identity for coordination, across tabs. */
 const cookieSessions = new WeakMap<object, string>();
 
@@ -1134,6 +1185,8 @@ export async function mountAccount(page: Page, options: AccountFixtureOptions = 
     lifecycleOverride: null,
     configurationCalls: [],
     configurationOverride: null,
+    testRunCalls: [],
+    testRunOverride: null,
     async releaseHeld(path, answer) {
       const matching = held.filter(entry => path === undefined || entry.path === path);
       for (const entry of matching) held.splice(held.indexOf(entry), 1);
@@ -1153,6 +1206,7 @@ export async function mountAccount(page: Page, options: AccountFixtureOptions = 
   let totpPending = false;
   const mutationStore: Omit<MutationStore, "projects" | "installationPermissions"> = { clock: 0, created: 0 };
   const lifecycleClock = { claims: 100 };
+  const testRunClock = { runs: 100 };
   /** Committed mutations by key: the operation, the body as sent and the retained answer, a snapshot. */
   const retainedMutations = new Map<string, { operation: ProjectMutationId; body: string; answer: { status: number; json: unknown } }>();
   /** Committed configuration writes by key, as `retainedMutations`. */
@@ -1199,6 +1253,11 @@ export async function mountAccount(page: Page, options: AccountFixtureOptions = 
         authorization: headers.authorization ?? null, productToken: headers["x-worktree-control-token"] ?? null, coordination: headers["coordination-session"] ?? null,
       } : null;
       if (configurationCall) fixture.configurationCalls.push(configurationCall);
+      const testRunCall: TestRunCall | null = operation !== null && isTestRunOperation(operation) ? {
+        operation, body: isPlainObject(body) ? body : {}, idempotencyKey: headers["idempotency-key"] ?? null,
+        authorization: headers.authorization ?? null, productToken: headers["x-worktree-control-token"] ?? null, coordination: headers["coordination-session"] ?? null,
+      } : null;
+      if (testRunCall) fixture.testRunCalls.push(testRunCall);
       if (fixture.holds.has(url.pathname)) { held.push({ path: url.pathname, route }); return; }
       const fail = (status: number, code: string) => route.fulfill({ status, json: { code, error: `Fixture ${code}` } });
       const requireSession = () => {
@@ -1278,8 +1337,8 @@ export async function mountAccount(page: Page, options: AccountFixtureOptions = 
           fixture.errors.push(`Retired configuration route used for ${String(body?.operation)}`);
           return fail(404, "invalid_request");
         case "/api/runtime/tests":
-          // The presets action was retired in D3-6 for `test_preset.list`; the rest stays deferred to D3-7.
-          if (body?.operation === "presets") fixture.errors.push("Retired preset discovery route used");
+          // Retired: presets in D3-6 for `test_preset.list`, runs in D3-7 for the `test_run.*` operations.
+          fixture.errors.push(`Retired test route used for ${String(body?.operation)}`);
           return fail(404, "invalid_request");
         case "/api/knowledge":
           // Retired in D3-3b with no alias: the listener refuses the path before any authentication or dispatch.
@@ -1399,6 +1458,23 @@ export async function mountAccount(page: Page, options: AccountFixtureOptions = 
                 // A retained answer is a snapshot: later changes of the store never reach a replay.
                 if (write) retainedConfiguration.set(key!, { operation: name as ConfigurationMutationId, body: fingerprint, answer: structuredClone(answer) });
               }
+              return reply(answer);
+            }
+            if (testRunCall) {
+              const reply = (answer: { status: number; json: unknown }) => route.fulfill({ status: answer.status, json: answer.json, headers: { "Cache-Control": "no-store" } });
+              const { operation: name } = testRunCall;
+              if (testRunCall.authorization !== null || testRunCall.productToken !== null) {
+                fixture.errors.push(`Test operation ${name} carried a credential header`);
+                return reply(publicError("unauthenticated", 401, "invalid_credential", "reauthenticate", isTestRunMutation(name) ? "not_started" : null));
+              }
+              const admitted = admitTestRun(name, body, testRunCall.idempotencyKey, testRunCall.coordination);
+              if ("refusal" in admitted) { fixture.errors.push(admitted.problem); return reply(admitted.refusal); }
+              const refused = fixture.coordination.admit(request, operation, cookieCredential());
+              if (refused) return reply(isTestRunMutation(name) ? { status: refused.status, json: { error: { ...(refused.json as { error: object }).error, effect: "not_started" } } } : refused);
+              const overridden = fixture.testRunOverride?.(testRunCall) ?? null;
+              if (overridden) return reply(overridden);
+              const { problem, ...answer } = decideAccountTestRun(fixture.projects, testRunCall, admitted.input, testRunClock);
+              if (problem) fixture.errors.push(problem);
               return reply(answer);
             }
             if (mutationCall) {

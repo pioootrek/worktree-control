@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { dashboardFixture, testRunFixture } from "../../../tests/ui/dashboard-fixture";
+import { dashboardFixture } from "../../../tests/ui/dashboard-fixture";
+import { summaryOf, testRunFixture } from "../../../tests/ui/test-run-fixture";
+import { NO_TEST_ACTIVITY, type TestActivity } from "@/features/verification/test-activity";
 import { cacheBlock, currentMetrics, storageRows, sumKnown } from "./resource-summary";
 
 describe("resource summary", () => {
@@ -23,7 +25,7 @@ describe("resource summary", () => {
     expect(currentMetrics(snapshot)).toBe(false);
   });
   it("blocks cleanup of active, reserved, measuring, testing or missing worktrees", () => {
-    const snapshot = dashboardFixture().projects[0];
+    const snapshot: ReturnType<typeof dashboardFixture>["projects"][number] & { tests: TestActivity } = { ...dashboardFixture().projects[0], tests: NO_TEST_ACTIVITY };
     const row = storageRows([snapshot])[0];
     expect(cacheBlock(row)).toBeNull();
     snapshot.runtime.phase = "running"; snapshot.runtime.worktreePath = row.worktree.path;
@@ -35,9 +37,10 @@ describe("resource summary", () => {
     expect(cacheBlock(row, null)).toBeNull();
     row.storage.status = "scanning";
     expect(cacheBlock(row)).toBe("scanning");
-    row.storage.status = "available"; snapshot.testRuns = [testRunFixture({ phase: "queued" })];
+    // A queued run of the worktree, as the registry's history released it (D3-7).
+    row.storage.status = "available"; snapshot.tests = { runs: [summaryOf(testRunFixture({ phase: "queued", startedAt: null, finishedAt: null, processOutcome: null, exitCode: null }))], failure: null, truncated: false };
     expect(cacheBlock(row)).toBe("tests");
-    snapshot.testRuns = []; row.worktree.prunable = true;
+    snapshot.tests = NO_TEST_ACTIVITY; row.worktree.prunable = true;
     expect(cacheBlock(row)).toBe("missing");
   });
 });

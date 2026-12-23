@@ -1,7 +1,8 @@
 import type { TabCoordination } from "@/features/coordination/tab-coordination";
 import { classifyReadFailure, type ReadFailure } from "@/features/projects/project-management-model";
 import { configurationOperation, type ProjectReadCredential } from "@/features/projects/project-reads-client";
-import type { ProjectSnapshot } from "@/shared/contracts";
+import type { AggregateProjectSnapshot } from "@/shared/contracts";
+import { NO_TEST_ACTIVITY } from "@/features/verification/test-activity";
 import type { ConfiguredSnapshot, PresetDiscovery, RegistrationConfiguration } from "./configuration-model";
 
 /**
@@ -66,10 +67,10 @@ export async function readConfigurations(registrationIds: readonly string[], opt
 }
 
 /**
- * A snapshot with this refresh's reads. A refusal of access clears what was shown; any other failure keeps the last
+ * A snapshot with this refresh's reads, keeping the runs it or the previous snapshot carried. A refusal of access clears what was shown; any other failure keeps the last
  * value beside the failure, so it reads as stale; a discovery that was not asked for keeps the previous one.
  */
-export function configure(snapshot: ProjectSnapshot, previous: ConfiguredSnapshot | undefined, reads: RegistrationReads | undefined): ConfiguredSnapshot {
+export function configure(snapshot: AggregateProjectSnapshot, previous: ConfiguredSnapshot | undefined, reads: RegistrationReads | undefined): ConfiguredSnapshot {
   const merge = <T>(outcome: Outcome<T> | null | undefined, value: T | null, failure: ReadFailure | null): [T | null, ReadFailure | null] => {
     if (outcome === null || outcome === undefined) return [value, failure];
     if (outcome.ok) return [outcome.value, null];
@@ -79,5 +80,7 @@ export function configure(snapshot: ProjectSnapshot, previous: ConfiguredSnapsho
   const [presets, presetsFailure] = reads === undefined
     ? [previous?.presets ?? null, previous?.presetsFailure ?? null]
     : merge(reads.presets, previous?.presets ?? null, previous?.presetsFailure ?? null);
-  return { ...snapshot, configuration, configurationFailure, presets, presetsFailure };
+  // The runs come from their own reads (`test-run-reads.ts`): an aggregate refresh keeps the last ones.
+  const tests = "tests" in snapshot ? (snapshot as ConfiguredSnapshot).tests : previous?.tests ?? NO_TEST_ACTIVITY;
+  return { ...snapshot, configuration, configurationFailure, presets, presetsFailure, tests };
 }

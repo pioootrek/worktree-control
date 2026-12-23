@@ -2,7 +2,8 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { TabCoordination } from "@/features/coordination/tab-coordination";
 import { ProjectReadError } from "@/features/projects/project-reads-client";
-import type { ProjectSnapshot } from "@/shared/contracts";
+import type { AggregateProjectSnapshot as ProjectSnapshot } from "@/shared/contracts";
+import { NO_TEST_ACTIVITY } from "@/features/verification/test-activity";
 import { configure, readConfigurations } from "./configuration-reads";
 
 const mocked = vi.hoisted(() => ({
@@ -26,7 +27,7 @@ const options = (extra: Partial<Parameters<typeof readConfigurations>[1]> = {}) 
   structure: true, discover: () => false, fatal: () => false, ...extra,
 });
 const read = (registrationId: string) => ({ registrationId, revision: 1 });
-const snapshot = (id: string) => ({ project: { id }, runtime: {}, worktrees: [], storage: [], testRuns: [] }) as unknown as ProjectSnapshot;
+const snapshot = (id: string) => ({ project: { id }, runtime: {}, worktrees: [], storage: [] }) as unknown as ProjectSnapshot;
 
 beforeEach(() => {
   calls.length = 0;
@@ -68,7 +69,7 @@ describe("configure", () => {
   const configuration = { registrationId: "a", revision: 2 } as never;
 
   it("clears a refused structure and keeps another failure beside the last value", () => {
-    const previous = { ...snapshot("a"), configuration, configurationFailure: null, presets: null, presetsFailure: null };
+    const previous = { ...snapshot("a"), configuration, configurationFailure: null, presets: null, presetsFailure: null, tests: NO_TEST_ACTIVITY };
     expect(configure(snapshot("a"), previous, { configuration: { ok: false, failure: "access" }, presets: null }).configuration).toBeNull();
     const stale = configure(snapshot("a"), previous, { configuration: { ok: false, failure: "busy" }, presets: null });
     expect(stale.configuration).toBe(configuration);
@@ -77,10 +78,14 @@ describe("configure", () => {
 
   it("keeps what a pass did not read", () => {
     const presets = { registrationId: "a", worktrees: [] };
-    const previous = { ...snapshot("a"), configuration, configurationFailure: null, presets, presetsFailure: null };
+    const tests = { runs: [], failure: null, truncated: false };
+    const previous = { ...snapshot("a"), configuration, configurationFailure: null, presets, presetsFailure: null, tests };
     const next = configure(snapshot("a"), previous, { configuration: null, presets: null });
     expect(next.configuration).toBe(configuration);
     expect(next.presets).toBe(presets);
     expect(configure(snapshot("a"), previous, undefined).presets).toBe(presets);
+    // The runs come from their own reads: an aggregate refresh keeps them, and a first snapshot starts with none.
+    expect(next.tests).toBe(tests);
+    expect(configure(snapshot("a"), undefined, undefined).tests).toBe(NO_TEST_ACTIVITY);
   });
 });

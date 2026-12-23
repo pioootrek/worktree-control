@@ -8,9 +8,8 @@ import { initializeOperationRetention, type OperationRetention } from "../server
 import { activateCoordinationSessions } from "../server/bootstrap/coordination-activation";
 import { createControllerRestoreFailure, createControllerShutdown } from "../server/bootstrap/controller-shutdown";
 import { projectAdminHandler } from "../server/bootstrap/project-administration";
-import { TEST_RUN_ADMIN_COMMAND, testRunAdminHandler } from "../server/bootstrap/test-run-administration";
-import { TestRunAdministration } from "../server/modules/verification";
-import { runTestRunCommand } from "./test-run-administration";
+import { testRunWrite, runTestRunCommand } from "./test-run-commands";
+import { testRunPorts } from "../server/bootstrap/test-runs";
 import { createDevVault } from "../server/bootstrap/dev-vault";
 import { runDevVaultCommand } from "./dev-vault";
 import { loadRemoteVerificationConfig, runRemoteVerificationCommand } from "./remote-verification";
@@ -30,7 +29,7 @@ import { assertLocalKnowledgeCommand, parseKnowledgeCommandArgs, runKnowledgeCom
 import { isKnowledgeOperationsCommand, isKnowledgeOperationsMutation, runKnowledgeOperationCommand } from "./knowledge-operations";
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, realpathSync } from "node:fs";
-import { homedir, networkInterfaces, tmpdir, userInfo } from "node:os";
+import { homedir, networkInterfaces, tmpdir } from "node:os";
 import { extname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -92,13 +91,6 @@ import { WorktreeStorageManager } from "../server/worktree-storage";
 import { TestJobManager } from "../server/test-job-manager";
 import { openRunDirectoryRoot, unavailableRunDirectories } from "../server/infrastructure/run-directories";
 
-/** The socket is 0600 in a 0700 directory, so its peer runs as the controller's own OS account. */
-function administrativeOperator() {
-  let user: string | null = null;
-  try { user = userInfo().username; } catch { /* Unnamed accounts keep only the UID. */ }
-  return { kind: "local-admin-socket" as const, uid: process.getuid?.() ?? null, user };
-}
-
 function option(name: string, args = process.argv): string | undefined {
   const index = args.indexOf(name);
   return index === -1 ? undefined : args[index + 1];
@@ -124,6 +116,11 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
   // A removed command (`identity`) is refused before any path, handoff check, lock, store, socket or network request.
   const removed = removedCommandRefusal(process.argv.slice(2));
   if (removed !== null) throw new Error(removed);
+  if (command === "test-run") {
+    sessionOutput = testRunWrite(process.argv[3]) ? createThreadsCreateOutput() : createSessionDescribeOutput();
+    await runTestRunCommand(process.argv.slice(3), sessionOutput);
+    return;
+  }
   if (command === "configuration") {
     sessionOutput = configurationWrite(process.argv[3]) ? createThreadsCreateOutput() : createSessionDescribeOutput();
     await runConfigurationCommand(process.argv.slice(3), sessionOutput);
@@ -265,10 +262,6 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
     if (withoutPathOptions(process.argv.slice(4)).length) throw new Error("Usage: mcp diagnostics [--data-dir PATH] [--state-dir PATH]");
     const result = await requestAdminSocket(paths.adminSocketPath, { command: "mcp-diagnostics" }, 5000, 64 * 1024);
     writeCliLine(JSON.stringify(result, null, 2));
-    return;
-  }
-  if (command === "test-run") {
-    process.exitCode = await runTestRunCommand(withoutPathOptions(process.argv.slice(3)), paths.adminSocketPath, { write: writeCliLine });
     return;
   }
   if (command === "config" && process.argv[3] === "path") {
@@ -474,8 +467,7 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
     if (authentication.mode() === "better-auth") {
       if (!publicOrigin) throw new Error("Account authentication requires a canonical HTTPS --public-url.");
       await authentication.prepareAccountMode();
-      browserAuthentication = await providerAdministration.prepareBrowserAuthentication({ origin: publicOrigin,
-        verification: service });
+      browserAuthentication = await providerAdministration.prepareBrowserAuthentication({ origin: publicOrigin });
     }
     await store.admission.run(() => authentication.assertStartupPolicy());
     // Once per opened store (a handoff reopen is a new owner lifetime), before any listener:
@@ -544,6 +536,7 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
     projectReads: { placement: processes, git, waitPool: service.statusWaitPool() }, knowledge: { changed: events.publishKnowledge },
     // The attachment family (D3-2c) over this controller's object directory and installed policy.
     attachments: { objectDirectory: paths.knowledgeAttachmentDirectory, limits: knowledgeLimits },
+    testRuns: testRunPorts(store, { jobs: tests, git, service, logs }),
     configuration: {
       vaultEntries: registrationId => devVault.configurationEntries(registrationId),
       changed(registrationId) {
@@ -664,16 +657,8 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
       publish: (change) => events.publish(change),
       maintenance: () => maintenance,
     });
-    const testRunHandler = testRunAdminHandler({
-      administration: new TestRunAdministration({
-        jobs: tests, audit: store, admission: store.admission, operator: administrativeOperator,
-        log: (event, details) => logs.controller(event, details),
-      }),
-      maintenance: () => maintenance,
-    });
     adminSocket = await listenAdminSocket(paths.adminSocketPath, body => {
       if (body && typeof body === "object" && "command" in body && body.command === "project") return projectHandler(body);
-      if (body && typeof body === "object" && "command" in body && body.command === TEST_RUN_ADMIN_COMMAND) return testRunHandler(body);
       if (body && typeof body === "object" && "command" in body && body.command === "auth-provider") return providerAdministration.execute(body);
       if (body && typeof body === "object" && "command" in body && (body.command === "backup" || body.command === "backup-remote" || body.command === "backup-monitor" || body.command === "user-export-recovery")) return backupHandler(body);
       if (body && typeof body === "object" && "command" in body && body.command === "mcp-diagnostics") {

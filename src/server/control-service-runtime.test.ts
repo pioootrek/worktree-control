@@ -198,7 +198,10 @@ describe("ControlService runtime effects", () => {
       await vi.waitFor(() => expect(store.getTestRun(legacy.id)?.phase).toBe("failed"));
       await vi.waitFor(() => expect(store.getTestRun(godot.id)?.phase).toBe("passed"));
       expect(store.getTestRun(legacy.id)).toMatchObject({ startedAt: null });
-      expect(store.getTestRun(legacy.id)?.error).toContain("zarezerwowany przez sesję koordynacji");
+      expect(store.getTestRun(legacy.id)).toMatchObject({
+        error: "Uprawnienia lub rezerwacja zmieniły się przed startem testu.",
+        source: { reasonCodes: expect.arrayContaining(["authorization_refused"]) },
+      });
       // The refusal touched no claim.
       expect(store.claimSlots().readClaim(claimId, Date.now())).toMatchObject({ registrationId: project.id, worktreePath: "/code/web" });
     } finally {

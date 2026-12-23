@@ -106,6 +106,36 @@ export type ClaimHolderBinding =
   | { readonly kind: "local_operator"; readonly installationId: string; readonly actor: "operator"; readonly via: "unix"; readonly mode: "open" | "token" | "better-auth"; readonly policyGeneration: number };
 /** The holder, structurally the operations' `CoordinationSessionRef`. */
 export interface ClaimHolder { readonly id: string; readonly generation: number; readonly binding: ClaimHolderBinding }
+
+/** Server facts only. No session secret, presentation, token or provider reference. */
+export type TestRunPrincipal = { readonly kind: "account"; readonly accountId: string }
+  | { readonly kind: "installation" } | { readonly kind: "operator" };
+export interface TestIntentOrigin {
+  readonly principal: TestRunPrincipal;
+  readonly credentialId: string;
+  readonly credentialGeneration: number;
+  readonly projectId: string | null;
+  readonly worktree: string;
+  readonly preset: string;
+  readonly key: string;
+  readonly digest: string;
+  readonly digestVersion: number;
+}
+export interface TestRunOrigin {
+  readonly registrationId: string;
+  readonly mappingVersion: number;
+  readonly projectId: string | null;
+  readonly reservationId: string | null;
+  readonly session: ClaimHolder;
+  readonly principal: TestRunPrincipal;
+  readonly args: readonly string[];
+  /** Credential-bound keyed enqueues only. */
+  readonly intent: TestIntentOrigin | null;
+}
+export interface StoredTestIntent extends TestRunOrigin {
+  readonly runId: string;
+  readonly intent: TestIntentOrigin;
+}
 /** One live claim instance. `version` is its slot's revision, advanced by a switch. */
 export interface LiveClaim {
   readonly claimId: string;
@@ -219,7 +249,11 @@ export interface StateStore extends ConfigurationStore {
   getTestRunRequester(id: string): TestRunRequester | null;
   /** Marked rows with absent/corrupt attribution throw, never become legacy jobs. */
   getHumanTestRunRequester?(id: string): HumanTestRunRequester | null;
-  saveTestRun(run: TestRun, idempotencyKey?: string, requester?: VerificationRequester): void;
+  testRunRegistrationId(runId: string): string | null;
+  getTestRunOrigin(runId: string): TestRunOrigin | null;
+  /** At most two candidates. Only a single exact match with retained run details can prove an outcome. */
+  findTestRunIntents(credentialId: string, generation: number, key: string): StoredTestIntent[];
+  saveTestRun(run: TestRun, idempotencyKey?: string, requester?: VerificationRequester, origin?: TestRunOrigin): void;
   markInterruptedTestRuns(): void;
   pruneTestSummaryHistory(): number;
   getWorktreeStorage(projectId: string, worktreePath: string): WorktreeStorageSnapshot | null;

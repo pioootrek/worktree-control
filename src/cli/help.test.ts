@@ -9,7 +9,9 @@ import { afterEach, describe, expect, it } from "vitest";
 
 import packageJson from "../../package.json";
 import type { AppPaths } from "../server/paths";
+import { OperationError, publicError } from "../server/modules/operations";
 import { projectRoles } from "../shared/contracts/operations";
+import { testRunOperationIds } from "../shared/contracts/test-run-operations";
 import { parseProviderArguments } from "./auth-provider-input";
 import { CLI_HELP, cliInformation, IDENTITY_REMOVED, removedCommandRefusal } from "./help";
 import { assertProjectAction, PROJECT_USAGE, REMOVED_PROJECT_ACTIONS } from "./project-management";
@@ -88,6 +90,17 @@ describe("CLI help and version", () => {
     expect(CLI_HELP).toContain("See docs/authentication.md, \"Retire owner sessions\".");
     // Help describes current behaviour only; it names no planned follow-up stage.
     expect(CLI_HELP).not.toMatch(/D3-|later release|planned/i);
+  });
+
+  it("lists the fourteen test-run operations with their input and key rules, and no removed test-run form (D3-7)", () => {
+    const lines = CLI_HELP.split("\n"), start = lines.findIndex(line => line.startsWith("  test-run "));
+    const end = lines.findIndex((line, index) => index > start && /^ {2}\S/.test(line));
+    const section = lines.slice(start, end).join("\n");
+    expect(lines[start]).toContain("OPERATION --input-stdin [--data-dir PATH] [--state-dir PATH]");
+    expect([...section.matchAll(/\btest_(?:run|queue)\.[a-z_]+/g)].map(([id]) => id).sort()).toEqual([...testRunOperationIds].sort());
+    expect(section).toContain("--idempotency-key KEY for enqueue, cancel or administrative stop");
+    expect(section).toContain("originalKey");
+    expect(CLI_HELP).not.toMatch(/inspect <run-id>|stop <run-id>|--wait-seconds|--request-id/);
   });
 
   it("lists as removed only identity commands the CLI really refuses, before any path or lock", () => {
@@ -352,7 +365,7 @@ describe("CLI help and version", () => {
     expect(readdirSync(home)).toEqual([]);
   }, 60_000);
 
-  it("refuses the removed project list, add and remove, identity and legacy Knowledge commands before any path, lock, store or controller request (D3-1e, D3-3b)", async () => {
+  it("refuses the removed project list, add and remove, identity, test-run inspect and stop and legacy Knowledge commands before any path, lock, store or controller request (D3-1e, D3-3b, D3-7)", async () => {
     const root = mkdtempSync(join(tmpdir(), "worktree-control-project-list-"));
     directories.push(root);
     const home = join(root, "home");
@@ -368,6 +381,8 @@ describe("CLI help and version", () => {
       cwd: repositoryRoot, env: environment, encoding: "utf8", timeout: 30_000,
     }).then(() => null, (error: { code?: number; stdout?: string; stderr?: string }) => error);
     const explicit = ["--data-dir", join(root, "explicit-data"), "--state-dir", join(root, "explicit-state")];
+    const runId = "4f9a8b8e-3c51-4c55-9a0f-1d6d5a3f0b21";
+    const testRunRefusal = JSON.stringify({ error: publicError(new OperationError("invalid_request", "invalid_test_run_input")) });
     const cases: Array<[string[], string]> = [
       [["project", "list"], PROJECT_USAGE], [["project", "list", "--json"], PROJECT_USAGE], [["project", "list", "--json", ...explicit], PROJECT_USAGE],
       [["project", "add", join(root, "repository"), "--port", "3000", ...explicit], REMOVED_PROJECT_ACTIONS.add!],
@@ -380,8 +395,10 @@ describe("CLI help and version", () => {
       [["knowledge", "link_runtime", ...explicit], legacyKnowledgeRefusal("link_runtime")!],
       [["knowledge", "unknown_operation", "--json", "{}", ...explicit], KNOWLEDGE_USAGE],
       [["knowledge", ...explicit], KNOWLEDGE_USAGE],
+      // The removed test-run verbs (D3-7) have no alias and are refused without reading standard input.
+      ...[["inspect", runId], ["stop", runId, "--reason", "stuck run"]].map((args): [string[], string] => [["test-run", ...args, ...explicit], testRunRefusal]),
     ];
-    // At most three processes at a time: four rounds stay well inside the test's 60 s.
+    // At most three processes at a time: five rounds stay well inside the test's 60 s.
     const results = await mapWithLimit(cases, 3, ([args]) => run(args));
     for (const [index, result] of results.entries()) {
       expect(result, cases[index]![0].join(" ")).toMatchObject({ code: 1, stdout: "" });

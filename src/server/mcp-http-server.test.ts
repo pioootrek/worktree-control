@@ -6,13 +6,15 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import type { DashboardResponse, ProjectSnapshot } from "@/shared/contracts";
+import type { AggregateProjectSnapshot as ProjectSnapshot } from "@/shared/contracts";
 import type { ControlService } from "./control-service";
 import { createMcpControllerServer, type McpControllerServer } from "./mcp-http-server";
 
 const controllers: McpControllerServer[] = [];
 /** Legacy project, identity and configuration handlers have no aliases. */
 const RETIRED_TOOLS = [
+  "run_test", "get_test_run", "get_test_run_status", "get_test_run_logs", "cancel_test_run", "wait_for_status_change",
+  "list_test_runs", "get_test_run_summary", "get_test_metrics", "compare_test_runs", "get_test_queue",
   "get_identity", "list_projects", "get_project_status", "get_project_status_compact", "list_worktrees",
   "list_test_presets", "get_project_configuration", "set_project_environment", "list_environment_profiles",
   "save_environment_profile", "select_environment_profile", "delete_environment_profile", "list_test_environment_profiles",
@@ -72,7 +74,6 @@ const snapshot: ProjectSnapshot = {
     history: [],
     error: null,
   }],
-  testRuns: [],
   worktrees: [{
     path: "/code/web",
     head: "abc",
@@ -178,28 +179,15 @@ describe("MCP loopback server", () => {
 
   it("authenticates clients, exposes project tools, and never presents a lease or reaches a retired claim or runtime path", async () => {
     const capacity = { enabled: true, limit: 2, used: 1, available: 1, holders: [{ projectId, projectName: "Web", phase: "running" as const }] };
-    const testQueue = { limit: 1, running: 0, queued: 0 };
-    const dashboard = vi.fn(async (): Promise<DashboardResponse> => ({ projects: [snapshot], capacity, testQueue }));
+    const dashboard = vi.fn();
     const projectSummaries = vi.fn(() => [{ project: snapshot.project, runtime: snapshot.runtime }]);
     const projectSnapshot = vi.fn(async () => snapshot);
-    const waitForStatusChange = vi.fn(() => ({ changed: false, epoch: "epoch", cursor: "run-cursor", retryAfterMs: 1000 }));
-    const queuedRun = { id: "f70af07d-d065-41a7-8918-c61ca5a2b833", phase: "queued" as const };
-    const enqueueTest = vi.fn(async () => queuedRun);
-    const testRun = vi.fn(() => queuedRun);
-    const cancelTest = vi.fn(() => ({ ...queuedRun, phase: "cancelled" as const }));
-    const compactTestRunStatus = vi.fn(() => ({ schemaVersion: 1, epoch: "epoch", cursor: "run-cursor", observedAt: "2026-09-08T00:00:00.000Z", retryAfterMs: 1000, status: { runId: queuedRun.id } }));
     const service = {
       dashboard,
       projectSummaries,
       serverCapacity: vi.fn(() => capacity),
-      testQueueStatus: vi.fn(() => testQueue),
       projectSnapshot,
-      enqueueTest,
-      testRun,
-      cancelTest,
-      compactTestRunStatus,
       runtimeLogs: vi.fn(() => ({ projectId, lines: ["ready"], retainedLines: 1, truncated: false })),
-      waitForStatusChange,
     } as unknown as ControlService;
     const controller = createMcpControllerServer({ service, port: 0, accessToken: "mcp-test-token-with-enough-entropy" });
     controllers.push(controller);
@@ -247,18 +235,8 @@ describe("MCP loopback server", () => {
     await client.connect(transport);
     expect((await client.listTools()).tools.map(({ name }) => name)).toEqual([
       "get_server_capacity",
-      "get_test_queue",
       "get_runtime_logs",
       "get_project_storage",
-      "run_test",
-      "get_test_run",
-      "list_test_runs",
-      "get_test_run_summary",
-      "get_test_metrics",
-      "compare_test_runs",
-      "get_test_run_status",
-      "wait_for_status_change",
-      "cancel_test_run",
       "configure_godot_web",
       "get_web_export_status",
       "rebuild_web_export",
@@ -268,76 +246,21 @@ describe("MCP loopback server", () => {
     const capacityText = (capacityResult as { content: Array<{ type: "text"; text: string }> }).content[0].text;
     expect(JSON.parse(capacityText)).toMatchObject({ enabled: true, limit: 2, used: 1, available: 1 });
 
-    const testQueueResult = await client.callTool({ name: "get_test_queue", arguments: {} });
-    const testQueueText = (testQueueResult as { content: Array<{ type: "text"; text: string }> }).content[0].text;
-    expect(JSON.parse(testQueueText)).toEqual(testQueue);
-
     // Retired project and configuration tools must not fall through to a snapshot read.
     const snapshots = projectSnapshot.mock.calls.length;
     for (const name of RETIRED_TOOLS) expect(await client.callTool({ name, arguments: { projectId } })).toMatchObject(notFound(name));
     expect(projectSnapshot).toHaveBeenCalledTimes(snapshots);
     expect(projectSummaries).not.toHaveBeenCalled();
     expect(dashboard).not.toHaveBeenCalled();
-    // Only the capacity and queue views stay as resources; the project URIs and both templates are gone.
-    expect((await client.listResources()).resources.map(({ uri }) => uri)).toEqual(["worktree-switcher://capacity", "worktree-switcher://tests/queue"]);
+    // Only the capacity view stays as a resource; the project URIs and both templates are gone.
+    expect((await client.listResources()).resources.map(({ uri }) => uri)).toEqual(["worktree-switcher://capacity"]);
     expect((await client.listResourceTemplates()).resourceTemplates).toEqual([]);
-    for (const uri of ["worktree-switcher://projects", `worktree-switcher://projects/${projectId}/status`, `worktree-switcher://projects/${projectId}/worktrees`]) {
+    for (const uri of ["worktree-switcher://tests/queue", "worktree-switcher://projects", `worktree-switcher://projects/${projectId}/status`, `worktree-switcher://projects/${projectId}/worktrees`]) {
       await expect(client.readResource({ uri })).rejects.toMatchObject({ code: -32602, message: expect.stringContaining(`Resource ${uri} not found`) });
     }
     const capacityResource = await client.readResource({ uri: "worktree-switcher://capacity" });
     expect(JSON.parse((capacityResource.contents[0] as { text: string }).text)).toMatchObject({ enabled: true, limit: 2, used: 1, available: 1 });
     expect(projectSummaries).not.toHaveBeenCalled();
-    // D3-3c: the legacy wait keeps only its run target, bound to this session's owner; project.wait replaces the project one.
-    const waitTool = (await client.listTools()).tools.find(tool => tool.name === "wait_for_status_change")!;
-    expect(waitTool.inputSchema).toMatchObject({ required: ["runId", "cursor"], additionalProperties: false });
-    expect(Object.keys(waitTool.inputSchema.properties ?? {}).sort()).toEqual(["cursor", "runId", "timeoutMs"]);
-    const waited = await client.callTool({ name: "wait_for_status_change", arguments: { runId: queuedRun.id, cursor: "run-cursor", timeoutMs: 10 } });
-    expect(waited.isError).toBeFalsy();
-    expect(JSON.stringify(waited)).toContain("run-cursor");
-    expect(waitForStatusChange).toHaveBeenCalledWith({ runId: queuedRun.id, cursor: "run-cursor", timeoutMs: 10 }, expect.stringMatching(/^agent:mcp:/), expect.anything());
-    const waitsBefore = waitForStatusChange.mock.calls.length;
-    // The retired project target fails input validation, alone or beside a run: never a dispatch.
-    for (const args of [{ projectId, cursor: "project-cursor", timeoutMs: 10 }, { projectId, runId: queuedRun.id, cursor: "run-cursor", timeoutMs: 10 }]) {
-      const refused = await client.callTool({ name: "wait_for_status_change", arguments: args });
-      expect(refused).toMatchObject({ isError: true, content: [{ type: "text", text: expect.stringContaining("Input validation error") }] });
-    }
-    expect(waitForStatusChange).toHaveBeenCalledTimes(waitsBefore);
-
-    await client.callTool({
-      name: "run_test",
-      arguments: { projectId, worktreePath: "/code/web", presetId: "node:test", idempotencyKey: "test-job-1" },
-    });
-    expect(enqueueTest).toHaveBeenCalledWith(projectId, "/code/web", "node:test", {
-      owner: expect.stringMatching(/^agent:mcp:/), leaseToken: undefined,
-    }, "test-job-1", undefined);
-    await client.callTool({
-      name: "run_test",
-      arguments: { projectId, worktreePath: "/code/web", presetId: "node:qa", idempotencyKey: "test-job-args", args: ["--viewport", "mobile"] },
-    });
-    expect(enqueueTest).toHaveBeenLastCalledWith(projectId, "/code/web", "node:qa", {
-      owner: expect.stringMatching(/^agent:mcp:/), leaseToken: undefined,
-    }, "test-job-args", ["--viewport", "mobile"]);
-    const enqueued = enqueueTest.mock.calls.length;
-    for (const args of [[], [""], "--diff", Array.from({ length: 33 }, () => "--a")]) {
-      const refused = await client.callTool({
-        name: "run_test",
-        arguments: { projectId, worktreePath: "/code/web", presetId: "node:qa", idempotencyKey: "test-job-bad-args", args },
-      });
-      expect(refused.isError).toBe(true);
-    }
-    expect(enqueueTest).toHaveBeenCalledTimes(enqueued);
-    const compactEnqueue = await client.callTool({
-      name: "run_test",
-      arguments: { projectId, worktreePath: "/code/web", presetId: "node:test", idempotencyKey: "test-job-compact", responseMode: "compact" },
-    });
-    expect(JSON.stringify(compactEnqueue)).toContain("run-cursor");
-    await client.callTool({ name: "get_test_run", arguments: { runId: queuedRun.id } });
-    expect(testRun).toHaveBeenCalledWith(queuedRun.id);
-    await client.callTool({ name: "cancel_test_run", arguments: { runId: queuedRun.id } });
-    expect(cancelTest).toHaveBeenCalledWith(queuedRun.id, { owner: expect.stringMatching(/^agent:mcp:/) });
-
-    const compactRun = await client.callTool({ name: "get_test_run_status", arguments: { runId: queuedRun.id } });
-    expect(JSON.stringify(compactRun)).toContain("run-cursor");
     const storageResult = await client.callTool({ name: "get_project_storage", arguments: { projectId } });
     const storageText = (storageResult as { content: Array<{ type: "text"; text: string }> }).content[0].text;
     expect(JSON.parse(storageText)[0]).toMatchObject({ worktreePath: "/code/web", nextCacheBytes: 300_000 });

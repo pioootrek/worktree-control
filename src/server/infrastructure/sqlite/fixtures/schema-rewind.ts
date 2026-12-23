@@ -1,3 +1,4 @@
+import { testRunOriginTriggers } from "../test-run-origin-migration";
 import { claimCutoverTriggers } from "../claim-cutover-migration";
 import { rmSync } from "node:fs";
 import Sqlite from "better-sqlite3";
@@ -50,6 +51,10 @@ function step55Definitions(): Record<OperatorRebuiltTable, string> {
  * in them: nothing refers to a slot, and the registrations they name stay.
  */
 export function rewindClaimSlots(database: Database.Database): void {
+  if (database.prepare("SELECT 1 FROM schema_migrations WHERE version=62").get()) {
+    for (const trigger of testRunOriginTriggers) database.exec(`DROP TRIGGER IF EXISTS ${trigger.name}`);
+    database.exec("DROP TABLE test_run_origins; DELETE FROM schema_migrations WHERE version=62");
+  }
   if (!database.prepare("SELECT 1 FROM schema_migrations WHERE version=60").get()) return;
   if (database.prepare("SELECT 1 FROM schema_migrations WHERE version=61").get()) {
     for (const trigger of claimCutoverTriggers) database.exec(`DROP TRIGGER IF EXISTS ${trigger.name}`);

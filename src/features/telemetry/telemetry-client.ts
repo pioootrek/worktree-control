@@ -1,46 +1,45 @@
-import type { TestHistoryFilter, TestHistoryPage, TestMetrics, TestRunComparison } from "@/shared/contracts/verification-history";
-import { filterQuery, HISTORY_PAGE_SIZE } from "./telemetry-model";
+import { TestRunFailure, type TestRunSession } from "@/features/verification/test-run-session";
+import { HISTORY_PAGE_SIZE } from "./telemetry-model";
+import type { TelemetryComparison, TelemetryFilter, TelemetryMetrics, TelemetryPage } from "./telemetry-types";
 
-export type TelemetryErrorKind = "unauthorized" | "forbidden" | "invalid" | "not_found" | "failed";
+export type TelemetryErrorKind = "forbidden" | "failed";
 
-/** A safe, classified read failure. The message is the server's localized text when present. */
+/** A safe, classified read failure. The message is the session's fixed, localized text: never the controller's. */
 export class TelemetryRequestError extends Error {
-  constructor(readonly kind: TelemetryErrorKind, message: string, readonly status: number | null) {
+  constructor(readonly kind: TelemetryErrorKind, message: string) {
     super(message);
     this.name = "TelemetryRequestError";
   }
 }
 
-export interface TelemetryAccess { token: string; locale: string; fetcher?: typeof fetch }
-
-const projectPath = (projectId: string) => `/api/projects/${encodeURIComponent(projectId)}`;
-
-async function read<T>(access: TelemetryAccess, path: string, signal: AbortSignal): Promise<T> {
-  const response = await (access.fetcher ?? fetch)(path, {
-    cache: "no-store",
-    signal,
-    headers: { "Accept-Language": access.locale, "X-Worktree-Control-Token": access.token },
-  });
-  let body: unknown = null;
-  try { body = await response.json(); } catch { body = null; }
-  if (response.ok) return body as T;
-  const message = body && typeof body === "object" && "error" in body && typeof body.error === "string" ? body.error : `HTTP ${response.status}`;
-  const kind: TelemetryErrorKind = response.status === 401 ? "unauthorized" : response.status === 403 ? "forbidden"
-    : response.status === 404 ? "not_found" : response.status === 400 ? "invalid" : "failed";
-  throw new TelemetryRequestError(kind, message, response.status);
+/**
+ * A failure of one analysis read: a refusal of access is `forbidden`, anything else `failed` with the session's
+ * fixed text. A lost login was already reported by the session; a cancellation is passed on unchanged.
+ */
+export function telemetryFailure(cause: unknown): TelemetryRequestError {
+  if (cause instanceof TelemetryRequestError) return cause;
+  if (cause instanceof TestRunFailure) return new TelemetryRequestError(cause.read === "access" ? "forbidden" : "failed", cause.message);
+  return new TelemetryRequestError("failed", "");
 }
 
-export function fetchTestMetrics(access: TelemetryAccess, filter: TestHistoryFilter, signal: AbortSignal) {
-  return read<TestMetrics>(access, `${projectPath(filter.projectId)}/test-metrics?${filterQuery(filter)}`, signal);
+async function read<T>(run: () => Promise<T>, signal: AbortSignal): Promise<T> {
+  try { return await run(); } catch (cause) {
+    if (signal.aborted) throw new DOMException("The operation was aborted.", "AbortError");
+    throw telemetryFailure(cause);
+  }
 }
 
-export function fetchTestHistory(access: TelemetryAccess, filter: TestHistoryFilter, cursor: string | null, signal: AbortSignal, limit = HISTORY_PAGE_SIZE) {
-  return read<TestHistoryPage>(access, `${projectPath(filter.projectId)}/test-runs?${filterQuery(filter, { limit, cursor })}`, signal);
+export function fetchTestMetrics(session: TestRunSession, filter: TelemetryFilter, signal: AbortSignal): Promise<TelemetryMetrics> {
+  return read(() => session.read("test_run.metrics", filter, signal), signal);
 }
 
-export function fetchTestComparison(access: TelemetryAccess, projectId: string, leftRunId: string, rightRunId: string, signal: AbortSignal) {
-  const query = new URLSearchParams({ leftRunId, rightRunId });
-  return read<TestRunComparison>(access, `${projectPath(projectId)}/test-run-comparison?${query}`, signal);
+export function fetchTestHistory(session: TestRunSession, filter: TelemetryFilter, cursor: string | null, signal: AbortSignal, limit = HISTORY_PAGE_SIZE): Promise<TelemetryPage> {
+  const page = { ...filter, limit: Math.min(50, Math.max(1, Math.trunc(limit))), ...(cursor ? { cursor } : {}) };
+  return read(() => session.read("test_run.history_list", page, signal), signal);
+}
+
+export function fetchTestComparison(session: TestRunSession, leftRunId: string, rightRunId: string, signal: AbortSignal): Promise<TelemetryComparison> {
+  return read(() => session.read("test_run.compare", { leftRunId, rightRunId }, signal), signal);
 }
 
 export function isAbort(cause: unknown): boolean {

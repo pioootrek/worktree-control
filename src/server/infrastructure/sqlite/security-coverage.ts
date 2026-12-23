@@ -1,3 +1,4 @@
+import { TEST_RUN_ORIGIN_TABLES, TEST_RUN_ORIGIN_VERSION, testRunOriginFenceTriggers, testRunOriginTriggers } from "./test-run-origin-migration";
 import { CLAIM_CUTOVER_VERSION, CLAIM_CLOCK_TABLES, claimClockFenceTriggers, claimCutoverTriggers, switchGuard } from "./claim-cutover-migration";
 import { SECURITY_TABLES, securityTriggers } from "./security-fence-migration";
 import { UPGRADE_MARKER_SECURITY_TABLES, upgradeMarkerTriggers } from "./upgrade-marker-migration";
@@ -34,6 +35,7 @@ export const SECURITY_COVERAGE: ReadonlyArray<{ version: number; tables: readonl
   // The claim slot floor and the claim slots (step 60), with the transaction-epoch body from the start.
   { version: CLAIM_SLOT_VERSION, tables: CLAIM_SLOT_SECURITY_TABLES, triggers: claimSlotFenceTriggers },
   { version: CLAIM_CUTOVER_VERSION, tables: CLAIM_CLOCK_TABLES, triggers: claimClockFenceTriggers },
+  { version: TEST_RUN_ORIGIN_VERSION, tables: TEST_RUN_ORIGIN_TABLES, triggers: testRunOriginFenceTriggers },
 ];
 
 /**
@@ -72,6 +74,7 @@ export const STEP_TRIGGERS: ReadonlyArray<{ version: number; triggers: ReadonlyA
   { version: COORDINATION_SESSION_VERSION, triggers: coordinationSessionTriggers },
   { version: CLAIM_SLOT_VERSION, triggers: claimSlotTriggers },
   { version: CLAIM_CUTOVER_VERSION, triggers: claimCutoverTriggers },
+  { version: TEST_RUN_ORIGIN_VERSION, triggers: testRunOriginTriggers },
 ];
 
 /**

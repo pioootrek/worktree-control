@@ -1,8 +1,9 @@
 import type { TranslationKey } from "@/i18n/messages";
-import type { ProjectSnapshot, RuntimePhase } from "@/shared/contracts";
+import type { AggregateProjectSnapshot, RuntimePhase } from "@/shared/contracts";
 import type { ConfigurationResult } from "@/shared/contracts/configuration-results";
 import type { ProjectPermission, SessionDescription } from "@/shared/contracts/operations";
 import { combineHints, FAILURE_KEYS, reasonKey, type FailureKind, type Hint, type ReadFailure } from "@/features/projects/project-management-model";
+import { NO_TEST_ACTIVITY, type TestActivity } from "@/features/verification/test-activity";
 
 /**
  * The pure part of the dashboards' configuration views (D3-6): what one registration's configuration reads give, the
@@ -26,18 +27,20 @@ export type ConfiguredTestProfile = RegistrationConfiguration["testEnvironmentPr
 /**
  * An aggregate snapshot of one registration with what its configuration reads gave, for the installation dashboard's
  * own views. `configuration` and `presets` are null until read and after a refusal; a failure that is not a refusal
- * keeps the last value and names the failure, so a stale value is never shown as current.
+ * keeps the last value and names the failure, so a stale value is never shown as current. The aggregate carries no
+ * verification data: `tests` is the registration's recent runs as the registry released them (D3-7).
  */
-export interface ConfiguredSnapshot extends ProjectSnapshot {
+export interface ConfiguredSnapshot extends AggregateProjectSnapshot {
   configuration: RegistrationConfiguration | null;
   configurationFailure: ReadFailure | null;
   presets: PresetDiscovery | null;
   presetsFailure: ReadFailure | null;
+  tests: TestActivity;
 }
 
-/** A snapshot whose configuration has not been read yet. */
-export function unconfigured(snapshot: ProjectSnapshot): ConfiguredSnapshot {
-  return { ...snapshot, configuration: null, configurationFailure: null, presets: null, presetsFailure: null };
+/** A snapshot whose configuration and runs have not been read yet. */
+export function unconfigured(snapshot: AggregateProjectSnapshot): ConfiguredSnapshot {
+  return { ...snapshot, configuration: null, configurationFailure: null, presets: null, presetsFailure: null, tests: NO_TEST_ACTIVITY };
 }
 
 /** The registration's launch preset, or null while it is not known. */

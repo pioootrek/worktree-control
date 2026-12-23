@@ -13,15 +13,16 @@ The tool lists below describe the release candidate. On the **authorization
 integration branch**, the five identity and project read tools and the three
 project resources have left `/mcp`. Use
 [project_wait](authentication.md#wait-for-a-project-change-integration-branch)
-for a project change. The original `wait_for_status_change` accepts a
-test run ID only. See the
+for a project change. See the
 [project reads on the operations listener](authentication.md#project-resources-on-mcp-integration-branch).
 Use the same operations session for
 [claims and server control](authentication.md#reserve-and-operate-a-server-integration-branch).
 The six legacy claim and server tools below are retired on that branch.
 The configuration and preset tools below also move to
 [registration operations](authentication.md#configure-a-registration-integration-branch).
-Use `test_preset_list` there and keep `run_test` on the original endpoint.
+The test run and queue tools move to
+[test run operations](authentication.md#run-tests-integration-branch), and
+`wait_for_status_change` is retired.
 An upgrade releases old reservations. Acquire a new claim on the chosen
 registration if you need exclusive access.
 

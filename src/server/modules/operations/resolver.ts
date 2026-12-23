@@ -1,4 +1,5 @@
 import type { AccountId, ProjectId } from "@/shared/contracts/operations";
+import type { CredentialRef } from "./authentication-context";
 import { copySession, sameSession } from "./coordination-binding";
 import { OperationError } from "./errors";
 import {
@@ -26,7 +27,11 @@ export interface ResourceResolver {
 }
 
 /** The phase time a resolution is evaluated at (D3-5): milliseconds of the runtime clock, sampled once per phase. */
-export interface ResolutionTime { readonly now: number }
+export interface ResolutionTime {
+  readonly now: number;
+  /** Only a test_intent lookup needs the revalidated caller to address the stored proof. */
+  readonly intentCaller?: { readonly principal: StoredPrincipal; readonly credential: CredentialRef };
+}
 
 const isText = (value: unknown): value is string => typeof value === "string" && value.length > 0;
 
@@ -198,7 +203,9 @@ function resolveWith(resolver: ResourceResolver, refs: Readonly<Record<string, R
   // 2. Every lookup.
   const answers = references.map((reference): { found: ResolvedResource | null } | { failed: unknown } => {
     try {
-      const answer: unknown = time ? resolver.resolve({ ...reference }, time) : resolver.resolve({ ...reference });
+      const phase = reference.kind === "test_intent" && time && at?.intentCaller
+        ? Object.freeze({ ...time, intentCaller: at.intentCaller }) : time;
+      const answer: unknown = phase ? resolver.resolve({ ...reference }, phase) : resolver.resolve({ ...reference });
       if (isThenable(answer)) { absorb(answer); return { failed: new OperationError("internal", "resolver_not_synchronous") }; }
       const copy = copyResolved(answer);
       return { found: copy && copy.ref.kind === reference.kind && copy.ref.id === reference.id ? copy : null };
@@ -265,7 +272,9 @@ export function sameResolution(before: ResolvedResources, after: ResolvedResourc
   return left.every(name => {
     if (!right.includes(name)) return false;
     const a = own(before, name) as ResolvedResource | undefined, b = own(after, name) as ResolvedResource | undefined;
-    return !!a && !!b && a.ref.kind === b.ref.kind && a.ref.id === b.ref.id && a.projectId === b.projectId && a.version === b.version;
+    // Run and intent versions track their registration. Also pin the immutable origin across release and replay.
+    return !!a && !!b && a.ref.kind === b.ref.kind && a.ref.id === b.ref.id && a.projectId === b.projectId && a.version === b.version
+      && (a.ref.kind !== "test_run" && a.ref.kind !== "test_intent" || sameRelation(a.relation, b.relation));
   });
 }
 

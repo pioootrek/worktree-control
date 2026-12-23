@@ -76,18 +76,24 @@ async function protocol(f: StrictProof, scoped = false, expiresAt?: string, inst
  * managed server moved to `/mcp/operations`; this listener lists none of them.
  */
 const RETIRED_CLAIM_RUNTIME_TOOLS = ["claim_project", "start_project", "restart_project", "stop_project", "renew_project_claim", "release_project_claim"];
+/** The retired legacy test tools (D3-7), in the released catalogue's names. */
+const RETIRED_TEST_TOOLS = ["run_test", "get_test_run", "get_test_run_status", "get_test_run_summary", "get_test_run_logs", "cancel_test_run",
+  "list_test_runs", "get_test_metrics", "compare_test_runs", "get_test_queue", "wait_for_status_change"];
 /** The remaining legacy storage read rechecks the credential and project grant after a provider wait. */
 const storage = (projectId: string) => ({ name: "get_project_storage", arguments: { projectId } });
 describe("strict in-memory MCP protocol admission", () => {
   it("does not invoke a queued installation mutation after authentication-policy closure", async () => {
     const faults: ProofFaultInjection = {}, f = await strictProof(faults), mcp = await protocol(f, false, undefined, true);
-    const mutation = vi.spyOn(mcp.service, "enqueueTest");
+    const mutation = vi.spyOn(mcp.service, "configureGodotWeb");
+    const project = await f.run(() => f.store.getProject(mcp.project.id));
+    // D3-7: an installation token finds no test tool on this listener. test_run.* on /mcp/operations replaces them.
+    const tools = (await mcp.client.listTools()).tools.map(tool => tool.name);
+    expect(tools).toContain("configure_godot_web");
+    for (const name of RETIRED_TEST_TOOLS) expect(tools).not.toContain(name);
     const hold = pauseProvisioning(f, faults, "rollback");
     try {
       await hold.paused;
-      const pending = mcp.client.callTool({ name: "run_test", arguments: {
-        projectId: mcp.project.id, worktreePath: f.root, presetId: "node:test", idempotencyKey: "closed",
-      } }).catch((error: unknown) => error);
+      const pending = mcp.client.callTool({ name: "configure_godot_web", arguments: { projectId: mcp.project.id, config: null } }).catch((error: unknown) => error);
       await vi.waitFor(() => expect(f.store.admissionSnapshot().queuedCore).toBe(1));
       // This is the same immediate closure used when installation authentication changes.
       await mcp.runtime.close("authentication-policy");
@@ -97,7 +103,7 @@ describe("strict in-memory MCP protocol admission", () => {
       hold.resume(); await hold.pending;
       await vi.waitFor(() => expect(f.store.admissionSnapshot()).toMatchObject({ queuedCore: 0, coreActive: 0 }));
       expect(mutation).not.toHaveBeenCalled();
-      expect(await f.run(() => f.store.listTestRuns(mcp.project.id))).toEqual([]);
+      expect(await f.run(() => f.store.getProject(mcp.project.id))).toEqual(project);
     } finally { hold.resume(); await hold.pending; await mcp.close(); await closeStrictProof(f); }
   });
 
@@ -111,7 +117,7 @@ describe("strict in-memory MCP protocol admission", () => {
       const tools = (await mcp.client.listTools()).tools.map(tool => tool.name);
       expect(tools).toContain("get_project_storage");
       expect(tools).not.toContain("select_environment_profile");
-      for (const name of RETIRED_CLAIM_RUNTIME_TOOLS) expect(tools).not.toContain(name);
+      for (const name of [...RETIRED_CLAIM_RUNTIME_TOOLS, ...RETIRED_TEST_TOOLS]) expect(tools).not.toContain(name);
       expect(tools.filter(name => name.startsWith("knowledge_"))).toEqual([]);
       const granted = storage(mcp.project.id), concealed = storage(hidden.id);
       hold = pauseProvisioning(f, faults, outcome);

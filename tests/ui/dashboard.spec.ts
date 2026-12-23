@@ -3,10 +3,13 @@ import { translate, type TranslationKey } from "../../src/i18n/messages";
 import type { CoordinationFixture } from "./coordination-fixture";
 import {
   dashboardFixture, FIXTURE_INSTALLATION_TOKEN, fixtureClaimId, isClaimOperation, isConfigurationOperation, isProjectMutation, isRuntimeMutation, mountDashboard, mutationRefusal,
-  releasedDashboard, testRunFixture,
+  fixtureRunId, releasedDashboard, testRunFixture,
   type FixtureMutations, type FixtureOperationCall, type FixtureRegistry, type MutationOutcome,
 } from "./dashboard-fixture";
 import { openPreferences, openSystemDialog, selectLanguage } from "./shell-actions";
+
+/** A finished run whose source matched at every observation point, at `head` and clean. */
+const matchedRun = (head: string) => testRunFixture({ attribution: "observed_match", sourceReasonCodes: [], sourceIdentity: { head, statusDigest: "clean", dirty: false } });
 
 // Project management (D3-3b): the shared dialog the installation dashboard opens from Add project, the System
 // menu's and the empty state's "Manage projects" and a card's detach. It reads `session.describe`, every
@@ -213,7 +216,8 @@ test("mobile sidebar supports keyboard dismissal, focus return and section selec
 
 for (const locale of ["en", "pl"] as const) {
   test(`dashboard modules preserve actions and accessible dialogs (${locale})`, async ({ page }) => {
-    const { requests, errors, operations, configuration } = await mountDashboard(page);
+    const { requests, errors, operations, configuration, tests } = await mountDashboard(page);
+    const testCall = (operation: string) => tests.calls.filter(call => call.operation === operation).at(-1);
     const t = (key: Parameters<typeof translate>[1]) => translate(locale, key);
     await expect(page.locator('[data-project-id="web"]').getByText("Fixture Web", { exact: true })).toBeVisible();
     if (locale === "pl") await selectLanguage(page);
@@ -244,11 +248,13 @@ for (const locale of ["en", "pl"] as const) {
     await expect(dialog).toBeHidden();
     expect(requests.at(-1)).toEqual({ path: "/api/settings/capacity", method: "POST", body: { enabled: true, limit: 3 } });
 
+    // The queue limit (D3-7) is `test_queue.set`, sent without an idempotency key; the dialog showed `test_queue.read`.
+    expect(testCall("test_queue.read")).toBeDefined();
     await openSystemDialog(page, "tests.openSettings", locale);
     await dialog.getByLabel(t("tests.limit"), { exact: true }).fill("2");
     await dialog.getByRole("button", { name: t("common.save"), exact: true }).click();
     await expect(dialog).toBeHidden();
-    expect(requests.at(-1)).toEqual({ path: "/api/settings/test-queue", method: "POST", body: { limit: 2 } });
+    expect(testCall("test_queue.set")).toMatchObject({ body: { limit: 2 }, idempotencyKey: null });
 
     // Configuration (D3-6) goes through the registration's operations: names alone, never a value, then TLS.
     await page.getByText(t("worktreeLayout.projectSettings"), { exact: true }).click();
@@ -287,13 +293,31 @@ for (const locale of ["en", "pl"] as const) {
     await page.getByRole("navigation").getByRole("button", { name: t("dashboard.navTests"), exact: true }).click();
     await page.getByRole("button", { name: t("tests.run"), exact: true }).click();
     await page.getByRole("dialog").getByRole("button", { name: t("tests.run"), exact: true }).click();
-    await expect(page.getByRole("button", { name: t("tests.cancel"), exact: true })).toBeVisible();
-    expect(requests.at(-1)).toEqual({ path: "/api/projects/web/tests", method: "POST", body: { worktreePath: "/fixture/web", presetId: "node:test" } });
+    // The enqueue (D3-7) is bound to the tab's session with one key; no claim, so no reservation. The queued run
+    // appears from the next history read, not from the enqueue's answer alone.
+    await expect(page.getByRole("button", { name: translate(locale, "tests.cancelFor", { name: "test", branch: "main" }), exact: true })).toBeVisible();
+    const enqueue = testCall("test_run.enqueue")!;
+    expect(enqueue.body).toMatchObject({ registrationId: "web", worktreePath: "/fixture/web", presetId: "node:test" });
+    expect(enqueue.body).not.toHaveProperty("reservationId");
+    expect(enqueue.idempotencyKey).not.toBeNull();
+    expect(enqueue.coordination).not.toBeNull();
+    // The page read the history again after the enqueue: its answer alone does not change the list.
+    expect(tests.calls.findLastIndex(call => call.operation === "test_run.history_list")).toBeGreaterThan(tests.calls.indexOf(enqueue));
     await page.getByRole("button", { name: translate(locale, "testView.detailsFor", { name: "test", branch: "main" }), exact: true }).click();
-    await expect(page.getByText("fixture test output", { exact: true })).toBeVisible();
-    await page.getByRole("button", { name: t("tests.cancel"), exact: true }).click();
-    await expect(page.getByRole("button", { name: t("tests.cancel"), exact: true })).toBeHidden();
-    expect(requests.at(-1)).toEqual({ path: "/api/test-runs/run-1/cancel", method: "POST", body: {} });
+    const drawer = page.getByRole("dialog");
+    // The status is read alone and carries no output; the output is read only on request.
+    await expect.poll(() => testCall("test_run.read")?.body).toMatchObject({ runId: fixtureRunId(101) });
+    expect(testCall("test_run.logs")).toBeUndefined();
+    await expect(drawer.getByText("fixture test output", { exact: true })).toHaveCount(0);
+    await drawer.getByRole("button", { name: t("tests.output.load"), exact: true }).click();
+    await expect(drawer.getByRole("region", { name: t("tests.output.title"), exact: true })).toContainText("fixture test output");
+    expect(testCall("test_run.logs")?.body).toEqual({ runId: fixtureRunId(101), limit: 200 });
+    await drawer.getByRole("button", { name: t("tests.cancel"), exact: true }).click();
+    await expect(drawer.getByRole("button", { name: t("tests.cancel"), exact: true })).toBeHidden();
+    const cancel = testCall("test_run.cancel")!;
+    expect(cancel.body).toEqual({ runId: fixtureRunId(101) });
+    expect(cancel.idempotencyKey).not.toBeNull();
+    expect(cancel.coordination).toBe(enqueue.coordination);
     await page.keyboard.press("Escape");
 
     await openSystemDialog(page, "mcp.openStatus", locale);
@@ -1070,15 +1094,17 @@ for (const width of [390, 1440]) {
   test(`tests dashboard separates outcomes, filters history and opens details at ${width}px`, async ({ page }) => {
     await page.setViewportSize({ width, height: 1000 });
     const data = dashboardFixture();
-    data.projects[0].testHistoryComplete = true;
-    data.projects[0].testRuns = Array.from({ length: 24 }, (_, i) => testRunFixture({ id: `result-${i}`, presetId: `node:test-${i}`, presetName: `test-${i}`, phase: "failed", queuedAt: new Date(Date.now() - i * 60000).toISOString(), error: "Source verification incomplete" }));
-    const active = testRunFixture({ id: "active", presetId: "node:hold", presetName: "hold", phase: "running", finishedAt: null });
+    // Each run failed on the queue's source check while its command passed: the command's own result is shown.
+    data.projects[0].testRuns = Array.from({ length: 24 }, (_, i) => testRunFixture({ runId: fixtureRunId(i + 1), presetId: `node:test-${i}`, phase: "failed", queuedAt: new Date(Date.now() - i * 60000).toISOString() }));
+    const active = testRunFixture({ runId: fixtureRunId(99), presetId: "node:hold", phase: "running", finishedAt: null, processOutcome: null, exitCode: null });
     data.projects[0].testRuns.push(active);
-    const { requests, errors } = await mountDashboard(page, data);
+    const { requests, errors, tests } = await mountDashboard(page, data);
     if (width < 768) await page.getByRole("button", { name: "Toggle navigation", exact: true }).click();
     await page.getByRole("navigation").getByRole("button", { name: "Tests", exact: true }).click();
     const screen = page.locator("[data-tests-dashboard]");
-    await expect(screen).toContainText("Full retained history: up to 50 completed attempts per project plus the active queue.");
+    await expect(screen).toContainText("Shows at most the 50 newest runs of the last 30 days per registration.");
+    // The runs come from one bounded history read of the registration: summaries, no output.
+    expect(tests.calls.filter(call => call.operation === "test_run.history_list").map(call => call.body)).toContainEqual(expect.objectContaining({ registrationId: "web", limit: 50 }));
     await expect(screen.getByRole("button", { name: /^Failed results/ })).toContainText("0");
     await expect(screen.getByRole("button", { name: /^Running\s/ })).toContainText("1");
     await expect(screen.locator('[data-slot="badge"]').filter({ hasText: /^Failed$/ })).toHaveCount(0);
@@ -1100,7 +1126,9 @@ for (const width of [390, 1440]) {
     await expect(drawer).toContainText("Source unverified");
     await expect(drawer).toContainText("At execution:");
     await expect(drawer).toContainText("Now: Unknown");
-    await expect(drawer).toContainText("fixture result output");
+    await expect(drawer).not.toContainText("fixture result output");
+    await drawer.getByRole("button", { name: "Show output", exact: true }).click();
+    await expect(drawer.getByRole("region", { name: "Command output", exact: true })).toContainText("fixture result output");
     await page.screenshot({ path: test.info().outputPath("test-details.png"), animations: "disabled" });
     await page.keyboard.press("Escape");
     await expect(drawer).toBeHidden();
@@ -1124,13 +1152,7 @@ for (const width of [390, 1440]) {
     await page.setViewportSize({ width, height: 1000 });
     const data = dashboardFixture();
     const snapshot = data.projects[0];
-    const run = testRunFixture();
-    const cleanObservation = {
-      observedAt: run.finishedAt!, head: snapshot.worktrees[0].head, branch: "main", dirty: false,
-      statusDigest: "clean", statusEntries: 0, complete: true, errorCode: null,
-    };
-    run.source = { ...run.source, enqueue: cleanObservation, preflight: cleanObservation, finish: cleanObservation,
-      queueComparison: "match", executionComparison: "match", attribution: "observed_match", reasonCodes: [] };
+    const run = matchedRun(snapshot.worktrees[0].head);
     snapshot.worktrees[0].dirty = true;
     snapshot.testRuns = [run];
     const { requests, errors } = await mountDashboard(page, data);
@@ -1157,11 +1179,7 @@ for (const [metadataState, width] of [["stale", 390], ["missing", 1440]] as cons
     await page.setViewportSize({ width, height: 844 });
     const data = dashboardFixture();
     const snapshot = data.projects[0];
-    const run = testRunFixture();
-    const observation = { observedAt: run.finishedAt!, head: snapshot.worktrees[0].head, branch: "main", dirty: false,
-      statusDigest: "clean", statusEntries: 0, complete: true, errorCode: null };
-    run.source = { ...run.source, enqueue: { ...observation }, preflight: { ...observation }, finish: { ...observation },
-      queueComparison: "match", executionComparison: "match", attribution: "observed_match", reasonCodes: [] };
+    const run = matchedRun(snapshot.worktrees[0].head);
     snapshot.testRuns = [run];
     snapshot.worktrees[0].dirty = true;
     if (metadataState === "stale") snapshot.metadata!.status = "stale";
@@ -1190,11 +1208,7 @@ test("refreshing a dirty worktree keeps relevance unknown until Git reports it c
   await page.setViewportSize({ width: 390, height: 844 });
   const data = dashboardFixture();
   const snapshot = data.projects[0];
-  const run = testRunFixture();
-  const observation = { observedAt: run.finishedAt!, head: snapshot.worktrees[0].head, branch: "main", dirty: false,
-    statusDigest: "clean", statusEntries: 0, complete: true, errorCode: null };
-  run.source = { ...run.source, enqueue: { ...observation }, preflight: { ...observation }, finish: { ...observation },
-    queueComparison: "match", executionComparison: "match", attribution: "observed_match", reasonCodes: [] };
+  const run = matchedRun(snapshot.worktrees[0].head);
   snapshot.testRuns = [run];
   snapshot.worktrees[0].dirty = true;
   const { requests, errors } = await mountDashboard(page, data);
@@ -1222,11 +1236,7 @@ for (const [width, locale] of [[320, "en"], [1440, "pl"]] as const) {
     await page.setViewportSize({ width, height: width === 320 ? 600 : 900 });
     const data = dashboardFixture();
     const snapshot = data.projects[0];
-    const run = testRunFixture();
-    const observation = { observedAt: run.finishedAt!, head: snapshot.worktrees[0].head, branch: "main", dirty: false,
-      statusDigest: "clean", statusEntries: 0, complete: true, errorCode: null };
-    run.source = { ...run.source, enqueue: observation, preflight: observation, finish: observation,
-      queueComparison: "match", executionComparison: "match", attribution: "observed_match", reasonCodes: [] };
+    const run = matchedRun(snapshot.worktrees[0].head);
     snapshot.testRuns = [run];
     snapshot.metadata!.status = "stale";
     const { requests, errors } = await mountDashboard(page, data, { metadataRefreshFailures: 1 });
@@ -1241,10 +1251,14 @@ for (const [width, locale] of [[320, "en"], [1440, "pl"]] as const) {
     await screen.getByRole("button", { name: translate(locale, "testView.detailsFor", { name: "test", branch: "main" }) }).click();
     const drawer = page.getByRole("dialog");
     await expect(drawer).toContainText(translate(locale, "testView.reasonDetail.metadata_stale"));
-    await expect(drawer).toContainText(`${translate(locale, "testView.queuedRevision")}: ${run.worktreeHead}`);
-    await expect(drawer).toContainText(`${translate(locale, "testView.preflightRevision")}: ${observation.head}`);
-    await drawer.getByRole("button", { name: translate(locale, "testView.jumpToOutput") }).click();
-    await expect(drawer.getByRole("region", { name: translate(locale, "tests.output") })).toBeFocused();
+    // The summary names the observed HEAD; the status read alone names the HEADs at queueing and before the start.
+    await expect(drawer).toContainText(`${translate(locale, "testView.observedRevision")}: ${run.sourceIdentity.head}`);
+    const status = drawer.locator("[data-test-run-status]");
+    await expect(status).toContainText(translate(locale, "testView.queuedRevision"));
+    await expect(status).toContainText(translate(locale, "testView.preflightRevision"));
+    await expect(status).toContainText(run.sourceIdentity.head!);
+    await drawer.getByRole("button", { name: translate(locale, "tests.output.load") }).click();
+    await expect(drawer.getByRole("region", { name: translate(locale, "tests.output.title") })).toBeFocused();
     await drawer.getByRole("button", { name: translate(locale, "metadata.refresh") }).click();
     await expect(drawer.getByRole("alert")).toContainText("Fixture Git refresh failed");
     await drawer.getByRole("button", { name: translate(locale, "metadata.refresh") }).click();
@@ -1259,8 +1273,7 @@ for (const [width, locale] of [[320, "en"], [1440, "pl"]] as const) {
 
 test("a cancelled queued run says the command never started, with a localized close control", async ({ page }) => {
   const data = dashboardFixture();
-  const run = testRunFixture({ phase: "cancelled", startedAt: null, exitCode: null });
-  run.source = { ...run.source, attribution: "pending", processOutcome: "cancelled" };
+  const run = testRunFixture({ phase: "cancelled", startedAt: null, exitCode: null, attribution: "pending", processOutcome: "cancelled", sourceReasonCodes: [] });
   data.projects[0].testRuns = [run];
   await mountDashboard(page, data);
   await selectLanguage(page, "en");

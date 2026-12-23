@@ -514,9 +514,8 @@ resource addresses also moved to the operations endpoint.
 **Scoped agents in token mode lose project discovery.** In this mode
 `/mcp/operations` accepts only the installation token. It rejects a scoped
 `wts_` token with `credential_not_accepted_here`. Keep the installation token
-private. On `/mcp`, an agent that already knows a registration ID can still
-use `wait_for_status_change`
-for its own test runs. Claims require their own grant. For agent discovery in
+private. Claims, server control and [test runs](#run-tests-integration-branch)
+are also available only through the operations endpoint. For agents in
 account mode, use a [Better Auth agent token](#manage-agent-tokens-integration-branch)
 and [grant a project role](#manage-roles-integration-branch) with `project:read`.
 
@@ -633,13 +632,13 @@ TLS or selecting a profile. Pass the current `revision` as `expectedRevision`
 for selection and timeout changes. Start the server explicitly afterwards.
 For a timeout, use an exact `worktreePath` and `presetId` from
 `test_preset_list`. Set `timeoutMs` to `null` to clear the override.
-The `enqueueable` flag describes eligibility at discovery time. Test
-admission checks again on its own endpoint.
+The `enqueueable` flag describes eligibility at discovery time.
+[`test_run_enqueue`](#run-tests-integration-branch) checks again.
 
 An omitted worktree has no discovery result. Check its manifest and
 package metadata before retrying. If every worktree fails discovery,
 the query reports that discovery is unavailable. The response omits
-argument values. For optional arguments to `run_test`, consult the
+argument values. For the optional `args` of `test_run_enqueue`, consult the
 allowlist in `scripts/worktree-control-presets.json` in that worktree.
 
 HTTP uses `POST /api/operations/<operation>`. The online CLI takes the
@@ -692,9 +691,89 @@ A controller restart or a change of binding gives you a fresh snapshot.
 A change to a registration beyond the first page also changes the cursor,
 even when the first page looks identical.
 
-On the original `/mcp` connection, use `wait_for_status_change` only with
-a test `runId`. Supplying `projectId` there fails even alongside a run ID.
-Waiting on the operations endpoint does not renew a claim held on `/mcp`.
+To wait for a test run, use [`test_run_wait`](#run-tests-integration-branch).
+The old `wait_for_status_change` tool is gone from `/mcp`.
+
+### Run tests (integration branch)
+
+Test runs share the `/mcp/operations` session with project reads, claims and
+configuration. Find the `registrationId`, `worktreePath` and `presetId` with
+`test_preset_list`, then queue the run.
+
+```json
+{
+  "registrationId": "my-registration",
+  "worktreePath": "/home/me/project",
+  "presetId": "node:test",
+  "idempotencyKey": "tests-2026-12-23-1"
+}
+```
+
+Keep the `runId` from the answer. Pass the returned `cursor` to
+`test_run_wait` until `phase` is final. A run has succeeded only when the phase
+is `passed`.
+If a wait fails with `release_payload_changed`, the run changed while the answer
+was being sent. Repeat the wait with the same cursor.
+
+| Task | MCP tools on `/mcp/operations` | Required permission |
+| --- | --- | --- |
+| Queue a run or cancel your own | `test_run_enqueue`, `test_run_cancel` | `tests:run` |
+| Follow a run | `test_run_read`, `test_run_wait` | `tests:read` |
+| Read its output | `test_run_logs` | `tests:read` and `logs:read` |
+| Browse and compare finished runs | `test_run_history_list`, `test_run_summary`, `test_run_metrics`, `test_run_compare` | `tests:read` |
+| Find a run after losing the answer | `test_run_lookup_intent` | `tests:run`, with the original credential |
+| Examine a stuck run | `test_run_admin_inspect` | `tests:read`. Holder, command, log and audit fields need their own permissions. |
+| Stop a run that belongs to someone else | `test_run_admin_stop` | `runtime:administer` |
+| Read the queue | `test_queue_read` | `project:read` on any project |
+| Change the parallel limit | `test_queue_set` | `settings:write` |
+
+You do not need a claim to run tests. If your session holds the claim on the
+registration, pass its `claimId` as `reservationId` and use the claimed
+worktree. A claim held by another session refuses the run. The controller
+checks this again when the run starts, so a claim taken while an unclaimed run
+waits in the queue also ends that run.
+
+A queued run does not need your connection. An unclaimed run starts even after
+your session ends, provided the credential still has `tests:run`. A run
+queued under your claim also needs that session and claim when it starts.
+
+If the connection drops before the answer arrives, repeat the same call with
+the same `idempotencyKey`. When you no longer have a session that can repeat
+it, call `test_run_lookup_intent` with the same registration, worktree, preset
+and arguments and pass the key as `originalKey`.
+
+- `found` returns the status of the run.
+- `unavailable` and `ambiguous` say nothing about whether work has stopped.
+- A not-found answer after rotating the credential does not mean that the run
+  never existed. The new credential cannot see the old request.
+
+Only the session that queued a run can cancel it. A cancelled run can remain
+`running` while the controller cleans up. Check `releaseSafe` before you reuse
+its worktree. To stop a run left by another session, an administrator uses
+`test_run_admin_stop` with a `reason`.
+
+The queue resource moved to `worktree-switcher://tests/queue` on the
+operations endpoint. HTTP uses `POST /api/operations/<operation>`. On the
+controller host, pass the operation ID and its JSON input through a pipe.
+
+```sh
+printf '%s' '{"runId":"RUN_ID"}' |
+  worktree-control test-run test_run.admin_inspect --input-stdin
+```
+
+Enqueue, cancel and administrative stop accept `--idempotency-key KEY`.
+
+| Retired access | Replacement |
+| --- | --- |
+| `run_test`, `get_test_run`, `get_test_run_status`, `cancel_test_run` on `/mcp` | `test_run_enqueue`, `test_run_read`, `test_run_cancel` |
+| `list_test_runs`, `get_test_run_summary`, `get_test_metrics`, `compare_test_runs`, `get_test_run_logs` | `test_run_history_list`, `test_run_summary`, `test_run_metrics`, `test_run_compare`, `test_run_logs` |
+| `get_test_queue` and `wait_for_status_change` | `test_queue_read`, `test_run_wait` |
+| Test run and queue routes under `/api/`, cookie `/api/runtime/tests` | The same operations under `/api/operations/` |
+| `worktree-control test-run inspect` and `test-run stop` | `test-run test_run.admin_inspect` and `test-run test_run.admin_stop` |
+
+A status no longer contains the command or an output tail, for any caller.
+A scoped `wts_` token in token mode cannot use `/mcp/operations`, so it can no
+longer run tests. Use account mode with an agent token and a project role.
 
 ### Replace old browser and CLI reads (integration branch)
 
@@ -1614,7 +1693,7 @@ prefix. Rotate the token if it may have leaked.
 These notes describe the move from installations created before modes existed
 (schema 25). For `0.1.1` to `0.2.0`, follow
 [Upgrade from 0.1.1 to 0.2.0](package-trial.md#upgrade-from-011-to-020). The
-unreleased integration build's explicit upgrade to schema 61 is described in
+unreleased integration build's explicit upgrade to schema 62 is described in
 [The explicit upgrade (unreleased integration build)](#the-explicit-upgrade-unreleased-integration-build).
 
 Upgrading an existing installation keeps it in `legacy` mode. The pairing link,
@@ -1671,13 +1750,13 @@ Existing routes retain their authentication. Responses describe authority as
 an informational hint; every later operation must authorize again.
 
 
-The unreleased `integration/auth-unification` build runs schema 61. An
+The unreleased `integration/auth-unification` build runs schema 62. An
 ordinary start never migrates an existing database. Check which of these
 four states applies before starting the controller.
 
 | State | Recognised by | Ordinary opening | Operator runs |
 | --- | --- | --- | --- |
-| Current | trusted fence, schema 61, upgrade marker `complete` | admitted | ordinary start |
+| Current | trusted fence, schema 62, upgrade marker `complete` | admitted | ordinary start |
 | Upgrade needed | trusted fence, and schema below 61 or marker `pending` | `upgrade_required` | `upgrade inspect`, then `upgrade apply --expect <plan hash> --backup-dir <dir>` |
 | Pre-fence (the public `0.1.1` package) | no fence | `security_fence_establishment_required` | `auth fence inspect`, then `auth fence establish --expect <hash> --backup-dir <dir>` to reach structure 61 with a pending marker. Continue with the upgrade. |
 | Fenced | an unresolved or mismatched witness, or an unacknowledged restore | `security_fence_recovery_required` | `auth fence inspect`, then `auth fence resume`; then upgrade needed |
@@ -1693,8 +1772,8 @@ before admitting a current installation. Until then, `upgrade inspect` reports
 with the same paths. Running `upgrade apply` would fail with
 `upgrade_wrong_state`. Confirmation never changes the schema.
 
-A fresh installation is created at schema 61 with the marker `complete`. A
-schema-61 database without a marker row is corrupt and refused by the database
+A fresh installation is created at schema 62 with the marker `complete`. A
+schema-62 database without a marker row is corrupt and refused by the database
 validation, never treated as needing the upgrade. A database an earlier
 integration build completed at schema 50 through 59 is upgrade needed, but
 `upgrade inspect` and `upgrade apply` refuse it as `upgrade_intermediate_schema`
@@ -2522,7 +2601,7 @@ The table below describes the release candidate unless marked otherwise.
 | Cookie `/api/knowledge` (release candidate only) | `ProviderKnowledgeApplication` rechecks current session and explicit Knowledge membership/grants |
 | Cookie `/api/runtime/read` (release candidate only) | The integration branch uses [project operations](#replace-old-browser-and-cli-reads-integration-branch) with `project:read` |
 | Cookie `/api/runtime/mutate` | `HumanRuntimeService` requires the original current session, membership revision and exact human lease for each effect/receipt |
-| Cookie `/api/runtime/tests` | `HumanVerificationService` requires independent `tests:run`, original attribution and dispatch/delivery rechecks |
+| Cookie `/api/runtime/tests` (release candidate only) | The integration branch uses [test run operations](#run-tests-integration-branch). `HumanVerificationService` requires independent `tests:run`, original attribution and dispatch/delivery rechecks |
 | Cookie `/api/runtime/configuration` | `HumanConfigurationService` requires explicit profile/timeout permission, original authority and atomic revision checks |
 | Agent HTTP Knowledge and online Knowledge CLI | Individual agent credential, current principal and resource grants in `IdentityService` and `KnowledgeService` |
 | Agent MCP tools/resources | Per-request bearer resolution, session binding and shared Knowledge/runtime/configuration/verification policy; retained results reauthorize |
@@ -2986,7 +3065,7 @@ backup before this explicit adoption. On the integration branch `--backup-dir`
 is required (one non-blank directory, made absolute; refused for `inspect` and
 `resume`): establishment first writes `pre-establishment-v<source schema>-<UUID>`
 there and accepts it only as this run's copy of this source, then migrates the
-structure to schema 61 with the upgrade marker `pending`. For a trusted fence,
+structure to schema 62 with the upgrade marker `pending`. For a trusted fence,
 the command checks for an [operator ID collision](#operator-id-collisions)
 before returning `changed: false`. It takes no backup and writes nothing to
 the directory. After establishment, resume or a trusted no-op, `nextStep` is
@@ -3194,12 +3273,12 @@ Release-candidate evidence, Linux x64 only:
   baseline runs the same account flow on a new installation. Both passed on the
   candidate. See [release packaging](release-packaging.md).
   On the integration branch the `public-0.1.1` fixture needs fence establishment
-  first. At schema 61 with a pending marker, ordinary openings fail with
+  first. At schema 62 with a pending marker, ordinary openings fail with
   `upgrade_required`. The explicit upgrade converts its sole active owner to
   a human admin. The harness checks refusal of the old credentials and uses
   provider enrollment for that human. After quarantine of the converted
   database, the next upgrade must leave the admin grant absent. The `fresh`
-  fixture starts at schema 61 with a complete marker and checks that the
+  fixture starts at schema 62 with a complete marker and checks that the
   first enrolled human has no implicit admin grant.
 - **Production composition and browser.** The production-composition suite
   passed on the candidate. The account browser tests (fixture UI and a real

@@ -1,3 +1,4 @@
+import { testRunOperationIds, testRunSchemas, type TestRunOperationId } from "@/shared/contracts/test-run-operations";
 import { configurationMutationIds, configurationOperationIds, configurationSchemas, type ConfigurationOperationId } from "@/shared/contracts/configuration-operations";
 import { runtimeExtensionMs } from "./runtime-limits";
 import { claimSchemas, CLAIM_WORKTREE_PATH_MAX_LENGTH } from "@/shared/contracts/claims";
@@ -14,10 +15,10 @@ import { canonicalJson, MAX_PROJECT_REGISTRATIONS, OperationError, publicError }
 import {
   ACCOUNT_LIST_LIMIT, ACCOUNT_PASSWORD_MAX_LENGTH, ACCOUNT_PASSWORD_MIN_LENGTH, ACCOUNT_PROVIDER_TEXT_LENGTH, projectRoles, ROLE_LIST_LIMIT, type PublicOperationError,
 } from "@/shared/contracts/operations";
-import { parseProjectWait, PROJECT_WAIT_CURSOR_MAX, PROJECT_WAIT_DEFAULT_MS, PROJECT_WAIT_MAX_MS, projectWaitSchema } from "@/shared/contracts/project-wait";
+import { PROJECT_WAIT_CURSOR_MAX, PROJECT_WAIT_DEFAULT_MS, PROJECT_WAIT_MAX_MS, projectWaitSchema } from "@/shared/contracts/project-wait";
 import { BoundaryError, parseStrictJson, readBoundedBody } from "./authentication-http-boundary";
 import { COORDINATION_OPERATOR_HEADER, COORDINATION_SESSION_HEADER, fallbackFailure, OPERATIONS_HTTP_LIMITS, operationsFailure, operationsLargeRequestCredentials, operationsRequestFailure,
-  operationsResponseLimit, presentedCredentials, terminateOperationsResponse, validateOperationsSingletonHeaders, writeOperationsResponse,
+  isOperationsWait, operationsWaitExtensionMs, operationsResponseLimit, presentedCredentials, terminateOperationsResponse, validateOperationsSingletonHeaders, writeOperationsResponse,
   type OperationsCoordinationPresentation, type OperationsHttpRuntime, type OperationsJsonCeiling, type OperationsMintResult } from "./operations-http";
 import { KNOWLEDGE_ATTACHMENT_MCP_TOOLS } from "./knowledge-attachment-mcp-tools";
 import { KNOWLEDGE_CONTENT_MCP_TOOLS } from "./knowledge-content-mcp-tools";
@@ -111,9 +112,6 @@ const KNOWLEDGE_ATTACHMENT_TOOLS: readonly OperationsMcpToolDescriptor[] = KNOWL
 const PROJECT_MUTATION_TOOLS: readonly OperationsMcpToolDescriptor[] = PROJECT_MUTATION_MCP_TOOLS;
 /** A registration ID, as the contract's ID grammar: an exclusive keyset anchor of `project_status`. */
 const REGISTRATION_ID_SCHEMA = Object.freeze({ type: "string" as const, pattern: "^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$" });
-/** The one bounded wait of this catalogue (D3-3c): routed to `waitRelease`, with its own timeout allowance. */
-const PROJECT_WAIT_OPERATION = "project.wait";
-
 function deepFreeze<T>(value: T): T {
   if (typeof value === "object" && value !== null && !Object.isFrozen(value)) {
     for (const each of Object.values(value)) deepFreeze(each);
@@ -260,7 +258,7 @@ const LOCAL_TOOLS = Object.freeze([
       }) }),
   }),
   Object.freeze({
-    name: "project_wait", operation: PROJECT_WAIT_OPERATION,
+    name: "project_wait", operation: "project.wait",
     description: `Wait for a change of one project's compact status, registrations beyond the first page included. cursor: opaque, 1 to ${PROJECT_WAIT_CURSOR_MAX} UTF-16 code units, as sent; a cursor never issued (such as "unobserved") answers at once as a change, so start with one and pass each answer's cursor to the next wait. timeoutMs: 1 to ${PROJECT_WAIT_MAX_MS}, default ${PROJECT_WAIT_DEFAULT_MS}. The answer is { projectId, epoch, cursor, retryAfterMs, changed }; a change also carries status, the first compact project_status page (read further pages with project_status), and a timeout carries changed false without status. Wait retryAfterMs before the next call. Requires project:read on the project. No idempotencyKey: a wait changes nothing. Refusals are JSON-RPC errors whose data is the public error; too many open waits answer busy with retry.`,
     inputSchema: projectWaitInputSchema(),
   }),
@@ -300,7 +298,7 @@ const LOCAL_TOOLS = Object.freeze([
 ]);
 // A closed list even for full authority. Neither human-only force action
 // has a tool, so an unrecognized name never reaches the registry.
-const lifecycleSchemas = { ...claimSchemas, ...runtimeSchemas, ...configurationSchemas };
+const lifecycleSchemas = { ...claimSchemas, ...runtimeSchemas, ...configurationSchemas, ...testRunSchemas };
 function lifecycleTool(operation: Exclude<keyof typeof lifecycleSchemas, "claim.force_release" | "runtime.force_stop">,
   description: string): OperationsMcpToolDescriptor {
   const schema = z.toJSONSchema(lifecycleSchemas[operation], { io: "input", target: "draft-2020-12", reused: "inline" });
@@ -313,7 +311,10 @@ function lifecycleTool(operation: Exclude<keyof typeof lifecycleSchemas, "claim.
   if (properties.worktreePath) properties.worktreePath = { ...properties.worktreePath, pattern: "^/", maxLength: CLAIM_WORKTREE_PATH_MAX_LENGTH };
   if (properties.claimId) properties.claimId = { ...properties.claimId, format: "uuid", description: "The lowercase version 4 UUID from claim_acquire." };
   if (operation.startsWith("claim.") || (operation.startsWith("runtime.") && operation !== "runtime.metrics")
-    || configurationMutationIds.some(id => id === operation)) properties[MCP_IDEMPOTENCY_ARGUMENT] = IDEMPOTENCY_KEY_SCHEMA;
+    || configurationMutationIds.some(id => id === operation)
+    || operation === "test_run.enqueue" || operation === "test_run.cancel" || operation === "test_run.admin_stop") {
+    properties[MCP_IDEMPOTENCY_ARGUMENT] = IDEMPOTENCY_KEY_SCHEMA;
+  }
   return deepFreeze({ name: operation.replace(".", "_"), operation, description, inputSchema: {
     type: "object" as const, additionalProperties: false, properties, ...(schema.required ? { required: [...schema.required] } : {}),
   } });
@@ -341,6 +342,23 @@ const configurationDescriptions: Record<ConfigurationOperationId, string> = {
 };
 const CONFIGURATION_TOOLS = configurationOperationIds.map(id => lifecycleTool(id, configurationDescriptions[id]
   + (configurationMutationIds.some(write => write === id) ? " When claimed, only the holding session can write." : "")));
+const testRunDescriptions: Record<TestRunOperationId, string> = {
+  "test_run.enqueue": "Queue one discovered preset on the exact worktree. Requires tests:run and a live session. Creates no claim. Supply allowlisted args as separate elements. Reuse an idempotencyKey for identical retries to avoid duplicate jobs.",
+  "test_run.read": "Read safe run status. Requires tests:read. Use test_run_logs for output.",
+  "test_run.logs": "Read bounded, redacted output. Requires tests:read and logs:read. Application logs may contain secrets.",
+  "test_run.cancel": "Request cancellation from the originating session. Requires tests:run. Check run status for cleanup.",
+  "test_run.wait": "Wait for one run cursor to change, up to 20 seconds (default 10). Returns changed and status. Requires tests:read.",
+  "test_run.history_list": "List up to 50 compact run summaries in a 31-day window. Pass nextCursor as cursor to continue. Requires tests:read.",
+  "test_run.summary": "Read one retained compact run summary. Requires tests:read.",
+  "test_run.metrics": "Read aggregate test metrics for up to 5000 candidates in a 31-day window. Requires tests:read.",
+  "test_run.compare": "Compare two retained run summaries. Requires tests:read on both runs.",
+  "test_run.lookup_intent": "Look up a previous enqueue by originalKey, worktree, preset and args under the same credential. Requires tests:run. An unavailable or ambiguous answer does not prove cleanup.",
+  "test_run.admin_inspect": "Inspect run ownership, persistence and resolution. Requires tests:read. Additional permissions control command, log, holder and audit fields.",
+  "test_run.admin_stop": "Request an audited administrative stop. Requires runtime:administer. Give a reason without secrets. Optional idempotencyKey is the request ID. Wait up to 120 seconds (default 30).",
+  "test_queue.read": "Read queue limit and counts. Requires project:read on at least one project.",
+  "test_queue.set": "Set the parallel test limit. Requires installation settings:write. No idempotency key.",
+};
+const TEST_RUN_TOOLS = testRunOperationIds.map(id => lifecycleTool(id, testRunDescriptions[id]));
 const RUNTIME_CONTROL = "Requires runtime:control. Creates no claim. If claimed, only the holding session can act.";
 const LIFECYCLE_TOOLS = [
   lifecycleTool("claim.acquire", "Reserve a registration on an exact discovered worktree for this session. Requires claims:manage. Does not start or switch the server. TTL 30 to 1800 seconds, default 1800. Use the returned claimId for renewal and release."),
@@ -354,7 +372,7 @@ const LIFECYCLE_TOOLS = [
 ];
 /** The local descriptors, the Knowledge content and attachment tools and the project mutation tools, in one order by operation ID (UTF-16 code units). */
 export const OPERATIONS_MCP_TOOLS: readonly OperationsMcpToolDescriptor[] = Object.freeze(
-  [...LOCAL_TOOLS, ...LIFECYCLE_TOOLS, ...CONFIGURATION_TOOLS, ...KNOWLEDGE_CONTENT_TOOLS, ...KNOWLEDGE_ATTACHMENT_TOOLS, ...PROJECT_MUTATION_TOOLS].sort((a, b) => a.operation < b.operation ? -1 : a.operation > b.operation ? 1 : 0));
+  [...LOCAL_TOOLS, ...LIFECYCLE_TOOLS, ...CONFIGURATION_TOOLS, ...TEST_RUN_TOOLS, ...KNOWLEDGE_CONTENT_TOOLS, ...KNOWLEDGE_ATTACHMENT_TOOLS, ...PROJECT_MUTATION_TOOLS].sort((a, b) => a.operation < b.operation ? -1 : a.operation > b.operation ? 1 : 0));
 type ToolDescriptor = OperationsMcpToolDescriptor;
 /** Whether a descriptor is an `M†` tool, listed and dispatched for full authority only. */
 export function isFullAuthorityTool(tool: ToolDescriptor): boolean {
@@ -724,7 +742,7 @@ function writeEmptyResponse(response: ServerResponse): void {
  * and answers an empty 200. GET and other methods answer 405 with
  * `Allow: POST, DELETE`. A request without a handle stays unbound as before.
  *
- * `project_wait` (D3-3c) is released by `runner.waitRelease` alone, which the
+ * `project_wait` and `test_run_wait` are released by `runner.waitRelease` alone, which the
  * runtime's runner must offer. After SDK dispatch the wait receives its
  * normalized timeout and lifecycle writes receive a bounded readiness
  * allowance. Explicit deadlines and body read deadlines are never extended.
@@ -742,16 +760,6 @@ export function createOperationsMcp(options: {
   const responseLimitOf = (operation: string): number => {
     const declared = operationsResponseLimit(limits, operation);
     return options.limits?.responseBytes === undefined ? declared : Math.min(declared, limits.responseBytes);
-  };
-  /**
-   * The milliseconds an actual `project_wait` call adds to the request's timer and release deadline: its
-   * `timeoutMs` as the shared parser normalizes it (the 10 second default applied), and 0 for an input the parser
-   * refuses, which the operation refuses within the ordinary deadline. An explicit `limits.deadlineMs` stays a hard
-   * bound and adds nothing. The body read keeps the ordinary deadline either way: it has finished before.
-   */
-  const waitAllowance = (args: unknown): number => {
-    if (options.limits?.deadlineMs !== undefined) return 0;
-    try { return parseProjectWait(args).timeoutMs; } catch { return 0; }
   };
   // The structured DTO costs at most 1x; its JSON-string text copy at most
   // 2x (quotes/backslashes escaped). The two string delimiters are framing.
@@ -1341,7 +1349,7 @@ export function createOperationsMcp(options: {
           : { result: Object.freeze({ ok: true as const, serialized, canonical }), canonical };
       };
       /**
-       * A mutation's or `project_wait`'s stage: the size proof keeps the DTO below the ceiling, and an oversized one is
+       * A mutation's or wait's stage: the size proof keeps the DTO below the ceiling, and an oversized one is
        * a failed stage, never an isError result. The release returns it as refused, written as a JSON-RPC -32000 error.
        */
       const stageWithinCeiling = async (value: object) => {
@@ -1356,7 +1364,7 @@ export function createOperationsMcp(options: {
         const { input, key } = withoutIdempotencyArgument(first.arguments);
         const released = await runtime.runner.mutationRelease(target, minted.context, input, {
           ...releaseOptions, idempotencyKey: key as string | undefined,
-          deadline: deadline + (options.limits?.deadlineMs === undefined ? extendDeadline(runtimeExtensionMs(target.id)) : 0),
+          deadline: deadline + (options.limits?.deadlineMs === undefined ? extendDeadline(runtimeExtensionMs(target.id, input)) : 0),
           stage: stageWithinCeiling,
           commit(value) {
             commitStaged();
@@ -1386,13 +1394,13 @@ export function createOperationsMcp(options: {
           : projectResourceListing(dto, firstPage);
         return { canonical, deliver: handler => { handler.resolve(answered); } };
       };
-      if (hint && target.kind === "stream" && target.id === PROJECT_WAIT_OPERATION) {
-        // `project_wait` (D3-3c): one bounded wait released as one answer. The fresh answer of the final phases is
+      if (hint && target.kind === "stream" && isOperationsWait(target.id)) {
+        // One bounded wait released as one answer. The fresh answer of the final phases is
         // staged once outside admission and written only by a last admitted phase that reproduces it. Every refusal
         // is a JSON-RPC -32000 error with the request's ID over HTTP 200, written directly inside the admitted phase
         // that established it, as for a mutation: no staged refusal and no expected canonical text. An oversized
         // answer is a failed stage, as for a mutation: returned as refused and written by `refuse`, never an isError result.
-        const waitMs = extendDeadline(waitAllowance(first.arguments));
+        const waitMs = options.limits?.deadlineMs === undefined ? extendDeadline(operationsWaitExtensionMs(target.id, first.arguments)) : 0;
         const released = await runtime.runner.waitRelease(target, minted.context, first.arguments, {
           ...releaseOptions, deadline: deadline + waitMs,
           stage: stageWithinCeiling,

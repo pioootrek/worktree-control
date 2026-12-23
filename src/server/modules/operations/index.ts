@@ -109,3 +109,5 @@ export { SqliteResourceResolver, type ClaimSlotReader, type ClaimSlotResolution 
 export { fingerprintKeyId, IDEMPOTENCY_RECORD_BYTES, SqliteIdempotencyStore, type IdempotencyStorePort, type SqliteIdempotencyStoreOptions, type StoredIdempotencyRow } from "./adapters/sqlite-idempotency";
 export { ProviderSessionVerifier } from "./adapters/provider-session-verifier";
 export { createConfigurationOperations, type ConfigurationOperations, type ConfigurationOperationPorts } from "./configuration";
+export { createTestRunOperations, type TestRunOperations } from "./test-runs";
+export type { TestRunOperationPorts, TestRunIdentity, TestRunInspectionGrants, TestRunPreparation, TestIntentAddress, TestRunResolutionPorts } from "./test-run-ports";

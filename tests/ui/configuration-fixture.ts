@@ -1,10 +1,11 @@
 import type {
-  ControllerDashboardResponse, Project, ProjectSnapshot, ProjectView, TestEnvironmentPolicy, WorktreeTestPresets,
+  AggregateProjectSnapshot as ProjectSnapshot, ControllerDashboardResponse, Project, ProjectView, TestEnvironmentPolicy, WorktreeTestPresets,
 } from "../../src/shared/contracts";
 import {
   configurationMutationIds, isConfigurationOperationId, type ConfigurationInput, type ConfigurationMutationId, type ConfigurationOperationId,
 } from "../../src/shared/contracts/configuration-operations";
 import { decodeConfigurationResult } from "../../src/shared/contracts/configuration-results";
+import type { FixtureTestQueue, FixtureTestRun } from "./test-run-fixture";
 
 /**
  * The fixture's configuration store (D3-6). The aggregate no longer carries a registration's configuration: the
@@ -39,24 +40,32 @@ export type FixtureProject = Omit<Project, "environment" | "environmentProfiles"
   environmentProfiles: FixtureEnvironmentProfile[];
   testEnvironmentProfiles: FixtureTestProfile[];
 };
-/** A snapshot of the fixture: the stored registration and the presets each worktree's discovery finds (an `error` fails it). */
-export type FixtureSnapshot = Omit<ProjectSnapshot, "project"> & { project: FixtureProject; testPresets: WorktreeTestPresets[] };
-export type FixtureDashboard = Omit<ControllerDashboardResponse, "projects"> & { projects: FixtureSnapshot[] };
+/**
+ * A snapshot of the fixture: the stored registration, the presets each worktree's discovery finds (an `error` fails
+ * it) and the retained runs, which only the `test_run.*` operations release (D3-7).
+ */
+export type FixtureSnapshot = Omit<ProjectSnapshot, "project"> & { project: FixtureProject; testPresets: WorktreeTestPresets[]; testRuns: FixtureTestRun[] };
+/** The fixture's dashboard: the aggregate plus the test queue, which only `test_queue.*` releases. */
+export type FixtureDashboard = Omit<ControllerDashboardResponse, "projects" | "testQueue"> & { projects: FixtureSnapshot[]; testQueue: FixtureTestQueue };
+/** The aggregate as the controller releases it: no runs, no queue. */
+export type ReleasedDashboard = Omit<ControllerDashboardResponse, "projects" | "testQueue"> & { projects: ProjectSnapshot[] };
 
 const RELEASED_PROJECT_KEYS = [
   "id", "name", "repositoryPath", "port", "godotWeb", "selectedWorktreePath", "createdAt", "updatedAt",
 ] as const satisfies readonly (keyof ProjectView)[];
 
-/** A snapshot as `GET /api/dashboard` releases it: the registration's view alone and no test presets. */
+/** A snapshot as `GET /api/dashboard` releases it: the registration's view alone, no test presets and no runs. */
 export function releasedSnapshot(snapshot: FixtureSnapshot): ProjectSnapshot {
   const project = Object.fromEntries(RELEASED_PROJECT_KEYS.map(key => [key, snapshot.project[key]])) as ProjectView;
-  const rest = Object.fromEntries(Object.entries(snapshot).filter(([key]) => key !== "project" && key !== "testPresets")) as Omit<ProjectSnapshot, "project">;
+  const kept = (key: string) => key !== "project" && key !== "testPresets" && key !== "testRuns" && key !== "testHistoryComplete";
+  const rest = Object.fromEntries(Object.entries(snapshot).filter(([key]) => kept(key))) as Omit<ProjectSnapshot, "project">;
   return structuredClone({ ...rest, project });
 }
 
-/** The aggregate as `GET /api/dashboard` releases it: no configuration and no test presets. */
-export function releasedDashboard(data: FixtureDashboard): ControllerDashboardResponse {
-  return { ...data, projects: data.projects.map(releasedSnapshot) };
+/** The aggregate as `GET /api/dashboard` releases it: no configuration, no test presets, no runs and no queue. */
+export function releasedDashboard(data: FixtureDashboard): ReleasedDashboard {
+  const { testQueue: _queue, ...rest } = data;
+  return { ...rest, projects: data.projects.map(releasedSnapshot) };
 }
 
 export const isConfigurationOperation = (operation: string): operation is ConfigurationOperationId => isConfigurationOperationId(operation);

@@ -5,7 +5,11 @@ import { AlertTriangle, Info } from "lucide-react";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { useI18n } from "@/i18n/provider";
 import { cn } from "@/lib/utils";
-import type { TestDurationStatistic, TestMetricPopulation, TestMetrics, TestResourceStatistic } from "@/shared/contracts/verification-history";
+import type { TestDurationKey, TestMetricPopulation } from "@/shared/contracts/verification-history";
+import type { TelemetryMetrics as TestMetrics } from "./telemetry-types";
+
+type TestDurationStatistic = TestMetrics["populations"][TestMetricPopulation]["durations"][TestDurationKey];
+type TestResourceStatistic = TestMetrics["resources"]["cpu"]["populations"][TestMetricPopulation];
 import {
   ATTRIBUTIONS, formatBytes, formatCpu, formatDuration, PHASE_KEYS, POPULATIONS, PROCESS_OUTCOMES, resourceStatusCounts, sampleSize, type TelemetryFilters,
 } from "./telemetry-model";

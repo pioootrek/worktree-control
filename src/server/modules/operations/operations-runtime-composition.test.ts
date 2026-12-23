@@ -20,6 +20,7 @@ import type { VerifiedProviderSession } from "@/server/modules/authentication";
 import { installationPermissions, projectPermissions, roleDefinitions } from "@/shared/contracts/operations";
 import { configurationMutationIds, configurationOperationIds } from "@/shared/contracts/configuration-operations";
 import { projectMutationIds } from "@/shared/contracts/project-mutations";
+import { testRunMutationIds, testRunOperationIds } from "@/shared/contracts/test-run-operations";
 import type { AuthenticationContext } from "./authentication-context";
 import { OperationError } from "./errors";
 import { OperationRegistry, type Operation, type StreamOperation } from "./operation";
@@ -29,6 +30,7 @@ import {
   checkKnowledgeExpectations, EXPECTED_KNOWLEDGE_ATTACHMENT_IDS, EXPECTED_KNOWLEDGE_CONTENT_IDS, EXPECTED_KNOWLEDGE_IDS, EXPECTED_KNOWLEDGE_WRITES,
 } from "./knowledge-expectations-fixture";
 import { EXPECTED_CONFIGURATION_IDS } from "./configuration-expectations-fixture";
+import { EXPECTED_TEST_RUN_IDS } from "@/server/transports/test-run-expectations-fixture";
 import { createProviderWorld } from "./adapters/provider-session-fixture";
 
 const roots: string[] = [], stores: SqliteStateStore[] = [];
@@ -524,9 +526,18 @@ describe("real operations composition under strict admission", () => {
     expect(sessionless).toHaveLength(10);
     const all = [...accounts, roles[0], roles[1], ...claims, ...coordination, ...EXPECTED_KNOWLEDGE_IDS, projectMutations[0], projectMutations[1], "project.list",
       projectMutations[2], "project.status", projectWait, "project.worktrees", projectMutations[3], projectMutations[4], projectMutations[5],
-      roles[2], roles[3], roles[4], ...runtimeOperations, "session.describe", ...EXPECTED_CONFIGURATION_IDS].sort();
+      roles[2], roles[3], roles[4], ...runtimeOperations, "session.describe", ...EXPECTED_CONFIGURATION_IDS, ...EXPECTED_TEST_RUN_IDS].sort();
     expect([...configurationOperationIds].sort()).toEqual(EXPECTED_CONFIGURATION_IDS);
-    expect(all).toHaveLength(88);
+    // D3-7: the fourteen test-run operations, from the independent fixture, each once.
+    expect([...testRunOperationIds].sort()).toEqual(EXPECTED_TEST_RUN_IDS);
+    expect(new Set(all).size).toBe(all.length);
+    expect(all).toHaveLength(102);
+    const testRunKinds: Record<string, string> = { "test_run.wait": "stream", "test_run.lookup_intent": "query" };
+    for (const id of EXPECTED_TEST_RUN_IDS) {
+      const kind = testRunMutationIds.some(mutation => mutation === id) ? "mutation" : testRunKinds[id] ?? "read";
+      expect(c.registry.get(id)?.kind, id).toBe(kind);
+      expect([...(c.registry.get(id)?.excludedListeners ?? [])].sort(), id).toEqual(["offline", "worker"]);
+    }
     for (const id of configurationOperationIds) {
       const kind = configurationMutationIds.some(mutation => mutation === id) ? "mutation" : id === "test_preset.list" ? "query" : "read";
       expect(c.registry.get(id)?.kind, id).toBe(kind);
@@ -544,8 +555,8 @@ describe("real operations composition under strict admission", () => {
     }
     expect(c.registry.get(projectWait)?.kind).toBe("stream");
     expect([...(c.registry.get(projectWait)?.excludedListeners ?? [])].sort()).toEqual(["offline", "worker"]);
-    // Every stream in the registry is the project wait.
-    expect(all.filter(id => c.registry.get(id)?.kind === "stream")).toEqual([projectWait]);
+    // Every stream in the registry is one of the two waits.
+    expect(all.filter(id => c.registry.get(id)?.kind === "stream")).toEqual([projectWait, "test_run.wait"]);
     expect(Object.isFrozen(c.registry)).toBe(true);
     expect("register" in c.registry).toBe(false);
     const another = { ...sessionDescribe, id: "session.another" };
@@ -563,10 +574,10 @@ describe("real operations composition under strict admission", () => {
       // adapter lists and dispatches them for full authority only, so the registry does not exclude the listener. The coordination operations exclude
       // exactly the worker and offline listeners: no worker binding and no offline session (D1c-2). So do the project wait (D3-3c)
       // and the ten claim and runtime operations (D3-5), of which the forced claim release and runtime stop also exclude MCP.
-      const offlineExcluded = [...coordination, projectWait, ...sessionless, ...configurationOperationIds];
+      const offlineExcluded = [...coordination, projectWait, ...sessionless, ...configurationOperationIds, ...EXPECTED_TEST_RUN_IDS];
       const expected = listener === "worker" ? ["session.describe"] : listener === "offline" ? all.filter(id => !offlineExcluded.includes(id))
         : listener === "mcp" ? all.filter(id => !humanOnly.includes(id)) : all;
-      expect(expected).toHaveLength(listener === "worker" ? 1 : listener === "offline" ? 55 : listener === "mcp" ? 86 : 88);
+      expect(expected).toHaveLength(listener === "worker" ? 1 : listener === "offline" ? 55 : listener === "mcp" ? 100 : 102);
       for (const id of offlineExcluded) {
         expect(availableOn(id, listener), `${id} ${listener}`).toBe(listener !== "worker" && listener !== "offline" && !(listener === "mcp" && humanOnly.includes(id)));
       }
@@ -588,6 +599,27 @@ describe("real operations composition under strict admission", () => {
     c.runtime.observer.streamDisposalFailed({ operationId: "session.describe", kind: "timed_out" });
     expect(f.logs.controller).toHaveBeenCalledExactlyOnceWith("operations.stream_disposal_failed", { operationId: "session.describe", kind: "timed_out" });
     expect(CONTROLLER_OPERATION_SESSION_POLICY).toEqual({ stagedCapacity: 16, stagedTtlMs: 5000 });
+  });
+});
+
+describe("test-run operations without a job queue (D3-7)", () => {
+  it("keeps all fourteen registered and refuses them as unavailable, session-bound ones first for their missing session", async () => {
+    const f = await fixture("open"), c = f.composition!, context = await f.context();
+    const runId = randomUUID();
+    const inputs: Record<string, object> = {
+      "test_run.read": { runId }, "test_run.logs": { runId }, "test_run.summary": { runId }, "test_run.compare": { leftRunId: runId, rightRunId: randomUUID() },
+      "test_run.admin_inspect": { runId }, "test_run.admin_stop": { runId, reason: "stuck run" }, "test_queue.read": {}, "test_queue.set": { limit: 2 },
+    };
+    for (const id of EXPECTED_TEST_RUN_IDS) expect(c.registry.get(id), id).toBeDefined();
+    for (const [id, input] of Object.entries(inputs)) {
+      const effect = c.registry.get(id)!.kind === "mutation" ? "not_started" : null;
+      expect(await c.runner.run(c.registry.get(id) as Operation<unknown, unknown, object>, context, input), id)
+        .toMatchObject({ ok: false, error: { category: "unavailable", reason: "test_runs_unavailable", effect } });
+    }
+    const wait = c.registry.get("test_run.wait") as unknown as StreamOperation<unknown, unknown, object>;
+    expect(await c.runner.stream(wait, context, { runId, cursor: "never-issued" })).toMatchObject({ ok: false, error: { category: "unavailable", reason: "test_runs_unavailable" } });
+    expect(await c.runner.run(c.registry.get("test_run.cancel") as Operation<unknown, unknown, object>, context, { runId }))
+      .toMatchObject({ ok: false, error: { category: "unauthenticated", reason: "coordination_session_required", effect: "not_started" } });
   });
 });
 
@@ -647,7 +679,7 @@ describe("project and registration mutations (D3-3b)", () => {
     const built = f.build({ projectMutations: configured });
     for (const id of projectMutationIds) expect(built.registry.get(id)?.kind, id).toBe("mutation");
     expect(built.registry.ids()).toEqual(f.composition!.registry.ids());
-    expect(built.registry.ids()).toHaveLength(88);
+    expect(built.registry.ids()).toHaveLength(102);
     // Both runtime hooks are required on configured options; a missing or non-function one fails the composition.
     for (const projectMutations of [
       { ...configured, registrationSettled: undefined }, { ...configured, registrationDetached: undefined },

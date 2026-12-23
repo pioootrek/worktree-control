@@ -1,14 +1,10 @@
-import { HumanVerificationService } from "./modules/verification";
 import { ScopedDiagnostics } from "./modules/status";
-import type { ProviderSessionActor } from "./modules/identity";
-import type { DatabaseAdmissionOptions } from "./database-admission";
-import { runStatusWaitSchema } from "@/shared/contracts/scoped-verification";
 import { DashboardQueryService } from "./modules/dashboard";
 import type { AuthenticatedPrincipal } from "./modules/identity";
 import { type OperationActor, ProjectLifecycle } from "./modules/lifecycle";
-import { RuntimeEffects, type RuntimeEffectsPorts, ScopedRuntimeError, RuntimeAccessDenied, type RuntimeAuthorizer, type ScopedSession } from "./modules/runtime";
-import { StatusService, type CompactTestStatus, type CompactEnvelope, type StatusWaitPool } from "./modules/status";
-import { VerificationService, VerificationHistoryService, ScopedVerificationService, type ScopedVerificationSession } from "./modules/verification";
+import { RuntimeEffects, type RuntimeEffectsPorts, RuntimeAccessDenied, type RuntimeAuthorizer } from "./modules/runtime";
+import { StatusService, type StatusWaitPool } from "./modules/status";
+import { VerificationService } from "./modules/verification";
 import type { RemoteVerificationController } from "./modules/remote-verification";
 import { GODOT_WEB_ACTOR, type GodotWebService } from "./modules/godot-web";
 import type { WebExportStatus } from "@/shared/contracts/godot-web";
@@ -16,9 +12,9 @@ import type { WebExportStatus } from "@/shared/contracts/godot-web";
 import type {
   CacheDeletionResult,
   DashboardLiveResponse,
-  DashboardResponse,
+  AggregateDashboardResponse as DashboardResponse,
   DashboardSection,
-  ProjectSnapshot,
+  AggregateProjectSnapshot as ProjectSnapshot,
   ProjectSummary,
   ProjectView,
   SafeCacheKind,
@@ -63,11 +59,8 @@ export class ControlService {
   /** Set once shutdown has drained the cleanups; later detaches are logged and skipped. */
   private registrationCleanupClosed = false;
   private readonly verification: VerificationService;
-  private readonly verificationHistory: VerificationHistoryService;
   private readonly dashboardQueries: DashboardQueryService;
   private readonly statusQueries: StatusService;
-  private readonly scopedVerification?: ScopedVerificationService;
-  private readonly humanVerification?: HumanVerificationService;
   private readonly diagnostics?: ScopedDiagnostics;
 
   constructor(
@@ -94,7 +87,6 @@ export class ControlService {
   ) {
     this.lifecycle = lifecycle ?? new ProjectLifecycle(store, processes);
     this.storage?.assertLifecycle(this.lifecycle);
-    this.verificationHistory = new VerificationHistoryService(store);
     this.verification = new VerificationService(store, git, logs, testCommands, this.lifecycle, tests);
     // Cutover (D3-5): a live session claim refuses a legacy test run without a requester at dispatch too, as at enqueue.
     // Godot Web's own export follows the managed server (which a claim holder controls) and is not a legacy request.
@@ -105,25 +97,13 @@ export class ControlService {
       processes,
       storage,
       capacity: (projects) => this.lifecycle.capacityStatus(projects),
-      testQueue: () => this.testQueueStatus(),
       webExport: (projectId) => this.godotWeb?.status(projectId) ?? null,
     });
     this.statusQueries = new StatusService(store, processes);
-    if (runtimeAuthorizer?.captureHumanVerificationAuthority && runtimeAuthorizer.validateHumanVerificationAuthority && store.humanRuntime) {
-      this.humanVerification = new HumanVerificationService({
-        captureHumanVerificationAuthority: runtimeAuthorizer.captureHumanVerificationAuthority.bind(runtimeAuthorizer),
-        validateHumanVerificationAuthority: runtimeAuthorizer.validateHumanVerificationAuthority.bind(runtimeAuthorizer),
-      }, store, store.humanRuntime(), this.verification, this.statusQueries, !!tests?.configureRequesterAuthorizer,
-      projectId => this.lifecycle.assertNoSessionClaim(projectId));
-    }
     if (runtimeAuthorizer) {
-      this.scopedVerification = new ScopedVerificationService(runtimeAuthorizer, store, this.verification, tests,
-        this.humanVerification && ((run, requester) => this.humanVerification!.authorizeDispatch(run, requester)),
-        projectId => this.lifecycle.assertNoSessionClaim(projectId));
       this.diagnostics = new ScopedDiagnostics(runtimeAuthorizer, store, {
         logs: (id, limit) => this.statusQueries.logs(id, limit),
-        ownRun: (actor, input) => this.requireScopedVerification().status(actor, input),
-        capacity: () => this.lifecycle.capacityStatusCompact(), queue: () => this.testQueueStatus(),
+        capacity: () => this.lifecycle.capacityStatusCompact(),
       });
     }
   }
@@ -131,43 +111,12 @@ export class ControlService {
   /** Core admission of the store this facade operates on; transports admit each request with it. */
   get admission(): DatabaseAdmission { return admissionOf(this.store); }
 
-  scopedRuntimeEnabled(): boolean { return !!this.scopedVerification; }
+  scopedRuntimeEnabled(): boolean { return !!this.diagnostics; }
   scopedDiagnosticActions(actor: AuthenticatedPrincipal) { return this.requireDiagnostics().actions(actor); }
   scopedRuntimeLogs(actor: AuthenticatedPrincipal, input: unknown) { return this.requireDiagnostics().runtimeLogs(actor, input); }
-  scopedTestLogs(actor: AuthenticatedPrincipal, input: unknown) { return this.requireDiagnostics().testLogs(actor, input); }
   scopedProjectStorage(actor: AuthenticatedPrincipal, input: unknown) { return this.requireDiagnostics().projectStorage(actor, input); }
   scopedServerCapacity(actor: AuthenticatedPrincipal) { return this.requireDiagnostics().capacity(actor); }
-  scopedTestQueue(actor: AuthenticatedPrincipal) { return this.requireDiagnostics().queue(actor); }
   private requireDiagnostics() { if (!this.diagnostics) throw new RuntimeAccessDenied(); return this.diagnostics; }
-  humanVerificationOperation(actor: ProviderSessionActor, value: unknown, options?: DatabaseAdmissionOptions, deliver?: (result: unknown) => void): Promise<unknown> {
-    if (!this.humanVerification) return Promise.reject(new RuntimeAccessDenied());
-    return this.humanVerification.execute(value, actor, options, deliver);
-  }
-  enqueueScopedTest(actor: AuthenticatedPrincipal, session: ScopedVerificationSession, input: unknown) {
-    return this.requireScopedVerification().enqueue(actor, session, input);
-  }
-  scopedTestRun(actor: AuthenticatedPrincipal, session: ScopedSession, input: unknown) {
-    const status = this.requireScopedVerification().status(actor, input);
-    return this.statusQueries.scopedTest(status, JSON.stringify([actor.principalId, actor.credentialId, session.owner]));
-  }
-  async cancelScopedTest(actor: AuthenticatedPrincipal, session: ScopedSession, input: unknown) {
-    await this.requireScopedVerification().cancel(actor, session, input);
-    return this.scopedTestRun(actor, session, input);
-  }
-  waitForScopedTestChange(actor: AuthenticatedPrincipal, session: ScopedSession,
-    value: unknown, signal?: AbortSignal, sessionClosed?: () => boolean) {
-    const parsed = runStatusWaitSchema.safeParse(value);
-    if (!parsed.success) throw new ScopedRuntimeError("invalid_request", "Exactly one run status target is required.");
-    const input = parsed.data;
-    return this.statusQueries.wait({ kind: "scoped-run", id: input.runId, read: () => {
-      if (sessionClosed?.()) throw new Error("STATUS_CLOSED");
-      return this.scopedTestRun(actor, session, { runId: input.runId });
-    } }, input.cursor, session.owner, input.timeoutMs, signal);
-  }
-  private requireScopedVerification(): ScopedVerificationService {
-    if (!this.scopedVerification) throw new Error("Scoped verification is unavailable.");
-    return this.scopedVerification;
-  }
 
   remoteVerificationEnabled(): boolean { return !!this.remoteVerification; }
   submitRemoteVerification(input: unknown, actor: AuthenticatedPrincipal) { return this.requireRemoteVerification().submit(input, actor); }
@@ -219,39 +168,24 @@ export class ControlService {
     idempotencyKey?: string,
     presetArgs: readonly string[] = [],
   ): Promise<TestRun> {
-    return this.verification.enqueueTest(projectId, worktreePath, presetId, actor, idempotencyKey, undefined, undefined, presetArgs);
+    return this.verification.enqueueTest(projectId, worktreePath, presetId, actor, idempotencyKey, presetArgs);
   }
 
   cancelTest(runId: string, actor: OperationActor = { owner: "local-user" }): Promise<TestRun> {
     return this.verification.cancelTest(runId, actor);
   }
 
-  listTestHistory(input: unknown) { return this.verificationHistory.list(input); }
-  testRunSummary(input: unknown) { return this.verificationHistory.summary(input); }
-  testMetrics(input: unknown) { return this.verificationHistory.metrics(input); }
-  compareTestRuns(input: unknown) { return this.verificationHistory.compare(input); }
-
   testRun(runId: string): TestRun {
     return this.verification.testRun(runId);
-  }
-
-  compactTestRunStatus(runId: string): CompactEnvelope<CompactTestStatus> {
-    return this.statusQueries.test(runId);
   }
 
   runtimeLogs(projectId: string, limit?: number) {
     return this.statusQueries.logs(projectId, limit);
   }
 
-  statusWaitDiagnostics(owner?: string) { return this.statusQueries.diagnostics(owner); }
-  cancelStatusWaits(owner: string) { this.statusQueries.cancelSession(owner); }
-  /** The one wait budget and sampler shared by legacy run waits and `project.wait`. */
+  statusWaitDiagnostics() { return this.statusQueries.diagnostics(); }
+  /** The one wait budget and sampler shared by `test_run.wait` and `project.wait`. */
   statusWaitPool(): StatusWaitPool { return this.statusQueries.waitPool; }
-
-  /** Legacy run wait only (D3-3c): a project change is `project.wait` on the operation surfaces. */
-  waitForStatusChange(input: { runId: string; cursor: string; timeoutMs?: number }, owner: string, signal?: AbortSignal) {
-    return this.statusQueries.wait({ kind: "run", id: input.runId }, input.cursor, owner, input.timeoutMs, signal);
-  }
 
   /**
    * The registration writer's exclusive hold for a move or detach (D3-3b):

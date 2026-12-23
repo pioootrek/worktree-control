@@ -1,3 +1,4 @@
+import type { TestRunMutationId } from "../shared/contracts/test-run-operations";
 import type { ConfigurationMutationId } from "../shared/contracts/configuration-operations";
 import { closeSync, openSync, readSync, writeSync } from "node:fs";
 import type { Readable } from "node:stream";
@@ -520,7 +521,9 @@ export async function runOnlineRead(read: Pick<LockFirstRead, "path" | "input" |
   try { lock = acquireControllerLock(paths.controllerLockPath); }
   catch (error) {
     if (!(error instanceof ControllerAlreadyRunningError)) throw localFailure("offline_lock_unavailable");
-    const result = await requestLockOwner({ ...read, bound: true }, paths, timeoutMs);
+    // An operator inspecting cleanup must still be able to act with a stale session file.
+    const bound = read.path === "/api/operations/test_run.admin_inspect" ? undefined : true;
+    const result = await requestLockOwner({ ...read, bound }, paths, timeoutMs);
     try { write(JSON.stringify(result, null, 2)); }
     catch { throw localFailure("output_unavailable"); }
     return;
@@ -851,7 +854,7 @@ export type AccountProviderSeams = Pick<AuthenticationAdministrationOptions, "lo
 /** One retained mutation of the lock-first CLI. */
 interface LockFirstMutation {
   operation: `knowledge.${KnowledgeOperationCommandName}` | "account.create" | "account.disable" | TokenMutationId | RoleMutationId | AccountProviderOperationId
-    | ProjectMutationId | ClaimOperationId | RuntimeMutationId | ConfigurationMutationId;
+    | ProjectMutationId | ClaimOperationId | RuntimeMutationId | ConfigurationMutationId | TestRunMutationId;
   input: Record<string, unknown>;
   /** Sent as the `Idempotency-Key` header, or to the offline runner, which refuses it without retention. */
   key?: string;
@@ -881,12 +884,12 @@ interface LockFirstMutation {
 }
 
 export function runLifecycleMutation(mutation: Pick<LockFirstMutation, "input" | "key" | "success"> & {
-  operation: ClaimOperationId | RuntimeMutationId | ConfigurationMutationId;
+  operation: ClaimOperationId | RuntimeMutationId | ConfigurationMutationId | TestRunMutationId;
 }, paths: AppPaths, output: ThreadsCreateOutput): Promise<void> {
   const { operation } = mutation;
-  const online = operation === "runtime.force_stop" || operation === "claim.force_release" ? "unbound"
-    : operation.startsWith("claim.") ? "required" : "optional";
-  return runLockFirstMutation({ ...mutation, online }, paths, output, 15_000 + runtimeExtensionMs(operation));
+  const online = operation === "runtime.force_stop" || operation === "claim.force_release" || operation === "test_run.admin_stop" ? "unbound"
+    : operation.startsWith("claim.") || operation === "test_run.enqueue" || operation === "test_run.cancel" ? "required" : "optional";
+  return runLockFirstMutation({ ...mutation, online }, paths, output, 15_000 + runtimeExtensionMs(operation, mutation.input));
 }
 
 /**

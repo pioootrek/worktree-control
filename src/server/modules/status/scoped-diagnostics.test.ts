@@ -9,12 +9,10 @@ describe("explicit scoped diagnostics", () => {
     const f = diagnosticsFixture();
     const runtime = f.service.scopedRuntimeLogs(f.actor, { projectId: f.project.id });
     expect(runtime.lines).toEqual(["application failure", "Authorization: [redacted]"]);
-    expect(f.service.scopedTestLogs(f.actor, { runId: "aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa" }).lines).toEqual(["test failed", "cookie=[redacted]"]);
     const storage = f.service.scopedProjectStorage(f.actor, { projectId: f.project.id });
     expect(storage.snapshot?.totalBytes).toBe(1234); expect(storage.snapshot?.history.length).toBeLessThanOrEqual(16);
     expect(f.service.scopedServerCapacity(f.actor)).not.toHaveProperty("holders");
-    expect(f.service.scopedTestQueue(f.actor)).toMatchObject({ running: 0, queued: 0, admissionAvailable: true });
-    const all = JSON.stringify([storage, f.service.scopedServerCapacity(f.actor), f.service.scopedTestQueue(f.actor)]);
+    const all = JSON.stringify([storage, f.service.scopedServerCapacity(f.actor)]);
     for (const secret of [f.foreign.id, f.foreign.name, "secret-file-name", "PRIVATE_ENV", "secret command", f.issued.token, "agent:mcp:"]) expect(all).not.toContain(secret);
   });
   it.each(["projects:read", "tests:run", "logs:read", "storage:read", "capacity:read"] as RuntimeAction[])("does not infer independent rights from %s", action => {
@@ -25,22 +23,17 @@ describe("explicit scoped diagnostics", () => {
       ["storage:read", () => f.service.scopedProjectStorage(f.actor, target)],
       ["capacity:read", () => f.service.scopedServerCapacity(f.actor)],
     ] as const) if (action === required) expect(read).not.toThrow(); else expect(read).toThrow();
-    expect(() => f.service.scopedTestLogs(f.actor, { runId: "aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa" })).toThrow();
   });
   it("keeps old immutable ceilings narrow after delegation gains diagnostic rights", () => {
     const f = diagnosticsFixture(["projects:read"]); f.grant(["projects:read", "logs:read", "storage:read", "capacity:read"]);
     expect(f.service.scopedDiagnosticActions(f.actor)).toEqual(["projects:read"]);
     expect(() => f.service.scopedRuntimeLogs(f.actor, { projectId: f.project.id })).toThrow();
   });
-  it("denies another project/run/credential and current revocation, expiry and downgrade", () => {
+  it("denies another project, revocation and expiry", () => {
     const f = diagnosticsFixture();
     expect(() => f.service.scopedRuntimeLogs(f.actor, { projectId: f.foreign.id })).toThrow();
-    expect(() => f.service.scopedTestLogs(f.actor, { runId: "missing" })).toThrow();
-    expect(() => f.service.scopedTestLogs(f.identity.authenticateBearer(f.issue().token), { runId: "aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa" })).toThrow();
     f.onLogs(() => f.authority.revokeCredential(f.issued.credential.id));
     expect(() => f.service.scopedRuntimeLogs(f.actor, { projectId: f.project.id })).toThrow();
-    const g = diagnosticsFixture(); g.grant(["tests:run"]);
-    expect(() => g.service.scopedTestLogs(g.actor, { runId: "aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa" })).toThrow();
     const h = diagnosticsFixture(); h.expire(); expect(() => h.service.scopedServerCapacity(h.actor)).toThrow();
   });
   it("bounds lines/encoded bytes and redacts only known controller formats, preserving application text", () => {

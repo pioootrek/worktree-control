@@ -1,27 +1,35 @@
 "use client";
 
+import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { useI18n } from "@/i18n/provider";
-import type { TestQueueStatus } from "@/shared/contracts";
-import { LoaderCircle, TestTube2 } from "lucide-react";
+import { TEST_QUEUE_MAX_LIMIT, TEST_QUEUE_MIN_LIMIT } from "@/shared/contracts/test-run-operations";
+import { AlertTriangle, LoaderCircle, TestTube2 } from "lucide-react";
 import { FormEvent, useState } from "react";
 
-import type { Mutate } from "@/features/control-client";
+import type { TestQueueView } from "./test-activity";
+import { testReadFailureText } from "./test-run-model";
+import { testRunFailureMessage, type TestRunSession } from "./test-run-session";
 
 interface TestQueueDialogProps {
-  status: TestQueueStatus;
-  mutate: Mutate;
-  setError: (message: string | null) => void;
+  /** The queue as `test_queue.read` last released it; unknown until then. */
+  queue: TestQueueView;
+  session: TestRunSession | null;
   open?: boolean;
   onOpenChange?: (open: boolean) => void;
   returnFocus?: () => void;
 }
 
-export function TestQueueDialog({ status, mutate, setError, open: controlledOpen, onOpenChange, returnFocus }: TestQueueDialogProps) {
+/**
+ * The test queue's limit (D3-7): `test_queue.read` gives the counts, `test_queue.set` the limit. The limit is an
+ * absolute setting sent without a key, so repeating it sets the same value. A failure is shown inside the dialog,
+ * where it was asked; the counts are the dashboard's last read and say so while unknown.
+ */
+export function TestQueueDialog({ queue, session, open: controlledOpen, onOpenChange, returnFocus }: TestQueueDialogProps) {
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
   const isOpen = controlledOpen ?? open;
@@ -29,38 +37,47 @@ export function TestQueueDialog({ status, mutate, setError, open: controlledOpen
     if (onOpenChange) onOpenChange(next);
     else setOpen(next);
   };
+  const status = queue.status;
 
   return <Dialog open={isOpen} onOpenChange={changeOpen}>
     {controlledOpen === undefined && <DialogTrigger asChild>
-      <Button variant="outline" size="sm" className="gap-2" aria-label={t("tests.openSettings")}><TestTube2 aria-hidden />{status.running}/{status.limit}{status.queued > 0 && <Badge variant="secondary">+{status.queued}</Badge>}</Button>
+      <Button variant="outline" size="sm" className="gap-2" aria-label={t("tests.openSettings")}><TestTube2 aria-hidden />{status ? `${status.running}/${status.limit}` : "—"}{status && status.queued > 0 && <Badge variant="secondary">+{status.queued}</Badge>}</Button>
     </DialogTrigger>}
     <DialogContent closeLabel={t("common.close")} className="sm:max-w-lg" onCloseAutoFocus={returnFocus ? (event) => { event.preventDefault(); returnFocus(); } : undefined}>
       <DialogHeader><DialogTitle>{t("tests.queueTitle")}</DialogTitle><DialogDescription>{t("tests.queueDescription")}</DialogDescription></DialogHeader>
-      <TestQueueForm key={isOpen ? "open" : "closed"} status={status} mutate={mutate} setError={setError} close={() => changeOpen(false)} />
+      <TestQueueForm key={isOpen ? `open:${status?.limit ?? ""}` : "closed"} queue={queue} session={session} close={() => changeOpen(false)} />
     </DialogContent>
   </Dialog>;
 }
 
-function TestQueueForm({ status, mutate, setError, close }: Pick<TestQueueDialogProps, "status" | "mutate" | "setError"> & { close: () => void }) {
+function TestQueueForm({ queue, session, close }: Pick<TestQueueDialogProps, "queue" | "session"> & { close: () => void }) {
   const { t } = useI18n();
-  const [limit, setLimit] = useState(String(status.limit));
+  const status = queue.status;
+  const [limit, setLimit] = useState(status ? String(status.limit) : "");
   const [pending, setPending] = useState(false);
+  const [error, setError] = useState<string | null>(null);
   const save = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
+    if (!session || pending) return;
     setPending(true);
+    setError(null);
     try {
-      await mutate("/api/settings/test-queue", { limit: Number(limit) }, t("tests.queueSaved"));
+      await session.write("test_queue.set", { limit: Number(limit) }, t("tests.queueSaved"));
       close();
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause));
+      setError(testRunFailureMessage(cause, t("projectManage.failure.failed")));
     } finally {
       setPending(false);
     }
   };
 
   return <form className="space-y-5" onSubmit={(event) => void save(event)}>
-    <div className="space-y-2"><Label htmlFor="test-queue-limit">{t("tests.limit")}</Label><Input id="test-queue-limit" type="number" min="1" max="16" value={limit} onChange={(event) => setLimit(event.target.value)} required /></div>
-    <p className="rounded-lg border bg-muted/50 p-3 text-sm">{t("tests.queueUsage", { running: status.running, queued: status.queued })}</p>
-    <div className="flex justify-end gap-2"><Button type="button" variant="ghost" onClick={close}>{t("common.cancel")}</Button><Button type="submit" disabled={pending}>{pending && <LoaderCircle className="animate-spin" aria-hidden />}{t("common.save")}</Button></div>
+    <div className="space-y-2"><Label htmlFor="test-queue-limit">{t("tests.limit")}</Label><Input id="test-queue-limit" type="number" min={TEST_QUEUE_MIN_LIMIT} max={TEST_QUEUE_MAX_LIMIT} value={limit} onChange={(event) => setLimit(event.target.value)} required /></div>
+    <p className="rounded-lg border bg-muted/50 p-3 text-sm" data-test-queue-usage>{status
+      ? t("tests.queueUsageAvailable", { running: status.running, queued: status.queued, available: status.available })
+      : t("tests.queueUnknown")}</p>
+    {queue.failure ? <Alert variant="warning" role="status"><AlertTriangle aria-hidden /><AlertDescription>{testReadFailureText(queue.failure, t)}</AlertDescription></Alert> : null}
+    {error ? <Alert variant="destructive" role="alert" data-test-queue-error><AlertTriangle aria-hidden /><AlertDescription className="break-words">{error}</AlertDescription></Alert> : null}
+    <div className="flex justify-end gap-2"><Button type="button" variant="ghost" onClick={close}>{t("common.cancel")}</Button><Button type="submit" disabled={pending || !session}>{pending && <LoaderCircle className="animate-spin" aria-hidden />}{t("common.save")}</Button></div>
   </form>;
 }

@@ -26,7 +26,7 @@ export const OPERATIONS_LARGE_BODY_BYTES = (256 + 4) * 1024;
  */
 export const OPERATIONS_LARGE_OPERATIONS: readonly string[] = Object.freeze([
   ...configurationLargeReads, ...configurationValueWrites,
-  "knowledge.attachment", "knowledge.attachments", "knowledge.check_attachment_batch", "knowledge.create_attachment", "runtime.metrics",
+  "knowledge.attachment", "knowledge.attachments", "knowledge.check_attachment_batch", "knowledge.create_attachment", "runtime.metrics", "test_run.history_list",
 ]);
 const LARGE = new Set(OPERATIONS_LARGE_OPERATIONS);
 

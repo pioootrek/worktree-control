@@ -105,13 +105,13 @@ const formerCheck = (database: Database.Database, expression: string, parameters
   database.prepare(`SELECT typeof(v)='text' AND length(CAST(v AS BLOB))=32 AND NOT v GLOB '*[^0-9a-f]*' FROM (SELECT ${expression} AS v)`).pluck().get(...parameters);
 
 describe("schema step 58: role-set revisions", () => {
-  it("is an explicit target below the supported 61, with its name, checksum, structural step and the explicit upgrade target", () => {
+  it("is an explicit target below the supported 62, with its name, checksum, structural step and the explicit upgrade target", () => {
     expect(ROLE_REVISION_VERSION).toBe(58);
-    // Step 61 is the supported version.
-    expect(SUPPORTED_SCHEMA_VERSION).toBe(61);
+    // Step 62 is the supported version.
+    expect(SUPPORTED_SCHEMA_VERSION).toBe(62);
     expect(schemaTarget(58)).toBe(58);
     expect(upgradeTarget(58)).toBe(58);
-    expect(() => schemaTarget(62)).toThrow("Unsupported schema target.");
+    expect(() => schemaTarget(63)).toThrow("Unsupported schema target.");
     expect(roleRevisionMigration.name).toBe("role-set-revisions");
     expect(roleRevisionChecksum).toBe(createHash("sha256").update(`58\0role-set-revisions\0${roleRevisionMigration.sql}`).digest("hex"));
     expect(structuralSteps(57, 58)).toEqual([{ version: 58, name: roleRevisionMigration.name, checksum: roleRevisionChecksum }]);

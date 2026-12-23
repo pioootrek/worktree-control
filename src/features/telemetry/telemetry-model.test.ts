@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
-  activeFilterCount, caveatKey, chronologicalPair, currentCursor, DEFAULT_FILTERS, dominantPhase, filterQuery, firstPage, formatBytes, formatCpu,
+  activeFilterCount, caveatKey, chronologicalPair, currentCursor, DEFAULT_FILTERS, dominantPhase, firstPage, formatBytes, formatCpu,
   formatDuration, formatSignedBytes, formatSignedDuration, historyFilter, historyWindow, nextPage, phaseSegments, previousPage, relativeChange,
   resourceComparability, resourceStatus, resourceStatusCounts, runFacts, sampleSize, timingComparability, toggleSelection,
 } from "./telemetry-model";
@@ -16,15 +16,11 @@ describe("telemetry request bounds", () => {
     expect(to).toMatch(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/);
   });
 
-  it("sends only set exact filters, never the project ID, and clamps page size", () => {
+  it("addresses one registration with only the set exact filters", () => {
     const filter = historyFilter("17493a1a-8027-4c7d-81c4-b307541ac845", { ...DEFAULT_FILTERS, presetId: "node:typecheck", processOutcome: "unknown" }, anchor);
-    const query = filterQuery(filter, { limit: 500, cursor: "abc.def" });
-    expect([...query.keys()]).toEqual(["from", "to", "presetId", "processOutcome", "limit", "cursor"]);
-    expect(query.get("limit")).toBe("50");
-    expect(query.get("processOutcome")).toBe("unknown");
-    expect(filterQuery(filter, { limit: 0, cursor: null }).get("limit")).toBe("1");
-    expect(filterQuery(filter).has("limit")).toBe(false);
-    expect(filterQuery({ ...filter, dirty: false }).get("dirty")).toBe("false");
+    expect(filter).toEqual({ registrationId: "17493a1a-8027-4c7d-81c4-b307541ac845", ...historyWindow(DEFAULT_FILTERS.period, anchor), presetId: "node:typecheck", processOutcome: "unknown" });
+    expect(filter).not.toHaveProperty("projectId");
+    expect(Object.keys(historyFilter("r1", DEFAULT_FILTERS, anchor))).toEqual(["registrationId", "from", "to"]);
     expect(activeFilterCount({ ...DEFAULT_FILTERS, presetId: "x", attribution: "changed" })).toBe(2);
   });
 
@@ -52,7 +48,7 @@ describe("telemetry semantics", () => {
     expect(formatBytes(null)).toBeNull();
     expect(formatBytes(0)).toBe("0 B");
     expect(formatCpu(undefined, "en")).toBeNull();
-    const legacy = pilotSummary({ telemetry: { ...pilotSummary().telemetry, resources: undefined } });
+    const legacy = pilotSummary({ telemetry: { ...pilotSummary().telemetry, resources: undefined as never } });
     expect(resourceStatus(legacy)).toBe("legacy_unknown");
   });
 

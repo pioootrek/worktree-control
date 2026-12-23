@@ -23,7 +23,11 @@ describe("RBAC diagnostic MCP surface", () => {
   it("advertises and executes independent explicit rights with safe resources and rejects downgrade on the existing session", async () => {
     const f = await fixture();
     const names = (await f.client.listTools()).tools.map(tool => tool.name);
-    for (const name of ["get_runtime_logs", "get_test_run_logs", "get_project_storage", "get_server_capacity", "get_test_queue"]) expect(names).toContain(name);
+    for (const name of ["get_runtime_logs", "get_project_storage", "get_server_capacity"]) expect(names).toContain(name);
+    for (const name of ["run_test", "get_test_run_logs", "get_test_queue", "wait_for_status_change", "get_test_run_status", "cancel_test_run"]) {
+      expect(names).not.toContain(name);
+    }
+    await expect(f.client.readResource({ uri: "worktree-switcher://tests/queue" })).rejects.toMatchObject({ code: -32602 });
     const logs = await f.call("get_runtime_logs", { projectId: f.project.id });
     expect(logs.isError).toBeFalsy(); expect(JSON.stringify(logs)).not.toContain(f.issued.token);
     const resource = await f.client.readResource({ uri: "worktree-switcher://capacity" });

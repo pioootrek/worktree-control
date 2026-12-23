@@ -1,4 +1,5 @@
 // test-tier: heavy (child processes, network listeners)
+import { TEST_RUN_TOOLS } from "@/server/transports/test-run-expectations-fixture";
 import { CONFIG_TOOLS, PROFILE_TOOLS, TEST_CONFIG_TOOLS } from "./configuration-expectations-fixture";
 import * as nodeHttp from "node:http";
 import * as nodeHttps from "node:https";
@@ -192,14 +193,14 @@ async function fixture(mode = "open", limits?: Parameters<typeof createOperation
   const oldAuthentication = { mode: () => authentication.mode(),
     authenticateInstallation: vi.fn((secret: string) => authentication.authenticateInstallation(secret)),
     anonymousInstallation: vi.fn(() => authentication.anonymousInstallation()) };
-  // The legacy API write the boundary cases target: POST /api/settings/test-queue, still on the legacy router after
-  // D3-3b retired POST /api/projects. Its one service effect is counted and must never run in a refusal.
-  const legacyWrite = vi.fn(() => ({ limit: 1 }));
+  // The legacy API write the boundary cases target: POST /api/settings/capacity, still on the legacy router after
+  // D3-3b retired POST /api/projects and D3-7 the queue limit. Its one service effect is counted and must never run in a refusal.
+  const legacyWrite = vi.fn(() => ({ enabled: false, limit: 1 }));
   // Real unix HTTP/parser/capacity/close; execute and its maintenance gate are
   // stubbed. The CLI command dispatcher is not exported independently of startup.
   const legacy = vi.fn((body: unknown) => { if (state.maintenance) throw new Error("Controller is in maintenance."); return hooks.legacy ? hooks.legacy(body) : { echo: body }; });
   writeFileSync(join(root, "index.html"), "fixture");
-  const controller = createControllerServer({ service: { setTestQueueLimit: legacyWrite } as unknown as ControlService, directoryBrowser: new DirectoryBrowser(root),
+  const controller = createControllerServer({ service: { setServerCapacity: legacyWrite } as unknown as ControlService, directoryBrowser: new DirectoryBrowser(root),
     events: new EventStream(), webRoot: root, host: "127.0.0.1", port: 0, accessToken: "synthetic-pairing",
     mcpStatus: () => ({ phase: "disabled", endpoint: null, transport: "streamable-http", network: "loopback", authentication: "none", activeSessions: 0 }),
     operationsCookieBoundary: cookieMount ? { origin: "https://controller.test", cookieBytes: 8192 } : undefined, authentication: oldAuthentication, operations: fault === "unmounted" ? undefined : runtime, maintenance: () => state.maintenance, admission: store.admission });
@@ -227,7 +228,7 @@ async function fixture(mode = "open", limits?: Parameters<typeof createOperation
   }
   const drivers = {
     api: createBoundaryDriver({ kind: "api", server: controller.server, close: () => controller.close(),
-      legacyPath: "/api/settings/test-queue", acceptedCredentials: mode === "open" ? ["none"] : mode === "token" ? ["installation"] : mode === "better-auth" ? ["agent"] : [] }),
+      legacyPath: "/api/settings/capacity", acceptedCredentials: mode === "open" ? ["none"] : mode === "token" ? ["installation"] : mode === "better-auth" ? ["agent"] : [] }),
     unix: createBoundaryDriver({ kind: "unix", server: admin.server, socketPath, close: () => admin.close(),
       legacyPath: "/auth", acceptedCredentials: mode === "legacy" ? [] : ["none"] }),
   };
@@ -1905,10 +1906,11 @@ describe("MCP listener boundary conformance", () => {
       expect(served.filter(id => id.startsWith("coordination."))).toEqual(coordination);
       expect(OPERATIONS_MCP_TOOLS.map(tool => tool.operation)).toEqual(served.filter(id => !coordination.includes(id)));
       expect(OPERATIONS_MCP_TOOLS.filter(tool => tool.name.startsWith("coordination") || tool.operation.startsWith("coordination."))).toEqual([]);
-      // D3-3c: project.wait is the registry's one stream, served on API, unix and MCP and on neither the worker nor an
+      // Project and run waits are the registry's only streams, served on API, unix and MCP and on neither the worker nor an
       // offline context. Its tool project_wait follows project_status in the catalogue and is offered to every caller (no M†).
       const registry = f.built.registry, tools = OPERATIONS_MCP_TOOLS.map(tool => tool.name), wait = OPERATIONS_MCP_TOOLS.find(tool => tool.name === "project_wait");
-      expect(registry.ids().filter(id => registry.get(id)?.kind === "stream")).toEqual(["project.wait"]);
+      expect(registry.ids().filter(id => registry.get(id)?.kind === "stream")).toEqual(["project.wait", "test_run.wait"]);
+      expect(listenerKinds.filter(listener => registry.availableOn("test_run.wait", listener))).toEqual(["api", "mcp", "unix"]);
       expect(listenerKinds.filter(listener => registry.availableOn("project.wait", listener))).toEqual(["api", "mcp", "unix"]);
       expect(tools.slice(tools.indexOf("project_status"), tools.indexOf("project_status") + 2)).toEqual(["project_status", "project_wait"]);
       expect(wait?.operation).toBe("project.wait"); expect(wait?.fullAuthorityOnly).toBeUndefined();
@@ -1928,7 +1930,7 @@ describe("MCP listener boundary conformance", () => {
     // so a tool call is an unknown method, as its resources are; every other mode keeps the installation runtime tools.
     const legacyTools = mode === "better-auth" ? [] : (await legacy.listTools()).tools.map(tool => tool.name);
     if (mode === "better-auth") await expect(legacy.listTools()).rejects.toMatchObject({ code: -32601 });
-    else expect(legacyTools).toContain("wait_for_status_change");
+    else expect(legacyTools).toContain("get_server_capacity");
     expect(legacyTools.filter(name => name.startsWith("knowledge_"))).toEqual([]);
     const refusedOnLegacy = async (name: string, args: Record<string, unknown>) => {
       expect(legacyTools, name).not.toContain(name);
@@ -1939,13 +1941,17 @@ describe("MCP listener boundary conformance", () => {
     for (const name of RETIRED_LEGACY_KNOWLEDGE_OPERATIONS.map(operation => `knowledge_${operation}`)) await refusedOnLegacy(name, { projectId: "project-a" });
     // D3-1e: the identity and project reads left /mcp in every mode, with no alias; their replacements live on /mcp/operations only.
     for (const name of ["get_identity", "list_projects", "get_project_status", "get_project_status_compact", "list_worktrees"]) await refusedOnLegacy(name, {});
-    const retiredUris = ["worktree-switcher://projects", "worktree-switcher://projects/project-a/status", "worktree-switcher://projects/project-a/worktrees"];
+    for (const name of ["wait_for_status_change", "get_test_queue", "run_test", "get_test_run", "get_test_run_status",
+      "get_test_run_logs", "cancel_test_run", "get_test_run_summary", "list_test_runs", "compare_test_runs", "get_test_metrics"]) {
+      await refusedOnLegacy(name, {});
+    }
+    const retiredUris = ["worktree-switcher://tests/queue", "worktree-switcher://projects", "worktree-switcher://projects/project-a/status", "worktree-switcher://projects/project-a/worktrees"];
     if (mode === "better-auth") {
       // An agent principal registers no legacy resource at all.
       await expect(legacy.listResources()).rejects.toMatchObject({ code: -32601 });
       for (const uri of retiredUris) await expect(legacy.readResource({ uri })).rejects.toMatchObject({ code: -32601 });
     } else {
-      expect((await legacy.listResources()).resources.map(resource => resource.uri)).toEqual(["worktree-switcher://capacity", "worktree-switcher://tests/queue"]);
+      expect((await legacy.listResources()).resources.map(resource => resource.uri)).toEqual(["worktree-switcher://capacity"]);
       expect((await legacy.listResourceTemplates()).resourceTemplates).toEqual([]);
       for (const uri of retiredUris) await expect(legacy.readResource({ uri })).rejects.toMatchObject({ code: -32602, message: expect.stringContaining(`Resource ${uri} not found`) });
     }
@@ -1976,9 +1982,9 @@ describe("MCP listener boundary conformance", () => {
     const claimTools = ["claim_acquire", "claim_release", "claim_renew"];
     const runtimeTools = ["runtime_metrics", "runtime_restart", "runtime_start", "runtime_stop", "runtime_switch"];
     expect((await client.listTools()).tools.map(tool => tool.name)).toEqual(mode === "better-auth"
-      ? [...claimTools, ...CONFIG_TOOLS, ...EXPECTED_KNOWLEDGE_AGENT_TOOLS, ...PROFILE_TOOLS, ...projectTools, ...runtimeTools, "session_describe", ...TEST_CONFIG_TOOLS]
+      ? [...claimTools, ...CONFIG_TOOLS, ...EXPECTED_KNOWLEDGE_AGENT_TOOLS, ...PROFILE_TOOLS, ...projectTools, ...runtimeTools, "session_describe", ...TEST_CONFIG_TOOLS, ...TEST_RUN_TOOLS]
       : ["account_create", "account_disable", "account_enroll", "account_get", "account_list", "account_recover", "account_token_issue", "account_token_revoke", "admin_role_grant", "admin_role_revoke",
-      ...claimTools, ...CONFIG_TOOLS, ...EXPECTED_KNOWLEDGE_TOOLS, ...PROFILE_TOOLS, ...projectTools, "role_grant", "role_list", "role_revoke", ...runtimeTools, "session_describe", ...TEST_CONFIG_TOOLS]);
+      ...claimTools, ...CONFIG_TOOLS, ...EXPECTED_KNOWLEDGE_TOOLS, ...PROFILE_TOOLS, ...projectTools, "role_grant", "role_list", "role_revoke", ...runtimeTools, "session_describe", ...TEST_CONFIG_TOOLS, ...TEST_RUN_TOOLS]);
     expect((await client.callTool({ name: "session_describe", arguments: {} })).structuredContent).toMatchObject({ listener: "mcp", mode });
     // The pinned SDK sent initialize unbound (an open), then the handle with notifications/initialized, the listing and the
     // call; its GET for a stream was answered 405 before any mint.

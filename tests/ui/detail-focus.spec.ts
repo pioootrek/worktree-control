@@ -1,5 +1,7 @@
 import { expect, test, type Page } from "@playwright/test";
-import { dashboardFixture, mountDashboard, testRunFixture } from "./dashboard-fixture";
+import { dashboardFixture, fixtureRunId, mountDashboard, testRunFixture } from "./dashboard-fixture";
+
+// The sheet focuses its first control on opening: the run status's refresh (D3-7), which stays enabled while it reads.
 
 async function openSection(page: Page, name: "Tests" | "Resources", width: number) {
   if (width < 768) await page.getByRole("button", { name: "Toggle navigation", exact: true }).click();
@@ -14,7 +16,7 @@ test("mobile test details own Escape immediately after receiving focus", async (
     const recordEscape = (window as unknown as { recordDetailEscape: () => Promise<void> }).recordDetailEscape;
     const onFocus = (event: FocusEvent) => {
       const target = event.target;
-      if (!(target instanceof HTMLElement) || target.textContent?.trim() !== "Jump to log"
+      if (!(target instanceof HTMLElement) || target.textContent?.trim() !== "Refresh status"
         || !target.closest('[role="dialog"][data-slot="sheet-content"]')) return;
       document.removeEventListener("focusin", onFocus, true);
       target.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
@@ -53,7 +55,7 @@ for (const width of [390, 1440]) {
     }
     const drawer = page.getByRole("dialog");
     await expect(drawer).toBeVisible();
-    if (width === 390) await expect(drawer.getByRole("button", { name: "Jump to log" })).toBeFocused();
+    if (width === 390) await expect(drawer.getByRole("button", { name: "Refresh status" })).toBeFocused();
     await page.keyboard.press("Escape");
     await expect(drawer).toBeHidden();
     await expect(details).toBeFocused();
@@ -125,7 +127,7 @@ test("test result actions remain visible with the expanded sidebar at 1366px", a
   await page.setViewportSize({ width: 1366, height: 650 });
   const data = dashboardFixture();
   data.projects[0].project.name = "AUDYT: Portal klienta";
-  data.projects[0].testRuns = [testRunFixture({ presetName: "test:hold" })];
+  data.projects[0].testRuns = [testRunFixture({ presetId: "node:test:hold" })];
   await mountDashboard(page, data);
   await page.getByRole("combobox", { name: /Choose project/ }).click();
   await page.getByRole("option", { name: /All projects/ }).click();
@@ -146,7 +148,7 @@ test("focus reveals the same test result when its desktop button moves offscreen
   await page.setViewportSize({ width: 390, height: 320 });
   const data = dashboardFixture();
   data.projects[0].testRuns = Array.from({ length: 8 }, (_, index) => testRunFixture({
-    id: `result-${index}`, presetId: `node:test-${index}`, presetName: index === 7 ? "target" : `test-${index}`,
+    runId: fixtureRunId(index + 1), presetId: index === 7 ? "node:target" : `node:test-${index}`,
     queuedAt: new Date(Date.parse("2026-01-01T12:00:00.000Z") - index * 60_000).toISOString(),
   }));
   await mountDashboard(page, data);
@@ -157,7 +159,7 @@ test("focus reveals the same test result when its desktop button moves offscreen
   await page.keyboard.press("Enter");
   const drawer = page.getByRole("dialog");
   await expect(drawer).toBeVisible();
-  await expect(drawer.getByRole("button", { name: "Jump to log" })).toBeFocused();
+  await expect(drawer.getByRole("button", { name: "Refresh status" })).toBeFocused();
   await page.setViewportSize({ width: 1440, height: 320 });
   await page.evaluate(() => window.scrollTo(0, 0));
   const backgroundDetails = screen.locator("tbody tr").filter({ hasText: "target" }).locator("button[data-detail-identity]");
@@ -177,7 +179,7 @@ test("focus reveals the same test result when its desktop button moves offscreen
 test("active run opened from History returns focus to History after a breakpoint change", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 900 });
   const data = dashboardFixture();
-  data.projects[0].testRuns = [testRunFixture({ phase: "running", presetName: "hold", finishedAt: null, queuePosition: 1 })];
+  data.projects[0].testRuns = [testRunFixture({ phase: "running", presetId: "node:hold", finishedAt: null, processOutcome: null, exitCode: null, queuePosition: 1 })];
   await mountDashboard(page, data);
   await openSection(page, "Tests", 390);
   const screen = page.locator("[data-tests-dashboard]");
@@ -189,7 +191,7 @@ test("active run opened from History returns focus to History after a breakpoint
   await page.keyboard.press("Enter");
   const drawer = page.getByRole("dialog");
   await expect(drawer).toBeVisible();
-  await expect(drawer.getByRole("button", { name: "Jump to log" })).toBeFocused();
+  await expect(drawer.getByRole("button", { name: "Refresh status" })).toBeFocused();
   await page.setViewportSize({ width: 1440, height: 900 });
   await drawer.getByRole("button", { name: "Close", exact: true }).click();
   await expect(drawer).toBeHidden();

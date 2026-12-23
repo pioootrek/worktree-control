@@ -3,10 +3,10 @@ import type { GitWorktreeReader } from "@/server/git-worktrees";
 import type { LogWriter } from "@/server/log-writer";
 import { projectTestPreset } from "./preset-timeout";
 import { resolveTestEnvironment, testProfileFor } from "../environments";
-import type { StateStore, VerificationRequester } from "@/server/state-store";
+import type { StateStore } from "@/server/state-store";
 import { presetArgumentsOf, type ProjectTestCommandResolver } from "@/server/test-command";
 import type { VerificationJobs } from "./verification-jobs";
-import type { Project, TestQueueStatus, TestRun } from "@/shared/contracts";
+import type { TestQueueStatus, TestRun } from "@/shared/contracts";
 import { type LifecycleAccess, type OperationActor } from "../lifecycle";
 
 export class VerificationService {
@@ -14,7 +14,7 @@ export class VerificationService {
     private readonly store: Pick<StateStore, "getTestQueueSettings" | "countTestRuns" | "getTestRun">,
     private readonly git: Pick<GitWorktreeReader, "list"> & Partial<Pick<GitWorktreeReader, "observe">>,
     private readonly logs: Pick<LogWriter, "controller">,
-    private readonly testCommands: Pick<ProjectTestCommandResolver, "resolve" | "discover">,
+    private readonly testCommands: Pick<ProjectTestCommandResolver, "resolve">,
     private readonly lifecycle: LifecycleAccess,
     private readonly tests?: VerificationJobs,
   ) {
@@ -63,8 +63,6 @@ export class VerificationService {
     presetId: string,
     actor: OperationActor = { owner: "local-user" },
     idempotencyKey?: string,
-    requester?: VerificationRequester,
-    validateEnvironment?: (project: Project, preset: import("@/shared/contracts").TestPreset) => void,
     presetArgs: readonly string[] = [],
   ): Promise<TestRun> {
     actor.revalidate?.();
@@ -79,12 +77,8 @@ export class VerificationService {
         const repeated = this.tests.replay(actor.owner, idempotencyKey, projectId, worktree.path, presetId, presetArgs);
         if (repeated) return repeated;
       }
-      if (requester && !this.testCommands.discover(worktree.path).some(preset => preset.id === presetId)) {
-        throw new Error("Test preset is not discovered.");
-      }
       const resolved = this.testCommands.resolve(worktree.path, presetId, presetArgs);
       const command = { ...resolved, preset: projectTestPreset(project, resolved.preset) };
-      validateEnvironment?.(project, command.preset);
       const environment = resolveTestEnvironment({
         project,
         worktree,
@@ -94,7 +88,6 @@ export class VerificationService {
       actor.revalidate?.();
       this.lifecycle.assertReservationAllows(projectId, worktree.path, actor);
       const run = this.requireTests().enqueue({
-        requester,
         projectId,
         worktree,
         command,

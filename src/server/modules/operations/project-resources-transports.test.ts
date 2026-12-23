@@ -53,6 +53,7 @@ const answer = (category: string, status: number, reason: string, retry = "none"
 const MISSING = answer("not_found", 404, "resource_not_found");
 const CHANGED = answer("conflict", 409, "release_payload_changed");
 const rpcError = (id: string | number, error: { reason: string }) => ({ jsonrpc: "2.0", id, error: { code: -32000, message: error.reason, data: error } });
+const queueEntry = { uri: "worktree-switcher://tests/queue", name: "test-queue", mimeType: JSON_TYPE, description: expect.any(String) };
 const rootEntry = { uri: ROOT, name: "projects", mimeType: JSON_TYPE, description: expect.any(String) };
 type Item = { projectId: string | null; name: string; status: string | null };
 type Page = { items: Item[]; nextCursor: string | null };
@@ -224,7 +225,7 @@ describe("project resources on /mcp/operations (D3-1e, row 1.R)", () => {
 
     const page1 = await f.rpc(listing());
     expect(page1.status).toBe(200);
-    expect(page1.body).toEqual({ jsonrpc: "2.0", id: 7, result: { resources: [rootEntry, ...entries(first.items)], nextCursor: first.nextCursor } });
+    expect(page1.body).toEqual({ jsonrpc: "2.0", id: 7, result: { resources: [rootEntry, queueEntry, ...entries(first.items)], nextCursor: first.nextCursor } });
     // An empty params object is the same first page.
     expect((await f.rpc({ jsonrpc: "2.0", id: 7, method: "resources/list", params: {} })).body).toEqual(page1.body);
     const page2 = await f.rpc(listing(first.nextCursor!));
@@ -232,8 +233,8 @@ describe("project resources on /mcp/operations (D3-1e, row 1.R)", () => {
     expect(page2.body.result).not.toHaveProperty("nextCursor");
     expect(page2.text).not.toContain("nextCursor");
     const uris = [...page1.body.result.resources, ...page2.body.result.resources].map((resource: { uri: string }) => resource.uri);
-    // The root once, then two URIs for each of the 62 projects; no registration ID is ever an address.
-    expect(uris).toHaveLength(1 + 2 * 62);
+    // The root and queue once, then two URIs for each of the 62 projects; no registration ID is ever an address.
+    expect(uris).toHaveLength(2 + 2 * 62);
     expect(new Set(uris).size).toBe(uris.length);
     expect(uris.filter(uri => uri === ROOT)).toHaveLength(1);
     for (const id of Object.values(f.ids)) expect(uris.join("\n")).not.toContain(id);
@@ -255,8 +256,8 @@ describe("project resources on /mcp/operations (D3-1e, row 1.R)", () => {
     const tpl = await f.rpc(templates);
     expect(tpl.body).toEqual({ jsonrpc: "2.0", id: 7, result: { resourceTemplates: OPERATIONS_MCP_RESOURCE_TEMPLATES.map(template => ({ ...template })) } });
     expect(tpl.text).not.toContain("project-a");
-    // Zero roles: the root alone, the empty first page, and every view refused like a missing project.
-    expect((await f.rpc(listing())).body).toEqual({ jsonrpc: "2.0", id: 7, result: { resources: [rootEntry] } });
+    // Zero roles: the static entries alone, the empty first page, and every view refused like a missing project.
+    expect((await f.rpc(listing())).body).toEqual({ jsonrpc: "2.0", id: 7, result: { resources: [rootEntry, queueEntry] } });
     expect((await f.rpc(read(ROOT))).body.result).toEqual({ contents: [{ uri: ROOT, mimeType: JSON_TYPE, text: JSON.stringify({ items: [], nextCursor: null }) }] });
     for (const kind of KINDS) {
       for (const projectId of ["project-a", "project-b", "missing-project"]) {
@@ -267,7 +268,7 @@ describe("project resources on /mcp/operations (D3-1e, row 1.R)", () => {
     expect(f.git.listTrees).not.toHaveBeenCalled();
 
     await f.grant("reader", "project-a"); await f.grant("secrets", "project-b");
-    expect((await f.rpc(listing())).body.result).toEqual({ resources: [rootEntry, ...entries([{ projectId: "project-a", name: "project-a" }])] });
+    expect((await f.rpc(listing())).body.result).toEqual({ resources: [rootEntry, queueEntry, ...entries([{ projectId: "project-a", name: "project-a" }])] });
     const page = JSON.parse(await f.exact(ROOT, "project_list", {})) as Page;
     expect(page.items.map(item => item.projectId)).toEqual(["project-a"]);
     for (const kind of KINDS) await f.exact(view("project-a", kind), TOOLS[kind], { projectId: "project-a" });
@@ -280,19 +281,19 @@ describe("project resources on /mcp/operations (D3-1e, row 1.R)", () => {
     expect((await f.rpc(templates)).body).toEqual(tpl.body);
     expect(f.git.listTrees.mock.calls.map(([path]) => path)).toEqual(["/repo/alpha", "/repo/alpha"]);
 
-    // The same agent loses its roles: a URI it read a moment ago is now a missing project, and the listing is the root alone.
+    // The same agent loses its roles: a URI it read a moment ago is now a missing project, and the listing is the static entries alone.
     await f.revoke();
     for (const kind of KINDS) {
       const hidden = await f.rpc(read(view("project-a", kind), "h")), missing = await f.rpc(read(view("missing-project", kind), "h"));
       expect(hidden.body, kind).toEqual(rpcError("h", MISSING)); expect(hidden.text).toBe(missing.text);
       expect((await f.rpc(read(view("project-b", kind), "h"))).text).toBe(missing.text);
     }
-    expect((await f.rpc(listing())).body.result).toEqual({ resources: [rootEntry] });
+    expect((await f.rpc(listing())).body.result).toEqual({ resources: [rootEntry, queueEntry] });
     expect(f.git.listTrees).toHaveBeenCalledTimes(2);
     // Granted again, it reads again.
     await f.grant("reader", "project-a");
     await f.exact(view("project-a", "status"), "project_status", { projectId: "project-a" });
-    expect((await f.rpc(listing())).body.result.resources).toHaveLength(3);
+    expect((await f.rpc(listing())).body.result.resources).toHaveLength(4);
   });
 
   it("better-auth: an archived project is listed and read like an active one; a registration ID or name is never resolved as a project", async () => {
@@ -300,7 +301,7 @@ describe("project resources on /mcp/operations (D3-1e, row 1.R)", () => {
     await f.grant("reader", "project-b");
     const page = JSON.parse(await f.exact(ROOT, "project_list", {})) as Page;
     expect(page.items.map(item => [item.projectId, item.status])).toEqual([["project-b", "archived"]]);
-    expect((await f.rpc(listing())).body.result).toEqual({ resources: [rootEntry, ...entries(page.items)] });
+    expect((await f.rpc(listing())).body.result).toEqual({ resources: [rootEntry, queueEntry, ...entries(page.items)] });
     const status = JSON.parse(await f.exact(view("project-b", "status"), "project_status", { projectId: "project-b" }));
     expect(status).toMatchObject({ projectId: "project-b", status: "archived", compact: false, registrations: [{ registrationId: f.ids.b, launch: { executable: "node", args: ["server.js"] } }] });
     const worktrees = JSON.parse(await f.exact(view("project-b", "worktrees"), "project_worktrees", { projectId: "project-b" }));
@@ -323,7 +324,7 @@ describe("project resources on /mcp/operations (D3-1e, row 1.R)", () => {
       `${ROOT}/project-a/Status`, `${ROOT}/project-a/WORKTREES`, `${ROOT}/project-a/status%2F`, `${ROOT}/project-a/compact`, `${ROOT}/project-a/storage`,
       "WORKTREE-SWITCHER://projects/project-a/status", "worktree-switcher://Projects/project-a/status", "worktree-switcher:///projects/project-a/status",
       "worktree-control://projects/project-a/status", "worktree-switcher://project", `${ROOT} `, ` ${ROOT}`, ` ${ROOT}/project-a/status`, `${ROOT}/project-a/status `,
-      "worktree-switcher://capacity", "worktree-switcher://tests/queue", ""];
+      "worktree-switcher://capacity", "worktree-switcher://tests/queue/", ""];
     // One raw segment between the prefix and the view reaches the operation's parse, which is its one validation.
     const invalid = [`${ROOT}/project%2Da/status`, `${ROOT}/%70roject-a/worktrees`, `${ROOT}//status`, `${ROOT}//worktrees`, `${ROOT}/-a/status`,
       `${ROOT}/project a/worktrees`, `${ROOT}/project-a%20/status`, `${ROOT}/project-a%2Fstatus/worktrees`, `${ROOT}/${"p".repeat(161)}/status`];

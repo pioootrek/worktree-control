@@ -98,9 +98,12 @@ describe("operations HTTP per-operation request allowances", () => {
   it("declares 256 KiB raw for knowledge.create_thread, the 11 content writes and the two project registration writes, and the attachment upload and manifest their own", () => {
     expect(writes).toHaveLength(11);
     expect(Object.keys(OPERATIONS_HTTP_LIMITS.operationBodyBytes).sort())
-      .toEqual(["knowledge.create_thread", ...writes, ...Object.keys(attachmentBodies), ...projectRegistrationWrites, ...valueWrites, ...structureWrites].sort());
+      .toEqual(["knowledge.create_thread", ...writes, ...Object.keys(attachmentBodies), ...projectRegistrationWrites, ...valueWrites, ...structureWrites, "test_run.enqueue", "test_run.lookup_intent"].sort());
     for (const operation of ["knowledge.create_thread", ...writes, ...projectRegistrationWrites]) {
       expect(OPERATIONS_HTTP_LIMITS.operationBodyBytes[operation], operation).toBe(256 * KIB);
+    }
+    for (const operation of ["test_run.enqueue", "test_run.lookup_intent"]) {
+      expect(operationsBodyLimit(OPERATIONS_HTTP_LIMITS, "unix", operation)).toBe(64 * KIB);
     }
     for (const read of reads) expect(Object.prototype.hasOwnProperty.call(OPERATIONS_HTTP_LIMITS.operationBodyBytes, read), read).toBe(false);
     expect(Object.isFrozen(OPERATIONS_HTTP_LIMITS.operationBodyBytes)).toBe(true);
@@ -245,9 +248,10 @@ describe("operations HTTP per-operation request allowances", () => {
       }
     });
 
-    it("declares larger responses for the download, the listing, the manifest report and runtime metrics", () => {
-      expect(Object.keys(OPERATIONS_HTTP_LIMITS.operationResponseBytes).sort()).toEqual([...Object.keys(attachmentResponses), "runtime.metrics", ...valueReads].sort());
+    it("declares larger responses for the download, the listing, the manifest report, runtime metrics and test history", () => {
+      expect(Object.keys(OPERATIONS_HTTP_LIMITS.operationResponseBytes).sort()).toEqual([...Object.keys(attachmentResponses), "runtime.metrics", "test_run.history_list", ...valueReads].sort());
       expect(operationsResponseLimit(OPERATIONS_HTTP_LIMITS, "runtime.metrics")).toBe(MIB);
+      expect(operationsResponseLimit(OPERATIONS_HTTP_LIMITS, "test_run.history_list")).toBe(MIB);
       expect(Object.isFrozen(OPERATIONS_HTTP_LIMITS.operationResponseBytes)).toBe(true);
       for (const [operation, bytes] of Object.entries(attachmentResponses)) {
         expect(OPERATIONS_HTTP_LIMITS.operationResponseBytes[operation], operation).toBe(bytes);

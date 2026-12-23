@@ -34,13 +34,6 @@ export interface TestRunOwnershipEvidence {
   admissionBlockReason: string | null;
 }
 
-/** The finite-job owner's protected administration port. */
-export interface AdministrableTestJobs {
-  /** Caller holds admission. */
-  administrativeEvidence(runId: string): TestRunOwnershipEvidence | null;
-  administrativeStop(runId: string): Promise<{ action: AdministrativeStopAction; before: TestRunOwnershipEvidence | null }>;
-}
-
 /**
  * Effect of an administrator stop for the evidence. A cancellation is only
  * requested where the existing owned cancellation path applies; a terminal,
@@ -147,14 +140,14 @@ export function nextStep(reason: RunResolutionReason, runId: string): string {
     case "queued":
     case "preparing":
     case "running":
-      return `Run 'worktree-control test-run stop ${runId} --reason TEXT' to cancel it through the controller that owns it.`;
+      return `Stop run ${runId} with test_run.admin_stop to cancel it through the controller that owns it.`;
     case "stop_in_progress":
     case "finalizing":
-      return `Cleanup is in progress under controller ownership; re-check with 'worktree-control test-run inspect ${runId}' or repeat the stop request.`;
+      return `Cleanup is in progress under controller ownership; check run ${runId} again with test_run.admin_inspect or repeat the stop request.`;
     case "finalized":
       return "Nothing to do: cleanup is confirmed and the terminal state is durable.";
     case "process_cleanup_unconfirmed":
-      return "The controller still owns this process group and keeps its queue slot. Repeat 'test-run stop' to retry cleanup; if it keeps failing, inspect the process group of the command shown and the controller log. Do not restart the controller to clear it.";
+      return "The controller still owns this process group and keeps its queue slot. Repeat test_run.admin_stop to retry cleanup; if it keeps failing, inspect the process group of the command shown and the controller log. Do not restart the controller to clear it.";
     case "preparation_cleanup_unconfirmed":
     case "workspace_cleanup_failed":
       return "Remote preparation or workspace disposal was not confirmed, so new test admission stays blocked. Reconcile the remote worker with its recovery procedure; this command neither disposes the workspace nor clears the block.";

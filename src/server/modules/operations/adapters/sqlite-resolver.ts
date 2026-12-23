@@ -1,12 +1,15 @@
 import { isClaimId, isClaimInstant, isClaimWorktreePath } from "@/shared/contracts/claims";
 import { projectId, registrationId, type ProjectId } from "@/shared/contracts/operations";
+import { parseTestRunInput, type TestRunInput } from "@/shared/contracts/test-run-operations";
 import { claimInstanceAddress } from "../claim-address";
 import { copySession, type CoordinationSessionRef } from "../coordination-binding";
 import { OperationError } from "../errors";
 import { knowledgeRecordAddress, type KnowledgeRecordRefKind } from "../knowledge-record";
+import { canonicalJson } from "../release";
 import type { ResolvedResource, ResourceRef } from "../requirements";
-import type { ResolutionTime, ResourceResolver } from "../resolver";
+import { copyRelation, type ResolutionTime, type ResourceResolver } from "../resolver";
 import { absorb, isThenable } from "../synchronous";
+import type { TestRunResolutionPorts } from "../test-run-ports";
 
 /**
  * The project directory of step 51, read synchronously on the controller's
@@ -148,7 +151,9 @@ function storedProjectId(value: unknown, reason: string): ProjectId {
 /**
  * `ResourceResolver` over the SQLite project directory, for the kinds
  * `project`, `registration` and `knowledge_record`, and with a claim reader
- * (`ClaimSlotResolution`, D3-4a) also `project_claim` and `claim`. Every other
+ * (`ClaimSlotResolution`, D3-4a) also `project_claim` and `claim`. With test
+ * ports, runs (including retained summaries) follow their registration's
+ * mapping, while an intent requires its original mapping version. Every other
  * kind, and both claim kinds without a claim reader, throws
  * `internal`/`resource_kind_unsupported`: it fails closed and never answers
  * `not_found`, so an operation that names such a kind cannot be mistaken for
@@ -227,8 +232,9 @@ function storedProjectId(value: unknown, reason: string): ProjectId {
 export class SqliteResourceResolver implements ResourceResolver {
   readonly #reader: ProjectDirectoryReader;
   readonly #claims: ClaimSlotResolution | undefined;
+  readonly #tests: TestRunResolutionPorts | null | undefined;
 
-  constructor(reader: ProjectDirectoryReader, claims?: ClaimSlotResolution) {
+  constructor(reader: ProjectDirectoryReader, claims?: ClaimSlotResolution, tests?: TestRunResolutionPorts | null) {
     if (typeof reader?.registration !== "function" || typeof reader.project !== "function" || typeof reader.projects !== "function") {
       throw new TypeError("Invalid project directory reader.");
     }
@@ -237,6 +243,7 @@ export class SqliteResourceResolver implements ResourceResolver {
     }
     this.#reader = reader;
     this.#claims = claims;
+    this.#tests = tests;
   }
 
   resolve(ref: ResourceRef, at?: ResolutionTime): ResolvedResource | null {
@@ -249,8 +256,51 @@ export class SqliteResourceResolver implements ResourceResolver {
       case "knowledge_record": return this.#knowledgeRecord(id);
       case "project_claim": return this.#claimSlot(id, at);
       case "claim": return this.#claimInstance(id, at);
+      case "test_run": return this.#run(this.#testReader(), id);
+      case "test_intent": return this.#intent(this.#testReader(), id, at);
       default: throw new OperationError("internal", "resource_kind_unsupported");
     }
+  }
+
+  #testReader(): TestRunResolutionPorts {
+    // Omitted on standalone resolvers. A partial composition explicitly mounts the operations without a queue.
+    if (this.#tests === undefined) throw new OperationError("internal", "resource_kind_unsupported");
+    if (this.#tests === null) throw new OperationError("unavailable", "test_runs_unavailable");
+    return this.#tests;
+  }
+
+  #run(tests: TestRunResolutionPorts, id: string): ResolvedResource | null {
+    const row = read(() => tests.resolveRun(id), "test_run_read_failed");
+    if (row === null) return null;
+    const invalid = () => new OperationError("internal", "invalid_stored_test_run");
+    if (typeof row !== "object" || own(row, "runId") !== id) throw invalid();
+    const registration = own(row, "registrationId"), origin = copySession(own(row, "origin"));
+    if (!isText(registration) || !isRegistrationId(registration) || origin === undefined) throw invalid();
+    const parent = this.#registration(registration);
+    if (!parent) return null;
+    return Object.freeze({ ref: Object.freeze({ kind: "test_run" as const, id }), projectId: parent.projectId, version: parent.version,
+      relation: Object.freeze({ kind: "test_run" as const, origin }) });
+  }
+
+  #intent(tests: TestRunResolutionPorts, id: string, at?: ResolutionTime): ResolvedResource | null {
+    const caller = at?.intentCaller;
+    if (!caller) return null;
+    let input: TestRunInput<"test_run.lookup_intent">;
+    try {
+      input = parseTestRunInput("test_run.lookup_intent", JSON.parse(id));
+      if (canonicalJson(input) !== id) throw new TypeError();
+    } catch { throw new OperationError("internal", "invalid_resource_reference"); }
+    const parent = this.#registration(input.registrationId);
+    if (!parent) return null;
+    const row = read(() => tests.resolveIntent({ ...input, ...caller }), "test_intent_read_failed");
+    if (row === null) return null;
+    const relation = typeof row === "object" && copyRelation({ kind: "test_intent", origin: own(row, "origin") });
+    if (!relation || relation.kind !== "test_intent") throw new OperationError("internal", "invalid_stored_test_intent");
+    // The predicate masks the wrong principal, credential or project, and checks
+    // the stored digest. An adapter returning a different request is also a miss.
+    const { worktree, preset, key } = relation.origin;
+    if (own(row, "mappingVersion") !== parent.version || worktree !== input.worktreePath || preset !== input.presetId || key !== input.originalKey) return null;
+    return Object.freeze({ ref: Object.freeze({ kind: "test_intent" as const, id }), projectId: parent.projectId, version: parent.version, relation });
   }
 
   listProjects(): readonly ProjectId[] {

@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 
-import type { ControllerDashboardResponse, ProjectSnapshot } from "@/shared/contracts";
+import type { AggregateProjectSnapshot as ProjectSnapshot, ControllerDashboardResponse } from "@/shared/contracts";
 import { ProjectReadError, type ProjectListItem, type ProjectStatusResult, type RegistrationSummary, type SessionDescription } from "@/features/projects/project-reads-client";
 import { aggregateMatchesSession, expandTruncated, installationCredential, joinRegistry, MAX_LISTED_REGISTRATIONS, OPEN_ACCESS, registrationParents } from "./installation-session";
 
@@ -11,7 +11,7 @@ function snapshot(id: string, name = `Snapshot ${id}`, port = 3000): ProjectSnap
     project: { id, name, port } as ProjectSnapshot["project"],
     runtime: { phase: "stopped" } as ProjectSnapshot["runtime"],
     worktrees: [{ path: `/w/${id}`, head: "abc1234", shortHead: "abc1234", branch: "main", detached: false, locked: false, prunable: false, dirty: true }],
-    storage: [], testRuns: [],
+    storage: [],
   };
 }
 function registration(id: string, name = `Registry ${id}`, port = 4000): RegistrationSummary {
