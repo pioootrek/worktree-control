@@ -19,6 +19,9 @@ test run ID only. See the
 Use the same operations session for
 [claims and server control](authentication.md#reserve-and-operate-a-server-integration-branch).
 The six legacy claim and server tools below are retired on that branch.
+The configuration and preset tools below also move to
+[registration operations](authentication.md#configure-a-registration-integration-branch).
+Use `test_preset_list` there and keep `run_test` on the original endpoint.
 An upgrade releases old reservations. Acquire a new claim on the chosen
 registration if you need exclusive access.
 

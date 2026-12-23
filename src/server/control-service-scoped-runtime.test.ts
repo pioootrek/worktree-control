@@ -1,4 +1,5 @@
 // test-tier: heavy (durable SQLite stores)
+import { configurationFixture } from "@/server/configuration-fixture";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -40,7 +41,7 @@ function fixture() {
   const authority = syntheticRuntimeAuthority(store);
   const project = store.addProject({ name: "Web", repositoryPath: "/code/web", port: 3610, executable: "pnpm", args: ["run", "dev"] });
   const foreign = store.addProject({ name: `Foreign-${SENTINEL}`, repositoryPath: "/code/foreign", port: 3611, executable: "pnpm", args: ["run", "dev"] });
-  store.updateProjectEnvironment(project.id, { API_KEY: SENTINEL }, "test");
+  configurationFixture(store, project.id).profile("default", { API_KEY: SENTINEL });
   const worktree = (path: string, branch: string): Worktree => ({ path, head: "abc", shortHead: "abc", branch, detached: false, locked: false, prunable: false, dirty: false, statusError: SENTINEL });
   const worktrees = [worktree("/code/web", "main"), worktree("/code/web-feature", "feature")];
   const runtimes = new Map<string, RuntimeSnapshot>();
@@ -90,15 +91,19 @@ function fixture() {
 }
 
 describe("scoped agent runtime retirement", () => {
-  it("keeps no legacy runtime, claim, reservation or project status entry on the facade", () => {
+  it("keeps no legacy runtime, claim, configuration or project status entry on the facade", () => {
     const f = fixture();
     for (const name of [
       "scopedProjects", "scopedProjectStatus", "scopedWorktrees", "claimScopedProject", "renewScopedClaim", "releaseScopedClaim",
       "operateScopedRuntime", "authorizeScopedRuntimeReplay", "mutateHumanRuntime", "operate", "operateClaimedRuntime", "claimProject",
       "renewAgentClaim", "releaseAgentClaim", "reserve", "release", "runtimeMetrics", "compactProjectStatus",
       "waitForScopedStatusChange", "scopedCompactProjectStatus",
+      "setProjectTls", "setProjectEnvironment", "saveEnvironmentProfile", "selectEnvironmentProfile", "deleteEnvironmentProfile",
+      "testEnvironmentProfiles", "saveTestEnvironmentProfile", "deleteTestEnvironmentProfile", "assignTestPresetProfile", "setTestPresetTimeout",
+      "humanConfigurationOperation", "scopedEnvironmentProfiles", "selectScopedEnvironmentProfile", "scopedProjectConfiguration",
+      "setScopedTestPresetTimeout", "authorizeScopedConfiguration", "authorizeScopedConfigurationReplay", "scopedTestPresets",
     ]) expect(name in f.service, name).toBe(false);
-    // The scoped configuration tools are still registered on this flag.
+    // The scoped verification tools are still registered on this flag.
     expect(f.service.scopedRuntimeEnabled()).toBe(true);
     f.store.close();
   });

@@ -8,6 +8,8 @@ import { parseResponse } from "@/features/control-client";
 import { beginTabCoordination, endTabCoordination, type TabCoordination } from "@/features/coordination/tab-coordination";
 import { describeSession, listAllProjects, ProjectReadError, projectRegistrations, runtimeMetrics, type ProjectId, type ProjectReadCredential, type SessionDescription } from "@/features/projects/project-reads-client";
 import { NO_VIEWS, registrationViews, type RegistrationViews } from "@/features/projects/registry-claims";
+import { configure, readConfigurations } from "@/features/configuration/configuration-reads";
+import type { ConfiguredSnapshot } from "@/features/configuration/configuration-model";
 import { endInstallationDraftSession } from "@/features/knowledge/installation-draft-session";
 import { useI18n } from "@/i18n/provider";
 import { readStoredValue, removeStoredValue, writeStoredValue } from "@/lib/browser-storage";
@@ -25,16 +27,27 @@ import { aggregateMatchesSession, expandTruncated, installationCredential, joinR
 
 interface PendingRefresh {
   bootstrap: boolean;
+  /**
+   * The bootstrap also discovers every shown registration's test presets (`test_preset.list`): a new session, a
+   * worktree or topology change, a reconnect or the user's own action. Otherwise only registrations without a
+   * discovery are discovered; a regained focus never repeats a discovery.
+   */
+  discover: boolean;
   projectIds: Set<string>;
   sections: Set<DashboardSection>;
   /** A description the open-mode probe just read, used once instead of describing again. */
   session: SessionDescription | null;
 }
 
-const emptyPending = (): PendingRefresh => ({ bootstrap: false, projectIds: new Set(), sections: new Set(), session: null });
+const emptyPending = (): PendingRefresh => ({ bootstrap: false, discover: false, projectIds: new Set(), sections: new Set(), session: null });
 /** No registry read on screen: no registration has a known parent. */
 const NO_PARENTS: ReadonlyMap<string, ProjectId | null> = new Map();
-const emptyData = (): ControllerDashboardResponse => ({ projects: [], capacity: EMPTY_CAPACITY, testQueue: EMPTY_TEST_QUEUE, mcp: EMPTY_MCP_STATUS });
+/**
+ * What the dashboard shows: the aggregate with each registration's configuration reads (D3-6). The aggregate carries
+ * no configuration; `config.read` and `test_preset.list` on the operations surface do, never a literal value.
+ */
+export type DashboardData = Omit<ControllerDashboardResponse, "projects"> & { projects: ConfiguredSnapshot[] };
+const emptyData = (): DashboardData => ({ projects: [], capacity: EMPTY_CAPACITY, testQueue: EMPTY_TEST_QUEUE, mcp: EMPTY_MCP_STATUS });
 const ACCESS_TOKEN_KEY = "token";
 /**
  * The separate Knowledge credential of earlier versions. Knowledge now reads and writes with the session's own
@@ -123,7 +136,12 @@ function newestResources(current: RuntimeResourceMetrics, incoming: RuntimeResou
 
 export function useDashboard(sessionsActive = false) {
   const { locale, t } = useI18n();
-  const [data, setData] = useState<ControllerDashboardResponse>(emptyData);
+  const [data, setData] = useState<DashboardData>(emptyData);
+  /** Registrations with a discovery of this session, read when deciding which to discover; mirrors `data`. */
+  const discovered = useRef<ReadonlySet<string>>(new Set());
+  useEffect(() => {
+    discovered.current = new Set(data.projects.filter(project => project.presets !== null || project.presetsFailure !== null).map(project => project.project.id));
+  }, [data.projects]);
   /** The registry refused the session or answered untrustworthily: nothing is known about projects, which is not "no projects". */
   const [projectsUnavailable, setProjectsUnavailable] = useState(false);
   /** Projects or registrations the joined view cannot show completely. */
@@ -215,9 +233,10 @@ export function useDashboard(sessionsActive = false) {
    * request changes nothing, so a late focus, stream event or action of the old
    * session never sends its token on behalf of the new one.
    */
-  const reconcile = useCallback((accessToken: string, request: { bootstrap?: boolean; projectIds?: string[]; sections?: DashboardSection[]; session?: SessionDescription } = {}, owner?: number): Promise<void> => {
+  const reconcile = useCallback((accessToken: string, request: { bootstrap?: boolean; discover?: boolean; projectIds?: string[]; sections?: DashboardSection[]; session?: SessionDescription } = {}, owner?: number): Promise<void> => {
     if (owner !== undefined && owner !== generation.current) return Promise.resolve();
     if (request.bootstrap) pending.current.bootstrap = true;
+    if (request.bootstrap && request.discover) pending.current.discover = true;
     if (request.session) pending.current.session = request.session;
     for (const id of request.projectIds ?? []) pending.current.projectIds.add(id);
     for (const section of request.sections ?? []) pending.current.sections.add(section);
@@ -298,7 +317,14 @@ export function useDashboard(sessionsActive = false) {
       });
       if (items === null || generation.current !== activeGeneration) return null;
       // The claim ID of a registration is read on demand, when an action or a display needs it: nothing is read ahead.
-      return { items, dashboard: aggregate.value };
+      const joined = joinRegistry(items, aggregate.value.projects);
+      // Each shown registration's structure, before its card: the aggregate no longer carries it. A refused credential
+      // ends the session like a refused list; any other failure is kept with that registration alone.
+      const reads = await readConfigurations(joined.projects.map(({ project }) => project.id), {
+        credential, tab: coordination, signal, structure: true, discover: () => false, fatal: cause => isAbort(cause) || refusesCredential(cause),
+      });
+      if (generation.current !== activeGeneration) return null;
+      return { items, joined, reads, credential, coordination, dashboard: aggregate.value };
     };
     const operation = (async () => {
       // A replaced session's loop stops: it never sends a newer session's requests with its own credential.
@@ -335,7 +361,7 @@ export function useDashboard(sessionsActive = false) {
               throw cause;
             });
             if (result === null || generation.current !== activeGeneration) return;
-            const joined = joinRegistry(result.items, result.dashboard.projects);
+            const { joined, reads } = result;
             const dashboard = result.dashboard;
             projectsLoaded.current = true;
             setProjectsUnavailable(false);
@@ -350,15 +376,39 @@ export function useDashboard(sessionsActive = false) {
                 capacity: dashboard.capacity ?? EMPTY_CAPACITY,
                 testQueue: dashboard.testQueue ?? EMPTY_TEST_QUEUE,
                 mcp: dashboard.mcp ?? EMPTY_MCP_STATUS,
-                projects: joined.projects.map((project) => ({
+                projects: joined.projects.map((project) => configure({
                   ...project,
                   runtime: {
                     ...project.runtime,
                     resources: newestResources(resources.get(project.project.id) ?? EMPTY_RESOURCES, project.runtime.resources ?? EMPTY_RESOURCES),
                   },
-                })),
+                }, current.projects.find(previous => previous.project.id === project.project.id), reads.get(project.project.id))),
               };
             });
+            // The cards are current now: the first load ends here, never after the worktree scans below.
+            setLoading(false);
+            setObservedAt(Date.now());
+            // Preset discovery follows the cards: it scans worktrees, so it runs only where asked or never done.
+            const discoverAll = next.discover;
+            const known = discovered.current;
+            const pendingDiscovery = joined.projects.map(({ project }) => project.id).filter(id => discoverAll || !known.has(id));
+            if (pendingDiscovery.length > 0) {
+              try {
+                const found = await readConfigurations(pendingDiscovery, {
+                  credential: result.credential, tab: result.coordination, signal: controller.signal, structure: false, discover: () => true,
+                  fatal: cause => isAbort(cause) || refusesCredential(cause),
+                });
+                if (generation.current !== activeGeneration) return;
+                setData(current => ({
+                  ...current,
+                  projects: current.projects.map(project => (found.has(project.project.id) ? configure(project, project, found.get(project.project.id)) : project)),
+                }));
+              } catch (cause) {
+                if (generation.current !== activeGeneration || isAbort(cause)) throw cause;
+                if (refusesCredential(cause)) { refuseCredential(); controller.abort(); return; }
+                throw cause;
+              }
+            }
           } else {
             const query = new URLSearchParams();
             for (const projectId of next.projectIds) query.append("project", projectId);
@@ -463,7 +513,7 @@ export function useDashboard(sessionsActive = false) {
     setAccessRequired(null);
     setLoading(true);
     setToken(accessToken);
-    void reconcile(accessToken, session ? { bootstrap: true, session } : { bootstrap: true });
+    void reconcile(accessToken, session ? { bootstrap: true, discover: true, session } : { bootstrap: true, discover: true });
   }, [reconcile, resetRequests]);
 
   useEffect(() => {
@@ -586,7 +636,7 @@ export function useDashboard(sessionsActive = false) {
             if (typeof value.epoch === "string" && Number.isInteger(value.revision)) version = JSON.stringify([value.epoch, value.revision]);
           } catch { /* Unknown versions require reconciliation after a reconnect. */ }
           if (readyCount > 0 || streamInterrupted.current || (eventVersion.current !== null && eventVersion.current !== version)) {
-            void reconcile(token, { bootstrap: true }, owner);
+            void reconcile(token, { bootstrap: true, discover: true }, owner);
           }
           readyCount += 1;
           eventVersion.current = version;
@@ -599,7 +649,8 @@ export function useDashboard(sessionsActive = false) {
           eventVersion.current = JSON.stringify([change.epoch, change.revision]);
           // A claim is the registry's: its change is read from the registry, never from the aggregate's sections.
           if (change.kinds.includes("topology") || change.kinds.includes("metadata") || change.kinds.includes("reservation")) {
-            void reconcile(token, { bootstrap: true }, owner);
+            // Worktrees or registrations changed: their presets are discovered again. A claim alone discovers nothing.
+            void reconcile(token, { bootstrap: true, discover: !(change.kinds.length === 1 && change.kinds[0] === "reservation") }, owner);
             return;
           }
           const sections = change.kinds.filter((kind): kind is DashboardSection =>
@@ -642,7 +693,7 @@ export function useDashboard(sessionsActive = false) {
     if (!owned()) return;
     setNotice(success);
     setError(null);
-    await reconcile(token, { bootstrap: true }, sessionGeneration);
+    await reconcile(token, { bootstrap: true, discover: true }, sessionGeneration);
   }, [locale, reconcile, sessionGeneration, t, token]);
 
   /**
@@ -678,6 +729,14 @@ export function useDashboard(sessionsActive = false) {
    * after it.
    */
   const refreshProjects = knowledgeSessionLost;
+  /**
+   * A configuration change this session made: the same bounded bootstrap, discovering presets again, since a change
+   * of profiles or assignments may change which presets the controller would enqueue.
+   */
+  const refreshConfiguration = useCallback(() => {
+    if (!token || generation.current !== sessionGeneration) return;
+    void latestReconcile.current(token, { bootstrap: true, discover: true }, sessionGeneration);
+  }, [sessionGeneration, token]);
   const projectsListed = listedSession === sessionGeneration;
   // Stable for the session: a routine refresh, a stream event or a metrics poll changes no Knowledge prop.
   const knowledgeCredential = useMemo(() => (token ? installationCredential(token) : null), [token]);
@@ -773,5 +832,5 @@ export function useDashboard(sessionsActive = false) {
   }, [monitoredProjectIds, sessionsActive, locale, t, token, knowledgeCredential, knowledgeCoordination]);
 
   return { mcpDiagnostics: mcpDiagnostics.credential === token ? mcpDiagnostics : { body: null, receivedAt: 0, loading: false, error: null }, refreshMcpDiagnostics: () => refreshDiagnostics.current?.(), data, observedAt, token, accessRequired, signIn, signOut, knowledge,
-    knowledgeChange, userBackupsSession, sessionGeneration, projectsListed, refreshProjects, loading, projectsUnavailable, incompleteProjects, registryParents, registryViews, refreshFailure, error, notice, notify, dismissNotice: () => setNotice(null), mutate, setError: reportError, runningCount };
+    knowledgeChange, userBackupsSession, sessionGeneration, projectsListed, refreshProjects, refreshConfiguration, loading, projectsUnavailable, incompleteProjects, registryParents, registryViews, refreshFailure, error, notice, notify, dismissNotice: () => setNotice(null), mutate, setError: reportError, runningCount };
 }

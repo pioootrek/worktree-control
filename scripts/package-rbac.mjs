@@ -1894,24 +1894,27 @@ const PROJECT_MUTATION_TOOLS = ["project_archive", "project_create", "project_re
 /** The operation IDs of the six mutations, in the same order. */
 const PROJECT_MUTATIONS = PROJECT_MUTATION_TOOLS.map(name => name.replace("_", "."));
 /** Every caller lists the three ordinary claim tools and the five ordinary runtime tools. */
+const CONFIG_TOOLS = ["config_environment_structure_set", "config_environment_values_read", "config_environment_values_set", "config_read", "config_tls_set"];
+const PROFILE_TOOLS = ["preset_timeout_set", "profile_delete", "profile_list", "profile_select", "profile_structure_save", "profile_values_read", "profile_values_set"];
+const TEST_CONFIG_TOOLS = ["test_preset_assign_profile", "test_preset_list", "test_profile_delete", "test_profile_list", "test_profile_structure_save", "test_profile_values_read", "test_profile_values_set"];
 const CLAIM_TOOLS = ["claim_acquire", "claim_release", "claim_renew"];
 const RUNTIME_TOOLS = ["runtime_metrics", "runtime_restart", "runtime_start", "runtime_stop", "runtime_switch"];
-const LOCAL_OPERATION_TOOLS = [...CLAIM_TOOLS, "knowledge_create_thread", "project_archive", "project_create", "project_list", "project_restore", "project_status", "project_wait",
-  "project_worktrees", "registration_attach", "registration_detach", "registration_move", ...RUNTIME_TOOLS, "session_describe"];
-/** A better-auth agent lists 50 tools, including all Knowledge tools except approval. */
+const LOCAL_OPERATION_TOOLS = [...CLAIM_TOOLS, ...CONFIG_TOOLS, "knowledge_create_thread", ...PROFILE_TOOLS, "project_archive", "project_create", "project_list", "project_restore", "project_status", "project_wait",
+  "project_worktrees", "registration_attach", "registration_detach", "registration_move", ...RUNTIME_TOOLS, "session_describe", ...TEST_CONFIG_TOOLS];
+/** A better-auth agent lists 69 tools, including all Knowledge tools except approval. */
 const OPERATION_TOOLS = withKnowledgeOperationTools(LOCAL_OPERATION_TOOLS, false);
 /** D3-1b: the five role tools, like the account tools listed to full authority only (`M†`). */
 const ROLE_TOOLS = ["admin_role_grant", "admin_role_revoke", "role_grant", "role_list", "role_revoke"];
 const LOCAL_FULL_TOOLS = ["account_create", "account_disable", "account_enroll", "account_get", "account_list", "account_recover", "account_token_issue", "account_token_revoke",
-  "admin_role_grant", "admin_role_revoke", ...CLAIM_TOOLS, "knowledge_create_thread", "project_archive", "project_create", "project_list", "project_restore", "project_status", "project_wait",
-  "project_worktrees", "registration_attach", "registration_detach", "registration_move", "role_grant", "role_list", "role_revoke", ...RUNTIME_TOOLS, "session_describe"];
+  "admin_role_grant", "admin_role_revoke", ...CLAIM_TOOLS, ...CONFIG_TOOLS, "knowledge_create_thread", ...PROFILE_TOOLS, "project_archive", "project_create", "project_list", "project_restore", "project_status", "project_wait",
+  "project_worktrees", "registration_attach", "registration_detach", "registration_move", "role_grant", "role_list", "role_revoke", ...RUNTIME_TOOLS, "session_describe", ...TEST_CONFIG_TOOLS];
 assert.deepEqual([...ACCOUNT_TOOLS, ...ROLE_TOOLS, ...LOCAL_OPERATION_TOOLS].sort(), LOCAL_FULL_TOOLS);
-/** Full authority lists 64 tools, including all 32 Knowledge tools. */
+/** Full authority lists 83 tools, including all 32 Knowledge tools. */
 const FULL_TOOLS = withKnowledgeOperationTools(LOCAL_FULL_TOOLS, true);
-assert.equal(LOCAL_FULL_TOOLS.length, 33); assert.equal(LOCAL_OPERATION_TOOLS.length, 20); assert.equal(KNOWLEDGE_CONTENT_TOOLS.length, 26);
+assert.equal(LOCAL_FULL_TOOLS.length, 52); assert.equal(LOCAL_OPERATION_TOOLS.length, 39); assert.equal(KNOWLEDGE_CONTENT_TOOLS.length, 26);
 assert.equal(KNOWLEDGE_ATTACHMENT_TOOLS.length, 5); assert.equal(RETIRED_LEGACY_KNOWLEDGE.length, 37); assert.equal(PROJECT_MUTATION_TOOLS.length, 6);
 assert.deepEqual([...PROJECT_MUTATION_TOOLS].sort(), PROJECT_MUTATION_TOOLS); assert.deepEqual([...LOCAL_OPERATION_TOOLS].sort(), LOCAL_OPERATION_TOOLS);
-assert.equal(FULL_TOOLS.length, 64); assert.equal(OPERATION_TOOLS.length, 50);
+assert.equal(FULL_TOOLS.length, 83); assert.equal(OPERATION_TOOLS.length, 69);
 assert(PROJECT_MUTATION_TOOLS.every(name => FULL_TOOLS.includes(name) && OPERATION_TOOLS.includes(name)), "Every caller lists the six project mutations.");
 /** D3-3c: the one bounded wait, listed to every caller right after project_status (it is not `M†`). */
 const PROJECT_WAIT_TOOL = "project_wait";
@@ -1920,7 +1923,7 @@ for (const catalogue of [FULL_TOOLS, OPERATION_TOOLS]) {
 }
 /** Coordination runs on the protocol. Force release and force stop are unavailable on MCP in every mode. */
 const FORCE_OPERATIONS = ["claim.force_release", "runtime.force_stop"];
-const REGISTRY_OPERATIONS = 69, COORDINATION_OPERATIONS = 3;
+const REGISTRY_OPERATIONS = 88, COORDINATION_OPERATIONS = 3;
 assert.equal(FULL_TOOLS.length + COORDINATION_OPERATIONS + FORCE_OPERATIONS.length, REGISTRY_OPERATIONS);
 assert.deepEqual(FULL_TOOLS.filter(name => name.startsWith("knowledge_")), KNOWLEDGE_TOOLS, "Full authority lists all 32 Knowledge tools.");
 assert.deepEqual(OPERATION_TOOLS.filter(name => name.startsWith("knowledge_")), KNOWLEDGE_TOOLS.filter(name => !KNOWLEDGE_FULL_AUTHORITY_TOOLS.includes(name)),
@@ -1933,7 +1936,7 @@ knowledgeChecks.evidence.catalogue = { full: FULL_TOOLS.length, agent: OPERATION
   contentTools: KNOWLEDGE_CONTENT_TOOLS.length, attachmentTools: KNOWLEDGE_ATTACHMENT_TOOLS.length, retiredLegacy: RETIRED_LEGACY_KNOWLEDGE.length,
   projectMutationTools: PROJECT_MUTATION_TOOLS.length, registry: { operations: REGISTRY_OPERATIONS, tools: FULL_TOOLS.length, coordination: COORDINATION_OPERATIONS, excludedForce: FORCE_OPERATIONS },
   fullAuthorityOnly: KNOWLEDGE_FULL_AUTHORITY_TOOLS, order: "operation ID" };
-/** The operations catalogue of one MCP caller in `mode`: 64 tools for the installation, 50 for a better-auth agent. */
+/** The operations catalogue of one MCP caller in `mode`: 83 tools for the installation, 69 for a better-auth agent. */
 const mcpToolsFor = mode => mode === "better-auth" ? OPERATION_TOOLS : FULL_TOOLS;
 /** A syntactically valid account ID that names no principal of the fixture. */
 const MISSING_ACCOUNT = "missing-account";
@@ -4324,7 +4327,7 @@ try {
   /**
    * The runtime diagnostics over the legacy MCP endpoint. They ran with an agent's scoped runtime credential, which no
    * actor can issue any more; they now run as the installation in token mode (a change of actor, reported). The
-   * scoped-only tools (get_project_configuration, get_test_run_logs) belong to that retired credential; the run's
+   * scoped-only logs (get_test_run_logs) belong to that retired credential; the run's
    * bounded output tail is read with get_test_run instead.
    */
   await step("installation-token-mcp-runtime-diagnostics", async () => {
@@ -4342,7 +4345,10 @@ try {
       await legacyProjectReadsRemoved("mcp-legacy/token installation diagnostics", client, { installation: true });
       await call("get_runtime_logs", { projectId: project.id }); await call("get_project_storage", { projectId: project.id });
       await call("get_server_capacity"); await call("get_test_queue");
-      const presets = await call("list_test_presets", { projectId: project.id }); assert(presets[0].presets.some(preset => preset.id === "node:test"));
+      const presets = await bearerRead(installation.token)("test_preset.list", { registrationId: project.id });
+      assert.equal(presets.status, 200);
+      assert(presets.body.worktrees.some(tree => tree.worktreePath === repo && tree.presets.some(preset => preset.id === "node:test" && preset.enqueueable)));
+      assert(!(await client.listTools()).tools.some(tool => tool.name === "list_test_presets"));
       const run = await call("run_test", { projectId: project.id, worktreePath: repo, presetId: "node:test", idempotencyKey: randomUUID() });
       const runId = run.status?.runId ?? run.runId ?? run.id; assert.equal(typeof runId, "string");
       const terminal = await wait(async () => { const result = await call("get_test_run", { runId }); return ["failed", "passed"].includes(result.status?.phase ?? result.phase) ? result : null; });
@@ -4352,7 +4358,7 @@ try {
     if (input.legacyLauncher) await legacyLauncher(installation.token);
     await stop();
     accountEvidence.runtimeDiagnostics = { actor: "installation", mode: "token", previously: "agent scoped runtime credential (retired with owner sponsorship)",
-      scopedOnlyToolsNotExercised: ["get_project_configuration", "get_test_run_logs"] };
+      scopedOnlyToolsNotExercised: ["get_test_run_logs"] };
   });
   /**
    * Two agents made the supported way while the controller is stopped: the operator creates each with account.create
@@ -5087,8 +5093,11 @@ try {
       legacyRegrant: "removed (D3-1b): identity grant-knowledge is refused; access returns only through role.grant (evidence.roles.agent)",
       ownerConvertedToHumanAdmin: humanId, ownerRecovery: "retired: the operator issues the new agent credential with account.token_issue in better-auth; it grants nothing and is refused in token mode" };
   // D3-1a: every surface in every mode answered the account operations as the contract requires.
-  assert.deepEqual(accountEvidence.catalogues, { open: { caller: "installation", tools: 64, accountTools: true }, token: { caller: "installation", tools: 64, accountTools: true },
-    "better-auth": { caller: "agent", tools: 50, accountTools: false } });
+  assert.deepEqual(accountEvidence.catalogues, {
+    open: { caller: "installation", tools: FULL_TOOLS.length, accountTools: true },
+    token: { caller: "installation", tools: FULL_TOOLS.length, accountTools: true },
+    "better-auth": { caller: "agent", tools: OPERATION_TOOLS.length, accountTools: false },
+  });
   for (const mode of ["open", "token"]) for (const surface of ["unix", "cli-offline", "worker-tls", "mcp", "api-bearer"]) {
     assert(accountEvidence.refusals.some(entry => entry.mode === mode && entry.surfaces.includes(surface)), `${surface}/${mode} account refusals`);
   }

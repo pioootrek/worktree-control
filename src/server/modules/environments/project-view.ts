@@ -1,13 +1,15 @@
-import type { Project, ProjectSnapshot, RedactedTestEnvironmentProfile, TestEnvironmentProfile } from "@/shared/contracts";
+import type { ProjectView } from "@/shared/contracts";
 
-export function redactTestProfile(profile: TestEnvironmentProfile): RedactedTestEnvironmentProfile {
-  const { environment, ...rest } = profile;
-  return { ...rest, variableNames: Object.keys(environment).sort((left, right) => left.localeCompare(right)) };
-}
-
-export function redactProject(project: Project): ProjectSnapshot["project"] {
+/** Aggregate and Godot replies expose only registration metadata and the deferred Godot settings. */
+export function redactProject(project: ProjectView): ProjectView {
   return {
-    ...project,
-    testEnvironmentProfiles: project.testEnvironmentProfiles.map(redactTestProfile),
+    id: project.id,
+    name: project.name,
+    repositoryPath: project.repositoryPath,
+    port: project.port,
+    godotWeb: project.godotWeb,
+    selectedWorktreePath: project.selectedWorktreePath,
+    createdAt: project.createdAt,
+    updatedAt: project.updatedAt,
   };
 }

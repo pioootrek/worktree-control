@@ -14,7 +14,8 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import type { Mutate } from "@/features/control-client";
 import { useI18n } from "@/i18n/provider";
-import type { ProjectSnapshot } from "@/shared/contracts";
+import type { ConfiguredSnapshot } from "@/features/configuration/configuration-model";
+import type { ConfigurationControls } from "@/features/configuration/use-configuration-session";
 import { restoreDetailFocus, type DetailReturnTarget } from "@/features/detail-return-focus";
 import { TestRunDialog } from "./test-run-dialog";
 import { latestTestResults, testDuration, testResults, type TestResult } from "./test-results-model";
@@ -27,8 +28,8 @@ function currentCodeState(row: TestResult) {
     : "unknown";
 }
 
-export function TestsDashboard({ snapshots, aggregate, mutate, setError, now }: {
-  snapshots: ProjectSnapshot[]; now: number; aggregate: boolean; mutate: Mutate; setError: (message: string | null) => void;
+export function TestsDashboard({ snapshots, aggregate, configuration, mutate, setError, now }: {
+  snapshots: ConfiguredSnapshot[]; configuration: ConfigurationControls; now: number; aggregate: boolean; mutate: Mutate; setError: (message: string | null) => void;
 }) {
   const { t, locale } = useI18n();
   const [view, setView] = useState("latest");
@@ -115,7 +116,7 @@ export function TestsDashboard({ snapshots, aggregate, mutate, setError, now }: 
     </Table>
   </div></>;
   return <section ref={sectionRef} data-tests-dashboard className="min-w-0 space-y-5" aria-label={t("tests.tab")}>
-    <div className="flex flex-wrap items-center justify-between gap-3"><p className="text-sm text-muted-foreground">{t("testView.lead")}</p><TestRunDialog snapshots={snapshots} mutate={mutate} setError={setError} /></div>
+    <div className="flex flex-wrap items-center justify-between gap-3"><p className="text-sm text-muted-foreground">{t("testView.lead")}</p><TestRunDialog snapshots={snapshots} configuration={configuration} mutate={mutate} setError={setError} /></div>
     <div className="grid grid-cols-2 gap-2 lg:grid-cols-4" data-test-metrics>{metrics.map(({ label, count, icon: Icon, action, hint, selected }) => {
       const button = <Button variant="outline" aria-pressed={selected} className={`h-auto min-h-14 w-full justify-between gap-2 whitespace-normal px-3 py-2 text-left ${selected ? "border-primary/60 bg-primary/10" : ""}`} onClick={action}><span className="flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground"><Icon className="size-4 shrink-0" aria-hidden />{label}</span><span className="font-semibold tabular-nums">{count}</span></Button>;
       return hint ? <Tooltip key={label}><TooltipTrigger asChild>{button}</TooltipTrigger><TooltipContent>{hint}</TooltipContent></Tooltip> : <div key={label}>{button}</div>;

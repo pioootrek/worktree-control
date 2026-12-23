@@ -1,9 +1,8 @@
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 import { IdentityService, type ProviderSessionActor } from "@/server/modules/identity";
 import { cliFixture } from "./cli-provider-fixture";
 import { runtimeReaderFixture, EXISTING_HUMAN, SECRET } from "./runtime-reader-fixture";
 import { HUMAN_PASSWORD, readCommitted } from "./fixture";
-import { gate } from "./strict-fixture";
 import { legacyMemberships, RETIRED_ACCESS_ACTIONS, retiredAccessArgv } from "./legacy-memberships";
 
 /*
@@ -11,9 +10,8 @@ import { legacyMemberships, RETIRED_ACCESS_ACTIONS, retiredAccessArgv } from "./
  * through them: a browser reads projects with the shared project.list, project.status and project.worktrees
  * operations, proved in provider-project-reads.test.ts, and the retired `/api/runtime/read` is a closed denial here.
  * The scoped runtime reads and the human runtime mutations left with the joint claim and runtime cutover (D3-4/D3-5;
- * `claim.*` and `runtime.*` replace them). What stays is the domain authorization the deferred verification and
- * configuration APIs still rely on, called directly inside the store owner's admission: membership filtering, safe
- * fields, copied actors, and the recheck after Git discovery, here through the human configuration read.
+ * `claim.*` and `runtime.*` replace them). The deferred verification API still relies on runtime membership
+ * filtering, safe fields and actor identity. Configuration operations use the shared registry since D3-6.
  */
 type Fixture = Awaited<ReturnType<typeof runtimeReaderFixture>>;
 async function login(f: Fixture) {
@@ -24,10 +22,6 @@ async function login(f: Fixture) {
 }
 /** The fields of a value as JSON carries them. */
 const fields = (value: unknown) => Object.keys(JSON.parse(JSON.stringify(value)) as object).sort();
-const REFUSED = /invalid_credential|runtime_forbidden|project_access_denied/;
-/** A runtime membership on A with config:write through the store's own writer, so the human configuration read admits it. */
-const configurationMember = (f: Fixture, principalId: string) =>
-  f.legacy.runtime.set({ principalId, scope: { kind: "runtime-project", id: f.a.id }, role: "operator", permissions: ["projects:read", "config:write"], expectedRevision: 0 });
 describe("real shared provider human runtime reader", () => {
   it("keeps explicit legacy membership offline and on the controller without loading any provider, and refuses the retired access actions", async () => {
     const f = cliFixture();
@@ -126,7 +120,8 @@ describe("real shared provider human runtime reader", () => {
       // services (the claim.* and runtime.* operations replace them). A spoofed agent owner still gains nothing: the
       // remaining run-only wait refuses the provider actor before any waiter, and a project target is invalid before any read.
       for (const name of ["scopedCompactProjectStatus", "waitForScopedStatusChange", "scopedProjects", "scopedProjectStatus", "scopedWorktrees",
-        "claimScopedProject", "mutateHumanRuntime", "operate", "operateClaimedRuntime", "reserve", "claimProject", "runtimeMetrics"]) {
+        "claimScopedProject", "mutateHumanRuntime", "operate", "operateClaimedRuntime", "reserve", "claimProject", "runtimeMetrics",
+        "humanConfigurationOperation", "scopedProjectConfiguration", "setScopedTestPresetTimeout"]) {
         expect(name in f.service, name).toBe(false);
       }
       const spoof = { owner: "agent:mcp:spoof" };
@@ -169,64 +164,5 @@ describe("real shared provider human runtime reader", () => {
       expect(await f.core(() => f.store.claimSlots().readSlot(f.a.id, Date.now())?.claim?.claimId)).toBe(f.foreignClaim.claimId);
       expect(f.start).not.toHaveBeenCalled(); expect(f.stop).not.toHaveBeenCalled();
     } finally { await f.close(); await other.close(); }
-  });
-
-  it.each(["revoke", "disable", "logout", "recovery", "factor-reset", "expiry", "role", "permissions", "membership-delete", "subject-revoke", "existing-disable", "permissions-malformed"] as const)("refuses the human configuration read's retained result after %s during Git discovery", async reason => {
-    const f = await runtimeReaderFixture({ configuration: true }), entered = gate(), resume = gate();
-    let pending: Promise<unknown> | undefined;
-    try {
-      // The scoped worktree read left with D3-4/D3-5; the human configuration read discovers the worktree the same way.
-      await f.core(() => f.releaseForeignClaim());
-      const http = await login(f), ownerRead = reason === "recovery" || reason === "existing-disable";
-      const principalId = ownerRead ? EXISTING_HUMAN : f.human, client = ownerRead ? http.existing : http.human;
-      await configurationMember(f, principalId); const actor = await f.actor(client);
-      const read = () => f.service.humanConfigurationOperation(actor, { operation: "configuration", projectId: f.a.id, worktreePath: f.a.repositoryPath });
-      // Positive control before the hold.
-      expect(await read()).toMatchObject({ projectId: f.a.id });
-      f.hooks.git = async () => { entered.open(); await resume.opened; };
-      pending = read();
-      const outcome = pending.then(value => ({ value }), (error: unknown) => error);
-      await entered.opened;
-      expect(f.store.admissionSnapshot().coreActive).toBe(0);
-      if (reason === "revoke") await f.revoke(f.human);
-      if (reason === "disable") await f.disable(f.human);
-      if (reason === "logout") expect((await http.human.call("/api/auth/sign-out", { body: {} })).status).toBe(200);
-      if (reason === "recovery") await f.recover(EXISTING_HUMAN, "replacement-human-password-1");
-      if (reason === "factor-reset") await f.recover(f.human, "replacement-human-reset-password-1", "reset");
-      if (reason === "existing-disable") await f.sql("UPDATE remote_principals SET status='revoked' WHERE id=?", [EXISTING_HUMAN]);
-      if (reason === "expiry") await f.sql('UPDATE authentication_ba_session SET "expiresAt"=?', [new Date(Date.now() - 60_000).toISOString()]);
-      if (reason === "membership-delete") await f.sql("DELETE FROM runtime_human_memberships WHERE principal_id=?", [f.human]);
-      if (reason === "subject-revoke") await f.sql("UPDATE authentication_provider_subjects SET status='revoked',revoked_at=? WHERE principal_id=?", [new Date().toISOString(), f.human]);
-      if (reason === "role" || reason === "permissions" || reason === "permissions-malformed") {
-        // Simulate corrupted current rows; policy must still refuse a retained actor.
-        await f.sql("PRAGMA ignore_check_constraints=ON");
-        try { await f.sql(reason === "role" ? "UPDATE runtime_human_memberships SET role='manager'" : reason === "permissions-malformed" ? "UPDATE runtime_human_memberships SET permissions_json='null'" : `UPDATE runtime_human_memberships SET permissions_json='["tests:run"]'`); }
-        finally { await f.sql("PRAGMA ignore_check_constraints=OFF"); }
-      }
-      resume.open();
-      expect(await outcome).toMatchObject({ code: expect.stringMatching(REFUSED) });
-      f.hooks.git = undefined;
-      await expect(f.service.humanConfigurationOperation(actor, { operation: "configuration", projectId: f.a.id, worktreePath: f.a.repositoryPath })).rejects.toMatchObject({ code: expect.stringMatching(REFUSED) });
-    } finally { resume.open(); await pending?.catch(() => {}); await f.close(); }
-  });
-
-  it("rechecks after a real provider borrow and a queued revoke ahead of Git readmission", async () => {
-    const f = await runtimeReaderFixture({ configuration: true }), entered = gate(), resume = gate(), borrowed = gate(), release = gate();
-    let pending: Promise<unknown> | undefined, borrow: Promise<unknown> | undefined, revoke: Promise<unknown> | undefined;
-    try {
-      await f.core(() => f.releaseForeignClaim());
-      const http = await login(f); await configurationMember(f, f.human); const actor = await f.actor(http.human);
-      f.hooks.git = async () => { entered.open(); await resume.opened; };
-      pending = f.service.humanConfigurationOperation(actor, { operation: "configuration", projectId: f.a.id, worktreePath: f.a.repositoryPath });
-      const outcome = pending.catch(error => error); await entered.opened;
-      borrow = f.store.authenticationProviderStorage().borrow(async () => { borrowed.open(); await release.opened; });
-      await borrowed.opened;
-      // The deferred membership's revoke queues one core phase behind the held borrow, as the retired action did.
-      revoke = f.legacy.runtime.revoke({ principalId: f.human, scope: { kind: "runtime-project", id: f.a.id }, expectedRevision: 1 });
-      await vi.waitFor(() => expect(f.store.admissionSnapshot().queuedCore).toBe(1));
-      resume.open(); await vi.waitFor(() => expect(f.store.admissionSnapshot().queuedCore).toBe(2));
-      release.open(); await borrow; await revoke;
-      expect(await outcome).toMatchObject({ code: expect.stringMatching(REFUSED) });
-    } finally { resume.open(); release.open(); await Promise.allSettled([pending, borrow, revoke]); await f.close(); }
   });
 });

@@ -1,10 +1,8 @@
 import type { TestRunAdministrationAuditEntry, TestRunAdministrationRecord } from "@/server/modules/verification";
 import { SecurityFence } from "./security-fence";
-import { SCOPED_TEST_PRESET_OVERRIDE_LIMIT } from "@/shared/contracts/scoped-configuration";
-import { HumanConfigurationQueries } from "./human-configuration-queries";
-import type { HumanConfigurationIntent, HumanConfigurationCommit } from "@/server/modules/environments";
-import type { ScopedConfigurationReceipt } from "@/shared/contracts/scoped-configuration";
-import { RuntimeAccessDenied, ScopedRuntimeError } from "@/server/modules/runtime";
+import { ConfigurationQueries } from "./configuration-queries";
+import type { ConfigurationRequest } from "@/shared/contracts/configuration-operations";
+import type { ProjectLaunchUpdate } from "@/server/state-store";
 import { HumanRuntimeQueries } from "./human-runtime-queries";
 import { RuntimeMembershipQueries } from "./runtime-membership-queries";
 import type { TestRunRequester, HumanTestRunRequester, VerificationRequester } from "@/server/state-store";
@@ -24,8 +22,8 @@ import type { KnowledgeTaskPage, KnowledgeReplyPage, KnowledgeRelationDestinatio
 import type { KnowledgeMemory, KnowledgeSearchHit, KnowledgeSearchOptions } from "@/shared/contracts/knowledge-memory";
 import type { KnowledgeAttachmentLimits, KnowledgeAttachment } from "@/shared/contracts/knowledge-attachments";
 import type { KnowledgeFilters, KnowledgeProjectSummary } from "@/shared/contracts/knowledge";
-import { ReservationError, type PendingTestRun, type ProjectGodotWebUpdate, type ProjectRegistration, type ReservationBinding, type ReservationRequest, type ScopedConfigurationCommit, type ScopedConfigurationCommitResult, type StateStore, type TestRunStatusRecord, type WorktreeStorageSample } from "@/server/state-store";
-import type { Project, Reservation, ServerCapacitySettings, TestEnvironmentProfile, TestQueueSettings, TestRun, TestRunPhase, WorktreeStorageSnapshot } from "@/shared/contracts";
+import { ReservationError, type PendingTestRun, type ProjectGodotWebUpdate, type ProjectRegistration, type ReservationBinding, type ReservationRequest, type StateStore, type TestRunStatusRecord, type WorktreeStorageSample } from "@/server/state-store";
+import type { Project, Reservation, ServerCapacitySettings, TestQueueSettings, TestRun, TestRunPhase, WorktreeStorageSnapshot } from "@/shared/contracts";
 import type {
   RemotePrincipal,
   RemotePrincipalProjectGrant,
@@ -645,230 +643,17 @@ export class SqliteStateStore implements StateStore, AuthenticationStore, Identi
     })();
   }
 
-  updateProjectEnvironment(projectId: string, environment: Record<string, string>, actor: string): void {
-    const project = this.getProject(projectId);
-    if (!project) throw new Error("Nie znaleziono projektu.");
-    this.saveProjectEnvironmentProfile(projectId, { name: project.selectedEnvironmentProfile, environment }, actor);
-  }
-
-  saveProjectEnvironmentProfile(projectId: string, profile: Project["environmentProfiles"][number], actor: string): void {
-    const project = this.getProject(projectId);
-    if (!project) throw new Error("Nie znaleziono projektu.");
-    const profiles = [...project.environmentProfiles.filter(({ name }) => name !== profile.name), profile]
-      .sort((left, right) => left.name.localeCompare(right.name));
-    const environment = project.selectedEnvironmentProfile === profile.name ? profile.environment : project.environment;
-    this.persistEnvironmentProfiles(projectId, profiles, project.selectedEnvironmentProfile, environment, actor, "project.environment_profile_saved", profile.name, Object.keys(profile.environment));
-  }
-
-  deleteProjectEnvironmentProfile(projectId: string, profileName: string, actor: string): void {
-    const project = this.getProject(projectId);
-    if (!project) throw new Error("Nie znaleziono projektu.");
-    const profiles = project.environmentProfiles.filter(({ name }) => name !== profileName);
-    this.persistEnvironmentProfiles(projectId, profiles, project.selectedEnvironmentProfile, project.environment, actor, "project.environment_profile_deleted", profileName, []);
-  }
-
-  selectProjectEnvironmentProfile(projectId: string, profileName: string, actor: string): void {
-    const project = this.getProject(projectId);
-    if (!project) throw new Error("Nie znaleziono projektu.");
-    const profile = project.environmentProfiles.find(({ name }) => name === profileName);
-    if (!profile) throw new Error("Nie znaleziono profilu środowiska.");
-    this.persistEnvironmentProfiles(projectId, project.environmentProfiles, profileName, profile.environment, actor, "project.environment_profile_selected", profileName, Object.keys(profile.environment));
-  }
-
-  saveProjectTestEnvironmentProfile(projectId: string, profile: TestEnvironmentProfile, actor: string): void {
-    const project = this.requireProjectRow(projectId);
-    const profiles = [...project.testEnvironmentProfiles.filter(({ name }) => name !== profile.name), profile]
-      .sort((left, right) => left.name.localeCompare(right.name));
-    this.persistTestEnvironment(projectId, profiles, project.testPresetProfiles, actor, "project.test_profile_saved", {
-      profileName: profile.name,
-      mode: profile.policy.mode,
-      serverProfile: profile.policy.serverProfile,
-      nodeEnv: profile.nodeEnv,
-      variableNames: Object.keys(profile.environment).sort(),
-    });
-  }
-
-  deleteProjectTestEnvironmentProfile(projectId: string, profileName: string, actor: string): void {
-    const project = this.requireProjectRow(projectId);
-    const profiles = project.testEnvironmentProfiles.filter(({ name }) => name !== profileName);
-    this.persistTestEnvironment(projectId, profiles, project.testPresetProfiles, actor, "project.test_profile_deleted", { profileName });
-  }
-
-  assignProjectTestPresetProfile(projectId: string, presetId: string, profileName: string | null, actor: string): void {
-    const project = this.requireProjectRow(projectId);
-    const assignments = { ...project.testPresetProfiles };
-    if (profileName) assignments[presetId] = profileName;
-    else delete assignments[presetId];
-    this.persistTestEnvironment(projectId, project.testEnvironmentProfiles, assignments, actor, "project.test_preset_profile_assigned", { presetId, profileName });
-  }
-
-  setProjectTestPresetTimeout(projectId: string, presetId: string, timeoutMs: number | null, actor: string): void {
-    const project = this.requireProjectRow(projectId);
-    const timeouts = { ...project.testPresetTimeouts };
-    if (timeoutMs === null) delete timeouts[presetId];
-    else timeouts[presetId] = timeoutMs;
-    this.database.transaction(() => {
-      this.database.prepare("UPDATE projects SET test_preset_timeouts_json = ?, updated_at = ?, configuration_revision = configuration_revision + 1 WHERE id = ?")
-        .run(JSON.stringify(timeouts), new Date().toISOString(), projectId);
-      this.audit(projectId, "project.test_preset_timeout_set", actor, { presetId, timeoutMs });
-    })();
-  }
-
-  private persistTestEnvironment(
-    projectId: string,
-    profiles: TestEnvironmentProfile[],
-    presetProfiles: Record<string, string>,
-    actor: string,
-    eventType: string,
-    details: Record<string, unknown>,
-  ): void {
-    const now = new Date().toISOString();
-    this.database.transaction(() => {
-      const result = this.database.prepare(`
-        UPDATE projects SET test_environment_profiles_json = ?, test_preset_profiles_json = ?, updated_at = ?,
-          configuration_revision = configuration_revision + 1
-        WHERE id = ?
-      `).run(JSON.stringify(profiles), JSON.stringify(presetProfiles), now, projectId);
-      if (result.changes === 0) throw new Error("Nie znaleziono projektu.");
-      this.audit(projectId, eventType, actor, details);
-    })();
-  }
-
-  private requireProjectRow(projectId: string): Project {
-    const project = this.getProject(projectId);
-    if (!project) throw new Error("Nie znaleziono projektu.");
-    return project;
-  }
-
-  private persistEnvironmentProfiles(
-    projectId: string,
-    profiles: Project["environmentProfiles"],
-    selectedProfile: string,
-    environment: Record<string, string>,
-    actor: string,
-    eventType: string,
-    profileName: string,
-    variableNames: string[],
-  ): void {
-    const now = new Date().toISOString();
-    this.database.transaction(() => {
-      const result = this.database.prepare(`
-        UPDATE projects SET environment_profiles_json = ?, selected_environment_profile = ?,
-          environment_json = ?, updated_at = ?, configuration_revision = configuration_revision + 1 WHERE id = ?
-      `).run(JSON.stringify(profiles), selectedProfile, JSON.stringify(environment), now, projectId);
-      if (result.changes === 0) throw new Error("Nie znaleziono projektu.");
-      this.audit(projectId, eventType, actor, { profileName, variableNames: variableNames.sort() });
-    })();
-  }
-
   getProjectConfigurationRevision(projectId: string): number | null {
     const row = this.database.prepare("SELECT configuration_revision FROM projects WHERE id = ?").get(projectId) as { configuration_revision: number } | undefined;
     return row ? row.configuration_revision : null;
   }
 
-  /**
-   * One immediate transaction checks lease ownership and the revision, applies
-   * the change, increments the revision and writes the attributable audit event.
-   * A refusal or a no-op changes no configuration and writes no audit event;
-   * only the shared lease expiry bookkeeping may run.
-   */
-  commitScopedConfiguration(input: ScopedConfigurationCommit): ScopedConfigurationCommitResult {
-    return this.database.transaction((): ScopedConfigurationCommitResult => {
-      const project = this.getProject(input.projectId);
-      const revision = this.getProjectConfigurationRevision(input.projectId);
-      if (!project || revision === null) return { status: "project_missing" };
-      if (this.schemaVersion() >= 61) {
-        if (input.claim) return { status: "claim_stale" };
-        if (this.getActiveReservation(input.projectId)) return { status: "claim_required" };
-        return this.applyConfigurationChange(input, project, revision);
-      }
-      this.expireReservations(input.projectId);
-      const row = this.activeReservationRow(input.projectId);
-      if (input.claim === null) {
-        if (row) return { status: "claim_required" };
-      } else if (!row || row.id !== input.claim.reservationId || row.kind !== "agent" || row.owner !== input.claim.owner
-        || !equalHash(row.token_hash, input.claim.leaseTokenHash) || !equalBinding(row, input.claim.binding)) {
-        return { status: "claim_stale" };
-      } else if (input.claim.worktreePath !== undefined && row.worktree_path !== input.claim.worktreePath) {
-        return { status: "claim_worktree_mismatch" };
-      }
-      return this.applyConfigurationChange(input, project, revision);
-    }).immediate();
+  readConfiguration(request: ConfigurationRequest): unknown {
+    return new ConfigurationQueries(this.database).readConfiguration(request);
   }
 
-  /** Both actor kinds use this one revision/mutation/audit implementation inside their owning transaction. */
-  private applyConfigurationChange(input: Pick<ScopedConfigurationCommit, "projectId" | "expectedRevision" | "change"> & {
-    claim: { reservationId: string } | null;
-    attribution: ScopedConfigurationCommit["attribution"] | { principalId: string; operationId: string };
-  }, project: Project, revision: number): ScopedConfigurationCommitResult {
-    if (revision !== input.expectedRevision) return { status: "revision_conflict" };
-    const { change } = input;
-    let eventType: string;
-    let changed: Record<string, unknown>;
-    if (change.kind === "select_environment_profile") {
-      const profile = project.environmentProfiles.find(({ name }) => name === change.profileName);
-      if (!profile) return { status: "profile_not_found" };
-      if (project.selectedEnvironmentProfile === profile.name) return { status: "noop", revision };
-      this.database.prepare(`UPDATE projects SET selected_environment_profile = ?, environment_json = ?, updated_at = ?,
-        configuration_revision = configuration_revision + 1 WHERE id = ? AND configuration_revision = ?`)
-        .run(profile.name, JSON.stringify(profile.environment), new Date().toISOString(), input.projectId, revision);
-      eventType = "configuration.environment_profile_selected";
-      changed = { selectedProfile: profile.name };
-    } else {
-      const timeouts = { ...project.testPresetTimeouts };
-      if ((timeouts[change.presetId] ?? null) === change.timeoutMs) return { status: "noop", revision };
-      if (change.timeoutMs === null) delete timeouts[change.presetId];
-      else {
-        if (!(change.presetId in timeouts) && Object.keys(timeouts).length >= change.overrideLimit) return { status: "override_limit" };
-        timeouts[change.presetId] = change.timeoutMs;
-      }
-      this.database.prepare(`UPDATE projects SET test_preset_timeouts_json = ?, updated_at = ?,
-        configuration_revision = configuration_revision + 1 WHERE id = ? AND configuration_revision = ?`)
-        .run(JSON.stringify(timeouts), new Date().toISOString(), input.projectId, revision);
-      eventType = "configuration.test_preset_timeout_set";
-      changed = { presetId: change.presetId, timeoutMs: change.timeoutMs };
-    }
-    // Attribution only: no ENV names or values, lease secrets or session handles.
-    this.audit(input.projectId, eventType, `principal:${input.attribution.principalId}`, {
-      principalId: input.attribution.principalId, ...("credentialId" in input.attribution ? { credentialId: input.attribution.credentialId } : { authenticationMethod: "provider_session" }),
-      operationId: input.attribution.operationId, reservationId: input.claim?.reservationId ?? null,
-      previousRevision: revision, revision: revision + 1, outcome: "completed", ...changed,
-    });
-    return { status: "completed", revision: revision + 1 };
-  }
-
-  beginHumanConfiguration(intent: HumanConfigurationIntent): ScopedConfigurationReceipt | null {
-    if (this.getActiveReservation(intent.projectId) && this.schemaVersion() >= 61) throw new RuntimeAccessDenied();
-    return new HumanConfigurationQueries(this.database, this.humanRuntime()).begin(intent);
-  }
-
-  commitHumanConfiguration(input: HumanConfigurationCommit): ScopedConfigurationReceipt {
-    return this.database.transaction(() => {
-      const { intent } = input, request = intent.request;
-      const change: ScopedConfigurationCommit["change"] = request.operation === "select_environment_profile"
-        ? { kind: request.operation, profileName: request.name }
-        : { kind: request.operation, presetId: request.presetId, timeoutMs: request.timeoutMs, overrideLimit: SCOPED_TEST_PRESET_OVERRIDE_LIMIT };
-      const queries = new HumanConfigurationQueries(this.database, this.humanRuntime());
-      if (this.getActiveReservation(intent.projectId) && this.schemaVersion() >= 61) throw new RuntimeAccessDenied();
-      queries.authorize(intent);
-      if (queries.read(intent).state !== "pending") throw new RuntimeAccessDenied();
-      const action = change.kind === "select_environment_profile" ? "profiles:select" : "config:write";
-      if (!intent.authority.permissions.includes(action)) throw new RuntimeAccessDenied();
-      const project = this.getProject(intent.projectId), revision = this.getProjectConfigurationRevision(intent.projectId);
-      if (!project || revision === null) throw new RuntimeAccessDenied();
-      const result = this.applyConfigurationChange({ projectId: intent.projectId, expectedRevision: request.expectedRevision, change,
-        claim: intent.reservationId ? { reservationId: intent.reservationId } : null,
-        attribution: { principalId: intent.authority.principalId, operationId: input.operationId } }, project, revision);
-      if (result.status !== "completed" && result.status !== "noop") throw new ScopedRuntimeError(result.status, "Configuration change refused.");
-      const base = { schemaVersion: 1 as const, operationId: input.operationId, projectId: intent.projectId,
-        configurationRevision: result.revision, outcome: result.status, replayed: false, observedAt: new Date().toISOString() };
-      const receipt: ScopedConfigurationReceipt = change.kind === "select_environment_profile"
-        ? { ...base, operation: change.kind, selectedProfile: change.profileName }
-        : { ...base, operation: change.kind, presetId: change.presetId, timeoutMs: change.timeoutMs };
-      // Failure here rolls back configuration, revision and audit on this same connection.
-      queries.finish(intent, receipt);
-      return receipt;
-    }).immediate();
+  writeConfiguration(request: ConfigurationRequest, actor: string, commit: () => void, launch?: ProjectLaunchUpdate): unknown {
+    return new ConfigurationQueries(this.database).writeConfiguration(request, actor, commit, launch);
   }
 
   setSelectedWorktree(projectId: string, path: string, actor = "local-user"): void {

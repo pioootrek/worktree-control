@@ -17,6 +17,9 @@ import { OPERATIONS_HTTP_LIMITS, operationsBodyLimit, operationsJsonLimit, opera
  * on API and unix, decided from the validated path. Every other operation, and
  * the shared parser defaults, keep their existing ceilings.
  */
+const valueReads = ["config.environment_values_read", "profile.values_read", "test_profile.values_read", "config.read", "profile.list", "test_profile.list"];
+const valueWrites = ["config.environment_values_set", "profile.values_set", "test_profile.values_set"];
+const structureWrites = ["config.environment_structure_set", "profile.structure_save", "test_profile.structure_save", "config.tls_set"];
 const KIB = 1024;
 const writes = knowledgeContentNames.filter(name => isKnowledgeContentWrite(name)).map(name => `knowledge.${name}`);
 const reads = knowledgeContentNames.filter(name => !isKnowledgeContentWrite(name)).map(name => `knowledge.${name}`);
@@ -95,7 +98,7 @@ describe("operations HTTP per-operation request allowances", () => {
   it("declares 256 KiB raw for knowledge.create_thread, the 11 content writes and the two project registration writes, and the attachment upload and manifest their own", () => {
     expect(writes).toHaveLength(11);
     expect(Object.keys(OPERATIONS_HTTP_LIMITS.operationBodyBytes).sort())
-      .toEqual(["knowledge.create_thread", ...writes, ...Object.keys(attachmentBodies), ...projectRegistrationWrites].sort());
+      .toEqual(["knowledge.create_thread", ...writes, ...Object.keys(attachmentBodies), ...projectRegistrationWrites, ...valueWrites, ...structureWrites].sort());
     for (const operation of ["knowledge.create_thread", ...writes, ...projectRegistrationWrites]) {
       expect(OPERATIONS_HTTP_LIMITS.operationBodyBytes[operation], operation).toBe(256 * KIB);
     }
@@ -243,7 +246,7 @@ describe("operations HTTP per-operation request allowances", () => {
     });
 
     it("declares larger responses for the download, the listing, the manifest report and runtime metrics", () => {
-      expect(Object.keys(OPERATIONS_HTTP_LIMITS.operationResponseBytes).sort()).toEqual([...Object.keys(attachmentResponses), "runtime.metrics"].sort());
+      expect(Object.keys(OPERATIONS_HTTP_LIMITS.operationResponseBytes).sort()).toEqual([...Object.keys(attachmentResponses), "runtime.metrics", ...valueReads].sort());
       expect(operationsResponseLimit(OPERATIONS_HTTP_LIMITS, "runtime.metrics")).toBe(MIB);
       expect(Object.isFrozen(OPERATIONS_HTTP_LIMITS.operationResponseBytes)).toBe(true);
       for (const [operation, bytes] of Object.entries(attachmentResponses)) {

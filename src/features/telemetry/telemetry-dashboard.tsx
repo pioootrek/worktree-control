@@ -11,7 +11,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { restoreDetailFocus, type DetailReturnTarget } from "@/features/detail-return-focus";
 import { useI18n } from "@/i18n/provider";
 import { cn } from "@/lib/utils";
-import type { ProjectSnapshot } from "@/shared/contracts";
+import { presetParts, type ConfiguredSnapshot } from "@/features/configuration/configuration-model";
 import type { TestHistoryCoverage, TestSummaryEntry } from "@/shared/contracts/verification-history";
 import { RunComparison } from "./run-comparison";
 import { RunDetail } from "./run-detail";
@@ -26,7 +26,7 @@ import { useTelemetry } from "./use-telemetry";
 const ALL = "__all__";
 
 /** Run analysis for one project. Aggregate scope has no project-wide history API. */
-export function TelemetryDashboard({ snapshot, aggregate, token }: { snapshot: ProjectSnapshot | undefined; aggregate: boolean; token: string }) {
+export function TelemetryDashboard({ snapshot, aggregate, token }: { snapshot: ConfiguredSnapshot | undefined; aggregate: boolean; token: string }) {
   const { t } = useI18n();
   if (aggregate || !snapshot) {
     return <section data-analysis-dashboard aria-label={t("analysis.title")} className="space-y-2 rounded-lg border p-4">
@@ -37,7 +37,7 @@ export function TelemetryDashboard({ snapshot, aggregate, token }: { snapshot: P
   return <TelemetryView key={snapshot.project.id} snapshot={snapshot} token={token} />;
 }
 
-function TelemetryView({ snapshot, token }: { snapshot: ProjectSnapshot; token: string }) {
+function TelemetryView({ snapshot, token }: { snapshot: ConfiguredSnapshot; token: string }) {
   const { t, locale } = useI18n();
   const state = useTelemetry({ projectId: snapshot.project.id, token, locale });
   const { filters, metrics, history } = state;
@@ -65,7 +65,7 @@ function TelemetryView({ snapshot, token }: { snapshot: ProjectSnapshot; token: 
           : t("analysis.error.failed", { message: error.message });
 
   const items = history.data?.items ?? [];
-  const presetNames = new Map(snapshot.testPresets.flatMap((group) => group.presets.map((preset) => [preset.id, preset.name] as const)));
+  const presetNames = new Map((snapshot.presets?.worktrees ?? []).flatMap((group) => group.presets.map((preset) => [preset.id, presetParts(preset.id).name] as const)));
   const presetOptions = new Map<string, string>(presetNames);
   for (const entry of [...items, ...state.selected]) if (!presetOptions.has(entry.summary.presetId)) presetOptions.set(entry.summary.presetId, entry.summary.presetId);
   if (filters.presetId && !presetOptions.has(filters.presetId)) presetOptions.set(filters.presetId, filters.presetId);

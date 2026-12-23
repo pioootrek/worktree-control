@@ -8,7 +8,6 @@ const runId = z.string().uuid();
  * An empty list is refused so that "no arguments" has one representation.
  */
 export const testPresetArgsSchema = z.array(z.string().min(1).max(256)).min(1).max(32);
-export const scopedTestPresetsSchema = z.object({ projectId }).strict();
 export const scopedRunTestSchema = z.object({
   projectId, worktreePath: z.string().min(1).max(4096), presetId: z.string().min(1).max(160),
   args: testPresetArgsSchema.optional(),

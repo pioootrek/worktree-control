@@ -1,17 +1,13 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { scopedRunTestSchema, scopedTestPresetsSchema, scopedTestRunSchema } from "@/shared/contracts/scoped-verification";
+import { scopedRunTestSchema, scopedTestRunSchema } from "@/shared/contracts/scoped-verification";
 import type { ControlService } from "../../control-service";
 import type { AuthenticatedPrincipal } from "../../modules/identity";
 import { jsonContent, safe, type ScopedSessionPort } from "./scoped-runtime-tools";
 
-type Api = Pick<ControlService, "scopedTestPresets" | "enqueueScopedTest" | "scopedTestRun" | "cancelScopedTest">;
+type Api = Pick<ControlService, "enqueueScopedTest" | "scopedTestRun" | "cancelScopedTest">;
 
 export function registerScopedVerificationTools(server: McpServer, service: Api, actor: AuthenticatedPrincipal, session: ScopedSessionPort): void {
   const scoped = () => ({ owner: session.owner(), claimToken: session.claimToken });
-  server.registerTool("list_test_presets", {
-    description: "Discover exact worktree paths and supported test preset IDs/timeouts (tests:run). No commands or environment metadata.",
-    inputSchema: scopedTestPresetsSchema, annotations: { readOnlyHint: true, idempotentHint: true },
-  }, async input => jsonContent(await safe(() => service.scopedTestPresets(actor, input))));
   server.registerTool("run_test", {
     description: "Queue a supported preset in an exact discovered worktree (tests:run). This listener cannot present a claim. Never starts a development server. Both response modes return only safe own-run status.",
     inputSchema: scopedRunTestSchema, annotations: { destructiveHint: true, idempotentHint: true },

@@ -1,8 +1,9 @@
 import { type Translate } from "@/i18n/messages";
 import type { ProjectView, RuntimeFailure } from "@/shared/contracts";
 
-export function localizedFailure(project: ProjectView, failure: RuntimeFailure, t: Translate) {
-  const values = { port: project.port, executable: project.executable };
+/** `executable` is the launch command's program from `config.read`, or null while it is not known. */
+export function localizedFailure(project: ProjectView, executable: string | null, failure: RuntimeFailure, t: Translate) {
+  const values = { port: project.port, executable: executable ?? "—" };
   switch (failure.code) {
     case "port_in_use":
       return {

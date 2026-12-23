@@ -14,6 +14,11 @@ import {
 import { claimOperationIds, parseClaimInput, type ClaimOperationId } from "../../src/shared/contracts/claims";
 import { parseRuntimeInput, runtimeMutationIds, type RuntimeMutationId } from "../../src/shared/contracts/runtime-operations";
 import {
+  configurationMutationIds, isConfigurationOperationId, parseConfigurationInput,
+  type ConfigurationInput, type ConfigurationMutationId, type ConfigurationOperationId,
+} from "../../src/shared/contracts/configuration-operations";
+import { decodeConfigurationResult, type ConfigurationResult } from "../../src/shared/contracts/configuration-results";
+import {
   isKnowledgeAttachmentName, isKnowledgeAttachmentWrite, knowledgeAttachmentNames, parseKnowledgeAttachment,
 } from "../../src/shared/contracts/knowledge-attachment-operations";
 import type { KnowledgeAttachment, KnowledgeAttachmentLimits, KnowledgeAttachmentPolicy, KnowledgeLimitViolation } from "../../src/shared/contracts/knowledge-attachments";
@@ -46,10 +51,15 @@ import { createCoordination, isCoordinationOperation, type CoordinationCredentia
  * client's re-exports, so a drift fails the typecheck, and the real client
  * validates them, so a shape it refuses fails the test. A project read that
  * carries a bearer or product token is refused and recorded in `errors`. No
- * `/api/runtime/*` route is served: the retired read and the deferred
- * mutation, test and configuration routes answer 404 and are recorded.
- * `session.describe` lists each visible project with its `permissions` (the
- * maintainer role when omitted), `fixture.installationPermissions` and
+ * `/api/runtime/*` route is served: the retired read and mutation routes and
+ * the deferred test route answer 404 and are recorded in `requests`; the
+ * configuration route and the test route's `presets` action, both retired in
+ * D3-6, are also recorded in `errors`.
+ * `session.describe` lists each project with its `permissions` (the
+ * maintainer role when omitted); `project.list`, `project.status` and
+ * `project.worktrees` release only the projects whose permissions include
+ * `project:read` (another project is `not_found`), as the controller's
+ * projector filters them; `fixture.installationPermissions` and
  * `fixture.freshLogin`; `project.status` reports `writable` exactly when the
  * account holds `knowledge:write` there.
  *
@@ -91,6 +101,30 @@ import { createCoordination, isCoordinationOperation, type CoordinationCredentia
  * and `registration.move`): every request there is answered as the listener
  * answers a retired path, 404 `not_found` for any method and credential, and
  * recorded in `errors`.
+ *
+ * Configuration (D3-6) runs on `/api/operations/<id>` for the nineteen
+ * configuration, profile and preset operations, recorded in
+ * `configurationCalls` as they arrive (a held or refused one included) and
+ * decided over each registration's `configuration` (`fixtureConfiguration()`
+ * when omitted) as the controller decides them: the cookie alone, an input the
+ * shared `parseConfigurationInput` accepts, an `Idempotency-Key` on a write and
+ * never on a read, a coordination binding on every write, then visibility,
+ * the permission of the operation (`config:read`, `config:write`,
+ * `secrets:read`, `secrets:write`, `profiles:select`, `tests:read` for
+ * discovery), another session's claim, the worktree and preset of a timeout,
+ * the launch preset of TLS, an archived project, a running server for the
+ * writes that need a stopped one, the expected revision and mapping version,
+ * then the change. Structure and literals are separate: `config.read` and the
+ * list reads release names only, the three values reads release literals
+ * (a declared but unset variable is absent), a structure save keeps the
+ * literal of every retained name, and a values patch over an undeclared name
+ * is `unknown_variable`. Every change advances the registration's revision;
+ * selecting the current profile or repeating an unchanged timeout keeps it.
+ * A success is retained under its key and replayed for the same body; another
+ * body is `idempotency_conflict`. `configurationOverride` answers one call
+ * instead. Each released answer is checked against the shared result schema,
+ * and one the contract refuses is recorded in `errors`. Nothing here starts,
+ * stops or restarts a server.
  *
  * `coordination.*` is answered by `fixture.coordination` for the current
  * cookie session. Each session object is its own credential identity, so a
@@ -187,6 +221,10 @@ export interface AccountFixture {
   lifecycleCalls: LifecycleCall[];
   /** Checked first for every admitted claim or runtime mutation; an answer is delivered as given with no effect, null falls through. */
   lifecycleOverride: ((call: LifecycleCall) => { status: number; json: unknown } | null) | null;
+  /** Every configuration, profile and preset operation (D3-6), recorded as it arrives (a held or refused one included). */
+  configurationCalls: ConfigurationCall[];
+  /** Checked first for every admitted configuration operation; an answer is delivered as given with no effect, null falls through. */
+  configurationOverride: ((call: ConfigurationCall) => { status: number; json: unknown } | null) | null;
   /** Answer (or, without an answer, abort) every held request for a path, or for all paths. Settles once delivered. */
   releaseHeld(path?: string, answer?: { status: number; json: unknown }): Promise<void>;
   establish(): void;
@@ -240,6 +278,17 @@ export interface LifecycleCall {
   coordination: string | null;
 }
 
+/** One request of a configuration, profile or preset operation as the fixture received it. */
+export interface ConfigurationCall {
+  operation: ConfigurationOperationId;
+  body: Record<string, unknown>;
+  idempotencyKey: string | null;
+  authorization: string | null;
+  productToken: string | null;
+  /** The raw `Coordination-Session` header, or null for an unbound call. */
+  coordination: string | null;
+}
+
 /** The six mutations' own IDs. */
 export const isProjectMutation = (operation: string): operation is ProjectMutationId => (projectMutationIds as readonly string[]).includes(operation);
 
@@ -253,7 +302,7 @@ const IDEMPOTENCY_KEY = /^[A-Za-z0-9._:-]{1,128}$/;
 const isPlainObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
 
 /** The project permissions of the given roles, in the contract's order as `session.describe` lists them. */
-export type FixtureProjectRole = "reader" | "operator" | "maintainer";
+export type FixtureProjectRole = "reader" | "operator" | "maintainer" | "secrets";
 export function rolePermissions(...roles: FixtureProjectRole[]): ProjectPermission[] {
   const held = new Set<string>(roles.flatMap(role => roleDefinitions[role].permissions));
   return contractProjectPermissions.filter(permission => held.has(permission));
@@ -285,6 +334,8 @@ export interface FixtureRegistration extends Omit<RegistrationStatus, "registrat
   repositoryPath?: string;
   /** What discovery finds for it; `complete` with no worktrees when omitted. */
   discovered?: Omit<RegistrationWorktrees, "registrationId">;
+  /** Its stored configuration (D3-6), literals included; `fixtureConfiguration()` when omitted. Never released by a project read. */
+  configuration?: FixtureConfiguration;
 }
 
 /** One project the signed-in account may read (`project:read`). */
@@ -380,7 +431,10 @@ function detail(registration: FixtureRegistration, held: readonly ProjectPermiss
  */
 export function answerProjectRead(projects: FixtureProject[], accountId: string, operation: string, body: Record<string, unknown>,
   freshLogin: SessionDescription["freshLogin"] = STALE_LOGIN, installation: readonly InstallationPermission[] = []): { status: number; json: unknown } | null {
-  const visible = [...projects].sort((left, right) => (left.projectId < right.projectId ? -1 : 1));
+  const described = [...projects].sort((left, right) => (left.projectId < right.projectId ? -1 : 1));
+  // The project reads release only projects the account may read; `session.describe` lists every grant, so a
+  // project held through `secrets:*` alone is described but never listed or read.
+  const visible = described.filter(project => permissionsOf(project).includes("project:read"));
   const find = (id: unknown) => (typeof id === "string" && ID.test(id) ? visible.find(project => project.projectId === id) : undefined);
   switch (operation) {
     case "session.describe": {
@@ -388,8 +442,8 @@ export function answerProjectRead(projects: FixtureProject[], accountId: string,
       const json: SessionDescription = {
         actor: { kind: "human", accountId: accountId as AccountId }, mode: "better-auth", listener: "api",
         fullAuthority: false, installationPermissions: contractInstallationPermissions.filter(permission => installation.includes(permission)),
-        projects: visible.slice(0, 500).map(project => ({ projectId: asProject(project.projectId), permissions: permissionsOf(project) })),
-        projectsTruncated: visible.length > 500, freshLogin: { ...freshLogin },
+        projects: described.slice(0, 500).map(project => ({ projectId: asProject(project.projectId), permissions: permissionsOf(project) })),
+        projectsTruncated: described.length > 500, freshLogin: { ...freshLogin },
       };
       return { status: 200, json };
     }
@@ -542,6 +596,274 @@ function decideLifecycle(projects: FixtureProject[], clock: { claims: number }, 
       } };
     }
   }
+}
+
+// Configuration, profiles and presets (D3-6) ------------------------------------------------------
+
+/** One stored development profile: each declared name with its literal, `null` when declared but unset. */
+export interface FixtureEnvironmentProfile { name: string; environment: Record<string, string | null> }
+/** One stored test environment profile. */
+export interface FixtureTestProfile extends FixtureEnvironmentProfile {
+  nodeEnv: "development" | "production" | "test" | null;
+  requiredVariables: string[];
+  policy: { mode: "clean"; serverProfile: null } | { mode: "inherit-server-profile"; serverProfile: string };
+}
+/** A preset as discovery finds it in one worktree. */
+export interface FixturePreset { id: string; timeoutMs: number; enqueueable: boolean }
+
+/** One registration's stored configuration, literals included, as the controller keeps it. */
+export interface FixtureConfiguration {
+  revision: number;
+  launchPreset: ConfigurationResult<"config.read">["launchPreset"];
+  executable: string;
+  args: string[];
+  tlsMode: "off" | "generated" | "custom";
+  tlsKeyPath: string | null;
+  tlsCertPath: string | null;
+  tlsCaPath: string | null;
+  selectedEnvironmentProfile: string;
+  environmentProfiles: FixtureEnvironmentProfile[];
+  testEnvironmentProfiles: FixtureTestProfile[];
+  testPresetProfiles: Record<string, string>;
+  testPresetTimeouts: Record<string, number>;
+  /** The presets discovery finds, by worktree path; a discovered worktree without an entry has none. */
+  presets: Record<string, FixturePreset[]>;
+}
+
+/** A Node registration at revision 1 with an empty `default` profile, HTTP, no test profile and no preset. */
+export function fixtureConfiguration(extra: Partial<FixtureConfiguration> = {}): FixtureConfiguration {
+  return {
+    revision: 1, launchPreset: "node", executable: "pnpm", args: ["dev"],
+    tlsMode: "off", tlsKeyPath: null, tlsCertPath: null, tlsCaPath: null,
+    selectedEnvironmentProfile: "default", environmentProfiles: [{ name: "default", environment: {} }],
+    testEnvironmentProfiles: [], testPresetProfiles: {}, testPresetTimeouts: {}, presets: {},
+    ...extra,
+  };
+}
+
+export const isConfigurationMutation = (operation: string): operation is ConfigurationMutationId =>
+  (configurationMutationIds as readonly string[]).includes(operation);
+
+/** The permission each operation requires on the registration's project (operator guide: configure a registration). */
+const CONFIGURATION_PERMISSIONS: Readonly<Record<ConfigurationOperationId, ProjectPermission>> = Object.freeze({
+  "config.read": "config:read", "profile.list": "config:read", "test_profile.list": "config:read",
+  "config.tls_set": "config:write", "config.environment_structure_set": "config:write",
+  "profile.structure_save": "config:write", "profile.delete": "config:write",
+  "test_profile.structure_save": "config:write", "test_profile.delete": "config:write",
+  "test_preset.assign_profile": "config:write", "preset.timeout_set": "config:write",
+  "config.environment_values_read": "secrets:read", "profile.values_read": "secrets:read", "test_profile.values_read": "secrets:read",
+  "config.environment_values_set": "secrets:write", "profile.values_set": "secrets:write", "test_profile.values_set": "secrets:write",
+  "profile.select": "profiles:select",
+  "test_preset.list": "tests:read",
+});
+
+/** The stored configuration of a registration, created on first use. */
+export const configurationOf = (registration: FixtureRegistration): FixtureConfiguration => (registration.configuration ??= fixtureConfiguration());
+
+const declaredNames = (profile: FixtureEnvironmentProfile) => Object.keys(profile.environment);
+/** Only strings are literals: a declared but unset variable is not released. */
+const literalsOf = (profile: FixtureEnvironmentProfile): Record<string, string> =>
+  Object.fromEntries(Object.entries(profile.environment).filter((entry): entry is [string, string] => typeof entry[1] === "string"));
+/** A structure save keeps the literal of every retained name; a new name starts unset. */
+const reshape = (previous: FixtureEnvironmentProfile | undefined, names: readonly string[]): Record<string, string | null> =>
+  Object.fromEntries(names.map(name => [name, previous && Object.prototype.hasOwnProperty.call(previous.environment, name) ? previous.environment[name]! : null]));
+const serverActive = (phase: string) => phase === "running" || phase === "starting" || phase === "stopping";
+
+/** The writes that need a stopped server, as the controller decides them. */
+function requiresStop(operation: ConfigurationOperationId, input: { name?: unknown }, configuration: FixtureConfiguration): boolean {
+  switch (operation) {
+    case "config.environment_structure_set": case "config.environment_values_set": case "config.tls_set": case "profile.select":
+      return true;
+    case "profile.structure_save": case "profile.values_set":
+      return input.name === configuration.selectedEnvironmentProfile;
+    default:
+      return false;
+  }
+}
+
+/**
+ * The store's decision on one parsed configuration operation of the signed-in account: visibility, the permission,
+ * then for a write another session's claim, the operation's target (a timeout's worktree and preset, TLS on a Node
+ * launch), an archived project, a running server where a stopped one is needed, the expected revision and mapping
+ * version, then the change. A read releases literals only from the three values reads.
+ */
+function decideConfiguration(projects: FixtureProject[], operation: ConfigurationOperationId, parsed: unknown): { status: number; json: unknown } {
+  const write = isConfigurationMutation(operation);
+  const refuse = (category: string, status: number, reason: string) => publicError(category, status, reason, "none", write ? "not_started" : null);
+  const input = parsed as { registrationId: string; expectedMappingVersion?: number; expectedRevision?: number; name?: string | null } & Record<string, unknown>;
+  let found: { project: FixtureProject; registration: FixtureRegistration } | null = null;
+  for (const project of projects) {
+    const registration = project.registrations.find(entry => entry.registrationId === input.registrationId);
+    if (registration) found = { project, registration };
+  }
+  if (!found) return refuse("not_found", 404, "resource_not_found");
+  const { project, registration } = found;
+  if (!permissionsOf(project).includes(CONFIGURATION_PERMISSIONS[operation])) return refuse("forbidden", 403, "permission_denied");
+  const configuration = configurationOf(registration);
+  const registrationId = registration.registrationId;
+  const development = (name: string) => configuration.environmentProfiles.find(profile => profile.name === name);
+  const testing = (name: string) => configuration.testEnvironmentProfiles.find(profile => profile.name === name);
+  const structure = (profile: FixtureEnvironmentProfile) => ({ name: profile.name, variableNames: declaredNames(profile) });
+  const testStructure = (profile: FixtureTestProfile) => ({
+    ...structure(profile), nodeEnv: profile.nodeEnv, requiredVariables: [...profile.requiredVariables], policy: { ...profile.policy },
+  });
+  const base = () => ({ registrationId, revision: configuration.revision });
+  const missingProfile = () => refuse("not_found", 404, "profile_not_found");
+
+  if (!write) {
+    switch (operation) {
+      case "config.read": {
+        const json: ConfigurationResult<"config.read"> = {
+          ...base(), launchPreset: configuration.launchPreset, executable: configuration.executable, args: [...configuration.args],
+          tlsMode: configuration.tlsMode, tlsKeyPath: configuration.tlsKeyPath, tlsCertPath: configuration.tlsCertPath, tlsCaPath: configuration.tlsCaPath,
+          variableNames: declaredNames(development(configuration.selectedEnvironmentProfile) ?? { name: "", environment: {} }),
+          selectedEnvironmentProfile: configuration.selectedEnvironmentProfile,
+          environmentProfiles: configuration.environmentProfiles.map(structure),
+          testEnvironmentProfiles: configuration.testEnvironmentProfiles.map(testStructure),
+          testPresetProfiles: { ...configuration.testPresetProfiles }, testPresetTimeouts: { ...configuration.testPresetTimeouts }, vaultEntries: [],
+        };
+        return { status: 200, json };
+      }
+      case "profile.list":
+        return { status: 200, json: { ...base(), selectedEnvironmentProfile: configuration.selectedEnvironmentProfile, environmentProfiles: configuration.environmentProfiles.map(structure) } };
+      case "test_profile.list":
+        return { status: 200, json: { ...base(), testEnvironmentProfiles: configuration.testEnvironmentProfiles.map(testStructure), testPresetProfiles: { ...configuration.testPresetProfiles } } };
+      case "config.environment_values_read": {
+        const selected = development(configuration.selectedEnvironmentProfile);
+        return { status: 200, json: { ...base(), values: selected ? literalsOf(selected) : {} } };
+      }
+      case "profile.values_read": case "test_profile.values_read": {
+        const name = input.name as string;
+        const profile = operation === "profile.values_read" ? development(name) : testing(name);
+        return profile ? { status: 200, json: { ...base(), name, values: literalsOf(profile) } } : missingProfile();
+      }
+      case "test_preset.list": {
+        const trees = [...(registration.discovered?.worktrees ?? [])].sort((left, right) => (left.path < right.path ? -1 : 1)).slice(0, 64);
+        const json: ConfigurationResult<"test_preset.list"> = {
+          registrationId, worktrees: trees.map(tree => ({ worktreePath: tree.path, presets: (configuration.presets[tree.path] ?? []).map(preset => ({
+            ...preset, enqueueable: preset.enqueueable && registration.claim === "none" && project.status !== "archived" && permissionsOf(project).includes("tests:run"),
+          })) })),
+        };
+        return { status: 200, json };
+      }
+    }
+    return refuse("not_found", 404, "operation_not_found");
+  }
+
+  if (registration.claim === "other") return refuse("claim_held", 409, "claim_held_by_another_session");
+  if (operation === "preset.timeout_set") {
+    const path = input.worktreePath as string;
+    if (!(registration.discovered?.worktrees ?? []).some(tree => tree.path === path)) return refuse("conflict", 409, "worktree_unavailable");
+    if (!(configuration.presets[path] ?? []).some(preset => preset.id === input.presetId)) return refuse("not_found", 404, "preset_not_found");
+  }
+  if (operation === "config.tls_set") {
+    if (configuration.launchPreset === "none") return refuse("conflict", 409, "no_managed_server");
+    if (configuration.launchPreset !== "node" && configuration.launchPreset !== "auto") return refuse("conflict", 409, "tls_unsupported");
+  }
+  if (project.status === "archived") return refuse("conflict", 409, "project_archived");
+  if (operation === "preset.timeout_set" && registration.claim === "own" && registration.claimWorktreePath !== input.worktreePath) {
+    return refuse("conflict", 409, "claim_worktree_mismatch");
+  }
+  if (requiresStop(operation, input, configuration) && serverActive(registration.phase)) return refuse("conflict", 409, "runtime_active");
+  if (input.expectedRevision !== undefined && input.expectedRevision !== configuration.revision) return refuse("conflict", 409, "revision_conflict");
+  if (input.expectedMappingVersion !== undefined && input.expectedMappingVersion !== registration.mappingVersion) return refuse("conflict", 409, "mapping_version_conflict");
+
+  const advance = () => { configuration.revision += 1; };
+  const receipt = () => ({ status: 200, json: base() });
+  const named = (name: string) => ({ status: 200, json: { ...base(), name } });
+  /**
+   * A values patch over declared names only: omitted names keep their literal, null unsets one. The receipt names the
+   * patched names only, sorted, as the controller's does.
+   */
+  const patch = (profile: FixtureEnvironmentProfile, values: Record<string, string | null>) => {
+    if (Object.keys(values).some(key => !Object.prototype.hasOwnProperty.call(profile.environment, key))) return null;
+    Object.assign(profile.environment, values);
+    advance();
+    return Object.keys(values).sort();
+  };
+  const upsert = <T extends FixtureEnvironmentProfile>(list: T[], next: T) => {
+    const index = list.findIndex(profile => profile.name === next.name);
+    if (index < 0) list.push(next); else list[index] = next;
+  };
+
+  switch (operation) {
+    case "config.tls_set": {
+      const tls = input as unknown as ConfigurationInput<"config.tls_set">;
+      Object.assign(configuration, { tlsMode: tls.mode, tlsKeyPath: tls.keyPath, tlsCertPath: tls.certPath, tlsCaPath: tls.caPath });
+      advance();
+      return receipt();
+    }
+    case "config.environment_structure_set": case "profile.structure_save": {
+      const name = operation === "profile.structure_save" ? input.name as string : configuration.selectedEnvironmentProfile;
+      upsert(configuration.environmentProfiles, { name, environment: reshape(development(name), input.variableNames as string[]) });
+      advance();
+      return operation === "profile.structure_save" ? named(name) : receipt();
+    }
+    case "config.environment_values_set": case "profile.values_set": case "test_profile.values_set": {
+      const name = operation === "config.environment_values_set" ? configuration.selectedEnvironmentProfile : input.name as string;
+      const profile = operation === "test_profile.values_set" ? testing(name) : development(name);
+      if (!profile) return missingProfile();
+      const variableNames = patch(profile, input.values as Record<string, string | null>);
+      if (variableNames === null) return refuse("invalid_request", 400, "unknown_variable");
+      return { status: 200, json: { ...base(), name, variableNames } };
+    }
+    case "profile.select": {
+      const name = input.name as string;
+      if (!development(name)) return missingProfile();
+      // Selecting the current profile keeps the revision.
+      if (name !== configuration.selectedEnvironmentProfile) {
+        configuration.selectedEnvironmentProfile = name;
+        advance();
+      }
+      return named(name);
+    }
+    case "profile.delete": {
+      const name = input.name as string;
+      if (!development(name)) return missingProfile();
+      if (name === "default" || name === configuration.selectedEnvironmentProfile) return refuse("conflict", 409, "protected_profile");
+      if (configuration.testEnvironmentProfiles.some(profile => profile.policy.serverProfile === name)) return refuse("conflict", 409, "profile_in_use");
+      configuration.environmentProfiles = configuration.environmentProfiles.filter(profile => profile.name !== name);
+      advance();
+      return named(name);
+    }
+    case "test_profile.structure_save": {
+      const saved = input as unknown as ConfigurationInput<"test_profile.structure_save">;
+      if (saved.serverProfile !== null && !development(saved.serverProfile)) return missingProfile();
+      const policy = saved.serverProfile === null ? { mode: "clean" as const, serverProfile: null } : { mode: "inherit-server-profile" as const, serverProfile: saved.serverProfile };
+      upsert(configuration.testEnvironmentProfiles, {
+        name: saved.name, environment: reshape(testing(saved.name), saved.variableNames), nodeEnv: saved.nodeEnv, requiredVariables: [...saved.requiredVariables].sort(), policy,
+      });
+      advance();
+      return named(saved.name);
+    }
+    case "test_profile.delete": {
+      const name = input.name as string;
+      if (!testing(name)) return missingProfile();
+      if (Object.values(configuration.testPresetProfiles).includes(name)) return refuse("conflict", 409, "profile_in_use");
+      configuration.testEnvironmentProfiles = configuration.testEnvironmentProfiles.filter(profile => profile.name !== name);
+      advance();
+      return named(name);
+    }
+    case "test_preset.assign_profile": {
+      const presetId = input.presetId as string;
+      if (input.name === null) delete configuration.testPresetProfiles[presetId];
+      else if (!testing(input.name as string)) return missingProfile();
+      else configuration.testPresetProfiles[presetId] = input.name as string;
+      advance();
+      return receipt();
+    }
+    case "preset.timeout_set": {
+      const presetId = input.presetId as string;
+      const timeoutMs = input.timeoutMs as number | null;
+      // Repeating an unchanged timeout keeps the revision.
+      if ((configuration.testPresetTimeouts[presetId] ?? null) === timeoutMs) return receipt();
+      if (timeoutMs === null) delete configuration.testPresetTimeouts[presetId];
+      else configuration.testPresetTimeouts[presetId] = timeoutMs;
+      advance();
+      return receipt();
+    }
+  }
+  return refuse("not_found", 404, "operation_not_found");
 }
 
 // Project mutations (D3-3b) -----------------------------------------------------------------------
@@ -810,6 +1132,8 @@ export async function mountAccount(page: Page, options: AccountFixtureOptions = 
     committedMutations: new Map(),
     lifecycleCalls: [],
     lifecycleOverride: null,
+    configurationCalls: [],
+    configurationOverride: null,
     async releaseHeld(path, answer) {
       const matching = held.filter(entry => path === undefined || entry.path === path);
       for (const entry of matching) held.splice(held.indexOf(entry), 1);
@@ -831,6 +1155,8 @@ export async function mountAccount(page: Page, options: AccountFixtureOptions = 
   const lifecycleClock = { claims: 100 };
   /** Committed mutations by key: the operation, the body as sent and the retained answer, a snapshot. */
   const retainedMutations = new Map<string, { operation: ProjectMutationId; body: string; answer: { status: number; json: unknown } }>();
+  /** Committed configuration writes by key, as `retainedMutations`. */
+  const retainedConfiguration = new Map<string, { operation: ConfigurationMutationId; body: string; answer: { status: number; json: unknown } }>();
   const cookieCredential = (): CoordinationCredential => {
     const session = fixture.session;
     if (!session) return { refusal: publicError("unauthenticated", 401, "invalid_credential", "reauthenticate", null) };
@@ -868,6 +1194,11 @@ export async function mountAccount(page: Page, options: AccountFixtureOptions = 
         authorization: headers.authorization ?? null, productToken: headers["x-worktree-control-token"] ?? null, coordination: headers["coordination-session"] ?? null,
       } : null;
       if (lifecycleCall) fixture.lifecycleCalls.push(lifecycleCall);
+      const configurationCall: ConfigurationCall | null = operation !== null && isConfigurationOperationId(operation) ? {
+        operation, body: isPlainObject(body) ? body : {}, idempotencyKey: headers["idempotency-key"] ?? null,
+        authorization: headers.authorization ?? null, productToken: headers["x-worktree-control-token"] ?? null, coordination: headers["coordination-session"] ?? null,
+      } : null;
+      if (configurationCall) fixture.configurationCalls.push(configurationCall);
       if (fixture.holds.has(url.pathname)) { held.push({ path: url.pathname, route }); return; }
       const fail = (status: number, code: string) => route.fulfill({ status, json: { code, error: `Fixture ${code}` } });
       const requireSession = () => {
@@ -942,6 +1273,14 @@ export async function mountAccount(page: Page, options: AccountFixtureOptions = 
           if (!options.passkey) return fail(401, "authentication_failed");
           fixture.session = null;
           return route.fulfill({ json: { outcome: "enrolled", authorizing: false } });
+        case "/api/runtime/configuration":
+          // Retired in D3-6: configuration is the shared operations below.
+          fixture.errors.push(`Retired configuration route used for ${String(body?.operation)}`);
+          return fail(404, "invalid_request");
+        case "/api/runtime/tests":
+          // The presets action was retired in D3-6 for `test_preset.list`; the rest stays deferred to D3-7.
+          if (body?.operation === "presets") fixture.errors.push("Retired preset discovery route used");
+          return fail(404, "invalid_request");
         case "/api/knowledge":
           // Retired in D3-3b with no alias: the listener refuses the path before any authentication or dispatch.
           fixture.errors.push(`Retired Knowledge route used for ${String(body?.operation)}`);
@@ -1024,6 +1363,43 @@ export async function mountAccount(page: Page, options: AccountFixtureOptions = 
               const overridden = fixture.lifecycleOverride?.(lifecycleCall) ?? null;
               if (overridden) return reply(overridden);
               return reply(decideLifecycle(fixture.projects, lifecycleClock, name, input));
+            }
+            if (configurationCall) {
+              const reply = (answer: { status: number; json: unknown }) => route.fulfill({ status: answer.status, json: answer.json, headers: { "Cache-Control": "no-store" } });
+              const { operation: name } = configurationCall;
+              const write = isConfigurationMutation(name);
+              const effect = write ? "not_started" : null;
+              // The cookie alone authenticates it, exactly as a project read or mutation.
+              if (configurationCall.authorization !== null || configurationCall.productToken !== null) {
+                fixture.errors.push(`Configuration ${name} carried a credential header`);
+                return reply(publicError("unauthenticated", 401, "invalid_credential", "reauthenticate", effect));
+              }
+              const key = configurationCall.idempotencyKey;
+              const input = (() => { try { return parseConfigurationInput(name, body); } catch { return null; } })();
+              // A write acts for the tab's coordination session (its claim slot is checked against it): it is never sent unbound.
+              if (request.method() !== "POST" || !isPlainObject(body) || Object.prototype.hasOwnProperty.call(body, "idempotencyKey") || input === null
+                || (write ? key === null || !IDEMPOTENCY_KEY.test(key) || configurationCall.coordination === null : key !== null)) {
+                fixture.errors.push(`Configuration ${name} request outside the contract ${JSON.stringify(body).slice(0, 256)}`);
+                return reply(publicError("invalid_request", 400, write && key === null ? "idempotency_key_required" : "invalid_input", "none", effect));
+              }
+              const refused = fixture.coordination.admit(request, operation, cookieCredential());
+              if (refused) return reply(write ? { status: refused.status, json: { error: { ...(refused.json as { error: object }).error, effect: "not_started" } } } : refused);
+              const fingerprint = JSON.stringify(body);
+              if (write) {
+                const earlier = retainedConfiguration.get(key!);
+                // The runner replays a completed request with the same key and input, and refuses another input.
+                if (earlier) return reply(earlier.operation === name && earlier.body === fingerprint ? earlier.answer : mutationRefusal("conflict", 409, "idempotency_conflict"));
+              }
+              const overridden = fixture.configurationOverride?.(configurationCall) ?? null;
+              if (overridden) return reply(overridden);
+              const answer = decideConfiguration(fixture.projects, name, input);
+              if (answer.status === 200) {
+                // The fixture's own answer must be one the controller could release.
+                try { decodeConfigurationResult(name, answer.json); } catch { fixture.errors.push(`Configuration ${name} answer outside the result contract`); }
+                // A retained answer is a snapshot: later changes of the store never reach a replay.
+                if (write) retainedConfiguration.set(key!, { operation: name as ConfigurationMutationId, body: fingerprint, answer: structuredClone(answer) });
+              }
+              return reply(answer);
             }
             if (mutationCall) {
               const reply = (answer: { status: number; json: unknown }) => route.fulfill({ status: answer.status, json: answer.json, headers: { "Cache-Control": "no-store" } });

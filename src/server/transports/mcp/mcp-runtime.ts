@@ -1,11 +1,10 @@
 import { registerScopedVerificationTools } from "./scoped-verification-tools";
 import type { DevVaultOperations } from "@/server/modules/dev-vault";
 import { registerDevVaultTools } from "./dev-vault-tools";
-import { testPresetTimeoutSchema, testHistorySchema, testMetricsSchema, testSummarySchema, testComparisonSchema } from "@/server/modules/verification";
+import { testHistorySchema, testMetricsSchema, testSummarySchema, testComparisonSchema } from "@/server/modules/verification";
 import type { McpDiagnosticsSnapshot, McpSessionDiagnostics } from "@/shared/contracts/mcp-diagnostics";
 import { registerRemoteVerificationTools } from "./remote-verification-tools";
 import { registerScopedRuntimeTools, type ScopedSessionPort } from "./scoped-runtime-tools";
-import { registerScopedConfigurationTools } from "./scoped-configuration-tools";
 import { ScopedRuntimeError } from "../../modules/runtime";
 import { McpDiagnostics, type McpSessionObservation, type McpCloseReason } from "../../mcp-diagnostics";
 import { randomUUID } from "node:crypto";
@@ -33,13 +32,11 @@ interface McpSession {
   owner: string;
   server: McpServer;
   transport: StreamableHTTPServerTransport;
-  configurationOperations: Map<string, ConfigurationOperationEntry>;
   /** Admission, liveness and drain policy owned by the mcp-sessions module. */
   governed: GovernedMcpSession;
   /** No new work: set when a policy close begins draining or the session closes. */
   closing: boolean;
   /** Final disposal ran; late settlements release their own resources. */
-  closed: boolean;
   cleanedUp: boolean;
   closeAnnounced: boolean;
   /** Call responses still awaiting the SDK; answered with an unknown outcome if the session closes first. */
@@ -104,13 +101,6 @@ function unauthenticated(response: ServerResponse): void {
   response.end(JSON.stringify({ jsonrpc: "2.0", error: { code: -32000, message: "A valid MCP bearer token is required." }, id: null }));
 }
 
-interface ConfigurationOperationEntry {
-  fingerprint: string;
-  promise: Promise<{ replayed: boolean }>;
-  settled: boolean;
-  counted: boolean;
-}
-
 function header(request: IncomingMessage, name: string): string | undefined {
   const value = request.headers[name];
   return Array.isArray(value) ? value[0] : value;
@@ -135,7 +125,6 @@ export class McpRuntime {
   private readonly draining = new Set<McpSession>();
   /** Sessions constructed for an initialize that is not yet routed; shutdown and policy close reach them too. */
   private readonly initializing = new Set<McpSession>();
-  private configurationOperationCount = 0;
 
   constructor(
     private readonly service: ControlService,
@@ -411,7 +400,6 @@ export class McpRuntime {
       if (!session.closing) session.closeReason = reason;
       session.closing = true;
       this.cancelWaits(session);
-      this.disposeConfigurationOperations(session);
     }
     await Promise.allSettled(sessions.map((session) => session.server.close()));
   }
@@ -422,7 +410,7 @@ export class McpRuntime {
     for (const session of [...this.sessions.values(), ...this.draining, ...this.initializing]) live.set(session.observation.label, session);
     return {
       ...snapshot,
-      runtimeRetryEntries: this.configurationOperationCount,
+      runtimeRetryEntries: 0,
       ...this.governor.describe(),
       sessions: snapshot.sessions.map((entry): McpSessionDiagnostics => {
         const session = live.get(entry.label);
@@ -502,10 +490,8 @@ export class McpRuntime {
         owner: "",
         server: null as unknown as McpServer,
         transport: null as unknown as StreamableHTTPServerTransport,
-        configurationOperations: new Map(),
         governed,
         closing: false,
-        closed: false,
         cleanedUp: false,
         closeAnnounced: false,
         pendingCalls: new Map(),
@@ -586,7 +572,6 @@ export class McpRuntime {
     this.initializing.delete(session);
     this.draining.delete(session);
     this.cancelWaits(session);
-    this.disposeConfigurationOperations(session);
     this.answerPendingCalls(session);
     session.governed.markClosed();
     this.diagnostics.close(session.observation, session.closeReason);
@@ -664,7 +649,6 @@ export class McpRuntime {
         if (actor.principalKind === "agent" && this.service.scopedRuntimeEnabled?.()) {
           const port = this.scopedPort(session);
           registerScopedRuntimeTools(server, this.service, actor, port);
-          registerScopedConfigurationTools(server, this.service, actor, port);
           registerScopedVerificationTools(server, this.service, actor, port);
           registerScopedDiagnosticsTools(server, this.service, actor);
         }
@@ -714,14 +698,8 @@ export class McpRuntime {
       annotations: { readOnlyHint: true, idempotentHint: true },
     }, async ({ projectId }) => jsonContent((await english(() => this.service.projectSnapshot(projectId))).storage));
 
-    server.registerTool("list_test_presets", {
-      description: "List safe test and verification presets discovered in each worktree of one project.",
-      inputSchema: { projectId: z.string().uuid() },
-      annotations: { readOnlyHint: true, idempotentHint: true },
-    }, async ({ projectId }) => jsonContent((await english(() => this.service.projectSnapshot(projectId))).testPresets));
-
     server.registerTool("run_test", {
-      description: "Queue one discovered test preset for an exact worktree. Runs are globally bounded and serialized per worktree. Optional args are separate argv elements and must match the preset's repository-declared allowlist (see args in list_test_presets); presets without one refuse args.",
+      description: "Queue one discovered test preset for an exact worktree. Runs are globally bounded and serialized per worktree. Optional args are separate argv elements. Check scripts/worktree-control-presets.json in that worktree for the argument allowlist. Presets without one refuse args.",
       inputSchema: {
         projectId: z.string().uuid(),
         worktreePath: z.string().min(1).max(4096),
@@ -788,104 +766,6 @@ export class McpRuntime {
       annotations: { destructiveHint: true },
     }, async ({ runId }) => jsonContent(await english(() => this.service.cancelTest(runId, { owner: owner() }))));
 
-    server.registerTool("set_project_environment", {
-      description: "Replace a project's literal development-server environment overrides. The server must be stopped; PORT and NODE_ENV are reserved.",
-      inputSchema: {
-        projectId: z.string().uuid(),
-        environment: z.record(z.string(), z.string()),
-      },
-      annotations: { destructiveHint: true, idempotentHint: true },
-    }, async ({ projectId, environment }) => jsonContent({
-      project: await english(() => this.service.setProjectEnvironment(projectId, environment, { owner: owner() })),
-      restartRequired: true,
-    }));
-
-    server.registerTool("list_environment_profiles", {
-      description: "List a project's named environment profiles and the selected profile.",
-      inputSchema: { projectId: z.string().uuid() },
-      annotations: { readOnlyHint: true, idempotentHint: true },
-    }, async ({ projectId }) => {
-      const project = (await english(() => this.service.projectSnapshot(projectId))).project;
-      return jsonContent({ selectedProfile: project.selectedEnvironmentProfile, profiles: project.environmentProfiles });
-    });
-
-    server.registerTool("save_environment_profile", {
-      description: "Create or replace a named literal environment profile. Editing the selected profile requires a stopped server.",
-      inputSchema: { projectId: z.string().uuid(), name: z.string().min(1).max(40), environment: z.record(z.string(), z.string()) },
-      annotations: { destructiveHint: true, idempotentHint: true },
-    }, async ({ projectId, name, environment }) => jsonContent({
-      project: await english(() => this.service.saveEnvironmentProfile(projectId, name, environment, { owner: owner() })),
-    }));
-
-    server.registerTool("select_environment_profile", {
-      description: "Select an existing environment profile for subsequent managed-server starts. The server must be stopped.",
-      inputSchema: { projectId: z.string().uuid(), name: z.string().min(1).max(40) },
-      annotations: { destructiveHint: true, idempotentHint: true },
-    }, async ({ projectId, name }) => jsonContent({
-      project: await english(() => this.service.selectEnvironmentProfile(projectId, name, { owner: owner() })),
-      restartRequired: true,
-    }));
-
-    server.registerTool("delete_environment_profile", {
-      description: "Delete a non-default, non-selected environment profile.",
-      inputSchema: { projectId: z.string().uuid(), name: z.string().min(1).max(40) },
-      annotations: { destructiveHint: true, idempotentHint: true },
-    }, async ({ projectId, name }) => jsonContent({
-      project: await english(() => this.service.deleteEnvironmentProfile(projectId, name, { owner: owner() })),
-    }));
-
-    server.registerTool("list_test_environment_profiles", {
-      description: "List a project's test environment profiles, their policy, and the profile assigned to each test preset. Variable names are returned without values.",
-      inputSchema: { projectId: z.string().uuid() },
-      annotations: { readOnlyHint: true, idempotentHint: true },
-    }, async ({ projectId }) => jsonContent(await english(() => this.service.testEnvironmentProfiles(projectId))));
-
-    server.registerTool("save_test_environment_profile", {
-      description: "Create or replace a test environment profile. Test processes start from a fixed system allowlist; a profile only adds its own variables. Inheriting a development-server profile requires naming that profile explicitly.",
-      inputSchema: {
-        projectId: z.string().uuid(),
-        name: z.string().min(1).max(40),
-        environment: z.record(z.string(), z.string()),
-        mode: z.enum(["clean", "inherit-server-profile"]).optional(),
-        serverProfile: z.string().min(1).max(40).nullable().optional(),
-        nodeEnv: z.enum(["development", "production", "test"]).nullable().optional(),
-        requiredVariables: z.array(z.string().min(1).max(128)).optional(),
-      },
-      annotations: { destructiveHint: true, idempotentHint: true },
-    }, async ({ projectId, name, environment, mode, serverProfile, nodeEnv, requiredVariables }) => {
-      await english(() => this.service.saveTestEnvironmentProfile(
-        projectId, { name, environment, mode, serverProfile, nodeEnv, requiredVariables }, { owner: owner() },
-      ));
-      return jsonContent(await english(() => this.service.testEnvironmentProfiles(projectId)));
-    });
-
-    server.registerTool("delete_test_environment_profile", {
-      description: "Delete a test environment profile that is neither built in nor assigned to a preset.",
-      inputSchema: { projectId: z.string().uuid(), name: z.string().min(1).max(40) },
-      annotations: { destructiveHint: true, idempotentHint: true },
-    }, async ({ projectId, name }) => {
-      await english(() => this.service.deleteTestEnvironmentProfile(projectId, name, { owner: owner() }));
-      return jsonContent(await english(() => this.service.testEnvironmentProfiles(projectId)));
-    });
-
-    server.registerTool("set_test_preset_timeout", {
-      description: "Set a project-wide timeout for one preset (1–86400000 ms), or null to restore its 15-minute default. Applies to future enqueues across all worktrees; queued/running jobs keep their timeout.",
-      inputSchema: { projectId: z.string().uuid(), ...testPresetTimeoutSchema.shape },
-      annotations: { destructiveHint: true, idempotentHint: true },
-    }, async ({ projectId, presetId, timeoutMs }) => {
-      const project = await english(() => this.service.setTestPresetTimeout(projectId, presetId, timeoutMs, { owner: owner() }));
-      return jsonContent({ projectId, presetTimeouts: project.testPresetTimeouts });
-    });
-
-    server.registerTool("assign_test_preset_profile", {
-      description: "Assign a test environment profile to one discovered preset, or clear the assignment to fall back to the built-in default.",
-      inputSchema: { projectId: z.string().uuid(), presetId: z.string().min(1).max(160), name: z.string().min(1).max(40).nullable() },
-      annotations: { destructiveHint: true, idempotentHint: true },
-    }, async ({ projectId, presetId, name }) => {
-      await english(() => this.service.assignTestPresetProfile(projectId, presetId, name, { owner: owner() }));
-      return jsonContent(await english(() => this.service.testEnvironmentProfiles(projectId)));
-    });
-
     server.registerTool("configure_godot_web", {
       description: "Opt a stopped Godot project into the godot-web preset (or pass config null to return to verification-only). Exports use a standard Web preset or a project-owned command and run in the shared test queue.",
       inputSchema: {
@@ -912,49 +792,6 @@ export class McpRuntime {
     return server;
   }
 
-  /** Session-scoped idempotency ledger; `beforeReplay` re-authorizes before a retained receipt is returned. */
-  private async runConfigurationOperation<T extends { replayed: boolean }>(
-    session: McpSession,
-    idempotencyKey: string,
-    fingerprint: string,
-    execute: () => Promise<T>,
-    beforeReplay: () => void = () => undefined,
-  ): Promise<T> {
-    const existing = session.configurationOperations.get(idempotencyKey);
-    if (existing) {
-      if (existing.fingerprint !== fingerprint) throw new ScopedRuntimeError("idempotency_conflict", "The idempotency key was already used for a different operation in this MCP session.");
-      let receipt: T;
-      try {
-        receipt = await existing.promise as T;
-      } catch (error) {
-        // A retained failure is also released only to current authority.
-        beforeReplay();
-        throw error;
-      }
-      beforeReplay();
-      return { ...receipt, replayed: true };
-    }
-    if (session.closing) throw new ScopedRuntimeError("session_closed", "The MCP session is closed.");
-    if (session.configurationOperations.size >= 64 || this.configurationOperationCount >= 512) {
-      throw new ScopedRuntimeError("retry_ledger_full", "The configuration retry ledger is full. Start a new MCP session before submitting another operation.");
-    }
-    const entry: ConfigurationOperationEntry = { fingerprint, promise: null as unknown as Promise<T>, settled: false, counted: true };
-    this.configurationOperationCount += 1;
-    const promise = execute().then((receipt) => {
-      entry.settled = true;
-      return receipt;
-    }, (error) => {
-      entry.settled = true;
-      throw error;
-    }).finally(() => {
-      if (session.closed) this.releaseConfigurationOperationEntry(session, idempotencyKey, entry);
-    });
-    entry.promise = promise;
-    session.configurationOperations.set(idempotencyKey, entry);
-    return promise;
-  }
-
-  /** Legacy configuration still uses its bounded session retry ledger. */
   private scopedPort(session: McpSession): ScopedSessionPort {
     const owner = () => {
       if (!session.owner) throw new ScopedRuntimeError("session_uninitialized", "MCP session is not initialized.");
@@ -963,24 +800,9 @@ export class McpRuntime {
     return {
       owner,
       closing: () => session.closing,
-      // A legacy session cannot present a coordination binding to configuration or tests.
+      // A legacy session cannot present a coordination binding to tests.
       claimToken: () => { throw new ScopedRuntimeError("claim_not_owned", "This listener cannot present a claim."); },
-      runOperation: (idempotencyKey, fingerprint, execute, beforeReplay) => this.runConfigurationOperation(session, idempotencyKey, fingerprint, execute, beforeReplay),
     };
-  }
-
-  private disposeConfigurationOperations(session: McpSession): void {
-    session.closed = true;
-    for (const [key, entry] of session.configurationOperations) {
-      if (entry.settled) this.releaseConfigurationOperationEntry(session, key, entry);
-    }
-  }
-
-  private releaseConfigurationOperationEntry(session: McpSession, key: string, entry: ConfigurationOperationEntry): void {
-    if (!entry.counted) return;
-    entry.counted = false;
-    session.configurationOperations.delete(key);
-    this.configurationOperationCount -= 1;
   }
 
   private cancelWaits(session: McpSession): void {

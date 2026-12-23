@@ -1,6 +1,5 @@
 import { claimCutoverViolation } from "./claim-cutover-migration";
-import { HumanConfigurationQueries } from "./human-configuration-queries";
-import { HumanRuntimeQueries } from "./human-runtime-queries";
+import { validateHumanConfigurationHistory } from "./human-configuration-queries";
 import { humanRuntimePermissionsSchema, runtimeMembershipSetSchema } from "@/shared/contracts/runtime-memberships";
 import type Database from "better-sqlite3";
 import { TestRunQueries } from "./test-run-queries";
@@ -152,7 +151,7 @@ export function validateDatabase(database: Database.Database, version: number): 
       OR principal_id IS NOT NULL OR credential_id IS NOT NULL OR request_fingerprint IS NULL) LIMIT 1`).get()) fail("human lease marker");
   }
   if (version >= 48) {
-    try { new HumanConfigurationQueries(database, new HumanRuntimeQueries(database)).validateAll(); } catch { fail("human configuration context"); }
+    try { validateHumanConfigurationHistory(database); } catch { fail("human configuration context"); }
   }
   if (version >= 47) {
     const runs = new TestRunQueries(database);

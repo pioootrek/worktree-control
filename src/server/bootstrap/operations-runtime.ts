@@ -5,7 +5,7 @@ import type { LogWriter } from "../log-writer";
 import { AuthenticationProviderError, type VerifiedProviderSession } from "../modules/authentication";
 import {
   AgentTokenVerifier, CoalescingWorktreeDiscovery, CompositeCredentialVerifier, createAccountOperations, createAccountProviderOperations, createAccountTokenOperations,
-  createCoordinationOperations, createKnowledgeAttachmentOperations, createKnowledgeContentOperations, createKnowledgeWrites, createListenerBoundary, createProjectMutations, createProjectReads, createProjectWait,
+  createConfigurationOperations, createCoordinationOperations, createKnowledgeAttachmentOperations, createKnowledgeContentOperations, createKnowledgeWrites, createListenerBoundary, createProjectMutations, createProjectReads, createProjectWait,
   createRoleOperations, createRuntimeOperations, InstallationVerifier, OperationError, OperationRegistry, OperationRunner, ProviderSessionVerifier, sessionDescribe,
   sqliteGrants, SqliteResourceResolver, admissionFailureOf, classify, coordinationFacts, currentAuthorityWithCredential, mintOfflineContext, publicError,
   resolveAcceptance,
@@ -20,6 +20,7 @@ import { projectCoordinationDiagnostics } from "../coordination-diagnostics";
 import { CONTROLLER_OPERATION_SESSION_POLICY, ControllerOperationSessionResolutionError, type ControllerOperationSessionAuthority, type ProviderSessionEligibility, type createControllerOperationEligibility } from "./authentication-provider-lifetime";
 import type { AuthenticationRequestBudget } from "./authentication-request-budget";
 import { claimOperations, claimSlotResolution } from "./claims";
+import { configurationPorts, type ConfigurationOptions } from "./configuration";
 import { CoordinationBudget } from "./coordination-budget";
 import { createCoordinationRevocation, initializeRefusal, OPERATOR_BINDING_LIMIT, operatorBindingOf, presentationKind } from "./coordination-runtime";
 import { knowledgeAttachmentPorts, knowledgeContentPorts, type KnowledgeAttachmentConfiguration } from "./knowledge-content";
@@ -173,6 +174,8 @@ export interface OperationsRuntimeOptions {
    * omit these together. They cannot change claims or run server effects.
    */
   runtimeLifecycle?: RuntimeLifecycleOptions;
+  /** Configuration discovery, notifications and safe Vault metadata (D3-6). */
+  configuration?: ConfigurationOptions;
 }
 
 /** Never substitute an empty claim slot, an idle process or an uncoordinated hold. */
@@ -333,7 +336,7 @@ export function buildOperationsRuntime(options: OperationsRuntimeOptions) {
   const projectMutations = createProjectMutations(configuredMutations === undefined
     ? unavailableProjectMutationPorts(store) : projectMutationPorts(store, configuredMutations));
   for (const operation of Object.values(projectMutations)) registry.register(operation);
-  // All nine mutations take the same registration hold before their effect.
+  // Claims, runtime and configuration mutations take the same registration hold before their effect.
   // claim.acquire takes it inside its Git preparation.
   const lifecycle = configured === undefined ? {
     hold: unavailableLifecycle, liveClaim: unavailableLifecycle, metrics: unavailableLifecycle,
@@ -347,6 +350,13 @@ export function buildOperationsRuntime(options: OperationsRuntimeOptions) {
   const servers = createRuntimeOperations(lifecycle);
   for (const operation of Object.values(claims)) registry.register(operation);
   for (const operation of Object.values(servers)) registry.register(operation);
+  const configuration = createConfigurationOperations(configurationPorts(store, {
+    ...options.configuration,
+    now,
+    commands: options.configuration?.commands ?? configuredMutations?.commands,
+    git: configured?.git ?? options.projectReads.git, processes: configured?.processes, hold: lifecycle.hold,
+  }));
+  for (const operation of Object.values(configuration)) registry.register(operation);
   // The one Knowledge change publisher of every Knowledge write, read once here. Each operation calls it exactly once
   // after a fresh success (its finalize; a replay never gets there). Total: a throw is logged by operation ID without
   // the thrown value, and a returned promise's rejection is absorbed.

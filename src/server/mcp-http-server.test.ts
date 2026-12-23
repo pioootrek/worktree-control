@@ -11,8 +11,13 @@ import type { ControlService } from "./control-service";
 import { createMcpControllerServer, type McpControllerServer } from "./mcp-http-server";
 
 const controllers: McpControllerServer[] = [];
-/** The identity and project reads that left every legacy /mcp mode with the project family (D3-1e), with no alias. */
-const RETIRED_TOOLS = ["get_identity", "list_projects", "get_project_status", "get_project_status_compact", "list_worktrees"] as const;
+/** Legacy project, identity and configuration handlers have no aliases. */
+const RETIRED_TOOLS = [
+  "get_identity", "list_projects", "get_project_status", "get_project_status_compact", "list_worktrees",
+  "list_test_presets", "get_project_configuration", "set_project_environment", "list_environment_profiles",
+  "save_environment_profile", "select_environment_profile", "delete_environment_profile", "list_test_environment_profiles",
+  "save_test_environment_profile", "delete_test_environment_profile", "set_test_preset_timeout", "assign_test_preset_profile",
+] as const;
 const notFound = (name: string) => ({ isError: true, content: [{ type: "text", text: `MCP error -32602: Tool ${name} not found` }] });
 /**
  * The last Knowledge tools of the legacy /mcp listener, the project lifecycle writes, retired with no alias (D3-3b):
@@ -39,26 +44,7 @@ const snapshot: ProjectSnapshot = {
     name: "Web",
     repositoryPath: "/code/web",
     port: 3000,
-    launchPreset: "node",
-    tlsMode: "off",
-    tlsKeyPath: null,
-    tlsCertPath: null,
-    tlsCaPath: null,
-    executable: "pnpm",
-    args: ["run", "dev"],
-    environment: {},
-    environmentProfiles: [{ name: "default", environment: {} }],
-    selectedEnvironmentProfile: "default",
-    testEnvironmentProfiles: [{
-      name: "e2e",
-      policy: { mode: "clean", serverProfile: null },
-      nodeEnv: "test",
-      requiredVariables: [],
-      variableNames: ["DATABASE_PASSWORD"],
-    }],
-    testPresetProfiles: {}, testPresetTimeouts: {}, godotWeb: null,
-    healthcheckPath: "/",
-    startupTimeoutMs: 45_000,
+    godotWeb: null,
     selectedWorktreePath: "/code/web",
     createdAt: "2026-08-29T00:00:00.000Z",
     updatedAt: "2026-08-29T00:00:00.000Z",
@@ -86,7 +72,6 @@ const snapshot: ProjectSnapshot = {
     history: [],
     error: null,
   }],
-  testPresets: [{ worktreePath: "/code/web", presets: [{ id: "node:test", name: "test", adapter: "node", timeoutMs: 900_000, profile: "unit" }], error: null }],
   testRuns: [],
   worktrees: [{
     path: "/code/web",
@@ -198,18 +183,6 @@ describe("MCP loopback server", () => {
     const projectSummaries = vi.fn(() => [{ project: snapshot.project, runtime: snapshot.runtime }]);
     const projectSnapshot = vi.fn(async () => snapshot);
     const waitForStatusChange = vi.fn(() => ({ changed: false, epoch: "epoch", cursor: "run-cursor", retryAfterMs: 1000 }));
-    const setProjectEnvironment = vi.fn(() => ({ ...snapshot.project, environment: { PLAYWRIGHT_E2E: "1" } }));
-    const saveEnvironmentProfile = vi.fn(async () => snapshot.project);
-    const selectEnvironmentProfile = vi.fn(async () => snapshot.project);
-    const deleteEnvironmentProfile = vi.fn(() => snapshot.project);
-    const testEnvironmentProfiles = vi.fn(() => ({
-      profiles: [{ name: "e2e", policy: { mode: "inherit-server-profile" as const, serverProfile: "qa-shots" }, nodeEnv: null, requiredVariables: [], variableNames: ["E2E_RESET_DB_CONFIRM"] }],
-      presetProfiles: { "node:test": "e2e" },
-      systemVariableNames: ["PATH"],
-    }));
-    const saveTestEnvironmentProfile = vi.fn(async () => snapshot.project);
-    const setTestPresetTimeout = vi.fn(async () => snapshot.project);
-    const assignTestPresetProfile = vi.fn(async () => snapshot.project);
     const queuedRun = { id: "f70af07d-d065-41a7-8918-c61ca5a2b833", phase: "queued" as const };
     const enqueueTest = vi.fn(async () => queuedRun);
     const testRun = vi.fn(() => queuedRun);
@@ -227,14 +200,6 @@ describe("MCP loopback server", () => {
       compactTestRunStatus,
       runtimeLogs: vi.fn(() => ({ projectId, lines: ["ready"], retainedLines: 1, truncated: false })),
       waitForStatusChange,
-      setProjectEnvironment,
-      saveEnvironmentProfile,
-      selectEnvironmentProfile,
-      deleteEnvironmentProfile,
-      testEnvironmentProfiles,
-      saveTestEnvironmentProfile,
-      assignTestPresetProfile,
-      setTestPresetTimeout,
     } as unknown as ControlService;
     const controller = createMcpControllerServer({ service, port: 0, accessToken: "mcp-test-token-with-enough-entropy" });
     controllers.push(controller);
@@ -285,7 +250,6 @@ describe("MCP loopback server", () => {
       "get_test_queue",
       "get_runtime_logs",
       "get_project_storage",
-      "list_test_presets",
       "run_test",
       "get_test_run",
       "list_test_runs",
@@ -295,16 +259,6 @@ describe("MCP loopback server", () => {
       "get_test_run_status",
       "wait_for_status_change",
       "cancel_test_run",
-      "set_project_environment",
-      "list_environment_profiles",
-      "save_environment_profile",
-      "select_environment_profile",
-      "delete_environment_profile",
-      "list_test_environment_profiles",
-      "save_test_environment_profile",
-      "delete_test_environment_profile",
-      "set_test_preset_timeout",
-      "assign_test_preset_profile",
       "configure_godot_web",
       "get_web_export_status",
       "rebuild_web_export",
@@ -318,7 +272,7 @@ describe("MCP loopback server", () => {
     const testQueueText = (testQueueResult as { content: Array<{ type: "text"; text: string }> }).content[0].text;
     expect(JSON.parse(testQueueText)).toEqual(testQueue);
 
-    // The project and identity reads left this surface (D3-1e): unknown tools that read nothing.
+    // Retired project and configuration tools must not fall through to a snapshot read.
     const snapshots = projectSnapshot.mock.calls.length;
     for (const name of RETIRED_TOOLS) expect(await client.callTool({ name, arguments: { projectId } })).toMatchObject(notFound(name));
     expect(projectSnapshot).toHaveBeenCalledTimes(snapshots);
@@ -349,8 +303,6 @@ describe("MCP loopback server", () => {
     }
     expect(waitForStatusChange).toHaveBeenCalledTimes(waitsBefore);
 
-    const testPresetsResult = await client.callTool({ name: "list_test_presets", arguments: { projectId } });
-    expect(JSON.stringify(testPresetsResult)).toContain("node:test");
     await client.callTool({
       name: "run_test",
       arguments: { projectId, worktreePath: "/code/web", presetId: "node:test", idempotencyKey: "test-job-1" },
@@ -384,60 +336,11 @@ describe("MCP loopback server", () => {
     await client.callTool({ name: "cancel_test_run", arguments: { runId: queuedRun.id } });
     expect(cancelTest).toHaveBeenCalledWith(queuedRun.id, { owner: expect.stringMatching(/^agent:mcp:/) });
 
-    const profilesResult = await client.callTool({ name: "list_test_environment_profiles", arguments: { projectId } });
-    const profilesText = (profilesResult as { content: Array<{ type: "text"; text: string }> }).content[0].text;
-    expect(profilesText).toContain("E2E_RESET_DB_CONFIRM");
-    expect(profilesText).not.toContain("winpath_test");
-    await client.callTool({
-      name: "save_test_environment_profile",
-      arguments: { projectId, name: "e2e", environment: { E2E_RESET_DB_CONFIRM: "winpath_test" }, mode: "inherit-server-profile", serverProfile: "qa-shots" },
-    });
-    expect(saveTestEnvironmentProfile).toHaveBeenCalledWith(projectId, expect.objectContaining({
-      name: "e2e", mode: "inherit-server-profile", serverProfile: "qa-shots",
-    }), expect.objectContaining({ owner: expect.stringMatching(/^agent:mcp:/) }));
-    await client.callTool({ name: "assign_test_preset_profile", arguments: { projectId, presetId: "node:test", name: null } });
-    expect(assignTestPresetProfile).toHaveBeenCalledWith(projectId, "node:test", null, expect.objectContaining({
-      owner: expect.stringMatching(/^agent:mcp:/),
-    }));
-
-    for (const timeoutMs of [1_800_000, null]) {
-      const result = await client.callTool({ name: "set_test_preset_timeout", arguments: { projectId, presetId: "godot:check", timeoutMs } });
-      expect(result.isError).not.toBe(true);
-      expect(setTestPresetTimeout).toHaveBeenLastCalledWith(projectId, "godot:check", timeoutMs, expect.objectContaining({ owner: expect.stringMatching(/^agent:mcp:/) }));
-    }
-    setTestPresetTimeout.mockClear();
-    for (const timeoutMs of [0, -1, 1.5, 86_400_001, "1800000"]) {
-      const result = await client.callTool({ name: "set_test_preset_timeout", arguments: { projectId, presetId: "godot:check", timeoutMs } });
-      expect(result.isError).toBe(true);
-    }
-    expect(setTestPresetTimeout).not.toHaveBeenCalled();
-
     const compactRun = await client.callTool({ name: "get_test_run_status", arguments: { runId: queuedRun.id } });
     expect(JSON.stringify(compactRun)).toContain("run-cursor");
     const storageResult = await client.callTool({ name: "get_project_storage", arguments: { projectId } });
     const storageText = (storageResult as { content: Array<{ type: "text"; text: string }> }).content[0].text;
     expect(JSON.parse(storageText)[0]).toMatchObject({ worktreePath: "/code/web", nextCacheBytes: 300_000 });
-
-    await client.callTool({
-      name: "set_project_environment",
-      arguments: { projectId, environment: { PLAYWRIGHT_E2E: "1" } },
-    });
-    expect(setProjectEnvironment).toHaveBeenCalledWith(projectId, { PLAYWRIGHT_E2E: "1" }, {
-      owner: expect.stringMatching(/^agent:mcp:/),
-      leaseToken: undefined,
-    });
-
-    const profiles = await client.callTool({ name: "list_environment_profiles", arguments: { projectId } });
-    expect(JSON.stringify(profiles)).toContain("default");
-    await client.callTool({ name: "save_environment_profile", arguments: { projectId, name: "e2e", environment: { PLAYWRIGHT_E2E: "1" } } });
-    expect(saveEnvironmentProfile).toHaveBeenCalledWith(projectId, "e2e", { PLAYWRIGHT_E2E: "1" }, {
-      owner: expect.stringMatching(/^agent:mcp:/),
-      leaseToken: undefined,
-    });
-    await client.callTool({ name: "select_environment_profile", arguments: { projectId, name: "e2e" } });
-    expect(selectEnvironmentProfile).toHaveBeenCalled();
-    await client.callTool({ name: "delete_environment_profile", arguments: { projectId, name: "e2e" } });
-    expect(deleteEnvironmentProfile).toHaveBeenCalled();
 
     // The claim and runtime tools left this listener (D3-4/D3-5): unknown tools, with the arguments they once accepted,
     // that leave no claim handle or renewal timer in the session.
@@ -447,12 +350,6 @@ describe("MCP loopback server", () => {
       } }), name).toMatchObject(notFound(name));
     }
     expect(await controller.diagnosticsSnapshot()).toMatchObject({ claims: 0, renewalTimers: 0 });
-    // Without a claim tool the session never holds a lease to present: later configuration carries none.
-    await client.callTool({ name: "save_environment_profile", arguments: { projectId, name: "unclaimed", environment: { PLAYWRIGHT_E2E: "2" } } });
-    expect(saveEnvironmentProfile).toHaveBeenLastCalledWith(projectId, "unclaimed", { PLAYWRIGHT_E2E: "2" }, {
-      owner: expect.stringMatching(/^agent:mcp:/),
-      leaseToken: undefined,
-    });
     await client.close();
   });
 });

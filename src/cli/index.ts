@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { configurationWrite, runConfigurationCommand } from "./configuration-commands";
 import { createSessionDescribeOutput, createThreadsCreateOutput, isAccountMutation, isProjectsWaitCommand, isRoleMutation, runAccountCommand, runProjectsCommand, runProjectsWaitCommand, runRoleCommand, runSessionDescribe, runThreadsCreateCommand, SessionDescribeError } from "./session-describe";
 import { isCoordinationCommand, runCoordinationCommand } from "./coordination-command";
 import { runRuntimeCommand } from "./runtime-commands";
@@ -123,6 +124,11 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
   // A removed command (`identity`) is refused before any path, handoff check, lock, store, socket or network request.
   const removed = removedCommandRefusal(process.argv.slice(2));
   if (removed !== null) throw new Error(removed);
+  if (command === "configuration") {
+    sessionOutput = configurationWrite(process.argv[3]) ? createThreadsCreateOutput() : createSessionDescribeOutput();
+    await runConfigurationCommand(process.argv.slice(3), sessionOutput);
+    return;
+  }
   if (command === "claim" || command === "runtime") {
     sessionOutput = command === "runtime" && process.argv[3] === "metrics" ? createSessionDescribeOutput() : createThreadsCreateOutput();
     await runRuntimeCommand(command, process.argv.slice(3), sessionOutput);
@@ -469,7 +475,7 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
       if (!publicOrigin) throw new Error("Account authentication requires a canonical HTTPS --public-url.");
       await authentication.prepareAccountMode();
       browserAuthentication = await providerAdministration.prepareBrowserAuthentication({ origin: publicOrigin,
-        verification: service, configuration: service });
+        verification: service });
     }
     await store.admission.run(() => authentication.assertStartupPolicy());
     // Once per opened store (a handoff reopen is a new owner lifetime), before any listener:
@@ -538,6 +544,13 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
     projectReads: { placement: processes, git, waitPool: service.statusWaitPool() }, knowledge: { changed: events.publishKnowledge },
     // The attachment family (D3-2c) over this controller's object directory and installed policy.
     attachments: { objectDirectory: paths.knowledgeAttachmentDirectory, limits: knowledgeLimits },
+    configuration: {
+      vaultEntries: registrationId => devVault.configurationEntries(registrationId),
+      changed(registrationId) {
+        service.invalidateDashboardMetadata(registrationId);
+        events.publish({ kinds: ["metadata"], projectIds: [registrationId] });
+      },
+    },
     runtimeLifecycle: { service, git, processes, changed: (registrationId: string) =>
       events.publish({ kinds: ["runtime", "reservation"], projectIds: [registrationId] }) },
     // The six project and registration mutations (D3-3b) over this controller's Git reader, launch commands and Godot

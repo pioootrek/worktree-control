@@ -45,9 +45,13 @@ function draftFrom(config: GodotWebConfig | null): Draft {
   };
 }
 
-/** Explicit Godot Web opt-in for stopped Godot projects; the server validates every field. */
-export function GodotWebSettingsDialog({ project, phase, mutate, setError }: {
+/**
+ * Explicit Godot Web opt-in for stopped Godot projects; the server validates every field. `launchPreset` comes from
+ * the registration's `config.read`; the aggregate keeps only the Godot settings themselves (D3-8).
+ */
+export function GodotWebSettingsDialog({ project, launchPreset, phase, mutate, setError }: {
   project: ProjectView;
+  launchPreset: "none" | "godot-web";
   phase: RuntimePhase;
   mutate: Mutate;
   setError: (message: string | null) => void;
@@ -156,7 +160,7 @@ export function GodotWebSettingsDialog({ project, phase, mutate, setError }: {
             {formError && <p className="text-sm text-destructive" role="alert">{formError}</p>}
           </div>
           <div className="flex shrink-0 flex-wrap justify-end gap-2">
-            {project.launchPreset === "godot-web" && <Button type="button" variant="outline" disabled={active || pending !== null}
+            {launchPreset === "godot-web" && <Button type="button" variant="outline" disabled={active || pending !== null}
               onClick={() => void submit(null, "disable", t("godotWeb.disabled", { name: project.name }))}>
               {pending === "disable" && <LoaderCircle className="animate-spin" aria-hidden />}{t("godotWeb.disable")}
             </Button>}

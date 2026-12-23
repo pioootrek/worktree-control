@@ -1,4 +1,5 @@
 // test-tier: heavy (network listeners, durable SQLite stores)
+import { CONFIG_TOOLS, PROFILE_TOOLS, TEST_CONFIG_TOOLS } from "./configuration-expectations-fixture";
 import { writeFileSync } from "node:fs";
 import { createServer, request as httpRequest, type IncomingMessage, type Server as HttpServer, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -525,9 +526,9 @@ describe("knowledge.create_thread on MCP", () => {
     // and the project wait after project_status (D3-3c), and the three claim and five runtime tools (D3-5; no forced release or stop on MCP).
     expect((await c.listTools()).tools.map(each => each.name)).toEqual(["account_create", "account_disable", "account_enroll", "account_get", "account_list", "account_recover", "account_token_issue", "account_token_revoke", "admin_role_grant", "admin_role_revoke",
       "claim_acquire", "claim_release", "claim_renew",
-      ...EXPECTED_KNOWLEDGE_TOOLS, "project_archive", "project_create", "project_list", "project_restore", "project_status", "project_wait", "project_worktrees",
+      ...CONFIG_TOOLS, ...EXPECTED_KNOWLEDGE_TOOLS, ...PROFILE_TOOLS, "project_archive", "project_create", "project_list", "project_restore", "project_status", "project_wait", "project_worktrees",
       "registration_attach", "registration_detach", "registration_move", "role_grant", "role_list", "role_revoke",
-      "runtime_metrics", "runtime_restart", "runtime_start", "runtime_stop", "runtime_switch", "session_describe"]);
+      "runtime_metrics", "runtime_restart", "runtime_start", "runtime_stop", "runtime_switch", "session_describe", ...TEST_CONFIG_TOOLS]);
     const described = (await c.listTools()).tools.find(each => each.name === "knowledge_create_thread")!;
     expect(described.inputSchema).toMatchObject({ required: ["projectId", "title", "body"], additionalProperties: false, properties: { idempotencyKey: { type: "string" } } });
     const first = await c.callTool({ name: "knowledge_create_thread", arguments: { ...input(), idempotencyKey: "m-1" } });
@@ -671,13 +672,26 @@ describe("knowledge.create_thread on MCP", () => {
       "runtime.restart": { registrationId: "registration-a" },
       "runtime.stop": { registrationId: "registration-a", expectedMappingVersion: 1 },
       "runtime.switch": { registrationId: "registration-a", worktreePath: "/repo/project-a/.worktrees/two" },
-      "runtime.force_stop": { registrationId: "registration-a" } };
+      "runtime.force_stop": { registrationId: "registration-a" },
+      "config.tls_set": { registrationId: "registration-a", mode: "off" },
+      "config.environment_structure_set": { registrationId: "registration-a", variableNames: ["PORTABLE"] },
+      "config.environment_values_set": { registrationId: "registration-a", values: { PORTABLE: null } },
+      "profile.structure_save": { registrationId: "registration-a", name: "dev", variableNames: [] },
+      "profile.values_set": { registrationId: "registration-a", name: "dev", values: { PORTABLE: "on" } },
+      "profile.select": { registrationId: "registration-a", name: "dev", expectedRevision: 1 },
+      "profile.delete": { registrationId: "registration-a", name: "dev" },
+      "preset.timeout_set": { registrationId: "registration-a", worktreePath: "/repo", presetId: "node:test", timeoutMs: null, expectedRevision: 1 },
+      "test_profile.structure_save": { registrationId: "registration-a", name: "ci", variableNames: [] },
+      "test_profile.values_set": { registrationId: "registration-a", name: "ci", values: { PORTABLE: "on" } },
+      "test_profile.delete": { registrationId: "registration-a", name: "ci" },
+      "test_preset.assign_profile": { registrationId: "registration-a", name: "ci", presetId: "node:test" },
+    };
     const offMcp = ["claim.force_release", "runtime.force_stop"];
     const mutations = t.built.registry.idsOn("mcp").filter(id => t.built.supported && t.built.registry.get(id)?.kind === "mutation");
     for (const id of ["claim.acquire", "claim.release", "claim.renew", "coordination.close", "coordination.open", "coordination.renew", "knowledge.create_thread",
       ...EXPECTED_KNOWLEDGE_CONTENT_WRITES, ...EXPECTED_KNOWLEDGE_ATTACHMENT_WRITES, "project.archive", "project.create", "project.restore", "registration.attach",
       "registration.detach", "registration.move", "runtime.restart", "runtime.start", "runtime.stop", "runtime.switch"]) expect(mutations, id).toContain(id);
-    expect(Object.keys(valid)).toHaveLength(41);
+    expect(Object.keys(valid)).toHaveLength(53);
     expect(Object.keys(valid).filter(id => !offMcp.includes(id)).sort()).toEqual(mutations);
     // The two forced mutations are registered, mutations, and off MCP; their parse refuses the reserved name as well.
     for (const id of offMcp) {

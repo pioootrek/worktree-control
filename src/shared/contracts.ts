@@ -236,9 +236,8 @@ export interface Project {
 }
 
 /** A project safe to return through REST/MCP snapshots. */
-export interface ProjectView extends Omit<Project, "testEnvironmentProfiles"> {
-  testEnvironmentProfiles: RedactedTestEnvironmentProfile[];
-}
+export type ProjectView = Pick<Project, "id" | "name" | "repositoryPath" | "port" | "godotWeb"
+  | "selectedWorktreePath" | "createdAt" | "updatedAt">;
 
 export interface Worktree {
   path: string;
@@ -346,7 +345,6 @@ export interface ProjectSnapshot {
   runtime: RuntimeSnapshot;
   worktrees: Worktree[];
   storage: WorktreeStorageSnapshot[];
-  testPresets: WorktreeTestPresets[];
   testRuns: TestRun[];
   metadata?: WorktreeMetadataStatus;
   discoveryError?: string;

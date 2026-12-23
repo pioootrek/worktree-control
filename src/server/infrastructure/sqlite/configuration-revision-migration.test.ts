@@ -1,4 +1,5 @@
 // test-tier: heavy (durable SQLite migrations)
+import { configurationFixture } from "../../configuration-fixture";
 import { unmanagedFixtureDatabase } from "../../unmanaged-sqlite-fixture";
 import { establishFixtureSecurity, resumeFixtureSecurity } from "./fixtures/protected-security";
 import { openStoreAt49 } from "./fixtures/released-schema";
@@ -22,8 +23,9 @@ function fixture() {
   const path = join(root, "state.sqlite3");
   const store = new SqliteStateStore(path);
   const project = store.addProject({ name: "Kept", repositoryPath: "/code/kept", port: 3502, executable: "pnpm", args: ["run", "dev"] });
-  store.saveProjectEnvironmentProfile(project.id, { name: "staging", environment: { KEPT: "1" } }, "test");
-  store.setProjectTestPresetTimeout(project.id, "node:test", 1000, "test");
+  const config = configurationFixture(store, project.id);
+  config.profile("staging", { KEPT: "1" });
+  config.timeout("/code/kept", "node:test", 1000);
   return { root, path, store, project };
 }
 
@@ -48,7 +50,7 @@ describe("configuration revision migration 37", () => {
     try {
       expect(reopened.getProjectConfigurationRevision(f.project.id)).toBe(0);
       expect(reopened.getProject(f.project.id)).toMatchObject({ testPresetTimeouts: { "node:test": 1000 }, environmentProfiles: [{ name: "default" }, { name: "staging" }] });
-      reopened.selectProjectEnvironmentProfile(f.project.id, "staging", "test");
+      configurationFixture(reopened, f.project.id).select("staging");
       expect(reopened.getProjectConfigurationRevision(f.project.id)).toBe(1);
       expect(reopened.getProjectConfigurationRevision("missing")).toBeNull();
     } finally { reopened.close(); }
@@ -74,7 +76,7 @@ describe("configuration revision migration 37", () => {
     const f = fixture();
     const backup = join(f.root, "backup");
     try {
-      expect(f.store.getProjectConfigurationRevision(f.project.id)).toBe(2);
+      expect(f.store.getProjectConfigurationRevision(f.project.id)).toBe(3);
       await createControllerBackup(f.store, backup, { applicationVersion: "test", attachmentDirectory: join(f.root, "attachments") });
     } finally { f.store.close(); }
     const path = join(f.root, "restored.sqlite3");
@@ -84,7 +86,7 @@ describe("configuration revision migration 37", () => {
     const restored = new SqliteStateStore(path);
     try {
       expect(restored.schemaVersion()).toBe(61);
-      expect(restored.getProjectConfigurationRevision(f.project.id)).toBe(2);
+      expect(restored.getProjectConfigurationRevision(f.project.id)).toBe(3);
     } finally { restored.close(); }
   });
 });

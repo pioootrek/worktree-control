@@ -1,3 +1,4 @@
+import { configurationFixture } from "@/server/configuration-fixture";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -45,15 +46,13 @@ function fixture() {
   const store = new SqliteStateStore(join(directory, "state.sqlite3"));
   stores.push(store);
   const project = store.addProject({ name: "WinPath", repositoryPath: directory, port: 3400, executable: "pnpm", args: ["run", "dev"] });
-  store.saveProjectEnvironmentProfile(project.id, {
-    name: "qa-shots",
-    environment: {
-      PLAYWRIGHT_E2E: "1",
-      GOOGLE_CALENDAR_E2E_FIXTURES: "1",
-      QA_SHOTS_FROZEN_CLOCK_ISO: "2026-01-01T00:00:00.000Z",
-    },
-  }, "local-user");
-  store.selectProjectEnvironmentProfile(project.id, "qa-shots", "local-user");
+  const config = configurationFixture(store, project.id);
+  config.profile("qa-shots", {
+    PLAYWRIGHT_E2E: "1",
+    GOOGLE_CALENDAR_E2E_FIXTURES: "1",
+    QA_SHOTS_FROZEN_CLOCK_ISO: "2026-01-01T00:00:00.000Z",
+  });
+  config.select("qa-shots");
   const git = { list: vi.fn(async () => [worktreeOf(directory)]), canonicalRepositoryPath: vi.fn(async (path: string) => path) } as unknown as GitWorktreeReader;
   const processes = { snapshot: () => stoppedRuntime(), stop: vi.fn(async () => {}) } as unknown as ProcessManager;
   const testCommands = {
@@ -70,7 +69,7 @@ function fixture() {
   const controllerEvents: Array<{ event: string; details?: Record<string, unknown> }> = [];
   const logs = { ...nullLogWriter, controller: (event: string, details?: Record<string, unknown>) => { controllerEvents.push({ event, details }); } };
   const service = new ControlService(store, git, processes, logs, undefined, undefined, undefined, testCommands, tests);
-  return { controllerEvents, directory, git, project: store.getProject(project.id)!, store, service, tests,
+  return { controllerEvents, config, directory, git, project: store.getProject(project.id)!, store, service, tests,
     registrations: projectRegistrationFixture({ build: buildOperationsRuntime, store, service, git }) };
 }
 
@@ -82,31 +81,35 @@ async function childEnvironment(store: SqliteStateStore, runId: string): Promise
 }
 
 describe("test runs against a selected server profile", () => {
-  it("keeps test profile values out of dashboard and project snapshots", async () => {
-    const { project, service } = fixture();
-    const saved = await service.saveTestEnvironmentProfile(project.id, {
-      name: "e2e",
+  it("omits configuration and preset discovery from every aggregate projection", async () => {
+    const { config, project, service } = fixture();
+    config.testProfile({
+      name: "e2e", policy: { mode: "clean", serverProfile: null }, nodeEnv: null, requiredVariables: [],
       environment: { DATABASE_PASSWORD: "top-secret" },
     });
-    const assigned = await service.assignTestPresetProfile(project.id, "node:test", "e2e");
+    config.assign("node:test", "e2e");
+    config.timeout(project.repositoryPath, "node:test", 12345);
 
-    const dashboard = await service.dashboard();
-    const status = await service.projectSnapshot(project.id);
-
-    expect(dashboard.projects[0].project.testEnvironmentProfiles).toContainEqual(expect.objectContaining({
-      name: "e2e",
-      variableNames: ["DATABASE_PASSWORD"],
-    }));
-    expect(JSON.stringify(saved)).not.toContain("top-secret");
-    expect(JSON.stringify(assigned)).not.toContain("top-secret");
-    expect(JSON.stringify(dashboard)).not.toContain("top-secret");
-    expect(JSON.stringify(status)).not.toContain("top-secret");
+    const snapshots = [
+      (await service.dashboard()).projects[0], await service.projectSnapshot(project.id),
+      await service.refreshProjectMetadata(project.id), service.projectSummaries()[0],
+    ];
+    for (const snapshot of snapshots) {
+      expect(snapshot).not.toHaveProperty("testPresets");
+      expect(snapshot.project).toStrictEqual({
+        id: project.id, name: project.name, repositoryPath: project.repositoryPath, port: project.port,
+        selectedWorktreePath: project.selectedWorktreePath, godotWeb: null, createdAt: project.createdAt, updatedAt: expect.any(String),
+      });
+    }
+    const live = service.dashboardLive([project.id], ["runtime", "tests", "storage", "controller"]);
+    expect(live.projects[0]).not.toHaveProperty("testPresets");
+    expect(JSON.stringify({ snapshots, live })).not.toMatch(/DATABASE_PASSWORD|top-secret|PLAYWRIGHT_E2E|qa-shots|QA_SHOTS_FROZEN_CLOCK_ISO/);
   });
 
-  it("keeps test profile values out of every project mutation result", async () => {
-    const { controllerEvents, git, project, registrations, service, store } = fixture();
-    await service.saveTestEnvironmentProfile(project.id, {
-      name: "e2e",
+  it("keeps test profile values out of registration results", async () => {
+    const { config, controllerEvents, git, project, registrations, store } = fixture();
+    config.testProfile({
+      name: "e2e", policy: { mode: "clean", serverProfile: null }, nodeEnv: null, requiredVariables: [],
       environment: { DATABASE_PASSWORD: "top-secret" },
     });
 
@@ -118,14 +121,9 @@ describe("test runs against a selected server profile", () => {
       name: "Other", registration: { repositoryPath: otherDirectory, port: 3401, launchPreset: "auto" },
     });
     expect(added).toMatchObject({ ok: true, value: { registration: { name: "Other", port: 3401 } } });
-    const environmentSet = await service.setProjectEnvironment(project.id, { APP_FLAG: "1" });
-    const profileSaved = await service.saveEnvironmentProfile(project.id, "staging", { APP_FLAG: "1" });
-    const profileSelected = await service.selectEnvironmentProfile(project.id, "staging");
-    await service.selectEnvironmentProfile(project.id, "qa-shots");
-    const profileDeleted = await service.deleteEnvironmentProfile(project.id, "staging");
     const removed = await registrations.detach(project.id);
 
-    for (const result of [added, environmentSet, profileSaved, profileSelected, profileDeleted, removed]) {
+    for (const result of [added, removed]) {
       expect(JSON.stringify(result)).not.toContain("top-secret");
     }
     expect(removed).toEqual({ ok: true, value: { registrationId: project.id, projectId: null, detached: true } });
@@ -134,31 +132,25 @@ describe("test runs against a selected server profile", () => {
     await vi.waitFor(() => expect(controllerEvents).toContainEqual({ event: "registration.detached", details: { registrationId: project.id, cleanup: "completed" } }));
   });
 
-  it("protects built-in and assigned test profiles from mutation or deletion", async () => {
-    const { project, service } = fixture();
-    await expect(service.saveTestEnvironmentProfile(project.id, {
-      name: "unit", environment: {}, nodeEnv: null,
-    })).rejects.toThrow("nie można zastąpić");
-    await expect(service.deleteTestEnvironmentProfile(project.id, "unit")).rejects.toThrow("nie można usunąć");
-
-    await service.saveTestEnvironmentProfile(project.id, { name: "custom", environment: {} });
-    await service.assignTestPresetProfile(project.id, "node:test", "custom");
-    await expect(service.deleteTestEnvironmentProfile(project.id, "custom")).rejects.toThrow("node:test");
-  });
-
-  it("protects server profiles referenced by inheriting test profiles", async () => {
-    const { project, service, store } = fixture();
-    await service.saveTestEnvironmentProfile(project.id, {
-      name: "e2e", environment: {}, mode: "inherit-server-profile", serverProfile: "qa-shots",
-    });
-    store.selectProjectEnvironmentProfile(project.id, "default", "local-user");
-
-    await expect(service.deleteEnvironmentProfile(project.id, "qa-shots")).rejects.toThrow("e2e");
-  });
-
-  it("reports the locale wildcard alongside fixed system variable names", () => {
-    const { project, service } = fixture();
-    expect(service.testEnvironmentProfiles(project.id).systemVariableNames).toContain("LC_*");
+  it("protects built-in, assigned and inherited profiles in the configuration store", () => {
+    const { config, project, store } = fixture();
+    const registrationId = project.id;
+    const removeTest = (name: string) => store.writeConfiguration({
+      operation: "test_profile.delete", input: { registrationId, name },
+    }, "fixture", () => {});
+    const inherited = {
+      name: "e2e", environment: {}, policy: { mode: "inherit-server-profile" as const, serverProfile: "qa-shots" },
+      nodeEnv: null, requiredVariables: [],
+    };
+    expect(() => config.testProfile({ ...inherited, name: "unit" })).toThrow("built_in_profile");
+    expect(() => removeTest("unit")).toThrow("built_in_profile");
+    config.testProfile(inherited);
+    config.assign("node:test", "e2e");
+    expect(() => removeTest("e2e")).toThrow("profile_in_use");
+    config.select("default");
+    expect(() => store.writeConfiguration({
+      operation: "profile.delete", input: { registrationId, name: "qa-shots" },
+    }, "fixture", () => {})).toThrow("profile_in_use");
   });
 
   it("runs the default unit preset without the selected server profile or controller variables", async () => {
@@ -188,16 +180,15 @@ describe("test runs against a selected server profile", () => {
   });
 
   it("passes the server profile to a preset that explicitly opts in", async () => {
-    const { store, project, service } = fixture();
-    await service.saveTestEnvironmentProfile(project.id, {
+    const { store, project, service, config } = fixture();
+    config.testProfile({
       name: "e2e",
       environment: { E2E_RESET_DB_CONFIRM: "winpath_test" },
-      mode: "inherit-server-profile",
-      serverProfile: "qa-shots",
+      policy: { mode: "inherit-server-profile", serverProfile: "qa-shots" },
       nodeEnv: null,
       requiredVariables: ["PLAYWRIGHT_E2E"],
     });
-    await service.assignTestPresetProfile(project.id, "node:test", "e2e");
+    config.assign("node:test", "e2e");
 
     const run = await service.enqueueTest(project.id, project.repositoryPath, "node:test");
     const child = await childEnvironment(store, run.id);
@@ -211,21 +202,13 @@ describe("test runs against a selected server profile", () => {
   });
 
   it("keeps the queued result independent of which server profile is selected", async () => {
-    const { store, project, service } = fixture();
+    const { store, project, service, config } = fixture();
     const before = await service.enqueueTest(project.id, project.repositoryPath, "node:test");
     const withQaProfile = await childEnvironment(store, before.id);
 
-    store.saveProjectEnvironmentProfile(project.id, { name: "default", environment: {} }, "local-user");
-    store.selectProjectEnvironmentProfile(project.id, "default", "local-user");
+    config.select("default");
     const after = await service.enqueueTest(project.id, project.repositoryPath, "node:test");
 
     expect((await childEnvironment(store, after.id)).names).toEqual(withQaProfile.names);
-  });
-
-  it("rejects a test profile that inherits without naming a server profile", async () => {
-    const { project, service } = fixture();
-    await expect(service.saveTestEnvironmentProfile(project.id, {
-      name: "broken", environment: {}, mode: "inherit-server-profile", serverProfile: null,
-    })).rejects.toThrow("jawnej nazwy profilu serwera");
   });
 });

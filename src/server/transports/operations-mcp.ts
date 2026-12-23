@@ -1,3 +1,4 @@
+import { configurationMutationIds, configurationOperationIds, configurationSchemas, type ConfigurationOperationId } from "@/shared/contracts/configuration-operations";
 import { runtimeExtensionMs } from "./runtime-limits";
 import { claimSchemas, CLAIM_WORKTREE_PATH_MAX_LENGTH } from "@/shared/contracts/claims";
 import { runtimeSchemas } from "@/shared/contracts/runtime-operations";
@@ -299,7 +300,7 @@ const LOCAL_TOOLS = Object.freeze([
 ]);
 // A closed list even for full authority. Neither human-only force action
 // has a tool, so an unrecognized name never reaches the registry.
-const lifecycleSchemas = { ...claimSchemas, ...runtimeSchemas };
+const lifecycleSchemas = { ...claimSchemas, ...runtimeSchemas, ...configurationSchemas };
 function lifecycleTool(operation: Exclude<keyof typeof lifecycleSchemas, "claim.force_release" | "runtime.force_stop">,
   description: string): OperationsMcpToolDescriptor {
   const schema = z.toJSONSchema(lifecycleSchemas[operation], { io: "input", target: "draft-2020-12", reused: "inline" });
@@ -311,11 +312,35 @@ function lifecycleTool(operation: Exclude<keyof typeof lifecycleSchemas, "claim.
   // path and identifier constraints while retaining the shared parser as authority.
   if (properties.worktreePath) properties.worktreePath = { ...properties.worktreePath, pattern: "^/", maxLength: CLAIM_WORKTREE_PATH_MAX_LENGTH };
   if (properties.claimId) properties.claimId = { ...properties.claimId, format: "uuid", description: "The lowercase version 4 UUID from claim_acquire." };
-  if (operation !== "runtime.metrics") properties[MCP_IDEMPOTENCY_ARGUMENT] = IDEMPOTENCY_KEY_SCHEMA;
+  if (operation.startsWith("claim.") || (operation.startsWith("runtime.") && operation !== "runtime.metrics")
+    || configurationMutationIds.some(id => id === operation)) properties[MCP_IDEMPOTENCY_ARGUMENT] = IDEMPOTENCY_KEY_SCHEMA;
   return deepFreeze({ name: operation.replace(".", "_"), operation, description, inputSchema: {
     type: "object" as const, additionalProperties: false, properties, ...(schema.required ? { required: [...schema.required] } : {}),
   } });
 }
+const configurationDescriptions: Record<ConfigurationOperationId, string> = {
+  "config.read": "Read launch settings, TLS paths, variable names, profiles and preset overrides without literal values.",
+  "config.environment_values_read": "Read the current development environment's literal values. Requires secrets:read.",
+  "config.tls_set": "Configure TLS on a stopped registration.",
+  "config.environment_structure_set": "Replace development variable names while preserving values of retained names.",
+  "config.environment_values_set": "Patch existing development variables. Null clears a value. Requires secrets:write.",
+  "profile.list": "List development profile structures, selection and revision.",
+  "profile.values_read": "Read one development profile's literal values. Requires secrets:read.",
+  "profile.structure_save": "Save development profile names without changing retained values.",
+  "profile.values_set": "Patch existing development profile variables. Null clears a value. Requires secrets:write.",
+  "profile.delete": "Delete an unused development profile.",
+  "profile.select": "Select by revision while stopped. Does not restart the server.",
+  "preset.timeout_set": "Set a discovered preset's timeout by revision. Null removes the override.",
+  "test_profile.list": "List test profile structures and assignments.",
+  "test_profile.values_read": "Read one test profile's literal values. Requires secrets:read.",
+  "test_profile.structure_save": "Save test profile policy and names without changing retained values.",
+  "test_profile.values_set": "Patch existing test profile variables. Null clears a value. Requires secrets:write.",
+  "test_profile.delete": "Delete an unassigned custom test profile.",
+  "test_preset.assign_profile": "Assign a test profile to a preset. Null clears the assignment.",
+  "test_preset.list": "Discover presets for this registration. The enqueueable flag describes current eligibility only.",
+};
+const CONFIGURATION_TOOLS = configurationOperationIds.map(id => lifecycleTool(id, configurationDescriptions[id]
+  + (configurationMutationIds.some(write => write === id) ? " When claimed, only the holding session can write." : "")));
 const RUNTIME_CONTROL = "Requires runtime:control. Creates no claim. If claimed, only the holding session can act.";
 const LIFECYCLE_TOOLS = [
   lifecycleTool("claim.acquire", "Reserve a registration on an exact discovered worktree for this session. Requires claims:manage. Does not start or switch the server. TTL 30 to 1800 seconds, default 1800. Use the returned claimId for renewal and release."),
@@ -329,7 +354,7 @@ const LIFECYCLE_TOOLS = [
 ];
 /** The local descriptors, the Knowledge content and attachment tools and the project mutation tools, in one order by operation ID (UTF-16 code units). */
 export const OPERATIONS_MCP_TOOLS: readonly OperationsMcpToolDescriptor[] = Object.freeze(
-  [...LOCAL_TOOLS, ...LIFECYCLE_TOOLS, ...KNOWLEDGE_CONTENT_TOOLS, ...KNOWLEDGE_ATTACHMENT_TOOLS, ...PROJECT_MUTATION_TOOLS].sort((a, b) => a.operation < b.operation ? -1 : a.operation > b.operation ? 1 : 0));
+  [...LOCAL_TOOLS, ...LIFECYCLE_TOOLS, ...CONFIGURATION_TOOLS, ...KNOWLEDGE_CONTENT_TOOLS, ...KNOWLEDGE_ATTACHMENT_TOOLS, ...PROJECT_MUTATION_TOOLS].sort((a, b) => a.operation < b.operation ? -1 : a.operation > b.operation ? 1 : 0));
 type ToolDescriptor = OperationsMcpToolDescriptor;
 /** Whether a descriptor is an `M†` tool, listed and dispatched for full authority only. */
 export function isFullAuthorityTool(tool: ToolDescriptor): boolean {

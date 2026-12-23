@@ -9,9 +9,9 @@ for (const locale of ["en", "pl"] as Locale[]) for (const width of [390, 1440]) 
     const data = dashboardFixture(), snapshot = data.projects[0];
     snapshot.project.name = "Fixture Godot"; snapshot.project.launchPreset = "none";
     snapshot.project.executable = ""; snapshot.project.args = [];
-    snapshot.project.testEnvironmentProfiles = [{ name: "tooling", policy: { mode: "clean", serverProfile: null }, variableNames: [], nodeEnv: null, requiredVariables: [] }];
+    snapshot.project.testEnvironmentProfiles = [{ name: "tooling", policy: { mode: "clean", serverProfile: null }, environment: {}, nodeEnv: null, requiredVariables: [] }];
     snapshot.testPresets[0].presets = ["check", "export-macos"].map(name => ({ id: `godot:${name}`, name, adapter: "godot", profile: "tooling", timeoutMs: 900_000 }));
-    const { requests, errors } = await mountDashboard(page, data);
+    const { requests, errors, configuration } = await mountDashboard(page, data);
     if (locale === "pl") await selectLanguage(page);
     const t = (key: Parameters<typeof translate>[1]) => translate(locale, key);
     const row = page.locator("[data-worktree-row]").first();
@@ -37,6 +37,11 @@ for (const locale of ["en", "pl"] as Locale[]) for (const width of [390, 1440]) 
     await expect(dialog).toBeHidden();
     expect(requests.at(-1)).toEqual({ path: "/api/projects/web/tests", method: "POST", body: { worktreePath: snapshot.worktrees[0].path, presetId: "godot:export-macos" } });
     expect(requests.some(r => /operation|tls|reservation/.test(r.path))).toBe(false);
+    // The registration's structure and its presets came from the configuration operations (D3-6); nothing was written
+    // and no literal value was read.
+    expect(configuration.calls.filter(call => call.operation === "config.read").length).toBeGreaterThanOrEqual(1);
+    expect(configuration.calls.filter(call => call.operation === "test_preset.list").length).toBeGreaterThanOrEqual(1);
+    expect(configuration.calls.map(call => call.operation).filter(operation => operation !== "config.read" && operation !== "test_preset.list")).toEqual([]);
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
     await page.screenshot({ path: test.info().outputPath(`godot-${locale}-${width}.png`), fullPage: true, animations: "disabled" });
     expect(errors).toEqual([]);

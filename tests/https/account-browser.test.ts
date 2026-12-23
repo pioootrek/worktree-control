@@ -235,7 +235,7 @@ async function pagePost(page: Page, path: string, input: unknown): Promise<PageA
     return { status: response.status, body };
   }, { target: path, payload: input });
 }
-type ReadId = "session.describe" | "project.list" | "project.status" | "project.worktrees" | "knowledge.tasks" | "knowledge.task";
+type ReadId = "session.describe" | "project.list" | "project.status" | "project.worktrees" | "test_preset.list" | "knowledge.tasks" | "knowledge.task";
 /** One shared operation (`POST /api/operations/{id}`) from the page. */
 const operation = (page: Page, id: ReadId, input: object = {}) =>
   pagePost(page, `/api/operations/${id}`, input);
@@ -1206,14 +1206,11 @@ describe("account GUI against the real controller over HTTPS", () => {
         await copy.close();
       }
 
-      // Test rights still come from the deferred tests route's own authority (D3-7): the legacy operator membership,
-      // through the same cookie, on the actual worktree and preset the controller discovers. Claims do not: the legacy
-      // claim route is retired (D3-4/D3-5), and a claim on the operations surface needs a project role.
-      const presets = await runtime("tests", { operation: "presets", projectId: registrationId });
-      expect(presets.status).toBe(200);
-      const tree = (presets.body as Array<{ worktreePath: string; presets: Array<{ id: string; timeoutMs: number }> }>).find(entry => entry.worktreePath === main);
-      const presetId = tree?.presets.find(preset => /(?:^|:)test$/.test(preset.id))?.id;
-      expect(presetId, "the fixture's passing test preset on its main worktree").toBeTruthy();
+      // Discovery needs a project role. The legacy operator can still enqueue the fixture's known passing
+      // preset on the deferred tests route until D3-7.
+      expect((await runtime("tests", { operation: "presets", projectId: registrationId })).status).toBe(400);
+      expect(await operation(page, "test_preset.list", { registrationId })).toMatchObject({ status: 404, body: NOT_FOUND });
+      const presetId = "node:test";
 
       expect(await claimState(), "no claim before this proof").toBe("none");
       // The retired cookie route: the fixed cookie refusal of a path the browser boundary no longer owns, before any
@@ -1229,7 +1226,7 @@ describe("account GUI against the real controller over HTTPS", () => {
       // queue, and then reports the original failure.
       let unfinished: string | null = null;
       try {
-        // Unclaimed, the run needs no claim (a live session claim would refuse it until D3-6/D3-7).
+        // A live session claim would refuse this legacy run until D3-7.
         const enqueued = await runtime("tests", { operation: "enqueue", projectId: registrationId, worktreePath: main, presetId, idempotencyKey: randomUUID() });
         const queuedRun = (enqueued.body as { status?: { runId?: unknown } } | null)?.status?.runId;
         unfinished = typeof queuedRun === "string" ? queuedRun : null;
@@ -1364,6 +1361,11 @@ describe("account GUI against the real controller over HTTPS", () => {
       const paths = (discovered.body as { registrations: Array<{ worktrees: Array<{ path: string }> }> }).registrations[0]!.worktrees.map(tree => tree.path);
       expect([...paths].sort()).toEqual([main, alternate].sort());
       await pwExpect(page.getByText(alternate).first()).toBeVisible();
+      expect(await operation(page, "test_preset.list", { registrationId })).toMatchObject({
+        status: 200, body: { registrationId, worktrees: expect.arrayContaining([
+          expect.objectContaining({ worktreePath: main, presets: expect.arrayContaining([expect.objectContaining({ id: "node:test", enqueueable: false })]) }),
+        ]) },
+      });
 
       // Reading confers nothing else, and the dashboard infers no claim, control or test right.
       for (const name of ["Claim", "Renew", "Release", "Start", "Stop", "Restart", "Run"]) {
@@ -1393,6 +1395,7 @@ describe("account GUI against the real controller over HTTPS", () => {
       // No stale read survives: the same cookie is refused exactly as for a project that does not exist.
       expect(await status()).toMatchObject({ status: 404, body: NOT_FOUND });
       expect(await worktrees()).toMatchObject({ status: 404, body: NOT_FOUND });
+      expect(await operation(page, "test_preset.list", { registrationId })).toMatchObject({ status: 404, body: NOT_FOUND });
       await seesNoProject(page, readerId);
       expect(await fixture.cliResult(["role", "list", runtimeProjectId]).then(result => JSON.parse(result.stdout)))
         .toMatchObject({ projectId: runtimeProjectId, items: [], nextCursor: null });

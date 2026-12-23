@@ -10,6 +10,7 @@ import { authenticationAdminHandler } from "@/server/authentication-admin";
 import { createControllerAuthentication, CONTROLLER_AUTHENTICATION_POLICY } from "@/server/bootstrap/authentication";
 import { initializeOperationRetention } from "@/server/bootstrap/operation-retention";
 import { buildOperationsRuntime } from "@/server/bootstrap/operations-runtime";
+import { configurationFixture } from "@/server/configuration-fixture";
 import { acquireControllerLock } from "@/server/controller-lock";
 import { EventStream } from "@/server/events";
 import { createControllerServer } from "@/server/http-server";
@@ -125,7 +126,7 @@ async function projectsFixture() {
         return id;
       };
       const alpha = register("alpha", p), beta = register("beta", q), loose = register("loose", null);
-      store.updateProjectEnvironment(alpha, { SECRET }, "fixture");
+      configurationFixture(store, alpha).profile("default", { SECRET });
       // A foreign agent session claim through the store's claim slot writer (schema 61 retired the legacy reservation
       // writers); its holder, credential and reason are never released.
       const claimed = store.claimSlots().acquire({ registrationId: alpha, claimId: FOREIGN_CLAIM.claimId, worktreePath: "/code/alpha", reason: SECRET,

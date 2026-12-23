@@ -188,6 +188,8 @@ and [`project_wait`](docs/authentication.md#wait-for-a-project-change-integratio
 Use a project ID for these reads. Use the registration ID on the same
 `/mcp/operations` session to [reserve and operate the server](docs/authentication.md#reserve-and-operate-a-server-integration-branch).
 `claim_acquire` only reserves. Start explicitly with `runtime_start`.
+Use [configuration and preset operations](docs/authentication.md#configure-a-registration-integration-branch)
+on that session too. Discover presets with `test_preset_list`.
 Test runs still use the original `/mcp` connection, where
 `wait_for_status_change` takes a test run ID only.
 See [project resources and unpaired registrations](docs/authentication.md#project-resources-on-mcp-integration-branch).

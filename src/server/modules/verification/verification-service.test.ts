@@ -40,7 +40,7 @@ function fixture() {
   const enqueue = vi.fn(() => run);
   const log = vi.fn();
   const service = new VerificationService(
-    { getTestQueueSettings: () => ({ limit: 1 }), countTestRuns: () => 0, getTestRun: () => null, setProjectTestPresetTimeout: vi.fn() },
+    { getTestQueueSettings: () => ({ limit: 1 }), countTestRuns: () => 0, getTestRun: () => null },
     { list: async () => [worktree] },
     { controller: log },
     { resolve, discover: () => [resolve().preset] },
@@ -82,7 +82,7 @@ describe("caller arguments for presets", () => {
     }));
     const enqueue = vi.fn((input: { command: { args: string[] } }) => ({ ...base.run, presetId: "node:qa", presetName: "qa", args: input.command.args }));
     const service = new VerificationService(
-      { getTestQueueSettings: () => ({ limit: 1 }), countTestRuns: () => 0, getTestRun: () => null, setProjectTestPresetTimeout: vi.fn() },
+      { getTestQueueSettings: () => ({ limit: 1 }), countTestRuns: () => 0, getTestRun: () => null },
       { list: async () => [base.worktree], observe: async () => ({ observedAt: "now", head: base.worktree.head, branch: "main", dirty: false, statusDigest: "d", statusEntries: 0, complete: true, errorCode: null }) },
       { controller: vi.fn() },
       { resolve, discover: () => [resolve("", "").preset] },

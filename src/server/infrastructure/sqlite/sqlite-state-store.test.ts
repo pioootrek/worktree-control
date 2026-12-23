@@ -1,4 +1,5 @@
 // test-tier: heavy (durable SQLite stores)
+import { configurationFixture } from "../../configuration-fixture";
 import { unmanagedFixtureDatabase } from "../../unmanaged-sqlite-fixture";
 import { establishFixtureSecurity } from "./fixtures/protected-security";
 import { openStoreAt49 } from "./fixtures/released-schema";
@@ -261,20 +262,22 @@ describe("SqliteStateStore", () => {
     const databasePath = join(directory, "state.sqlite3");
     const store = new SqliteStateStore(databasePath);
     const project = store.addProject(projectInput("E2E", "/code/e2e", 3216));
-    store.saveProjectEnvironmentProfile(project.id, { name: "e2e", environment: { PLAYWRIGHT_E2E: "1" } }, "agent:mcp:test");
-    store.selectProjectEnvironmentProfile(project.id, "e2e", "agent:mcp:test");
+    const registrationId = project.id;
+    store.writeConfiguration({ operation: "profile.structure_save", input: { registrationId, name: "e2e", variableNames: ["PLAYWRIGHT_E2E"] } }, "agent:mcp:test", () => {});
+    store.writeConfiguration({ operation: "profile.values_set", input: { registrationId, name: "e2e", values: { PLAYWRIGHT_E2E: "1" } } }, "agent:mcp:test", () => {});
+    store.writeConfiguration({ operation: "profile.select", input: { registrationId, name: "e2e", expectedRevision: 2 } }, "agent:mcp:test", () => {});
     expect(store.getProject(project.id)).toMatchObject({
       selectedEnvironmentProfile: "e2e",
       environment: { PLAYWRIGHT_E2E: "1" },
       environmentProfiles: expect.arrayContaining([{ name: "e2e", environment: { PLAYWRIGHT_E2E: "1" } }]),
     });
-    store.deleteProjectEnvironmentProfile(project.id, "default", "agent:mcp:test");
-    expect(store.getProject(project.id)?.environmentProfiles).toEqual([{ name: "e2e", environment: { PLAYWRIGHT_E2E: "1" } }]);
+    expect(() => store.writeConfiguration({ operation: "profile.delete", input: { registrationId, name: "default" } }, "agent:mcp:test", () => {}))
+      .toThrow("protected_profile");
     store.close();
     const database = unmanagedFixtureDatabase(databasePath);
-    const audit = database.prepare("SELECT actor, details_json FROM audit_events WHERE event_type = 'project.environment_profile_saved'").get() as { actor: string; details_json: string };
+    const audit = database.prepare("SELECT actor, details_json FROM audit_events WHERE event_type = 'profile.values_set'").get() as { actor: string; details_json: string };
     expect(audit.actor).toBe("agent:mcp:test");
-    expect(JSON.parse(audit.details_json)).toEqual({ profileName: "e2e", variableNames: ["PLAYWRIGHT_E2E"] });
+    expect(JSON.parse(audit.details_json)).toEqual({ registrationId, revision: 2, name: "e2e", variableNames: ["PLAYWRIGHT_E2E"] });
     database.close();
   });
 
@@ -284,7 +287,7 @@ describe("SqliteStateStore", () => {
     const databasePath = join(directory, "state.sqlite3");
     const store = new SqliteStateStore(databasePath);
     const project = store.addProject(projectInput("Replay", "/code/replay", 3218));
-    store.saveProjectEnvironmentProfile(project.id, { name: "staging", environment: { FEATURE_MODE: "staging" } }, "local-user");
+    configurationFixture(store, project.id).profile("staging", { FEATURE_MODE: "staging" });
     store.close();
 
     const database = unmanagedFixtureDatabase(databasePath);

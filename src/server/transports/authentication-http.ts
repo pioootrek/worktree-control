@@ -5,7 +5,7 @@ import { containsProviderCookie, browserChangePasswordSchema, browserFactorSchem
 import { IdentityError, type ProviderSessionActor } from "@/server/modules/identity";
 import { RuntimeAccessDenied, ScopedRuntimeError } from "@/server/modules/runtime";
 import { admitWithRetry, databaseAdmissionFailure, type DatabaseAdmission } from "@/server/database-admission";
-import { AuthenticationProviderError, BROWSER_OPERATIONS, browserOperationRequires, type AuthenticationProviderRuntime, type BrowserOperation, type BrowserRelease, type ProviderVerificationApplication, type ProviderConfigurationApplication } from "@/server/modules/authentication";
+import { AuthenticationProviderError, BROWSER_OPERATIONS, browserOperationRequires, type AuthenticationProviderRuntime, type BrowserOperation, type BrowserRelease, type ProviderVerificationApplication } from "@/server/modules/authentication";
 import {
   approvedAuthenticationCookies, BoundaryError, CHALLENGE_COOKIE, COOKIE_POLICY, deletionCookie, fail, parseStrictJson, PASSKEY_COOKIE, readBoundedBody, requestCookies, SESSION_COOKIE,
   validateTransportLimits, type AuthenticationTransportLimits,
@@ -14,11 +14,10 @@ import {
 export { approvedAuthenticationCookies, type AuthenticationTransportLimits } from "./authentication-http-boundary";
 
 /**
- * Claimed without a provider cookie. `/api/runtime/read` (D3-1e) and the cookie Knowledge envelope
- * `/api/knowledge` (D3-3b) were retired with no alias: each is an unknown route here, so a provider
- * cookie on it gets the generic terminal 401 and the API listener answers it without one.
+ * Only verification still claims a runtime route without a provider cookie.
+ * A provider cookie on a retired route gets the generic terminal 401.
  */
-const RUNTIME_ROUTES = new Set(["/api/runtime/tests", "/api/runtime/configuration"]);
+const VERIFICATION_ROUTE = "/api/runtime/tests";
 const ROUTES = new Map(Object.entries(BROWSER_OPERATIONS).map(([operation, definition]) => [`/api/auth${definition.path}`, operation as BrowserOperation]));
 /** The headers whose repetition could otherwise change what a single value means. */
 const SINGLE_HEADERS = ["host", "origin", "sec-fetch-site", "sec-fetch-mode", "sec-fetch-dest", "content-type", "content-length", "content-encoding", "transfer-encoding"] as const;
@@ -69,7 +68,6 @@ export class AuthenticationHttp {
     runtime: AuthenticationProviderRuntime;
     admission: DatabaseAdmission;
     verification?: ProviderVerificationApplication;
-    configuration?: ProviderConfigurationApplication;
     status(): BrowserAuthenticationStatus;
     maintenance?(): boolean;
     /** Controller composition guard, invoked only inside fresh core admission. */
@@ -115,14 +113,14 @@ export class AuthenticationHttp {
   async handle(request: IncomingMessage, response: ServerResponse): Promise<boolean> {
     const path = request.url ?? "";
     const cookie = hasProviderCookie(request);
-    if (!path.includes("auth") && !RUNTIME_ROUTES.has(path) && !cookie) return false;
+    if (!path.includes("auth") && path !== VERIFICATION_ROUTE && !cookie) return false;
     // The slot is held until the response closed AND real provider work ended.
     let slot: AuthenticationRequestSlot | null = null;
     let responseFinished = response.writableFinished || response.destroyed;
     const lifetime = new RequestLifetime(request, response, () => { responseFinished = true; slot?.responseFinished(); });
     const started: Array<Promise<void>> = [];
-    // `application` is a cookie route served by a runtime application rather than a browser operation.
-    let unreleased: BrowserRelease | null = null, application = false, verification = false, configuration = false;
+    // The legacy verification route authenticates a provider session before handing off to the queue.
+    let unreleased: BrowserRelease | null = null, application = false;
     try {
       this.boundary(request);
       if (this.deps.maintenance?.()) fail(503, "database_unavailable");
@@ -130,9 +128,7 @@ export class AuthenticationHttp {
       if (path === "/api/auth/status" && request.method === "GET") {
         authenticationJson(response, 200, this.deps.status()); return true;
       }
-      configuration = path === "/api/runtime/configuration" && cookie && !!this.deps.configuration;
-      verification = path === "/api/runtime/tests" && cookie && !!this.deps.verification;
-      application = verification || configuration;
+      application = path === VERIFICATION_ROUTE && cookie && !!this.deps.verification;
       const routed = ROUTES.get(path);
       // A closed factor route is the same generic denial as an unknown one.
       const operation = routed && (!browserOperationRequires(routed, "factor") || this.deps.runtime.factorsEnabled) ? routed : undefined;
@@ -165,8 +161,7 @@ export class AuthenticationHttp {
         started.push(authenticated.settled);
         const actor = await authenticated.result;
         if (!actor) fail(401, "invalid_credential");
-        const target = configuration ? this.deps.configuration! : this.deps.verification!;
-        await target.execute(input, actor, { signal: lifetime.signal }, result => {
+        await this.deps.verification!.execute(input, actor, { signal: lifetime.signal }, result => {
           if (this.deps.maintenance?.()) fail(503, "database_unavailable");
           this.deps.assertAvailable?.();
           if (lifetime.open) authenticationJson(response, 200, result);
@@ -275,11 +270,9 @@ function failure(error: unknown, application: boolean): { status: number; code: 
   if (error instanceof ScopedRuntimeError) {
     if (error.code === "invalid_request") return { status: 400, code: "invalid_request" };
     if (error.code === "test_environment_denied") return { status: 403, code: error.code };
-    if (["no_managed_server", "discovery_limit", "capacity"].includes(error.code)) return { status: 409, code: error.code };
     // Dispatch is absent from this composition; a timed retry cannot enable it.
     if (error.code === "test_queue_unavailable") return { status: 503, code: error.code, retryAfter: false };
-    if (["idempotency_conflict", "claim_conflict", "claim_stale", "revision_conflict", "runtime_active", "override_limit", "claim_worktree_mismatch"].includes(error.code)) return { status: 409, code: error.code };
-    if (["profile_not_found", "preset_not_found", "worktree_unavailable"].includes(error.code)) return { status: 400, code: error.code };
+    if (["idempotency_conflict", "claim_conflict", "claim_stale", "claim_worktree_mismatch"].includes(error.code)) return { status: 409, code: error.code };
     if (error.code === "outcome_unknown") return { status: 409, code: "outcome_unknown" };
     return { status: 503, code: "runtime_read_unavailable" };
   }

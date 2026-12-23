@@ -5,7 +5,8 @@ import { afterEach, beforeAll, describe, expect, it } from "vitest";
 import { INSTALLATION_PRINCIPAL_ID } from "../../src/server/modules/authentication/contracts";
 import type { RemoteVerificationAttempt, RemoteVerificationRequest } from "../../src/server/modules/remote-verification/contracts";
 import type { RemoteWorkerReport } from "../../src/shared/contracts/remote-verification";
-import type { TestQueueStatus, WorktreeTestPresets } from "../../src/shared/contracts";
+import type { TestQueueStatus } from "../../src/shared/contracts";
+import type { ConfigurationResult } from "../../src/shared/contracts/configuration-results";
 import { waitFor } from "../support/controller-fixture";
 import { identityEnded, observeWorkerTicks, recoveryCommand, RECOVERY_INSPECT_REFUSAL, RECOVERY_RECONCILE_REFUSAL, RemoteCliRecoveryFixture, type RecoveryJournal, type RecoveryMcp } from "../support/remote-cli-recovery-fixture";
 
@@ -151,8 +152,10 @@ it("quarantines a full worker CLI SIGKILL, refuses the retired owner recovery ex
   // list_worktrees left /mcp with the project family (D3-1e). The fixture knows the human
   // worktree's path; the preset discovery for that exact path proves it is discovered.
   expect(await local.refused("list_worktrees", { projectId: f.worker.projectId }, "Tool list_worktrees not found")).toBe(true);
-  const presets = await local.call<WorktreeTestPresets[]>("list_test_presets", { projectId: f.worker.projectId });
-  const exact = presets.find(entry => entry.worktreePath === f.human);
+  expect(await local.refused("list_test_presets", { projectId: f.worker.projectId }, "Tool list_test_presets not found")).toBe(true);
+  const operations = await f.worker.mcp("installation", "/mcp/operations");
+  const presets = await operations.call<ConfigurationResult<"test_preset.list">>("test_preset_list", { registrationId: f.worker.projectId });
+  const exact = presets.worktrees.find(entry => entry.worktreePath === f.human);
   expect(exact?.presets.some(preset => preset.id === "node:test")).toBe(true);
   expect(await local.refused("run_test", { projectId: f.worker.projectId, worktreePath: exact!.worktreePath, presetId: "node:test", idempotencyKey: "blocked-without-remote-config" }, "remote_execution_cleanup_unconfirmed")).toBe(true);
   await f.worker.stop();

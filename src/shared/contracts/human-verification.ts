@@ -1,9 +1,8 @@
 import { z } from "zod";
-import { scopedTestPresetsSchema, scopedRunTestSchema, scopedTestRunSchema } from "./scoped-verification";
+import { scopedRunTestSchema, scopedTestRunSchema } from "./scoped-verification";
 
 /** Authority is entirely server-owned. These DTOs select resources/intent only. */
 export const humanVerificationSchema = z.discriminatedUnion("operation", [
-  scopedTestPresetsSchema.extend({ operation: z.literal("presets") }).strict(),
   scopedRunTestSchema.omit({ responseMode: true }).extend({ operation: z.literal("enqueue") }).strict(),
   scopedTestRunSchema.extend({ operation: z.literal("status") }).strict(),
   scopedTestRunSchema.extend({ operation: z.literal("cancel") }).strict(),

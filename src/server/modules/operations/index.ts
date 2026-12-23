@@ -108,3 +108,4 @@ export { sqliteGrants, type AccountGrantsReader } from "./adapters/sqlite-grants
 export { SqliteResourceResolver, type ClaimSlotReader, type ClaimSlotResolution } from "./adapters/sqlite-resolver";
 export { fingerprintKeyId, IDEMPOTENCY_RECORD_BYTES, SqliteIdempotencyStore, type IdempotencyStorePort, type SqliteIdempotencyStoreOptions, type StoredIdempotencyRow } from "./adapters/sqlite-idempotency";
 export { ProviderSessionVerifier } from "./adapters/provider-session-verifier";
+export { createConfigurationOperations, type ConfigurationOperations, type ConfigurationOperationPorts } from "./configuration";

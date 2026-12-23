@@ -1,5 +1,4 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import type { ScopedConfigurationReceipt } from "@/shared/contracts/scoped-configuration";
 import { runStatusWaitSchema } from "@/shared/contracts/scoped-verification";
 import type { ControlService } from "../../control-service";
 import type { AuthenticatedPrincipal } from "../../modules/identity";
@@ -9,7 +8,6 @@ export interface ScopedSessionPort {
   owner(): string;
   closing(): boolean;
   claimToken(projectId: string, reservationId: string): string;
-  runOperation<T extends ScopedConfigurationReceipt>(idempotencyKey: string, fingerprint: string, execute: () => Promise<T>, beforeReplay: () => void): Promise<T>;
 }
 
 export function jsonContent(value: unknown) {

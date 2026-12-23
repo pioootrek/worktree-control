@@ -465,6 +465,30 @@ separately.
    last qualifying activity. A successor can acquire within 45 minutes.
    Closing a session leaves its claim to expire and preserves the server.
 
+## D3-6 configuration and presets
+
+The base is `71582db4` (PR #214, schema 61). The
+[configuration operations](authorization-contract.md#configuration-and-presets-d3-6)
+bring the registry from 69 to 88 operations. The
+[family 3 replacements](authorization-operation-dispositions.md#53-family-3-configuration-and-environment-profiles)
+apply to all eleven rows. Row 4.1 adds `test_preset.list`. The remaining
+test-run rows belong to D3-7. The three Godot operations remain together
+in D3-8. Historical schema 48 receipts are still validated during upgrades.
+
+| Retired access | Replacement |
+| --- | --- |
+| Registration HTTP suffixes `tls`, `environment`, `environment-profiles` and `environment-profile-selection` | `config.tls_set`, separate structure and values operations, `profile.delete` and `profile.select` |
+| `test-environment-profiles`, `test-preset-profiles` and `test-preset-timeouts` | `test_profile.*`, `test_preset.assign_profile` and `preset.timeout_set` |
+| Cookie `/api/runtime/configuration` and the presets action of `/api/runtime/tests` | The same operations under `/api/operations` with provider session checks |
+| Installation and scoped MCP configuration tools, including `list_test_presets` | [Operations tools and permissions](authentication.md#configure-a-registration-integration-branch) |
+| Dashboard configuration and preset fields, account profile and timeout requests | Per-registration operations on both dashboards |
+| Provider and scoped configuration writers and retry caches | Shared runner, session slot check and SQLite configuration port |
+
+Use `node:test:configuration` for focused checks. Inspect the retained receipt
+and audit, check holder and other-session writes, revocation and revision
+conflicts, and compare the two dashboards after a refresh. Exercise preset
+discovery separately from test execution.
+
 ## Explicit deferrals and exclusions
 
 | Old path / unfinished obligation | Why it remains | Deleting or resolving step |
@@ -472,7 +496,7 @@ separately.
 | `GET /api/dashboard` in `http-server.ts`, socket `dashboard` in `bootstrap/project-administration.ts` | `project-management.ts` still uses `gateway.dashboard()` for the local `doctor` report | D3-8 removes the aggregate dependency of the local report |
 | `GET /api/dashboard` and `GET /api/dashboard/live` in `http-server.ts` | `reconcile` in `features/dashboard/use-dashboard.ts` still needs the fields listed below | Remove each field with its family. D3-8 deletes the final aggregate endpoints |
 | `GET /api/events` in `http-server.ts` | `connectDashboardEvents` in `dashboard-events.ts` supplies refresh notifications to `useDashboard` | D3-8 replaces the subscription with `events.subscribe`. Events confer no authority |
-| `/api/runtime/configuration` and `/api/runtime/tests` in `authentication-http.ts` | The legacy operations refuse a live claim because they cannot prove the exact holder | D3-6 replaces configuration and D3-7 replaces tests |
+| `/api/runtime/tests` in `authentication-http.ts` | Legacy test admission refuses a live claim because it cannot prove the exact holder | D3-7 replaces test operations |
 | `wait_for_status_change` in `mcp-runtime.ts` and `scoped-runtime-tools.ts` | Only test runs still use this tool after D3-3c moves project waits to `project.wait` | D3-7 moves the run target to `test_run.wait` and removes the tool |
 | Capacity and test queue resources on `/mcp` in `mcp-runtime.ts` and `scoped-diagnostics-tools.ts` | Neither resource is a project read | D3-7 replaces the queue, D3-8 capacity. E removes the empty router and F removes legacy mode |
 | Internal `IdentityService.describeIdentity` calls | `dev-vault-service.ts`, `UserSchedules.authorize` in `src/cli/index.ts` and `remote-verification-controller.ts` recheck existing actors | D3-9, D3-10 and D3-12 replace those readers. D3-1a retired owner sessions and preserved historical author IDs |
@@ -496,7 +520,7 @@ still supplies the following fields.
   replacement preserves default-branch protection, merge state and age.
   D3-8 removes the remaining snapshot metadata and discovery diagnostics.
 - Claim details come from project reads and resource samples from
-  `runtime.metrics`. D3-6 owns configuration and test presets.
+  `runtime.metrics`. D3-6 moves configuration and test presets to registration operations.
 - D3-7 owns test runs, history and the queue. D3-8 owns storage, capacity,
   Godot web export, MCP status and the listen address of the open-mode banner.
   The listener kind in `session.describe` cannot supply a host and port.

@@ -1,7 +1,9 @@
 import { expect, test, type Page, type Route } from "@playwright/test";
-import type { ControllerDashboardResponse } from "../../src/shared/contracts";
 import { COORDINATION_STORAGE_KEY, isCoordinationOperation, secretPlacement } from "./coordination-fixture";
-import { dashboardFixture, FIXTURE_INSTALLATION_TOKEN as INSTALLATION_TOKEN, installationSessionDescription, mountDashboard } from "./dashboard-fixture";
+import {
+  dashboardFixture, FIXTURE_INSTALLATION_TOKEN as INSTALLATION_TOKEN, installationSessionDescription, isConfigurationOperation, mountDashboard, releasedDashboard,
+  type FixtureDashboard,
+} from "./dashboard-fixture";
 import { answerOnce, createKnowledgeOperations, knowledgeRefusal, knowledgeRegistryProject, mountKnowledgeDashboard, type KnowledgeOperationsFixture } from "./knowledge-operations-fixture";
 import { openPreferences } from "./shell-actions";
 import { translate, type TranslationKey } from "../../src/i18n/messages";
@@ -148,12 +150,12 @@ const registryAnswer = (name: string) => ({
 });
 /** The description of an open installation (the default fixture has no Knowledge project). */
 const openDescription = () => installationSessionDescription("open", []);
-/** An aggregate of the ended token session, distinguishable on screen from every answer of the current one. */
+/** An aggregate of the ended token session, distinguishable on screen from every answer of the current one, as released. */
 const staleAggregate = () => {
   const stale = dashboardFixture();
   stale.projects[0].project.name = "Stale Web";
   stale.authentication = { mode: "token", listen: "127.0.0.1:47831" };
-  return stale;
+  return releasedDashboard(stale);
 };
 
 /**
@@ -254,7 +256,7 @@ async function expectEndedSession(page: Page) {
  * A live update sent after the held answer arrived. React applies one state's queued updates in
  * order, so once the update is on screen, anything the stale answer changed or cleared is too.
  */
-async function applyLiveUpdate(page: Page, data: ControllerDashboardResponse, revision: number) {
+async function applyLiveUpdate(page: Page, data: FixtureDashboard, revision: number) {
   const card = page.locator('[data-project-id="web"]');
   data.projects[0].runtime = { ...data.projects[0].runtime, phase: "failed", worktreePath: "/fixture/web", error: "fixture failure" };
   await expect(card.getByText("Failed", { exact: true })).toHaveCount(0);
@@ -417,6 +419,8 @@ test("a registry refusal for open mode discards the token and starts an open ses
       if (refused) return route.fulfill(refused);
       if (operation === "session.describe") return route.fulfill({ json: openDescription() });
       if (operation === "project.list") return route.fulfill({ json: registryAnswer("Fixture Web") });
+      // The open installation's configuration of the same registration (D3-6), from the fixture's store.
+      if (isConfigurationOperation(operation)) return f.configuration.answer(route, operation);
       return route.fallback();
     });
     data.authentication = { mode: "open", listen: "127.0.0.1:47831" };

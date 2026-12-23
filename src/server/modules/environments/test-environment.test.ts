@@ -69,6 +69,12 @@ describe("resolveTestEnvironment", () => {
     })).toThrow("wskazywać profil po nazwie");
   });
 
+  it("requires an actual environment entry even for a name inherited from Object", () => {
+    expect(() => resolveTestEnvironment({
+      project, worktree: worktreeOf("/code/web"), profile: profile({ requiredVariables: ["toString"] }), controllerEnvironment: {},
+    })).toThrow("toString");
+  });
+
   it("rejects an unknown server profile and missing required variables", () => {
     expect(() => resolveTestEnvironment({
       project,

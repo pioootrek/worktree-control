@@ -181,7 +181,6 @@ describe("godot-web application workflow", () => {
     expect(added).toMatchObject({ ok: true, value: { registration: { name: "Game", port: f.port } } });
     const projectId = added.ok ? added.value.registration!.registrationId : "";
     expect(f.store.getProject(projectId)).toMatchObject({ launchPreset: "godot-web", godotWeb: { exporter: { kind: "command" } } });
-    await expect(f.service.setProjectTls(projectId, { mode: "generated", keyPath: null, certPath: null, caPath: null })).rejects.toThrow("not supported for the godot-web preset");
 
     await f.runtime(projectId, "start", f.repository);
     const preview = `http://127.0.0.1:${f.port}`;
@@ -216,7 +215,9 @@ describe("godot-web application workflow", () => {
     expect(f.service.webExportStatus(projectId)).toMatchObject({ state: "stopped", watcher: "stopped" });
     await expect(fetch(`${preview}/`)).rejects.toThrow();
     const disabled = await f.call(`/api/projects/${projectId}/godot-web`, { config: null });
-    expect(disabled.body.project).toMatchObject({ launchPreset: "none", godotWeb: null });
+    expect(disabled.body.project).toMatchObject({ godotWeb: null });
+    expect(disabled.body.project).not.toHaveProperty("launchPreset");
+    expect(f.store.getProject(projectId)?.launchPreset).toBe("none");
     const exportStore = join(f.root, "state/godot-web", projectId);
     expect(existsSync(exportStore)).toBe(true);
     await vi.waitFor(async () => expect(await f.settled(projectId)).toBe(true), { timeout: 20_000 });

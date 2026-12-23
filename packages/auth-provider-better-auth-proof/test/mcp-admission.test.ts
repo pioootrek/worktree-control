@@ -33,11 +33,7 @@ class SessionClock implements McpSessionClock {
 }
 async function protocol(f: StrictProof, scoped = false, expiresAt?: string, installation = false) {
   const clock = new SessionClock(), governor = new McpSessionGovernor({}, clock), diagnostic = vi.fn();
-  const project = await f.run(() => {
-    const added = f.store.addProject({ name: "MCP fixture", repositoryPath: f.root, port: 3894, executable: "", args: [], launchPreset: "node" });
-    f.store.saveProjectEnvironmentProfile(added.id, { name: PROBE_PROFILE, environment: {} }, "test");
-    return added;
-  });
+  const project = await f.run(() => f.store.addProject({ name: "MCP fixture", repositoryPath: f.root, port: 3894, executable: "", args: [], launchPreset: "node" }));
   const authentication = await f.run(() => new AuthenticationService(f.store));
   const actor = await f.run(() => {
     if (installation) {
@@ -48,7 +44,7 @@ async function protocol(f: StrictProof, scoped = false, expiresAt?: string, inst
     if (scoped) {
       // No caller can issue a scoped runtime credential since D3-1a: the delegation and credential are synthetic
       // rows under an active human sponsor, which the runtime policy accepts, so these cases keep the stored grant.
-      const issued = seedScopedRuntimeAgent(f.store, project.id, ["projects:read", "profiles:select"], f.human.principalId, "MCP fixture", expiresAt ?? null);
+      const issued = seedScopedRuntimeAgent(f.store, project.id, ["projects:read", "storage:read"], f.human.principalId, "MCP fixture", expiresAt ?? null);
       return f.identity.authenticateBearer(issued.token);
     }
     return f.identity.authenticateBearer(seedAgentWithToken(f.store, "MCP fixture").token);
@@ -80,35 +76,18 @@ async function protocol(f: StrictProof, scoped = false, expiresAt?: string, inst
  * managed server moved to `/mcp/operations`; this listener lists none of them.
  */
 const RETIRED_CLAIM_RUNTIME_TOOLS = ["claim_project", "start_project", "restart_project", "stop_project", "renew_project_claim", "release_project_claim"];
-/** A profile besides "default": selecting it is the probe's one visible effect. */
-const PROBE_PROFILE = "staging";
-/**
- * A second registered project the scoped agent holds no grant on. The legacy
- * claim tools these probes used (`claim_project`) were retired in D3-4/D3-5.
- * `select_environment_profile` takes their place: it authenticates the
- * credential again and checks the scoped `profiles:select` grant on the named
- * project inside the admitted call, before it writes anything, so it is the
- * probe of current authority after a provider wait, and its one effect (the
- * selected profile) shows whether it ran. No claim is live, so none is needed.
- */
-async function hiddenProject(f: StrictProof) {
-  return f.run(() => {
-    const hidden = f.store.addProject({ name: "Hidden strict project", repositoryPath: join(f.root, "hidden"), port: 3895, executable: "", args: [], launchPreset: "node" });
-    f.store.saveProjectEnvironmentProfile(hidden.id, { name: PROBE_PROFILE, environment: {} }, "test");
-    return hidden;
-  });
-}
-const select = async (f: StrictProof, projectId: string, idempotencyKey: string) => ({ name: "select_environment_profile",
-  arguments: { projectId, name: PROBE_PROFILE, expectedRevision: (await f.run(() => f.store.getProjectConfigurationRevision(projectId))) ?? 0, idempotencyKey } });
-const selected = (f: StrictProof, projectId: string) => f.run(() => f.store.getProject(projectId)?.selectedEnvironmentProfile === PROBE_PROFILE);
+/** The remaining legacy storage read rechecks the credential and project grant after a provider wait. */
+const storage = (projectId: string) => ({ name: "get_project_storage", arguments: { projectId } });
 describe("strict in-memory MCP protocol admission", () => {
   it("does not invoke a queued installation mutation after authentication-policy closure", async () => {
     const faults: ProofFaultInjection = {}, f = await strictProof(faults), mcp = await protocol(f, false, undefined, true);
-    const mutation = vi.spyOn(mcp.service, "setProjectEnvironment");
+    const mutation = vi.spyOn(mcp.service, "enqueueTest");
     const hold = pauseProvisioning(f, faults, "rollback");
     try {
       await hold.paused;
-      const pending = mcp.client.callTool({ name: "set_project_environment", arguments: { projectId: mcp.project.id, environment: { SHOULD_NOT_WRITE: "fixture" } } }).catch((error: unknown) => error);
+      const pending = mcp.client.callTool({ name: "run_test", arguments: {
+        projectId: mcp.project.id, worktreePath: f.root, presetId: "node:test", idempotencyKey: "closed",
+      } }).catch((error: unknown) => error);
       await vi.waitFor(() => expect(f.store.admissionSnapshot().queuedCore).toBe(1));
       // This is the same immediate closure used when installation authentication changes.
       await mcp.runtime.close("authentication-policy");
@@ -118,22 +97,23 @@ describe("strict in-memory MCP protocol admission", () => {
       hold.resume(); await hold.pending;
       await vi.waitFor(() => expect(f.store.admissionSnapshot()).toMatchObject({ queuedCore: 0, coreActive: 0 }));
       expect(mutation).not.toHaveBeenCalled();
-      expect((await f.run(() => f.store.getProject(mcp.project.id)))?.environment).toEqual({});
+      expect(await f.run(() => f.store.listTestRuns(mcp.project.id))).toEqual([]);
     } finally { hold.resume(); await hold.pending; await mcp.close(); await closeStrictProof(f); }
   });
 
   it.each(["commit", "rollback"] as const)("waits for provider %s and reads current authority after release", async outcome => {
     const faults: ProofFaultInjection = {}, f = await strictProof(faults), mcp = await protocol(f, true);
-    const hidden = await hiddenProject(f);
+    const hidden = await f.run(() => f.store.addProject({ name: "Hidden strict project", repositoryPath: join(f.root, "hidden"), port: 3895, executable: "", args: [], launchPreset: "node" }));
     let hold: ReturnType<typeof pauseProvisioning> | undefined;
     try {
       // tools/list is itself an admitted protocol request (the SDK handler wrapper admits every request), so the
       // catalogue is read before the provider holds admission; only the two probes below queue behind it.
       const tools = (await mcp.client.listTools()).tools.map(tool => tool.name);
-      expect(tools).toContain("select_environment_profile");
+      expect(tools).toContain("get_project_storage");
+      expect(tools).not.toContain("select_environment_profile");
       for (const name of RETIRED_CLAIM_RUNTIME_TOOLS) expect(tools).not.toContain(name);
       expect(tools.filter(name => name.startsWith("knowledge_"))).toEqual([]);
-      const granted = await select(f, mcp.project.id, "granted-select"), concealed = await select(f, hidden.id, "hidden-select");
+      const granted = storage(mcp.project.id), concealed = storage(hidden.id);
       hold = pauseProvisioning(f, faults, outcome);
       await hold.paused; let settled = false;
       const pending = mcp.client.callTool(granted).finally(() => { settled = true; });
@@ -142,17 +122,17 @@ describe("strict in-memory MCP protocol admission", () => {
       hold.resume(); expect(await hold.pending).toBe(outcome === "commit" ? "committed" : "provider_failed");
       const result = await pending;
       expect(result.isError, JSON.stringify(result)).not.toBe(true);
-      expect(await selected(f, mcp.project.id)).toBe(true);
+      expect(JSON.stringify(result.content)).toContain(mcp.project.id);
       const refused = await hiddenPending;
       expect(refused.isError).toBe(true);
       expect(JSON.stringify(refused)).not.toContain(hidden.name);
-      expect(await selected(f, hidden.id)).toBe(false);
+      expect(JSON.stringify(refused)).not.toContain(hidden.id);
     } finally { hold?.resume(); await hold?.pending; await mcp.close(); await closeStrictProof(f); }
   });
 
   it("rejects a queued call after credential revocation, without exposing cached authority", async () => {
     const faults: ProofFaultInjection = {}, f = await strictProof(faults), mcp = await protocol(f, true);
-    const probe = await select(f, mcp.project.id, "revoked-select");
+    const probe = storage(mcp.project.id);
     const hold = pauseProvisioning(f, faults, "rollback");
     try {
       await hold.paused;
@@ -162,7 +142,7 @@ describe("strict in-memory MCP protocol admission", () => {
       const result = await pending;
       expect(result.isError).toBe(true);
       for (const value of [mcp.actor.principalId, mcp.actor.credentialId, mcp.project.name]) expect(JSON.stringify(result)).not.toContain(value);
-      expect(await selected(f, mcp.project.id)).toBe(false);
+      expect(JSON.stringify(result)).not.toContain(mcp.project.id);
     } finally { hold.resume(); await hold.pending; await mcp.close(); await closeStrictProof(f); }
   });
 

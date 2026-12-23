@@ -11,7 +11,8 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { WorktreeRowActions, type WorktreeRowActionsProps } from "./worktree-row-actions";
 import { RuntimeBadge } from "@/features/runtime/runtime-badge";
 import { useI18n } from "@/i18n/provider";
-import type { ProjectSnapshot, RuntimePhase } from "@/shared/contracts";
+import type { RuntimePhase } from "@/shared/contracts";
+import { withoutServer, type ConfiguredSnapshot } from "@/features/configuration/configuration-model";
 import { claimPins } from "./registry-claims";
 import { filterWorktrees, worktreeInsights, worktreeSorts, type WorktreeFilter, type WorktreeSort } from "./worktree-insights";
 
@@ -31,8 +32,8 @@ function bytes(value: number) {
 }
 
 export function WorktreeOverview({ snapshots, aggregate = false, rowActions, busy, refreshing, onRefresh, onOpenLogs }: {
-  snapshots: ProjectSnapshot[]; aggregate?: boolean;
-  rowActions: (snapshot: ProjectSnapshot) => Pick<WorktreeRowActionsProps, "busy" | "pendingPath" | "view" | "ready" | "onOperate" | "onReserve" | "onLoadClaim" | "prepareForce" | "owner">;
+  snapshots: ConfiguredSnapshot[]; aggregate?: boolean;
+  rowActions: (snapshot: ConfiguredSnapshot) => Pick<WorktreeRowActionsProps, "busy" | "pendingPath" | "view" | "ready" | "onOperate" | "onReserve" | "onLoadClaim" | "prepareForce" | "owner">;
   busy: boolean; refreshing: boolean; onRefresh: () => void; onOpenLogs: (projectId: string) => void;
 }) {
   const snapshot = snapshots[0];
@@ -130,7 +131,7 @@ export function WorktreeOverview({ snapshots, aggregate = false, rowActions, bus
             </TableCell>
             <TableCell className="min-w-0 whitespace-normal align-top max-md:block max-md:px-3 max-md:py-1">
               <div className="flex flex-wrap items-center gap-1.5">
-                <RuntimeBadge phase={phase} noServer={rowSnapshot.project.launchPreset === "none"} />
+                <RuntimeBadge phase={phase} noServer={withoutServer(rowSnapshot)} />
                 <Badge variant="outline" className={w.dirty ? "text-warning-foreground" : "text-muted-foreground"}>{w.dirty ? t("project.dirty") : t("project.clean")}</Badge>
                 {w.isDefaultBranch ? <Badge variant="secondary">{t("overview.defaultBranch")}</Badge> : w.merged === true ? <Badge variant="secondary" title={t("overview.mergedInto", { branch: w.mergedInto ?? "?" })}><GitMerge aria-hidden />{t("overview.filter.merged")}</Badge> : null}
                 {idle ? <Badge variant="outline"><Clock3 aria-hidden />{t("overview.filter.inactive")}</Badge> : null}

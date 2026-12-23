@@ -1,3 +1,4 @@
+import { configurationFixture } from "@/server/configuration-fixture";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -24,9 +25,7 @@ import { TestJobManager } from "./test-job-manager";
  * own decisions are covered in the operations module. These cases replace the
  * retired agent-claim facade (`claimProject`, `operateClaimedRuntime`,
  * `operate`), keeping its behaviour coverage: the launch history, the claim
- * that stays after a failed start, the serialization with an active-profile
- * restart, the launch command of the target worktree, and the refusal of
- * legacy configuration while a session claim is live.
+ * that stays after a failed start and the launch command of the target worktree.
  */
 const directories: string[] = [];
 const stores: SqliteStateStore[] = [];
@@ -138,7 +137,7 @@ describe("ControlService runtime effects", () => {
     expect(store.getProject(project.id)?.selectedWorktreePath).toBe(other.path);
   });
 
-  it("refuses a start on a worktree other than the session claim's, and legacy configuration while the claim is live", async () => {
+  it("refuses a start on a worktree other than the session claim's", async () => {
     const store = storeIn("worktree-control-runtime-claimed-");
     const project = store.addProject({ name: "Web", repositoryPath: "/code/web", port: 3219, executable: "pnpm", args: ["run", "dev"] });
     const main = worktree("/code/web"), feature = worktree("/code/web-feature", "feature");
@@ -151,44 +150,6 @@ describe("ControlService runtime effects", () => {
     await expect(held(service, project.id, () => effects.start({ registrationId: project.id, worktreePath: feature.path, pin: pinOf(store, project.id) }, allowingGate())))
       .rejects.toMatchObject({ category: "conflict", reason: "claim_worktree_mismatch" });
     expect(start).not.toHaveBeenCalled();
-    // A live session claim refuses every legacy configuration path, the holder's own included.
-    await expect(service.setProjectEnvironment(project.id, { FEATURE_MODE: "local" })).rejects.toMatchObject({ code: "claim_conflict" });
-    await expect(service.saveEnvironmentProfile(project.id, "default", { FEATURE_MODE: "new" })).rejects.toMatchObject({ code: "claim_conflict" });
-    expect(store.getProject(project.id)?.environment).toEqual({});
-  });
-
-  it("serializes an active-profile restart with a runtime start through the one registration chain", async () => {
-    const store = storeIn("worktree-control-profile-restart-");
-    const project = store.addProject({ name: "Web", repositoryPath: "/code/web", port: 3218, executable: "pnpm", args: ["run", "dev"] });
-    const main = worktree("/code/web");
-    store.setSelectedWorktree(project.id, main.path);
-    const runtime: RuntimeSnapshot = { ...stopped(), phase: "running", pid: 123, worktreePath: main.path, startedAt: new Date().toISOString() };
-    const events: string[] = [];
-    let releaseStop!: () => void;
-    const stopGate = new Promise<void>(resolve => { releaseStop = resolve; });
-    const { start, stop, processes } = processesOver(runtime, {
-      stop: async () => { events.push("stop"); await stopGate; },
-      start: startedProject => { events.push(`start:${startedProject.environment.FEATURE_MODE}`); },
-    });
-    const service = new ControlService(store, { list: vi.fn(async () => [main]) } as unknown as GitWorktreeReader, processes, undefined, { resolve: () => resolved });
-    const effects = effectsOf(service, processes, [main]);
-
-    const profileRestart = service.saveEnvironmentProfile(project.id, "default", { FEATURE_MODE: "new" }, { owner: "local-user" }, true);
-    await vi.waitFor(() => expect(stop).toHaveBeenCalledOnce());
-    let granted = false;
-    const concurrentStart = held(service, project.id, () => {
-      granted = true;
-      return effects.start({ registrationId: project.id, worktreePath: main.path, pin: pinOf(store, project.id) }, allowingGate());
-    });
-    for (let i = 0; i < 10; i += 1) await Promise.resolve();
-    expect(granted).toBe(false);
-    expect(start).not.toHaveBeenCalled();
-    expect(service.serverCapacity()).toMatchObject({ used: 1, holders: [{ projectId: project.id }] });
-    releaseStop();
-    await profileRestart;
-    // The hold is granted after the restart: the server already runs the new profile on the worktree.
-    expect((await concurrentStart).outcome).toBe("noop");
-    expect(events).toEqual(["stop", "start:new"]);
   });
 
   it("resolves the launch command for the target worktree before every start", async () => {
@@ -206,26 +167,10 @@ describe("ControlService runtime effects", () => {
     const service = new ControlService(store, { list: vi.fn(async () => worktrees) } as unknown as GitWorktreeReader, processes, undefined, { resolve });
     const effects = effectsOf(service, processes, worktrees);
 
-    await service.saveEnvironmentProfile(project.id, "staging", { DJANGO_SETTINGS_MODULE: "config.settings.staging", SWITCHER_TEST_VALUE: "staging" });
-    await expect(service.setProjectEnvironment(project.id, { PORT: "9000" })).rejects.toThrow("PORT");
-    await expect(service.setProjectEnvironment(project.id, { NODE_ENV: "production" })).rejects.toThrow("NODE_ENV");
-    await expect(service.setProjectEnvironment(project.id, { NODE_OPTIONS: "--require=/tmp/payload.js" })).rejects.toThrow("NODE_OPTIONS");
-    await expect(service.setProjectEnvironment(project.id, { DYLD_INSERT_LIBRARIES: "/tmp/payload.dylib" })).rejects.toThrow("DYLD_INSERT_LIBRARIES");
-    await expect(service.setProjectEnvironment(project.id, { "INVALID-NAME": "value" })).rejects.toThrow("INVALID-NAME");
-    await expect(service.setProjectEnvironment(project.id, { [`A${"B".repeat(128)}`]: "value" })).rejects.toThrow("Nieprawidłowa nazwa");
-    await expect(service.setProjectEnvironment(project.id, Object.fromEntries(Array.from({ length: 101 }, (_, index) => [`VAR_${index}`, "value"])))).rejects.toThrow("maksymalnie 100");
-    await expect(service.setProjectEnvironment(project.id, { VALUE: `x${"y".repeat(8192)}` })).rejects.toThrow("Nieprawidłowa wartość");
-    await expect(service.setProjectEnvironment(project.id, { VALUE: "bad\0value" })).rejects.toThrow("Nieprawidłowa wartość");
-    await expect(service.setProjectEnvironment(project.id, { VALUE: "line1\nline2" })).rejects.toThrow("Nieprawidłowa wartość");
-    await expect(service.setProjectEnvironment(project.id, { VALUE: " padded " })).rejects.toThrow("Nieprawidłowa wartość");
-    await expect(service.saveEnvironmentProfile(project.id, "bad profile", {})).rejects.toThrow("Nieprawidłowa nazwa profilu");
-    await expect(service.deleteEnvironmentProfile(project.id, "default")).rejects.toThrow("default");
-    await service.selectEnvironmentProfile(project.id, "staging");
-    await expect(service.deleteEnvironmentProfile(project.id, "staging")).rejects.toThrow("aktywnego profilu");
+    const config = configurationFixture(store, project.id);
+    config.profile("staging", { DJANGO_SETTINGS_MODULE: "config.settings.staging", SWITCHER_TEST_VALUE: "staging" });
+    config.select("staging");
     await held(service, project.id, () => effects.start({ registrationId: project.id, worktreePath: worktrees[0]!.path, pin: pinOf(store, project.id) }, allowingGate()));
-    await expect(service.setProjectEnvironment(project.id, { SWITCHER_TEST_VALUE: "changed" })).rejects.toThrow("Zatrzymaj serwer");
-    await expect(service.saveEnvironmentProfile(project.id, "staging", { SWITCHER_TEST_VALUE: "changed" })).rejects.toThrow("restartem");
-    await expect(service.selectEnvironmentProfile(project.id, "default")).rejects.toThrow("restartem");
     await held(service, project.id, () => effects.switch({ registrationId: project.id, worktreePath: worktrees[1]!.path, pin: pinOf(store, project.id) }, allowingGate()));
 
     expect(resolve.mock.calls.map(([path]) => path)).toEqual(worktrees.map(({ path }) => path));

@@ -1,4 +1,5 @@
 // test-tier: heavy (network listeners, child processes)
+import { configurationFixture } from "@/server/configuration-fixture";
 import { randomUUID } from "node:crypto";
 import { WorkerRecoveryService } from "./index";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -423,8 +424,9 @@ describe("connected remote verification (isolated fixtures, not real-worker acce
   it("persists the resolved remote command and environment names before spawn and after reopening", async () => {
     const f = await fixture();
     const local = f.workerStore.listProjects()[0];
-    f.workerStore.saveProjectTestEnvironmentProfile(local.id, { name: "node-test", policy: { mode: "clean", serverProfile: null }, environment: {}, nodeEnv: "test", requiredVariables: [] }, "fixture");
-    f.workerStore.assignProjectTestPresetProfile(local.id, "node:test", "node-test", "fixture");
+    const profiles = configurationFixture(f.workerStore, local.id);
+    profiles.testProfile({ name: "node-test", policy: { mode: "clean", serverProfile: null }, environment: {}, nodeEnv: "test", requiredVariables: [] });
+    profiles.assign("node:test", "node-test");
     const original = f.execution.resolve.bind(f.execution);
     let beforeSpawn: ReturnType<SqliteStateStore["getTestRun"]> = null;
     vi.spyOn(f.execution, "resolve").mockImplementation(async (assignment, receipt, running) => {
@@ -477,12 +479,13 @@ describe("connected remote verification (isolated fixtures, not real-worker acce
     expect(reserved.attempt).toMatchObject({ phase: "failed", failureKind: "setup" });
     expect(f.workerStore.listTestRuns()[0].startedAt).toBeNull();
     expect(f.workerStore.claimSlots().forceRelease({ registrationId: local.id, claimId: claimed.claim.claimId, now: Date.now(), by: "fixture" }).outcome).toBe("released");
-    f.workerStore.saveProjectTestEnvironmentProfile(local.id, { name: "secret-profile", policy: { mode: "inherit-server-profile", serverProfile: "default" }, environment: {}, nodeEnv: null, requiredVariables: [] }, "fixture");
-    f.workerStore.assignProjectTestPresetProfile(local.id, "node:test", "secret-profile", "fixture");
+    const profiles = configurationFixture(f.workerStore, local.id);
+    profiles.testProfile({ name: "secret-profile", policy: { mode: "inherit-server-profile", serverProfile: "default" }, environment: {}, nodeEnv: null, requiredVariables: [] });
+    profiles.assign("node:test", "secret-profile");
     const secretProfile = await f.finish(f.submit(f.fixedSha, "secret-profile").id);
     expect(secretProfile.attempt).toMatchObject({ phase: "failed", failureKind: "setup" });
     expect(f.workerStore.listTestRuns().every(run => run.startedAt === null)).toBe(true);
-    f.workerStore.assignProjectTestPresetProfile(local.id, "node:test", null, "fixture");
+    profiles.assign("node:test", null);
     f.mappings[0].sourceCachePath = f.human;
     const humanCache = await f.finish(f.submit(f.fixedSha, "human-cache-forbidden").id);
     expect(humanCache.attempt).toMatchObject({ phase: "failed", failureKind: "setup" });

@@ -1,13 +1,12 @@
 import { createHash } from "node:crypto";
 import type { Page, Request } from "@playwright/test";
-import type { ControllerDashboardResponse } from "../../src/shared/contracts";
 import {
   isKnowledgeAttachmentName, knowledgeAttachmentNames, parseKnowledgeAttachment, type KnowledgeAttachmentName,
 } from "../../src/shared/contracts/knowledge-attachment-operations";
 import type { KnowledgeAttachment, KnowledgeAttachmentLimits, KnowledgeAttachmentPolicy, KnowledgeAttachmentRecordKind, KnowledgeLimitViolation, KnowledgeQuotaUsage } from "../../src/shared/contracts/knowledge-attachments";
 import { isKnowledgeContentWrite, knowledgeContentNames, parseKnowledgeContent, type KnowledgeContentName } from "../../src/shared/contracts/knowledge-content";
 import { COORDINATION_HEADER, installationIdentity, operationRefusal, type CoordinationFixture, type OperationAnswer } from "./coordination-fixture";
-import { mountDashboard, type FixtureRegistry } from "./dashboard-fixture";
+import { mountDashboard, type FixtureDashboard, type FixtureRegistry } from "./dashboard-fixture";
 
 /**
  * The Knowledge surface of the installation dashboard as the controller serves it after D3-2c, for the
@@ -320,7 +319,7 @@ export const knowledgeRegistryProject = (projectId: string, name: string, status
  * `mountDashboard` with the Knowledge surface: the operations hook, the registry the views discover
  * their projects in, and the retired route's refusal; violations reach the returned `errors`.
  */
-export async function mountKnowledgeDashboard(page: Page, data: ControllerDashboardResponse,
+export async function mountKnowledgeDashboard(page: Page, data: FixtureDashboard,
   options: NonNullable<Parameters<typeof mountDashboard>[2]> & { registry: FixtureRegistry }, knowledge: KnowledgeOperationsFixture = createKnowledgeOperations()) {
   const dashboard = await mountDashboard(page, data, {
     ...options, operationApi: (request, operation) => knowledge.serve(request, operation),

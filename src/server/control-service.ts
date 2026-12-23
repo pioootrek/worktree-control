@@ -4,12 +4,11 @@ import type { ProviderSessionActor } from "./modules/identity";
 import type { DatabaseAdmissionOptions } from "./database-admission";
 import { runStatusWaitSchema } from "@/shared/contracts/scoped-verification";
 import { DashboardQueryService } from "./modules/dashboard";
-import { EnvironmentService, HumanConfigurationService, ScopedConfigurationService, type ScopedConfigurationSession } from "./modules/environments";
 import type { AuthenticatedPrincipal } from "./modules/identity";
 import { type OperationActor, ProjectLifecycle } from "./modules/lifecycle";
-import { RuntimeEffects, type RuntimeEffectsPorts, RuntimeService, ScopedRuntimeError, RuntimeAccessDenied, type RuntimeAuthorizer, type ScopedSession } from "./modules/runtime";
+import { RuntimeEffects, type RuntimeEffectsPorts, ScopedRuntimeError, RuntimeAccessDenied, type RuntimeAuthorizer, type ScopedSession } from "./modules/runtime";
 import { StatusService, type CompactTestStatus, type CompactEnvelope, type StatusWaitPool } from "./modules/status";
-import { VerificationService, VerificationHistoryService, ScopedVerificationService } from "./modules/verification";
+import { VerificationService, VerificationHistoryService, ScopedVerificationService, type ScopedVerificationSession } from "./modules/verification";
 import type { RemoteVerificationController } from "./modules/remote-verification";
 import { GODOT_WEB_ACTOR, type GodotWebService } from "./modules/godot-web";
 import type { WebExportStatus } from "@/shared/contracts/godot-web";
@@ -22,16 +21,14 @@ import type {
   ProjectSnapshot,
   ProjectSummary,
   ProjectView,
-  RedactedTestEnvironmentProfile,
   SafeCacheKind,
   ServerCapacitySettings,
   ServerCapacityStatus,
-  TestEnvironmentProfile,
   TestQueueStatus,
   TestRun,
 } from "@/shared/contracts";
 import type { GitWorktreeReader } from "./git-worktrees";
-import { type LaunchCommandResolver, type NextTlsConfiguration, ProjectLaunchCommandResolver } from "./launch-command";
+import { type LaunchCommandResolver, ProjectLaunchCommandResolver } from "./launch-command";
 import { type LogWriter, nullLogWriter } from "./log-writer";
 import { ProcessManager } from "./process-manager";
 import type { StateStore } from "./state-store";
@@ -65,16 +62,12 @@ export class ControlService {
   private readonly registrationCleanups = new Set<Promise<void>>();
   /** Set once shutdown has drained the cleanups; later detaches are logged and skipped. */
   private registrationCleanupClosed = false;
-  private readonly runtime: RuntimeService;
-  private readonly environments: EnvironmentService;
   private readonly verification: VerificationService;
   private readonly verificationHistory: VerificationHistoryService;
   private readonly dashboardQueries: DashboardQueryService;
   private readonly statusQueries: StatusService;
   private readonly scopedVerification?: ScopedVerificationService;
   private readonly humanVerification?: HumanVerificationService;
-  private readonly humanConfiguration?: HumanConfigurationService;
-  private readonly scopedConfiguration?: ScopedConfigurationService;
   private readonly diagnostics?: ScopedDiagnostics;
 
   constructor(
@@ -101,8 +94,6 @@ export class ControlService {
   ) {
     this.lifecycle = lifecycle ?? new ProjectLifecycle(store, processes);
     this.storage?.assertLifecycle(this.lifecycle);
-    this.runtime = new RuntimeService(store, git, processes, logs, commands, this.lifecycle);
-    this.environments = new EnvironmentService(store, logs, this.lifecycle, this.runtime);
     this.verificationHistory = new VerificationHistoryService(store);
     this.verification = new VerificationService(store, git, logs, testCommands, this.lifecycle, tests);
     // Cutover (D3-5): a live session claim refuses a legacy test run without a requester at dispatch too, as at enqueue.
@@ -113,31 +104,22 @@ export class ControlService {
       git,
       processes,
       storage,
-      discoverPresets: (project, worktreePath) => this.verification.discoverPresets(project, worktreePath),
       capacity: (projects) => this.lifecycle.capacityStatus(projects),
       testQueue: () => this.testQueueStatus(),
       webExport: (projectId) => this.godotWeb?.status(projectId) ?? null,
     });
     this.statusQueries = new StatusService(store, processes);
-    if (runtimeAuthorizer?.resolveHumanRuntimeAuthority && store.humanRuntime && store.beginHumanConfiguration && store.commitHumanConfiguration) {
-      this.humanConfiguration = new HumanConfigurationService({ resolveHumanRuntimeAuthority: runtimeAuthorizer.resolveHumanRuntimeAuthority.bind(runtimeAuthorizer) },
-        { admission: admissionOf(store), getProject: store.getProject.bind(store), getActiveReservation: store.getActiveReservation.bind(store),
-          getProjectConfigurationRevision: store.getProjectConfigurationRevision.bind(store), beginHumanConfiguration: store.beginHumanConfiguration.bind(store), commitHumanConfiguration: store.commitHumanConfiguration.bind(store) },
-        store.humanRuntime(), git, processes, this.lifecycle, path => testCommands.discover(path));
-    }
     if (runtimeAuthorizer?.captureHumanVerificationAuthority && runtimeAuthorizer.validateHumanVerificationAuthority && store.humanRuntime) {
       this.humanVerification = new HumanVerificationService({
         captureHumanVerificationAuthority: runtimeAuthorizer.captureHumanVerificationAuthority.bind(runtimeAuthorizer),
         validateHumanVerificationAuthority: runtimeAuthorizer.validateHumanVerificationAuthority.bind(runtimeAuthorizer),
-      }, store, store.humanRuntime(), git, testCommands, this.verification, this.statusQueries, !!tests?.configureRequesterAuthorizer,
+      }, store, store.humanRuntime(), this.verification, this.statusQueries, !!tests?.configureRequesterAuthorizer,
       projectId => this.lifecycle.assertNoSessionClaim(projectId));
     }
     if (runtimeAuthorizer) {
-      this.scopedVerification = new ScopedVerificationService(runtimeAuthorizer, store, git, testCommands, this.verification, tests,
+      this.scopedVerification = new ScopedVerificationService(runtimeAuthorizer, store, this.verification, tests,
         this.humanVerification && ((run, requester) => this.humanVerification!.authorizeDispatch(run, requester)),
         projectId => this.lifecycle.assertNoSessionClaim(projectId));
-      this.scopedConfiguration = new ScopedConfigurationService(runtimeAuthorizer, store, git, processes, this.lifecycle,
-        worktreePath => testCommands.discover(worktreePath), logs);
       this.diagnostics = new ScopedDiagnostics(runtimeAuthorizer, store, {
         logs: (id, limit) => this.statusQueries.logs(id, limit),
         ownRun: (actor, input) => this.requireScopedVerification().status(actor, input),
@@ -149,9 +131,7 @@ export class ControlService {
   /** Core admission of the store this facade operates on; transports admit each request with it. */
   get admission(): DatabaseAdmission { return admissionOf(this.store); }
 
-  /** Scoped agent runtime access; enforcement and safe views live in the runtime module. */
-  /** Whether the scoped agent services (configuration, verification, diagnostics) are configured; the MCP transport gates their tools on it. */
-  scopedRuntimeEnabled(): boolean { return !!this.scopedConfiguration; }
+  scopedRuntimeEnabled(): boolean { return !!this.scopedVerification; }
   scopedDiagnosticActions(actor: AuthenticatedPrincipal) { return this.requireDiagnostics().actions(actor); }
   scopedRuntimeLogs(actor: AuthenticatedPrincipal, input: unknown) { return this.requireDiagnostics().runtimeLogs(actor, input); }
   scopedTestLogs(actor: AuthenticatedPrincipal, input: unknown) { return this.requireDiagnostics().testLogs(actor, input); }
@@ -159,20 +139,11 @@ export class ControlService {
   scopedServerCapacity(actor: AuthenticatedPrincipal) { return this.requireDiagnostics().capacity(actor); }
   scopedTestQueue(actor: AuthenticatedPrincipal) { return this.requireDiagnostics().queue(actor); }
   private requireDiagnostics() { if (!this.diagnostics) throw new RuntimeAccessDenied(); return this.diagnostics; }
-  humanConfigurationOperation(actor: ProviderSessionActor, value: unknown, options?: DatabaseAdmissionOptions, deliver?: (result: unknown) => void): Promise<unknown> {
-    if (!this.humanConfiguration) return Promise.reject(new RuntimeAccessDenied());
-    return this.humanConfiguration.execute(value, actor, options, result => {
-      const receipt = result as { outcome?: string; replayed?: boolean; projectId?: string };
-      if (receipt.outcome === "completed" && !receipt.replayed && receipt.projectId) this.invalidateDashboardMetadata(receipt.projectId);
-      deliver?.(result);
-    });
-  }
   humanVerificationOperation(actor: ProviderSessionActor, value: unknown, options?: DatabaseAdmissionOptions, deliver?: (result: unknown) => void): Promise<unknown> {
     if (!this.humanVerification) return Promise.reject(new RuntimeAccessDenied());
     return this.humanVerification.execute(value, actor, options, deliver);
   }
-  scopedTestPresets(actor: AuthenticatedPrincipal, input: unknown) { return this.requireScopedVerification().presets(actor, input); }
-  enqueueScopedTest(actor: AuthenticatedPrincipal, session: ScopedConfigurationSession, input: unknown) {
+  enqueueScopedTest(actor: AuthenticatedPrincipal, session: ScopedVerificationSession, input: unknown) {
     return this.requireScopedVerification().enqueue(actor, session, input);
   }
   scopedTestRun(actor: AuthenticatedPrincipal, session: ScopedSession, input: unknown) {
@@ -198,27 +169,6 @@ export class ControlService {
     return this.scopedVerification;
   }
 
-  /** Scoped profile selection and configuration; enforcement, revision CAS and safe views live in the environments module. */
-  scopedEnvironmentProfiles(actor: AuthenticatedPrincipal, input: unknown) { return this.requireScopedConfiguration().listEnvironmentProfiles(actor, input); }
-  selectScopedEnvironmentProfile(actor: AuthenticatedPrincipal, session: ScopedConfigurationSession, input: unknown) {
-    return this.requireScopedConfiguration().selectEnvironmentProfile(actor, session, input);
-  }
-  scopedProjectConfiguration(actor: AuthenticatedPrincipal, input: unknown) { return this.requireScopedConfiguration().projectConfiguration(actor, input); }
-  async setScopedTestPresetTimeout(actor: AuthenticatedPrincipal, session: ScopedConfigurationSession, input: unknown) {
-    const receipt = await this.requireScopedConfiguration().setTestPresetTimeout(actor, session, input);
-    if (receipt.outcome === "completed") this.invalidateDashboardMetadata(receipt.projectId);
-    return receipt;
-  }
-  authorizeScopedConfiguration(...args: Parameters<ScopedConfigurationService["authorize"]>): void {
-    this.requireScopedConfiguration().authorize(...args);
-  }
-  authorizeScopedConfigurationReplay(...args: Parameters<ScopedConfigurationService["authorizeReplay"]>): void {
-    this.requireScopedConfiguration().authorizeReplay(...args);
-  }
-  private requireScopedConfiguration(): ScopedConfigurationService {
-    if (!this.scopedConfiguration) throw new Error("Scoped agent configuration is unavailable.");
-    return this.scopedConfiguration;
-  }
   remoteVerificationEnabled(): boolean { return !!this.remoteVerification; }
   submitRemoteVerification(input: unknown, actor: AuthenticatedPrincipal) { return this.requireRemoteVerification().submit(input, actor); }
   getRemoteVerification(requestId: string, actor: AuthenticatedPrincipal) { return this.requireRemoteVerification().status(requestId, actor); }
@@ -455,71 +405,6 @@ export class ControlService {
     return this.godotWeb;
   }
 
-  async setProjectTls(projectId: string, input: NextTlsConfiguration): Promise<void> {
-    await this.runtime.setProjectTls(projectId, input);
-    this.invalidateDashboardMetadata(projectId);
-  }
-
-  async setProjectEnvironment(projectId: string, environment: Record<string, string>, actor: OperationActor = { owner: "local-user" }): Promise<ProjectView> {
-    const project = await this.environments.setProjectEnvironment(projectId, environment, actor);
-    this.invalidateDashboardMetadata(projectId);
-    return project;
-  }
-
-  async saveEnvironmentProfile(projectId: string, name: string, environment: Record<string, string>, actor: OperationActor = { owner: "local-user" }, restart = false): Promise<ProjectView> {
-    const project = await this.environments.saveEnvironmentProfile(projectId, name, environment, actor, restart);
-    this.invalidateDashboardMetadata(projectId);
-    return project;
-  }
-
-  async selectEnvironmentProfile(projectId: string, name: string, actor: OperationActor = { owner: "local-user" }, restart = false): Promise<ProjectView> {
-    const project = await this.environments.selectEnvironmentProfile(projectId, name, actor, restart);
-    this.invalidateDashboardMetadata(projectId);
-    return project;
-  }
-
-  async deleteEnvironmentProfile(projectId: string, name: string, actor: OperationActor = { owner: "local-user" }): Promise<ProjectView> {
-    const project = await this.environments.deleteEnvironmentProfile(projectId, name, actor);
-    this.invalidateDashboardMetadata(projectId);
-    return project;
-  }
-
-  testEnvironmentProfiles(projectId: string): {
-    profiles: RedactedTestEnvironmentProfile[];
-    presetProfiles: Record<string, string>;
-    systemVariableNames: string[];
-  }{
-    return this.environments.testEnvironmentProfiles(projectId);
-  }
-
-  async saveTestEnvironmentProfile(
-    projectId: string,
-    input: { name: string; environment: Record<string, string>; mode?: TestEnvironmentProfile["policy"]["mode"]; serverProfile?: string | null; nodeEnv?: TestEnvironmentProfile["nodeEnv"]; requiredVariables?: string[] },
-    actor: OperationActor = { owner: "local-user" },
-  ): Promise<ProjectView> {
-    const project = await this.environments.saveTestEnvironmentProfile(projectId, input, actor);
-    this.invalidateDashboardMetadata(projectId);
-    return project;
-  }
-
-  async deleteTestEnvironmentProfile(projectId: string, name: string, actor: OperationActor = { owner: "local-user" }): Promise<ProjectView> {
-    const project = await this.environments.deleteTestEnvironmentProfile(projectId, name, actor);
-    this.invalidateDashboardMetadata(projectId);
-    return project;
-  }
-
-  async assignTestPresetProfile(projectId: string, presetId: string, name: string | null, actor: OperationActor = { owner: "local-user" }): Promise<ProjectView> {
-    const project = await this.environments.assignTestPresetProfile(projectId, presetId, name, actor);
-    this.invalidateDashboardMetadata(projectId);
-    return project;
-  }
-
-  async setTestPresetTimeout(projectId: string, presetId: string, timeoutMs: number | null, actor: OperationActor = { owner: "local-user" }): Promise<ProjectView> {
-    const project = await this.verification.setTestPresetTimeout(projectId, presetId, timeoutMs, actor);
-    this.invalidateDashboardMetadata(projectId);
-    return project;
-  }
-
   async projectSnapshot(projectId: string): Promise<ProjectSnapshot> {
     return this.dashboardQueries.projectSnapshot(this.lifecycle.requireProject(projectId));
   }
@@ -627,7 +512,7 @@ export class ControlService {
     if (failures.length) throw new AggregateError(failures, "Nie zakończono poprawnie wszystkich zasobów kontrolera.");
   }
 
-  private invalidateDashboardMetadata(projectId: string): void {
+  invalidateDashboardMetadata(projectId: string): void {
     this.dashboardQueries.invalidate(this.lifecycle.requireProject(projectId).repositoryPath);
   }
 

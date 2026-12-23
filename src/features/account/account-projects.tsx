@@ -18,6 +18,8 @@ import { registrationViews, type RegistrationView } from "@/features/projects/re
 import { useClaimRenewal } from "@/features/projects/use-claim-renewal";
 import { useRegistrationActions, type RegistrationControls } from "@/features/projects/use-registration-actions";
 import { AccountRegistrationControls } from "@/features/account/account-registration-controls";
+import { AccountRegistrationConfiguration } from "@/features/account/account-registration-configuration";
+import { AccountRegistrationValues } from "@/features/account/account-registration-values";
 import type { ProjectPermission } from "@/shared/contracts/operations";
 import type { TabCoordination } from "@/features/coordination/tab-coordination";
 
@@ -32,7 +34,18 @@ import type { TabCoordination } from "@/features/coordination/tab-coordination";
  * when the account asks to see the controls, and again on a manual refresh
  * while they are shown), each stop, restart, switch and
  * forced release asks first, and the controller decides every request again.
- * Tests and configuration are not available to accounts on this surface yet.
+ * Configuration (D3-6) is the shared `config.read`, `profile.*`, `config.tls_set`,
+ * `test_preset.*` and `preset.timeout_set` operations, sent by
+ * `AccountRegistrationConfiguration` on the same cookie and coordination
+ * session. It shows with the controls, reads a registration's structure only
+ * when the account opens it, discovers presets only on their own request, and
+ * reads literal values only inside the environment dialog on request. Nothing
+ * there restarts the server. Test runs are not available to accounts on this
+ * surface yet.
+ * An account that holds `secrets:*` without `project:read` sees no project in
+ * `project.list`; `AccountRegistrationValues`, below the list whatever it
+ * shows, reaches the values of a registration it names by ID without reading
+ * that registration's project, status or structure.
  * Renewal is explicit: nothing here renews a claim because the page is visible.
  *
  * Project and registration writes belong to the shared project management
@@ -293,6 +306,7 @@ export function AccountProjects({ credential, coordination, onSessionLost }: {
         ? <ProjectDetail key={selected.projectId} project={selected} credential={credential} coordination={coordination} refreshes={refreshes}
             onAccessLost={refreshVisibility} onSessionLost={onSessionLost} onDetach={detach} />
         : <p className="py-10 text-muted-foreground">{t("account.noProjects")}</p>}
+      <AccountRegistrationValues credential={credential} coordination={coordination} onSessionLost={onSessionLost} />
       {management && (
         <ProjectManagementDialog
           key={management.opening}
@@ -474,7 +488,10 @@ function ProjectDetail({ project, credential, coordination, refreshes, onAccessL
     const entry = description.projects.find(item => item.projectId === projectId);
     // A project the truncated description does not list gets no controls; it is never guessed.
     setPermissions(description.fullAuthority
-      ? new Set<ProjectPermission>(["claims:manage", "runtime:control", "runtime:administer"])
+      ? new Set<ProjectPermission>([
+        "claims:manage", "runtime:control", "runtime:administer",
+        "config:read", "config:write", "secrets:read", "secrets:write", "profiles:select", "tests:read",
+      ])
       : new Set(entry?.permissions ?? []));
   }, [credential, onSessionLost, projectId, read]);
   const loadPermissions = useCoalesced(readPermissions);
@@ -561,6 +578,7 @@ function ProjectDetail({ project, credential, coordination, refreshes, onAccessL
                     controls={controlsFor(registration.registrationId, registration.name)}
                     permissions={controlsShown ? permissions : null}
                     worktrees={worktrees?.registrations.find(entry => entry.registrationId === registration.registrationId) ?? null}
+                    credential={credential} coordination={coordination} onSessionLost={onSessionLost}
                     onDetach={from => onDetach(from, projectId, registration.registrationId)} />
                 ))}
               </ul>
@@ -578,12 +596,15 @@ function ProjectDetail({ project, credential, coordination, refreshes, onAccessL
   );
 }
 
-function RegistrationItem({ registration, controls, permissions, worktrees, onDetach }: {
+function RegistrationItem({ registration, controls, permissions, worktrees, credential, coordination, onSessionLost, onDetach }: {
   registration: RegistrationStatus | RegistrationSummary;
   controls: RegistrationControls;
   /** The account's permissions on the project, or null when they are unknown or not asked for. */
   permissions: ReadonlySet<ProjectPermission> | null;
   worktrees: RegistrationWorktrees | null;
+  credential: ProjectReadCredential;
+  coordination: TabCoordination;
+  onSessionLost: () => void;
   onDetach: (from: HTMLElement) => void;
 }) {
   const { t, locale } = useI18n();
@@ -620,6 +641,9 @@ function RegistrationItem({ registration, controls, permissions, worktrees, onDe
       </dl>
       {worktrees && <WorktreeList name={registration.name} entry={worktrees} />}
       <AccountRegistrationControls registration={registration} controls={controls} permissions={permissions} worktrees={worktrees} nameId={nameId} />
+      {/* Unmounted with the controls: hiding them drops everything the section read. */}
+      <AccountRegistrationConfiguration registration={registration} permissions={permissions} mappingVersion={controls.view.mappingVersion}
+        credential={credential} coordination={coordination} onSessionLost={onSessionLost} nameId={nameId} />
     </li>
   );
 }

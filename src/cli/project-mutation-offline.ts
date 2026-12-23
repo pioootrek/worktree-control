@@ -82,7 +82,7 @@ export function createOfflineProjectMutations(config: OfflineProjectMutationConf
     processes: { statusSummary: noRuntime },
     jobs: { enqueue: noRuntime, cancel: noRuntime },
     lifecycle: { serialized: noRuntime, requireProject: noRuntime, resolveWorktree: noRuntime, assertReservationAllows: noRuntime,
-      requireAgentClaim: noRuntime, isProjectActive: noRuntime },
+      isProjectActive: noRuntime },
     logs: { controller() { /* No controller log offline. */ } },
     notify() { /* No dashboard offline. */ },
   } satisfies Omit<GodotWebServiceOptions, "storeRoot" | "commands">);

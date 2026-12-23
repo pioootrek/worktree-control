@@ -13,6 +13,7 @@ import { resolveAppPaths, type AppPaths } from "../server/paths";
 import { SqliteStateStore } from "../server/sqlite-store";
 import { runCoordinationCommand } from "./coordination-command";
 import { runRuntimeCommand } from "./runtime-commands";
+import { runConfigurationCommand } from "./configuration-commands";
 import {
   OPERATOR_SESSION_FILE_NAME, OPERATOR_SESSION_GUARD_NAME, readOperatorSession, saveOperatorSession, type OperatorSessionFile,
 } from "./coordination-file";
@@ -536,6 +537,66 @@ describe("online claim and runtime commands", () => {
       ["runtime", ["start", "reg", "--worktree", "/tree"]], ["runtime", ["force-stop", "reg"]], ["runtime", ["metrics"]],
     ] as const) {
       expect(await rejection(runRuntimeCommand(family, [...args, ...paths(f)], f.output))).toMatchObject({ error: { reason: "controller_unavailable" } });
+      expect(existsSync(f.paths.databasePath)).toBe(false);
+      expect(existsSync(f.paths.controllerLockPath)).toBe(false);
+    }
+  });
+});
+
+describe("configuration on the private operator socket", () => {
+  const target = { registrationId: "reg", name: "dev" };
+  const patch = { ...target, values: { API_KEY: SECRET_HEX } };
+  const receipt = { ...target, revision: 3, variableNames: ["API_KEY"] };
+  const invoke = (f: ReturnType<typeof fixture>, operation: string, input: unknown, ...extra: string[]) =>
+    runConfigurationCommand([operation, "--input-stdin", "--data-dir", f.paths.dataDirectory, "--state-dir", f.paths.stateDirectory, ...extra],
+      f.output, (async function* () { yield typeof input === "string" ? input : JSON.stringify(input); })());
+
+  it("binds the session and key to the write, and prints only its receipt", async () => {
+    const f = fixture();
+    const lock = acquireControllerLock(f.paths.controllerLockPath);
+    cleanup.push(() => lock.release());
+    saveOperatorSession(f.paths.stateDirectory, SAVED);
+    const seen = await controller(f.paths, () => ({ status: 200, body: receipt }));
+    await invoke(f, "profile.values_set", patch, "--idempotency-key", KEY);
+    expect(seen).toHaveLength(1);
+    expect(seen[0].url).toBe("/api/operations/profile.values_set");
+    expect(JSON.parse(seen[0].body)).toEqual(patch);
+    expect(headerValues(seen[0], "Idempotency-Key")).toEqual([KEY]);
+    expect(headerValues(seen[0], "Coordination-Session")).toEqual([SECRET]);
+    expect(headerValues(seen[0], "Coordination-Operator")).toEqual([OPERATOR]);
+    expect(JSON.parse(f.lines[0])).toEqual(receipt);
+    assertNoSecret(f);
+  });
+
+  it("refuses a response for another target or a structure containing a literal", async () => {
+    const f = fixture();
+    const lock = acquireControllerLock(f.paths.controllerLockPath);
+    cleanup.push(() => lock.release());
+    await controller(f.paths, ({ url }) => ({ status: 200, body: url?.endsWith(".list")
+      ? { registrationId: "reg", selectedEnvironmentProfile: "dev", revision: 3,
+        environmentProfiles: [{ name: "dev", variableNames: ["API_KEY"], values: patch.values }] }
+      : { ...patch, revision: 3, name: "other" } }));
+    await rejection(invoke(f, "profile.list", { registrationId: "reg" }));
+    await rejection(invoke(f, "profile.values_read", target));
+    expect(f.lines).toEqual([]);
+    assertNoSecret(f);
+  });
+
+  it("rejects duplicate JSON keys, extra flags, legacy fields and read keys before delivery", async () => {
+    const f = fixture();
+    for (const promise of [
+      () => invoke(f, "profile.values_set", JSON.stringify(patch).replace("{", '{"name":"dev",')),
+      () => invoke(f, "profile.values_set", patch, "--json", JSON.stringify(patch)),
+      () => invoke(f, "profile.values_set", { ...patch, restart: true }),
+      () => invoke(f, "profile.values_read", target, "--idempotency-key", KEY),
+    ]) expect(await rejection(promise())).toMatchObject({ error: { category: "invalid_request" } });
+    assertNoSecret(f);
+  });
+
+  it("leaves an offline installation unopened for both reads and writes", async () => {
+    const f = fixture();
+    for (const [operation, input] of [["profile.values_set", patch], ["profile.values_read", target]] as const) {
+      expect(await rejection(invoke(f, operation, input))).toMatchObject({ error: { reason: "controller_unavailable" } });
       expect(existsSync(f.paths.databasePath)).toBe(false);
       expect(existsSync(f.paths.controllerLockPath)).toBe(false);
     }

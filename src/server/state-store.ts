@@ -1,6 +1,7 @@
+import type { ConfigurationStore, ProjectLaunchUpdate } from "./modules/environments";
 import type { TestSummaryEntry, TestHistoryCoverage } from "@/shared/contracts/verification-history";
 import type { GodotWebConfig } from "@/shared/contracts/godot-web";
-import type { DevServerTlsMode, EnvironmentProfile, LaunchPreset, Project, Reservation, ServerCapacitySettings, TestEnvironmentProfile, TestQueueSettings, TestRun, WorktreeStorageHistoryPoint, WorktreeStorageSnapshot } from "@/shared/contracts";
+import type { LaunchPreset, Project, Reservation, ServerCapacitySettings, TestQueueSettings, TestRun, WorktreeStorageHistoryPoint, WorktreeStorageSnapshot } from "@/shared/contracts";
 
 export interface WorktreeStorageSample extends WorktreeStorageHistoryPoint {
   projectId: string;
@@ -29,14 +30,7 @@ export interface ProjectRegistration extends NewProject {
   args: string[];
 }
 
-export interface ProjectLaunchUpdate {
-  tlsMode: DevServerTlsMode;
-  tlsKeyPath: string | null;
-  tlsCertPath: string | null;
-  tlsCaPath: string | null;
-  executable: string;
-  args: string[];
-}
+export type { ProjectLaunchUpdate } from "./modules/environments";
 
 export type PendingTestRun = Pick<TestRun, "id" | "projectId" | "worktreePath" | "phase" | "queuePosition" | "queuedAt">;
 export type TestRunStatusRecord = Pick<TestRun,
@@ -95,25 +89,6 @@ export interface ReservationRequest {
   /** Normalized scoped mutation options; retries cannot alter TTL, placement or execution intent. */
   requestFingerprint?: string;
 }
-
-/** A scoped agent configuration change, committed atomically with its ownership, revision and audit checks. */
-export type ScopedConfigurationChange =
-  | { kind: "select_environment_profile"; profileName: string }
-  | { kind: "set_test_preset_timeout"; presetId: string; timeoutMs: number | null; overrideLimit: number };
-export interface ScopedConfigurationCommit {
-  projectId: string;
-  expectedRevision: number;
-  /**
-   * Null: the project must have no active reservation. Otherwise the caller's
-   * exact scoped lease; `worktreePath`, when given, must be the claimed worktree.
-   */
-  claim: { reservationId: string; owner: string; leaseTokenHash: string; binding: ReservationBinding; worktreePath?: string } | null;
-  change: ScopedConfigurationChange;
-  attribution: { principalId: string; credentialId: string; operationId: string };
-}
-export type ScopedConfigurationCommitResult =
-  | { status: "completed" | "noop"; revision: number }
-  | { status: "project_missing" | "claim_required" | "claim_stale" | "claim_worktree_mismatch" | "revision_conflict" | "profile_not_found" | "override_limit" };
 
 export interface TestHistoryPosition { queuedAt: string; runId: string }
 export interface TestHistoryScan {
@@ -210,7 +185,7 @@ export interface ClaimSlotPort {
   forceRelease(input: ClaimForceReleaseInput): ClaimForceRelease;
 }
 
-export interface StateStore {
+export interface StateStore extends ConfigurationStore {
   claimSlots(): ClaimSlotPort;
   scanTestHistory(input: TestHistoryScan, scanLimit: number, accept: (entry: TestSummaryEntry) => boolean, matchLimit: number): TestHistoryScanResult;
   getTestSummary(projectId: string, runId: string): TestSummaryEntry | null;
@@ -227,19 +202,8 @@ export interface StateStore {
    * command, increments the configuration revision and writes an audit event.
    */
   setProjectGodotWeb(projectId: string, input: ProjectGodotWebUpdate, actor: string): void;
-  updateProjectEnvironment(projectId: string, environment: Record<string, string>, actor: string): void;
-  saveProjectEnvironmentProfile(projectId: string, profile: EnvironmentProfile, actor: string): void;
-  deleteProjectEnvironmentProfile(projectId: string, profileName: string, actor: string): void;
-  selectProjectEnvironmentProfile(projectId: string, profileName: string, actor: string): void;
-  saveProjectTestEnvironmentProfile(projectId: string, profile: TestEnvironmentProfile, actor: string): void;
-  deleteProjectTestEnvironmentProfile(projectId: string, profileName: string, actor: string): void;
-  assignProjectTestPresetProfile(projectId: string, presetId: string, profileName: string | null, actor: string): void;
-  setProjectTestPresetTimeout(projectId: string, presetId: string, timeoutMs: number | null, actor: string): void;
   /** Incremented by every configuration write; null when the project does not exist. */
   getProjectConfigurationRevision(projectId: string): number | null;
-  beginHumanConfiguration?: import("./modules/environments").HumanConfigurationStore["beginHumanConfiguration"];
-  commitHumanConfiguration?: import("./modules/environments").HumanConfigurationStore["commitHumanConfiguration"];
-  commitScopedConfiguration(input: ScopedConfigurationCommit): ScopedConfigurationCommitResult;
   setSelectedWorktree(projectId: string, path: string, actor?: string): void;
   getServerCapacitySettings(): ServerCapacitySettings;
   setServerCapacitySettings(settings: ServerCapacitySettings): void;

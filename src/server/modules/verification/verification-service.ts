@@ -1,17 +1,17 @@
 import { admissionOf } from "@/server/database-admission";
 import type { GitWorktreeReader } from "@/server/git-worktrees";
-import { type LogWriter } from "@/server/log-writer";
-import { projectTestPreset, testPresetTimeoutSchema } from "./preset-timeout";
-import { redactProject, resolveTestEnvironment, testProfileFor } from "../environments";
+import type { LogWriter } from "@/server/log-writer";
+import { projectTestPreset } from "./preset-timeout";
+import { resolveTestEnvironment, testProfileFor } from "../environments";
 import type { StateStore, VerificationRequester } from "@/server/state-store";
 import { presetArgumentsOf, type ProjectTestCommandResolver } from "@/server/test-command";
 import type { VerificationJobs } from "./verification-jobs";
-import type { Project, TestQueueStatus, TestRun, WorktreeTestPresets } from "@/shared/contracts";
+import type { Project, TestQueueStatus, TestRun } from "@/shared/contracts";
 import { type LifecycleAccess, type OperationActor } from "../lifecycle";
 
 export class VerificationService {
   constructor(
-    private readonly store: Pick<StateStore, "getTestQueueSettings" | "countTestRuns" | "getTestRun" | "setProjectTestPresetTimeout">,
+    private readonly store: Pick<StateStore, "getTestQueueSettings" | "countTestRuns" | "getTestRun">,
     private readonly git: Pick<GitWorktreeReader, "list"> & Partial<Pick<GitWorktreeReader, "observe">>,
     private readonly logs: Pick<LogWriter, "controller">,
     private readonly testCommands: Pick<ProjectTestCommandResolver, "resolve" | "discover">,
@@ -118,17 +118,6 @@ export class VerificationService {
     });
   }
 
-  async setTestPresetTimeout(projectId: string, presetId: string, timeoutMs: number | null, actor: OperationActor = { owner: "local-user" }) {
-    const input = testPresetTimeoutSchema.parse({ presetId, timeoutMs });
-    return this.lifecycle.serialized(projectId, async () => {
-      const project = this.lifecycle.requireProject(projectId);
-      this.lifecycle.assertReservationAllows(projectId, project.selectedWorktreePath, actor);
-      this.store.setProjectTestPresetTimeout(projectId, input.presetId, input.timeoutMs, actor.owner);
-      this.logs.controller("project.test_preset_timeout_set", { projectId, ...input, actor: actor.owner });
-      return redactProject(this.lifecycle.requireProject(projectId));
-    });
-  }
-
   async cancelTest(runId: string, actor: OperationActor = { owner: "local-user" }): Promise<TestRun> {
     const run = this.store.getTestRun(runId);
     if (!run) throw new Error("Nie znaleziono uruchomienia testu.");
@@ -147,15 +136,5 @@ export class VerificationService {
   private requireTests(): NonNullable<VerificationService["tests"]> {
     if (!this.tests) throw new Error("Kolejka testów nie jest dostępna w tym trybie kontrolera.");
     return this.tests;
-  }
-
-  discoverPresets(project: Project, worktreePath: string): WorktreeTestPresets {
-    try {
-      const presets = this.testCommands.discover(worktreePath)
-        .map((preset) => ({ ...projectTestPreset(project, preset), profile: testProfileFor(project, preset).name }));
-      return { worktreePath, presets, error: null };
-    } catch (error) {
-      return { worktreePath, presets: [], error: error instanceof Error ? error.message : String(error) };
-    }
   }
 }

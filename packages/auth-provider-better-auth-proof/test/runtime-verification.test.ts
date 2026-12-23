@@ -2,6 +2,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
+import { configurationFixture } from "@/server/configuration-fixture";
 import { ControlService } from "@/server/control-service";
 import { IdentityService, type ProviderSessionActor } from "@/server/modules/identity";
 import { createControllerAuthentication } from "@/server/bootstrap/authentication";
@@ -36,7 +37,10 @@ async function fixture() {
   const second = new BrowserClient(http.human.socketPath);
   expect((await second.login(HUMAN_PASSWORD,"runtime-human@fixture.invalid")).status).toBe(200);
   const enqueueInput = {operation:"enqueue",projectId:f.a.id,worktreePath:f.a.repositoryPath,presetId:"node:test",idempotencyKey:"enqueue"};
-  const terminal = async (id:string) => { await vi.waitFor(async()=>expect((await f.core(()=>f.store.getTestRun(id)))?.telemetry?.finalizedAt).toBeTruthy());return f.core(()=>f.store.getTestRun(id)!); };
+  const terminal = async (id: string, timeout?: number) => {
+    await vi.waitFor(async () => expect((await f.core(() => f.store.getTestRun(id)))?.telemetry?.finalizedAt).toBeTruthy(), { timeout });
+    return f.core(() => f.store.getTestRun(id)!);
+  };
   const block = async () => {
     const barrier = gate();
     const run = await f.core(()=>f.manager!.enqueue({projectId:f.b.id,worktree:{path:f.b.repositoryPath,head:"a".repeat(40),shortHead:"aaaaaaa",branch:"main",dirty:false,statusError:undefined,detached:false,locked:false,prunable:false},
@@ -77,10 +81,10 @@ describe("real provider human finite verification",()=>{
       expect(await f.legacy.runtime.list({principalId:f.human})).toEqual(listed);
     } finally {await f.close();}
   });
-  it("discovers safely, runs tests-only without claim, replays once, reads and cancels with original session",async()=>{
+  it("refuses retired discovery, runs tests-only without claim, replays once, reads and cancels with original session",async()=>{
     const f=await fixture();try{
-      await assign(f);const discovery=await f.call({operation:"presets",projectId:f.a.id});expect(discovery).toMatchObject({status:200});
-      expect(discovery.body).toEqual([{worktreePath:f.a.repositoryPath,presets:[{id:"node:test",timeoutMs:5000}]}]);safe(discovery.body);
+      await assign(f);
+      expect(await f.call({operation:"presets",projectId:f.a.id})).toMatchObject({status:400,body:{code:"invalid_request"}});
       const queued=await f.enqueue();safe(queued);const id=queued.status.runId;await f.terminal(id);
       const status=await f.call({operation:"status",runId:id});expect(status).toMatchObject({status:200,body:{status:{phase:"passed",source:{attribution:"observed_match"}}}});safe(status.body);
       expect((await f.enqueue()).status.runId).toBe(id);expect(readFileSync(f.marker,"utf8").match(/spawn/g)).toHaveLength(1);
@@ -94,7 +98,7 @@ describe("real provider human finite verification",()=>{
     const f=await fixture(),foreign=await runtimeReaderFixture({verification:true});try{
       for(const permissions of [["projects:read"],["claims:manage","runtime:control"]]) {
         await assign(f,permissions,permissions.length===1?0:1);
-        expect((await f.call({operation:"presets",projectId:f.a.id})).status).toBe(403);
+        expect((await f.call(f.enqueueInput)).status).toBe(403);
       }
       await assign(f,["tests:run"],2);const queued=await f.enqueue(),id=queued.status.runId;await f.terminal(id);
       await assign(f,["tests:run"],0,EXISTING_HUMAN);
@@ -105,7 +109,7 @@ describe("real provider human finite verification",()=>{
       }
       const actor=await f.actor(f.http.human);
       for(const caller of [{...actor},f.agentActor,f.legacyBearer])await expect(f.service.humanVerificationOperation(caller as ProviderSessionActor,{operation:"status",runId:id})).rejects.toThrow();
-      await expect(foreign.service.humanVerificationOperation(actor,{operation:"presets",projectId:foreign.a.id})).rejects.toThrow();
+      await expect(foreign.service.humanVerificationOperation(actor,{...f.enqueueInput,projectId:foreign.a.id,worktreePath:foreign.a.repositoryPath})).rejects.toThrow();
       const missing=new IdentityService(f.store,undefined,undefined,undefined,undefined,f.store,undefined,f.store.runtimeMemberships());
       await expect(f.core(()=>missing.captureHumanVerificationAuthority(actor,f.a.id))).rejects.toThrow();
       expect((await f.call({...f.enqueueInput},f.second)).status).toBe(403); // same durable key cannot duplicate old session work
@@ -120,7 +124,7 @@ describe("real provider human finite verification",()=>{
     const f=await fixture();try{
       await assign(f);
       for(const extra of [{actor:"owner"},{sessionOwner:"agent:mcp:forged"},{principalId:f.human},{authority:{}},{args:[]},{environment:{}}])expect((await f.call({...f.enqueueInput,...extra})).status).toBe(400);
-      for(const init of [{raw:'{"operation":"presets","operation":"presets","projectId":"'+f.a.id+'"}'},{method:"GET",body:undefined},{headers:{origin:"https://foreign.invalid"}},{headers:{host:"other.test"}},{headers:{"content-type":"text/plain"}},{raw:"x".repeat(4097)}])expect((await f.http.human.call(route,{body:f.enqueueInput,...init})).status).not.toBe(200);
+      for(const init of [{raw:'{"operation":"status","operation":"status","runId":"'+randomUUID()+'"}'},{method:"GET",body:undefined},{headers:{origin:"https://foreign.invalid"}},{headers:{host:"other.test"}},{headers:{"content-type":"text/plain"}},{raw:"x".repeat(4097)}])expect((await f.http.human.call(route,{body:f.enqueueInput,...init})).status).not.toBe(200);
       expect((await f.http.human.call(route,{body:f.enqueueInput,cookie:"",headers:{authorization:`Bearer ${f.installationToken}`}})).status).toBe(401);
       expect((await f.http.human.call(route+"?x=1",{body:f.enqueueInput})).status).toBe(400);
     }finally{await f.close();}
@@ -285,12 +289,31 @@ describe("real provider human finite verification",()=>{
       expect((await f.call(f.enqueueInput)).status).toBe(403);expect(existsSync(f.marker)).toBe(false);
     }finally{blocker.release();await f.close();}
   });
+  it("preserves queued timeout snapshots and applies a changed preset only to future enqueues", async () => {
+    const f = await fixture(), blocker = await f.block();
+    try {
+      await assign(f);
+      f.setDelay(100);
+      const before = await f.enqueue({ idempotencyKey: "before" });
+      await f.core(() => configurationFixture(f.store, f.a.id).timeout(f.a.repositoryPath, "node:test", 1));
+      const after = await f.enqueue({ idempotencyKey: "after" });
+      expect(await f.core(() => f.store.listTestRuns(f.a.id).map(run => run.phase))).toEqual(["queued", "queued"]);
+      blocker.release();
+      expect((await f.terminal(before.status.runId, 10_000)).phase).toBe("passed");
+      expect((await f.terminal(after.status.runId, 10_000)).phase).toBe("timed_out");
+    } finally { blocker.release(); await f.close(); }
+  });
   it("uses only clean declared test profiles and does not resolve vault/server environment authority",async()=>{
     const f=await fixture();try{
       await assign(f);
-      await f.core(()=>{ f.store.saveProjectTestEnvironmentProfile(f.a.id,{name:"inherited",policy:{mode:"inherit-server-profile",serverProfile:"default"},environment:{},nodeEnv:null,requiredVariables:[]},"fixture"); f.store.assignProjectTestPresetProfile(f.a.id,"node:test","inherited","fixture"); });
-      expect((await f.call({operation:"presets",projectId:f.a.id})).body).toEqual([{worktreePath:f.a.repositoryPath,presets:[]}]);
-      expect((await f.call(f.enqueueInput)).status).not.toBe(200);expect(existsSync(f.marker)).toBe(false);
+      await f.core(() => {
+        const config = configurationFixture(f.store, f.a.id);
+        config.testProfile({ name: "inherited", policy: { mode: "inherit-server-profile", serverProfile: "default" },
+          environment: {}, nodeEnv: null, requiredVariables: [] });
+        config.assign("node:test", "inherited");
+      });
+      expect(await f.call(f.enqueueInput)).toMatchObject({ status: 403, body: { code: "test_environment_denied" } });
+      expect(existsSync(f.marker)).toBe(false);
     }finally{await f.close();}
   });
 });

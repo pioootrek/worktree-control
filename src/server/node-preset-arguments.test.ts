@@ -75,7 +75,7 @@ async function passedRun(service: ControlService, id: string) {
 describe("Node.js preset arguments through the real queue", () => {
   it.each(["npm", "pnpm"] as const)("delivers validated %s arguments to the script and keeps retries exact", async packageManager => {
     const f = await fixture(packageManager);
-    const discovered = (await f.service.projectSnapshot(f.project.id)).testPresets[0].presets;
+    const discovered = new ProjectTestCommandResolver().discover(f.repository);
     expect(discovered.map(preset => preset.id)).toEqual(["node:test", "node:qa:shots"]);
     expect(discovered[1].args?.flags["--viewport"]).toEqual({ kind: "enum", values: ["mobile", "desktop"], repeatable: false });
 
@@ -147,7 +147,8 @@ describe("Node.js preset arguments through the real queue", () => {
     const client = new Client({ name: "node-preset-args", version: "1" }); cleanup.push(() => client.close());
     await client.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${(mcp.server.address() as AddressInfo).port}/mcp`), { requestInit: { headers: { Authorization: "Bearer fixture-token" } } }));
     const presets = await client.callTool({ name: "list_test_presets", arguments: { projectId: f.project.id } });
-    expect(JSON.stringify(presets.content)).toContain("--viewport");
+    expect(presets.isError).toBe(true);
+    expect(JSON.stringify(presets.content)).toContain("Tool list_test_presets not found");
     const refused = await client.callTool({ name: "run_test", arguments: { projectId: f.project.id, worktreePath: f.repository, presetId: "node:test", idempotencyKey: "mcp-refused", args: ["--diff"] } });
     expect(refused.isError).toBe(true);
     expect(JSON.stringify(refused.content)).toContain("Test preset arguments are not allowed (not_allowed).");

@@ -31,25 +31,11 @@ async function fixture(options: {
   const dashboardLive = vi.fn(() => ({ projects: [], capacity, testQueue }));
   const refreshProjectMetadata = vi.fn(async () => ({
     project: { id: "project-1" }, runtime: { error: null },
-    worktrees: [], storage: [], testPresets: [], testRuns: [],
+    worktrees: [], storage: [], testRuns: [],
   }));
   const addProject = vi.fn(async () => ({ id: "project-1" }));
   const removeProject = vi.fn(async () => ({ id: "project-1", name: "App" }));
   const executeKnowledge = vi.fn(() => ({ ok: true }));
-  const setProjectTls = vi.fn(async () => undefined);
-  const setProjectEnvironment = vi.fn(() => ({ id: "project-1" }));
-  const saveEnvironmentProfile = vi.fn(async () => ({ id: "project-1" }));
-  const selectEnvironmentProfile = vi.fn(async () => ({ id: "project-1" }));
-  const deleteEnvironmentProfile = vi.fn(() => ({ id: "project-1" }));
-  const testEnvironmentProfiles = vi.fn(() => ({ profiles: [], presetProfiles: {}, systemVariableNames: ["PATH"] }));
-  const redactedTestProject = {
-    id: "project-1",
-    testEnvironmentProfiles: [{ name: "e2e", variableNames: ["E2E_RESET_DB_CONFIRM"] }],
-  };
-  const saveTestEnvironmentProfile = vi.fn(async () => redactedTestProject);
-  const deleteTestEnvironmentProfile = vi.fn(async () => redactedTestProject);
-  const setTestPresetTimeout = vi.fn(async () => redactedTestProject);
-  const assignTestPresetProfile = vi.fn(async () => redactedTestProject);
   const setServerCapacity = vi.fn(() => capacity);
   const setTestQueueLimit = vi.fn(() => testQueue);
   const enqueueTest = vi.fn(async () => ({ id: "run-1", phase: "queued" }));
@@ -65,7 +51,7 @@ async function fixture(options: {
     directories: [{ name: "code", path: "/home/test/code" }],
     files: [],
   }));
-  const service = { addProject, executeKnowledge, setTestPresetTimeout, assignTestPresetProfile, cancelTest, dashboard, dashboardLive, deleteEnvironmentProfile, deleteTestEnvironmentProfile, saveTestEnvironmentProfile, testEnvironmentProfiles, deleteWorktreeCache, enqueueTest, refreshProjectMetadata, refreshWorktreeStorage, removeProject, runtimeMetrics, saveEnvironmentProfile, selectEnvironmentProfile, setProjectEnvironment, setProjectTls, setServerCapacity, setTestQueueLimit, testRun } as unknown as ControlService;
+  const service = { addProject, executeKnowledge, cancelTest, dashboard, dashboardLive, deleteWorktreeCache, enqueueTest, refreshProjectMetadata, refreshWorktreeStorage, removeProject, runtimeMetrics, setServerCapacity, setTestQueueLimit, testRun } as unknown as ControlService;
   const controller = createControllerServer({
     service,
     directoryBrowser: { list: listDirectories } as unknown as DirectoryBrowser,
@@ -93,7 +79,7 @@ async function fixture(options: {
     controller.server.listen(0, "127.0.0.1", resolve);
   });
   const address = controller.server.address() as AddressInfo;
-  return { addProject, executeKnowledge, setTestPresetTimeout, assignTestPresetProfile, base: `http://127.0.0.1:${address.port}`, cancelTest, deleteTestEnvironmentProfile, saveTestEnvironmentProfile, testEnvironmentProfiles, dashboard, dashboardLive, deleteEnvironmentProfile, deleteWorktreeCache, enqueueTest, listDirectories, refreshProjectMetadata, refreshWorktreeStorage, removeProject, runtimeMetrics, saveEnvironmentProfile, selectEnvironmentProfile, setProjectEnvironment, setProjectTls, setServerCapacity, setTestQueueLimit, testRun };
+  return { addProject, executeKnowledge, base: `http://127.0.0.1:${address.port}`, cancelTest, dashboard, dashboardLive, deleteWorktreeCache, enqueueTest, listDirectories, refreshProjectMetadata, refreshWorktreeStorage, removeProject, runtimeMetrics, setServerCapacity, setTestQueueLimit, testRun };
 }
 
 afterEach(async () => {
@@ -143,7 +129,7 @@ describe("controller access boundary", () => {
     })).status).toBe(401);
   });
 
-  it("answers retired identity, claim and runtime routes with a terminal 404 before authentication, admission or any service", async () => {
+  it("answers retired identity, claim, runtime and configuration routes with a terminal 404 before authentication, admission or any service", async () => {
     const actor = {
       principalId: "agent-1", principalKind: "agent" as const,
       credentialId: "credential-1", authenticationMethod: "agent_token" as const,
@@ -173,7 +159,11 @@ describe("controller access boundary", () => {
       ["pairing token and scoped bearer", { "X-Worktree-Control-Token": "test-access-token", Authorization: "Bearer scoped-token" }],
       ["foreign origin", { Authorization: "Bearer scoped-token", Origin: "https://attacker.invalid" }],
     ];
-    const retired = ["/api/runtime/mutate", "/api/metrics", "/api/projects/id/reservation", "/api/projects/id/operation", "/api/identity", "/api/identity?principal=agent-1", "/api/runtime/read", "/api/runtime/read?operation=list-projects"];
+    const retired = [
+      "/api/runtime/configuration", "/api/runtime/configuration?operation=profiles",
+      ...["tls", "environment", "environment-profiles", "environment-profile-selection", "test-environment-profiles",
+        "test-preset-profiles", "test-preset-timeouts"].map(path => `/api/projects/id/${path}`),
+      "/api/runtime/mutate", "/api/metrics", "/api/projects/id/reservation", "/api/projects/id/operation", "/api/identity", "/api/identity?principal=agent-1", "/api/runtime/read", "/api/runtime/read?operation=list-projects"];
     for (const path of retired) for (const method of ["GET", "HEAD", "POST", "PUT", "DELETE", "PATCH"]) for (const [name, headers] of credentials) {
       const label = `${method} ${path} with ${name}`;
       const body = method === "GET" || method === "HEAD" ? undefined : JSON.stringify({ operation: "list-projects" });
@@ -245,7 +235,7 @@ describe("controller access boundary", () => {
     ];
     // An agent token or no credential at all reaches the terminal 404, never authentication.
     const retiredHeaders: Record<string, string>[] = [{}, { Authorization: `Bearer wts_00000000-0000-4000-8000-000000000001_${"a".repeat(64)}` }];
-    const paths = ["/api/identity", "/api/runtime/read", "/api/projects", "/api/projects/project-1", "/api/knowledge", "/api/identity/admin"];
+    const paths = ["/api/runtime/configuration", "/api/projects/id/tls", "/api/identity", "/api/runtime/read", "/api/projects", "/api/projects/project-1", "/api/knowledge", "/api/identity/admin"];
     for (const path of paths) for (const method of ["GET", "POST", "DELETE"]) {
       const send = (headers: Record<string, string>) => fetch(`${base}${path}`, { method, headers });
       for (const headers of refusedHeaders) {
@@ -360,8 +350,6 @@ describe("controller access boundary", () => {
     const token = { "X-Worktree-Control-Token": "test-access-token", "Content-Type": "application/json" };
     expect((await fetch(`${base}/api/projects/project-1/metadata/refresh`, { method: "POST", headers: token, body: "{}" })).status).toBe(200);
     expect(f.refreshProjectMetadata).toHaveBeenCalledWith("project-1");
-    expect((await fetch(`${base}/api/projects/project-1/environment`, { method: "POST", headers: token, body: JSON.stringify({ environment: { A: "1" } }) })).status).toBe(200);
-    expect(f.setProjectEnvironment).toHaveBeenCalledWith("project-1", { A: "1" });
     expect((await fetch(`${base}/api/directories`, { headers: token })).status).toBe(200);
     expect(f.listDirectories).toHaveBeenCalledOnce();
     for (const [name, spy] of Object.entries({ ...writers, ...services })) expect(spy, name).not.toHaveBeenCalled();
@@ -500,16 +488,16 @@ describe("controller access boundary", () => {
   });
 
   it("keeps conflict status codes when localizing an error", async () => {
-    const { base, setProjectTls } = await fixture();
-    setProjectTls.mockRejectedValueOnce(new Error("Projekt jest zablokowany przez agent:test."));
-    const response = await fetch(`${base}/api/projects/project-1/tls`, {
+    const { base, refreshWorktreeStorage } = await fixture();
+    refreshWorktreeStorage.mockRejectedValueOnce(new Error("Projekt jest zablokowany przez agent:test."));
+    const response = await fetch(`${base}/api/projects/project-1/storage/refresh`, {
       method: "POST",
       headers: {
         "Accept-Language": "en-US",
         "Content-Type": "application/json",
         "X-Worktree-Control-Token": "test-access-token",
       },
-      body: JSON.stringify({ mode: "generated" }),
+      body: JSON.stringify({ worktreePath: "/code/web" }),
     });
     expect(response.status).toBe(409);
     expect(await response.json()).toEqual({ error: "The project is locked by agent:test." });
@@ -527,63 +515,18 @@ describe("controller access boundary", () => {
   });
 
   it("rejects authenticated mutations from a different browser origin", async () => {
-    const { base, setProjectEnvironment } = await fixture();
-    const response = await fetch(`${base}/api/projects/project-1/environment`, {
+    const { base, refreshWorktreeStorage } = await fixture();
+    const response = await fetch(`${base}/api/projects/project-1/storage/refresh`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
         Origin: "http://attacker.invalid",
         "X-Worktree-Control-Token": "test-access-token",
       },
-      body: JSON.stringify({ environment: { A: "1" } }),
+      body: JSON.stringify({ worktreePath: "/code/web" }),
     });
     expect(response.status).toBe(403);
-    expect(setProjectEnvironment).not.toHaveBeenCalled();
-  });
-
-  it("accepts explicit Next.js TLS settings", async () => {
-    const { base, setProjectTls } = await fixture();
-    const response = await fetch(`${base}/api/projects/project-1/tls`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "X-Worktree-Control-Token": "test-access-token" },
-      body: JSON.stringify({ mode: "custom", keyPath: "/certs/key.pem", certPath: "/certs/cert.pem", caPath: null }),
-    });
-    expect(response.status).toBe(200);
-    expect(setProjectTls).toHaveBeenCalledWith("project-1", {
-      mode: "custom",
-      keyPath: "/certs/key.pem",
-      certPath: "/certs/cert.pem",
-      caPath: null,
-    });
-  });
-
-  it("accepts literal project environment overrides", async () => {
-    const { base, setProjectEnvironment } = await fixture();
-    const environment = { PLAYWRIGHT_E2E: "1", WINPATH_DEV_ROUTE_DELAY_MS: "0" };
-    const response = await fetch(`${base}/api/projects/project-1/environment`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "X-Worktree-Control-Token": "test-access-token" },
-      body: JSON.stringify({ environment }),
-    });
-    expect(response.status).toBe(200);
-    expect(setProjectEnvironment).toHaveBeenCalledWith("project-1", environment);
-  });
-
-  it("saves, selects, and deletes named environment profiles", async () => {
-    const { base, deleteEnvironmentProfile, saveEnvironmentProfile, selectEnvironmentProfile } = await fixture();
-    const headers = { "Content-Type": "application/json", "X-Worktree-Control-Token": "test-access-token" };
-    expect((await fetch(`${base}/api/projects/project-1/environment-profiles`, {
-      method: "POST", headers, body: JSON.stringify({ name: "e2e", environment: { PLAYWRIGHT_E2E: "1" }, restart: true }),
-    })).status).toBe(200);
-    expect(saveEnvironmentProfile).toHaveBeenCalledWith("project-1", "e2e", { PLAYWRIGHT_E2E: "1" }, { owner: "local-user" }, true);
-    expect((await fetch(`${base}/api/projects/project-1/environment-profile-selection`, {
-      method: "POST", headers, body: JSON.stringify({ name: "e2e", restart: false }),
-    })).status).toBe(200);
-    expect(selectEnvironmentProfile).toHaveBeenCalledWith("project-1", "e2e", { owner: "local-user" }, false);
-    expect((await fetch(`${base}/api/projects/project-1/environment-profiles`, {
-      method: "DELETE", headers, body: JSON.stringify({ name: "e2e" }),
-    })).status).toBe(200);
-    expect(deleteEnvironmentProfile).toHaveBeenCalledWith("project-1", "e2e");
+    expect(refreshWorktreeStorage).not.toHaveBeenCalled();
   });
 
   it("updates the global server capacity", async () => {
@@ -627,61 +570,6 @@ describe("controller access boundary", () => {
     expect(cancelled.status).toBe(200);
     expect(await cancelled.json()).toEqual({ run: { id: "run-1", phase: "cancelled" } });
     expect(cancelTest).toHaveBeenCalledWith("run-1");
-  });
-
-  it("validates and authorizes preset timeout changes and explicit resets", async () => {
-    const { base, setTestPresetTimeout } = await fixture();
-    const url = `${base}/api/projects/project-1/test-preset-timeouts`;
-    const headers = { "Content-Type": "application/json", "X-Worktree-Control-Token": "test-access-token" };
-    for (const timeoutMs of [1_800_000, null]) {
-      expect((await fetch(url, { method: "POST", headers, body: JSON.stringify({ presetId: "godot:check", timeoutMs }) })).status).toBe(200);
-      expect(setTestPresetTimeout).toHaveBeenLastCalledWith("project-1", "godot:check", timeoutMs);
-    }
-    setTestPresetTimeout.mockClear();
-    for (const body of [
-      { presetId: "godot:check" }, { presetId: "godot:check", timeoutMs: 0 },
-      { presetId: "godot:check", timeoutMs: "1800000" }, { presetId: "godot:check", timeoutMs: 86_400_001 },
-      { presetId: "godot:check", timeoutMs: 1.5 }, { presetId: "__proto__", timeoutMs: 1000 },
-      { presetId: "godot:check", timeoutMs: 1000, limit: 5 },
-    ]) {
-      expect((await fetch(url, { method: "POST", headers, body: JSON.stringify(body) })).status).toBe(400);
-    }
-    expect((await fetch(url, { method: "POST", body: JSON.stringify({ presetId: "godot:check", timeoutMs: 1000 }) })).status).toBe(401);
-    expect(setTestPresetTimeout).not.toHaveBeenCalled();
-  });
-
-  it("manages test environment profiles and preset assignments", async () => {
-    const { base, assignTestPresetProfile, saveTestEnvironmentProfile, testEnvironmentProfiles } = await fixture();
-    const headers = { "Content-Type": "application/json", "X-Worktree-Control-Token": "test-access-token" };
-
-    const listed = await fetch(`${base}/api/projects/project-1/test-environment-profiles`, { headers });
-    expect(listed.status).toBe(200);
-    expect(await listed.json()).toEqual({ profiles: [], presetProfiles: {}, systemVariableNames: ["PATH"] });
-    expect(testEnvironmentProfiles).toHaveBeenCalledWith("project-1");
-
-    const saved = await fetch(`${base}/api/projects/project-1/test-environment-profiles`, {
-      method: "POST", headers, body: JSON.stringify({ name: "e2e", environment: { E2E_RESET_DB_CONFIRM: "yes" }, mode: "inherit-server-profile", serverProfile: "qa-shots", nodeEnv: null, requiredVariables: ["PLAYWRIGHT_E2E"] }),
-    });
-    expect(saved.status).toBe(200);
-    expect(saveTestEnvironmentProfile).toHaveBeenCalledWith("project-1", {
-      name: "e2e",
-      environment: { E2E_RESET_DB_CONFIRM: "yes" },
-      mode: "inherit-server-profile",
-      serverProfile: "qa-shots",
-      nodeEnv: null,
-      requiredVariables: ["PLAYWRIGHT_E2E"],
-    });
-
-    const assigned = await fetch(`${base}/api/projects/project-1/test-preset-profiles`, {
-      method: "POST", headers, body: JSON.stringify({ presetId: "node:test", name: "e2e" }),
-    });
-    expect(assigned.status).toBe(200);
-    expect(assignTestPresetProfile).toHaveBeenCalledWith("project-1", "node:test", "e2e");
-
-    const rejected = await fetch(`${base}/api/projects/project-1/test-environment-profiles`, {
-      method: "POST", headers, body: JSON.stringify({ name: "e2e", environment: {}, mode: "wrong" }),
-    });
-    expect(rejected.status).toBe(400);
   });
 
   it("queues a storage refresh for an explicit worktree", async () => {

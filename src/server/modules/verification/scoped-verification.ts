@@ -1,16 +1,18 @@
-import type { GitWorktreeReader } from "@/server/git-worktrees";
 import type { StateStore, TestRunRequester } from "@/server/state-store";
-import { PresetArgumentsError, type ProjectTestCommandResolver } from "@/server/test-command";
+import { PresetArgumentsError } from "@/server/test-command";
 import type { Project, TestPreset, TestRun } from "@/shared/contracts";
-import { scopedRunTestSchema, scopedTestPresetsSchema, scopedTestRunSchema, type ScopedTestRunStatus } from "@/shared/contracts/scoped-verification";
+import { scopedRunTestSchema, scopedTestRunSchema, type ScopedTestRunStatus } from "@/shared/contracts/scoped-verification";
 import { type AuthenticatedPrincipal } from "../identity";
 import { leaseTokenHash } from "../lifecycle";
 import { RuntimeAccessDenied, ScopedRuntimeError, type RuntimeAuthorizer } from "../runtime";
 import { testProfileFor } from "../environments";
-import type { ScopedConfigurationSession } from "../environments";
-import { projectTestPreset } from "./preset-timeout";
 import type { VerificationService } from "./verification-service";
 import type { VerificationJobs } from "./verification-jobs";
+
+export interface ScopedVerificationSession {
+  owner: string;
+  claimToken(projectId: string, reservationId: string): string;
+}
 
 /** Shared application policy; all caller bindings come from authenticated server context. */
 export class ScopedVerificationService {
@@ -18,8 +20,6 @@ export class ScopedVerificationService {
   constructor(
     private readonly authorizer: RuntimeAuthorizer,
     private readonly store: Pick<StateStore, "getProject" | "getTestRunRequester" | "getTestRunStatus" | "authorizeReservation">,
-    private readonly git: Pick<GitWorktreeReader, "list">,
-    private readonly commands: Pick<ProjectTestCommandResolver, "discover">,
     private readonly verification: VerificationService,
     tests?: VerificationJobs,
     humanDispatch?: (run: TestRun, requester: import("@/server/state-store").HumanTestRunRequester) => void,
@@ -36,34 +36,7 @@ export class ScopedVerificationService {
     });
   }
 
-  async presets(actor: AuthenticatedPrincipal, value: unknown) {
-    const input = parse(scopedTestPresetsSchema, value);
-    this.check(actor, input.projectId);
-    const project = this.project(input.projectId);
-    let trees;
-    try { trees = await this.git.list(project.repositoryPath); }
-    catch { throw new ScopedRuntimeError("worktree_unavailable", "Worktree discovery is unavailable."); }
-    this.check(actor, input.projectId);
-    // An execution-only credential needs its own exact-path discovery; projects:read is independent.
-    let remaining = 256;
-    const result = trees.filter(tree => !tree.prunable).slice(0, 64).map(tree => ({
-      worktreePath: tree.path,
-      presets: this.discover(tree.path).slice(0, remaining).map(preset => {
-        remaining--;
-        return { id: preset.id, timeoutMs: projectTestPreset(this.project(input.projectId), preset).timeoutMs };
-      }),
-    }));
-    this.check(actor, input.projectId);
-    if (Buffer.byteLength(JSON.stringify(result)) > 64 * 1024) throw new ScopedRuntimeError("discovery_limit", "Test discovery exceeds the response limit.");
-    return result;
-  }
-
-  private discover(path: string): TestPreset[] {
-    try { return this.commands.discover(path); }
-    catch { throw new ScopedRuntimeError("preset_discovery_unavailable", "Test preset discovery is unavailable."); }
-  }
-
-  async enqueue(actor: AuthenticatedPrincipal, session: ScopedConfigurationSession, value: unknown): Promise<ScopedTestRunStatus> {
+  async enqueue(actor: AuthenticatedPrincipal, session: ScopedVerificationSession, value: unknown): Promise<ScopedTestRunStatus> {
     const input = parse(scopedRunTestSchema, value);
     this.check(actor, input.projectId);
     if (!this.dispatchAvailable) throw new ScopedRuntimeError("test_queue_unavailable", "Scoped test dispatch authorization is unavailable.");

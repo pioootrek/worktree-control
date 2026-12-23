@@ -1,5 +1,6 @@
 import type { DashboardChangeKind, DashboardResponse, ProjectSnapshot, ProjectView, RuntimeSnapshot } from "@/shared/contracts";
 import type { WebExportStatus } from "@/shared/contracts/godot-web";
+import { redactProject } from "../modules/environments";
 import type { DatabaseAdmission } from "../database-admission";
 
 export interface ProjectAdministrationService {
@@ -38,7 +39,7 @@ export function projectAdminHandler(dependencies: ProjectAdministrationDependenc
       case "configure-godot-web": {
         const project = await service.configureGodotWeb(request.projectId, request.config);
         publish({ kinds: ["topology", "metadata"], projectIds: [request.projectId] });
-        return { project: projectSummary(project) };
+        return { project: redactProject(project) };
       }
       case "rebuild-web-export": {
         const webExport = await service.rebuildWebExport(request.projectId);
@@ -49,11 +50,7 @@ export function projectAdminHandler(dependencies: ProjectAdministrationDependenc
   });
 }
 
-/**
- * Project fields returned over the socket. Environment values, profiles and preset maps have no
- * aggregate bound, so they stay out of the reply; the CLI never reads them.
- */
-export type ProjectSummary = Omit<ProjectView, "environment" | "environmentProfiles" | "testEnvironmentProfiles" | "testPresetProfiles" | "testPresetTimeouts">;
+export type ProjectSummary = ProjectView;
 
 /** Runtime state without its retained log tail. */
 export type RuntimeSummary = Omit<RuntimeSnapshot, "logs">;
@@ -69,30 +66,6 @@ export interface ProjectOverviewEntry extends Pick<ProjectSnapshot, "discoveryEr
   runtime: RuntimeSummary;
 }
 
-/** An explicit allowlist, so a new project field never reaches the socket reply by default. */
-export function projectSummary(project: ProjectView): ProjectSummary {
-  return {
-    id: project.id,
-    name: project.name,
-    repositoryPath: project.repositoryPath,
-    port: project.port,
-    launchPreset: project.launchPreset,
-    tlsMode: project.tlsMode,
-    tlsKeyPath: project.tlsKeyPath,
-    tlsCertPath: project.tlsCertPath,
-    tlsCaPath: project.tlsCaPath,
-    executable: project.executable,
-    args: project.args,
-    selectedEnvironmentProfile: project.selectedEnvironmentProfile,
-    godotWeb: project.godotWeb,
-    healthcheckPath: project.healthcheckPath,
-    startupTimeoutMs: project.startupTimeoutMs,
-    selectedWorktreePath: project.selectedWorktreePath,
-    createdAt: project.createdAt,
-    updatedAt: project.updatedAt,
-  };
-}
-
 function runtimeSummary(runtime: RuntimeSnapshot): RuntimeSummary {
   return {
     phase: runtime.phase,
@@ -106,7 +79,7 @@ function runtimeSummary(runtime: RuntimeSnapshot): RuntimeSummary {
 }
 
 function overviewProject(project: ProjectView): OverviewProject {
-  const { godotWeb: _godotWeb, ...overview } = projectSummary(project);
+  const { godotWeb: _godotWeb, ...overview } = redactProject(project);
   void _godotWeb;
   return overview;
 }

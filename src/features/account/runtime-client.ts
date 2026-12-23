@@ -1,18 +1,13 @@
 import type { HumanVerificationRequest } from "@/shared/contracts/human-verification";
-import type { HumanConfigurationRequest } from "@/shared/contracts/human-configuration";
-import type {
-  ScopedConfigurationReceipt,
-  ScopedEnvironmentProfiles,
-  ScopedProjectConfiguration,
-} from "@/shared/contracts/scoped-configuration";
 import type { ScopedTestRunStatus } from "@/shared/contracts/scoped-verification";
 
 /**
- * Cookie-authenticated scoped runtime routes: tests and configuration.
- * Project reads, claims and runtime control moved to the shared operations
- * client (`@/features/projects/project-reads-client`); `/api/runtime/read` and
- * `/api/runtime/mutate` are retired. No dashboard view mounts these routes
- * today, and they stay covered by their HTTPS and provider tests.
+ * The cookie-authenticated scoped test route (`/api/runtime/tests`), until D3-7
+ * replaces it. Project reads, claims, runtime control and configuration moved to
+ * the shared operations client (`@/features/projects/project-reads-client`);
+ * `/api/runtime/read`, `/api/runtime/mutate` and `/api/runtime/configuration`
+ * are retired, and preset discovery is `test_preset.list`. No dashboard view
+ * mounts this route today, and it stays covered by its HTTPS and provider tests.
  * Authority is entirely server-owned: the caller sends resource/intent DTOs
  * only and presents the backend's denial codes honestly instead of inferring
  * rights.
@@ -34,7 +29,6 @@ export interface CompactEnvelope<T> {
   status: T;
 }
 export type ScopedTestRunEnvelope = CompactEnvelope<ScopedTestRunStatus>;
-export type ScopedTestPresets = Array<{ worktreePath: string; presets: Array<{ id: string; timeoutMs: number }> }>;
 
 async function call<T>(path: string, body: unknown, signal?: AbortSignal): Promise<T> {
   const response = await fetch(path, {
@@ -50,20 +44,6 @@ async function call<T>(path: string, body: unknown, signal?: AbortSignal): Promi
   return value as T;
 }
 
-/** Server response per configuration operation; keeps panels free of casts so a shape drift fails typecheck. */
-export interface HumanConfigurationResultMap {
-  profiles: ScopedEnvironmentProfiles;
-  select_environment_profile: ScopedConfigurationReceipt;
-  configuration: ScopedProjectConfiguration;
-  set_test_preset_timeout: ScopedConfigurationReceipt;
-}
-export function runtimeConfiguration<R extends HumanConfigurationRequest>(request: R, signal?: AbortSignal): Promise<HumanConfigurationResultMap[R["operation"]]> {
-  return call("/api/runtime/configuration", request, signal);
-}
-
-export function testPresets(projectId: string, signal?: AbortSignal): Promise<ScopedTestPresets> {
-  return call("/api/runtime/tests", { operation: "presets", projectId } satisfies HumanVerificationRequest, signal);
-}
 export function enqueueTest(input: { projectId: string; worktreePath: string; presetId: string; idempotencyKey: string; reservationId?: string }, signal?: AbortSignal): Promise<ScopedTestRunEnvelope> {
   return call("/api/runtime/tests", { operation: "enqueue", ...input } satisfies HumanVerificationRequest, signal);
 }

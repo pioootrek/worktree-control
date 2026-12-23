@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from "vitest";
 
-import type { TestQueueStatus, TestRun, WorktreeTestPresets } from "../../src/shared/contracts";
+import type { TestQueueStatus, TestRun } from "../../src/shared/contracts";
+import type { ConfigurationResult } from "../../src/shared/contracts/configuration-results";
 import { startControllerFixture, waitFor, type ControllerFixture, type FixtureMcpClient } from "../support/controller-fixture";
 
 async function waitForPhase(
@@ -23,10 +24,15 @@ describe("managed test queue through a real controller", () => {
     const mcp = await fixture.mcp();
     try {
       const [node, django] = fixture.projects;
-      const nodePresets = await mcp.call<WorktreeTestPresets[]>("list_test_presets", { projectId: node!.id });
-      const djangoPresets = await mcp.call<WorktreeTestPresets[]>("list_test_presets", { projectId: django!.id });
-      expect(nodePresets.find(({ worktreePath }) => worktreePath === node!.main)?.presets.map(({ id }) => id)).toContain("node:test");
-      expect(djangoPresets.find(({ worktreePath }) => worktreePath === django!.main)?.presets.map(({ id }) => id)).toContain("django:test");
+      const operations = await fixture.mcp(undefined, "/mcp/operations");
+      try {
+        for (const [project, id] of [[node!, "node:test"], [django!, "django:test"]] as const) {
+          const page = await operations.call<ConfigurationResult<"test_preset.list">>("test_preset_list", { registrationId: project.id });
+          expect(page.registrationId).toBe(project.id);
+          expect(page.worktrees.find(tree => tree.worktreePath === project.main)?.presets)
+            .toContainEqual(expect.objectContaining({ id, enqueueable: true }));
+        }
+      } finally { await operations.close(); }
 
       const nodeRun = await mcp.call<TestRun>("run_test", {
         projectId: node!.id, worktreePath: node!.main, presetId: "node:test", idempotencyKey: "portable-node",

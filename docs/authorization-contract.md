@@ -7,7 +7,7 @@ status: "active"
 
 # Authorization contract
 
-**Unreleased breaking change.** The registry contains 69 operations.
+**Unreleased breaking change.** The registry contains 88 operations.
 The original four reads now run alongside [thread creation](#knowledge-thread-write-d2b-2),
 26 other [Knowledge content operations](#knowledge-content-and-approvals-d3-2a),
 five [attachment operations](#knowledge-attachments-d3-2c),
@@ -17,10 +17,11 @@ four [account operations](#account-administration-d3-1a), five
 [role operations](#role-administration-d3-1b), two
 [agent token operations](#agent-tokens-d3-1c), two operations for
 [human enrollment and recovery](#human-enrollment-and-recovery-d3-1d),
-three [coordination operations](#coordination-authority-d1c-1), and
-[four claim and six runtime operations](#claims-and-runtime-d3-4-and-d3-5).
+three [coordination operations](#coordination-authority-d1c-1),
+[four claim and six runtime operations](#claims-and-runtime-d3-4-and-d3-5)
+and [19 configuration and preset operations](#configuration-and-presets-d3-6).
 The coordination operations serve the API, the online unix socket and MCP protocol
-messages. The MCP catalogue contains 64 tool descriptors for a full-authority caller.
+messages. The MCP catalogue contains 83 tool descriptors for a full-authority caller.
 Only `session.describe` reaches the worker listener. It
 is served through `POST /api/operations/session.describe` on the API listener,
 private unix socket and configured HTTPS worker listener, through the MCP
@@ -912,13 +913,14 @@ means 80. Host is not used to approve an Origin. Duplicate credentials remain vi
 transport singleton fields, including Accept and MCP protocol version, fail.
 Batches fail before SDK dispatch. GET returns 405 with `Allow: POST, DELETE`.
 
-The adapter declares 64 tool descriptors. Three additional operations
+The adapter declares 83 tool descriptors. Three additional operations
 in the MCP registry serve protocol messages. Initialize calls
 `coordination.open`, a bound ping calls `coordination.renew`, and DELETE
 calls `coordination.close`. They have no tool descriptors.
-Agents in account mode see 50 tools. These cover session description, three
+Agents in account mode see 69 tools. These cover session description, three
 project reads, one project wait, six project and registration writes,
-31 Knowledge operations, three claim operations and five runtime operations.
+31 Knowledge operations, three claim operations, five runtime operations
+and 19 configuration and preset operations.
 The six writes require permissions held by humans or full authority under
 the current role table. Seeing a tool grants no permission. Calling a hidden account or role
 tool or `knowledge_approve_memory` gives the same answer as calling an unknown
@@ -3116,6 +3118,58 @@ the server and the claim alone. A claim stops resolving at expiry.
 See [schema step 61](architecture.md#claim-cutover-schema-step-61-integration-branch-only)
 for clock persistence, legacy retirement and audit retention.
 
+### Configuration and presets (D3-6)
+
+The online API, operator socket and MCP mount the first 18 operations
+of [section 3.5](authorization-operation-dispositions.md#35-configuration)
+and `test_preset.list`. The worker and offline CLI exclude all 19.
+The [input schemas](../src/shared/contracts/configuration-operations.ts)
+address a registration. The [result schemas](../src/shared/contracts/configuration-results.ts)
+allow literals only on the three value reads. The
+[operator guide](authentication.md#configure-a-registration-integration-branch)
+maps tools to grants. On MCP replace the dot in the operation ID with
+an underscore. The CLI takes `configuration OPERATION --input-stdin`
+and an optional `--idempotency-key KEY` on writes.
+
+All 12 writes take the registration lifecycle hold, resolve the registration
+and its claim slot and require the current permission on the parent.
+An occupied slot additionally requires the exact holding session and the
+pinned worktree. Registration-wide edits use the pinned tree even if a
+different tree is selected. A timeout targets its explicit worktree.
+The caller cannot supply a reservation ID. An optional
+`expectedMappingVersion` guards against a changed parent. After discovery
+and before the first write, recheck authority and the slot. The store
+validates preconditions before calling the runner's declared commit point,
+then commits the revision-guarded update and audit together. Selecting the
+current profile while stopped or repeating an unchanged timeout keeps the revision.
+A profile operation never starts a process.
+
+Structure writes preserve the literal of each retained variable. In the
+stored profile map JSON `null` means declared but unset. Only strings,
+including the empty string, reach launches and explicit value reads.
+The three structure writes and `config.environment_values_set` accept
+`expectedRevision`. Editors send the revision of the snapshot being edited.
+The store refuses a mismatch with `revision_conflict` before replacing names
+or patching the active profile. Write-only callers can omit the revision.
+The value operations accept patches over declared names. They retain
+a keyed input digest and a receipt of registration, profile, changed
+names and revision. Replay checks current access. Vault metadata contains
+only entry IDs and revisions. The registration's profile payloads stay
+sealed during that metadata read.
+
+The value writes and six configuration reads have a 5 MiB allowance on
+their respective request or response and share the large-request budget.
+Structure and TLS requests allow 64 KiB on all three online transports.
+Preset discovery is a query bounded to 64 worktrees, 256 presets and
+64 KiB in total. The last returned worktree may contain a partial list
+if it reaches the preset limit. Later worktrees are omitted. An empty
+list for a returned worktree means discovery found no presets there.
+Concurrent callers may share discovery. Each release
+resolves the caller's eligibility and effective timeouts again. Until
+D3-7, any live claim blocks legacy test admission, including the holder's.
+Only full authority may enqueue with a server profile. The
+result excludes commands, arguments and environment values.
+
 ### Commit point
 
 Decision N. The operation definition fixes the commit point through
@@ -4207,8 +4261,8 @@ the CLI owns lock-first socket/offline selection and offline drain before releas
   not before the grants snapshot is mounted, and the release stays blocked on
   conforming IDs, prevention and an approved repair procedure. The upgrade does
   not remap them, and the grammar is not widened.
-- Until D3-6 and D3-7, legacy configuration writes and test admission
-  cannot establish exact session ownership. They refuse a live claim.
+- Until D3-7, legacy test admission cannot establish exact session
+  ownership. It refuses a live claim.
   A legacy reservation ID never substitutes for the holder binding.
 - The project resource views in row 1.R moved
   to the operations listener. The test queue and capacity resources remain
