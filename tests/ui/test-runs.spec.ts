@@ -4,6 +4,7 @@ import {
   dashboardFixture, fixtureRunId, mountDashboard, testRunFixture,
   type FixtureDashboard, type FixtureOperationCall, type FixtureTestRuns, type TestRunOutcome,
 } from "./dashboard-fixture";
+import { openSystemDialog } from "./shell-actions";
 
 // The installation dashboard's test runs (D3-7) over the fixture's store, which selects history by its window and
 // whose controller clock runs a second ahead of the browser's: a refresh right after an enqueue must reach past now.
@@ -143,5 +144,37 @@ test("an administrator stops another session's run with a reason, after a confir
   expect(stops[0]!.idempotencyKey).not.toBeNull();
   expect(tests.committed.get(stops[0]!.idempotencyKey!)).toBe("test_run.admin_stop");
   expect(data.projects[0]!.testRuns[0]!.phase).toBe("cancelled");
+  expect(errors).toEqual([]);
+});
+
+test("a paused queue and a cut output are named, and neither is while the queue works and the output is whole", async ({ page }) => {
+  const data = dashboardFixture();
+  data.testQueue = { limit: 2, running: 0, queued: 0, admissionAvailable: false };
+  data.projects[0]!.testRuns = [testRunFixture({ logs: Array.from({ length: 201 }, (_, index) => `line ${index}`) })];
+  const { errors } = await mountDashboard(page, data);
+  await openSystemDialog(page, "tests.openSettings");
+  // Free slots are shown, and that nothing starts in them.
+  await expect(page.locator("[data-test-queue-usage]")).toHaveText(en("tests.queueUsageAvailable", { running: 0, queued: 0, available: 2 }));
+  await expect(page.locator("[data-test-queue-blocked]")).toHaveText(en("tests.queueBlocked"));
+  await page.keyboard.press("Escape");
+
+  const screen = await openTests(page);
+  await screen.getByRole("button", { name: en("testView.detailsFor", { name: "test", branch: "main" }), exact: true }).first().click();
+  const detail = page.getByRole("dialog");
+  await detail.getByRole("button", { name: en("tests.output.load"), exact: true }).click();
+  await expect(detail.locator("[data-test-output]")).toContainText("line 200");
+  await expect(detail.locator("[data-test-output-truncated]")).toHaveText(en("tests.output.truncated"));
+
+  // The next reads: a short output, and a queue that takes work again.
+  data.projects[0]!.testRuns[0]!.logs = ["line 1"];
+  data.testQueue.admissionAvailable = true;
+  await detail.getByRole("button", { name: en("tests.output.reload"), exact: true }).click();
+  await expect(detail.locator("[data-test-output]")).toHaveText("line 1");
+  await expect(detail.locator("[data-test-output-truncated]")).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  await page.reload();
+  await openSystemDialog(page, "tests.openSettings");
+  await expect(page.locator("[data-test-queue-usage]")).toBeVisible();
+  await expect(page.locator("[data-test-queue-blocked]")).toHaveCount(0);
   expect(errors).toEqual([]);
 });

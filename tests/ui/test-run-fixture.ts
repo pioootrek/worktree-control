@@ -39,7 +39,7 @@ export interface FixtureTestRun extends TelemetrySummary {
   origin: string | null;
 }
 
-export type FixtureTestQueue = Pick<TestRunQueue, "limit" | "running" | "queued">;
+export type FixtureTestQueue = Pick<TestRunQueue, "limit" | "running" | "queued"> & { /** Absent means the queue takes work. */ admissionAvailable?: boolean };
 
 const WORKTREE = "/fixture/web";
 /** The start of the minute an hour before this module loaded: what every stored run's times count from. */
@@ -248,7 +248,7 @@ function decide(operation: TestRunOperationId, input: TestRunInput<TestRunOperat
     const runs = context.snapshots.flatMap(snapshot => snapshot.testRuns);
     const running = Math.max(context.queue.running, runs.filter(run => run.phase === "running").length);
     const queued = Math.max(context.queue.queued, runs.filter(run => run.phase === "queued").length);
-    return { limit: context.queue.limit, running, queued, available: Math.max(0, context.queue.limit - running) };
+    return { limit: context.queue.limit, running, queued, available: Math.max(0, context.queue.limit - running), admissionAvailable: context.queue.admissionAvailable ?? true };
   };
   switch (operation) {
     case "test_queue.read": return ok(queue());
@@ -264,7 +264,7 @@ function decide(operation: TestRunOperationId, input: TestRunInput<TestRunOperat
     case "test_run.logs": {
       const { runId, limit } = input as TestRunInput<"test_run.logs">;
       const run = runOf(runId);
-      return run ? ok({ lines: run.logs.slice(-limit) }) : missing();
+      return run ? ok({ lines: run.logs.slice(-limit), truncated: run.logs.length > limit || run.logs.length >= 200 }) : missing();
     }
     case "test_run.summary": {
       const run = runOf((input as TestRunInput<"test_run.summary">).runId);

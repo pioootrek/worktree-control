@@ -50,7 +50,7 @@ export function TestRunLiveDetail({ session, entry, administer = false, onChange
 }) {
   const { t } = useI18n();
   const [status, setStatus] = useState<Loaded<TestRunFullStatus>>({ state: "idle" });
-  const [logs, setLogs] = useState<Loaded<string[]>>({ state: "idle" });
+  const [logs, setLogs] = useState<Loaded<{ lines: string[]; truncated: boolean }>>({ state: "idle" });
   const [cancelling, setCancelling] = useState(false);
   const [cancelError, setCancelError] = useState<string | null>(null);
   const statusRequest = useRef<AbortController | null>(null);
@@ -117,7 +117,7 @@ export function TestRunLiveDetail({ session, entry, administer = false, onChange
     try {
       const value = await session.read("test_run.logs", { runId: entry.runId, limit: TEST_RUN_LOGS_MAX_LIMIT }, controller.signal);
       if (controller.signal.aborted) return;
-      setLogs({ state: "loaded", value: [...value.lines] });
+      setLogs({ state: "loaded", value: { lines: [...value.lines], truncated: value.truncated } });
     } catch (cause) {
       if (!controller.signal.aborted) setLogs({ state: "failed", message: testRunFailureMessage(cause, latest.current.t("tests.output.failed")) });
     }
@@ -260,8 +260,9 @@ export function TestRunLiveDetail({ session, entry, administer = false, onChange
       </div>
       <p className="text-xs text-muted-foreground">{t("tests.output.hint", { limit: TEST_RUN_LOGS_MAX_LIMIT })}</p>
       {logs.state === "failed" ? <Alert variant="destructive" data-test-output-error><AlertTriangle aria-hidden /><AlertDescription>{logs.message}</AlertDescription></Alert> : null}
+      {logs.state === "loaded" && logs.value.truncated ? <p className="text-xs text-warning-foreground" data-test-output-truncated>{t("tests.output.truncated")}</p> : null}
       {logs.state === "loaded" ? <pre ref={outputRef} tabIndex={0} role="region" aria-label={t("tests.output.title")} data-test-output
-        className="max-h-96 scroll-mt-4 overflow-auto whitespace-pre-wrap break-all rounded-md bg-muted p-3 font-mono text-xs focus-visible:outline-2 focus-visible:outline-primary">{logs.value.join("\n") || "—"}</pre> : null}
+        className="max-h-96 scroll-mt-4 overflow-auto whitespace-pre-wrap break-all rounded-md bg-muted p-3 font-mono text-xs focus-visible:outline-2 focus-visible:outline-primary">{logs.value.lines.join("\n") || "—"}</pre> : null}
     </div>
   </div>;
 }
