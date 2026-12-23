@@ -740,7 +740,9 @@ function decideConfiguration(projects: FixtureProject[], operation: Configuratio
       case "test_preset.list": {
         const trees = [...(registration.discovered?.worktrees ?? [])].sort((left, right) => (left.path < right.path ? -1 : 1)).slice(0, 64);
         const json: ConfigurationResult<"test_preset.list"> = {
-          registrationId, worktrees: trees.map(tree => ({ worktreePath: tree.path, presets: (configuration.presets[tree.path] ?? []).map(preset => ({ ...preset })) })),
+          registrationId, worktrees: trees.map(tree => ({ worktreePath: tree.path, presets: (configuration.presets[tree.path] ?? []).map(preset => ({
+            ...preset, enqueueable: preset.enqueueable && registration.claim === "none" && project.status !== "archived" && permissionsOf(project).includes("tests:run"),
+          })) })),
         };
         return { status: 200, json };
       }

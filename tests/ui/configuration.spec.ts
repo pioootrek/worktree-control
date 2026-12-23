@@ -143,15 +143,18 @@ test("values are read only on request, only changed names are written, and no li
   // Another profile's literals were never read.
   expect(await exposed(page, [STAGING_LITERAL])).toEqual([]);
 
-  // One literal changes, one is removed explicitly; the unchanged names are not sent.
+  // One literal changes, one is removed explicitly, and a name without one gets the empty string by an edit that
+  // leaves its field empty; the unchanged names, the untouched empty string included, are not sent.
   await valueField(dialog, "FEATURE_FLAG").fill(FLAG_OFF);
+  await valueField(dialog, "UNSET_ONE").fill("x");
+  await valueField(dialog, "UNSET_ONE").fill("");
   await dialog.getByRole("button", { name: en("environment.unsetValue", { variable: "API_URL" }), exact: true }).click();
   await expect(valueField(dialog, "API_URL")).toHaveAttribute("placeholder", en("environment.valueUnsetPending"));
   await dialog.getByRole("button", { name: en("environment.saveValues"), exact: true }).click();
   await expect.poll(() => writeBodies(configuration)).toEqual([
-    ["profile.values_set", { registrationId: "web", expectedMappingVersion: 1, name: "default", values: { API_URL: null, FEATURE_FLAG: FLAG_OFF } }],
+    ["profile.values_set", { registrationId: "web", expectedMappingVersion: 1, name: "default", values: { API_URL: null, FEATURE_FLAG: FLAG_OFF, UNSET_ONE: "" } }],
   ]);
-  await expect.poll(() => snapshot.project.environmentProfiles[0]!.environment).toEqual({ API_URL: null, EMPTY_ONE: "", FEATURE_FLAG: FLAG_OFF, UNSET_ONE: null });
+  await expect.poll(() => snapshot.project.environmentProfiles[0]!.environment).toEqual({ API_URL: null, EMPTY_ONE: "", FEATURE_FLAG: FLAG_OFF, UNSET_ONE: "" });
   expect(configuration.revision("web")).toBe(2);
   await expect(valueField(dialog, "FEATURE_FLAG")).toHaveValue(FLAG_OFF);
 
@@ -270,10 +273,9 @@ const REFUSALS: Array<[string, (data: FixtureDashboard, registry: FixtureRegistr
     data.projects[0]!.runtime = { ...data.projects[0]!.runtime, phase: "running", worktreePath: "/fixture/web", startedAt: "2026-01-01T12:00:00.000Z" };
   }, "configuration.reason.runtimeActive"],
   ["another session's claim", (_data, registry) => { registry.claims = { web: OTHER_CLAIM }; }, "registration.reason.claimHeld"],
-  ["a claim of this session on another worktree", (data, registry) => {
-    data.projects[0]!.worktrees.push({ ...data.projects[0]!.worktrees[0]!, path: "/fixture/web-alt", branch: "feature/alt" });
+  ["the pinned worktree no longer being available", (_data, registry) => {
     registry.claims = { web: { relation: "own", claimId: fixtureClaimId(8), worktreePath: "/fixture/web-alt", expiresAt: "2099-01-01T12:15:00.000Z" } };
-  }, "configuration.reason.claimPinsOther"],
+  }, "registration.reason.worktreeUnavailable"],
   ["a remapped registration", (_data, registry) => { registry.mappingVersions = { web: 2 }; }, "projectManage.reason.mappingConflict"],
 ];
 for (const [label, change, reason] of REFUSALS) {

@@ -116,8 +116,10 @@ function discovered(snapshot: FixtureSnapshot, path: string, mutation: boolean) 
 function eligible(project: FixtureProject, preset: { id: string; profile?: string }): boolean {
   const name = project.testPresetProfiles[preset.id] ?? preset.profile ?? "tooling";
   const profile = project.testEnvironmentProfiles.find(candidate => candidate.name === name) ?? BUILT_IN_TEST_PROFILES.find(candidate => candidate.name === name);
-  if (!profile || profile.policy.mode !== "clean") return false;
-  return profile.requiredVariables.every(variable => typeof profile.environment[variable] === "string");
+  if (!profile) return false;
+  const inherited = project.environmentProfiles.find(item => item.name === profile.policy.serverProfile);
+  if (profile.policy.mode === "inherit-server-profile" && !inherited) return false;
+  return profile.requiredVariables.every(variable => typeof (profile.environment[variable] ?? inherited?.environment[variable]) === "string");
 }
 
 /** One configuration read, decided over the context. */
@@ -153,7 +155,7 @@ function decideRead(operation: Exclude<ConfigurationOperationId, ConfigurationMu
       return ok({ ...base, name: profile.name, values: literals(profile.environment) });
     }
     case "test_preset.list": {
-      // Enqueueability is advisory: no other session's claim, a claim of this session only on its own worktree, an active project.
+      // Until D3-7 even the holder cannot queue a legacy job while a claim is live.
       const worktrees = [];
       let remaining = 256;
       for (const worktree of snapshot.worktrees.filter(candidate => !candidate.prunable).slice(0, 64)) {
@@ -161,7 +163,7 @@ function decideRead(operation: Exclude<ConfigurationOperationId, ConfigurationMu
         if (!Array.isArray(presets)) return presets;
         const shown = presets.slice(0, remaining);
         remaining -= shown.length;
-        const allowed = !context.archived && (context.claim === undefined || (context.claim.relation === "own" && context.claim.worktreePath === worktree.path));
+        const allowed = !context.archived && !context.claim;
         worktrees.push({ worktreePath: worktree.path, presets: shown.map(preset => ({
           id: preset.id, timeoutMs: project.testPresetTimeouts[preset.id] ?? preset.timeoutMs, enqueueable: allowed && eligible(project, preset),
         })) });
@@ -186,7 +188,8 @@ function decideMutation(operation: ConfigurationMutationId, raw: ConfigurationIn
   // Preparation: the discovered worktree the write is bound to, a timeout's discovered preset, and the TLS launch.
   const trees = snapshot.worktrees.filter(worktree => !worktree.prunable).map(worktree => worktree.path);
   const timeout = operation === "preset.timeout_set" ? raw as ConfigurationInput<"preset.timeout_set"> : null;
-  const path = timeout ? timeout.worktreePath : project.selectedWorktreePath ?? trees[0];
+  const path = timeout ? timeout.worktreePath : context.claim?.worktreePath
+    ?? trees.find(tree => tree === project.selectedWorktreePath) ?? trees[0];
   if (!path || !trees.includes(path)) return conflict("worktree_unavailable");
   if (timeout) {
     const presets = discovered(snapshot, path, true);
