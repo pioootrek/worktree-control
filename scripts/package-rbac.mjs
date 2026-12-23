@@ -5093,8 +5093,11 @@ try {
       legacyRegrant: "removed (D3-1b): identity grant-knowledge is refused; access returns only through role.grant (evidence.roles.agent)",
       ownerConvertedToHumanAdmin: humanId, ownerRecovery: "retired: the operator issues the new agent credential with account.token_issue in better-auth; it grants nothing and is refused in token mode" };
   // D3-1a: every surface in every mode answered the account operations as the contract requires.
-  assert.deepEqual(accountEvidence.catalogues, { open: { caller: "installation", tools: 64, accountTools: true }, token: { caller: "installation", tools: 64, accountTools: true },
-    "better-auth": { caller: "agent", tools: 50, accountTools: false } });
+  assert.deepEqual(accountEvidence.catalogues, {
+    open: { caller: "installation", tools: FULL_TOOLS.length, accountTools: true },
+    token: { caller: "installation", tools: FULL_TOOLS.length, accountTools: true },
+    "better-auth": { caller: "agent", tools: OPERATION_TOOLS.length, accountTools: false },
+  });
   for (const mode of ["open", "token"]) for (const surface of ["unix", "cli-offline", "worker-tls", "mcp", "api-bearer"]) {
     assert(accountEvidence.refusals.some(entry => entry.mode === mode && entry.surfaces.includes(surface)), `${surface}/${mode} account refusals`);
   }
