@@ -44,7 +44,6 @@ const registrationId = "11111111-1111-4111-8111-111111111111";
 const PRESET = "node:test";
 const presented = { bearers: [], providerSession: null, legacySecret: false, browserHeaders: false };
 const preset = { id: PRESET, name: "test", adapter: "node" as const, timeoutMs: 10_000 };
-const window = { from: "2026-12-01T00:00:00.000Z", to: "2026-12-31T00:00:00.000Z" };
 const refusal = (category: string, reason: string, effect: string | null = "not_started") => ({ ok: false, error: { category, reason, effect } });
 
 const observation = (): TestSourceObservation => ({

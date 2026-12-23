@@ -76,7 +76,7 @@ export function useTelemetry({ registrationId, session, onRefused }: {
     setSelected([]);
     setComparison(null);
     latest.current.onRefused?.();
-  }, [comparisonSlot, historySlot, metricsSlot]);
+  }, [comparisonSlot, historySlot, metricsSlot, setComparison, setDenial, setGeneration, setHistory, setMetrics, setSelected]);
 
   useEffect(() => {
     const request = metricsSlot.begin();
