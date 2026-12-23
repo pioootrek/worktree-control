@@ -1,7 +1,7 @@
 "use client";
 
 import { useId, useRef, useState, type MouseEvent } from "react";
-import { Activity, AlertTriangle, Clock3, ListFilter, RefreshCw, ShieldQuestion, Square } from "lucide-react";
+import { Activity, AlertTriangle, Clock3, ListFilter, LoaderCircle, RefreshCw, ShieldQuestion, Square } from "lucide-react";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -69,7 +69,12 @@ export function TestsDashboard({ snapshots, aggregate, configuration, enqueue, s
   const selected = rows.find((row) => row.run.runId === selectedId);
   const selectedCodeState = selected ? currentCodeState(selected) : "unknown";
   const selectedNeedsRefresh = selected?.reasons.some((reason) => ["metadata_missing", "metadata_stale", "metadata_unavailable", "status_error", "current_dirty"].includes(reason));
-  const failures = snapshots.filter((snapshot) => snapshot.tests.failure !== null);
+  // A registration whose runs were never read shows no counts; one read before keeps them, possibly stale.
+  const unread = snapshots.filter((snapshot) => snapshot.tests.failure !== null && snapshot.tests.runs === null);
+  const stale = snapshots.filter((snapshot) => snapshot.tests.failure !== null && snapshot.tests.runs !== null);
+  const loading = snapshots.length > 0 && snapshots.every((snapshot) => snapshot.tests.runs === null && snapshot.tests.failure === null);
+  /** Set before the first await: a second click before the re-render sends nothing. */
+  const cancelPending = useRef(false);
   const truncated = snapshots.some((snapshot) => snapshot.tests.truncated);
   const label = (row: Row) => row.branch ?? shortWorktree(row.run.worktreePath);
   const normalized = query.trim().toLowerCase();
@@ -90,11 +95,12 @@ export function TestsDashboard({ snapshots, aggregate, configuration, enqueue, s
     setView(nextView); setResult(nextResult); setSource(nextSource); setQuery(""); setProject(ALL); setWorktree(ALL); setPreset(ALL); setPeriod(ALL); setPage(0);
   };
   const cancel = async (runId: string) => {
-    if (!session) return;
+    if (!session || cancelPending.current) return;
+    cancelPending.current = true;
     setCancelling(runId);
     try { await session.write("test_run.cancel", { runId }, t("tests.cancelRequested")); }
     catch (cause) { setError(testRunFailureMessage(cause, t("projectManage.failure.failed"))); }
-    finally { setCancelling(null); }
+    finally { cancelPending.current = false; setCancelling(null); }
   };
   const refresh = async (id: string, name: string) => {
     setRefreshing(id);
@@ -141,9 +147,13 @@ export function TestsDashboard({ snapshots, aggregate, configuration, enqueue, s
   </div></>;
   return <section ref={sectionRef} data-tests-dashboard className="min-w-0 space-y-5" aria-label={t("tests.tab")}>
     <div className="flex flex-wrap items-center justify-between gap-3"><p className="text-sm text-muted-foreground">{t("testView.lead")}</p><TestRunDialog snapshots={snapshots} configuration={configuration} enqueue={enqueue} /></div>
-    {failures.length ? <Alert variant="warning" role="status" data-test-runs-failure><AlertTriangle aria-hidden /><AlertDescription>
-      <ul className="space-y-1">{failures.map((snapshot) => <li key={snapshot.project.id}>{t("tests.runsFailure", { name: snapshot.project.name })} {testReadFailureText(snapshot.tests.failure!, t)}</li>)}</ul>
+    {unread.length ? <Alert variant="destructive" data-test-runs-unread><AlertTriangle aria-hidden /><AlertDescription>
+      <ul className="space-y-1">{unread.map((snapshot) => <li key={snapshot.project.id}>{t("tests.runsUnread", { name: snapshot.project.name })} {testReadFailureText(snapshot.tests.failure!, t)}</li>)}</ul>
     </AlertDescription></Alert> : null}
+    {stale.length ? <Alert variant="warning" role="status" data-test-runs-failure><AlertTriangle aria-hidden /><AlertDescription>
+      <ul className="space-y-1">{stale.map((snapshot) => <li key={snapshot.project.id}>{t("tests.runsFailure", { name: snapshot.project.name })} {testReadFailureText(snapshot.tests.failure!, t)}</li>)}</ul>
+    </AlertDescription></Alert> : null}
+    {loading ? <p role="status" className="flex items-center gap-2 rounded-lg border p-4 text-sm text-muted-foreground" data-tests-loading><LoaderCircle className="size-4 animate-spin motion-reduce:animate-none" aria-hidden />{t("testView.loading")}</p> : <>
     <div className="grid grid-cols-2 gap-2 lg:grid-cols-4" data-test-metrics>{metrics.map(({ label: text, count, icon: Icon, action, hint, selected: pressed }) => {
       const button = <Button variant="outline" aria-pressed={pressed} className={`h-auto min-h-14 w-full justify-between gap-2 whitespace-normal px-3 py-2 text-left ${pressed ? "border-primary/60 bg-primary/10" : ""}`} onClick={action}><span className="flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground"><Icon className="size-4 shrink-0" aria-hidden />{text}</span><span className="font-semibold tabular-nums">{count}</span></Button>;
       return hint ? <Tooltip key={text}><TooltipTrigger asChild>{button}</TooltipTrigger><TooltipContent>{hint}</TooltipContent></Tooltip> : <div key={text}>{button}</div>;
@@ -167,6 +177,7 @@ export function TestsDashboard({ snapshots, aggregate, configuration, enqueue, s
       {(["latest", "history"] as const).map((tab) => <TabsContent key={tab} value={tab}>{table(filtered.slice(currentPage * 10, currentPage * 10 + 10), tab)}</TabsContent>)}
       <div className="mt-3 flex flex-wrap items-center justify-between gap-3"><p className="text-xs text-muted-foreground" aria-live="polite">{t("testView.results", { from: filtered.length ? currentPage * 10 + 1 : 0, to: Math.min(filtered.length, currentPage * 10 + 10), count: filtered.length })}</p><nav aria-label={t("testView.resultPages")} className="flex items-center gap-2"><Button size="sm" variant="outline" disabled={!currentPage} onClick={() => setPage(currentPage - 1)}>{t("project.previousPage")}</Button><span className="text-xs">{currentPage + 1} / {pages}</span><Button size="sm" variant="outline" disabled={currentPage + 1 >= pages} onClick={() => setPage(currentPage + 1)}>{t("project.nextPage")}</Button></nav></div>
     </Tabs>
+    </>}
     <Sheet open={!!selected} onOpenChange={(isOpen) => { if (!isOpen) setSelectedId(null); }}>
       <SheetContent closeLabel={t("common.close")} className="overflow-y-auto data-[side=right]:w-full data-[side=right]:sm:max-w-xl" onCloseAutoFocus={(event) => { event.preventDefault(); restoreDetailFocus(sectionRef.current, returnFocus.current); returnFocus.current = null; }}>
         {selected ? <><SheetHeader className="pr-12"><SheetTitle className="break-all">{selected.presetName}</SheetTitle><SheetDescription>{t("testView.detailsDescription")}</SheetDescription></SheetHeader><div className="space-y-5 px-4 pb-6">

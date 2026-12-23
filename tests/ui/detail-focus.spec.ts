@@ -1,5 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
-import { dashboardFixture, fixtureRunId, mountDashboard, testRunFixture } from "./dashboard-fixture";
+import { dashboardFixture, fixtureRunId, fixtureRunTime, mountDashboard, testRunFixture } from "./dashboard-fixture";
 
 // The sheet focuses its first control on opening: the run status's refresh (D3-7), which stays enabled while it reads.
 
@@ -149,7 +149,7 @@ test("focus reveals the same test result when its desktop button moves offscreen
   const data = dashboardFixture();
   data.projects[0].testRuns = Array.from({ length: 8 }, (_, index) => testRunFixture({
     runId: fixtureRunId(index + 1), presetId: index === 7 ? "node:target" : `node:test-${index}`,
-    queuedAt: new Date(Date.parse("2026-01-01T12:00:00.000Z") - index * 60_000).toISOString(),
+    queuedAt: fixtureRunTime(-index * 60_000),
   }));
   await mountDashboard(page, data);
   await openSection(page, "Tests", 390);

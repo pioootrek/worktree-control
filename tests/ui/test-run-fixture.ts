@@ -17,7 +17,11 @@ import { decodeTestRunResult, type TestRunQueue } from "../../src/shared/contrac
  * - an enqueue checks the claim slot: another session's claim refuses (`claim_held`), the page's own claim must be
  *   named exactly by `reservationId` and pin the same worktree;
  * - status, logs and summaries are separate answers: a status carries no output, and logs come only from
- *   `test_run.logs`.
+ *   `test_run.logs`;
+ * - history and metrics select runs by their exact filters and by the window, `from <= queuedAt <= to`, as the
+ *   controller does. Stored runs are stamped an hour before the fixture loaded, inside every window the page reads;
+ *   a run the fixture enqueues or cancels is stamped by the controller's clock, which runs a second ahead of the
+ *   browser's (`CONTROLLER_LEAD_MS`), so a window that ends at the browser's current second misses it.
  *
  * Every answer is checked with the shared result decoder before delivery; an answer the decoder refuses is reported
  * as a problem. Everything is synthetic.
@@ -36,7 +40,14 @@ export interface FixtureTestRun extends TelemetrySummary {
 export type FixtureTestQueue = Pick<TestRunQueue, "limit" | "running" | "queued">;
 
 const WORKTREE = "/fixture/web";
-const NOW = "2026-01-01T12:00:00.000Z";
+/** The start of the minute an hour before this module loaded: what every stored run's times count from. */
+const BASE = Math.floor(Date.now() / 60_000) * 60_000 - 3_600_000;
+/** A stored run's time, `offsetMs` after the fixture's base. */
+export const fixtureRunTime = (offsetMs = 0) => new Date(BASE + offsetMs).toISOString();
+const NOW = fixtureRunTime();
+/** How far the fixture controller's clock runs ahead of the browser's (the real clock in an unclocked page). */
+export const CONTROLLER_LEAD_MS = 1_000;
+const controllerNow = () => new Date(Date.now() + CONTROLLER_LEAD_MS).toISOString();
 
 /** A run ID of the fixture, numbered, in the runner's grammar (a version 4 UUID). */
 export const fixtureRunId = (n: number) => `7e570000-0000-4000-8000-${String(n).padStart(12, "0")}`;
@@ -46,7 +57,7 @@ export function testRunFixture(overrides: Partial<FixtureTestRun> = {}): Fixture
   const { registrationId: _pilot, ...summary } = pilotSummary({
     runId: fixtureRunId(1), presetId: "node:test", worktreePath: WORKTREE,
     sourceIdentity: { head: "abcdef123456", statusDigest: "clean", dirty: false },
-    queuedAt: NOW, startedAt: NOW, finishedAt: "2026-01-01T12:00:10.000Z",
+    queuedAt: NOW, startedAt: NOW, finishedAt: fixtureRunTime(10_000),
     phase: "passed", processOutcome: "passed", attribution: "uncertain", sourceReasonCodes: ["dirty_source"], exitCode: 0, signal: null,
   });
   return { ...summary, registrationId: "web", logs: ["fixture result output"], queuePosition: null, detailAvailable: true, origin: null, ...overrides };
@@ -256,9 +267,10 @@ function decide(operation: TestRunOperationId, input: TestRunInput<TestRunOperat
       const request = input as TestRunInput<"test_run.history_list">;
       const snapshot = snapshotOf(request.registrationId);
       if (!snapshot) return missing();
-      // The fixture's clock is not the browser's: the window is echoed, and runs are selected by the exact filters only.
       const filter = filterOf(request as HistoryFilter);
-      const selected = snapshot.testRuns.filter(run => (!request.presetId || run.presetId === request.presetId)
+      const from = Date.parse(request.from), to = Date.parse(request.to);
+      const selected = snapshot.testRuns.filter(run => from <= Date.parse(run.queuedAt) && Date.parse(run.queuedAt) <= to
+        && (!request.presetId || run.presetId === request.presetId)
         && (!request.worktreePath || run.worktreePath === request.worktreePath)
         && (!request.processOutcome || (run.processOutcome ?? "unknown") === request.processOutcome)
         && (!request.attribution || run.attribution === request.attribution))
@@ -300,7 +312,7 @@ function decide(operation: TestRunOperationId, input: TestRunInput<TestRunOperat
       if (!active(run)) return refusal("conflict", 409, "run_terminal");
       run.phase = "cancelled";
       run.processOutcome = run.startedAt ? "cancelled" : null;
-      run.finishedAt = NOW;
+      run.finishedAt = controllerNow();
       run.queuePosition = null;
       return ok(statusOf(owned(run, hit.registrationId)));
     }
@@ -322,7 +334,7 @@ function decide(operation: TestRunOperationId, input: TestRunInput<TestRunOperat
       const run = testRunFixture({
         runId: fixtureRunId(++context.clock.runs), registrationId: request.registrationId, presetId: request.presetId, worktreePath: request.worktreePath,
         sourceIdentity: { head: worktree.head, statusDigest: null, dirty: worktree.dirty ?? null },
-        queuedAt: NOW, startedAt: null, finishedAt: null, phase: "queued", processOutcome: null, attribution: "pending", sourceReasonCodes: [], exitCode: null,
+        queuedAt: controllerNow(), startedAt: null, finishedAt: null, phase: "queued", processOutcome: null, attribution: "pending", sourceReasonCodes: [], exitCode: null,
         logs: ["fixture test output"], queuePosition: status.queued + 1, origin: context.coordination,
       });
       snapshot.testRuns.unshift(run);

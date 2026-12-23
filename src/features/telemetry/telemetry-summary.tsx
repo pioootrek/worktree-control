@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useId, useState } from "react";
 import { AlertTriangle, Info } from "lucide-react";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { useI18n } from "@/i18n/provider";
@@ -15,10 +15,12 @@ import {
 } from "./telemetry-model";
 import { commandToneKey, Distribution, sourceToneKey, Value } from "./telemetry-parts";
 
-export function TelemetrySummary({ metrics, filters, setFilters }: {
-  metrics: TestMetrics; filters: TelemetryFilters; setFilters: (next: Partial<TelemetryFilters>) => void;
+export function TelemetrySummary({ metrics, filters, setFilters, headingLevel = 3 }: {
+  metrics: TestMetrics; filters: TelemetryFilters; setFilters: (next: Partial<TelemetryFilters>) => void; headingLevel?: 3 | 5;
 }) {
   const { t, locale } = useI18n();
+  const phasesId = useId();
+  const Heading = `h${headingLevel}` as const;
   const [chosen, setChosen] = useState<TestMetricPopulation>("completed_execution");
   const population = metrics.populations[chosen].count > 0 || chosen === "completed_execution" ? chosen : "completed_execution";
   const completed = metrics.populations.completed_execution;
@@ -48,9 +50,9 @@ export function TelemetrySummary({ metrics, filters, setFilters }: {
       <p className="text-xs text-muted-foreground md:col-span-2">{t("analysis.axesNote")}</p>
     </div>
 
-    <section aria-labelledby="analysis-phases" className="space-y-3">
+    <section aria-labelledby={phasesId} className="space-y-3">
       <div className="flex flex-wrap items-baseline justify-between gap-2">
-        <h3 id="analysis-phases" className="font-semibold">{t("analysis.whereTime")}</h3>
+        <Heading id={phasesId} className="font-semibold">{t("analysis.whereTime")}</Heading>
         <p className="text-xs text-muted-foreground">{t("analysis.method")}</p>
       </div>
       <div role="group" aria-label={t("analysis.population.label")} className="flex flex-wrap gap-1.5">

@@ -2,7 +2,7 @@ import type { TabCoordination } from "@/features/coordination/tab-coordination";
 import { classifyReadFailure, type ReadFailure } from "@/features/projects/project-management-model";
 import { testRunOperation, type ProjectReadCredential } from "@/features/projects/project-reads-client";
 import { TEST_RUN_HISTORY_MAX_LIMIT } from "@/shared/contracts/test-run-operations";
-import type { TestActivity, TestQueueView } from "./test-activity";
+import { testWindowEnd, type TestActivity, type TestQueueView } from "./test-activity";
 
 /**
  * The installation dashboard's test-run reads (D3-7), part of its own refresh: no panel reads them again. For each
@@ -35,9 +35,9 @@ async function outcome<T>(run: () => Promise<T>, { signal, fatal }: Pick<TestRea
   }
 }
 
-/** The input of the dashboard's history page: the window ending now. */
+/** The input of the dashboard's history page: the 30-day window ending just past now (`testWindowEnd`). */
 export function activityInput(registrationId: string, now: number) {
-  const to = new Date(Math.floor(now / 1000) * 1000);
+  const to = new Date(testWindowEnd(now));
   return { registrationId, from: new Date(to.getTime() - TEST_ACTIVITY_WINDOW_MS).toISOString(), to: to.toISOString(), limit: TEST_RUN_HISTORY_MAX_LIMIT };
 }
 

@@ -495,7 +495,7 @@ function ProjectDetail({ project, credential, coordination, refreshes, onAccessL
     setPermissions(description.fullAuthority
       ? new Set<ProjectPermission>([
         "claims:manage", "runtime:control", "runtime:administer",
-        "config:read", "config:write", "secrets:read", "secrets:write", "profiles:select", "tests:read",
+        "config:read", "config:write", "secrets:read", "secrets:write", "profiles:select", "tests:read", "tests:run",
       ])
       : new Set(entry?.permissions ?? []));
   }, [credential, onSessionLost, projectId, read]);

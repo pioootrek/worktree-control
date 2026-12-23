@@ -10,7 +10,9 @@ const anchor = Date.parse("2026-10-19T20:00:00.000Z");
 
 describe("telemetry request bounds", () => {
   it("anchors a canonical window no longer than the server's 31-day limit", () => {
-    expect(historyWindow("24h", anchor)).toEqual({ from: "2026-10-18T20:00:00.000Z", to: "2026-10-19T20:00:00.000Z" });
+    // It reaches a minute past the anchor, so a run the controller queued at the anchor's moment is inside it.
+    expect(historyWindow("24h", anchor)).toEqual({ from: "2026-10-18T20:01:00.000Z", to: "2026-10-19T20:01:00.000Z" });
+    expect(historyWindow("24h", anchor + 1).to).toBe("2026-10-19T20:01:01.000Z");
     const { from, to } = historyWindow("30d", anchor + 0.7);
     expect(Date.parse(to) - Date.parse(from)).toBeLessThanOrEqual(31 * 86_400_000);
     expect(to).toMatch(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/);

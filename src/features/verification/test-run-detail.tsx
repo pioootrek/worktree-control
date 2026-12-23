@@ -9,7 +9,7 @@ import { useI18n } from "@/i18n/provider";
 import { TEST_RUN_LOGS_MAX_LIMIT } from "@/shared/contracts/test-run-operations";
 import type { TestRunFullStatus, TestRunStatus } from "@/shared/contracts/test-run-results";
 import { activeRun, type TestRunEntry } from "./test-activity";
-import { testRunFailureMessage, type TestRunSession } from "./test-run-session";
+import { TestRunFailure, testRunFailureMessage, type TestRunSession } from "./test-run-session";
 
 type Loaded<T> = { state: "idle" } | { state: "loading" } | { state: "loaded"; value: T } | { state: "failed"; message: string };
 
@@ -18,13 +18,15 @@ type Loaded<T> = { state: "idle" } | { state: "loading" } | { state: "loaded"; v
  * on request, and its output from `test_run.logs`, read only when the user asks for it. Status and output are separate
  * reads with separate failures: status never carries output, and output never decides the status shown. A
  * cancellation is `test_run.cancel` of this session: only the session that enqueued the run may cancel it, and the run
- * stays active until its cleanup is confirmed, so the status is read again after it. Everything belongs to the session
- * that read it: a replaced session's answers are dropped.
+ * stays active until its cleanup is confirmed, so the status is read again after it, and again when the owner's list
+ * shows the run in another phase. Everything belongs to the session that read it: a replaced or ended session's
+ * status, output and refusals are dropped at once, and a refusal of access to the run drops its output too. A switch
+ * of language changes the texts only: nothing is read again and nothing loaded is dropped.
  */
 export function TestRunLiveDetail({ session, entry, onChanged }: {
   session: TestRunSession | null;
   entry: Pick<TestRunEntry, "runId" | "phase">;
-  /** The run may have changed through this detail (a cancellation): the owner reads its runs again. */
+  /** The run may have changed through this detail (a cancellation), or its access was refused: the owner reads its runs again. */
   onChanged?: () => void;
 }) {
   const { t } = useI18n();
@@ -35,7 +37,21 @@ export function TestRunLiveDetail({ session, entry, onChanged }: {
   const statusRequest = useRef<AbortController | null>(null);
   const logsRequest = useRef<AbortController | null>(null);
   const outputRef = useRef<HTMLPreElement | null>(null);
-  const owner = session?.owner;
+  /** Set before the first await: a second click before the re-render sends nothing. */
+  const cancelPending = useRef(false);
+  const owner = session?.owner ?? null;
+  // The texts and the owner's callback are read when an answer arrives, so neither starts a read.
+  const latest = useRef({ t, onChanged, owner });
+  useEffect(() => { latest.current = { t, onChanged, owner }; }, [t, onChanged, owner]);
+
+  // Another session, or none: what the previous one read or was refused is never shown under it.
+  const [shownOwner, setShownOwner] = useState(owner);
+  if (shownOwner !== owner) {
+    setShownOwner(owner);
+    setStatus({ state: "idle" });
+    setLogs({ state: "idle" });
+    setCancelError(null);
+  }
 
   const readStatus = useCallback(async () => {
     if (!session) return;
@@ -47,11 +63,18 @@ export function TestRunLiveDetail({ session, entry, onChanged }: {
       const value: TestRunStatus = await session.read("test_run.read", { runId: entry.runId }, controller.signal);
       if (controller.signal.aborted) return;
       // A full read always answers in the full view; a compact one is never asked for here.
-      setStatus(value.view === "full" ? { state: "loaded", value } : { state: "failed", message: t("tests.status.failed") });
+      setStatus(value.view === "full" ? { state: "loaded", value } : { state: "failed", message: latest.current.t("tests.status.failed") });
     } catch (cause) {
-      if (!controller.signal.aborted) setStatus({ state: "failed", message: testRunFailureMessage(cause, t("tests.status.failed")) });
+      if (controller.signal.aborted) return;
+      setStatus({ state: "failed", message: testRunFailureMessage(cause, latest.current.t("tests.status.failed")) });
+      if (cause instanceof TestRunFailure && cause.read === "access") {
+        // The run is no longer readable: neither is its output, and the owner's list is read again.
+        logsRequest.current?.abort();
+        setLogs({ state: "idle" });
+        latest.current.onChanged?.();
+      }
     }
-  }, [entry.runId, session, t]);
+  }, [entry.runId, session]);
 
   const readLogs = useCallback(async () => {
     if (!session) return;
@@ -64,15 +87,17 @@ export function TestRunLiveDetail({ session, entry, onChanged }: {
       if (controller.signal.aborted) return;
       setLogs({ state: "loaded", value: [...value.lines] });
     } catch (cause) {
-      if (!controller.signal.aborted) setLogs({ state: "failed", message: testRunFailureMessage(cause, t("tests.output.failed")) });
+      if (!controller.signal.aborted) setLogs({ state: "failed", message: testRunFailureMessage(cause, latest.current.t("tests.output.failed")) });
     }
-  }, [entry.runId, session, t]);
+  }, [entry.runId, session]);
 
   useEffect(() => {
-    // A new run or session starts from nothing; the previous answers are never shown for it.
-    const timer = setTimeout(() => { setLogs({ state: "idle" }); setCancelError(null); void readStatus(); }, 0);
-    return () => { clearTimeout(timer); statusRequest.current?.abort(); logsRequest.current?.abort(); };
-  }, [owner, readStatus]);
+    // Read when the detail opens, for a new session, and when the owner's list shows another phase.
+    const timer = setTimeout(() => void readStatus(), 0);
+    return () => { clearTimeout(timer); statusRequest.current?.abort(); };
+  }, [readStatus, entry.phase]);
+  // An output request belongs to its session and run.
+  useEffect(() => () => logsRequest.current?.abort(), [owner, entry.runId]);
 
   useEffect(() => {
     if (logs.state === "loaded") outputRef.current?.focus({ preventScroll: false });
@@ -81,24 +106,30 @@ export function TestRunLiveDetail({ session, entry, onChanged }: {
   const shown = status.state === "loaded" ? status.value : null;
   const active = shown ? activeRun(shown) : activeRun(entry);
   const cancel = async () => {
-    if (!session || cancelling) return;
+    if (!session || cancelPending.current) return;
+    const own = session.owner;
+    cancelPending.current = true;
     setCancelling(true);
     setCancelError(null);
     try {
       await session.write("test_run.cancel", { runId: entry.runId }, t("tests.cancelRequested"));
-      onChanged?.();
+      // A session replaced meanwhile keeps its own status: this answer neither reads nor reports for it.
+      if (latest.current.owner !== own) return;
+      latest.current.onChanged?.();
       await readStatus();
     } catch (cause) {
-      setCancelError(testRunFailureMessage(cause, t("projectManage.failure.failed")));
+      if (latest.current.owner !== own) return;
+      setCancelError(testRunFailureMessage(cause, latest.current.t("projectManage.failure.failed")));
       await readStatus();
     } finally {
+      cancelPending.current = false;
       setCancelling(false);
     }
   };
 
   return <div className="space-y-4" data-test-run-live>
     <div className="space-y-2" aria-live="polite" aria-busy={status.state === "loading"}>
-      <div className="flex items-center justify-between gap-2">
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <h4 className="text-sm font-medium">{t("tests.status.title")}</h4>
         {/* Never disabled while it reads: the sheet focuses it on opening, and a disabled control would drop that focus. */}
         <Button variant="ghost" size="sm" aria-busy={status.state === "loading"} onClick={() => { if (status.state !== "loading") void readStatus(); }} disabled={!session}>
@@ -109,7 +140,8 @@ export function TestRunLiveDetail({ session, entry, onChanged }: {
       {shown ? <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1 text-sm" data-test-run-status>
         <dt className="text-muted-foreground">{t("testView.rawPhase")}</dt><dd><Badge variant="outline">{t(`testPhase.${shown.phase}`)}</Badge></dd>
         {shown.queuePosition !== null ? <><dt className="text-muted-foreground">{t("tests.status.position")}</dt><dd>{shown.queuePosition}</dd></> : null}
-        {shown.exitCode !== null ? <><dt className="text-muted-foreground">{t("tests.status.exit")}</dt><dd className="font-mono">{shown.exitCode}{shown.signal ? ` · ${shown.signal}` : ""}</dd></> : null}
+        {shown.exitCode !== null ? <><dt className="text-muted-foreground">{t("tests.status.exit")}</dt><dd className="font-mono">{shown.exitCode}</dd></> : null}
+        {shown.signal ? <><dt className="text-muted-foreground">{t("tests.status.signal")}</dt><dd className="break-all font-mono">{shown.signal}</dd></> : null}
         {shown.errorCode ? <><dt className="text-muted-foreground">{t("tests.status.error")}</dt><dd>{t("tests.status.testError")}</dd></> : null}
         <dt className="text-muted-foreground">{t("tests.status.cleanup")}</dt><dd>{t(shown.releaseSafe ? "tests.status.releaseSafe" : "tests.status.releasePending")}</dd>
         {shown.source.queuedHead ? <><dt className="text-muted-foreground">{t("testView.queuedRevision")}</dt><dd className="break-all font-mono text-xs">{shown.source.queuedHead}</dd></> : null}
@@ -126,7 +158,7 @@ export function TestRunLiveDetail({ session, entry, onChanged }: {
     {/* A refusal stays visible after the re-read, also when it found the run ended. */}
     {cancelError ? <Alert variant="destructive" role="alert" data-test-cancel-error><AlertTriangle aria-hidden /><AlertDescription className="break-words">{cancelError}</AlertDescription></Alert> : null}
     <div className="space-y-2">
-      <div className="flex items-center justify-between gap-2">
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <h4 className="text-sm font-medium">{t("tests.output.title")}</h4>
         <Button variant="outline" size="sm" aria-busy={logs.state === "loading"} onClick={() => { if (logs.state !== "loading") void readLogs(); }} disabled={!session}>
           {logs.state === "loading" ? <LoaderCircle className="animate-spin motion-reduce:animate-none" aria-hidden /> : <FileText aria-hidden />}

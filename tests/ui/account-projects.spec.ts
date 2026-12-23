@@ -7,7 +7,7 @@ import {
   isConfigurationMutation, mountAccount, rolePermissions,
   type AccountFixture, type FixtureConfiguration, type FixtureProject, type FixtureRegistration, type MutationOutcome, type ProjectMutationCall,
 } from "./account-fixture";
-import { fixtureRunId, isTestRunMutation, testRunFixture } from "./test-run-fixture";
+import { fixtureRunId, fixtureRunTime, isTestRunMutation, testRunFixture } from "./test-run-fixture";
 
 // ---------------------------------------------------------------------------
 // Project management from the account Projects tab (D3-3b). "Manage projects"
@@ -1552,5 +1552,54 @@ test("Tests: without tests:read the registration says so and nothing is read", a
   await expect(testsToggle(page)).toHaveCount(0);
   await settle();
   expect(fixture.testRunCalls).toEqual([]);
+  expect(fixture.errors).toEqual([]);
+});
+
+test("Tests: a refusal of access closes the run's detail and the analysis, drops the output, and the focus returns to the section", async ({ page }) => {
+  const run = testRunFixture({ runId: fixtureRunId(1), logs: [OUTPUT] });
+  const fixture = await mountAccount(page, { preAuthenticated: true, projects: configuredProjects({ presets: PRESETS }, { testRuns: [run] }) });
+  await openTests(page);
+  await testsSection(page).locator("[data-tests-analysis-toggle]").click();
+  await expect(testsSection(page).locator("[data-analysis-runs]")).toBeVisible();
+  await accountRun(page, run.runId).getByRole("button", { name: en("testView.detailsFor", { name: "test", branch: "web" }), exact: true }).click();
+  const detail = page.getByRole("dialog");
+  await detail.getByRole("button", { name: en("tests.output.load"), exact: true }).click();
+  await expect(detail.locator("[data-test-output]")).toContainText(OUTPUT);
+
+  // The account loses tests:read: the run's next read is refused, so is the list read it asks for.
+  fixture.projects[0]!.permissions = ["project:read"];
+  await detail.getByRole("button", { name: en("tests.status.refresh"), exact: true }).click();
+  await expect(detail).toHaveCount(0);
+  await expect(testsSection(page).locator("[data-tests-failure]")).toHaveText(en("tests.read.access"));
+  await expect(accountRun(page, run.runId)).toHaveCount(0);
+  await expect(testsSection(page).locator("[data-analysis-dashboard]")).toHaveCount(0);
+  expect(await literalShown(page, OUTPUT)).toBe(false);
+  await expect(testsSection(page).getByRole("heading", { name: en("accountTests.title"), exact: true })).toBeFocused();
+  expect(testRunOps(fixture).slice(-2)).toEqual(["test_run.read", "test_run.history_list"]);
+  expect(fixture.errors).toEqual([]);
+});
+
+test("Tests: the section, its run form and a comparison of two runs fit 320 px in Polish", async ({ page }) => {
+  const runs = [1, 2].map(n => testRunFixture({ runId: fixtureRunId(n), queuedAt: fixtureRunTime(-n * 60_000) }));
+  const fixture = await mountAccount(page, { preAuthenticated: true, projects: configuredProjects({ presets: PRESETS }, { testRuns: runs }) });
+  await page.setViewportSize({ width: 320, height: 800 });
+  await page.getByRole("button", { name: en("language.label"), exact: true }).click();
+  const pl = (key: TranslationKey) => translate("pl", key);
+  await openTests(page);
+  await testsSection(page).locator("[data-tests-discover]").click();
+  await expect(testsSection(page).locator("button[data-account-test-run]")).toBeEnabled();
+  await testsSection(page).locator("[data-tests-analysis-toggle]").click();
+  const analysis = testsSection(page).locator("[data-analysis-dashboard]");
+  await expect(analysis.locator("[data-analysis-run]")).toHaveCount(2);
+  // A comparison reads both runs; the account may read each of them.
+  for (const index of [0, 1]) await analysis.locator("[data-analysis-run]").nth(index).getByRole("checkbox").check();
+  await analysis.getByRole("button", { name: pl("analysis.compare.action"), exact: true }).click();
+  const comparison = analysis.locator("[data-analysis-comparison]");
+  await expect(comparison.locator("table")).toBeVisible();
+  await expect(comparison.getByRole("alert")).toHaveCount(0);
+  expect(fixture.testRunCalls.find(call => call.operation === "test_run.compare")?.body).toEqual({ leftRunId: runs[1]!.runId, rightRunId: runs[0]!.runId });
+  // Nested in the registration (h3) and its tests section (h4), the analysis' headings are h5.
+  await expect(analysis.getByRole("heading", { name: pl("analysis.runs"), exact: true, level: 5 })).toBeVisible();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(0);
   expect(fixture.errors).toEqual([]);
 });

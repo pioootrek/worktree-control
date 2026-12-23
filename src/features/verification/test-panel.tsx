@@ -9,7 +9,7 @@ import { PresetSettings } from "@/features/configuration/preset-settings";
 import type { ConfigurationSession } from "@/features/configuration/use-configuration-session";
 import { useI18n } from "@/i18n/provider";
 import { AlertTriangle, LoaderCircle, Play } from "lucide-react";
-import { useState } from "react";
+import { useRef, useState } from "react";
 
 import { testRunFailureMessage, type TestRunSession } from "./test-run-session";
 
@@ -71,6 +71,8 @@ export function TestPanel({
   const [presetId, setPresetId] = useState(presets[0]?.id ?? "");
   const effectivePresetId = presets.some((preset) => preset.id === presetId) ? presetId : presets[0]?.id ?? "";
   const [pending, setPending] = useState(false);
+  /** Set before the first await: a second click before the re-render sends nothing. */
+  const sending = useRef(false);
   /** A preset setting is being written: queueing waits, so a run never starts on the configuration it replaces. */
   const [settingsPending, setSettingsPending] = useState(false);
   const selectedPreset = presets.find((preset) => preset.id === effectivePresetId) ?? null;
@@ -79,7 +81,8 @@ export function TestPanel({
 
   const run = async () => {
     const testSession = enqueue.session;
-    if (pending || settingsPending || !testSession) return;
+    if (sending.current || pending || settingsPending || !testSession) return;
+    sending.current = true;
     setPending(true);
     setError(null);
     try {
@@ -99,6 +102,7 @@ export function TestPanel({
     } catch (cause) {
       setError(testRunFailureMessage(cause, t("projectManage.failure.failed")));
     } finally {
+      sending.current = false;
       setPending(false);
     }
   };
@@ -111,10 +115,10 @@ export function TestPanel({
         <div className="space-y-2">
           <Label htmlFor={`test-preset-${projectId}`}>{t("tests.preset")}</Label>
           <Select value={effectivePresetId} onValueChange={setPresetId} disabled={pending || settingsPending || presets.length === 0}>
-            <SelectTrigger id={`test-preset-${projectId}`} className="w-full"><SelectValue placeholder={t("tests.noPresets")} /></SelectTrigger>
-            <SelectContent>{presets.map((preset) => {
+            <SelectTrigger id={`test-preset-${projectId}`} className="w-full min-w-0 *:data-[slot=select-value]:min-w-0"><SelectValue placeholder={t("tests.noPresets")} /></SelectTrigger>
+            <SelectContent position="popper" className="max-w-[calc(100vw-2rem)]">{presets.map((preset) => {
               const { name, adapter } = presetParts(preset.id);
-              return <SelectItem key={preset.id} value={preset.id}>{name} · {adapter}</SelectItem>;
+              return <SelectItem key={preset.id} value={preset.id}><span className="truncate" title={preset.id}>{name} · {adapter}</span></SelectItem>;
             })}</SelectContent>
           </Select>
         </div>

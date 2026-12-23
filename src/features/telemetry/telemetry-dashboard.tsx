@@ -46,20 +46,30 @@ export function TelemetryDashboard({ snapshot, aggregate, session }: { snapshot:
   return <TelemetryView key={snapshot.project.id} registrationId={snapshot.project.id} presets={snapshot.presets} worktrees={snapshot.worktrees} session={session} />;
 }
 
+/** The level of the analysis' section headings; nested ones go one level deeper. */
+export type AnalysisHeadingLevel = 3 | 5;
+
 /**
  * The analysis of one registration, for either dashboard: `presets` and `worktrees` only name the filter options
- * (a run outside them is still listed under its own path and preset ID). Key it by the registration.
+ * (a run outside them is still listed under its own path and preset ID). Key it by the registration. Its DOM IDs are
+ * its own, so two registrations' analyses can be open on one page; `headingLevel` fits it under the page's outline.
  */
-export function TelemetryView({ registrationId, presets, worktrees, session }: {
+export function TelemetryView({ registrationId, presets, worktrees, session, headingLevel = 3 }: {
   registrationId: string;
   presets: Pick<NonNullable<ConfiguredSnapshot["presets"]>, "worktrees"> | null;
   worktrees: readonly { path: string; branch: string | null }[];
   session: TestRunSession;
+  headingLevel?: AnalysisHeadingLevel;
 }) {
   const { t, locale } = useI18n();
   const state = useTelemetry({ registrationId, session });
   const { filters, metrics, history } = state;
-  const [detail, setDetail] = useState<TestSummaryEntry | null>(null);
+  const ids = useId();
+  const filtersId = `${ids}-filters`, runsId = `${ids}-runs`;
+  const Heading = `h${headingLevel}` as const;
+  // A detail opened under an earlier session or access is closed: it is shown only for the generation that opened it.
+  const [opened, setDetail] = useState<{ entry: TestSummaryEntry; generation: number } | null>(null);
+  const detail = opened?.generation === state.generation ? opened.entry : null;
   const [filtersOpen, setFiltersOpen] = useState(false);
   const sectionRef = useRef<HTMLElement>(null);
   const runsHeading = useRef<HTMLHeadingElement>(null);
@@ -95,7 +105,7 @@ export function TelemetryView({ registrationId, presets, worktrees, session }: {
 
   const openDetail = (entry: TestSummaryEntry, button: HTMLButtonElement) => {
     returnFocus.current = { button, identity: button.dataset.detailIdentity! };
-    setDetail(entry);
+    setDetail({ entry, generation: state.generation });
   };
   const closeComparison = () => { state.closeComparison(); requestAnimationFrame(() => compareButton.current?.focus()); };
 
@@ -104,8 +114,8 @@ export function TelemetryView({ registrationId, presets, worktrees, session }: {
 
     <div className="flex flex-wrap items-end gap-3" data-analysis-toolbar>
       <FilterSelect label={t("analysis.period")} value={filters.period} includeAll={false} onChange={(value) => changeFilters({ period: value as Period })} options={PERIODS.map((period) => [period, t(`testView.${period}`)])} />
-      <Button variant="outline" className="md:hidden" aria-expanded={filtersOpen} aria-controls="analysis-filters" onClick={() => setFiltersOpen(!filtersOpen)}><ListFilter aria-hidden />{t("layout.filters")}{activeFilters ? ` (${activeFilters})` : ""}</Button>
-      <div id="analysis-filters" className={cn(filtersOpen ? "flex" : "hidden", "w-full flex-wrap items-end gap-3 md:flex md:w-auto")}>
+      <Button variant="outline" className="md:hidden" aria-expanded={filtersOpen} aria-controls={filtersId} onClick={() => setFiltersOpen(!filtersOpen)}><ListFilter aria-hidden />{t("layout.filters")}{activeFilters ? ` (${activeFilters})` : ""}</Button>
+      <div id={filtersId} className={cn(filtersOpen ? "flex" : "hidden", "w-full flex-wrap items-end gap-3 md:flex md:w-auto")}>
         <FilterSelect label={t("tests.preset")} value={filters.presetId ?? ALL} onChange={(value) => changeFilters({ presetId: value === ALL ? null : value })} options={[...presetOptions.entries()]} />
         <FilterSelect label={t("testView.worktree")} value={filters.worktreePath ?? ALL} onChange={(value) => changeFilters({ worktreePath: value === ALL ? null : value })} options={[...worktreeOptions.entries()]} />
         <FilterSelect label={t("analysis.commandResult")} value={filters.processOutcome ?? ALL} onChange={(value) => changeFilters({ processOutcome: value === ALL ? null : value as TelemetryFilters["processOutcome"] })} options={PROCESS_OUTCOMES.map((outcome) => [outcome, outcome === "unknown" ? t("analysis.command.unknown") : t(`testPhase.${outcome}`)])} />
@@ -118,19 +128,20 @@ export function TelemetryView({ registrationId, presets, worktrees, session }: {
       </div>
     </div>
 
-    <p className="text-xs text-muted-foreground">{t("analysis.window", { from: dateTime(state.filter.from), to: dateTime(state.filter.to) })}</p>
+    {/* The read reaches a minute past the anchor for the controller's clock; the window is named as of the anchor. */}
+    <p className="text-xs text-muted-foreground">{t("analysis.window", { from: dateTime(state.filter.from), to: dateTime(new Date(state.anchor).toISOString()) })}</p>
 
     {metrics.error ? <ErrorPanel message={errorMessage(metrics.error)} retry={metrics.error.kind === "forbidden" ? null : state.refresh} />
       : metrics.data ? <div aria-busy={metrics.loading} className={cn("space-y-3 transition-opacity", metrics.stale && "opacity-60")}>
         <CoverageLine coverage={metrics.data.coverage} />
         {metrics.data.selection.truncated ? <Warning text={t("analysis.truncated", { limit: metrics.data.selection.scanLimit.toLocaleString(locale) })} /> : null}
         {metrics.data.selection.matched === 0 ? <p className="rounded-lg border p-4 text-sm text-muted-foreground">{activeFilters ? t("analysis.emptyFiltered") : t("analysis.empty")}</p>
-          : <TelemetrySummary metrics={metrics.data} filters={filters} setFilters={changeFilters} />}
+          : <TelemetrySummary metrics={metrics.data} filters={filters} setFilters={changeFilters} headingLevel={headingLevel} />}
       </div> : <SummarySkeleton />}
 
-    <section aria-labelledby="analysis-runs" className="space-y-3" data-analysis-runs>
+    <section aria-labelledby={runsId} className="space-y-3" data-analysis-runs>
       <div className="flex flex-wrap items-baseline justify-between gap-2">
-        <h3 id="analysis-runs" ref={runsHeading} tabIndex={-1} className="scroll-mt-20 font-semibold focus-visible:outline-2 focus-visible:outline-ring">{t("analysis.runs")}</h3>
+        <Heading id={runsId} ref={runsHeading} tabIndex={-1} className="scroll-mt-20 font-semibold focus-visible:outline-2 focus-visible:outline-ring">{t("analysis.runs")}</Heading>
         <p className="text-xs text-muted-foreground">{t("analysis.runsOrder")}</p>
       </div>
 
@@ -146,7 +157,7 @@ export function TelemetryView({ registrationId, presets, worktrees, session }: {
         </div>
       </div>
 
-      {state.comparison ? <RunComparison state={state.comparison} onClose={closeComparison} errorMessage={errorMessage} /> : null}
+      {state.comparison ? <RunComparison state={state.comparison} onClose={closeComparison} errorMessage={errorMessage} headingLevel={headingLevel} /> : null}
 
       {history.error ? <ErrorPanel message={errorMessage(history.error)} retry={history.error.kind === "forbidden" ? null : state.refresh} />
         : history.loading ? <p role="status" className="flex items-center gap-2 rounded-lg border p-4 text-sm text-muted-foreground"><LoaderCircle className="size-4 animate-spin motion-reduce:animate-none" aria-hidden />{t("analysis.loadingRuns")}</p>

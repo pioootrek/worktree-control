@@ -27,6 +27,16 @@ export const UNKNOWN_TEST_QUEUE: TestQueueView = Object.freeze({ status: null, f
 
 export const activeRun = (entry: Pick<TestRunEntry, "phase">) => entry.phase === "queued" || entry.phase === "running";
 
+/** How far a read window reaches past the browser's clock, inside the contract's 31 days with a 30-day window. */
+export const TEST_WINDOW_MARGIN_MS = 60_000;
+
+/**
+ * The end of a history or metrics window read at `now`: the next whole second plus a minute. The controller stamps
+ * `queuedAt` with its own clock and selects `queuedAt <= to`, so a run queued in the current second, or by a
+ * controller whose clock runs slightly ahead, is inside the window a refresh right after the enqueue reads.
+ */
+export const testWindowEnd = (now: number): number => Math.ceil(now / 1000) * 1000 + TEST_WINDOW_MARGIN_MS;
+
 /** Whether a worktree has a queued or running test in what was read; unknown activity counts as none. */
 export function testsActiveIn(activity: TestActivity, worktreePath: string): boolean {
   return (activity.runs ?? []).some(run => run.worktreePath === worktreePath && activeRun(run));

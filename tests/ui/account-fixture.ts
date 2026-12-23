@@ -30,7 +30,7 @@ import {
 } from "../../src/shared/contracts/operations";
 import { accountOperationsFixture, answerAccountOperation, publicError, type AccountOperationsFixture } from "./account-operations-fixture";
 import { createCoordination, isCoordinationOperation, type CoordinationCredential, type CoordinationFixture } from "./coordination-fixture";
-import { admitTestRun, decideTestRun, isTestRunMutation, isTestRunOperation, type FixtureTestRun } from "./test-run-fixture";
+import { admitTestRun, decideTestRun, isKeyedTestRunWrite, isTestRunMutation, isTestRunOperation, type FixtureTestRun } from "./test-run-fixture";
 
 /**
  * Static-export fixture for the closed account mode. It stubs the closed
@@ -133,7 +133,11 @@ import { admitTestRun, decideTestRun, isTestRunMutation, isTestRunOperation, typ
  * test-run fixture (`test-run-fixture.ts`) over each registration's
  * `testRuns`, after visibility and the operation's permission (`tests:read`,
  * `logs:read` beside it for the output, `tests:run` for an enqueue or a
- * cancellation). `testRunOverride` answers one call instead.
+ * cancellation; a comparison needs `tests:read` on both runs). An enqueue or a
+ * cancellation the store decided is retained under its key and replayed for
+ * the same body; another body is `idempotency_conflict`. `testRunOverride`
+ * decides one call instead, with `MutationOutcome`'s meaning: `commit` applies
+ * and retains the store's decision, then delivers or drops another answer.
  *
  * `coordination.*` is answered by `fixture.coordination` for the current
  * cookie session. Each session object is its own credential identity, so a
@@ -236,8 +240,10 @@ export interface AccountFixture {
   configurationOverride: ((call: ConfigurationCall) => { status: number; json: unknown } | null) | null;
   /** Every test-run operation (D3-7), recorded as it arrives (a held or refused one included). */
   testRunCalls: TestRunCall[];
-  /** Checked first for every admitted test-run operation; an answer is delivered as given with no effect, null falls through. */
-  testRunOverride: ((call: TestRunCall) => { status: number; json: unknown } | null) | null;
+  /** Checked after the replay of a retained write, for every admitted test-run operation; null falls through to the store. */
+  testRunOverride: ((call: TestRunCall) => MutationOutcome | null | Promise<MutationOutcome | null>) | null;
+  /** Keys of the enqueues and cancellations the store committed and retained, with their operations. */
+  committedTestRuns: Map<string, TestRunOperationId>;
   /** Answer (or, without an answer, abort) every held request for a path, or for all paths. Settles once delivered. */
   releaseHeld(path?: string, answer?: { status: number; json: unknown }): Promise<void>;
   establish(): void;
@@ -1121,12 +1127,16 @@ const testRunPermissions = (operation: TestRunOperationId): readonly ProjectPerm
 function decideAccountTestRun(projects: FixtureProject[], call: TestRunCall, input: Parameters<typeof decideTestRun>[1], clock: { runs: number }): ReturnType<typeof decideTestRun> {
   const effect = isTestRunMutation(call.operation) ? "not_started" : null;
   const registrations = projects.flatMap(project => project.registrations.map(registration => ({ project, registration })));
-  const { registrationId, runId } = call.body;
-  const target = registrations.find(({ registration }) => registration.registrationId === registrationId
-    || registration.testRuns?.some(run => run.runId === runId));
-  if (!target) return publicError("not_found", 404, "resource_not_found", "none", effect);
-  const held = permissionsOf(target.project);
-  if (!testRunPermissions(call.operation).every(permission => held.includes(permission))) return publicError("forbidden", 403, "permission_denied", "none", effect);
+  const { registrationId, runId, leftRunId, rightRunId } = call.body;
+  const holding = (id: unknown) => registrations.find(({ registration }) => registration.testRuns?.some(run => run.runId === id));
+  // A comparison addresses two runs, each decided on its own project; every other operation one registration or run.
+  const targets = call.operation === "test_run.compare" ? [holding(leftRunId), holding(rightRunId)]
+    : [registrations.find(({ registration }) => registration.registrationId === registrationId) ?? holding(runId)];
+  if (targets.some(target => target === undefined)) return publicError("not_found", 404, "resource_not_found", "none", effect);
+  for (const target of targets) {
+    const held = permissionsOf(target!.project);
+    if (!testRunPermissions(call.operation).every(permission => held.includes(permission))) return publicError("forbidden", 403, "permission_denied", "none", effect);
+  }
   return decideTestRun(call.operation, input, {
     snapshots: registrations.map(({ registration }) => {
       const { presets } = configurationOf(registration);
@@ -1185,6 +1195,7 @@ export async function mountAccount(page: Page, options: AccountFixtureOptions = 
     lifecycleOverride: null,
     configurationCalls: [],
     configurationOverride: null,
+    committedTestRuns: new Map(),
     testRunCalls: [],
     testRunOverride: null,
     async releaseHeld(path, answer) {
@@ -1209,6 +1220,8 @@ export async function mountAccount(page: Page, options: AccountFixtureOptions = 
   const testRunClock = { runs: 100 };
   /** Committed mutations by key: the operation, the body as sent and the retained answer, a snapshot. */
   const retainedMutations = new Map<string, { operation: ProjectMutationId; body: string; answer: { status: number; json: unknown } }>();
+  /** Committed enqueues and cancellations by key, as `retainedMutations`. */
+  const retainedTestRuns = new Map<string, { operation: TestRunOperationId; body: string; answer: { status: number; json: unknown } }>();
   /** Committed configuration writes by key, as `retainedMutations`. */
   const retainedConfiguration = new Map<string, { operation: ConfigurationMutationId; body: string; answer: { status: number; json: unknown } }>();
   const cookieCredential = (): CoordinationCredential => {
@@ -1471,11 +1484,34 @@ export async function mountAccount(page: Page, options: AccountFixtureOptions = 
               if ("refusal" in admitted) { fixture.errors.push(admitted.problem); return reply(admitted.refusal); }
               const refused = fixture.coordination.admit(request, operation, cookieCredential());
               if (refused) return reply(isTestRunMutation(name) ? { status: refused.status, json: { error: { ...(refused.json as { error: object }).error, effect: "not_started" } } } : refused);
-              const overridden = fixture.testRunOverride?.(testRunCall) ?? null;
-              if (overridden) return reply(overridden);
-              const { problem, ...answer } = decideAccountTestRun(fixture.projects, testRunCall, admitted.input, testRunClock);
-              if (problem) fixture.errors.push(problem);
-              return reply(answer);
+              const keyed = isKeyedTestRunWrite(name);
+              const key = testRunCall.idempotencyKey;
+              const fingerprint = JSON.stringify(body);
+              if (keyed) {
+                const earlier = retainedTestRuns.get(key!);
+                // The runner answers a completed request again for the same key and input, and refuses another input.
+                if (earlier) return reply(earlier.operation === name && earlier.body === fingerprint ? earlier.answer : mutationRefusal("conflict", 409, "idempotency_conflict"));
+              }
+              const decide = () => {
+                const { problem, ...answer } = decideAccountTestRun(fixture.projects, testRunCall, admitted.input, testRunClock);
+                if (problem) fixture.errors.push(problem);
+                if (keyed && answer.status === 200) {
+                  // A retained answer is a snapshot: later changes of the store never reach a replay.
+                  retainedTestRuns.set(key!, { operation: name, body: fingerprint, answer: structuredClone(answer) });
+                  fixture.committedTestRuns.set(key!, name);
+                }
+                return answer;
+              };
+              // An override may wait (a test's gate) before it decides; the page sees a pending request meanwhile.
+              const outcome = (await fixture.testRunOverride?.(testRunCall)) ?? null;
+              if (outcome === null) return reply(decide());
+              if (outcome === "abort") return route.abort("connectionreset");
+              if ("commit" in outcome) {
+                const decided = decide();
+                if (outcome.deliver === "abort") return route.abort("connectionreset");
+                return reply(isTestRunMutation(name) ? outcome.deliver : decided);
+              }
+              return reply(outcome);
             }
             if (mutationCall) {
               const reply = (answer: { status: number; json: unknown }) => route.fulfill({ status: answer.status, json: answer.json, headers: { "Cache-Control": "no-store" } });

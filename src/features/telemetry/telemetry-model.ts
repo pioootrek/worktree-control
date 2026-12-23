@@ -1,5 +1,6 @@
 import type { TestProcessOutcome, TestSourceAttribution } from "@/shared/contracts";
 import type { TestDurationKey, TestMetricPopulation } from "@/shared/contracts/verification-history";
+import { testWindowEnd } from "@/features/verification/test-activity";
 import type { TelemetryComparison, TelemetryFilter, TelemetryMetrics, TelemetrySummary } from "./telemetry-types";
 
 type TestRunSummary = TelemetrySummary;
@@ -35,9 +36,12 @@ export interface TelemetryFilters {
 }
 export const DEFAULT_FILTERS: TelemetryFilters = { period: "7d", presetId: null, worktreePath: null, processOutcome: null, attribution: null };
 
-/** An explicit, anchored window: passive re-renders never move it. */
+/**
+ * An explicit, anchored window of the period's length: passive re-renders never move it. It ends just past the
+ * anchor (`testWindowEnd`), so a run queued at the anchor's second, by the controller's clock, is inside it.
+ */
 export function historyWindow(period: Period, anchorMs: number): { from: string; to: string } {
-  const to = new Date(Math.floor(anchorMs));
+  const to = new Date(testWindowEnd(anchorMs));
   return { from: new Date(to.getTime() - periodMs[period]).toISOString(), to: to.toISOString() };
 }
 

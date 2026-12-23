@@ -7,6 +7,7 @@ import {
   isKeyedTestRunMutation, testRunOperation, type DashboardTestRunMutationId, type DashboardTestRunReadId, type ProjectReadCredential,
 } from "@/features/projects/project-reads-client";
 import { classifyMutationFailure, classifyReadFailure, IntentKeys, type ReadFailure } from "@/features/projects/project-management-model";
+import type { TranslationKey } from "@/i18n/messages";
 import { useI18n } from "@/i18n/provider";
 import type { TestRunResult } from "@/shared/contracts/test-run-results";
 import { testReadFailureText, testWriteFailureText } from "./test-run-model";
@@ -55,6 +56,13 @@ export interface TestRunSessionOptions {
 
 interface Scope { credential: ProjectReadCredential; tab: TabCoordination; keys: IntentKeys }
 
+/**
+ * What a success under a held key says instead of the caller's notice: the runner answers the same key with the run
+ * it already holds, so the request was accepted once, by that attempt or this one, and no second run was added. The
+ * key is then forgotten, so the next decision is a new run. A repeated cancellation says what a first one says.
+ */
+const REPEATED_NOTICE: Partial<Record<DashboardTestRunMutationId, TranslationKey>> = Object.freeze({ "test_run.enqueue": "tests.queuedAgainNotice" });
+
 export function useTestRunSession({ credential, tab, notify, onChanged, onSessionLost }: TestRunSessionOptions): TestRunSession | null {
   const { t } = useI18n();
   const scope = useMemo<Scope | null>(() => (credential && tab ? { credential, tab, keys: new IntentKeys() } : null), [credential, tab]);
@@ -89,6 +97,8 @@ export function useTestRunSession({ credential, tab, notify, onChanged, onSessio
     const identity = intent ?? input;
     // The queue limit is an absolute setting without a key: repeating it sets the same limit.
     const keyed = isKeyedTestRunMutation(operation);
+    // A held key repeats an earlier attempt whose outcome is unknown: its success may be that attempt's answer.
+    const repeated = keyed && owner.keys.held(operation, identity);
     const key = keyed ? owner.keys.keyFor(operation, identity) : undefined;
     let result: TestRunResult<N>;
     try {
@@ -106,7 +116,8 @@ export function useTestRunSession({ credential, tab, notify, onChanged, onSessio
     }
     if (keyed) owner.keys.forget(operation, identity);
     if (live.current !== owner) throw replaced();
-    latest.current.notify(success);
+    const again = repeated ? REPEATED_NOTICE[operation] : undefined;
+    latest.current.notify(again ? latest.current.t(again) : success);
     latest.current.onChanged();
     return result;
   }, [replaced]);

@@ -22,7 +22,7 @@ import {
 } from "./coordination-fixture";
 
 export {
-  entryOf, fixtureCoverage, fixtureRunId, historyPage, metricsFor, statusOf, summaryOf, testRunFixture,
+  CONTROLLER_LEAD_MS, entryOf, fixtureCoverage, fixtureRunId, fixtureRunTime, historyPage, metricsFor, statusOf, summaryOf, testRunFixture,
   type FixtureTestQueue, type FixtureTestRun,
 } from "./test-run-fixture";
 export {
@@ -578,14 +578,26 @@ export function dashboardFixture(): FixtureDashboard {
 }
 
 /**
+ * What `tests.override` makes of one admitted test-run call, with `MutationOutcome`'s meaning: an answer delivered as
+ * given with no effect, `"abort"` to drop the connection before any effect, or `commit` to apply (and, for a keyed
+ * write, retain) the store's decision and then deliver `deliver` instead of a write's answer (`"abort"`: the effect
+ * happened, the page never hears of it). For a read, `commit` only delays the store's answer.
+ */
+export type TestRunOutcome = OperationAnswer | "abort" | { commit: true; deliver: OperationAnswer | "abort" };
+
+/**
  * The test-run operations (D3-7) of one mount: every call as it arrived, recorded apart from `operations` like the
  * configuration family, and the calls that were answered. `override` replaces the store's decision for one admitted
- * call: an answer delivered as given with no effect, `"abort"` to drop the connection, or `null` for the store.
+ * call, or `null` for the store. An enqueue and a cancellation the store decided are retained under their key, in the
+ * runner's one key space: the same key and body replays the retained answer and changes nothing, another body is
+ * `conflict`/`idempotency_conflict`; a refusal retains nothing.
  */
 export interface FixtureTestRuns {
   calls: FixtureOperationCall[];
   answered: FixtureOperationCall[];
-  override: ((call: FixtureOperationCall) => Promise<OperationAnswer | "abort" | null> | OperationAnswer | "abort" | null) | null;
+  override: ((call: FixtureOperationCall) => Promise<TestRunOutcome | null> | TestRunOutcome | null) | null;
+  /** Keys of the enqueues and cancellations the store committed and retained, with their operations. */
+  committed: Map<string, TestRunOperationId>;
 }
 
 /** Optional extra GET routes; return null for the default 404. */
@@ -647,7 +659,7 @@ export async function mountDashboard(
   const revisions = new Map(Object.entries(options.configurationRevisions ?? {}));
   const inFlight = new Map<string, number>();
   const coordination = options.coordination ?? createCoordination();
-  const tests: FixtureTestRuns = { calls: [], answered: [], override: null };
+  const tests: FixtureTestRuns = { calls: [], answered: [], override: null, committed: new Map() };
   const testClock = { runs: 100 };
   // A loopback origin is a secure context, which Web Crypto requires; requests are still intercepted.
   const origin = options.origin ?? "http://switcher.test";
@@ -884,7 +896,8 @@ export async function mountDashboard(
    * One test-run operation (D3-7), after the credential rules and the tab's coordination admission. Outside the
    * contract (not JSON, a key where none belongs or none where one does, a keyed write without the tab's handle, an
    * input the shared parser refuses) it is recorded as an error and refused. Then a test's `operationApi`, the
-   * override and the store, in that order. A write's refusal of the presentation reports no effect.
+   * replay of a retained write, the override and the store, in that order. A write's refusal of the presentation
+   * reports no effect.
    */
   async function answerTestRun(route: Route, operation: TestRunOperationId, call: FixtureOperationCall, refused: OperationAnswer | null) {
     const send = async (answer: OperationAnswer) => {
@@ -909,17 +922,38 @@ export async function mountDashboard(
     const custom = await options.operationApi?.(route.request(), operation) ?? null;
     if (custom === "abort") return abort();
     if (custom) return send(custom);
-    const outcome = (await tests.override?.(call)) ?? null;
-    if (outcome === "abort") return abort();
-    if (outcome) return send(outcome);
-    const claims = registry.claims ?? {};
-    const context: TestRunContext = {
-      snapshots: data.projects, queue: data.testQueue, claim: registrationId => claims[registrationId],
-      unlisted: new Set(registry.unlisted ?? []), coordination: call.coordination, clock: testClock,
+    const keyed = operation === "test_run.enqueue" || operation === "test_run.cancel";
+    const key = call.idempotencyKey;
+    const fingerprint = JSON.stringify(call.body);
+    if (keyed) {
+      const earlier = retained.get(key!);
+      // The runner answers a completed request again for the same key and input, and refuses another input.
+      if (earlier) return send(earlier.operation === operation && earlier.body === fingerprint ? earlier.answer : mutationRefusal("conflict", 409, "idempotency_conflict"));
+    }
+    const decide = () => {
+      const claims = registry.claims ?? {};
+      const context: TestRunContext = {
+        snapshots: data.projects, queue: data.testQueue, claim: registrationId => claims[registrationId],
+        unlisted: new Set(registry.unlisted ?? []), coordination: call.coordination, clock: testClock,
+      };
+      const decided = decideTestRun(operation, admitted.input, context);
+      if (decided.problem) errors.push(decided.problem);
+      const answer = { status: decided.status, json: decided.json };
+      if (keyed && decided.status === 200) {
+        // A retained answer is a snapshot: later changes of the store never reach a replay.
+        retained.set(key!, { operation, body: fingerprint, answer: structuredClone(answer) });
+        tests.committed.set(key!, operation);
+      }
+      return answer;
     };
-    const decided = decideTestRun(operation, admitted.input, context);
-    if (decided.problem) errors.push(decided.problem);
-    return send({ status: decided.status, json: decided.json });
+    const outcome = (await tests.override?.(call)) ?? null;
+    if (outcome === null) return send(decide());
+    if (outcome === "abort") return abort();
+    if ("commit" in outcome) {
+      const decided = decide();
+      return outcome.deliver === "abort" ? abort() : send(mutation ? outcome.deliver : decided);
+    }
+    return send(outcome);
   }
 
   await page.route("**/*", async (route) => {

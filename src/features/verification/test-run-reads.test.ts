@@ -4,7 +4,7 @@ import type { TabCoordination } from "@/features/coordination/tab-coordination";
 import { ProjectReadError, type ClaimedRegistrationStatus } from "@/features/projects/project-reads-client";
 import type { RegistrationView } from "@/features/projects/registry-claims";
 import { ownReservation } from "./own-reservation";
-import { NO_TEST_ACTIVITY, UNKNOWN_TEST_QUEUE, testsActiveIn } from "./test-activity";
+import { NO_TEST_ACTIVITY, TEST_WINDOW_MARGIN_MS, UNKNOWN_TEST_QUEUE, testsActiveIn, testWindowEnd } from "./test-activity";
 import { activityInput, mergeActivity, mergeQueue, readTestActivity, readTestQueue, TEST_ACTIVITY_WINDOW_MS } from "./test-run-reads";
 
 const mocked = vi.hoisted(() => ({
@@ -37,11 +37,18 @@ beforeEach(() => {
 });
 
 describe("activityInput", () => {
-  it("reads the newest 50 runs of a 30-day window ending at the current second, in the contract's canonical form", () => {
+  it("reads the newest 50 runs of a 30-day window ending a minute past the next second, in the contract's canonical form", () => {
     const input = activityInput("r1", Date.parse("2026-12-23T16:30:45.678Z"));
-    expect(input).toEqual({ registrationId: "r1", from: "2026-11-23T16:30:45.000Z", to: "2026-12-23T16:30:45.000Z", limit: 50 });
+    expect(input).toEqual({ registrationId: "r1", from: "2026-11-23T16:31:46.000Z", to: "2026-12-23T16:31:46.000Z", limit: 50 });
     expect(Date.parse(input.to) - Date.parse(input.from)).toBe(TEST_ACTIVITY_WINDOW_MS);
     expect(TEST_ACTIVITY_WINDOW_MS).toBeLessThanOrEqual(31 * 86_400_000);
+  });
+
+  it("covers a run the controller queued later in the same second, or a few seconds ahead of the browser's clock", () => {
+    const now = Date.parse("2026-12-23T16:30:45.000Z");
+    const to = Date.parse(activityInput("r1", now).to);
+    for (const queuedAt of [now, now + 999, now + 5_000]) expect(queuedAt).toBeLessThanOrEqual(to);
+    expect(testWindowEnd(now + 1)).toBe(now + 1_000 + TEST_WINDOW_MARGIN_MS);
   });
 });
 

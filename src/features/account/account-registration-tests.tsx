@@ -1,8 +1,8 @@
 "use client";
 
-import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState, type MouseEvent } from "react";
 import { AlertTriangle, FlaskConical, LoaderCircle, Play, RefreshCw, Square } from "lucide-react";
-import { Alert, AlertDescription } from "@/components/ui/alert";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Label } from "@/components/ui/label";
@@ -11,11 +11,13 @@ import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "
 import { presetParts, type PresetDiscovery } from "@/features/configuration/configuration-model";
 import { ConfigurationFailure, useConfigurationSession } from "@/features/configuration/use-configuration-session";
 import type { TabCoordination } from "@/features/coordination/tab-coordination";
+import { restoreDetailFocus, type DetailReturnTarget } from "@/features/detail-return-focus";
 import type { ClaimedRegistrationStatus, ProjectReadCredential, RegistrationStatus, RegistrationSummary } from "@/features/projects/project-reads-client";
 import type { RegistrationControls } from "@/features/projects/use-registration-actions";
 import { TelemetryView } from "@/features/telemetry/telemetry-dashboard";
 import { activeRun, type TestRunEntry } from "@/features/verification/test-activity";
 import { TestRunLiveDetail } from "@/features/verification/test-run-detail";
+import { discoveryFailureText } from "@/features/verification/test-run-model";
 import { activityInput } from "@/features/verification/test-run-reads";
 import { TestRunFailure, testRunFailureMessage, useTestRunSession, type TestRunSession } from "@/features/verification/test-run-session";
 import { executionResult, testDuration } from "@/features/verification/test-results-model";
@@ -69,6 +71,7 @@ export function AccountRegistrationTests({ registration, permissions, controls, 
 }
 
 type Runs = { runs: readonly TestRunEntry[] | null; failure: string | null; truncated: boolean };
+const NO_RUNS: Runs = { runs: null, failure: null, truncated: false };
 
 function TestsSection({ id, registration, mayRun, controls, credential, coordination, onSessionLost }: {
   id: string;
@@ -81,14 +84,21 @@ function TestsSection({ id, registration, mayRun, controls, credential, coordina
 }) {
   const { t, locale } = useI18n();
   const registrationId = registration.registrationId;
-  const [runs, setRuns] = useState<Runs>({ runs: null, failure: null, truncated: false });
+  const [runs, setRuns] = useState<Runs>(NO_RUNS);
   const [loading, setLoading] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [selected, setSelected] = useState<TestRunEntry | null>(null);
+  // The detail shows the run as the latest list read has it: it follows a polled phase and closes when the run is gone.
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const selected = runs.runs?.find(run => run.runId === selectedId) ?? null;
   const [cancelling, setCancelling] = useState<string | null>(null);
+  /** Set before the first await: a second click before the re-render sends nothing. */
+  const cancelPending = useRef(false);
   const [analysis, setAnalysis] = useState(false);
   const [now, setNow] = useState(() => Date.now());
+  const sectionRef = useRef<HTMLDivElement | null>(null);
+  const headingRef = useRef<HTMLHeadingElement | null>(null);
+  const returnFocus = useRef<DetailReturnTarget | null>(null);
   const reload = useRef<() => void>(() => {});
   const owned = useRef<Set<AbortController>>(new Set());
   useEffect(() => {
@@ -98,11 +108,23 @@ function TestsSection({ id, registration, mayRun, controls, credential, coordina
   const session = useTestRunSession({
     credential, tab: coordination, notify: message => { setError(null); setNotice(message); }, onChanged: () => reload.current(), onSessionLost,
   });
+  const owner = session?.owner ?? null;
+  // What one session read or was refused is never shown under another, nor with none.
+  const [shownOwner, setShownOwner] = useState(owner);
+  if (shownOwner !== owner) {
+    setShownOwner(owner);
+    setRuns(NO_RUNS);
+    setSelectedId(null);
+    setNotice(null);
+    setError(null);
+  }
+  // A read uses the session and texts current when it is sent and answered: a language switch reads nothing again.
+  const latest = useRef({ session, t });
+  useEffect(() => { latest.current = { session, t }; }, [session, t]);
 
-  /** One history read at a time; a request made meanwhile runs once after it. */
+  /** One history read at a time; a request made meanwhile runs once after it, under the session current then. */
   const reading = useRef({ running: false, again: false });
   const readRuns = useCallback(async () => {
-    if (!session) return;
     const state = reading.current;
     if (state.running) { state.again = true; return; }
     state.running = true;
@@ -110,20 +132,25 @@ function TestsSection({ id, registration, mayRun, controls, credential, coordina
     try {
       do {
         state.again = false;
+        const reader = latest.current.session;
+        if (!reader) return;
         const controller = new AbortController();
         owned.current.add(controller);
         try {
           const at = Date.now();
-          const page = await session.read("test_run.history_list", activityInput(registrationId, at), controller.signal);
+          const page = await reader.read("test_run.history_list", activityInput(registrationId, at), controller.signal);
           if (controller.signal.aborted) return;
+          if (latest.current.session !== reader) continue;
           setNow(at);
           setRuns({ runs: page.items.map(item => item.summary), failure: null, truncated: page.nextCursor !== null || page.selection.scanLimitReached });
         } catch (cause) {
           if (controller.signal.aborted) return;
+          if (latest.current.session !== reader) continue;
           const access = cause instanceof TestRunFailure && cause.read === "access";
-          const message = testRunFailureMessage(cause, t("tests.read.failed"));
-          // A refusal of access clears what was shown; another failure keeps it beside the failure, as stale.
+          const message = testRunFailureMessage(cause, latest.current.t("tests.read.failed"));
+          // A refusal of access clears what was shown, its detail and its analysis; another failure keeps the runs as stale.
           setRuns(current => (access ? { runs: null, failure: message, truncated: false } : { ...current, failure: message }));
+          if (access) { setSelectedId(null); setAnalysis(false); }
         } finally {
           owned.current.delete(controller);
         }
@@ -132,9 +159,9 @@ function TestsSection({ id, registration, mayRun, controls, credential, coordina
       state.running = false;
       setLoading(false);
     }
-  }, [registrationId, session, t]);
+  }, [registrationId]);
   useEffect(() => { reload.current = () => void readRuns(); });
-  useEffect(() => { void readRuns(); }, [readRuns]);
+  useEffect(() => { void readRuns(); }, [readRuns, owner]);
 
   const anyActive = (runs.runs ?? []).some(activeRun);
   useEffect(() => {
@@ -144,20 +171,32 @@ function TestsSection({ id, registration, mayRun, controls, credential, coordina
   }, [anyActive, readRuns]);
 
   const cancel = async (runId: string) => {
-    if (!session || cancelling) return;
+    if (!session || cancelPending.current) return;
+    cancelPending.current = true;
     setCancelling(runId);
     setError(null);
     try { await session.write("test_run.cancel", { runId }, t("tests.cancelRequested")); }
     catch (cause) { setNotice(null); setError(testRunFailureMessage(cause, t("projectManage.failure.failed"))); }
-    finally { setCancelling(null); }
+    finally { cancelPending.current = false; setCancelling(null); }
+  };
+  const openDetail = (runId: string) => (event: MouseEvent<HTMLButtonElement>) => {
+    returnFocus.current = { button: event.currentTarget, identity: runId };
+    setSelectedId(runId);
+  };
+  const closedDetail = (event: Event) => {
+    event.preventDefault();
+    restoreDetailFocus(sectionRef.current, returnFocus.current);
+    returnFocus.current = null;
+    // The run's row is gone (refused, or out of the window): the section's heading takes the focus.
+    if (!sectionRef.current?.contains(document.activeElement)) headingRef.current?.focus();
   };
   const worktreeOf = (path: string) => path.split("/").filter(Boolean).at(-1) ?? path;
   const shownRuns = runs.runs ?? [];
 
   return (
-    <div id={id} className="grid min-w-0 gap-3 rounded-md border border-border/70 p-3" data-tests-section={registrationId} aria-busy={loading}>
+    <div id={id} ref={sectionRef} className="grid min-w-0 gap-3 rounded-md border border-border/70 p-3" data-tests-section={registrationId} aria-busy={loading}>
       <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
-        <h4 className="text-sm font-medium">{t("accountTests.title")}</h4>
+        <h4 ref={headingRef} tabIndex={-1} className="text-sm font-medium focus-visible:outline-2 focus-visible:outline-ring">{t("accountTests.title")}</h4>
         <Button variant="ghost" size="sm" onClick={() => void readRuns()} disabled={loading || !session} data-tests-refresh>
           {loading ? <LoaderCircle aria-hidden className="size-4 animate-spin motion-reduce:animate-none" /> : <RefreshCw aria-hidden className="size-4" />}
           {t("accountTests.refresh")}
@@ -183,9 +222,9 @@ function TestsSection({ id, registration, mayRun, controls, credential, coordina
                   <p className="min-w-0 break-all text-sm font-medium">{name} <span className="font-normal text-muted-foreground">· {worktreeOf(run.worktreePath)}</span></p>
                   <p className="text-xs text-muted-foreground">{new Date(run.queuedAt).toLocaleString(locale)} · {testDuration(run, now)}</p>
                 </div>
-                <div className="flex items-center gap-1">
+                <div className="flex flex-wrap items-center gap-1">
                   <Badge variant="outline" className={["failed", "timed_out", "interrupted"].includes(result) ? "text-destructive" : result === "passed" ? "text-success-foreground" : ""}>{t(`testPhase.${result}`)}</Badge>
-                  <Button variant="ghost" size="sm" aria-haspopup="dialog" aria-label={t("testView.detailsFor", { name, branch: worktreeOf(run.worktreePath) })} onClick={() => setSelected(run)}>{t("row.details")}</Button>
+                  <Button variant="ghost" size="sm" aria-haspopup="dialog" data-detail-identity={run.runId} aria-label={t("testView.detailsFor", { name, branch: worktreeOf(run.worktreePath) })} onClick={openDetail(run.runId)}>{t("row.details")}</Button>
                   {activeRun(run) && <Button variant="ghost" size="icon-sm" aria-label={t("tests.cancelFor", { name, branch: worktreeOf(run.worktreePath) })}
                     disabled={cancelling !== null || !session} onClick={() => void cancel(run.runId)}><Square aria-hidden /></Button>}
                 </div>
@@ -193,18 +232,18 @@ function TestsSection({ id, registration, mayRun, controls, credential, coordina
             );
           })}
         </ul>)}
-      {runs.truncated && <p className="text-xs text-muted-foreground">{t("testView.windowTruncated")}</p>}
+      {runs.truncated && <p className="text-xs text-muted-foreground" data-tests-truncated>{t("accountTests.truncated")}</p>}
       {error && <Alert variant="destructive" role="alert" data-tests-error><AlertTriangle aria-hidden /><AlertDescription className="break-words">{error}</AlertDescription></Alert>}
       {notice && !error && <p role="status" className="text-sm" data-tests-notice>{notice}</p>}
       <div className="grid min-w-0 gap-2">
         <Button variant="outline" size="sm" className="w-fit" aria-expanded={analysis} onClick={() => setAnalysis(shown => !shown)} data-tests-analysis-toggle>
           {t(analysis ? "accountTests.hideAnalysis" : "accountTests.showAnalysis")}
         </Button>
-        {analysis && session && <TelemetryView key={registrationId} registrationId={registrationId} presets={null}
+        {analysis && session && <TelemetryView key={registrationId} registrationId={registrationId} presets={null} headingLevel={5}
           worktrees={registration.worktreePath ? [{ path: registration.worktreePath, branch: null }] : []} session={session} />}
       </div>
-      <Sheet open={selected !== null} onOpenChange={isOpen => { if (!isOpen) setSelected(null); }}>
-        <SheetContent closeLabel={t("common.close")} className="overflow-y-auto data-[side=right]:w-full data-[side=right]:sm:max-w-xl">
+      <Sheet open={selected !== null} onOpenChange={isOpen => { if (!isOpen) setSelectedId(null); }}>
+        <SheetContent closeLabel={t("common.close")} className="overflow-y-auto data-[side=right]:w-full data-[side=right]:sm:max-w-xl" onCloseAutoFocus={closedDetail}>
           {selected && <>
             <SheetHeader className="pr-12">
               <SheetTitle className="break-all">{presetParts(selected.presetId).name}</SheetTitle>
@@ -238,25 +277,42 @@ function RunForm({ registration, session, controls, credential, coordination, on
   const presetId = useId();
   const configuration = useConfigurationSession({ credential, tab: coordination, notify: () => {}, onChanged: () => {}, onSessionLost });
   const [presets, setPresets] = useState<PresetDiscovery | null>(null);
+  /** The last discovery's fixed failure text; beside kept presets it marks them as possibly stale. */
   const [discoveryFailure, setDiscoveryFailure] = useState<string | null>(null);
   const [discovering, setDiscovering] = useState(false);
+  const discovery = useRef<AbortController | null>(null);
+  useEffect(() => () => discovery.current?.abort(), []);
   const [path, setPath] = useState("");
   const [preset, setPreset] = useState("");
   const [pending, setPending] = useState(false);
+  /** Set before the first await: a second click before the re-render sends nothing. */
+  const sending = useRef(false);
   const discover = async () => {
-    if (!configuration || discovering) return;
+    if (!configuration || discovery.current) return;
+    const controller = new AbortController();
+    discovery.current = controller;
     setDiscovering(true);
     setDiscoveryFailure(null);
-    try { setPresets(await configuration.read("test_preset.list", { registrationId })); } catch (cause) {
-      if (cause instanceof ConfigurationFailure && cause.read === "access") setPresets(null);
-      setDiscoveryFailure(cause instanceof Error ? cause.message : t("tests.discovery.failed"));
-    } finally { setDiscovering(false); }
+    try {
+      const found = await configuration.read("test_preset.list", { registrationId }, controller.signal);
+      if (!controller.signal.aborted) setPresets(found);
+    } catch (cause) {
+      if (controller.signal.aborted) return;
+      const failure = cause instanceof ConfigurationFailure ? cause.read : null;
+      // A refusal of access drops what was discovered; another failure keeps it, marked as possibly stale.
+      if (failure === "access") setPresets(null);
+      setDiscoveryFailure(discoveryFailureText(failure ?? "failed", t));
+    } finally {
+      if (discovery.current === controller) discovery.current = null;
+      if (!controller.signal.aborted) setDiscovering(false);
+    }
   };
   const trees = presets?.worktrees ?? [];
   const tree = trees.find(entry => entry.worktreePath === path) ?? trees.find(entry => entry.worktreePath === registration.worktreePath) ?? trees[0];
   const choice = tree?.presets.find(entry => entry.id === preset) ?? tree?.presets[0];
   const run = async () => {
-    if (!session || !tree || !choice || pending) return;
+    if (!session || !tree || !choice || sending.current) return;
+    sending.current = true;
     setPending(true);
     try {
       let reservationId: string | null;
@@ -275,7 +331,7 @@ function RunForm({ registration, session, controls, credential, coordination, on
       }, t("tests.queuedNotice"));
     } catch (cause) {
       onError(testRunFailureMessage(cause, t("projectManage.failure.failed")));
-    } finally { setPending(false); }
+    } finally { sending.current = false; setPending(false); }
   };
   return (
     <div className="grid min-w-0 gap-2" data-account-test-run-form>
@@ -286,7 +342,9 @@ function RunForm({ registration, session, controls, credential, coordination, on
         </Button>
         <p className="min-w-0 text-xs text-muted-foreground">{t("accountTests.discoverHint")}</p>
       </div>
-      {discoveryFailure && <Alert variant="destructive"><AlertTriangle aria-hidden /><AlertDescription>{discoveryFailure}</AlertDescription></Alert>}
+      {discoveryFailure && (presets
+        ? <Alert variant="warning" role="status" data-discovery-stale><AlertTriangle aria-hidden /><AlertTitle>{t("tests.discoveryStale")}</AlertTitle><AlertDescription>{discoveryFailure}</AlertDescription></Alert>
+        : <Alert variant="destructive" data-discovery-error><AlertTriangle aria-hidden /><AlertDescription>{discoveryFailure}</AlertDescription></Alert>)}
       {presets && (trees.length === 0 ? <p className="text-sm text-muted-foreground">{t("accountConfiguration.noWorktrees")}</p> : (
         <div className="grid min-w-0 gap-3 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto] sm:items-end">
           <div className="min-w-0 space-y-2"><Label htmlFor={worktreeId}>{t("testView.worktree")}</Label>
@@ -297,8 +355,8 @@ function RunForm({ registration, session, controls, credential, coordination, on
           </div>
           <div className="min-w-0 space-y-2"><Label htmlFor={presetId}>{t("tests.preset")}</Label>
             <Select value={choice?.id ?? ""} onValueChange={setPreset} disabled={!tree?.presets.length}>
-              <SelectTrigger id={presetId} className="w-full"><SelectValue placeholder={t("tests.noPresets")} /></SelectTrigger>
-              <SelectContent>{(tree?.presets ?? []).map(entry => { const parts = presetParts(entry.id); return <SelectItem key={entry.id} value={entry.id}>{parts.name} · {parts.adapter}</SelectItem>; })}</SelectContent>
+              <SelectTrigger id={presetId} className="w-full min-w-0 *:data-[slot=select-value]:min-w-0"><SelectValue placeholder={t("tests.noPresets")} /></SelectTrigger>
+              <SelectContent position="popper" className="max-w-[calc(100vw-2rem)]">{(tree?.presets ?? []).map(entry => { const parts = presetParts(entry.id); return <SelectItem key={entry.id} value={entry.id}><span className="truncate" title={entry.id}>{parts.name} · {parts.adapter}</span></SelectItem>; })}</SelectContent>
             </Select>
           </div>
           <Button onClick={() => void run()} disabled={pending || !session || !choice} data-account-test-run>
@@ -306,6 +364,7 @@ function RunForm({ registration, session, controls, credential, coordination, on
           </Button>
         </div>
       ))}
+      {tree && tree.presets.length === 0 && <p className="text-sm text-muted-foreground" data-tests-no-presets>{t("tests.noPresets")}</p>}
       {choice && !choice.enqueueable && <p className="text-sm text-muted-foreground">{t("tests.notEnqueueable")}</p>}
     </div>
   );

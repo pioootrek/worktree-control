@@ -7,21 +7,12 @@ import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Play } from "lucide-react";
 import { useI18n } from "@/i18n/provider";
-import type { TranslationKey } from "@/i18n/messages";
-import type { ReadFailure } from "@/features/projects/project-management-model";
 import { presetsIn, readFailureText, type ConfiguredSnapshot } from "@/features/configuration/configuration-model";
 import type { ConfigurationControls } from "@/features/configuration/use-configuration-session";
 import { TestPanel, type EnqueueControls } from "./test-panel";
+import { discoveryFailureText } from "./test-run-model";
 
 export type { EnqueueControls };
-
-/** What a failed `test_preset.list` says: discovery runs on its own triggers, so the configuration-read text would mislead. */
-const DISCOVERY_KEYS: Readonly<Record<ReadFailure, TranslationKey>> = Object.freeze({
-  access: "tests.discovery.access",
-  busy: "tests.discovery.busy",
-  unavailable: "tests.discovery.unavailable",
-  failed: "tests.discovery.failed",
-});
 
 /**
  * Queues a test from the installation dashboard. A failed enqueue or preset write is shown inside the dialog by
@@ -54,7 +45,7 @@ function RunForm({ snapshots, configuration, enqueue, onQueued }: {
   // Presets not discovered yet, refused or failed with nothing kept leave none to offer, and say why. A failure that
   // kept the last discovery leaves its presets usable and marks them as possibly stale. A worktree the discovery
   // does not cover is not yet discovered, not empty. A Git discovery error of the snapshot is always shown.
-  const presetsFailure = snapshot.presetsFailure ? t(DISCOVERY_KEYS[snapshot.presetsFailure]) : null;
+  const presetsFailure = snapshot.presetsFailure ? discoveryFailureText(snapshot.presetsFailure, t) : null;
   const presetsProblem = snapshot.presets === null
     ? presetsFailure ?? t("tests.discoveryPending")
     : selected && presets === null ? t("tests.worktreeNotDiscovered") : null;

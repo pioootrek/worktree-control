@@ -37,3 +37,13 @@ const READ_KEYS: Readonly<Record<ReadFailure, TranslationKey>> = Object.freeze({
 
 /** What a failed test-run read says, in fixed text. */
 export const testReadFailureText = (failure: ReadFailure, t: (key: TranslationKey) => string): string => t(READ_KEYS[failure]);
+
+/** What a failed `test_preset.list` says: discovery runs on its own triggers, so the configuration-read text would mislead. */
+const DISCOVERY_KEYS: Readonly<Record<ReadFailure, TranslationKey>> = Object.freeze({
+  access: "tests.discovery.access",
+  busy: "tests.discovery.busy",
+  unavailable: "tests.discovery.unavailable",
+  failed: "tests.discovery.failed",
+});
+
+export const discoveryFailureText = (failure: ReadFailure, t: (key: TranslationKey) => string): string => t(DISCOVERY_KEYS[failure]);
