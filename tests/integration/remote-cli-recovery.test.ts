@@ -159,7 +159,8 @@ it("quarantines a full worker CLI SIGKILL, refuses the retired owner recovery ex
   const presets = await operations.call<ConfigurationResult<"test_preset.list">>("test_preset_list", { registrationId: f.worker.projectId });
   const exact = presets.worktrees.find(entry => entry.worktreePath === f.human);
   expect(exact?.presets.some(preset => preset.id === "node:test")).toBe(true);
-  expect(await operations.refused("test_run_enqueue", { registrationId: f.worker.projectId, worktreePath: exact!.worktreePath, presetId: "node:test", idempotencyKey: "blocked-without-remote-config" }, "test_queue_blocked")).toBe(true);
+  // A refused write is a protocol error with the public reason, not a tool result.
+  await expect(operations.call("test_run_enqueue", { registrationId: f.worker.projectId, worktreePath: exact!.worktreePath, presetId: "node:test", idempotencyKey: "blocked-without-remote-config" })).rejects.toThrow("test_queue_blocked");
   await f.worker.stop();
   await f.worker.start();
   const uncertain = await waitFor(async () => { const current = await status(client, request.id); return current.result?.phase === "uncertain" ? current : null; }, 20_000, () => "fixture_worker_uncertain_report_missing");

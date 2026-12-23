@@ -52,7 +52,6 @@ const OPERATOR_PERMISSIONS = [...READER_PERMISSIONS, "attachments:write", "claim
 /** The refusal of the removed `identity` command (D3-3b), whatever its action, on stderr. */
 const IDENTITY_REMOVED = "The identity command was removed. Use projects create --name NAME for a project, and the account, role and admin-role commands for accounts and roles.";
 const NOT_FOUND = { error: { category: "not_found", status: 404, reason: "resource_not_found", retry: "none" } };
-const TERMINAL_PHASES = new Set(["passed", "failed", "cancelled", "timed_out", "interrupted"]);
 
 /**
  * One `account enroll|recover ACCOUNT_ID` of the built CLI (D3-1d), with the JSON object from protected input only
@@ -235,7 +234,7 @@ async function pagePost(page: Page, path: string, input: unknown): Promise<PageA
     return { status: response.status, body };
   }, { target: path, payload: input });
 }
-type ReadId = "session.describe" | "project.list" | "project.status" | "project.worktrees" | "test_preset.list" | "knowledge.tasks" | "knowledge.task";
+type ReadId = "session.describe" | "project.list" | "project.status" | "project.worktrees" | "test_preset.list" | "test_run.history_list" | "knowledge.tasks" | "knowledge.task";
 /** One shared operation (`POST /api/operations/{id}`) from the page. */
 const operation = (page: Page, id: ReadId, input: object = {}) =>
   pagePost(page, `/api/operations/${id}`, input);
@@ -767,7 +766,7 @@ async function knowledgeRefreshReads(page: Page, action: () => Promise<unknown>,
     .catch(traced("Knowledge selection"));
   return { described, listed, tasks, header };
 }
-/** Paths of every request the page sends to the deferred runtime routes or the retired identity read. */
+/** Paths of every request the page sends to the retired runtime routes or the retired identity read. */
 function recordRuntimeRequests(page: Page): string[] {
   const seen: string[] = [];
   page.on("request", request => {
@@ -831,17 +830,6 @@ const releaseOwnClaim = (page: Page, projectId: string, registration: string) =>
   return released.status === 200 ? "released" : `claim.release answered ${released.status}`;
 }, { key: COORDINATION_STORAGE_KEY, project: projectId, target: registration, idempotencyKey: randomUUID() });
 
-/** The scoped run envelope that `enqueue` and `status` answer, and that a changed `wait` carries as `result`. */
-interface TestEnvelope {
-  schemaVersion: 1; epoch: string; cursor: string; observedAt: string; retryAfterMs: number | null;
-  status: { runId: string; projectId: string; presetId: string; worktreePath: string; phase: string; exitCode: number | null };
-}
-/**
- * One `wait` long poll: not an envelope. A changed answer carries the new envelope as `result` and its cursor; an
- * unchanged one (the poll timed out) only the same cursor. `errorCode` appears only when the waiter budget is spent.
- */
-interface WaitAnswer { changed: boolean; result?: TestEnvelope; epoch: string; cursor: string; retryAfterMs: number; errorCode?: string }
-
 describe("account GUI against the real controller over HTTPS", () => {
   let directory = "";
   let emitted = "";
@@ -849,7 +837,7 @@ describe("account GUI against the real controller over HTTPS", () => {
   let caddy: RunningProcess | null = null;
   let browser: Browser | null = null;
   let publicOrigin = "";
-  /** The fixture registration: the runtime project of the deferred `/api/runtime/*` routes and their legacy memberships. */
+  /** The fixture registration: the runtime project of the retired `/api/runtime/*` routes and the legacy memberships. */
   let registrationId = "";
   /** The registration's parent project, created with it by the fixture's `project.create`; project roles are granted on it. */
   let runtimeProjectId = "";
@@ -952,8 +940,8 @@ describe("account GUI against the real controller over HTTPS", () => {
     await retired(["knowledge-access", "list", "--principal-id", operatorId]);
     await retired(["knowledge-access", "set", "--input-stdin"], { principalId: operatorId, scope: knowledgeScope, role: "reader", permissions: ["knowledge:read"], expectedRevision: 0 });
     await retired(["knowledge-access", "revoke", "--input-stdin"], { principalId: operatorId, scope: knowledgeScope, expectedRevision: 1 });
-    // No account has default project access; each membership is explicit and differs in scope and rights. The deferred
-    // runtime routes under test still read the legacy runtime memberships (D3-4, D3-7). The Knowledge membership is kept
+    // No account has default project access; each membership is explicit and differs in scope and rights. The legacy
+    // runtime memberships are kept to show that they confer no claim (D3-4) and no test run (D3-7), the Knowledge one
     // to show that after the D3-2b cutover it no longer reaches Knowledge, which only a project role does. The stopped,
     // locked fixture installation receives them through the store's own writers, never a raw insert and never a project
     // role. The registration already has its parent from `project.create`, and project roles are granted later only by
@@ -1076,7 +1064,7 @@ describe("account GUI against the real controller over HTTPS", () => {
       await observeGuiReads(context);
       await observeLifecycle(context);
       const seen = recordRuntimeRequests(page);
-      // Only this test's own same-origin requests below reach the deferred runtime routes; the dashboard sends none.
+      // Only this test's own same-origin requests below reach the retired runtime routes; the dashboard sends none.
       let direct = 0;
       const runtime = async (route: "mutate" | "tests", input: object) => { direct += 1; return pagePost(page, `/api/runtime/${route}`, input); };
       const main = fixture.projects[0]!.main;
@@ -1206,66 +1194,29 @@ describe("account GUI against the real controller over HTTPS", () => {
         await copy.close();
       }
 
-      // Discovery needs a project role. The legacy operator can still enqueue the fixture's known passing
-      // preset on the deferred tests route until D3-7.
-      expect((await runtime("tests", { operation: "presets", projectId: registrationId })).status).toBe(400);
+      // Preset discovery and run history need a project role; the legacy operator membership confers none.
       expect(await operation(page, "test_preset.list", { registrationId })).toMatchObject({ status: 404, body: NOT_FOUND });
-      const presetId = "node:test";
+      const now = Date.now();
+      const window = { from: new Date(now - 60 * 60_000).toISOString(), to: new Date(now + 60_000).toISOString() };
+      expect(await operation(page, "test_run.history_list", { registrationId, ...window })).toMatchObject({ status: 404, body: NOT_FOUND });
 
       expect(await claimState(), "no claim before this proof").toBe("none");
-      // The retired cookie route: the fixed cookie refusal of a path the browser boundary no longer owns, before any
+      // The retired cookie routes: the fixed cookie refusal of a path the browser boundary no longer owns, before any
       // authority, membership or effect.
-      expect(await runtime("mutate", { operation: "claim", projectId: registrationId, idempotencyKey: randomUUID(), worktreePath: main, reason: "GUI HTTPS proof", ttlSeconds: 1800, start: false }))
-        .toEqual({ status: 401, body: { code: "invalid_credential" } });
+      const retired = { status: 401, body: { code: "invalid_credential" } };
+      expect(await runtime("mutate", { operation: "claim", projectId: registrationId, idempotencyKey: randomUUID(), worktreePath: main, reason: "GUI HTTPS proof", ttlSeconds: 1800, start: false })).toEqual(retired);
+      expect(await runtime("tests", { operation: "presets", projectId: registrationId })).toEqual(retired);
+      expect(await runtime("tests", { operation: "enqueue", projectId: registrationId, worktreePath: main, presetId: "node:test", idempotencyKey: randomUUID() })).toEqual(retired);
       // Nor does the membership confer a claim on the operations surface, where only a project role does.
       const refusedClaim = await pagePost(page, "/api/operations/claim.acquire", { registrationId, worktreePath: main, reason: "GUI HTTPS proof" });
       expect(refusedClaim.status, JSON.stringify(refusedClaim.body)).not.toBe(200);
       expect(Object.keys(refusedClaim.body as object)).toEqual(["error"]);
       expect(await claimState(), "no claim was taken").toBe("none");
-      // A run this proof queued that has not finished: a failure below cancels it, so later tests start from an idle
-      // queue, and then reports the original failure.
-      let unfinished: string | null = null;
-      try {
-        // A live session claim would refuse this legacy run until D3-7.
-        const enqueued = await runtime("tests", { operation: "enqueue", projectId: registrationId, worktreePath: main, presetId, idempotencyKey: randomUUID() });
-        const queuedRun = (enqueued.body as { status?: { runId?: unknown } } | null)?.status?.runId;
-        unfinished = typeof queuedRun === "string" ? queuedRun : null;
-        expect(enqueued).toMatchObject({ status: 200, body: { schemaVersion: 1, epoch: expect.any(String), cursor: expect.any(String), observedAt: expect.any(String),
-          status: { runId: expect.stringMatching(/^[0-9a-f-]{36}$/), projectId: registrationId, presetId, worktreePath: main } } });
-        let envelope = enqueued.body as TestEnvelope;
-        const runId = envelope.status.runId;
-        let cursor = envelope.cursor;
-        // Each wait is a bounded long poll on the run's own cursor; no fixed sleep.
-        for (const deadline = Date.now() + 45_000; !TERMINAL_PHASES.has(envelope.status.phase);) {
-          expect(Date.now(), "the test run reached a terminal phase").toBeLessThan(deadline);
-          const next = await runtime("tests", { operation: "wait", runId, projectId: registrationId, cursor, timeoutMs: 10_000 });
-          expect(next.status, "wait").toBe(200);
-          const answer = next.body as WaitAnswer;
-          // This proof's only waiter never meets the waiter budget, so no answer names an error code.
-          if (answer.changed) {
-            expect(Reflect.ownKeys(answer).sort(), "a changed wait").toEqual(["changed", "cursor", "epoch", "result", "retryAfterMs"]);
-            expect(answer.cursor).not.toBe(cursor);
-            expect(answer.result).toMatchObject({ schemaVersion: 1, epoch: answer.epoch, cursor: answer.cursor,
-              status: { runId, projectId: registrationId, presetId, worktreePath: main } });
-            envelope = answer.result!;
-          } else {
-            expect(answer, "an unchanged wait").toEqual({ changed: false, epoch: envelope.epoch, cursor, retryAfterMs: expect.any(Number) });
-          }
-          cursor = answer.cursor;
-        }
-        unfinished = null;
-        expect(envelope.status).toMatchObject({ runId, projectId: registrationId, presetId, worktreePath: main, phase: "passed", exitCode: 0 });
-        expect(await claimState(), "the run left no claim").toBe("none");
-      } catch (error) {
-        // Best effort only: a cleanup failure is noted, never thrown in place of the original failure.
-        if (unfinished) {
-          try {
-            const answer = await runtime("tests", { operation: "cancel", runId: unfinished, projectId: registrationId });
-            if (answer.status !== 200) console.error(`Cleanup cancel answered ${answer.status}.`);
-          } catch (cleanupError) { console.error(`Cleanup cancel failed: ${cleanupError instanceof Error ? cleanupError.message : String(cleanupError)}`); }
-        }
-        throw error;
-      }
+      // The same for a test run: refused without the role, and nothing was queued.
+      const refusedRun = await pagePost(page, "/api/operations/test_run.enqueue", { registrationId, worktreePath: main, presetId: "node:test" });
+      expect(refusedRun.status, JSON.stringify(refusedRun.body)).not.toBe(200);
+      expect(Object.keys(refusedRun.body as object)).toEqual(["error"]);
+      expect(await fixture.testEvents(fixture.projects[0]!), "no test ran").toEqual([]);
       // None of it was a dashboard request, and none of it conferred a project role.
       expect(seen.length).toBe(direct);
       expect(seen.every(path => path === "/api/runtime/mutate" || path === "/api/runtime/tests")).toBe(true);
@@ -1400,7 +1351,7 @@ describe("account GUI against the real controller over HTTPS", () => {
       expect(await fixture.cliResult(["role", "list", runtimeProjectId]).then(result => JSON.parse(result.stdout)))
         .toMatchObject({ projectId: runtimeProjectId, items: [], nextCursor: null });
 
-      // The dashboard never asked the deferred runtime routes or the retired identity read.
+      // The dashboard never asked the retired runtime routes or the retired identity read.
       expect(seen).toEqual([]);
       // Probe the retired paths explicitly through Caddy with the same signed-in browser.
       const refused = { status: 401, body: { code: "invalid_credential" } };
@@ -1631,11 +1582,11 @@ describe("account GUI against the real controller over HTTPS", () => {
     }
   }, 240_000);
 
-  it("takes, extends and releases a claim from the account panel under a project operator role, and starts nothing", async () => {
+  it("takes, extends and releases a claim and runs a test from the account panel under a project operator role, and starts no server", async () => {
     // The first proof shows the maintainer's legacy operator membership confers no claim. Here the live operator grants
     // that account the contract's operator role on the runtime project, and the account's own Projects panel takes,
-    // extends and releases the registration's claim with the tab's binding. The role has no `runtime:administer`, so no
-    // forced action is offered, and nothing in the flow starts the managed server. This proof runs last: the operator
+    // extends and releases the registration's claim and queues one test (D3-7) with the tab's binding.
+    // The role has no `runtime:administer`, so no forced action is offered, and nothing in the flow starts the server. This proof runs last: the operator
     // proof's restart leaves the provider's sign-in rate limit room for its one sign-in.
     const page = await browser!.newPage();
     const runtimeSeen = recordRuntimeRequests(page);
@@ -1769,7 +1720,31 @@ describe("account GUI against the real controller over HTTPS", () => {
       expect(cleared).toMatchObject({ registrationId, phase: "stopped", claim: "none" });
       for (const key of ["claimWorktreePath", "claimHolder", "ownClaim", "forceReleaseClaimId"]) expect(cleared, key).not.toHaveProperty(key);
       expect(await portOpen(port), "the flow started no server").toBe(false);
-      // Only those three claim operations, no runtime operation, and no deferred runtime route.
+
+      // The role also runs a test: the panel discovers the presets on request, queues one run and shows its result; the
+      // output is read only when asked. The run takes no claim and starts no server.
+      await item.locator("[data-tests-toggle]").click();
+      const tests = item.locator(`[data-tests-section="${registrationId}"]`);
+      await pwExpect(tests).toContainText("No runs in the last 30 days.");
+      await tests.locator("[data-tests-discover]").click();
+      await tests.getByRole("combobox", { name: "Test preset", exact: true }).click();
+      await page.getByRole("option", { name: "test · node", exact: true }).click();
+      await tests.getByRole("button", { name: "Run test", exact: true }).click();
+      const run = tests.locator("li[data-account-test-run]");
+      await pwExpect(run).toHaveCount(1, { timeout: 15_000 });
+      await pwExpect(run).toContainText("Passed", { timeout: 45_000 });
+      await run.getByRole("button", { name: /^Result: test · / }).click();
+      const detail = page.getByRole("dialog");
+      await pwExpect(detail.locator("[data-test-run-status]")).toContainText("Exit code0");
+      await pwExpect(detail.locator("[data-test-output]")).toHaveCount(0);
+      await detail.getByRole("button", { name: "Show output", exact: true }).click();
+      await pwExpect(detail.locator("[data-test-output]")).toContainText("verification project-a:main pass");
+      await page.keyboard.press("Escape");
+      await pwExpect(detail).toHaveCount(0);
+      expect((await fixture.testEvents(fixture.projects[0]!)).map(event => event.event), "one test ran").toEqual(["start", "finish"]);
+      expect(await claimState(), "the run left no claim").toBe("none");
+      expect(await portOpen(port), "the run started no server").toBe(false);
+      // Only those three claim operations, no runtime operation, and no retired runtime route.
       expect(claimSent.map(sent => sent.operation)).toEqual(["claim.acquire", "claim.renew", "claim.release"]);
       expect(runtimeSeen).toEqual([]);
 
