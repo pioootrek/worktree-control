@@ -1197,8 +1197,8 @@ describe("account GUI against the real controller over HTTPS", () => {
       // Preset discovery and run history need a project role; the legacy operator membership confers none.
       expect(await operation(page, "test_preset.list", { registrationId })).toMatchObject({ status: 404, body: NOT_FOUND });
       const now = Date.now();
-      const window = { from: new Date(now - 60 * 60_000).toISOString(), to: new Date(now + 60_000).toISOString() };
-      expect(await operation(page, "test_run.history_list", { registrationId, ...window })).toMatchObject({ status: 404, body: NOT_FOUND });
+      const lastHour = { from: new Date(now - 60 * 60_000).toISOString(), to: new Date(now + 60_000).toISOString() };
+      expect(await operation(page, "test_run.history_list", { registrationId, ...lastHour })).toMatchObject({ status: 404, body: NOT_FOUND });
 
       expect(await claimState(), "no claim before this proof").toBe("none");
       // The retired cookie routes: the fixed cookie refusal of a path the browser boundary no longer owns, before any
