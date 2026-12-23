@@ -2579,17 +2579,18 @@ async function rolesAgent(admin, humanId) {
     assertNoThread(`${label} neighbour`, title); assert.deepEqual(idempotencyRecords(`${key}-neighbour`), []);
   };
   /**
-   * D3-1e: the agent's project resources on /mcp/operations follow its current role. Without one only the root is listed,
-   * the root releases no item, and the project's (and the neighbour's) URIs, saved or not, answer like a missing project.
+   * D3-1e: the agent's project resources on /mcp/operations follow its current role. Without one only the root and the test queue
+   * are listed, the root releases no item, the queue is refused, and the project's (and the neighbour's) URIs, saved or not, answer like a missing project.
    */
   const resourcesHidden = async (label, saved = []) => {
     const viewer = await operationsClient(`installed-role-agent-resources-${resourceEvidence.length}`, agent.token);
     try {
-      assert.deepEqual((await viewer.listResources()).resources.map(resource => resource.uri), [RESOURCE_ROOT], `${label}: only the root is listed`);
+      assert.deepEqual((await viewer.listResources()).resources.map(resource => resource.uri), [RESOURCE_ROOT, QUEUE_RESOURCE], `${label}: only the root and the queue are listed`);
+      assert.deepEqual(await resourceOutcome(viewer, QUEUE_RESOURCE), { status: 403, body: operationRefusal("permission_denied", "forbidden", 403, "none") }, `${label}: the queue is not readable without a project`);
       assert.deepEqual((await resourceOutcome(viewer, RESOURCE_ROOT)).body, { items: [], nextCursor: null }, `${label}: the root releases no project`);
       const uris = [...new Set([...saved, ...[projectId, neighbourId].flatMap(id => [resourceUri(id, "status"), resourceUri(id, "worktrees")])])];
       for (const uri of uris) assert.deepEqual(await resourceOutcome(viewer, uri), { status: 404, body: MISSING_RESOURCE }, `${label}: ${uri} answers like a missing project`);
-      resourceEvidence.push({ label: `mcp/better-auth role agent ${label}`, visible: 0, uris: 1, savedUrisRefused: saved.length, refused: uris.length, answer: "resource_not_found" });
+      resourceEvidence.push({ label: `mcp/better-auth role agent ${label}`, visible: 0, uris: 2, savedUrisRefused: saved.length, refused: uris.length, answer: "resource_not_found" });
     } finally { await closeClient(viewer); }
   };
   // 1. Zero roles: the normally issued token authenticates, sees no project and writes nothing; the refusal reserves no key.
