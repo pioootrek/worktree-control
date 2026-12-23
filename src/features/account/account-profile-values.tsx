@@ -10,16 +10,21 @@ import {
   invalidLiterals, nextValuesDraft, offered, serverActive, settleValues, valuesPatch,
   type ConfigurationAccess, type ValuesDraft,
 } from "@/features/configuration/configuration-model";
-import type { ConfigurationSession } from "@/features/configuration/use-configuration-session";
+import { revisionConflict, type ConfigurationSession } from "@/features/configuration/use-configuration-session";
 import { useI18n } from "@/i18n/provider";
 import type { RuntimePhase } from "@/shared/contracts";
 
 /**
  * Literal values of one profile: `read` is what the values read gave, or null when the account writes without
  * reading; `edits` the user's changes (a string to set, `null` to unset); `added` the names typed in; `draft` the
- * identity of this edit, which keys the write instead of the literals.
+ * identity of this edit, which keys the write instead of the literals. `revision` is the configuration revision the
+ * active profile's values were read at, which its write carries; null for a named profile and for a write without
+ * reading, whose target the account names itself.
  */
-interface Values { owner: unknown; profile: string | null; read: Record<string, string> | null; edits: ValuesDraft; added: string[]; draft: string }
+interface Values {
+  owner: unknown; profile: string | null; read: Record<string, string> | null; edits: ValuesDraft; added: string[]; draft: string;
+  revision: number | null;
+}
 
 const has = (record: object, key: string) => Object.prototype.hasOwnProperty.call(record, key);
 
@@ -30,8 +35,12 @@ const has = (record: object, key: string) => Object.prototype.hasOwnProperty.cal
  * its explicit request (`profile.values_read` or `config.environment_values_read`); an account that may write but
  * not read starts from an empty editor instead and sees nothing. A write is a patch of the changed names only
  * (`profile.values_set` or `config.environment_values_set`): an empty field is the empty string, and unsetting a
- * literal is its own explicit control. A variable the read did not show can be added by typing its name; the
- * controller refuses a name the profile does not declare. Values are dropped, and a read still on its way is
+ * literal is its own explicit control. The active profile is not named in its write, so after a read the write
+ * carries the revision read (`expectedRevision`): when another session has selected another profile or changed the
+ * configuration since, the controller refuses it (`revision_conflict`) instead of writing what was read of one
+ * profile into another; the refusal says to read the values again, and nothing is resent on a newer revision. A
+ * write without reading carries no revision, and a named profile's write names its target. A variable the read did
+ * not show can be added by typing its name; the controller refuses a name the profile does not declare. Values are dropped, and a read still on its way is
  * ignored, when the section closes, the profile name changes, the values are hidden or the session changes.
  * While a request is pending the values cannot be edited, so a confirmed write never overwrites a later edit.
  * Nothing restarts the server. A refusal is shown here, in fixed localized text. When the read hint is unknown (a
@@ -93,7 +102,8 @@ export function AccountProfileValues({ registrationId, mappingVersion, phase, se
         ? await session.read("config.environment_values_read", { registrationId }, controller.signal)
         : await session.read("profile.values_read", { registrationId, name: profile }, controller.signal);
       if (asked !== epoch.current || controller.signal.aborted) return;
-      setValues({ owner: session.owner, profile, read: { ...result.values }, edits: {}, added: [], draft: nextValuesDraft() });
+      // Only the active profile's write carries the revision read: it alone does not name its target.
+      setValues({ owner: session.owner, profile, read: { ...result.values }, edits: {}, added: [], draft: nextValuesDraft(), revision: profile === null ? result.revision : null });
     } catch (cause) {
       if (asked !== epoch.current || controller.signal.aborted) return;
       setValues(null);
@@ -107,7 +117,7 @@ export function AccountProfileValues({ registrationId, mappingVersion, phase, se
   const writeBlind = () => {
     drop();
     setError(null);
-    setValues({ owner: session?.owner, profile: target, read: null, edits: {}, added: [], draft: nextValuesDraft() });
+    setValues({ owner: session?.owner, profile: target, read: null, edits: {}, added: [], draft: nextValuesDraft(), revision: null });
   };
 
   const edit = (name: string, value: string | null) => {
@@ -136,27 +146,33 @@ export function AccountProfileValues({ registrationId, mappingVersion, phase, se
     if (!session || !shown || Object.keys(patch).length === 0 || invalid.length > 0) return;
     setPending("write");
     setError(null);
-    const { owner, profile, draft } = shown;
+    const { owner, profile, draft, revision } = shown;
     const sent = patch;
+    let receipt: number | null = null;
     try {
       // The intent is this draft's identity, so a held idempotency key never keeps a literal.
       if (profile === null) {
-        await session.write("config.environment_values_set", { registrationId, ...mapping, values: sent },
-          t("accountConfiguration.valuesSavedActive"), { registrationId, name: null, draft });
+        // The revision this draft was read at, never a newer one: a retry of the same draft is refused as the first was.
+        const expected = revision === null ? {} : { expectedRevision: revision };
+        const result = await session.write("config.environment_values_set", { registrationId, ...mapping, values: sent, ...expected },
+          t("accountConfiguration.valuesSavedActive"), { registrationId, name: null, draft, revision });
+        receipt = result.revision;
       } else {
         await session.write("profile.values_set", { registrationId, ...mapping, name: profile, values: sent },
           t("accountConfiguration.valuesSaved", { profile }), { registrationId, name: profile, draft });
       }
       setValues(state => {
-        if (!state || state.owner !== owner || state.profile !== profile) return state;
+        if (!state || state.owner !== owner || state.profile !== profile || state.revision !== revision) return state;
         // What was saved becomes what was read (an unset literal is gone). Editing is locked while pending; an edit
         // made anyway keeps its own changes, and the names it added stay unless the write made them read literals.
         const { next, current } = settleValues(state, draft, sent);
         const added = current ? [] : next.added.filter(name => next.read === null || !has(next.read, name));
-        return { ...next, added };
+        // A guarded write was applied at the revision read, so its receipt is the revision of what is now shown.
+        return { ...next, added, revision: revision === null ? null : receipt };
       });
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause));
+      // Nothing here reads the state again on its own: the values are read again only when the user asks.
+      setError(revisionConflict(cause) ? t("accountConfiguration.valuesConflict") : cause instanceof Error ? cause.message : String(cause));
     } finally { setPending(null); }
   };
 

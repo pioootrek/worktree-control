@@ -957,12 +957,14 @@ test("Configuration: names and values are separate operations; values are read o
     ["profile.values_set", { registrationId: "web", expectedMappingVersion: 1, name: "default", values: { API_TOKEN: NEXT_LITERAL } }],
   ]);
 
-  // Names: the structure save carries no value and keeps the literal of the retained name.
+  // Names: the structure save carries no value, keeps the literal of the retained name, and carries the revision
+  // the dialog shows, which the values write it made advanced.
+  const namesRevision = storedConfiguration(fixture).revision;
   await names.fill("API_TOKEN\nSECOND_NAME");
   await saveNames.click();
   await expect(sectionNotice(page)).toHaveText(en("environment.saved", { name: "web" }));
   expect(configurationWrites(fixture)[1]).toEqual(["profile.structure_save", {
-    registrationId: "web", expectedMappingVersion: 1, name: "default", variableNames: ["API_TOKEN", "SECOND_NAME"],
+    registrationId: "web", expectedMappingVersion: 1, name: "default", variableNames: ["API_TOKEN", "SECOND_NAME"], expectedRevision: namesRevision,
   }]);
   expect(storedConfiguration(fixture).environmentProfiles).toEqual([developmentProfile("default", { API_TOKEN: NEXT_LITERAL, SECOND_NAME: null })]);
 
@@ -978,9 +980,12 @@ test("Configuration: names and values are separate operations; values are read o
   const activate = dialog.getByRole("button", { name: en("environment.activate"), exact: true });
   await dialog.getByLabel(en("environment.profileName"), { exact: true }).fill("staging");
   await names.fill("STAGING_URL");
+  const stagingRevision = storedConfiguration(fixture).revision;
   await saveNames.click();
   await expect(deleteProfile).toBeVisible();
-  expect(configurationWrites(fixture)[3]).toEqual(["profile.structure_save", { registrationId: "web", expectedMappingVersion: 1, name: "staging", variableNames: ["STAGING_URL"] }]);
+  expect(configurationWrites(fixture)[3]).toEqual(["profile.structure_save", {
+    registrationId: "web", expectedMappingVersion: 1, name: "staging", variableNames: ["STAGING_URL"], expectedRevision: stagingRevision,
+  }]);
   const revision = storedConfiguration(fixture).revision;
   await activate.click();
   await expect(sectionNotice(page)).toHaveText(en("environment.selected", { profile: "staging" }));
@@ -1203,7 +1208,8 @@ test("Configuration: with secrets but no config:read a row offers the values alo
 
   expect(fixture.configurationCalls.map(call => [call.operation, call.body])).toEqual([
     ["config.environment_values_read", { registrationId: "web" }],
-    ["config.environment_values_set", { registrationId: "web", expectedMappingVersion: 1, values: { API_TOKEN: NEXT_LITERAL } }],
+    // The active profile's write carries the revision its values were read at.
+    ["config.environment_values_set", { registrationId: "web", expectedMappingVersion: 1, values: { API_TOKEN: NEXT_LITERAL }, expectedRevision: 3 }],
     ["profile.values_read", { registrationId: "web", name: "staging" }],
     ["profile.values_set", { registrationId: "web", expectedMappingVersion: 1, name: "staging", values: { UNDECLARED: "x" } }],
   ]);
@@ -1276,7 +1282,7 @@ test("Configuration: an account with secrets alone lists no project and edits va
   // The mapping is unknown, so no write carries an expectation of it.
   expect(fixture.configurationCalls.map(call => [call.operation, call.body])).toEqual([
     ["config.environment_values_read", { registrationId: "web" }],
-    ["config.environment_values_set", { registrationId: "web", values: { API_TOKEN: NEXT_LITERAL } }],
+    ["config.environment_values_set", { registrationId: "web", values: { API_TOKEN: NEXT_LITERAL }, expectedRevision: 3 }],
     ["profile.values_set", { registrationId: "web", name: "staging", values: { STAGING_URL: STAGING_LITERAL } }],
   ]);
   expect(storedConfiguration(fixture).environmentProfiles).toEqual([
@@ -1298,6 +1304,93 @@ test("Configuration: an account with secrets alone lists no project and edits va
   // The list keeps its own poll; nothing else was read.
   expect(fixture.projectCalls.slice(projectReads).filter(call => call.operation !== "project.list")).toEqual([]);
   expect(configurationOps(fixture).filter(operation => !["config.environment_values_read", "config.environment_values_set", "profile.values_read", "profile.values_set"].includes(operation))).toEqual([]);
+  expectConfigurationTransport(fixture);
+  expect(fixture.errors).toEqual([]);
+});
+
+test("Configuration: the active profile's values write carries the revision read, so another session's activation in between edits no other profile", async ({ page }) => {
+  const THIRD_LITERAL = "fixture-literal-4d2b";
+  // Both profiles declare the same name: without the revision, a write meant for `default` would land in `staging`.
+  const fixture = await mountAccount(page, {
+    preAuthenticated: true,
+    projects: configuredProjects({
+      environmentProfiles: [developmentProfile("default", { API_TOKEN: LITERAL }), developmentProfile("staging", { API_TOKEN: STAGING_LITERAL })],
+    }, {}, rolePermissions("secrets")),
+  });
+  const entry = page.locator("section[data-account-registration-values]");
+  await entry.locator("[data-registration-values-toggle]").click();
+  await entry.locator("[data-registration-values-id]").fill("web");
+  await entry.locator("[data-registration-values-open]").click();
+  const target = entry.locator('[data-registration-values-target="web"]');
+  const values = target.locator('[data-account-profile-values="web"]');
+  const token = values.locator('[data-account-value="API_TOKEN"] input');
+  const save = values.locator("[data-save-values]");
+  const error = values.locator("[data-values-error]");
+  // Nothing on this path reads the state again by itself, so the refusal says how to: hide the values and show them.
+  const conflict = en("accountConfiguration.valuesConflict");
+  const stored = () => storedConfiguration(fixture).environmentProfiles;
+  const writes = () => configurationWrites(fixture);
+
+  // The active profile (no name) is `default`, read at revision 3.
+  await values.locator("[data-read-values]").click();
+  await expect(token).toHaveValue(LITERAL);
+  // Another session selects `staging`; nothing tells this page.
+  storedConfiguration(fixture).selectedEnvironmentProfile = "staging";
+  storedConfiguration(fixture).revision += 1;
+
+  // The write still names the revision read: it is refused, and neither profile changes.
+  await token.fill(NEXT_LITERAL);
+  await save.click();
+  await expect(error).toHaveText(conflict);
+  // Saving again resends the same revision; nothing binds the draft to the newer one.
+  await save.click();
+  await expect.poll(() => writes().length).toBe(2);
+  await expect(error).toHaveText(conflict);
+  expect(writes()).toEqual([
+    ["config.environment_values_set", { registrationId: "web", values: { API_TOKEN: NEXT_LITERAL }, expectedRevision: 3 }],
+    ["config.environment_values_set", { registrationId: "web", values: { API_TOKEN: NEXT_LITERAL }, expectedRevision: 3 }],
+  ]);
+  expect(stored()).toEqual([developmentProfile("default", { API_TOKEN: LITERAL }), developmentProfile("staging", { API_TOKEN: STAGING_LITERAL })]);
+  // The refusal read nothing by itself: the values shown are still the ones read before.
+  await settle();
+  expect(configurationReads(fixture, "config.environment_values_read")).toHaveLength(1);
+  await expect(token).toHaveValue(NEXT_LITERAL);
+
+  // Reading again shows what the active profile now holds, and the write carries that revision.
+  await values.locator("[data-hide-values]").click();
+  await expect.poll(() => literalShown(page, NEXT_LITERAL)).toBe(false);
+  await values.locator("[data-read-values]").click();
+  await expect(token).toHaveValue(STAGING_LITERAL);
+  await expect(error).toHaveCount(0);
+  await token.fill(THIRD_LITERAL);
+  await save.click();
+  await expect.poll(() => writes().length).toBe(3);
+  await expect(target.locator("[data-registration-values-notice]")).toBeVisible();
+  expect(writes()[2]).toEqual(["config.environment_values_set", { registrationId: "web", values: { API_TOKEN: THIRD_LITERAL }, expectedRevision: 4 }]);
+  expect(stored()).toEqual([developmentProfile("default", { API_TOKEN: LITERAL }), developmentProfile("staging", { API_TOKEN: THIRD_LITERAL })]);
+  // The write's own receipt is the revision of what is shown now: the next change carries it.
+  await values.getByRole("button", { name: en("environment.unsetValue", { variable: "API_TOKEN" }), exact: true }).click();
+  await save.click();
+  await expect.poll(() => writes().length).toBe(4);
+  expect(writes()[3]).toEqual(["config.environment_values_set", { registrationId: "web", values: { API_TOKEN: null }, expectedRevision: 5 }]);
+  await expect.poll(stored).toEqual([developmentProfile("default", { API_TOKEN: LITERAL }), developmentProfile("staging", { API_TOKEN: null })]);
+
+  // Writing without reading stays possible on purpose, and carries no revision: nothing was read to guard.
+  await values.locator("[data-hide-values]").click();
+  await values.locator("[data-write-values]").click();
+  await values.getByLabel(en("accountConfiguration.addVariable"), { exact: true }).fill("API_TOKEN");
+  await values.getByRole("button", { name: en("accountConfiguration.addVariableAction"), exact: true }).click();
+  await token.fill(NEXT_LITERAL);
+  await save.click();
+  await expect.poll(() => writes().length).toBe(5);
+  expect(writes()[4]).toEqual(["config.environment_values_set", { registrationId: "web", values: { API_TOKEN: NEXT_LITERAL } }]);
+  await expect.poll(stored).toEqual([developmentProfile("default", { API_TOKEN: LITERAL }), developmentProfile("staging", { API_TOKEN: NEXT_LITERAL })]);
+
+  // Only values reads and writes of the active profile were sent; no key was reused across the decisions.
+  expect([...new Set(configurationOps(fixture))].sort()).toEqual(["config.environment_values_read", "config.environment_values_set"]);
+  const keys = fixture.configurationCalls.filter(call => isConfigurationMutation(call.operation)).map(call => call.idempotencyKey);
+  expect(new Set(keys.slice(2)).size).toBe(3);
+  expect(fixture.lifecycleCalls).toEqual([]);
   expectConfigurationTransport(fixture);
   expect(fixture.errors).toEqual([]);
 });

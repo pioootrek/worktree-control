@@ -57,10 +57,14 @@ export function WorktreeRowActions({ snapshot, worktree, busy, pendingPath, view
   const blocked = busy || heldByOther || !ready || worktree.prunable;
   const pinned = claimPins(view, worktree.path);
   const from = snapshot.worktrees.find((w) => w.path === runtime.worktreePath)?.branch ?? runtime.worktreePath ?? "—";
+  // Opening needs the server's protocol, which only the configuration tells: while it is unknown nothing is guessed.
+  const opening = running && located;
+  const protocolUnknown = opening && configuration === null;
   const openServer = () => {
+    if (!configuration) return;
     // Build a fresh origin: dashboard pairing query parameters must never be forwarded.
     const url = new URL(window.location.origin);
-    url.protocol = configuration && configuration.tlsMode !== "off" ? "https:" : "http:";
+    url.protocol = configuration.tlsMode !== "off" ? "https:" : "http:";
     url.port = String(project.port);
     window.open(url.href, "_blank", "noopener,noreferrer");
   };
@@ -75,20 +79,22 @@ export function WorktreeRowActions({ snapshot, worktree, busy, pendingPath, view
   };
 
   return <div className="flex flex-wrap items-center justify-end gap-1.5 max-md:justify-start">
-    {!noServer && <Button size="sm" variant="outline" aria-describedby={targetDescriptionId} disabled={progress || (running && located ? busy : blocked)} title={heldByOther ? t("row.reserved") : undefined}
+    {!noServer && <Button size="sm" variant="outline" aria-describedby={targetDescriptionId} disabled={progress || (opening ? busy || protocolUnknown : blocked)}
+      title={protocolUnknown ? t("row.openProtocolUnknown") : heldByOther ? t("row.reserved") : undefined}
       onClick={(event) => {
-        if (running && located) openServer();
+        if (opening) openServer();
         else if (running) { dialogOrigin.current = event.currentTarget; setDialog("switch"); }
         else onOperate("start", worktree.path);
       }}>
       {progress ? <><LoaderCircle className="animate-spin motion-reduce:animate-none" aria-hidden />{t("row.progress")}</>
-        : running && located ? <><ExternalLink aria-hidden />{t("row.open")}</>
+        : opening ? <><ExternalLink aria-hidden />{t("row.open")}</>
           : running ? <><RefreshCw aria-hidden />{t("row.switch")}</>
             : <><Play aria-hidden />{t("row.start")}</>}
     </Button>}
     <span id={targetDescriptionId} className="sr-only">{t("worktreeLayout.actionTarget", { project: project.name, branch })}</span>
     {located && runtime.phase === "failed" ? <Button size="sm" variant="outline" aria-label={t("worktreeLayout.serverFailureLogsFor", { project: project.name, branch })} onClick={onOpenLogs}><ScrollText aria-hidden />{t("worktreeLayout.serverFailureLogs")}</Button> : null}
-    {heldByOther && !(running && located) ? <span className="text-xs text-muted-foreground">{t("row.reserved")}</span> : null}
+    {protocolUnknown ? <span className="text-xs text-muted-foreground">{t("row.openProtocolUnknown")}</span> : null}
+    {heldByOther && !opening ? <span className="text-xs text-muted-foreground">{t("row.reserved")}</span> : null}
     {pinned && view.relation === "own" ? <span className="text-xs text-muted-foreground">{t("registration.rowOwn")}</span> : null}
     <DropdownMenu>
       <DropdownMenuTrigger asChild><Button ref={menuTrigger} variant="ghost" size="icon-sm" aria-label={t("worktreeLayout.moreForProject", { branch, project: project.name })}><MoreHorizontal aria-hidden /></Button></DropdownMenuTrigger>

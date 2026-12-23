@@ -10,7 +10,7 @@ import {
   invalidLiterals, nextValuesDraft, offered, ownIncrement, parseVariableNames, sameNames, serverActive, settleValues, valuesPatch,
   type ConfigurationAccess, type RegistrationConfiguration, type ValuesDraft,
 } from "@/features/configuration/configuration-model";
-import type { ConfigurationSession } from "@/features/configuration/use-configuration-session";
+import { revisionConflict, type ConfigurationSession } from "@/features/configuration/use-configuration-session";
 import { useI18n } from "@/i18n/provider";
 import type { RuntimePhase } from "@/shared/contracts";
 import { AlertTriangle, Eye, EyeOff, LoaderCircle, RefreshCw, Undo2, Variable, X } from "lucide-react";
@@ -28,14 +28,16 @@ interface Values { profile: string; read: Record<string, string>; edits: ValuesD
  * The development environment profiles of one registration (D3-6). Structure and literal values are separate
  * operations, offered by separate hints:
  * - names (`profile.structure_save`, `config:write`) are edited as text, one per line, and keep existing values;
+ *   a save carries the revision the dialog shows, so names added elsewhere since are never dropped unseen;
  * - values (`profile.values_read` with `secrets:read`, `profile.values_set` with `secrets:write`) are read only when
  *   the user asks, for a saved profile's saved names, and are never kept after the dialog closes. An empty field is
  *   the empty string; unsetting a literal is its own explicit control. Only changed names are sent;
- * - activation (`profile.select`, `profiles:select`) carries the revision of the configuration the dialog shows, so
- *   a change made elsewhere since is refused (`revision_conflict`) rather than overridden unseen. A write of the
+ * - activation (`profile.select`, `profiles:select`) carries the revision of the configuration the dialog shows too:
+ *   a change made elsewhere since is refused (`revision_conflict`) rather than overridden unseen, and the refusal
+ *   counts as a newer revision seen, so it asks for a reload even before any structure shows one. A write of the
  *   dialog advances that revision only when its receipt is the write's own increment (`ownIncrement`); a receipt
- *   past it keeps the revision shown and asks for a reload. Activation, a names save and a deletion wait for it: the
- *   last two carry no revision, so decided on a past structure they would undo a change made since, unseen;
+ *   past it keeps the revision shown and asks for a reload. Activation, a names save and a deletion wait for it; a
+ *   deletion carries no revision, so decided on a past structure it would undo a change made since, unseen;
  * - deletion (`profile.delete`, `config:write`) is offered for neither the default nor the active profile.
  * Nothing restarts the server. A change to the active profile and an activation need a stopped server, which the
  * dialog says before the controller refuses it (`runtime_active`). The draft starts from the shown `config.read`
@@ -162,15 +164,30 @@ export function EnvironmentSettingsDialog({
     return true;
   };
 
+  /**
+   * Sends a write that carries the revision `base`. Its refusal as `revision_conflict` proves a revision past `base`,
+   * which is seen like any other: the reload is offered and every decision waits for it, also after the dialog is
+   * opened again from an older cached structure, and a reload answer older than that is refused. Nothing is resent.
+   */
+  const guarded = async <T,>(base: number, send: () => Promise<T>): Promise<T> => {
+    try { return await send(); } catch (cause) {
+      if (revisionConflict(cause)) observe(base + 1);
+      throw cause;
+    }
+  };
+
   const saveNames = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    // Names carry no revision: saved on a past structure, they would drop names added since, unseen.
+    // A change seen elsewhere is reviewed first: the revision shown would be refused anyway.
     if (changedElsewhere) return;
     const profile = profileName;
     const base = revision;
     const started = generation.current;
     void run("names", async current => {
-      const receipt = await current.write("profile.structure_save", { registrationId, ...mapping, name: profile, variableNames: names }, t("environment.saved", { name }));
+      // The revision this dialog shows, also when no change elsewhere was seen: names saved on a past structure would
+      // drop names added since, so the controller refuses them (`revision_conflict`) instead.
+      const receipt = await guarded(base, () => current.write("profile.structure_save",
+        { registrationId, ...mapping, name: profile, variableNames: names, expectedRevision: base }, t("environment.saved", { name })));
       if (!confirmed(base, started, receipt.revision)) return;
       setProfiles(list => [...list.filter(item => item.name !== profile), { name: profile, variableNames: names }].sort((a, b) => a.name.localeCompare(b.name)));
       // Kept names keep their values; a removed name's value is gone and a new one has none yet.
@@ -270,14 +287,15 @@ export function EnvironmentSettingsDialog({
     const started = generation.current;
     void run("activate", async current => {
       // The revision of the configuration this dialog shows: a change made elsewhere since is refused, never overridden.
-      const receipt = await current.write("profile.select", { registrationId, ...mapping, name: profile, expectedRevision: base }, t("environment.selected", { profile }));
+      const receipt = await guarded(base, () => current.write("profile.select",
+        { registrationId, ...mapping, name: profile, expectedRevision: base }, t("environment.selected", { profile })));
       if (!confirmed(base, started, receipt.revision)) return;
       setSelected(profile);
     });
   };
 
   const remove = () => {
-    // A deletion carries no revision either: it is decided on the current structure only.
+    // A deletion carries no revision: it is decided on the current structure only.
     if (changedElsewhere) return;
     const profile = profileName;
     if (!window.confirm(t("environment.deleteConfirm", { profile }))) return;

@@ -14,18 +14,24 @@ export type ConfigurationReadId = Exclude<ConfigurationOperationId, Configuratio
 
 /**
  * A failed configuration request, with fixed localized text only. `refresh` asks the caller to read the current
- * state before the user decides again (a conflict, an unknown outcome, a refusal of access).
+ * state before the user decides again (a conflict, an unknown outcome, a refusal of access). `reason` is a refused
+ * write's machine-readable code (such as `revision_conflict`), null when none was released.
  */
 export class ConfigurationFailure extends Error {
   readonly refresh: boolean;
   readonly read: ReadFailure | null;
-  constructor(message: string, refresh: boolean, read: ReadFailure | null = null) {
+  readonly reason: string | null;
+  constructor(message: string, refresh: boolean, read: ReadFailure | null = null, reason: string | null = null) {
     super(message);
     this.name = "ConfigurationFailure";
     this.refresh = refresh;
     this.read = read;
+    this.reason = reason;
   }
 }
+
+/** Whether a failure is the controller's refusal of a write decided on a revision that is no longer current. */
+export const revisionConflict = (cause: unknown): boolean => cause instanceof ConfigurationFailure && cause.reason === "revision_conflict";
 
 /**
  * One session's configuration requests (D3-6), under the session's credential and the tab's coordination handle.
@@ -102,7 +108,7 @@ export function useConfigurationSession({ credential, tab, notify, onChanged, on
         throw new ConfigurationFailure(latest.current.t("account.sessionLost"), false);
       }
       if (failure.refresh) latest.current.onChanged();
-      throw new ConfigurationFailure(writeFailureText(failure.kind, failure.reason, latest.current.t), failure.refresh);
+      throw new ConfigurationFailure(writeFailureText(failure.kind, failure.reason, latest.current.t), failure.refresh, null, failure.reason);
     }
     owner.keys.forget(operation, identity);
     if (live.current !== owner) throw replaced();

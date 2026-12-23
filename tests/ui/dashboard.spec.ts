@@ -256,7 +256,7 @@ for (const locale of ["en", "pl"] as const) {
     await dialog.getByLabel(t("environment.variables"), { exact: true }).fill("APP_FEATURE");
     await dialog.getByRole("button", { name: t("environment.saveNames"), exact: true }).click();
     const writes = () => configuration.calls.filter(call => call.idempotencyKey !== null).map(call => [call.operation, call.body]);
-    await expect.poll(writes).toEqual([["profile.structure_save", { registrationId: "web", expectedMappingVersion: 1, name: "default", variableNames: ["APP_FEATURE"] }]]);
+    await expect.poll(writes).toEqual([["profile.structure_save", { registrationId: "web", expectedMappingVersion: 1, name: "default", variableNames: ["APP_FEATURE"], expectedRevision: 1 }]]);
     // Saved: the names match the profile again, and the dialog stays open on it.
     await expect(dialog.getByRole("button", { name: t("environment.saveNames"), exact: true })).toBeDisabled();
     await page.keyboard.press("Escape");

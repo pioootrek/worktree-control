@@ -193,13 +193,13 @@ test("names, activation and deletion are structure writes that keep values and p
   await names.fill("API_URL\nNEW_NAME\nFEATURE_FLAG");
   await button("environment.saveNames").click();
   await expect.poll(() => writeBodies(configuration)).toEqual([
-    ["profile.structure_save", { registrationId: "web", expectedMappingVersion: 1, name: "default", variableNames: ["API_URL", "NEW_NAME", "FEATURE_FLAG"] }],
+    ["profile.structure_save", { registrationId: "web", expectedMappingVersion: 1, name: "default", variableNames: ["API_URL", "NEW_NAME", "FEATURE_FLAG"], expectedRevision: 1 }],
   ]);
   await expect.poll(() => snapshot.project.environmentProfiles.find(profile => profile.name === "default")!.environment)
     .toEqual({ API_URL, NEW_NAME: null, FEATURE_FLAG: FLAG_ON });
   await expect(button("environment.saveNames")).toBeDisabled();
 
-  // Another saved profile may be deleted and activated; activation carries the revision the dialog shows.
+  // Another saved profile may be deleted and activated; activation carries the revision the dialog shows, as names do.
   await chooseProfile(page, dialog, "staging");
   await expect(names).toHaveValue("STAGING_ONLY");
   await expect(button("environment.delete")).toBeVisible();
@@ -217,7 +217,7 @@ test("names, activation and deletion are structure writes that keep values and p
   await dialog.getByLabel(en("environment.profileName"), { exact: true }).fill("qa");
   await names.fill("QA_ONLY");
   await button("environment.saveNames").click();
-  await expect.poll(() => writeBodies(configuration).at(-1)).toEqual(["profile.structure_save", { registrationId: "web", expectedMappingVersion: 1, name: "qa", variableNames: ["QA_ONLY"] }]);
+  await expect.poll(() => writeBodies(configuration).at(-1)).toEqual(["profile.structure_save", { registrationId: "web", expectedMappingVersion: 1, name: "qa", variableNames: ["QA_ONLY"], expectedRevision: 3 }]);
   await chooseProfile(page, dialog, "qa");
   await button("environment.delete").click();
   await expect.poll(() => writeBodies(configuration).at(-1)).toEqual(["profile.delete", { registrationId: "web", expectedMappingVersion: 1, name: "qa" }]);
@@ -253,7 +253,7 @@ test("a running server blocks the active profile, activation and HTTPS before th
   await dialog.getByLabel(en("environment.variables"), { exact: true }).fill("STAGING_ONLY\nSTAGING_EXTRA");
   await button("environment.saveNames").click();
   await expect.poll(() => writeBodies(configuration)).toEqual([
-    ["profile.structure_save", { registrationId: "web", expectedMappingVersion: 1, name: "staging", variableNames: ["STAGING_ONLY", "STAGING_EXTRA"] }],
+    ["profile.structure_save", { registrationId: "web", expectedMappingVersion: 1, name: "staging", variableNames: ["STAGING_ONLY", "STAGING_EXTRA"], expectedRevision: 1 }],
   ]);
   await page.keyboard.press("Escape");
   await expect(dialog).toBeHidden();
@@ -327,6 +327,92 @@ test("an activation decided on an outdated configuration is refused, and a reloa
   await expect.poll(() => data.projects[0]!.project.selectedEnvironmentProfile).toBe("staging");
   // The two attempts were two intents with two keys.
   expect(new Set(writes(configuration).map(call => call.idempotencyKey)).size).toBe(2);
+  expect(errors).toEqual([]);
+});
+
+test("a names save carries the revision shown, so an unseen change elsewhere is refused, stays known across reopening and is reloaded, never overwritten", async ({ page }) => {
+  const data = profilesFixture();
+  const snapshot = data.projects[0]!;
+  const stored = () => snapshot.project.environmentProfiles.find(profile => profile.name === "default")!.environment;
+  // The first structure answer (revision 1), replayed later as an answer older than the revision the refusal proved.
+  let firstStructure: unknown = null;
+  page.on("response", response => {
+    if (firstStructure !== null || !response.ok() || new URL(response.url()).pathname !== "/api/operations/config.read") return;
+    void response.json().then(json => { firstStructure ??= json; }, () => undefined);
+  });
+  let structureAnswer: "store" | "unavailable" | "older" = "store";
+  const { configuration, operations, errors } = await mountDashboard(page, data, {
+    operationApi: (_request, operation) => {
+      if (operation !== "config.read" || structureAnswer === "store") return null;
+      return structureAnswer === "unavailable"
+        ? mutationRefusal("unavailable", 503, "temporarily_unavailable", "retry", null)
+        : { status: 200, json: structuredClone(firstStructure) };
+    },
+  });
+  await expect(card(page)).toBeVisible();
+  await expect.poll(() => calls(configuration, "test_preset.list").length).toBe(1);
+  await expect.poll(() => firstStructure).not.toBeNull();
+  await openSettings(page, "environment.settings");
+  const dialog = environmentDialog(page);
+  const names = dialog.getByLabel(en("environment.variables"), { exact: true });
+  const button = (key: TranslationKey) => dialog.getByRole("button", { name: en(key), exact: true });
+  const changed = dialog.locator("[data-configuration-changed]");
+  const reload = changed.getByRole("button", { name: en("environment.reload"), exact: true });
+  const failure = dialog.locator("[data-dialog-failure]");
+
+  // Another client adds a name. No event or read tells the page, and the refresh a refusal asks for fails too.
+  snapshot.project.environmentProfiles[0]!.environment.ADDED_ELSEWHERE = null;
+  configuration.touch("web");
+  structureAnswer = "unavailable";
+  await expect(changed).toHaveCount(0);
+  await names.fill("API_URL\nNEW_NAME");
+  await button("environment.saveNames").click();
+  await expect(failure).toContainText(`${en("projectManage.failure.conflict")} ${en("configuration.reason.revisionConflict")}`);
+  expect(writeBodies(configuration)).toEqual([
+    ["profile.structure_save", { registrationId: "web", expectedMappingVersion: 1, name: "default", variableNames: ["API_URL", "NEW_NAME"], expectedRevision: 1 }],
+  ]);
+  // Nothing was stored: the name added elsewhere and every literal remain.
+  expect(stored()).toEqual({ API_URL, EMPTY_ONE: "", FEATURE_FLAG: FLAG_ON, UNSET_ONE: null, ADDED_ELSEWHERE: null });
+  // The refusal alone shows the dialog is past, and nothing is resent.
+  await expect(changed).toContainText(en("environment.changedElsewhere"));
+  await expect(button("environment.saveNames")).toBeDisabled();
+
+  // Reopened from the card's structure of revision 1, the dialog still knows it is past: names, deletion and activation wait.
+  await page.keyboard.press("Escape");
+  await expect(dialog).toBeHidden();
+  await openSettings(page, "environment.settings");
+  await expect(names).toHaveValue("API_URL\nEMPTY_ONE\nFEATURE_FLAG\nUNSET_ONE");
+  await expect(changed).toContainText(en("environment.changedElsewhere"));
+  await names.fill("API_URL\nNEW_NAME");
+  await expect(button("environment.saveNames")).toBeDisabled();
+  await chooseProfile(page, dialog, "staging");
+  await expect(button("environment.delete")).toBeDisabled();
+  await expect(button("environment.activate")).toBeDisabled();
+  // A reload answered with the structure of revision 1 is refused as stale and enables nothing.
+  structureAnswer = "older";
+  await reload.click();
+  await expect(failure).toContainText(en("configuration.stale"));
+  await expect(changed).toBeVisible();
+  await expect(button("environment.delete")).toBeDisabled();
+  await expect(button("environment.activate")).toBeDisabled();
+
+  // A current read starts over; the next save carries its revision and keeps the name added elsewhere.
+  structureAnswer = "store";
+  await reload.click();
+  await expect(changed).toHaveCount(0);
+  await expect(names).toHaveValue("ADDED_ELSEWHERE\nAPI_URL\nEMPTY_ONE\nFEATURE_FLAG\nUNSET_ONE");
+  await names.fill("ADDED_ELSEWHERE\nAPI_URL\nNEW_NAME");
+  await button("environment.saveNames").click();
+  await expect.poll(() => writeBodies(configuration).at(-1)).toEqual([
+    "profile.structure_save", { registrationId: "web", expectedMappingVersion: 1, name: "default", variableNames: ["ADDED_ELSEWHERE", "API_URL", "NEW_NAME"], expectedRevision: 2 },
+  ]);
+  await expect.poll(stored).toEqual({ ADDED_ELSEWHERE: null, API_URL, NEW_NAME: null });
+  expect(writes(configuration)).toHaveLength(2);
+  expect(new Set(writes(configuration).map(call => call.idempotencyKey)).size).toBe(2);
+  expect(calls(configuration, "profile.values_read")).toEqual([]);
+  expect(await exposed(page, storedLiterals(snapshot))).toEqual([]);
+  expect(lifecycleCalls(operations)).toEqual([]);
+  expectTransport(configuration);
   expect(errors).toEqual([]);
 });
 
@@ -405,7 +491,7 @@ test("a values read that reveals a newer revision blocks names and deletion unti
   await button("environment.saveNames").click();
   // The only write was decided on revision 2 and keeps the name added elsewhere.
   await expect.poll(() => writeBodies(configuration)).toEqual([
-    ["profile.structure_save", { registrationId: "web", expectedMappingVersion: 1, name: "default", variableNames: ["ADDED_ELSEWHERE", "API_URL", "NEW_NAME"] }],
+    ["profile.structure_save", { registrationId: "web", expectedMappingVersion: 1, name: "default", variableNames: ["ADDED_ELSEWHERE", "API_URL", "NEW_NAME"], expectedRevision: 2 }],
   ]);
   await expect.poll(() => snapshot.project.environmentProfiles.find(profile => profile.name === "default")!.environment)
     .toEqual({ ADDED_ELSEWHERE: null, API_URL, NEW_NAME: null });
@@ -640,5 +726,48 @@ test("a structure read that fails keeps the card without configuration, and a re
   await page.getByRole("navigation").getByRole("button", { name: en("dashboard.navWorktrees"), exact: true }).click();
   await expect(card(page).locator("[data-configuration-failure]")).toHaveCount(0);
   expect(calls(configuration, "config.read").length).toBeGreaterThanOrEqual(2);
+  expect(errors).toEqual([]);
+});
+
+test("Open waits for the configuration to tell the server's protocol, never guessing HTTP, and keeps the other actions", async ({ page }) => {
+  const data = dashboardFixture();
+  const snapshot = data.projects[0]!;
+  snapshot.runtime = { ...snapshot.runtime, phase: "running", worktreePath: "/fixture/web", startedAt: "2026-01-01T12:00:00.000Z" };
+  snapshot.project.tlsMode = "generated";
+  let failStructure = true;
+  const { configuration, operations, errors } = await mountDashboard(page, data, {
+    operationApi: (_request, operation) => operation === "config.read" && failStructure
+      ? mutationRefusal("unavailable", 503, "temporarily_unavailable", "retry", null) : null,
+  });
+  await expect(card(page)).toBeVisible();
+  await expect(card(page).locator("[data-configuration-failure]")).toBeVisible();
+  await page.evaluate(() => {
+    const recorder = window as unknown as { opened?: unknown[] };
+    window.open = (...args) => { (recorder.opened ??= []).push(args); return null; };
+  });
+  const opened = () => page.evaluate(() => (window as unknown as { opened?: unknown[] }).opened ?? []);
+  const row = page.locator("tbody tr");
+  const open = row.getByRole("button", { name: en("row.open"), exact: true });
+  // The server runs here, but without the configuration its protocol is unknown: Open is held and says why.
+  await expect(open).toBeDisabled();
+  await expect(open).toHaveAttribute("title", en("row.openProtocolUnknown"));
+  await expect(row.getByText(en("row.openProtocolUnknown"), { exact: true })).toBeVisible();
+  // The server's other actions do not depend on the protocol.
+  await row.getByRole("button", { name: "Actions for main in Fixture Web", exact: true }).click();
+  await expect(page.getByRole("menuitem", { name: en("row.restart"), exact: true })).toBeEnabled();
+  await expect(page.getByRole("menuitem", { name: en("row.stop"), exact: true })).toBeEnabled();
+  await page.keyboard.press("Escape");
+  expect(await opened()).toEqual([]);
+
+  // Once the structure is read, the server opens on the protocol it serves.
+  failStructure = false;
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await expect(open).toBeEnabled();
+  await expect(open).not.toHaveAttribute("title");
+  await expect(row.getByText(en("row.openProtocolUnknown"), { exact: true })).toHaveCount(0);
+  await open.click();
+  expect(await opened()).toEqual([["https://switcher.test:3000/", "_blank", "noopener,noreferrer"]]);
+  expect(lifecycleCalls(operations)).toEqual([]);
+  expect(writes(configuration)).toEqual([]);
   expect(errors).toEqual([]);
 });
