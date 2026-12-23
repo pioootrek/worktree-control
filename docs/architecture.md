@@ -1141,18 +1141,18 @@ migration remain release gates. The five historical factor negatives remain visi
 
 ### Upgrade marker, schema step 50 (integration branch only)
 
-On `integration/auth-unification`, steps 50 through 60 apply by default.
+On `integration/auth-unification`, steps 50 through 61 apply by default.
 They may change until the release candidate. Treat any database migrated by
 an unreleased build as disposable.
 
-`SUPPORTED_SCHEMA_VERSION` is 60. It sets the default schema target and
+`SUPPORTED_SCHEMA_VERSION` is 61. It sets the default schema target and
 recognition ceiling.
 `initializeSchema`, `inspectSchema`, the owned database, offline fence
 maintenance, the quarantine, the upgrade and backup manifest validation take an
 optional target or ceiling that defaults to it. Each target and ceiling passes
-through `schemaTarget`, which accepts 49 to 60 and refuses 61 and above,
+through `schemaTarget`, which accepts 49 to 61 and refuses 62 and above,
 whichever alias, re-export or wrapper passes the value. The provisional switch
-of earlier integration builds is gone. Explicit lower targets (49 to 59)
+of earlier integration builds is gone. Explicit lower targets (49 to 60)
 remain for the steps themselves and for versioned test fixtures and snapshots.
 
 `schemaTarget` also refuses any value below `SECURITY_FENCE_SCHEMA_VERSION`
@@ -1350,7 +1350,7 @@ malformed, behind a stamp, or at its maximum) refuses with
 `security_fence_recovery_required` and rolls back everything, schema steps
 included. At target 49 the quarantine runs exactly the statements it ran
 before step 50; target 50 adds only the marker reset. The default target is the
-supported schema 60, so a default resume also runs this mapping quarantine,
+supported schema 61, so a default resume also runs this mapping quarantine,
 deletes every account grant (step 52), invalidates every idempotency record
 (step 53) and releases every active claim slot (step 60). The explicit offline upgrade lists step
 51 among its structural steps, and at target 51 and above its plan carries the
@@ -1481,9 +1481,9 @@ records are deleted and every other record that is not `unknown` becomes
 Recognition at ceiling 53 compares the table's and its two indexes' `CREATE`
 text byte for byte, with the step's name and checksum. The step is DDL only.
 
-The explicit upgrade supports the released 49 as its source at a target of 60.
+The explicit upgrade supports the released 49 as its source at a target of 61.
 A trusted database whose marker is `complete` at an intermediate schema (50 to
-59) was built only by an unreleased integration build. `upgrade inspect` and
+60) was built only by an unreleased integration build. `upgrade inspect` and
 `upgrade apply` refuse it as `upgrade_intermediate_schema` (next step `none`)
 after recognition and before any proposal, plan file or backup, because the
 mapping and authority acts depend on the target alone and must not run twice.
@@ -1803,12 +1803,13 @@ for deadlines and transport behavior.
 
 ### Registration claim slots, schema step 60 (integration branch only)
 
+This section describes the D3-4a baseline at step 60. Step 61 changes
+the clock, switch, legacy writer and audit rules described below.
 Step 60 adds `registration_claim_slots` and the one-row
-`registration_claim_floor`, the storage of the unmounted
-[claim operations](authorization-contract.md#claims-d3-4a-unmounted). No
-ordinary claim operation is mounted, so no controller composition acquires,
-renews or releases a claim through them yet. Schema creation, validation and
-maintenance (the quarantine and the explicit upgrade) already access them. The step leaves
+`registration_claim_floor`, the storage of the initially unmounted
+[claim operations](authorization-contract.md#claims-and-runtime-d3-4-and-d3-5).
+Schema creation, validation and maintenance (the quarantine and the
+explicit upgrade) already access them. The step leaves
 `reservations`, `human_runtime_leases` and every legacy writer unchanged.
 
 A registration has at most one slot row, keyed by its ID. The first
@@ -1822,7 +1823,7 @@ grant. An empty row keeps the registration, its revision and the time of
 its last write. Row checks keep the expiry between 30 s and 1800 s after the
 latest renewal and every stored time an integer from 0 to
 9999-12-31T23:59:59.999Z, the claim code's one time domain
-([contract](authorization-contract.md#claims-d3-4a-unmounted)). They keep
+([contract](authorization-contract.md#claims-and-runtime-d3-4-and-d3-5)). They keep
 the registration ID within the operation contract's ID grammar, 1 to 160
 ASCII characters; `projects` keeps its wider historical IDs, so a
 registration whose ID is outside the grammar cannot get a slot. They bound
@@ -1896,6 +1897,34 @@ The quarantine releases every active slot. The explicit upgrade releases
 them with the other running work, fails if one remains active, and reports
 active, empty and released slots in its review.
 
+### Claim cutover, schema step 61 (integration branch only)
+
+The [joint cutover](auth-phase-p-delivery-plan.md#d3-5-joint-cutover)
+ends all outstanding legacy reservations in the migration transaction,
+including rows past their expiry. It carries no legacy ownership into a
+coordination session. Database guards reject new legacy reservations and
+prevent reopening released ones. A live slot protects its registration
+against removal or a change of parent.
+
+Switching a claimed registration checks the observed slot revision,
+instance and full holder binding. The selected worktree and claim path
+change in one transaction on the controller's connection. The revision
+advances even if the destination is unchanged. The claim keeps its ID,
+holder and expiry. Switching an unclaimed registration leaves it unclaimed.
+The store keeps at most 256 claim audit events per registration.
+
+The clock rule protects a caller that has already observed an expiry.
+During the controller's lifetime a live slot remembers the latest sample
+in memory. A read before that bound fails. Once a reader sees the claim
+expire, a restart must not let an earlier clock sample revive it. The
+first observation of expiry therefore records the expiry instant in
+`registration_claim_observations`. The same fenced row records a switch
+time without advancing the renewal time. Each slot has at most one such
+row, removed with the slot. A catalog read batches newly observed expiries
+on the owned connection. Repeated polls of an unchanged live or expired
+claim must not publish a new fence epoch. A failed observation cannot
+authorize an effect on the assumption that the slot is empty.
+
 ### Agent token replacement (integration branch only)
 
 The [agent token operations](authorization-contract.md#agent-tokens-d3-1c)
@@ -1943,7 +1972,7 @@ machinery is in `upgrade-plan.ts` and `upgrade-maintenance.ts` under
 `upgrade inspect [--decisions <file>]` and `upgrade apply --expect <plan hash>
 --backup-dir <dir>` (see [Composition and commands](#composition-and-commands)).
 Every entry point needs a schema target of at least 50 and at most the
-supported 60, and refuses others as unsupported before any lock or file. A
+supported 61, and refuses others as unsupported before any lock or file. A
 format-2 witness once written is read, verified and carried forward by ordinary
 fenced writes. The project mapping acts and the authority acts are described
 below.
@@ -2173,7 +2202,7 @@ the backup's schema ceiling (`createControllerBackup`'s optional
 `schemaCeiling`), so the backup recognises exactly the schemas the run
 recognises; a test run at a lower target cannot back up a newer source.
 Without the option every backup keeps the supported ceiling. Omitted, `target`
-is the supported schema 60. The commands use this default, and a step-60
+is the supported schema 61. The commands use this default, and a step-61
 database whose marker a resume set to `pending` is its ordinary
 source, beside the released 49.
 
@@ -2217,9 +2246,9 @@ The admission check then reads the following in order.
 1. The fence. Fence refusals (`security_fence_establishment_required`,
    `security_fence_recovery_required`) take precedence over the upgrade.
    A fresh, initialising database the fence accepts is admitted.
-2. The schema version must equal the target (the supported 60) and the upgrade
+2. The schema version must equal the target (the supported 61) and the upgrade
    marker must be `complete`; otherwise `UpgradeError("upgrade_required",
-   "upgrade inspect", false, "upgrade_needed")`. A schema-60 database without a
+   "upgrade inspect", false, "upgrade_needed")`. A schema-61 database without a
    marker row is corrupt and gets `validateDatabase`'s refusal, which ownership
    gave already.
 
@@ -2878,7 +2907,7 @@ NUL-free value, made absolute. Only the fence command calls the composition
 (`schema-entry-points.test.ts`). It shares the one implementation of
 `maintainSqliteSecurityFence`, which keeps its synchronous signature and
 behaviour for inspect and resume. At the supported target a non-fresh source
-reaches schema 60 with the upgrade marker `pending`. Every fence result carries
+reaches schema 61 with the upgrade marker `pending`. Every fence result carries
 `nextStep`. A trusted fence normally leads to `upgrade inspect`. A reserved
 ID collision requires a reviewed migration first, even on a trusted source.
 Establishment follows this order:

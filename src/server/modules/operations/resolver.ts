@@ -13,11 +13,20 @@ import { absorb, isThenable } from "./synchronous";
  * happens to exist in another namespace is not found here.
  */
 export interface ResourceResolver {
-  /** Exactly one current mapping, or `null` for not-found. */
-  resolve(ref: ResourceRef): ResolvedResource | null;
+  /**
+   * Exactly one current mapping, or `null` for not-found. `at` (D3-5) is the
+   * runner's phase time: a resolution that depends on time (a claim's expiry)
+   * evaluates it at `at.now`, the same sample the phase's decision, handler
+   * and store share, never at a clock sample of its own. Without `at` (a
+   * caller outside a runner phase) the resolver may read its own clock.
+   */
+  resolve(ref: ResourceRef, at?: ResolutionTime): ResolvedResource | null;
   /** Every current project, for collection queries. Released only after per-item filtering. */
   listProjects(): readonly ProjectId[];
 }
+
+/** The phase time a resolution is evaluated at (D3-5): milliseconds of the runtime clock, sampled once per phase. */
+export interface ResolutionTime { readonly now: number }
 
 const isText = (value: unknown): value is string => typeof value === "string" && value.length > 0;
 
@@ -150,8 +159,8 @@ const byName = (left: string, right: string) => (left < right ? -1 : left > righ
  *    `not_found`/`resource_not_found`, the same value `decide` gives when it
  *    masks an invisible resource.
  */
-export function resolveAll(resolver: ResourceResolver, refs: Readonly<Record<string, ResourceRef>>): ResolvedResources {
-  return resolveWith(resolver, refs, new Set());
+export function resolveAll(resolver: ResourceResolver, refs: Readonly<Record<string, ResourceRef>>, at?: ResolutionTime): ResolvedResources {
+  return resolveWith(resolver, refs, new Set(), at);
 }
 
 /**
@@ -160,11 +169,21 @@ export function resolveAll(resolver: ResourceResolver, refs: Readonly<Record<str
  * declared transition slots of a release or replay, whose resulting state may
  * be removal. Syntax, failure precedence and every other slot are unchanged.
  */
-export function resolveAllowingMissing(resolver: ResourceResolver, refs: Readonly<Record<string, ResourceRef>>, optional: ReadonlySet<string>): ResolvedResources {
-  return resolveWith(resolver, refs, optional);
+export function resolveAllowingMissing(resolver: ResourceResolver, refs: Readonly<Record<string, ResourceRef>>, optional: ReadonlySet<string>,
+  at?: ResolutionTime): ResolvedResources {
+  return resolveWith(resolver, refs, optional, at);
 }
 
-function resolveWith(resolver: ResourceResolver, refs: Readonly<Record<string, ResourceRef>>, optional: ReadonlySet<string>): ResolvedResources {
+function resolveWith(resolver: ResourceResolver, refs: Readonly<Record<string, ResourceRef>>, optional: ReadonlySet<string>,
+  at: ResolutionTime | undefined): ResolvedResources {
+  // One frozen copy of the phase time for every lookup of this resolution; a time that is not a number is `internal`.
+  // Its domain is the adapter's to check (the SQLite resolver refuses one outside the claim time domain).
+  let time: ResolutionTime | undefined;
+  if (at !== undefined) {
+    const now: unknown = typeof at === "object" && at !== null ? (at as { now?: unknown }).now : undefined;
+    if (typeof now !== "number") throw new OperationError("internal", "invalid_phase_time");
+    time = Object.freeze({ now });
+  }
   const names = slotsOf(refs).sort(byName);
   // 1. Syntax.
   const references: ResourceRef[] = [];
@@ -179,7 +198,7 @@ function resolveWith(resolver: ResourceResolver, refs: Readonly<Record<string, R
   // 2. Every lookup.
   const answers = references.map((reference): { found: ResolvedResource | null } | { failed: unknown } => {
     try {
-      const answer: unknown = resolver.resolve({ ...reference });
+      const answer: unknown = time ? resolver.resolve({ ...reference }, time) : resolver.resolve({ ...reference });
       if (isThenable(answer)) { absorb(answer); return { failed: new OperationError("internal", "resolver_not_synchronous") }; }
       const copy = copyResolved(answer);
       return { found: copy && copy.ref.kind === reference.kind && copy.ref.id === reference.id ? copy : null };

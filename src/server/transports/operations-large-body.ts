@@ -20,11 +20,11 @@ export const OPERATIONS_LARGE_BODY_BYTES = (256 + 4) * 1024;
 
 /**
  * The operations that always take a large slot, by exact ID: an upload or
- * manifest above the ordinary request allowance, or a download or listing
+ * manifest above the ordinary request allowance, or a download, listing or metrics page
  * above the ordinary response allowance.
  */
 export const OPERATIONS_LARGE_OPERATIONS: readonly string[] = Object.freeze([
-  "knowledge.attachment", "knowledge.attachments", "knowledge.check_attachment_batch", "knowledge.create_attachment",
+  "knowledge.attachment", "knowledge.attachments", "knowledge.check_attachment_batch", "knowledge.create_attachment", "runtime.metrics",
 ]);
 const LARGE = new Set(OPERATIONS_LARGE_OPERATIONS);
 

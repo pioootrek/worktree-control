@@ -1,4 +1,5 @@
 // test-tier: heavy (network listeners, child processes)
+import { randomUUID } from "node:crypto";
 import { WorkerRecoveryService } from "./index";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
@@ -467,11 +468,15 @@ describe("connected remote verification (isolated fixtures, not real-worker acce
     expect(f.workerStore.listTestRuns()).toHaveLength(0);
     f.workerStore.saveRemoteWorkerProjectGrant(original, "fixture");
     const local = f.workerStore.listProjects()[0];
-    f.workerStore.acquireReservation({ projectId: local.id, worktreePath: f.human, kind: "human", owner: "human-fixture" });
+    // A live coordination-session claim through the claim slot writer, the only claim issuer at schema 61 (D3-4/D3-5).
+    const claimed = f.workerStore.claimSlots().acquire({ registrationId: local.id, claimId: randomUUID(), worktreePath: f.human, reason: null,
+      holder: { id: randomUUID(), generation: 1, binding: { kind: "credential", path: "provider_session", credentialId: "human-fixture", generation: 1 } },
+      ttlMs: 600_000, now: Date.now() });
+    if (claimed.outcome !== "acquired") throw new Error(`Fixture claim refused: ${claimed.outcome}`);
     const reserved = await f.finish(f.submit(f.fixedSha).id);
     expect(reserved.attempt).toMatchObject({ phase: "failed", failureKind: "setup" });
     expect(f.workerStore.listTestRuns()[0].startedAt).toBeNull();
-    f.workerStore.releaseReservation(local.id, "human-fixture");
+    expect(f.workerStore.claimSlots().forceRelease({ registrationId: local.id, claimId: claimed.claim.claimId, now: Date.now(), by: "fixture" }).outcome).toBe("released");
     f.workerStore.saveProjectTestEnvironmentProfile(local.id, { name: "secret-profile", policy: { mode: "inherit-server-profile", serverProfile: "default" }, environment: {}, nodeEnv: null, requiredVariables: [] }, "fixture");
     f.workerStore.assignProjectTestPresetProfile(local.id, "node:test", "secret-profile", "fixture");
     const secretProfile = await f.finish(f.submit(f.fixedSha, "secret-profile").id);

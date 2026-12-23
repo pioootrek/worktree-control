@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { TestCommand } from "./test-command";
-import type { TestSourceObservation, Worktree } from "@/shared/contracts";
+import type { TestRun, TestSourceObservation, Worktree } from "@/shared/contracts";
 import { OwnedProcessGroup } from "./owned-process-group";
 import { nullLogWriter } from "./log-writer";
 import { SqliteStateStore } from "./sqlite-store";
@@ -575,5 +575,40 @@ describe("TestJobManager trusted settle hook", () => {
       await vi.waitFor(() => expect(manager.registrationSettled(project.id)).toBe(true));
       expect(store.getTestRun(run.id)).toMatchObject({ phase: "cancelled", telemetry: { cleanup: "confirmed" } });
     });
+  });
+});
+
+describe("TestJobManager installation fence", () => {
+  it("refuses a run without a requester that a fence refuses at dispatch, and its replay, after it was queued", async () => {
+    const { store, project, manager, worktree, command } = fixture();
+    manager.setLimit(1);
+    let live = false;
+    const fence = vi.fn((run: TestRun) => { if (live && run.actor === "installation") throw new Error("claim_conflict"); });
+    manager.configureInstallationFence(fence);
+    const blocking = manager.enqueue({ projectId: project.id, worktree: worktree("/tmp/blocking"), command: command(60_000), environment: resolved(), actor: "local-user" });
+    const queued = manager.enqueue({ projectId: project.id, worktree: worktree("/tmp/fenced"), command: command(10), environment: resolved(), actor: "installation", idempotencyKey: "fence-1" });
+    await vi.waitFor(() => expect(store.getTestRun(blocking.id)?.phase).toBe("running"));
+    // The fence admitted the first run while nothing was live; the second waits for the slot.
+    expect(fence).toHaveBeenCalledWith(expect.objectContaining({ id: blocking.id }));
+    expect(store.getTestRun(queued.id)?.phase).toBe("queued");
+
+    live = true;
+    expect(() => manager.replay("installation", "fence-1", project.id, "/tmp/fenced", "node:test")).toThrow("claim_conflict");
+    await manager.cancel(blocking.id, "local-user");
+    await vi.waitFor(() => expect(store.getTestRun(queued.id)?.phase).toBe("failed"));
+    expect(store.getTestRun(queued.id)).toMatchObject({ startedAt: null, exitCode: null });
+    expect(fence).toHaveBeenCalledWith(expect.objectContaining({ id: queued.id }));
+  });
+
+  it("runs a run without a requester that the fence admits, and keeps the last configured fence", async () => {
+    const { store, project, manager, worktree, command } = fixture();
+    const replaced = vi.fn(() => { throw new Error("replaced"); });
+    const current = vi.fn();
+    manager.configureInstallationFence(replaced);
+    manager.configureInstallationFence(current);
+    const run = manager.enqueue({ projectId: project.id, worktree: worktree("/tmp/admitted"), command: command(10), environment: resolved(), actor: "installation" });
+    await vi.waitFor(() => expect(store.getTestRun(run.id)?.phase).toBe("passed"));
+    expect(replaced).not.toHaveBeenCalled();
+    expect(current).toHaveBeenCalledWith(expect.objectContaining({ id: run.id }));
   });
 });

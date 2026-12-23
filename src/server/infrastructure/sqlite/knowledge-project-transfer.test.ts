@@ -1,3 +1,4 @@
+// test-tier: heavy (many migrated SQLite stores, offline CLI export)
 import { createHash } from "node:crypto";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";

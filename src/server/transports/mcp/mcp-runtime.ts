@@ -7,10 +7,9 @@ import { registerRemoteVerificationTools } from "./remote-verification-tools";
 import { registerScopedRuntimeTools, type ScopedSessionPort } from "./scoped-runtime-tools";
 import { registerScopedConfigurationTools } from "./scoped-configuration-tools";
 import { ScopedRuntimeError } from "../../modules/runtime";
-import type { AuthenticatedPrincipal } from "../../modules/identity";
 import { McpDiagnostics, type McpSessionObservation, type McpCloseReason } from "../../mcp-diagnostics";
 import { randomUUID } from "node:crypto";
-import { admitNowOrLater, admissionOf, databaseAdmissionFailure } from "../../database-admission";
+import { admissionOf, databaseAdmissionFailure } from "../../database-admission";
 import type { IncomingMessage, ServerResponse } from "node:http";
 
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -19,23 +18,12 @@ import { ErrorCode, McpError, isInitializeRequest } from "@modelcontextprotocol/
 import * as z from "zod/v4";
 
 import packageJson from "../../../../package.json";
-import type { ClaimedRuntimeAction, ProjectSnapshot } from "@/shared/contracts";
 import { runStatusWaitSchema, testPresetArgsSchema } from "@/shared/contracts/scoped-verification";
 import { localizeServerMessage } from "../../../i18n/server-errors";
 import type { ControlService } from "../../control-service";
 import type { ControllerAuthentication } from "../../modules/identity";
 import { registerScopedDiagnosticsTools } from "./scoped-diagnostics-tools";
-import { McpSessionGovernor, type GovernedMcpSession, type McpPolicyCloseReason, type McpTimer } from "../../modules/mcp-sessions";
-
-interface ClaimSecret {
-  projectId: string;
-  reservationId: string;
-  token: string;
-  ttlSeconds: number;
-  timer: McpTimer | null;
-  /** Re-reads the caller's current authority; scoped claims stop renewing when it is lost. */
-  renew: (ttlSeconds: number) => void;
-}
+import { McpSessionGovernor, type GovernedMcpSession, type McpPolicyCloseReason } from "../../modules/mcp-sessions";
 
 interface McpSession {
   observation: McpSessionObservation;
@@ -45,9 +33,7 @@ interface McpSession {
   owner: string;
   server: McpServer;
   transport: StreamableHTTPServerTransport;
-  claims: Map<string, ClaimSecret>;
-  idempotencyTokens: Map<string, string>;
-  runtimeOperations: Map<string, RuntimeOperationEntry>;
+  configurationOperations: Map<string, ConfigurationOperationEntry>;
   /** Admission, liveness and drain policy owned by the mcp-sessions module. */
   governed: GovernedMcpSession;
   /** No new work: set when a policy close begins draining or the session closes. */
@@ -118,7 +104,7 @@ function unauthenticated(response: ServerResponse): void {
   response.end(JSON.stringify({ jsonrpc: "2.0", error: { code: -32000, message: "A valid MCP bearer token is required." }, id: null }));
 }
 
-interface RuntimeOperationEntry {
+interface ConfigurationOperationEntry {
   fingerprint: string;
   promise: Promise<{ replayed: boolean }>;
   settled: boolean;
@@ -143,38 +129,13 @@ async function english<T>(operation: () => T | Promise<T>): Promise<T> {
   }
 }
 
-function agentSnapshot(snapshot: ProjectSnapshot) {
-  return {
-    ...snapshot,
-    discoveryError: snapshot.discoveryError
-      ? localizeServerMessage(snapshot.discoveryError, "en")
-      : undefined,
-    runtime: {
-      ...snapshot.runtime,
-      error: snapshot.runtime.error ? localizeServerMessage(snapshot.runtime.error, "en") : null,
-      failure: snapshot.runtime.failure ? {
-        code: snapshot.runtime.failure.code,
-        technicalDetails: snapshot.runtime.failure.technicalDetails,
-      } : null,
-    },
-    testPresets: snapshot.testPresets.map((entry) => ({
-      ...entry,
-      error: entry.error ? localizeServerMessage(entry.error, "en") : null,
-    })),
-    testRuns: snapshot.testRuns.map((run) => ({
-      ...run,
-      error: run.error ? localizeServerMessage(run.error, "en") : null,
-    })),
-  };
-}
-
 export class McpRuntime {
   private readonly sessions = new Map<string, McpSession>();
   /** Sessions removed from routing that still drain accepted calls. */
   private readonly draining = new Set<McpSession>();
   /** Sessions constructed for an initialize that is not yet routed; shutdown and policy close reach them too. */
   private readonly initializing = new Set<McpSession>();
-  private runtimeOperationCount = 0;
+  private configurationOperationCount = 0;
 
   constructor(
     private readonly service: ControlService,
@@ -416,7 +377,7 @@ export class McpRuntime {
   /**
    * The shared budget proved this session's credential permanently revoked.
    * Called synchronously inside another request's admission, so it touches
-   * no storage: it stops new work and routing now, stops renewal and timers,
+   * no storage: it stops new work and routing now, stops its timers,
    * and starts the bounded drain after that admission's synchronous work.
    * The slot and the shared lease are released only after the session's
    * accepted calls and responses settle.
@@ -432,7 +393,7 @@ export class McpRuntime {
     if (sessionId && this.sessions.get(sessionId) === session) this.sessions.delete(sessionId);
     this.initializing.delete(session);
     this.draining.add(session);
-    this.clearTimers(session);
+    this.cancelWaits(session);
     this.diagnostics.close(session.observation, "authentication-policy");
     this.announceClosed(session);
     queueMicrotask(() => {
@@ -449,8 +410,8 @@ export class McpRuntime {
     for (const session of sessions) {
       if (!session.closing) session.closeReason = reason;
       session.closing = true;
-      this.clearTimers(session);
-      this.disposeRuntimeOperations(session);
+      this.cancelWaits(session);
+      this.disposeConfigurationOperations(session);
     }
     await Promise.allSettled(sessions.map((session) => session.server.close()));
   }
@@ -461,7 +422,7 @@ export class McpRuntime {
     for (const session of [...this.sessions.values(), ...this.draining, ...this.initializing]) live.set(session.observation.label, session);
     return {
       ...snapshot,
-      runtimeRetryEntries: this.runtimeOperationCount,
+      runtimeRetryEntries: this.configurationOperationCount,
       ...this.governor.describe(),
       sessions: snapshot.sessions.map((entry): McpSessionDiagnostics => {
         const session = live.get(entry.label);
@@ -470,7 +431,7 @@ export class McpRuntime {
           ...entry,
           state: session ? session.governed.state : "closed",
           transportPhase: session && !session.closing ? session.governed.transport : "closed",
-          renewalPolicyState: !session || session.claims.size === 0 ? "none" : session.governed.renewalStopped ? "stopped-idle" : "renewing",
+          renewalPolicyState: "none",
           closeDueAt: deadline ? new Date(deadline.at).toISOString() : null,
           closeDueReason: deadline?.reason ?? null,
           statusWaits: session && !session.closing ? this.service.statusWaitDiagnostics?.(session.owner) ?? null : null,
@@ -541,9 +502,7 @@ export class McpRuntime {
         owner: "",
         server: null as unknown as McpServer,
         transport: null as unknown as StreamableHTTPServerTransport,
-        claims: new Map(),
-        idempotencyTokens: new Map(),
-        runtimeOperations: new Map(),
+        configurationOperations: new Map(),
         governed,
         closing: false,
         closed: false,
@@ -594,7 +553,7 @@ export class McpRuntime {
   }
 
   /**
-   * Policy close: admit no new work, stop renewal and drain accepted calls for
+   * Policy close: admit no new work, drain accepted calls for
    * a bounded time. Their real outcomes stay reported; nothing is replayed.
    * Managed servers, accepted test jobs and client processes are untouched.
    */
@@ -606,7 +565,7 @@ export class McpRuntime {
     if (sessionId) this.sessions.delete(sessionId);
     this.initializing.delete(session);
     this.draining.add(session);
-    this.clearTimers(session);
+    this.cancelWaits(session);
     this.diagnostics.close(session.observation, reason);
     this.announceClosed(session);
     session.governed.beginDrain(() => { void session.server.close(); });
@@ -626,8 +585,8 @@ export class McpRuntime {
     if (sessionId && this.sessions.get(sessionId) === session) this.sessions.delete(sessionId);
     this.initializing.delete(session);
     this.draining.delete(session);
-    this.clearTimers(session);
-    this.disposeRuntimeOperations(session);
+    this.cancelWaits(session);
+    this.disposeConfigurationOperations(session);
     this.answerPendingCalls(session);
     session.governed.markClosed();
     this.diagnostics.close(session.observation, session.closeReason);
@@ -659,11 +618,8 @@ export class McpRuntime {
 
   private recordActivity(session: McpSession): void {
     if (session.closing) return;
-    const resumed = session.governed.activity();
+    session.governed.activity();
     this.diagnostics.qualifyingActivity(session.observation, new Date(this.clock.now()).toISOString());
-    // A returning client resumes renewal of claims whose renewal stopped for
-    // idleness, provided the persisted lease has not expired meanwhile.
-    if (resumed) for (const claim of session.claims.values()) if (!claim.timer) this.scheduleRenewal(session, claim, 0);
   }
 
   private createProtocolServer(session: McpSession): McpServer {
@@ -673,7 +629,7 @@ export class McpRuntime {
       if (session.closing) throw new McpError(ErrorCode.InvalidRequest, "The MCP session is closing and accepts no new work. Start a new session.");
       // Qualifying activity: an authenticated tool call or resource read,
       // stamped when it starts and when it settles. Listing, initialize,
-      // ping, SSE reconnects and server renewals never extend liveness.
+      // ping and SSE reconnects never extend liveness.
       const qualifying = request.method === "tools/call" || request.method === "resources/read";
       const settle = session.governed.callStarted();
       this.diagnostics.change(session.observation, "operations", 1);
@@ -703,10 +659,10 @@ export class McpRuntime {
       const actor = session.authentication.actor;
       registerDevVaultTools(server, this.devVault, actor);
       registerRemoteVerificationTools(server, this.service, actor);
-      // Scoped credentials stop here; the installation authority also controls the runtime.
+      // Only the installation authority continues to the other legacy tools.
       if (session.authentication.kind === "principal") {
         if (actor.principalKind === "agent" && this.service.scopedRuntimeEnabled?.()) {
-          const port = this.scopedPort(session, actor);
+          const port = this.scopedPort(session);
           registerScopedRuntimeTools(server, this.service, actor, port);
           registerScopedConfigurationTools(server, this.service, actor, port);
           registerScopedVerificationTools(server, this.service, actor, port);
@@ -719,11 +675,6 @@ export class McpRuntime {
       if (!session.owner) throw new Error("MCP session is not initialized.");
       return session.owner;
     };
-    const actorFor = (projectId: string) => {
-      const claim = [...session.claims.values()].find((candidate) => candidate.projectId === projectId);
-      return { owner: owner(), leaseToken: claim?.token };
-    };
-
     // Resource URIs are a stable client contract like tool names, so they keep the
     // `worktree-switcher://` scheme from before the product rename. The project
     // list, status and worktree views moved to the project family on
@@ -781,7 +732,7 @@ export class McpRuntime {
       },
       annotations: { destructiveHint: true, idempotentHint: true },
     }, async ({ projectId, worktreePath, presetId, idempotencyKey, args, responseMode }) => {
-      const run = await english(() => this.service.enqueueTest(projectId, worktreePath, presetId, actorFor(projectId), idempotencyKey, args));
+      const run = await english(() => this.service.enqueueTest(projectId, worktreePath, presetId, { owner: owner() }, idempotencyKey, args));
       return jsonContent(responseMode === "compact" ? await english(() => this.service.compactTestRunStatus(run.id)) : run);
     });
 
@@ -845,7 +796,7 @@ export class McpRuntime {
       },
       annotations: { destructiveHint: true, idempotentHint: true },
     }, async ({ projectId, environment }) => jsonContent({
-      project: await english(() => this.service.setProjectEnvironment(projectId, environment, actorFor(projectId))),
+      project: await english(() => this.service.setProjectEnvironment(projectId, environment, { owner: owner() })),
       restartRequired: true,
     }));
 
@@ -863,7 +814,7 @@ export class McpRuntime {
       inputSchema: { projectId: z.string().uuid(), name: z.string().min(1).max(40), environment: z.record(z.string(), z.string()) },
       annotations: { destructiveHint: true, idempotentHint: true },
     }, async ({ projectId, name, environment }) => jsonContent({
-      project: await english(() => this.service.saveEnvironmentProfile(projectId, name, environment, actorFor(projectId))),
+      project: await english(() => this.service.saveEnvironmentProfile(projectId, name, environment, { owner: owner() })),
     }));
 
     server.registerTool("select_environment_profile", {
@@ -871,7 +822,7 @@ export class McpRuntime {
       inputSchema: { projectId: z.string().uuid(), name: z.string().min(1).max(40) },
       annotations: { destructiveHint: true, idempotentHint: true },
     }, async ({ projectId, name }) => jsonContent({
-      project: await english(() => this.service.selectEnvironmentProfile(projectId, name, actorFor(projectId))),
+      project: await english(() => this.service.selectEnvironmentProfile(projectId, name, { owner: owner() })),
       restartRequired: true,
     }));
 
@@ -880,7 +831,7 @@ export class McpRuntime {
       inputSchema: { projectId: z.string().uuid(), name: z.string().min(1).max(40) },
       annotations: { destructiveHint: true, idempotentHint: true },
     }, async ({ projectId, name }) => jsonContent({
-      project: await english(() => this.service.deleteEnvironmentProfile(projectId, name, actorFor(projectId))),
+      project: await english(() => this.service.deleteEnvironmentProfile(projectId, name, { owner: owner() })),
     }));
 
     server.registerTool("list_test_environment_profiles", {
@@ -903,7 +854,7 @@ export class McpRuntime {
       annotations: { destructiveHint: true, idempotentHint: true },
     }, async ({ projectId, name, environment, mode, serverProfile, nodeEnv, requiredVariables }) => {
       await english(() => this.service.saveTestEnvironmentProfile(
-        projectId, { name, environment, mode, serverProfile, nodeEnv, requiredVariables }, actorFor(projectId),
+        projectId, { name, environment, mode, serverProfile, nodeEnv, requiredVariables }, { owner: owner() },
       ));
       return jsonContent(await english(() => this.service.testEnvironmentProfiles(projectId)));
     });
@@ -913,7 +864,7 @@ export class McpRuntime {
       inputSchema: { projectId: z.string().uuid(), name: z.string().min(1).max(40) },
       annotations: { destructiveHint: true, idempotentHint: true },
     }, async ({ projectId, name }) => {
-      await english(() => this.service.deleteTestEnvironmentProfile(projectId, name, actorFor(projectId)));
+      await english(() => this.service.deleteTestEnvironmentProfile(projectId, name, { owner: owner() }));
       return jsonContent(await english(() => this.service.testEnvironmentProfiles(projectId)));
     });
 
@@ -922,7 +873,7 @@ export class McpRuntime {
       inputSchema: { projectId: z.string().uuid(), ...testPresetTimeoutSchema.shape },
       annotations: { destructiveHint: true, idempotentHint: true },
     }, async ({ projectId, presetId, timeoutMs }) => {
-      const project = await english(() => this.service.setTestPresetTimeout(projectId, presetId, timeoutMs, actorFor(projectId)));
+      const project = await english(() => this.service.setTestPresetTimeout(projectId, presetId, timeoutMs, { owner: owner() }));
       return jsonContent({ projectId, presetTimeouts: project.testPresetTimeouts });
     });
 
@@ -931,7 +882,7 @@ export class McpRuntime {
       inputSchema: { projectId: z.string().uuid(), presetId: z.string().min(1).max(160), name: z.string().min(1).max(40).nullable() },
       annotations: { destructiveHint: true, idempotentHint: true },
     }, async ({ projectId, presetId, name }) => {
-      await english(() => this.service.assignTestPresetProfile(projectId, presetId, name, actorFor(projectId)));
+      await english(() => this.service.assignTestPresetProfile(projectId, presetId, name, { owner: owner() }));
       return jsonContent(await english(() => this.service.testEnvironmentProfiles(projectId)));
     });
 
@@ -943,7 +894,7 @@ export class McpRuntime {
       },
       annotations: { destructiveHint: true, idempotentHint: true },
     }, async ({ projectId, config }) => jsonContent({
-      project: await english(() => this.service.configureGodotWeb(projectId, config, actorFor(projectId))),
+      project: await english(() => this.service.configureGodotWeb(projectId, config, { owner: owner() })),
     }));
 
     server.registerTool("get_web_export_status", {
@@ -956,135 +907,20 @@ export class McpRuntime {
       description: "Queue a fresh Godot Web export for the running preview (coalesced with any export in flight). Publication happens only after a complete successful export.",
       inputSchema: { projectId: z.string().uuid() },
       annotations: { idempotentHint: true },
-    }, async ({ projectId }) => jsonContent({ webExport: await english(() => this.service.rebuildWebExport(projectId, actorFor(projectId))) }));
+    }, async ({ projectId }) => jsonContent({ webExport: await english(() => this.service.rebuildWebExport(projectId, { owner: owner() })) }));
 
-    server.registerTool("claim_project", {
-      description: "Acquire an expiring agent claim and atomically move/start the project server on a discovered worktree. The claim remains held if startup fails.",
-      inputSchema: {
-        projectId: z.string().uuid(),
-        worktreePath: z.string().min(1).max(4096),
-        reason: z.string().min(1).max(240),
-        idempotencyKey: z.string().min(1).max(120),
-        ttlSeconds: z.number().int().min(30).max(1800).optional(),
-        responseMode: z.enum(["full", "compact"]).optional(),
-      },
-      annotations: { destructiveHint: true, idempotentHint: true },
-    }, async ({ projectId, worktreePath, reason, idempotencyKey, ttlSeconds, responseMode }) => {
-      const idempotencyScope = `${projectId}:${idempotencyKey}`;
-      const existingToken = session.idempotencyTokens.get(idempotencyScope);
-      const result = await english(() => this.service.claimProject({
-        projectId,
-        worktreePath,
-        reason,
-        idempotencyKey,
-        ttlSeconds,
-        owner: owner(),
-      }, existingToken, responseMode !== "compact"));
-      if (session.closing) {
-        // The accepted operation may have completed, but this closed session
-        // cannot retain its secret or acquire a new renewal resource. Preserve
-        // the resulting lease's TTL and the project's independent lifecycle.
-        throw new Error("The MCP session closed after claim acquisition. The reservation may remain until its TTL expires; automatic renewal was not started.");
-      }
-      session.idempotencyTokens.set(idempotencyScope, result.leaseToken);
-      const claim: ClaimSecret = {
-        projectId,
-        reservationId: result.reservation.id,
-        token: result.leaseToken,
-        ttlSeconds: ttlSeconds ?? 1800,
-        timer: null,
-        renew: (ttl) => { this.service.renewAgentClaim(projectId, result.reservation.id, session.owner, result.leaseToken, ttl); },
-      };
-      if (!session.claims.has(result.reservation.id)) this.diagnostics.change(session.observation, "claims", 1);
-      const previous = session.claims.get(result.reservation.id);
-      if (previous?.timer) { this.clock.clearTimeout(previous.timer); this.diagnostics.change(session.observation, "renewalTimers", -1); }
-      session.claims.set(result.reservation.id, claim);
-      this.scheduleRenewal(session, claim);
-      if (responseMode === "compact") return jsonContent({
-        reservationId: result.reservation.id,
-        projectId,
-        worktreePath: result.reservation.worktreePath,
-        operationErrorCode: result.operationErrorCode,
-        leaseHeld: true,
-        status: await english(() => this.service.compactProjectStatus(projectId, owner())),
-      });
-      return jsonContent({
-        reservation: result.reservation,
-        runtime: agentSnapshot(result.snapshot!).runtime,
-        operationError: result.operationError ? localizeServerMessage(result.operationError, "en") : null,
-        leaseHeld: true,
-      });
-    });
-
-    const registerRuntimeTool = (name: `${ClaimedRuntimeAction}_project`, action: ClaimedRuntimeAction, description: string) => {
-      server.registerTool(name, {
-        description,
-        inputSchema: {
-          projectId: z.string().uuid(),
-          reservationId: z.string().uuid(),
-          idempotencyKey: z.string().min(1).max(120),
-        },
-        annotations: { destructiveHint: true, idempotentHint: true },
-      }, async ({ projectId, reservationId, idempotencyKey }, extra) => {
-        const claim = this.requireClaim(session, projectId, reservationId);
-        const receipt = await english(() => this.runRuntimeOperation(
-          session, idempotencyKey, `${action}\0${projectId}\0${reservationId}`,
-          () => this.service.operateClaimedRuntime(
-            projectId, reservationId, action, { owner: session.owner, leaseToken: claim.token }, extra.signal, () => session.closing,
-          ),
-        ));
-        return jsonContent(receipt);
-      });
-    };
-    registerRuntimeTool("start_project", "start", "Start the managed server on this session's actively claimed worktree. Already running is a no-op.");
-    registerRuntimeTool("restart_project", "restart", "Restart the managed server on this session's actively claimed worktree while retaining its claim and capacity slot.");
-    registerRuntimeTool("stop_project", "stop", "Stop the managed server owned by this session's active claim. The claim remains held.");
-
-    server.registerTool("renew_project_claim", {
-      description: "Renew a claim owned by this MCP session without exposing its lease secret.",
-      inputSchema: {
-        projectId: z.string().uuid(),
-        reservationId: z.string().uuid(),
-        ttlSeconds: z.number().int().min(30).max(1800).optional(),
-      },
-      annotations: { idempotentHint: true },
-    }, async ({ projectId, reservationId, ttlSeconds }) => {
-      const claim = this.requireClaim(session, projectId, reservationId);
-      const reservation = await english(() => this.service.renewAgentClaim(projectId, reservationId, owner(), claim.token, ttlSeconds));
-      claim.ttlSeconds = ttlSeconds ?? claim.ttlSeconds;
-      this.scheduleRenewal(session, claim);
-      return jsonContent({ reservation });
-    });
-
-    server.registerTool("release_project_claim", {
-      description: "Release a claim owned by this MCP session. It does not stop the development server.",
-      inputSchema: { projectId: z.string().uuid(), reservationId: z.string().uuid() },
-      annotations: { destructiveHint: true, idempotentHint: true },
-    }, async ({ projectId, reservationId }) => {
-      const claim = this.requireClaim(session, projectId, reservationId);
-      await english(() => this.service.releaseAgentClaim(projectId, reservationId, owner(), claim.token));
-      if (claim.timer) { this.clock.clearTimeout(claim.timer); claim.timer = null; this.diagnostics.change(session.observation, "renewalTimers", -1); }
-      if (session.claims.delete(reservationId)) this.diagnostics.change(session.observation, "claims", -1);
-      return jsonContent({ released: true, projectId, reservationId });
-    });
     return server;
   }
 
-  private requireClaim(session: McpSession, projectId: string, reservationId: string): ClaimSecret {
-    const claim = session.claims.get(reservationId);
-    if (!claim || claim.projectId !== projectId) throw new Error("This MCP session does not own the requested claim.");
-    return claim;
-  }
-
   /** Session-scoped idempotency ledger; `beforeReplay` re-authorizes before a retained receipt is returned. */
-  private async runRuntimeOperation<T extends { replayed: boolean }>(
+  private async runConfigurationOperation<T extends { replayed: boolean }>(
     session: McpSession,
     idempotencyKey: string,
     fingerprint: string,
     execute: () => Promise<T>,
     beforeReplay: () => void = () => undefined,
   ): Promise<T> {
-    const existing = session.runtimeOperations.get(idempotencyKey);
+    const existing = session.configurationOperations.get(idempotencyKey);
     if (existing) {
       if (existing.fingerprint !== fingerprint) throw new ScopedRuntimeError("idempotency_conflict", "The idempotency key was already used for a different operation in this MCP session.");
       let receipt: T;
@@ -1099,11 +935,11 @@ export class McpRuntime {
       return { ...receipt, replayed: true };
     }
     if (session.closing) throw new ScopedRuntimeError("session_closed", "The MCP session is closed.");
-    if (session.runtimeOperations.size >= 64 || this.runtimeOperationCount >= 512) {
-      throw new ScopedRuntimeError("retry_ledger_full", "The runtime operation retry ledger is full. Start a new MCP session before submitting another operation.");
+    if (session.configurationOperations.size >= 64 || this.configurationOperationCount >= 512) {
+      throw new ScopedRuntimeError("retry_ledger_full", "The configuration retry ledger is full. Start a new MCP session before submitting another operation.");
     }
-    const entry: RuntimeOperationEntry = { fingerprint, promise: null as unknown as Promise<T>, settled: false, counted: true };
-    this.runtimeOperationCount += 1;
+    const entry: ConfigurationOperationEntry = { fingerprint, promise: null as unknown as Promise<T>, settled: false, counted: true };
+    this.configurationOperationCount += 1;
     const promise = execute().then((receipt) => {
       entry.settled = true;
       return receipt;
@@ -1111,15 +947,15 @@ export class McpRuntime {
       entry.settled = true;
       throw error;
     }).finally(() => {
-      if (session.closed) this.releaseRuntimeOperationEntry(session, idempotencyKey, entry);
+      if (session.closed) this.releaseConfigurationOperationEntry(session, idempotencyKey, entry);
     });
     entry.promise = promise;
-    session.runtimeOperations.set(idempotencyKey, entry);
+    session.configurationOperations.set(idempotencyKey, entry);
     return promise;
   }
 
-  /** Scoped tools reach session secrets, renewal and the retry ledger only through this port. */
-  private scopedPort(session: McpSession, actor: AuthenticatedPrincipal): ScopedSessionPort {
+  /** Legacy configuration still uses its bounded session retry ledger. */
+  private scopedPort(session: McpSession): ScopedSessionPort {
     const owner = () => {
       if (!session.owner) throw new ScopedRuntimeError("session_uninitialized", "MCP session is not initialized.");
       return session.owner;
@@ -1127,109 +963,27 @@ export class McpRuntime {
     return {
       owner,
       closing: () => session.closing,
-      claimToken: (projectId, reservationId) => {
-        const claim = session.claims.get(reservationId);
-        if (!claim || claim.projectId !== projectId) throw new ScopedRuntimeError("claim_not_owned", "This MCP session does not own the requested claim.");
-        return claim.token;
-      },
-      existingToken: scope => session.idempotencyTokens.get(scope),
-      track: ({ projectId, reservationId, token, ttlSeconds, idempotencyScope }) => {
-        session.idempotencyTokens.set(idempotencyScope, token);
-        // An identical acquisition retry does not renew the persisted lease.
-        // Keep its current timer and any TTL selected by an explicit renewal.
-        if (session.claims.has(reservationId)) return;
-        const claim: ClaimSecret = {
-          projectId, reservationId, token, ttlSeconds, timer: null,
-          renew: (ttl) => { this.service.renewScopedClaim(actor, { owner: owner() }, projectId, reservationId, token, ttl); },
-        };
-        if (!session.claims.has(reservationId)) this.diagnostics.change(session.observation, "claims", 1);
-        const previous = session.claims.get(reservationId);
-        if (previous?.timer) { this.clock.clearTimeout(previous.timer); this.diagnostics.change(session.observation, "renewalTimers", -1); }
-        session.claims.set(reservationId, claim);
-        this.scheduleRenewal(session, claim);
-      },
-      renewed: (reservationId, ttlSeconds) => {
-        const claim = session.claims.get(reservationId);
-        if (!claim) return;
-        claim.ttlSeconds = ttlSeconds;
-        this.scheduleRenewal(session, claim);
-      },
-      forget: (reservationId) => {
-        const claim = session.claims.get(reservationId);
-        if (!claim) return;
-        if (claim.timer) { this.clock.clearTimeout(claim.timer); claim.timer = null; this.diagnostics.change(session.observation, "renewalTimers", -1); }
-        if (session.claims.delete(reservationId)) this.diagnostics.change(session.observation, "claims", -1);
-      },
-      runOperation: (idempotencyKey, fingerprint, execute, beforeReplay) => this.runRuntimeOperation(session, idempotencyKey, fingerprint, execute, beforeReplay),
+      // A legacy session cannot present a coordination binding to configuration or tests.
+      claimToken: () => { throw new ScopedRuntimeError("claim_not_owned", "This listener cannot present a claim."); },
+      runOperation: (idempotencyKey, fingerprint, execute, beforeReplay) => this.runConfigurationOperation(session, idempotencyKey, fingerprint, execute, beforeReplay),
     };
   }
 
-  private disposeRuntimeOperations(session: McpSession): void {
+  private disposeConfigurationOperations(session: McpSession): void {
     session.closed = true;
-    for (const [key, entry] of session.runtimeOperations) {
-      if (entry.settled) this.releaseRuntimeOperationEntry(session, key, entry);
+    for (const [key, entry] of session.configurationOperations) {
+      if (entry.settled) this.releaseConfigurationOperationEntry(session, key, entry);
     }
   }
 
-  private releaseRuntimeOperationEntry(session: McpSession, key: string, entry: RuntimeOperationEntry): void {
+  private releaseConfigurationOperationEntry(session: McpSession, key: string, entry: ConfigurationOperationEntry): void {
     if (!entry.counted) return;
     entry.counted = false;
-    session.runtimeOperations.delete(key);
-    this.runtimeOperationCount -= 1;
+    session.configurationOperations.delete(key);
+    this.configurationOperationCount -= 1;
   }
 
-  private scheduleRenewal(session: McpSession, claim: ClaimSecret, delayMs?: number): void {
-    if (session.closing || session.claims.get(claim.reservationId) !== claim) return;
-    if (claim.timer) { this.clock.clearTimeout(claim.timer); this.diagnostics.change(session.observation, "renewalTimers", -1); }
-    const delay = delayMs ?? Math.max(10_000, Math.min(10 * 60_000, Math.floor(claim.ttlSeconds * 1000 / 3)));
-    this.diagnostics.change(session.observation, "renewalTimers", 1);
-    claim.timer = this.clock.setTimeout(() => {
-      claim.timer = null;
-      this.diagnostics.change(session.observation, "renewalTimers", -1);
-      if (session.closing || session.claims.get(claim.reservationId) !== claim) return;
-      if (!session.governed.renewalAllowed()) {
-        // Without qualifying activity the lease is not extended. It stays held
-        // for its remaining TTL and is never released early or handed over.
-        this.diagnostics.renewalSkipped(session.observation);
-        this.diagnostic("mcp.claim_auto_renew_stopped", { projectId: claim.projectId, reservationId: claim.reservationId, reason: "client-idle" });
-        return;
-      }
-      // A timer gets its own admission. Contention retries soon; only a refused renewal ends it.
-      admitNowOrLater(admissionOf(this.service), () => {
-        // Recheck after any admission wait: the session or claim may have ended meanwhile.
-        if (session.closing || session.claims.get(claim.reservationId) !== claim) return false;
-        // Scoped claims re-read credential, delegation and sponsor here; a denial ends renewal below.
-        claim.renew(claim.ttlSeconds);
-        return true;
-      }, renewed => {
-        if (!renewed) return;
-        this.diagnostics.renewed(session.observation, true);
-        this.scheduleRenewal(session, claim);
-      }, (error: unknown) => {
-        if (databaseAdmissionFailure(error)?.retryable) {
-          this.diagnostic("mcp.claim_auto_renew_deferred", { projectId: claim.projectId, reservationId: claim.reservationId, reason: "database-busy" });
-          this.scheduleRenewal(session, claim, 1_000);
-          return;
-        }
-        if (session.claims.get(claim.reservationId) === claim && session.claims.delete(claim.reservationId)) {
-          this.diagnostics.change(session.observation, "claims", -1);
-        }
-        this.diagnostics.renewed(session.observation, false);
-        this.diagnostic("mcp.claim_auto_renew_failed", {
-          projectId: claim.projectId,
-          reservationId: claim.reservationId,
-          error: error instanceof Error ? error.message : String(error),
-        });
-      });
-    }, delay);
-  }
-
-  /** Dispose session-held claim handles and secrets; persisted leases keep their remaining TTL. */
-  private clearTimers(session: McpSession): void {
+  private cancelWaits(session: McpSession): void {
     if (session.owner) this.service.cancelStatusWaits?.(session.owner);
-    for (const claim of session.claims.values()) if (claim.timer) { this.clock.clearTimeout(claim.timer); claim.timer = null; this.diagnostics.change(session.observation, "renewalTimers", -1); }
-    this.diagnostics.change(session.observation, "claims", -session.observation.claims);
-    session.claims.clear();
-    session.idempotencyTokens.clear();
   }
 }

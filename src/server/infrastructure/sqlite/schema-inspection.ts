@@ -1,3 +1,4 @@
+import { claimAuditIndex, claimCutoverChecksum, claimCutoverMigration } from "./claim-cutover-migration";
 import { securityFenceMigration, securityFenceChecksum } from "./security-fence-migration";
 import { upgradeMarkerMigration, upgradeMarkerChecksum } from "./upgrade-marker-migration";
 import { schemaTriggersAt } from "./security-coverage";
@@ -44,7 +45,7 @@ type ForeignKey = { table: string; from: string; to: string; on_delete: string; 
 // them only after their introducing migration, but validate any that are present.
 // A table introduced above the inspection ceiling is unknown at that ceiling.
 const tableVersions: Record<string, number> = {
-  registration_claim_floor: 60, registration_claim_slots: 60,
+  registration_claim_observations: 61, registration_claim_floor: 60, registration_claim_slots: 60,
   coordination_sessions: 59,
   role_revisions: 58,
   owner_continuity: 57, owner_continuity_members: 57,
@@ -247,6 +248,7 @@ export function inspectSchema(database: Database.Database, ceiling?: number): Sc
       : x.version === 42 ? x.name !== humanPrincipalMigration.name || x.checksum !== humanPrincipalChecksum
       : x.version === 43 ? x.name !== godotWebMigration.name || x.checksum !== godotWebChecksum
       : x.version === 44 ? x.name !== testRunRequesterMigration.name || x.checksum !== testRunRequesterChecksum
+      : x.version === 61 ? x.name !== claimCutoverMigration.name || x.checksum !== claimCutoverChecksum
       : x.version === 60 ? x.name !== claimSlotMigration.name || x.checksum !== claimSlotChecksum
       : x.version === 59 ? x.name !== coordinationSessionMigration.name || x.checksum !== coordinationSessionChecksum
       : x.version === 58 ? x.name !== roleRevisionMigration.name || x.checksum !== roleRevisionChecksum
@@ -358,6 +360,8 @@ export function inspectSchema(database: Database.Database, ceiling?: number): Sc
     // Migration 24 removed the old legacy_id foreign key.
     if (foreignKeys.some(key => !expected.foreignKeys.some(x => x.from === key.from && x.table === key.table) && !(table === "knowledge_import_sources" && key.from === "legacy_id" && version < 24))) refuse();
   }
+  const auditIndex = database.prepare("SELECT sql FROM sqlite_master WHERE name='claim_audit_history'").pluck().get();
+  if (auditIndex !== (version >= 61 ? claimAuditIndex : undefined)) refuse("claim audit index");
   const ownershipIndex = database.prepare("SELECT sql FROM sqlite_master WHERE type='index' AND name='one_active_reservation_per_project'").get() as {sql:string}|undefined;
   if (!ownershipIndex || !/createuniqueindex(?:ifnotexists)?one_active_reservation_per_projectonreservations\(project_id\)wherereleased_atisnull/i.test(ownershipIndex.sql.replace(/\s+/g,""))) refuse();
   const actualTriggers = database.prepare("SELECT name,sql FROM sqlite_master WHERE type='trigger'").all() as Array<{name:string;sql:string}>;

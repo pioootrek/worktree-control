@@ -5,7 +5,7 @@ import { containsProviderCookie, browserChangePasswordSchema, browserFactorSchem
 import { IdentityError, type ProviderSessionActor } from "@/server/modules/identity";
 import { RuntimeAccessDenied, ScopedRuntimeError } from "@/server/modules/runtime";
 import { admitWithRetry, databaseAdmissionFailure, type DatabaseAdmission } from "@/server/database-admission";
-import { AuthenticationProviderError, BROWSER_OPERATIONS, browserOperationRequires, type AuthenticationProviderRuntime, type BrowserOperation, type BrowserRelease, type ProviderRuntimeMutateApplication, type ProviderVerificationApplication, type ProviderConfigurationApplication } from "@/server/modules/authentication";
+import { AuthenticationProviderError, BROWSER_OPERATIONS, browserOperationRequires, type AuthenticationProviderRuntime, type BrowserOperation, type BrowserRelease, type ProviderVerificationApplication, type ProviderConfigurationApplication } from "@/server/modules/authentication";
 import {
   approvedAuthenticationCookies, BoundaryError, CHALLENGE_COOKIE, COOKIE_POLICY, deletionCookie, fail, parseStrictJson, PASSKEY_COOKIE, readBoundedBody, requestCookies, SESSION_COOKIE,
   validateTransportLimits, type AuthenticationTransportLimits,
@@ -18,7 +18,7 @@ export { approvedAuthenticationCookies, type AuthenticationTransportLimits } fro
  * `/api/knowledge` (D3-3b) were retired with no alias: each is an unknown route here, so a provider
  * cookie on it gets the generic terminal 401 and the API listener answers it without one.
  */
-const RUNTIME_ROUTES = new Set(["/api/runtime/mutate", "/api/runtime/tests", "/api/runtime/configuration"]);
+const RUNTIME_ROUTES = new Set(["/api/runtime/tests", "/api/runtime/configuration"]);
 const ROUTES = new Map(Object.entries(BROWSER_OPERATIONS).map(([operation, definition]) => [`/api/auth${definition.path}`, operation as BrowserOperation]));
 /** The headers whose repetition could otherwise change what a single value means. */
 const SINGLE_HEADERS = ["host", "origin", "sec-fetch-site", "sec-fetch-mode", "sec-fetch-dest", "content-type", "content-length", "content-encoding", "transfer-encoding"] as const;
@@ -68,7 +68,6 @@ export class AuthenticationHttp {
     origin: string;
     runtime: AuthenticationProviderRuntime;
     admission: DatabaseAdmission;
-    runtimeMutations?: ProviderRuntimeMutateApplication;
     verification?: ProviderVerificationApplication;
     configuration?: ProviderConfigurationApplication;
     status(): BrowserAuthenticationStatus;
@@ -123,7 +122,7 @@ export class AuthenticationHttp {
     const lifetime = new RequestLifetime(request, response, () => { responseFinished = true; slot?.responseFinished(); });
     const started: Array<Promise<void>> = [];
     // `application` is a cookie route served by a runtime application rather than a browser operation.
-    let unreleased: BrowserRelease | null = null, application = false, runtimeMutation = false, verification = false, configuration = false;
+    let unreleased: BrowserRelease | null = null, application = false, verification = false, configuration = false;
     try {
       this.boundary(request);
       if (this.deps.maintenance?.()) fail(503, "database_unavailable");
@@ -131,10 +130,9 @@ export class AuthenticationHttp {
       if (path === "/api/auth/status" && request.method === "GET") {
         authenticationJson(response, 200, this.deps.status()); return true;
       }
-      runtimeMutation = path === "/api/runtime/mutate" && cookie && !!this.deps.runtimeMutations;
       configuration = path === "/api/runtime/configuration" && cookie && !!this.deps.configuration;
       verification = path === "/api/runtime/tests" && cookie && !!this.deps.verification;
-      application = runtimeMutation || verification || configuration;
+      application = verification || configuration;
       const routed = ROUTES.get(path);
       // A closed factor route is the same generic denial as an unknown one.
       const operation = routed && (!browserOperationRequires(routed, "factor") || this.deps.runtime.factorsEnabled) ? routed : undefined;
@@ -167,7 +165,7 @@ export class AuthenticationHttp {
         started.push(authenticated.settled);
         const actor = await authenticated.result;
         if (!actor) fail(401, "invalid_credential");
-        const target = configuration ? this.deps.configuration! : verification ? this.deps.verification! : this.deps.runtimeMutations!;
+        const target = configuration ? this.deps.configuration! : this.deps.verification!;
         await target.execute(input, actor, { signal: lifetime.signal }, result => {
           if (this.deps.maintenance?.()) fail(503, "database_unavailable");
           this.deps.assertAvailable?.();

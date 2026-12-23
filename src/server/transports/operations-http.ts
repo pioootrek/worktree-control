@@ -1,3 +1,4 @@
+import { RUNTIME_METRICS_RESPONSE_BYTES, runtimeExtensionMs } from "./runtime-limits";
 import type { ServerResponse, IncomingMessage } from "node:http";
 import { CONTROLLER_TOKEN_HEADER, LEGACY_CONTROLLER_TOKEN_HEADER } from "@/shared/controller-token";
 import { containsProviderCookie } from "@/shared/contracts/authentication";
@@ -189,8 +190,8 @@ export const OPERATIONS_HTTP_LIMITS = Object.freeze({ bodyBytes: 64 * 1024, unix
     ...KNOWLEDGE_CONTENT_SHAPED_WRITES.map((name): [string, OperationsJsonCeiling] => [`knowledge.${name}`, KNOWLEDGE_CONTENT_JSON]),
     ["knowledge.check_attachment_batch", KNOWLEDGE_ATTACHMENT_BATCH_JSON],
   ])) as Readonly<Record<string, OperationsJsonCeiling>>,
-  operationResponseBytes: Object.freeze(Object.fromEntries<number>(KNOWLEDGE_ATTACHMENT_LARGE_RESPONSES
-    .map((name): [string, number] => [`knowledge.${name}`, knowledgeAttachmentResponseBytes(name)]))) as Readonly<Record<string, number>>,
+  operationResponseBytes: Object.freeze({ "runtime.metrics": RUNTIME_METRICS_RESPONSE_BYTES, ...Object.fromEntries<number>(KNOWLEDGE_ATTACHMENT_LARGE_RESPONSES
+    .map((name): [string, number] => [`knowledge.${name}`, knowledgeAttachmentResponseBytes(name)])) }) as Readonly<Record<string, number>>,
   responseBytes: 256 * 1024, deadlineMs: 10_000, maxInFlight: 32, json: Object.freeze({ maxDepth: 8, maxFields: 128 }) });
 
 /** The request header that carries an idempotency key; a singleton like the other transport fields. */
@@ -467,8 +468,8 @@ export function createOperationsHttp(options: {
     response.once("finish", finished); response.once("close", closed);
     if (response.writableFinished || response.destroyed) closed();
     let timedOut = false;
-    // The ordinary deadline, measured on a monotonic clock from this request's start. A valid `project.wait`
-    // extends it once (`extendDeadline`) without resetting the elapsed time; a delayed callback adds nothing.
+    // The ordinary deadline, measured on a monotonic clock from this request's start. A project wait or
+    // runtime effect can extend it once (`extendDeadline`) without resetting the elapsed time; a delayed callback adds nothing.
     const timer = startOperationsRequestTimer({ deadlineMs: limits.deadlineMs, expire: () => { timedOut = true; cancel(); } });
     // An explicit `limits.deadlineMs` (a fixture's) stays the request's hard total, a wait's included.
     const hardDeadline = options.limits?.deadlineMs !== undefined;
@@ -578,8 +579,10 @@ export function createOperationsHttp(options: {
       if (!parsed.claimed || !parsed.operation || parsed.surface !== "api") {
         writeRefusal(failure("not_found", "operation_not_found")); return;
       }
-      // The wait is mounted on API and unix only; the worker listener never serves it, whatever its registry says.
-      if (listener === "worker" && parsed.operation === PROJECT_WAIT_OPERATION) {
+      // Even a misconfigured registry cannot expose coordination-based work or
+      // either human-only force operation to the worker listener.
+      if (listener === "worker" && (parsed.operation === PROJECT_WAIT_OPERATION
+        || parsed.operation.startsWith("claim.") || parsed.operation.startsWith("runtime."))) {
         writeRefusal(failure("not_found", "operation_not_found")); return;
       }
       if (request.method !== "POST") {
@@ -682,7 +685,7 @@ export function createOperationsHttp(options: {
         const idempotencyKey = typeof header === "string" ? header : undefined;
         if (operation.kind === "mutation") {
           const released = await runtime.runner.mutationRelease(operation, minted.context, body, {
-            eligible: () => !closing && runtime.eligible(), connected, deadline, signal: abort.signal, idempotencyKey,
+            eligible: () => !closing && runtime.eligible(), connected, deadline: deadline + extendDeadline(runtimeExtensionMs(operation.id)), signal: abort.signal, idempotencyKey,
             commit(value: object) {
               written = true;
               const serialized = JSON.stringify(value);

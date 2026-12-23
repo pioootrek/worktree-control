@@ -154,12 +154,12 @@ test("held and timed-out diagnostics leave runtime metrics updating independentl
   let metricsReads = 0;
   let diagnosticsReads = 0;
   let release = () => {};
-  await page.route("**/api/metrics", route => {
+  await page.route("**/api/operations/runtime.metrics", route => {
     metricsReads++;
-    return route.fulfill({ json: { projects: [{ projectId: "web", resources: {
+    return route.fulfill({ json: { items: [{ registrationId: "web", resources: {
       ...data.projects[0].runtime.resources, status: "available", currentRssBytes: metricsReads * 1024 * 1024,
       cpuPercent: metricsReads, processCount: 1, sampledAt: new Date(Date.now() + metricsReads * 1000).toISOString(), sampleAgeSeconds: 0,
-    } }] } });
+    } }], nextCursor: null } });
   });
   await page.route("**/api/mcp/diagnostics", async route => {
     diagnosticsReads++;
@@ -204,7 +204,7 @@ test("runtime metrics keep their request lifetime outside Sessions", async ({ pa
     const nativeFetch = window.fetch.bind(window);
     Object.assign(window, { fixtureMetricsRelease: null });
     window.fetch = (async (input, init) => {
-      if (input !== "/api/metrics") return nativeFetch(input, init);
+      if (input !== "/api/operations/runtime.metrics") return nativeFetch(input, init);
       await new Promise<void>((resolve, reject) => {
         Object.assign(window, { fixtureMetricsRelease: resolve });
         init?.signal?.addEventListener("abort", () => reject(init.signal?.reason), { once: true });
@@ -213,12 +213,12 @@ test("runtime metrics keep their request lifetime outside Sessions", async ({ pa
     }) as typeof fetch;
   });
   const { errors } = await mountDashboard(page, data);
-  await page.route("**/api/metrics", route => {
+  await page.route("**/api/operations/runtime.metrics", route => {
     reads++;
-    return route.fulfill({ json: { projects: [{ projectId: "web", resources: {
+    return route.fulfill({ json: { items: [{ registrationId: "web", resources: {
       ...data.projects[0].runtime.resources, status: "available", currentRssBytes: 42 * 1024 * 1024,
       cpuPercent: 12, sampledAt: new Date().toISOString(), sampleAgeSeconds: 0,
-    } }] } });
+    } }], nextCursor: null } });
   });
   await page.getByRole("navigation").getByRole("button", { name: "Resources", exact: true }).click();
   await expect.poll(() => page.evaluate(() => typeof (window as unknown as { fixtureMetricsRelease: unknown }).fixtureMetricsRelease)).toBe("function");

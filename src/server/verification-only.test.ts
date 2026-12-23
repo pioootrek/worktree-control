@@ -5,8 +5,8 @@ import { createControllerServer } from "./http-server";
 import { createMcpControllerServer } from "./mcp-http-server";
 import { EventStream } from "./events";
 import { DirectoryBrowser } from "./directory-browser";
-import { leaseTokenHash } from "./modules/lifecycle";
 import { execFileSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -15,6 +15,7 @@ import { buildOperationsRuntime } from "./bootstrap/operations-runtime";
 import { ControlService } from "./control-service";
 import { SystemGitWorktreeReader } from "./git-worktrees";
 import { nullLogWriter } from "./log-writer";
+import type { RuntimeClaimPin, RuntimeEffectGate } from "./modules/runtime";
 import { ProcessManager } from "./process-manager";
 import { projectRegistrationFixture } from "./project-registration-fixture";
 import { SqliteStateStore } from "./sqlite-store";
@@ -43,27 +44,78 @@ function fixture(godot = true) {
   const service = new ControlService(store, git, processes, undefined, undefined, undefined, undefined, new ProjectTestCommandResolver(), manager);
   store.setServerCapacitySettings({ enabled: true, limit: 1 });
   const registrations = projectRegistrationFixture({ build: buildOperationsRuntime, store, service, git });
-  return { root, repository, store, service, start, stop, processes, registrations };
+  // The runtime effects of `runtime.*` (D3-5), as bootstrap's `runtimeLifecycle` builds them from this service.
+  const portInUse = vi.fn(async () => false);
+  const effects = service.runtimeEffects({ git, processes, portInUse });
+  return { root, repository, store, service, start, stop, processes, registrations, effects, portInUse };
 }
+
+/** An empty slot as the definitions pin it. */
+const emptyPin = (registrationId: string): RuntimeClaimPin => ({ registrationId, version: 0, claimId: null, holder: null, worktreePath: null });
+/** A gate whose every decision fails the test: an effect that refuses before its commit point never calls one. */
+const unreachedGate = (): RuntimeEffectGate & { calls: string[] } => {
+  const calls: string[] = [];
+  const reached = (name: string) => { calls.push(name); throw new Error(`The effect reached ${name} before its refusal.`); };
+  return { calls, signal: undefined, commit: async () => reached("commit"), recheck: async () => reached("recheck"),
+    decideNow: () => reached("decideNow"), slotSwitched: () => reached("slotSwitched") };
+};
+/** A live coordination-session claim on the registration through the store's claim slot writer: the only claim issuer at schema 61. */
+const sessionClaim = (f: ReturnType<typeof fixture>, registrationId: string) => {
+  const claimed = f.store.claimSlots().acquire({ registrationId, claimId: randomUUID(), worktreePath: f.repository, reason: null,
+    holder: { id: randomUUID(), generation: 1, binding: { kind: "credential", path: "agent_token", credentialId: randomUUID(), generation: 1 } },
+    ttlMs: 600_000, now: Date.now() });
+  if (claimed.outcome !== "acquired") throw new Error(`Fixture claim refused: ${claimed.outcome}`);
+  return claimed.claim;
+};
 
 describe("verification-only application workflow", () => {
   it.each([true, false])("registers %s and refuses runtime and TLS before ownership/capacity effects", async godot => {
     const f = fixture(godot);
     const project = { id: await f.registrations.register("Verification", { repositoryPath: f.repository, port: 3210, launchPreset: godot ? "auto" : "none" }) };
     expect(f.store.getProject(project.id)).toMatchObject({ launchPreset: "none", executable: "", args: [], tlsMode: "off" });
-    for (const action of ["start", "restart", "switch", "stop"] as const) await expect(f.service.operate(project.id, action, f.repository)).rejects.toThrow("no managed server");
-    await expect(f.service.claimProject({ projectId: project.id, worktreePath: f.repository, owner: "agent:mcp:test", reason: "verify", idempotencyKey: "claim" })).rejects.toThrow("Queue tests without a runtime claim");
+    // Registration selects the repository's own worktree; no refused effect below may change the selection.
+    const selected = f.store.getProject(project.id)?.selectedWorktreePath;
+    expect(selected).toBe(f.repository);
+    // The effects of runtime.start, restart and switch refuse before their commit point: no decision, Git, port probe,
+    // capacity, selection or process step (D3-5). A stop of a server that is not running is a no-op that touched nothing.
+    const refusal = { category: "conflict", reason: "no_managed_server" };
+    for (const [action, run] of [
+      ["start", (gate: RuntimeEffectGate) => f.effects.start({ registrationId: project.id, worktreePath: f.repository, pin: emptyPin(project.id) }, gate)],
+      ["restart", (gate: RuntimeEffectGate) => f.effects.restart({ registrationId: project.id, pin: emptyPin(project.id) }, gate)],
+      ["switch", (gate: RuntimeEffectGate) => f.effects.switch({ registrationId: project.id, worktreePath: f.repository, pin: emptyPin(project.id) }, gate)],
+    ] as const) {
+      const gate = unreachedGate();
+      await expect(run(gate), action).rejects.toMatchObject(refusal);
+      expect(gate.calls, action).toEqual([]);
+    }
+    for (const [action, run] of [
+      ["stop", (gate: RuntimeEffectGate) => f.effects.stop({ registrationId: project.id, pin: emptyPin(project.id) }, gate)],
+      ["force_stop", (gate: RuntimeEffectGate) => f.effects.forceStop({ registrationId: project.id }, gate)],
+    ] as const) {
+      const gate = unreachedGate();
+      expect(await run(gate), action).toMatchObject({ action, outcome: "noop", error: null, stopped: false, spawned: false, occupiesCapacity: false });
+      expect(gate.calls, action).toEqual([]);
+    }
+    expect(f.portInUse).not.toHaveBeenCalled();
     await expect(f.service.setProjectTls(project.id, { mode: "generated", keyPath: null, certPath: null, caPath: null })).rejects.toThrow("no managed server");
-    expect(f.store.getActiveReservation(project.id)).toBeNull();
+    expect(f.store.claimSlots().readSlot(project.id, Date.now())?.claim ?? null).toBeNull();
+    expect(f.store.getProject(project.id)?.selectedWorktreePath).toBe(selected);
     expect(f.service.serverCapacity()).toMatchObject({ used: 0, available: 1, holders: [] });
     expect(f.start).not.toHaveBeenCalled(); expect(f.stop).not.toHaveBeenCalled();
     await expect(f.processes.start(f.store.getProject(project.id)!, f.repository)).rejects.toThrow("no managed server");
-    // Defensive handling of a pre-existing valid claim must also fail before capacity.
-    const token = "fixture-lease", owner = "agent:mcp:existing";
-    const reservation = f.store.acquireReservation({ projectId: project.id, worktreePath: f.repository, kind: "agent", owner, ttlSeconds: 60, maximumLifetimeSeconds: 120, leaseTokenHash: leaseTokenHash(token), idempotencyKey: "existing" });
-    for (const action of ["start", "restart"] as const) {
-      expect(await f.service.operateClaimedRuntime(project.id, reservation.id, action, { owner, leaseToken: token })).toMatchObject({ outcome: "failed", error: { code: "no_managed_server" }, occupiesCapacity: false, leaseHeld: true });
+    // A live session claim on the registration changes nothing: the same refusal before any decision or capacity.
+    const claim = sessionClaim(f, project.id);
+    const pin: RuntimeClaimPin = { registrationId: project.id, version: claim.version, claimId: claim.claimId, holder: claim.holder, worktreePath: claim.worktreePath };
+    for (const run of [
+      (gate: RuntimeEffectGate) => f.effects.start({ registrationId: project.id, worktreePath: f.repository, pin }, gate),
+      (gate: RuntimeEffectGate) => f.effects.restart({ registrationId: project.id, pin }, gate),
+    ]) {
+      const gate = unreachedGate();
+      await expect(run(gate)).rejects.toMatchObject(refusal);
+      expect(gate.calls).toEqual([]);
     }
+    expect(f.service.serverCapacity()).toMatchObject({ used: 0, available: 1, holders: [] });
+    expect(f.store.getProject(project.id)?.selectedWorktreePath).toBe(selected);
     expect(f.start).toHaveBeenCalledTimes(1); // The direct defensive start above refused before spawn.
     expect(f.stop).not.toHaveBeenCalled();
   });
@@ -88,15 +140,16 @@ describe("verification-only application workflow", () => {
     expect(f.store.getActiveReservation(project.id)).toBeNull();
     expect(f.service.serverCapacity().used).toBe(0);
     expect(f.start).not.toHaveBeenCalled(); expect(f.stop).not.toHaveBeenCalled();
-    // A human pin still protects worktree isolation even when there is no runtime.
-    await f.service.reserve({ projectId: project.id, worktreePath: f.repository, owner: "local-user", kind: "human" });
-    await expect(f.service.enqueueTest(project.id, f.repository, "godot:check", actor)).rejects.toThrow();
+    // A session claim still protects worktree isolation even when there is no runtime: no legacy requester bridges to it (D3-5).
+    sessionClaim(f, project.id);
+    await expect(f.service.enqueueTest(project.id, f.repository, "godot:check", actor, "claimed")).rejects.toThrow();
+    expect(f.service.listTestHistory(filter).items).toHaveLength(2);
   });
 });
 
 
 describe("verification-only HTTP/MCP handlers", () => {
-  it("rejects runtime operations and claims while queueing Godot through the real MCP handlers", async () => {
+  it("keeps the retired claim and runtime routes and tools closed while queueing Godot through the real MCP handlers", async () => {
     const f = fixture();
     const http = createControllerServer({ service: f.service, directoryBrowser: new DirectoryBrowser(f.root), events: new EventStream(), webRoot: f.root, host: "127.0.0.1", port: 0, accessToken: "fixture-token",
       mcpStatus: () => ({ phase: "running", endpoint: null, transport: "streamable-http", network: "loopback", authentication: "bearer", activeSessions: 0 }) });
@@ -109,17 +162,24 @@ describe("verification-only HTTP/MCP handlers", () => {
     const post = (path: string, body: unknown) => fetch(`${base}${path}`, { method: "POST", headers: { "Content-Type": "application/json", "X-Worktree-Control-Token": "fixture-token" }, body: JSON.stringify(body) });
     await f.registrations.register("Godot", { repositoryPath: f.repository, port: 3210, launchPreset: "none" });
     const project = f.store.listProjects()[0];
-    for (const operation of ["start", "restart"]) {
-      const refused = await post(`/api/projects/${project.id}/operation`, { operation, worktreePath: f.repository });
-      expect(refused.status).toBe(400); expect(await refused.json()).toMatchObject({ error: expect.stringContaining("no managed server") });
+    // The legacy claim and runtime routes were retired with the joint cutover (D3-4/D3-5): a terminal 404 before any handler.
+    for (const [path, body] of [[`/api/projects/${project.id}/operation`, { operation: "start", worktreePath: f.repository }],
+      [`/api/projects/${project.id}/reservation`, { action: "acquire", worktreePath: f.repository }],
+      ["/api/runtime/mutate", { operation: "claim", projectId: project.id, worktreePath: f.repository }]] as const) {
+      const retired = await post(path, body);
+      expect(retired.status, path).toBe(404); expect(await retired.json(), path).toEqual({ code: "not_found" });
     }
     const tls = await post(`/api/projects/${project.id}/tls`, { mode: "generated", keyPath: null, certPath: null, caPath: null });
     expect(tls.status).toBe(400); expect(await tls.json()).toMatchObject({ error: expect.stringContaining("no managed server") });
     const client = new Client({ name: "godot-fixture", version: "1" }); cleanup.push(() => client.close());
     await client.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${(mcp.server.address() as AddressInfo).port}/mcp`), { requestInit: { headers: { Authorization: "Bearer fixture-token" } } }));
-    const claim = await client.callTool({ name: "claim_project", arguments: { projectId: project.id, worktreePath: f.repository, reason: "fixture", idempotencyKey: "no-server-claim" } });
-    expect(claim.isError).toBe(true); expect(JSON.stringify(claim.content)).toContain("no managed server");
-    expect(f.store.getActiveReservation(project.id)).toBeNull();
+    const names = (await client.listTools()).tools.map(tool => tool.name);
+    for (const name of ["claim_project", "renew_project_claim", "release_project_claim", "start_project", "restart_project", "stop_project"]) {
+      expect(names).not.toContain(name);
+      const retired = await client.callTool({ name, arguments: { projectId: project.id, worktreePath: f.repository, reason: "fixture", idempotencyKey: "no-server-claim" } });
+      expect(retired).toMatchObject({ isError: true, content: [{ type: "text", text: `MCP error -32602: Tool ${name} not found` }] });
+    }
+    expect(f.store.claimSlots().readSlot(project.id, Date.now())?.claim ?? null).toBeNull();
     const presets = await client.callTool({ name: "list_test_presets", arguments: { projectId: project.id } });
     expect(JSON.stringify(presets.content)).toContain("godot:export-macos");
     const result = await client.callTool({ name: "run_test", arguments: { projectId: project.id, worktreePath: f.repository, presetId: "godot:check", idempotencyKey: "godot-run" } });

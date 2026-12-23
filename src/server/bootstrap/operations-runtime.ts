@@ -5,8 +5,8 @@ import type { LogWriter } from "../log-writer";
 import { AuthenticationProviderError, type VerifiedProviderSession } from "../modules/authentication";
 import {
   AgentTokenVerifier, CoalescingWorktreeDiscovery, CompositeCredentialVerifier, createAccountOperations, createAccountProviderOperations, createAccountTokenOperations,
-  createCoordinationOperations, createKnowledgeAttachmentOperations, createKnowledgeContentOperations, createKnowledgeWrites, createListenerBoundary, createProjectMutations, createProjectReads, createProjectWait, createRoleOperations, InstallationVerifier,
-  OperationError, OperationRegistry, OperationRunner, ProviderSessionVerifier, sessionDescribe,
+  createCoordinationOperations, createKnowledgeAttachmentOperations, createKnowledgeContentOperations, createKnowledgeWrites, createListenerBoundary, createProjectMutations, createProjectReads, createProjectWait,
+  createRoleOperations, createRuntimeOperations, InstallationVerifier, OperationError, OperationRegistry, OperationRunner, ProviderSessionVerifier, sessionDescribe,
   sqliteGrants, SqliteResourceResolver, admissionFailureOf, classify, coordinationFacts, currentAuthorityWithCredential, mintOfflineContext, publicError,
   resolveAcceptance,
   type AccountProviderPort, type Actor, type AuthenticationContext, type CoordinationKind, type CoordinationPresentation, type CoordinationPurpose,
@@ -19,11 +19,13 @@ import type { McpCoordinationDiagnostics } from "../../shared/contracts/mcp-diag
 import { projectCoordinationDiagnostics } from "../coordination-diagnostics";
 import { CONTROLLER_OPERATION_SESSION_POLICY, ControllerOperationSessionResolutionError, type ControllerOperationSessionAuthority, type ProviderSessionEligibility, type createControllerOperationEligibility } from "./authentication-provider-lifetime";
 import type { AuthenticationRequestBudget } from "./authentication-request-budget";
+import { claimOperations, claimSlotResolution } from "./claims";
 import { CoordinationBudget } from "./coordination-budget";
 import { createCoordinationRevocation, initializeRefusal, OPERATOR_BINDING_LIMIT, operatorBindingOf, presentationKind } from "./coordination-runtime";
 import { knowledgeAttachmentPorts, knowledgeContentPorts, type KnowledgeAttachmentConfiguration } from "./knowledge-content";
 import type { OperationRetention } from "./operation-retention";
 import { projectMutationPorts, unavailableProjectMutationPorts, type ProjectMutationOptions } from "./project-mutations";
+import { runtimeLifecycle, type RuntimeLifecycleOptions } from "./runtime-lifecycle";
 
 export type { ProjectMutationOptions } from "./project-mutations";
 /**
@@ -165,6 +167,17 @@ export interface OperationsRuntimeOptions {
    * when a required callback is not a function.
    */
   projectMutations?: ConfiguredProjectMutationOptions;
+  /**
+   * The online controller supplies its one lifecycle, Git reader, process
+   * manager and change publisher. Offline and partial test compositions
+   * omit these together. They cannot change claims or run server effects.
+   */
+  runtimeLifecycle?: RuntimeLifecycleOptions;
+}
+
+/** Never substitute an empty claim slot, an idle process or an uncoordinated hold. */
+function unavailableLifecycle(): never {
+  throw new OperationError("unavailable", "runtime_lifecycle_unavailable");
 }
 
 function holds(call: () => unknown): boolean {
@@ -255,6 +268,10 @@ export function buildOperationsRuntime(options: OperationsRuntimeOptions) {
       mintOffline: async (): Promise<MintResult> => refused("unknown_mode") });
   }
   const mode = activeMode as AuthenticationMode;
+  const configured = options.runtimeLifecycle;
+  if (configured !== undefined && typeof store.claimSlots !== "function") {
+    throw new TypeError("Runtime lifecycle needs the claim slot store.");
+  }
   const controllerEligible = () => holds(eligibility.controllerEligible);
   // Taken on the first provider decision, never at composition: a providerless boot touches no provider storage.
   let borrowPorts: { storage: ReturnType<SqliteStateStore["authenticationProviderStorage"]>; transaction: ReturnType<SqliteStateStore["operationIdempotency"]> } | undefined;
@@ -276,7 +293,7 @@ export function buildOperationsRuntime(options: OperationsRuntimeOptions) {
   };
   const runtime: OperationRuntime = Object.freeze({
     admission: store.admission,
-    resolver: new SqliteResourceResolver(store.projectDirectoryReader()),
+    resolver: new SqliteResourceResolver(store.projectDirectoryReader(), claimSlotResolution(store, now)),
     // sqliteGrants returns a FACTORY, not a snapshot. The runner calls it in each phase.
     grants: sqliteGrants(store.accountGrantsReader()),
     now,
@@ -305,7 +322,7 @@ export function buildOperationsRuntime(options: OperationsRuntimeOptions) {
   if (configuredPool !== undefined && (typeof configuredPool?.epoch !== "string" || typeof configuredPool.openProject !== "function")) {
     throw new TypeError("Invalid project wait pool.");
   }
-  registry.register(createProjectWait({ catalog, placement, now, pool: configuredPool ?? new StatusWaitPool() }));
+  registry.register(createProjectWait({ catalog, placement, pool: configuredPool ?? new StatusWaitPool() }));
   // The project and registration mutations (D3-3b): the six D3-3a definitions over bootstrap's ports, in every supported
   // mode; each excludes the worker listener. Without configured options they stay registered and refuse unavailable.
   const configuredMutations = options.projectMutations;
@@ -316,6 +333,20 @@ export function buildOperationsRuntime(options: OperationsRuntimeOptions) {
   const projectMutations = createProjectMutations(configuredMutations === undefined
     ? unavailableProjectMutationPorts(store) : projectMutationPorts(store, configuredMutations));
   for (const operation of Object.values(projectMutations)) registry.register(operation);
+  // All nine mutations take the same registration hold before their effect.
+  // claim.acquire takes it inside its Git preparation.
+  const lifecycle = configured === undefined ? {
+    hold: unavailableLifecycle, liveClaim: unavailableLifecycle, metrics: unavailableLifecycle,
+    start: unavailableLifecycle, restart: unavailableLifecycle, stop: unavailableLifecycle,
+    switch: unavailableLifecycle, forceStop: unavailableLifecycle,
+  } : runtimeLifecycle(configured);
+  const claims = claimOperations(store, {
+    git: configured === undefined ? { listTrees: unavailableLifecycle } : configured.git,
+    hold: lifecycle.hold, changed: configured?.changed,
+  });
+  const servers = createRuntimeOperations(lifecycle);
+  for (const operation of Object.values(claims)) registry.register(operation);
+  for (const operation of Object.values(servers)) registry.register(operation);
   // The one Knowledge change publisher of every Knowledge write, read once here. Each operation calls it exactly once
   // after a fresh success (its finalize; a replay never gets there). Total: a throw is logged by operation ID without
   // the thrown value, and a returned promise's rejection is absorbed.

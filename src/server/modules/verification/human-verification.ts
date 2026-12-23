@@ -21,7 +21,9 @@ export class HumanVerificationService {
     private readonly leases: HumanRuntimeStore, private readonly git: Pick<GitWorktreeReader, "list">,
     private readonly commands: Pick<ProjectTestCommandResolver, "discover">,
     private readonly verification: VerificationService, private readonly status: StatusService,
-    private readonly dispatchAvailable: boolean) {}
+    private readonly dispatchAvailable: boolean,
+    /** The cutover fence (D3-5): throws while the registration has a live session claim. */
+    private readonly claimFence: (projectId: string) => void) {}
 
   execute(value: unknown, actor: ProviderSessionActor, options?: DatabaseAdmissionOptions, deliver?: (result: unknown) => void): Promise<unknown> {
     const parsed = humanVerificationSchema.safeParse(value);
@@ -127,6 +129,8 @@ export class HumanVerificationService {
   }
   private waitBinding(r: HumanTestRunRequester) { return JSON.stringify(["provider", r.authority.principalId, r.authority.sessionKey]); }
   private reservation(r: HumanTestRunRequester, worktreePath: string): void {
+    // No legacy requester is an exact-session bridge: a live session claim refuses, whatever reservation IDs say.
+    try { this.claimFence(r.projectId); } catch { throw stale(); }
     const active = this.store.getActiveReservation(r.projectId);
     if (!r.reservationId) { if (active) throw stale(); return; }
     const retained = this.leases.lease(r.reservationId), now = new Date().toISOString();

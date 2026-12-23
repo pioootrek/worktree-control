@@ -62,10 +62,10 @@ describe("project administration over the admin socket", () => {
     const runtime = { phase: "running", error: null, logs: Array.from({ length: 400 }, () => large) };
     const logs = Array.from({ length: 200 }, () => "x".repeat(2_000));
     (service.dashboard as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
-      projects: [{ project, runtime, reservation: null, worktrees: [], testRuns: Array.from({ length: 50 }, (_, index) => ({ id: `run-${index}`, logs })), discoveryError: "Discovery failed." }],
+      projects: [{ project, runtime, reservation: { id: "claimed", owner: "claimed" }, worktrees: [], testRuns: Array.from({ length: 50 }, (_, index) => ({ id: `run-${index}`, logs })), discoveryError: "Discovery failed." }],
     });
     const overview = await execute({ command: "project", action: "dashboard" });
-    expect(overview).toEqual({ projects: [{ project: { id: "project-1", name: "Fixture" }, runtime: { phase: "running", error: null }, reservation: null, discoveryError: "Discovery failed." }] });
+    expect(overview).toEqual({ projects: [{ project: { id: "project-1", name: "Fixture" }, runtime: { phase: "running", error: null }, discoveryError: "Discovery failed." }] });
     expect(JSON.stringify(overview).length).toBeLessThan(1_000);
     (service.configureGodotWeb as ReturnType<typeof vi.fn>).mockResolvedValueOnce(project);
     // A single-project receipt keeps the bounded Godot Web configuration; the overview does not.

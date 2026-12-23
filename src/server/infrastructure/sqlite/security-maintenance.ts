@@ -69,13 +69,18 @@ export function quarantineAuthority(database: Database.Database, receipt: string
     UPDATE authentication_factor_contexts SET used=1;
     UPDATE authentication_factor_receipts SET state='failed' WHERE state='charged';
   `);
-  releaseReservations(database, now);
+  // From step 61 the migration has already released and sealed every legacy row.
+  if (version < 61) releaseReservations(database, now);
   cancelRemoteWork(database, now);
   // Step 50: a quarantined installation needs the data upgrade again,
   // whatever the marker said, and no applied plan stands for it any more. The
   // acts run after every schema step, so the marker exists here both when this
   // transaction created it and before.
   if (version >= 50) database.prepare("UPDATE upgrade_marker SET state='pending',changed_at=?,plan_hash=NULL WHERE singleton=1").run(now);
+  // Release before clearing parents, as step 61 protects every live registration from detachment.
+  // Step 60: no restored claim stands. Every active slot becomes inactive at its elapsed version
+  // (revision + 1), so a version observed before the quarantine never names a live holder again.
+  if (version >= CLAIM_SLOT_VERSION) releaseClaimSlots(database, Date.parse(now));
   // Step 51: no restored project mapping stands. Every parent is cleared and
   // every registration and remote identity gets a mapping version from one advance of
   // the clock; projects (`knowledge_projects`), issued incarnations and the journal stay.
@@ -89,9 +94,6 @@ export function quarantineAuthority(database: Database.Database, receipt: string
   // Step 59: no restored coordination session stands, a local operator's included. No
   // other table refers to one, so its place among these statements does not matter.
   if (version >= COORDINATION_SESSION_VERSION) clearCoordinationSessions(database);
-  // Step 60: no restored claim stands. Every active slot becomes inactive at its elapsed version
-  // (revision + 1), so a version observed before the quarantine never names a live holder again.
-  if (version >= CLAIM_SLOT_VERSION) releaseClaimSlots(database, Date.parse(now));
   // Mode is an explicit protected decision, never a restored selection or fallback.
   // All shared and legacy verifier material is removed; first-run issuance is fresh.
   database.prepare("UPDATE controller_settings SET value_json=?,updated_at=? WHERE key='authentication'")

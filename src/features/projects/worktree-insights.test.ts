@@ -10,9 +10,11 @@ describe("worktree insights", () => {
       ...base, path: `/${branch}`, branch, lastCommitAt: "2025-01-01T00:00:00Z", dirty: branch === "dirty", isDefaultBranch: branch === "default",
     }));
     snapshot.lastLaunchedAt = Object.fromEntries(snapshot.worktrees.filter((w) => w.branch !== "unknown").map((w) => [w.path, "2025-01-02T00:00:00Z"]));
-    snapshot.reservation = { worktreePath: "/reserved" } as NonNullable<typeof snapshot.reservation>;
-    const rows = worktreeInsights(snapshot, Date.parse("2026-01-01"));
+    // The claim's pin comes from the registry, not from the snapshot.
+    const rows = worktreeInsights(snapshot, Date.parse("2026-01-01"), "/reserved");
     expect(rows.map((r) => r.inactive)).toEqual([true, false, false, false, null]);
+    // Without a released pin nothing is protected on the claim's account.
+    expect(worktreeInsights(snapshot, Date.parse("2026-01-01")).map((r) => r.inactive)).toEqual([true, false, false, true, null]);
   });
 
   it("combines filters, counts overlapping review signals once, and sorts unknown values last in either direction", () => {

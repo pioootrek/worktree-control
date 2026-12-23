@@ -1,20 +1,17 @@
 import { HumanVerificationService } from "./modules/verification";
 import { ScopedDiagnostics } from "./modules/status";
-import { HumanRuntimeService } from "./modules/runtime";
 import type { ProviderSessionActor } from "./modules/identity";
 import type { DatabaseAdmissionOptions } from "./database-admission";
-import type { RuntimeMutateResult } from "@/shared/contracts/runtime-mutate";
 import { runStatusWaitSchema } from "@/shared/contracts/scoped-verification";
-import { randomBytes } from "node:crypto";
 import { DashboardQueryService } from "./modules/dashboard";
 import { EnvironmentService, HumanConfigurationService, ScopedConfigurationService, type ScopedConfigurationSession } from "./modules/environments";
 import type { AuthenticatedPrincipal } from "./modules/identity";
-import { leaseTokenHash, type OperationActor, ProjectLifecycle } from "./modules/lifecycle";
-import { AGENT_LEASE_DEFAULT_SECONDS, AGENT_LEASE_MAX_SECONDS, RuntimeService, ScopedRuntimeService, ScopedRuntimeError, RuntimeAccessDenied, type RuntimeAuthorizer, type ScopedClaimRequest, type ScopedSession } from "./modules/runtime";
-import { StatusService, type CompactProjectStatus, type CompactTestStatus, type CompactEnvelope, type StatusWaitPool } from "./modules/status";
+import { type OperationActor, ProjectLifecycle } from "./modules/lifecycle";
+import { RuntimeEffects, type RuntimeEffectsPorts, RuntimeService, ScopedRuntimeError, RuntimeAccessDenied, type RuntimeAuthorizer, type ScopedSession } from "./modules/runtime";
+import { StatusService, type CompactTestStatus, type CompactEnvelope, type StatusWaitPool } from "./modules/status";
 import { VerificationService, VerificationHistoryService, ScopedVerificationService } from "./modules/verification";
 import type { RemoteVerificationController } from "./modules/remote-verification";
-import type { GodotWebService } from "./modules/godot-web";
+import { GODOT_WEB_ACTOR, type GodotWebService } from "./modules/godot-web";
 import type { WebExportStatus } from "@/shared/contracts/godot-web";
 
 import type {
@@ -23,13 +20,9 @@ import type {
   DashboardResponse,
   DashboardSection,
   ProjectSnapshot,
-  ClaimedRuntimeAction,
-  ClaimedRuntimeReceipt,
   ProjectSummary,
   ProjectView,
   RedactedTestEnvironmentProfile,
-  Reservation,
-  RuntimeMetricsResponse,
   SafeCacheKind,
   ServerCapacitySettings,
   ServerCapacityStatus,
@@ -38,31 +31,14 @@ import type {
   TestRun,
 } from "@/shared/contracts";
 import type { GitWorktreeReader } from "./git-worktrees";
-import { NO_SERVER_MESSAGE, type LaunchCommandResolver, type NextTlsConfiguration, ProjectLaunchCommandResolver } from "./launch-command";
+import { type LaunchCommandResolver, type NextTlsConfiguration, ProjectLaunchCommandResolver } from "./launch-command";
 import { type LogWriter, nullLogWriter } from "./log-writer";
 import { ProcessManager } from "./process-manager";
-import type { ReservationRequest, StateStore } from "./state-store";
+import type { StateStore } from "./state-store";
 import { admissionOf, type DatabaseAdmission } from "./database-admission";
 import { ProjectTestCommandResolver } from "./test-command";
 import type { TestJobManager } from "./test-job-manager";
 import { AllowlistedWorktreeCacheCleaner, type WorktreeCacheCleaner, type WorktreeStorageManager } from "./worktree-storage";
-
-export interface AgentClaimRequest {
-  projectId: string;
-  worktreePath: string;
-  owner: string;
-  reason: string;
-  idempotencyKey: string;
-  ttlSeconds?: number;
-}
-
-export interface AgentClaimResult {
-  reservation: Reservation;
-  leaseToken: string;
-  snapshot: ProjectSnapshot | null;
-  operationError: string | null;
-  operationErrorCode: string | null;
-}
 
 /** A service's synchronous answer whether it still has work for a registration (the test queue, Godot Web). */
 interface RegistrationSettlement {
@@ -98,8 +74,6 @@ export class ControlService {
   private readonly scopedVerification?: ScopedVerificationService;
   private readonly humanVerification?: HumanVerificationService;
   private readonly humanConfiguration?: HumanConfigurationService;
-  private readonly humanRuntime?: HumanRuntimeService;
-  private readonly scopedRuntime?: ScopedRuntimeService;
   private readonly scopedConfiguration?: ScopedConfigurationService;
   private readonly diagnostics?: ScopedDiagnostics;
 
@@ -131,6 +105,9 @@ export class ControlService {
     this.environments = new EnvironmentService(store, logs, this.lifecycle, this.runtime);
     this.verificationHistory = new VerificationHistoryService(store);
     this.verification = new VerificationService(store, git, logs, testCommands, this.lifecycle, tests);
+    // Cutover (D3-5): a live session claim refuses a legacy test run without a requester at dispatch too, as at enqueue.
+    // Godot Web's own export follows the managed server (which a claim holder controls) and is not a legacy request.
+    tests?.configureInstallationFence?.(run => { if (run.actor !== GODOT_WEB_ACTOR) this.lifecycle.assertNoSessionClaim(run.projectId); });
     this.dashboardQueries = new DashboardQueryService({
       store,
       git,
@@ -141,12 +118,7 @@ export class ControlService {
       testQueue: () => this.testQueueStatus(),
       webExport: (projectId) => this.godotWeb?.status(projectId) ?? null,
     });
-    this.statusQueries = new StatusService(store, processes,
-      () => this.lifecycle.capacityStatusCompact(), () => this.testQueueStatus());
-    if (runtimeAuthorizer?.resolveHumanRuntimeAuthority && store.humanRuntime) {
-      this.humanRuntime = new HumanRuntimeService({ resolveHumanRuntimeAuthority: runtimeAuthorizer.resolveHumanRuntimeAuthority.bind(runtimeAuthorizer) },
-        store, store.humanRuntime(), git, this.lifecycle, this.runtime);
-    }
+    this.statusQueries = new StatusService(store, processes);
     if (runtimeAuthorizer?.resolveHumanRuntimeAuthority && store.humanRuntime && store.beginHumanConfiguration && store.commitHumanConfiguration) {
       this.humanConfiguration = new HumanConfigurationService({ resolveHumanRuntimeAuthority: runtimeAuthorizer.resolveHumanRuntimeAuthority.bind(runtimeAuthorizer) },
         { admission: admissionOf(store), getProject: store.getProject.bind(store), getActiveReservation: store.getActiveReservation.bind(store),
@@ -157,12 +129,13 @@ export class ControlService {
       this.humanVerification = new HumanVerificationService({
         captureHumanVerificationAuthority: runtimeAuthorizer.captureHumanVerificationAuthority.bind(runtimeAuthorizer),
         validateHumanVerificationAuthority: runtimeAuthorizer.validateHumanVerificationAuthority.bind(runtimeAuthorizer),
-      }, store, store.humanRuntime(), git, testCommands, this.verification, this.statusQueries, !!tests?.configureRequesterAuthorizer);
+      }, store, store.humanRuntime(), git, testCommands, this.verification, this.statusQueries, !!tests?.configureRequesterAuthorizer,
+      projectId => this.lifecycle.assertNoSessionClaim(projectId));
     }
     if (runtimeAuthorizer) {
       this.scopedVerification = new ScopedVerificationService(runtimeAuthorizer, store, git, testCommands, this.verification, tests,
-        this.humanVerification && ((run, requester) => this.humanVerification!.authorizeDispatch(run, requester)));
-      this.scopedRuntime = new ScopedRuntimeService(runtimeAuthorizer, store, git, processes, this.lifecycle, this.runtime, logs);
+        this.humanVerification && ((run, requester) => this.humanVerification!.authorizeDispatch(run, requester)),
+        projectId => this.lifecycle.assertNoSessionClaim(projectId));
       this.scopedConfiguration = new ScopedConfigurationService(runtimeAuthorizer, store, git, processes, this.lifecycle,
         worktreePath => testCommands.discover(worktreePath), logs);
       this.diagnostics = new ScopedDiagnostics(runtimeAuthorizer, store, {
@@ -177,7 +150,8 @@ export class ControlService {
   get admission(): DatabaseAdmission { return admissionOf(this.store); }
 
   /** Scoped agent runtime access; enforcement and safe views live in the runtime module. */
-  scopedRuntimeEnabled(): boolean { return !!this.scopedRuntime; }
+  /** Whether the scoped agent services (configuration, verification, diagnostics) are configured; the MCP transport gates their tools on it. */
+  scopedRuntimeEnabled(): boolean { return !!this.scopedConfiguration; }
   scopedDiagnosticActions(actor: AuthenticatedPrincipal) { return this.requireDiagnostics().actions(actor); }
   scopedRuntimeLogs(actor: AuthenticatedPrincipal, input: unknown) { return this.requireDiagnostics().runtimeLogs(actor, input); }
   scopedTestLogs(actor: AuthenticatedPrincipal, input: unknown) { return this.requireDiagnostics().testLogs(actor, input); }
@@ -185,11 +159,6 @@ export class ControlService {
   scopedServerCapacity(actor: AuthenticatedPrincipal) { return this.requireDiagnostics().capacity(actor); }
   scopedTestQueue(actor: AuthenticatedPrincipal) { return this.requireDiagnostics().queue(actor); }
   private requireDiagnostics() { if (!this.diagnostics) throw new RuntimeAccessDenied(); return this.diagnostics; }
-  scopedProjects(actor: AuthenticatedPrincipal, session: ScopedSession | null) { return this.requireScopedRuntime().listProjects(actor, session).map(project => actor.authenticationMethod === "provider_session"
-    && this.humanRuntime?.ownClaim(actor, project.id) ? { ...project, claim: "own" as const } : project); }
-  scopedProjectStatus(actor: AuthenticatedPrincipal, session: ScopedSession | null, projectId: string) { const status = this.requireScopedRuntime().projectStatus(actor, session, projectId);
-    const ownClaim = actor.authenticationMethod === "provider_session" ? this.humanRuntime?.ownClaim(actor, projectId) : null;
-    return ownClaim ? { ...status, claim: "own" as const, ownClaim } : status; }
   humanConfigurationOperation(actor: ProviderSessionActor, value: unknown, options?: DatabaseAdmissionOptions, deliver?: (result: unknown) => void): Promise<unknown> {
     if (!this.humanConfiguration) return Promise.reject(new RuntimeAccessDenied());
     return this.humanConfiguration.execute(value, actor, options, result => {
@@ -201,26 +170,6 @@ export class ControlService {
   humanVerificationOperation(actor: ProviderSessionActor, value: unknown, options?: DatabaseAdmissionOptions, deliver?: (result: unknown) => void): Promise<unknown> {
     if (!this.humanVerification) return Promise.reject(new RuntimeAccessDenied());
     return this.humanVerification.execute(value, actor, options, deliver);
-  }
-  mutateHumanRuntime(actor: ProviderSessionActor, value: unknown, options?: DatabaseAdmissionOptions, deliver?: (result: RuntimeMutateResult) => void): Promise<RuntimeMutateResult> {
-    if (!this.humanRuntime) return Promise.reject(new RuntimeAccessDenied());
-    return this.humanRuntime.execute(value, actor, options, deliver);
-  }
-  scopedWorktrees(actor: AuthenticatedPrincipal, projectId: string, signal?: AbortSignal) { return this.requireScopedRuntime().worktrees(actor, projectId, signal); }
-  claimScopedProject(actor: AuthenticatedPrincipal, session: ScopedSession, input: ScopedClaimRequest, existingLeaseToken?: string) {
-    return this.requireScopedRuntime().claim(actor, session, input, existingLeaseToken);
-  }
-  renewScopedClaim(actor: AuthenticatedPrincipal, session: ScopedSession, projectId: string, reservationId: string, leaseToken: string, ttlSeconds?: number) {
-    return this.requireScopedRuntime().renew(actor, session, projectId, reservationId, leaseToken, ttlSeconds);
-  }
-  releaseScopedClaim(actor: AuthenticatedPrincipal, session: ScopedSession, projectId: string, reservationId: string, leaseToken: string) {
-    return this.requireScopedRuntime().release(actor, session, projectId, reservationId, leaseToken);
-  }
-  operateScopedRuntime(actor: AuthenticatedPrincipal, session: ScopedSession, leaseToken: string, projectId: string, reservationId: string, action: ClaimedRuntimeAction, signal?: AbortSignal, sessionClosed?: () => boolean) {
-    return this.requireScopedRuntime().operate(actor, session, leaseToken, projectId, reservationId, action, signal, sessionClosed);
-  }
-  authorizeScopedRuntimeReplay(...args: Parameters<ScopedRuntimeService["authorizeReplay"]>): void {
-    this.requireScopedRuntime().authorizeReplay(...args);
   }
   scopedTestPresets(actor: AuthenticatedPrincipal, input: unknown) { return this.requireScopedVerification().presets(actor, input); }
   enqueueScopedTest(actor: AuthenticatedPrincipal, session: ScopedConfigurationSession, input: unknown) {
@@ -270,11 +219,6 @@ export class ControlService {
     if (!this.scopedConfiguration) throw new Error("Scoped agent configuration is unavailable.");
     return this.scopedConfiguration;
   }
-  private requireScopedRuntime(): ScopedRuntimeService {
-    if (!this.scopedRuntime) throw new Error("Scoped agent runtime access is unavailable.");
-    return this.scopedRuntime;
-  }
-
   remoteVerificationEnabled(): boolean { return !!this.remoteVerification; }
   submitRemoteVerification(input: unknown, actor: AuthenticatedPrincipal) { return this.requireRemoteVerification().submit(input, actor); }
   getRemoteVerification(requestId: string, actor: AuthenticatedPrincipal) { return this.requireRemoteVerification().status(requestId, actor); }
@@ -298,15 +242,6 @@ export class ControlService {
 
   serverCapacity(): ServerCapacityStatus {
     return this.lifecycle.capacityStatus();
-  }
-
-  runtimeMetrics(): RuntimeMetricsResponse {
-    return {
-      projects: this.store.listProjects().map((project) => ({
-        projectId: project.id,
-        resources: this.processes.snapshot(project.id).resources,
-      })),
-    };
   }
 
   setServerCapacity(settings: ServerCapacitySettings): ServerCapacityStatus {
@@ -350,10 +285,6 @@ export class ControlService {
     return this.verification.testRun(runId);
   }
 
-  compactProjectStatus(projectId: string, owner: string): CompactEnvelope<CompactProjectStatus> {
-    return this.statusQueries.project(projectId, owner);
-  }
-
   compactTestRunStatus(runId: string): CompactEnvelope<CompactTestStatus> {
     return this.statusQueries.test(runId);
   }
@@ -381,6 +312,29 @@ export class ControlService {
    */
   tryAcquireRegistration(id: string): { release(): void } | null {
     return this.lifecycle.tryAcquireRegistration(id);
+  }
+
+  /**
+   * The registration's lifecycle hold for the operations runtime's runtime
+   * and claim effects (D3-5): waits outside admission in the one lock chain
+   * runtime changes, test admission and cache maintenance share. Rejects
+   * with `LifecycleHoldRefused` when closing or aborted.
+   */
+  holdRegistration(id: string, signal?: AbortSignal): Promise<{ release(): void }> {
+    return this.lifecycle.holdRegistration(id, signal);
+  }
+
+  /**
+   * The runtime effects of the operations runtime (D3-5) over this facade's
+   * store, launch resolver and lifecycle coordination (its capacity
+   * included), with the caller's Git reader, process manager, port probe and
+   * change notification. Bootstrap (`runtimeLifecycle`) builds it once.
+   */
+  runtimeEffects(ports: Pick<RuntimeEffectsPorts, "git" | "processes" | "portInUse" | "changed">): RuntimeEffects {
+    return new RuntimeEffects({
+      admission: admissionOf(this.store), store: this.store, commands: this.commands, lifecycle: this.lifecycle,
+      git: ports.git, processes: ports.processes, portInUse: ports.portInUse, changed: ports.changed,
+    });
   }
 
   /**
@@ -481,22 +435,6 @@ export class ControlService {
     this.registrationCleanupClosed = true;
   }
 
-  async operate(
-    projectId: string,
-    operation: "start" | "stop" | "restart" | "switch",
-    worktreePath?: string,
-    actor: OperationActor = { owner: "local-user" },
-  ): Promise<void> {
-    return this.runtime.operate(projectId, operation, worktreePath, actor);
-  }
-
-  async operateClaimedRuntime(
-    projectId: string, reservationId: string, action: ClaimedRuntimeAction, actor: OperationActor,
-    signal?: AbortSignal, sessionClosed?: () => boolean,
-  ): Promise<ClaimedRuntimeReceipt> {
-    return this.runtime.operateClaimed(projectId, reservationId, action, actor, signal, sessionClosed);
-  }
-
   async configureGodotWeb(projectId: string, input: unknown, actor: OperationActor = { owner: "local-user" }): Promise<ProjectView> {
     const project = await this.requireGodotWeb().configure(projectId, input, actor);
     this.invalidateDashboardMetadata(projectId);
@@ -582,138 +520,6 @@ export class ControlService {
     return project;
   }
 
-  async reserve(input: ReservationRequest, revalidate?: () => void): Promise<void> {
-    await this.lifecycle.serialized(input.projectId, async () => {
-      revalidate?.();
-      const project = this.lifecycle.requireProject(input.projectId);
-      const worktrees = await this.git.list(project.repositoryPath);
-      const selected = this.lifecycle.resolveWorktree(project, worktrees, input.worktreePath);
-      revalidate?.();
-      this.store.acquireReservation({ ...input, worktreePath: selected.path });
-      this.logs.controller("reservation.acquired", { projectId: input.projectId, worktreePath: selected.path, owner: input.owner });
-    });
-  }
-
-  async release(projectId: string, force = false, revalidate?: () => void): Promise<void> {
-    await this.lifecycle.serialized(projectId, async () => {
-      revalidate?.();
-      this.lifecycle.requireProject(projectId);
-      this.store.releaseReservation(projectId, "local-user", force);
-      this.logs.controller(force ? "reservation.force_released" : "reservation.released", { projectId });
-    });
-  }
-
-  async claimProject(input: AgentClaimRequest, existingLeaseToken?: string, includeSnapshot = true): Promise<AgentClaimResult> {
-    return this.lifecycle.serialized(input.projectId, async () => {
-      const ttlSeconds = input.ttlSeconds ?? AGENT_LEASE_DEFAULT_SECONDS;
-      if (!Number.isInteger(ttlSeconds) || ttlSeconds < 30 || ttlSeconds > AGENT_LEASE_DEFAULT_SECONDS) {
-        throw new Error(`Agent lease TTL must be between 30 and ${AGENT_LEASE_DEFAULT_SECONDS} seconds.`);
-      }
-      if (!input.owner.startsWith("agent:mcp:")) throw new Error("Invalid MCP agent owner.");
-      if (!input.reason.trim()) throw new Error("A claim reason is required.");
-      if (!input.idempotencyKey.trim() || input.idempotencyKey.length > 120) throw new Error("Invalid idempotency key.");
-
-      const project = this.lifecycle.requireProject(input.projectId);
-      if (project.launchPreset === "none") throw new Error(`${NO_SERVER_MESSAGE} Queue tests without a runtime claim.`);
-      const worktrees = await this.git.list(project.repositoryPath);
-      const selected = this.lifecycle.resolveWorktree(project, worktrees, input.worktreePath);
-      const leaseToken = existingLeaseToken ?? randomBytes(32).toString("base64url");
-      const reservation = this.store.acquireReservation({
-        projectId: input.projectId,
-        worktreePath: selected.path,
-        kind: "agent",
-        owner: input.owner,
-        reason: input.reason.trim(),
-        ttlSeconds,
-        maximumLifetimeSeconds: AGENT_LEASE_MAX_SECONDS,
-        leaseTokenHash: leaseTokenHash(leaseToken),
-        idempotencyKey: input.idempotencyKey,
-      });
-
-      let operationError: string | null = null;
-      let operationErrorCode: string | null = null;
-      let operationStage: "reservation" | "capacity" | "runtime" = "reservation";
-      try {
-        this.lifecycle.assertReservationAllows(input.projectId, selected.path, { owner: input.owner, leaseToken });
-        const runtime = this.processes.snapshot(input.projectId);
-        if (runtime.phase !== "running" || runtime.worktreePath !== selected.path) {
-          operationStage = "capacity";
-          this.lifecycle.acquireCapacity(project);
-          try {
-            operationStage = "runtime";
-            // The lease can expire or be force-released while stop is awaited; never spawn on a stale claim.
-            const claimed = { owner: input.owner, leaseToken };
-            if (runtime.phase !== "stopped") {
-              await this.processes.stop(input.projectId);
-              this.lifecycle.requireAgentClaim(input.projectId, reservation.id, claimed);
-            }
-            if (project.selectedWorktreePath !== selected.path) this.store.setSelectedWorktree(input.projectId, selected.path);
-            if (project.launchPreset === "godot-web") {
-              // The static server is bound to its worktree; resolve its command for the claimed one.
-              const launch = this.commands.resolve(selected.path, project.port, "godot-web", undefined, { projectId: project.id, godotWeb: project.godotWeb });
-              if (project.executable !== launch.executable || JSON.stringify(project.args) !== JSON.stringify(launch.args)) {
-                this.store.updateProjectLaunch(project.id, { tlsMode: "off", tlsKeyPath: null, tlsCertPath: null, tlsCaPath: null, executable: launch.executable, args: launch.args }, input.owner);
-              }
-            }
-            await this.processes.start(this.lifecycle.requireProject(input.projectId), selected.path,
-              () => { this.lifecycle.requireAgentClaim(input.projectId, reservation.id, claimed); });
-          } finally {
-            this.lifecycle.releaseCapacity(input.projectId);
-          }
-        }
-      } catch (error) {
-        operationError = error instanceof Error ? error.message : String(error);
-        operationErrorCode = (this.processes.statusSummary?.(input.projectId).failureCode
-          ?? this.processes.snapshot(input.projectId).failure?.code)
-          ?? (operationStage === "capacity" ? "capacity_exhausted"
-            : operationStage === "reservation" ? "reservation_conflict" : "runtime_operation_failed");
-        this.logs.controller("agent.claim_switch_failed", {
-          projectId: input.projectId,
-          reservationId: reservation.id,
-          owner: input.owner,
-          error: operationError,
-        });
-      }
-      this.logs.controller("agent.claimed", {
-        projectId: input.projectId,
-        reservationId: reservation.id,
-        owner: input.owner,
-        worktreePath: selected.path,
-      });
-      return {
-        reservation,
-        leaseToken,
-        snapshot: includeSnapshot ? await this.dashboardQueries.projectSnapshot(this.lifecycle.requireProject(input.projectId)) : null,
-        operationError,
-        operationErrorCode,
-      };
-    });
-  }
-
-  renewAgentClaim(projectId: string, reservationId: string, owner: string, leaseToken: string, ttlSeconds = AGENT_LEASE_DEFAULT_SECONDS): Reservation {
-    if (!Number.isInteger(ttlSeconds) || ttlSeconds < 30 || ttlSeconds > AGENT_LEASE_DEFAULT_SECONDS) {
-      throw new Error(`Agent lease TTL must be between 30 and ${AGENT_LEASE_DEFAULT_SECONDS} seconds.`);
-    }
-    const reservation = this.store.renewAgentReservation(
-      projectId,
-      reservationId,
-      owner,
-      leaseTokenHash(leaseToken),
-      ttlSeconds,
-    );
-    this.logs.controller("agent.claim_renewed", { projectId, reservationId, owner, expiresAt: reservation.expiresAt });
-    return reservation;
-  }
-
-  async releaseAgentClaim(projectId: string, reservationId: string, owner: string, leaseToken: string): Promise<void> {
-    await this.lifecycle.serialized(projectId, async () => {
-      this.lifecycle.requireProject(projectId);
-      this.lifecycle.requireAgentClaim(projectId, reservationId, { owner, leaseToken });
-      this.store.releaseAgentReservation(projectId, reservationId, owner, leaseTokenHash(leaseToken));
-      this.logs.controller("agent.claim_released", { projectId, reservationId, owner });
-    });
-  }
-
   async projectSnapshot(projectId: string): Promise<ProjectSnapshot> {
     return this.dashboardQueries.projectSnapshot(this.lifecycle.requireProject(projectId));
   }
@@ -748,7 +554,8 @@ export class ControlService {
           throw new Error("Zatrzymaj serwer tego worktree przed usunięciem katalogu .next.");
         }
         const reservation = this.store.getActiveReservation(projectId);
-        if (reservation?.worktreePath === selected.path) {
+        // Cutover (D3-5): a live session claim protects its pinned worktree whatever the legacy projection says.
+        if (reservation?.worktreePath === selected.path || this.lifecycle.sessionClaimWorktree(projectId) === selected.path) {
           throw new Error("Zwolnij blokadę tego worktree przed usunięciem katalogu .next.");
         }
         if (this.storage?.isBusy(projectId, selected.path)) {

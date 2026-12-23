@@ -31,12 +31,16 @@ import { knowledgeContentNames } from "@/shared/contracts/knowledge-content";
 const cleanups: Array<() => void | Promise<void>> = [];
 /** The identity and project reads that left every legacy /mcp mode with the project family (D3-1e), with no alias. */
 const RETIRED_TOOLS = ["get_identity", "list_projects", "get_project_status", "get_project_status_compact", "list_worktrees"] as const;
+/** The legacy claim and runtime tools, retired with the joint claim and runtime cutover (D3-4/D3-5): the `claim_*` and `runtime_*` tools of `/mcp/operations` replace them. */
+const RETIRED_CLAIM_RUNTIME_TOOLS = ["claim_project", "renew_project_claim", "release_project_claim", "start_project", "restart_project", "stop_project"] as const;
+/** Their HTTP routes: `/api/operations/claim.*`, `runtime.*` and `runtime.metrics` replace them. */
+const RETIRED_CLAIM_RUNTIME_PATHS = ["/api/runtime/mutate", "/api/metrics", "/api/projects/registration/operation", "/api/projects/registration/reservation"] as const;
 const RETIRED_URIS = (projectId: string) => ["worktree-switcher://projects", `worktree-switcher://projects/${projectId}/status`, `worktree-switcher://projects/${projectId}/worktrees`];
 const notFoundTool = (name: string) => ({ isError: true, content: [{ type: "text", text: `MCP error -32602: Tool ${name} not found` }] });
 /** Each retired read is an unknown tool for this client. */
 async function expectRetiredTools(client: Client, projectId: string) {
   const names = (await client.listTools()).tools.map(({ name }) => name);
-  for (const name of RETIRED_TOOLS) {
+  for (const name of [...RETIRED_TOOLS, ...RETIRED_CLAIM_RUNTIME_TOOLS]) {
     expect(names).not.toContain(name);
     expect(await client.callTool({ name, arguments: { projectId } })).toMatchObject(notFoundTool(name));
   }
@@ -157,7 +161,8 @@ const retiredAdministration = (f: Awaited<ReturnType<typeof setup>>) => [
 describe("installation token mode across transports", () => {
   it("accepts only the installation token for the runtime API and rejects legacy secrets", async () => {
     const f = await setup();
-    const dashboard = (headers: Record<string, string>) => fetch(`${f.base}/api/metrics`, { headers });
+    // `GET /api/dashboard` is the runtime API probe: `GET /api/dashboard` was retired for `runtime.metrics` (D3-5).
+    const dashboard = (headers: Record<string, string>) => fetch(`${f.base}/api/dashboard`, { headers });
 
     expect((await dashboard({ "X-Worktree-Control-Token": f.installationToken })).status).toBe(200);
     // Pre-rename header name, accepted during the transition.
@@ -205,9 +210,9 @@ describe("installation token mode across transports", () => {
       expect(JSON.parse(text), body.action).toEqual({ code: "not_found" });
       expect(text).not.toContain("wts_");
     }
-    // `GET /api/identity` and `POST /api/runtime/read` were retired earlier (D3-1e, rows 11.1 and 1.1): the
-    // same terminal 404 for this authority, with no describe call.
-    for (const path of ["/api/identity", "/api/runtime/read"]) for (const method of ["GET", "POST"]) {
+    // `GET /api/identity` and `POST /api/runtime/read` were retired earlier (D3-1e, rows 11.1 and 1.1), the legacy
+    // claim and runtime routes with the joint cutover (D3-4/D3-5): the same terminal 404 for this authority, with no describe call.
+    for (const path of ["/api/identity", "/api/runtime/read", ...RETIRED_CLAIM_RUNTIME_PATHS]) for (const method of ["GET", "POST"]) {
       const retired = await fetch(`${f.base}${path}`, { method, headers: { Authorization: `Bearer ${f.installationToken}`, "X-Worktree-Control-Token": f.installationToken } });
       expect(retired.status, `${method} ${path}`).toBe(404);
       expect(await retired.json(), `${method} ${path}`).toEqual({ code: "not_found" });
@@ -224,7 +229,7 @@ describe("installation token mode across transports", () => {
     expect(f.store.listRuntimeCredentialScopes(f.agentCredential.id)).toEqual([]);
     expect(f.lifecycleHistory()).toEqual([]);
     // Positive control: the same token still authenticates the runtime API on this listener.
-    expect((await fetch(`${f.base}/api/metrics`, { headers: { Authorization: `Bearer ${f.installationToken}` } })).status).toBe(200);
+    expect((await fetch(`${f.base}/api/dashboard`, { headers: { Authorization: `Bearer ${f.installationToken}` } })).status).toBe(200);
   });
 
   it("opens the runtime MCP tools for the installation token, lists no Knowledge tool for any session and rejects the legacy MCP token", async () => {
@@ -232,7 +237,7 @@ describe("installation token mode across transports", () => {
     const client = await f.mcpClient(f.installationToken);
     const describeIdentity = vi.spyOn(f.identity, "describeIdentity");
     const tools = (await client.listTools()).tools.map(({ name }) => name);
-    expect(tools).toEqual(expect.arrayContaining(["wait_for_status_change", "claim_project", "list_test_presets", "get_server_capacity"]));
+    expect(tools).toEqual(expect.arrayContaining(["wait_for_status_change", "get_runtime_logs", "list_test_presets", "get_server_capacity"]));
     // Every Knowledge tool left this listener, the lifecycle writes last (D3-2b, D3-2c, D3-3b): an unknown tool, never a dispatch.
     expect(tools.filter(name => name.startsWith("knowledge_"))).toEqual([]);
     const lifecycle = { ...f.lifecycle(), runtimeProjectId: null };
@@ -252,7 +257,7 @@ describe("installation token mode across transports", () => {
     // resource method is unknown, the retired Knowledge tools, project reads and URIs included.
     const scoped = await f.mcpClient(f.agentToken);
     await expect(scoped.listTools()).rejects.toMatchObject({ code: -32601 });
-    for (const name of [...RETIRED_KNOWLEDGE.map(operation => `knowledge_${operation}`), ...RETIRED_TOOLS]) {
+    for (const name of [...RETIRED_KNOWLEDGE.map(operation => `knowledge_${operation}`), ...RETIRED_TOOLS, ...RETIRED_CLAIM_RUNTIME_TOOLS]) {
       await expect(scoped.callTool({ name, arguments: lifecycle }), name).rejects.toMatchObject({ code: -32601 });
     }
     await expect(scoped.listResources()).rejects.toMatchObject({ code: -32601 });
@@ -274,7 +279,7 @@ describe("installation token mode across transports", () => {
       expiresAt: "2999-01-01T00:00:00.000Z", at: new Date().toISOString(), author: { principalId: "installation", authenticationMethod: "installation_token" },
     });
     // The runtime API is the installation's alone; the retired Knowledge and identity routes answer before authentication.
-    const runtime = await fetch(`${f.base}/api/metrics`, { headers: { Authorization: `Bearer ${accountToken}` } });
+    const runtime = await fetch(`${f.base}/api/dashboard`, { headers: { Authorization: `Bearer ${accountToken}` } });
     expect(runtime.status).toBe(401);
     const retired = await f.knowledgeCall(accountToken, "archive_project", f.lifecycle());
     expect(retired.status).toBe(404);
@@ -292,7 +297,7 @@ describe("installation token mode across transports", () => {
     // session with nothing registered for it), and the installation reaches the runtime API.
     const agentSession = await f.mcpClient(f.agentToken);
     await expect(agentSession.listTools()).rejects.toMatchObject({ code: -32601 });
-    expect((await fetch(`${f.base}/api/metrics`, { headers: { Authorization: `Bearer ${f.installationToken}` } })).status).toBe(200);
+    expect((await fetch(`${f.base}/api/dashboard`, { headers: { Authorization: `Bearer ${f.installationToken}` } })).status).toBe(200);
     // The same rows under the shared better-auth agent verifier: the account token is valid, the synthetic one is not.
     const betterAuth = new AgentTokenVerifier({ reader: f.store.machineCredentialReader(), now: () => Date.now() });
     expect(betterAuth.verify("agent_token", accountToken)).toMatchObject({ identity: { path: "agent_token", credentialId: tokenId } });
@@ -304,16 +309,17 @@ describe("installation token mode across transports", () => {
     const actor = f.authentication.authenticateInstallation(f.installationToken)!;
     const rotated = f.authentication.rotateToken("test").token;
 
-    expect((await fetch(`${f.base}/api/metrics`, { headers: { "X-Worktree-Control-Token": f.installationToken } })).status).toBe(401);
-    expect((await fetch(`${f.base}/api/metrics`, { headers: { "X-Worktree-Control-Token": rotated } })).status).toBe(200);
+    expect((await fetch(`${f.base}/api/dashboard`, { headers: { "X-Worktree-Control-Token": f.installationToken } })).status).toBe(401);
+    expect((await fetch(`${f.base}/api/dashboard`, { headers: { "X-Worktree-Control-Token": rotated } })).status).toBe(200);
     // Long-lived consumers such as SSE filters recheck the actor and lose knowledge access at once.
     expect(() => f.identity.authorizeKnowledge(actor, f.project.id, "knowledge:read")).toThrow("Nieprawidłowe lub nieaktywne poświadczenie.");
   });
 
   it("requires no credentials in open mode, serves the anonymous installation authority on the runtime surfaces and keeps the retired routes and tools closed", async () => {
     const f = await setup("open");
-    expect((await fetch(`${f.base}/api/metrics`)).status).toBe(200);
-    const dashboard = await (await fetch(`${f.base}/api/dashboard`)).json() as { authentication: { mode: string; listen: string } };
+    const opened = await fetch(`${f.base}/api/dashboard`);
+    expect(opened.status).toBe(200);
+    const dashboard = await opened.json() as { authentication: { mode: string; listen: string } };
     expect(dashboard.authentication).toEqual({ mode: "open", listen: "127.0.0.1:0" });
     // Grants were never a boundary for anonymous callers, and the retired Knowledge envelope and identity
     // administration are no fallback for them either: the same terminal 404, with or without an ignored credential.
@@ -340,7 +346,7 @@ describe("installation token mode across transports", () => {
     // are now the same terminal 404 for an anonymous caller and for any ignored credential.
     const describeIdentity = vi.spyOn(f.identity, "describeIdentity");
     const retiredHeaders: Record<string, string>[] = [{}, { Authorization: `Bearer ${f.agentToken}` }];
-    for (const path of ["/api/identity", "/api/runtime/read"]) for (const headers of retiredHeaders) {
+    for (const path of ["/api/identity", "/api/runtime/read", ...RETIRED_CLAIM_RUNTIME_PATHS]) for (const headers of retiredHeaders) {
       const retired = await fetch(`${f.base}${path}`, { headers });
       expect(retired.status, path).toBe(404);
       expect(await retired.json(), path).toEqual({ code: "not_found" });
@@ -352,7 +358,7 @@ describe("installation token mode across transports", () => {
     await client.connect(new StreamableHTTPClientTransport(f.endpoint));
     cleanups.push(() => client.close());
     const anonymousTools = (await client.listTools()).tools.map(({ name }) => name);
-    expect(anonymousTools).toEqual(expect.arrayContaining(["wait_for_status_change", "claim_project"]));
+    expect(anonymousTools).toEqual(expect.arrayContaining(["wait_for_status_change", "get_runtime_logs"]));
     expect(anonymousTools.filter(name => name.startsWith("knowledge_"))).toEqual([]);
     for (const name of RETIRED_LIFECYCLE.map(operation => `knowledge_${operation}`)) {
       expect(await client.callTool({ name, arguments: { ...f.lifecycle(), runtimeProjectId: null } }), name).toMatchObject(notFoundTool(name));
@@ -364,7 +370,7 @@ describe("installation token mode across transports", () => {
 
     const anonymous = f.authentication.anonymousInstallation()!;
     f.authentication.setMode("token", "test");
-    expect((await fetch(`${f.base}/api/metrics`)).status).toBe(200);
+    expect((await fetch(`${f.base}/api/dashboard`)).status).toBe(200);
     await f.mcp.close(); await f.web.close(); await f.service.shutdown();
     const nextStore = new SqliteStateStore(f.databasePath);
     cleanups.push(() => nextStore.close());
@@ -377,7 +383,7 @@ describe("installation token mode across transports", () => {
       mcpStatus: () => ({ phase: "disabled", endpoint: null, transport: "streamable-http", network: "loopback", authentication: "bearer", activeSessions: 0 }) });
     await new Promise<void>(resolve => nextWeb.server.listen(0, "127.0.0.1", resolve));
     cleanups.push(() => nextWeb.close());
-    expect((await fetch(`http://127.0.0.1:${(nextWeb.server.address() as AddressInfo).port}/api/metrics`)).status).toBe(401);
+    expect((await fetch(`http://127.0.0.1:${(nextWeb.server.address() as AddressInfo).port}/api/dashboard`)).status).toBe(401);
   });
 
   it.each(["open", "token"] as const)("refuses the retired Knowledge lifecycle and identity CLI commands against a %s-mode controller before any credential, request or store (D3-3b)", async mode => {

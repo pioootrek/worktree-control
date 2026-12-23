@@ -76,7 +76,7 @@ async function fixture(enrolled = true) {
   await authentication.prepareAccountMode();
   await store.admission.run(() => authentication.assertStartupPolicy());
   const browserAuthentication = await composition.prepareBrowserAuthentication({ origin: "https://controller.test",
-    runtimeMutations: service, verification: service, configuration: service });
+    verification: service, configuration: service });
   const server = createControllerServer({ service, events: new EventStream(store.admission), directoryBrowser: {} as never,
     mcpStatus: () => ({} as never), webRoot: root, host: "127.0.0.1", port: 47831, accessToken: "old-pairing-secret",
     identity: composition.identity, authentication, publicOrigin: "https://controller.test", browserAuthentication, admission: store.admission });

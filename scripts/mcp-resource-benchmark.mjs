@@ -84,10 +84,7 @@ async function run(number) {
     for (const args of [['init', '-b', 'main'], ['add', '.'], ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit', '-m', 'fixture']]) await exec('git', args, { cwd: repo, env });
     controller = launch(['--import', join(root, 'scripts/mcp-resource-probe.mjs'), cli, 'start', '--service-mode', '--host', '127.0.0.1', '--port', String(p), '--mcp-port', String(m), '--no-open', '--web-root', join(root, 'out'), '--browse-root', base], env);
     await wait(async () => { try { await diag(); return true; } catch { return false; } }, 'isolated admin listener');
-    const req = async (path, body) => { const r = await fetch(`http://127.0.0.1:${p}${path}`, { method: body ? 'POST' : 'GET', headers: { 'Content-Type': 'application/json', 'x-worktree-control-token': token, Origin: `http://127.0.0.1:${p}` }, ...(body ? { body: JSON.stringify(body) } : {}) }); assert(r.ok); return r.json(); };
-    // D3-3b retired POST /api/projects: the operator's `projects create` (project.create with a registration) reaches the
-    // controller through its private socket. The legacy /mcp runtime tools below take the registration ID as their
-    // projectId; project_wait on /mcp/operations takes the ID of the project it was created with.
+    // Claims and runtime calls take the registration ID. Project reads and waits take its parent project ID.
     const created = JSON.parse((await exec(process.execPath, [cli, 'projects', 'create', '--name', 'owned fixture', '--repository', repo, '--port', String(app), '--preset', 'node'], { env })).stdout);
     assert(created.registration?.projectId === created.project?.projectId && created.registration.port === app
       && created.registration.registrationId !== created.project.projectId, 'projects create did not answer the fixture registration.');
@@ -140,15 +137,36 @@ async function run(number) {
     assert.equal(operations.t.sessionId, undefined, 'The operations session was not terminated.');
     await wait(async () => { const now = await budget(); return now.live === budgetBefore.live && now.pending === budgetBefore.pending && now.draining === budgetBefore.draining; }, 'operations DELETE cleanup');
     await point('operations-session-deleted', { cleanupMs: performance.now() - closedAt });
-    content(await ipc(ownedClient, 'call', { name: 'claim_project', arguments: { projectId: registrationId, worktreePath: repo, reason: 'owned resource measurement', idempotencyKey: 'measurement-claim', ttlSeconds: 30, responseMode: 'compact' } }));
+    // Legacy test admission cannot present a coordination claim. Let the job reach dispatch before acquiring.
+    const claimSession = keep(await ipc(ownedClient, 'open-operations'));
     const run = content(await ipc(ownedClient, 'call', { name: 'run_test', arguments: { projectId: registrationId, worktreePath: repo, presetId: 'node:test', idempotencyKey: 'accepted-job' } }));
+    await wait(async () => {
+      const job = content(await ipc(ownedClient, 'call', { name: 'get_test_run', arguments: { runId: run.id } }));
+      return job.phase === 'running' || job.phase === 'passed';
+    }, 'fixture test dispatch');
+    const claim = structured(await ipc(ownedClient, 'operation', { name: 'claim_acquire', arguments: { registrationId, worktreePath: repo, reason: 'owned resource measurement', idempotencyKey: 'measurement-claim', ttlSeconds: 30 } }));
+    keep(claim.claimId);
+    const started = structured(await ipc(ownedClient, 'operation', { name: 'runtime_start', arguments: { registrationId, worktreePath: repo, idempotencyKey: 'measurement-start' } }));
+    assert(started.outcome === 'completed' && started.runtime.phase === 'running', 'Explicit fixture start failed.');
     await point('claim-before-crash'); const crashedAt = performance.now(); await stop(ownedClient, 'SIGKILL'); ownedClient = undefined;
     await delay(12000); await point('crash-after-renewal', { sinceCrashMs: performance.now() - crashedAt, client: { exited: true, rssBytes: 0 } });
     await delay(20000); await point('crash-after-original-ttl', { sinceCrashMs: performance.now() - crashedAt });
-    // Delete only the fixture's own logical session; do not use force-release.
-    const deletedAt = performance.now(); const deleted = await fetch(endpoint, { method: 'DELETE', headers: { Authorization: `Bearer ${token}`, 'Mcp-Session-Id': sessionId } }); assert.equal(deleted.status, 200);
-    await wait(async () => (await req('/api/dashboard')).projects?.[0]?.reservation === null, 'lease availability after DELETE', 35000);
+    const observer = await direct(operationsEndpoint, 'measurement-observer'); keep(observer.t.sessionId);
+    const relation = async () => {
+      const status = structured(await observer.c.callTool({ name: 'project_status', arguments: { projectId, compact: true } }));
+      return status.registrations.find(row => row.registrationId === registrationId).claim;
+    };
+    assert(Date.now() > Date.parse(claim.expiresAt) && await relation() === 'other', 'The claim did not renew after caller loss.');
+    // DELETE ends renewal. The slot stays held until the last recorded expiry.
+    const deletedAt = performance.now();
+    for (const [url, handle] of [[operationsEndpoint, claimSession], [endpoint, sessionId]]) {
+      const deleted = await fetch(url, { method: 'DELETE', headers: { Authorization: `Bearer ${token}`, 'Mcp-Session-Id': handle } });
+      assert.equal(deleted.status, 200);
+    }
+    assert.equal(await relation(), 'other', 'Closing a session must not release its claim.');
+    await wait(async () => { await delay(500); return await relation() === 'none'; }, 'claim expiry after DELETE', 35000);
     const availabilityMs = performance.now() - deletedAt;
+    await observer.t.terminateSession(); await observer.c.close();
     const stateRead = await direct();
     // The server's survival is read from its capacity slot (get_server_capacity), not a removed project-status tool.
     const capacity = content(await stateRead.c.callTool({ name: 'get_server_capacity', arguments: {} }));

@@ -308,7 +308,6 @@ describe("project management CLI", () => {
       projects: [{
         project: { id: "project-1", name: "Fixture", repositoryPath: "/srv/fixture", port: 3100, launchPreset: "node", selectedWorktreePath: null },
         runtime: { phase: "stopped", error: null },
-        reservation: null,
         discoveryError: polish,
       }],
     }));
@@ -405,6 +404,7 @@ describe("Godot Web project CLI", () => {
       expect(snapshot.project.args).toEqual(expect.arrayContaining(["--root", "--worktree-key", "--live-reload", "0"]));
       expect(snapshot.project.args.join(" ")).toContain(join(paths.stateDirectory, "godot-web", projectId, "public"));
       // The offline gateway still returns the full service snapshot behind the narrower overview type.
+      expect(snapshot).not.toHaveProperty("reservation");
       expect((snapshot as { webExport?: unknown }).webExport).toBeNull();
       await runProjectCommand(["godot-web", projectId, "--disable"], gateway, "en", { write: line => output.push(line) });
       expect((await gateway.dashboard()).projects[0].project).toMatchObject({ launchPreset: "none", godotWeb: null, executable: "", args: [] });

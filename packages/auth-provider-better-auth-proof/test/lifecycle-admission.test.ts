@@ -1,83 +1,103 @@
+import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { ControlService } from "@/server/control-service";
-import { afterEach, describe, expect, it, vi } from "vitest";
-import { ProjectLifecycle } from "@/server/modules/lifecycle";
-import { ProcessManager } from "@/server/process-manager";
-import { AuthenticationService } from "@/server/modules/authentication";
-import { createControllerServer } from "@/server/http-server";
-import { EventStream } from "@/server/events";
-import type { DirectoryBrowser } from "@/server/directory-browser";
-import { request } from "./server-request";
 import { join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { listenAdminSocket, requestAdminSocket } from "@/server/admin-socket";
 import { authenticationAdminHandler } from "@/server/authentication-admin";
+import { buildOperationsRuntime } from "@/server/bootstrap/operations-runtime";
+import { ProjectLifecycle } from "@/server/modules/lifecycle";
+import { ProcessManager } from "@/server/process-manager";
 import type { ProofFaultInjection } from "../src/index";
+import { lifecycleProof, simulatedRuntime } from "./lifecycle-proof";
 import { cleanupStrictRoots, closeStrictProof, gate, pauseProvisioning, sleep, strictProof } from "./strict-fixture";
 
-afterEach(cleanupStrictRoots);
-describe("project lock and strict database admission ordering", () => {
-  it.each([[false, false], [true, false], [true, true]])("serializes HTTP changes and revalidates waits (rotation: %s, before spawn: %s)", async (rotate, beforeSpawnWait) => {
-    const faults: ProofFaultInjection = {}, f = await strictProof(faults);
-    const authentication = await f.run(() => new AuthenticationService(f.store));
-    const credential = await f.run(() => authentication.generateToken("fixture"));
-    const initialActor = await f.run(() => authentication.authenticateInstallation(credential.token)!);
-    const project = await f.run(() => f.store.addProject({ name: "HTTP readiness", repositoryPath: f.root, port: 3903, executable: "node", args: [], launchPreset: "node" }));
-    const processes = new ProcessManager(), ready = gate(), entered = gate(), effects: string[] = [];
-    const spawned = vi.fn();
-    const start = vi.spyOn(processes, "start").mockImplementation(async (_project, _path, beforeSpawn) => {
-      if (!beforeSpawnWait) spawned();
-      effects.push("readiness-entered"); entered.open();
-      await f.store.admission.idle(() => ready.opened);
-      if (beforeSpawnWait) { beforeSpawn?.(); spawned(); }
-      effects.push("readiness-returned");
-    });
-    const worktree = { path: f.root, head: "a".repeat(40), shortHead: "aaaaaaa", branch: "main", detached: false, locked: false, prunable: false, dirty: false };
-    const service = new ControlService(f.store, { list: async () => [worktree] } as never, processes, undefined,
-      { resolve: () => ({ preset: "node", executable: "node", args: [], portMethod: "environment", tls: { mode: "off", keyPath: null, certPath: null, caPath: null } }) });
-    const acquireReservation = f.store.acquireReservation.bind(f.store), releaseReservation = f.store.releaseReservation.bind(f.store);
-    const reserve = vi.spyOn(f.store, "acquireReservation").mockImplementation(input => { effects.push("reserved"); return acquireReservation(input); });
-    const release = vi.spyOn(f.store, "releaseReservation").mockImplementation((...input) => { effects.push("released"); return releaseReservation(...input); });
-    const http = createControllerServer({ service, authentication, identity: f.identity, admission: f.store.admission,
-      directoryBrowser: {} as DirectoryBrowser, events: new EventStream(f.store.admission),
-      mcpStatus: () => ({ phase: "disabled", endpoint: null, transport: "streamable-http", network: "loopback", authentication: "bearer", activeSessions: 0 }),
-      webRoot: f.root, host: "127.0.0.1", port: 0, accessToken: "fixture" });
-    const adminHandler = authenticationAdminHandler({ authentication, closeMcpSessions: async () => undefined, disconnectEvents: () => undefined });
-    const adminPath = join(f.root, "readiness-admin.sock");
-    const admin = await listenAdminSocket(adminPath, value => f.store.admission.run(() => adminHandler(value)));
-    const operation = request(http.server, `/api/projects/${project.id}/operation`, credential.token, JSON.stringify({ operation: "start", worktreePath: f.root }));
-    await entered.opened;
-    const reserveCall = vi.spyOn(service, "reserve"), releaseCall = vi.spyOn(service, "release");
-    const reservation = request(http.server, `/api/projects/${project.id}/reservation`, credential.token, JSON.stringify({ action: "acquire", worktreePath: f.root, reason: "supported competitor" }));
-    const releasing = request(http.server, `/api/projects/${project.id}/reservation`, credential.token, JSON.stringify({ action: "force-release" }));
-    // Reach both installed application entry points before taking provider admission.
-    await vi.waitFor(() => { expect(reserveCall).toHaveBeenCalledOnce(); expect(releaseCall).toHaveBeenCalledOnce(); });
-    const hold = pauseProvisioning(f, faults, "rollback");
-    try {
-      await hold.paused;
-      await vi.waitFor(() => { expect(reserveCall).toHaveBeenCalledOnce(); expect(releaseCall).toHaveBeenCalledOnce(); });
-      expect(reserve).not.toHaveBeenCalled(); expect(release).not.toHaveBeenCalled();
-      expect(reservation.ended).toBe(false); expect(releasing.ended).toBe(false);
-      expect(f.store.admissionSnapshot()).toMatchObject({ coreActive: 0, queuedCore: 0 });
-      const rotated = rotate ? requestAdminSocket(adminPath, { command: "token rotate" }) : Promise.resolve();
-      if (rotate) await vi.waitFor(() => expect(f.store.admissionSnapshot().queuedCore).toBe(1));
-      hold.resume(); await hold.pending; await rotated;
-      expect(await f.run(() => authentication.isCurrentInstallationActor(initialActor))).toBe(!rotate);
-      expect(operation.ended).toBe(false); expect(reserve).not.toHaveBeenCalled();
-      ready.open();
-      const status = rotate ? 401 : 200;
-      expect(await operation.completed).toMatchObject({ status, body: rotate ? { code: "invalid_credential" } : { ok: true } });
-      expect(await reservation.completed).toMatchObject({ status }); expect(await releasing.completed).toMatchObject({ status });
-      expect(effects).toEqual(beforeSpawnWait ? ["readiness-entered"] : rotate ? ["readiness-entered", "readiness-returned"] : ["readiness-entered", "readiness-returned", "reserved", "released"]);
-      expect(spawned).toHaveBeenCalledTimes(beforeSpawnWait ? 0 : 1);
-      expect(start).toHaveBeenCalledOnce();
-      expect(reserve).toHaveBeenCalledTimes(rotate ? 0 : 1); expect(release).toHaveBeenCalledTimes(rotate ? 0 : 1);
-      // HTTP bytes can arrive after subsequent serialized mutations. This 200 is
-      // a historical operation result and makes no claim of a continuing lease.
-      expect(await f.run(() => f.store.getActiveReservation(project.id))).toBeNull();
-      // A process already started under valid authority is not rolled back on
-      // revocation; queued mutations and the successful response are refused.
-    } finally { ready.open(); hold.resume(); await hold.pending; await Promise.allSettled([operation.completed, reservation.completed, releasing.completed]); await admin.close(); await http.close(); await service.shutdown(); await closeStrictProof(f); }
+afterEach(() => { vi.restoreAllMocks(); cleanupStrictRoots(); });
+
+async function readinessFixture(beforeSpawnWait = false) {
+  const faults: ProofFaultInjection = {}, f = await strictProof(faults);
+  const x = await lifecycleProof(f);
+  await x.listen(buildOperationsRuntime(x.options));
+  const runtime = simulatedRuntime(x);
+  const entered = gate(), ready = gate(), spawned = vi.fn();
+  const start = vi.spyOn(x.processes, "start").mockImplementation(async (_project, _path, beforeSpawn) => {
+    const spawn = () => { beforeSpawn!(); spawned(); runtime.started(); };
+    if (!beforeSpawnWait) spawn();
+    entered.open();
+    await f.store.admission.idle(() => ready.opened);
+    if (beforeSpawnWait) spawn();
   });
+  async function begin(session?: string) {
+    const pending = x.call("runtime.start", x.target, session);
+    await Promise.race([entered.opened, pending.then(answer => { throw new Error(`Start never entered: ${answer.status}`); })]);
+    return { pending };
+  }
+  return { ...x, faults, ready, start, stop: runtime.stop, spawned, begin };
+}
+
+describe("project lock and strict database admission ordering", () => {
+  // A release has to name a live claim at the initial decision. Queue the two
+  // competitors separately, with the appropriate initial slot in each case.
+  for (const action of ["acquire", "force_release"] as const) {
+    it.each([[false, false], [true, false], [true, true]])(`serializes HTTP claim.${action} behind a start and revalidates waits (rotation: %s, before spawn: %s)`, async (rotate, beforeSpawnWait) => {
+      const x = await readinessFixture(beforeSpawnWait);
+      const { f, authentication, service, registrationId, ready } = x;
+      const initialActor = await f.run(() => authentication.authenticateInstallation(x.token)!);
+      const adminHandler = authenticationAdminHandler({ authentication, closeMcpSessions: async () => undefined, disconnectEvents: () => undefined });
+      const adminPath = join(f.root, "readiness-admin.sock");
+      const admin = await listenAdminSocket(adminPath, value => f.store.admission.run(() => adminHandler(value)));
+      let hold: ReturnType<typeof pauseProvisioning> | undefined;
+      try {
+        const session = await x.openSession();
+        if (action === "force_release") {
+          expect(await x.call("claim.acquire", x.target, session)).toMatchObject({ status: 200 });
+          x.publish.mockClear();
+        }
+        const original = await x.slot();
+        const slots = await f.run(() => f.store.claimSlots());
+        vi.spyOn(f.store, "claimSlots").mockReturnValue(slots);
+        const write = vi.spyOn(slots, action === "acquire" ? "acquire" : "forceRelease");
+        const { pending } = await x.begin(session);
+        const waiting = vi.spyOn(service, "holdRegistration");
+        let settled = false;
+        const competitor = (action === "acquire" ? x.call("claim.acquire", x.target, session)
+          : x.call("claim.force_release", { ...x.registration, claimId: original.claim!.claimId }))
+          .finally(() => { settled = true; });
+        await vi.waitFor(() => expect(waiting).toHaveBeenCalledOnce());
+        hold = pauseProvisioning(f, x.faults, "rollback");
+        await hold.paused;
+        expect(write).not.toHaveBeenCalled();
+        expect(settled).toBe(false);
+        expect(f.store.admissionSnapshot()).toMatchObject({ providerActive: true, coreActive: 0, queuedCore: 0 });
+        const rotated = rotate ? requestAdminSocket(adminPath, { command: "token rotate" }) : Promise.resolve();
+        if (rotate) await vi.waitFor(() => expect(f.store.admissionSnapshot().queuedCore).toBe(1));
+        hold.resume(); await hold.pending; await rotated;
+        expect(await f.run(() => authentication.isCurrentInstallationActor(initialActor))).toBe(!rotate);
+        expect(write).not.toHaveBeenCalled();
+        expect(x.publish).not.toHaveBeenCalled();
+        ready.open();
+        const [operation, claim] = await Promise.all([pending, competitor]);
+        if (rotate) {
+          expect(operation).toMatchObject({ status: 401, body: { error: { reason: "credential_no_longer_valid", effect: "committed" } } });
+          expect(claim).toMatchObject({ status: 401, body: { error: { reason: "credential_no_longer_valid", effect: "not_started" } } });
+          expect(await x.slot()).toEqual(original);
+          expect(write).not.toHaveBeenCalled();
+        } else {
+          expect(operation).toMatchObject({ status: 200, body: { outcome: "completed", occupiesCapacity: true } });
+          expect(claim).toMatchObject({ status: 200, body: { registrationId, claimId: expect.any(String) } });
+          expect(write).toHaveBeenCalledOnce();
+          expect(x.publish.mock.invocationCallOrder[0]).toBeLessThan(write.mock.invocationCallOrder[0]);
+          const current = await x.slot();
+          if (action === "acquire") expect(current.claim?.claimId).toBe(claim.body.claimId);
+          else expect(current.claim).toBeNull();
+        }
+        expect(x.spawned).toHaveBeenCalledTimes(beforeSpawnWait ? 0 : 1);
+        expect(x.start).toHaveBeenCalledOnce();
+        expect(x.processes.statusSummary(registrationId).ownsProcess).toBe(!beforeSpawnWait);
+      } finally {
+        ready.open(); hold?.resume(); await hold?.pending; await admin.close(); await x.close();
+      }
+    });
+  }
 
   it("serializes two operations without retaining admission in a project-lock wait, lets the provider run during readiness, and drains accepted work", async () => {
     const faults: ProofFaultInjection = {}, f = await strictProof(faults);
@@ -131,52 +151,50 @@ describe("project lock and strict database admission ordering", () => {
     } finally { resume.open(); hold.resume(); await hold.pending; await root; await closeStrictProof(f); }
   });
 
-  it("the owning service rejects new lifecycle work during shutdown while accepted operations and the provider settle", async () => {
-    const faults: ProofFaultInjection = {}, f = await strictProof(faults);
-    const project = await f.run(() => f.store.addProject({ name: "shutdown", repositoryPath: f.root, port: 3896, executable: "node", args: [], launchPreset: "node" }));
-    const processes = new ProcessManager(), ready = gate(), entered = gate();
-    const start = vi.spyOn(processes, "start").mockImplementation(async () => { entered.open(); await f.store.admission.idle(() => ready.opened); });
-    const stopped = vi.spyOn(processes, "stop").mockResolvedValue(undefined);
-    const worktree = { path: f.root, head: "a".repeat(40), shortHead: "aaaaaaa", branch: "main", detached: false, locked: false, prunable: false, dirty: false };
-    const service = new ControlService(f.store, { list: async () => [worktree] } as never, processes, undefined,
-      { resolve: () => ({ preset: "node", executable: "node", args: [], portMethod: "environment", tls: { mode: "off", keyPath: null, certPath: null, caPath: null } }) });
-    const first = service.operate(project.id, "start", f.root); await entered.opened;
-    const second = service.operate(project.id, "stop");
-    const hold = pauseProvisioning(f, faults, "rollback");
+  it("drains the granted start but refuses queued and new holds during service shutdown", async () => {
+    const x = await readinessFixture();
+    const { f, service, ready, registrationId } = x;
+    const { pending } = await x.begin();
+    const queued = expect(service.holdRegistration(registrationId)).rejects.toMatchObject({ reason: "closing" });
+    const hold = pauseProvisioning(f, x.faults, "rollback");
     let shutdown: Promise<void> | undefined;
     try {
       await hold.paused;
-      let closed = false; shutdown = service.shutdown().then(() => { closed = true; });
-      await expect(service.operate(project.id, "start", f.root)).rejects.toThrow("zamykany");
+      let closed = false;
+      shutdown = service.shutdown().then(() => { closed = true; });
+      await expect(service.holdRegistration(registrationId)).rejects.toMatchObject({ reason: "closing" });
       expect(existsSync(`${f.path}.owner.lock`)).toBe(true);
       ready.open(); await sleep(20); expect(closed).toBe(false);
-      hold.resume(); await hold.pending; await first; await second; await shutdown;
-      expect(start).toHaveBeenCalledOnce(); expect(stopped).toHaveBeenCalledOnce();
+      hold.resume(); await hold.pending;
+      await queued;
+      expect(await pending).toMatchObject({ status: 200, body: { outcome: "completed" } });
+      await shutdown;
+      expect(x.start).toHaveBeenCalledOnce();
+      expect(x.stop).toHaveBeenCalledExactlyOnceWith(registrationId);
+      expect(x.processes.statusSummary(registrationId).ownsProcess).toBe(false);
       expect(existsSync(`${f.path}.owner.lock`)).toBe(false);
-    } finally { ready.open(); hold.resume(); await hold.pending; await Promise.allSettled([first, second]); await shutdown; await closeStrictProof(f); }
+    } finally { ready.open(); hold.resume(); await hold.pending; await x.close(shutdown); }
   });
 
-  it("characterizes the separate local readiness gap: a new foreign reservation does not change the completed local result", async () => {
-    const faults: ProofFaultInjection = {}, f = await strictProof(faults);
-    const project = await f.run(() => f.store.addProject({ name: "local readiness", repositoryPath: f.root, port: 3899, executable: "node", args: [], launchPreset: "node" }));
-    const processes = new ProcessManager(), ready = gate(), entered = gate();
-    const start = vi.spyOn(processes, "start").mockImplementation(async () => { entered.open(); await f.store.admission.idle(() => ready.opened); });
-    const worktree = { path: f.root, head: "a".repeat(40), shortHead: "aaaaaaa", branch: "main", detached: false, locked: false, prunable: false, dirty: false };
-    const service = new ControlService(f.store, { list: async () => [worktree] } as never, processes, undefined,
-      { resolve: () => ({ preset: "node", executable: "node", args: [], portMethod: "environment", tls: { mode: "off", keyPath: null, certPath: null, caPath: null } }) });
-    const operation = service.operate(project.id, "start", f.root); await entered.opened;
-    const hold = pauseProvisioning(f, faults, "rollback");
+  it("refuses the completed start receipt when a foreign session takes the slot during readiness", async () => {
+    const x = await readinessFixture();
+    const { f, ready, registrationId } = x;
+    const { pending } = await x.begin();
+    const hold = pauseProvisioning(f, x.faults, "rollback");
     try {
       await hold.paused;
-      // Model a competing administrative state change independently of this project's lock.
-      const changed = f.run(() => f.store.acquireReservation({ projectId: project.id, worktreePath: f.root, owner: "other-owner", kind: "human", reason: "fixture takeover" }));
-      ready.open(); hold.resume(); await hold.pending; await changed;
-      await expect(operation).resolves.toBeUndefined();
-      expect(await f.run(() => f.store.getActiveReservation(project.id)?.owner)).toBe("other-owner");
-      expect(start).toHaveBeenCalledOnce();
-      // Characterization only. Local operateLocked has no post-readiness lease/authority port;
-      // the scoped policy is tested separately and must not inherit this assumption.
-    } finally { ready.open(); hold.resume(); await hold.pending; await operation; await service.shutdown(); await closeStrictProof(f); }
+      // Inject an independent state change while the start holds the lifecycle lock.
+      const claimId = randomUUID();
+      const changed = f.run(() => f.store.claimSlots().acquire({ ...x.target, claimId, reason: "fixture takeover",
+        holder: { id: randomUUID(), generation: 1, binding: { kind: "credential", path: "agent_token", credentialId: randomUUID(), generation: 1 } },
+        ttlMs: 60_000, now: Date.now() }));
+      ready.open(); hold.resume(); await hold.pending;
+      expect(await changed).toMatchObject({ outcome: "acquired" });
+      expect(await pending).toMatchObject({ status: 409, body: { error: { reason: "claim_held_by_another_session", effect: "committed" } } });
+      expect((await x.slot()).claim?.claimId).toBe(claimId);
+      expect(x.start).toHaveBeenCalledOnce();
+      expect(x.processes.statusSummary(registrationId)).toMatchObject({ phase: "running", ownsProcess: true });
+      expect(await f.run(() => f.store.listWorktreeLaunches(registrationId))).toHaveProperty(f.root);
+    } finally { ready.open(); hold.resume(); await hold.pending; await x.close(); }
   });
-
 });

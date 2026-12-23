@@ -5,11 +5,13 @@ import {
   type ClaimSlotResolution, type StoredClaimAnswer, type StoredPrincipal, type WorktreeGit,
 } from "../modules/operations";
 import type { SqliteStateStore } from "../sqlite-store";
+import type { Lease } from "../modules/operations";
 
 /**
- * The bootstrap ports of the four claim operations (D3-4a) over the store
- * owner's connection. UNMOUNTED in D3-4a: no composition, transport, CLI
- * command or descriptor imports this file; only its tests build it.
+ * The bootstrap ports of the four claim operations (D3-4a, mounted with the
+ * runtime operations in D3-5) over the store owner's connection. The
+ * operations composition (`operations-runtime.ts`) builds them with the
+ * runtime lifecycle's hold and change notification.
  *
  * Sources:
  *
@@ -48,7 +50,29 @@ import type { SqliteStateStore } from "../sqlite-store";
 export interface ClaimPortOptions {
   /** The controller's Git reader; only `listTrees` is used, never a status read. */
   readonly git: Pick<WorktreeGit, "listTrees">;
+  /**
+   * The registration's lifecycle hold (`registrationHold` of
+   * `runtime-lifecycle.ts`, over `ProjectLifecycle.holdRegistration`), with
+   * the operations' refusals. `claim.acquire` takes it inside its
+   * preparation, before the Git listing, and the preparation's lease
+   * releases it; the other three claim mutations take it through
+   * `ClaimPorts.hold` in their own `acquire`. Exactly one hold per mutation,
+   * held through the store write and the runner's confirmation.
+   */
+  readonly hold: (registrationId: string, signal: AbortSignal | undefined) => Promise<Lease>;
+  /**
+   * The registration's change notification (the composition passes the
+   * runtime lifecycle's `changed`), called once with the registration ID
+   * after each fresh successful store write: `acquired`, `renewed`, and
+   * `released` of a release or a forced release. Never for a refusal, a
+   * replay (the runner never reaches the port) or a clock reversal. A throw
+   * or a rejected promise is absorbed: a notification never decides.
+   */
+  readonly changed?: (registrationId: string) => unknown;
 }
+
+/** The claim ports with the lifecycle hold of the slot changes (D3-5). */
+export type HeldClaimPorts = ClaimPorts & { hold(registrationId: string, signal: AbortSignal | undefined): Promise<Lease> };
 
 type ClaimSlots = ReturnType<SqliteStateStore["claimSlots"]>;
 
@@ -135,16 +159,48 @@ function release(answer: unknown, forced: boolean): ClaimReleaseAnswer {
   }
 }
 
-/** A preparation without a hold: the claim's own wait holds nothing, so its lease only ends the attempt. */
-function preparation(worktreeAvailable: boolean): ClaimPreparation {
-  return Object.freeze({ worktreeAvailable, release: () => undefined });
+/** A preparation that owns the registration's lifecycle hold; its lease releases it, once. */
+function preparation(worktreeAvailable: boolean, hold: Lease): ClaimPreparation {
+  let released = false;
+  return Object.freeze({ worktreeAvailable, release: () => { if (released) return; released = true; hold.release(); } });
 }
 
 /** The ports of the four claim operations over `store`. Construction touches no store method. */
-export function claimPorts(store: SqliteStateStore, options: ClaimPortOptions): ClaimPorts {
+export function claimPorts(store: SqliteStateStore, options: ClaimPortOptions): HeldClaimPorts {
   const git = options?.git;
   if (typeof git?.listTrees !== "function") throw new TypeError("Claim ports need a Git reader.");
+  const takeHold = options.hold;
+  if (typeof takeHold !== "function") throw new TypeError("Claim ports need the lifecycle hold.");
+  /** The hold as a lease whose release runs at most once and never throws to the runner. */
+  const hold = async (registrationId: string, signal: AbortSignal | undefined): Promise<Lease> => {
+    const lease: unknown = await takeHold(registrationId, signal);
+    const release = own(lease, "release");
+    if (typeof release !== "function") throw internal("lifecycle_hold_failed");
+    let released = false;
+    return Object.freeze({ release: () => {
+      if (released) return;
+      released = true;
+      try { Reflect.apply(release, lease, []); } catch { /* the chain entry is the lifecycle's; a failing release changes nothing here */ }
+    } });
+  };
   const slots = (): ClaimSlots => store.claimSlots();
+  const publish = options.changed;
+  if (publish !== undefined && typeof publish !== "function") throw new TypeError("The claim change notification must be a function.");
+  /** Total: a failing or rejecting notification changes nothing here. */
+  const notify = (registrationId: string): void => {
+    if (!publish) return;
+    try {
+      const returned: unknown = publish(registrationId);
+      if (typeof returned === "object" && returned !== null && typeof (returned as { then?: unknown }).then === "function") {
+        Promise.resolve(returned).catch(() => undefined);
+      }
+    } catch { /* best effort */ }
+  };
+  /** Publishes the registration of a fresh success, after the answer was mapped (an unexpected answer publishes nothing). */
+  const published = <T extends { readonly kind: string }>(registrationId: string, success: string, answer: T): T => {
+    if (answer.kind === success) notify(registrationId);
+    return answer;
+  };
 
   /** The registration's repository path, or null when it no longer exists. Read in its own admitted phase. */
   const repositoryOf = (registrationId: string, signal: AbortSignal | undefined): Promise<string | null> =>
@@ -157,28 +213,47 @@ export function claimPorts(store: SqliteStateStore, options: ClaimPortOptions): 
       return path;
     }, signal ? { signal } : undefined);
 
-  const ports: ClaimPorts = {
+  /** The verdict of a preparation, computed while the hold is held. */
+  const verdict = async (request: { readonly registrationId: string; readonly worktreePath: string }, signal: AbortSignal | undefined): Promise<boolean> => {
+    if (signal?.aborted) throw cancelled();
+    let repositoryPath: string | null;
+    try { repositoryPath = await repositoryOf(request.registrationId, signal); } catch (error) {
+      // A connection-gate refusal keeps its own classification (busy, unavailable) in the runner.
+      if (error instanceof OperationError || databaseAdmissionFailure(error)) throw error;
+      throw internal("claim_preparation_failed");
+    }
+    // A removed registration resolves as not found in the admitted phase; its verdict is never reached.
+    if (repositoryPath === null) return false;
+    if (signal?.aborted) throw cancelled();
+    let trees: unknown;
+    // Without a request signal the listing still needs one; nothing aborts it.
+    try { trees = await git.listTrees(repositoryPath, { signal: signal ?? new AbortController().signal }); } catch {
+      if (signal?.aborted) throw cancelled();
+      throw new OperationError("unavailable", "worktree_discovery_failed", { retry: "retry" });
+    }
+    if (signal?.aborted) throw cancelled();
+    if (!Array.isArray(trees)) throw internal("invalid_worktree_listing");
+    // The exact discovered path of a worktree Git does not report as prunable, as the lifecycle selects one.
+    return trees.some(tree => own(tree, "path") === request.worktreePath && own(tree, "prunable") === false);
+  };
+
+  const ports: HeldClaimPorts = {
+    hold,
+    /**
+     * Takes the registration's lifecycle hold first (an abort or a closing
+     * controller refuses here), then discovers the worktrees under it; any
+     * refusal releases the hold. The preparation's lease releases it after
+     * the runner's confirmation.
+     */
     async prepare(request: { readonly registrationId: string; readonly worktreePath: string }, signal: AbortSignal | undefined): Promise<ClaimPreparation> {
       if (signal?.aborted) throw cancelled();
-      let repositoryPath: string | null;
-      try { repositoryPath = await repositoryOf(request.registrationId, signal); } catch (error) {
-        // A connection-gate refusal keeps its own classification (busy, unavailable) in the runner.
-        if (error instanceof OperationError || databaseAdmissionFailure(error)) throw error;
-        throw internal("claim_preparation_failed");
+      const held = await hold(request.registrationId, signal);
+      try {
+        return preparation(await verdict(request, signal), held);
+      } catch (error) {
+        held.release();
+        throw error;
       }
-      // A removed registration resolves as not found in the admitted phase; its verdict is never reached.
-      if (repositoryPath === null) return preparation(false);
-      if (signal?.aborted) throw cancelled();
-      let trees: unknown;
-      // Without a request signal the listing still needs one; nothing aborts it.
-      try { trees = await git.listTrees(repositoryPath, { signal: signal ?? new AbortController().signal }); } catch {
-        if (signal?.aborted) throw cancelled();
-        throw new OperationError("unavailable", "worktree_discovery_failed", { retry: "retry" });
-      }
-      if (signal?.aborted) throw cancelled();
-      if (!Array.isArray(trees)) throw internal("invalid_worktree_listing");
-      // The exact discovered path of a worktree Git does not report as prunable, as the lifecycle selects one.
-      return preparation(trees.some(tree => own(tree, "path") === request.worktreePath && own(tree, "prunable") === false));
     },
     projectStatus(projectId: string): "active" | "archived" | null {
       const row: unknown = store.projectDirectoryReader().project(projectId);
@@ -194,26 +269,26 @@ export function claimPorts(store: SqliteStateStore, options: ClaimPortOptions): 
       return occupied;
     },
     readClaim: (claimId: string, now: number) => slots().readClaim(claimId, now),
-    acquire: request => acquisition(slots().acquire({
+    acquire: request => published(request.registrationId, "acquired", acquisition(slots().acquire({
       registrationId: request.registrationId, claimId: request.claimId, worktreePath: request.worktreePath, reason: request.reason,
       holder: request.holder, ttlMs: request.ttlMs, now: request.now,
-    })),
-    renew: request => renewal(slots().renew({
+    }))),
+    renew: request => published(request.registrationId, "renewed", renewal(slots().renew({
       registrationId: request.registrationId, claimId: request.claimId, holder: request.holder, ttlMs: request.ttlMs, now: request.now,
-    })),
-    release: request => release(slots().release({
+    }))),
+    release: request => published(request.registrationId, "released", release(slots().release({
       registrationId: request.registrationId, claimId: request.claimId, holder: request.holder, now: request.now, by: claimAuditActor(request.by),
-    }), false),
-    forceRelease: request => release(slots().forceRelease({
+    }), false)),
+    forceRelease: request => published(request.registrationId, "released", release(slots().forceRelease({
       registrationId: request.registrationId, claimId: request.claimId, now: request.now, by: claimAuditActor(request.by),
-    }), true),
+    }), true)),
   };
   return Object.freeze(ports);
 }
 
 /**
- * The four claim operations over {@link claimPorts}. Unmounted in D3-4a:
- * the composition does not call this yet, so no registry holds them.
+ * The four claim operations over {@link claimPorts}, as the operations
+ * composition registers them.
  */
 export function claimOperations(store: SqliteStateStore, options: ClaimPortOptions): ClaimOperations {
   return createClaimOperations(claimPorts(store, options));
@@ -222,18 +297,10 @@ export function claimOperations(store: SqliteStateStore, options: ClaimPortOptio
 /**
  * The claim reader of the resolver (`SqliteResourceResolver`'s second
  * argument): the store's claim slot port, taken at each read, and `now`,
- * the runtime clock the runner also reads.
- *
- * Sharing the clock function does not make the times equal. The runner
- * captures its phase time (`scope.now`, which the handler and the store's
- * compare-and-set use) once, while the resolver calls `now` again at each
- * claim lookup, so within one phase the two values can differ by however far
- * the clock moved. At the exact expiry boundary that can turn a clean
- * refusal into `outcome_unknown`/`claim_store_disagreed` (the resolver saw
- * the claim live, the store at the phase time no longer does), or let a
- * refused release collect an elapsed claim. Passing the runner's phase `now`
- * into claim resolution is an obligation of the sub-step that mounts the
- * claim operations.
+ * the runtime clock the runner also reads. Within a runner phase the
+ * resolver reads the claim slot at the phase's own time, the same `now` the
+ * handler and the store's compare-and-set use; `now` here serves only a
+ * resolution outside a phase.
  */
 export function claimSlotResolution(store: SqliteStateStore, now: () => number): ClaimSlotResolution {
   if (typeof now !== "function") throw new TypeError("Claim resolution needs the runtime clock.");

@@ -92,7 +92,7 @@ describe("collection release", () => {
 describe("own-session projection", () => {
   const release = (actor: Actor, session: CoordinationSessionRef | null) => {
     const authority: CurrentAuthority = { actor, mode: "better-auth", listener: "api", evidence: null, coordinationSession: session };
-    return createReleaseContext(authority, effectivePermissions(actor, new InMemoryGrants()), Object.freeze(Object.create(null)));
+    return createReleaseContext(authority, effectivePermissions(actor, new InMemoryGrants()), Object.freeze(Object.create(null)), [], Date.parse("2026-11-13T12:00:00.000Z"));
   };
 
   it("owns only the caller's exact session: ID, generation and complete credential binding", () => {

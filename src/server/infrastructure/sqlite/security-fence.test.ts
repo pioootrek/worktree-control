@@ -635,7 +635,7 @@ describe("the upgrade marker under the security fence (target 50)",()=>{
     read(paths,db=>{expect(db.prepare("SELECT max(version) FROM schema_migrations").pluck().get()).toBe(49);expect(upgradeMarker(db)).toBe("absent");});
     expect(resume50(paths)).toMatchObject({trusted:true,quarantined:true});
     read(paths,db=>{expect(upgradeMarker(db)).toEqual(["pending"]);expect(effects(db)).toEqual(expected);});
-    // The ordinary store at the supported 60 sends it to the upgrade.
+    // The ordinary store at the supported 61 sends it to the upgrade.
     expect(()=>new SqliteStateStore(paths.databasePath)).toThrowError(expect.objectContaining({code:"upgrade_required"}));
   });
 
@@ -795,7 +795,8 @@ describe("establishment with a pre-establishment backup (default target)",()=>{
    * must be an instant of that run, and the checkpoint's random installation
    * and epoch, named by first appearance so that the witness's copies of them
    * get the same names, and the time step 50 records its pending upgrade
-   * marker, an instant of that run. Every other value of every table, the `applied_at` of
+   * marker. Step 61 also timestamps the release of the schema-40 fixture's
+   * one legacy lease. Every other value of every table, the `applied_at` of
    * the historical steps and every other historical timestamp included,
    * compares exactly.
    */
@@ -804,6 +805,12 @@ describe("establishment with a pre-establishment backup (default target)",()=>{
       :typeof value==="string"&&ISO.test(value)&&value>=window.from&&value<=window.to?"<applied by this run>":value},
     security_checkpoint:{installation:(value,_row,{name})=>name("installation",value),epoch:(value,_row,{name})=>name("epoch",value)},
     upgrade_marker:{changed_at:(value,_row,{window})=>typeof value==="string"&&ISO.test(value)&&value>=window.from&&value<=window.to?"<changed by this run>":value},
+    reservations:{released_at:(value,row,{source,window})=>{
+      if(source!==40||row.id!=="lease")return value;
+      expect(typeof value==="string"&&ISO.test(value)&&Number.isFinite(Date.parse(value))&&new Date(value).toISOString()===value
+        &&value>=window.from&&value<=window.to).toBe(true);
+      return "<released by this run>";
+    }},
   };
   /** The established database (see GENERATED) and witness of a run from `source` within `window`. */
   const established=(paths:ReturnType<typeof resolveAppPaths>,source:number,window:Window)=>{
@@ -849,6 +856,10 @@ describe("establishment with a pre-establishment backup (default target)",()=>{
     expect(outcome(result)).toEqual(outcome(plain));
     const fenced=established(paths,version,window);
     expect(fenced).toEqual(established(twin,version,plainWindow));
+    if(version===40)expect(fenced.database.rows.reservations).toMatchObject([{
+      id:"lease",project_id:"project",worktree_path:"/code/project",kind:"human",owner:"fixture",
+      released_by:"system:claim-cutover",released_at:"<released by this run>",
+    }]);
     // Every step above the source was applied by this run, at an instant of it.
     expect((fenced.database.rows.schema_migrations as Array<Record<string,unknown>>).filter(row=>(row.version as number)>version).map(row=>row.applied_at))
       .toEqual(Array.from({length:SUPPORTED_SCHEMA_VERSION-version},()=>"<applied by this run>"));

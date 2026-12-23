@@ -18,13 +18,19 @@ import { GodotWebSettingsDialog } from "@/features/runtime/godot-web-settings-di
 import { WebExportPanel } from "@/features/runtime/web-export-panel";
 import { useI18n } from "@/i18n/provider";
 import type { ProjectSnapshot } from "@/shared/contracts";
-import { AlertTriangle, GitBranch, LockKeyhole, Play, RefreshCw, RotateCcw, Server, Square, Unlink, UnlockKeyhole } from "lucide-react";
+import { AlertTriangle, Clock, GitBranch, LockKeyhole, Play, RefreshCw, RotateCcw, Server, Square, Unlink, UnlockKeyhole } from "lucide-react";
 import { useState } from "react";
+import { ForceReleaseDialog, ForceStopDialog } from "./confirm-dialog";
+import { useForceTarget } from "./use-force-target";
+import type { ReserveAction, RuntimeAction } from "./registration-actions";
+import type { ForceTarget } from "./registry-claims";
+import type { RegistrationControls } from "./use-registration-actions";
 import { WorktreeOverview } from "./worktree-overview";
 
 export function ProjectCard({
   snapshot,
   section,
+  controls,
   mutate,
   setError,
   token,
@@ -33,6 +39,8 @@ export function ProjectCard({
 }: {
   snapshot: ProjectSnapshot;
   section: ProjectSection;
+  /** The registry's view of this registration's claim and the shared claim and runtime operations that act on it. */
+  controls: RegistrationControls;
   mutate: Mutate;
   setError: (message: string | null) => void;
   token: string;
@@ -45,7 +53,13 @@ export function ProjectCard({
   onDetach?: (registrationId: string, trigger: HTMLElement) => void;
 }) {
   const { locale, t } = useI18n();
-  const { project, runtime, reservation, worktrees } = snapshot;
+  const { project, runtime, worktrees } = snapshot;
+  const { view } = controls;
+  const heldByOther = view.relation === "other";
+  const pin = view.claimWorktreePath;
+  const [forceOpen, setForceOpen] = useState(false);
+  const force = useForceTarget(controls);
+  const [forceStopOpen, setForceStopOpen] = useState(false);
   const initial = project.selectedWorktreePath ?? worktrees[0]?.path ?? "";
   const [selected, setSelected] = useState(initial);
   const [pendingPath, setPendingPath] = useState<string | null>(null);
@@ -71,15 +85,11 @@ export function ProjectCard({
     }
   };
 
-  const act = async (operation: "start" | "stop" | "restart" | "switch", worktreePath = selected) => {
+  const act = async (operation: RuntimeAction, worktreePath = selected) => {
     setPendingPath(worktreePath);
     setPending(operation);
     try {
-      await mutate(
-        `/api/projects/${project.id}/operation`,
-        { operation, worktreePath: worktreePath || undefined },
-        t("project.operationDone", { name: project.name, operation: t(`operation.${operation}`) }),
-      );
+      await controls.operate(operation, worktreePath);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause));
     } finally {
@@ -88,16 +98,10 @@ export function ProjectCard({
     }
   };
 
-  const reserve = async (action: "acquire" | "release" | "force-release", worktreePath = selected) => {
+  const reserve = async (action: ReserveAction, worktreePath = selected, target?: ForceTarget) => {
     setPending(action);
     try {
-      await mutate(
-        `/api/projects/${project.id}/reservation`,
-        { action, worktreePath: worktreePath || undefined },
-        action === "acquire"
-          ? t("project.reserved", { name: project.name })
-          : t("project.released", { name: project.name }),
-      );
+      await controls.reserve(action, worktreePath, target);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause));
     } finally {
@@ -165,20 +169,21 @@ export function ProjectCard({
         </div>}
 
         <div className={`px-5 sm:px-6 ${section === "worktrees" ? "py-3" : "py-5"}`}>
-        {reservation && (
-          <Alert variant="warning" className="mb-4 py-2">
+        {view.relation !== "none" && (
+          <Alert variant={heldByOther ? "warning" : "default"} className="mb-4 py-2" data-claim={view.relation}>
             <LockKeyhole aria-hidden />
-            <AlertTitle>{t("worktreeLayout.reservationBlocked")}</AlertTitle>
+            <AlertTitle>{t(project.launchPreset === "none"
+              ? heldByOther ? "registration.claimOtherNoServer" : "registration.claimOwnNoServer"
+              : heldByOther ? "worktreeLayout.reservationBlocked" : "registration.claimOwnTitle")}</AlertTitle>
             <AlertDescription>
-              <p className="break-words">{t("worktreeLayout.reservedBranch", { branch: worktrees.find((w) => w.path === reservation.worktreePath)?.branch ?? t("overview.unknown") })}</p>
-              <details className="mt-1">
+              {pin && <p className="break-words">{t("worktreeLayout.reservedBranch", { branch: worktrees.find((w) => w.path === pin)?.branch ?? t("overview.unknown") })}</p>}
+              <details className="mt-1" onToggle={event => { if (event.currentTarget.open) void controls.load(); }}>
                 <summary className="cursor-pointer">{t("worktreeLayout.reservationDetails")}</summary>
                 <div className="mt-1 space-y-1 break-all text-xs">
-                  <p>{t("project.lockedBy", { owner: reservation.owner })}</p>
-                  <p>{t("project.pinnedTo", { path: reservation.worktreePath })}</p>
-                  <p>{reservation.kind === "agent" ? t("project.agentLease") : t("project.humanLock")}
-                    {reservation.expiresAt ? ` · ${t("project.expires", { time: new Date(reservation.expiresAt).toLocaleTimeString(locale === "pl" ? "pl-PL" : "en-US") })}` : ""}</p>
-                  {reservation.reason && <p>{t("project.reason", { reason: reservation.reason })}</p>}
+                  {pin && <p>{t("project.pinnedTo", { path: pin })}</p>}
+                  {view.holderKind && <p>{t("registration.heldBy", { holder: t(`registration.holder.${view.holderKind}`) })}</p>}
+                  {view.own && <p>{t("project.expires", { time: new Date(view.own.expiresAt).toLocaleTimeString(locale === "pl" ? "pl-PL" : "en-US") })}</p>}
+                  {!pin && <p>{t("registration.pinUnknown")}</p>}
                 </div>
               </details>
             </AlertDescription>
@@ -209,7 +214,7 @@ export function ProjectCard({
               <p className="mt-4 text-sm text-destructive">{runtime.error}</p>
             ) : null}
 
-        {section === "worktrees" && <WorktreeOverview snapshots={[snapshot]} rowActions={() => ({ pendingPath, busy: isBusy, onOperate: (operation, path) => void act(operation, path), onReserve: (action, path) => void reserve(action, path) })} busy={isBusy} refreshing={metadata?.status === "refreshing"} onRefresh={() => void refreshMetadata()} onOpenLogs={onOpenLogs} />}
+        {section === "worktrees" && <WorktreeOverview snapshots={[snapshot]} rowActions={() => ({ view, ready: controls.ready, pendingPath, busy: isBusy, onOperate: (operation, path) => void act(operation, path), onReserve: (action, path, target) => void reserve(action, path, target), onLoadClaim: () => void controls.load(), prepareForce: controls.prepareForce, owner: controls.owner })} busy={isBusy} refreshing={metadata?.status === "refreshing"} onRefresh={() => void refreshMetadata()} onOpenLogs={onOpenLogs} />}
 
         {section !== "worktrees" && <><div className="mt-4 grid gap-4 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-end">
           <div className="min-w-0 space-y-2">
@@ -233,19 +238,19 @@ export function ProjectCard({
           </div>
           <div className="flex flex-wrap gap-2">
             {project.launchPreset !== "none" && <>{runtime.phase === "running" ? (
-              <Button variant="outline" onClick={() => void act("stop")} disabled={isBusy}><Square aria-hidden />Stop</Button>
+              <Button variant="outline" onClick={() => void act("stop")} disabled={isBusy || heldByOther || !controls.ready}><Square aria-hidden />Stop</Button>
             ) : (
-              <Button onClick={() => void act("start")} disabled={isBusy || !selected}><Play aria-hidden />Start</Button>
+              <Button onClick={() => void act("start")} disabled={isBusy || !selected || heldByOther || !controls.ready}><Play aria-hidden />Start</Button>
             )}
             <Tooltip>
               <TooltipTrigger asChild>
-                <Button variant="outline" size="icon" aria-label={t("project.restart")} onClick={() => void act("restart")} disabled={isBusy || !selected}>
+                <Button variant="outline" size="icon" aria-label={t("project.restart")} onClick={() => void act("restart")} disabled={isBusy || !selected || heldByOther || !controls.ready}>
                   <RotateCcw aria-hidden />
                 </Button>
               </TooltipTrigger>
               <TooltipContent>{t("project.restart")}</TooltipContent>
             </Tooltip>
-            <Button variant="secondary" onClick={() => void act("switch")} disabled={isBusy || !selected || runtime.worktreePath === selected}>
+            <Button variant="secondary" onClick={() => void act("switch")} disabled={isBusy || !selected || runtime.worktreePath === selected || heldByOther || !controls.ready}>
               <RefreshCw aria-hidden />{t("project.switch")}
             </Button></>}
           </div>
@@ -270,24 +275,42 @@ export function ProjectCard({
 
         {section !== "worktrees" && <div className="mt-5 flex items-center justify-between gap-3 border-t border-border pt-4">
           <p className="truncate text-xs text-muted-foreground" title={selectedWorktree?.path}>{selectedWorktree?.path ?? t("project.noSelection")}</p>
-          {reservation ? (
-            <Button
-              size="sm"
-              variant="ghost"
-              onClick={() => {
-                if (reservation.kind === "agent" && !window.confirm(t("project.forceReleaseConfirm"))) return;
-                void reserve(reservation.kind === "agent" ? "force-release" : "release");
-              }}
-              disabled={isBusy}
-            >
-              <UnlockKeyhole aria-hidden />
-              {reservation.kind === "agent" ? t("project.forceRelease") : t("project.release")}
-            </Button>
+          {view.relation === "none" ? (
+            // An archived project's claims can only be released: nothing is acquired there.
+            !view.archived && (
+              <Button size="sm" variant="ghost" onClick={() => void reserve("acquire")} disabled={isBusy || !selected || !controls.ready}>
+                <LockKeyhole aria-hidden />{t("project.reserve")}
+              </Button>
+            )
+          ) : view.relation === "own" ? (
+            <div className="flex shrink-0 items-center gap-1">
+              {!view.archived && (
+                <Button size="sm" variant="ghost" onClick={() => void reserve("renew")} disabled={isBusy || !controls.ready}>
+                  <Clock aria-hidden />{t("registration.renew")}
+                </Button>
+              )}
+              <Button size="sm" variant="ghost" onClick={() => void reserve("release")} disabled={isBusy || !controls.ready}>
+                <UnlockKeyhole aria-hidden />{t("project.release")}
+              </Button>
+            </div>
           ) : (
-            <Button size="sm" variant="ghost" onClick={() => void reserve("acquire")} disabled={isBusy || !selected}>
-              <LockKeyhole aria-hidden />{t("project.reserve")}
-            </Button>
+            // Two separate human-only actions on another session's claim: releasing the claim leaves the server running,
+            // stopping the server leaves the claim held.
+            <div className="flex shrink-0 items-center gap-1">
+              <Button size="sm" variant="ghost" onClick={() => { force.prepare(); setForceOpen(true); }} disabled={isBusy || !controls.ready}>
+                <UnlockKeyhole aria-hidden />{t("project.forceRelease")}
+              </Button>
+              {project.launchPreset !== "none" && hasActiveRuntime && (
+                <Button size="sm" variant="ghost" onClick={() => { void controls.load(); setForceStopOpen(true); }} disabled={isBusy || !controls.ready}>
+                  <Square aria-hidden />{t("registration.forceStop")}
+                </Button>
+              )}
+            </div>
           )}
+          <ForceReleaseDialog open={forceOpen} onOpenChange={open => { setForceOpen(open); if (!open) force.reset(); }} target={force} name={project.name}
+            disabled={isBusy} onReload={force.prepare} onConfirm={() => { if (force.target) void reserve("force-release", selected, force.target); }} />
+          <ForceStopDialog open={forceStopOpen} onOpenChange={setForceStopOpen} holderKind={view.holderKind} name={project.name}
+            disabled={isBusy} onConfirm={() => void act("force-stop", runtime.worktreePath ?? selected)} />
         </div>}
         </div>
       </CardContent>

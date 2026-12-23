@@ -522,10 +522,12 @@ describe("knowledge.create_thread on MCP", () => {
     // The installation has full authority in token mode, so the M† account (D3-1a), role (D3-1b), token (D3-1c) and provider account (D3-1d) tools are listed too,
     // with all 32 Knowledge tools (D3-2b: the 26 content tools and knowledge_create_thread, approve_memory included; D3-2c: the five
     // attachment tools) from the independent fixture list, and the project reads beside the six project and registration mutations (D3-3b)
-    // and the project wait after project_status (D3-3c).
+    // and the project wait after project_status (D3-3c), and the three claim and five runtime tools (D3-5; no forced release or stop on MCP).
     expect((await c.listTools()).tools.map(each => each.name)).toEqual(["account_create", "account_disable", "account_enroll", "account_get", "account_list", "account_recover", "account_token_issue", "account_token_revoke", "admin_role_grant", "admin_role_revoke",
+      "claim_acquire", "claim_release", "claim_renew",
       ...EXPECTED_KNOWLEDGE_TOOLS, "project_archive", "project_create", "project_list", "project_restore", "project_status", "project_wait", "project_worktrees",
-      "registration_attach", "registration_detach", "registration_move", "role_grant", "role_list", "role_revoke", "session_describe"]);
+      "registration_attach", "registration_detach", "registration_move", "role_grant", "role_list", "role_revoke",
+      "runtime_metrics", "runtime_restart", "runtime_start", "runtime_stop", "runtime_switch", "session_describe"]);
     const described = (await c.listTools()).tools.find(each => each.name === "knowledge_create_thread")!;
     expect(described.inputSchema).toMatchObject({ required: ["projectId", "title", "body"], additionalProperties: false, properties: { idempotencyKey: { type: "string" } } });
     const first = await c.callTool({ name: "knowledge_create_thread", arguments: { ...input(), idempotencyKey: "m-1" } });
@@ -624,6 +626,7 @@ describe("knowledge.create_thread on MCP", () => {
     changeNote: "Recorded the review.", outcome: { known: false }, blockers: [], nextStep: { known: false }, ownerDecision: { state: "not_needed" },
     delivery: { merge: { applies: false }, ci: { known: false }, review: { applies: false }, evidence: { known: false }, deploy: { applies: false } },
   };
+  const CLAIM_ID = "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d";
   it("no mounted mutation's parse accepts the reserved argument name", async () => {
     const t = await transports("open");
     if (!t.built.supported) throw new Error("unsupported");
@@ -658,14 +661,30 @@ describe("knowledge.create_thread on MCP", () => {
       "project.restore": { projectId: "project-a", expectedRevision: 1 },
       "registration.attach": { projectId: "project-a", name: "Registration", repositoryPath: "/repo/project-a" },
       "registration.detach": { registrationId: "registration-a", expectedMappingVersion: 1 },
-      "registration.move": { registrationId: "registration-a", expectedMappingVersion: 1, destinationProjectId: "project-b" } };
+      "registration.move": { registrationId: "registration-a", expectedMappingVersion: 1, destinationProjectId: "project-b" },
+      // D3-5: the claim and runtime mutations; the forced release and stop are mutations too, but never on MCP.
+      "claim.acquire": { registrationId: "registration-a", worktreePath: "/repo/project-a" },
+      "claim.renew": { registrationId: "registration-a", claimId: CLAIM_ID },
+      "claim.release": { registrationId: "registration-a", claimId: CLAIM_ID },
+      "claim.force_release": { registrationId: "registration-a", claimId: CLAIM_ID },
+      "runtime.start": { registrationId: "registration-a", worktreePath: "/repo/project-a" },
+      "runtime.restart": { registrationId: "registration-a" },
+      "runtime.stop": { registrationId: "registration-a", expectedMappingVersion: 1 },
+      "runtime.switch": { registrationId: "registration-a", worktreePath: "/repo/project-a/.worktrees/two" },
+      "runtime.force_stop": { registrationId: "registration-a" } };
+    const offMcp = ["claim.force_release", "runtime.force_stop"];
     const mutations = t.built.registry.idsOn("mcp").filter(id => t.built.supported && t.built.registry.get(id)?.kind === "mutation");
-    for (const id of ["coordination.close", "coordination.open", "coordination.renew", "knowledge.create_thread", ...EXPECTED_KNOWLEDGE_CONTENT_WRITES,
-      ...EXPECTED_KNOWLEDGE_ATTACHMENT_WRITES, "project.archive", "project.create", "project.restore", "registration.attach", "registration.detach",
-      "registration.move"]) expect(mutations, id).toContain(id);
-    expect(Object.keys(valid)).toHaveLength(32);
-    expect(Object.keys(valid).sort()).toEqual(mutations);
-    for (const id of mutations) {
+    for (const id of ["claim.acquire", "claim.release", "claim.renew", "coordination.close", "coordination.open", "coordination.renew", "knowledge.create_thread",
+      ...EXPECTED_KNOWLEDGE_CONTENT_WRITES, ...EXPECTED_KNOWLEDGE_ATTACHMENT_WRITES, "project.archive", "project.create", "project.restore", "registration.attach",
+      "registration.detach", "registration.move", "runtime.restart", "runtime.start", "runtime.stop", "runtime.switch"]) expect(mutations, id).toContain(id);
+    expect(Object.keys(valid)).toHaveLength(41);
+    expect(Object.keys(valid).filter(id => !offMcp.includes(id)).sort()).toEqual(mutations);
+    // The two forced mutations are registered, mutations, and off MCP; their parse refuses the reserved name as well.
+    for (const id of offMcp) {
+      expect(t.built.registry.get(id)?.kind, id).toBe("mutation");
+      expect(t.built.registry.availableOn(id, "mcp"), id).toBe(false);
+    }
+    for (const id of [...mutations, ...offMcp]) {
       const operation = t.built.registry.get(id)!;
       expect(() => operation.parse(valid[id])).not.toThrow();
       expect(() => operation.parse({ ...(valid[id] as object), idempotencyKey: "k" }), id).toThrow();

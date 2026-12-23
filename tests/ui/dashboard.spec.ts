@@ -2,7 +2,7 @@ import { expect, test, type Page, type Route } from "@playwright/test";
 import { translate, type TranslationKey } from "../../src/i18n/messages";
 import type { CoordinationFixture } from "./coordination-fixture";
 import {
-  dashboardFixture, FIXTURE_INSTALLATION_TOKEN, isProjectMutation, mountDashboard, mutationRefusal, testRunFixture,
+  dashboardFixture, FIXTURE_INSTALLATION_TOKEN, fixtureClaimId, isClaimOperation, isProjectMutation, isRuntimeMutation, mountDashboard, mutationRefusal, testRunFixture,
   type FixtureMutations, type FixtureOperationCall, type FixtureRegistry, type MutationOutcome,
 } from "./dashboard-fixture";
 import { openPreferences, openSystemDialog, selectLanguage } from "./shell-actions";
@@ -30,6 +30,9 @@ const expectDone = (page: Page, key: TranslationKey, values: Record<string, stri
 const mutationCalls = (operations: FixtureOperationCall[], operation?: string) =>
   operations.filter(call => isProjectMutation(call.operation) && (operation === undefined || call.operation === operation));
 const mutationBodies = (operations: FixtureOperationCall[]) => mutationCalls(operations).map(call => [call.operation, call.body]);
+/** The claim and runtime mutations the dashboard sent (D3-4/D3-5), with the body each carried. */
+const lifecycleCalls = (operations: FixtureOperationCall[]) =>
+  operations.filter(call => isClaimOperation(call.operation) || isRuntimeMutation(call.operation)).map(call => [call.operation, call.body]);
 /** Real time for whatever the page would still send on its own. */
 const settle = (ms = 400) => new Promise(resolve => setTimeout(resolve, ms));
 
@@ -262,7 +265,7 @@ for (const locale of ["en", "pl"] as const) {
 
     await page.getByRole("button", { name: t("row.start"), exact: true }).click();
     await expect(page.getByRole("button", { name: t("row.open"), exact: true })).toBeVisible();
-    expect(requests.at(-1)).toEqual({ path: "/api/projects/web/operation", method: "POST", body: { operation: "start", worktreePath: "/fixture/web" } });
+    expect(lifecycleCalls(operations).at(-1)).toEqual(["runtime.start", { registrationId: "web", worktreePath: "/fixture/web", expectedMappingVersion: 1 }]);
     await page.getByRole("button", { name: t("tls.settings"), exact: true }).click();
     await expect(dialog.getByRole("button", { name: t("common.save"), exact: true })).toBeDisabled();
     await page.keyboard.press("Escape");
@@ -448,13 +451,13 @@ test("row actions target the clicked worktree and confirm switching the running 
   const data = dashboardFixture();
   const initial = data.projects[0].worktrees[0];
   data.projects[0].worktrees.push({ ...initial, path: "/fixture/alternate", branch: "feature/alternate" });
-  const { requests, errors } = await mountDashboard(page, data);
+  const { errors, operations } = await mountDashboard(page, data);
   const alternate = page.locator("tbody tr").filter({ hasText: "feature/alternate" });
   const main = page.locator("[data-worktree-row]").filter({ has: page.getByRole("button", { name: "Actions for main in Fixture Web", exact: true }) });
   await expect(page.locator("[data-operation-target]")).toHaveCount(0);
   await expect(alternate.getByRole("button", { name: "Start", exact: true })).toHaveAccessibleDescription("Project Fixture Web, worktree feature/alternate");
   await alternate.getByRole("button", { name: "Start", exact: true }).click();
-  expect(requests.at(-1)?.body).toEqual({ operation: "start", worktreePath: "/fixture/alternate" });
+  await expect.poll(() => lifecycleCalls(operations).at(-1)).toEqual(["runtime.start", { registrationId: "web", worktreePath: "/fixture/alternate", expectedMappingVersion: 1 }]);
   await expect(alternate.getByRole("button", { name: "Open", exact: true })).toBeVisible();
   await page.evaluate(() => { window.open = (...args) => { (window as unknown as { opened: unknown }).opened = args; return null; }; });
   await alternate.getByRole("button", { name: "Open", exact: true }).click();
@@ -465,17 +468,17 @@ test("row actions target the clicked worktree and confirm switching the running 
   await expect(dialog).toContainText("main");
   await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
   await expect(main.getByRole("button", { name: "Switch here", exact: true })).toBeFocused();
-  expect(requests).toHaveLength(1);
+  expect(lifecycleCalls(operations)).toHaveLength(1);
   await main.getByRole("button", { name: "Switch here", exact: true }).click();
   await dialog.getByRole("button", { name: "Switch here", exact: true }).click();
-  expect(requests.at(-1)?.body).toEqual({ operation: "switch", worktreePath: "/fixture/web" });
+  await expect.poll(() => lifecycleCalls(operations).at(-1)).toEqual(["runtime.switch", { registrationId: "web", worktreePath: "/fixture/web", expectedMappingVersion: 1 }]);
   await expect(main.locator(":focus")).toHaveCount(1);
   await main.getByRole("button", { name: "Actions for main in Fixture Web", exact: true }).click();
   await page.getByRole("menuitem", { name: "Restart", exact: true }).click();
-  expect(requests.at(-1)?.body).toEqual({ operation: "restart", worktreePath: "/fixture/web" });
+  await expect.poll(() => lifecycleCalls(operations).at(-1)).toEqual(["runtime.restart", { registrationId: "web", expectedMappingVersion: 1 }]);
   await main.getByRole("button", { name: "Actions for main in Fixture Web", exact: true }).click();
   await page.getByRole("menuitem", { name: "Stop", exact: true }).click();
-  expect(requests.at(-1)?.body).toEqual({ operation: "stop", worktreePath: "/fixture/web" });
+  await expect.poll(() => lifecycleCalls(operations).at(-1)).toEqual(["runtime.stop", { registrationId: "web", expectedMappingVersion: 1 }]);
   await expect(main.getByRole("button", { name: "Start", exact: true })).toBeEnabled();
   const alternateMenu = alternate.getByRole("button", { name: "Actions for feature/alternate in Fixture Web", exact: true });
   await alternateMenu.click();
@@ -492,8 +495,11 @@ for (const state of ["reserved", "starting", "prunable"] as const) {
     const snapshot = data.projects[0];
     if (state === "starting") { snapshot.runtime.phase = "starting"; snapshot.runtime.worktreePath = "/fixture/web"; }
     if (state === "prunable") snapshot.worktrees[0].prunable = true;
-    if (state === "reserved") snapshot.reservation = { id: "lock", projectId: "web", worktreePath: "/fixture/web", kind: "agent", owner: "fixture-agent", reason: null, createdAt: "2026-01-01T00:00:00Z", expiresAt: null, maximumExpiresAt: null };
-    const { requests, errors } = await mountDashboard(page, data);
+    // Another session's claim, as the registry releases it: the relation, the pin and (parentless) the force target.
+    const claims: FixtureRegistry["claims"] = state === "reserved"
+      ? { web: { relation: "other", claimId: fixtureClaimId(1), worktreePath: "/fixture/web", expiresAt: "2026-01-01T12:15:00.000Z", holder: "agent" } }
+      : {};
+    const { requests, errors, operations } = await mountDashboard(page, data, { registry: { claims } });
     const row = page.locator("tbody tr");
     await expect(row.getByRole("button", { name: state === "starting" ? "In progress" : "Start", exact: true })).toBeDisabled();
     const rowMenu = row.getByRole("button", { name: "Actions for main in Fixture Web", exact: true });
@@ -510,9 +516,294 @@ for (const state of ["reserved", "starting", "prunable"] as const) {
       await expect(rowMenu).toBeFocused();
     }
     expect(requests).toEqual([]);
+    // Nothing was sent: the claim blocks the server's actions, and the forced release was not confirmed.
+    expect(lifecycleCalls(operations)).toEqual([]);
     expect(errors).toEqual([]);
   });
 }
+
+test("a row locks, extends and releases a claim as the shared operations, and a claim never starts the server", async ({ page }) => {
+  const { requests, errors, operations } = await mountDashboard(page);
+  const row = page.locator("tbody tr");
+  const menu = row.getByRole("button", { name: "Actions for main in Fixture Web", exact: true });
+  await menu.click();
+  await page.getByRole("menuitem", { name: "Lock", exact: true }).click();
+  await expect.poll(() => lifecycleCalls(operations)).toEqual([["claim.acquire", { registrationId: "web", worktreePath: "/fixture/web", expectedMappingVersion: 1 }]]);
+  // One key for the intent, the tab's binding, the installation bearer alone; the server stays stopped.
+  const acquire = operations.find(call => call.operation === "claim.acquire")!;
+  expect(acquire.idempotencyKey).toMatch(KEY);
+  expect(acquire.coordination).not.toBeNull();
+  expect(acquire.authorization).toBe(`Bearer ${FIXTURE_INSTALLATION_TOKEN}`);
+  await expect(row).toContainText("Stopped");
+  await expect(row.getByRole("button", { name: "Start", exact: true })).toBeEnabled();
+
+  await menu.click();
+  await page.getByRole("menuitem", { name: "Extend", exact: true }).click();
+  await expect.poll(() => lifecycleCalls(operations).at(-1)).toEqual(["claim.renew", { registrationId: "web", claimId: fixtureClaimId(101) }]);
+  expect(operations.filter(call => call.operation === "claim.renew").every(call => call.idempotencyKey === null)).toBe(true);
+
+  await menu.click();
+  await page.getByRole("menuitem", { name: "Release", exact: true }).click();
+  await expect.poll(() => lifecycleCalls(operations).at(-1)).toEqual(["claim.release", { registrationId: "web", claimId: fixtureClaimId(101) }]);
+  await menu.click();
+  await expect(page.getByRole("menuitem", { name: "Lock", exact: true })).toBeEnabled();
+  expect(requests).toEqual([]);
+  expect(errors).toEqual([]);
+});
+
+test("a forced release of another session's claim is confirmed and keyed once per intent", async ({ page }) => {
+  const claims: FixtureRegistry["claims"] = { web: { relation: "other", claimId: fixtureClaimId(5), worktreePath: "/fixture/web", expiresAt: "2026-01-01T12:15:00.000Z", holder: "operator" } };
+  // The holder's kind comes from the project's detail, read when the confirmation opens.
+  const { errors, operations } = await mountDashboard(page, undefined, { registry: { claims, projects: [WEB_PROJECT] } });
+  const row = page.locator("tbody tr");
+  const menu = row.getByRole("button", { name: "Actions for main in Fixture Web", exact: true });
+  await menu.click();
+  await page.getByRole("menuitem", { name: "Force release", exact: true }).click();
+  await expect(page.getByRole("alertdialog")).toContainText("an operator");
+  await expect(page.getByRole("alertdialog")).toContainText("The server is not stopped");
+  await page.getByRole("alertdialog").getByRole("button", { name: "Force release", exact: true }).click();
+  await expect.poll(() => lifecycleCalls(operations)).toEqual([["claim.force_release", { registrationId: "web", claimId: fixtureClaimId(5) }]]);
+  expect(operations.find(call => call.operation === "claim.force_release")!.idempotencyKey).toMatch(KEY);
+  await expect(row.getByRole("button", { name: "Start", exact: true })).toBeEnabled();
+  expect(errors).toEqual([]);
+});
+
+const WEB_PROJECT = { projectId: "p-web", name: "Web project", registrationIds: ["web"] };
+const OTHER_CLAIM = (holder: "operator" | "agent" = "operator"): NonNullable<FixtureRegistry["claims"]> =>
+  ({ web: { relation: "other", claimId: fixtureClaimId(5), worktreePath: "/fixture/web", expiresAt: "2026-01-01T12:15:00.000Z", holder } });
+const runningFixture = () => {
+  const data = dashboardFixture();
+  data.projects[0].runtime.phase = "running";
+  data.projects[0].runtime.worktreePath = "/fixture/web";
+  return data;
+};
+
+test("a forced stop of another session's server is its own confirmed act: the server stops and the claim stays", async ({ page }) => {
+  const claims = OTHER_CLAIM();
+  const { errors, operations } = await mountDashboard(page, runningFixture(), { registry: { claims, projects: [WEB_PROJECT] } });
+  const row = page.locator("tbody tr");
+  const menu = row.getByRole("button", { name: "Actions for main in Fixture Web", exact: true });
+  // A running server reads "Ready" in its row (with its Open button), and the other session's claim marks it reserved.
+  await expect(row).toContainText("Ready");
+  await expect(row).toContainText("Reserved");
+  await expect(row.getByRole("button", { name: "Open", exact: true })).toBeVisible();
+  await menu.click();
+  // Both acts are offered, apart, and the other session's claim blocks the ordinary ones.
+  await expect(page.getByRole("menuitem", { name: "Force release", exact: true })).toBeVisible();
+  await expect(page.getByRole("menuitem", { name: "Restart", exact: true })).toBeDisabled();
+  await expect(page.getByRole("menuitem", { name: "Stop", exact: true })).toBeDisabled();
+  await page.getByRole("menuitem", { name: "Force stop", exact: true }).click();
+  const dialog = page.getByRole("alertdialog");
+  await expect(dialog).toContainText("Force stop the server?");
+  await expect(dialog).toContainText("The claim stays");
+  await expect(dialog).toContainText("an operator");
+  await expect(dialog).not.toContainText("The server is not stopped");
+  await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+  expect(lifecycleCalls(operations)).toEqual([]);
+  await expect(menu).toBeFocused();
+  await menu.click();
+  await page.getByRole("menuitem", { name: "Force stop", exact: true }).click();
+  await dialog.getByRole("button", { name: "Force stop", exact: true }).click();
+  await expect.poll(() => lifecycleCalls(operations)).toEqual([["runtime.force_stop", { registrationId: "web", expectedMappingVersion: 1 }]]);
+  expect(operations.find(call => call.operation === "runtime.force_stop")!.idempotencyKey).toMatch(KEY);
+  // The server stopped and nothing else changed: the row is stopped and no longer opens a server, and the claim still marks it.
+  await expect(row).toContainText("Stopped");
+  await expect(row).not.toContainText("Ready");
+  await expect(row.getByRole("button", { name: "Open", exact: true })).toHaveCount(0);
+  await expect(row).toContainText("Reserved");
+  // The claim was not released: the forced release is still the way to free it.
+  await menu.click();
+  await expect(page.getByRole("menuitem", { name: "Force release", exact: true })).toBeVisible();
+  await expect(page.getByRole("menuitem", { name: "Force stop", exact: true })).toHaveCount(0);
+  expect(lifecycleCalls(operations).some(([operation]) => operation === "claim.force_release")).toBe(false);
+  expect(errors).toEqual([]);
+});
+
+test("a forced release of the claim leaves the other session's server running", async ({ page }) => {
+  const { errors, operations } = await mountDashboard(page, runningFixture(), { registry: { claims: OTHER_CLAIM("agent"), projects: [WEB_PROJECT] } });
+  const row = page.locator("tbody tr");
+  const menu = row.getByRole("button", { name: "Actions for main in Fixture Web", exact: true });
+  await expect(row).toContainText("Ready");
+  await expect(row).toContainText("Reserved");
+  await menu.click();
+  await page.getByRole("menuitem", { name: "Force release", exact: true }).click();
+  const dialog = page.getByRole("alertdialog");
+  await expect(dialog).toContainText("The server is not stopped");
+  await expect(dialog).toContainText("an agent");
+  await dialog.getByRole("button", { name: "Force release", exact: true }).click();
+  await expect.poll(() => lifecycleCalls(operations)).toEqual([["claim.force_release", { registrationId: "web", claimId: fixtureClaimId(5) }]]);
+  // The claim is gone from the row and the server it protected is still the running one.
+  await expect(row).not.toContainText("Reserved");
+  await expect(row).toContainText("Ready");
+  await expect(row.getByRole("button", { name: "Open", exact: true })).toBeVisible();
+  await menu.click();
+  await expect(page.getByRole("menuitem", { name: "Stop", exact: true })).toBeEnabled();
+  await expect(page.getByRole("menuitem", { name: "Force stop", exact: true })).toHaveCount(0);
+  expect(errors).toEqual([]);
+});
+
+test("a claim on a project without a managed server offers no server action and says so", async ({ page }) => {
+  const data = dashboardFixture();
+  data.projects[0].project.launchPreset = "none";
+  const { errors, operations } = await mountDashboard(page, data, { registry: { claims: OTHER_CLAIM(), projects: [WEB_PROJECT] } });
+  await expect(page.getByText("Reserved by another session", { exact: true })).toBeVisible();
+  await expect(page.getByText("Project reserved · server operations are blocked")).toHaveCount(0);
+  const menu = page.locator("tbody tr").getByRole("button", { name: "Actions for main in Fixture Web", exact: true });
+  await menu.click();
+  await expect(page.getByRole("menuitem", { name: "Force release", exact: true })).toBeVisible();
+  await expect(page.getByRole("menuitem", { name: "Force stop", exact: true })).toHaveCount(0);
+  expect(lifecycleCalls(operations)).toEqual([]);
+  expect(errors).toEqual([]);
+});
+
+test("an archived project's claim can be released but never locked or extended", async ({ page }) => {
+  const claims: FixtureRegistry["claims"] = { web: { relation: "own", claimId: fixtureClaimId(5), worktreePath: "/fixture/web", expiresAt: "2026-01-01T12:15:00.000Z" } };
+  const { errors, operations } = await mountDashboard(page, undefined, { registry: { claims, projects: [{ ...WEB_PROJECT, status: "archived" }] } });
+  const menu = page.locator("tbody tr").getByRole("button", { name: "Actions for main in Fixture Web", exact: true });
+  await menu.click();
+  await expect(page.getByRole("menuitem", { name: "Extend", exact: true })).toHaveCount(0);
+  await expect(page.getByRole("menuitem", { name: "Lock", exact: true })).toHaveCount(0);
+  await page.getByRole("menuitem", { name: "Release", exact: true }).click();
+  await expect.poll(() => lifecycleCalls(operations)).toEqual([["claim.release", { registrationId: "web", claimId: fixtureClaimId(5) }]]);
+  expect(errors).toEqual([]);
+});
+
+test("an own claim is renewed only by the user's own actions, once, and never by the page itself", async ({ page }) => {
+  const claims: FixtureRegistry["claims"] = { web: { relation: "own", claimId: fixtureClaimId(5), worktreePath: "/fixture/web", expiresAt: "2026-01-01T12:15:00.000Z" } };
+  const { errors, operations } = await mountDashboard(page, undefined, { registry: { claims } });
+  await expect(page.locator("tbody tr")).toContainText("Stopped");
+  // Neither a quiet page nor events the page dispatches itself are work.
+  await page.evaluate(() => {
+    document.dispatchEvent(new Event("visibilitychange"));
+    window.dispatchEvent(new Event("focus"));
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "a", bubbles: true }));
+    document.body.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true }));
+  });
+  await settle();
+  expect(lifecycleCalls(operations)).toEqual([]);
+  // A key press by the user is.
+  await page.keyboard.press("Shift");
+  await expect.poll(() => lifecycleCalls(operations)).toEqual([["claim.renew", { registrationId: "web", claimId: fixtureClaimId(5) }]]);
+  expect(operations.find(call => call.operation === "claim.renew")!.idempotencyKey).toBeNull();
+  // The granted lifetime is long: more work renews nothing, and the answer to the renewal is no work.
+  await page.keyboard.press("Shift");
+  await page.keyboard.press("Shift");
+  await settle();
+  expect(lifecycleCalls(operations)).toHaveLength(1);
+  expect(errors).toEqual([]);
+});
+
+/** Asks the page to read the registry again, the way a returning user's focus does. */
+const refreshRegistry = (page: Page, operations: FixtureOperationCall[]) => {
+  const before = operations.filter(call => call.operation === "project.list").length;
+  return page.evaluate(() => window.dispatchEvent(new Event("focus")))
+    .then(() => expect.poll(() => operations.filter(call => call.operation === "project.list").length).toBeGreaterThan(before));
+};
+const statusReads = (operations: FixtureOperationCall[]) => operations.filter(call => call.operation === "project.status").length;
+
+test("a forced release waits for the claim to be read, sends exactly that claim, and reads nothing more on confirm", async ({ page }) => {
+  const claims = OTHER_CLAIM();
+  let release: () => void = () => undefined;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  let gated = true;
+  const { errors, operations } = await mountDashboard(page, undefined, {
+    registry: { claims, projects: [WEB_PROJECT] },
+    operationApi: async (_request, operation) => { if (operation === "project.status" && gated) await gate; return null; },
+  });
+  const menu = page.locator("tbody tr").getByRole("button", { name: "Actions for main in Fixture Web", exact: true });
+  await menu.click();
+  await page.getByRole("menuitem", { name: "Force release", exact: true }).click();
+  const dialog = page.getByRole("alertdialog");
+  // The read is still on its way: the claim is not known, so there is nothing to confirm.
+  await expect(dialog.getByText("Reading the claim that will be released…")).toBeVisible();
+  await expect(dialog.getByRole("button", { name: "Force release", exact: true })).toBeDisabled();
+  gated = false;
+  release();
+  await expect(dialog.getByText("Reading the claim that will be released…")).toHaveCount(0);
+  await expect(dialog).toContainText("an operator");
+  const reads = statusReads(operations);
+  await dialog.getByRole("button", { name: "Force release", exact: true }).click();
+  await expect.poll(() => lifecycleCalls(operations)).toEqual([["claim.force_release", { registrationId: "web", claimId: fixtureClaimId(5) }]]);
+  // Confirming read nothing again: the claim sent is the claim that was shown.
+  expect(statusReads(operations)).toBe(reads);
+  expect(errors).toEqual([]);
+});
+
+test("a forced release whose claim could not be read says so, sends nothing, and goes on after a new read", async ({ page }) => {
+  const claims = OTHER_CLAIM();
+  let failing = true;
+  const { errors, operations } = await mountDashboard(page, undefined, {
+    registry: { claims, projects: [WEB_PROJECT] },
+    operationApi: (_request, operation) => (operation === "project.status" && failing ? { status: 200, json: { unexpected: true } } : null),
+  });
+  const menu = page.locator("tbody tr").getByRole("button", { name: "Actions for main in Fixture Web", exact: true });
+  await menu.click();
+  await page.getByRole("menuitem", { name: "Force release", exact: true }).click();
+  const dialog = page.getByRole("alertdialog");
+  await expect(dialog.getByText("The claim to release could not be read. Nothing was sent.")).toBeVisible();
+  await expect(dialog.getByRole("button", { name: "Force release", exact: true })).toBeDisabled();
+  expect(lifecycleCalls(operations)).toEqual([]);
+  failing = false;
+  await dialog.getByRole("button", { name: "Read again", exact: true }).click();
+  await expect(dialog.getByRole("button", { name: "Force release", exact: true })).toBeEnabled();
+  await dialog.getByRole("button", { name: "Force release", exact: true }).click();
+  await expect.poll(() => lifecycleCalls(operations)).toEqual([["claim.force_release", { registrationId: "web", claimId: fixtureClaimId(5) }]]);
+  expect(errors).toEqual([]);
+});
+
+test("a claim replaced by a successor while the confirmation is open is never sent, until the human reads and confirms again", async ({ page }) => {
+  // A registration of no project carries its force target in the list, so the page sees the successor when it refreshes.
+  const claims = OTHER_CLAIM();
+  const { errors, operations } = await mountDashboard(page, undefined, { registry: { claims } });
+  const menu = page.locator("tbody tr").getByRole("button", { name: "Actions for main in Fixture Web", exact: true });
+  await menu.click();
+  await page.getByRole("menuitem", { name: "Force release", exact: true }).click();
+  const dialog = page.getByRole("alertdialog");
+  await expect(dialog.getByRole("button", { name: "Force release", exact: true })).toBeEnabled();
+  // Another session lets go and a third takes the claim: the same relation, another claim.
+  claims.web = { ...claims.web!, claimId: fixtureClaimId(6), holder: "agent" };
+  await refreshRegistry(page, operations);
+  await expect(dialog.getByText("The claim changed after it was read. Read it again and confirm once more.")).toBeVisible();
+  await expect(dialog.getByRole("button", { name: "Force release", exact: true })).toBeDisabled();
+  expect(lifecycleCalls(operations)).toEqual([]);
+  await dialog.getByRole("button", { name: "Read again", exact: true }).click();
+  await expect(dialog.getByRole("button", { name: "Force release", exact: true })).toBeEnabled();
+  expect(lifecycleCalls(operations)).toEqual([]);
+  await dialog.getByRole("button", { name: "Force release", exact: true }).click();
+  await expect.poll(() => lifecycleCalls(operations)).toEqual([["claim.force_release", { registrationId: "web", claimId: fixtureClaimId(6) }]]);
+  expect(errors).toEqual([]);
+});
+
+test("a claim whose pin moved while the confirmation is open is not sent either", async ({ page }) => {
+  const claims = OTHER_CLAIM();
+  const { errors, operations } = await mountDashboard(page, undefined, { registry: { claims, projects: [WEB_PROJECT] } });
+  const menu = page.locator("tbody tr").getByRole("button", { name: "Actions for main in Fixture Web", exact: true });
+  await menu.click();
+  await page.getByRole("menuitem", { name: "Force release", exact: true }).click();
+  const dialog = page.getByRole("alertdialog");
+  await expect(dialog.getByRole("button", { name: "Force release", exact: true })).toBeEnabled();
+  claims.web = { ...claims.web!, worktreePath: "/fixture/elsewhere" };
+  await refreshRegistry(page, operations);
+  await expect(dialog.getByRole("button", { name: "Force release", exact: true })).toBeDisabled();
+  await expect(dialog.getByText("The claim changed after it was read. Read it again and confirm once more.")).toBeVisible();
+  expect(lifecycleCalls(operations)).toEqual([]);
+  expect(errors).toEqual([]);
+});
+
+test("a successor claim that the page could not see is still refused by the exact claim sent, and nothing else is released", async ({ page }) => {
+  const claims = OTHER_CLAIM();
+  const { operations } = await mountDashboard(page, undefined, { registry: { claims, projects: [WEB_PROJECT] } });
+  const menu = page.locator("tbody tr").getByRole("button", { name: "Actions for main in Fixture Web", exact: true });
+  await menu.click();
+  await page.getByRole("menuitem", { name: "Force release", exact: true }).click();
+  const dialog = page.getByRole("alertdialog");
+  await expect(dialog.getByRole("button", { name: "Force release", exact: true })).toBeEnabled();
+  // The parented list carries no claim ID, so nothing on the page can tell: the controller's exact-claim check must.
+  claims.web = { ...claims.web!, claimId: fixtureClaimId(6) };
+  await dialog.getByRole("button", { name: "Force release", exact: true }).click();
+  await expect.poll(() => lifecycleCalls(operations)).toEqual([["claim.force_release", { registrationId: "web", claimId: fixtureClaimId(5) }]]);
+  expect(claims.web?.claimId).toBe(fixtureClaimId(6));
+});
 
 test("a failed runtime reports its location without claiming it is running", async ({ page }) => {
   const data = dashboardFixture();
@@ -576,11 +867,14 @@ for (const kind of ["bootstrap", "live"] as const) {
   test(`a ${kind} refresh preserves an operation error through connection recovery`, async ({ page }) => {
     const { errors } = await mountDashboard(page);
     await expect(page.locator('[data-project-id="web"]').getByText("Fixture Web", { exact: true })).toBeVisible();
-    const operationPath = "**/api/projects/web/operation";
-    const message = "Server limit of 2 reached.";
+    const operationPath = "**/api/operations/runtime.start";
+    // The refusal's reason shows as fixed localized text, never as anything the controller wrote.
+    const message = translate("en", "registration.reason.capacity");
     // Raw failure text that no localized message contains, so its absence proves the cause is not shown.
     const rawRefreshFailure = "fixture-raw-refresh-failure-5356ebee";
-    await page.route(operationPath, route => route.fulfill({ status: 409, json: { error: message } }));
+    await page.route(operationPath, route => route.fulfill({
+      status: 409, json: { error: { category: "conflict", status: 409, reason: "capacity_exhausted", retry: "none", effect: "not_started" } },
+    }));
     await page.getByRole("button", { name: "Start", exact: true }).click();
     const operationError = page.getByRole("alert").filter({ hasText: message });
     await expect(operationError).toBeVisible();
@@ -720,12 +1014,7 @@ for (const width of [390, 1440]) {
     second.runtime.worktreePath = "/fixture/web";
     // Shared path and branch deliberately exercise project-qualified identity and actions.
     data.projects.push(second);
-    const { requests, errors } = await mountDashboard(page, data);
-    const apiRequests: unknown[] = [];
-    await page.route("**/api/projects/api/operation", async (route) => {
-      apiRequests.push(route.request().postDataJSON());
-      await route.fulfill({ json: {} });
-    });
+    const { requests, errors, operations } = await mountDashboard(page, data);
     const picker = page.locator('header [role="combobox"]');
     await picker.click();
     await page.getByRole("textbox", { name: "Filter projects" }).press("ArrowDown");
@@ -740,7 +1029,7 @@ for (const width of [390, 1440]) {
     const apiRow = overview.locator("tbody tr").filter({ hasText: "Fixture API" });
     await apiRow.getByRole("button", { name: "Actions for main in Fixture API", exact: true }).click();
     await page.getByRole("menuitem", { name: "Restart", exact: true }).click();
-    expect(apiRequests).toEqual([{ operation: "restart", worktreePath: "/fixture/web" }]);
+    await expect.poll(() => lifecycleCalls(operations)).toEqual([["runtime.restart", { registrationId: "api", expectedMappingVersion: 1 }]]);
     expect(requests).toEqual([]);
     const search = page.getByRole("searchbox", { name: "Search worktrees" });
     await search.fill("Fixture API");
@@ -1301,7 +1590,9 @@ test("the registry joins snapshots by registration ID across parented, parentles
   await page.getByRole("button", { name: "Start", exact: true }).click();
   await page.getByRole("button", { name: "Open", exact: true }).click();
   expect(await page.evaluate(() => (window as unknown as { opened: unknown }).opened)).toEqual(["http://switcher.test:3100/", "_blank", "noopener,noreferrer"]);
-  expect(new Set(operations.map(call => call.operation))).toEqual(new Set(["session.describe", "project.list"]));
+  // The registry reads, and the one start the user asked for: a runtime operation, for the registration the row belongs to.
+  expect(new Set(operations.map(call => call.operation))).toEqual(new Set(["session.describe", "project.list", "runtime.start"]));
+  expect(lifecycleCalls(operations).map(([operation, body]) => [operation, (body as { registrationId: string }).registrationId])).toEqual([["runtime.start", "web"]]);
   expect(errors).toEqual([]);
 });
 
@@ -1477,46 +1768,80 @@ for (const outcome of ["success", "refusal"] as const) {
   for (const next of ["the same token", "another token"] as const) {
     test(`a held action's late ${outcome} after signing in again with ${next} reaches nothing of the new session`, async ({ page }) => {
       const nextToken = next === "the same token" ? FIXTURE_INSTALLATION_TOKEN : SECOND_INSTALLATION_TOKEN;
+      const oldBearer = `Bearer ${FIXTURE_INSTALLATION_TOKEN}`;
       const sent: Array<{ path: string; credentials: string[] }> = [];
       page.on("request", request => {
         const { pathname } = new URL(request.url());
         const headers = request.headers();
         if (pathname.startsWith("/api/")) sent.push({ path: pathname, credentials: [headers["x-worktree-control-token"], headers.authorization].filter((value): value is string => typeof value === "string") });
       });
-      const { operations, requests, errors } = await mountDashboard(page, undefined, { acceptedTokens: [FIXTURE_INSTALLATION_TOKEN, SECOND_INSTALLATION_TOKEN] });
+      // A late success is an accepted start whose answer is late: the request reaches the controller while the session
+      // lives, the store applies it, and only the response is held back. A late refusal is held as a request, then refused.
+      let releaseAnswer: () => void = () => undefined;
+      const answerGate = new Promise<void>(resolve => { releaseAnswer = resolve; });
+      let decidedStatus: number | null = null;
+      const { operations, requests, errors } = await mountDashboard(page, undefined, {
+        acceptedTokens: [FIXTURE_INSTALLATION_TOKEN, SECOND_INSTALLATION_TOKEN],
+        holdLifecycleAnswer: async (call, decided) => {
+          if (outcome !== "success" || call.operation !== "runtime.start") return;
+          decidedStatus = decided.status;
+          await answerGate;
+        },
+      });
       const card = page.locator('[data-project-id="web"]');
       await expect(card).toBeVisible();
       const held: Route[] = [];
-      await page.route("**/api/projects/web/operation", route => {
-        if (held.length > 0) return route.fallback();
-        held.push(route);
-      });
+      if (outcome === "refusal") {
+        await page.route("**/api/operations/runtime.start", route => {
+          if (held.length > 0) return route.fallback();
+          held.push(route);
+        });
+      }
+      const startCalls = () => operations.filter(call => call.operation === "runtime.start");
       await page.getByRole("button", { name: "Start", exact: true }).click();
-      await expect.poll(() => held.length).toBe(1);
-      expect(held[0].request().headers()["x-worktree-control-token"]).toBe(FIXTURE_INSTALLATION_TOKEN);
+      if (outcome === "success") {
+        // The controller received, admitted and applied the start under the live session, and has not answered.
+        await expect.poll(() => decidedStatus).toBe(200);
+        expect(startCalls().map(call => call.authorization)).toEqual([oldBearer]);
+      } else {
+        await expect.poll(() => held.length).toBe(1);
+        expect(held[0].request().headers().authorization).toBe(oldBearer);
+      }
 
       await openPreferences(page);
       await page.getByRole("menuitem", { name: "Sign out", exact: true }).click();
       await expect(card).toHaveCount(0);
       const signedOut = { operations: operations.length, sent: sent.length };
+      // The request of the old session was counted before it ended, and it is the only start there will be.
+      expect(startCalls()).toHaveLength(outcome === "success" ? 1 : 0);
       await page.getByLabel("Access token", { exact: true }).fill(nextToken);
       await page.getByRole("button", { name: "Sign in", exact: true }).click();
       await expect(card).toBeVisible();
 
-      // The old session's action settles only now: the fixture applies the start, or the server refuses it.
-      const settled = page.waitForEvent("requestfinished", request => new URL(request.url()).pathname === "/api/projects/web/operation");
-      if (outcome === "success") await held[0].fallback();
-      else await held[0].fulfill({ status: 409, json: { error: STALE_ACTION_FAILURE } });
-      await settled;
+      // The old session's answer arrives only now: the controller's 200 for the start it applied, or its refusal.
+      const answered = page.waitForResponse(response => new URL(response.url()).pathname === "/api/operations/runtime.start");
+      if (outcome === "success") releaseAnswer();
+      else await held[0].fulfill({ status: 409, json: { error: { category: "conflict", status: 409, reason: "capacity_exhausted", retry: "none", effect: "not_started", detail: STALE_ACTION_FAILURE } } });
+      expect((await answered).status()).toBe(outcome === "success" ? 200 : 409);
       // A refresh of the new session that starts after the old answer arrived; whatever that answer caused precedes it.
       await page.evaluate(() => window.dispatchEvent(new Event("focus")));
-      await expect.poll(() => operations.length - signedOut.operations).toBe(4);
+      const after = () => operations.slice(signedOut.operations);
+      await expect.poll(() => after().length).toBe(4);
 
-      // Only the new session's bootstrap and its focus refresh: the late success read nothing, with either token.
+      // Only the new session's bootstrap and its focus refresh: the late answer made no read and sent nothing, with either token.
       const bearer = `Bearer ${nextToken}`;
-      expect(operations.slice(signedOut.operations).map(call => [call.operation, call.authorization])).toEqual([
+      expect(after().map(call => [call.operation, call.authorization])).toEqual([
         ["session.describe", bearer], ["project.list", bearer], ["session.describe", bearer], ["project.list", bearer],
       ]);
+      // No second start, and none under the new session; the old session's binding is not one the new session presents.
+      expect(startCalls()).toHaveLength(outcome === "success" ? 1 : 0);
+      if (outcome === "success") {
+        const early = startCalls()[0]!;
+        expect(operations.indexOf(early)).toBeLessThan(signedOut.operations);
+        expect(early.coordination).not.toBeNull();
+        expect(after().map(call => call.coordination)).not.toContain(early.coordination);
+        expect(after().every(call => call.coordination !== early.coordination)).toBe(true);
+      }
       if (nextToken !== FIXTURE_INSTALLATION_TOKEN) {
         expect(sent.slice(signedOut.sent).filter(request => request.credentials.some(value => value.includes(FIXTURE_INSTALLATION_TOKEN)))).toEqual([]);
       }
@@ -1525,8 +1850,9 @@ for (const outcome of ["success", "refusal"] as const) {
       await expect(page.getByText(STALE_ACTION_FAILURE)).toHaveCount(0);
       await expect(page.getByText(translate("en", "dashboard.operationError"), { exact: true })).toHaveCount(0);
       await expect(page.locator("[data-refresh-failure]")).toHaveCount(0);
-      // The server's own outcome stands: the new session's read shows the started server only after a success.
+      // The server's own outcome stands: the new session reads the server the accepted start began, and only then.
       await expect(page.getByRole("button", { name: outcome === "success" ? "Open" : "Start", exact: true })).toBeVisible();
+      if (outcome === "success") await expect(page.getByRole("button", { name: "Start", exact: true })).toHaveCount(0);
 
       // The new session acts and reports with its own credential.
       await page.getByRole("button", { name: translate("en", "metadata.refresh"), exact: true }).click();

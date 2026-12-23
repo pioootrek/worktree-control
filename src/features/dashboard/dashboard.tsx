@@ -12,7 +12,9 @@ import { useTheme } from "@/features/dashboard/theme-toggle";
 import { McpStatusDialog } from "@/features/mcp/mcp-status-dialog";
 import { ProjectCard } from "@/features/projects/project-card";
 import { ProjectManagementDialog } from "@/features/projects/project-management-dialog";
-import type { ProjectId } from "@/features/projects/project-reads-client";
+import { projectRegistrations, type ClaimedRegistrationStatus, type ProjectId } from "@/features/projects/project-reads-client";
+import { useClaimRenewal } from "@/features/projects/use-claim-renewal";
+import { useRegistrationActions } from "@/features/projects/use-registration-actions";
 import { CapacityDialog } from "@/features/runtime/capacity-dialog";
 import { LogsDashboard } from "@/features/logs/logs-dashboard";
 import { ResourcesDashboard } from "@/features/storage/resources-dashboard";
@@ -22,7 +24,7 @@ import { TestQueueDialog } from "@/features/verification/test-queue-dialog";
 import { dashboardSummary, type TranslationKey } from "@/i18n/messages";
 import { useI18n } from "@/i18n/provider";
 import { AlertTriangle, CheckCircle2, FolderCog, Gauge, Languages, LoaderCircle, LogOut, Moon, Radio, Settings2, Sun, TestTube2, Users, X } from "lucide-react";
-import { type CSSProperties, useEffect, useRef, useState } from "react";
+import { type CSSProperties, useCallback, useEffect, useRef, useState } from "react";
 import { ProjectNavigation, projectSections, type ProjectSection } from "./project-navigation";
 import { ProjectSwitcher } from "./project-switcher";
 import { AllProjectsWorktrees } from "@/features/projects/all-projects-worktrees";
@@ -55,6 +57,9 @@ interface ProjectDialogState {
   trigger: HTMLElement | null;
 }
 
+/** An archived project's claims are never renewed; they may only be released. */
+const renewable = (view: { archived: boolean }) => !view.archived;
+
 const REFRESH_FAILURE_TEXT: Record<RefreshFailure, TranslationKey> = {
   refused: "dashboard.refresh.refused",
   unavailable: "dashboard.refresh.unavailable",
@@ -68,7 +73,7 @@ export function Dashboard() {
   const { locale, setLocale, t } = useI18n();
   const [section, setSection] = useState<ProjectSection>("worktrees");
   const [resourceView, setResourceView] = useState("storage");
-  const { mcpDiagnostics, refreshMcpDiagnostics, data, observedAt, token, accessRequired, signIn, signOut, loading, projectsUnavailable, incompleteProjects, registryParents, refreshFailure, error, notice, dismissNotice, mutate, setError, runningCount, knowledge, knowledgeChange, userBackupsSession, sessionGeneration, projectsListed, refreshProjects } = useDashboard(section === "resources" && resourceView === "sessions");
+  const { mcpDiagnostics, refreshMcpDiagnostics, data, observedAt, token, accessRequired, signIn, signOut, loading, projectsUnavailable, incompleteProjects, registryParents, registryViews, refreshFailure, error, notice, notify, dismissNotice, mutate, setError, runningCount, knowledge, knowledgeChange, userBackupsSession, sessionGeneration, projectsListed, refreshProjects } = useDashboard(section === "resources" && resourceView === "sessions");
   useEffect(() => {
     const sync = () => {
       const view = new URLSearchParams(window.location.search).get("view");
@@ -104,6 +109,22 @@ export function Dashboard() {
    * the list does not discard its draft.
    */
   const projectManagement = knowledge !== null && projectsListed;
+  // Claim and runtime actions of every registration: the shared operations under this session's own credential and
+  // the tab's coordination handle. A claim comes from the registry's views, never from the aggregate.
+  const resolveDetail = useCallback(async (registrationId: string, signal?: AbortSignal): Promise<ClaimedRegistrationStatus | null> => {
+    const projectId = registryParents.get(registrationId);
+    // A registration of no project carries its claim fields in the list; there is no detail to read for it.
+    if (!knowledge || !projectId) return null;
+    const result = await projectRegistrations(knowledge.credential, projectId, { tab: knowledge.coordination, ...(signal ? { signal } : {}) });
+    const found = result.registrations.find(entry => entry.registrationId === registrationId);
+    return found && "selectedWorktreePath" in found ? found : null;
+  }, [knowledge, registryParents]);
+  const { controlsFor, renewOwn } = useRegistrationActions({
+    credential: knowledge?.credential ?? null, tab: knowledge?.coordination ?? null, views: registryViews,
+    notify, onChanged: refreshProjects, onSessionLost: knowledge?.onSessionLost ?? refreshProjects, resolveDetail,
+  });
+  // Own claims are renewed only while the user works (a click or a key press), and only in a live session.
+  useClaimRenewal({ views: registryViews, enabled: knowledge !== null, allowed: renewable, renew: renewOwn });
   const projectDialogOpen = knowledge !== null && projectDialog?.open === true;
   const [systemDialogState, setSystemDialogState] = useState<{ session: number; kind: SystemDialog } | null>(null);
   const systemDialog = systemDialogState?.session === sessionGeneration ? systemDialogState.kind : null;
@@ -343,7 +364,7 @@ export function Dashboard() {
           projectsUnavailable || incompleteProjects.length > 0 || !projectManagement ? null : <EmptyState buttonRef={emptyAddTrigger} onAdd={() => openProjectDialog("create", "project", { trigger: emptyAddTrigger.current ?? undefined })} onManage={trigger => openProjectDialog("manage", "project", { trigger })} />
         ) : (
           <section id="projects" className="grid gap-7" aria-label={t("dashboard.projects")}>
-            {section === "vault" ? <DevVaultDashboard key={token} snapshot={allProjects ? undefined : selectedSnapshot} aggregate={allProjects} /> : section === "logs" ? <LogsDashboard key={allProjects ? ALL_PROJECTS : selectedSnapshot?.project.id} snapshots={allProjects ? data.projects : selectedSnapshot ? [selectedSnapshot] : []} aggregate={allProjects} /> : section === "resources" ? <ResourcesDashboard view={resourceView} setView={setResourceView} diagnostics={mcpDiagnostics} refreshDiagnostics={refreshMcpDiagnostics} key={allProjects ? ALL_PROJECTS : selectedSnapshot?.project.id} snapshots={allProjects ? data.projects : selectedSnapshot ? [selectedSnapshot] : []} aggregate={allProjects} mutate={mutate} setError={setError} /> : section === "analysis" ? <TelemetryDashboard key={allProjects ? ALL_PROJECTS : selectedSnapshot?.project.id} snapshot={allProjects ? undefined : selectedSnapshot} aggregate={allProjects} token={token} /> : section === "tests" ? <TestsDashboard now={observedAt} key={allProjects ? ALL_PROJECTS : selectedSnapshot?.project.id} snapshots={allProjects ? data.projects : selectedSnapshot ? [selectedSnapshot] : []} aggregate={allProjects} mutate={mutate} setError={setError} /> : allProjects && section === "worktrees" ? <AllProjectsWorktrees snapshots={data.projects} mutate={mutate} setError={setError} onOpenLogs={openFailedLogs} /> : (allProjects ? data.projects : selectedSnapshot ? [selectedSnapshot] : []).map((snapshot) => <ProjectCard key={snapshot.project.id} snapshot={snapshot} section={section} mutate={mutate} setError={setError} token={token} onOpenLogs={openFailedLogs} onDetach={projectManagement ? (registrationId, trigger) => openProjectDialog("detach", "project", { registrationId, projectId: registryParents.get(registrationId) ?? null, trigger }) : undefined} />)}
+            {section === "vault" ? <DevVaultDashboard key={token} snapshot={allProjects ? undefined : selectedSnapshot} aggregate={allProjects} /> : section === "logs" ? <LogsDashboard key={allProjects ? ALL_PROJECTS : selectedSnapshot?.project.id} snapshots={allProjects ? data.projects : selectedSnapshot ? [selectedSnapshot] : []} aggregate={allProjects} /> : section === "resources" ? <ResourcesDashboard view={resourceView} setView={setResourceView} diagnostics={mcpDiagnostics} refreshDiagnostics={refreshMcpDiagnostics} key={allProjects ? ALL_PROJECTS : selectedSnapshot?.project.id} snapshots={allProjects ? data.projects : selectedSnapshot ? [selectedSnapshot] : []} aggregate={allProjects} mutate={mutate} setError={setError} views={registryViews} /> : section === "analysis" ? <TelemetryDashboard key={allProjects ? ALL_PROJECTS : selectedSnapshot?.project.id} snapshot={allProjects ? undefined : selectedSnapshot} aggregate={allProjects} token={token} /> : section === "tests" ? <TestsDashboard now={observedAt} key={allProjects ? ALL_PROJECTS : selectedSnapshot?.project.id} snapshots={allProjects ? data.projects : selectedSnapshot ? [selectedSnapshot] : []} aggregate={allProjects} mutate={mutate} setError={setError} /> : allProjects && section === "worktrees" ? <AllProjectsWorktrees snapshots={data.projects} controlsFor={controlsFor} mutate={mutate} setError={setError} onOpenLogs={openFailedLogs} /> : (allProjects ? data.projects : selectedSnapshot ? [selectedSnapshot] : []).map((snapshot) => <ProjectCard key={snapshot.project.id} snapshot={snapshot} section={section} controls={controlsFor(snapshot.project.id, snapshot.project.name)} mutate={mutate} setError={setError} token={token} onOpenLogs={openFailedLogs} onDetach={projectManagement ? (registrationId, trigger) => openProjectDialog("detach", "project", { registrationId, projectId: registryParents.get(registrationId) ?? null, trigger }) : undefined} />)}
           </section>
         )}
         </div>

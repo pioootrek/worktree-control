@@ -27,16 +27,22 @@ test("the real dashboard enforces, reuses, and lowers server capacity", async ({
     await page.keyboard.press("Escape");
     await expect(page.getByText("project-b: start completed.", { exact: true })).toBeVisible();
 
-    const rejected = page.waitForResponse((response) => response.url().includes(`/api/projects/${c!.id}/operation`));
+    // The dashboard's runtime.start on /api/operations (D3-5): no free slot is busy/capacity_exhausted, nothing begun.
+    const rejected = page.waitForResponse((response) => response.url().endsWith("/api/operations/runtime.start") && (response.request().postData() ?? "").includes(c!.id));
     await startProject("project-c");
-    expect((await rejected).status()).toBe(409);
-    await expect(page.getByRole("alert").filter({ hasText: /limit of 2/i })).toBeVisible();
+    const refusal = await rejected;
+    expect(refusal.status()).toBe(503);
+    expect(await refusal.json()).toMatchObject({ error: { category: "busy", reason: "capacity_exhausted" } });
+    // The refusal is explained in the dashboard's fixed text for `capacity_exhausted`, not with the controller's own words.
+    await expect(page.getByRole("alert").filter({ hasText: "There is no room for another server." })).toBeVisible();
     await endpointUnavailable(c!);
     expect(await Promise.all([endpointIdentity(a!), endpointIdentity(b!)])).toEqual(before);
 
     await selectDashboardProject(page, "project-a");
     await mainRow("project-a").getByRole("button", { name: "Actions for main in project-a", exact: true }).click();
+    // Stopping the dashboard's own server asks for no confirmation (only a forced stop does): the menu item acts at once.
     await page.getByRole("menuitem", { name: "Stop", exact: true }).click();
+    await expect(page.getByRole("alertdialog")).toHaveCount(0);
     await endpointUnavailable(a!);
     await page.getByRole("button", { name: "System", exact: true }).click();
     await expect(page.getByRole("menuitem").filter({ hasText: "Open server capacity" })).toContainText("1/2");

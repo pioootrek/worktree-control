@@ -137,7 +137,8 @@ function executeRevokeCredentials(database: Database.Database, context: UpgradeA
 }
 function executeReleaseRunningWork(database: Database.Database, context: UpgradeActContext): void {
   gate();
-  releaseReservations(database, context.at);
+  // Step 61 releases the historical rows before sealing both legacy writers.
+  if (context.target < 61) releaseReservations(database, context.at);
   cancelRemoteWork(database, context.at);
   // The whole-plan validation ran the proposal in this transaction, so the
   // predictor's refusals found nothing. The original recovery runs, then its

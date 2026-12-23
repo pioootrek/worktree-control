@@ -17,6 +17,15 @@ test('the long wait is project_wait on /mcp/operations, never the retired projec
   assert.match(source, /operations\.t\.terminateSession\(\); await operations\.c\.close\(\);/);
 });
 
+test('the crashed child owns a separate claim session and explicitly starts the fixture', () => {
+  assert.doesNotMatch(source, /claim_project|start_project|\.reservation\b/);
+  const calls = [...source.matchAll(/ipc\(ownedClient, 'operation', \{ name: '([^']+)'/g)].map(match => match[1]);
+  assert.deepEqual(calls, ['claim_acquire', 'runtime_start']);
+  assert.match(source, /name: 'claim_acquire'.*ttlSeconds: 30/);
+  assert.match(source, /\[operationsEndpoint, claimSession\]/);
+  assert.match(source, /await relation\(\) === 'none'/);
+});
+
 test('the report names its probes under schema version 3', () => {
   assert.match(source, /const report = \{ schemaVersion: 3, probes: \{ reconnect: 'get_server_capacity', waitSession: '[^']*\/mcp\/operations[^']*', waitCursor: 'project_wait seed[^']*', longWait: `project_wait \$\{LONG_WAIT_MS\} ms timeout[^`]*`, runtimeAfterCallerLoss: /);
   assert.match(source, /const LONG_WAIT_MS = 20000, SEED_WAIT_MS = 1000;/);

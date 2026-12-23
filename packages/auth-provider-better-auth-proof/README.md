@@ -17,6 +17,15 @@ An older provider can have the same version but lack that capability.
 In that case enrollment and recovery refuse the change before writing.
 The release candidate also requires an enrolled owner at startup.
 
+On the authorization integration branch, references below to the original
+runtime mutation endpoint, provider-bound leases and legacy server tools
+describe earlier proof stages. The controller now serves
+[claims and runtime operations](../../docs/authorization-contract.md#claims-and-runtime-d3-4-and-d3-5)
+under the same registry as project reads. The provider verifies the
+credential. A claim belongs to the exact coordination session. Use
+`pnpm test:claim-runtime` in the repository root for the focused lifecycle
+tests and the provider proof shards for account-mode integration.
+
 For `0.2.0` the built artifact is attached to the GitHub Release beside the
 Community package; it is never published to npm. The package keeps its
 historical proof name and version `0.0.0`, and its implementation reports
@@ -199,17 +208,17 @@ Setup and inspection can enter admission explicitly. Most HTTP tests invoke
 the installed Node request listener without a socket; CLI shutdown tests use
 temporary Unix listeners to exercise Node response draining. MCP
 uses the actual runtime's protocol registration over the SDK in-memory wire.
-Automatic renewal runs its production timer callback with a manual session
-clock. The tests do not wrap boundary calls in extra admission to conceal
+The core MCP renewal tests exercise the production timer callback with a
+manual session clock. The tests do not wrap boundary calls in extra admission to conceal
 missing production scopes. Filesystem/host/network effects use temporary
 fixtures and mocks; finite-job cases run a real short Node process.
 
 | Boundary | Strict held-provider evidence | Remaining acceptance work |
 | --- | --- | --- |
 | HTTP | Commit/rollback wait, single mutation and receipt replay, queued revocation, malformed 400, initial and body-read re-admission contention 503 with Retry-After (Knowledge, vault, backups and user backups) | Broader route inventory |
-| MCP | Actual in-memory request wrapper, commit/rollback wait, current identity after revocation, policy closure prevents queued installation mutations, scoped readiness and retained retry; actual HTTP initial and post-body contention preserve Retry-After, post-body queued revocation | Complete SDK HTTP session and broader tool/resource matrix |
+| MCP | Actual in-memory request wrapper, commit/rollback wait, current identity after revocation, policy closure prevents queued installation mutations; actual HTTP initial and post-body contention preserve Retry-After, post-body queued revocation | Complete SDK HTTP session and broader tool/resource matrix |
 | Finite-job cancellation | Cancellation admitted after the preflight read remains terminal; no stale queued checkpoint or process spawn | Broader preparation/error interleavings |
-| Automatic renewal | Contention deadline and retry preserve claim; queued credential revocation/expiry and session close prevent renewal; lease expiry during the wait prevents renewal, runtime spawn and retained retry | Complete SDK HTTP session lifecycle remains separate |
+| Automatic renewal | A held provider transaction queues the renewal. Rotation, the activity deadline or expiry prevents the queued write | Complete SDK HTTP session lifecycle remains separate |
 | Remote controller | Poll/report wait on commit/rollback, exact report replay, current worker grant at delivery; actual MCP submit/cancel and queued grant revocation; worker expiry at HTTP body-read re-admission; installed listener closes in CLI fixture | Remote worker cleanup/reboot failures; CLI ownership failures below |
 | Remote worker | Current-state ACK merge retains cancellation and a real running report appended during upload; SQL-free network phase, receipt before preparation, ordered terminal outbox; reopened strict owner refuses interrupted execution and retains cleanup block | Real crash/reboot and signed owner-recovery host acceptance under provider contention |
 | Workspace preparation | Real preparation adapter, committed recovery provenance before mock Git effect, SQL-free wait and mapping revocation after re-admission | Dependency-installation and all cleanup/refusal paths under strict contention |
@@ -252,9 +261,14 @@ The bounded acceptance checklist is:
   This is distinct from the cancellation-only ACK test. Its reopened-owner
   case persists `uncertain`, blocks cleanup-dependent admission and never
   enqueues the interrupted attempt again.
-- **Tested:** `mcp-admission.test.ts`'s `does not revive a lease` case queues
-  both the production renewal callback and `start_project`, then advances only
-  wall-clock time past the stored lease. Neither renewal nor retry can spawn.
+- **Mounted renewal (D3-5).** The core suite
+  `src/server/transports/operations-mcp-renewal.test.ts` checks the binding,
+  replay of the original acquisition and the activity deadline. It checks
+  that stale callbacks cannot renew a successor claim.
+  In `mcp-admission.test.ts` a real provider transaction holds the connection
+  while automatic renewal waits. The test compares normal renewal with token
+  rotation, inactivity and expiry. It also queues a token rotation before
+  the server reports readiness and checks that retry cannot start it twice.
 - **Regression coverage:** `mcp-http-admission.test.ts`'s `preserves
   Retry-After` case invokes the actual installed `/mcp` listener. It authenticates,
   waits for body bytes without admission, then times out re-admission behind
@@ -952,40 +966,32 @@ Run `pnpm test:runtime-readers` through the managed verification queue for the
 focused core plus real-provider matrix. Full proof retains its historical native/
 old-bounded TOTP replay and failed-guess rollback negatives; this slice does not
 change or skip them. Provider contract/storage/implementation remain 5/3/5.
-Public login/account-mode selection remains gated. P2b1 human runtime leases
-and control are described below. P3b supplies external restore fencing and
-protected quarantine. Unacknowledged restored provenance refuses across boots. These tests neither
+The legacy reader tests also check that the cookie read route is closed.
+For current project visibility see the project read tests. P3b supplies
+external restore fencing and protected quarantine. These tests neither
 activate the installed service nor certify full RBAC readiness.
 
-## Human runtime mutations (P2b1)
+## Human runtime mutations (P2b1 and D3-5)
 
-`runtime-mutate.test.ts` uses the shared production composition, real existing-owner
-and ordinary-human cookies, two sessions, another human and an agent across two
-runtime projects. Finite process doubles cover start/restart/stop without starting
-a development server. Protected operator assignment grants only explicit subsets
-of projects:read/claims:manage/runtime:control. No role, Knowledge link, owner kind
-or provider load creates extra authority.
+Schema 46 added provider-bound leases and a durable intent ledger. Schema 61
+releases outstanding legacy reservations and closes that write path. The
+[shared operations](../../docs/authorization-contract.md#claims-and-runtime-d3-4-and-d3-5)
+check the project role and exact coordination session. A release leaves
+a running process alone.
 
-Schema 46 adds a permanent reservation marker, original session/evidence/revision
-lease sidecar and bounded durable intent/receipt ledger on the existing connection.
-TTL is 30..1800 seconds, default 1800, with an eight-hour/session absolute maximum.
-Legacy owner-string calls cannot authorize marked leases; machine binding stays
-unchanged. Rights are checked after Git/lock/borrow/readmission, before spawn and
-at delivery/replay. Revoke/regrant or a new login cannot take an old lease.
+`runtime-mutate.test.ts` uses real provider cookies and finite process
+doubles. It checks that the retired HTTP routes cannot start a server or
+take a claim. Two authorized humans open separate sessions. Acquisition
+leaves the server stopped. While the claim is active only its holder can
+start and stop the server with ordinary operations. After release the
+other session can start it.
 
-Tests cover strict HTTP fields/origin/body bounds, independent control/read rights,
-exact own status, foreign and cloned actors, lease expiry, disconnect/concurrent
-retry, real database/provider reopening with the same cookie, and interrupted
-intent returning outcome_unknown without repeating effects. Reboots preserve only
-still-current ordinary sessions. Restored provider load remains P1 fail-closed;
-P3a supplies protected recovery below. P3b now supplies external revocation fencing and protected quarantine; activation still waits for A5.
-Receipts/identity/logs expose no native session/binding secrets, ENV, commands or
-global capacity. Release, expiry and revocation do not stop an existing process.
+A separate case revokes the role while readiness is pending. The caller
+loses access to the result. After a new grant, replay with the same key
+returns the stored outcome without a second spawn.
 
-Run `pnpm test:runtime-mutations` through the managed queue for focused core and
-provider tests, then the complete provider proof. Its five historical native/old
-bounded factor negatives remain visible. P2b2 job/remaining transports, P3/A5,
-public browser mounting and account-mode activation are separate gates.
+Use `pnpm test:runtime-mutations` through the managed queue for the focused
+core and provider tests. The three provider shards cover the full package.
 
 ### Protected recovery boundary (P3a)
 

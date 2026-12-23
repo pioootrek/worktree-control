@@ -1,9 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
 import type { ProjectWaitResult } from "@/shared/contracts/project-wait";
-import type { AuthenticationContext } from "./authentication-context";
+import type { AuthenticationContext, CoordinationSessionRef } from "./authentication-context";
 import { OperationRegistry, type PhaseScope } from "./operation";
 import { onProject } from "./requirements";
-import { createWorld, P } from "./operations-fixture";
+import { createWorld, credentialSession, P } from "./operations-fixture";
 import { createProjectReads, MAX_PROJECT_REGISTRATIONS } from "./project-reads";
 import { createProjectWait, PROJECT_WAIT_MAX_WAITERS, type ProjectWaitOperation, type ProjectWaitPorts, type ProjectWaitTick } from "./project-wait";
 import { OperationRunner, type StreamItem } from "./runner";
@@ -19,8 +19,14 @@ const SECRET = "secret-launch-flag";
 
 interface Row {
   id: string; projectId: string | null; mappingVersion: number; name: string; repositoryPath: string; port: number; launchPreset: string;
-  executable: string; argsJson: string; selectedWorktreePath: string | null; claim: { kind: string; principalId: string | null; reason?: string } | null;
+  executable: string; argsJson: string; selectedWorktreePath: string | null;
+  claim: { kind: string; principalId: string | null; reason?: string; claimId: string; holder: CoordinationSessionRef; worktreePath: string; expiresAt: number } | null;
 }
+
+const claim = (holder: CoordinationSessionRef): NonNullable<Row["claim"]> => ({
+  kind: "agent", principalId: "holder-1", reason: "private reason", claimId: "b0000000-0000-4000-8000-000000000001",
+  worktreePath: "/code/pinned", expiresAt: Date.parse(AT), holder,
+});
 
 const done = (): IteratorReturnResult<undefined> => ({ done: true, value: undefined });
 
@@ -111,7 +117,7 @@ function fixture() {
   };
   const placement = { statusSummary: vi.fn((id: string) => ({ ...placements.get(id)! })) };
   const pool = new FakePool();
-  const ports: ProjectWaitPorts = { catalog, placement, now: () => world.clock.now, pool };
+  const ports: ProjectWaitPorts = { catalog, placement, pool };
   const definition = createProjectWait(ports);
   const scopes: PhaseScope[] = [];
   // The same definition, recording each opening phase's scope to call `wait.answer` with.
@@ -263,18 +269,64 @@ describe("what moves the cursor", () => {
     return woke ? (await pending).value as Item | undefined : null;
   }
 
+  it("uses the decision time in both observations and hashes only the caller's compact claim projection", async () => {
+    const f = fixture();
+    const alice = f.world.agent("alice");
+    f.grant(alice.id, "operator");
+    const active = claim(alice.session);
+    f.row("reg-a1").claim = active;
+    const event = changedOf(await first(f, alice.context));
+    const scope = f.scopes.at(-1)!;
+    expect(event.status.registrations[0]).toMatchObject({ claim: "own", claimWorktreePath: active.worktreePath, worktreePath: "/code/reg-a1" });
+    const compact = await f.runner.run(f.status, alice.context, { projectId: projectA, compact: true });
+    expect(compact).toEqual({ ok: true, replayed: false, value: event.status });
+    const serialized = JSON.stringify(event);
+    for (const secret of [alice.session.id, active.claimId, "ownClaim", "claimHolder", "expiresAt", "forceReleaseClaimId"]) {
+      expect(serialized).not.toContain(secret);
+    }
+    const input = { projectId: projectA, cursor: event.cursor, timeoutMs: 1000 };
+    const tick: ProjectWaitTick = { input, binding: f.pool.keys[0] };
+    f.world.clock.now++;
+    active.expiresAt += 30_000;
+    f.catalog.registrations.mockClear();
+    expect(f.definition.projectEvent(tick, scope.release)).toBeNull();
+    expect(f.definition.wait.answer(input, scope)).toMatchObject({ changed: false, cursor: event.cursor });
+    expect(f.catalog.registrations.mock.calls).toEqual(Array(2).fill([new Date(scope.now).toISOString(), projectA]));
+    active.worktreePath = "/code/moved";
+    const moved = changedOf(await first(f, alice.context, event.cursor));
+    expect(moved.status.registrations[0]).toMatchObject({ claim: "own", claimWorktreePath: "/code/moved" });
+    active.holder = credentialSession(alice.session.id, "agent_token", "different-token");
+    const changed = changedOf(await first(f, alice.context, moved.cursor));
+    expect(changed.status.registrations[0].claim).toBe("other");
+    const after = await f.runner.run(f.status, alice.context, { projectId: projectA, compact: true });
+    expect(after).toEqual({ ok: true, replayed: false, value: changed.status });
+  });
+
+  it("rejects malformed or expired catalog instances before projection", async () => {
+    const f = fixture();
+    const alice = f.world.agent("alice");
+    f.grant(alice.id, "reader");
+    for (const invalid of [{ claimId: "bad" }, { worktreePath: "relative" }, { kind: "human" }, { expiresAt: f.world.clock.now },
+      { holder: { ...alice.session, generation: 0 } }]) {
+      f.row("reg-a1").claim = { ...claim(alice.session), ...invalid };
+      expect(await f.runner.run(f.status, alice.context, { projectId: projectA, compact: true }))
+        .toMatchObject({ ok: false, error: { category: "internal", reason: "invalid_stored_registration" } });
+    }
+  });
+
   it("ignores launch commands, holder identity, claim reasons, start times and other projects", async () => {
     const f = fixture();
     const alice = f.world.agent("alice");
     f.grant(alice.id, "reader");
     const cursor = changedOf(await first(f, alice.context)).cursor;
-    f.row("reg-a1").claim = { kind: "agent", principalId: "holder-1", reason: "private reason" };
+    f.row("reg-a1").claim = claim(credentialSession("another-session", "agent_token", "holder-token"));
     const claimed = changedOf(await first(f, alice.context, cursor));
     expect(claimed.status.registrations[0]).toMatchObject({ claim: "other" });
 
     const hidden = [
       () => { f.row("reg-a1").argsJson = JSON.stringify(["another-secret"]); f.row("reg-a1").executable = "deno"; },
-      () => { f.row("reg-a1").claim = { kind: "human", principalId: "holder-2", reason: "another private reason" }; },
+      () => { f.row("reg-a1").claim = { ...claim(credentialSession("other-tab", "provider_session", "holder-cookie")),
+        kind: "human", principalId: "holder-2", reason: "another private reason" }; },
       () => { f.placements.set("reg-a2", { phase: "stopped", worktreePath: "/elsewhere", startedAt: AT }); },
       () => { f.row("reg-a1").repositoryPath = "/moved/repository"; },
       () => { f.row("reg-b1").port = 7555; f.projects.get(projectB)!.revision = 9; },
@@ -283,7 +335,7 @@ describe("what moves the cursor", () => {
     for (const change of hidden) expect(await waitFor(f, alice.context, claimed.cursor, change)).toBeNull();
     const serialized = JSON.stringify(claimed);
     for (const secret of [SECRET, "holder-1", "private reason", "\"node\"", AT]) expect(serialized).not.toContain(secret);
-    expect(Object.keys(claimed.status.registrations[0]).sort()).toEqual(["claim", "mappingVersion", "name", "phase", "port", "registrationId", "worktreePath"]);
+    expect(Object.keys(claimed.status.registrations[0]).sort()).toEqual(["claim", "claimWorktreePath", "mappingVersion", "name", "phase", "port", "registrationId", "worktreePath"]);
   });
 
   it("wakes on a change to the compact projection, including a running worktree", async () => {

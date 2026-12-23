@@ -83,13 +83,13 @@ const used = (path: CoordinationSessionPath = "agent_token", overrides: Row = {}
 const CHECK = /CHECK constraint failed/;
 
 describe("schema step 59: coordination sessions", () => {
-  it("is an explicit target below the supported 60, with its name, checksum, structural step and limits", () => {
+  it("is an explicit target below the supported 61, with its name, checksum, structural step and limits", () => {
     expect(COORDINATION_SESSION_VERSION).toBe(59);
-    // Step 60 is the supported version; it is pinned in registration-claim-slot-migration.test.ts.
-    expect(SUPPORTED_SCHEMA_VERSION).toBe(60);
+    // Step 61 is the supported version.
+    expect(SUPPORTED_SCHEMA_VERSION).toBe(61);
     expect(schemaTarget(59)).toBe(59);
     expect(upgradeTarget(59)).toBe(59);
-    expect(() => schemaTarget(61)).toThrow("Unsupported schema target.");
+    expect(() => schemaTarget(62)).toThrow("Unsupported schema target.");
     expect(coordinationSessionMigration.name).toBe("coordination-sessions");
     expect(coordinationSessionChecksum).toBe(createHash("sha256").update(`59\0coordination-sessions\0${coordinationSessionMigration.sql}`).digest("hex"));
     expect(structuralSteps(58, 59)).toEqual([{ version: 59, name: coordinationSessionMigration.name, checksum: coordinationSessionChecksum }]);

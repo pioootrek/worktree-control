@@ -86,7 +86,7 @@ and `freshLogin`. These are the vocabulary of the first contract pull request
 `request_submitter`, `intent_origin`) are written the same way and are always
 accompanied by a marker in the `Needs` column; they are implemented and
 unmounted since #129. `same_project(slots)` binds named slots to one
-project. The flag `liveSession` (D3-4a, unmounted) requires a live
+project. The flag `liveSession` (D3-4) requires a live
 coordination session and excludes the worker and offline listeners
 ([contract](authorization-contract.md#live-session-requirement-d3-4a)). Full authority
 (`installation`, `operator`) passes permissions and flags. It does not pass
@@ -274,15 +274,14 @@ protected thing is the managed server of one registration. `slot` is that
 registration's claim slot (resource kind `project_claim`, identified by the
 registration ID). `claim` is one live claim instance, identified by the pair
 registration ID and claim ID. Both resolve to the registration's current
-parent project. D3-4a defines the four operations, unmounted
-([contract](authorization-contract.md#claims-d3-4a-unmounted)). No listener
-serves them yet, so the `Surfaces` column is the target. None is on the
+parent project. The joint cutover mounts the four operations
+([contract](authorization-contract.md#claims-and-runtime-d3-4-and-d3-5)). None is on the
 worker listener or offline: `C` means the online unix socket.
 
 | Id | Kind | Resources | Requirement | Needs | Flags | Commit | Retain | Surfaces | Projection and notes |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | `claim.acquire` | mutation | `registration` (input `registrationId`), `slot` (the same registration) | `allOf(claims:manage on registration, claim_holder_if_claimed on slot, same_project(registration, slot))` | `coordination`, `claim_holder_if_claimed`, `expected_transition` | `liveSession` | declared: a stale `expectedMappingVersion`, an archived project, a slot the caller's session already holds, an unreleased legacy reservation or an unavailable worktree is refused before the slot write; a foreign holder is refused by the decision | yes | H M C (online unix only) | Only reserves: it never starts a server. A session never adopts another session's claim. Input `registrationId`, `worktreePath` (checked in a preparation outside admission: the exact path of a worktree in the registration's Git listing that Git does not report as prunable, otherwise `conflict`/`worktree_unavailable`; a failed listing is `unavailable`/`worktree_discovery_failed`, retryable), optional `reason` (at most 240 characters, stored, never released), `ttlSeconds` (30 to 1800, default 1800), optional `expectedMappingVersion`. Declares the slot's transition to the new holder. Receipt `registrationId`, `claimId`, `worktreePath`, `expiresAt`. |
-| `claim.renew` | mutation | `slot` (input `registrationId`), `claim` (inputs `registrationId` and `claimId`) | `allOf(claims:manage on claim, claim_holder on claim, same_project(slot, claim))` | `coordination` | `liveSession` | declared: an archived project is refused before the extension | yes | H M C (online unix only) | `ttlSeconds` 30 to 1800, default 1800. The new expiry is the later of the current expiry and now plus the TTL: renewal never shortens a claim. It keeps the slot version, so it declares no transition. Receipt as `claim.acquire`. Keys are optional, as on the account surface today. Automatic renewal from a session is a background-authorization obligation, not an operation, and D3-4a does not build it. |
+| `claim.renew` | mutation | `slot` (input `registrationId`), `claim` (inputs `registrationId` and `claimId`) | `allOf(claims:manage on claim, claim_holder on claim, same_project(slot, claim))` | `coordination` | `liveSession` | declared: an archived project is refused before the extension | yes | H M C (online unix only) | `ttlSeconds` 30 to 1800, default 1800. The new expiry is the later of the current expiry and now plus the TTL: renewal never shortens a claim. It keeps the slot version, so it declares no transition. Receipt as `claim.acquire`. Keys are optional, as on the account surface today. Automatic renewal uses this same operation under current authorization. |
 | `claim.release` | mutation | as `claim.renew` | `allOf(claims:manage on claim, claim_holder on claim, same_project(slot, claim))` | `coordination`, `expected_transition` | `liveSession` | entry: the instance and ownership are decided before the effect | yes | H M C (online unix only) | Does not stop the server. Declares `claim` removed and `slot` changed to no holder, so the receipt is deliverable. A replay returns the receipt only while the slot still has the empty version the release confirmed; any other state, another empty version left by a successor's acquire and release included, is `conflict`/`resource_changed`. This assumes confirmation preceded the successor's write ([delivery plan](auth-phase-p-delivery-plan.md#d3-4-delivery-boundaries), exact confirmation). Allowed on an archived project. Receipt `registrationId`, `claimId`, `released: true`. |
 | `claim.force_release` | mutation | as `claim.renew` | `allOf(runtime:administer on claim, same_project(slot, claim))` | `expected_transition` | `agents: false` | entry: the removal has no typed refusal | yes | H C (online unix only); M excluded (owner decision `fb1567d5`) | Only a human breaks a claim: on `H` (the dashboard) and `C`; never on `M`, in any mode, because in open and token mode the dashboard and MCP share the installation actor and the rule is enforced by listener (owner decision `fb1567d5`). An agent blocked by a claim waits for its expiry. Separate and audited. The only way to remove another session's claim. It does not stop the server and does not kill an unverified foreign process. Same transitions and receipt as `claim.release`; allowed on an archived project. Online only in D3-4: with the controller stopped nothing renews, so every claim ends within its TTL. |
 
@@ -316,11 +315,14 @@ Rules shared by the four rows (D3-4 lead decisions L1 to L9):
   table and switches every reader in one head, so the two stores never both
   issue claims.
 - The exact refusals and their order are in the
-  [contract](authorization-contract.md#claims-d3-4a-unmounted).
+  [contract](authorization-contract.md#claims-and-runtime-d3-4-and-d3-5).
 
 ### 3.4 Runtime
 
-In this family the slot `claim` is the project's claim, which may be absent.
+The input `registrationId` addresses a managed registration. Its `slot`
+resource is the registration's `project_claim`, which can be empty.
+All six operations are online only. Each mutation accepts an optional
+`expectedMappingVersion`. Start and switch also require `worktreePath`.
 Claim, registration, worktree and project must resolve to one another, or the
 answer is `not_found`. Owner decision `42019833` (OPEN-1): the four ordinary
 operations need `runtime:control` on the project and the predicate
@@ -334,11 +336,11 @@ for the claim to expire (owner decision `fb1567d5`). The preserved invariants pe
 
 | Id | Kind | Resources | Requirement | Needs | Flags | Commit | Retain | Surfaces | Projection and notes |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `runtime.start` | mutation | `project`, `claim` | `allOf(runtime:control on project, claim_holder_if_claimed on claim)` | `claim_holder_if_claimed` | - | declared: an occupied port, missing capacity, an unavailable worktree or a foreign claim are refused before the spawn | yes | H M C | Explicit. An occupied port never proves ownership. Absence of a claim is rechecked under the shared lifecycle coordination immediately before the spawn. Receipt allowlist as the scoped receipt today. |
-| `runtime.restart` | mutation | `project`, `claim` | `allOf(runtime:control on project, claim_holder_if_claimed on claim)` | `claim_holder_if_claimed` | - | declared: refusals before the stop; the stop is past the point | yes | H M C | Keeps an existing claim and the capacity slot. The claim's absence is rechecked before the stop and again immediately before the start that follows it. |
-| `runtime.stop` | mutation | `project`, `claim` | `allOf(runtime:control on project, claim_holder_if_claimed on claim)` | `claim_holder_if_claimed` | - | entry: a failed process-tree stop leaves cleanup unconfirmed | yes | H M C | An existing claim stays held. Stops only verified owned process trees. |
-| `runtime.switch` | mutation | `project`, `claim` | `allOf(runtime:control on project, claim_holder_if_claimed on claim)` | `claim_holder_if_claimed`, `expected_transition` | - | declared: as `runtime.restart`; the destination must be a discovered worktree of the project | yes | H M C | Today HTTP only. When a claim exists, only its holder switches, and the claim moves to the destination worktree atomically in the same effect; with no claim, the switch creates none (`46672ea8`). |
-| `runtime.force_stop` | mutation | `project` | `runtime:administer on project` | - | `agents: false` | entry: as `runtime.stop` | yes | H C; M excluded (owner decision `fb1567d5`) | Only a human breaks a claim: on `H` (the dashboard) and `C`; never on `M`, in any mode, because in open and token mode the dashboard and MCP share the installation actor and the rule is enforced by listener (owner decision `fb1567d5`). An agent blocked by a claim waits for its expiry. Stops a run started under another session's claim. Foreign processes stay protected; it does not authorize killing an unverified process and does not silently release a claim. |
+| `runtime.start` | mutation | `registration`, `slot` | `allOf(runtime:control on registration, claim_holder_if_claimed on slot, same_project(registration, slot))` | `claim_holder_if_claimed` | - | declared: an occupied port, missing capacity, an unavailable worktree or a foreign claim are refused before the spawn | yes | H M C | Explicit. An occupied port never proves ownership. Absence of a claim is rechecked under the shared lifecycle coordination immediately before the spawn. The receipt reports the observed server and capacity state. |
+| `runtime.restart` | mutation | `registration`, `slot` | `allOf(runtime:control on registration, claim_holder_if_claimed on slot, same_project(registration, slot))` | `claim_holder_if_claimed` | - | declared: refusals before the stop; the stop is past the point | yes | H M C | Keeps an existing claim and the capacity slot. The claim's absence is rechecked before the stop and again immediately before the start that follows it. |
+| `runtime.stop` | mutation | `registration`, `slot` | `allOf(runtime:control on registration, claim_holder_if_claimed on slot, same_project(registration, slot))` | `claim_holder_if_claimed` | - | declared before the stop. A failed process-tree stop leaves cleanup unconfirmed | yes | H M C | An existing claim stays held. Stops only verified owned process trees. |
+| `runtime.switch` | mutation | `registration`, `slot` | `allOf(runtime:control on registration, claim_holder_if_claimed on slot, same_project(registration, slot))` | `claim_holder_if_claimed`, `expected_transition` | - | declared: as `runtime.restart`; the destination must be a discovered worktree of the project | yes | H M C | When a claim exists, only its holder switches, and the claim moves to the destination worktree atomically in the same effect; with no claim, the switch creates none (`46672ea8`). |
+| `runtime.force_stop` | mutation | `registration` | `runtime:administer on registration` | - | `agents: false` | declared as for `runtime.stop` | yes | H C; M excluded (owner decision `fb1567d5`) | Only a human breaks a claim: on `H` (the dashboard) and `C`; never on `M`, in any mode, because in open and token mode the dashboard and MCP share the installation actor and the rule is enforced by listener (owner decision `fb1567d5`). An agent blocked by a claim waits for its expiry. Stops a run started under another session's claim. Foreign processes stay protected; it does not authorize killing an unverified process and does not silently release a claim. |
 | `runtime.metrics` | read | none | `collection(project:read)` | - | - | - | no | H M C | Per project resource samples. |
 
 ### 3.5 Configuration
@@ -832,6 +834,33 @@ DTO to fill it.
 | `user_export.recovery_list`, `recovery_preview` | recovery item ids, sizes, ages | paths and contents |
 | `vault.audit` | who, when, what kind of action, entry id | values, ciphertext, key material: never |
 | `capacity.read`, `test_queue.read` | counts | holder identities: `claims:manage` per project |
+
+#### Claim fields at the joint D3-4 and D3-5 cutover
+
+The [joint cutover](auth-phase-p-delivery-plan.md#d3-5-joint-cutover)
+uses the same registration summary in `project.list`, compact
+`project.status` and the change page of `project.wait`. Compute `own`
+from the full coordination binding at release. Another tab of the same
+account sees `other`. An unbound caller cannot own a claim.
+
+| Field | When to include it | Purpose |
+| --- | --- | --- |
+| `claimWorktreePath` | On a claimed registration visible with `project:read` | Display the reserved worktree even when the running or selected worktree differs |
+| `claimHolder` | Detail only, with `claims:manage` | Show the holder kind and the account ID if known |
+| `ownClaim` | Detail only, with `claims:manage` and the exact owning session | Recover the claim ID, worktree path and ISO expiry after a reload |
+| `forceReleaseClaimId` | Detail only, for `other` with `runtime:administer`, on API or online unix, excluding agent actors | Target the observed claim so a replacement cannot be released by mistake |
+
+One case has no detail page. A parentless registration has no project ID
+for `project.status`. On that entry alone, `project.list` supplies the same
+gated `ownClaim` or `forceReleaseClaimId` to full authority, subject to the
+same session and listener checks. This lets a dashboard recover after a
+reload. Accounts still cannot see the registration.
+
+Omit unavailable fields. Never include a binding, lease secret, reason or
+another session's expiry. The wait cursor covers only the compact view
+visible to that caller. A renewal that only extends the expiry leaves the
+compact view unchanged. Every mutation checks authority and the current
+claim again, even if the caller just read the details.
 
 ### 4.10 Idempotency key limits
 

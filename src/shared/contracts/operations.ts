@@ -187,8 +187,7 @@ export interface SessionDescription {
 export type RegistrationPhase = "stopped" | "starting" | "running" | "stopping" | "failed";
 /**
  * Claim relation of the caller. `own` means a claim held by the caller's
- * coordination session; until coordination sessions exist (D1c) no caller of
- * the operations surface holds one, so an active claim is `other`.
+ * exact coordination session. A second session of the same account sees `other`.
  */
 export type ClaimRelation = "none" | "own" | "other";
 
@@ -201,12 +200,22 @@ export interface RegistrationSummary {
   /** The running worktree, otherwise the selected one, otherwise null. */
   worktreePath: string | null;
   claim: ClaimRelation;
+  /** The claimed path, independent of the runtime placement. Omitted when unclaimed. */
+  claimWorktreePath?: string;
   /**
    * The registration's observed mapping version, the `expectedMappingVersion`
    * of `registration.detach` and `registration.move`. Null for a stored row
    * not stamped yet, which neither mutation accepts. Never a project revision.
    */
   mappingVersion: number | null;
+}
+
+/** Detail only, except on a parentless list item which has no detail page. */
+export interface RegistrationClaimActions {
+  /** Only the exact owning session with claims:manage. Expiry is an ISO instant. */
+  ownClaim?: { claimId: string; worktreePath: string; expiresAt: string };
+  /** Another session's claim, only for non-agent administrators on API or online unix. */
+  forceReleaseClaimId?: string;
 }
 
 /** One `project.list` item: a project, or (full authority only) a parentless registration with `projectId` null. */
@@ -217,23 +226,23 @@ export interface ProjectListItem {
   /** Knowledge status of the project; null for a parentless item. */
   status: "active" | "archived" | null;
   /** Sorted by registration ID, at most `MAX_PROJECT_REGISTRATIONS`. */
-  registrations: RegistrationSummary[];
+  registrations: Array<RegistrationSummary & RegistrationClaimActions>;
   registrationsTruncated: boolean;
 }
 export interface ProjectListResult { items: ProjectListItem[]; nextCursor: string | null }
 
 /**
- * Holder identity of another claim (dispositions 4.9), released only with
+ * Holder identity of an active claim (dispositions 4.9), released only with
  * `claims:manage` on the project. Identity only: never the claim's reason,
  * owner string, times, lease or credential.
  */
 export interface ClaimHolder {
-  kind: "human" | "agent";
+  kind: ActorKind;
   /** The holder's account, when the claim is bound to one that the contract can name; otherwise null. */
   accountId: AccountId | null;
 }
 /** `project.status` detail of one registration. Gated fields are absent, never null, when not released. */
-export interface RegistrationStatus extends RegistrationSummary {
+export interface RegistrationStatus extends RegistrationSummary, RegistrationClaimActions {
   selectedWorktreePath: string | null;
   startedAt: string | null;
   managedServer: boolean;

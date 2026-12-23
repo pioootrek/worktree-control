@@ -123,7 +123,95 @@ export interface TestHistoryScanResult {
   items: TestSummaryEntry[]; scanned: number; more: boolean;
   last?: TestHistoryPosition; ceiling?: TestHistoryPosition;
 }
+/** The credential paths of a holder's binding. */
+export type ClaimCredentialPath = "anonymous_installation" | "installation_token" | "provider_session" | "agent_token";
+/** The holder's binding, structurally the operations' `CoordinationBinding`. */
+export type ClaimHolderBinding =
+  | { readonly kind: "credential"; readonly path: ClaimCredentialPath; readonly credentialId: string; readonly generation: number }
+  | { readonly kind: "local_operator"; readonly installationId: string; readonly actor: "operator"; readonly via: "unix"; readonly mode: "open" | "token" | "better-auth"; readonly policyGeneration: number };
+/** The holder, structurally the operations' `CoordinationSessionRef`. */
+export interface ClaimHolder { readonly id: string; readonly generation: number; readonly binding: ClaimHolderBinding }
+/** One live claim instance. `version` is its slot's revision, advanced by a switch. */
+export interface LiveClaim {
+  readonly claimId: string;
+  readonly registrationId: string;
+  readonly worktreePath: string;
+  readonly expiresAt: number;
+  readonly holder: ClaimHolder;
+  readonly version: number;
+}
+/**
+ * A registration's slot at `now`: its version, its live claim, if any, and
+ * whether an unreleased legacy reservation occupies the registration (L9:
+ * any kind, its expiry not evaluated), which refuses every acquisition.
+ */
+export interface ClaimSlotState { readonly registrationId: string; readonly version: number; readonly claim: LiveClaim | null; readonly legacyOccupied: boolean }
+
+export interface ClaimAcquireInput {
+  registrationId: string;
+  /** A fresh lower-case version 4 UUID, chosen by the operation. */
+  claimId: string;
+  /** The exact discovered worktree path: absolute, 1 to 2048 characters, no control character. */
+  worktreePath: string;
+  /** Trimmed, 1 to 240 characters without a control character, or null. */
+  reason: string | null;
+  holder: ClaimHolder;
+  ttlMs: number;
+  now: number;
+}
+export interface ClaimRenewInput { registrationId: string; claimId: string; holder: ClaimHolder; ttlMs: number; now: number }
+export interface ClaimReleaseInput { registrationId: string; claimId: string; holder: ClaimHolder; now: number; by: string }
+export interface ClaimForceReleaseInput { registrationId: string; claimId: string; now: number; by: string }
+
+/** `now` is earlier than the slot's last recorded write; nothing was written. A failure, never an absence. */
+export type ClaimClockReversal = { readonly outcome: "clock_reversal" };
+export type ClaimAcquisition =
+  | { readonly outcome: "acquired"; readonly claim: LiveClaim }
+  /** The same session already holds the slot's live claim; nothing was written. */
+  | { readonly outcome: "held_by_same_session"; readonly claim: LiveClaim }
+  /** Another session holds the live claim, or the registration has an unreleased legacy reservation; nothing was written. */
+  | { readonly outcome: "held_by_another"; readonly version: number }
+  | { readonly outcome: "registration_missing" }
+  | ClaimClockReversal;
+export type ClaimRenewal =
+  | { readonly outcome: "renewed"; readonly claim: LiveClaim }
+  /** No live claim of that ID on that registration: unknown, released, expired, superseded or another registration's. */
+  | { readonly outcome: "not_live" }
+  /** The live claim of that ID on that registration has another holder; nothing was written. */
+  | { readonly outcome: "another_holder" }
+  | ClaimClockReversal;
+export type ClaimRelease =
+  | { readonly outcome: "released"; readonly registrationId: string; readonly claimId: string; readonly version: number }
+  | { readonly outcome: "not_live" }
+  | { readonly outcome: "another_holder" }
+  | ClaimClockReversal;
+export type ClaimForceRelease = Exclude<ClaimRelease, { readonly outcome: "another_holder" }>;
+export interface ClaimCheckInput {
+  registrationId: string;
+  expectedVersion: number;
+  claimId: string | null;
+  holder: ClaimHolder | null;
+  now: number;
+}
+export interface ClaimSwitchInput extends ClaimCheckInput { worktreePath: string; by: string }
+export type ClaimSwitch =
+  | { readonly outcome: "switched"; readonly version: number; readonly claim: LiveClaim | null }
+  | { readonly outcome: "changed" | "clock_reversal" };
+
+/** The store's port (`SqliteStateStore.claimSlots()`). */
+export interface ClaimSlotPort {
+  readSlot(registrationId: string, now: number): ClaimSlotState | null;
+  readClaim(claimId: string, now: number): LiveClaim | null;
+  recheck(input: ClaimCheckInput): boolean;
+  switchWorktree(input: ClaimSwitchInput): ClaimSwitch;
+  acquire(input: ClaimAcquireInput): ClaimAcquisition;
+  renew(input: ClaimRenewInput): ClaimRenewal;
+  release(input: ClaimReleaseInput): ClaimRelease;
+  forceRelease(input: ClaimForceReleaseInput): ClaimForceRelease;
+}
+
 export interface StateStore {
+  claimSlots(): ClaimSlotPort;
   scanTestHistory(input: TestHistoryScan, scanLimit: number, accept: (entry: TestSummaryEntry) => boolean, matchLimit: number): TestHistoryScanResult;
   getTestSummary(projectId: string, runId: string): TestSummaryEntry | null;
   getTestHistoryCoverage(projectId: string): TestHistoryCoverage;

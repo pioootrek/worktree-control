@@ -27,6 +27,9 @@ import type { KnowledgeContentName } from "../shared/contracts/knowledge-content
 import { isKnowledgeAttachmentName, knowledgeAttachmentResponseBytes, type KnowledgeAttachmentName } from "../shared/contracts/knowledge-attachment-operations";
 import { loadAttachmentLimits } from "../server/modules/knowledge";
 import { parseProjectMutation, type ProjectMutationId, type ProjectMutationInput, type ProjectMutationRequest } from "../shared/contracts/project-mutations";
+import { runtimeExtensionMs } from "../server/transports/runtime-limits";
+import type { RuntimeMutationId } from "../shared/contracts/runtime-operations";
+import { isClaimId, isClaimInstant, isClaimWorktreePath, type ClaimOperationId } from "../shared/contracts/claims";
 import { parseProjectMutationResult } from "../shared/contracts/project-mutation-results";
 import { parseProjectWait, PROJECT_WAIT_INVALID_INPUT, type ProjectWaitInput } from "../shared/contracts/project-wait";
 import { createOfflineProjectMutations, type OfflineProjectMutations } from "./project-mutation-offline";
@@ -172,15 +175,28 @@ const registrationId = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$/);
 const projectIdText = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$/);
 /** A registration's observed mapping version: a positive safe integer, or null for a row not stamped yet. Required. */
 const mappingVersion = z.number().int().positive().max(Number.MAX_SAFE_INTEGER).nullable();
-const registrationSummary = z.object({ registrationId, name: z.string(), port: z.number().int(),
+const registrationBase = z.object({ registrationId, name: z.string(), port: z.number().int(),
   phase: z.enum(["stopped", "starting", "running", "stopping", "failed"]), worktreePath: z.string().nullable(), claim: z.enum(["none", "own", "other"]),
-  mappingVersion }).strict();
-const registrationStatus = registrationSummary.extend({ selectedWorktreePath: z.string().nullable(), startedAt: z.string().nullable(), managedServer: z.boolean(),
+  claimWorktreePath: z.string().refine(isClaimWorktreePath).optional(), mappingVersion }).strict();
+const claimFields = {
+  ownClaim: z.object({ claimId: z.string().refine(isClaimId), worktreePath: z.string().refine(isClaimWorktreePath),
+    expiresAt: z.string().refine(value => isClaimInstant(Date.parse(value)) && new Date(value).toISOString() === value) }).strict().optional(),
+  forceReleaseClaimId: z.string().refine(isClaimId).optional(),
+};
+const consistentClaim = (entry: z.infer<typeof registrationBase> & {
+  ownClaim?: { worktreePath: string }; forceReleaseClaimId?: string; claimHolder?: unknown;
+}) => (entry.claim !== "none" || (entry.claimWorktreePath === undefined && entry.claimHolder === undefined))
+  && (!entry.ownClaim || (entry.claim === "own" && (entry.claimWorktreePath === undefined || entry.claimWorktreePath === entry.ownClaim.worktreePath)))
+  && (!entry.forceReleaseClaimId || entry.claim === "other");
+const registrationSummary = registrationBase.refine(consistentClaim);
+const orphanRegistration = registrationBase.extend(claimFields).refine(consistentClaim);
+const registrationStatus = registrationBase.extend({ ...claimFields, selectedWorktreePath: z.string().nullable(), startedAt: z.string().nullable(), managedServer: z.boolean(),
   launch: z.object({ executable: z.string(), args: z.array(z.string()) }).strict().optional(),
-  claimHolder: z.object({ kind: z.enum(["human", "agent"]), accountId: projectIdText.nullable() }).strict().optional() }).strict();
+  claimHolder: z.object({ kind: z.enum(["human", "agent", "installation", "operator"]), accountId: projectIdText.nullable() }).strict().optional() }).strict().refine(consistentClaim);
 /** The released DTOs of the project reads, as the operator receives them. Unknown fields are errors. */
 const projectList = z.object({ items: z.array(z.object({ projectId: projectIdText.nullable(), name: z.string(), status: z.enum(["active", "archived"]).nullable(),
-  registrations: z.array(registrationSummary).max(16), registrationsTruncated: z.boolean() }).strict()).max(100), nextCursor: z.string().nullable() }).strict();
+  registrations: z.array(orphanRegistration).max(16), registrationsTruncated: z.boolean() }).strict()
+  .refine(item => item.projectId === null || item.registrations.every(entry => !entry.ownClaim && !entry.forceReleaseClaimId))).max(100), nextCursor: z.string().nullable() }).strict();
 const projectStatus = z.object({ projectId: projectIdText, name: z.string(), status: z.enum(["active", "archived"]), revision: z.number().int().positive(),
   writable: z.boolean(), compact: z.boolean(), registrations: z.array(z.union([registrationStatus, registrationSummary])).max(16), registrationsTruncated: z.boolean() }).strict();
 const projectWorktrees = z.object({ projectId: projectIdText, registrations: z.array(z.object({ registrationId, discovery: z.enum(["complete", "partial", "unavailable"]),
@@ -423,7 +439,7 @@ export async function runProjectsCommand(args: string[], paths: AppPaths, write:
 /**
  * The private socket's inactivity and total deadline of one `projects wait`:
  * the listener's ordinary 10 s request budget plus the 20 s maximum wait it
- * adds for this operation (30 s), and a margin. Every other command keeps 15 s.
+ * adds for this operation (30 s), and a margin. Other project reads keep 15 s.
  */
 export const PROJECT_WAIT_SOCKET_TIMEOUT_MS = 35_000;
 /** Pacing advice the operation releases after a change and after an unchanged answer (f9610579). */
@@ -483,23 +499,32 @@ async function runProjectWait(raw: Record<string, unknown>, paths: AppPaths, wri
   let input: ProjectWaitInput;
   try { input = parseProjectWait(raw); }
   catch { throw new SessionDescribeError(publicError(new OperationError("invalid_request", PROJECT_WAIT_INVALID_INPUT))); }
-  let lock: ControllerLock;
-  try { lock = acquireControllerLock(paths.controllerLockPath); }
-  catch (error) {
-    if (!(error instanceof ControllerAlreadyRunningError)) throw localFailure("offline_lock_unavailable");
-    const sent = { projectId: input.projectId, cursor: input.cursor, timeoutMs: input.timeoutMs };
-    const result = await requestLockOwner({ path: "/api/operations/project.wait", input: sent, success: value => answersWaitRequest(input, value), bound: true },
-      paths, PROJECT_WAIT_SOCKET_TIMEOUT_MS);
-    try { write(JSON.stringify(result, null, 2)); }
-    catch { throw localFailure("output_unavailable"); }
-    return;
-  }
+  await runOnlineRead({ path: "/api/operations/project.wait", input: { ...input }, success: value => answersWaitRequest(input, value) },
+    paths, write, PROJECT_WAIT_SOCKET_TIMEOUT_MS);
+}
+
+async function refuseOffline(lock: ControllerLock, write: boolean): Promise<never> {
   try { await closeOfflineStore(null, lock); }
   catch {
     retainAuthenticationOwnership({ store: null, lock });
     throw new ProviderAdminError("disposal_unconfirmed", undefined, false);
   }
-  throw localFailure("controller_unavailable");
+  throw write ? notSubmitted("unavailable", "controller_unavailable") : localFailure("controller_unavailable");
+}
+
+/** Online operations release an acquired lock immediately, without opening the store. */
+export async function runOnlineRead(read: Pick<LockFirstRead, "path" | "input" | "success" | "maxResponseBytes">, paths: AppPaths,
+  write: (line: string) => void, timeoutMs = 15_000): Promise<void> {
+  let lock: ControllerLock;
+  try { lock = acquireControllerLock(paths.controllerLockPath); }
+  catch (error) {
+    if (!(error instanceof ControllerAlreadyRunningError)) throw localFailure("offline_lock_unavailable");
+    const result = await requestLockOwner({ ...read, bound: true }, paths, timeoutMs);
+    try { write(JSON.stringify(result, null, 2)); }
+    catch { throw localFailure("output_unavailable"); }
+    return;
+  }
+  await refuseOffline(lock, false);
 }
 
 /**
@@ -825,7 +850,7 @@ export type AccountProviderSeams = Pick<AuthenticationAdministrationOptions, "lo
 /** One retained mutation of the lock-first CLI. */
 interface LockFirstMutation {
   operation: `knowledge.${KnowledgeOperationCommandName}` | "account.create" | "account.disable" | TokenMutationId | RoleMutationId | AccountProviderOperationId
-    | ProjectMutationId;
+    | ProjectMutationId | ClaimOperationId | RuntimeMutationId;
   input: Record<string, unknown>;
   /** Sent as the `Idempotency-Key` header, or to the offline runner, which refuses it without retention. */
   key?: string;
@@ -851,6 +876,16 @@ interface LockFirstMutation {
    * cleanup is awaited, and the reader closed, before the store closes.
    */
   projects?: true;
+  online?: "required" | "optional" | "unbound";
+}
+
+export function runLifecycleMutation(mutation: Pick<LockFirstMutation, "input" | "key" | "success"> & {
+  operation: ClaimOperationId | RuntimeMutationId;
+}, paths: AppPaths, output: ThreadsCreateOutput): Promise<void> {
+  const { operation } = mutation;
+  const online = operation === "runtime.force_stop" || operation === "claim.force_release" ? "unbound"
+    : operation.startsWith("claim.") ? "required" : "optional";
+  return runLockFirstMutation({ ...mutation, online }, paths, output, 15_000 + runtimeExtensionMs(operation));
 }
 
 /**
@@ -861,8 +896,8 @@ interface LockFirstMutation {
  * Otherwise one offline store runs it under the lock without retention: a
  * write without a key runs, a write with a key answers
  * `unavailable`/`idempotency_unavailable` before any effect. No credential is
- * read or sent on either path: the socket's peer and the held lock are the
- * operator.
+ * read or sent for these offline-capable mutations. Online-only lifecycle
+ * commands use the saved coordination session as specified by their verb.
  */
 async function runLockFirstMutation(mutation: LockFirstMutation, paths: AppPaths, output: ThreadsCreateOutput, socketTimeoutMs: number): Promise<void> {
   const { operation, input, key } = mutation;
@@ -873,10 +908,22 @@ async function runLockFirstMutation(mutation: LockFirstMutation, paths: AppPaths
   try { lock = acquireControllerLock(paths.controllerLockPath); }
   catch (error) {
     if (!(error instanceof ControllerAlreadyRunningError)) throw notSubmitted("unavailable", "offline_lock_unavailable");
+    let presented: OperatorSessionFile | null = null;
+    if (mutation.online && mutation.online !== "unbound") {
+      try { presented = boundPresentation(paths); }
+      catch (error) { throw notSubmitted("unavailable", error instanceof SessionDescribeError ? error.error.reason : "operator_session_unavailable"); }
+      if (!presented && mutation.online === "required") throw notSubmitted("not_found", "operator_session_missing");
+    }
+    const decode = mutationReplyDecoder(mutation.success);
     let result: unknown;
     try {
       result = await requestAdminSocket(paths.adminSocketPath, input, socketTimeoutMs, mutation.maxResponseBytes ?? OPERATIONS_RESPONSE_BYTES,
-        { path: `/api/operations/${operation}`, decode: mutationReplyDecoder(mutation.success), ...(key !== undefined ? { idempotencyKey: key } : {}) });
+        { path: `/api/operations/${operation}`, ...(key !== undefined ? { idempotencyKey: key } : {}),
+          ...(presented ? { coordination: { secret: presented.secret, operator: presented } } : {}),
+          decode(status, value, headers) {
+            if (mutation.online && carriesCoordinationHeaders(headers, true)) throw new Error("Invalid admin response.");
+            return decode(status, value);
+          } });
     } catch (cause) {
       if (cause instanceof SessionDescribeError) throw cause;
       const code = (cause as NodeJS.ErrnoException).code;
@@ -890,6 +937,7 @@ async function runLockFirstMutation(mutation: LockFirstMutation, paths: AppPaths
     try { emit(result); } catch { throw committedOutputFailure(); }
     return;
   }
+  if (mutation.online) return refuseOffline(lock, true);
   if (mutation.provider !== undefined) return runOfflineProviderMutation(mutation, mutation.provider, paths, lock, output);
   let store: SqliteStateStore | null = null;
   // Project mutations only: the command's own Git reader and offline composition, ended before the store closes.

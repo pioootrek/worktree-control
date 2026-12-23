@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { Worktree } from "@/shared/contracts";
 import { ControlService } from "./control-service";
+import { runtimeEffectsOf, runtimeStep, sessionClaimFixture } from "./control-service-runtime-fixture";
 import type { GitWorktreeReader } from "./git-worktrees";
 import type { ProcessManager } from "./process-manager";
 import { ProjectLifecycle } from "./modules/lifecycle";
@@ -66,7 +67,8 @@ describe("ControlService worktree storage", () => {
     snapshot.mockReturnValue({ phase: "stopped", worktreePath: worktree.path });
     vi.mocked(storage.isBusy).mockReturnValueOnce(true);
     await expect(service.deleteWorktreeCache(project.id, worktree.path, "next")).rejects.toThrow("pomiaru dysku");
-    store.acquireReservation({ projectId: project.id, worktreePath: worktree.path, kind: "human", owner: "local-user" });
+    // A live session claim protects its pinned worktree.
+    sessionClaimFixture(store, project.id, worktree.path);
     await expect(service.deleteWorktreeCache(project.id, worktree.path, "next")).rejects.toThrow("Zwolnij blokadę");
     expect(remove).toHaveBeenCalledOnce();
     expect(recordProjectEvent).toHaveBeenCalledWith(
@@ -78,8 +80,8 @@ describe("ControlService worktree storage", () => {
     store.close();
   });
 
-  it("blocks runtime, reservation, test admission, and explicit storage refresh until deferred deletion finishes", async () => {
-    for (const conflict of ["start", "reserve", "enqueue", "refresh"] as const) {
+  it("blocks runtime, the claim and runtime hold, test admission, and explicit storage refresh until deferred deletion finishes", async () => {
+    for (const conflict of ["start", "hold", "enqueue", "refresh"] as const) {
       const directory = mkdtempSync(join(tmpdir(), `worktree-control-cache-${conflict}-`));
       directories.push(directory);
       const store = new SqliteStateStore(join(directory, "state.sqlite3"));
@@ -125,18 +127,22 @@ describe("ControlService worktree storage", () => {
       } as unknown as TestJobManager;
       const service = new ControlService(store, git, processes, undefined, commands, storage, cleaner, testCommands, tests);
 
+      const effects = runtimeEffectsOf(service, processes, () => [worktree]);
+      let held = false;
+
       const deletion = service.deleteWorktreeCache(project.id, worktree.path, "next");
       await entered;
       const pending = conflict === "start"
-        ? service.operate(project.id, "start", worktree.path)
-        : conflict === "reserve"
-          ? service.reserve({ projectId: project.id, worktreePath: worktree.path, kind: "human", owner: "local-user" })
+        ? runtimeStep(service, store, effects, project.id, "start", worktree.path)
+        : conflict === "hold"
+          // The registration hold every claim change and runtime change takes.
+          ? service.holdRegistration(project.id).then(lease => { held = true; lease.release(); })
           : conflict === "enqueue"
             ? service.enqueueTest(project.id, worktree.path, "node:test")
             : service.refreshWorktreeStorage(project.id, worktree.path);
-      await Promise.resolve();
+      for (let i = 0; i < 5; i += 1) await Promise.resolve();
       expect(start).not.toHaveBeenCalled();
-      expect(store.getActiveReservation(project.id)).toBeNull();
+      expect(held).toBe(false);
       expect(storage.queue).not.toHaveBeenCalled();
       expect(enqueue).not.toHaveBeenCalled();
 
@@ -144,7 +150,7 @@ describe("ControlService worktree storage", () => {
       await deletion;
       await pending;
       if (conflict === "start") expect(start).toHaveBeenCalledOnce();
-      else if (conflict === "reserve") expect(store.getActiveReservation(project.id)?.worktreePath).toBe(worktree.path);
+      else if (conflict === "hold") expect(held).toBe(true);
       else if (conflict === "enqueue") expect(enqueue).toHaveBeenCalledOnce();
       else expect(storage.queue).toHaveBeenCalledTimes(2);
       store.close();
@@ -164,11 +170,11 @@ describe("ControlService worktree storage", () => {
     const service = new ControlService(store, git, processes, undefined, undefined, undefined, cleaner);
     const deletion = service.deleteWorktreeCache(project.id, worktree.path, "next");
     await vi.waitFor(() => expect(cleaner.remove).toHaveBeenCalledOnce());
-    const reservation = service.reserve({ projectId: project.id, worktreePath: worktree.path, kind: "human", owner: "local-user" });
+    // The registration hold of a claim or runtime change waits behind the deletion and is granted after its failure.
+    const waiting = service.holdRegistration(project.id);
     rejectCleaner(new Error("cleaner failed"));
     await expect(deletion).rejects.toThrow("cleaner failed");
-    await reservation;
-    expect(store.getActiveReservation(project.id)).not.toBeNull();
+    (await waiting).release();
     store.close();
   });
 

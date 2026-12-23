@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { TestJobManager } from "@/server/test-job-manager";
 import { nullLogWriter } from "@/server/log-writer";
 import type { ProjectTestCommandResolver } from "@/server/test-command";
@@ -26,7 +27,7 @@ import { legacyMemberships } from "./legacy-memberships";
 export const EXISTING_HUMAN = "69849424-2aba-4fdd-b4fa-a394a77a193c";
 export const SECRET = "sentinel-foreign-lease-env-command-log";
 let peers = 1;
-export async function runtimeReaderFixture(options: { mutations?: boolean; verification?: boolean; configuration?: boolean } = {}) {
+export async function runtimeReaderFixture(options: { verification?: boolean; configuration?: boolean } = {}) {
   const files = cliFixture(), lock = acquireControllerLock(files.paths.controllerLockPath), store = new SqliteStateStore(files.paths.databasePath);
   const repoA = options.verification ? join(files.root,"a") : "/code/a", repoB = options.verification ? join(files.root,"b") : "/code/b";
   if (options.verification) { mkdirSync(repoA); mkdirSync(repoB); }
@@ -57,8 +58,35 @@ export async function runtimeReaderFixture(options: { mutations?: boolean; verif
   // credential are synthetic rows sponsored by the existing human, which the runtime policy accepts.
   const scoped = seedScopedRuntimeAgent(store, a.id, ["projects:read", "claims:manage", "tests:run"], EXISTING_HUMAN, "unchanged agent", null, oldIdentity);
   const agent = { id: scoped.agentId }, oldAgentActor = oldIdentity.authenticateBearer(scoped.token);
-  store.acquireReservation({ projectId: a.id, worktreePath: repoA, kind: "agent", owner: `agent:mcp:${SECRET}`, reason: SECRET, ttlSeconds: 600,
-    maximumLifetimeSeconds: 3600, leaseTokenHash: "a".repeat(64), idempotencyKey: "foreign-lease", binding: { principalId: agent.id, credentialId: oldAgentActor.credentialId! } });
+  // Its live claim on A: a coordination-session claim through the store's claim slot writer (schema 61 retired the
+  // legacy reservation writers; D3-4/D3-5). The holder is a synthetic session of that agent's credential, so no legacy
+  // owner, lease token or provider session of this fixture is its holder, and its reason is never released.
+  const foreignHolder = Object.freeze({ id: randomUUID(), generation: 1,
+    binding: Object.freeze({ kind: "credential" as const, path: "agent_token" as const, credentialId: oldAgentActor.credentialId!, generation: 1 }) });
+  const foreignClaim = store.claimSlots().acquire({ registrationId: a.id, claimId: randomUUID(), worktreePath: repoA, reason: SECRET,
+    holder: foreignHolder, ttlMs: 1_800_000, now: Date.now() });
+  if (foreignClaim.outcome !== "acquired") throw new Error(`Fixture claim refused: ${foreignClaim.outcome}`);
+  /**
+   * A live coordination-session claim on `registrationId` through the same slot writer, for a holder of `kind`: an
+   * agent credential, the local operator or a provider (human) session. All are synthetic sessions; the legacy surfaces
+   * under test can present none of them, so the claim protects the registration from each of them alike. Its claim ID.
+   */
+  const sessionClaim = (kind: "agent" | "operator" | "human" = "human", registrationId: string = a.id, worktreePath: string = repoA) => {
+    const binding = kind === "operator"
+      ? { kind: "local_operator" as const, installationId: "f".repeat(64), actor: "operator" as const, via: "unix" as const, mode: "token" as const, policyGeneration: 0 }
+      : { kind: "credential" as const, path: kind === "agent" ? "agent_token" as const : "provider_session" as const, credentialId: randomUUID(), generation: 1 };
+    const acquired = store.claimSlots().acquire({ registrationId, claimId: randomUUID(), worktreePath, reason: SECRET,
+      holder: { id: randomUUID(), generation: 1, binding }, ttlMs: 1_800_000, now: Date.now() });
+    if (acquired.outcome !== "acquired") throw new Error(`Fixture claim refused: ${acquired.outcome}`);
+    return acquired.claim.claimId;
+  };
+  /** Force-releases one live claim by its ID as the human break-glass would. */
+  const releaseClaim = (claimId: string, registrationId: string = a.id) => {
+    const released = store.claimSlots().forceRelease({ registrationId, claimId, now: Date.now(), by: "fixture" });
+    if (released.outcome !== "released") throw new Error(`Fixture release refused: ${released.outcome}`);
+  };
+  /** Force-releases the foreign claim as a human break-glass would, leaving registration A unclaimed. */
+  const releaseForeignClaim = () => releaseClaim(foreignClaim.claim.claimId);
   const authentication = new AuthenticationService(store); store.requireAdmission();
   let runtime: AuthenticationProviderRuntime | undefined;
   const load = vi.fn(async (input: Parameters<typeof loadAuthenticationProvider>[0]) => { runtime = await loadAuthenticationProvider(input); return runtime; });
@@ -98,7 +126,7 @@ export async function runtimeReaderFixture(options: { mutations?: boolean; verif
     hooks.resolve?.(); return {preset,executable:process.execPath,cwd:path,args:["-e",`require('fs').appendFileSync(${JSON.stringify(marker)},'spawn\\n');console.log('${SECRET}');setTimeout(()=>{},${delay})`]};
   }) };
   const manager = options.verification ? await store.admission.run(() => new TestJobManager(store,nullLogWriter)) : undefined;
-  const service = new ControlService(store, git, processes, undefined, options.mutations ? commands as never : undefined, undefined, undefined,
+  const service = new ControlService(store, git, processes, undefined, commands as never, undefined, undefined,
     (options.verification || options.configuration) ? testCommands as unknown as ProjectTestCommandResolver : undefined, manager, undefined, undefined, undefined, composition.identity);
 
   const admin = await listenAdminSocket(files.paths.adminSocketPath, body => composition.execute(body));
@@ -109,7 +137,7 @@ export async function runtimeReaderFixture(options: { mutations?: boolean; verif
   // after `listen` reaches the same adapter, runtime and pinned configuration. No cookie runtime read route is bound:
   // human project reads are the shared project.* operations since D3-1e (provider-project-reads.test.ts); the
   // ControlService scoped reads stay reachable directly, inside admission, for the deferred membership APIs.
-  const binding = Object.freeze({ origin: ORIGIN, ...(options.mutations ? {runtimeMutations:service} : {}), ...(options.verification ? {verification:service} : {}), ...(options.configuration ? {configuration:service} : {}), trustedFixturePeer: peer });
+  const binding = Object.freeze({ origin: ORIGIN, ...(options.verification ? {verification:service} : {}), ...(options.configuration ? {configuration:service} : {}), trustedFixturePeer: peer });
   const prepare = () => composition.prepareBrowserAuthentication(binding);
   let http: ReturnType<typeof createServer> | undefined;
   const listen = async () => {
@@ -202,6 +230,6 @@ export async function runtimeReaderFixture(options: { mutations?: boolean; verif
     await manager?.shutdown(); await admin.close(); await composition.dispose(); await store.closeAfterDrain(); lock.release();
   };
   const close = async () => { await detach(); files.remove(); };
-  return { ...files, store, composition, service, load, a, b, human: principal.id, legacyBearer, agentActor,
+  return { ...files, store, composition, service, load, a, b, human: principal.id, legacyBearer, agentActor, foreignClaim: foreignClaim.claim, releaseForeignClaim, sessionClaim, releaseClaim,
     installationToken, states, hooks, git, start, stop, commands, manager, testCommands, marker, observation, setDelay:(ms:number)=>{delay=ms;}, core, disable, enroll, provision, recover, listen, legacy, set, revoke, actor, sql, runtime: () => runtime!, detach, close };
 }

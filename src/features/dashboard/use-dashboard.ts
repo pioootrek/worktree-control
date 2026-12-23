@@ -6,7 +6,8 @@ import { EMPTY_RESOURCES } from "@/features/runtime/defaults";
 
 import { parseResponse } from "@/features/control-client";
 import { beginTabCoordination, endTabCoordination, type TabCoordination } from "@/features/coordination/tab-coordination";
-import { describeSession, listAllProjects, ProjectReadError, projectRegistrations, type ProjectId, type ProjectReadCredential, type SessionDescription } from "@/features/projects/project-reads-client";
+import { describeSession, listAllProjects, ProjectReadError, projectRegistrations, runtimeMetrics, type ProjectId, type ProjectReadCredential, type SessionDescription } from "@/features/projects/project-reads-client";
+import { NO_VIEWS, registrationViews, type RegistrationViews } from "@/features/projects/registry-claims";
 import { endInstallationDraftSession } from "@/features/knowledge/installation-draft-session";
 import { useI18n } from "@/i18n/provider";
 import { readStoredValue, removeStoredValue, writeStoredValue } from "@/lib/browser-storage";
@@ -15,7 +16,6 @@ import type {
   DashboardChangeEvent,
   DashboardLiveResponse,
   DashboardSection,
-  RuntimeMetricsResponse,
   RuntimeResourceMetrics,
 } from "@/shared/contracts";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -133,6 +133,12 @@ export function useDashboard(sessionsActive = false) {
    * whenever the cards are. Project management confirms it on its own fresh read.
    */
   const [registryParents, setRegistryParents] = useState<ReadonlyMap<string, ProjectId | null>>(NO_PARENTS);
+  /**
+   * The registry's view of each shown registration's claim (its relation to this session, its own claim's ID and
+   * expiry, the exact claim a human may force to release), cleared with the cards. Nothing of a claim comes from the
+   * aggregate.
+   */
+  const [registryViews, setRegistryViews] = useState<RegistrationViews>(NO_VIEWS);
   const [token, setToken] = useState("");
   const [mcpDiagnostics, setMcpDiagnostics] = useState<McpDiagnosticsRead & { credential: string }>({ credential: "", body: null, receivedAt: 0, loading: false, error: null });
   const refreshDiagnostics = useRef<(() => void) | null>(null);
@@ -230,6 +236,7 @@ export function useDashboard(sessionsActive = false) {
       setProjectsUnavailable(false);
       setIncompleteProjects([]);
       setRegistryParents(NO_PARENTS);
+      setRegistryViews(NO_VIEWS);
       setRefreshFailure(null);
       setError(null);
       setNotice(null);
@@ -290,6 +297,7 @@ export function useDashboard(sessionsActive = false) {
         fatal: cause => isAbort(cause) || refusesCredential(cause),
       });
       if (items === null || generation.current !== activeGeneration) return null;
+      // The claim ID of a registration is read on demand, when an action or a display needs it: nothing is read ahead.
       return { items, dashboard: aggregate.value };
     };
     const operation = (async () => {
@@ -321,6 +329,7 @@ export function useDashboard(sessionsActive = false) {
                 setData(current => ({ ...current, projects: [], capacity: { ...current.capacity, holders: [] } }));
                 setIncompleteProjects([]);
                 setRegistryParents(NO_PARENTS);
+                setRegistryViews(NO_VIEWS);
                 setProjectsUnavailable(true);
               }
               throw cause;
@@ -333,6 +342,7 @@ export function useDashboard(sessionsActive = false) {
             setRefreshFailure(null);
             setIncompleteProjects(joined.incomplete);
             setRegistryParents(registrationParents(result.items));
+            setRegistryViews(registrationViews(result.items));
             setData((current) => {
               const resources = new Map(current.projects.map((project) => [project.project.id, project.runtime.resources]));
               return {
@@ -385,7 +395,6 @@ export function useDashboard(sessionsActive = false) {
                     resources: newestResources(snapshot.runtime.resources ?? EMPTY_RESOURCES, update.runtime.resources ?? EMPTY_RESOURCES),
                   } : snapshot.runtime,
                   lastLaunchedAt: update.lastLaunchedAt ?? snapshot.lastLaunchedAt,
-                  reservation: update.reservation !== undefined ? update.reservation : snapshot.reservation,
                   storage: update.storage ?? snapshot.storage,
                   testRuns: update.testRuns ?? snapshot.testRuns,
                   testHistoryComplete: update.testHistoryComplete ?? snapshot.testHistoryComplete,
@@ -438,6 +447,7 @@ export function useDashboard(sessionsActive = false) {
     setProjectsUnavailable(false);
     setIncompleteProjects([]);
     setRegistryParents(NO_PARENTS);
+    setRegistryViews(NO_VIEWS);
     // Nothing the previous credential's session reported stays on screen.
     setRefreshFailure(null);
     setError(null);
@@ -483,6 +493,7 @@ export function useDashboard(sessionsActive = false) {
     setProjectsUnavailable(false);
     setIncompleteProjects([]);
     setRegistryParents(NO_PARENTS);
+    setRegistryViews(NO_VIEWS);
     setRefreshFailure(null);
     setError(null);
     setNotice(null);
@@ -586,12 +597,13 @@ export function useDashboard(sessionsActive = false) {
         try {
           const change = JSON.parse(payload) as DashboardChangeEvent;
           eventVersion.current = JSON.stringify([change.epoch, change.revision]);
-          if (change.kinds.includes("topology") || change.kinds.includes("metadata")) {
+          // A claim is the registry's: its change is read from the registry, never from the aggregate's sections.
+          if (change.kinds.includes("topology") || change.kinds.includes("metadata") || change.kinds.includes("reservation")) {
             void reconcile(token, { bootstrap: true }, owner);
             return;
           }
           const sections = change.kinds.filter((kind): kind is DashboardSection =>
-            ["runtime", "reservation", "tests", "storage", "controller"].includes(kind),
+            ["runtime", "tests", "storage", "controller"].includes(kind),
           );
           void reconcile(token, { projectIds: change.allProjects ? [] : change.projectIds, sections }, owner);
         } catch {
@@ -640,6 +652,13 @@ export function useDashboard(sessionsActive = false) {
    */
   const reportError = useCallback((message: string | null) => {
     if (generation.current === sessionGeneration) setError(message);
+  }, [sessionGeneration]);
+
+  /** Shows a success notice for this render's session; a notice of a replaced session is dropped, as for `mutate`. */
+  const notify = useCallback((message: string) => {
+    if (generation.current !== sessionGeneration) return;
+    setNotice(message);
+    setError(null);
   }, [sessionGeneration]);
 
   /**
@@ -714,15 +733,12 @@ export function useDashboard(sessionsActive = false) {
       if (!monitoredProjectIds || metricsPolling || cancelled || document.hidden) return;
       metricsPolling = true;
       try {
-        const response = await fetch("/api/metrics", {
-          cache: "no-store",
-          signal: controller.signal,
-          headers: { "X-Worktree-Control-Token": token },
-        });
-        const body = await parseResponse<RuntimeMetricsResponse>(response, t("http.error", { status: response.status }));
+        // `runtime.metrics` on the operations surface, with this session's own credential and the tab's binding.
+        if (!knowledgeCredential) return;
+        const items = await runtimeMetrics(knowledgeCredential, { signal: controller.signal, ...(knowledgeCoordination ? { tab: knowledgeCoordination } : {}) });
         if (cancelled) return;
         setObservedAt(Date.now());
-        const metrics = new Map(body.projects.map(({ projectId, resources }) => [projectId, resources]));
+        const metrics = new Map<string, RuntimeResourceMetrics>(items.map(({ registrationId, resources }) => [registrationId, resources]));
         setData((current) => ({
           ...current,
           projects: current.projects.map((snapshot) => ({
@@ -754,8 +770,8 @@ export function useDashboard(sessionsActive = false) {
       document.removeEventListener("visibilitychange", visibility);
       if (refreshDiagnostics.current === refresh) refreshDiagnostics.current = null;
     };
-  }, [monitoredProjectIds, sessionsActive, locale, t, token]);
+  }, [monitoredProjectIds, sessionsActive, locale, t, token, knowledgeCredential, knowledgeCoordination]);
 
   return { mcpDiagnostics: mcpDiagnostics.credential === token ? mcpDiagnostics : { body: null, receivedAt: 0, loading: false, error: null }, refreshMcpDiagnostics: () => refreshDiagnostics.current?.(), data, observedAt, token, accessRequired, signIn, signOut, knowledge,
-    knowledgeChange, userBackupsSession, sessionGeneration, projectsListed, refreshProjects, loading, projectsUnavailable, incompleteProjects, registryParents, refreshFailure, error, notice, dismissNotice: () => setNotice(null), mutate, setError: reportError, runningCount };
+    knowledgeChange, userBackupsSession, sessionGeneration, projectsListed, refreshProjects, loading, projectsUnavailable, incompleteProjects, registryParents, registryViews, refreshFailure, error, notice, notify, dismissNotice: () => setNotice(null), mutate, setError: reportError, runningCount };
 }

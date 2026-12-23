@@ -118,7 +118,7 @@ describe("owning CLI shutdown sequence with installed listeners", () => {
       await vi.waitFor(() => f.closers.forEach(close => expect(close).toHaveBeenCalledOnce()));
       expect([f.controller, f.mcp, f.remote, f.admin].map(owner => owner.server.listening)).toEqual([false, false, false, false]);
       await expect(post(f.httpPath, machine.token, {})).rejects.toThrow();
-      await expect(f.service.reserve({ projectId: "unknown", worktreePath: f.root, owner: "local-user", kind: "human", reason: "new" })).rejects.toThrow("zamykany");
+      await expect(f.service.holdRegistration("unknown")).rejects.toMatchObject({ reason: "closing" });
       expect(settled).toBe(false); expect(existsSync(f.lockPath)).toBe(true); expect(existsSync(`${f.path}.owner.lock`)).toBe(true);
       hold.resume(); await hold.pending;
       // The socket was accepted, but HTTP application dispatch had not entered

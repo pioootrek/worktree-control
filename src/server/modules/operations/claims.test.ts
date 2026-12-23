@@ -9,6 +9,7 @@ import {
   type ClaimAcquireRequest, type ClaimForceReleaseRequest, type ClaimPorts, type ClaimReleaseRequest, type ClaimRenewRequest,
 } from "./claims";
 import { sameSession, type CoordinationSessionRef } from "./coordination-binding";
+import { OperationError } from "./errors";
 import { grantAllowed } from "./grants";
 import { OperationRegistry } from "./operation";
 import { createWorld, credentialSession, localOperatorSession, MemoryIdempotency, P, presented } from "./operations-fixture";
@@ -134,11 +135,19 @@ function claimWorld() {
   ]);
   const hooks: { prepare?: () => void } = {};
   const leases = { prepared: 0, released: 0 };
+  /** D3-5: the lifecycle holds of renew and both releases, and whether each was released inside admission. */
+  const holds = { held: 0, released: 0, writesWhileHeld: [] as string[] };
   const base: ClaimPorts = {
     async prepare(request) {
       leases.prepared++;
       hooks.prepare?.();
       return { worktreeAvailable: worktrees.get(request.registrationId)?.has(request.worktreePath) ?? false, release: () => { leases.released++; } };
+    },
+    // D3-5: the registration's lifecycle hold of renew and both releases.
+    async hold() {
+      holds.held++;
+      const writes = store.writes.length;
+      return { release: () => { holds.released++; holds.writesWhileHeld.push(...store.writes.slice(writes)); } };
     },
     projectStatus: id => directory.statuses.get(id) ?? null,
     legacyOccupied: id => { store.reads++; return store.legacy.has(id); },
@@ -151,7 +160,7 @@ function claimWorld() {
   /** The ports the definitions use; a case may replace one store answer. */
   const ports: ClaimPorts = { ...base };
   const definitions = createClaimOperations({
-    prepare: (request, signal) => ports.prepare(request, signal), projectStatus: id => ports.projectStatus(id),
+    prepare: (request, signal) => ports.prepare(request, signal), hold: (id, signal) => ports.hold(id, signal), projectStatus: id => ports.projectStatus(id),
     legacyOccupied: (id, now) => ports.legacyOccupied(id, now), readClaim: (id, now) => ports.readClaim(id, now),
     acquire: request => ports.acquire(request), renew: request => ports.renew(request), release: request => ports.release(request),
     forceRelease: request => ports.forceRelease(request),
@@ -182,7 +191,7 @@ function claimWorld() {
   /** The slot and instance as the resolver answers them now. */
   const slot = (registrationId = REG) => resolver.resolve(claimSlotRef(registrationId));
   const instance = (registrationId: string, claimId: string) => resolver.resolve(claimInstanceRef(registrationId, claimId));
-  return { fixture, directory, store, worktrees, hooks, leases, ports, base, operations, definitions, registry, idempotency, resolver, runner,
+  return { fixture, directory, store, worktrees, hooks, leases, holds, ports, base, operations, definitions, registry, idempotency, resolver, runner,
     alice, bob, maria, carol, robot, aliceWith, run, slot, instance, operatorOn };
 }
 type ClaimWorld = ReturnType<typeof claimWorld>;
@@ -248,12 +257,10 @@ describe("claim operations: definitions", () => {
       retain: true, excludedListeners: ["mcp", "worker", "offline"], transitions: ["claim", "slot"], publicKeys: ["registrationId", "claimId", "released"],
       requirement: { require: { kind: "all", of: [{ kind: "project", permission: "runtime:administer", resource: "claim" }, { kind: "same_project", resources: ["slot", "claim"] }] }, agents: false },
     });
-    // Both releases commit at entry; nothing but acquire waits outside admission; force release needs no session.
-    for (const id of ["claim.release", "claim.force_release"] as const) {
-      expect(definitions[id].effect.commitPoint).toBeUndefined();
-      expect(definitions[id].acquire).toBeUndefined();
-    }
-    expect(definitions["claim.renew"].acquire).toBeUndefined();
+    // Both releases commit at entry; force release needs no session. D3-5: every one of the four waits outside admission
+    // for the registration's lifecycle hold (acquire: inside its preparation), held through the write and its confirmation.
+    for (const id of ["claim.release", "claim.force_release"] as const) expect(definitions[id].effect.commitPoint).toBeUndefined();
+    for (const id of ["claim.acquire", "claim.renew", "claim.release", "claim.force_release"] as const) expect(typeof definitions[id].acquire).toBe("function");
     expect("liveSession" in definitions["claim.force_release"].requirement).toBe(false);
     // The registry seals each one unchanged.
     for (const id of Object.keys(definitions) as ClaimOperationId[]) expect(operations[id].requirement).toEqual(definitions[id].requirement);
@@ -866,6 +873,59 @@ describe("claim.release and claim.force_release", () => {
       expect(await world.run("claim.acquire", world.alice.context, input, "k-acquire")).toMatchObject(refusal("conflict", "resource_changed"));
     });
     expect(world.instance(REG, successor)).toMatchObject({ relation: { holder: world.bob.session } });
+  });
+
+  it("hold the registration's lifecycle coordination through the write and its confirmation (D3-5)", async () => {
+    const world = claimWorld();
+    const claimId = await acquired(world, world.alice.context);
+    expect(world.holds).toEqual({ held: 0, released: 0, writesWhileHeld: [] });
+    expect(await world.run("claim.renew", world.alice.context, { registrationId: REG, claimId })).toMatchObject({ ok: true });
+    expect(await world.run("claim.release", world.alice.context, { registrationId: REG, claimId })).toMatchObject({ ok: true });
+    // One hold per operation, released exactly once, after its own store write.
+    expect(world.holds).toEqual({ held: 2, released: 2, writesWhileHeld: ["renew", "release"] });
+    const forced = await acquired(world, world.bob.context);
+    expect(await world.run("claim.force_release", world.maria.context, { registrationId: REG, claimId: forced })).toMatchObject({ ok: true });
+    expect(world.holds).toEqual({ held: 3, released: 3, writesWhileHeld: ["renew", "release", "forceRelease"] });
+  });
+
+  it("refuses before any write when the hold is refused, and answers after the fresh decision (D3-5)", async () => {
+    const world = claimWorld();
+    const claimId = await acquired(world, world.alice.context);
+    world.ports.hold = async () => { throw new OperationError("unavailable", "request_cancelled", { retry: "retry" }); };
+    await writesNothing(world, async () => {
+      expect(await world.run("claim.release", world.alice.context, { registrationId: REG, claimId })).toMatchObject(refusal("unavailable", "request_cancelled"));
+    });
+    // Grants lost while waiting: the fresh decision of phase 3 answers, not the hold's own refusal.
+    world.ports.hold = async () => { world.fixture.grants.revokeAll(world.alice.id); throw new OperationError("unavailable", "controller_closing"); };
+    await writesNothing(world, async () => {
+      expect(await world.run("claim.release", world.alice.context, { registrationId: REG, claimId })).toMatchObject(MASKED);
+    });
+  });
+
+  it("confirm only the store's own revision: a successor's acquisition and release before the confirmation is never confirmed (D3-5)", async () => {
+    const world = claimWorld();
+    const claimId = await acquired(world, world.alice.context);
+    // The store releases at revision 2; a successor then acquires (3) and releases (4) before the runner confirms.
+    world.ports.release = request => {
+      const answer = world.base.release(request);
+      const row = world.store.rows.get(REG)!;
+      row.revision += 2;
+      return answer;
+    };
+    expect(await world.run("claim.release", world.alice.context, { registrationId: REG, claimId }, "k-exact"))
+      .toMatchObject(refusal("conflict", "transition_unconfirmed", "committed"));
+    expect(world.idempotency.states()).toEqual(["unknown"]);
+    // The same for an acquisition whose slot moved on before the confirmation.
+    world.ports.release = request => world.base.release(request);
+    world.ports.acquire = request => {
+      const answer = world.base.acquire(request);
+      const row = world.store.rows.get(REG)!;
+      row.revision += 2;
+      row.claim = { ...row.claim!, holder: request.holder };
+      return answer;
+    };
+    expect(await world.run("claim.acquire", world.alice.context, { registrationId: REG, worktreePath: PATH }, "k-exact-acquire"))
+      .toMatchObject(refusal("conflict", "transition_unconfirmed", "committed"));
   });
 
   it("report an unconfirmed transition as committed, and a retry as unknown (control 10)", async () => {

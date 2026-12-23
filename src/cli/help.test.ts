@@ -60,7 +60,7 @@ describe("CLI help and version", () => {
   it("lists every real top-level command once", () => {
     const commands = CLI_HELP.split("\n").filter((line) => /^ {2}\S/.test(line)).map((line) => line.trim().split(/\s{2,}/)[0]);
     expect(commands).toEqual([
-      "start", "service", "auth", "session describe", "session open|renew|close", "projects", "account", "role", "admin-role", "backup", "project", "doctor", "test-run", "knowledge", "vault", "remote-verification",
+      "start", "service", "auth", "session describe", "session open|renew|close", "claim", "runtime", "projects", "account", "role", "admin-role", "backup", "project", "doctor", "test-run", "knowledge", "vault", "remote-verification",
       "sandbox", "upgrade", "config mcp", "config path", "mcp diagnostics", "help, --help, -h", "--version, -v",
     ]);
   });

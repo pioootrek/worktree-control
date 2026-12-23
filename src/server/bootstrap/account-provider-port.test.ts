@@ -1,5 +1,7 @@
 // test-tier: heavy (durable SQLite stores)
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { IncomingMessage, ServerResponse } from "node:http";
+import { Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -79,6 +81,25 @@ async function fixture(options: { configure?: boolean } = {}) {
     admin.accountProviderPort().recover({ accountId: accountId(target), newPassword: PASSWORD, ...(factors ? { factors } : {}) }, value);
   return { store, admin, runtime, loadProvider, calls, behaviour, hooks, enroll, recover, setMaintenance: (value: boolean) => { maintenance = value; } };
 }
+
+describe("browser authentication after the runtime cutover", () => {
+  it("terminally refuses the retired mutation route with a provider cookie", async () => {
+    const { admin } = await fixture();
+    const browser = await admin.prepareBrowserAuthentication({ origin: "https://fixture.example" });
+    const socket = new Socket();
+    try {
+      const request = new IncomingMessage(socket);
+      request.method = "POST";
+      request.url = "/api/runtime/mutate";
+      request.headers = { host: "fixture.example", origin: "https://fixture.example", cookie: "__Secure-wtc.session=fixture" };
+      const response = new ServerResponse(request);
+      const end = vi.spyOn(response, "end");
+      expect(await browser.handle(request, response)).toBe(true);
+      expect(response.statusCode).toBe(401);
+      expect(end).toHaveBeenCalledExactlyOnceWith(JSON.stringify({ code: "invalid_credential" }));
+    } finally { socket.destroy(); }
+  });
+});
 
 describe("account provider port (D3-1d)", () => {
   it("is one stable port that hands the pinned lifetime's runtime the trusted author as actor and the hooked decision points", async () => {

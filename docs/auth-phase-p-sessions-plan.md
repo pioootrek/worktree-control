@@ -364,9 +364,10 @@ holder by value: the session ID, session generation and binding facts that
 `sameSession` compares, without a reference to the session row, a verifier
 or a token. A claim's TTL is not capped at its session's lifetime. When the
 session ends, renewal stops and the claim expires within one TTL, at most
-30 minutes. D3-4a builds no background renewal; it is part of a later D3-4
-step. The unmounted D3-4a definitions are in the
-[contract](authorization-contract.md#claims-d3-4a-unmounted).
+30 minutes. The MCP scheduler submits `claim.renew` under the original
+binding. A queued renewal checks the activity deadline again at admission.
+The operation definitions are in the
+[contract](authorization-contract.md#claims-and-runtime-d3-4-and-d3-5).
 
 ## Capacity proposal
 

@@ -749,7 +749,27 @@ describe("projects CLI mount (D2a)", () => {
       ["/api/operations/project.status", { projectId: "project-a", compact: true, afterRegistrationId: "r-0" }, undefined],
       ["/api/operations/project.status", { projectId: "project-a", afterRegistrationId: "r-1" }, undefined],
     ]);
+    const ownClaim = { claimId: "11111111-2222-4333-8444-555555555555", worktreePath: "/tree", expiresAt: "2026-12-22T13:00:00.000Z" };
+    const claimed = { ...summary("r-2"), claim: "own", claimWorktreePath: "/tree" };
+    const own = { ...detail("r-2"), ...claimed, ownClaim, claimHolder: { kind: "operator", accountId: null } };
+    const other = { ...detail("r-2"), claim: "other", forceReleaseClaimId: ownClaim.claimId, claimHolder: { kind: "installation", accountId: null } };
+    for (const registration of [own, other]) {
+      next = page([registration], { compact: false });
+      await runProjectsCommand(["status", "project-a"], f.paths, f.write);
+      expect(JSON.parse(f.lines.pop()!)).toEqual(next);
+    }
+    const list = (projectId: string | null) => ({ items: [{ projectId, name: "Alpha", status: projectId ? "active" : null,
+      registrations: [{ ...claimed, ownClaim }], registrationsTruncated: false }], nextCursor: null });
+    next = list(null);
+    await runProjectsCommand(["list"], f.paths, f.write);
+    expect(JSON.parse(f.lines.pop()!)).toEqual(next);
+    next = list("project-a");
+    await expect(runProjectsCommand(["list"], f.paths, f.write)).rejects.toMatchObject({ error: operationError("admin_invalid_response") });
     const rejected: ReadonlyArray<[name: string, args: string[], body: unknown]> = [
+      ["own receipt in a compact page", ["--compact"], page([{ ...claimed, ownClaim }])],
+      ["pin without a claim", ["--compact"], page([{ ...summary("r-2"), claimWorktreePath: "/tree" }])],
+      ["force ID on own claim", [], page([{ ...own, forceReleaseClaimId: ownClaim.claimId }], { compact: false })],
+      ["mismatched pin", [], page([{ ...own, claimWorktreePath: "/elsewhere" }], { compact: false })],
       ["another project", ["--compact"], page([], { projectId: "project-b" })],
       ["the other form", ["--compact"], page([], { compact: false })],
       ["detail entries for a compact request", ["--compact"], page([detail("r-2")])],

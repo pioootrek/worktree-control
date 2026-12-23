@@ -57,14 +57,11 @@ function adapter(assertAvailable?: () => void) {
 }
 describe("authentication request lifetime and socket peer", () => {
   it.each([
-    ["mutate", "no_managed_server", 409, "no_managed_server", undefined],
     ["tests", "test_environment_denied", 403, "test_environment_denied", undefined],
     ["tests", "discovery_limit", 409, "discovery_limit", undefined],
     ["tests", "test_queue_unavailable", 503, "test_queue_unavailable", undefined],
-    ["mutate", "capacity", 409, "capacity", undefined],
     ["configuration", "capacity", 409, "capacity", undefined],
     ["tests", "preset_discovery_unavailable", 503, "runtime_read_unavailable", "1"],
-    ["mutate", "runtime_operation_failed", 503, "runtime_read_unavailable", "1"],
     ["configuration", "private_unknown_code", 503, "runtime_read_unavailable", "1"],
   ] as const)("classifies authenticated %s refusal %s without disclosing details", async (route, code, status, publicCode, retry) => {
     const execute = vi.fn().mockRejectedValue(new ScopedRuntimeError(code, "private project, profile and capacity-holder details"));
@@ -72,7 +69,7 @@ describe("authentication request lifetime and socket peer", () => {
     const application = { execute };
     const value = new AuthenticationHttp({ origin: "https://controller.test", admission: directAdmission, limits,
       runtime: { authenticateRequest } as never,
-      runtimeMutations: application as never, verification: application as never, configuration: application as never,
+      verification: application as never, configuration: application as never,
       status: () => ({ mode: "better-auth", loginAvailable: true }) });
     const request = incoming("127.0.0.1"), response = outgoing();
     request.url = `/api/runtime/${route}`;
@@ -90,8 +87,8 @@ describe("authentication request lifetime and socket peer", () => {
     const f = adapter();
     // `/api/runtime/read` and `/api/identity` (D3-1e) and `/api/knowledge` (D3-3b) were retired: without
     // a cookie they are not claimed here, so the API listener answers them; the surviving runtime routes still are.
-    const retired = ["/api/runtime/read", "/api/identity", "/api/knowledge", "/api/runtime/unknown"];
-    for (const path of ["/api/runtime/mutate", "/api/runtime/tests", "/api/runtime/configuration", ...retired]) {
+    const retired = ["/api/runtime/mutate", "/api/runtime/read", "/api/identity", "/api/knowledge", "/api/runtime/unknown"];
+    for (const path of ["/api/runtime/tests", "/api/runtime/configuration", ...retired]) {
       const request = incoming("127.0.0.1"); request.url = path;
       const response = outgoing();
       const claimed = !retired.includes(path);
@@ -106,7 +103,7 @@ describe("authentication request lifetime and socket peer", () => {
     const application = { execute };
     const value = new AuthenticationHttp({ origin: "https://controller.test", admission: directAdmission, limits,
       runtime: { authenticateRequest, browser: f.browser } as never,
-      runtimeMutations: application as never, verification: application as never, configuration: application as never,
+      verification: application as never, configuration: application as never,
       status: () => ({ mode: "better-auth", loginAvailable: true }) });
     for (const path of retired) for (const method of ["POST", "GET"]) {
       const request = incoming("127.0.0.1"); request.url = path; request.method = method;

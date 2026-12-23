@@ -66,8 +66,15 @@ export type AttachmentRetry = Readonly<{ value: unknown }>;
 export type TransitionResult =
   | { kind: "unchanged" }
   | { kind: "removed" }
-  /** `projectId: null`: the slot is now parentless (no project); a change to or from it is a reparenting like any other. */
-  | { kind: "changed"; projectId: ProjectId | null; relation: ResourceRelation | null };
+  /**
+   * `projectId: null`: the slot is now parentless (no project); a change to or
+   * from it is a reparenting like any other. `version` (exact confirmation,
+   * D3-5): the resolver version the store returned for its write; when given,
+   * the runner confirms only a resolution with exactly that version, so a
+   * successor's later writes (an acquisition and a release before the
+   * confirmation, for example) are never confirmed as this effect's own.
+   */
+  | { kind: "changed"; projectId: ProjectId | null; relation: ResourceRelation | null; version?: number };
 
 /** Scope of every effect. */
 export interface EffectScope extends PhaseScope {
@@ -79,6 +86,14 @@ export interface EffectScope extends PhaseScope {
    * the handler settled.
    */
   transition(slot: string, result: TransitionResult): void;
+}
+
+/** What one fresh decision between steps of an idle effect allowed (D3-5): its own clock sample and resolution. */
+export interface RecheckPhase {
+  /** The phase's time: one new sample of the runtime clock, the one its decision and resolution used. */
+  readonly now: number;
+  /** The current resolution that decision allowed (past the commit point: as the release rules confirm it). */
+  readonly resources: ResolvedResources;
 }
 
 /** Scope of an idle effect, which runs outside admission. */
@@ -94,8 +109,30 @@ export interface IdleEffectScope extends EffectScope {
    * rethrown unchanged by the handler past its commit point is reported with
    * its own category and reason and effect `committed`: the earlier steps
    * happened, the refused one did not begin.
+   *
+   * D3-5: before the commit point a delivery's (`mutationRelease`) release
+   * policy applies as well. With `read`, the call resolves to what `read`
+   * returns: it runs synchronously in the same admitted phase, right after
+   * that phase's decision, with that phase's time and resolution, for
+   * synchronous store reads the next step needs; a throw is that step's
+   * refusal (classified, effect as for any refusal of `recheck`).
    */
   recheck(): Promise<void>;
+  recheck<T>(read: (phase: RecheckPhase) => T): Promise<T>;
+  /**
+   * D3-5: the same fresh decision as `recheck()`, synchronously on the
+   * caller's stack, with a new clock sample. For an adapter's own
+   * synchronous admitted section (for example a process manager's
+   * `beforeSpawn` hook, or the step that signals a process tree) immediately
+   * before an irreversible step, so nothing interleaves between the decision
+   * and the step: never call it across an await, and do the step in the same
+   * synchronous section. The caller must hold an admitted phase (the grants
+   * and the resolution read storage); the runner cannot see it. Returns the
+   * phase's time, the only valid `now` for a store check in that section.
+   * Throws the typed refusal; a handler rethrows it unchanged (past the
+   * commit point it is reported with effect `committed`).
+   */
+  decideNow(): { readonly now: number };
 }
 
 /** Facts available to finalization, which runs even after revocation and therefore gets no authority. */

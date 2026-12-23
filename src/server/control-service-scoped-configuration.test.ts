@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { RuntimeSnapshot, TestPreset, Worktree } from "@/shared/contracts";
 import type { RuntimeAction } from "@/shared/contracts/runtime-access";
 import { ControlService } from "./control-service";
+import { sessionClaimFixture } from "./control-service-runtime-fixture";
 import type { GitWorktreeReader } from "./git-worktrees";
 import type { ScopedConfigurationSession } from "./modules/environments";
 import { IdentityService, type AuthenticatedPrincipal } from "./modules/identity";
@@ -107,12 +108,7 @@ function fixture(withWorktreeErrors = true) {
         return token;
       },
     };
-    const claim = async (actor: AuthenticatedPrincipal, projectId = project.id, worktreePath = "/code/web", ttlSeconds?: number) => {
-      const { result, leaseToken } = await service.claimScopedProject(actor, { owner }, { projectId, worktreePath, reason: "config", idempotencyKey: `claim-${tokens.size}`, ttlSeconds });
-      tokens.set(`${projectId}:${result.reservationId}`, leaseToken);
-      return { reservationId: result.reservationId, leaseToken };
-    };
-    return { session, tokens, claim };
+    return { session, tokens };
   };
   const current = (projectId = project.id) => store.getProjectConfigurationRevision(projectId)!;
   const audits = (projectId = project.id) => database.prepare("SELECT event_type, actor, details_json FROM audit_events WHERE project_id = ? AND event_type LIKE 'configuration.%' ORDER BY id").all(projectId);
@@ -173,7 +169,6 @@ describe("scoped configuration actions", () => {
     const select = calls(f.credential(["profiles:select"]));
     expect(await failure(select.read)).toBeInstanceOf(RuntimeAccessDenied);
     expect(await failure(select.write)).toBeInstanceOf(RuntimeAccessDenied);
-    expect(f.service.scopedProjects(f.credential(["profiles:select"]), { owner: "agent:mcp:x" })).toEqual([]);
     expect(select.list()).toMatchObject({ selectedProfile: "default" });
     await expect(select.select()).resolves.toMatchObject({ outcome: "completed", selectedProfile: "staging" });
 
@@ -380,64 +375,34 @@ describe("scoped preset timeouts", () => {
 });
 
 describe("scoped configuration ownership and current authority", () => {
-  it("requires the caller's exact active claim when any reservation exists and uses the claim's worktree", async () => {
+  it("refuses every scoped configuration write while a session claim is live, and allows it once the claim ended", async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(new Date("2026-10-29T08:00:00.000Z"));
     const f = fixture();
     f.grant(all);
     const actor = f.credential(all, [f.project.id]);
     const mine = f.sessionFor("agent:mcp:mine");
-    const set = (session: ScopedConfigurationSession, fields: Record<string, unknown> = {}) => f.service.setScopedTestPresetTimeout(actor, session, {
+    const set = (fields: Record<string, unknown> = {}) => f.service.setScopedTestPresetTimeout(actor, mine.session, {
       projectId: f.project.id, worktreePath: "/code/web-feature", presetId: "node:test", timeoutMs: 1000, expectedRevision: f.current(), idempotencyKey: "k", ...fields,
     });
-    const claim = await mine.claim(actor, f.project.id, "/code/web-feature", 60);
-    // start:false never selects the worktree; ownership follows the claim itself.
-    expect(f.store.getProject(f.project.id)!.selectedWorktreePath).toBeNull();
-    expect(await failure(set(mine.session))).toMatchObject({ code: "claim_required" });
-    expect(await failure(set(mine.session, { worktreePath: "/code/web", reservationId: claim.reservationId }))).toMatchObject({ code: "claim_worktree_mismatch" });
-    const owned = await set(mine.session, { reservationId: claim.reservationId });
-    expect(owned).toMatchObject({ outcome: "completed" });
-    expect(JSON.parse(String(f.audits().at(-1)!.details_json))).toMatchObject({ reservationId: claim.reservationId });
-    await expect(f.service.selectScopedEnvironmentProfile(actor, mine.session, { projectId: f.project.id, name: "staging", expectedRevision: f.current(), idempotencyKey: "s", reservationId: claim.reservationId }))
-      .resolves.toMatchObject({ outcome: "completed" });
-
-    // Another session holding a copy of the secret, or an unknown reservation, is refused.
-    const other = f.sessionFor("agent:mcp:other");
-    other.tokens.set(`${f.project.id}:${claim.reservationId}`, claim.leaseToken);
-    expect(await failure(set(other.session, { reservationId: claim.reservationId }))).toMatchObject({ code: "claim_stale" });
-    expect(await failure(set(mine.session, { reservationId: MISSING }))).toMatchObject({ code: "claim_not_owned" });
-    mine.tokens.set(`${f.project.id}:${MISSING}`, claim.leaseToken);
-    expect(await failure(set(mine.session, { reservationId: MISSING }))).toMatchObject({ code: "claim_stale" });
-
-    // A rotated credential cannot use the lease bound to its predecessor.
-    const rotated = f.identity.authenticateBearer(f.authority.rotate({ credentialId: actor.credentialId }).token);
-    expect(await failure(f.service.setScopedTestPresetTimeout(rotated, mine.session, { projectId: f.project.id, worktreePath: "/code/web-feature", presetId: "node:test", timeoutMs: 7, expectedRevision: f.current(), idempotencyKey: "r", reservationId: claim.reservationId })))
-      .toMatchObject({ code: "claim_stale" });
-    expect(await failure(set(mine.session, { reservationId: claim.reservationId }))).toBeInstanceOf(RuntimeAccessDenied);
-
-    // An expired lease is not silently downgraded: its stale ID is refused, unclaimed access then succeeds.
+    // Cutover (D3-5): no agent lease is an exact-session bridge, so a live session claim refuses the write, whoever holds it.
+    const claimId = sessionClaimFixture(f.store, f.project.id, "/code/web-feature");
     const before = f.current();
-    vi.setSystemTime(new Date("2026-10-29T08:02:00.000Z"));
-    const recheck = (fields: Record<string, unknown>) => f.service.setScopedTestPresetTimeout(rotated, mine.session, {
-      projectId: f.project.id, worktreePath: "/code/web", presetId: "node:check", timeoutMs: 9, expectedRevision: f.current(), idempotencyKey: "e", ...fields,
-    });
-    expect(await failure(recheck({ reservationId: claim.reservationId }))).toMatchObject({ code: "claim_stale" });
+    const refused = await failure(set());
+    expect(refused).toMatchObject({ code: "claim_required" });
+    expectNoLeak(refused, [claimId]);
+    mine.tokens.set(`${f.project.id}:${claimId}`, "guess");
+    expect(await failure(set({ reservationId: claimId }))).toMatchObject({ code: "claim_stale" });
+    expect(await failure(f.service.selectScopedEnvironmentProfile(actor, mine.session, { projectId: f.project.id, name: "staging", expectedRevision: f.current(), idempotencyKey: "s" })))
+      .toMatchObject({ code: "claim_required" });
+    expect(await failure(set({ reservationId: MISSING }))).toMatchObject({ code: "claim_not_owned" });
     expect(f.current()).toBe(before);
-    await expect(recheck({})).resolves.toMatchObject({ outcome: "completed" });
+    expect(f.store.getProject(f.project.id)!.selectedEnvironmentProfile).toBe("default");
 
-    // Human and legacy unbound agent leases deny scoped configuration.
-    for (const reservation of [
-      { kind: "human" as const, owner: `human-${SENTINEL}` },
-      { kind: "agent" as const, owner: "agent:mcp:legacy", ttlSeconds: 600, maximumLifetimeSeconds: 1200, leaseTokenHash: "a".repeat(64), idempotencyKey: "legacy" },
-    ]) {
-      const held = f.store.acquireReservation({ projectId: f.project.id, worktreePath: "/code/web", reason: SENTINEL, ...reservation });
-      const refused = await failure(recheck({}));
-      expect(refused).toMatchObject({ code: "claim_required" });
-      expectNoLeak(refused, [held.owner]);
-      mine.tokens.set(`${f.project.id}:${held.id}`, "guess");
-      expect(await failure(recheck({ reservationId: held.id }))).toMatchObject({ code: "claim_stale" });
-      f.store.releaseReservation(f.project.id, "admin", true);
-    }
+    // The claim's expiry ends the fence: unclaimed access then succeeds, and a stale ID is still refused.
+    vi.setSystemTime(new Date("2026-10-29T08:31:00.000Z"));
+    expect(await failure(set({ reservationId: claimId, idempotencyKey: "stale" }))).toMatchObject({ code: "claim_stale" });
+    await expect(set({ worktreePath: "/code/web", presetId: "node:check", timeoutMs: 9, idempotencyKey: "unclaimed" })).resolves.toMatchObject({ outcome: "completed" });
     expect(f.current()).toBe(before + 1);
     f.store.close();
   });
@@ -478,19 +443,19 @@ describe("scoped configuration ownership and current authority", () => {
     f.store.close();
   });
 
-  it("re-authorizes retained results against current authority and the original claim", async () => {
+  it("re-authorizes retained results against current authority, and a stale claim ID", async () => {
     const f = fixture();
     f.grant(all);
     const actor = f.credential(all, [f.project.id]);
     const mine = f.sessionFor("agent:mcp:replay");
     f.service.authorizeScopedConfigurationReplay(actor, mine.session, "set_test_preset_timeout", f.project.id);
-    const claim = await mine.claim(actor);
-    f.service.authorizeScopedConfigurationReplay(actor, mine.session, "select_environment_profile", f.project.id, claim.reservationId);
+    f.service.authorizeScopedConfigurationReplay(actor, mine.session, "select_environment_profile", f.project.id);
     f.grant(["projects:read", "claims:manage", "config:write"]);
-    expect(await failure(() => f.service.authorizeScopedConfigurationReplay(actor, mine.session, "select_environment_profile", f.project.id, claim.reservationId))).toBeInstanceOf(RuntimeAccessDenied);
-    f.service.authorizeScopedConfigurationReplay(actor, mine.session, "set_test_preset_timeout", f.project.id, claim.reservationId);
-    await f.service.releaseScopedClaim(actor, { owner: mine.session.owner }, f.project.id, claim.reservationId, claim.leaseToken);
-    expect(await failure(() => f.service.authorizeScopedConfigurationReplay(actor, mine.session, "set_test_preset_timeout", f.project.id, claim.reservationId)))
+    expect(await failure(() => f.service.authorizeScopedConfigurationReplay(actor, mine.session, "select_environment_profile", f.project.id))).toBeInstanceOf(RuntimeAccessDenied);
+    f.service.authorizeScopedConfigurationReplay(actor, mine.session, "set_test_preset_timeout", f.project.id);
+    // A retained result of a claimed write: no agent lease is live any more, so its claim ID is stale.
+    mine.tokens.set(`${f.project.id}:${MISSING}`, "lease");
+    expect(await failure(() => f.service.authorizeScopedConfigurationReplay(actor, mine.session, "set_test_preset_timeout", f.project.id, MISSING)))
       .toMatchObject({ code: "claim_stale" });
     f.store.close();
   });

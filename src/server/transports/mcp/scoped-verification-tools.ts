@@ -13,7 +13,7 @@ export function registerScopedVerificationTools(server: McpServer, service: Api,
     inputSchema: scopedTestPresetsSchema, annotations: { readOnlyHint: true, idempotentHint: true },
   }, async input => jsonContent(await safe(() => service.scopedTestPresets(actor, input))));
   server.registerTool("run_test", {
-    description: "Queue a supported preset in an exact discovered worktree (tests:run). Use reservationId for this session's active claim. Never starts a development server. Both response modes return only safe own-run status.",
+    description: "Queue a supported preset in an exact discovered worktree (tests:run). This listener cannot present a claim. Never starts a development server. Both response modes return only safe own-run status.",
     inputSchema: scopedRunTestSchema, annotations: { destructiveHint: true, idempotentHint: true },
   }, async input => jsonContent(await safe(async () => {
     const run = await service.enqueueScopedTest(actor, scoped(), input);

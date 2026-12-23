@@ -37,7 +37,7 @@ a family into PRs does not defer its removal to the end of the release.
 | D3-2 | 4: Knowledge content, approval, then attachments/context exports | D3-1 | ID grammar in create/Hub import; old Knowledge MCP/HTTP/CLI removal including create_thread |
 | D3-3 | 6: project creation, archive, restore and wait, registration attach, detach and move | D3-1, D1c for waits | one project identity, two-project access, port selection, transition receipts and authorization at wait delivery |
 | D3-4 | 7: claims | D1c, D3-3 | session ownership, availability bound, no permission from possession of a claim |
-| D3-5 | 8: runtime lifecycle and metrics | D3-4 | process ownership/capacity, recheck after readiness and each awaited effect |
+| D3-5 | 8: runtime lifecycle and metrics | D3-4a, then a joint cutover with D3-4 | process ownership/capacity, recheck after readiness and each awaited effect |
 | D3-6 | 9: configuration, profiles and presets | D3-4/5 | structural/value split, secret-safe receipts, reservation protection |
 | D3-7 | 10: local tests, cancellation, history/metrics/admin and intent lookup | D1c, D3-6 | queued work outlives transport; truthful outcome and original-intent proof |
 | D3-8 | 11: storage, capacity/settings, logs/diagnostics, Godot, events | read projections from preceding families | separately review long-lived event release, destructive cache work and Godot; remove remaining aggregate consumers |
@@ -273,6 +273,11 @@ page. Views that display registrations follow the remaining pages.
 
 ## D3-4 delivery boundaries
 
+This section records the pre-cutover inventory and review at D3-4a.
+The [joint cutover](#d3-5-joint-cutover) takes the remaining obligations
+together. See the [current definitions](authorization-contract.md#claims-and-runtime-d3-4-and-d3-5)
+for the mounted operations.
+
 Start at `925c7b91` with 59 operations mounted. A claim reserves the managed
 server of one registration for one coordination session. It never starts,
 stops, moves or selects a server (owner decision `42019833`), and only a
@@ -291,12 +296,11 @@ legacy holder proof that the old claim issuers create:
 
 A coordination-session claim satisfies none of them. Deleting the old claim
 entry points before `runtime.start` exists (D3-5) would therefore leave
-agent start and stop on `/mcp` without any working path. D3-4a deletes
-nothing and mounts nothing. The cutover step and the revised removal owner
-of the old claim entry points are **pending the owner's decision**. The
-options are a joint cutover with D3-5, a cutover inside D3-4 with a recorded
-gap on the integration branch, or keeping the old MCP claim tools as a
-named deferral.
+agent start and stop on `/mcp` without any working path. D3-4a deleted
+nothing and mounted nothing. On 2026-12-22 the owner chose **variant A**
+and authorized D3-5 (Knowledge replies `f366ddee` and `a39116f5`).
+D3-5 owns the removal of the old claim entry points. The replacement
+operations for claims and runtime control must reach clients together.
 
 1. **D3-4a, unmounted claim operations.** This step adds the strict shared
    input contract and result decoder of `claim.acquire`, `claim.renew`,
@@ -311,17 +315,17 @@ named deferral.
    their slot store. Composition tests run on synthetic SQLite. No
    production composition builds the operations, no reader is switched, no
    client changes and the registry stays at 59 operations. See the
-   [contract](authorization-contract.md#claims-d3-4a-unmounted).
+   [contract](authorization-contract.md#claims-and-runtime-d3-4-and-d3-5).
 2. **Later sub-steps.** The lifecycle hold and real delivery, background
    renewal, the read projections (`own`, holder kinds, claim ID), bridges
    for the old runtime, configuration and test paths, mounting, both
-   dashboards, the CLI and the retirement of the old entry points. Their cut
-   is decided after D3-4a. The inventory at `925c7b91` counts 29 old entry
-   points: 26 can be deleted in D3-4, and 3 are deferred (session claim
-   handle disposal and the MCP session claim gauges to D3-8, the
-   `runtimeMutate` client to D3-5). It names 17 deferrals by deleting step:
-   7 for D3-5, 1 for D3-6, 4 for D3-7, 3 for D3-8 and 2 for D3-12. The
-   pending decision above can change these owners.
+   dashboards, the CLI and the retirement of the old entry points. The
+   [joint cutover](#d3-5-joint-cutover) covers these changes.
+   Of the 29 old entry points in the inventory at `925c7b91`, the joint
+   cutover retires 26 claim paths and the `runtimeMutate` client.
+   Session claim handle disposal and MCP session claim gauges belong to
+   D3-8. Of the 17 internal deferrals, 7 belong to D3-5, 1 to D3-6,
+   4 to D3-7, 3 to D3-8 and 2 to D3-12.
 
 The security double review of D3-4a was done by two reviewers from
 different model families, a static review and an attack review. None of
@@ -426,6 +430,41 @@ Until then an acquisition refuses while the registration has an unreleased
 legacy reservation. Every unreleased row counts, including one whose legacy
 expiry has passed; this is deliberate until the cutover.
 
+## D3-5 joint cutover
+
+The starting point is `b64eabfb` (PR #213, schema 60, 59 mounted
+operations). The four claim operations and the six runtime operations
+bring the expected total to 69. The [runtime
+dispositions](authorization-operation-dispositions.md#34-runtime) and
+[lifecycle rules](authorization-operation-dispositions.md#41-lifecycle-invariants-and-the-claim-rule)
+govern every client. Check the following sequences on the same revision
+as the D3-4 checklist above. The focused WTC preset
+`node:test:claim-runtime` runs `pnpm run test:claim-runtime` across the
+store, runner, lifecycle, mounted MCP renewal, input and receipt
+contracts, and CLI. Exercise the installed package and both dashboards
+separately.
+
+1. On HTTP, MCP and the online CLI, acquire a discovered worktree and
+   observe that the server remains stopped. Start, restart and stop it
+   explicitly. Check that the claim survives each operation. Start again and release it
+   while the server is running and verify the server continues to run.
+2. With no claim, an authorized caller can start, restart, stop and switch.
+   Recheck the slot immediately before each effect. With a claim, a second
+   session of the same principal cannot act as the holder. A switch moves
+   the holder's claim with the worktree and leaves an empty slot empty.
+3. Keep the existing capacity slot across restart. Check port occupancy,
+   process ownership, loss of authority while awaiting readiness and
+   failure after stopping. Return the actual effect state. A retry must
+   never repeat a completed stop or spawn.
+4. Exercise `runtime.force_stop` and `claim.force_release` independently
+   on the dashboard and online CLI. The first leaves the claim intact.
+   The second leaves the process intact. Neither is available on MCP in
+   any mode. Filter `runtime.metrics` by current project read access.
+5. Exercise the [coordination rules](auth-phase-p-sessions-plan.md)
+   with an idle client. Automatic renewal ends within 15 minutes of the
+   last qualifying activity. A successor can acquire within 45 minutes.
+   Closing a session leaves its claim to expire and preserves the server.
+
 ## Explicit deferrals and exclusions
 
 | Old path / unfinished obligation | Why it remains | Deleting or resolving step |
@@ -433,8 +472,7 @@ expiry has passed; this is deliberate until the cutover.
 | `GET /api/dashboard` in `http-server.ts`, socket `dashboard` in `bootstrap/project-administration.ts` | `project-management.ts` still uses `gateway.dashboard()` for the local `doctor` report | D3-8 removes the aggregate dependency of the local report |
 | `GET /api/dashboard` and `GET /api/dashboard/live` in `http-server.ts` | `reconcile` in `features/dashboard/use-dashboard.ts` still needs the fields listed below | Remove each field with its family. D3-8 deletes the final aggregate endpoints |
 | `GET /api/events` in `http-server.ts` | `connectDashboardEvents` in `dashboard-events.ts` supplies refresh notifications to `useDashboard` | D3-8 replaces the subscription with `events.subscribe`. Events confer no authority |
-| `/api/runtime/mutate`, `/api/runtime/configuration` and `/api/runtime/tests` in `authentication-http.ts` | Human leases, configuration and verification have their own authority and receipts | D3-4 replaces claims, D3-5 runtime effects, D3-6 configuration and D3-7 tests |
-| `ControlService.scopedProjects`, `scopedProjectStatus` and `scopedWorktrees` | Direct service tests cover scoped data disclosure and lease ownership. No HTTP, CLI or MCP caller remains | D3-4 moves the lease assertions to the coordination and claim operations and removes the helpers |
+| `/api/runtime/configuration` and `/api/runtime/tests` in `authentication-http.ts` | The legacy operations refuse a live claim because they cannot prove the exact holder | D3-6 replaces configuration and D3-7 replaces tests |
 | `wait_for_status_change` in `mcp-runtime.ts` and `scoped-runtime-tools.ts` | Only test runs still use this tool after D3-3c moves project waits to `project.wait` | D3-7 moves the run target to `test_run.wait` and removes the tool |
 | Capacity and test queue resources on `/mcp` in `mcp-runtime.ts` and `scoped-diagnostics-tools.ts` | Neither resource is a project read | D3-7 replaces the queue, D3-8 capacity. E removes the empty router and F removes legacy mode |
 | Internal `IdentityService.describeIdentity` calls | `dev-vault-service.ts`, `UserSchedules.authorize` in `src/cli/index.ts` and `remote-verification-controller.ts` recheck existing actors | D3-9, D3-10 and D3-12 replace those readers. D3-1a retired owner sessions and preserved historical author IDs |
@@ -446,8 +484,8 @@ expiry has passed; this is deliberate until the cutover.
 
 The installation dashboard uses `session.describe` for the mode and
 `project.list` for visibility, registration name and port. It joins each
-listed registration to its snapshot by `registrationId`. The bootstrap
-does not issue a status request or a Git scan per project. The aggregate
+listed registration to its snapshot by `registrationId`. For claimed registrations, the dashboard
+can request `project.status` for the actions available to this session. The aggregate
 still supplies the following fields.
 
 - D3-3 owns the registration mapping, including registrations without a
@@ -457,8 +495,8 @@ still supplies the following fields.
   Keep worktree metadata used by `worktree-insights.ts` until a
   replacement preserves default-branch protection, merge state and age.
   D3-8 removes the remaining snapshot metadata and discovery diagnostics.
-- D3-4 owns reservation details. D3-5 owns runtime details and resource
-  samples. D3-6 owns configuration and test presets.
+- Claim details come from project reads and resource samples from
+  `runtime.metrics`. D3-6 owns configuration and test presets.
 - D3-7 owns test runs, history and the queue. D3-8 owns storage, capacity,
   Godot web export, MCP status and the listen address of the open-mode banner.
   The listener kind in `session.describe` cannot supply a host and port.

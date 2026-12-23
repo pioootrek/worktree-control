@@ -8,9 +8,10 @@ import type { ProjectId, ProjectListItem, ProjectReadCredential, ProjectStatusRe
  * The registry (`project.list`, read with the session's own credential) decides
  * which registrations the dashboard shows and supplies their summary fields.
  * The aggregate `GET /api/dashboard` still supplies the fields that later
- * families own (runtime details, reservation, configuration, tests, storage,
- * worktree metadata and diagnostics; see the deferral inventory of the phase P
- * delivery plan). Snapshots are joined by registration ID: a legacy snapshot's
+ * families own (runtime details, configuration, tests, storage, worktree
+ * metadata and diagnostics; see the deferral inventory of the phase P delivery
+ * plan). It supplies nothing about claims: the claim of each registration is the
+ * registry's (`registrationViews`), never the aggregate's retired `reservation`. Snapshots are joined by registration ID: a legacy snapshot's
  * `project.id` is the registration ID, never a Knowledge project ID. A project
  * whose registrations the list truncated is completed by `expandTruncated`
  * before the join.

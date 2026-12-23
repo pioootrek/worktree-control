@@ -50,7 +50,7 @@ export interface DashboardQueryOptions {
 }
 
 export interface DashboardQueryDependencies {
-  store: StateStore;
+  store: Pick<StateStore, "listProjects" | "listWorktreeLaunches" | "listTestRuns">;
   git: GitWorktreeReader;
   processes: ProcessManager;
   storage?: WorktreeStorageManager;
@@ -100,7 +100,6 @@ export class DashboardQueryService {
     return this.dependencies.store.listProjects().map((project) => ({
       project: redactProject(project),
       runtime: this.dependencies.processes.snapshot(project.id),
-      reservation: this.dependencies.store.getActiveReservation(project.id),
     }));
   }
 
@@ -116,7 +115,6 @@ export class DashboardQueryService {
           ...(include("runtime") ? { lastLaunchedAt: this.dependencies.store.listWorktreeLaunches(project.id) } : {}),
           ...(include("runtime") ? { runtime: this.dependencies.processes.snapshot(project.id) } : {}),
           ...(include("runtime") && project.launchPreset === "godot-web" ? { webExport: this.dependencies.webExport?.(project.id) ?? null } : {}),
-          ...(include("reservation") ? { reservation: this.dependencies.store.getActiveReservation(project.id) } : {}),
           ...(include("storage") ? { storage: this.dependencies.storage?.snapshots(project.id, paths) ?? [] } : {}),
           ...(include("tests") ? { testRuns: this.dependencies.store.listTestRuns(project.id, DASHBOARD_TEST_RUN_LIMIT), testHistoryComplete: true } : {}),
         };
@@ -184,7 +182,6 @@ export class DashboardQueryService {
     return {
       project: redactProject(project),
       runtime: this.dependencies.processes.snapshot(project.id),
-      reservation: this.dependencies.store.getActiveReservation(project.id),
       worktrees: value.worktrees,
       lastLaunchedAt: this.dependencies.store.listWorktreeLaunches(project.id),
       storage: this.dependencies.storage?.snapshots(project.id, worktreePaths) ?? [],

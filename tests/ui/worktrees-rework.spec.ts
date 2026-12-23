@@ -1,6 +1,6 @@
 import { expect, test } from "@playwright/test";
 import { translate } from "../../src/i18n/messages";
-import { dashboardFixture, mountDashboard } from "./dashboard-fixture";
+import { dashboardFixture, fixtureClaimId, mountDashboard } from "./dashboard-fixture";
 
 async function selectAllProjects(page: import("@playwright/test").Page) {
   const picker = page.locator('header [role="combobox"]');
@@ -88,8 +88,10 @@ test("a failed startup belongs to its attempted worktree and a foreign claim blo
   snapshot.runtime.phase = "failed";
   snapshot.runtime.worktreePath = "/fixture/alternate";
   snapshot.runtime.error = "fixture startup failed";
-  snapshot.reservation = { id: "claim", projectId: "web", worktreePath: "/fixture/alternate", kind: "agent", owner: "automation-owner-with-long-id", reason: "integration work", createdAt: "2026-01-01T00:00:00Z", expiresAt: null, maximumExpiresAt: null };
-  const { requests } = await mountDashboard(page, data);
+  // The registry releases the relation, the pinned worktree and the holder's kind: never an owner string or a reason.
+  const claims = { web: { relation: "other" as const, claimId: fixtureClaimId(1), worktreePath: "/fixture/alternate", expiresAt: "2026-01-01T12:15:00.000Z", holder: "agent" as const } };
+  // The holder is in the detail of the registration's project, read when the claim details open.
+  const { requests } = await mountDashboard(page, data, { registry: { claims, projects: [{ projectId: "p-web", name: "Web project", registrationIds: ["web"] }] } });
   const rows = page.locator("[data-worktree-overview] [data-worktree-row]");
   await expect(rows.filter({ hasText: "main" })).toContainText("Stopped");
   await expect(rows.filter({ hasText: "main" })).not.toContainText("Failed");
@@ -97,8 +99,8 @@ test("a failed startup belongs to its attempted worktree and a foreign claim blo
   await expect(failed).toContainText("Failed");
   await expect(failed.getByRole("button", { name: "Start", exact: true })).toBeDisabled();
   await expect(page.getByText("Project reserved · server operations are blocked")).toBeVisible();
-  await expect(page.getByText("Locked by automation-owner-with-long-id")).toBeHidden();
-  await page.getByText("Owner and reservation details").click();
-  await expect(page.getByText("Locked by automation-owner-with-long-id")).toBeVisible();
+  await expect(page.getByText("Held by: an agent.")).toBeHidden();
+  await page.getByText("Claim details").click();
+  await expect(page.getByText("Held by: an agent.")).toBeVisible();
   expect(requests).toEqual([]);
 });

@@ -114,7 +114,7 @@ interface CreatedProject {
  * `POST /api/projects` is retired. The fixture's installation token holds `projects:create`; the key is fresh, so the
  * answer is a first commit. It is exactly the active project at revision 1 and its one registration, named after the
  * project, on the requested port, under that project and with a distinct ID. The registration ID addresses the
- * registration routes that remain: `/api/projects/:id/environment`, `godot-web` and `operation`.
+ * registration routes that remain, `/api/projects/:id/environment` and `godot-web`, and the runtime operations.
  */
 async function createGodotRegistration(fixture: ControllerFixture, name: string, repositoryPath: string, port: number, godotWeb: object): Promise<string> {
   const created = await fixture.requestResult<CreatedProject>("/api/operations/project.create", {
@@ -159,7 +159,7 @@ test("a real controller exports through the queue and the browser live-reloads c
     }, 60_000, () => `${message}\n${fixture!.diagnostics()}`);
     const edit = (value: string) => writeFile(join(repository, "game/version.txt"), `${value}\n`);
 
-    await fixture.request(`/api/projects/${registrationId}/operation`, { method: "POST", body: JSON.stringify({ operation: "start", worktreePath: repository }) });
+    await fixture.runtime("start", registrationId, repository);
     const first = await settled((value) => value.state === "ready" && value.current !== null, "The first export was not published.");
 
     // Every export is a finite job in the shared queue; MCP sees the same state.
@@ -269,7 +269,7 @@ test("a real controller exports through the queue and the browser live-reloads c
       }
     } finally { await lan.close(); }
 
-    await fixture.request(`/api/projects/${registrationId}/operation`, { method: "POST", body: JSON.stringify({ operation: "stop" }) });
+    await fixture.runtime("stop", registrationId);
     await settled((value) => value.state === "stopped", "The preview did not stop.");
     await expect(page.request.get(`${preview}/`, { timeout: 3_000 })).rejects.toThrow();
     testInfo.annotations.push({ type: "engine", description: usesRealEngine ? "real Godot Web export" : "synthetic export" });
@@ -322,7 +322,7 @@ test("the standard preset exporter runs a real Godot export through the queue an
       return predicate(value) && !value.activeRunId && !value.pendingRebuild ? value : null;
     }, 100_000, () => `${message}\n${JSON.stringify(last)}\n${fixture!.diagnostics()}`);
 
-    await fixture.request(`/api/projects/${registrationId}/operation`, { method: "POST", body: JSON.stringify({ operation: "start", worktreePath: repository }) });
+    await fixture.runtime("start", registrationId, repository);
     const first = await settled((current) => current.state === "ready", "The first Godot export was not published.");
     const mcp = await fixture.mcp();
     try {
@@ -344,7 +344,7 @@ test("the standard preset exporter runs a real Godot export through the queue an
     await page.screenshot({ path: testInfo.outputPath("godot-preset-export.png") });
     await settled((current) => current.state === "ready" && current.current?.id !== first.current!.id, "The second Godot export was not published.");
 
-    await fixture.request(`/api/projects/${registrationId}/operation`, { method: "POST", body: JSON.stringify({ operation: "stop" }) });
+    await fixture.runtime("stop", registrationId);
     await settled((current) => current.state === "stopped", "The preview did not stop.");
   } finally {
     await testInfo.attach("browser-console.txt", { body: prints.slice(0, 400).join("\n"), contentType: "text/plain" }).catch(() => undefined);
@@ -379,7 +379,8 @@ test("an open tab leaves the previous worktree's build on a runtime switch while
       const value = await status();
       return predicate(value) && !value.activeRunId && !value.pendingRebuild ? value : null;
     }, 60_000, () => `${message}\n${fixture!.diagnostics()}`);
-    const operation = (body: Record<string, string>) => fixture!.request(`/api/projects/${registrationId}/operation`, { method: "POST", body: JSON.stringify(body) });
+    // The installation's runtime operations (D3-5; the legacy project operation route is retired).
+    const operation = ({ operation: action, worktreePath }: { operation: "start" | "restart" | "stop" | "switch"; worktreePath?: string }) => fixture!.runtime(action, registrationId, worktreePath);
     const served = (generation: string) => waitFor(async () => (await fetch(`http://127.0.0.1:${port}/`, { redirect: "manual" }).catch(() => null))?.headers.get("location") === `/g/${generation}/` ? true : null, 15_000, () => `The static server did not serve ${generation}.`);
     const marker = () => page.evaluate(() => (window as unknown as { pageMarker?: string }).pageMarker);
     const mark = (value: string) => page.evaluate((text) => { (window as unknown as { pageMarker?: string }).pageMarker = text; }, value);

@@ -36,7 +36,7 @@ import { HUMAN_PASSWORD, ORIGIN, PROVIDER_ENTRY, readCommitted } from "./fixture
  * it is set offline under the lock as the mapping upgrade would, stamped from
  * the mapping clock, and each registration's stamp is the `mappingVersion` the
  * reads release. The one claim on a registration is written by the
- * store's own reservation writer. The controller starts in the production
+ * store's own claim slot writer. The controller starts in the production
  * order (lock, store, account mode, startup policy, browser authentication,
  * operation retention, operations runtime, API listener, private socket); the
  * Git reader and the placement are doubles, Git gated where a test holds it.
@@ -55,6 +55,15 @@ const gate = () => { let open!: () => void; const promise = new Promise<void>(re
 const SESSION = "__Secure-wtc.session_token=";
 /** Written where only a leak could carry it to a caller: the environment, the claim's owner and reason, and an unlisted Git field. */
 const SECRET = "sentinel-project-reads-environment-claim-git";
+/**
+ * The foreign claim's identifiers: a synthetic holder session over an agent token credential in the store's credential
+ * grammar (`agent_token`: 36 lower-case hex digits and dashes) that no account holds. A reader holds neither
+ * claims:manage nor runtime:administer, so no read releases any of them, the claim ID included.
+ */
+const FOREIGN_CLAIM = Object.freeze({ claimId: randomUUID(), holderSessionId: randomUUID(), credentialId: randomUUID() });
+/** Everything no caller of these reads may receive. */
+const UNRELEASED = Object.freeze([SECRET, FOREIGN_CLAIM.claimId, FOREIGN_CLAIM.holderSessionId, FOREIGN_CLAIM.credentialId]);
+const releasesNothing = (seen: unknown) => { const text = JSON.stringify(seen); for (const value of UNRELEASED) expect(text).not.toContain(value); };
 const HEAD = "c".repeat(40);
 /** One discovered tree as the Git reader answers it, with a field the allowlist must drop. */
 const tree = (path: string) => ({ path, branch: "main", head: HEAD, shortHead: "ccccccc", detached: false, locked: false, prunable: false, dirty: false, statusError: SECRET });
@@ -65,7 +74,8 @@ const error = (category: string, status: number, reason: string, retry = "none",
 const hidden = error("not_found", 404, "resource_not_found");
 const EMPTY = { items: [], nextCursor: null };
 const PORTS = { alpha: 7461, beta: 7462, loose: 7463 } as const;
-const REGISTRATION_KEYS = ["claim", "mappingVersion", "name", "phase", "port", "registrationId", "worktreePath"];
+/** A claimed summary also carries the claim's pinned worktree (D3-4/D3-5); its holder needs claims:manage. */
+const REGISTRATION_KEYS = ["claim", "claimWorktreePath", "mappingVersion", "name", "phase", "port", "registrationId", "worktreePath"];
 const ROLE_EVENTS = "SELECT event_type,actor,json_extract(details_json,'$.accountId') account,json_extract(details_json,'$.role') role,json_extract(details_json,'$.projectId') project,json_extract(details_json,'$.authenticationMethod') method FROM controller_audit_events WHERE event_type IN ('role.granted','role.revoked') ORDER BY id";
 
 /** Runs every registered step in reverse order, all of them even when one fails. */
@@ -116,9 +126,12 @@ async function projectsFixture() {
       };
       const alpha = register("alpha", p), beta = register("beta", q), loose = register("loose", null);
       store.updateProjectEnvironment(alpha, { SECRET }, "fixture");
-      // A foreign agent claim through the store's reservation writer; its owner and reason are never released.
-      store.acquireReservation({ projectId: alpha, worktreePath: "/code/alpha", kind: "agent", owner: `agent:mcp:${SECRET}`, reason: SECRET,
-        ttlSeconds: 3600, maximumLifetimeSeconds: 7200, leaseTokenHash: "a".repeat(64), idempotencyKey: "foreign-claim" });
+      // A foreign agent session claim through the store's claim slot writer (schema 61 retired the legacy reservation
+      // writers); its holder, credential and reason are never released.
+      const claimed = store.claimSlots().acquire({ registrationId: alpha, claimId: FOREIGN_CLAIM.claimId, worktreePath: "/code/alpha", reason: SECRET,
+        holder: { id: FOREIGN_CLAIM.holderSessionId, generation: 1, binding: { kind: "credential", path: "agent_token", credentialId: FOREIGN_CLAIM.credentialId, generation: 1 } },
+        ttlMs: 1_800_000, now: Date.now() });
+      if (claimed.outcome !== "acquired") throw new Error(`Fixture claim refused: ${claimed.outcome}`);
       return { installation, ids: { p, q, alpha, beta, loose }, versions };
     } finally { await undo.run(); }
   })();
@@ -316,7 +329,7 @@ function unauthenticated(reply: Reply) {
 /** The granted project's own list item: its one registration with the mapping version the fixture stamped, a foreign claim, nothing of another project. */
 function grantedItem(f: Fixture) {
   return { projectId: f.ids.p, name: "Granted project", status: "active", registrationsTruncated: false,
-    registrations: [expect.objectContaining({ registrationId: f.ids.alpha, name: "alpha", port: PORTS.alpha, phase: "stopped", claim: "other", mappingVersion: f.versions.alpha })] };
+    registrations: [expect.objectContaining({ registrationId: f.ids.alpha, name: "alpha", port: PORTS.alpha, phase: "stopped", claim: "other", claimWorktreePath: "/code/alpha", mappingVersion: f.versions.alpha })] };
 }
 
 describe("D3-1e: provider session project reads on /api/operations", () => {
@@ -375,7 +388,7 @@ describe("D3-1e: provider session project reads on /api/operations", () => {
     expect(await r.read("project.status", { projectId: f.ids.p, extra: 1 })).toMatchObject({ status: 400, body: error("invalid_request", 400, "unexpected_input") });
     expect(await r.call("/api/operations/project.list?role=manager", {})).toMatchObject({ status: 404, body: error("not_found", 404, "operation_not_found") });
     // Nothing a caller received holds the environment, the claim's owner or reason, or the unlisted Git field.
-    expect(JSON.stringify(f.seen)).not.toContain(SECRET);
+    releasesNothing(f.seen);
 
     // The operator revokes the role: the session still authenticates, and the project is hidden again.
     await f.revoke(f.ids.p, reader);
@@ -388,7 +401,7 @@ describe("D3-1e: provider session project reads on /api/operations", () => {
       { event_type: "role.granted", actor: OPERATOR_PRINCIPAL_ID, account: reader, role: "reader", project: f.ids.p, method: "local_socket" },
       { event_type: "role.revoked", actor: OPERATOR_PRINCIPAL_ID, account: reader, role: "reader", project: f.ids.p, method: "local_socket" },
     ]);
-    expect(JSON.stringify(f.seen)).not.toContain(SECRET);
+    releasesNothing(f.seen);
   });
 
   it.each(["revoke", "disable", "logout", "expiry", "subject-revoke", "recovery", "factor-reset"] as const)(
@@ -428,7 +441,7 @@ describe("D3-1e: provider session project reads on /api/operations", () => {
       expect(f.git.listTrees).toHaveBeenCalledTimes(calls);
       // Control: the other reader, untouched by the change, still has its own discovery released.
       expect(await c.read("project.worktrees", { projectId: f.ids.p })).toMatchObject({ status: 200, body: { registrations: [{ registrationId: f.ids.alpha, worktrees: [released("/code/alpha")] }] } });
-      expect(JSON.stringify(f.seen)).not.toContain(SECRET);
+      releasesNothing(f.seen);
     });
 
   it("decides on the current grant after provider authentication waits for its admitted delivery check", async () => {
@@ -566,7 +579,7 @@ describe("D3-1e: provider session project reads on /api/operations", () => {
     expect(f.git.listTrees).not.toHaveBeenCalled();
     // Negative control: after all refusals the session still reads its project.
     expect((await r.read("project.list")).body).toEqual({ items: [grantedItem(f)], nextCursor: null });
-    expect(JSON.stringify(f.seen)).not.toContain(SECRET);
+    releasesNothing(f.seen);
   });
 });
 

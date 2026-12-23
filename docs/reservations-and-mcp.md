@@ -16,9 +16,11 @@ project resources have left `/mcp`. Use
 for a project change. The original `wait_for_status_change` accepts a
 test run ID only. See the
 [project reads on the operations listener](authentication.md#project-resources-on-mcp-integration-branch).
-The original session still owns reservations. Only calls on that session
-count toward automatic renewal. To keep a claim, use `renew_project_claim`
-there with its registration and reservation IDs.
+Use the same operations session for
+[claims and server control](authentication.md#reserve-and-operate-a-server-integration-branch).
+The six legacy claim and server tools below are retired on that branch.
+An upgrade releases old reservations. Acquire a new claim on the chosen
+registration if you need exclusive access.
 
 ## Use an exclusive reservation, not a semaphore
 
@@ -116,8 +118,8 @@ does not receive direct filesystem, Git, process, or persistence access.
 On the integration branch, use the configured `/mcp/operations` connection
 for [Knowledge content](authentication.md#use-knowledge-content-integration-branch).
 Use `project_list` and `project_status` for discovery, and the same endpoint
-for attachments, project management and registration changes. Keep the
-original `/mcp` connection for claims and test runs.
+for attachments, project management, registration changes, claims and
+server control. Keep the original `/mcp` connection for test runs.
 A session ID belongs to one endpoint. If a write loses
 its response, check its outcome before changing clients.
 

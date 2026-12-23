@@ -1971,10 +1971,13 @@ describe("MCP listener boundary conformance", () => {
     // D3-3c: project_wait right after project_status, likewise for every caller.
     const projectTools = ["project_archive", "project_create", "project_list", "project_restore", "project_status", "project_wait", "project_worktrees",
       "registration_attach", "registration_detach", "registration_move"];
+    // D3-5: the three claim tools and five runtime tools for every caller; no forced release or stop on MCP.
+    const claimTools = ["claim_acquire", "claim_release", "claim_renew"];
+    const runtimeTools = ["runtime_metrics", "runtime_restart", "runtime_start", "runtime_stop", "runtime_switch"];
     expect((await client.listTools()).tools.map(tool => tool.name)).toEqual(mode === "better-auth"
-      ? [...EXPECTED_KNOWLEDGE_AGENT_TOOLS, ...projectTools, "session_describe"]
+      ? [...claimTools, ...EXPECTED_KNOWLEDGE_AGENT_TOOLS, ...projectTools, ...runtimeTools, "session_describe"]
       : ["account_create", "account_disable", "account_enroll", "account_get", "account_list", "account_recover", "account_token_issue", "account_token_revoke", "admin_role_grant", "admin_role_revoke",
-      ...EXPECTED_KNOWLEDGE_TOOLS, ...projectTools, "role_grant", "role_list", "role_revoke", "session_describe"]);
+      ...claimTools, ...EXPECTED_KNOWLEDGE_TOOLS, ...projectTools, "role_grant", "role_list", "role_revoke", ...runtimeTools, "session_describe"]);
     expect((await client.callTool({ name: "session_describe", arguments: {} })).structuredContent).toMatchObject({ listener: "mcp", mode });
     // The pinned SDK sent initialize unbound (an open), then the handle with notifications/initialized, the listing and the
     // call; its GET for a stream was answered 405 before any mint.

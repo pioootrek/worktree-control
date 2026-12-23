@@ -5,7 +5,7 @@ import { copySession, type CoordinationSessionRef } from "../coordination-bindin
 import { OperationError } from "../errors";
 import { knowledgeRecordAddress, type KnowledgeRecordRefKind } from "../knowledge-record";
 import type { ResolvedResource, ResourceRef } from "../requirements";
-import type { ResourceResolver } from "../resolver";
+import type { ResolutionTime, ResourceResolver } from "../resolver";
 import { absorb, isThenable } from "../synchronous";
 
 /**
@@ -189,17 +189,13 @@ function storedProjectId(value: unknown, reason: string): ProjectId {
  *   of another registration (a sibling under the same parent included), is
  *   `null`. A malformed answer is `internal`.
  *
- *   Each claim lookup reads the clock again, once, after the registration
- *   resolved; a sample outside the claim time domain (0 to
- *   `CLAIM_INSTANT_MAX_MS`) is `internal`/`invalid_claim_clock`. Sharing the
- *   runtime clock function with the runner does not make the times equal:
- *   the runner captures its phase time (`scope.now`, used by the handler and
- *   the store's compare-and-set) once, earlier, so within one phase the two
- *   samples can differ by however far the clock moved. At the exact expiry
- *   boundary a claim this lookup saw live can be elapsed at the phase time,
- *   or the reverse after a clock rollback. Passing the runner's phase `now`
- *   into claim resolution is an obligation of the sub-step that mounts the
- *   claim operations.
+ *   Each claim lookup evaluates expiry at the runner's phase time (`at`,
+ *   D3-5): the one sample the phase's decision, handler (`scope.now`) and the
+ *   store's compare-and-set share, so a claim is live or elapsed for all of
+ *   them alike, at the exact expiry boundary too. Only a lookup without a
+ *   phase time (no runner phase) reads the resolution's own clock, once,
+ *   after the registration resolved. Either time outside the claim time
+ *   domain (0 to `CLAIM_INSTANT_MAX_MS`) is `internal`/`invalid_claim_clock`.
  * - `knowledge_record`: the ID is the canonical encoding of `knowledgeRecordRef`
  *   (project, kind, record ID); any other ID is `internal`/
  *   `invalid_resource_reference`. The record is looked up in its kind's own
@@ -243,7 +239,7 @@ export class SqliteResourceResolver implements ResourceResolver {
     this.#claims = claims;
   }
 
-  resolve(ref: ResourceRef): ResolvedResource | null {
+  resolve(ref: ResourceRef, at?: ResolutionTime): ResolvedResource | null {
     if (typeof ref !== "object" || ref === null) throw new OperationError("internal", "invalid_resource_reference");
     const kind = own(ref, "kind"), id = own(ref, "id");
     if (!isText(id)) throw new OperationError("internal", "invalid_resource_reference");
@@ -251,8 +247,8 @@ export class SqliteResourceResolver implements ResourceResolver {
       case "registration": return this.#registration(id);
       case "project": return this.#project(id);
       case "knowledge_record": return this.#knowledgeRecord(id);
-      case "project_claim": return this.#claimSlot(id);
-      case "claim": return this.#claimInstance(id);
+      case "project_claim": return this.#claimSlot(id, at);
+      case "claim": return this.#claimInstance(id, at);
       default: throw new OperationError("internal", "resource_kind_unsupported");
     }
   }
@@ -317,8 +313,17 @@ export class SqliteResourceResolver implements ResourceResolver {
     return claims;
   }
 
-  /** The clock of one claim lookup: an instant of the claim time domain (`isClaimInstant`), otherwise `internal`. */
-  #claimClock(claims: ClaimSlotResolution): number {
+  /**
+   * The time of one claim lookup: the runner's phase time when it passed one
+   * (D3-5), otherwise one sample of the resolution's own clock. Either is an
+   * instant of the claim time domain (`isClaimInstant`), otherwise `internal`.
+   */
+  #claimClock(claims: ClaimSlotResolution, at: ResolutionTime | undefined): number {
+    if (at !== undefined) {
+      const phase: unknown = typeof at === "object" && at !== null ? own(at, "now") : undefined;
+      if (!isClaimInstant(phase)) throw new OperationError("internal", "invalid_claim_clock");
+      return phase;
+    }
     const now: unknown = read(() => claims.now(), "claim_clock_failed");
     if (!isClaimInstant(now)) throw new OperationError("internal", "invalid_claim_clock");
     return now;
@@ -347,11 +352,11 @@ export class SqliteResourceResolver implements ResourceResolver {
     return { claimId, registrationId: registration, expiresAt, holder, version };
   }
 
-  #claimSlot(id: string): ResolvedResource | null {
+  #claimSlot(id: string, at: ResolutionTime | undefined): ResolvedResource | null {
     const claims = this.#claimReader();
     const registration = this.#registration(id);
     if (registration === null) return null;
-    const now = this.#claimClock(claims);
+    const now = this.#claimClock(claims, at);
     const row: unknown = read(() => claims.reader.readSlot(id, now), "claim_slot_read_failed");
     const invalid = () => new OperationError("internal", "invalid_stored_claim_slot");
     let version = 0;
@@ -374,13 +379,13 @@ export class SqliteResourceResolver implements ResourceResolver {
     });
   }
 
-  #claimInstance(encoded: string): ResolvedResource | null {
+  #claimInstance(encoded: string, at: ResolutionTime | undefined): ResolvedResource | null {
     const claims = this.#claimReader();
     const address = claimInstanceAddress(encoded);
     if (address === null) throw new OperationError("internal", "invalid_resource_reference");
     const registration = this.#registration(address.registrationId);
     if (registration === null) return null;
-    const now = this.#claimClock(claims);
+    const now = this.#claimClock(claims, at);
     const row: unknown = read(() => claims.reader.readClaim(address.claimId, now), "claim_read_failed");
     if (row === null) return null;
     const live = this.#storedClaim(row);

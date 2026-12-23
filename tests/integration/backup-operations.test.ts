@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { BackupOverview, BackupOperation, RestoreOperation, RestorePreview } from "../../src/shared/contracts/backups";
 import type { TestRun, ControllerDashboardResponse } from "../../src/shared/contracts";
+import type { RuntimeReceipt } from "../../src/shared/contracts/runtime-results";
 import { startControllerFixture, waitFor, type ControllerFixture } from "../support/controller-fixture";
 
 /**
@@ -57,14 +58,17 @@ describe("operational backups in the packaged controller", () => {
       return status.state === "succeeded" ? status : null;
     }, 10000, () => "Backup did not complete.");
     await f.setMode(project, "gate");
-    const starting = f.requestResult(`/api/projects/${project.id}/operation`, { method: "POST", body: JSON.stringify({ operation: "start", worktreePath: project.main }) });
+    // runtime.start of the installation, unclaimed (D3-5; the legacy project operation route is retired).
+    const starting = f.operation<RuntimeReceipt>("runtime.start", { registrationId: project.id, worktreePath: project.main });
     const pids = await waitFor(async () => { const pids = await f.ownedPids(project); return pids.length ? pids : null; }, 10000, () => "Gated start did not spawn its owned fixture.");
     const input = { action: "restore", backupId: copy.backupId, idempotencyKey: "cancel-start", confirmation: "replace-entire-installation" };
     const accepted = await f.request<RestoreOperation>("/api/backups", { method: "POST", body: JSON.stringify(input) });
     await f.recoverRestore();
     const completed=JSON.parse(await readFile(join(f.paths.data,"state.sqlite3.backup-operations","handoff.json"),"utf8")).payload as RestoreOperation;
     expect(completed).toMatchObject({operationId:accepted.operationId,state:"verified"});
-    expect((await starting).ok).toBe(false);
+    // The restore ends the gated start: never a completed receipt, whether it answers a refusal, a failed launch or nothing.
+    const settled = await starting.catch(() => null);
+    expect(settled !== null && settled.ok && settled.body.outcome === "completed").toBe(false);
     for (const pid of pids) expect(() => process.kill(pid, 0)).toThrow();
   });
   it("backs up live ownership via HTTP and CLI then performs one fenced whole-installation restore", async () => {
@@ -92,7 +96,8 @@ describe("operational backups in the packaged controller", () => {
     const preview = await f.request<RestorePreview>("/api/backups", { method: "POST", body: JSON.stringify({ action: "preview", backupId: copy.backupId }) });
     expect(preview.scope).toBe("entire-installation");
     await f.request("/api/settings/capacity", { method: "POST", body: JSON.stringify({ enabled: true, limit: 1 }) });
-    await f.request(`/api/projects/${project.id}/operation`, { method: "POST", body: JSON.stringify({ operation: "start", worktreePath: project.main }) });
+    expect(await f.operation<RuntimeReceipt>("runtime.start", { registrationId: project.id, worktreePath: project.main }))
+      .toMatchObject({ status: 200, body: { outcome: "completed", runtime: { phase: "running" } } });
     const pids = await f.ownedPids(project);
     expect(pids.length).toBeGreaterThan(0);
     const mcp = await f.mcp();

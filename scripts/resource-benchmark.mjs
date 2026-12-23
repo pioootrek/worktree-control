@@ -65,8 +65,8 @@ async function identity(pid) {
   } catch (error) { if (error.code === "ENOENT" || error.code === "ESRCH") return null; throw error; }
 }
 
-function launch(args) {
-  const child = spawn(process.execPath, ["--import", join(root, "scripts/resource-probe.mjs"), ...args], { cwd: root, stdio: ["ignore", "pipe", "pipe", "ipc"] });
+function launch(args, env) {
+  const child = spawn(process.execPath, ["--import", join(root, "scripts/resource-probe.mjs"), ...args], { cwd: root, env, stdio: ["ignore", "pipe", "pipe", "ipc"] });
   const processState = { child, exit: null, error: null };
   child.on("error", error => { processState.error = error.message; });
   child.on("exit", (code, signal) => { processState.exit = { code, signal }; });
@@ -134,28 +134,33 @@ async function run(number) {
   }
   let failure;
   try {
+    const data = join(base, "data"), state = join(base, "state"), home = join(base, "home");
+    for (const dir of [data, state, home]) await mkdir(dir, { mode: 0o700 });
+    // Every fixture child uses only this run's installation, including its witness and restore state.
+    const env = { PATH: process.env.PATH ?? "/usr/bin:/bin", LANG: "C.UTF-8", HOME: home, TMPDIR: base,
+      WORKTREE_CONTROL_DATA_DIR: data, WORKTREE_CONTROL_STATE_DIR: state, npm_config_update_notifier: "false" };
+    const fixtureCommand = (file, args, cwd = root) => exec(file, args, { cwd, env, timeout: 60_000, maxBuffer: 1_000_000 });
     const baselinePort = await freePort();
-    baseline = launch(["--input-type=module", "-e", `import {createServer} from 'node:http'; const server=createServer((q,r)=>r.end('baseline'));server.listen(${baselinePort},'127.0.0.1');process.on('SIGTERM',()=>server.close(()=>process.exit(0)));`]);
+    baseline = launch(["--input-type=module", "-e", `import {createServer} from 'node:http'; const server=createServer((q,r)=>r.end('baseline'));server.listen(${baselinePort},'127.0.0.1');process.on('SIGTERM',()=>server.close(()=>process.exit(0)));`], env);
     await probe(baseline);
     result.phases.baseline = await sample(baseline, "baseline");
     await stop(baseline); baseline = null;
-    const data = join(base, "data"), state = join(base, "state");
-    await mkdir(data, { mode: 0o700 }); await mkdir(state, { mode: 0o700 });
+    const token = JSON.parse((await fixtureCommand(process.execPath, [cli, "auth", "token", "generate"])).stdout).token;
+    check(typeof token === "string" && token.startsWith("wsi_"), "Fixture installation token was not issued.");
     const port = await freePort(), mcpPort = await freePort();
     check(port !== mcpPort, "Fixture port collision.");
     const bootStart = Date.now();
-    controller = launch([cli, "start", "--service-mode", "--no-open", "--host", "127.0.0.1", "--port", String(port), "--mcp-port", String(mcpPort), "--data-dir", data, "--state-dir", state, "--browse-root", base]);
+    controller = launch([cli, "start", "--service-mode", "--no-open", "--host", "127.0.0.1", "--port", String(port), "--mcp-port", String(mcpPort), "--data-dir", data, "--state-dir", state, "--browse-root", base], env);
     const access = await wait(async () => {
       check(!controller.exit && !controller.error, "Controller failed during startup.");
       try { const value = JSON.parse(await readFile(join(state, "service-access.json"), "utf8")); return value.pid === controller.child.pid ? value : null; }
       catch (error) { if (error.code === "ENOENT" || error instanceof SyntaxError) return null; throw error; }
     }, "private controller access");
     result.startupMs = Date.now() - bootStart;
-    const token = new URLSearchParams(new URL(access.accessUrl).hash.slice(1)).get("token");
     const requestEndpoints = controllerRequestEndpoints(access);
     async function request(path, body) {
       const response = await fetch(`${requestEndpoints.local}${path}`, { method: body ? "POST" : "GET", signal: AbortSignal.timeout(60_000),
-        headers: { "Content-Type": "application/json", Origin: requestEndpoints.origin, "X-Worktree-Control-Token": token }, body: body ? JSON.stringify(body) : undefined });
+        headers: { "Content-Type": "application/json", Origin: requestEndpoints.origin, Authorization: `Bearer ${token}` }, body: body ? JSON.stringify(body) : undefined });
       check(response.ok, `Controller request failed (${response.status}): ${path}`);
       return response.json();
     }
@@ -166,16 +171,16 @@ async function run(number) {
       await mkdir(main);
       await writeFile(join(main, "package.json"), JSON.stringify({ scripts: { dev: "node server.mjs" } }));
       await writeFile(join(main, "server.mjs"), `import {createServer} from 'node:http';import {once} from 'node:events';const boot=Date.now();createServer(async(q,r)=>{if(q.url==='/burst'){for(let i=0;i<2000;i++){if(!process.stdout.write('resource-benchmark '+String(i).padStart(4,'0')+' '+'.'.repeat(104)+'\\n'))await once(process.stdout,'drain');}}r.setHeader('Content-Type','application/json');r.end(JSON.stringify({pid:process.pid,boot}));}).listen(Number(process.env.PORT),'127.0.0.1');`);
-      await command("git", ["init", "-b", "main", main]);
-      await command("git", ["add", "."], main);
-      await command("git", ["-c", "user.name=Resource Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "resource fixture"], main);
-      await command("git", ["worktree", "add", "-b", "alternate", alternate], main);
+      await fixtureCommand("git", ["init", "-b", "main", main]);
+      await fixtureCommand("git", ["add", "."], main);
+      await fixtureCommand("git", ["-c", "user.name=Resource Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "resource fixture"], main);
+      await fixtureCommand("git", ["worktree", "add", "-b", "alternate", alternate], main);
       const projectPort = await freePort();
       check(![port, mcpPort, ...projects.map(p => p.port)].includes(projectPort), "Fixture port collision.");
       // D3-3b retired POST /api/projects: the operator's `projects create` (project.create with a registration) reaches the
-      // running controller through its private socket, with no credential in any mode. The legacy runtime routes below
+      // running controller through its private socket, with no credential in any mode. The runtime operations below
       // address the registration ID, never the project ID it was created with.
-      const created = JSON.parse((await command(process.execPath, [cli, "projects", "create", "--name", `resource-${i}`, "--repository", main,
+      const created = JSON.parse((await fixtureCommand(process.execPath, [cli, "projects", "create", "--name", `resource-${i}`, "--repository", main,
         "--port", String(projectPort), "--preset", "node", "--data-dir", data, "--state-dir", state])).stdout);
       check(created.registration?.projectId === created.project?.projectId && created.registration.port === projectPort
         && created.registration.registrationId !== created.project.projectId, "projects create did not answer the fixture registration.");
@@ -184,7 +189,9 @@ async function run(number) {
     await request("/api/dashboard");
     result.phases.registered = await sample(controller, "registered");
     async function operate(project, operation, worktreePath) {
-      await request(`/api/projects/${project.id}/operation`, { operation, worktreePath });
+      const receipt = await request(`/api/operations/runtime.${operation}`, { registrationId: project.id, worktreePath });
+      check(receipt.registrationId === project.id && receipt.outcome === "completed" && receipt.runtime.phase === "running"
+        && receipt.runtime.worktreePath === worktreePath, `Fixture runtime.${operation} did not complete.`);
       await capture();
     }
     for (const project of projects) await operate(project, "start", project.main);
@@ -203,7 +210,10 @@ async function run(number) {
     }
     result.phases.afterCycles = await sample(controller, "afterCycles");
     const dashboard = await request("/api/dashboard");
-    result.retained = dashboard.projects.map(p => ({ logs: p.runtime.logs.length, history: p.runtime.resources.history.length }));
+    const metrics = await request("/api/operations/runtime.metrics", {});
+    check(metrics.nextCursor === null && metrics.items.length === projects.length, "Missing runtime samples.");
+    result.retained = dashboard.projects.map(p => ({ logs: p.runtime.logs.length,
+      history: metrics.items.find(row => row.registrationId === p.project.id).resources.history.length }));
     check(result.retained.every(p => p.logs <= 400 && p.history <= 60), "Runtime logs/history exceeded their bounds.");
     result.checks = assess(result.phases);
   } catch (error) { failure = error; }

@@ -56,7 +56,8 @@ export interface ProjectWaitInput {
 
 /**
  * Result of `project.wait`: at most one event. `changed` carries the compact
- * status the new cursor describes; a timeout carries none. `retryAfterMs`
+ * status the new cursor describes, including claim relation and path only.
+ * A timeout carries no status. `retryAfterMs`
  * paces the next wait either way.
  */
 export type ProjectWaitResult = { projectId: ProjectId; epoch: string; cursor: string; retryAfterMs: number } & (

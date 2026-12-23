@@ -64,7 +64,7 @@ export type RuntimeSummary = Omit<RuntimeSnapshot, "logs">;
  */
 export type OverviewProject = Omit<ProjectSummary, "godotWeb">;
 
-export interface ProjectOverviewEntry extends Pick<ProjectSnapshot, "reservation" | "discoveryError"> {
+export interface ProjectOverviewEntry extends Pick<ProjectSnapshot, "discoveryError"> {
   project: OverviewProject;
   runtime: RuntimeSummary;
 }
@@ -114,10 +114,9 @@ function overviewProject(project: ProjectView): OverviewProject {
 /** The fields project commands read. Test history, runtime logs and environment data stay out of the reply. */
 function projectOverview(dashboard: DashboardResponse): { projects: ProjectOverviewEntry[] } {
   return {
-    projects: dashboard.projects.map(({ project, runtime, reservation, discoveryError }) => ({
+    projects: dashboard.projects.map(({ project, runtime, discoveryError }) => ({
       project: overviewProject(project),
       runtime: runtimeSummary(runtime),
-      reservation,
       ...(discoveryError ? { discoveryError } : {}),
     })),
   };

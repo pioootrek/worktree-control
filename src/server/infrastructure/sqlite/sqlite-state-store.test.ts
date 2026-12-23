@@ -3,7 +3,7 @@ import { unmanagedFixtureDatabase } from "../../unmanaged-sqlite-fixture";
 import { establishFixtureSecurity } from "./fixtures/protected-security";
 import { openStoreAt49 } from "./fixtures/released-schema";
 import { stripMigrationProvenance } from "./fixtures/legacy-registry";
-import { createHash } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { readFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -192,71 +192,28 @@ describe("SqliteStateStore", () => {
     store.close();
   });
 
-  it("allows only one active reservation per project and permits release by its owner", () => {
+  it("refuses legacy issuers and owner or force proofs while projecting an anonymous blocker", () => {
     const store = createStore();
-    const project = store.addProject(projectInput("App", "/code/app", 3210));
-
-    const first = store.acquireReservation({
-      projectId: project.id,
-      worktreePath: "/code/app",
-      kind: "human",
-      owner: "alice",
-    });
-
-    expect(store.getActiveReservation(project.id)).toEqual(first);
-    expect(() => store.acquireReservation({
-      projectId: project.id,
-      worktreePath: "/code/app-feature",
-      kind: "human",
-      owner: "bob",
-    })).toThrow("alice");
-    expect(() => store.releaseReservation(project.id, "bob")).toThrow("właściciel");
-
-    store.releaseReservation(project.id, "alice");
-    expect(store.getActiveReservation(project.id)).toBeNull();
-    store.close();
-  });
-
-  it("requires expiring agent leases", () => {
-    const store = createStore();
-    const project = store.addProject(projectInput("API", "/code/api", 3211));
-    expect(() => store.acquireReservation({
-      projectId: project.id,
-      worktreePath: "/code/api",
-      kind: "agent",
-      owner: "agent:test",
-    })).toThrow("co najmniej");
-    store.close();
-  });
-
-  it("renews and releases an idempotent agent lease only with its token hash", () => {
-    const store = createStore();
-    const project = store.addProject(projectInput("Agent API", "/code/agent-api", 3215));
-    const leaseTokenHash = createHash("sha256").update("lease-secret").digest("hex");
-    const request = {
-      projectId: project.id,
-      worktreePath: "/code/agent-api",
-      kind: "agent" as const,
-      owner: "agent:mcp:session-1",
-      reason: "Run integration checks",
-      ttlSeconds: 60,
-      maximumLifetimeSeconds: 3600,
-      leaseTokenHash,
-      idempotencyKey: "run-1",
-    };
-    const lease = store.acquireReservation(request);
-    expect(store.acquireReservation(request).id).toBe(lease.id);
-    expect(() => store.authorizeReservation(project.id, request.owner, "wrong"))
-      .toThrow("token");
-    expect(store.authorizeReservation(project.id, request.owner, leaseTokenHash)?.id).toBe(lease.id);
-
-    const renewed = store.renewAgentReservation(project.id, lease.id, request.owner, leaseTokenHash, 120);
-    expect(new Date(renewed.expiresAt!).getTime()).toBeGreaterThan(new Date(lease.expiresAt!).getTime());
-    expect(() => store.releaseAgentReservation(project.id, lease.id, request.owner, "wrong"))
-      .toThrow("token");
-    store.releaseAgentReservation(project.id, lease.id, request.owner, leaseTokenHash);
-    expect(store.getActiveReservation(project.id)).toBeNull();
-    store.close();
+    try {
+      const projectId = store.addProject(projectInput("App", "/code/app", 3210)).id;
+      const request = { projectId, worktreePath: "/code/app", owner: "alice" };
+      for (const kind of ["human", "agent"] as const) {
+        expect(() => store.acquireReservation({ ...request, kind })).toThrow("retired");
+      }
+      const claimId = randomUUID(), sessionId = randomUUID();
+      const holder = { id: sessionId, generation: 1, binding: { kind: "credential", path: "provider_session", credentialId: "private-token", generation: 2 } } as const;
+      const now = Date.now();
+      expect(store.claimSlots().acquire({ registrationId: projectId, claimId, holder, now, worktreePath: request.worktreePath,
+        ttlMs: 60_000, reason: "private-reason" }).outcome).toBe("acquired");
+      for (const blocking of [store.getEffectiveReservation(projectId, new Date(now).toISOString()), store.getActiveReservation(projectId)]) {
+        expect(blocking).toMatchObject({ projectId, worktreePath: request.worktreePath, reason: null });
+        expect(JSON.stringify(blocking)).not.toMatch(new RegExp(`${claimId}|${sessionId}|private-`));
+      }
+      expect(() => store.authorizeReservation(projectId, "claimed")).toThrow();
+      expect(() => store.releaseReservation(projectId, "claimed", true)).toThrow();
+      expect(() => store.removeProject(projectId, "agent")).toThrow("claimed");
+      expect(store.getActiveReservation(projectId)).not.toBeNull();
+    } finally { store.close(); }
   });
 
   it("migrates the legacy pnpm command that passed --port after a separator", () => {

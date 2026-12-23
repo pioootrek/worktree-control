@@ -1,317 +1,357 @@
-import { createHash } from "node:crypto";
-import { createControllerAuthentication } from "@/server/bootstrap/authentication";
-import { acquireControllerLock } from "@/server/controller-lock";
-import { SqliteStateStore } from "@/server/sqlite-store";
-import { AuthenticationService, loadAuthenticationProvider, type AuthenticationProviderRuntime } from "@/server/modules/authentication";
-import { runtimeMutateSchema } from "@/shared/contracts/runtime-mutate";
-import { ORIGIN } from "./fixture";
-import { describe, expect, it, vi } from "vitest";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Readable } from "node:stream";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { runAccountCommand, runRoleCommand, SessionDescribeError } from "@/cli/session-describe";
+import { AdminSocketStartupError, listenAdminSocket, type AdminSocketServer } from "@/server/admin-socket";
+import { authenticationAdminHandler } from "@/server/authentication-admin";
+import { createControllerAuthentication, CONTROLLER_AUTHENTICATION_POLICY } from "@/server/bootstrap/authentication";
+import { activateCoordinationSessions } from "@/server/bootstrap/coordination-activation";
+import { initializeOperationRetention } from "@/server/bootstrap/operation-retention";
+import { buildOperationsRuntime } from "@/server/bootstrap/operations-runtime";
 import { ControlService } from "@/server/control-service";
-import { IdentityService, type ProviderSessionActor } from "@/server/modules/identity";
-import { BrowserClient } from "./browser-authentication-fixture";
-import { runtimeReaderFixture, EXISTING_HUMAN, SECRET } from "./runtime-reader-fixture";
-import { HUMAN_PASSWORD, readCommitted } from "./fixture";
-import { gate } from "./strict-fixture";
-import { seedHuman } from "./account-seeds";
+import { acquireControllerLock } from "@/server/controller-lock";
+import { EventStream } from "@/server/events";
+import { SystemGitWorktreeReader } from "@/server/git-worktrees";
+import { createControllerServer } from "@/server/http-server";
+import { SqliteStateStore } from "@/server/infrastructure/sqlite";
+import { AuthenticationService } from "@/server/modules/authentication";
+import { createBoundaryDriver, type Reply } from "@/server/modules/operations/http-boundary-driver";
+import { resolveAppPaths } from "@/server/paths";
+import { ProcessManager } from "@/server/process-manager";
+import { seedKnowledgeProject } from "./account-seeds";
+import { HUMAN_PASSWORD, ORIGIN, PROVIDER_ENTRY } from "./fixture";
 
-const route = "/api/runtime/mutate";
-const all = ["projects:read", "claims:manage", "runtime:control"];
-type F = Awaited<ReturnType<typeof runtimeReaderFixture>>;
-/** The deferred human runtime membership through the store's own writer (legacy-memberships.ts); runtime-access is retired (D3-1b). */
-async function assign(f: F, principalId = f.human, permissions = all, expectedRevision = 0, projectId = f.a.id) {
-  return f.legacy.runtime.set({principalId,scope:{kind:"runtime-project",id:projectId},role:"operator",permissions,expectedRevision});
+/**
+ * D3-4/D3-5: the claim and runtime operations of a human browser session on
+ * the mounted `/api/operations`, with the real provider, the production
+ * composition and the controller's lifecycle adapter. They replace the
+ * retired cookie route `POST /api/runtime/mutate` (its application, the
+ * human runtime service and the legacy project operation and reservation
+ * routes), which this file used to prove.
+ *
+ * Every account comes from account.create, every sign-in from account.enroll
+ * and every project role from role.grant and role.revoke of the trusted local
+ * operator on the running controller's private socket. The registration is
+ * attached offline under the controller lock. The controller starts in the
+ * production order; Git discovery and the process manager's spawn are
+ * doubles (no child process starts), the port probe answers free.
+ */
+let peers = 80;
+const closes: Array<() => Promise<unknown> | unknown> = [];
+/** Product variables that would otherwise choose directories or credentials from the caller's environment. */
+const PRODUCT_VARIABLES = ["DATA_DIR", "STATE_DIR", "TOKEN", "OWNER_TOKEN", "KNOWLEDGE_TOKEN"]
+  .flatMap(name => [`WORKTREE_CONTROL_${name}`, `WORKTREE_SWITCHER_${name}`]);
+beforeEach(() => { for (const name of PRODUCT_VARIABLES) vi.stubEnv(name, undefined); });
+afterEach(async () => {
+  try { for (const close of closes.splice(0).reverse()) await close(); }
+  finally { vi.restoreAllMocks(); vi.unstubAllEnvs(); }
+});
+const gate = () => { let open!: () => void; const promise = new Promise<void>(resolve => { open = resolve; }); return { promise, open }; };
+const SESSION = "__Secure-wtc.session_token=";
+/** Written where only a leak could carry it to a caller: the environment, the launch arguments and a claim reason. */
+const SECRET = "sentinel-runtime-mutate-environment-claim";
+const REGISTRATION = "runtime-registration";
+const WORKTREE = "/code/runtime";
+/** The retired legacy mutation routes (D3-4/D3-5), in the order a dashboard used them. */
+const RETIRED_ROUTES = ["/api/runtime/mutate", `/api/projects/${REGISTRATION}/reservation`, `/api/projects/${REGISTRATION}/operation`, "/api/metrics"];
+
+/** Runs every registered step in reverse order, all of them even when one fails. */
+function unwinder() {
+  const steps: Array<() => unknown> = [];
+  return {
+    push(step: () => unknown) { steps.push(step); },
+    async run() {
+      const errors: unknown[] = [];
+      for (const step of steps.splice(0).reverse()) { try { await step(); } catch (error) { errors.push(error); } }
+      if (errors.length) throw new AggregateError(errors, "Fixture cleanup failed.");
+    },
+  };
 }
-async function fixture() {
-  const f = await runtimeReaderFixture({mutations:true});
-  await f.core(() => f.store.releaseReservation(f.a.id, "local-user", true));
-  await f.enroll(); const http = await f.listen();
-  expect((await http.existing.login()).status).toBe(200);
-  expect((await http.human.login(HUMAN_PASSWORD,"runtime-human@fixture.invalid")).status).toBe(200);
-  const second = new BrowserClient(http.human.socketPath);
-  expect((await second.login(HUMAN_PASSWORD,"runtime-human@fixture.invalid")).status).toBe(200);
-  return {...f,http,second};
+
+async function runtimeFixture() {
+  const root = mkdtempSync(join(tmpdir(), "provider-runtime-mutate-")); closes.push(() => rmSync(root, { recursive: true, force: true }));
+  const paths = resolveAppPaths(join(root, "data"), join(root, "data", "state"), { environment: {}, homeDirectory: root });
+
+  // The operator's offline setup under the controller lock: provider configuration, the next-start selection of
+  // better-auth with nothing enrolled, and one project with one registration.
+  const projectId = await (async () => {
+    const undo = unwinder();
+    try {
+      const lock = acquireControllerLock(paths.controllerLockPath); undo.push(() => lock.release());
+      const store = new SqliteStateStore(paths.databasePath); undo.push(() => store.closeAfterDrain());
+      const offline = new AuthenticationService(store, undefined, undefined, undefined, undefined, "offline");
+      offline.generateToken("fixture"); offline.setMode("token", "fixture");
+      const authentication = new AuthenticationService(store);
+      const administration = createControllerAuthentication({ store, authentication, dataDirectory: paths.dataDirectory, actor: "local-cli" });
+      undo.push(() => administration.dispose());
+      const entry = join(root, "provider.mjs"); writeFileSync(entry, `export { authenticationProvider } from ${JSON.stringify(PROVIDER_ENTRY)};`, { mode: 0o600 });
+      await administration.execute({ command: "auth-provider", action: "configure", input: { module: entry, origin: ORIGIN, signingSecret: { kind: "generate" } } });
+      await authenticationAdminHandler({ authentication, closeMcpSessions: async () => {}, disconnectEvents() {} })({ command: "mode set", value: "better-auth" });
+      const parent = seedKnowledgeProject(store, "Runtime project").id;
+      store.projectCreationWriter().attach(parent, {
+        id: REGISTRATION, name: "runtime", repositoryPath: WORKTREE, selectedWorktreePath: WORKTREE, port: 7471,
+        launchPreset: "node", godotWeb: null, executable: "node", args: [SECRET],
+      }, "fixture", new Date().toISOString());
+      store.updateProjectEnvironment(REGISTRATION, { SECRET }, "fixture");
+      return parent;
+    } finally { await undo.run(); }
+  })();
+
+  const logs = { lines: [] as string[], controller(message: string) { logs.lines.push(message); } };
+  // Git discovery: one managed worktree. No status read reaches it.
+  const git = new SystemGitWorktreeReader();
+  vi.spyOn(git, "listTrees").mockImplementation(async (path: string) => [{ path, head: "c".repeat(40), shortHead: "ccccccc", branch: "main", detached: false, locked: false, prunable: false }]);
+  // The process manager with its spawn and stop doubled: `beforeSpawn` is the real last decision, then readiness waits on `ready`.
+  const processes = new ProcessManager();
+  const idle = processes.snapshot(REGISTRATION);
+  let snapshot = idle;
+  vi.spyOn(processes, "snapshot").mockImplementation(() => snapshot);
+  vi.spyOn(processes, "statusSummary").mockImplementation(() => ({
+    phase: snapshot.phase, worktreePath: snapshot.worktreePath, startedAt: snapshot.startedAt, failureCode: null, ownsProcess: snapshot.pid !== null,
+  }));
+  const hooks: { readiness?: () => Promise<void> } = {};
+  const start = vi.spyOn(processes, "start").mockImplementation(async (_project, worktreePath, beforeSpawn) => {
+    beforeSpawn!();
+    snapshot = { ...idle, phase: "running", pid: 4242, worktreePath, startedAt: new Date().toISOString() };
+    await store!.admission.idle(async () => { await hooks.readiness?.(); });
+  });
+  const stop = vi.spyOn(processes, "stop").mockImplementation(async () => {
+    await store!.admission.idle(async () => undefined);
+    snapshot = idle;
+  });
+  const changed = vi.fn();
+  /** Every reply a browser received: bodies and headers. */
+  const seen: unknown[] = [];
+  let store: SqliteStateStore | undefined;
+  let server: ReturnType<typeof createControllerServer> | undefined;
+  let running: ReturnType<typeof unwinder> | null = null;
+
+  /** One controller start on the configured better-auth mode, in the production order. */
+  const startController = async () => {
+    if (running) throw new Error("The fixture controller is already running.");
+    const undo = unwinder();
+    try {
+      const lock = acquireControllerLock(paths.controllerLockPath); undo.push(() => lock.release());
+      const owned = new SqliteStateStore(paths.databasePath, undefined, { admission: "strict" }); undo.push(() => owned.closeAfterDrain());
+      store = owned;
+      const authentication = await owned.admission.run(() => new AuthenticationService(owned));
+      // Before services and listeners, as every production start: sessions the activated mode cannot use are deleted.
+      await activateCoordinationSessions(owned, authentication.mode());
+      const administration = createControllerAuthentication({ store: owned, authentication, dataDirectory: paths.dataDirectory, actor: "local-cli" });
+      undo.push(() => administration.dispose());
+      expect(authentication.mode()).toBe("better-auth");
+      await authentication.prepareAccountMode();
+      await owned.admission.run(() => authentication.assertStartupPolicy());
+      const browserAuthentication = await administration.prepareBrowserAuthentication({ origin: ORIGIN });
+      const retention = await initializeOperationRetention({ store: owned, now: Date.now, logs, excludedRoots: [paths.knowledgeAttachmentDirectory] });
+      if (!retention) throw new Error(`Operation retention is unavailable: ${JSON.stringify(logs.lines)}`);
+      const service = new ControlService(owned, git, processes, undefined, {
+        resolve: () => ({ preset: "node", executable: "node", args: [SECRET], portMethod: "environment", tls: { mode: "off", keyPath: null, certPath: null, caPath: null } }),
+      });
+      undo.push(() => service.shutdown());
+      const privateSocket: { current?: AdminSocketServer } = {};
+      const built = buildOperationsRuntime({ store: owned, activeMode: authentication.mode(), now: Date.now, logs, retention,
+        eligibility: administration, provider: administration.operationSessionAuthority(), accountProvider: administration.accountProviderPort(), requestBudget: administration.requestBudget,
+        projectReads: { placement: processes, git },
+        runtimeLifecycle: { service, git, processes, changed, portInUse: async () => false },
+        listeners: { api: () => http.server.listening, unix: () => privateSocket.current?.server.listening === true } });
+      retention.fingerprintKey.fill(0);
+      const http = createControllerServer({ service: {} as never, directoryBrowser: {} as never, events: new EventStream(),
+        mcpStatus: () => ({} as never), webRoot: root, host: "127.0.0.1", port: 0, accessToken: "synthetic", authentication, admission: owned.admission,
+        operations: built, publicOrigin: ORIGIN, browserAuthentication,
+        operationsCookieBoundary: { origin: ORIGIN, cookieBytes: CONTROLLER_AUTHENTICATION_POLICY.limits.cookieBytes } });
+      undo.push(() => http.close());
+      undo.push(() => administration.stop());
+      await new Promise<void>((resolve, reject) => { http.server.once("error", reject); http.server.listen(0, "127.0.0.1", () => { http.server.off("error", reject); resolve(); }); });
+      const socket = await listenAdminSocket(paths.adminSocketPath, body => administration.execute(body), built).catch((error: unknown) => {
+        if (error instanceof AdminSocketStartupError) undo.push(() => error.owner.close());
+        throw error;
+      });
+      privateSocket.current = socket; undo.push(() => socket.close());
+      server = http;
+      running = undo;
+    } catch (error) {
+      server = undefined;
+      await undo.run().catch(() => undefined);
+      throw error;
+    }
+  };
+  closes.push(async () => { const current = running; running = null; server = undefined; await current?.run(); });
+
+  const driver = () => createBoundaryDriver({ kind: "api", localAddress: `127.0.0.${peers++}`, server: server!.server, close: () => server!.close(),
+    legacyPath: "/api/auth/get-session", acceptedCredentials: ["cookie"] });
+  /** One browser with its own peer and session cookie on the real listener. */
+  const browser = () => {
+    const d = driver(); let cookie = `${SESSION}unresolved`;
+    const call = async (path: string, body: unknown = {}, extra: Record<string, string> = {}, withCookie = true) => {
+      const headers = { Host: "controller.test", Origin: ORIGIN, "Content-Type": "application/json", ...(withCookie ? { Cookie: cookie } : {}), ...extra };
+      const reply = await d.send({ path, body: JSON.stringify(body), headers }).reply;
+      seen.push({ body: reply.body, headers: reply.headers });
+      for (const line of reply.headers["set-cookie"] ?? []) if (line.startsWith(SESSION) && !line.startsWith(`${SESSION};`)) cookie = line.split(";")[0]!;
+      return reply;
+    };
+    let secret: string | undefined;
+    const client = {
+      call,
+      /** An operation with this browser's coordination session, when it opened one, and an optional idempotency key. */
+      run: (operation: string, input: unknown = {}, key?: string, session = secret) => call(`/api/operations/${operation}`, input, {
+        ...(session ? { "Coordination-Session": session } : {}), ...(key ? { "Idempotency-Key": key } : {}) }),
+      /** coordination.open with the ordinary cookie; the secret is presented on every later `run`. */
+      async open() {
+        const opened = await call("/api/operations/coordination.open", {});
+        expect(opened).toMatchObject({ status: 200, body: { sessionId: expect.any(String), secret: expect.any(String), expiresAt: expect.any(String) } });
+        secret = opened.body.secret as string;
+        return secret;
+      },
+      login: (address: string) => call("/api/auth/sign-in/email", { email: address, password: HUMAN_PASSWORD }),
+      cookie: () => cookie,
+    };
+    return client;
+  };
+  /** The trusted local operator's `account` command on the private socket. */
+  const account = async (...args: string[]) => {
+    const lines: string[] = [], errors: string[] = [];
+    await runAccountCommand([...args, "--data-dir", paths.dataDirectory, "--state-dir", paths.stateDirectory], { write: line => lines.push(line), reportError: line => errors.push(line) }, 2_000);
+    if (errors.length || lines.length !== 1) throw new Error(`Unexpected account command output: ${JSON.stringify({ lines, errors })}`);
+    return JSON.parse(lines[0]!) as Record<string, unknown>;
+  };
+  const role = async (...args: string[]) => {
+    const lines: string[] = [], errors: string[] = [];
+    await runRoleCommand("role", [...args, "--data-dir", paths.dataDirectory, "--state-dir", paths.stateDirectory], { write: line => lines.push(line), reportError: line => errors.push(line) }, 2_000);
+    if (errors.length || lines.length !== 1) throw new Error(`Unexpected role command output: ${JSON.stringify({ lines, errors })}`);
+    return JSON.parse(lines[0]!) as Record<string, unknown>;
+  };
+  const enroll = async (accountId: string, address: string) => {
+    const lines: string[] = [], errors: string[] = [];
+    const input = Readable.from([Buffer.from(JSON.stringify({ email: address, name: "Operator", password: HUMAN_PASSWORD }), "utf8")]);
+    try {
+      await runAccountCommand(["enroll", accountId, "--input-stdin", "--data-dir", paths.dataDirectory, "--state-dir", paths.stateDirectory],
+        { write: line => lines.push(line), reportError: line => errors.push(line) }, undefined, { input });
+    } catch (error) {
+      if (error instanceof SessionDescribeError) throw new Error(`Enrollment refused: ${JSON.stringify(error.error)}`);
+      throw error;
+    }
+    expect(errors).toEqual([]); expect(lines).toHaveLength(1);
+  };
+  /** Human accounts with nothing (account.create), each enrolled and signed in on its own browser. */
+  const humans = async (count: number) => {
+    const clients: Array<ReturnType<typeof browser> & { accountId: string }> = [];
+    for (let index = 0; index < count; index += 1) {
+      const accountId = ((await account("create", "human")) as { account: { accountId: string } }).account.accountId;
+      const address = `operator-${accountId.slice(0, 8)}@fixture.invalid`;
+      await enroll(accountId, address);
+      const client = browser();
+      expect((await client.login(address)).status).toBe(200);
+      expect(client.cookie()).not.toBe(`${SESSION}unresolved`);
+      clients.push(Object.assign(client, { accountId }));
+    }
+    return clients;
+  };
+  const revision = async () => ((await role("list", projectId)) as { revision: string }).revision;
+  const grant = async (accountId: string, name = "operator") =>
+    expect(await role("grant", projectId, accountId, name, "--expected-revision", await revision())).toMatchObject({ granted: true, changed: true });
+  const revoke = async (accountId: string, name = "operator") =>
+    expect(await role("revoke", projectId, accountId, name, "--expected-revision", await revision())).toMatchObject({ granted: false, changed: true });
+  const slot = () => store!.admission.run(() => store!.claimSlots().readSlot(REGISTRATION, Date.now())?.claim ?? null);
+  const phase = () => snapshot.phase;
+  return { startController, humans, grant, revoke, slot, phase, hooks, start, stop, changed, seen, listTrees: vi.mocked(git.listTrees) };
 }
-const claim = (f:F, key = "claim", extra = {}) => ({operation:"claim",projectId:f.a.id,worktreePath:"/code/a",reason:"Finite fixture",idempotencyKey:key,...extra});
-const body = (operation:string, f:F, reservationId:string, idempotencyKey=operation, extra={}) => ({operation,projectId:f.a.id,reservationId,idempotencyKey,...extra});
-async function take(f:Awaited<ReturnType<typeof fixture>>, extra={}) {
-  const r = await f.http.human.call(route,{body:claim(f,"claim",extra)});
-  expect(r).toMatchObject({status:200,body:{operation:"claim",startRequested:false}});
-  return (r.body.claim as {reservationId:string}).reservationId;
+
+/** A refusal: an error body only, and nothing secret. */
+function refused(reply: Reply) {
+  expect(reply.status).not.toBe(200);
+  expect(Object.keys(reply.body)).toEqual(["error"]);
+  expect(JSON.stringify(reply.body)).not.toContain(SECRET);
 }
-describe("real provider human runtime mutations", () => {
-  it("assigns an operator without provider load and without jobs, profiles, ENV or implicit role actions", async () => {
-    const f = await runtimeReaderFixture({mutations:true});
-    try {
-      await assign(f,f.human,["claims:manage"]);
-      expect(f.load).not.toHaveBeenCalled();
-      await f.enroll(); const http=await f.listen(); await http.human.login(HUMAN_PASSWORD,"runtime-human@fixture.invalid");
-      const actor=await f.actor(http.human);
-      expect((await f.core(()=>f.composition.identity.describeIdentity(actor))).runtimeAccess).toEqual([{projectId:f.a.id,actions:["claims:manage"],expiresAt:null}]);
-      for(const action of ["projects:read","runtime:control","profiles:select","config:write","tests:run"] as const) {
-        await expect(f.core(()=>f.composition.identity.authorizeRuntime(actor,f.a.id,action))).rejects.toMatchObject({code:"runtime_forbidden"});
-      }
-      expect((await http.human.call(route,{body:claim(f,"explicit-start",{start:true})})).status).toBe(403);
-      for(const permissions of [[],["profiles:edit"],["env:use"],["claims:manage","claims:manage"]]) {
-        await expect(assign(f,f.human,permissions,1)).rejects.toThrow();
-      }
-      // No projects:read: the scoped project reads, called directly inside admission, list nothing.
-      expect(await f.core(()=>f.service.scopedProjects(actor,null))).toEqual([]);
-    } finally {await f.close();}
+
+describe("D3-4/D3-5: provider session claims and runtime on the mounted operations", () => {
+  it("retires the legacy cookie mutation routes before any authority or effect", async () => {
+    const f = await runtimeFixture();
+    await f.startController();
+    const [operator] = await f.humans(1);
+    await f.grant(operator!.accountId);
+    for (const route of RETIRED_ROUTES) {
+      // With the session cookie: the fixed cookie refusal of a path the browser boundary does not own.
+      expect(await operator!.call(route, { operation: "claim", projectId: REGISTRATION, worktreePath: WORKTREE, idempotencyKey: "legacy" }), route)
+        .toMatchObject({ status: 401, body: { code: "invalid_credential" } });
+      // Without any credential: the terminal not-found of a retired path, before legacy authentication.
+      expect(await operator!.call(route, {}, {}, false), route).toMatchObject({ status: 404, body: { code: "not_found" } });
+    }
+    expect(await f.slot()).toBeNull();
+    expect(f.start).not.toHaveBeenCalled(); expect(f.stop).not.toHaveBeenCalled();
+    expect(f.listTrees).not.toHaveBeenCalled();
   });
-  it("claims without starting, proves exact own status, controls and renews a finite lease, then releases idempotently", async () => {
-    const f=await fixture();
-    try {
-      await assign(f); await assign(f,EXISTING_HUMAN,all,0,f.b.id);
-      const id=await take(f); expect(f.start).not.toHaveBeenCalled();
-      // The claim relation through the scoped status, directly inside admission: own for this session, other for the second.
-      const actor=await f.actor(f.http.human),second=await f.actor(f.second);
-      const status=await f.core(()=>f.service.scopedProjectStatus(actor,null,f.a.id));
-      expect(status).toMatchObject({claim:"own",ownClaim:{reservationId:id}});
-      expect(await f.core(()=>f.service.scopedProjectStatus(second,null,f.a.id))).toMatchObject({claim:"other",ownClaim:null});
-      const lease=await f.core(()=>f.store.getActiveReservation(f.a.id));
-      expect(Date.parse(lease!.expiresAt!)-Date.now()).toBeGreaterThan(1700_000);
-      expect(Date.parse(lease!.maximumExpiresAt!)-Date.now()).toBeLessThanOrEqual(8*3600_000);
-      expect((await f.http.human.call(route,{body:claim(f)})).body.replayed).toBe(true);
-      expect((await f.http.human.call(route,{body:claim(f,"claim",{start:true})}))).toMatchObject({status:409,body:{code:"idempotency_conflict"}});
-      for(const operation of ["start","restart","stop"]) expect(await f.http.human.call(route,{body:body(operation,f,id)})).toMatchObject({status:200,body:{receipt:{outcome:"completed",leaseHeld:true}}});
-      expect(f.start).toHaveBeenCalledTimes(2); expect(f.stop).toHaveBeenCalledTimes(2);
-      expect(await f.http.human.call(route,{body:body("restart",f,id)})).toMatchObject({status:200,body:{replayed:true,receipt:{replayed:true}}});
-      expect(f.start).toHaveBeenCalledTimes(2);
-      expect(await f.http.human.call(route,{body:body("renew",f,id,"renew",{ttlSeconds:60})})).toMatchObject({status:200,body:{claim:{reservationId:id}}});
-      expect(await f.http.human.call(route,{body:body("release",f,id)})).toMatchObject({status:200,body:{released:true}});
-      expect(await f.http.human.call(route,{body:body("release",f,id)})).toMatchObject({status:200,body:{released:true,replayed:true}});
-      expect(await f.core(()=>f.store.getActiveReservation(f.a.id))).toBeNull();
-      expect(await f.http.existing.call(route,{body:claim(f,"owner-b",{projectId:f.b.id,worktreePath:"/code/b"})})).toMatchObject({status:200});
-      expect(await f.core(()=>f.store.getPrincipal(EXISTING_HUMAN))).toEqual({id:EXISTING_HUMAN,kind:"human",status:"active"});
-      expect(JSON.stringify([status,lease])).not.toContain(SECRET);
-    } finally {await f.close();}
+
+  it("acquires without starting, controls only as the holder's session, and releases", async () => {
+    const f = await runtimeFixture();
+    await f.startController();
+    const [holder, other] = await f.humans(2);
+    await f.grant(holder!.accountId); await f.grant(other!.accountId);
+    // No coordination session: a claim needs one (D3-4 decision L5), and nothing is written.
+    refused(await holder!.run("claim.acquire", { registrationId: REGISTRATION, worktreePath: WORKTREE, reason: SECRET }, "no-session"));
+    expect(await f.slot()).toBeNull();
+
+    await holder!.open(); await other!.open();
+    const acquired = await holder!.run("claim.acquire", { registrationId: REGISTRATION, worktreePath: WORKTREE, reason: SECRET }, "acquire");
+    expect(acquired).toMatchObject({ status: 200, body: { registrationId: REGISTRATION, worktreePath: WORKTREE, claimId: expect.any(String) } });
+    expect(JSON.stringify(acquired.body)).not.toContain(SECRET);
+    const claimId = acquired.body.claimId as string;
+    // A claim is protection, never a start.
+    expect(f.start).not.toHaveBeenCalled(); expect(f.phase()).toBe("stopped");
+    expect(await f.slot()).toMatchObject({ claimId, worktreePath: WORKTREE });
+
+    // Another human's session holds the same role and cannot act, claim or release while the claim lives.
+    refused(await other!.run("runtime.start", { registrationId: REGISTRATION, worktreePath: WORKTREE }, "other-start"));
+    refused(await other!.run("claim.acquire", { registrationId: REGISTRATION, worktreePath: WORKTREE }, "other-acquire"));
+    refused(await other!.run("claim.release", { registrationId: REGISTRATION, claimId }, "other-release"));
+    // The holder's cookie without its session is not the holder either.
+    refused(await holder!.run("runtime.start", { registrationId: REGISTRATION, worktreePath: WORKTREE }, "unbound-start", ""));
+    expect(f.start).not.toHaveBeenCalled();
+
+    const started = await holder!.run("runtime.start", { registrationId: REGISTRATION, worktreePath: WORKTREE }, "start");
+    expect(started).toMatchObject({ status: 200, body: { registrationId: REGISTRATION, action: "start", outcome: "completed", error: null, runtime: { phase: "running", worktreePath: WORKTREE } } });
+    expect(f.start).toHaveBeenCalledOnce();
+    refused(await other!.run("runtime.stop", { registrationId: REGISTRATION }, "other-stop"));
+    expect(f.stop).not.toHaveBeenCalled();
+    const stopped = await holder!.run("runtime.stop", { registrationId: REGISTRATION }, "stop");
+    expect(stopped).toMatchObject({ status: 200, body: { registrationId: REGISTRATION, action: "stop", outcome: "completed" } });
+    expect(f.stop).toHaveBeenCalledOnce();
+
+    expect(await holder!.run("claim.release", { registrationId: REGISTRATION, claimId }, "release")).toMatchObject({ status: 200, body: { registrationId: REGISTRATION, claimId } });
+    expect(await f.slot()).toBeNull();
+    // Unclaimed again: the permission alone decides, for either session.
+    expect(await other!.run("runtime.start", { registrationId: REGISTRATION, worktreePath: WORKTREE }, "unclaimed-start")).toMatchObject({ status: 200, body: { outcome: "completed" } });
+    expect(f.start).toHaveBeenCalledTimes(2);
+    expect(JSON.stringify(f.seen)).not.toContain(SECRET);
   });
-  it("requires control captured at claim as well as current authority; a changed revision never attaches backward", async () => {
-    const f=await fixture();
-    try {
-      await assign(f,f.human,["claims:manage"]);const id=await take(f);
-      expect((await f.http.human.call(route,{body:body("start",f,id)})).status).toBe(403);
-      await assign(f,f.human,all,1);
-      for(const operation of ["renew","release","start","restart","stop"]) expect((await f.http.human.call(route,{body:body(operation,f,id)})).status).toBe(409);
-      expect((await f.http.human.call(route,{body:claim(f)})).status).toBe(403);
-      expect(f.start).not.toHaveBeenCalled();
-    } finally {await f.close();}
-  });
-  it("refuses clone/foreign/missing authority, other sessions/humans/agent, and legacy owner/hash paths", async () => {
-    const f=await fixture(),foreign=await runtimeReaderFixture({mutations:true});
-    try {
-      await assign(f); const id=await take(f),actor=await f.actor(f.http.human);
-      await expect(f.service.mutateHumanRuntime({...actor} as ProviderSessionActor,body("start",f,id))).rejects.toMatchObject({code:"invalid_credential"});
-      await expect(foreign.service.mutateHumanRuntime(actor,body("start",f,id))).rejects.toMatchObject({code:"invalid_credential"});
-      const missing=new IdentityService(f.store,undefined,undefined,undefined,undefined,f.store,undefined,f.store.runtimeMemberships());
-      await expect(f.core(()=>missing.resolveHumanRuntimeAuthority(actor,f.a.id,["claims:manage"]))).rejects.toMatchObject({code:"invalid_credential"});
-      for(const operation of ["renew","release","start","restart","stop"]) expect((await f.second.call(route,{body:body(operation,f,id)})).status).toBe(409);
-      await expect(f.service.mutateHumanRuntime(f.agentActor as never,body("start",f,id))).rejects.toMatchObject({code:"invalid_credential"});
-      const human2=await f.core(()=>seedHuman(f.store));
-      await f.provision(human2,"other@fixture.invalid","Other");
-      await assign(f,human2);const other=new BrowserClient(f.http.human.socketPath);await other.login(HUMAN_PASSWORD,"other@fixture.invalid");
-      expect((await other.call(route,{body:body("stop",f,id)})).status).toBe(409);
-      const own=await f.core(()=>f.store.getActiveReservation(f.a.id));
-      for(const binding of [undefined,{principalId:f.human,credentialId:"supplied"}]) await expect(f.core(()=>f.store.authorizeReservation(f.a.id,own!.owner,"a".repeat(64),binding))).rejects.toMatchObject({code:"claim_stale"});
-      await expect(f.core(()=>f.store.releaseReservation(f.a.id,own!.owner))).rejects.toMatchObject({code:"claim_stale"});
-      await expect(f.core(()=>f.store.renewAgentReservation(f.a.id,id,own!.owner,"a".repeat(64),60))).rejects.toThrow();
-      await expect(f.core(()=>f.store.releaseAgentReservation(f.a.id,id,own!.owner,"a".repeat(64)))).rejects.toThrow();
-      expect((await other.call(route,{body:claim(f,"foreign-conflict")}))).toMatchObject({status:409,body:{code:"claim_conflict"}});
-      expect(f.start).not.toHaveBeenCalled();
-    } finally {await foreign.close();await f.close();}
-  });
-  it("keeps operation rights independent of projects:read and sanitizes all successful receipts", async () => {
-    const f=await fixture();
-    try {
-      await assign(f,f.human,["claims:manage","runtime:control"]);const id=await take(f);
-      // Without projects:read the scoped status refuses, called directly inside admission; the actions below still run.
-      const actor=await f.actor(f.http.human);
-      await expect(f.core(()=>f.service.scopedProjectStatus(actor,null,f.a.id))).rejects.toMatchObject({code:"project_access_denied"});
-      const r=await f.http.human.call(route,{body:body("start",f,id)});expect(r.status).toBe(200);
-      const text=JSON.stringify(r.body);for(const secret of [SECRET,"sessionKey","evidenceKey","generation","membershipRevision","capacity","commands","environment","owner","token","credential"]) expect(text).not.toContain(secret);
-      expect(r.headers["set-cookie"]).toBeUndefined();expect(r.headers["cache-control"]).toBe("no-store");
-      expect((await f.http.human.call(route,{body:body("stop",f,id)})).status).toBe(200);
-    } finally {await f.close();}
-  });
-  it.each(["revoke","disable","logout","recovery","factor-reset","expiry","generation","permissions","regrant"] as const)("rechecks original authority after Git wait: %s",async reason=>{
-    const f=await fixture(),entered=gate(),resume=gate();let pending:Promise<unknown>|undefined;
-    try {
-      const principalId=reason==="recovery"?EXISTING_HUMAN:f.human;
-      const client=reason==="recovery"?f.http.existing:f.http.human;
-      await assign(f,principalId);const claimed=await client.call(route,{body:claim(f)});expect(claimed.status).toBe(200);
-      const id=(claimed.body.claim as {reservationId:string}).reservationId;
-      f.hooks.git=async()=>{entered.open();await resume.opened;};
-      pending=client.call(route,{body:body("restart",f,id)});await entered.opened;
-      expect(f.store.admissionSnapshot().coreActive).toBe(0);
-      if(reason==="revoke"||reason==="regrant") {await f.revoke(f.human);if(reason==="regrant")await assign(f,f.human,all,2);}
-      if(reason==="disable")await f.disable(f.human);
-      if(reason==="logout")await f.http.human.call("/api/auth/sign-out",{body:{}});
-      if(reason==="recovery")await f.recover(EXISTING_HUMAN,"replacement-runtime-password-1");
-      if (reason === "factor-reset") await f.recover(f.human, "replacement-human-reset-password-1", "reset");
-      if(reason==="expiry")await f.sql('UPDATE authentication_ba_session SET "expiresAt"=?',[new Date(Date.now()-60_000).toISOString()]);
-      if(reason==="generation")await f.sql("UPDATE authentication_account_policies SET generation=generation+1");
-      if(reason==="permissions")await f.sql(`UPDATE runtime_human_memberships SET permissions_json='["claims:manage"]' WHERE principal_id=?`,[f.human]);
-      resume.open();expect([401,403,409]).toContain((await pending as {status:number}).status);expect(f.start).not.toHaveBeenCalled();
-      expect((await client.call(route,{body:body("restart",f,id)})).status).not.toBe(200);
-    } finally {resume.open();await pending?.catch(()=>{});await f.close();}
-  });
-  it.each(["pre-spawn","delivery","project-lock"] as const)("rechecks current authority at %s without leaking retained results",async phase=>{
-    const f=await fixture(),entered=gate(),resume=gate();let pending:Promise<unknown>|undefined;
-    try {
-      await assign(f);const id=await take(f);
-      if(phase==="pre-spawn")f.hooks.beforeSpawn=async()=>{entered.open();await resume.opened;};
-      if(phase==="delivery")f.hooks.afterSpawn=async()=>{entered.open();await resume.opened;};
-      if(phase==="project-lock")f.hooks.git=async()=>{entered.open();await resume.opened;};
-      pending=f.http.human.call(route,{body:body("restart",f,id)});await entered.opened;
-      const queued=phase==="project-lock"?f.http.human.call(route,{body:body("stop",f,id,"queued-stop")}):undefined;
-      await f.revoke(f.human);resume.open();
-      expect([401,403,409]).toContain((await pending as {status:number}).status);
-      if(queued)expect([401,403,409]).toContain((await queued).status);
-      if(phase==="delivery")expect(f.start).toHaveBeenCalledOnce();
-      else if(phase==="pre-spawn")expect(f.start).toHaveBeenCalledOnce(); // called verifier refuses before effect
-      else expect(f.start).not.toHaveBeenCalled();
-      expect((await f.http.human.call(route,{body:body("restart",f,id)})).status).not.toBe(200);
-    } finally {resume.open();await pending?.catch(()=>{});await f.close();}
-  });
-  it("retains intent across disconnect, concurrent retry and application reconstruction without duplicating restart",async()=>{
-    const f=await fixture(),entered=gate(),resume=gate();
-    try {
-      await assign(f);const id=await take(f);f.hooks.afterSpawn=async()=>{entered.open();await resume.opened;};
-      const request=f.http.human.start(route),outcome=request.completed.catch(error=>error);request.send(JSON.stringify(body("restart",f,id)));await entered.opened;
-      request.abort();await outcome;
-      expect(await f.http.human.call(route,{body:body("restart",f,id)})).toMatchObject({status:409,body:{code:"outcome_unknown"}});
-      expect(f.start).toHaveBeenCalledOnce();resume.open();
-      await vi.waitFor(async()=>expect((await f.http.human.call(route,{body:body("restart",f,id)})).status).toBe(200));
-      expect(f.start).toHaveBeenCalledOnce();
-      const a=await f.actor(f.http.human);
-      // Rebuilding application resources cannot forget durable intent/receipt.
-      const rebuilt=new ControlService(f.store,f.git,{} as never,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,f.composition.identity);
-      expect(await rebuilt.mutateHumanRuntime(a,body("restart",f,id))).toMatchObject({replayed:true});expect(f.start).toHaveBeenCalledOnce();
-      f.hooks.afterSpawn=undefined;
-      expect((await f.http.human.call(route,{body:body("release",f,id)})).status).toBe(200);
-      expect((await f.http.human.call(route,{body:claim(f,"replacement")})).status).toBe(200);
-      expect((await f.http.human.call(route,{body:body("restart",f,id)})).status).toBe(409);
-    } finally {resume.open();await f.close();}
-  });
-  it("reopens the sole database and real provider with the same cookie, preserving completed and interrupted intents",async()=>{
-    const f=await fixture();let reopened:SqliteStateStore|undefined,composition:ReturnType<typeof createControllerAuthentication>|undefined;
-    let lock:ReturnType<typeof acquireControllerLock>|undefined;
-    try{
-      await assign(f);const id=await take(f),cookie=f.http.human.cookie;
-      expect((await f.http.human.call(route,{body:body("start",f,id)})).status).toBe(200);
-      const actor=await f.actor(f.http.human);
-      const original=await f.core(()=>f.composition.identity.resolveHumanRuntimeAuthority(actor,f.a.id,["runtime:control"]));
-      const interrupted=runtimeMutateSchema.parse(body("restart",f,id,"interrupted"));
-      await f.core(()=>{const q=f.store.humanRuntime();q.begin(original,f.a.id,"interrupted",createHash("sha256").update(JSON.stringify(interrupted)).digest("hex"));q.attach(original,"interrupted",id);});
-      await f.detach();
-      lock=acquireControllerLock(f.paths.controllerLockPath);reopened=new SqliteStateStore(f.paths.databasePath);
-      const store=reopened,authentication=new AuthenticationService(store);store.requireAdmission();
-      let loaded:AuthenticationProviderRuntime|undefined;
-      composition=createControllerAuthentication({store,dataDirectory:f.paths.dataDirectory,authentication,actor:"local-admin",loadProvider:async input=>{loaded=await loadAuthenticationProvider(input);return loaded;}});
-      const effects=vi.fn();
-      const service=new ControlService(store,f.git,{snapshot:()=>({phase:"stopped",pid:null,worktreePath:null,startedAt:null}),start:effects,stop:effects} as never,
-        undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,composition.identity);
-      await composition.prepareBrowserAuthentication({origin:ORIGIN,runtimeMutations:service});
-      const current=await loaded!.authenticate(new Headers({cookie}));expect(current).not.toBeNull();
-      const authority=await store.admission.run(()=>composition!.identity.resolveHumanRuntimeAuthority(current!,f.a.id,["runtime:control"]));
-      expect(authority).toEqual(original);
-      expect(await service.mutateHumanRuntime(current!,body("start",f,id))).toMatchObject({replayed:true});
-      await expect(service.mutateHumanRuntime(current!,interrupted)).rejects.toMatchObject({code:"outcome_unknown"});
-      await expect(service.mutateHumanRuntime(current!,{...interrupted,operation:"stop"})).rejects.toMatchObject({code:"idempotency_conflict"});
-      expect(effects).not.toHaveBeenCalled();
-    }finally{await composition?.dispose();await reopened?.closeAfterDrain();lock?.release();await f.close();}
-  });
-  it("rechecks a claim after actual provider borrowing and queued revocation before readmission",async()=>{
-    const f=await fixture(),entered=gate(),resume=gate(),borrowed=gate(),release=gate();
-    let pending:Promise<unknown>|undefined,borrow:Promise<unknown>|undefined,revoke:Promise<unknown>|undefined;
-    try{
-      await assign(f);f.hooks.git=async()=>{entered.open();await resume.opened;};
-      pending=f.http.human.call(route,{body:claim(f)});await entered.opened;
-      borrow=f.store.authenticationProviderStorage().borrow(async()=>{borrowed.open();await release.opened;});await borrowed.opened;
-      // The deferred membership's revoke queues one core phase behind the held borrow, as the retired action did.
-      revoke=f.legacy.runtime.revoke({principalId:f.human,scope:{kind:"runtime-project",id:f.a.id},expectedRevision:1});
-      await vi.waitFor(()=>expect(f.store.admissionSnapshot().queuedCore).toBe(1));resume.open();
-      await vi.waitFor(()=>expect(f.store.admissionSnapshot().queuedCore).toBe(2));release.open();await borrow;await revoke;
-      expect(await pending).toMatchObject({status:403});expect(await f.core(()=>f.store.getActiveReservation(f.a.id))).toBeNull();
-    }finally{resume.open();release.open();await Promise.allSettled([pending,borrow,revoke]);await f.close();}
-  });
-  it("explicitly starts at claim, bounds deadlines by the original provider session, and expires without stopping the process",async()=>{
-    const f=await fixture();
-    try{
-      await assign(f);
-      // Native refresh may move expiresAt, but cannot extend committed original evidence.
-      const deadline = async (seconds:number) => {
-        const value=new Date(Date.now()+seconds*1000).toISOString();
-        await f.sql('UPDATE authentication_ba_session SET "expiresAt"=?',[value]);
-        await f.sql("UPDATE authentication_session_evidence SET original_deadline=?",[value]);
-        await f.sql("UPDATE authentication_session_issuance SET original_deadline=?",[value]);
-      };
-      await deadline(20);
-      expect((await f.http.human.call(route,{body:claim(f,"too-short")})).status).toBe(409);
-      await deadline(120);
-      const response=await f.http.human.call(route,{body:claim(f,"explicit",{start:true})});
-      expect(response).toMatchObject({status:200,body:{startRequested:true}});expect(f.start).toHaveBeenCalledOnce();
-      const c=response.body.claim as {reservationId:string;expiresAt:string;maximumExpiresAt:string};
-      expect(Date.parse(c.maximumExpiresAt)-Date.now()).toBeLessThan(120_000);expect(c.expiresAt).toBe(c.maximumExpiresAt);
-      await f.sql("UPDATE human_runtime_leases SET expires_at=? WHERE reservation_id=?",[new Date(Date.now()-1).toISOString(),c.reservationId]);
-      expect(await f.core(()=>f.store.getActiveReservation(f.a.id))).toBeNull();expect(f.stop).not.toHaveBeenCalled();
-      expect((await f.http.human.call(route,{body:body("renew",f,c.reservationId)})).status).toBe(409);
-    }finally{await f.close();}
-  });
-  it("retains failed runtime receipts and requires current rights before replay",async()=>{
-    const f=await fixture();
-    try{
-      await assign(f);const id=await take(f);
-      f.commands.resolve.mockImplementationOnce(()=>{throw new Error(SECRET);});
-      const request=body("restart",f,id),failed=await f.http.human.call(route,{body:request});
-      expect(failed).toMatchObject({status:200,body:{receipt:{outcome:"failed",error:{code:"runtime_operation_failed"}}}});
-      expect(JSON.stringify(failed.body)).not.toContain(SECRET);
-      const calls=f.commands.resolve.mock.calls.length;
-      expect(await f.http.human.call(route,{body:request})).toMatchObject({status:200,body:{replayed:true,receipt:{outcome:"failed"}}});
-      expect(f.commands.resolve).toHaveBeenCalledTimes(calls);expect(f.start).not.toHaveBeenCalled();
-      await f.revoke(f.human);expect((await f.http.human.call(route,{body:request})).status).toBe(403);
-    }finally{await f.close();}
-  });
-  it("keeps a disconnected mutation's HTTP slot until its real work settles",async()=>{
-    const f=await fixture(),entered=gate(),resume=gate();
-    const slow:Array<{abort():void;completed:Promise<unknown>}>=[];
-    try{
-      await assign(f);const id=await take(f);f.hooks.afterSpawn=async()=>{entered.open();await resume.opened;};
-      const request=f.http.human.start(route),cancelled=request.completed.catch(error=>error);request.send(JSON.stringify(body("restart",f,id)));await entered.opened;
-      for(let i=0;i<15;i++){const call=f.http.human.start(route);slow.push({abort:call.abort,completed:call.completed.catch(error=>error)});call.write('{"operation":');}
-      // The saturation probe is the native session read, a completion request like the held mutation and the slow bodies.
-      const status=()=>f.http.human.session();
-      await vi.waitFor(async()=>expect((await status()).status).toBe(503));request.abort();await cancelled;
-      expect((await status()).status).toBe(503);for(const call of slow)call.abort();await Promise.all(slow.map(call=>call.completed));
-      // Accepted work remains tracked after the response is closed, even though other slots are free.
-      expect(f.start).toHaveBeenCalledOnce();resume.open();await vi.waitFor(async()=>expect((await status()).status).toBe(200));
-      expect(await f.http.human.call(route,{body:body("restart",f,id)})).toMatchObject({status:200,body:{replayed:true}});expect(f.start).toHaveBeenCalledOnce();
-    }finally{for(const call of slow)call.abort();resume.open();await Promise.allSettled(slow.map(call=>call.completed));await f.close();}
-  });
-  it("denies an old lease after a new login even with the same principal and idempotency key",async()=>{
-    const f=await fixture();
-    try {await assign(f);const id=await take(f);await f.http.human.call(route,{body:body("start",f,id)});
-      await f.http.human.call("/api/auth/sign-out",{body:{}});expect((await f.http.human.login(HUMAN_PASSWORD,"runtime-human@fixture.invalid")).status).toBe(200);
-      for(const operation of ["renew","release","start","restart","stop"])expect((await f.http.human.call(route,{body:body(operation,f,id)})).status).toBe(409);
-      expect(f.start).toHaveBeenCalledOnce();
-    }finally{await f.close();}
-  });
-  it("strictly bounds HTTP input and fails closed for every unconverted workflow",async()=>{
-    const f=await fixture();
-    try {await assign(f);
-      for(const extra of [{actor:{}},{owner:"human"},{sessionKey:"fake"},{generation:0},{force:true},{leaseToken:"fake"}])expect((await f.http.human.call(route,{body:claim(f,"bad",extra)})).status).toBe(400);
-      for(const ttlSeconds of [0,29,1801,1.5])expect((await f.http.human.call(route,{body:claim(f,"bad",{ttlSeconds})})).status).toBe(400);
-      expect((await f.http.human.call(route,{raw:JSON.stringify(claim(f,"large",{reason:"x".repeat(5000)}))})).status).toBe(413);
-      expect((await f.http.human.call(route,{raw:'{"operation":"claim","operation":"stop"}'})).status).toBe(400);
-      for(const [headers,status] of [[{origin:"https://other.invalid"},403],[{host:"other.invalid"},421],[{"sec-fetch-site":"cross-site"},403]] as const)expect((await f.http.human.call(route,{body:claim(f),headers})).status).toBe(status);
-      expect((await f.http.human.call(route,{body:claim(f),omitOrigin:true})).status).toBe(403);
-      expect((await f.http.human.call(route,{method:"GET"})).status).toBe(405);
-      expect((await f.http.human.call(route,{body:claim(f),cookie:"",headers:{authorization:`Bearer ${f.installationToken}`}})).status).toBe(401);
-      const missing=await f.http.human.call(route,{body:claim(f,"missing",{projectId:"missing"})}),forbidden=await f.http.human.call(route,{body:claim(f,"forbidden",{projectId:f.b.id})});expect(missing.body).toEqual(forbidden.body);
-      for(const path of ["/api/tests","/api/runtime/unknown","/api/runtime/claim","/api/capacity","/api/logs","/api/projects","/api/admin"])expect((await f.http.human.call(path,{body:{}})).status).toBe(401);
-      const actor=await f.actor(f.http.human);
-      for(const method of [()=>f.service.scopedTestPresets(actor,{projectId:f.a.id,worktreePath:"/code/a"}),()=>f.service.scopedProjectConfiguration(actor,{projectId:f.a.id})])await expect(f.core<unknown>(method)).rejects.toThrow();
-      const raw=readCommitted(f.paths.databasePath,db=>db.prepare("SELECT * FROM principal_credentials WHERE principal_id=?").all(f.human));expect(raw).toEqual([]);
-    }finally{await f.close();}
+
+  it("denies a start whose authority was revoked during readiness, replays only with current rights, and spawns exactly once", async () => {
+    const f = await runtimeFixture();
+    await f.startController();
+    const [operator] = await f.humans(1);
+    await f.grant(operator!.accountId);
+    await operator!.open();
+    const spawned = gate(), ready = gate();
+    f.hooks.readiness = async () => { spawned.open(); await ready.promise; };
+    const input = { registrationId: REGISTRATION, worktreePath: WORKTREE };
+    const pending = operator!.run("runtime.start", input, "start-once");
+    await spawned.promise;
+    expect(f.start).toHaveBeenCalledOnce();
+    // Readiness holds no admission: the operator's revocation commits while the start waits.
+    await f.revoke(operator!.accountId);
+    ready.open();
+    // Each phase re-runs the full decision: the release after readiness refuses the revoked session.
+    refused(await pending);
+    expect(f.phase()).toBe("running");
+    // The same key without the rights: refused before any replay, and no second spawn.
+    refused(await operator!.run("runtime.start", input, "start-once"));
+    expect(f.start).toHaveBeenCalledOnce();
+    // A regrant releases the retained receipt of the one completed spawn; nothing starts again.
+    await f.grant(operator!.accountId);
+    expect(await operator!.run("runtime.start", input, "start-once")).toMatchObject({ status: 200, body: { action: "start", outcome: "completed", runtime: { phase: "running" } } });
+    expect(f.start).toHaveBeenCalledOnce();
+    expect(JSON.stringify(f.seen)).not.toContain(SECRET);
   });
 });

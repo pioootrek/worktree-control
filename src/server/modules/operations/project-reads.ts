@@ -1,8 +1,10 @@
+import { isClaimId, isClaimInstant, isClaimWorktreePath } from "@/shared/contracts/claims";
 import {
   accountId, projectId, registrationId,
   type ClaimHolder, type DiscoveredWorktree, type ProjectId, type ProjectListItem, type ProjectListResult, type ProjectStatusResult,
-  type ProjectWorktreesResult, type RegistrationId, type RegistrationPhase, type RegistrationStatus, type RegistrationSummary, type RegistrationWorktrees,
+  type ProjectWorktreesResult, type RegistrationClaimActions, type RegistrationId, type RegistrationPhase, type RegistrationStatus, type RegistrationSummary, type RegistrationWorktrees,
 } from "@/shared/contracts/operations";
+import { copySession, type CoordinationSessionRef } from "./coordination-binding";
 import { OperationError } from "./errors";
 import type { QueryOperation, ReadOperation } from "./operation";
 import { pick, type ReleaseContext } from "./release";
@@ -21,7 +23,7 @@ import { absorb, isThenable } from "./synchronous";
  * Archived projects are read like active ones; their status is released.
  *
  * The definitions are built once by bootstrap over three ports: the store's
- * write-free catalog, the runtime's in-memory placement and a bounded,
+ * catalog, the runtime's in-memory placement and a bounded,
  * coalescing worktree discovery. No port is called outside an admitted phase
  * except discovery, which runs as the query's work.
  */
@@ -39,7 +41,7 @@ export const PROJECT_LIST_DEFAULT_LIMIT = 50;
 export const PROJECT_WORKTREES_TIMEOUT_MS = 8_000;
 const MAX_CURSOR_LENGTH = 512;
 
-/** Write-free storage facts (the store's `projectCatalogReader()`), validated here. */
+/** Admitted storage facts (the store's `projectCatalogReader()`), validated here. */
 export interface ProjectCatalogReader {
   projects(): ReadonlyArray<unknown>;
   project(id: string): unknown;
@@ -79,8 +81,13 @@ export interface ProjectReadPorts {
 }
 
 interface CatalogProject { id: ProjectId; name: string; status: "active" | "archived"; revision: number }
-/** Holder identity only (dispositions 4.9): the claim's reason, owner and times are never read into the operation. */
-interface CatalogClaim { kind: "human" | "agent"; accountId: string | null }
+/** Server-only. The session is compared at release and never projected. */
+interface CatalogClaim extends ClaimHolder {
+  holder: CoordinationSessionRef;
+  claimId: string;
+  worktreePath: string;
+  expiresAt: number;
+}
 interface CatalogRegistration {
   id: RegistrationId;
   /** `undefined`: a stored parent the contract cannot name. */
@@ -124,14 +131,20 @@ function projectRow(row: unknown): CatalogProject | null {
   return typed === undefined ? null : { id: typed, name, status, revision: revision as number };
 }
 
-function claimRow(row: unknown): CatalogClaim | null {
+function claimRow(row: unknown, now: number): CatalogClaim | null {
   if (row === null) return null;
-  const kind = own(row, "kind"), principal = own(row, "principalId");
-  if ((kind !== "human" && kind !== "agent") || !optionalText(principal)) throw corrupt("invalid_stored_registration");
-  return { kind, accountId: principal === null ? null : (tryId(accountId, principal) ?? null) };
+  const kind = own(row, "kind"), principal = own(row, "principalId"), holder = copySession(own(row, "holder"));
+  const claimId = own(row, "claimId"), worktreePath = own(row, "worktreePath"), expiresAt = own(row, "expiresAt");
+  if (!holder || !optionalText(principal) || !isClaimId(claimId) || !isClaimWorktreePath(worktreePath)
+    || !isClaimInstant(expiresAt) || expiresAt <= now) throw corrupt("invalid_stored_registration");
+  const binding = holder.binding;
+  const expected = binding.kind === "local_operator" ? "operator" : binding.path === "agent_token" ? "agent"
+    : binding.path === "provider_session" ? "human" : "installation";
+  if (kind !== expected || ((kind === "operator" || kind === "installation") && principal !== null)) throw corrupt("invalid_stored_registration");
+  return { kind: expected, accountId: principal === null ? null : (tryId(accountId, principal) ?? null), holder, claimId, worktreePath, expiresAt };
 }
 
-function registrationRow(row: unknown): CatalogRegistration | null {
+function registrationRow(row: unknown, now: number): CatalogRegistration | null {
   const id = own(row, "id"), parent = own(row, "projectId"), version = own(row, "mappingVersion"), name = own(row, "name");
   const repositoryPath = own(row, "repositoryPath"), port = own(row, "port"), preset = own(row, "launchPreset"), executable = own(row, "executable");
   const argsJson = own(row, "argsJson"), selected = own(row, "selectedWorktreePath");
@@ -147,7 +160,7 @@ function registrationRow(row: unknown): CatalogRegistration | null {
   if (typed === undefined) return null;
   return {
     id: typed, projectId: parent === null ? null : tryId(projectId, parent), mappingVersion: version as number, name, repositoryPath,
-    port: port as number, managedServer: preset !== "none", executable, args: [...args], selectedWorktreePath: selected, claim: claimRow(own(row, "claim")),
+    port: port as number, managedServer: preset !== "none", executable, args: [...args], selectedWorktreePath: selected, claim: claimRow(own(row, "claim"), now),
   };
 }
 
@@ -167,29 +180,34 @@ function placed(placement: RegistrationPlacementReader, registration: CatalogReg
 function registrations(catalog: ProjectCatalogReader, now: number, project?: ProjectId): CatalogRegistration[] {
   const rows = port(() => catalog.registrations(new Date(now).toISOString(), project), "registration_read_failed");
   if (!Array.isArray(rows)) throw corrupt("invalid_stored_registration");
-  return rows.map(registrationRow).filter((row): row is CatalogRegistration => row !== null)
+  return rows.map(row => registrationRow(row, now)).filter((row): row is CatalogRegistration => row !== null)
     // Only the children the read asked for: a reader answering more is corrupt.
     .map(row => { if (project !== undefined && row.projectId !== project) throw corrupt("invalid_stored_registration"); return row; })
     .sort((left, right) => (left.id < right.id ? -1 : left.id > right.id ? 1 : 0));
 }
 
-/**
- * Claim relation. `own` needs the caller's coordination session as the holder;
- * stored claims carry no coordination session yet (D1c), so a claim is `other`
- * for every caller of this surface and never adopted (dispositions 3.1).
- */
-function relation(registration: Placed): RegistrationSummary["claim"] {
-  return registration.claim === null ? "none" : "other";
-}
-
 /** A stored 0 is an unstamped row: no mutation can name its mapping, so none is released. */
 const observedMappingVersion = (version: number): number | null => (version === 0 ? null : version);
 
-function summary(registration: Placed): RegistrationSummary {
+function summary(registration: Placed, release: ReleaseContext): RegistrationSummary {
+  const { claim } = registration;
   return {
     registrationId: registration.id, name: registration.name, port: registration.port, phase: registration.phase,
-    worktreePath: registration.worktreePath, claim: relation(registration), mappingVersion: observedMappingVersion(registration.mappingVersion),
+    worktreePath: registration.worktreePath, mappingVersion: observedMappingVersion(registration.mappingVersion),
+    claim: !claim ? "none" : release.ownsSession(claim.holder) ? "own" : "other",
+    ...(claim ? { claimWorktreePath: claim.worktreePath } : {}),
   };
+}
+
+/** Only details and the parentless list exception may carry an instance ID. */
+function claimActions(claim: CatalogClaim | null, relation: RegistrationSummary["claim"], project: ProjectId | null, release: ReleaseContext): RegistrationClaimActions {
+  if (!claim) return {};
+  if (relation === "own" && release.can("claims:manage", project)) {
+    return { ownClaim: { claimId: claim.claimId, worktreePath: claim.worktreePath, expiresAt: new Date(claim.expiresAt).toISOString() } };
+  }
+  if (relation === "other" && release.actorKind !== "agent" && (release.listener === "api" || release.listener === "unix")
+    && release.can("runtime:administer", project)) return { forceReleaseClaimId: claim.claimId };
+  return {};
 }
 
 function bounded<T>(items: readonly T[]): { items: T[]; truncated: boolean } {
@@ -267,7 +285,12 @@ function listOperation(ports: ProjectReadPorts): ReadOperation<ListInput, ListIn
       const page = release.page(entries, { projectOf: entry => entry.projectId, keyOf: entry => entry.key, permission: "project:read", limit: input.limit, cursor: input.cursor });
       const items: ProjectListItem[] = page.items.map(entry => {
         const listed = bounded(entry.registrations);
-        return { projectId: entry.projectId, name: entry.name, status: entry.status, registrations: listed.items.map(item => summary(placed(ports.placement, item))), registrationsTruncated: listed.truncated };
+        const registrations = listed.items.map(item => {
+          const compact = summary(placed(ports.placement, item), release);
+          return entry.projectId === null && release.fullAuthority
+            ? { ...compact, ...claimActions(item.claim, compact.claim, null, release) } : compact;
+        });
+        return { projectId: entry.projectId, name: entry.name, status: entry.status, registrations, registrationsTruncated: listed.truncated };
       });
       return pick({ items, nextCursor: page.nextCursor }, listKeys);
     },
@@ -284,14 +307,16 @@ const CLAIM_HOLDER_KEYS = Object.freeze(["kind", "accountId"] as const);
 const statusKeys = Object.freeze(["projectId", "name", "status", "revision", "writable", "compact", "registrations", "registrationsTruncated"] as const);
 
 function statusDetail(registration: Placed, projectId: ProjectId, release: ReleaseContext): RegistrationStatus {
+  const compact = summary(registration, release);
   const detail: RegistrationStatus = {
-    ...summary(registration), selectedWorktreePath: registration.selectedWorktreePath, startedAt: registration.startedAt, managedServer: registration.managedServer,
+    ...compact, ...claimActions(registration.claim, compact.claim, projectId, release),
+    selectedWorktreePath: registration.selectedWorktreePath, startedAt: registration.startedAt, managedServer: registration.managedServer,
   };
   // Gated categories (section 4.9): the raw command only with config:read, holder identity only with claims:manage.
   if (release.can("config:read", projectId)) detail.launch = pick({ executable: registration.executable, args: [...registration.args] }, LAUNCH_KEYS);
   if (registration.claim && release.can("claims:manage", projectId)) {
     // The identity allowlist: who holds the claim, nothing about why or until when.
-    detail.claimHolder = pick({ kind: registration.claim.kind, accountId: registration.claim.accountId as ClaimHolder["accountId"] }, CLAIM_HOLDER_KEYS);
+    detail.claimHolder = pick({ kind: registration.claim.kind, accountId: registration.claim.accountId }, CLAIM_HOLDER_KEYS);
   }
   return detail;
 }
@@ -324,7 +349,7 @@ function statusOperation(ports: ProjectReadPorts): ReadOperation<StatusInput, St
       return pick({
         projectId: project.id, name: project.name, status: project.status, revision: project.revision,
         writable: release.can("knowledge:write", project.id), compact: input.compact,
-        registrations: items.map(item => input.compact ? summary(item) : statusDetail(item, project.id, release)),
+        registrations: items.map(item => input.compact ? summary(item, release) : statusDetail(item, project.id, release)),
         registrationsTruncated: truncated,
       }, statusKeys);
     },
@@ -344,10 +369,10 @@ export interface CompactProjectState {
   registrations: RegistrationSummary[];
 }
 
-export function compactProjectState(ports: Pick<ProjectReadPorts, "catalog" | "placement">, id: ProjectId, now: number): CompactProjectState {
+export function compactProjectState(ports: Pick<ProjectReadPorts, "catalog" | "placement">, id: ProjectId, now: number, release: ReleaseContext): CompactProjectState {
   const project = projectRow(port(() => ports.catalog.project(id), "project_read_failed"));
   if (!project || project.id !== id) throw corrupt();
-  return { project, registrations: registrations(ports.catalog, now, project.id).map(registration => summary(placed(ports.placement, registration))) };
+  return { project, registrations: registrations(ports.catalog, now, project.id).map(registration => summary(placed(ports.placement, registration), release)) };
 }
 
 /** The first compact `project.status` page of a state, exactly as that read releases it for the same `writable`. */
@@ -426,11 +451,10 @@ function worktreesOperation(ports: ProjectReadPorts): QueryOperation<WorktreesIn
       return { plan, results };
     },
     publicKeys: worktreesKeys,
-    project({ plan, results }) {
+    project({ plan, results }, release) {
       // The project resolution cannot see a registration moving or changing its repository during discovery.
       // Release only what was discovered for the registrations the project still has, unchanged.
-      // Claims play no part in this comparison, so their evaluation time does not matter.
-      const current = plannedRegistrations(ports.catalog, 0, plan.projectId);
+      const current = plannedRegistrations(ports.catalog, release.now, plan.projectId);
       const same = current.truncated === plan.truncated && current.registrations.length === plan.registrations.length
         && current.registrations.every((registration, index) => {
           const planned = plan.registrations[index];

@@ -46,9 +46,9 @@ const ROW = `INSERT INTO operation_idempotency(operation_id,principal,idempotenc
 const epoch = (database: Database.Database) => database.prepare("SELECT epoch FROM security_checkpoint WHERE singleton=1").pluck().get() as string;
 
 describe("schema step 55: fence coverage of the idempotency records", () => {
-  it("is an explicit target below the supported 60, with its name, checksum and structural step", () => {
-    // Step 60 is the supported version; it is pinned in registration-claim-slot-migration.test.ts.
-    expect(SUPPORTED_SCHEMA_VERSION).toBe(60);
+  it("is an explicit target below the supported 61, with its name, checksum and structural step", () => {
+    // Step 61 is the supported version.
+    expect(SUPPORTED_SCHEMA_VERSION).toBe(61);
     expect(IDEMPOTENCY_FENCE_VERSION).toBe(55);
     expect(schemaTarget(55)).toBe(55);
     expect(upgradeTarget(55)).toBe(55);
@@ -56,7 +56,7 @@ describe("schema step 55: fence coverage of the idempotency records", () => {
     expect(idempotencyFenceChecksum).toBe(createHash("sha256").update(`55\0security-fence-operation-idempotency\0${idempotencyFenceMigration.sql}`).digest("hex"));
     expect(structuralSteps(54, 55)).toEqual([{ version: 55, name: idempotencyFenceMigration.name, checksum: idempotencyFenceChecksum }]);
     expect(structuralSteps(49, 55).map(step => step.version)).toEqual([50, 51, 52, 53, 54, 55]);
-    expect(() => schemaTarget(61)).toThrow("Unsupported schema target.");
+    expect(() => schemaTarget(62)).toThrow("Unsupported schema target.");
   });
 
   it("adds exactly the three epoch triggers of the table, and changes no trigger of 54", () => {

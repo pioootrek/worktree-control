@@ -45,6 +45,9 @@ export class HumanRuntimeQueries implements HumanRuntimeStore {
       .run(json, a.sessionKey, key);
   }
   claim(a: HumanRuntimeAuthority, input: Parameters<HumanRuntimeStore["claim"]>[1]) {
+    if (this.db.prepare("SELECT 1 FROM schema_migrations WHERE version=61").get()) {
+      throw new ReservationError("claim_stale", "Legacy reservations are retired.");
+    }
     return this.db.transaction(() => {
       const now = new Date().toISOString();
       const maximum = Math.min(Date.parse(a.deadline), Date.parse(now) + 8 * 3600_000);
@@ -82,6 +85,9 @@ export class HumanRuntimeQueries implements HumanRuntimeStore {
         membershipRevision: row.membership_revision, permissions: JSON.parse(row.permissions_json), deadline: row.session_deadline } };
   }
   renew(id: string, expiresAt: string) {
+    if (this.db.prepare("SELECT 1 FROM schema_migrations WHERE version=61").get()) {
+      throw new ReservationError("claim_stale", "Legacy reservations are retired.");
+    }
     return this.db.transaction(() => {
       const changed = this.db.prepare("UPDATE human_runtime_leases SET expires_at=? WHERE reservation_id=? AND expires_at>? AND maximum_expires_at>=?")
         .run(expiresAt, id, new Date().toISOString(), expiresAt);
@@ -92,6 +98,9 @@ export class HumanRuntimeQueries implements HumanRuntimeStore {
     }).immediate();
   }
   release(id: string, actor: string): void {
+    if (this.db.prepare("SELECT 1 FROM schema_migrations WHERE version=61").get()) {
+      throw new ReservationError("claim_stale", "Legacy reservations are retired.");
+    }
     this.db.transaction(() => {
       const lease = this.lease(id);
       this.db.prepare("UPDATE reservations SET released_at=?,released_by=? WHERE id=? AND provider_bound=1 AND released_at IS NULL")

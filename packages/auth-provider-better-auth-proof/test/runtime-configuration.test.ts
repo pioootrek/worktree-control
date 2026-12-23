@@ -24,8 +24,8 @@ const timeout = (f: F, extra: {expectedRevision?: number; [key:string]:unknown} 
 /** The deferred human runtime membership through the store's own writer (legacy-memberships.ts); runtime-access is retired (D3-1b). */
 const assign = (f: F, permissions: string[], principalId = f.human, expectedRevision = 0) => f.legacy.runtime.set({ principalId, scope: { kind: "runtime-project", id: f.a.id }, role: "operator", permissions, expectedRevision });
 async function fixture(permissions = ["profiles:select", "config:write"], verification = false) {
-  const f = await runtimeReaderFixture({ mutations: true, configuration: true, verification });
-  await f.core(() => { f.store.releaseReservation(f.a.id, "local-user", true); f.store.saveProjectEnvironmentProfile(f.a.id, { name: "staging", environment: { PRIVATE_NAME: SECRET } }, "fixture"); });
+  const f = await runtimeReaderFixture({ configuration: true, verification });
+  await f.core(() => { f.releaseForeignClaim(); f.store.saveProjectEnvironmentProfile(f.a.id, { name: "staging", environment: { PRIVATE_NAME: SECRET } }, "fixture"); });
   const configurationBaseRevision = await f.core(() => f.store.getProjectConfigurationRevision(f.a.id)!);
   await assign(f, permissions); expect(f.load).not.toHaveBeenCalled();
   await f.enroll(); const http = await f.listen();
@@ -39,10 +39,11 @@ async function fixture(permissions = ["profiles:select", "config:write"], verifi
 const audits = (f: F) => readCommitted(f.paths.databasePath, db => db.prepare("SELECT event_type,details_json FROM audit_events WHERE event_type LIKE 'configuration.%'").all());
 const rev = (f: F) => f.core(() => f.store.getProjectConfigurationRevision(f.a.id)! - base(f));
 const noLeak = (value: unknown) => expect(JSON.stringify(value)).not.toMatch(/sentinel|PRIVATE_NAME|sessionKey|evidenceKey|generation|credentialId|nativeSessionId|authority|"environment"|executable|vault|token/);
-async function take(f: Awaited<ReturnType<typeof fixture>>, key = "claim") {
-  const r = await f.http.human.call("/api/runtime/mutate", { body: { operation: "claim", projectId: f.a.id, worktreePath: f.a.repositoryPath, idempotencyKey: key, reason: "configuration", start: false } });
-  expect(r.status).toBe(200); return (r.body.claim as { reservationId: string }).reservationId;
-}
+/**
+ * A live coordination-session claim on A (D3-4/D3-5). The legacy cookie route can neither create nor present one: the
+ * legacy human lease writers are retired at schema 61, so a live claim of any holder refuses every configuration write.
+ */
+const take = (f: Awaited<ReturnType<typeof fixture>>, kind: "agent" | "operator" | "human" = "human") => f.core(() => f.sessionClaim(kind));
 
 describe("real provider human profile selection and timeout-only configuration", () => {
   it.each(["profiles:select", "config:write"])("supports explicit %s alone through the legacy membership writer without provider loading or default grants", async permission => {
@@ -97,36 +98,36 @@ describe("real provider human profile selection and timeout-only configuration",
     { command: "node" }, { profile: "staging" }, { principalId: EXISTING_HUMAN }, { authority: {} }, { session: "foreign" }, { timeoutMs: 1, unexpected: true }])("rejects undiscovered presets/paths or injected fields: %j", async extra => {
     const f = await fixture(); try { expect((await f.call(timeout(f, extra))).status).toBeGreaterThanOrEqual(400); expect(await rev(f)).toBe(0); } finally { await f.close(); }
   });
-  it("rejects clone/foreign/agent/legacy actors and another original session's lease without manufacturing credentials", async () => {
+  it("rejects clone/foreign/agent/legacy actors and refuses every session while a session claim is live, without manufacturing credentials", async () => {
     const f = await fixture(["claims:manage", "profiles:select", "config:write"]);
     try {
       const actor = await f.actor(f.http.human);
       for (const forged of [{ ...actor }, { ...actor, principalId: EXISTING_HUMAN }, f.agentActor, f.legacyBearer])
         await expect(f.service.humanConfigurationOperation(forged as ProviderSessionActor, select(f))).rejects.toThrow();
       const id = await take(f);
-      expect((await f.call(select(f, { reservationId: id }), f.second)).status).toBe(409);
       await assign(f, ["profiles:select", "config:write"], EXISTING_HUMAN);
-      expect((await f.call(select(f, { reservationId: id }), f.http.existing)).status).toBe(409);
-      expect((await f.call(select(f, { reservationId: id }))).status).toBe(200);
-      expect((await f.call(timeout(f, { expectedRevision: 1, reservationId: id }))).status).toBe(200);
-      // No separate claims:manage check when consuming the original ceiling.
+      // No legacy session is an exact-session bridge (D3-5): the claim's own ID changes nothing, for any session.
+      let attempt = 0;
+      for (const client of [f.http.human, f.second, f.http.existing]) for (const extra of [{}, { reservationId: id }]) {
+        expect((await f.call(select(f, { ...extra, idempotencyKey: `claimed-${++attempt}` }), client)).status).toBe(409);
+      }
+      expect(await rev(f)).toBe(0);
+      // Once the claim is gone the unclaimed write needs no reservation, and no separate claims:manage check.
+      await f.core(() => f.releaseClaim(id));
+      expect((await f.call(select(f))).status).toBe(200);
+      expect((await f.call(timeout(f, { expectedRevision: 1 }))).status).toBe(200);
       expect(f.start).not.toHaveBeenCalled();
     } finally { await f.close(); }
   });
-  it.each(["agent", "legacy", "human-sidecar"])("refuses a foreign %s reservation, including stale provider-bound fallthrough", async kind => {
+  it.each(["agent", "operator", "human"] as const)("refuses while a %s session claim is live, with or without its claim ID", async kind => {
     const f = await fixture(["claims:manage", "config:write"]);
     try {
-      let id: string;
-      if (kind === "human-sidecar") { id = await take(f); await f.sql("DELETE FROM human_runtime_leases WHERE reservation_id=?", [id]); }
-      else id = (await f.core(() => f.store.acquireReservation(kind === "legacy"
-        ? { projectId: f.a.id, worktreePath: f.a.repositoryPath, kind: "human", owner: `human:${f.human}` }
-        : { projectId: f.a.id, worktreePath: f.a.repositoryPath, kind: "agent", owner: "foreign", ttlSeconds: 600, maximumLifetimeSeconds: 3600, leaseTokenHash: "a".repeat(64), idempotencyKey: "foreign" }))).id;
+      const id = await take(f, kind);
       expect((await f.call(timeout(f, { reservationId: id }))).status).toBe(409);
-      // Missing sidecar expires the marked reservation through existing bookkeeping.
-      // Its original ID must still never authorize through a legacy owner-string path.
-      if (kind !== "human-sidecar") expect((await f.call(timeout(f, { idempotencyKey: "none" }))).status).toBe(409);
-      else expect((await f.call(timeout(f, { reservationId: id, idempotencyKey: "still-bound" }))).status).toBe(409);
+      // Its claim ID never authorizes through a legacy owner-string path, and its absence is no bypass either.
+      expect((await f.call(timeout(f, { idempotencyKey: "none" }))).status).toBe(409);
       expect(await rev(f)).toBe(0);
+      expect(audits(f)).toEqual([]);
     } finally { await f.close(); }
   });
   it("fences a no-claim intent at Git and on receipt replay when a new same-session claim appears", async () => {
@@ -135,24 +136,25 @@ describe("real provider human profile selection and timeout-only configuration",
     try {
       f.hooks.git = async () => { entered.open(); await resume.opened; };
       pending = f.call(timeout(f)); await entered.opened; f.hooks.git = undefined;
-      // While the project lock is held, trusted fixture creates the same actor's exact human lease.
-      const actor = await f.actor(f.http.human);
-      await f.core(() => { const a = f.composition.identity.resolveHumanRuntimeAuthority(actor, f.a.id, ["claims:manage"]);
-        f.store.humanRuntime().begin(a, f.a.id, "newclaim", "d".repeat(64)); f.store.humanRuntime().claim(a, { projectId: f.a.id, worktreePath: f.a.repositoryPath, reason: "race", key: "newclaim", fingerprint: "d".repeat(64), ttlSeconds: 600 }); });
+      // While the project lock is held, the trusted fixture writes a live session claim (the legacy human lease writers are retired).
+      await take(f);
       resume.open(); expect(await pending).toMatchObject({ status: 409 }); expect(await rev(f)).toBe(0);
     } finally { resume.open(); await pending; await f.close(); }
   });
-  it("will not replay under a new same-session lease, regrant, or changed fingerprint", async () => {
+  it("will not replay under a new session claim, regrant, or changed fingerprint", async () => {
     const f = await fixture(["claims:manage", "config:write"]);
     try {
-      const id = await take(f); const input = timeout(f, { reservationId: id });
+      const input = timeout(f);
       expect((await f.call(input)).status).toBe(200);
       expect((await f.call({ ...input, timeoutMs: 5555 })).body.code).toBe("idempotency_conflict");
       expect((await f.call(input, f.second)).status).toBe(409);
-      await f.http.human.call("/api/runtime/mutate", { body: { operation: "release", projectId: f.a.id, reservationId: id, idempotencyKey: "release" } });
-      await take(f, "replacement"); expect((await f.call(input)).status).toBe(409);
+      // A claim that appears after the receipt fences its replay, and its release does not bring an old receipt back for another session.
+      const id = await take(f); expect((await f.call(input)).status).toBe(409);
+      await f.core(() => f.releaseClaim(id));
       await f.revoke(f.human); await assign(f, ["claims:manage", "config:write"], f.human, 2);
-      expect((await f.call(input)).status).toBe(409); expect(await rev(f)).toBe(1); expect(audits(f)).toHaveLength(1);
+      // A regranted membership is a different authority: the receipt's replay is refused as access, never released.
+      expect(await f.call(input)).toMatchObject({ status: 403, body: { code: "project_access_denied" } });
+      expect(await rev(f)).toBe(1); expect(audits(f)).toHaveLength(1);
     } finally { await f.close(); }
   });
   it.each(["revoke", "regrant", "disable", "logout", "expiry", "generation", "configuration", "recovery", "factor-reset"])("rechecks exact original authority after Git idle/readmission: %s", async reason => {

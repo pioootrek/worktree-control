@@ -4,6 +4,8 @@ import { resolve, sep } from "node:path";
 import type { Page, Request, Route } from "@playwright/test";
 import type { ControllerDashboardResponse, ProjectSnapshot, TestRun } from "../../src/shared/contracts";
 import { installationPermissions, projectPermissions } from "../../src/shared/contracts/operations";
+import { claimOperationIds, parseClaimInput, type ClaimOperationId } from "../../src/shared/contracts/claims";
+import { parseRuntimeInput, runtimeMutationIds, type RuntimeMutationId } from "../../src/shared/contracts/runtime-operations";
 import {
   parseProjectMutation, projectMutationIds, type ProjectMutationId, type ProjectMutationInput, type ProjectMutationResults,
 } from "../../src/shared/contracts/project-mutations";
@@ -29,8 +31,27 @@ export interface FixtureRegistryProject {
   registrationIds: string[];
 }
 
+/**
+ * An active claim of the fixture registry (D3-4): `own` is held by the page's coordination session, `other` by
+ * another session. Claims live here, never on a snapshot: the aggregate carries none.
+ */
+export interface FixtureClaim {
+  relation: "own" | "other";
+  /** A claim ID in the controller's grammar (a version 4 UUID). */
+  claimId: string;
+  worktreePath: string;
+  expiresAt: string;
+  /** Who holds it, as a detail `project.status` names it; `agent` for another session when omitted. */
+  holder?: "human" | "agent" | "installation" | "operator";
+}
+
+/** A claim ID of the fixture, numbered. */
+export const fixtureClaimId = (n: number) => `0a1b2c3d-0000-4000-8000-${String(n).padStart(12, "0")}`;
+
 /** How the fixture registry (`project.list`, `project.status`) relates to the aggregate snapshots. */
 export interface FixtureRegistry {
+  /** Active claims by registration ID. Claim operations change it; a fixture may start with some. */
+  claims?: Record<string, FixtureClaim>;
   projects?: FixtureRegistryProject[];
   /** Registration names the registry releases instead of the snapshot's name. */
   names?: Record<string, string>;
@@ -88,11 +109,28 @@ function mappingVersionOf(id: string, registry: FixtureRegistry): number | null 
 function registrationSummary(snapshot: ProjectSnapshot, registry: FixtureRegistry) {
   const id = snapshot.project.id;
   const live = ["starting", "running", "stopping"].includes(snapshot.runtime.phase);
+  const claim = registry.claims?.[id];
   return {
     registrationId: id, name: registry.names?.[id] ?? snapshot.project.name, port: registry.ports?.[id] ?? snapshot.project.port,
     phase: snapshot.runtime.phase, worktreePath: live ? snapshot.runtime.worktreePath ?? snapshot.project.selectedWorktreePath : snapshot.project.selectedWorktreePath,
-    claim: snapshot.reservation ? "other" : "none", mappingVersion: mappingVersionOf(id, registry),
+    claim: claim?.relation ?? "none", mappingVersion: mappingVersionOf(id, registry),
+    ...(claim ? { claimWorktreePath: claim.worktreePath } : {}),
   };
+}
+
+/** The claim fields of a detail entry and of a parentless list entry: the own claim or the force target, by relation. */
+function claimFields(claim: FixtureClaim | undefined) {
+  if (!claim) return {};
+  return claim.relation === "own"
+    ? { ownClaim: { claimId: claim.claimId, worktreePath: claim.worktreePath, expiresAt: claim.expiresAt } }
+    : { forceReleaseClaimId: claim.claimId };
+}
+
+/** The claim fields and the holder of a detail entry. */
+function claimDetail(registry: FixtureRegistry, id: string) {
+  const claim = registry.claims?.[id];
+  if (!claim) return {};
+  return { ...claimFields(claim), claimHolder: { kind: claim.holder ?? (claim.relation === "own" ? "human" : "agent"), accountId: null } };
 }
 
 /**
@@ -113,7 +151,8 @@ function registryItems(data: ControllerDashboardResponse, registry: FixtureRegis
       } };
     }),
     ...snapshots.filter(snapshot => !parented.has(snapshot.project.id)).map(snapshot => {
-      const registration = registrationSummary(snapshot, registry);
+      // A parentless registration has no status to carry its claim fields, so its list entry does.
+      const registration = { ...registrationSummary(snapshot, registry), ...claimFields(registry.claims?.[snapshot.project.id]) };
       return { key: `r:${registration.registrationId}`, project: null, all: [registration], item: { projectId: null, name: registration.name, status: null, registrations: [registration], registrationsTruncated: false } };
     }),
   ];
@@ -184,6 +223,18 @@ export function fixtureRegistryAnswer(request: Request, operation: string, data:
     const more = start + input.limit < items.length;
     return { status: 200, json: { items: page.map(entry => entry.item), nextCursor: more ? `after:${page.at(-1)!.key}` : null } };
   }
+  if (operation === "runtime.metrics") {
+    let parsed: { limit: number; cursor: string | null };
+    try { parsed = parseRuntimeInput("runtime.metrics", body); } catch { return invalidRequest(); }
+    const listed = items.flatMap(entry => entry.all.map(registration => registration.registrationId)).sort();
+    const start = parsed.cursor === null ? 0 : listed.findIndex(id => id > parsed.cursor!);
+    const page = start < 0 ? [] : listed.slice(start, start + parsed.limit);
+    const more = start >= 0 && start + parsed.limit < listed.length;
+    return { status: 200, json: {
+      items: page.map(registrationId => ({ registrationId, resources: data.projects.find(snapshot => snapshot.project.id === registrationId)!.runtime.resources })),
+      nextCursor: more ? page.at(-1)! : null,
+    } };
+  }
   if (operation === "project.status") {
     const input = body as { projectId?: unknown; compact?: unknown; afterRegistrationId?: unknown };
     if (!(exactKeys(body, ["projectId", "compact"]) || exactKeys(body, ["projectId", "compact", "afterRegistrationId"]))
@@ -199,7 +250,7 @@ export function fixtureRegistryAnswer(request: Request, operation: string, data:
       return {
         ...registration, selectedWorktreePath: snapshot.project.selectedWorktreePath, startedAt: snapshot.runtime.startedAt,
         managedServer: snapshot.project.launchPreset !== "none", launch: { executable: snapshot.project.executable, args: [...snapshot.project.args] },
-        ...(snapshot.reservation ? { claimHolder: { kind: snapshot.reservation.kind === "agent" ? "agent" : "human", accountId: null } } : {}),
+        ...claimDetail(registry, registration.registrationId),
       };
     });
     return { status: 200, json: {
@@ -208,6 +259,85 @@ export function fixtureRegistryAnswer(request: Request, operation: string, data:
     } };
   }
   return operationError("not_found", 404, "unknown_operation", "none");
+}
+
+// Claims and runtime lifecycle (D3-4/D3-5) -------------------------------------------------------
+
+export const isClaimOperation = (operation: string): operation is ClaimOperationId => (claimOperationIds as readonly string[]).includes(operation);
+export const isRuntimeMutation = (operation: string): operation is RuntimeMutationId => (runtimeMutationIds as readonly string[]).includes(operation);
+/** The claim operations that need the page's coordination session; a forced release may go unbound. */
+const sessionBound = (operation: string) => operation !== "claim.force_release";
+
+/** The fixture's claim and runtime counters: claims numbered after the ones a fixture starts with. */
+export interface LifecycleClock { claims: number }
+// Far ahead of any real clock: a claim of the fixture is never low, so the user's own clicks never renew it unasked.
+const CLAIM_EXPIRES_AT = "2099-01-01T12:15:00.000Z";
+const RENEWED_AT = "2099-01-01T12:30:00.000Z";
+const NO_CAPACITY = { enabled: false, limit: null, used: 0, available: null };
+
+/**
+ * The store's decision on one parsed claim or runtime mutation for full installation authority: the registration
+ * must be listed, then the claim rules (one claim per registration, an exact claim ID, the holder's relation), then
+ * the runtime change. A claim never starts a server, and a start never acquires a claim.
+ */
+function decideLifecycle(data: ControllerDashboardResponse, registry: FixtureRegistry, clock: LifecycleClock,
+  operation: ClaimOperationId | RuntimeMutationId, input: { registrationId: string; worktreePath?: string; claimId?: string }): { status: number; json: unknown } {
+  const refusal = (category: string, status: number, reason: string) => mutationRefusal(category, status, reason);
+  const unlisted = new Set(registry.unlisted ?? []);
+  const snapshot = unlisted.has(input.registrationId) ? undefined : data.projects.find(candidate => candidate.project.id === input.registrationId);
+  if (!snapshot) return refusal("not_found", 404, "resource_not_found");
+  const claims = registry.claims ??= {};
+  const claim = claims[input.registrationId];
+  // The contract refuses acquire and renew on an archived project; release stays allowed.
+  const archived = (registry.projects ?? []).some(project => project.status === "archived" && project.registrationIds.includes(input.registrationId));
+  if (archived && (operation === "claim.acquire" || operation === "claim.renew")) return refusal("conflict", 409, "project_archived");
+  switch (operation) {
+    case "claim.acquire": {
+      if (claim) return refusal("conflict", 409, claim.relation === "own" ? "claim_held" : "claim_held_by_another_session");
+      const held: FixtureClaim = { relation: "own", claimId: fixtureClaimId(++clock.claims), worktreePath: input.worktreePath!, expiresAt: CLAIM_EXPIRES_AT };
+      claims[input.registrationId] = held;
+      return { status: 200, json: { registrationId: input.registrationId, claimId: held.claimId, worktreePath: held.worktreePath, expiresAt: held.expiresAt } };
+    }
+    case "claim.renew": {
+      if (!claim || claim.relation !== "own" || claim.claimId !== input.claimId) return refusal("conflict", 409, "resource_not_found");
+      claim.expiresAt = RENEWED_AT;
+      return { status: 200, json: { registrationId: input.registrationId, claimId: claim.claimId, worktreePath: claim.worktreePath, expiresAt: claim.expiresAt } };
+    }
+    case "claim.release": case "claim.force_release": {
+      const wanted = operation === "claim.release" ? "own" : "other";
+      if (!claim || claim.relation !== wanted || claim.claimId !== input.claimId) return refusal("conflict", 409, "resource_not_found");
+      delete claims[input.registrationId];
+      return { status: 200, json: { registrationId: input.registrationId, claimId: input.claimId, released: true } };
+    }
+    default: {
+      if (operation === "runtime.force_stop") {
+        // A human's force stop ends another session's server and leaves its claim held.
+        if (snapshot.runtime.phase !== "running") return refusal("conflict", 409, "no_managed_server");
+      } else {
+        if (claim?.relation === "other") return refusal("conflict", 409, "claim_held_by_another_session");
+        if (operation === "runtime.switch" && claim?.relation === "own" && input.worktreePath !== undefined) claim.worktreePath = input.worktreePath;
+        else if (claim && input.worktreePath !== undefined && claim.worktreePath !== input.worktreePath) return refusal("conflict", 409, "claim_worktree_mismatch");
+      }
+      if (operation === "runtime.stop" || operation === "runtime.restart") {
+        if (snapshot.runtime.phase !== "running") return refusal("conflict", 409, "no_managed_server");
+      }
+      const action = operation.slice("runtime.".length);
+      if (operation === "runtime.stop" || operation === "runtime.force_stop") {
+        snapshot.runtime.phase = "stopped";
+        snapshot.runtime.worktreePath = null;
+        snapshot.runtime.startedAt = null;
+      } else {
+        snapshot.runtime.phase = "running";
+        snapshot.runtime.worktreePath = input.worktreePath ?? snapshot.runtime.worktreePath ?? snapshot.project.selectedWorktreePath;
+        snapshot.runtime.startedAt = now;
+      }
+      return { status: 200, json: {
+        registrationId: input.registrationId, action, outcome: "completed", error: null,
+        runtime: { phase: snapshot.runtime.phase, worktreePath: snapshot.runtime.worktreePath, startedAt: snapshot.runtime.startedAt },
+        occupiesCapacity: snapshot.runtime.phase === "running", capacity: NO_CAPACITY,
+      } };
+    }
+  }
 }
 
 // Project mutations (D3-3b) ----------------------------------------------------------------------
@@ -285,7 +415,7 @@ function decideMutation(data: ControllerDashboardResponse, registry: FixtureRegi
     return { registrationId, projectId: project.projectId, name, port, mappingVersion };
   };
   /** A registration's settlement: a held claim, then a server that has not stopped. */
-  const unsettled = (snapshot: ProjectSnapshot) => snapshot.reservation ? conflict("registration_claimed")
+  const unsettled = (snapshot: ProjectSnapshot) => registry.claims?.[snapshot.project.id] ? conflict("registration_claimed")
     : snapshot.runtime.phase === "stopped" || snapshot.runtime.phase === "failed" ? null : conflict("registration_busy");
   /** The registration's mapping checks: present, stamped and at the expected version. */
   const mapped = (input: { registrationId: string; expectedMappingVersion: number }) => {
@@ -384,7 +514,6 @@ export function dashboardFixture(): ControllerDashboardResponse {
         phase: "stopped", pid: null, worktreePath: null, startedAt: null, error: null, failure: null, logs: ["fixture ready"],
         resources: { status: "idle", currentRssBytes: null, peakRssBytes: null, cpuPercent: null, processCount: null, sampledAt: null, sampleAgeSeconds: null, warningThresholdBytes: null, history: [] },
       },
-      reservation: null,
       worktrees: [{ path: worktreePath, head: "abcdef123456", shortHead: "abcdef1", branch: "main", detached: false, locked: false, prunable: false, dirty: false }],
       storage: [],
       testPresets: [{ worktreePath, presets: [{ id: "node:test", name: "test", adapter: "node", profile: "unit", timeoutMs: 30_000 }], error: null }],
@@ -426,6 +555,12 @@ export async function mountDashboard(
     operationApi?: FixtureOperationApi;
     /** Runs once the fixture's routes are installed and before the first navigation, e.g. to add a route of its own. */
     beforeGoto?: () => Promise<void>;
+    /**
+     * Holds the answer of an admitted claim or runtime call after the store applied it and before the page hears of it:
+     * the effect happened and was recorded when the request arrived, only its response is late. Resolves once the
+     * answer may be delivered; it is never called for a refused presentation or an input outside the contract.
+     */
+    holdLifecycleAnswer?: (call: FixtureOperationCall, decided: { status: number; json: unknown }) => Promise<void> | void;
   } = {},
 ) {
   const accessToken = options.accessToken ?? FIXTURE_INSTALLATION_TOKEN;
@@ -433,6 +568,8 @@ export async function mountDashboard(
   const registry = options.registry ?? {};
   const openMode = options.openMode ?? false;
   const operations: FixtureOperationCall[] = [];
+  /** The `runtime.metrics` polls, which `operations` leaves out. */
+  const metricsCalls: FixtureOperationCall[] = [];
   const mutations: FixtureMutations = { override: null, committed: new Map() };
   const mutationClock = { stamp: 0, created: 0 };
   /** Committed mutations by key: the operation, the body as sent and the retained answer, a snapshot. */
@@ -506,6 +643,27 @@ export async function mountDashboard(
       return new Response(body, { headers: { "Content-Type": "text/event-stream" } });
     }) as typeof fetch;
   }, { acceptedTokens, openMode });
+  const lifecycleClock: LifecycleClock = { claims: Object.keys(registry.claims ?? {}).length + 100 };
+  /**
+   * One claim or runtime mutation. Outside the contract (no key where one is required, a session-bound claim
+   * operation sent unbound, an input the shared parser refuses) it is recorded as an error and refused.
+   */
+  async function answerLifecycle(route: Route, operation: ClaimOperationId | RuntimeMutationId, call: FixtureOperationCall, refused: OperationAnswer | null) {
+    const reply = (answer: { status: number; json: unknown }) => route.fulfill({ status: answer.status, json: answer.json }).catch(() => undefined);
+    if (refused) return reply(refused);
+    const key = call.idempotencyKey;
+    const keyless = operation === "claim.renew";
+    const input = (() => {
+      try { return operation.startsWith("claim.") ? parseClaimInput(operation as ClaimOperationId, call.body) : parseRuntimeInput(operation as RuntimeMutationId, call.body); } catch { return null; }
+    })() as { registrationId: string; worktreePath?: string; claimId?: string } | null;
+    if (input === null || (keyless ? key !== null : key === null || !IDEMPOTENCY_KEY.test(key)) || (sessionBound(operation) && operation.startsWith("claim.") && call.coordination === null)) {
+      errors.push(`Operation ${operation} request outside the contract ${JSON.stringify(call.body).slice(0, 256)}`);
+      return reply(mutationRefusal("invalid_request", 400, "invalid_input"));
+    }
+    const decided = decideLifecycle(data, registry, lifecycleClock, operation, input);
+    await options.holdLifecycleAnswer?.(call, decided);
+    return reply(decided);
+  }
   /** One admitted or refused mutation: see the function comment. Refusals before the store retain nothing. */
   async function answerMutation(route: Route, operation: ProjectMutationId, call: FixtureOperationCall, refused: OperationAnswer | null) {
     const reply = (answer: { status: number; json: unknown }) => route.fulfill({ status: answer.status, json: answer.json }).catch(() => undefined);
@@ -566,6 +724,18 @@ export async function mountDashboard(
         if (isCoordinationOperation(operation)) return coordination.answer(route, operation, credential);
         let body: unknown = null;
         try { body = request.postDataJSON(); } catch { body = request.postData(); }
+        // The resource sample is polled every few seconds by the dashboard: like the lifecycle it is recorded apart, so
+        // `operations` keeps the reads' exact sequence, and it is answered after the credential rules alone.
+        if (operation === "runtime.metrics") {
+          metricsCalls.push({
+            operation, method: request.method(), body, authorization: headers.authorization ?? null, productToken: headers["x-worktree-control-token"] ?? null,
+            cookie: headers.cookie ?? null, contentType: headers["content-type"] ?? null, accept: headers.accept ?? null,
+            idempotencyKey: null, coordination: headers[COORDINATION_HEADER] ?? null,
+          });
+          const answer = "refusal" in credential ? credential.refusal : await options.operationApi?.(request, operation) ?? fixtureRegistryAnswer(request, operation, data, registry, openMode);
+          if (answer === "abort") return route.abort("failed").catch(() => undefined);
+          return route.fulfill({ status: answer.status, json: answer.json, ...(answer.headers ? { headers: answer.headers } : {}) }).catch(() => undefined);
+        }
         operations.push({
           operation, method: request.method(), body, authorization: headers.authorization ?? null, productToken: headers["x-worktree-control-token"] ?? null,
           cookie: headers.cookie ?? null, contentType: headers["content-type"] ?? null, accept: headers.accept ?? null,
@@ -573,6 +743,7 @@ export async function mountDashboard(
         });
         const refused = coordination.admit(request, operation, credential);
         if (isProjectMutation(operation)) return answerMutation(route, operation, operations.at(-1)!, refused);
+        if (isClaimOperation(operation) || isRuntimeMutation(operation)) return answerLifecycle(route, operation, operations.at(-1)!, refused);
         const custom = refused ? null : await options.operationApi?.(request, operation) ?? null;
         // The browser may abort a superseded read before the fixture answers.
         if (custom === "abort") return route.abort("failed").catch(() => undefined);
@@ -597,14 +768,12 @@ export async function mountDashboard(
             projects: [{
               projectId: snapshot.project.id,
               ...(sections.has("runtime") ? { runtime: snapshot.runtime } : {}),
-              ...(sections.has("reservation") ? { reservation: snapshot.reservation } : {}),
               ...(sections.has("tests") ? { testRuns: snapshot.testRuns } : {}),
               ...(sections.has("storage") ? { storage: snapshot.storage } : {}),
             }],
             ...(sections.has("controller") ? { capacity: data.capacity, testQueue: data.testQueue } : {}),
           } });
         }
-        if (url.pathname === "/api/metrics") return route.fulfill({ json: { projects: [] } });
         const read = await options.readApi?.(url);
         // The browser may abort a superseded read before a delayed fixture answers.
         if (read) return route.fulfill({ status: read.status ?? 200, json: read.json }).catch(() => undefined);
@@ -632,10 +801,6 @@ export async function mountDashboard(
         case "/api/projects/web/environment-profiles":
           snapshot.project.environmentProfiles = [{ name: body.name, environment: body.environment }];
           snapshot.project.environment = body.environment;
-          break;
-        case "/api/projects/web/operation":
-          snapshot.runtime.phase = body.operation === "stop" ? "stopped" : "running";
-          snapshot.runtime.worktreePath = body.worktreePath;
           break;
         case "/api/projects/web/tests": {
           const preset = snapshot.testPresets.find(p => p.worktreePath === body.worktreePath)?.presets.find(p => p.id === body.presetId);
@@ -668,7 +833,7 @@ export async function mountDashboard(
   });
   await options.beforeGoto?.();
   await page.goto(options.openWithToken === false ? `${origin}/` : `${origin}/#token=${accessToken}`);
-  return { requests, errors, operations, coordination, mutations };
+  return { requests, errors, operations, metricsCalls, coordination, mutations };
 }
 
 export function testRunFixture(overrides: Partial<TestRun> = {}): TestRun {

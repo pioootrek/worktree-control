@@ -1,3 +1,4 @@
+import { ClaimSlotQueries } from "./claim-slot-queries";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -109,14 +110,16 @@ function world() {
   return { database, creation, writer, version };
 }
 
-const claim = (database: Database.Database, kind: "human" | "agent" | "provider", expiresAt = LATER) => {
-  if (kind === "agent") {
-    database.prepare(`INSERT INTO reservations(id,project_id,worktree_path,kind,owner,created_at,expires_at,maximum_expires_at,token_hash,idempotency_key)
-      VALUES('claim','reg-1','/synthetic/reg-1-worktree','agent','agent:mcp:fixture',?,?,?,?,'claim-key')`).run(EARLIER, expiresAt, expiresAt, "c".repeat(64));
-  } else {
-    database.prepare(`INSERT INTO reservations(id,project_id,worktree_path,kind,owner,created_at,provider_bound)
-      VALUES('claim','reg-1','/synthetic/reg-1-worktree','human','fixture',?,?)`).run(EARLIER, kind === "provider" ? 1 : 0);
-  }
+const claim = (database: Database.Database, now = Date.parse(AT)) => {
+  const slots = new ClaimSlotQueries(database);
+  const input = {
+    registrationId: "reg-1", claimId: "addddddd-0000-4000-8000-000000000001", worktreePath: "/synthetic/reg-1-worktree", reason: null,
+    holder: { id: "addddddd-0000-4000-8000-000000000002", generation: 1,
+      binding: { kind: "credential", path: "provider_session", credentialId: "provider-session", generation: 2 } } as const,
+    ttlMs: 30_000, now,
+  };
+  expect(slots.acquire(input).outcome).toBe("acquired");
+  return () => expect(slots.release({ ...input, now: Date.parse(AT), by: ACTOR }).outcome).toBe("released");
 };
 const testRun = (database: Database.Database, id: string, phase: string) =>
   database.prepare(`INSERT INTO test_runs(id,project_id,worktree_path,worktree_head,worktree_dirty,preset_id,preset_name,adapter,actor,phase,executable,args_json,cwd,queued_at,idempotency_key)
@@ -331,28 +334,23 @@ describe("registration transition storage: move", () => {
 });
 
 describe("registration transition storage: lifecycle and authority blockers", () => {
-  it("refuses an active claim as the project catalog reads it and ignores an expired or lease-less one", () => {
-    const cases: Array<[Parameters<typeof claim>[1], string | undefined, boolean]> = [
-      ["human", undefined, true], ["agent", LATER, true], ["agent", AT, false], ["agent", EARLIER, false], ["provider", undefined, false],
-    ];
-    for (const [kind, expiresAt, active] of cases) {
-      const { database, writer, version } = world();
-      try {
-        claim(database, kind, expiresAt);
-        // The writer and the catalog agree on whether the claim is active at the same instant.
-        expect(new ProjectCatalogQueries(database).registrations(AT, "alpha")[0].claim !== null).toBe(active);
-        if (active) {
-          refusesMove(database, writer, "registration_claimed", version);
-          refusesDetach(database, writer, "registration_claimed", version);
-          // A released claim no longer blocks.
-          database.prepare("UPDATE reservations SET released_at=?,released_by='fixture' WHERE id='claim'").run(AT);
-        }
-        expect(writer.preflight("reg-1", version, "beta", AT)).toBeNull();
-        expect(writer.preflight("reg-1", version, null, AT)).toBeNull();
-        // Reading the claim wrote nothing: the expiry is the store's own write.
-        expect(database.prepare("SELECT released_at IS NULL FROM reservations WHERE id='claim'").pluck().get()).toBe(active ? 0 : 1);
-      } finally { database.close(); }
-    }
+  it.each([true, false])("shares the catalog boundary for both move and detach (live %s)", active => {
+    const { database, writer, version } = world();
+    try {
+      const release = claim(database, Date.parse(AT) - (active ? 29_999 : 30_000));
+      expect(new ProjectCatalogQueries(database).registrations(AT, "alpha")[0].claim !== null).toBe(active);
+      if (active) {
+        refusesMove(database, writer, "registration_claimed", version);
+        refusesDetach(database, writer, "registration_claimed", version);
+        expect(() => database.exec("UPDATE projects SET parent_project_id='beta' WHERE id='reg-1'")).toThrow("registration claimed");
+        expect(() => database.exec("DELETE FROM projects WHERE id='reg-1'")).toThrow("registration claimed");
+        release();
+      }
+      expect(writer.preflight("reg-1", version, "beta", AT)).toBeNull();
+      expect(writer.preflight("reg-1", version, null, AT)).toBeNull();
+      writer.detach("reg-1", version, ACTOR, AT);
+      expect(stamp(database, "reg-1")).toBeUndefined();
+    } finally { database.close(); }
   });
 
   it("refuses queued and running test runs and ignores finished ones", () => {
@@ -497,9 +495,9 @@ describe("registration transition storage: recheck and rollback", () => {
     const { database, creation, writer, version } = world();
     try {
       expect(writer.preflight("reg-1", version, "beta", AT)).toBeNull();
-      claim(database, "human");
+      const release = claim(database);
       refusesMove(database, writer, "registration_claimed", version);
-      database.prepare("DELETE FROM reservations").run();
+      release();
 
       // Another writer moves it first: the later write with the observed version conflicts.
       creation.create(projectOf("gamma"), null, ACTOR);
@@ -558,6 +556,48 @@ describe("registration transition storage: the store port under strict admission
     for (const store of stores.splice(0)) { try { store.close(); } catch { /* already closed */ } }
     for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
     vi.unstubAllEnvs();
+  });
+
+  it("writes one expiry batch under admission, and never revives a claim after reopening with an earlier clock", async () => {
+    const root = mkdtempSync(join(tmpdir(), "claim-clock-store-")); roots.push(root);
+    const path = resolveAppPaths(join(root, "data"), join(root, "data", "state"), { environment: {}, homeDirectory: root }).databasePath;
+    const store = new SqliteStateStore(path, undefined, { admission: "strict" }); stores.push(store);
+    const now = Date.parse(AT), expiry = now + 30_000;
+    const creation = store.projectCreationWriter(), catalog = store.projectCatalogReader(), database = ownedFixtureDatabase(store);
+    const holder = { id: "addddddd-0000-4000-8000-000000000003", generation: 1,
+      binding: { kind: "credential", path: "provider_session", credentialId: "provider-session", generation: 2 } } as const;
+    const read = (at: number) => catalog.registrations(new Date(at).toISOString());
+    await store.admission.run(() => {
+      for (const n of [1, 2]) {
+        const registrationId = `reg-${n}`;
+        creation.create(projectOf(`project-${n}`), registrationOf(registrationId, 4100 + n), ACTOR);
+        expect(store.claimSlots().acquire({ registrationId, claimId: `addddddd-0000-4000-8000-00000000000${n}`,
+          worktreePath: `/synthetic/${registrationId}-worktree`, reason: "private", holder, now, ttlMs: 30_000 }).outcome).toBe("acquired");
+      }
+      const mark = epoch(database);
+      expect(read(now + 1)[0].claim).toEqual({ kind: "human", principalId: null, holder, claimId: "addddddd-0000-4000-8000-000000000001",
+        worktreePath: "/synthetic/reg-1-worktree", expiresAt: expiry });
+      expect(read(expiry - 1).every(row => row.claim)).toBe(true);
+      expect(epoch(database)).toBe(mark);
+    });
+    await store.authenticationProviderStorage().borrow(async () => {
+      expect(() => read(expiry)).toThrow(ExclusiveConnectionError);
+    });
+    await store.admission.run(() => {
+      const before = epoch(database);
+      expect(read(expiry).every(row => row.claim === null)).toBe(true);
+      const after = epoch(database);
+      expect(after).not.toBe(before);
+      expect(read(expiry + 123).every(row => row.claim === null)).toBe(true);
+      expect(epoch(database)).toBe(after);
+    });
+    store.close();
+    const reopened = new SqliteStateStore(path, undefined, { admission: "strict" }); stores.push(reopened);
+    await reopened.admission.run(() => {
+      expect(() => reopened.projectCatalogReader().registrations(AT)).toThrow("clock reversal");
+      expect(() => reopened.claimSlots().readSlot("reg-2", expiry - 1)).toThrow("clock reversal");
+      expect(reopened.claimSlots().readSlot("reg-2", expiry)).toMatchObject({ version: 2, claim: null });
+    });
   });
 
   it("moves and detaches through store.registrationTransitionWriter(), moving the epoch fence only for actual writes", async () => {

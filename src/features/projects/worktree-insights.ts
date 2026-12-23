@@ -4,14 +4,18 @@ export type WorktreeFilter = "all" | "running" | "review" | "inactive" | "merged
 export type WorktreeSort = "launched-desc" | "launched-asc" | "size-desc" | "size-asc" | "commit-desc" | "commit-asc" | "name";
 export const worktreeSorts: WorktreeSort[] = ["launched-desc", "launched-asc", "size-desc", "size-asc", "commit-desc", "commit-asc", "name"];
 
-export function worktreeInsights(snapshot: ProjectSnapshot, now: number) {
+/**
+ * The rows of one project's worktrees. `claimPin` is the worktree an active claim of the registration pins, from the
+ * registry; null when there is no claim or its pin was not released. A pinned worktree is never "inactive".
+ */
+export function worktreeInsights(snapshot: ProjectSnapshot, now: number, claimPin: string | null = null) {
   const storage = new Map(snapshot.storage.map((entry) => [entry.worktreePath, entry]));
   return snapshot.worktrees.map((worktree) => {
     const sample = storage.get(worktree.path);
     const running = snapshot.runtime.worktreePath === worktree.path && ["running", "starting", "stopping"].includes(snapshot.runtime.phase);
     const lastLaunch = snapshot.lastLaunchedAt?.[worktree.path] ?? (snapshot.runtime.phase === "running" && snapshot.runtime.worktreePath === worktree.path ? snapshot.runtime.startedAt : null);
     const lastCommit = worktree.lastCommitAt ?? null;
-    const protectedWorktree = worktree.isDefaultBranch || worktree.dirty || worktree.locked || worktree.statusError || running || snapshot.reservation?.worktreePath === worktree.path;
+    const protectedWorktree = worktree.isDefaultBranch || worktree.dirty || worktree.locked || worktree.statusError || running || claimPin === worktree.path;
     const inactive = protectedWorktree ? false : lastLaunch && lastCommit
       ? now - Math.max(Date.parse(lastLaunch), Date.parse(lastCommit)) >= 30 * 86400000 : null;
     return { snapshot, worktree, running, lastLaunch, lastCommit, inactive, bytes: sample?.totalBytes ?? null, measuredAt: sample?.measuredAt ?? null, measurementStatus: sample?.status ?? "unmeasured" };

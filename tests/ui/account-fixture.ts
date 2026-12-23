@@ -11,6 +11,8 @@ import type {
 import {
   parseProjectMutation, projectMutationIds, type ProjectMutationId, type ProjectMutationInput, type ProjectMutationResults,
 } from "../../src/shared/contracts/project-mutations";
+import { claimOperationIds, parseClaimInput, type ClaimOperationId } from "../../src/shared/contracts/claims";
+import { parseRuntimeInput, runtimeMutationIds, type RuntimeMutationId } from "../../src/shared/contracts/runtime-operations";
 import {
   isKnowledgeAttachmentName, isKnowledgeAttachmentWrite, knowledgeAttachmentNames, parseKnowledgeAttachment,
 } from "../../src/shared/contracts/knowledge-attachment-operations";
@@ -181,6 +183,10 @@ export interface AccountFixture {
   mutationOverride: ((call: ProjectMutationCall) => MutationOutcome | null | Promise<MutationOutcome | null>) | null;
   /** Keys of the mutations the store committed and retained, with the operation each was committed for. */
   committedMutations: Map<string, ProjectMutationId>;
+  /** Every claim and runtime mutation (D3-4/D3-5), recorded as it arrives (a held or refused one included). */
+  lifecycleCalls: LifecycleCall[];
+  /** Checked first for every admitted claim or runtime mutation; an answer is delivered as given with no effect, null falls through. */
+  lifecycleOverride: ((call: LifecycleCall) => { status: number; json: unknown } | null) | null;
   /** Answer (or, without an answer, abort) every held request for a path, or for all paths. Settles once delivered. */
   releaseHeld(path?: string, answer?: { status: number; json: unknown }): Promise<void>;
   establish(): void;
@@ -222,6 +228,17 @@ export interface ProjectMutationCall {
  * deliver `deliver` instead of its answer (`"abort"`: the effect happened, the page never hears of it).
  */
 export type MutationOutcome = { status: number; json: unknown } | "abort" | { commit: true; deliver: { status: number; json: unknown } | "abort" };
+
+/** One request of a claim or runtime mutation as the fixture received it. */
+export interface LifecycleCall {
+  operation: ClaimOperationId | RuntimeMutationId;
+  body: Record<string, unknown>;
+  idempotencyKey: string | null;
+  authorization: string | null;
+  productToken: string | null;
+  /** The raw `Coordination-Session` header, or null for an unbound call. */
+  coordination: string | null;
+}
 
 /** The six mutations' own IDs. */
 export const isProjectMutation = (operation: string): operation is ProjectMutationId => (projectMutationIds as readonly string[]).includes(operation);
@@ -336,15 +353,23 @@ function released(project: FixtureProject, after: string | null = null): { regis
   return { registrations: sorted.slice(0, MAX_REGISTRATIONS), truncated: sorted.length > MAX_REGISTRATIONS };
 }
 
-function summary({ registrationId, name, port, phase, worktreePath, claim, mappingVersion }: FixtureRegistration): RegistrationSummary {
-  return { registrationId: asRegistration(registrationId), name, port, phase, worktreePath, claim, mappingVersion };
+function summary({ registrationId, name, port, phase, worktreePath, claim, claimWorktreePath, mappingVersion }: FixtureRegistration): RegistrationSummary {
+  // The pin is released with any claim, never guessed from the selected or running worktree.
+  return {
+    registrationId: asRegistration(registrationId), name, port, phase, worktreePath, claim, mappingVersion,
+    ...(claim !== "none" && claimWorktreePath !== undefined ? { claimWorktreePath } : {}),
+  };
 }
 
-function detail(registration: FixtureRegistration): RegistrationStatus {
-  const { selectedWorktreePath, startedAt, managedServer, launch, claimHolder } = registration;
+/** The detail entry for an account holding `held` on the project: the holder and the claim actions are gated, as the controller gates them. */
+function detail(registration: FixtureRegistration, held: readonly ProjectPermission[]): RegistrationStatus {
+  const { selectedWorktreePath, startedAt, managedServer, launch, claimHolder, ownClaim, forceReleaseClaimId, claim } = registration;
+  const manages = held.includes("claims:manage");
   return {
     ...summary(registration), selectedWorktreePath, startedAt, managedServer,
-    ...(launch ? { launch } : {}), ...(claimHolder ? { claimHolder } : {}),
+    ...(launch ? { launch } : {}), ...(claimHolder && manages ? { claimHolder } : {}),
+    ...(claim === "own" && ownClaim && manages ? { ownClaim } : {}),
+    ...(claim === "other" && forceReleaseClaimId !== undefined && held.includes("runtime:administer") ? { forceReleaseClaimId } : {}),
   };
 }
 
@@ -397,7 +422,7 @@ export function answerProjectRead(projects: FixtureProject[], accountId: string,
       const json: ProjectStatusResult = {
         projectId: asProject(project.projectId), name: project.name, status: project.status, revision: project.revision ?? 1,
         writable: permissionsOf(project).includes("knowledge:write"), compact,
-        registrations: registrations.map(entry => (compact ? summary(entry) : detail(entry))), registrationsTruncated: truncated,
+        registrations: registrations.map(entry => (compact ? summary(entry) : detail(entry, permissionsOf(project)))), registrationsTruncated: truncated,
       };
       return { status: 200, json };
     }
@@ -424,6 +449,98 @@ export function answerProjectRead(projects: FixtureProject[], accountId: string,
     }
     default:
       return null;
+  }
+}
+
+// Claims and runtime lifecycle (D3-4/D3-5) -------------------------------------------------------
+
+export const isClaimOperation = (operation: string): operation is ClaimOperationId => (claimOperationIds as readonly string[]).includes(operation);
+export const isRuntimeMutation = (operation: string): operation is RuntimeMutationId => (runtimeMutationIds as readonly string[]).includes(operation);
+
+/** A claim ID of the fixture, numbered, in the controller's grammar. */
+export const fixtureClaimId = (n: number) => `0a1b2c3d-0000-4000-8000-${String(n).padStart(12, "0")}`;
+const CLAIM_EXPIRES_AT = "2030-01-01T00:15:00.000Z";
+const RENEWED_AT = "2030-01-01T00:30:00.000Z";
+
+/**
+ * The store's decision on one parsed claim or runtime mutation of the signed-in account: the registration must be
+ * visible, the account must hold the permission of the operation on its project (`claims:manage`, `runtime:administer`
+ * for a forced release, `runtime:control`), the project must not be archived, then the claim rules and the runtime
+ * change. A claim never starts a server, and a start never acquires a claim.
+ */
+function decideLifecycle(projects: FixtureProject[], clock: { claims: number }, operation: ClaimOperationId | RuntimeMutationId,
+  input: { registrationId: string; worktreePath?: string; claimId?: string }): { status: number; json: unknown } {
+  const refuse = (category: string, status: number, reason: string) => mutationRefusal(category, status, reason);
+  let found: { project: FixtureProject; registration: FixtureRegistration } | null = null;
+  for (const project of projects) {
+    const registration = project.registrations.find(entry => entry.registrationId === input.registrationId);
+    if (registration) found = { project, registration };
+  }
+  if (!found) return refuse("not_found", 404, "resource_not_found");
+  const { project, registration } = found;
+  const needed: ProjectPermission = operation === "claim.force_release" || operation === "runtime.force_stop" ? "runtime:administer"
+    : operation.startsWith("claim.") ? "claims:manage" : "runtime:control";
+  if (!permissionsOf(project).includes(needed)) return refuse("forbidden", 403, "permission_denied");
+  // The contract refuses acquire and renew on an archived project; a release stays allowed.
+  if (project.status === "archived" && (operation === "claim.acquire" || operation === "claim.renew")) return refuse("conflict", 409, "project_archived");
+  const clear = () => {
+    registration.claim = "none";
+    delete registration.claimWorktreePath;
+    delete registration.ownClaim;
+    delete registration.forceReleaseClaimId;
+    delete registration.claimHolder;
+  };
+  switch (operation) {
+    case "claim.acquire": {
+      if (registration.claim !== "none") return refuse("conflict", 409, registration.claim === "own" ? "claim_held" : "claim_held_by_another_session");
+      const claimId = fixtureClaimId(++clock.claims);
+      registration.claim = "own";
+      registration.claimWorktreePath = input.worktreePath!;
+      registration.ownClaim = { claimId, worktreePath: input.worktreePath!, expiresAt: CLAIM_EXPIRES_AT };
+      registration.claimHolder = { kind: "human", accountId: null };
+      return { status: 200, json: { registrationId: input.registrationId, claimId, worktreePath: input.worktreePath, expiresAt: CLAIM_EXPIRES_AT } };
+    }
+    case "claim.renew": {
+      const held = registration.ownClaim;
+      if (registration.claim !== "own" || held === undefined || held.claimId !== input.claimId) return refuse("conflict", 409, "resource_not_found");
+      registration.ownClaim = { ...held, expiresAt: RENEWED_AT };
+      return { status: 200, json: { registrationId: input.registrationId, ...registration.ownClaim } };
+    }
+    case "claim.release": case "claim.force_release": {
+      const own = operation === "claim.release";
+      const claimId = own ? registration.ownClaim?.claimId : registration.forceReleaseClaimId;
+      if (registration.claim !== (own ? "own" : "other") || claimId !== input.claimId) return refuse("conflict", 409, "resource_not_found");
+      clear();
+      return { status: 200, json: { registrationId: input.registrationId, claimId: input.claimId, released: true } };
+    }
+    default: {
+      if (operation === "runtime.force_stop") {
+        // A human's force stop ends another session's server and leaves its claim held.
+        if (registration.phase !== "running") return refuse("conflict", 409, "no_managed_server");
+      } else {
+        if (registration.claim === "other") return refuse("conflict", 409, "claim_held_by_another_session");
+        if (registration.claim === "own" && input.worktreePath !== undefined && registration.claimWorktreePath !== input.worktreePath) {
+          // A switch moves the claim's pin to the destination; any other action must stay on the pinned worktree.
+          if (operation !== "runtime.switch" || registration.ownClaim === undefined) return refuse("conflict", 409, "claim_worktree_mismatch");
+          registration.claimWorktreePath = input.worktreePath;
+          registration.ownClaim = { ...registration.ownClaim, worktreePath: input.worktreePath };
+        }
+      }
+      if ((operation === "runtime.stop" || operation === "runtime.restart") && registration.phase !== "running") return refuse("conflict", 409, "no_managed_server");
+      if (operation === "runtime.stop" || operation === "runtime.force_stop") {
+        registration.phase = "stopped";
+        registration.startedAt = null;
+      } else {
+        registration.phase = "running";
+        registration.worktreePath = input.worktreePath ?? registration.worktreePath;
+        registration.startedAt = "2030-01-01T00:00:00.000Z";
+      }
+      return { status: 200, json: {
+        registrationId: input.registrationId, action: operation.slice("runtime.".length), outcome: "completed", error: null,
+        runtime: { phase: registration.phase, worktreePath: registration.phase === "running" ? registration.worktreePath : null, startedAt: registration.startedAt },
+        occupiesCapacity: registration.phase === "running", capacity: { enabled: false, limit: null, used: 0, available: null },
+      } };
+    }
   }
 }
 
@@ -691,6 +808,8 @@ export async function mountAccount(page: Page, options: AccountFixtureOptions = 
     mutationCalls: [],
     mutationOverride: null,
     committedMutations: new Map(),
+    lifecycleCalls: [],
+    lifecycleOverride: null,
     async releaseHeld(path, answer) {
       const matching = held.filter(entry => path === undefined || entry.path === path);
       for (const entry of matching) held.splice(held.indexOf(entry), 1);
@@ -709,6 +828,7 @@ export async function mountAccount(page: Page, options: AccountFixtureOptions = 
   if (options.session) fixture.session = options.session;
   let totpPending = false;
   const mutationStore: Omit<MutationStore, "projects" | "installationPermissions"> = { clock: 0, created: 0 };
+  const lifecycleClock = { claims: 100 };
   /** Committed mutations by key: the operation, the body as sent and the retained answer, a snapshot. */
   const retainedMutations = new Map<string, { operation: ProjectMutationId; body: string; answer: { status: number; json: unknown } }>();
   const cookieCredential = (): CoordinationCredential => {
@@ -743,6 +863,11 @@ export async function mountAccount(page: Page, options: AccountFixtureOptions = 
         authorization: headers.authorization ?? null, productToken: headers["x-worktree-control-token"] ?? null, coordination: headers["coordination-session"] ?? null,
       } : null;
       if (mutationCall) fixture.mutationCalls.push(mutationCall);
+      const lifecycleCall: LifecycleCall | null = operation !== null && (isClaimOperation(operation) || isRuntimeMutation(operation)) ? {
+        operation, body: isPlainObject(body) ? body : {}, idempotencyKey: headers["idempotency-key"] ?? null,
+        authorization: headers.authorization ?? null, productToken: headers["x-worktree-control-token"] ?? null, coordination: headers["coordination-session"] ?? null,
+      } : null;
+      if (lifecycleCall) fixture.lifecycleCalls.push(lifecycleCall);
       if (fixture.holds.has(url.pathname)) { held.push({ path: url.pathname, route }); return; }
       const fail = (status: number, code: string) => route.fulfill({ status, json: { code, error: `Fixture ${code}` } });
       const requireSession = () => {
@@ -874,6 +999,31 @@ export async function mountAccount(page: Page, options: AccountFixtureOptions = 
               const answer = fixture.projectReadOverride?.(projectCall)
                 ?? answerProjectRead(fixture.projects, fixture.session!.principal.id, operation, projectCall.body, fixture.freshLogin, fixture.installationPermissions);
               return reply(answer ?? publicError("not_found", 404, "operation_not_found", "none", null));
+            }
+            if (lifecycleCall) {
+              const reply = (answer: { status: number; json: unknown }) => route.fulfill({ status: answer.status, json: answer.json, headers: { "Cache-Control": "no-store" } });
+              const { operation: name } = lifecycleCall;
+              // The cookie alone authenticates it, exactly as a project mutation.
+              if (lifecycleCall.authorization !== null || lifecycleCall.productToken !== null) {
+                fixture.errors.push(`Operation ${name} carried a credential header`);
+                return reply(mutationRefusal("unauthenticated", 401, "invalid_credential", "reauthenticate"));
+              }
+              const key = lifecycleCall.idempotencyKey;
+              const keyless = name === "claim.renew";
+              const input = (() => {
+                try { return name.startsWith("claim.") ? parseClaimInput(name as ClaimOperationId, body) : parseRuntimeInput(name as RuntimeMutationId, body); } catch { return null; }
+              })() as { registrationId: string; worktreePath?: string; claimId?: string } | null;
+              // A claim operation other than a forced release acts for a coordination session: it is never sent unbound.
+              const unbound = name.startsWith("claim.") && name !== "claim.force_release" && lifecycleCall.coordination === null;
+              if (request.method() !== "POST" || input === null || (keyless ? key !== null : key === null || !IDEMPOTENCY_KEY.test(key)) || unbound) {
+                fixture.errors.push(`Operation ${name} request outside the contract ${JSON.stringify(body).slice(0, 256)}`);
+                return reply(mutationRefusal("invalid_request", 400, "invalid_input"));
+              }
+              const refused = fixture.coordination.admit(request, operation, cookieCredential());
+              if (refused) return reply({ status: refused.status, json: { error: { ...(refused.json as { error: object }).error, effect: "not_started" } } });
+              const overridden = fixture.lifecycleOverride?.(lifecycleCall) ?? null;
+              if (overridden) return reply(overridden);
+              return reply(decideLifecycle(fixture.projects, lifecycleClock, name, input));
             }
             if (mutationCall) {
               const reply = (answer: { status: number; json: unknown }) => route.fulfill({ status: answer.status, json: answer.json, headers: { "Cache-Control": "no-store" } });

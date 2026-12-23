@@ -344,7 +344,6 @@ export interface ProjectSnapshot {
   lastLaunchedAt?: Record<string, string>;
   project: ProjectView;
   runtime: RuntimeSnapshot;
-  reservation: Reservation | null;
   worktrees: Worktree[];
   storage: WorktreeStorageSnapshot[];
   testPresets: WorktreeTestPresets[];
@@ -355,8 +354,9 @@ export interface ProjectSnapshot {
   webExport?: WebExportStatus | null;
 }
 
-export type DashboardSection = "runtime" | "reservation" | "tests" | "storage" | "controller";
-export type DashboardChangeKind = DashboardSection | "topology" | "metadata";
+export type DashboardSection = "runtime" | "tests" | "storage" | "controller";
+/** A reservation event invalidates the registry projection and has no aggregate live section. */
+export type DashboardChangeKind = DashboardSection | "reservation" | "topology" | "metadata";
 
 export interface DashboardChangeEvent {
   epoch: string;
@@ -372,7 +372,6 @@ export interface ProjectLiveSnapshot {
   lastLaunchedAt?: Record<string, string>;
   projectId: string;
   runtime?: RuntimeSnapshot;
-  reservation?: Reservation | null;
   testRuns?: TestRun[];
   storage?: WorktreeStorageSnapshot[];
   webExport?: WebExportStatus | null;
@@ -388,7 +387,6 @@ export interface DashboardLiveResponse {
 export interface ProjectSummary {
   project: ProjectView;
   runtime: RuntimeSnapshot;
-  reservation: Reservation | null;
 }
 
 export interface WorktreeStorageHistoryPoint {

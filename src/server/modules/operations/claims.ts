@@ -19,9 +19,11 @@ import { absorb, isThenable } from "./synchronous";
 /**
  * The four claim operations of the operations surface (D3-4a; dispositions
  * section 3.3, lead decisions L1 to L7 and amendment 1): `claim.acquire`,
- * `claim.renew`, `claim.release` and `claim.force_release`. Unmounted in
- * D3-4a: bootstrap does not build them yet, and no transport, descriptor or
- * CLI verb names them.
+ * `claim.renew`, `claim.release` and `claim.force_release`. Mounted since
+ * D3-5: the composition builds them once through the bootstrap claim adapter
+ * and registers them for the API, unix and MCP listeners (never
+ * `claim.force_release` on MCP) and the online CLI; never the worker or an
+ * offline context.
  *
  * A claim reserves the managed server of one registration for one
  * coordination session. It never starts, stops, moves or selects a server and
@@ -49,11 +51,16 @@ import { absorb, isThenable } from "./synchronous";
  *
  * Phases of a fresh attempt:
  *
- * 1. `acquire` (`claim.acquire` only): `ports.prepare`, outside admission,
- *    checks the worktree against the registration's discovered worktrees.
- *    Its verdict is kept for this attempt and its lease goes to the runner,
- *    which releases it exactly once on every exit. The verdict is answered
- *    only in the admitted phase, after the runner's fresh decision.
+ * 1. `acquire`, outside admission: for `claim.acquire`, `ports.prepare`
+ *    takes the registration's lifecycle coordination and checks the worktree
+ *    against the registration's discovered worktrees; its verdict is kept for
+ *    this attempt. For renew and both releases, `ports.hold` takes that
+ *    coordination alone (D3-5). The lease goes to the runner, which holds it
+ *    through the store write and the confirmation of the transitions and
+ *    releases it exactly once on every exit, so every change of a claim slot
+ *    is serialized with the others and with runtime effects. A rejection or
+ *    the verdict is answered only in the admitted phase, after the runner's
+ *    fresh decision.
  * 2. `effect.run`, synchronous in one admitted phase after the runner's fresh
  *    decision, on that phase's clock (`scope.now`), which is also the time of
  *    the store's compare-and-set:
@@ -87,7 +94,9 @@ import { absorb, isThenable } from "./synchronous";
  *    revision moves to the empty one above it) and for an acquisition over an
  *    existing slot row, a positive version for a registration's first claim
  *    (resolved version 0, where the store's floor decides), and the unchanged
- *    one for renew. Any other answer (the
+ *    one for renew. The transition reports exactly that version (exact
+ *    confirmation, D3-5): the runner confirms the store's own write only,
+ *    never a successor's later one in its place. Any other answer (the
  *    store repeats its own holder, liveness and legacy checks in its
  *    compare-and-set) is never a success: `internal`/`claim_store_disagreed`
  *    with an unknown effect, released as `outcome_unknown`. A thenable answer
@@ -161,14 +170,26 @@ export interface ClaimForceReleaseRequest {
 /** The preparation of an acquisition: whether the worktree is a discovered, managed, not prunable worktree of the registration, and its lease. */
 export interface ClaimPreparation extends Lease { readonly worktreeAvailable: boolean }
 
-/** Bootstrap's adapter of the four claim operations. Every method but `prepare` is synchronous and runs in the admitted phase. */
+/** Bootstrap's adapter of the four claim operations. Every method but `prepare` and `hold` is synchronous and runs in the admitted phase. */
 export interface ClaimPorts {
   /**
-   * Outside admission, before the acquisition's effect: discovery of the
+   * Outside admission, before the acquisition's effect: the registration's
+   * lifecycle coordination (as `hold`, taken first), then discovery of the
    * registration's worktrees and the verdict on `worktreePath`. Must stop when
-   * `signal` aborts. Its lease is the runner's to release.
+   * `signal` aborts. Its lease, which releases the hold too, is the runner's to
+   * release after the confirmation of the transition (D3-5).
    */
   prepare(request: { readonly registrationId: string; readonly worktreePath: string }, signal: AbortSignal | undefined): Promise<ClaimPreparation>;
+  /**
+   * D3-5, outside admission, before the effect of a renewal and of both
+   * releases: the shared lifecycle coordination of the registration (the one
+   * runtime effects, test admission and cache maintenance share), resolving
+   * once held and rejecting when `signal` aborts. The runner holds it through
+   * the store write and the confirmation of the transitions, so no slot change
+   * interleaves with a runtime effect or another slot change before it is
+   * confirmed. Its `release` is synchronous and idempotent.
+   */
+  hold(registrationId: string, signal: AbortSignal | undefined): Promise<Lease>;
   /** The stored status of a project, or `null` when it has none. */
   projectStatus(projectId: ProjectId): "active" | "archived" | null;
   /**
@@ -257,6 +278,14 @@ function write<T>(call: () => T): T {
   const value = call();
   if (isThenable(value)) { absorb(value); throw disagreed(); }
   return value;
+}
+
+/** A held lease as the runner may own it: its `release` read once and called with the lease as receiver; anything else is `internal`. */
+function heldLease(value: unknown): Lease {
+  let method: unknown;
+  try { method = own(value, "release"); } catch { method = undefined; }
+  if (typeof method !== "function") throw corrupt("invalid_lease");
+  return Object.freeze({ release: () => Reflect.apply(method as () => unknown, value, []) as void });
 }
 
 function deepFreeze<T>(value: T): T {
@@ -375,9 +404,9 @@ function definitions(ports: ClaimPorts): ClaimOperations {
     const answer = write(() => ports.acquire({ claimId, registrationId: input.registrationId, worktreePath: input.worktreePath, reason: input.reason ?? null, holder, ttlMs, now }));
     const version = storedClaim(answer, "acquired", expected);
     // An existing slot row moves from its resolved empty version to exactly the next; a first claim starts above the store's floor.
-    // Known gap: confirmation is not bound to the store-returned revision until the lifecycle hold of the next sub-step.
     if (claimSlot.version > 0 ? version !== claimSlot.version + 1 : version <= 0) throw disagreed();
-    scope.transition(SLOT, { kind: "changed", projectId: claimSlot.projectId, relation: { kind: "claim", holder } });
+    // Exact confirmation (D3-5): only the store's own revision is confirmed, under the hold the lease keeps.
+    scope.transition(SLOT, { kind: "changed", projectId: claimSlot.projectId, relation: { kind: "claim", holder }, version });
     return result;
   };
 
@@ -420,12 +449,13 @@ function definitions(ports: ClaimPorts): ClaimOperations {
       ? write(() => ports.release({ registrationId, claimId, holder: sessionOf(scope), now, by }))
       : write(() => ports.forceRelease({ registrationId, claimId, now, by }));
     // The live claim's row revision is the resolved slot version; its release stores exactly the empty revision above it.
-    // Known gap: confirmation is not bound to the store-returned revision until the lifecycle hold of the next sub-step.
+    const version = claimSlot.version + 1;
     if (own(answer, "kind") !== "released" || own(answer, "registrationId") !== registrationId || own(answer, "claimId") !== claimId
-      || own(answer, "version") !== claimSlot.version + 1) throw disagreed();
+      || own(answer, "version") !== version) throw disagreed();
     const result = claimResultOf(id, { registrationId, claimId, released: true });
     scope.transition(CLAIM, { kind: "removed" });
-    scope.transition(SLOT, { kind: "changed", projectId: claimSlot.projectId, relation: { kind: "claim", holder: null } });
+    // Exact confirmation (D3-5): only the store's own empty revision is confirmed, under the hold the lease keeps.
+    scope.transition(SLOT, { kind: "changed", projectId: claimSlot.projectId, relation: { kind: "claim", holder: null }, version });
     return result;
   };
 
@@ -454,6 +484,13 @@ function definitions(ports: ClaimPorts): ClaimOperations {
     };
     const transitions = TRANSITIONS[id];
     if (transitions) operation.transitions = transitions;
+    if (id !== "claim.acquire") {
+      // D3-5: the registration's lifecycle coordination alone, held through the write and its confirmation.
+      operation.acquire = async (input: ClaimInput<N>, signal: AbortSignal | undefined): Promise<Lease> => {
+        const { registrationId } = attemptOf(input, id).request.input;
+        return heldLease(await ports.hold(registrationId, signal));
+      };
+    }
     if (id === "claim.acquire") {
       operation.acquire = async (input: ClaimInput<N>, signal: AbortSignal | undefined): Promise<Lease> => {
         const attempt = attemptOf(input, "claim.acquire");
@@ -483,7 +520,7 @@ function definitions(ports: ClaimPorts): ClaimOperations {
 
 /** The four frozen definitions over bootstrap's ports, keyed by full operation ID. */
 export function createClaimOperations(ports: ClaimPorts): ClaimOperations {
-  if (typeof ports?.prepare !== "function" || typeof ports.projectStatus !== "function" || typeof ports.legacyOccupied !== "function"
+  if (typeof ports?.prepare !== "function" || typeof ports.hold !== "function" || typeof ports.projectStatus !== "function" || typeof ports.legacyOccupied !== "function"
     || typeof ports.readClaim !== "function"
     || typeof ports.acquire !== "function" || typeof ports.renew !== "function" || typeof ports.release !== "function" || typeof ports.forceRelease !== "function") {
     throw new TypeError("Invalid claim ports.");
@@ -491,6 +528,7 @@ export function createClaimOperations(ports: ClaimPorts): ClaimOperations {
   // Bound once: a port swapped on the object later is never called.
   const bound: ClaimPorts = Object.freeze({
     prepare: ports.prepare.bind(ports),
+    hold: ports.hold.bind(ports),
     projectStatus: ports.projectStatus.bind(ports),
     legacyOccupied: ports.legacyOccupied.bind(ports),
     readClaim: ports.readClaim.bind(ports),

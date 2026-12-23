@@ -10,7 +10,7 @@ function snapshot(id: string, name = `Snapshot ${id}`, port = 3000): ProjectSnap
   return {
     project: { id, name, port } as ProjectSnapshot["project"],
     runtime: { phase: "stopped" } as ProjectSnapshot["runtime"],
-    reservation: null, worktrees: [{ path: `/w/${id}`, head: "abc1234", shortHead: "abc1234", branch: "main", detached: false, locked: false, prunable: false, dirty: true }],
+    worktrees: [{ path: `/w/${id}`, head: "abc1234", shortHead: "abc1234", branch: "main", detached: false, locked: false, prunable: false, dirty: true }],
     storage: [], testPresets: [], testRuns: [],
   };
 }
