@@ -47,3 +47,12 @@ const DISCOVERY_KEYS: Readonly<Record<ReadFailure, TranslationKey>> = Object.fre
 });
 
 export const discoveryFailureText = (failure: ReadFailure, t: (key: TranslationKey) => string): string => t(DISCOVERY_KEYS[failure]);
+
+/**
+ * The fixed text of an administrative stop's answer, by its outcome alone: `confirmed` with no stop effect is a run
+ * that had already ended. The controller's `nextStep` is never shown.
+ */
+export function adminStopText(result: { outcome: "pending" | "confirmed" | "unresolved"; action: string }): TranslationKey {
+  if (result.outcome === "confirmed") return result.action === "none" ? "tests.adminStop.outcome.ended" : "tests.adminStop.outcome.confirmed";
+  return result.outcome === "pending" ? "tests.adminStop.outcome.pending" : "tests.adminStop.outcome.unresolved";
+}

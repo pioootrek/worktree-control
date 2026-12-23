@@ -100,3 +100,48 @@ test("a lost enqueue answer, repeated, says the run was queued once; the next de
   await expect(cancelButtons(page)).toHaveCount(2);
   expect(errors).toEqual([]);
 });
+
+test("an administrator stops another session's run with a reason, after a confirmation, and sees the answered outcome", async ({ page }) => {
+  const data = dashboardFixture();
+  // A run whose originating session is gone: only an administrative stop can end it.
+  const run = testRunFixture({ runId: fixtureRunId(7), phase: "running", finishedAt: null, processOutcome: null, exitCode: null, origin: null });
+  data.projects[0]!.testRuns = [run];
+  const { tests, errors } = await mountDashboard(page, data);
+  const screen = await openTests(page);
+  // The active card and the list may both show the run.
+  await screen.getByRole("button", { name: en("testView.detailsFor", { name: "test", branch: "main" }), exact: true }).first().click();
+  const detail = page.locator("[data-test-run-live]");
+  await expect(detail.locator("[data-test-run-status]")).toContainText(en("testPhase.running"));
+  await detail.getByRole("button", { name: en("tests.cancel"), exact: true }).click();
+  await expect(detail.locator("[data-test-cancel-error]")).toContainText(en("tests.reason.notOriginatingSession"));
+
+  const open = detail.getByRole("button", { name: en("tests.adminStop.action"), exact: true });
+  await open.click();
+  const confirm = page.getByRole("alertdialog");
+  await expect(confirm).toContainText(en("tests.adminStop.confirm", { seconds: 10 }));
+  const send = confirm.getByRole("button", { name: en("tests.adminStop.action"), exact: true });
+  const reason = confirm.getByLabel(en("tests.adminStop.reason"));
+  await reason.fill("  x ");
+  await expect(send).toBeDisabled();
+  // Dismissing sends nothing and returns the focus to the control.
+  await confirm.getByRole("button", { name: en("common.cancel"), exact: true }).click();
+  await expect(open).toBeFocused();
+  expect(tests.calls.filter(call => call.operation === "test_run.admin_stop")).toEqual([]);
+
+  await open.click();
+  await reason.fill("  stuck after its tab closed ");
+  await send.click();
+  const outcome = detail.locator('[data-test-admin-stop="confirmed"]');
+  await expect(outcome).toHaveText(en("tests.adminStop.outcome.confirmed"));
+  await expect(outcome).toBeFocused();
+  await expect(detail.locator("[data-test-run-status]")).toContainText(en("testPhase.cancelled"));
+  // The run ended: neither stop is offered any more.
+  await expect(open).toHaveCount(0);
+  const stops = tests.calls.filter(call => call.operation === "test_run.admin_stop");
+  expect(stops).toHaveLength(1);
+  expect(stops[0]!.body).toEqual({ runId: run.runId, reason: "stuck after its tab closed", waitMs: 10_000 });
+  expect(stops[0]!.idempotencyKey).not.toBeNull();
+  expect(tests.committed.get(stops[0]!.idempotencyKey!)).toBe("test_run.admin_stop");
+  expect(data.projects[0]!.testRuns[0]!.phase).toBe("cancelled");
+  expect(errors).toEqual([]);
+});

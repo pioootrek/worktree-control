@@ -1531,6 +1531,26 @@ test("Tests: another session's run refuses cancellation and another session's cl
   expect(fixture.errors).toEqual([]);
 });
 
+for (const [role, administer] of [["operator", false], ["maintainer", true]] as const) {
+  test(`Tests: the administrative stop of a running run is offered ${administer ? "with" : "only with"} runtime:administer (${role})`, async ({ page }) => {
+    const run = testRunFixture({ runId: fixtureRunId(3), phase: "running", processOutcome: null, finishedAt: null, exitCode: null, attribution: "pending", sourceReasonCodes: [] });
+    const fixture = await mountAccount(page, {
+      preAuthenticated: true, projects: configuredProjects({ presets: PRESETS }, { testRuns: [run] }, rolePermissions(role)),
+    });
+    await openTests(page);
+    await accountRun(page, run.runId).getByRole("button", { name: en("testView.detailsFor", { name: "test", branch: "web" }), exact: true }).click();
+    const detail = page.locator("[data-test-run-live]");
+    await expect(detail.locator("[data-test-run-status]")).toContainText(en("testPhase.running"));
+    // The ordinary cancellation stays offered either way; the controller decides whose run it is.
+    await expect(detail.getByRole("button", { name: en("tests.cancel"), exact: true })).toBeVisible();
+    await expect(detail.getByRole("button", { name: en("tests.adminStop.action"), exact: true })).toHaveCount(administer ? 1 : 0);
+    await expect(detail).toContainText(en("tests.cancelHint"));
+    if (!administer) await expect(detail).not.toContainText(en("tests.adminStop.hint"));
+    expect(testRunOps(fixture)).not.toContain("test_run.admin_stop");
+    expect(fixture.errors).toEqual([]);
+  });
+}
+
 test("Tests: a reader sees runs but is offered no way to start one", async ({ page }) => {
   const run = testRunFixture({ runId: fixtureRunId(1) });
   const fixture = await mountAccount(page, {

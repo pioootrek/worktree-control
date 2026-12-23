@@ -1,17 +1,31 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
-import { AlertTriangle, FileText, LoaderCircle, RefreshCw, Square } from "lucide-react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { AlertTriangle, CircleCheck, FileText, LoaderCircle, RefreshCw, ShieldAlert, Square } from "lucide-react";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { ConfirmDialog } from "@/features/projects/confirm-dialog";
+import type { TranslationKey } from "@/i18n/messages";
 import { useI18n } from "@/i18n/provider";
 import { TEST_RUN_LOGS_MAX_LIMIT } from "@/shared/contracts/test-run-operations";
-import type { TestRunFullStatus, TestRunStatus } from "@/shared/contracts/test-run-results";
+import type { TestRunFullStatus, TestRunResult, TestRunStatus } from "@/shared/contracts/test-run-results";
 import { activeRun, type TestRunEntry } from "./test-activity";
+import { adminStopText } from "./test-run-model";
 import { TestRunFailure, testRunFailureMessage, type TestRunSession } from "./test-run-session";
 
 type Loaded<T> = { state: "idle" } | { state: "loading" } | { state: "loaded"; value: T } | { state: "failed"; message: string };
+type StopOutcome = { outcome: TestRunResult<"test_run.admin_stop">["outcome"]; text: TranslationKey };
+
+/**
+ * How long an administrative stop waits for the run's cleanup. The controller extends its 10 s request deadline by
+ * this wait, so the answer arrives well inside it; a stop still in progress then is answered as pending.
+ */
+const ADMIN_STOP_WAIT_MS = 10_000;
+const ADMIN_STOP_REASON_MIN = 3;
+const ADMIN_STOP_REASON_MAX = 200;
 
 /**
  * The live part of one run's detail (D3-7): its safe status from `test_run.read`, read when the detail opens and again
@@ -19,13 +33,18 @@ type Loaded<T> = { state: "idle" } | { state: "loading" } | { state: "loaded"; v
  * reads with separate failures: status never carries output, and output never decides the status shown. A
  * cancellation is `test_run.cancel` of this session: only the session that enqueued the run may cancel it, and the run
  * stays active until its cleanup is confirmed, so the status is read again after it, and again when the owner's list
- * shows the run in another phase. Everything belongs to the session that read it: a replaced or ended session's
- * status, output and refusals are dropped at once, and a refusal of access to the run drops its output too. A switch
- * of language changes the texts only: nothing is read again and nothing loaded is dropped.
+ * shows the run in another phase. With `administer` (`runtime:administer`) an active run can also be stopped as an
+ * administrator, `test_run.admin_stop`, whichever session queued it: a reason and a confirmation first, then the
+ * answered outcome (confirmed, pending or unresolved) in fixed text. Everything belongs to the session that read it: a
+ * replaced or ended session's status, output, refusals and stop answers are dropped at once, and a refusal of access
+ * to the run drops its output too. A switch of language changes the texts only: nothing is read again and nothing
+ * loaded is dropped.
  */
-export function TestRunLiveDetail({ session, entry, onChanged }: {
+export function TestRunLiveDetail({ session, entry, administer = false, onChanged }: {
   session: TestRunSession | null;
   entry: Pick<TestRunEntry, "runId" | "phase">;
+  /** The viewer holds `runtime:administer` for the run's project; the controller still decides. */
+  administer?: boolean;
   /** The run may have changed through this detail (a cancellation), or its access was refused: the owner reads its runs again. */
   onChanged?: () => void;
 }) {
@@ -39,6 +58,16 @@ export function TestRunLiveDetail({ session, entry, onChanged }: {
   const outputRef = useRef<HTMLPreElement | null>(null);
   /** Set before the first await: a second click before the re-render sends nothing. */
   const cancelPending = useRef(false);
+  const [stopOpen, setStopOpen] = useState(false);
+  const [stopReason, setStopReason] = useState("");
+  const [stopping, setStopping] = useState(false);
+  const [stopOutcome, setStopOutcome] = useState<StopOutcome | null>(null);
+  const [stopError, setStopError] = useState<string | null>(null);
+  const stopPending = useRef(false);
+  const stopOutcomeRef = useRef<HTMLDivElement | null>(null);
+  /** The stop confirmed from the dialog now open was answered: closing it keeps the focus the answer took. */
+  const answeredSinceOpen = useRef(false);
+  const reasonId = useId();
   const owner = session?.owner ?? null;
   // The texts and the owner's callback are read when an answer arrives, so neither starts a read.
   const latest = useRef({ t, onChanged, owner });
@@ -51,6 +80,9 @@ export function TestRunLiveDetail({ session, entry, onChanged }: {
     setStatus({ state: "idle" });
     setLogs({ state: "idle" });
     setCancelError(null);
+    setStopOpen(false);
+    setStopOutcome(null);
+    setStopError(null);
   }
 
   const readStatus = useCallback(async () => {
@@ -102,6 +134,10 @@ export function TestRunLiveDetail({ session, entry, onChanged }: {
   useEffect(() => {
     if (logs.state === "loaded") outputRef.current?.focus({ preventScroll: false });
   }, [logs.state]);
+  // A confirmed stop ends the run and removes the control that had focus: the answer takes it.
+  useEffect(() => {
+    if (stopOutcome) stopOutcomeRef.current?.focus({ preventScroll: false });
+  }, [stopOutcome]);
 
   const shown = status.state === "loaded" ? status.value : null;
   const active = shown ? activeRun(shown) : activeRun(entry);
@@ -124,6 +160,36 @@ export function TestRunLiveDetail({ session, entry, onChanged }: {
     } finally {
       cancelPending.current = false;
       setCancelling(false);
+    }
+  };
+
+  const reason = stopReason.trim();
+  const adminStop = async () => {
+    if (!session || stopPending.current || reason.length < ADMIN_STOP_REASON_MIN) return;
+    const own = session.owner;
+    stopPending.current = true;
+    setStopping(true);
+    setStopOutcome(null);
+    setStopError(null);
+    // A refused cancellation no longer describes the run once an administrator stops it.
+    setCancelError(null);
+    try {
+      // The same reason repeats an attempt whose outcome is unknown under its key; another reason is a new request.
+      const result = await session.write("test_run.admin_stop", { runId: entry.runId, reason, waitMs: ADMIN_STOP_WAIT_MS },
+        answer => latest.current.t(adminStopText(answer)));
+      if (latest.current.owner !== own) return;
+      answeredSinceOpen.current = true;
+      setStopOutcome({ outcome: result.outcome, text: adminStopText(result) });
+      setStopReason("");
+      latest.current.onChanged?.();
+      await readStatus();
+    } catch (cause) {
+      if (latest.current.owner !== own) return;
+      setStopError(testRunFailureMessage(cause, latest.current.t("projectManage.failure.failed")));
+      await readStatus();
+    } finally {
+      stopPending.current = false;
+      setStopping(false);
     }
   };
 
@@ -150,13 +216,40 @@ export function TestRunLiveDetail({ session, entry, onChanged }: {
       </dl> : null}
     </div>
     {active ? <div className="space-y-2">
-      <Button variant="outline" disabled={!session || cancelling} onClick={() => void cancel()}>
-        {cancelling ? <LoaderCircle className="animate-spin motion-reduce:animate-none" aria-hidden /> : <Square aria-hidden />}{t("tests.cancel")}
-      </Button>
+      <div className="flex flex-wrap items-center gap-2">
+        <Button variant="outline" disabled={!session || cancelling} onClick={() => void cancel()}>
+          {cancelling ? <LoaderCircle className="animate-spin motion-reduce:animate-none" aria-hidden /> : <Square aria-hidden />}{t("tests.cancel")}
+        </Button>
+        {/* Never disabled while it stops: the confirmation returns focus here when it closes. */}
+        {administer ? <Button variant="destructive" aria-busy={stopping} disabled={!session} data-test-admin-stop-open
+          onClick={() => { if (!stopPending.current) { answeredSinceOpen.current = false; setStopOpen(true); } }}>
+          {stopping ? <LoaderCircle className="animate-spin motion-reduce:animate-none" aria-hidden /> : <ShieldAlert aria-hidden />}{t("tests.adminStop.action")}
+        </Button> : null}
+      </div>
       <p className="text-xs text-muted-foreground">{t("tests.cancelHint")}</p>
+      {administer ? <p className="text-xs text-muted-foreground">{t("tests.adminStop.hint")}</p> : null}
     </div> : null}
     {/* A refusal stays visible after the re-read, also when it found the run ended. */}
     {cancelError ? <Alert variant="destructive" role="alert" data-test-cancel-error><AlertTriangle aria-hidden /><AlertDescription className="break-words">{cancelError}</AlertDescription></Alert> : null}
+    {/* The answer stays after the re-read: a confirmed stop ends the run and with it the controls above. */}
+    {stopOutcome ? <Alert variant={stopOutcome.outcome === "confirmed" ? "success" : stopOutcome.outcome === "pending" ? "warning" : "destructive"}
+      ref={stopOutcomeRef} tabIndex={-1} role={stopOutcome.outcome === "unresolved" ? "alert" : "status"} data-test-admin-stop={stopOutcome.outcome}>
+      {stopOutcome.outcome === "confirmed" ? <CircleCheck aria-hidden /> : <AlertTriangle aria-hidden />}
+      <AlertDescription className="break-words">{t(stopOutcome.text)}</AlertDescription>
+    </Alert> : null}
+    {stopError ? <Alert variant="destructive" role="alert" data-test-admin-stop-error><AlertTriangle aria-hidden /><AlertDescription className="break-words">{stopError}</AlertDescription></Alert> : null}
+    {/* An answer that arrived before the confirmation finished closing keeps the focus: the control that opened it may be gone. */}
+    {administer ? <ConfirmDialog open={stopOpen} onOpenChange={setStopOpen} title={t("tests.adminStop.action")}
+      description={t("tests.adminStop.confirm", { seconds: ADMIN_STOP_WAIT_MS / 1000 })} confirmLabel={t("tests.adminStop.action")}
+      disabled={!session || stopping || reason.length < ADMIN_STOP_REASON_MIN} onConfirm={() => void adminStop()}
+      onCloseAutoFocus={event => { if (answeredSinceOpen.current && stopOutcomeRef.current) { event.preventDefault(); stopOutcomeRef.current.focus(); } }}>
+      <div className="space-y-2">
+        <Label htmlFor={reasonId}>{t("tests.adminStop.reason")}</Label>
+        <Input id={reasonId} value={stopReason} maxLength={ADMIN_STOP_REASON_MAX} autoComplete="off" aria-describedby={`${reasonId}-hint`}
+          data-test-admin-stop-reason onChange={event => setStopReason(event.target.value)} />
+        <p id={`${reasonId}-hint`} className="text-xs text-muted-foreground">{t("tests.adminStop.reasonHint")}</p>
+      </div>
+    </ConfirmDialog> : null}
     <div className="space-y-2">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h4 className="text-sm font-medium">{t("tests.output.title")}</h4>

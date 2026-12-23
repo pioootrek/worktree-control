@@ -41,8 +41,11 @@ export interface TestRunSession {
   /** An opaque identity of the session: runs, output and drafts read under another one are discarded. */
   readonly owner: unknown;
   read<N extends DashboardTestRunReadId>(operation: N, input: object, signal?: AbortSignal): Promise<TestRunResult<N>>;
-  /** `intent` names the decision for its idempotency key instead of `input`. */
-  write<N extends DashboardTestRunMutationId>(operation: N, input: object, success: string, intent?: object): Promise<TestRunResult<N>>;
+  /**
+   * `intent` names the decision for its idempotency key instead of `input`. `success` is the notice, or the notice
+   * for the answer when the answer itself says what happened (an administrative stop's outcome).
+   */
+  write<N extends DashboardTestRunMutationId>(operation: N, input: object, success: Notice<N>, intent?: object): Promise<TestRunResult<N>>;
 }
 
 export interface TestRunSessionOptions {
@@ -53,6 +56,8 @@ export interface TestRunSessionOptions {
   onChanged: () => void;
   onSessionLost: () => void;
 }
+
+export type Notice<N extends DashboardTestRunMutationId> = string | ((result: TestRunResult<N>) => string);
 
 interface Scope { credential: ProjectReadCredential; tab: TabCoordination; keys: IntentKeys }
 
@@ -93,7 +98,7 @@ export function useTestRunSession({ credential, tab, notify, onChanged, onSessio
     }
   }, [replaced]);
 
-  const write = useCallback(async <N extends DashboardTestRunMutationId>(owner: Scope, operation: N, input: object, success: string, intent?: object) => {
+  const write = useCallback(async <N extends DashboardTestRunMutationId>(owner: Scope, operation: N, input: object, success: Notice<N>, intent?: object) => {
     const identity = intent ?? input;
     // The queue limit is an absolute setting without a key: repeating it sets the same limit.
     const keyed = isKeyedTestRunMutation(operation);
@@ -117,7 +122,7 @@ export function useTestRunSession({ credential, tab, notify, onChanged, onSessio
     if (keyed) owner.keys.forget(operation, identity);
     if (live.current !== owner) throw replaced();
     const again = repeated ? REPEATED_NOTICE[operation] : undefined;
-    latest.current.notify(again ? latest.current.t(again) : success);
+    latest.current.notify(again ? latest.current.t(again) : typeof success === "string" ? success : success(result));
     latest.current.onChanged();
     return result;
   }, [replaced]);

@@ -133,8 +133,8 @@ import { admitTestRun, decideTestRun, isKeyedTestRunWrite, isTestRunMutation, is
  * test-run fixture (`test-run-fixture.ts`) over each registration's
  * `testRuns`, after visibility and the operation's permission (`tests:read`,
  * `logs:read` beside it for the output, `tests:run` for an enqueue or a
- * cancellation; a comparison needs `tests:read` on both runs). An enqueue or a
- * cancellation the store decided is retained under its key and replayed for
+ * cancellation, `runtime:administer` for an administrative stop; a comparison
+ * needs `tests:read` on both runs). A keyed write the store decided is retained under its key and replayed for
  * the same body; another body is `idempotency_conflict`. `testRunOverride`
  * decides one call instead, with `MutationOutcome`'s meaning: `commit` applies
  * and retains the store's decision, then delivers or drops another answer.
@@ -1121,7 +1121,8 @@ function defaultKnowledge(call: KnowledgeCall): KnowledgeAnswer {
 
 /** The permissions of each test-run operation the account page sends, beside `project:read`. */
 const testRunPermissions = (operation: TestRunOperationId): readonly ProjectPermission[] =>
-  operation === "test_run.logs" ? ["tests:read", "logs:read"] : isTestRunMutation(operation) ? ["tests:run"] : ["tests:read"];
+  operation === "test_run.logs" ? ["tests:read", "logs:read"] : operation === "test_run.admin_stop" ? ["runtime:administer"]
+    : isTestRunMutation(operation) ? ["tests:run"] : ["tests:read"];
 
 /** Decides one admitted test-run operation: visibility and permission on the run's project, then the shared store. */
 function decideAccountTestRun(projects: FixtureProject[], call: TestRunCall, input: Parameters<typeof decideTestRun>[1], clock: { runs: number }): ReturnType<typeof decideTestRun> {
@@ -1152,7 +1153,7 @@ function decideAccountTestRun(projects: FixtureProject[], call: TestRunCall, inp
       if (found?.ownClaim) return { relation: "own", claimId: found.ownClaim.claimId, worktreePath: found.ownClaim.worktreePath };
       return found?.claim === "other" ? { relation: "other", claimId: "", worktreePath: "" } : undefined;
     },
-    unlisted: new Set(), coordination: call.coordination, clock,
+    unlisted: new Set(), coordination: call.coordination, idempotencyKey: call.idempotencyKey, clock,
   });
 }
 

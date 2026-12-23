@@ -39,7 +39,8 @@ const ACTIVE_POLL_MS = 10_000;
  * An enqueue is `test_run.enqueue`: no claim is acquired, and the account's exact own claim is presented only when it
  * pins the run's worktree. This tab's coordination session originates the run and alone may cancel it. `permissions`
  * is the hint from `session.describe`: without `tests:read` nothing is offered, without `tests:run` the run form is
- * not; the controller decides every request. Closing the section, leaving the project or ending the session drops what
+ * not, and only `runtime:administer` offers the administrative stop of another session's run; the controller decides
+ * every request. Closing the section, leaving the project or ending the session drops what
  * it read.
  */
 export function AccountRegistrationTests({ registration, permissions, controls, credential, coordination, onSessionLost, nameId }: {
@@ -64,7 +65,8 @@ export function AccountRegistrationTests({ registration, permissions, controls, 
         aria-describedby={nameId} data-tests-toggle onClick={() => setOpen(shown => !shown)}>
         <FlaskConical aria-hidden className="size-4" />{t(open ? "accountTests.hide" : "accountTests.show")}
       </Button>
-      {open && <TestsSection id={sectionId} registration={registration} mayRun={permissions.has("tests:run")} controls={controls}
+      {open && <TestsSection id={sectionId} registration={registration} mayRun={permissions.has("tests:run")}
+        mayAdminister={permissions.has("runtime:administer")} controls={controls}
         credential={credential} coordination={coordination} onSessionLost={onSessionLost} />}
     </div>
   );
@@ -73,10 +75,11 @@ export function AccountRegistrationTests({ registration, permissions, controls, 
 type Runs = { runs: readonly TestRunEntry[] | null; failure: string | null; truncated: boolean };
 const NO_RUNS: Runs = { runs: null, failure: null, truncated: false };
 
-function TestsSection({ id, registration, mayRun, controls, credential, coordination, onSessionLost }: {
+function TestsSection({ id, registration, mayRun, mayAdminister, controls, credential, coordination, onSessionLost }: {
   id: string;
   registration: RegistrationStatus | RegistrationSummary;
   mayRun: boolean;
+  mayAdminister: boolean;
   controls: RegistrationControls;
   credential: ProjectReadCredential;
   coordination: TabCoordination;
@@ -252,7 +255,7 @@ function TestsSection({ id, registration, mayRun, controls, credential, coordina
             <div className="space-y-4 px-4 pb-6">
               <p>{t("testView.result")}: <Badge variant="outline">{t(`testPhase.${executionResult(selected)}`)}</Badge>{selected.exitCode !== null ? <span className="ml-2 text-sm text-muted-foreground">{t("tests.exitCode", { code: selected.exitCode })}</span> : null}</p>
               <p className="text-sm">{t("testView.atRun")}: {t(`testSource.${selected.attribution}`)}</p>
-              <TestRunLiveDetail key={selected.runId} session={session} entry={selected} onChanged={() => reload.current()} />
+              <TestRunLiveDetail key={selected.runId} session={session} entry={selected} administer={mayAdminister} onChanged={() => reload.current()} />
             </div>
           </>}
         </SheetContent>

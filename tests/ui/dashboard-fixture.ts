@@ -14,7 +14,7 @@ import {
   decideConfiguration, isConfigurationMutation, isConfigurationOperation, releasedDashboard,
   type ConfigurationContext, type FixtureDashboard, type FixtureSnapshot,
 } from "./configuration-fixture";
-import { admitTestRun, decideTestRun, isTestRunOperation, type TestRunContext } from "./test-run-fixture";
+import { admitTestRun, decideTestRun, isKeyedTestRunWrite, isTestRunOperation, type TestRunContext } from "./test-run-fixture";
 import type { TestRunOperationId } from "../../src/shared/contracts/test-run-operations";
 import {
   COORDINATION_HEADER, createCoordination, installationIdentity, isCoordinationOperation,
@@ -905,7 +905,7 @@ export async function mountDashboard(
       if (delivered) tests.answered.push(call);
     };
     const abort = async () => { await route.abort("connectionreset").catch(() => undefined); };
-    const mutation = operation === "test_run.enqueue" || operation === "test_run.cancel" || operation === "test_queue.set";
+    const mutation = operation === "test_run.enqueue" || operation === "test_run.cancel" || operation === "test_run.admin_stop" || operation === "test_queue.set";
     if (refused) {
       const error = (refused.json as { error?: object }).error;
       return send(!mutation || refused.status === 401 || !error ? refused : { status: refused.status, json: { error: { ...error, effect: "not_started" } } });
@@ -922,7 +922,7 @@ export async function mountDashboard(
     const custom = await options.operationApi?.(route.request(), operation) ?? null;
     if (custom === "abort") return abort();
     if (custom) return send(custom);
-    const keyed = operation === "test_run.enqueue" || operation === "test_run.cancel";
+    const keyed = isKeyedTestRunWrite(operation);
     const key = call.idempotencyKey;
     const fingerprint = JSON.stringify(call.body);
     if (keyed) {
@@ -934,7 +934,7 @@ export async function mountDashboard(
       const claims = registry.claims ?? {};
       const context: TestRunContext = {
         snapshots: data.projects, queue: data.testQueue, claim: registrationId => claims[registrationId],
-        unlisted: new Set(registry.unlisted ?? []), coordination: call.coordination, clock: testClock,
+        unlisted: new Set(registry.unlisted ?? []), coordination: call.coordination, idempotencyKey: key, clock: testClock,
       };
       const decided = decideTestRun(operation, admitted.input, context);
       if (decided.problem) errors.push(decided.problem);

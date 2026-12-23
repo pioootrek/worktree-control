@@ -7,13 +7,15 @@ import { decodeTestRunResult, type TestRunQueue } from "../../src/shared/contrac
 
 /**
  * The fixture's test-run store (D3-7). The aggregate no longer carries runs or the queue: the fixture keeps them on
- * its own snapshot (`testRuns`) and dashboard (`testQueue`) and answers the dashboard's ten `test_run.*` and
+ * its own snapshot (`testRuns`) and dashboard (`testQueue`) and answers the dashboard's eleven `test_run.*` and
  * `test_queue.*` operations from them as the runner decides them (`bootstrap/test-runs.ts`, `test-job-manager.ts`):
  *
  * - an enqueue and a cancellation carry an idempotency key and the tab's coordination handle; the queue limit carries
  *   no key; a read carries neither a key nor a need for a handle;
  * - the session that enqueued a run alone may cancel it (`forbidden`/`not_originating_session`), and a run that
  *   ended refuses (`conflict`/`run_terminal`);
+ * - an administrative stop carries a key, needs no handle, ends any session's active run with its cleanup confirmed
+ *   and answers the key as its request ID; a run that ended answers a confirmed stop without effect;
  * - an enqueue checks the claim slot: another session's claim refuses (`claim_held`), the page's own claim must be
  *   named exactly by `reservationId` and pin the same worktree;
  * - status, logs and summaries are separate answers: a status carries no output, and logs come only from
@@ -158,14 +160,16 @@ export function metricsFor(entries: readonly TelemetryEntry[], filter: HistoryFi
 
 /** The operations the dashboard sends. */
 export const DASHBOARD_TEST_OPERATIONS = [
-  "test_run.enqueue", "test_run.cancel", "test_queue.set", "test_run.read", "test_run.logs", "test_run.summary",
+  "test_run.enqueue", "test_run.cancel", "test_run.admin_stop", "test_queue.set", "test_run.read", "test_run.logs", "test_run.summary",
   "test_run.history_list", "test_run.metrics", "test_run.compare", "test_queue.read",
 ] as const satisfies readonly TestRunOperationId[];
 export type DashboardTestOperation = (typeof DASHBOARD_TEST_OPERATIONS)[number];
 export const isTestRunOperation = (operation: string): operation is TestRunOperationId => isTestRunOperationId(operation);
 export const isTestRunMutation = (operation: string) => (testRunMutationIds as readonly string[]).includes(operation);
 /** Writes that carry an idempotency key; `test_queue.set` carries none. */
-export const isKeyedTestRunWrite = (operation: string) => operation === "test_run.enqueue" || operation === "test_run.cancel";
+export const isKeyedTestRunWrite = (operation: string) => operation === "test_run.enqueue" || operation === "test_run.cancel" || operation === "test_run.admin_stop";
+/** Writes acting for the run's originating coordination session; an administrative stop acts under its permission. */
+const isSessionBoundTestRunWrite = (operation: string) => operation === "test_run.enqueue" || operation === "test_run.cancel";
 
 export interface Refusal { status: number; json: unknown }
 const refusal = (category: string, status: number, reason: string, effect: string | null = "not_started"): Refusal =>
@@ -180,13 +184,16 @@ export interface TestRunContext {
   unlisted: ReadonlySet<string>;
   /** The coordination handle of the request. */
   coordination: string | null;
+  /** The request's key: an administrative stop answers it as its audit request ID. */
+  idempotencyKey?: string | null;
   /** Numbers new run IDs. */
   clock: { runs: number };
 }
 
 /**
- * The runner's checks of one test-run request before any effect: a key on exactly the keyed writes, the tab's
- * coordination handle on them, and an input the shared parser accepts. `problem` names a request outside the
+ * The runner's checks of one test-run request before any effect: a key on exactly the keyed writes (the fixture asks
+ * one of an administrative stop too, which the dashboard always sends), the tab's coordination handle on an enqueue
+ * and a cancellation, and an input the shared parser accepts. `problem` names a request outside the
  * contract, which the fixture records as an error; `refusal` is then the runner's answer.
  */
 export function admitTestRun(operation: TestRunOperationId, rawInput: unknown, idempotencyKey: string | null, coordination: string | null):
@@ -199,7 +206,7 @@ export function admitTestRun(operation: TestRunOperationId, rawInput: unknown, i
   if (keyed ? idempotencyKey === null || !/^[A-Za-z0-9._:-]{1,128}$/.test(idempotencyKey) : idempotencyKey !== null) {
     return { refusal: refusal("invalid_request", 400, keyed ? "idempotency_key_required" : "invalid_input", effect), problem: `Test operation ${operation} ${keyed ? "without a valid" : "with an"} Idempotency-Key` };
   }
-  if (keyed && coordination === null) {
+  if (isSessionBoundTestRunWrite(operation) && coordination === null) {
     return { refusal: refusal("forbidden", 403, "coordination_required"), problem: `Test operation ${operation} sent without the tab's coordination handle` };
   }
   try { return { input: parseTestRunInput(operation, rawInput) }; } catch {
@@ -221,7 +228,7 @@ export function decideTestRun(operation: TestRunOperationId, input: TestRunInput
 
 function decide(operation: TestRunOperationId, input: TestRunInput<TestRunOperationId>, context: TestRunContext): Refusal {
   const ok = (json: unknown): Refusal => ({ status: 200, json });
-  const missing = () => refusal("not_found", 404, "resource_not_found", operation === "test_run.cancel" ? "not_started" : null);
+  const missing = () => refusal("not_found", 404, "resource_not_found", operation === "test_run.cancel" || operation === "test_run.admin_stop" ? "not_started" : null);
   const snapshotOf = (registrationId: string) => context.unlisted.has(registrationId) ? undefined : context.snapshots.find(snapshot => snapshot.project.id === registrationId);
   // A run belongs to the snapshot that holds it: a snapshot a test cloned keeps its runs under its own ID.
   const owned = (run: FixtureTestRun, registrationId: string): FixtureTestRun => run.registrationId === registrationId ? run : { ...run, registrationId };
@@ -315,6 +322,27 @@ function decide(operation: TestRunOperationId, input: TestRunInput<TestRunOperat
       run.finishedAt = controllerNow();
       run.queuePosition = null;
       return ok(statusOf(owned(run, hit.registrationId)));
+    }
+    case "test_run.admin_stop": {
+      // Any session's run: the permission was decided by the caller. An active run is stopped and its cleanup
+      // confirmed at once; an ended one needs no stop. A test overrides the answer for a pending or unresolved stop.
+      const hit = found((input as TestRunInput<"test_run.admin_stop">).runId);
+      if (!hit) return missing();
+      const run = hit.run;
+      const before = { phase: run.phase, cleanup: active(run) ? "pending" as const : "confirmed" as const };
+      const stopped = active(run);
+      if (stopped) {
+        run.phase = "cancelled";
+        run.processOutcome = run.startedAt ? "cancelled" : null;
+        run.finishedAt = controllerNow();
+        run.queuePosition = null;
+      }
+      return ok({
+        requestId: context.idempotencyKey ?? "fixture-admin-request", runId: run.runId, registrationId: hit.registrationId,
+        action: stopped ? "cancel" : "none", outcome: "confirmed", reason: "finalized", nextStep: "No action is needed.",
+        waitedMs: stopped ? 40 : 0, before, after: { phase: run.phase, cleanup: "confirmed" },
+        durableRecord: { write: "committed", phase: run.phase, cleanup: "confirmed", finalizedAt: run.finishedAt },
+      });
     }
     case "test_run.enqueue": {
       const request = input as TestRunInput<"test_run.enqueue">;

@@ -1593,15 +1593,15 @@ export async function configurationOperation<N extends ConfigurationOperationId>
 // Test runs and the test queue (D3-7) ------------------------------------------
 
 /**
- * The test-run operations a dashboard sends: the three retained mutations and the reads. `test_run.wait`, the intent
- * lookup and the two administrative operations have no dashboard control and are never sent from here.
+ * The test-run operations a dashboard sends: the four retained mutations and the reads. `test_run.wait`, the intent
+ * lookup and the administrative inspection have no dashboard control and are never sent from here.
  */
 export const dashboardTestRunOperations = Object.freeze([
-  "test_run.enqueue", "test_run.cancel", "test_queue.set",
+  "test_run.enqueue", "test_run.cancel", "test_run.admin_stop", "test_queue.set",
   "test_run.read", "test_run.logs", "test_run.summary", "test_run.history_list", "test_run.metrics", "test_run.compare", "test_queue.read",
 ] as const satisfies readonly TestRunOperationId[]);
 export type DashboardTestRunOperationId = (typeof dashboardTestRunOperations)[number];
-export const dashboardTestRunMutations = Object.freeze(["test_run.enqueue", "test_run.cancel", "test_queue.set"] as const satisfies readonly DashboardTestRunOperationId[]);
+export const dashboardTestRunMutations = Object.freeze(["test_run.enqueue", "test_run.cancel", "test_run.admin_stop", "test_queue.set"] as const satisfies readonly DashboardTestRunOperationId[]);
 export type DashboardTestRunMutationId = (typeof dashboardTestRunMutations)[number];
 export type DashboardTestRunReadId = Exclude<DashboardTestRunOperationId, DashboardTestRunMutationId>;
 
@@ -1613,10 +1613,16 @@ export function isDashboardTestRunMutationId(operation: unknown): operation is D
   return typeof operation === "string" && (dashboardTestRunMutations as readonly string[]).includes(operation);
 }
 
-/** The operations acting for the originating coordination session: never sent unbound. */
+/**
+ * The operations acting for the originating coordination session: never sent unbound. An administrative stop acts
+ * under `runtime:administer` for whichever session originated the run, and needs no binding of its own.
+ */
 const SESSION_BOUND_TEST_OPERATIONS: ReadonlySet<string> = new Set(["test_run.enqueue", "test_run.cancel"]);
-/** The retained writes, which take an idempotency key; the queue limit is an absolute setting and takes none. */
-const KEYED_TEST_OPERATIONS: ReadonlySet<string> = new Set(["test_run.enqueue", "test_run.cancel"]);
+/**
+ * The retained writes, which take an idempotency key; the queue limit is an absolute setting and takes none. The key
+ * of an administrative stop is also its audit request ID, which the answer names.
+ */
+const KEYED_TEST_OPERATIONS: ReadonlySet<string> = new Set(["test_run.enqueue", "test_run.cancel", "test_run.admin_stop"]);
 /** Reads whose answer may exceed the transport's 256 KiB, up to the contract's own bound. */
 const LARGE_TEST_ANSWERS: ReadonlySet<string> = new Set(["test_run.history_list", "test_run.metrics", "test_run.compare", "test_run.summary"]);
 
@@ -1628,9 +1634,10 @@ export function isKeyedTestRunMutation(operation: DashboardTestRunMutationId): b
 /**
  * The checked copy of a test-run answer for the parsed request: `decodeTestRunResult` decides its shape, and the
  * answer must name what was asked: the run of a run request, the registration of a registration request, and for an
- * enqueue also its worktree and preset. A comparison must name both runs in their order.
+ * enqueue also its worktree and preset. A comparison must name both runs in their order, and an administrative stop
+ * the key it was sent with as its request ID.
  */
-function testRunAnswer<N extends DashboardTestRunOperationId>(operation: N, request: TestRunInput<N>, answer: unknown): TestRunResult<N> {
+function testRunAnswer<N extends DashboardTestRunOperationId>(operation: N, request: TestRunInput<N>, answer: unknown, key?: string): TestRunResult<N> {
   let result: TestRunResult<N>;
   try { result = decodeTestRunResult(operation, answer); } catch { throw malformed(); }
   const sent = request as { runId?: string; registrationId?: string; worktreePath?: string; presetId?: string; leftRunId?: string; rightRunId?: string };
@@ -1646,6 +1653,7 @@ function testRunAnswer<N extends DashboardTestRunOperationId>(operation: N, requ
     if (items.some(item => item.summary.registrationId !== sent.registrationId)) throw mismatched();
   }
   if (operation === "test_run.enqueue" && (got.worktreePath !== sent.worktreePath || got.presetId !== sent.presetId)) throw mismatched();
+  if (operation === "test_run.admin_stop" && got.requestId !== key) throw mismatched();
   if (operation === "test_run.compare") {
     const left = field(field(got.left, "summary"), "runId") ?? field(got.left, "runId");
     const right = field(field(got.right, "summary"), "runId") ?? field(got.right, "runId");
@@ -1660,9 +1668,10 @@ function testRunAnswer<N extends DashboardTestRunOperationId>(operation: N, requ
  * `parseTestRunInput` and never carries `idempotencyKey`; the body sent is the caller's input as serialized once.
  *
  * A read never carries a key and is repeated once with a fresh binding after a stale binding refusal, like every
- * read. A mutation (`test_run.enqueue`, `test_run.cancel`, `test_queue.set`) is sent at most once and reports an
- * unclassified failure after sending with the effect `unknown`; the two retained writes take at most one key, the
- * absolute queue limit none. History, metrics, a summary and a comparison may answer up to the contract's 1 MiB. An enqueue and a cancellation
+ * read. A mutation (`test_run.enqueue`, `test_run.cancel`, `test_run.admin_stop`, `test_queue.set`) is sent at most once
+ * and reports an unclassified failure after sending with the effect `unknown`; the three retained writes take at most
+ * one key, the absolute queue limit none. An administrative stop is sent under `runtime:administer` for a run of any
+ * session, with or without this tab's binding; it waits up to its `waitMs` for the cleanup and answers its outcome. History, metrics, a summary and a comparison may answer up to the contract's 1 MiB. An enqueue and a cancellation
  * act for the coordination session that originates the run, so they are never sent unbound: a missing handle is
  * `coordination_required` and a capacity refusal is `coordination_capacity`, both before anything is sent. A
  * cancellation records the intent only; the run stays running until its cleanup is confirmed. Status answers are the
@@ -1696,7 +1705,7 @@ export async function testRunOperation<N extends DashboardTestRunOperationId>(cr
       const answer = await post(prepared, operation, raw, signal, {
         ...(presentation === undefined ? {} : { presentation }), mutation: true, ...(key === undefined ? {} : { idempotencyKey: key }), serialized,
       });
-      return testRunAnswer(operation, request, answer);
+      return testRunAnswer(operation, request, answer, key);
     } catch (error) {
       throw sentWriteFailure(error);
     }

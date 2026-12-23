@@ -40,7 +40,8 @@ const shortWorktree = (path: string) => path.split("/").filter(Boolean).at(-1) ?
  * dashboard read for the registration (`snapshot.tests`): ids, preset, phase, outcome, timestamps and the source
  * identity only. A run's live status and its output are read separately, in its detail, and only there. Cancelling is
  * `test_run.cancel` of this tab's coordination session, which alone may cancel the runs it enqueued; the controller
- * refuses any other, and the refusal is shown where it was asked.
+ * refuses any other, and the refusal is shown where it was asked. The installation dashboard holds full authority, so
+ * an active run of any session can also be stopped as an administrator (`test_run.admin_stop`).
  */
 export function TestsDashboard({ snapshots, aggregate, configuration, enqueue, session, onTestsChanged, mutate, setError, now }: {
   snapshots: ConfiguredSnapshot[]; configuration: ConfigurationControls; enqueue: EnqueueControls; session: TestRunSession | null;
@@ -186,7 +187,7 @@ export function TestsDashboard({ snapshots, aggregate, configuration, enqueue, s
           <div className="space-y-1 break-all text-xs"><p>{selected.run.worktreePath}</p>{selected.run.sourceIdentity.head ? <p>{t("testView.observedRevision")}: <span className="font-mono">{selected.run.sourceIdentity.head}</span></p> : null}{selected.worktree?.head ? <p>{t("testView.currentRevision")}: <span className="font-mono">{selected.worktree.head}</span></p> : null}<p>{t("testView.date")}: {new Date(selected.run.queuedAt).toLocaleString(locale)}</p><p>{t("testView.duration")}: {testDuration(selected.run, now)}</p></div>
           {selectedNeedsRefresh ? <div className="space-y-2"><Button variant="outline" size="sm" disabled={refreshing !== null} onClick={() => void refresh(selected.snapshot.project.id, selected.snapshot.project.name)}><RefreshCw aria-hidden />{t("metadata.refresh")}</Button>{refreshError ? <p role="alert" className="text-sm text-destructive">{refreshError}</p> : null}</div> : null}
           {/* Keyed by run: status and output of another run never show here; a new session reads them again. */}
-          <TestRunLiveDetail key={selected.run.runId} session={session} entry={selected.run} onChanged={onTestsChanged} />
+          <TestRunLiveDetail key={selected.run.runId} session={session} entry={selected.run} administer onChanged={onTestsChanged} />
           <details className="space-y-3"><summary className="cursor-pointer text-sm">{t("project.technicalDetails")}</summary><p className="break-all font-mono text-xs">{selected.run.runId}</p><p>{t("testView.rawPhase")}: {t(`testPhase.${selected.run.phase}`)}</p>{selected.run.sourceReasonCodes.length ? <p className="break-all font-mono text-xs">{selected.run.sourceReasonCodes.join(", ")}</p> : null}</details>
         </div></> : null}
       </SheetContent>

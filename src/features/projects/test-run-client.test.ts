@@ -48,17 +48,18 @@ const history = (registrationId: string, filter = WINDOW) => ({
 });
 
 describe("test-run operation names", () => {
-  it("knows the dashboard's ten operations and keys only the enqueue and the cancellation", () => {
-    for (const name of ["test_run.enqueue", "test_run.cancel", "test_queue.set", "test_run.read", "test_run.logs", "test_run.summary", "test_run.history_list", "test_run.metrics", "test_run.compare", "test_queue.read"]) {
+  it("knows the dashboard's eleven operations and keys the enqueue, the cancellation and the administrative stop", () => {
+    for (const name of ["test_run.enqueue", "test_run.cancel", "test_run.admin_stop", "test_queue.set", "test_run.read", "test_run.logs", "test_run.summary", "test_run.history_list", "test_run.metrics", "test_run.compare", "test_queue.read"]) {
       expect(isDashboardTestRunOperationId(name)).toBe(true);
     }
-    for (const name of ["test_run.wait", "test_run.lookup_intent", "test_run.admin_stop", "test_run.admin_inspect", "toString", "__proto__", 1, null]) {
+    for (const name of ["test_run.wait", "test_run.lookup_intent", "test_run.admin_inspect", "toString", "__proto__", 1, null]) {
       expect(isDashboardTestRunOperationId(name)).toBe(false);
     }
     expect(isDashboardTestRunMutationId("test_queue.set")).toBe(true);
     expect(isDashboardTestRunMutationId("test_run.read")).toBe(false);
     expect(isKeyedTestRunMutation("test_run.enqueue")).toBe(true);
     expect(isKeyedTestRunMutation("test_run.cancel")).toBe(true);
+    expect(isKeyedTestRunMutation("test_run.admin_stop")).toBe(true);
     expect(isKeyedTestRunMutation("test_queue.set")).toBe(false);
   });
 });
@@ -103,8 +104,35 @@ describe("testRunOperation", () => {
     expect((await failureOf(testRunOperation(installation, "test_run.read", { runId: "run-1" }))).reason).toBe("invalid_input");
     expect((await failureOf(testRunOperation(installation, "test_run.logs", { runId: RUN, limit: 201 }))).reason).toBe("invalid_input");
     expect((await failureOf(testRunOperation(installation, "test_run.read", { runId: RUN, idempotencyKey: "k1" }))).reason).toBe("invalid_input");
-    expect((await failureOf(testRunOperation(installation, "test_run.admin_stop" as never, { runId: RUN }))).reason).toBe("unknown_operation");
+    expect((await failureOf(testRunOperation(installation, "test_run.admin_inspect" as never, { runId: RUN }))).reason).toBe("unknown_operation");
     expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("sends an administrative stop with its key and without a binding, and accepts only the answer naming that key", async () => {
+    const stopped = (requestId: string, runId = RUN) => ({
+      requestId, runId, registrationId: "web", action: "cancel", outcome: "confirmed", reason: "finalized", nextStep: "Nothing remains.",
+      waitedMs: 1200, before: { phase: "running", cleanup: "pending" }, after: { phase: "cancelled", cleanup: "confirmed" },
+      durableRecord: { write: "committed", phase: "cancelled", cleanup: "confirmed", finalizedAt: "2026-12-23T16:30:46.000Z" },
+    });
+    let fetch = stub(() => json(200, stopped("k1")));
+    const input = { runId: RUN, reason: "stuck run", waitMs: 10_000 };
+    expect(await testRunOperation(installation, "test_run.admin_stop", input, { idempotencyKey: "k1" })).toMatchObject({ requestId: "k1", outcome: "confirmed" });
+    const call = sent(fetch);
+    expect(call.path).toBe("/api/operations/test_run.admin_stop");
+    expect(call.headers.get("idempotency-key")).toBe("k1");
+    expect(call.body).toEqual(input);
+    // Another request's answer, or another run's, is not this stop's outcome; it was sent once and its effect is unknown.
+    for (const answer of [stopped("k2"), stopped("k1", OTHER_RUN)]) {
+      fetch = stub(() => json(200, answer));
+      const error = await failureOf(testRunOperation(installation, "test_run.admin_stop", input, { idempotencyKey: "k1" }));
+      expect(error.reason).toBe("mismatched_response");
+      expect(error.effect).toBe("unknown");
+      expect(fetch).toHaveBeenCalledTimes(1);
+    }
+    // A reason outside the contract is refused before anything is sent.
+    fetch = stub(() => json(200, stopped("k1")));
+    expect((await failureOf(testRunOperation(installation, "test_run.admin_stop", { runId: RUN, reason: "no" }, { idempotencyKey: "k1" }))).reason).toBe("invalid_input");
+    expect(fetch).not.toHaveBeenCalled();
   });
 
   it("refuses an answer about another run, another registration or another worktree as mismatched", async () => {
