@@ -9,6 +9,8 @@ const read = z.strictObject({ registrationId });
 const worktreePath = z.string().refine(isClaimWorktreePath);
 const mutation = { registrationId, expectedMappingVersion: z.number().int().positive().optional() };
 const expectedRevision = z.number().int().min(0).max(Number.MAX_SAFE_INTEGER - 1);
+// A caller editing a snapshot can guard it without requiring read access for blind writes.
+const edited = { ...mutation, expectedRevision: expectedRevision.optional() };
 const namedRead = z.strictObject({ registrationId, name });
 const namedMutation = z.strictObject({ ...mutation, name });
 const namedPatch = z.strictObject({ ...mutation, name, values: valuesPatch });
@@ -25,11 +27,11 @@ export const configurationSchemas = Object.freeze({
   "config.tls_set": z.strictObject({
     ...mutation, mode: tlsMode, keyPath: tlsPath.default(null), certPath: tlsPath.default(null), caPath: tlsPath.default(null),
   }).refine(pathsMatchMode),
-  "config.environment_structure_set": z.strictObject({ ...mutation, variableNames }),
-  "config.environment_values_set": z.strictObject({ ...mutation, values: valuesPatch }),
+  "config.environment_structure_set": z.strictObject({ ...edited, variableNames }),
+  "config.environment_values_set": z.strictObject({ ...edited, values: valuesPatch }),
   "profile.list": read,
   "profile.values_read": namedRead,
-  "profile.structure_save": z.strictObject({ ...mutation, name, variableNames }),
+  "profile.structure_save": z.strictObject({ ...edited, name, variableNames }),
   "profile.values_set": namedPatch,
   "profile.delete": namedMutation,
   "profile.select": z.strictObject({ ...mutation, name, expectedRevision }),
@@ -37,7 +39,7 @@ export const configurationSchemas = Object.freeze({
   "test_profile.list": read,
   "test_profile.values_read": namedRead,
   "test_profile.structure_save": z.strictObject({
-    ...mutation, name, variableNames, mode: testMode.default("clean"), serverProfile: name.nullable().default(null),
+    ...edited, name, variableNames, mode: testMode.default("clean"), serverProfile: name.nullable().default(null),
     nodeEnv: nodeEnv.default(null), requiredVariables: requiredVariables.default([]),
   }).refine(value => (value.mode === "clean") === (value.serverProfile === null)),
   "test_profile.values_set": namedPatch,

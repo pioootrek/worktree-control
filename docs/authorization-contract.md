@@ -3147,6 +3147,10 @@ A profile operation never starts a process.
 Structure writes preserve the literal of each retained variable. In the
 stored profile map JSON `null` means declared but unset. Only strings,
 including the empty string, reach launches and explicit value reads.
+The three structure writes and `config.environment_values_set` accept
+`expectedRevision`. Editors send the revision of the snapshot being edited.
+The store refuses a mismatch with `revision_conflict` before replacing names
+or patching the active profile. Write-only callers can omit the revision.
 The value operations accept patches over declared names. They retain
 a keyed input digest and a receipt of registration, profile, changed
 names and revision. Replay checks current access. Vault metadata contains
@@ -3157,7 +3161,9 @@ The value writes and six configuration reads have a 5 MiB allowance on
 their respective request or response and share the large-request budget.
 Structure and TLS requests allow 64 KiB on all three online transports.
 Preset discovery is a query bounded to 64 worktrees, 256 presets and
-64 KiB in total. Concurrent callers may share discovery. Each release
+64 KiB in total. Worktrees beyond the preset limit are omitted. An empty
+list for a returned worktree means discovery found no presets there.
+Concurrent callers may share discovery. Each release
 resolves the caller's eligibility and effective timeouts again. Until
 D3-7, any live claim blocks legacy test admission, including the holder's.
 Only full authority may enqueue with a server profile. The

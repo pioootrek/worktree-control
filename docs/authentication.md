@@ -620,6 +620,14 @@ Retained names keep their values. New names start unset. Send a separate
 Each write accepts its own `idempotencyKey`. If a response is lost, retry
 the same input with the same key.
 
+When editing a snapshot, send its `revision` as `expectedRevision` with
+`profile_structure_save`, `test_profile_structure_save`,
+`config_environment_structure_set` or `config_environment_values_set`.
+For active values use the revision from `config_environment_values_read`.
+If another session changes the configuration or selects a different profile,
+reload and review the edit before trying again. Omit the revision only for
+an intentional write without a prior read.
+
 Stop the managed server before editing the selected environment, changing
 TLS or selecting a profile. Pass the current `revision` as `expectedRevision`
 for selection and timeout changes. Start the server explicitly afterwards.

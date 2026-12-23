@@ -185,11 +185,12 @@ export function configurationPorts(store: SqliteStateStore, options: Options): C
       let remaining = 256;
       const results = [];
       for (const { path } of paths) {
+        if (remaining === 0) break;
         if (signal.aborted) throw unavailable("request_cancelled");
         // A broken manifest in one checkout must not hide other checkouts.
         // An omitted tree is undiscovered, distinct from a successful empty list.
         let found: TestPreset[];
-        try { found = remaining === 0 ? [] : tests.discover(path); }
+        try { found = tests.discover(path); }
         catch { continue; }
         const presets = found.slice(0, remaining)
           .map(({ id, name, adapter, timeoutMs }) => ({ id, name, adapter, timeoutMs }));

@@ -260,6 +260,36 @@ describe("configuration on the registration lifecycle", () => {
   const testCommands = { discover: () => [sample] };
   const timeout = { ...other, presetId: sample.id, timeoutMs: 4000, expectedRevision: 0 };
 
+  it("refuses a stale structure before it can drop another session's new variable and value", async () => {
+    const f = await fixture(true);
+    const editor = await f.open(), writer = await f.open();
+    const profile = { ...registration, name: "default" };
+    expect(await f.call("config.read", registration, editor)).toMatchObject({ ok: true, value: { revision: 0, variableNames: [] } });
+    expect(await f.call("profile.structure_save", { ...profile, variableNames, expectedRevision: 0 }, writer)).toMatchObject({ ok: true });
+    expect(await f.call("profile.values_set", { ...profile, values: values.values }, writer)).toMatchObject({ ok: true });
+    expect(await f.call("profile.structure_save", { ...profile, variableNames: ["OTHER"], expectedRevision: 0 }, editor))
+      .toMatchObject(conflict("revision_conflict"));
+    expect(await f.call("profile.values_read", profile, editor)).toMatchObject({ ok: true, value: { revision: 2, values: values.values } });
+  });
+
+  it("does not apply an active-environment edit to a profile selected since the read", async () => {
+    const f = await fixture(true);
+    const editor = await f.open(), selector = await f.open();
+    expect(await f.call("config.environment_structure_set", structure, editor)).toMatchObject({ ok: true });
+    expect(await f.call("profile.structure_save", { ...structure, name: "other" }, selector)).toMatchObject({ ok: true });
+    expect(await f.call("config.environment_values_set", { ...values, expectedRevision: 2 }, editor)).toMatchObject({ ok: true });
+    expect(await f.call("config.environment_values_read", registration, editor))
+      .toMatchObject({ ok: true, value: { revision: 3, values: values.values } });
+    expect(await f.call("profile.select", { ...registration, name: "other", expectedRevision: 3 }, selector)).toMatchObject({ ok: true });
+    expect(await f.call("config.environment_values_set", { ...registration, values: { TOKEN: "edited" }, expectedRevision: 3 }, editor))
+      .toMatchObject(conflict("revision_conflict"));
+    const active = await f.call("config.environment_values_read", registration, editor);
+    expect(active).toMatchObject({ ok: true, value: { revision: 4 } });
+    expect(active).toHaveProperty("value.values", {});
+    expect(await f.call("profile.values_read", { ...registration, name: "default" }, editor))
+      .toMatchObject({ ok: true, value: { revision: 4, values: values.values } });
+  });
+
   it("uses the holder's exact worktree and never repeats a retained write or releases it after a claim change", async () => {
     const changed = vi.fn();
     const f = await fixture(true, { changed, testCommands });
@@ -408,10 +438,17 @@ describe("configuration on the registration lifecycle", () => {
     }));
     f.list.mockResolvedValue(trees("work"));
     const page = await f.call("test_preset.list", registration) as { value: { worktrees: { worktreePath: string; presets: unknown[] }[] } };
-    expect(page.value.worktrees).toHaveLength(64);
+    expect(page.value.worktrees).toHaveLength(26);
     expect(page.value.worktrees[0].worktreePath).toBe("/work/1");
+    expect(page.value.worktrees[25].worktreePath).toBe("/work/26");
+    expect(page.value.worktrees[25].presets).toHaveLength(6);
     expect(page.value.worktrees.flatMap(item => item.presets)).toHaveLength(256);
     expect(discover).toHaveBeenCalledTimes(26);
+    // Trees actually inspected and found empty are distinct from omitted trees.
+    discover.mockReturnValue([]);
+    const empty = await f.call("test_preset.list", registration);
+    expect(empty).toMatchObject({ ok: true, value: { worktrees: Array.from({ length: 64 }, (_, n) =>
+      ({ worktreePath: `/work/${n + 1}`, presets: [] })) } });
     f.list.mockResolvedValue(trees("a".repeat(1500)));
     expect(await f.call("test_preset.list", registration)).toMatchObject({
       ok: false, error: { category: "payload_too_large", reason: "discovery_limit", effect: null },
