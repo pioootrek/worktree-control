@@ -35,7 +35,7 @@ export const WORKTREE_DISCOVERY_LIMITS: Readonly<WorktreeDiscoveryLimits> = Obje
 });
 
 interface Listing { trees: readonly WorktreeFact[]; truncated: boolean }
-interface Shared<T> { promise: Promise<T>; controller: AbortController; waiters: number }
+export interface Shared<T> { promise: Promise<T>; controller: AbortController; waiters: number }
 
 const cancelled = () => new OperationError("unavailable", "request_cancelled", { retry: "retry" });
 const capacity = () => new OperationError("busy", "discovery_capacity", { retry: "retry" });
@@ -101,7 +101,7 @@ export class CoalescingWorktreeDiscovery implements WorktreeDiscoveryPort {
     const repositories = [...new Set(repositoryPaths)];
     if (this.#listings.size + repositories.filter(path => !this.#listings.has(path)).length > this.#limits.maxRepositories) throw capacity();
     const maxTrees = this.#limits.maxTrees;
-    const listed = new Map(await Promise.all(repositories.map(async path => [path, await settle(this.#join(this.#listings, path, async shared => {
+    const listed = new Map(await Promise.all(repositories.map(async path => [path, await settle(joinDiscovery(this.#listings, path, async shared => {
       const found = await this.git.listTrees(path, { signal: shared });
       if (!Array.isArray(found)) throw new Error("Malformed worktree listing.");
       const trees = found.slice(0, maxTrees).map(tree => {
@@ -128,7 +128,7 @@ export class CoalescingWorktreeDiscovery implements WorktreeDiscoveryPort {
     let statuses: Map<string, { ok: true; value: boolean } | { ok: false; error: unknown }>;
     try {
       statuses = new Map(await Promise.all(paths.map(async path =>
-        [path, await settle(this.#join(this.#statuses, path, shared => this.git.worktreeDirty(path, { signal: shared }), deadline.signal))] as const)));
+        [path, await settle(joinDiscovery(this.#statuses, path, shared => this.git.worktreeDirty(path, { signal: shared }), deadline.signal))] as const)));
     } finally {
       deadline.dispose();
     }
@@ -152,34 +152,34 @@ export class CoalescingWorktreeDiscovery implements WorktreeDiscoveryPort {
     if (signal.aborted) throw cancelled();
     if (outcomes.some(outcome => !outcome.ok && isCapacity(outcome.error))) throw capacity();
   }
+}
 
-  /** Joins the shared read of `key`, starting it when none is in flight. Aborts it when its last caller leaves before it settles. */
-  #join<T>(map: Map<string, Shared<T>>, key: string, start: (signal: AbortSignal) => Promise<T>, signal: AbortSignal): Promise<T> {
-    // An already aborted signal never fires `abort` again: join nothing and start nothing.
-    if (signal.aborted) return Promise.reject(cancelled());
-    let entry = map.get(key);
-    if (!entry) {
-      const controller = new AbortController();
-      let promise: Promise<T>;
-      try { promise = Promise.resolve(start(controller.signal)); } catch (error) { promise = Promise.reject(error); }
-      const created: Shared<T> = { promise, controller, waiters: 0 };
-      // The shared promise must never become an unhandled rejection when every caller left.
-      promise.then(() => undefined, () => undefined).finally(() => { if (map.get(key) === created) map.delete(key); });
-      map.set(key, created);
-      entry = created;
-    }
-    const shared = entry;
-    shared.waiters += 1;
-    return new Promise<T>((resolve, reject) => {
-      let left = false;
-      const leave = () => { if (left) return false; left = true; signal.removeEventListener("abort", abort); shared.waiters -= 1; return true; };
-      const abort = () => {
-        if (!leave()) return;
-        if (shared.waiters === 0 && map.get(key) === shared) { map.delete(key); shared.controller.abort(); }
-        reject(cancelled());
-      };
-      signal.addEventListener("abort", abort, { once: true });
-      shared.promise.then(value => { if (leave()) resolve(value); }, error => { if (leave()) reject(error); });
-    });
+/** Joins the shared read of `key`, starting it when none is in flight. Aborts it when its last caller leaves before it settles. */
+export function joinDiscovery<T>(map: Map<string, Shared<T>>, key: string, start: (signal: AbortSignal) => Promise<T>, signal: AbortSignal): Promise<T> {
+  // An already aborted signal never fires `abort` again: join nothing and start nothing.
+  if (signal.aborted) return Promise.reject(cancelled());
+  let entry = map.get(key);
+  if (!entry) {
+    const controller = new AbortController();
+    let promise: Promise<T>;
+    try { promise = Promise.resolve(start(controller.signal)); } catch (error) { promise = Promise.reject(error); }
+    const created: Shared<T> = { promise, controller, waiters: 0 };
+    // The shared promise must never become an unhandled rejection when every caller left.
+    promise.then(() => undefined, () => undefined).finally(() => { if (map.get(key) === created) map.delete(key); });
+    map.set(key, created);
+    entry = created;
   }
+  const shared = entry;
+  shared.waiters += 1;
+  return new Promise<T>((resolve, reject) => {
+    let left = false;
+    const leave = () => { if (left) return false; left = true; signal.removeEventListener("abort", abort); shared.waiters -= 1; return true; };
+    const abort = () => {
+      if (!leave()) return;
+      if (shared.waiters === 0 && map.get(key) === shared) { map.delete(key); shared.controller.abort(); }
+      reject(cancelled());
+    };
+    signal.addEventListener("abort", abort, { once: true });
+    shared.promise.then(value => { if (leave()) resolve(value); }, error => { if (leave()) reject(error); });
+  });
 }

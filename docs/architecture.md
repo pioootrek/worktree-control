@@ -1,6 +1,6 @@
 ---
 audience: "contributors implementing the controller and user interface"
-last_reviewed: "2026-12-22"
+last_reviewed: "2026-12-23"
 source_of_truth: "runtime, persistence, configuration, and distribution decisions"
 status: "active"
 ---
@@ -17,6 +17,20 @@ and grant the first administrator role. Enrollment and recovery share the
 The provider borrows the controller's SQLite connection for the change.
 The controller checks authority after password hashing and again at
 transaction entry. The provider commits the audit with the change.
+
+## Registration configuration on the integration branch
+
+The [configuration operations](authorization-contract.md#configuration-and-presets-d3-6)
+use the registration's lifecycle lock and session claim slot. The controller
+checks the worktree and any stopped-server requirement before a write. The
+runner checks authority again and records the start before SQLite opens the
+transaction for the revision check, project update and audit.
+
+The profile JSON maps store a declared name with no value as `null`. The
+runtime omits that entry and preserves an explicitly assigned empty string.
+Structure reads use the stored names. Only a separate literal read returns
+the values. Both dashboards request configuration and preset discovery
+separately from the project overview.
 
 ## A5 account integration in the release candidate
 
@@ -401,6 +415,10 @@ controller must be event-driven and have bounded memory use:
 - one serialized filesystem scan queue for worktree disk usage, refreshed no
   more than once per six hours unless a user explicitly requests it, with a
   30-second cooldown measured from a failed attempt;
+- a browser page sends at most two large operations requests at once, the
+  controller's own large-request budget: configuration structure reads,
+  literal value reads and writes, and each metrics page wait for a slot, and a
+  dashboard's bulk structure refresh yields to metrics and dialog requests;
 - one controller process and no resident Next.js runtime;
 - release benchmarks report idle RSS, idle CPU, startup time, and growth while
   managing several fixture projects.

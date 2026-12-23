@@ -1,5 +1,6 @@
 import { createHmac, randomUUID } from "node:crypto";
 import { idleWithCompletion, type DatabaseAdmission } from "@/server/database-admission";
+import { configurationMutationIds } from "@/shared/contracts/configuration-operations";
 import type { EffectState, ListenerKind, ProjectId, PublicOperationError } from "@/shared/contracts/operations";
 import {
   currentAuthorityWithCredential, isListenerClosure, matchesCoordinationPurpose, mintedListener,
@@ -291,6 +292,8 @@ interface MutationPlan<I> {
   decision: ProviderDecision | null;
   /** `knowledge.create_attachment` (D3-2c): its declared admitted effect gets `recheckAttachment` and must use it. */
   attachment: boolean;
+  /** D3-6: recheck the registration and claim at the declared commit point. */
+  configuration: boolean;
   /**
    * D3-3a, `mutationRelease` only: the definition's `acquire`, read once before
    * the first admission and bound to the definition; `null` for every other
@@ -530,12 +533,14 @@ const ATTACHMENT_BATCH = "knowledge.check_attachment_batch";
  * SQL-free preparation first, held as the lease of `acquire`: the project
  * mutations (D3-3a: Git discovery, port selection) and `claim.acquire`
  * (D3-4 decision L4: the requested worktree checked against the
- * registration's discovered worktrees). Only these may bring `acquire` to
+ * registration's discovered worktrees), and the configuration mutations
+ * (D3-6: the same hold, discovery and TLS validation). Only these may bring `acquire` to
  * `mutationRelease`; any other `acquire` there, and `acquire` with any other
  * effect shape, stays `internal`/`invalid_operation` before any reservation.
  */
+const CONFIGURATION_MUTATIONS: ReadonlySet<string> = new Set(configurationMutationIds);
 const ACQUIRING_MUTATIONS: ReadonlySet<string> = new Set([
-  "project.create", "registration.attach", "registration.move", "registration.detach", "claim.acquire", "claim.renew",
+  "project.create", "registration.attach", "registration.move", "registration.detach", "claim.acquire", "claim.renew", ...CONFIGURATION_MUTATIONS,
 ]);
 /**
  * D3-5: the claim releases, whose admitted effect commits at entry and which
@@ -1678,7 +1683,7 @@ export class OperationRunner {
    * `mutationRelease`) also refuses an idle effect as
    * `internal`/`invalid_operation`; it accepts admitted and provider effects.
    * There it accepts `acquire` only for an ID in `ACQUIRING_MUTATIONS` with an
-   * admitted effect that declares its commit point (D3-3a, D3-4), capturing
+   * admitted effect that declares its commit point (D3-3a, D3-4, D3-6), capturing
    * the method once; every other `acquire` is `internal`/`invalid_operation`.
    */
   private mutationPlan<I, R, P extends object>(operation: MutationOperation<I, R, P>, raw: unknown, idempotencyKey: string | undefined,
@@ -1687,6 +1692,10 @@ export class OperationRunner {
     const method: unknown = operation.acquire;
     const id: unknown = operation.id;
     if (plan.mode === "provider" && method !== undefined) throw new OperationError("internal", "invalid_operation");
+    const configuration = typeof id === "string" && CONFIGURATION_MUTATIONS.has(id);
+    if (configuration && (plan.mode !== "admitted" || plan.commitPoint !== "declared" || typeof method !== "function")) {
+      throw new OperationError("internal", "invalid_operation");
+    }
     // D3-2c: the upload checks its authority around its commit point inside one admitted phase, so any other shape fails closed.
     const attachment = id === ATTACHMENT_UPLOAD;
     if (attachment && (plan.mode !== "admitted" || plan.commitPoint !== "declared")) throw new OperationError("internal", "invalid_operation");
@@ -1729,7 +1738,7 @@ export class OperationRunner {
     const transitions = transitionSlots(operation.transitions, refs);
     // A trusted coordination definition is an admitted effect without a wait or transitions (checked when it was made).
     if (gate.coordination && (plan.mode !== "admitted" || method !== undefined || transitions)) throw new OperationError("internal", "invalid_operation");
-    return { plan, gate, store, print, secret, input, refs, transitions, decision, attachment, acquire };
+    return { plan, gate, store, print, secret, input, refs, transitions, decision, attachment, configuration, acquire };
   }
 
   /**
@@ -1855,7 +1864,7 @@ export class OperationRunner {
       release.outcome = this.refuseIn(release, guard, error, "not_started");
     };
     try {
-      const { plan, gate, store, print, secret, input, refs, transitions, decision, attachment } = planned;
+      const { plan, gate, store, print, secret, input, refs, transitions, decision, attachment, configuration } = planned;
 
       type First = { kind: "replay"; value: P; record: IdempotencyRecord } | { kind: "fresh"; phase: Phase };
       /** Phase 1 after `prepare`: the reservation, or an answer from an existing record. Must run inside an admitted phase. */
@@ -1948,7 +1957,7 @@ export class OperationRunner {
       // 2. Optional SQL-free wait (for example a project lock) outside admission.
       //    Ownership is recorded the moment the acquire resolves, inside the
       //    callback, so a failed re-admission still releases it exactly once.
-      //    A delivery reaches here with `acquire` only for an acquiring mutation (D3-3a, D3-4).
+      //    A delivery reaches here with `acquire` only for an acquiring mutation (D3-3a, D3-4, D3-6).
       /**
        * D3-3a: a delivery's rejected `acquire` or invalid lease (D3-5: on the
        * direct path as well), latched here outside admission and answered only
@@ -2075,8 +2084,8 @@ export class OperationRunner {
           state.effect = "unknown";
           return;
         }
-        // The upload's latched refusal by identity, so a refusal of a delivery's release policy stays the policy's.
-        if (attachment && crossing.refusal) throw crossing.refusal;
+        // Preserve the latched refusal by identity, so a refusal of a delivery's release policy stays the policy's.
+        if ((attachment || configuration) && crossing.refusal) throw crossing.refusal;
         throw classifyBeforeCommit(crossing.refusal ?? error);
       };
       const closed = () => new OperationError("internal", "effect_scope_closed");
@@ -2222,15 +2231,18 @@ export class OperationRunner {
                     throw crossing.refusal;
                   }
                 }
+                // D3-6. The store calls commit after validation, still outside
+                // its transaction. Sample the live claim and grants again here.
+                if (configuration) recheckAdmitted();
                 cross(phase.resources);
               };
               /**
-               * `AdmittedCommitScope.recheckAttachment` (D3-2c), synchronous inside this admitted phase. Before
+               * Shared by the attachment hook and the configuration commit, synchronous inside this admitted phase. Before
                * the commit point: the full recheck with this stretch's release policy and the signal, latched as
                * `crossing.refusal`. Past it: the full recheck against the commit-point resolution without either,
                * latched as `crossing.broken`. Neither writes a record.
                */
-              const recheckAttachment = (): void => {
+              const recheckAdmitted = (): void => {
                 if (!live.open) throw phaseClosed();
                 if (crossing.closed) throw closed();
                 if (crossing.refusal) throw crossing.refusal;
@@ -2257,7 +2269,7 @@ export class OperationRunner {
                 crossing.rechecked = true;
               };
               const scope = plan.commitPoint === "declared"
-                ? Object.freeze({ ...base, commit: admittedCommit, ...(attachment ? { recheckAttachment } : {}) })
+                ? Object.freeze({ ...base, commit: admittedCommit, ...(attachment ? { recheckAttachment: recheckAdmitted } : {}) })
                 : Object.freeze(base);
               let value: unknown;
               try { value = plan.run(input, scope); } catch (error) { live.open = false; fail(error); return; }
@@ -2523,9 +2535,8 @@ export class OperationRunner {
    * and a failed `stage` are returned as `refused` without a write.
    *
    * Only an admitted or a provider effect without `acquire` is accepted, and
-   * (D3-3a, D3-4) an admitted effect with a declared commit point and
-   * `acquire` of `project.create`, `registration.attach`, `registration.move`,
-   * `registration.detach` or `claim.acquire`; anything else is `internal`/`invalid_operation`
+   * (D3-3a, D3-4, D3-6) an admitted effect with a declared commit point and
+   * `acquire` of an ID in `ACQUIRING_MUTATIONS`; anything else is `internal`/`invalid_operation`
    * before any reservation. Such an `acquire` runs once, after a fresh owned
    * reservation and never for a replay, outside admission; its wait ends at
    * an abort (`request_cancelled`, returned), and a lease that arrives later

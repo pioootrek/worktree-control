@@ -144,7 +144,7 @@ export async function runProjectCommand(
     const disable = args.includes("--disable");
     if (!projectId || Boolean(configPath) === disable) throw new Error(translate(locale, "cli.project.godotWebUsage"));
     const project = await gateway.configureGodotWeb(projectId, disable ? null : readConfigFile(configPath!));
-    write(translate(locale, "cli.project.godotWebConfigured", { name: project.name, preset: project.launchPreset }));
+    write(translate(locale, "cli.project.godotWebConfigured", { name: project.name, preset: project.godotWeb ? "godot-web" : "none" }));
     return;
   }
 

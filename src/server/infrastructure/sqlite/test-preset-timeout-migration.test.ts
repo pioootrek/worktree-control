@@ -1,3 +1,4 @@
+import { configurationFixture } from "../../configuration-fixture";
 import { unmanagedFixtureDatabase } from "../../unmanaged-sqlite-fixture";
 import { establishFixtureSecurity } from "./fixtures/protected-security";
 import { openStoreAt49 } from "./fixtures/released-schema";
@@ -20,7 +21,7 @@ it("upgrades schema 30 with empty overrides, preserves policies, rolls back fail
   const path = join(dir, "state.sqlite3");
   const store = new SqliteStateStore(path);
   const project = store.addProject({ name: "Godot", repositoryPath: "/code/game", port: 3500, launchPreset: "none", executable: "", args: [] });
-  store.assignProjectTestPresetProfile(project.id, "godot:check", "tooling", "local-user");
+  configurationFixture(store, project.id).assign("godot:check", "tooling");
   store.setTestQueueSettings({ limit: 2 });
   store.close();
   let db = unmanagedFixtureDatabase(path);

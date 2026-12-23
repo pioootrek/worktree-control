@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import Database from "better-sqlite3";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { configurationFixture } from "../../configuration-fixture";
 import { ownedFixtureDatabase, unmanagedFixtureDatabase } from "../../unmanaged-sqlite-fixture";
 import { resolveAppPaths, type AppPaths } from "../../paths";
 import { createControllerBackup, restoreControllerBackup } from "../../controller-backup";
@@ -512,7 +513,7 @@ describe("project mapping: preservation after apply", () => {
       const knowledge = w.project("Linked knowledge");
       w.link(knowledge, linked); w.task(knowledge);
       w.store.devVault.commit(linked, 0, CIPHERTEXT); w.store.devVault.commit(plain, 0, `${CIPHERTEXT}-2`);
-      w.store.saveProjectEnvironmentProfile(plain, { name: "secrets", environment: { API_KEY: SECRET_VALUE } }, "fixture");
+      configurationFixture(w.store, plain).profile("secrets", { API_KEY: SECRET_VALUE });
       w.remote("remote-a"); w.worker("worker-a"); w.bind("worker-a", "remote-a", linked); w.remote("remote-b"); w.bind("worker-a", "remote-b", plain, true);
       return { linked, plain, knowledge };
     });
@@ -904,7 +905,7 @@ describe("project mapping: the review", () => {
     const { paths, ids } = world(w => {
       const evil = w.register("evil\u001b[2J‮name\\");
       w.store.devVault.commit(evil, 0, CIPHERTEXT);
-      w.store.saveProjectEnvironmentProfile(evil, { name: "secrets", environment: { API_KEY: SECRET_VALUE } }, "fixture");
+      configurationFixture(w.store, evil).profile("secrets", { API_KEY: SECRET_VALUE });
       const knowledge = w.project("Knowledge\u0007bell");
       w.link(knowledge, evil); w.task(knowledge);
       w.remote("remote\u0001id", "Remote\u009bname"); w.worker("worker-a"); w.bind("worker-a", "remote\u0001id", evil);

@@ -29,7 +29,7 @@ const shared = ["claim.acquire", "claim.renew", "claim.release", "runtime.start"
 const human = ["claim.force_release", "runtime.force_stop"];
 
 /** One strict controller store, with real session activation, retention, lifecycle and runner. No Git, probe or child process. */
-async function fixture(configured = true) {
+async function fixture(configured = true, configuration?: OperationsRuntimeOptions["configuration"]) {
   const root = mkdtempSync(join(tmpdir(), "operations-runtime-lifecycle-"));
   const paths = resolveAppPaths(join(root, "data"), join(root, "state"));
   const store = new SqliteStateStore(paths.databasePath, undefined, { admission: "strict" });
@@ -84,7 +84,7 @@ async function fixture(configured = true) {
     listeners: { api: () => true, mcp: () => true, worker: () => true, unix: () => true },
     eligibility: { controllerEligible: () => true, providerSessionEligible: () => false },
     provider: null, requestBudget: new AuthenticationRequestBudget(16, 4),
-    projectReads: { placement: processes, git },
+    projectReads: { placement: processes, git }, configuration,
     runtimeLifecycle: configured ? { service, git, processes, changed, portInUse: async () => false } : undefined,
   };
   const composition = buildOperationsRuntime(options);
@@ -95,11 +95,11 @@ async function fixture(configured = true) {
   /** One mint per request. Use the same buffered delivery as MCP on its listener. */
   async function call(id: string, input: object, presentation?: Presentation, key?: string, listener: "api" | "mcp" | "unix" = "api") {
     const operation = built.registry.get(id);
-    if (!operation || (operation.kind !== "read" && operation.kind !== "mutation")) throw new Error(`unexpected operation ${id}`);
+    if (!operation || operation.kind === "stream") throw new Error(`unexpected operation ${id}`);
     const minted = await built.mint(listener, presented, null, {}, presentation);
     if (!minted.ok) throw new Error(`mint refused: ${minted.error.reason}`);
     try {
-      if (operation.kind === "read") return await built.runner.run(operation, minted.context, input);
+      if (operation.kind !== "mutation") return await built.runner.run(operation, minted.context, input);
       const writes: object[] = [];
       const staged: object[] = [];
       const result = await built.runner.mutationRelease(operation, minted.context, input, {
@@ -130,7 +130,7 @@ describe("joint runtime and claim composition", () => {
     for (const activeMode of ["open", "token", "better-auth"]) {
       const built = buildOperationsRuntime({ ...options, activeMode });
       if (!built.supported) throw new Error("expected supported runtime");
-      expect(built.registry.ids()).toHaveLength(69);
+      expect(built.registry.ids()).toHaveLength(88);
       for (const id of [...shared, ...human]) {
         expect(built.registry.availableOn(id, "api"), id).toBe(true);
         expect(built.registry.availableOn(id, "unix"), id).toBe(true);
@@ -148,6 +148,7 @@ describe("joint runtime and claim composition", () => {
     const unavailable = { ok: false, error: { category: "unavailable", reason: "runtime_lifecycle_unavailable", effect: "not_started" } };
     expect(await absent.call("claim.acquire", main, session)).toMatchObject(unavailable);
     expect(await absent.call("runtime.start", main)).toMatchObject(unavailable);
+    expect(await absent.call("config.environment_structure_set", { ...registration, variableNames: [] })).toMatchObject(unavailable);
     expect(await absent.call("runtime.force_stop", registration)).toMatchObject(unavailable);
     expect(await absent.call("runtime.metrics", {})).toMatchObject({ ok: false, error: { ...unavailable.error, effect: null } });
     expect(absent.list).not.toHaveBeenCalled();
@@ -246,5 +247,158 @@ describe("joint runtime and claim composition", () => {
     expect(await f.call("claim.force_release", claim)).toMatchObject({ ok: true, value: claim });
     expect((await f.slot()).claim).toBeNull();
     expect(f.steps).toEqual(["start /code/main", "stop", "start /code/main"]);
+  });
+});
+
+describe("configuration on the registration lifecycle", () => {
+  const variableNames = ["TOKEN"];
+  const structure = { ...registration, variableNames };
+  const secret = "synthetic_value_7";
+  const values = { ...registration, values: { TOKEN: secret } };
+  const conflict = (reason: string) => ({ ok: false, error: { category: "conflict", effect: "not_started", reason } });
+  const sample = { id: "node:test", name: "test", adapter: "node" as const, timeoutMs: 2000 };
+  const testCommands = { discover: () => [sample] };
+  const timeout = { ...other, presetId: sample.id, timeoutMs: 4000, expectedRevision: 0 };
+
+  it("uses the holder's exact worktree and never repeats a retained write or releases it after a claim change", async () => {
+    const changed = vi.fn();
+    const f = await fixture(true, { changed, testCommands });
+    const holder = await f.open(), stranger = await f.open();
+    expect(await f.call("claim.acquire", main, holder)).toMatchObject({ ok: true });
+    for (const session of [holder, stranger]) {
+      expect(await f.call("test_preset.list", registration, session)).toMatchObject({ ok: true, value: { worktrees: [
+        { worktreePath: main.worktreePath, presets: [{ enqueueable: false }] },
+        { worktreePath: other.worktreePath, presets: [{ enqueueable: false }] },
+      ] } });
+    }
+    const held = { ok: false, error: { category: "claim_held", reason: "claim_held_by_another_session", effect: "not_started" } };
+    expect(await f.call("config.environment_structure_set", structure, stranger)).toMatchObject(held);
+    expect(await f.call("preset.timeout_set", timeout, holder)).toMatchObject(conflict("claim_worktree_mismatch"));
+    expect(await f.call("config.environment_structure_set", structure, holder)).toMatchObject({ ok: true, value: { revision: 1 } });
+    const save = () => f.call("config.environment_values_set", values, holder, "literal");
+    const saved = await save();
+    expect(saved).toEqual({ ok: true, value: { ...registration, revision: 2, name: "default", variableNames } });
+    expect(await save()).toEqual(saved);
+    expect(changed).toHaveBeenCalledTimes(2);
+    expect(await f.call("config.environment_values_set", values, stranger, "literal")).toMatchObject(held);
+    const retained = await f.store.admission.run(() => ownedFixtureDatabase(f.store).prepare(
+      "SELECT * FROM operation_idempotency WHERE idempotency_key='literal'",
+    ).get());
+    expect(retained).toMatchObject({ state: "completed", fingerprint: expect.stringMatching(/^hmac-sha256:v1:/) });
+    expect(JSON.stringify(retained)).not.toContain(secret);
+    const safe = await f.call("config.read", registration, stranger);
+    expect(safe).toMatchObject({ ok: true, value: { variableNames, revision: 2 } });
+    expect(JSON.stringify(safe)).not.toContain(secret);
+    expect(await f.call("config.environment_values_read", registration)).toMatchObject({ ok: true, value: { values: values.values } });
+    expect(await f.call("claim.release", { ...registration, claimId: (await f.slot()).claim!.claimId }, holder)).toMatchObject({ ok: true });
+    expect(await save()).toMatchObject(conflict("resource_changed"));
+  });
+
+  it("lets a holder configure the pinned tree without switching the selected worktree", async () => {
+    const f = await fixture(true, { testCommands });
+    const holder = await f.open();
+    expect(await f.call("claim.acquire", other, holder)).toMatchObject({ ok: true });
+    expect(await f.call("profile.structure_save", { ...structure, name: "dev" }, holder)).toMatchObject({ ok: true });
+    expect(await f.store.admission.run(() => f.store.getProject(registrationId)?.selectedWorktreePath)).toBe(main.worktreePath);
+    expect(f.steps).toEqual([]);
+  });
+
+  it("rechecks an archived parent after worktree discovery and keeps its configuration readable", async () => {
+    const f = await fixture();
+    f.list.mockImplementationOnce(async () => {
+      await f.store.admission.run(() => {
+        const parent = f.store.getKnowledgeProject("project-a")!;
+        f.store.saveKnowledgeProject({ ...parent, revision: parent.revision + 1, status: "archived" }, "fixture");
+      });
+      return [{ path: main.worktreePath, head: "0".repeat(40), shortHead: "0000000", branch: null, detached: true, locked: false, prunable: false }];
+    });
+    expect(await f.call("config.environment_structure_set", structure)).toMatchObject(conflict("project_archived"));
+    expect(await f.call("config.read", registration)).toMatchObject({ ok: true, value: { revision: 0, variableNames: [] } });
+  });
+
+  it("rejects selected edits and selection while active and allows edits to other profiles without a restart", async () => {
+    const f = await fixture();
+    expect(await f.call("runtime.start", main)).toMatchObject({ ok: true });
+    for (const [id, raw] of [
+      ["config.environment_structure_set", structure], ["config.environment_values_set", values],
+      ["profile.structure_save", { ...structure, name: "default" }], ["profile.values_set", { ...values, name: "default" }],
+      ["profile.select", { ...registration, name: "default", expectedRevision: 0 }],
+    ] as const) expect(await f.call(id, raw), id).toMatchObject(conflict("runtime_active"));
+    expect(await f.call("profile.structure_save", { ...structure, name: "dev" })).toMatchObject({ ok: true });
+    expect(await f.call("profile.values_set", { ...values, name: "dev" })).toMatchObject({ ok: true });
+    expect(f.steps).toEqual(["start /code/main"]);
+  });
+
+  it("rejects a stale mapping, stale revision, invalid TLS and undiscovered targets before commit", async () => {
+    const commands = { resolve: () => { throw new Error("sensitive path"); } };
+    const f = await fixture(true, { commands, testCommands });
+    expect(await f.call("profile.structure_save", { ...structure, name: "dev", expectedMappingVersion: 999 })).toMatchObject(conflict("mapping_version_conflict"));
+    expect(await f.call("preset.timeout_set", { ...timeout, expectedRevision: 10 })).toMatchObject(conflict("revision_conflict"));
+    expect(await f.call("preset.timeout_set", { ...timeout, presetId: "node:missing" })).toMatchObject({
+      ok: false, error: { category: "not_found", reason: "preset_not_found", effect: "not_started" },
+    });
+    expect(await f.call("preset.timeout_set", { ...timeout, worktreePath: "/unknown" })).toMatchObject(conflict("worktree_unavailable"));
+    expect(await f.call("config.tls_set", { ...registration, mode: "generated" })).toMatchObject({
+      ok: false, error: { category: "invalid_request", reason: "invalid_tls_configuration", effect: "not_started" },
+    });
+    expect(await f.call("preset.timeout_set", timeout)).toMatchObject({ ok: true, value: { revision: 1 } });
+    expect(await f.call("test_preset.list", registration)).toMatchObject({ ok: true, value: { worktrees: [main, other].map(({ worktreePath }) => ({
+      worktreePath, presets: [{ id: sample.id, timeoutMs: 4000, enqueueable: true }],
+    })) } });
+  });
+
+  it("stores the resolved launch on the selected tree and reads only Vault entry metadata", async () => {
+    const tls = { mode: "custom" as const, keyPath: "/keys/server", certPath: "/certs/server", caPath: null };
+    const resolved = { ...tls, keyPath: "/resolved/server", certPath: "/resolved/cert" };
+    const resolve = vi.fn(() => ({
+      preset: "node" as const, executable: "pnpm", args: ["dev", "--https"], portMethod: "environment" as const, tls: resolved,
+    }));
+    const vaultEntries = vi.fn(() => [{ name: "development", revision: 3 }]);
+    const f = await fixture(true, { commands: { resolve }, vaultEntries });
+    expect(await f.call("config.tls_set", { ...registration, ...tls })).toEqual({ ok: true, value: { ...registration, revision: 1 } });
+    expect(resolve).toHaveBeenCalledExactlyOnceWith(main.worktreePath, 4100, "node", tls);
+    expect(await f.call("config.read", registration)).toMatchObject({ ok: true, value: {
+      revision: 1, tlsMode: "custom", tlsKeyPath: resolved.keyPath, tlsCertPath: resolved.certPath,
+      executable: "pnpm", args: ["dev", "--https"], vaultEntries: [{ name: "development", revision: 3 }],
+    } });
+    expect(vaultEntries).toHaveBeenCalledExactlyOnceWith(registrationId);
+  });
+
+  it("allows installation inheritance and marks incomplete environments ineligible", async () => {
+    const f = await fixture(true, { testCommands });
+    const name = "integration";
+    const profile = { ...structure, name };
+    expect(await f.call("test_profile.structure_save", { ...profile, mode: "inherit-server-profile", serverProfile: "default" })).toMatchObject({ ok: true });
+    expect(await f.call("test_preset.assign_profile", { ...registration, name, presetId: sample.id })).toMatchObject({ ok: true });
+    const check = async (enqueueable: boolean) => {
+      const answer = await f.call("test_preset.list", registration);
+      expect(answer).toMatchObject({ ok: true, value: { worktrees: [main, other].map(({ worktreePath }) => ({
+        worktreePath, presets: [{ id: sample.id, timeoutMs: sample.timeoutMs, enqueueable }],
+      })) } });
+      expect(JSON.stringify(answer)).not.toContain(secret);
+    };
+    await check(true);
+    expect(await f.call("test_profile.structure_save", { ...profile, requiredVariables: variableNames })).toMatchObject({ ok: true });
+    await check(false);
+    expect(await f.call("test_profile.values_set", { ...values, name })).toMatchObject({ ok: true });
+    await check(true);
+  });
+
+  it("caps discovery across trees, drops prunable paths and refuses an oversized page", async () => {
+    const discover = vi.fn(() => Array.from({ length: 10 }, (_, n) => ({ ...sample, id: `node:test:${n}` })));
+    const f = await fixture(true, { testCommands: { discover } });
+    const trees = (base: string) => Array.from({ length: 70 }, (_, n) => ({
+      path: `/${base}/${n}`, head: "0".repeat(40), shortHead: "0000000", branch: null, detached: true, locked: false, prunable: n === 0,
+    }));
+    f.list.mockResolvedValue(trees("work"));
+    const page = await f.call("test_preset.list", registration) as { value: { worktrees: { worktreePath: string; presets: unknown[] }[] } };
+    expect(page.value.worktrees).toHaveLength(64);
+    expect(page.value.worktrees[0].worktreePath).toBe("/work/1");
+    expect(page.value.worktrees.flatMap(item => item.presets)).toHaveLength(256);
+    expect(discover).toHaveBeenCalledTimes(26);
+    f.list.mockResolvedValue(trees("a".repeat(1500)));
+    expect(await f.call("test_preset.list", registration)).toMatchObject({
+      ok: false, error: { category: "payload_too_large", reason: "discovery_limit", effect: null },
+    });
   });
 });

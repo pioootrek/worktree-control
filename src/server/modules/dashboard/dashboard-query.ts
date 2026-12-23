@@ -8,7 +8,6 @@ import type {
   ProjectSummary,
   Worktree,
   WorktreeMetadataStatus,
-  WorktreeTestPresets,
 } from "@/shared/contracts";
 import type { GitWorktreeReader } from "../../git-worktrees";
 import type { ProcessManager } from "../../process-manager";
@@ -27,7 +26,6 @@ const DEFAULT_MAX_BYTES = 8 * 1024 * 1024;
 
 interface CachedMetadata {
   worktrees: Worktree[];
-  testPresets: WorktreeTestPresets[];
 }
 
 interface CacheEntry {
@@ -54,7 +52,6 @@ export interface DashboardQueryDependencies {
   git: GitWorktreeReader;
   processes: ProcessManager;
   storage?: WorktreeStorageManager;
-  discoverPresets(project: Project, worktreePath: string): WorktreeTestPresets;
   capacity(projects?: ProjectSnapshot[]): DashboardResponse["capacity"];
   testQueue(): DashboardResponse["testQueue"];
   webExport?(projectId: string): WebExportStatus | null;
@@ -177,7 +174,7 @@ export class DashboardQueryService {
 
   private assemble(project: Project, entry: CacheEntry): ProjectSnapshot {
     entry.lastUsedAt = this.now();
-    const value = entry.value ?? { worktrees: [], testPresets: [] };
+    const value = entry.value ?? { worktrees: [] };
     const worktreePaths = value.worktrees.map(({ path }) => path);
     return {
       project: redactProject(project),
@@ -185,7 +182,6 @@ export class DashboardQueryService {
       worktrees: value.worktrees,
       lastLaunchedAt: this.dependencies.store.listWorktreeLaunches(project.id),
       storage: this.dependencies.storage?.snapshots(project.id, worktreePaths) ?? [],
-      testPresets: value.testPresets,
       testRuns: this.dependencies.store.listTestRuns(project.id, DASHBOARD_TEST_RUN_LIMIT),
       testHistoryComplete: true,
       metadata: this.metadataStatus(entry),
@@ -220,8 +216,7 @@ export class DashboardQueryService {
     const operation = (async () => {
       try {
         const worktrees = await this.dependencies.git.list(project.repositoryPath, { priority, includeInsights: true });
-        const testPresets = worktrees.map((worktree) => this.dependencies.discoverPresets(project, worktree.path));
-        const value = { worktrees, testPresets };
+        const value = { worktrees };
         const bytes = Buffer.byteLength(JSON.stringify(value));
         if (bytes > this.maxBytes) throw new Error("Metadane worktree przekraczają limit projekcji panelu.");
         this.evictFor(project.repositoryPath, bytes);

@@ -1,4 +1,5 @@
 // test-tier: heavy (network listeners, durable SQLite stores)
+import { CONFIG_TOOLS, PROFILE_TOOLS, TEST_CONFIG_TOOLS } from "./configuration-expectations-fixture";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -50,9 +51,9 @@ const PROJECT_TOOLS = ["project_archive", "project_create", "project_list", "pro
 const CLAIM_TOOLS = ["claim_acquire", "claim_release", "claim_renew"];
 const RUNTIME_TOOLS = ["runtime_metrics", "runtime_restart", "runtime_start", "runtime_stop", "runtime_switch"];
 const FULL_MCP_TOOLS = ["account_create", "account_disable", "account_enroll", "account_get", "account_list", "account_recover", "account_token_issue", "account_token_revoke",
-  "admin_role_grant", "admin_role_revoke", ...CLAIM_TOOLS, ...EXPECTED_KNOWLEDGE_TOOLS, ...PROJECT_TOOLS, "role_grant", "role_list", "role_revoke", ...RUNTIME_TOOLS,
-  "session_describe"];
-const AGENT_MCP_TOOLS = [...CLAIM_TOOLS, ...EXPECTED_KNOWLEDGE_AGENT_TOOLS, ...PROJECT_TOOLS, ...RUNTIME_TOOLS, "session_describe"];
+  "admin_role_grant", "admin_role_revoke", ...CLAIM_TOOLS, ...CONFIG_TOOLS, ...EXPECTED_KNOWLEDGE_TOOLS, ...PROFILE_TOOLS, ...PROJECT_TOOLS, "role_grant", "role_list", "role_revoke", ...RUNTIME_TOOLS,
+  "session_describe", ...TEST_CONFIG_TOOLS];
+const AGENT_MCP_TOOLS = [...CLAIM_TOOLS, ...CONFIG_TOOLS, ...EXPECTED_KNOWLEDGE_AGENT_TOOLS, ...PROFILE_TOOLS, ...PROJECT_TOOLS, ...RUNTIME_TOOLS, "session_describe", ...TEST_CONFIG_TOOLS];
 
 type Fault = "premature_write" | "early_release" | "omit_list_authentication";
 async function fixture(mode = "open", limits?: Parameters<typeof createOperationsMcp>[0]["limits"], fault?: Fault, projectIds = ["project-a"]) {
@@ -144,7 +145,7 @@ describe("request-scoped MCP adapter", () => {
     // M†: the account, provider account, token, role and approval tools are listed for full authority (open and token) and never for an agent (better-auth).
     const full = mode !== "better-auth";
     checkKnowledgeExpectations();
-    expect(FULL_MCP_TOOLS).toHaveLength(64); expect(AGENT_MCP_TOOLS).toHaveLength(50);
+    expect(FULL_MCP_TOOLS).toHaveLength(83); expect(AGENT_MCP_TOOLS).toHaveLength(69);
     for (const id of EXPECTED_KNOWLEDGE_ATTACHMENT_IDS) expect(AGENT_MCP_TOOLS, id).toContain(`knowledge_${id.slice("knowledge.".length)}`);
     expect((await client.listTools()).tools.map(t => t.name)).toEqual(full ? FULL_MCP_TOOLS : AGENT_MCP_TOOLS);
     const result = await client.callTool({ name: "session_describe", arguments: {} });

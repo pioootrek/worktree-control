@@ -51,6 +51,14 @@ export class DevVaultService {
     private readonly restoreBoundary: () => string | null = () => null,
   ) { this.cipher = new DevVaultCipher(keys); }
 
+  /** Called inside config.read admission. Only the outer index is opened. */
+  configurationEntries(registrationId: string): { name: string; revision: number }[] {
+    const snapshot = this.store.load(registrationId);
+    if (!snapshot) return [];
+    const state = this.cipher.open<VaultState>(snapshot.ciphertext, registrationId, "state", snapshot.version);
+    return state.profiles.map(({ id, revision }) => ({ name: id, revision }));
+  }
+
   execute(raw: unknown, actor: AuthenticatedPrincipal): { disclaimer: string; result: unknown } {
     try { return { disclaimer: DEV_VAULT_DISCLAIMER, result: this.executeChecked(raw, actor) }; }
     catch (error) {

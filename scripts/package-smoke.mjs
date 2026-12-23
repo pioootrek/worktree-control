@@ -409,7 +409,7 @@ async function main() {
   const common = ["--data-dir", data, "--state-dir", state];
   // The registered projects come from the `projects list` read (project.list, D3-1e): lock-first, the private socket
   // while a controller runs, otherwise the offline store. Its registrations carry no repository path; the fixture
-  // repository is discovered live through list_test_presets below.
+  // repository is discovered live through test_preset_list below.
   const projectsList = async () => JSON.parse((await run(cliCommand, ["projects", "list", ...common], { cwd: root, env: runtimeEnv })).stdout);
   // A removed command is refused without an alias, before any lock or store: its message on stderr, exit 1, no output.
   const refuseRemoved = async (args, env, prefix, label) => {
@@ -604,12 +604,15 @@ async function main() {
       // accounts_not_enabled outside better-auth mode, the 26 Knowledge content tools beside knowledge_create_thread
       // (D3-2b), knowledge_approve_memory among them for full authority only, and the five Knowledge attachment tools
       // (D3-2c), the six project and registration mutations (D3-3b) and project_wait right after project_status
-      // (D3-3c), plus the eight ordinary claim and runtime tools (D3-4/5), for 64 in all.
+      // (D3-3c), plus the eight ordinary claim and runtime tools (D3-4/5), and 19 configuration tools (D3-6), for 83 in all.
       check((await operations.listTools()).tools.map(tool => tool.name).join(",") === ["account_create", "account_disable", "account_enroll", "account_get", "account_list",
-        "account_recover", "account_token_issue", "account_token_revoke", "admin_role_grant", "admin_role_revoke", "claim_acquire", "claim_release", "claim_renew", ...KNOWLEDGE_OPERATIONS_TOOLS,
+        "account_recover", "account_token_issue", "account_token_revoke", "admin_role_grant", "admin_role_revoke", "claim_acquire", "claim_release", "claim_renew",
+        "config_environment_structure_set", "config_environment_values_read", "config_environment_values_set", "config_read", "config_tls_set",
+        ...KNOWLEDGE_OPERATIONS_TOOLS, "preset_timeout_set", "profile_delete", "profile_list", "profile_select", "profile_structure_save", "profile_values_read", "profile_values_set",
         "project_archive", "project_create", "project_list", "project_restore", "project_status", "project_wait", "project_worktrees",
         "registration_attach", "registration_detach", "registration_move", "role_grant", "role_list", "role_revoke",
-        "runtime_metrics", "runtime_restart", "runtime_start", "runtime_stop", "runtime_switch", "session_describe"].join(","), "Installed operations descriptors differ.");
+        "runtime_metrics", "runtime_restart", "runtime_start", "runtime_stop", "runtime_switch", "session_describe",
+        "test_preset_assign_profile", "test_preset_list", "test_profile_delete", "test_profile_list", "test_profile_structure_save", "test_profile_values_read", "test_profile_values_set"].join(","), "Installed operations descriptors differ.");
       const notEnabled = effect => JSON.stringify({ error: { category: "unavailable", status: 503, reason: "accounts_not_enabled", retry: "none", effect } });
       const accounts = await operations.callTool({ name: "account_list", arguments: {} });
       check(accounts.isError === true && JSON.stringify(accounts.structuredContent) === notEnabled(null),
@@ -816,9 +819,10 @@ async function main() {
     const { McpError } = await import(pathToFileURL(join(packageRoot, "node_modules", "@modelcontextprotocol", "sdk", "dist", "esm", "types.js")));
     const removed = ["get_identity", "list_projects", "get_project_status", "get_project_status_compact", "list_worktrees",
       "claim_project", "renew_project_claim", "release_project_claim", "start_project", "restart_project", "stop_project",
-      "claim_force_release", "runtime_force_stop"];
+      "claim_force_release", "runtime_force_stop", "get_project_configuration", "list_test_presets", "set_project_environment",
+      "list_environment_profiles", "save_environment_profile", "select_environment_profile", "delete_environment_profile",
+      "list_test_environment_profiles", "save_test_environment_profile", "delete_test_environment_profile", "assign_test_preset_profile", "set_test_preset_timeout"];
     const tools = (await client.listTools()).tools.map(({ name }) => name);
-    check(tools.includes("list_test_presets"), "Missing legacy MCP preset discovery.");
     for (const name of removed) {
       check(!tools.includes(name), `Removed legacy MCP tool is still listed: ${name}`);
       const result = await client.callTool({ name, arguments: name === "get_identity" || name === "list_projects" ? {} : { projectId: project.id } });
@@ -858,10 +862,6 @@ async function main() {
   });
   await step("mcp-runtime", async () => {
     const registrationId = project.id;
-    // Keep the remaining /mcp preset discovery proof. All lifecycle calls use /mcp/operations.
-    const presets = await client.callTool({ name: "list_test_presets", arguments: { projectId: registrationId } });
-    check(!presets.isError && JSON.parse(presets.content.find(part => part.type === "text").text).some(item => item.worktreePath === fixture),
-      "Fixture worktree was not discovered through test presets.");
     const { McpError } = await import(pathToFileURL(join(packageRoot, "node_modules", "@modelcontextprotocol", "sdk", "dist", "esm", "types.js")));
     const session = name => ({
       sdk: new Client({ name, version: "1" }),
@@ -909,6 +909,25 @@ async function main() {
       const trees = await call(holder, "project_worktrees", { projectId: parent.id });
       const paths = trees.registrations.find(row => row.registrationId === registrationId).worktrees.map(tree => tree.path);
       check(paths.includes(fixture) && paths.includes(alternate), "Missing runtime worktrees.");
+      const discovery = await call(holder, "test_preset_list", { registrationId });
+      check(discovery.worktrees.some(tree => tree.worktreePath === fixture)
+        && discovery.worktrees.every(tree => tree.presets.every(preset => typeof preset.enqueueable === "boolean" && !("command" in preset))),
+      "Installed preset discovery returned an unexpected projection.");
+      const name = "portable", variableNames = ["PORTABLE_VALUE"], literal = randomUUID();
+      const cli = await runWithInput(cliCommand, ["configuration", "profile.structure_save", "--input-stdin", ...common],
+        { registrationId, name, variableNames }, { cwd: root, env: runtimeEnv });
+      check(cli.code === 0 && !cli.truncated && JSON.parse(cli.stdout).name === name, "Could not create a profile through the installed CLI.");
+      const patch = { registrationId, name, values: { PORTABLE_VALUE: literal }, idempotencyKey: "portable-values-1" };
+      const receipt = await call(holder, "profile_values_set", patch);
+      check(receipt.name === name && receipt.variableNames.join() === variableNames.join() && !JSON.stringify(receipt).includes(literal)
+        && JSON.stringify(receipt) === JSON.stringify(await call(holder, "profile_values_set", patch)), "Unexpected value receipt or replay.");
+      for (const read of ["config_read", "profile_list"]) {
+        const structure = await call(holder, read, { registrationId });
+        check(!JSON.stringify(structure).includes(literal) && structure.environmentProfiles.some(profile =>
+          profile.name === name && profile.variableNames.includes("PORTABLE_VALUE")), "Unexpected profile structure.");
+      }
+      check((await call(holder, "profile_values_read", { registrationId, name })).values.PORTABLE_VALUE === literal,
+        "An explicit value read did not return the saved literal.");
       const before = await status(holder);
       check(before.claim === "none" && before.phase === "stopped", "Unexpected initial runtime state.");
       const acquired = await call(holder, "claim_acquire", { registrationId, worktreePath: fixture, reason: "Portable package verification",
@@ -928,11 +947,12 @@ async function main() {
       const foreign = await status(other);
       check(foreign.claim === "other" && foreign.claimWorktreePath === fixture && !("ownClaim" in foreign) && !("forceReleaseClaimId" in foreign)
         && !JSON.stringify(foreign).includes(claimId), "Another session received the holder's claim details.");
-      for (const [name, args] of [["runtime_start", { worktreePath: fixture }], ["claim_release", { claimId }]]) {
+      for (const [name, args] of [["runtime_start", { worktreePath: fixture }], ["claim_release", { claimId }], ["profile_delete", { name: "portable" }]]) {
         const refusal = await other.sdk.callTool({ name, arguments: { registrationId, ...args } }).then(() => null, error => error);
         check(refusal instanceof McpError && refusal.code === -32000 && refusal.data?.category === "claim_held"
           && refusal.data.reason === "claim_held_by_another_session" && refusal.data.effect === "not_started", `Unexpected second-session ${name} answer.`);
       }
+      await call(holder, "profile_delete", { registrationId, name });
       await runtime("start", "start-1", fixture);
       const first = await waitFor(() => health(fixture), "Fixture did not start");
       await held("running");

@@ -1,7 +1,6 @@
 import { authenticationJson, hasProviderCookie, type AuthenticationHttp } from "./transports/authentication-http";
 import type { DevVaultOperations } from "./modules/dev-vault";
 import { devVaultFailure, executeDevVault } from "./transports/dev-vault";
-import { testPresetTimeoutSchema } from "./modules/verification";
 import type { McpDiagnosticsResponse } from "@/shared/contracts/mcp-diagnostics";
 import { handleUserBackupHttp } from "./transports/user-backup-http";
 import { handleBackupHttp } from "./transports/backup-http";
@@ -15,7 +14,7 @@ import { createReadStream, existsSync, statSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { extname, join, normalize, resolve, sep } from "node:path";
 
-import type { DashboardLiveResponse, DashboardResponse, DashboardSection, McpStatus, ProjectSnapshot, TestEnvironmentMode, TestEnvironmentProfile } from "@/shared/contracts";
+import type { DashboardLiveResponse, DashboardResponse, DashboardSection, McpStatus, ProjectSnapshot } from "@/shared/contracts";
 import { ControlService } from "./control-service";
 import { localeFrom } from "../i18n/messages";
 import { localizeServerMessage } from "../i18n/server-errors";
@@ -53,24 +52,6 @@ function requiredString(record: JsonRecord, key: string, max: number): string {
   return value;
 }
 
-function parseTlsSettings(value: unknown): {
-  mode: "off" | "generated" | "custom";
-  keyPath: string | null;
-  certPath: string | null;
-  caPath: string | null;
-} {
-  const record = strictRecord(value, ["mode", "keyPath", "certPath", "caPath"]);
-  const mode = record.mode;
-  if (mode !== "off" && mode !== "generated" && mode !== "custom") throw new Error("Nieprawidłowy tryb HTTPS.");
-  const nullablePath = (key: string): string | null => {
-    const value = record[key];
-    if (value === undefined || value === null || value === "") return null;
-    if (typeof value !== "string" || value.length > 4096) throw new Error(`Nieprawidłowe pole ${key}.`);
-    return value;
-  };
-  return { mode, keyPath: nullablePath("keyPath"), certPath: nullablePath("certPath"), caPath: nullablePath("caPath") };
-}
-
 function parseCapacitySettings(value: unknown): { enabled: boolean; limit: number } {
   const record = strictRecord(value, ["enabled", "limit"]);
   if (typeof record.enabled !== "boolean") throw new Error("Nieprawidłowe pole enabled.");
@@ -101,65 +82,6 @@ function parseTestRun(value: unknown): { worktreePath: string; presetId: string;
     presetId: requiredString(record, "presetId", 160),
     ...(args ? { args } : {}),
   };
-}
-
-function parseEnvironment(value: unknown): Record<string, string> {
-  const record = strictRecord(value, ["environment"]);
-  const environment = record.environment;
-  if (!environment || typeof environment !== "object" || Array.isArray(environment)) throw new Error("Nieprawidłowe pole environment.");
-  return environment as Record<string, string>;
-}
-
-function parseEnvironmentProfile(value: unknown): { name: string; environment: Record<string, string>; restart: boolean } {
-  const record = strictRecord(value, ["name", "environment", "restart"]);
-  const environment = record.environment;
-  if (!environment || typeof environment !== "object" || Array.isArray(environment)) throw new Error("Nieprawidłowe pole environment.");
-  if (record.restart !== undefined && typeof record.restart !== "boolean") throw new Error("Nieprawidłowe pole restart.");
-  return { name: requiredString(record, "name", 40), environment: environment as Record<string, string>, restart: record.restart === true };
-}
-
-interface TestProfileInput {
-  name: string;
-  environment: Record<string, string>;
-  mode: TestEnvironmentMode;
-  serverProfile: string | null;
-  nodeEnv: TestEnvironmentProfile["nodeEnv"];
-  requiredVariables: string[];
-}
-
-function parseTestEnvironmentProfile(value: unknown): TestProfileInput {
-  const record = strictRecord(value, ["name", "environment", "mode", "serverProfile", "nodeEnv", "requiredVariables"]);
-  const environment = record.environment;
-  if (!environment || typeof environment !== "object" || Array.isArray(environment)) throw new Error("Nieprawidłowe pole environment.");
-  const mode = record.mode === undefined ? "clean" : record.mode;
-  if (mode !== "clean" && mode !== "inherit-server-profile") throw new Error("Nieprawidłowe pole mode.");
-  const nodeEnv = record.nodeEnv === undefined || record.nodeEnv === null ? null : record.nodeEnv;
-  if (nodeEnv !== null && !["development", "production", "test"].includes(nodeEnv as string)) throw new Error("Nieprawidłowe pole nodeEnv.");
-  const requiredVariables = record.requiredVariables === undefined ? [] : record.requiredVariables;
-  if (!Array.isArray(requiredVariables) || requiredVariables.some((entry) => typeof entry !== "string")) throw new Error("Nieprawidłowe pole requiredVariables.");
-  const serverProfile = record.serverProfile === undefined || record.serverProfile === null ? null : record.serverProfile;
-  if (serverProfile !== null && typeof serverProfile !== "string") throw new Error("Nieprawidłowe pole serverProfile.");
-  return {
-    name: requiredString(record, "name", 40),
-    environment: environment as Record<string, string>,
-    mode,
-    serverProfile,
-    nodeEnv: nodeEnv as TestEnvironmentProfile["nodeEnv"],
-    requiredVariables: requiredVariables as string[],
-  };
-}
-
-function parseTestPresetProfile(value: unknown): { presetId: string; name: string | null } {
-  const record = strictRecord(value, ["presetId", "name"]);
-  const name = record.name === undefined || record.name === null ? null : record.name;
-  if (name !== null && typeof name !== "string") throw new Error("Nieprawidłowe pole name.");
-  return { presetId: requiredString(record, "presetId", 160), name: name as string | null };
-}
-
-function parseProfileSelection(value: unknown): { name: string; restart: boolean } {
-  const record = strictRecord(value, ["name", "restart"]);
-  if (record.restart !== undefined && typeof record.restart !== "boolean") throw new Error("Nieprawidłowe pole restart.");
-  return { name: requiredString(record, "name", 40), restart: record.restart === true };
 }
 
 function parseStorageRefresh(value: unknown): { worktreePath: string } {
@@ -215,10 +137,6 @@ function localizedProjectSnapshot(snapshot: ProjectSnapshot, locale: "pl" | "en"
         ...snapshot.runtime,
         error: snapshot.runtime.error ? localizeServerMessage(snapshot.runtime.error, locale) : null,
       },
-      testPresets: snapshot.testPresets.map((entry) => ({
-        ...entry,
-        error: entry.error ? localizeServerMessage(entry.error, locale) : null,
-      })),
       testRuns: snapshot.testRuns.map((run) => ({
         ...run,
         error: run.error ? localizeServerMessage(run.error, locale) : null,
@@ -272,14 +190,15 @@ function localizedLive(response: DashboardLiveResponse, locale: "pl" | "en"): Da
  *   `archive_project`, `restore_project` and `link_runtime` are `project.archive`,
  *   `project.restore`, `registration.attach` and `registration.move`.
  * - D3-4/5: claim and runtime handlers, including both project subpaths and runtime metrics.
+ * - D3-6: TLS, environments, profiles and preset settings, including the account envelope.
  *
  * The pathname is derived exactly as the legacy router derives it, so every spelling that once
  * reached a handler is refused. The remaining project subpaths and
  * `GET /api/directories` stay on the legacy router.
  */
-const RETIRED_API_PATHS: ReadonlySet<string> = new Set(["/api/identity", "/api/runtime/read", "/api/runtime/mutate", "/api/metrics", "/api/projects", "/api/identity/admin", "/api/knowledge"]);
-/** D3-3b: `DELETE /api/projects/<id>`, replaced by `registration.detach`. D3-4/5 also retire the reservation and operation handlers. */
-const RETIRED_PROJECT_PATH = /^\/api\/projects\/[^/]+(?:\/(?:operation|reservation))?$/;
+const RETIRED_API_PATHS: ReadonlySet<string> = new Set(["/api/identity", "/api/runtime/read", "/api/runtime/mutate", "/api/runtime/configuration", "/api/metrics", "/api/projects", "/api/identity/admin", "/api/knowledge"]);
+/** Registration removal (D3-3b) and the claim, runtime and configuration subpaths (D3-4 through D3-6). */
+const RETIRED_PROJECT_PATH = /^\/api\/projects\/[^/]+(?:\/(?:operation|reservation|tls|environment|environment-profiles|environment-profile-selection|test-environment-profiles|test-preset-timeouts|test-preset-profiles))?$/;
 
 function retiredApiPath(request: IncomingMessage): boolean {
   let pathname: string;
@@ -647,91 +566,6 @@ export function createControllerServer(options: {
             json(response, 200, { project });
             return;
           }
-        }
-        const tlsMatch = url.pathname.match(/^\/api\/projects\/([^/]+)\/tls$/);
-        if (request.method === "POST" && tlsMatch) {
-          await options.service.setProjectTls(
-            decodeURIComponent(tlsMatch[1]),
-            parseTlsSettings(await readJson(request)),
-          );
-          options.events.publish({ kinds: ["topology"], projectIds: [decodeURIComponent(tlsMatch[1])] });
-          json(response, 200, { ok: true });
-          return;
-        }
-        const environmentMatch = url.pathname.match(/^\/api\/projects\/([^/]+)\/environment$/);
-        if (request.method === "POST" && environmentMatch) {
-          const project = await options.service.setProjectEnvironment(
-            decodeURIComponent(environmentMatch[1]),
-            parseEnvironment(await readJson(request)),
-          );
-          options.events.publish({ kinds: ["topology"], projectIds: [decodeURIComponent(environmentMatch[1])] });
-          json(response, 200, { project });
-          return;
-        }
-        const profilesMatch = url.pathname.match(/^\/api\/projects\/([^/]+)\/environment-profiles$/);
-        if (request.method === "POST" && profilesMatch) {
-          const input = parseEnvironmentProfile(await readJson(request));
-          const project = await options.service.saveEnvironmentProfile(
-            decodeURIComponent(profilesMatch[1]), input.name, input.environment, { owner: "local-user" }, input.restart,
-          );
-          options.events.publish({ kinds: ["topology", "metadata"], projectIds: [decodeURIComponent(profilesMatch[1])] });
-          json(response, 200, { project });
-          return;
-        }
-        if (request.method === "DELETE" && profilesMatch) {
-          const input = parseProfileSelection(await readJson(request));
-          const project = await options.service.deleteEnvironmentProfile(decodeURIComponent(profilesMatch[1]), input.name);
-          options.events.publish({ kinds: ["topology", "metadata"], projectIds: [decodeURIComponent(profilesMatch[1])] });
-          json(response, 200, { project });
-          return;
-        }
-        const profileSelectionMatch = url.pathname.match(/^\/api\/projects\/([^/]+)\/environment-profile-selection$/);
-        if (request.method === "POST" && profileSelectionMatch) {
-          const input = parseProfileSelection(await readJson(request));
-          const project = await options.service.selectEnvironmentProfile(
-            decodeURIComponent(profileSelectionMatch[1]), input.name, { owner: "local-user" }, input.restart,
-          );
-          options.events.publish({ kinds: ["topology", "metadata"], projectIds: [decodeURIComponent(profileSelectionMatch[1])] });
-          json(response, 200, { project });
-          return;
-        }
-        const testProfilesMatch = url.pathname.match(/^\/api\/projects\/([^/]+)\/test-environment-profiles$/);
-        if (request.method === "GET" && testProfilesMatch) {
-          json(response, 200, options.service.testEnvironmentProfiles(decodeURIComponent(testProfilesMatch[1])));
-          return;
-        }
-        if (request.method === "POST" && testProfilesMatch) {
-          const input = parseTestEnvironmentProfile(await readJson(request));
-          const project = await options.service.saveTestEnvironmentProfile(decodeURIComponent(testProfilesMatch[1]), input);
-          options.events.publish({ kinds: ["topology", "metadata"], projectIds: [decodeURIComponent(testProfilesMatch[1])] });
-          json(response, 200, { project });
-          return;
-        }
-        if (request.method === "DELETE" && testProfilesMatch) {
-          const input = parseProfileSelection(await readJson(request));
-          const project = await options.service.deleteTestEnvironmentProfile(decodeURIComponent(testProfilesMatch[1]), input.name);
-          options.events.publish({ kinds: ["topology", "metadata"], projectIds: [decodeURIComponent(testProfilesMatch[1])] });
-          json(response, 200, { project });
-          return;
-        }
-        const testPresetTimeoutMatch = url.pathname.match(/^\/api\/projects\/([^/]+)\/test-preset-timeouts$/);
-        if (request.method === "POST" && testPresetTimeoutMatch) {
-          const input = testPresetTimeoutSchema.parse(await readJson(request));
-          const projectId = decodeURIComponent(testPresetTimeoutMatch[1]);
-          const project = await options.service.setTestPresetTimeout(projectId, input.presetId, input.timeoutMs);
-          options.events.publish({ kinds: ["topology", "metadata"], projectIds: [projectId] });
-          json(response, 200, { project });
-          return;
-        }
-        const testPresetProfileMatch = url.pathname.match(/^\/api\/projects\/([^/]+)\/test-preset-profiles$/);
-        if (request.method === "POST" && testPresetProfileMatch) {
-          const input = parseTestPresetProfile(await readJson(request));
-          const project = await options.service.assignTestPresetProfile(
-            decodeURIComponent(testPresetProfileMatch[1]), input.presetId, input.name,
-          );
-          options.events.publish({ kinds: ["topology", "metadata"], projectIds: [decodeURIComponent(testPresetProfileMatch[1])] });
-          json(response, 200, { project });
-          return;
         }
         const storageRefreshMatch = url.pathname.match(/^\/api\/projects\/([^/]+)\/storage\/refresh$/);
         if (request.method === "POST" && storageRefreshMatch) {

@@ -1,4 +1,5 @@
 // test-tier: heavy (child processes, network listeners)
+import { CONFIG_TOOLS, PROFILE_TOOLS, TEST_CONFIG_TOOLS } from "./configuration-expectations-fixture";
 import * as nodeHttp from "node:http";
 import * as nodeHttps from "node:https";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -1975,9 +1976,9 @@ describe("MCP listener boundary conformance", () => {
     const claimTools = ["claim_acquire", "claim_release", "claim_renew"];
     const runtimeTools = ["runtime_metrics", "runtime_restart", "runtime_start", "runtime_stop", "runtime_switch"];
     expect((await client.listTools()).tools.map(tool => tool.name)).toEqual(mode === "better-auth"
-      ? [...claimTools, ...EXPECTED_KNOWLEDGE_AGENT_TOOLS, ...projectTools, ...runtimeTools, "session_describe"]
+      ? [...claimTools, ...CONFIG_TOOLS, ...EXPECTED_KNOWLEDGE_AGENT_TOOLS, ...PROFILE_TOOLS, ...projectTools, ...runtimeTools, "session_describe", ...TEST_CONFIG_TOOLS]
       : ["account_create", "account_disable", "account_enroll", "account_get", "account_list", "account_recover", "account_token_issue", "account_token_revoke", "admin_role_grant", "admin_role_revoke",
-      ...claimTools, ...EXPECTED_KNOWLEDGE_TOOLS, ...projectTools, "role_grant", "role_list", "role_revoke", ...runtimeTools, "session_describe"]);
+      ...claimTools, ...CONFIG_TOOLS, ...EXPECTED_KNOWLEDGE_TOOLS, ...PROFILE_TOOLS, ...projectTools, "role_grant", "role_list", "role_revoke", ...runtimeTools, "session_describe", ...TEST_CONFIG_TOOLS]);
     expect((await client.callTool({ name: "session_describe", arguments: {} })).structuredContent).toMatchObject({ listener: "mcp", mode });
     // The pinned SDK sent initialize unbound (an open), then the handle with notifications/initialized, the listing and the
     // call; its GET for a stream was answered 405 before any mint.

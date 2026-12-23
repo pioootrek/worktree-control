@@ -23,6 +23,13 @@ import { claimOperationIds, isClaimId, isClaimWorktreePath, parseClaimInput, typ
 import { ClaimResultError, parseClaimResult } from "@/shared/contracts/claim-results";
 import { parseRuntimeInput, runtimeMutationIds, type RuntimeInput, type RuntimeMutationId, type RuntimeOperationId } from "@/shared/contracts/runtime-operations";
 import { RuntimeResultError, parseRuntimeResult, type RuntimeMetricsItem, type RuntimeResults } from "@/shared/contracts/runtime-results";
+import {
+  configurationMutationIds, isConfigurationOperationId, parseConfigurationInput,
+  type ConfigurationInput, type ConfigurationMutationId, type ConfigurationOperationId,
+} from "@/shared/contracts/configuration-operations";
+import { decodeConfigurationResult, type ConfigurationResult } from "@/shared/contracts/configuration-results";
+import { CONFIGURATION_VALUE_BYTES, configurationLargeReads, configurationValueWrites } from "@/shared/contracts/configuration-limits";
+import { pageLargeRequests, type LargeRequestPriority } from "@/features/projects/large-request-gate";
 import { knowledgeThreadContentConfirms, knowledgeWriteConfirmationFault } from "@/features/knowledge/knowledge-write-confirmation";
 import { knowledgeAttachmentAnswer } from "@/features/knowledge/knowledge-attachment-answers";
 
@@ -197,6 +204,14 @@ import { knowledgeAttachmentAnswer } from "@/features/knowledge/knowledge-attach
  * and a detail (or, for a parentless registration only, a list entry) the own
  * claim and the force-release target; each is validated against the claim
  * relation and none is ever guessed.
+ *
+ * Configuration (D3-6). `configurationOperation` sends one of the nineteen configuration, profile and preset
+ * operations: the seven reads under the read rules, the twelve mutations (and nothing else) under the single-send
+ * and key rules of a project mutation. Structure and literal values are separate operations; only a values read
+ * answers with literals and only a values write sends them, and nothing here keeps either. The large reads and the
+ * value writes, like each `runtime.metrics` page, first take one of the page's two large slots
+ * (`large-request-gate.ts`), so this page never sends more large requests than the controller admits; `priority`
+ * `low` marks a dashboard's bulk structure refresh, which yields to metrics and to a dialog's own requests.
  *
  * Nothing here sends to the retired `/api/knowledge` route: every request is
  * `POST /api/operations/{id}`. `tabCoordinationEnd` gives the handle's end
@@ -457,7 +472,9 @@ const IDEMPOTENCY_HEADER = "Idempotency-Key";
  * refusal's effect state; `idempotencyKey` adds `Idempotency-Key`; `serialized` is the body when already encoded;
  * `responseBytes` is the operation's own answer bound, when it has one.
  */
-async function post(prepared: Prepared, operation: ProjectReadOperationId | CoordinationOperationId | KnowledgeOperationId | ProjectMutationId | ClaimOperationId | RuntimeOperationId, input: object,
+async function post(prepared: Prepared,
+  operation: ProjectReadOperationId | CoordinationOperationId | KnowledgeOperationId | ProjectMutationId | ClaimOperationId | RuntimeOperationId | ConfigurationOperationId,
+  input: object,
   signal: AbortSignal | undefined,
   options: { presentation?: string; mutation?: boolean; idempotencyKey?: string; serialized?: string; responseBytes?: number } = {}): Promise<unknown> {
   checkAborted(signal);
@@ -1460,9 +1477,10 @@ export async function runtimeMetrics(credential: ProjectReadCredential, options:
       const request: RuntimeInput<"runtime.metrics"> = { limit, cursor };
       let answer: unknown;
       try {
-        answer = await post(prepared, "runtime.metrics", cursor === null ? { limit } : { limit, cursor }, signal, {
+        // Each page is a large request: it takes one of the page's large slots, ahead of bulk structure reads.
+        answer = await pageLargeRequests.run("high", signal, () => post(prepared, "runtime.metrics", cursor === null ? { limit } : { limit, cursor }, signal, {
           ...(presentation === undefined ? {} : { presentation }), responseBytes: METRICS_RESPONSE_BYTES,
-        });
+        }));
       } catch (error) {
         if (error instanceof ProjectReadError && error.category === "payload_too_large" && error.reason === "response_too_large" && limit > 1) {
           limit = Math.max(1, Math.floor(limit / 2));
@@ -1483,6 +1501,85 @@ export async function runtimeMetrics(credential: ProjectReadCredential, options:
       cursor = page.nextCursor;
     }
   });
+}
+
+// Configuration, profiles and presets (D3-6) -----------------------------------
+
+/** Own names of the twelve configuration mutations only; the other seven configuration operations are reads. */
+export function isConfigurationMutationId(operation: unknown): operation is ConfigurationMutationId {
+  return typeof operation === "string" && (configurationMutationIds as readonly string[]).includes(operation);
+}
+
+const NAMED_ANSWERS: ReadonlySet<ConfigurationOperationId> = new Set<ConfigurationOperationId>([
+  "profile.values_read", "profile.structure_save", "profile.values_set", "profile.delete", "profile.select",
+  "test_profile.values_read", "test_profile.structure_save", "test_profile.values_set", "test_profile.delete",
+]);
+
+/**
+ * The checked copy of a configuration answer for the parsed request: `decodeConfigurationResult` decides its shape,
+ * and it must name the registration asked for and, where the request named a profile, that profile. A values write
+ * must report every name it patched among the profile's names.
+ */
+function configurationAnswer<N extends ConfigurationOperationId>(operation: N, request: ConfigurationInput<N>, answer: unknown): ConfigurationResult<N> {
+  let result: ConfigurationResult<N>;
+  try { result = decodeConfigurationResult(operation, answer); } catch { throw malformed(); }
+  const sent = request as { registrationId: string; name?: string | null; values?: Record<string, string | null> };
+  const got = result as { registrationId: string; name?: string; variableNames?: readonly string[] };
+  if (got.registrationId !== sent.registrationId) throw mismatched();
+  if (NAMED_ANSWERS.has(operation) && got.name !== sent.name) throw mismatched();
+  if (sent.values !== undefined && got.variableNames !== undefined && Object.keys(sent.values).some(key => !got.variableNames!.includes(key))) throw mismatched();
+  return result;
+}
+
+/**
+ * One configuration, profile or preset operation (D3-6: dispositions 3.5 without Godot Web, and `test_preset.list`) as
+ * `POST /api/operations/<id>`, under the same credential, bounds and tab coordination as every other request here.
+ * The input must pass the shared `parseConfigurationInput` and never carries `idempotencyKey`; the body sent is the
+ * caller's input as serialized once.
+ *
+ * A read (`config.read`, `config.environment_values_read`, `profile.list`, `profile.values_read`, `test_profile.list`,
+ * `test_profile.values_read`, `test_preset.list`) never carries a key and is repeated once with a fresh binding after a
+ * stale binding refusal, like every read. A mutation takes at most one key, is sent at most once, and reports an
+ * unclassified failure after sending with the effect `unknown`, like a project mutation. Literal values travel only
+ * in a values read's answer and a values write's body: a values write may send up to the contract's
+ * `CONFIGURATION_VALUE_BYTES`, the large reads may answer up to that bound, and everything else keeps 64 KiB out and
+ * the transport's 256 KiB in. An answer is delivered only as the checked copy `configurationAnswer` gives.
+ */
+export async function configurationOperation<N extends ConfigurationOperationId>(credential: ProjectReadCredential, operation: N, input: object,
+  options: { idempotencyKey?: string; signal?: AbortSignal; tab?: TabCoordination; priority?: LargeRequestPriority } = {}): Promise<ConfigurationResult<N>> {
+  const prepared = prepare(credential);
+  if (!isConfigurationOperationId(operation)) throw localError("unknown_operation");
+  const raw = plainInput(input);
+  if (Object.prototype.hasOwnProperty.call(raw, "idempotencyKey")) throw localError("invalid_input");
+  const { idempotencyKey: key, signal, tab, priority = "high" } = options;
+  const write = isConfigurationMutationId(operation);
+  if (key !== undefined && (!write || typeof key !== "string" || !IDEMPOTENCY_KEY.test(key))) throw localError("invalid_idempotency_key");
+  let serialized: string;
+  // The parsed body as sent: the answer is confirmed against it, never against `raw`, which the caller may change.
+  let request: ConfigurationInput<N>;
+  try { serialized = JSON.stringify(raw); request = parseConfigurationInput(operation, JSON.parse(serialized)); } catch { throw localError("invalid_input"); }
+  const requestBytes = (configurationValueWrites as readonly string[]).includes(operation) ? CONFIGURATION_VALUE_BYTES : PROJECT_MUTATION_BODY_BYTES;
+  if (new TextEncoder().encode(serialized).byteLength > requestBytes) throw localError("request_too_large");
+  const largeRead = (configurationLargeReads as readonly string[]).includes(operation);
+  const responseBytes = largeRead ? CONFIGURATION_VALUE_BYTES : MAX_RESPONSE_BYTES;
+  // A large request waits for one of the page's large slots before its coordination is presented (`large-request-gate.ts`).
+  const large = largeRead || (configurationValueWrites as readonly string[]).includes(operation);
+  const send = <T>(work: () => Promise<T>): Promise<T> => (large ? pageLargeRequests.run(priority, signal, work) : work());
+  if (!write) {
+    return send(() => coordinated(prepared, tab, signal, async presentation => configurationAnswer(operation, request, await post(prepared, operation, raw, signal, {
+      ...(presentation === undefined ? {} : { presentation }), serialized, responseBytes,
+    }))));
+  }
+  return send(() => coordinated(prepared, tab, signal, async presentation => {
+    try {
+      const answer = await post(prepared, operation, raw, signal, {
+        ...(presentation === undefined ? {} : { presentation }), mutation: true, ...(key === undefined ? {} : { idempotencyKey: key }), serialized, responseBytes,
+      });
+      return configurationAnswer(operation, request, answer);
+    } catch (error) {
+      throw sentWriteFailure(error);
+    }
+  }, true));
 }
 
 /**

@@ -21,7 +21,7 @@ export interface ResolvedTestEnvironment {
 
 export interface TestEnvironmentInput {
   project: Project;
-  worktree: Worktree;
+  worktree: Pick<Worktree, "path">;
   profile: TestEnvironmentProfile;
   controllerEnvironment?: Readonly<Record<string, string | undefined>>;
 }
@@ -55,7 +55,7 @@ export function resolveTestEnvironment(input: TestEnvironmentInput): ResolvedTes
     ...controllerMetadata(project, worktree, profile),
     ...(profile.nodeEnv ? { NODE_ENV: profile.nodeEnv } : {}),
   };
-  const missing = profile.requiredVariables.filter((name) => environment[name] === undefined);
+  const missing = profile.requiredVariables.filter((name) => !Object.hasOwn(environment, name) || environment[name] === undefined);
   if (missing.length > 0) {
     throw new Error(`Profil testowy ${profile.name} wymaga zmiennych, których nie zdefiniowano: ${missing.join(", ")}.`);
   }
@@ -72,7 +72,7 @@ export function resolveTestEnvironment(input: TestEnvironmentInput): ResolvedTes
  * Metadata for the test process under `WORKTREE_CONTROL*` names. The same values are also set under
  * the pre-rename `WORKTREE_SWITCHER*` names so existing project scripts keep working.
  */
-function controllerMetadata(project: Project, worktree: Worktree, profile: TestEnvironmentProfile): Record<string, string> {
+function controllerMetadata(project: Project, worktree: Pick<Worktree, "path">, profile: TestEnvironmentProfile): Record<string, string> {
   const scheme = project.tlsMode === "off" ? "http" : "https";
   const values: Record<string, string> = {
     "": "1",

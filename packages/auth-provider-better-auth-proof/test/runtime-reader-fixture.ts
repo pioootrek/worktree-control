@@ -6,6 +6,7 @@ import { createServer } from "node:http";
 import { join } from "node:path";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { expect, vi } from "vitest";
+import { configurationFixture } from "@/server/configuration-fixture";
 import { ControlService } from "@/server/control-service";
 import { createControllerAuthentication } from "@/server/bootstrap/authentication";
 import { listenAdminSocket } from "@/server/admin-socket";
@@ -27,7 +28,7 @@ import { legacyMemberships } from "./legacy-memberships";
 export const EXISTING_HUMAN = "69849424-2aba-4fdd-b4fa-a394a77a193c";
 export const SECRET = "sentinel-foreign-lease-env-command-log";
 let peers = 1;
-export async function runtimeReaderFixture(options: { verification?: boolean; configuration?: boolean } = {}) {
+export async function runtimeReaderFixture(options: { verification?: boolean } = {}) {
   const files = cliFixture(), lock = acquireControllerLock(files.paths.controllerLockPath), store = new SqliteStateStore(files.paths.databasePath);
   const repoA = options.verification ? join(files.root,"a") : "/code/a", repoB = options.verification ? join(files.root,"b") : "/code/b";
   if (options.verification) { mkdirSync(repoA); mkdirSync(repoB); }
@@ -43,7 +44,7 @@ export async function runtimeReaderFixture(options: { verification?: boolean; co
   const principal = { id: seedHuman(store) };
   const a = store.addProject({ name: "Runtime A", repositoryPath: repoA, port: 3721, executable: "node", args: [SECRET] });
   const b = store.addProject({ name: "Runtime B", repositoryPath: repoB, port: 3722, executable: "node", args: [SECRET] });
-  store.updateProjectEnvironment(a.id, { SECRET }, "fixture");
+  configurationFixture(store, a.id).profile("default", { SECRET });
   // Same text ID in different namespaces. Neither membership nor a link grants the other.
   store.saveKnowledgeProject({ id: a.id, name: "Knowledge A", status: "active", revision: 1, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() }, "fixture");
   seedHumanKnowledge(store, EXISTING_HUMAN, a.id, ["knowledge:read", "knowledge:write"]);
@@ -127,7 +128,7 @@ export async function runtimeReaderFixture(options: { verification?: boolean; co
   }) };
   const manager = options.verification ? await store.admission.run(() => new TestJobManager(store,nullLogWriter)) : undefined;
   const service = new ControlService(store, git, processes, undefined, commands as never, undefined, undefined,
-    (options.verification || options.configuration) ? testCommands as unknown as ProjectTestCommandResolver : undefined, manager, undefined, undefined, undefined, composition.identity);
+    options.verification ? testCommands as unknown as ProjectTestCommandResolver : undefined, manager, undefined, undefined, undefined, composition.identity);
 
   const admin = await listenAdminSocket(files.paths.adminSocketPath, body => composition.execute(body));
   const entry = join(files.root, "runtime-provider.mjs"); writeFileSync(entry, `export { authenticationProvider } from ${JSON.stringify(PROVIDER_ENTRY)};`, { mode: 0o600 });
@@ -137,7 +138,7 @@ export async function runtimeReaderFixture(options: { verification?: boolean; co
   // after `listen` reaches the same adapter, runtime and pinned configuration. No cookie runtime read route is bound:
   // human project reads are the shared project.* operations since D3-1e (provider-project-reads.test.ts); the
   // ControlService scoped reads stay reachable directly, inside admission, for the deferred membership APIs.
-  const binding = Object.freeze({ origin: ORIGIN, ...(options.verification ? {verification:service} : {}), ...(options.configuration ? {configuration:service} : {}), trustedFixturePeer: peer });
+  const binding = Object.freeze({ origin: ORIGIN, ...(options.verification ? {verification:service} : {}), trustedFixturePeer: peer });
   const prepare = () => composition.prepareBrowserAuthentication(binding);
   let http: ReturnType<typeof createServer> | undefined;
   const listen = async () => {

@@ -1,3 +1,4 @@
+import { configurationLargeReads, configurationValueWrites } from "@/shared/contracts/configuration-limits";
 /**
  * The local budget of large operations requests (D3-2c). A request of an
  * operation whose request or response allowance exceeds the ordinary ones
@@ -24,6 +25,7 @@ export const OPERATIONS_LARGE_BODY_BYTES = (256 + 4) * 1024;
  * above the ordinary response allowance.
  */
 export const OPERATIONS_LARGE_OPERATIONS: readonly string[] = Object.freeze([
+  ...configurationLargeReads, ...configurationValueWrites,
   "knowledge.attachment", "knowledge.attachments", "knowledge.check_attachment_batch", "knowledge.create_attachment", "runtime.metrics",
 ]);
 const LARGE = new Set(OPERATIONS_LARGE_OPERATIONS);

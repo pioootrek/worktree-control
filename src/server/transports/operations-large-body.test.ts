@@ -36,7 +36,10 @@ describe("large operations", () => {
     ]);
     expect([...OPERATIONS_LARGE_OPERATIONS].sort()).toEqual([...derived].sort());
     expect([...OPERATIONS_LARGE_OPERATIONS].sort()).toEqual([
-      "knowledge.attachment", "knowledge.attachments", "knowledge.check_attachment_batch", "knowledge.create_attachment", "runtime.metrics",
+      "config.environment_values_read", "config.environment_values_set", "config.read",
+      "knowledge.attachment", "knowledge.attachments", "knowledge.check_attachment_batch", "knowledge.create_attachment",
+      "profile.list", "profile.values_read", "profile.values_set", "runtime.metrics",
+      "test_profile.list", "test_profile.values_read", "test_profile.values_set",
     ]);
     expect(Object.isFrozen(OPERATIONS_LARGE_OPERATIONS)).toBe(true);
   });

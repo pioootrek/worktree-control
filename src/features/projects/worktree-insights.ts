@@ -8,7 +8,7 @@ export const worktreeSorts: WorktreeSort[] = ["launched-desc", "launched-asc", "
  * The rows of one project's worktrees. `claimPin` is the worktree an active claim of the registration pins, from the
  * registry; null when there is no claim or its pin was not released. A pinned worktree is never "inactive".
  */
-export function worktreeInsights(snapshot: ProjectSnapshot, now: number, claimPin: string | null = null) {
+export function worktreeInsights<S extends ProjectSnapshot>(snapshot: S, now: number, claimPin: string | null = null) {
   const storage = new Map(snapshot.storage.map((entry) => [entry.worktreePath, entry]));
   return snapshot.worktrees.map((worktree) => {
     const sample = storage.get(worktree.path);
@@ -21,9 +21,9 @@ export function worktreeInsights(snapshot: ProjectSnapshot, now: number, claimPi
     return { snapshot, worktree, running, lastLaunch, lastCommit, inactive, bytes: sample?.totalBytes ?? null, measuredAt: sample?.measuredAt ?? null, measurementStatus: sample?.status ?? "unmeasured" };
   });
 }
-export type WorktreeInsight = ReturnType<typeof worktreeInsights>[number];
+export type WorktreeInsight<S extends ProjectSnapshot = ProjectSnapshot> = ReturnType<typeof worktreeInsights<S>>[number];
 
-export function filterWorktrees(rows: WorktreeInsight[], query: string, filter: WorktreeFilter, sort: WorktreeSort) {
+export function filterWorktrees<R extends WorktreeInsight>(rows: R[], query: string, filter: WorktreeFilter, sort: WorktreeSort): R[] {
   const search = query.trim().toLowerCase();
   const filtered = rows.filter(({ snapshot, worktree: w, running, inactive }) =>
     `${snapshot.project.name} ${w.branch ?? "detached HEAD"} ${w.path} ${w.head}`.toLowerCase().includes(search)
@@ -31,7 +31,7 @@ export function filterWorktrees(rows: WorktreeInsight[], query: string, filter: 
       || filter === "unmerged" && w.merged === false && !w.isDefaultBranch || filter === "inactive" && inactive === true
       || filter === "both" && inactive === true && w.merged === true || filter === "review" && (inactive === true || w.merged === true)),
   );
-  const value = (row: WorktreeInsight) => sort.startsWith("size") ? row.bytes
+  const value = (row: R) => sort.startsWith("size") ? row.bytes
     : sort.startsWith("commit") ? row.lastCommit ? Date.parse(row.lastCommit) : null
       : row.lastLaunch ? Date.parse(row.lastLaunch) : null;
   const name = (w: Worktree) => w.branch ?? w.path;

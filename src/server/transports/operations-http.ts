@@ -1,3 +1,5 @@
+import { configurationLargeReads, configurationStructureWrites, configurationValueWrites, CONFIGURATION_VALUE_BYTES } from "@/shared/contracts/configuration-limits";
+import { isConfigurationOperationId } from "@/shared/contracts/configuration-operations";
 import { RUNTIME_METRICS_RESPONSE_BYTES, runtimeExtensionMs } from "./runtime-limits";
 import type { ServerResponse, IncomingMessage } from "node:http";
 import { CONTROLLER_TOKEN_HEADER, LEGACY_CONTROLLER_TOKEN_HEADER } from "@/shared/controller-token";
@@ -152,7 +154,7 @@ const KNOWLEDGE_ATTACHMENT_LARGE_RESPONSES = Object.freeze(["attachment", "attac
 const PROJECT_REGISTRATION_BODY_BYTES = 256 * 1024;
 const PROJECT_REGISTRATION_WRITES = Object.freeze(["project.create", "registration.attach"] as const);
 /** The allowances the worker listener does not take: it serves no project mutation. */
-const WORKER_DEFAULT_OPERATIONS: ReadonlySet<string> = new Set(PROJECT_REGISTRATION_WRITES);
+const WORKER_DEFAULT_OPERATIONS: ReadonlySet<string> = new Set([...PROJECT_REGISTRATION_WRITES, ...configurationStructureWrites, ...configurationValueWrites]);
 
 /**
  * A manifest's shape: at most 10,000 entries of at most five fields each,
@@ -184,13 +186,17 @@ export const OPERATIONS_HTTP_LIMITS = Object.freeze({ bodyBytes: 64 * 1024, unix
     ...["create_thread", ...knowledgeContentNames.filter(name => isKnowledgeContentWrite(name))]
       .map((name): [string, number] => [`knowledge.${name}`, KNOWLEDGE_WRITE_BODY_BYTES]),
     ...KNOWLEDGE_ATTACHMENT_LARGE_REQUESTS.map((name): [string, number] => [`knowledge.${name}`, knowledgeAttachmentRequestBytes(name)]),
+    ...configurationValueWrites.map((id): [string, number] => [id, CONFIGURATION_VALUE_BYTES]),
+    ...configurationStructureWrites.map((id): [string, number] => [id, 64 * 1024]),
     ...PROJECT_REGISTRATION_WRITES.map((id): [string, number] => [id, PROJECT_REGISTRATION_BODY_BYTES]),
   ])) as Readonly<Record<string, number>>,
   operationJson: Object.freeze(Object.fromEntries<OperationsJsonCeiling>([
     ...KNOWLEDGE_CONTENT_SHAPED_WRITES.map((name): [string, OperationsJsonCeiling] => [`knowledge.${name}`, KNOWLEDGE_CONTENT_JSON]),
     ["knowledge.check_attachment_batch", KNOWLEDGE_ATTACHMENT_BATCH_JSON],
   ])) as Readonly<Record<string, OperationsJsonCeiling>>,
-  operationResponseBytes: Object.freeze({ "runtime.metrics": RUNTIME_METRICS_RESPONSE_BYTES, ...Object.fromEntries<number>(KNOWLEDGE_ATTACHMENT_LARGE_RESPONSES
+  operationResponseBytes: Object.freeze({
+    ...Object.fromEntries(configurationLargeReads.map(id => [id, CONFIGURATION_VALUE_BYTES])),
+    "runtime.metrics": RUNTIME_METRICS_RESPONSE_BYTES, ...Object.fromEntries<number>(KNOWLEDGE_ATTACHMENT_LARGE_RESPONSES
     .map((name): [string, number] => [`knowledge.${name}`, knowledgeAttachmentResponseBytes(name)])) }) as Readonly<Record<string, number>>,
   responseBytes: 256 * 1024, deadlineMs: 10_000, maxInFlight: 32, json: Object.freeze({ maxDepth: 8, maxFields: 128 }) });
 
@@ -581,7 +587,7 @@ export function createOperationsHttp(options: {
       }
       // Even a misconfigured registry cannot expose coordination-based work or
       // either human-only force operation to the worker listener.
-      if (listener === "worker" && (parsed.operation === PROJECT_WAIT_OPERATION
+      if (listener === "worker" && (parsed.operation === PROJECT_WAIT_OPERATION || isConfigurationOperationId(parsed.operation)
         || parsed.operation.startsWith("claim.") || parsed.operation.startsWith("runtime."))) {
         writeRefusal(failure("not_found", "operation_not_found")); return;
       }

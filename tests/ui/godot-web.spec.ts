@@ -52,6 +52,8 @@ test("opts a stopped verification-only Godot project into a project-command expo
   snapshot.project.launchPreset = "none"; snapshot.project.executable = ""; snapshot.project.args = [];
   const { requests, errors } = await mountDashboard(page, data);
   const t = (key: Parameters<typeof translate>[1]) => translate("en", key);
+  // The launch preset comes from `config.read` (D3-6): until it answers, the card cannot know there is no server.
+  await expect(page.locator("[data-worktree-row]").first().getByText(t("project.noServer"), { exact: true })).toBeVisible();
   await expect(page.locator("[data-web-export]")).toHaveCount(0);
   const settings = page.getByRole("button", { name: t("godotWeb.settings") });
   if (!(await settings.isVisible())) await page.getByText(t("worktreeLayout.projectSettings")).click();

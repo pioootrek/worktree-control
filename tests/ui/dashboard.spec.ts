@@ -2,7 +2,8 @@ import { expect, test, type Page, type Route } from "@playwright/test";
 import { translate, type TranslationKey } from "../../src/i18n/messages";
 import type { CoordinationFixture } from "./coordination-fixture";
 import {
-  dashboardFixture, FIXTURE_INSTALLATION_TOKEN, fixtureClaimId, isClaimOperation, isProjectMutation, isRuntimeMutation, mountDashboard, mutationRefusal, testRunFixture,
+  dashboardFixture, FIXTURE_INSTALLATION_TOKEN, fixtureClaimId, isClaimOperation, isConfigurationOperation, isProjectMutation, isRuntimeMutation, mountDashboard, mutationRefusal,
+  releasedDashboard, testRunFixture,
   type FixtureMutations, type FixtureOperationCall, type FixtureRegistry, type MutationOutcome,
 } from "./dashboard-fixture";
 import { openPreferences, openSystemDialog, selectLanguage } from "./shell-actions";
@@ -212,7 +213,7 @@ test("mobile sidebar supports keyboard dismissal, focus return and section selec
 
 for (const locale of ["en", "pl"] as const) {
   test(`dashboard modules preserve actions and accessible dialogs (${locale})`, async ({ page }) => {
-    const { requests, errors, operations } = await mountDashboard(page);
+    const { requests, errors, operations, configuration } = await mountDashboard(page);
     const t = (key: Parameters<typeof translate>[1]) => translate(locale, key);
     await expect(page.locator('[data-project-id="web"]').getByText("Fixture Web", { exact: true })).toBeVisible();
     if (locale === "pl") await selectLanguage(page);
@@ -249,19 +250,28 @@ for (const locale of ["en", "pl"] as const) {
     await expect(dialog).toBeHidden();
     expect(requests.at(-1)).toEqual({ path: "/api/settings/test-queue", method: "POST", body: { limit: 2 } });
 
+    // Configuration (D3-6) goes through the registration's operations: names alone, never a value, then TLS.
     await page.getByText(t("worktreeLayout.projectSettings"), { exact: true }).click();
     await page.getByRole("button", { name: t("environment.settings"), exact: true }).click();
-    await dialog.getByLabel(t("environment.variables"), { exact: true }).fill("APP_FEATURE=enabled");
-    await dialog.getByRole("button", { name: t("common.save"), exact: true }).click();
+    await dialog.getByLabel(t("environment.variables"), { exact: true }).fill("APP_FEATURE");
+    await dialog.getByRole("button", { name: t("environment.saveNames"), exact: true }).click();
+    const writes = () => configuration.calls.filter(call => call.idempotencyKey !== null).map(call => [call.operation, call.body]);
+    await expect.poll(writes).toEqual([["profile.structure_save", { registrationId: "web", expectedMappingVersion: 1, name: "default", variableNames: ["APP_FEATURE"] }]]);
+    // Saved: the names match the profile again, and the dialog stays open on it.
+    await expect(dialog.getByRole("button", { name: t("environment.saveNames"), exact: true })).toBeDisabled();
+    await page.keyboard.press("Escape");
     await expect(dialog).toBeHidden();
-    expect(requests.at(-1)).toEqual({ path: "/api/projects/web/environment-profiles", method: "POST", body: { name: "default", environment: { APP_FEATURE: "enabled" }, restart: false } });
+    await expect(page.getByRole("status")).toContainText(translate(locale, "environment.saved", { name: "Fixture Web" }));
 
     await page.getByRole("button", { name: t("tls.settings"), exact: true }).click();
     await dialog.getByRole("combobox", { name: t("tls.mode"), exact: true }).click();
     await page.getByRole("option", { name: t("tls.generated"), exact: true }).click();
     await dialog.getByRole("button", { name: t("common.save"), exact: true }).click();
     await expect(dialog).toBeHidden();
-    expect(requests.at(-1)).toEqual({ path: "/api/projects/web/tls", method: "POST", body: { mode: "generated", keyPath: null, certPath: null, caPath: null } });
+    expect(writes().at(-1)).toEqual(["config.tls_set", { registrationId: "web", expectedMappingVersion: 1, mode: "generated", keyPath: null, certPath: null, caPath: null }]);
+    // No literal was read or written, and no configuration write restarted or started anything.
+    expect(configuration.calls.some(call => /values_(read|set)$/.test(call.operation))).toBe(false);
+    expect(lifecycleCalls(operations)).toEqual([]);
 
     await page.getByRole("button", { name: t("row.start"), exact: true }).click();
     await expect(page.getByRole("button", { name: t("row.open"), exact: true })).toBeVisible();
@@ -825,7 +835,7 @@ test("an SSE ready event after reconnect reconciles a quiet dashboard", async ({
   let bootstraps = 0;
   await page.route("**/api/dashboard", async (route) => {
     bootstraps += 1;
-    await route.fulfill({ json: dashboardFixture() });
+    await route.fulfill({ json: releasedDashboard(dashboardFixture()) });
   });
   await page.evaluate(() => {
     (window as unknown as { fixtureEvents: { disconnect(): void } }).fixtureEvents.disconnect();
@@ -848,7 +858,7 @@ test("stale metadata waits for an explicit refresh", async ({ page }) => {
   let bootstraps = 0;
   await page.route("**/api/dashboard", async (route) => {
     bootstraps += 1;
-    await route.fulfill({ json: stale });
+    await route.fulfill({ json: releasedDashboard(stale) });
   });
   await page.evaluate(() => {
     (window as unknown as { fixtureEvents: { emit(type: string, data: unknown): void } }).fixtureEvents.emit(
@@ -1369,18 +1379,27 @@ test("a token session describes and lists with the installation bearer only, and
   page.on("request", request => {
     if (new URL(request.url()).pathname === "/api/dashboard") aggregateReads.push({ token: request.headers()["x-worktree-control-token"] ?? null, authorization: request.headers().authorization ?? null });
   });
-  const { operations, requests, errors, coordination } = await mountDashboard(page);
+  const { operations, requests, errors, coordination, configuration } = await mountDashboard(page);
   await expect(page.locator('[data-project-id="web"]').getByText("Fixture Web", { exact: true })).toBeVisible();
   expect(operations.map(call => [call.operation, call.body])).toEqual([["session.describe", {}], ["project.list", { limit: 100 }]]);
+  // Each bootstrap reads the registration's structure (D3-6); presets are discovered once the cards show.
+  const configurationReads = () => configuration.calls.map(call => [call.operation, call.body]);
+  const structure = ["config.read", { registrationId: "web" }], discovery = ["test_preset.list", { registrationId: "web" }];
+  await expect.poll(configurationReads).toEqual([structure, discovery]);
 
+  // A regained focus reads the structure again and never repeats a discovery; a runtime event reads neither.
   await page.evaluate(() => window.dispatchEvent(new Event("focus")));
   await expect.poll(() => operations.length).toBe(4);
+  await expect.poll(configurationReads).toEqual([structure, discovery, structure]);
   const live = page.waitForRequest(request => new URL(request.url()).pathname === "/api/dashboard/live");
   await emitChange(page, ["runtime"], 1);
   await live;
+  expect(configurationReads()).toEqual([structure, discovery, structure]);
+  // A topology change may change the worktrees: their presets are discovered again.
   await emitChange(page, ["topology"], 2);
   await expect.poll(() => operations.length).toBe(6);
   await expect.poll(() => aggregateReads.length).toBe(3);
+  await expect.poll(configurationReads).toEqual([structure, discovery, structure, structure, discovery]);
 
   // Only the session and the registry: no project.status or project.worktrees, so no Git discovery and no metadata refresh.
   expect(operations.map(call => call.operation)).toEqual(["session.describe", "project.list", "session.describe", "project.list", "session.describe", "project.list"]);
@@ -1403,11 +1422,16 @@ test("a token session describes and lists with the installation bearer only, and
       `Bearer ${FIXTURE_INSTALLATION_TOKEN}`, null, null, binding!.secret, null, {}, 200,
     ]);
   }
-  expect(coordination.reads.map(read => [read.operation, read.session, read.outcome])).toEqual([
+  expect(coordination.reads.filter(read => !isConfigurationOperation(read.operation)).map(read => [read.operation, read.session, read.outcome])).toEqual([
     ["session.describe", null, "unbound"], ["project.list", binding!.secret, "bound"],
     ["session.describe", null, "unbound"], ["project.list", binding!.secret, "bound"],
     ["session.describe", null, "unbound"], ["project.list", binding!.secret, "bound"],
   ]);
+  // Every configuration read carried the bearer and the binding, and no idempotency key.
+  for (const call of configuration.calls) {
+    expect([call.authorization, call.productToken, call.cookie, call.coordination, call.idempotencyKey]).toEqual([`Bearer ${FIXTURE_INSTALLATION_TOKEN}`, null, null, binding!.secret, null]);
+  }
+  expect(coordination.reads.filter(read => isConfigurationOperation(read.operation)).every(read => read.session === binding!.secret && read.outcome === "bound")).toBe(true);
   expect(requests).toEqual([]);
   expect(errors).toEqual([]);
 });

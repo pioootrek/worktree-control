@@ -1,6 +1,6 @@
 import { expect, test, type Page } from "@playwright/test";
 import { isCoordinationOperation, type CoordinationFixture } from "./coordination-fixture";
-import { dashboardFixture, FIXTURE_INSTALLATION_TOKEN, fixtureRegistryAnswer, type FixtureRegistry } from "./dashboard-fixture";
+import { dashboardFixture, FIXTURE_INSTALLATION_TOKEN, fixtureRegistryAnswer, releasedDashboard, type FixtureRegistry } from "./dashboard-fixture";
 import {
   answerOnce, attachmentTransportProblems, createKnowledgeOperations, isKnowledgeWriteName, KNOWLEDGE_OPERATION_NAMES, knowledgeAttachmentDownload,
   knowledgeAttachmentFile, knowledgeAttachmentPolicy, knowledgeRefusal, knowledgeRegistryProject, mountKnowledgeDashboard, type KnowledgeOutcome,
@@ -1705,7 +1705,7 @@ async function prepareBoundary(page: Page, boundary: typeof BOUNDARIES[number], 
     return route.fulfill({ status: answer.status, json: answer.json }).catch(() => undefined);
   });
   await page.route("**/api/dashboard", route => open && route.request().headers()["x-worktree-control-token"] === OPEN_MARKER
-    ? route.fulfill({ json: { ...dashboardFixture(), projects: [], authentication: { mode: "open", listen: "127.0.0.1:47831" } } })
+    ? route.fulfill({ json: { ...releasedDashboard(dashboardFixture()), projects: [], authentication: { mode: "open", listen: "127.0.0.1:47831" } } })
     : route.fallback());
   return async () => {
     open = true;

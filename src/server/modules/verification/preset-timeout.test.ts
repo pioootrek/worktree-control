@@ -1,16 +1,16 @@
 // test-tier: heavy (child processes)
+import { configurationFixture } from "@/server/configuration-fixture";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { sessionClaimFixture } from "@/server/control-service-runtime-fixture";
 import { nullLogWriter } from "@/server/log-writer";
 import { SqliteStateStore } from "@/server/sqlite-store";
 import { ProjectTestCommandResolver } from "@/server/test-command";
 import { TestJobManager } from "@/server/test-job-manager";
 import type { TestRun, Worktree } from "@/shared/contracts";
 import { ProjectLifecycle } from "../lifecycle";
-import { VerificationService, type EnqueueTestInput } from "./index";
+import { projectTestPreset, VerificationService, type EnqueueTestInput } from "./index";
 
 const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
@@ -36,16 +36,18 @@ function fixture(realJobs = false) {
   const jobs = realJobs ? new TestJobManager(store, nullLogWriter) : { enqueue, cancel: vi.fn(), status: () => ({ limit: 2, running: 0, queued: 0 }), setLimit: vi.fn() };
   if (realJobs) cleanups.push(() => (jobs as TestJobManager).shutdown());
   const service = new VerificationService(store, { list: async (path) => path === paths[0] ? worktrees.slice(0, 2) : worktrees.slice(2) }, nullLogWriter, commands, lifecycle, jobs);
-  return { root, store, service, projects, paths, enqueue };
+  const config = configurationFixture(store, projects[0].id);
+  const timeout = (presetId: string, timeoutMs: number | null) => config.timeout(paths[0], presetId, timeoutMs);
+  return { root, store, service, projects, paths, enqueue, timeout, commands };
 }
 
 describe("project preset timeouts", () => {
   it("keeps 15-minute defaults, isolates projects/presets, covers all worktrees, and snapshots enqueue policy", async () => {
-    const { store, service, projects: [project, other], paths, enqueue } = fixture();
-    const presets = (id: string, path: string) => service.discoverPresets(store.getProject(id)!, path).presets;
+    const { store, service, projects: [project, other], paths, enqueue, timeout, commands } = fixture();
+    const presets = (id: string, path: string) => commands.discover(path).map(preset => projectTestPreset(store.getProject(id)!, preset));
     expect(presets(project.id, paths[0]).map(p => p.timeoutMs)).toEqual([900_000, 900_000]);
     const original = store.getProject(project.id)!;
-    await service.setTestPresetTimeout(project.id, "godot:check", 1_800_000);
+    timeout("godot:check", 1_800_000);
     for (const path of paths.slice(0, 2)) {
       expect(presets(project.id, path).map(p => p.timeoutMs)).toEqual([1_800_000, 900_000]);
       await service.enqueueTest(project.id, path, "godot:check");
@@ -53,7 +55,7 @@ describe("project preset timeouts", () => {
     }
     expect(presets(other.id, paths[2]).map(p => p.timeoutMs)).toEqual([900_000, 900_000]);
     const queued = enqueue.mock.lastCall![0];
-    await service.setTestPresetTimeout(project.id, "godot:check", null);
+    timeout("godot:check", null);
     expect(presets(project.id, paths[0]).map(p => p.timeoutMs)).toEqual([900_000, 900_000]);
     expect(queued.command.preset.timeoutMs).toBe(1_800_000);
     await service.enqueueTest(project.id, paths[0], "godot:check");
@@ -62,36 +64,20 @@ describe("project preset timeouts", () => {
     expect(store.getTestQueueSettings()).toEqual({ limit: 2 });
   });
 
-  it("persists overrides on reopen, resets one preset only, and redacts profile values", async () => {
-    const { root, store, service, projects: [project] } = fixture();
-    store.saveProjectTestEnvironmentProfile(project.id, { name: "private", environment: { SECRET: "hidden-value" }, nodeEnv: null, requiredVariables: [], policy: { mode: "clean", serverProfile: null } }, "local-user");
-    await service.setTestPresetTimeout(project.id, "godot:export-macos", 600_000);
-    const view = await service.setTestPresetTimeout(project.id, "godot:check", 1_800_000);
-    expect(JSON.stringify(view)).not.toContain("hidden-value");
-    await service.setTestPresetTimeout(project.id, "godot:export-macos", null);
+  it("persists overrides on reopen and resets one preset only", () => {
+    const { root, store, timeout, projects: [project] } = fixture();
+    timeout("godot:export-macos", 600_000);
+    timeout("godot:check", 1_800_000);
+    timeout("godot:export-macos", null);
     store.close();
     const reopened = new SqliteStateStore(join(root, "state.sqlite3"));
     try { expect(reopened.getProject(project.id)!.testPresetTimeouts).toEqual({ "godot:check": 1_800_000 }); }
     finally { reopened.close(); }
   });
 
-  it("rejects invalid values and a live session claim without changing policy", async () => {
-    const { store, service, projects: [project], paths } = fixture();
-    for (const timeout of [0, -1, 0.1, NaN, Infinity, 86_400_001, undefined, "1800000"]) {
-      await expect(service.setTestPresetTimeout(project.id, "godot:check", timeout as number)).rejects.toThrow();
-    }
-    await expect(service.setTestPresetTimeout(project.id, "__proto__", 1000)).rejects.toThrow();
-    // Cutover (D3-5): a session claim held by another session refuses the legacy configuration write of every actor.
-    const claimId = sessionClaimFixture(store, project.id, paths[0]);
-    await expect(service.setTestPresetTimeout(project.id, "godot:check", 1000, { owner: "agent:test" })).rejects.toMatchObject({ code: "claim_conflict" });
-    await expect(service.setTestPresetTimeout(project.id, "godot:check", 1000)).rejects.toMatchObject({ code: "claim_conflict" });
-    expect(store.getProject(project.id)!.testPresetTimeouts).toEqual({});
-    expect(store.claimSlots().readSlot(project.id, Date.now())?.claim).toMatchObject({ claimId, worktreePath: paths[0] });
-  });
-
   it("enforces the configured timeout and confirms cleanup of a real queued process", async () => {
-    const { store, service, projects: [project], paths } = fixture(true);
-    await service.setTestPresetTimeout(project.id, "godot:check", 100);
+    const { store, service, projects: [project], paths, timeout } = fixture(true);
+    timeout("godot:check", 100);
     const run = await service.enqueueTest(project.id, paths[0], "godot:check");
     await vi.waitFor(() => expect(store.getTestRun(run.id)?.phase).toBe("timed_out"), { timeout: 5000 });
     expect(store.getTestRun(run.id)?.telemetry).toMatchObject({ termination: "timeout", cleanup: "confirmed" });

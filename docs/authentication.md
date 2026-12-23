@@ -515,7 +515,7 @@ resource addresses also moved to the operations endpoint.
 `/mcp/operations` accepts only the installation token. It rejects a scoped
 `wts_` token with `credential_not_accepted_here`. Keep the installation token
 private. On `/mcp`, an agent that already knows a registration ID can still
-call `list_test_presets` with `tests:run` and use `wait_for_status_change`
+use `wait_for_status_change`
 for its own test runs. Claims require their own grant. For agent discovery in
 account mode, use a [Better Auth agent token](#manage-agent-tokens-integration-branch)
 and [grant a project role](#manage-roles-integration-branch) with `project:read`.
@@ -540,8 +540,8 @@ resource URI.
 
 Test runs, capacity and the test queue still use the original `/mcp`
 session. Its `projectId` argument for a managed server takes the
-**registration ID**. For a registration without a parent, an authorized
-`list_test_presets` call can identify exact worktree paths.
+**registration ID**. For a registration without a parent, full authority can
+use `test_preset_list` on the operations endpoint to identify worktree paths.
 
 ### Reserve and operate a server (integration branch)
 
@@ -589,10 +589,57 @@ online CLI also support two separate administrator actions.
 claim. `claim force-release` releases the named claim and preserves the
 process. Neither action is available on MCP.
 
-While a claim is live, legacy configuration and test operations cannot
-use it as proof of ownership, even for the same account. Release the claim
-before using those operations. The older reservation tools and
-`/api/runtime/mutate` are retired on this branch.
+While a claim is live, use the holding session for configuration changes.
+Legacy test admission cannot prove session ownership. Release the claim
+before using it. The older reservation tools and `/api/runtime/mutate`
+are retired on this branch.
+
+### Configure a registration (integration branch)
+
+Use the same `registrationId` and coordination session for configuration
+and server control. You can also write without a claim while the slot is
+empty. Another tab or connection of the same account has its own session.
+
+| Task | MCP tools on `/mcp/operations` | Required permission |
+| --- | --- | --- |
+| Inspect launch settings, TLS paths, variable names, profiles and assignments | `config_read`, `profile_list`, `test_profile_list` | `config:read` |
+| Change TLS or the selected environment's variable names | `config_tls_set`, `config_environment_structure_set` | `config:write` |
+| Create, edit or remove profiles | `profile_structure_save`, `profile_delete`, `test_profile_structure_save`, `test_profile_delete` | `config:write` |
+| Read literal values | `config_environment_values_read`, `profile_values_read`, `test_profile_values_read` | `secrets:read` |
+| Change literal values | `config_environment_values_set`, `profile_values_set`, `test_profile_values_set` | `secrets:write` |
+| Select a development profile | `profile_select` | `profiles:select` |
+| Discover test presets | `test_preset_list` | `tests:read` |
+| Assign a profile or set a timeout | `test_preset_assign_profile`, `preset_timeout_set` | `config:write` |
+
+For example, to create a development profile, call `profile_structure_save`
+with `registrationId`, `name` and the complete `variableNames` list.
+Retained names keep their values. New names start unset. Send a separate
+`profile_values_set` with the same registration and profile name and a
+`values` object. Omit a key to keep its value, use `null` to unset it or
+`""` to set an empty string. Only the explicit values reads return literals.
+Each write accepts its own `idempotencyKey`. If a response is lost, retry
+the same input with the same key.
+
+Stop the managed server before editing the selected environment, changing
+TLS or selecting a profile. Pass the current `revision` as `expectedRevision`
+for selection and timeout changes. Start the server explicitly afterwards.
+For a timeout, use an exact `worktreePath` and `presetId` from
+`test_preset_list`. Set `timeoutMs` to `null` to clear the override.
+The `enqueueable` flag describes eligibility at discovery time. Test
+admission checks again on its own endpoint.
+
+HTTP uses `POST /api/operations/<operation>`. The online CLI takes the
+same [operation ID and JSON input](authorization-contract.md#configuration-and-presets-d3-6)
+through a pipe. For example, to inspect profiles, substitute the ID of
+your registration in this command.
+
+```sh
+printf '%s' '{"registrationId":"my-registration"}' |
+  worktree-control configuration profile.list --input-stdin
+```
+
+Use a private source for literal writes. Literal reads print values to
+standard output. Keep that output out of logs and shared terminals.
 
 ### Wait for a project change (integration branch)
 
@@ -1023,11 +1070,11 @@ The HTTP operations are `POST /api/operations/account.list`, `account.get`,
 human needs installation permission `accounts:manage` and a login less
 than ten minutes old for writes. See the [request and response fields](authorization-contract.md#account-administration-d3-1a).
 In `open` and `token`, valid account requests return `accounts_not_enabled`.
-On `/mcp/operations` in those modes, the installation sees 64 tools.
+On `/mcp/operations` in those modes, the installation sees 83 tools.
 All eight account tools return the same refusal. They are `account_list`,
 `account_get`, `account_create`, `account_disable`, `account_enroll`,
 `account_recover`, `account_token_issue` and `account_token_revoke`.
-In `better-auth`, MCP accepts agents only. Agents see 50 tools. Account
+In `better-auth`, MCP accepts agents only. Agents see 69 tools. Account
 and role administration and memory approval are unavailable to them.
 Project management tools appear in the catalogue, but the roles available
 to agents grant neither `projects:create` nor `project:manage`.

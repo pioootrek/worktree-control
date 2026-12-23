@@ -1,4 +1,5 @@
 // test-tier: heavy (network listeners, durable SQLite stores)
+import { configurationFixture } from "@/server/configuration-fixture";
 import { unmanagedFixtureDatabase } from "./unmanaged-sqlite-fixture";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
@@ -87,8 +88,9 @@ async function fixture(clock?: ManualMcpClock, verificationOnly = false, realTes
     ...(verificationOnly && index === 0 ? { launchPreset: "none" as const, executable: "", args: [] } : { executable: "pnpm", args: ["run", "dev"] }),
   }));
   for (const project of projects) {
-    store.updateProjectEnvironment(project.id, { PRIVATE_API_KEY: SENTINEL }, "test");
-    store.saveProjectEnvironmentProfile(project.id, { name: "staging", environment: { PRIVATE_STAGE_KEY: SENTINEL } }, "test");
+    const config = configurationFixture(store, project.id);
+    config.profile("default", { PRIVATE_API_KEY: SENTINEL });
+    config.profile("staging", { PRIVATE_STAGE_KEY: SENTINEL });
   }
   const worktrees = new Map(projects.map(project => [project.repositoryPath, [{ path: project.repositoryPath, head: "a".repeat(40), shortHead: "aaaaaaa", branch: "main", detached: false, locked: false, prunable: false, dirty: false, statusError: SENTINEL } satisfies Worktree]]));
   const git = { list: vi.fn(async (path: string) => worktrees.get(path) ?? []) };
@@ -243,22 +245,8 @@ async function fixture(clock?: ManualMcpClock, verificationOnly = false, realTes
     if (claimed.outcome !== "acquired") throw new Error(`Fixture claim refused: ${claimed.outcome}`);
     return claimed.claim;
   };
-  const releaseSessionClaim = (index: number, claimId: string) => {
-    const released = store.claimSlots().forceRelease({ registrationId: projects[index].id, claimId, now: Date.now(), by: "fixture" });
-    if (released.outcome !== "released") throw new Error(`Fixture release refused: ${released.outcome}`);
-  };
   const liveClaim = (index = 0) => store.claimSlots().readSlot(projects[index].id, Date.now())?.claim ?? null;
-  const configurationClient = async (index = 0, actions = configurationActions, expiresAt?: string) => {
-    grant(index, configurationActions, undefined, 1);
-    const credential = issue(index, actions, expiresAt);
-    return { client: await connect(credential.token), credential };
-  };
-  const audits = () => {
-    const db = unmanagedFixtureDatabase(paths.databasePath, { readonly: true });
-    try { return db.prepare("SELECT actor, event_type, details_json FROM audit_events WHERE event_type LIKE 'configuration.%' ORDER BY id").all() as Array<{ actor: string; event_type: string; details_json: string }>; }
-    finally { db.close(); }
-  };
-  return { paths, store, service, identity, authority, agentTokens, installation, installationToken, authentication, projects, agents, issued, clients, processes, runtimes, git, worktrees, presets, enqueue, issue, grant, connect, admin, call, status, runWait, expectProjectWaitRetired, expectRetiredReadsAbsent, expectClaimToolsRetired, sessionClaim, releaseSessionClaim, liveClaim, base, mcp, configurationClient, audits };
+  return { paths, store, service, identity, authority, agentTokens, installation, installationToken, projects, agents, issued, clients, processes, runtimes, git, issue, grant, connect, admin, call, status, runWait, expectProjectWaitRetired, expectRetiredReadsAbsent, expectClaimToolsRetired, sessionClaim, liveClaim, base };
 }
 
 describe("scoped runtime HTTP/MCP/CLI boundaries", () => {
@@ -270,9 +258,7 @@ describe("scoped runtime HTTP/MCP/CLI boundaries", () => {
     const foreign = await f.connect(f.issue(1, ["tests:run"]).token);
     const replacement = await f.connect(f.issue(0, ["tests:run"]).token);
     const projectId = f.projects[0].id;
-    const discovery = await f.call(client, "list_test_presets", { projectId });
-    expect(discovery.value).toEqual([{ worktreePath: f.projects[0].repositoryPath, presets: [{ id: "node:test", timeoutMs: 900000 }] }]);
-    const input = { projectId, worktreePath: discovery.value[0].worktreePath, presetId: "node:test", idempotencyKey: "mcp-test" };
+    const input = { projectId, worktreePath: f.projects[0].repositoryPath, presetId: "node:test", idempotencyKey: "mcp-test" };
     for (const field of ["actor", "requester", "principalId", "credentialId", "command", "args", "environment", "profile", "leaseToken"]) {
       expect((await f.call(client, "run_test", { ...input, [field]: "injected" })).error).toBe(true);
     }
@@ -331,31 +317,26 @@ describe("scoped runtime HTTP/MCP/CLI boundaries", () => {
     expect(f.processes.start).not.toHaveBeenCalled(); expect(f.processes.stop).not.toHaveBeenCalled();
   });
 
-  it("does not let denied configuration requests consume the shared runtime retry ledger", async () => {
+  it("removes the configuration tools even from a credential with all their former permissions", async () => {
     const f = await fixture();
-    const readonly = f.issue(1, ["projects:read"]);
+    const actions: RuntimeAction[] = [...configurationActions, "tests:run"];
+    f.grant(0, actions, undefined, 1);
+    const client = await f.connect(f.issue(0, actions).token);
+    const names = (await client.listTools()).tools.map(tool => tool.name);
+    expect(names).toContain("run_test");
     const projectId = f.projects[0].id;
-    // Eight sessions with 64 distinct denied keys used to fill all 512 global entries.
-    for (let index = 0; index < 8; index += 1) {
-      const client = await f.connect(readonly.token);
-      for (let key = 0; key < 64; key += 1) {
-        const input = { projectId, expectedRevision: 2, idempotencyKey: `denied-${key}` };
-        const denied = key % 2 === 0
-          ? await f.call(client, "select_environment_profile", { ...input, name: "staging" })
-          : await f.call(client, "set_test_preset_timeout", { ...input, worktreePath: f.projects[0].repositoryPath, presetId: "node:test", timeoutMs: 1000 });
-        expect(denied.error).toBe(true);
-        expect(denied.output).toMatch(/^project_access_denied:/);
-      }
+    const before = f.store.getProject(projectId);
+    f.git.list.mockClear();
+    for (const name of ["list_test_presets", "list_environment_profiles", "select_environment_profile",
+      "get_project_configuration", "set_test_preset_timeout"]) {
+      expect(names).not.toContain(name);
+      expect(await f.call(client, name, { projectId })).toEqual({
+        error: true, output: `MCP error -32602: Tool ${name} not found`, value: undefined,
+      });
     }
-    const { client } = await f.configurationClient();
-    expect((await f.call(client, "select_environment_profile", {
-      projectId, name: "staging", expectedRevision: 2, idempotencyKey: "authorized-config",
-    })).value).toMatchObject({ outcome: "completed" });
-    // The retired runtime tools draw on no ledger either: unknown tools before any key is allocated (D3-4/D3-5).
-    await f.expectClaimToolsRetired(client, [projectId]);
-    expect(f.processes.stop).not.toHaveBeenCalled();
-    // 512 sequential calls: 5.5 s median, 16.6 s maximum in 66 passing CI runs, and two timeouts at 20 s on slow runners.
-  }, 60_000);
+    expect(f.git.list).not.toHaveBeenCalled();
+    expect(f.store.getProject(projectId)).toEqual(before);
+  });
 
   it("filters two credentials across status and worktree discovery and exposes no privileged runtime capabilities or retired reads", async () => {
     const f = await fixture();
@@ -611,230 +592,5 @@ describe("scoped runtime HTTP/MCP/CLI boundaries", () => {
     expect(f.store.listPrincipalCredentials(f.authority.sponsor.id)).toEqual([]);
     f.authority.disableSponsor();
     expect((await f.status(f.clients[1], f.projects[1].id)).output).toMatch(/^project_access_denied:/);
-  });
-});
-
-describe("independent scoped configuration transport boundaries", () => {
-  it("isolates two principals/projects and preserves old credentials when delegations gain actions", async () => {
-    const f = await fixture();
-    for (const index of [0, 1]) {
-      const { client } = await f.configurationClient(index);
-      const projectId = f.projects[index].id, worktreePath = f.projects[index].repositoryPath;
-      f.git.list.mockClear();
-      const requests: Array<[string, Record<string, unknown>]> = [
-        ["list_environment_profiles", {}],
-        ["get_project_configuration", { worktreePath }],
-        ["select_environment_profile", { name: "staging", expectedRevision: 2, idempotencyKey: "select" }],
-        ["set_test_preset_timeout", { worktreePath, presetId: "node:test", timeoutMs: 1000, expectedRevision: 2, idempotencyKey: "timeout" }],
-      ];
-      for (const [name, args] of requests) {
-        // Existing credentials retain the three-action ceiling, even in their existing session.
-        expect((await f.call(f.clients[index], name, { ...args, projectId })).output).toMatch(/^project_access_denied:/);
-        const denied = await f.call(client, name, { ...args, projectId: f.projects[1 - index].id });
-        const missing = await f.call(client, name, { ...args, projectId: randomUUID(), ...(args.idempotencyKey ? { idempotencyKey: `${args.idempotencyKey}-missing` } : {}) });
-        expect(denied).toEqual(missing);
-        expect(denied.error).toBe(true);
-      }
-      expect(f.git.list).not.toHaveBeenCalled();
-      const profiles = await f.call(client, "list_environment_profiles", { projectId });
-      expect(profiles.value).toEqual({ schemaVersion: 1, projectId, configurationRevision: 2, selectedProfile: "default", profiles: [{ name: "default" }, { name: "staging" }] });
-      const config = await f.call(client, "get_project_configuration", { projectId, worktreePath });
-      expect(config.value).toEqual({ schemaVersion: 1, projectId, configurationRevision: 2, presets: [{ id: "node:test", timeoutMs: 900_000, overrideTimeoutMs: null }] });
-      for (const result of [profiles, config]) expect(result.output).not.toContain(f.projects[1 - index].id);
-      // A different session using the same credential has the same ceiling.
-      const oldSession = await f.connect(f.issued[index].token);
-      expect((await f.call(oldSession, "list_environment_profiles", { projectId })).error).toBe(true);
-    }
-    expect(f.audits()).toEqual([]);
-  });
-
-  it("separates profile and timeout metadata/mutations without requiring discovery or claim rights", async () => {
-    const f = await fixture();
-    const { client: profiles } = await f.configurationClient(0, ["profiles:select"]);
-    const config = await f.connect(f.issue(0, ["config:write"]).token);
-    const projectId = f.projects[0].id, worktreePath = f.projects[0].repositoryPath;
-    const select = { projectId, name: "staging", expectedRevision: 2, idempotencyKey: "select" };
-    const timeout = { projectId, worktreePath, presetId: "node:test", timeoutMs: 1000, expectedRevision: 3, idempotencyKey: "timeout" };
-    expect((await f.call(config, "list_environment_profiles", { projectId })).error).toBe(true);
-    expect((await f.call(config, "select_environment_profile", select)).error).toBe(true);
-    expect((await f.call(profiles, "get_project_configuration", { projectId, worktreePath })).error).toBe(true);
-    expect((await f.call(profiles, "set_test_preset_timeout", timeout)).error).toBe(true);
-    for (const client of [profiles, config]) {
-      expect((await f.status(client, projectId)).output).toMatch(/^project_access_denied:/);
-      await f.expectClaimToolsRetired(client, [projectId]);
-    }
-    expect((await f.call(profiles, "select_environment_profile", { ...select, idempotencyKey: "permitted-select" })).value).toMatchObject({ outcome: "completed", configurationRevision: 3 });
-    expect((await f.call(config, "set_test_preset_timeout", { ...timeout, idempotencyKey: "permitted-timeout" })).value).toMatchObject({ outcome: "completed", configurationRevision: 4 });
-    expect(f.liveClaim()).toBeNull();
-    expect(f.processes.start).not.toHaveBeenCalled();
-    expect(f.processes.stop).not.toHaveBeenCalled();
-  });
-
-  it("rejects field injection, HTTP config bypasses, privileged tools and resources", async () => {
-    const f = await fixture(), { client, credential } = await f.configurationClient();
-    const projectId = f.projects[0].id, worktreePath = f.projects[0].repositoryPath;
-    const select = { projectId, name: "staging", expectedRevision: 2, idempotencyKey: "select" };
-    const timeout = { projectId, worktreePath, presetId: "node:test", timeoutMs: 1000, expectedRevision: 2, idempotencyKey: "timeout" };
-    for (const extra of [{ environment: { INJECTED: SENTINEL } }, { tls: { keyPath: SENTINEL } }, { executable: "sh" }, { args: ["-c", SENTINEL] },
-      { role: "manager" }, { actions: ["config:write"] }, { restart: true }, { create: true }, { testProfile: "unit" }, { serverProfile: "default" }, { vault: "dev" }]) {
-      for (const [name, input] of [["select_environment_profile", select], ["set_test_preset_timeout", timeout]] as const) {
-        expect((await f.call(client, name, { ...input, ...extra })).error).toBe(true);
-      }
-    }
-    for (const timeoutMs of [0, -1, 1.5, 86_400_001, "1000"]) expect((await f.call(client, "set_test_preset_timeout", { ...timeout, timeoutMs })).error).toBe(true);
-    expect((await f.call(client, "set_test_preset_timeout", { ...timeout, presetId: "node:undiscovered" })).output).toMatch(/^preset_not_found:/);
-    expect((await f.call(client, "get_project_configuration", { projectId, worktreePath: `${worktreePath}/../Alpha` })).output).toMatch(/^worktree_unavailable:/);
-    const names = (await client.listTools()).tools.map(tool => tool.name);
-    for (const name of ["set_project_environment", "save_environment_profile", "delete_environment_profile", "save_test_environment_profile", "assign_test_preset_profile", "set_runtime_delegation"]) {
-      expect(names).not.toContain(name);
-      expect((await f.call(client, name, { projectId })).error).toBe(true);
-    }
-    const configOnly = await f.connect(f.issue(0, ["config:write"]).token);
-    await f.expectRetiredReadsAbsent(configOnly, [projectId]);
-    // Without projects:read the scoped view is refused; the retired project wait answers validation alone (D3-3c).
-    expect((await f.status(configOnly, projectId)).output).toMatch(/^project_access_denied:/);
-    await f.expectProjectWaitRetired(configOnly, [projectId, f.projects[1].id]);
-    for (const [suffix, body] of [
-      ["environment", { environment: { INJECTED: SENTINEL } }],
-      ["environment-profiles", { name: "new", environment: {} }],
-      ["environment-profile-selection", { name: "staging" }],
-      ["test-environment-profiles", { name: "new", environment: {} }],
-      ["test-preset-timeouts", { presetId: "node:test", timeoutMs: 1000 }],
-    ] as const) {
-      const response = await fetch(`${f.base}/api/projects/${projectId}/${suffix}`, { method: "POST", headers: { Authorization: `Bearer ${credential.token}`, "Content-Type": "application/json" }, body: JSON.stringify(body) });
-      expect(response.status).toBe(401);
-      expect(await response.text()).not.toContain(SENTINEL);
-    }
-    expect(f.store.getProjectConfigurationRevision(projectId)).toBe(2);
-    expect(f.audits()).toEqual([]);
-  });
-
-  it("changes only future queue admissions project-wide on a verification-only project and bounds metadata", async () => {
-    const f = await fixture(undefined, true), { client } = await f.configurationClient(0, ["config:write"]);
-    const projectId = f.projects[0].id, worktreePath = f.projects[0].repositoryPath, feature = `${worktreePath}-feature`;
-    f.worktrees.get(worktreePath)!.push({ ...f.worktrees.get(worktreePath)![0], path: feature });
-    await f.service.enqueueTest(projectId, worktreePath, "node:test");
-    const admitted = f.enqueue.mock.lastCall![0];
-    expect(admitted.command.preset.timeoutMs).toBe(900_000);
-    const request = { projectId, worktreePath: feature, presetId: "node:test", timeoutMs: 1, expectedRevision: 2, idempotencyKey: "future" };
-    expect((await f.call(client, "set_test_preset_timeout", request)).value).toMatchObject({ outcome: "completed", configurationRevision: 3 });
-    await f.service.enqueueTest(projectId, worktreePath, "node:test");
-    const overridden = f.enqueue.mock.lastCall![0];
-    expect(overridden.command.preset.timeoutMs).toBe(1);
-    expect(admitted.command.preset.timeoutMs).toBe(900_000);
-    expect((await f.call(client, "set_test_preset_timeout", { ...request, timeoutMs: null, expectedRevision: 3, idempotencyKey: "restore" })).value).toMatchObject({ outcome: "completed", configurationRevision: 4 });
-    await f.service.enqueueTest(projectId, feature, "node:test");
-    expect(f.enqueue.mock.lastCall![0].command.preset.timeoutMs).toBe(900_000);
-    expect(overridden.command.preset.timeoutMs).toBe(1);
-    for (let index = 0; index < 256; index++) f.presets.push({ id: `node:test-${index}`, name: SENTINEL, adapter: "node", timeoutMs: 900_000 });
-    const listed = await f.call(client, "get_project_configuration", { projectId, worktreePath });
-    expect(listed.value.presets).toHaveLength(256);
-    expect(f.store.getActiveReservation(projectId)).toBeNull();
-    expect(f.processes.start).not.toHaveBeenCalled();
-  });
-
-  it("keeps profile and timeout receipts, retries, no-ops and audit attributable and secret-free", async () => {
-    const f = await fixture(), { client, credential } = await f.configurationClient();
-    const projectId = f.projects[0].id;
-    const select = { projectId, name: "staging", expectedRevision: 2, idempotencyKey: "select" };
-    const selected = (await f.call(client, "select_environment_profile", select)).value;
-    expect(selected).toMatchObject({ schemaVersion: 1, projectId, operation: "select_environment_profile", outcome: "completed", replayed: false, configurationRevision: 3, selectedProfile: "staging" });
-    expect((await f.call(client, "select_environment_profile", select)).value).toEqual({ ...selected, replayed: true });
-    expect((await f.call(client, "select_environment_profile", { ...select, name: "default" })).output).toMatch(/^idempotency_conflict:/);
-    // The runtime tools that once shared this key namespace are gone (D3-4/D3-5); the retained receipt is unaffected.
-    await f.expectClaimToolsRetired(client, [projectId]);
-    expect((await f.call(client, "select_environment_profile", select)).value).toEqual({ ...selected, replayed: true });
-    const noOp = (await f.call(client, "select_environment_profile", { ...select, expectedRevision: 3, idempotencyKey: "noop" })).value;
-    expect(noOp).toMatchObject({ outcome: "noop", configurationRevision: 3 });
-    const stale = { ...select, idempotencyKey: "stale" };
-    expect((await f.call(client, "select_environment_profile", stale)).output).toMatch(/^revision_conflict:/);
-    expect((await f.call(client, "select_environment_profile", { ...stale, expectedRevision: 3 })).output).toMatch(/^idempotency_conflict:/);
-    const timeout = { projectId, worktreePath: f.projects[0].repositoryPath, presetId: "node:test", timeoutMs: 86_400_000, expectedRevision: 3, idempotencyKey: "timeout" };
-    const changed = (await f.call(client, "set_test_preset_timeout", timeout)).value;
-    expect(changed).toMatchObject({ operation: "set_test_preset_timeout", outcome: "completed", configurationRevision: 4, timeoutMs: 86_400_000 });
-    expect((await f.call(client, "set_test_preset_timeout", timeout)).value).toEqual({ ...changed, replayed: true });
-    const audits = f.audits();
-    expect(audits).toHaveLength(2);
-    expect(audits.map(row => row.actor)).toEqual(Array(2).fill(`principal:${f.agents[0].id}`));
-    expect(audits.map(row => JSON.parse(row.details_json))).toEqual([
-      expect.objectContaining({ credentialId: credential.credential.id, operationId: selected.operationId, previousRevision: 2, revision: 3, reservationId: null }),
-      expect.objectContaining({ credentialId: credential.credential.id, operationId: changed.operationId, previousRevision: 3, revision: 4, presetId: "node:test", timeoutMs: 86_400_000 }),
-    ]);
-    for (const secret of [SENTINEL, "PRIVATE_API_KEY", "PRIVATE_STAGE_KEY", "agent:mcp:", credential.token, f.installationToken]) expect(JSON.stringify([selected, noOp, changed, audits])).not.toContain(secret);
-    // Compatibility writes invalidate fresh requests; retained results stay historical.
-    await f.service.setProjectEnvironment(projectId, { PRIVATE_API_KEY: SENTINEL });
-    expect((await f.call(client, "set_test_preset_timeout", { ...timeout, expectedRevision: 4, idempotencyKey: "after-compatibility" })).output).toMatch(/^revision_conflict:/);
-    expect((await f.call(client, "set_test_preset_timeout", timeout)).value).toEqual({ ...changed, replayed: true });
-    const other = await f.connect(credential.token);
-    expect((await f.call(other, "set_test_preset_timeout", timeout)).output).toMatch(/^revision_conflict:/);
-    expect(f.audits()).toHaveLength(2);
-  });
-
-  it("refuses every scoped configuration write while a session claim is live, whatever lease it names, and needs none without one", async () => {
-    // No /mcp session can hold or present a session claim (D3-4/D3-5), and no legacy lease is an exact-session bridge:
-    // a live claim of any holder refuses the write for every session and credential, and its release restores the
-    // unclaimed path, which needs no reservation. The holder's own legacy writes wait for D3-6/D3-7.
-    const f = await fixture(), { client, credential } = await f.configurationClient();
-    const projectId = f.projects[0].id, main = f.projects[0].repositoryPath, feature = `${main}-feature`;
-    f.worktrees.get(main)!.push({ ...f.worktrees.get(main)![0], path: feature });
-    f.store.setSelectedWorktree(projectId, main);
-    const claim = f.sessionClaim(0, feature);
-    expect(f.store.getProject(projectId)!.selectedWorktreePath).toBe(main);
-    const input = { projectId, worktreePath: feature, presetId: "node:test", timeoutMs: 1000, expectedRevision: 2, idempotencyKey: "unnamed" };
-    const sameCredential = await f.connect(credential.token);
-    f.authority.delegate({ principalId: f.agents[1].id, projectId, actions: configurationActions, expectedRevision: 0 });
-    const foreign = f.authority.issue({ principalId: f.agents[1].id, label: "foreign", projects: [{ projectId, actions: configurationActions }] });
-    let attempt = 0;
-    for (const session of [client, sameCredential, await f.connect(foreign.token)]) {
-      expect((await f.call(session, "set_test_preset_timeout", { ...input, idempotencyKey: `unnamed-${++attempt}` })).output).toMatch(/^claim_required:/);
-      // The claim's own ID is no lease of this session.
-      expect((await f.call(session, "set_test_preset_timeout", { ...input, reservationId: claim.claimId, idempotencyKey: `named-${attempt}` })).output).toMatch(/^claim_not_owned:/);
-      expect((await f.call(session, "select_environment_profile", { projectId, name: "staging", expectedRevision: 2, idempotencyKey: `select-${attempt}` })).output).toMatch(/^claim_required:/);
-    }
-    expect(f.store.getProjectConfigurationRevision(projectId)).toBe(2);
-    expect(f.audits()).toEqual([]);
-    expect(f.liveClaim()?.claimId).toBe(claim.claimId);
-    // Released, the same writes need no reservation; an owned runtime still refuses a profile change.
-    f.releaseSessionClaim(0, claim.claimId);
-    expect((await f.call(client, "set_test_preset_timeout", { ...input, idempotencyKey: "released" })).value).toMatchObject({ outcome: "completed", configurationRevision: 3 });
-    const select = { projectId, name: "staging", expectedRevision: 3, idempotencyKey: "profile" };
-    f.runtimes.get(projectId)!.phase = "running";
-    expect((await f.call(client, "select_environment_profile", select)).output).toMatch(/^runtime_active:/);
-    f.runtimes.get(projectId)!.phase = "stopped";
-    expect((await f.call(client, "select_environment_profile", { ...select, idempotencyKey: "stopped" })).value).toMatchObject({ outcome: "completed", configurationRevision: 4 });
-    // A rotated credential is refused at once; a later claim fences its replacement too.
-    const rotated = f.authority.rotate({ credentialId: credential.credential.id });
-    const replacement = await f.connect(rotated.token);
-    await expect(f.call(client, "set_test_preset_timeout", { ...input, idempotencyKey: "released" })).rejects.toMatchObject({ code: 401 });
-    f.sessionClaim(0, main);
-    expect((await f.call(replacement, "select_environment_profile", { projectId, name: "default", expectedRevision: 4, idempotencyKey: "claimed-again" })).output).toMatch(/^claim_required:/);
-    expect(f.store.getProjectConfigurationRevision(projectId)).toBe(4);
-    expect(f.audits()).toHaveLength(2);
-    expect(f.processes.start).not.toHaveBeenCalled();
-    expect(f.processes.stop).not.toHaveBeenCalled();
-  });
-
-  it.each(["delegation-revoked", "delegation-expired", "sponsor-disabled", "credential-expired", "credential-revoked"] as const)("reauthorizes both successful and failed cached configuration requests after %s", async mode => {
-    vi.useFakeTimers({ toFake: ["Date"] });
-    const clock = new ManualMcpClock(Date.now(), now => vi.setSystemTime(now));
-    const f = await fixture(clock);
-    const expiry = new Date(Date.now() + 60_000).toISOString();
-    const { client, credential } = await f.configurationClient(0, configurationActions, mode === "credential-expired" ? expiry : undefined);
-    const projectId = f.projects[0].id;
-    const success = { projectId, name: "staging", expectedRevision: 2, idempotencyKey: "success" };
-    const failed = { ...success, idempotencyKey: "failure" };
-    expect((await f.call(client, "select_environment_profile", success)).value.outcome).toBe("completed");
-    expect((await f.call(client, "select_environment_profile", failed)).output).toMatch(/^revision_conflict:/);
-    if (mode === "delegation-revoked") f.authority.revokeDelegation({ principalId: f.agents[0].id, projectId, expectedRevision: 2 });
-    if (mode === "delegation-expired") { f.grant(0, configurationActions, expiry, 2); clock.advance(61_000); }
-    if (mode === "sponsor-disabled") f.authority.disableSponsor();
-    if (mode === "credential-expired") clock.advance(61_000);
-    if (mode === "credential-revoked") f.agentTokens.revoke(credential.credential.id);
-    for (const input of [success, failed]) {
-      if (mode.startsWith("credential-")) await expect(f.call(client, "select_environment_profile", input)).rejects.toMatchObject({ code: 401 });
-      else expect((await f.call(client, "select_environment_profile", input)).output).toMatch(/^project_access_denied:/);
-    }
-    expect(f.audits()).toHaveLength(1);
-    expect(f.store.getProjectConfigurationRevision(projectId)).toBe(3);
   });
 });

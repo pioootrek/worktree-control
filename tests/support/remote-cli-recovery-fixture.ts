@@ -227,15 +227,16 @@ export class RecoveryInstallation {
     }
   }
   /** The installation (local runtime and queue) or, on the broker, the scoped submitting agent. */
-  async mcp(as: "installation" | "agent" = "installation") {
+  async mcp(as: "installation" | "agent" = "installation", path: "/mcp" | "/mcp/operations" = "/mcp") {
     if (as === "agent" && !this.agentToken) throw new Error("fixture_agent_unavailable");
     const client = new Client({ name: "full-cli-recovery-fixture", version: "1" });
     const mcp = new RecoveryMcp(client); this.clients.push(mcp);
-    await client.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${this.mcpPort}/mcp`), {
+    await client.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${this.mcpPort}${path}`), {
       requestInit: { headers: { Authorization: `Bearer ${as === "agent" ? this.agentToken : this.installationToken}` } },
     }), { timeout: 10_000 });
     const names = (await client.listTools(undefined, { timeout: 10_000 })).tools.map(tool => tool.name);
-    if (!names.includes(as === "agent" ? "submit_remote_verification" : "run_test")) throw new Error("fixture_mcp_tools_missing");
+    const required = path === "/mcp/operations" ? "test_preset_list" : as === "agent" ? "submit_remote_verification" : "run_test";
+    if (!names.includes(required)) throw new Error("fixture_mcp_tools_missing");
     return mcp;
   }
   /**

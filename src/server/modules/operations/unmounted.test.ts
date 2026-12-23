@@ -33,6 +33,8 @@ const ROOT_FILES = Object.freeze([
   "vitest.provider-administration.config.ts", "vitest.remote-recovery.config.ts",
 ]);
 const INVENTORY_DIRECTORIES = Object.freeze(["src", "packages", "scripts", "tests"]);
+const RUNTIME_OPERATIONS_FIXTURE = "packages/auth-provider-better-auth-proof/test/runtime-operations-fixture.ts";
+const CONFIGURATION_PORTS = "src/server/bootstrap/configuration.ts";
 /** Untracked build and dependency trees; never scanned, so the inventory does not depend on local builds. */
 const SKIPPED_DIRECTORIES = new Set(["node_modules", ".git", ".next", "dist", "out", "build", "coverage", ".turbo", "test-results", "playwright-report"]);
 const SOURCE_EXTENSIONS = new Set([".ts", ".tsx", ".js", ".mjs", ".cjs", ".mts", ".cts", ".jsx"]);
@@ -135,6 +137,9 @@ const CLAIM_ADAPTER_FUNCTION = "claimOperations";
  * stop's audit names its actor as a forced claim release does.
  */
 const CLAIM_ADAPTER_OPTIONAL_IMPORTERS: Readonly<Record<string, { readonly reason: string; readonly values: readonly string[] }>> = Object.freeze({
+  [CONFIGURATION_PORTS]: Object.freeze({
+    reason: "D3-6 records the same durable principal in configuration audits", values: Object.freeze(["claimAuditActor"]),
+  }),
   "src/server/bootstrap/runtime-lifecycle.ts": Object.freeze({
     reason: "D3-5 runtime lifecycle adapter names the actor of a runtime audit as the claim adapter does", values: Object.freeze(["claimAuditActor"]),
   }),
@@ -263,16 +268,21 @@ const APPROVED_IMPORTERS: Readonly<Record<string, string>> = Object.freeze({
   "src/server/transports/operations-http-knowledge-limits.test.ts": "D3-2b HTTP request allowance test builds its runtime's refusals with the module's public OperationError and publicError; not a production importer",
   "src/server/transports/operations-mcp-knowledge-limits.test.ts": "D3-2b MCP request allowance test builds its runtime's refusals with the module's public OperationError and publicError; not a production importer",
   "tests/ui/account-fixture.ts": "D3-2b account UI fixture derives each fixture role's project permissions from the shared contract's roleDefinitions and projectPermissions; test support, not a production importer",
+  "tests/ui/account-projects.spec.ts": "D3-6 account browser tests type the permission combinations for profile and preset controls only",
   [PROJECT_MUTATION_PORTS]: "D3-3a ports of the six project and registration mutations over the store, imported by the composition alone since D3-3b and never constructing the operations: the module's public index only",
   [CLAIM_PORTS_ADAPTER]: "D3-4a bootstrap ports of the four claim operations over the store and Git, and the resolver's claim reader, mounted by the composition since D3-5: the module's public index only",
+  [CONFIGURATION_PORTS]: "D3-6 configuration ports share the lifecycle hold and the public error and release contracts",
   [RUNTIME_LIFECYCLE_ADAPTER]: "D3-5 bootstrap ports of the six runtime operations over the registration hold and the runtime effects, imported by the composition alone and never constructing the operations: the module's public index only",
   "src/server/modules/runtime/runtime-effects.ts": "D3-5 runtime effects raise the effect point's refusals through the module's public OperationError only",
   "src/features/account/account-projects.tsx": "D3-5 browser account projects view types its registration controls by the shared contract's ProjectPermission only; never the module or a server path",
+  "src/features/account/account-registration-configuration.tsx": "D3-6 account registration configuration uses the shared ProjectPermission type for its controls",
   "src/features/account/account-registration-controls.tsx": "D3-5 browser registration controls type their permissions by the shared contract's ProjectPermission only; never the module or a server path",
+  "src/features/configuration/configuration-model.ts": "D3-6 configuration view reads permission hints from the session description using shared types only",
+  "src/features/configuration/configuration-model.test.ts": "D3-6 configuration view tests type session descriptions with the shared contract",
   "src/features/projects/registry-claims.ts": "D3-5 browser registry claim model reads the claim relation of the shared contract's project list items only; never the module or a server path",
   "src/features/projects/registry-claims.test.ts": "D3-5 registry claim model test types its project list fixtures by the shared contract's ProjectListItem only; not a production importer",
   "src/features/projects/force-target.test.ts": "D3-5 forced-action target test types its project list fixtures by the shared contract's ProjectListItem only; not a production importer",
-  "packages/auth-provider-better-auth-proof/test/runtime-mutate.test.ts": "D3-5 provider proof drives the runtime and claim operations on the mounted operations surface through the test-only boundary driver; not a production importer",
+  [RUNTIME_OPERATIONS_FIXTURE]: "D3-6 provider fixture drives configuration, runtime and claim operations on the mounted operations surface through the test-only boundary driver; not a production importer",
   "src/server/modules/runtime/runtime-effects.test.ts": "D3-5 runtime effects test checks the effect point's refusals with the module's public OperationError; not a production importer",
   "src/server/bootstrap/claims.composition.test.ts": "D3-4a drives the unmounted claim adapter and the claim operations through the real runner over a real store with the module's public index and its fixtures; not a production importer",
   "src/shared/contracts/project-mutations.test.ts": "D3-3a checks the shared project mutation inputs against the shared contract's projectId and registrationId brands; not a production importer",
@@ -365,16 +375,21 @@ const NARROW_IMPORTERS: Readonly<Record<string, readonly string[]>> = Object.fre
   "src/server/transports/operations-http-knowledge-limits.test.ts": ["src/server/modules/operations/index.ts"],
   "src/server/transports/operations-mcp-knowledge-limits.test.ts": ["src/server/modules/operations/index.ts"],
   "tests/ui/account-fixture.ts": ["src/shared/contracts/operations.ts"],
+  "tests/ui/account-projects.spec.ts": ["src/shared/contracts/operations.ts"],
   [PROJECT_MUTATION_PORTS]: ["src/server/modules/operations/index.ts"],
   [CLAIM_PORTS_ADAPTER]: ["src/server/modules/operations/index.ts"],
+  [CONFIGURATION_PORTS]: ["src/server/modules/operations/index.ts"],
   [RUNTIME_LIFECYCLE_ADAPTER]: ["src/server/modules/operations/index.ts"],
   "src/server/modules/runtime/runtime-effects.ts": ["src/server/modules/operations/index.ts"],
   "src/features/account/account-projects.tsx": ["src/shared/contracts/operations.ts"],
+  "src/features/account/account-registration-configuration.tsx": ["src/shared/contracts/operations.ts"],
   "src/features/account/account-registration-controls.tsx": ["src/shared/contracts/operations.ts"],
+  "src/features/configuration/configuration-model.ts": ["src/shared/contracts/operations.ts"],
+  "src/features/configuration/configuration-model.test.ts": ["src/shared/contracts/operations.ts"],
   "src/features/projects/registry-claims.ts": ["src/shared/contracts/operations.ts"],
   "src/features/projects/registry-claims.test.ts": ["src/shared/contracts/operations.ts"],
   "src/features/projects/force-target.test.ts": ["src/shared/contracts/operations.ts"],
-  "packages/auth-provider-better-auth-proof/test/runtime-mutate.test.ts": ["src/server/modules/operations/http-boundary-driver.ts"],
+  [RUNTIME_OPERATIONS_FIXTURE]: ["src/server/modules/operations/http-boundary-driver.ts"],
   "src/server/modules/runtime/runtime-effects.test.ts": ["src/server/modules/operations/index.ts"],
   "src/shared/contracts/project-mutations.test.ts": ["src/shared/contracts/operations.ts"],
   "src/shared/contracts/project-mutation-results.ts": ["src/shared/contracts/operations.ts"],
@@ -1087,6 +1102,7 @@ describe("authorization contract stays unmounted", () => {
     const approved = { "src/cli/index.ts": "controller start constructs the one shared runtime",
       "src/server/bootstrap/offline-operations-runtime.ts": "unmounted offline composition binds the real owner lock",
       [OFFLINE_PROJECT_MUTATIONS]: "D3-3b offline project mutation composition types its options by the composition's ConfiguredProjectMutationOptions; a type-only import",
+      [RUNTIME_OPERATIONS_FIXTURE]: "D3-6 provider fixture builds the runtime for mounted claim, runtime and configuration proofs only",
       [CLI_PROVIDER_FIXTURE]: "D3-1d provider proof fixture builds the controller runtime behind the online CLI's operations socket; test support, not a production importer",
       [ISOLATED_BROWSER_COMPOSITION]: ISOLATED_BROWSER_APPROVAL };
     const guard = createGuard(repository, true);
@@ -1120,6 +1136,17 @@ describe("authorization contract stays unmounted", () => {
       expect(offlineCompositionUses(root), text).toEqual(expected);
     }
   });
+
+  it("mounts the configuration factory and its ports only once in the operations composition", () => {
+    expect(factoryMentions(repository, {
+      factory: "createConfigurationOperations", definition: "src/server/modules/operations/configuration.ts", from: "./configuration", composed: true,
+    })).toEqual([]);
+    expect(compositionAdapterUses(repository, CONFIGURATION_PORTS, ["configurationPorts"], "configurationPorts")).toEqual([]);
+  }, 30_000);
+
+  it("keeps the mounted runtime and configuration provider fixture out of production reach", () => {
+    expect(createGuard(repository, false, RUNTIME_OPERATIONS_FIXTURE).violations(ALLOWLIST)).toEqual([]);
+  }, 30_000);
 
   it("keeps the CLI provider proof fixture, an approved composition importer, out of production reach", () => {
     // Apart from tests, only the runtime reader fixture imports it, and nothing

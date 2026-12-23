@@ -1,14 +1,13 @@
 // test-tier: heavy (durable SQLite migrations)
 import { resumeFixtureSecurity } from "./fixtures/protected-security";
-import { unmanagedFixtureDatabase } from "../../unmanaged-sqlite-fixture";
+import { ownedFixtureDatabase, unmanagedFixtureDatabase } from "../../unmanaged-sqlite-fixture";
 
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import type Database from "better-sqlite3";
 import { describe, expect, it } from "vitest";
-import { humanConfigurationFingerprint, type HumanConfigurationIntent } from "@/server/modules/environments";
 import { createControllerBackup, restoreControllerBackup } from "@/server/controller-backup";
 import { applyHumanPrincipalMigration } from "./human-principal-migration";
 import { applyGodotWebMigration } from "./godot-web-migration";
@@ -43,11 +42,19 @@ function fixture() {
     deadline: new Date(Date.now() + 3600000).toISOString(), membershipRevision: 1, permissions: ["config:write" as const] };
   const request = { projectId: project.id, worktreePath: root, presetId: "node:test", timeoutMs: 1234, expectedRevision: 0,
     idempotencyKey: "timeout", operation: "set_test_preset_timeout" as const };
-  const intent: HumanConfigurationIntent = { authority, request, projectId: project.id, key: request.idempotencyKey,
-    fingerprint: "", reservationId: null, worktreePath: root };
-  intent.fingerprint = humanConfigurationFingerprint(intent);
-  const db = (store as unknown as { database: Database.Database }).database;
-  return { root, path, store, project, intent, db, remove: () => rmSync(root, { recursive: true, force: true }) };
+  // The retired provider writer used this exact field order when fingerprinting requests.
+  const fingerprint = createHash("sha256").update(JSON.stringify(["human-configuration", request, null, root])).digest("hex");
+  const intent = { authority, request, projectId: project.id, key: request.idempotencyKey,
+    fingerprint, reservationId: null, worktreePath: root };
+  const receipt = { schemaVersion: 1, operationId: randomUUID(), projectId: project.id, configurationRevision: 1,
+    outcome: "completed", replayed: false, observedAt: new Date().toISOString(), operation: request.operation,
+    presetId: request.presetId, timeoutMs: request.timeoutMs };
+  const db = ownedFixtureDatabase(store);
+  db.prepare(`INSERT INTO human_runtime_intents(session_key,idempotency_key,principal_id,project_id,membership_revision,
+    fingerprint,state,result_json,retain_until,configuration_bound,configuration_context_json)
+    VALUES(?,?,?,?,1,?,'complete',?,?,1,?)`).run(authority.sessionKey, intent.key, authority.principalId, project.id,
+      fingerprint, JSON.stringify(receipt), authority.deadline, JSON.stringify(intent));
+  return { root, path, store, receipt, remove: () => rmSync(root, { recursive: true, force: true }) };
 }
 describe("human configuration schema48 and atomic ledger", () => {
   it("upgrades genuine47 without changing history, identities, grants or memberships and rolls back a failed upgrade", () => {
@@ -75,59 +82,29 @@ describe("human configuration schema48 and atomic ledger", () => {
       expect(readFileSync(path)).toEqual(before);
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
-  it("rolls back mutation, revision, audit and completed receipt when receipt persistence fails", () => {
+  it("preserves historical provider evidence through reopen and backup without enabling replay", async () => {
     const f = fixture();
+    let reopened: SqliteStateStore | undefined;
     try {
-      f.store.beginHumanConfiguration(f.intent);
-      f.db.exec("CREATE TRIGGER fail_receipt BEFORE UPDATE OF state ON human_runtime_intents WHEN NEW.configuration_bound=1 BEGIN SELECT RAISE(ABORT,'receipt failure'); END");
-      expect(() => f.store.commitHumanConfiguration({ intent: f.intent, operationId: randomUUID() })).toThrow("receipt failure");
-      expect(f.store.getProjectConfigurationRevision(f.project.id)).toBe(0);
-      expect(f.store.getProject(f.project.id)?.testPresetTimeouts).toEqual({});
-      expect(f.db.prepare("SELECT * FROM audit_events WHERE event_type LIKE 'configuration.%'").all()).toEqual([]);
-      expect(f.db.prepare("SELECT state,result_json,configuration_bound FROM human_runtime_intents").get()).toEqual({ state: "pending", result_json: null, configuration_bound: 1 });
-      expect(() => f.store.beginHumanConfiguration(f.intent)).toThrow(/unknown/);
-    } finally { f.store.close(); f.remove(); }
-  });
-  it("retains original receipt and human attribution through reopen and backup, without duplicate effects", async () => {
-    const f = fixture(); let reopened: SqliteStateStore | undefined;
-    try {
-      f.store.beginHumanConfiguration(f.intent);
-      const receipt = f.store.commitHumanConfiguration({ intent: f.intent, operationId: randomUUID() });
-      const events = f.db.prepare("SELECT details_json FROM audit_events WHERE event_type LIKE 'configuration.%'").all();
-      expect(JSON.stringify(events)).toContain('provider_session'); expect(JSON.stringify(events)).not.toContain('credentialId');
       const backup = join(f.root, "backup");
       await createControllerBackup(f.store, backup, { applicationVersion: "test", attachmentDirectory: join(f.root, "attachments") });
-      f.store.close(); reopened = new SqliteStateStore(f.path);
-      expect(reopened.beginHumanConfiguration(f.intent)).toEqual(receipt);
-      expect(reopened.getProjectConfigurationRevision(f.project.id)).toBe(1);
+      f.store.close();
+      reopened = new SqliteStateStore(f.path);
+      expect(reopened).not.toHaveProperty("beginHumanConfiguration");
       reopened.close();
-      const restored = join(f.root, "restored.sqlite3"); restoreControllerBackup(backup, restored);
+      const restored = join(f.root, "restored.sqlite3");
+      restoreControllerBackup(backup, restored);
       await resumeFixtureSecurity(restored);
       reopened = new SqliteStateStore(restored);
-      expect(()=>reopened!.beginHumanConfiguration(f.intent)).toThrow();
-      const evidence=unmanagedFixtureDatabase(restored,{readonly:true});
-      try{expect(JSON.parse((evidence.prepare("SELECT result_json FROM human_runtime_intents WHERE configuration_bound=1").get() as {result_json:string}).result_json)).toEqual(receipt);}finally{evidence.close();}
-      // Quarantine retains original evidence without adopting the revoked membership or session.
+      const db = ownedFixtureDatabase(reopened);
+      const evidence = db.prepare("SELECT result_json FROM human_runtime_intents WHERE configuration_bound=1").pluck().get();
+      expect(JSON.parse(String(evidence))).toEqual(f.receipt);
     } finally { reopened?.close(); f.store.close(); f.remove(); }
-  });
-  it("shares CAS with the historical agent mutation and rejects changed intent fields", () => {
-    const f = fixture();
-    try {
-      f.store.beginHumanConfiguration(f.intent);
-      expect(f.store.commitScopedConfiguration({ projectId: f.project.id, expectedRevision: 0, claim: null,
-        change: { kind: "set_test_preset_timeout", presetId: "node:test", timeoutMs: 2000, overrideLimit: 256 },
-        attribution: { principalId: "agent", credentialId: "agent-credential", operationId: randomUUID() } })).toMatchObject({ status: "completed", revision: 1 });
-      expect(() => f.store.commitHumanConfiguration({ intent: f.intent, operationId: randomUUID() })).toThrow(/refused/);
-      expect(f.store.getProject(f.project.id)?.testPresetTimeouts).toEqual({ "node:test": 2000 });
-      const changed = { ...f.intent, request: { ...f.intent.request, timeoutMs: 9999 } };
-      expect(() => f.store.beginHumanConfiguration(changed)).toThrow();
-      expect(f.db.prepare("SELECT count(*) n FROM audit_events WHERE event_type LIKE 'configuration.%'").get()).toEqual({ n: 1 });
-    } finally { f.store.close(); f.remove(); }
   });
   it.each(["context", "marker", "checksum", "premature"])("refuses corrupted %s on reopen without repairing the database", mode => {
     const f = fixture();
     try {
-      f.store.beginHumanConfiguration(f.intent); f.store.commitHumanConfiguration({ intent: f.intent, operationId: randomUUID() }); f.store.close();
+      f.store.close();
       const db = unmanagedFixtureDatabase(f.path);
       if (mode === "context") db.exec("UPDATE human_runtime_intents SET configuration_context_json=NULL");
       if (mode === "marker") db.exec("UPDATE human_runtime_intents SET configuration_bound=0");
@@ -135,16 +112,6 @@ describe("human configuration schema48 and atomic ledger", () => {
       if (mode === "premature") db.exec("DELETE FROM schema_migrations WHERE version=48");
       db.close(); const before = readFileSync(f.path);
       expect(() => new SqliteStateStore(f.path)).toThrow(/schema|human configuration/); expect(readFileSync(f.path)).toEqual(before);
-    } finally { f.store.close(); f.remove(); }
-  });
-  it.each(["session", "global"])("fails closed at the shared %s budget without evicting any live key", kind => {
-    const f = fixture();
-    try {
-      const count = kind === "session" ? 128 : 4096;
-      const insert = f.db.prepare(`INSERT INTO human_runtime_intents(session_key,idempotency_key,principal_id,project_id,membership_revision,fingerprint,state,retain_until) VALUES(?,?,?,?,1,?,'pending',?)`);
-      f.db.transaction(() => { for (let n = 0; n < count; n++) insert.run(kind === "session" ? f.intent.authority.sessionKey : n.toString(16).padStart(64, "0"), `key-${n}`, "human", f.project.id, "c".repeat(64), f.intent.authority.deadline); })();
-      expect(() => f.store.beginHumanConfiguration(f.intent)).toThrow(/capacity/);
-      expect(f.db.prepare("SELECT count(*) n FROM human_runtime_intents").get()).toEqual({ n: count });
     } finally { f.store.close(); f.remove(); }
   });
 });

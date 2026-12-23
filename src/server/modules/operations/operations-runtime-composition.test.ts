@@ -10,10 +10,15 @@ import { buildOperationsRuntime, type ConfiguredProjectMutationOptions, type Ope
 import { createControllerOperationEligibility, CONTROLLER_OPERATION_SESSION_POLICY } from "@/server/bootstrap/authentication-provider-lifetime";
 import { SqliteStateStore } from "@/server/infrastructure/sqlite/sqlite-state-store";
 import { resolveAppPaths } from "@/server/paths";
-import { ownedFixtureDatabase } from "@/server/unmanaged-sqlite-fixture";
+import { ownedFixtureDatabase, unmanagedFixtureDatabase } from "@/server/unmanaged-sqlite-fixture";
+import { initializeOperationRetention } from "@/server/bootstrap/operation-retention";
+import { ControlService } from "@/server/control-service";
+import { ProcessManager } from "@/server/process-manager";
+import { SystemGitWorktreeReader } from "@/server/git-worktrees";
 import { StatusWaitPool } from "@/server/modules/status";
 import type { VerifiedProviderSession } from "@/server/modules/authentication";
 import { installationPermissions, projectPermissions, roleDefinitions } from "@/shared/contracts/operations";
+import { configurationMutationIds, configurationOperationIds } from "@/shared/contracts/configuration-operations";
 import { projectMutationIds } from "@/shared/contracts/project-mutations";
 import type { AuthenticationContext } from "./authentication-context";
 import { OperationError } from "./errors";
@@ -23,6 +28,7 @@ import { hash, iso, token, none, presentedBearer, NOW } from "./adapters/credent
 import {
   checkKnowledgeExpectations, EXPECTED_KNOWLEDGE_ATTACHMENT_IDS, EXPECTED_KNOWLEDGE_CONTENT_IDS, EXPECTED_KNOWLEDGE_IDS, EXPECTED_KNOWLEDGE_WRITES,
 } from "./knowledge-expectations-fixture";
+import { EXPECTED_CONFIGURATION_IDS } from "./configuration-expectations-fixture";
 import { createProviderWorld } from "./adapters/provider-session-fixture";
 
 const roots: string[] = [], stores: SqliteStateStore[] = [];
@@ -145,6 +151,10 @@ describe("real operations composition under strict admission", () => {
       await entered;
       const normal = await f.composition!.runner.run(sessionDescribe, context, {});
       expect(normal).toEqual({ ok: false, error: { category: "busy", status: 503, reason: "admission_refused", retry: "retry", effect: null } });
+      const configuration = f.composition!.registry.get("profile.select");
+      if (configuration?.kind !== "mutation") throw new Error("Missing profile selection");
+      expect(await f.composition!.runner.run(configuration, context, { registrationId: "registration", name: "dev", expectedRevision: 1 }))
+        .toEqual({ ok: false, error: { category: "busy", status: 503, reason: "admission_refused", retry: "retry", effect: "not_started" } });
       const minted = await f.composition!.mint("api", presented, null, {});
       expect(minted).toEqual(normal);
       expect(await f.composition!.mintOffline(() => true, {})).toEqual(normal);
@@ -514,9 +524,13 @@ describe("real operations composition under strict admission", () => {
     expect(sessionless).toHaveLength(10);
     const all = [...accounts, roles[0], roles[1], ...claims, ...coordination, ...EXPECTED_KNOWLEDGE_IDS, projectMutations[0], projectMutations[1], "project.list",
       projectMutations[2], "project.status", projectWait, "project.worktrees", projectMutations[3], projectMutations[4], projectMutations[5],
-      roles[2], roles[3], roles[4], ...runtimeOperations, "session.describe"];
-    expect(all).toHaveLength(69);
-    expect([...all].sort()).toEqual(all);
+      roles[2], roles[3], roles[4], ...runtimeOperations, "session.describe", ...EXPECTED_CONFIGURATION_IDS].sort();
+    expect([...configurationOperationIds].sort()).toEqual(EXPECTED_CONFIGURATION_IDS);
+    expect(all).toHaveLength(88);
+    for (const id of configurationOperationIds) {
+      const kind = configurationMutationIds.some(mutation => mutation === id) ? "mutation" : id === "test_preset.list" ? "query" : "read";
+      expect(c.registry.get(id)?.kind, id).toBe(kind);
+    }
     expect(c.registry.ids()).toEqual(all);
     for (const id of EXPECTED_KNOWLEDGE_IDS) {
       const kind = EXPECTED_KNOWLEDGE_WRITES.includes(id) ? "mutation" : "read";
@@ -549,10 +563,10 @@ describe("real operations composition under strict admission", () => {
       // adapter lists and dispatches them for full authority only, so the registry does not exclude the listener. The coordination operations exclude
       // exactly the worker and offline listeners: no worker binding and no offline session (D1c-2). So do the project wait (D3-3c)
       // and the ten claim and runtime operations (D3-5), of which the forced claim release and runtime stop also exclude MCP.
-      const offlineExcluded = [...coordination, projectWait, ...sessionless];
+      const offlineExcluded = [...coordination, projectWait, ...sessionless, ...configurationOperationIds];
       const expected = listener === "worker" ? ["session.describe"] : listener === "offline" ? all.filter(id => !offlineExcluded.includes(id))
         : listener === "mcp" ? all.filter(id => !humanOnly.includes(id)) : all;
-      expect(expected).toHaveLength(listener === "worker" ? 1 : listener === "offline" ? 55 : listener === "mcp" ? 67 : 69);
+      expect(expected).toHaveLength(listener === "worker" ? 1 : listener === "offline" ? 55 : listener === "mcp" ? 86 : 88);
       for (const id of offlineExcluded) {
         expect(availableOn(id, listener), `${id} ${listener}`).toBe(listener !== "worker" && listener !== "offline" && !(listener === "mcp" && humanOnly.includes(id)));
       }
@@ -633,7 +647,7 @@ describe("project and registration mutations (D3-3b)", () => {
     const built = f.build({ projectMutations: configured });
     for (const id of projectMutationIds) expect(built.registry.get(id)?.kind, id).toBe("mutation");
     expect(built.registry.ids()).toEqual(f.composition!.registry.ids());
-    expect(built.registry.ids()).toHaveLength(69);
+    expect(built.registry.ids()).toHaveLength(88);
     // Both runtime hooks are required on configured options; a missing or non-function one fails the composition.
     for (const projectMutations of [
       { ...configured, registrationSettled: undefined }, { ...configured, registrationDetached: undefined },
@@ -820,4 +834,59 @@ it("fails closed on thenables and throws in every eligibility input", () => {
   }
   const policy = createControllerOperationEligibility({ ...inputs, runtime: () => ({ isSessionAuthorityEligible: () => Promise.resolve(true) as never }) });
   expect(policy.providerSessionEligible()).toBe(false);
+});
+
+it("retains configuration receipts without literals in SQLite or its copy and rejects replay after loss of secrets", async () => {
+  const f = await fixture("better-auth");
+  const registrationId = "reg-test";
+  const path = "/repo";
+  const git = new SystemGitWorktreeReader(), processes = new ProcessManager();
+  const list = vi.spyOn(git, "listTrees").mockResolvedValue([
+    { path, head: "0".repeat(40), shortHead: "0000000", branch: null, detached: true, locked: false, prunable: false },
+  ]);
+  const agent = await f.store.admission.run(() => {
+    f.store.projectCreationWriter().attach("project-a", {
+      id: registrationId, name: "Example", repositoryPath: path, selectedWorktreePath: path, port: 4100,
+      launchPreset: "node", godotWeb: null, executable: "node", args: [],
+    }, "fixture", iso(NOW));
+    const agent = f.agent();
+    f.grant("agent", "reader", "project-a");
+    f.grant("agent", "secrets", "project-a");
+    f.store.writeConfiguration({ operation: "config.environment_structure_set", input: { registrationId, variableNames: ["SECRET"] } },
+      "fixture", () => {});
+    return agent;
+  });
+  const retention = await initializeOperationRetention({ store: f.store, logs: f.options.logs, now: f.options.now });
+  const service = new ControlService(f.store, git, processes);
+  const c = f.build({ retention, runtimeLifecycle: { service, git, processes } });
+  const operation = c.registry.get("config.environment_values_set");
+  if (operation?.kind !== "mutation") throw new Error("Missing environment operation");
+  const minted = await c.mint("mcp", presentedBearer(agent.secret), null, {});
+  if (!minted.ok) throw new Error("Missing agent");
+  const literal = "config_fixture_literal_129837";
+  const save = () => c.runner.run(operation, minted.context, { registrationId, values: { SECRET: literal } }, { idempotencyKey: "env-secret" });
+  const receipt = { registrationId, revision: 2, name: "default", variableNames: ["SECRET"] };
+  expect(await save()).toEqual({ ok: true, value: receipt, replayed: false });
+  expect(await save()).toEqual({ ok: true, value: receipt, replayed: true });
+  const image = await f.store.admission.run(() => {
+    const row = f.database.prepare("SELECT * FROM operation_idempotency WHERE idempotency_key='env-secret'").get() as { result_json: string };
+    expect(JSON.parse(row.result_json)).toEqual(receipt);
+    expect(JSON.stringify(row)).not.toContain(literal);
+    f.database.prepare("DELETE FROM account_grants WHERE account_id='agent' AND role='secrets'").run();
+    return f.database.serialize();
+  });
+  expect(await save()).toEqual({ ok: false, error: { category: "forbidden", status: 403, reason: "permission_denied", retry: "none", effect: "not_started" } });
+  expect(list).toHaveBeenCalledOnce();
+  const copyPath = join(f.root, "configuration-copy.sqlite");
+  writeFileSync(copyPath, image, { mode: 0o600 });
+  const copy = unmanagedFixtureDatabase(copyPath, { readonly: true });
+  try {
+    // The development profile and its selected runtime environment are the intended storage.
+    const source = copy.prepare("SELECT environment_json, environment_profiles_json FROM projects WHERE id=?").get(registrationId);
+    expect(JSON.stringify(source)).toContain(literal);
+    expect(JSON.stringify(copy.prepare("SELECT * FROM operation_idempotency").all())).not.toContain(literal);
+    const audit = copy.prepare("SELECT * FROM audit_events WHERE project_id=?").all(registrationId);
+    expect(audit).toContainEqual(expect.objectContaining({ event_type: operation.id, actor: "account:agent" }));
+    expect(JSON.stringify(audit)).not.toContain(literal);
+  } finally { copy.close(); }
 });

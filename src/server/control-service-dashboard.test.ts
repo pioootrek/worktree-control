@@ -69,7 +69,7 @@ describe("ControlService dashboard projection", () => {
     await vi.advanceTimersByTimeAsync(250);
     await Promise.all(requests);
     expect(list).toHaveBeenCalledTimes(2);
-    expect(discover).toHaveBeenCalledTimes(6);
+    expect(discover).not.toHaveBeenCalled();
     expect(ensureFresh).toHaveBeenCalledTimes(2);
 
     requests.length = 0;
@@ -81,7 +81,7 @@ describe("ControlService dashboard projection", () => {
     await Promise.all(requests);
     expect(requests).toHaveLength(12);
     expect(list).toHaveBeenCalledTimes(2);
-    expect(discover).toHaveBeenCalledTimes(6);
+    expect(discover).not.toHaveBeenCalled();
     expect(ensureFresh).toHaveBeenCalledTimes(2);
 
     const addedWorktree: Worktree = {

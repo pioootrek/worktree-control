@@ -28,6 +28,20 @@ export type ProjectRow = {
   updated_at: string;
 };
 
+/** In each persisted profile, null declares a name without assigning a process value.
+ * Existing string-only rows already have the same meaning, including the empty string. */
+export type StoredEnvironment = Record<string, string | null>;
+export type StoredProfile = { name: string; environment: StoredEnvironment };
+export type StoredTestProfile = StoredProfile & Omit<Project["testEnvironmentProfiles"][number], "environment">;
+
+export function literals(environment: StoredEnvironment): Record<string, string> {
+  return Object.fromEntries(Object.entries(environment).filter((entry): entry is [string, string] => entry[1] !== null));
+}
+
+function runtimeProfile<T extends StoredProfile>(profile: T) {
+  return { ...profile, environment: literals(profile.environment) };
+}
+
 export function mapProject(row: ProjectRow): Project {
   return {
     id: row.id,
@@ -42,9 +56,9 @@ export function mapProject(row: ProjectRow): Project {
     executable: row.executable,
     args: JSON.parse(row.args_json) as string[],
     environment: JSON.parse(row.environment_json) as Record<string, string>,
-    environmentProfiles: JSON.parse(row.environment_profiles_json) as Project["environmentProfiles"],
+    environmentProfiles: (JSON.parse(row.environment_profiles_json) as StoredProfile[]).map(runtimeProfile),
     selectedEnvironmentProfile: row.selected_environment_profile,
-    testEnvironmentProfiles: JSON.parse(row.test_environment_profiles_json) as Project["testEnvironmentProfiles"],
+    testEnvironmentProfiles: (JSON.parse(row.test_environment_profiles_json) as StoredTestProfile[]).map(runtimeProfile),
     testPresetProfiles: JSON.parse(row.test_preset_profiles_json) as Project["testPresetProfiles"],
     testPresetTimeouts: JSON.parse(row.test_preset_timeouts_json) as Project["testPresetTimeouts"],
     godotWeb: row.godot_web_json ? godotWebConfigSchema.parse(JSON.parse(row.godot_web_json)) : null,

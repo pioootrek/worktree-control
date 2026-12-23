@@ -56,6 +56,7 @@ describe("project administration over the admin socket", () => {
     const large = "x".repeat(4_000);
     const project = {
       id: "project-1", name: "Fixture", godotWeb: { watch: { paths: Array.from({ length: 16 }, () => "w".repeat(240)) } },
+      executable: "private", args: ["secret"], tlsMode: "custom", tlsKeyPath: "/private", selectedEnvironmentProfile: "private",
       environment: { TOKEN: large }, environmentProfiles: Array.from({ length: 150 }, (_, index) => ({ name: `p${index}`, environment: { VALUE: large } })),
       testEnvironmentProfiles: [{ name: "ci", variableNames: ["A"] }], testPresetProfiles: { "node:test": "ci" }, testPresetTimeouts: { "node:test": 1000 },
     };

@@ -13,6 +13,10 @@ export interface DevVaultLifecycle {
 export class DevVaultOperations {
   constructor(private readonly service: DevVaultService, private readonly lifecycle: DevVaultLifecycle) {}
 
+  configurationEntries(registrationId: string) {
+    return this.service.configurationEntries(registrationId);
+  }
+
   async execute(input: unknown, actor: AuthenticatedPrincipal) {
     try {
       // Parse and snapshot the command before choosing its lock. Authorization,

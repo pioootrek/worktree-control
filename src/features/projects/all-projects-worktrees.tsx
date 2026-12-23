@@ -5,12 +5,12 @@ import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Card, CardContent } from "@/components/ui/card";
 import type { Mutate } from "@/features/control-client";
 import { useI18n } from "@/i18n/provider";
-import type { ProjectSnapshot } from "@/shared/contracts";
+import type { ConfiguredSnapshot } from "@/features/configuration/configuration-model";
 import type { RegistrationControls } from "./use-registration-actions";
 import { WorktreeOverview } from "./worktree-overview";
 
 export function AllProjectsWorktrees({ snapshots, controlsFor, mutate, setError, onOpenLogs }: {
-  snapshots: ProjectSnapshot[];
+  snapshots: ConfiguredSnapshot[];
   /** The registry's claim view and the shared claim and runtime operations of one registration. */
   controlsFor: (registrationId: string, name: string) => RegistrationControls;
   mutate: Mutate;
@@ -20,7 +20,7 @@ export function AllProjectsWorktrees({ snapshots, controlsFor, mutate, setError,
   const { t } = useI18n();
   const [pending, setPending] = useState<{ projectId: string; path: string | null } | null>(null);
   const [refreshing, setRefreshing] = useState(false);
-  const request = async (snapshot: ProjectSnapshot, path: string, send: (controls: RegistrationControls) => Promise<void>, operation: boolean) => {
+  const request = async (snapshot: ConfiguredSnapshot, path: string, send: (controls: RegistrationControls) => Promise<void>, operation: boolean) => {
     setPending({ projectId: snapshot.project.id, path: operation ? path : null });
     try {
       await send(controlsFor(snapshot.project.id, snapshot.project.name));

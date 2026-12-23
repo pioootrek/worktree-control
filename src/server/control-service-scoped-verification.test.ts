@@ -1,4 +1,5 @@
 // test-tier: heavy (child processes, durable SQLite stores)
+import { configurationFixture } from "@/server/configuration-fixture";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -115,10 +116,10 @@ function safe(value: unknown) {
 }
 
 describe("scoped finite verification", () => {
-  it("discovers only exact project presets and isolates two principals, two credentials, projects and legacy runs", async () => {
+  it("isolates two principals, two credentials, projects and legacy runs", async () => {
     const f = fixture();
-    const discovery = await f.service.scopedTestPresets(f.actor, { projectId: f.projects[0].id });
-    expect(discovery).toEqual([{ worktreePath: f.root, presets: [{ id: "node:test", timeoutMs: 5000 }] }]); safe(discovery);
+    expect(f.service).not.toHaveProperty("scopedTestPresets");
+    expect(humanVerificationSchema.safeParse({ operation: "presets", projectId: f.projects[0].id }).success).toBe(false);
     const queued = await f.enqueue(); safe(queued);
     const completed = await f.terminal(queued.runId);
     expect(completed.source).toMatchObject({ processOutcome: "passed", attribution: "observed_match" });
@@ -135,7 +136,6 @@ describe("scoped finite verification", () => {
     }
     await expect(f.service.cancelScopedTest(f.actor, reconnect, { runId: queued.runId })).rejects.toThrow(RuntimeAccessDenied);
     for (const projectId of [f.projects[1].id, randomUUID()]) {
-      await expect(f.service.scopedTestPresets(f.actor, { projectId })).rejects.toThrow(RuntimeAccessDenied);
       expect(() => f.service.scopedTestRun(f.actor, f.session, { runId: queued.runId, projectId })).toThrow(RuntimeAccessDenied);
     }
     const blocker = await f.block();
@@ -179,8 +179,9 @@ describe("scoped finite verification", () => {
     const f = fixture();
     await expect(f.enqueue({ ...f.input, worktreePath: "/foreign" })).rejects.toThrow();
     await expect(f.enqueue({ ...f.input, presetId: "node:arbitrary" })).rejects.toThrow(/could not be queued/);
-    f.store.saveProjectTestEnvironmentProfile(f.projects[0].id, { name: "inherited", policy: { mode: "inherit-server-profile", serverProfile: "default" }, environment: {}, nodeEnv: null, requiredVariables: [] }, "test");
-    f.store.assignProjectTestPresetProfile(f.projects[0].id, "node:test", "inherited", "test");
+    const config = configurationFixture(f.store, f.projects[0].id);
+    config.testProfile({ name: "inherited", policy: { mode: "inherit-server-profile", serverProfile: "default" }, environment: {}, nodeEnv: null, requiredVariables: [] });
+    config.assign("node:test", "inherited");
     await expect(f.enqueue()).rejects.toThrow(/separate environment authority/);
     expect(f.exists()).toBe(false); expect(f.store.listTestRuns()).toEqual([]);
   });

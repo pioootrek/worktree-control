@@ -40,7 +40,10 @@ const notFoundTool = (name: string) => ({ isError: true, content: [{ type: "text
 /** Each retired read is an unknown tool for this client. */
 async function expectRetiredTools(client: Client, projectId: string) {
   const names = (await client.listTools()).tools.map(({ name }) => name);
-  for (const name of [...RETIRED_TOOLS, ...RETIRED_CLAIM_RUNTIME_TOOLS]) {
+  for (const name of [...RETIRED_TOOLS, ...RETIRED_CLAIM_RUNTIME_TOOLS,
+    "list_test_presets", "get_project_configuration", "set_project_environment", "list_environment_profiles", "save_environment_profile",
+    "select_environment_profile", "delete_environment_profile", "list_test_environment_profiles", "save_test_environment_profile",
+    "delete_test_environment_profile", "assign_test_preset_profile", "set_test_preset_timeout"]) {
     expect(names).not.toContain(name);
     expect(await client.callTool({ name, arguments: { projectId } })).toMatchObject(notFoundTool(name));
   }
@@ -237,7 +240,7 @@ describe("installation token mode across transports", () => {
     const client = await f.mcpClient(f.installationToken);
     const describeIdentity = vi.spyOn(f.identity, "describeIdentity");
     const tools = (await client.listTools()).tools.map(({ name }) => name);
-    expect(tools).toEqual(expect.arrayContaining(["wait_for_status_change", "get_runtime_logs", "list_test_presets", "get_server_capacity"]));
+    expect(tools).toEqual(expect.arrayContaining(["wait_for_status_change", "get_runtime_logs", "get_server_capacity"]));
     // Every Knowledge tool left this listener, the lifecycle writes last (D3-2b, D3-2c, D3-3b): an unknown tool, never a dispatch.
     expect(tools.filter(name => name.startsWith("knowledge_"))).toEqual([]);
     const lifecycle = { ...f.lifecycle(), runtimeProjectId: null };
@@ -257,7 +260,10 @@ describe("installation token mode across transports", () => {
     // resource method is unknown, the retired Knowledge tools, project reads and URIs included.
     const scoped = await f.mcpClient(f.agentToken);
     await expect(scoped.listTools()).rejects.toMatchObject({ code: -32601 });
-    for (const name of [...RETIRED_KNOWLEDGE.map(operation => `knowledge_${operation}`), ...RETIRED_TOOLS, ...RETIRED_CLAIM_RUNTIME_TOOLS]) {
+    for (const name of [...RETIRED_KNOWLEDGE.map(operation => `knowledge_${operation}`), ...RETIRED_TOOLS, ...RETIRED_CLAIM_RUNTIME_TOOLS,
+    "list_test_presets", "get_project_configuration", "set_project_environment", "list_environment_profiles", "save_environment_profile",
+    "select_environment_profile", "delete_environment_profile", "list_test_environment_profiles", "save_test_environment_profile",
+    "delete_test_environment_profile", "assign_test_preset_profile", "set_test_preset_timeout"]) {
       await expect(scoped.callTool({ name, arguments: lifecycle }), name).rejects.toMatchObject({ code: -32601 });
     }
     await expect(scoped.listResources()).rejects.toMatchObject({ code: -32601 });

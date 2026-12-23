@@ -17,7 +17,8 @@ import { TlsSettingsDialog } from "@/features/runtime/tls-settings-dialog";
 import { GodotWebSettingsDialog } from "@/features/runtime/godot-web-settings-dialog";
 import { WebExportPanel } from "@/features/runtime/web-export-panel";
 import { useI18n } from "@/i18n/provider";
-import type { ProjectSnapshot } from "@/shared/contracts";
+import { launchPresetOf, readFailureText, tlsApplies, type ConfiguredSnapshot } from "@/features/configuration/configuration-model";
+import type { ConfigurationControls } from "@/features/configuration/use-configuration-session";
 import { AlertTriangle, Clock, GitBranch, LockKeyhole, Play, RefreshCw, RotateCcw, Server, Square, Unlink, UnlockKeyhole } from "lucide-react";
 import { useState } from "react";
 import { ForceReleaseDialog, ForceStopDialog } from "./confirm-dialog";
@@ -31,16 +32,19 @@ export function ProjectCard({
   snapshot,
   section,
   controls,
+  configuration,
   mutate,
   setError,
   token,
   onOpenLogs,
   onDetach,
 }: {
-  snapshot: ProjectSnapshot;
+  snapshot: ConfiguredSnapshot;
   section: ProjectSection;
   /** The registry's view of this registration's claim and the shared claim and runtime operations that act on it. */
   controls: RegistrationControls;
+  /** The configuration operations (D3-6) of this session; the structure shown comes from the snapshot's `config.read`. */
+  configuration: ConfigurationControls;
   mutate: Mutate;
   setError: (message: string | null) => void;
   token: string;
@@ -66,7 +70,11 @@ export function ProjectCard({
   const [pending, setPending] = useState<string | null>(null);
   const selectedWorktree = worktrees.find((worktree) => worktree.path === selected);
   const isBusy = runtime.phase === "starting" || runtime.phase === "stopping" || pending !== null;
-  const failureCopy = runtime.failure ? localizedFailure(project, runtime.failure, t) : null;
+  const preset = launchPresetOf(snapshot);
+  // Known to have no managed server; an unknown preset keeps the server controls and the controller decides.
+  const noServer = preset === "none";
+  const structure = snapshot.configuration;
+  const failureCopy = runtime.failure ? localizedFailure(project, structure?.executable ?? null, runtime.failure, t) : null;
   const metadata = snapshot.metadata;
   const hasActiveRuntime = runtime.phase === "running" || runtime.phase === "starting" || runtime.phase === "stopping";
 
@@ -110,9 +118,11 @@ export function ProjectCard({
   };
 
   const projectHeaderActions = <>
-    <EnvironmentSettingsDialog project={project} phase={runtime.phase} mutate={mutate} setError={setError} />
-    {(project.launchPreset === "none" || project.launchPreset === "godot-web") && <GodotWebSettingsDialog project={project} phase={runtime.phase} mutate={mutate} setError={setError} />}
-    {project.launchPreset !== "django" && project.launchPreset !== "none" && project.launchPreset !== "godot-web" && <TlsSettingsDialog project={project} phase={runtime.phase} token={token} mutate={mutate} setError={setError} />}
+    <EnvironmentSettingsDialog name={project.name} registrationId={project.id} mappingVersion={view.mappingVersion} configuration={structure}
+      phase={runtime.phase} session={configuration.session} access={configuration.access} />
+    {(preset === "none" || preset === "godot-web") && <GodotWebSettingsDialog project={project} launchPreset={preset} phase={runtime.phase} mutate={mutate} setError={setError} />}
+    {tlsApplies(preset) && <TlsSettingsDialog name={project.name} registrationId={project.id} mappingVersion={view.mappingVersion} configuration={structure}
+      phase={runtime.phase} session={configuration.session} access={configuration.access} token={token} />}
     {onDetach && <Button variant="ghost" size="icon" disabled={isBusy} aria-label={t("project.detach")} onClick={(event) => onDetach(project.id, event.currentTarget)}><Unlink aria-hidden /></Button>}
   </>;
 
@@ -150,6 +160,13 @@ export function ProjectCard({
             </AlertDescription>
           </Alert>
         )}
+        {snapshot.configurationFailure && (
+          <Alert variant="warning" className="mx-5 mt-5 sm:mx-6" data-configuration-failure={snapshot.configurationFailure}>
+            <AlertTriangle aria-hidden />
+            <AlertTitle>{t(structure ? "configuration.stale" : "configuration.unavailable")}</AlertTitle>
+            <AlertDescription>{readFailureText(snapshot.configurationFailure, t)}</AlertDescription>
+          </Alert>
+        )}
         {snapshot.discoveryError && (
           <Alert variant="destructive" className="mx-5 mt-5 sm:mx-6"><AlertTriangle aria-hidden /><AlertDescription>{snapshot.discoveryError}</AlertDescription></Alert>
         )}
@@ -157,22 +174,22 @@ export function ProjectCard({
           <div>
             <p className="mb-2 font-mono text-[10px] uppercase tracking-[0.16em] text-muted-foreground">{t("project.runningServer")}</p>
             <div className="flex flex-wrap items-center gap-x-5 gap-y-2">
-              <RuntimeBadge phase={runtime.phase} noServer={project.launchPreset === "none"} />
+              <RuntimeBadge phase={runtime.phase} noServer={noServer} />
               <span className="flex min-w-0 items-center gap-2 font-mono text-sm font-medium">
                 <GitBranch className="size-4 text-muted-foreground" aria-hidden />
                 <span className="truncate">{worktrees.find((worktree) => worktree.path === runtime.worktreePath)?.branch ?? t("project.noRuntime")}</span>
               </span>
             </div>
           </div>
-          <Metric label={t("project.port")} value={project.launchPreset === "none" ? t("project.unusedPort") : String(project.port)} />
-          <Metric label={t("project.protocol")} value={project.launchPreset === "none" ? "—" : project.tlsMode === "off" ? "HTTP" : "HTTPS"} />
+          <Metric label={t("project.port")} value={noServer ? t("project.unusedPort") : String(project.port)} />
+          <Metric label={t("project.protocol")} value={noServer || !structure ? "—" : structure.tlsMode === "off" ? "HTTP" : "HTTPS"} />
         </div>}
 
         <div className={`px-5 sm:px-6 ${section === "worktrees" ? "py-3" : "py-5"}`}>
         {view.relation !== "none" && (
           <Alert variant={heldByOther ? "warning" : "default"} className="mb-4 py-2" data-claim={view.relation}>
             <LockKeyhole aria-hidden />
-            <AlertTitle>{t(project.launchPreset === "none"
+            <AlertTitle>{t(noServer
               ? heldByOther ? "registration.claimOtherNoServer" : "registration.claimOwnNoServer"
               : heldByOther ? "worktreeLayout.reservationBlocked" : "registration.claimOwnTitle")}</AlertTitle>
             <AlertDescription>
@@ -189,7 +206,7 @@ export function ProjectCard({
             </AlertDescription>
           </Alert>
         )}
-        {project.launchPreset === "godot-web" && <WebExportPanel snapshot={snapshot} mutate={mutate} setError={setError} />}
+        {preset === "godot-web" && <WebExportPanel snapshot={snapshot} mutate={mutate} setError={setError} />}
         {section !== "worktrees" && selectedWorktree?.dirty && (
           <Alert variant="warning" className="mb-4">
             <AlertTriangle aria-hidden />
@@ -237,7 +254,7 @@ export function ProjectCard({
             </Select>
           </div>
           <div className="flex flex-wrap gap-2">
-            {project.launchPreset !== "none" && <>{runtime.phase === "running" ? (
+            {!noServer && <>{runtime.phase === "running" ? (
               <Button variant="outline" onClick={() => void act("stop")} disabled={isBusy || heldByOther || !controls.ready}><Square aria-hidden />Stop</Button>
             ) : (
               <Button onClick={() => void act("start")} disabled={isBusy || !selected || heldByOther || !controls.ready}><Play aria-hidden />Start</Button>
@@ -262,7 +279,7 @@ export function ProjectCard({
             <p className="mt-1 truncate font-mono text-sm font-medium" title={selectedWorktree?.path}>{selectedWorktree?.branch ?? t("project.noSelection")} <span className="text-muted-foreground">· {selectedWorktree?.shortHead ?? "—"}</span></p>
           </div>
           <p className="text-sm text-muted-foreground">
-            {project.launchPreset === "none" ? t("project.verificationOnly") : !hasActiveRuntime
+            {noServer ? t("project.verificationOnly") : !hasActiveRuntime
               ? t("project.noActiveServer")
               : runtime.worktreePath && runtime.worktreePath !== selected
               ? t("project.transition", { from: worktrees.find((worktree) => worktree.path === runtime.worktreePath)?.branch ?? "—", to: selectedWorktree?.branch ?? "—" })
@@ -300,7 +317,7 @@ export function ProjectCard({
               <Button size="sm" variant="ghost" onClick={() => { force.prepare(); setForceOpen(true); }} disabled={isBusy || !controls.ready}>
                 <UnlockKeyhole aria-hidden />{t("project.forceRelease")}
               </Button>
-              {project.launchPreset !== "none" && hasActiveRuntime && (
+              {!noServer && hasActiveRuntime && (
                 <Button size="sm" variant="ghost" onClick={() => { void controls.load(); setForceStopOpen(true); }} disabled={isBusy || !controls.ready}>
                   <Square aria-hidden />{t("registration.forceStop")}
                 </Button>

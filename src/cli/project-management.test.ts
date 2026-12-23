@@ -400,16 +400,16 @@ describe("Godot Web project CLI", () => {
     try {
       await runProjectCommand(["godot-web", projectId, "--config", config], gateway, "en", { write: line => output.push(line) });
       const [snapshot] = (await gateway.dashboard()).projects;
-      expect(snapshot.project).toMatchObject({ launchPreset: "godot-web", godotWeb: { exporter: { kind: "command", outputDirectory: "exports/web" }, liveReload: false } });
-      expect(snapshot.project.args).toEqual(expect.arrayContaining(["--root", "--worktree-key", "--live-reload", "0"]));
-      expect(snapshot.project.args.join(" ")).toContain(join(paths.stateDirectory, "godot-web", projectId, "public"));
-      // The offline gateway still returns the full service snapshot behind the narrower overview type.
+      expect(snapshot.project).toMatchObject({ godotWeb: { exporter: { kind: "command", outputDirectory: "exports/web" }, liveReload: false } });
+      for (const field of ["launchPreset", "executable", "args", "environment", "environmentProfiles"]) {
+        expect(snapshot.project).not.toHaveProperty(field);
+      }
       expect(snapshot).not.toHaveProperty("reservation");
       expect((snapshot as { webExport?: unknown }).webExport).toBeNull();
       await runProjectCommand(["godot-web", projectId, "--disable"], gateway, "en", { write: line => output.push(line) });
-      expect((await gateway.dashboard()).projects[0].project).toMatchObject({ launchPreset: "none", godotWeb: null, executable: "", args: [] });
+      expect((await gateway.dashboard()).projects[0].project).toMatchObject({ godotWeb: null });
       await runProjectCommand(["godot-web", projectId, "--config", config], gateway, "en", { write: line => output.push(line) });
-      expect((await gateway.dashboard()).projects[0].project.launchPreset).toBe("godot-web");
+      expect((await gateway.dashboard()).projects[0].project).toMatchObject({ godotWeb: { liveReload: false } });
       await expect(runProjectCommand(["godot-web", projectId], gateway, "en", { write: () => undefined })).rejects.toThrow(/Usage: worktree-control project godot-web/);
       await expect(runProjectCommand(["rebuild-web", projectId], gateway, "en", { write: () => undefined })).rejects.toThrow(/Start the Godot Web server/);
       expect(output).toEqual([
@@ -430,7 +430,7 @@ describe("Godot Web project CLI", () => {
     try {
       await expect(runProjectCommand(["godot-web", projectId, "--config", config], gateway, "en", { write: () => undefined }))
         .rejects.toThrow(/project.godot/);
-      expect((await gateway.dashboard()).projects[0].project).toMatchObject({ launchPreset: "none", godotWeb: null });
+      expect((await gateway.dashboard()).projects[0].project).toMatchObject({ godotWeb: null });
     } finally { await gateway.close(); }
   });
 });

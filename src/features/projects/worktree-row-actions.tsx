@@ -8,14 +8,15 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } f
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { Metric } from "@/components/metric";
 import { useI18n } from "@/i18n/provider";
-import type { ProjectSnapshot, Worktree } from "@/shared/contracts";
+import type { Worktree } from "@/shared/contracts";
+import { launchPresetOf, withoutServer, type ConfiguredSnapshot } from "@/features/configuration/configuration-model";
 import { ForceReleaseDialog, ForceStopDialog } from "./confirm-dialog";
 import type { ReserveAction, RuntimeAction } from "./registration-actions";
 import { claimPins, type ForceTarget, type RegistrationView } from "./registry-claims";
 import { useForceTarget } from "./use-force-target";
 
 export interface WorktreeRowActionsProps {
-  snapshot: ProjectSnapshot;
+  snapshot: ConfiguredSnapshot;
   worktree: Worktree;
   busy: boolean;
   pendingPath: string | null;
@@ -41,7 +42,10 @@ export function WorktreeRowActions({ snapshot, worktree, busy, pendingPath, view
   const targetDescriptionId = useId();
   const menuTrigger = useRef<HTMLButtonElement>(null);
   const dialogOrigin = useRef<HTMLButtonElement | null>(null);
-  const { project, runtime } = snapshot;
+  const { project, runtime, configuration } = snapshot;
+  // Known to have no managed server; while the configuration is unknown the server actions stay and the controller decides.
+  const noServer = withoutServer(snapshot);
+  const preset = launchPresetOf(snapshot);
   const force = useForceTarget({ view, owner, prepareForce });
   // Only another session's claim blocks the server; the claim this session holds protects it from others.
   const heldByOther = view.relation === "other";
@@ -56,7 +60,7 @@ export function WorktreeRowActions({ snapshot, worktree, busy, pendingPath, view
   const openServer = () => {
     // Build a fresh origin: dashboard pairing query parameters must never be forwarded.
     const url = new URL(window.location.origin);
-    url.protocol = project.tlsMode === "off" ? "http:" : "https:";
+    url.protocol = configuration && configuration.tlsMode !== "off" ? "https:" : "http:";
     url.port = String(project.port);
     window.open(url.href, "_blank", "noopener,noreferrer");
   };
@@ -71,7 +75,7 @@ export function WorktreeRowActions({ snapshot, worktree, busy, pendingPath, view
   };
 
   return <div className="flex flex-wrap items-center justify-end gap-1.5 max-md:justify-start">
-    {project.launchPreset !== "none" && <Button size="sm" variant="outline" aria-describedby={targetDescriptionId} disabled={progress || (running && located ? busy : blocked)} title={heldByOther ? t("row.reserved") : undefined}
+    {!noServer && <Button size="sm" variant="outline" aria-describedby={targetDescriptionId} disabled={progress || (running && located ? busy : blocked)} title={heldByOther ? t("row.reserved") : undefined}
       onClick={(event) => {
         if (running && located) openServer();
         else if (running) { dialogOrigin.current = event.currentTarget; setDialog("switch"); }
@@ -90,13 +94,13 @@ export function WorktreeRowActions({ snapshot, worktree, busy, pendingPath, view
       <DropdownMenuTrigger asChild><Button ref={menuTrigger} variant="ghost" size="icon-sm" aria-label={t("worktreeLayout.moreForProject", { branch, project: project.name })}><MoreHorizontal aria-hidden /></Button></DropdownMenuTrigger>
       <DropdownMenuContent align="end">
         <DropdownMenuItem onSelect={() => { dialogOrigin.current = menuTrigger.current; setDialog("details"); }}><Info aria-hidden />{t("row.details")}</DropdownMenuItem>
-        {project.launchPreset !== "none" && running && located ? <>
+        {!noServer && running && located ? <>
           <DropdownMenuSeparator />
           <DropdownMenuItem disabled={blocked} onSelect={() => onOperate("restart", worktree.path)}><RotateCcw aria-hidden />{t("row.restart")}</DropdownMenuItem>
           <DropdownMenuItem disabled={blocked} onSelect={() => onOperate("stop", worktree.path)}><Square aria-hidden />{t("row.stop")}</DropdownMenuItem>
         </> : null}
         {/* Another session's claim blocks the actions above; a human may stop its server, which leaves the claim held. */}
-        {project.launchPreset !== "none" && heldByOther && located && (running || transitioning) ? <>
+        {!noServer && heldByOther && located && (running || transitioning) ? <>
           <DropdownMenuSeparator />
           <DropdownMenuItem disabled={busy || !ready} onSelect={() => { dialogOrigin.current = menuTrigger.current; onLoadClaim(); setDialog("forceStop"); }}><Square aria-hidden />{t("registration.forceStop")}</DropdownMenuItem>
         </> : null}
@@ -135,10 +139,10 @@ export function WorktreeRowActions({ snapshot, worktree, busy, pendingPath, view
         <p className="break-all text-xs text-muted-foreground">{t("worktreeLayout.fullCommit")}: <span className="font-mono">{worktree.head}</span></p>
         <dl className="grid min-w-0 grid-cols-2 gap-4 text-sm">
           <Metric label={t("project.commit")} value={worktree.shortHead} mono />
-          <Metric label={t("project.runtimeState")} value={project.launchPreset === "none" ? t("project.noServer") : located ? t(`phase.${runtime.phase}`) : t("phase.stopped")} />
-          <Metric label={t("project.port")} value={project.launchPreset === "none" ? t("project.unusedPort") : String(project.port)} />
-          <Metric label={t("project.protocol")} value={project.launchPreset === "none" ? "—" : project.tlsMode === "off" ? "HTTP" : "HTTPS"} />
-          <Metric label={t("project.preset")} value={t(`preset.${project.launchPreset}`)} />
+          <Metric label={t("project.runtimeState")} value={noServer ? t("project.noServer") : located ? t(`phase.${runtime.phase}`) : t("phase.stopped")} />
+          <Metric label={t("project.port")} value={noServer ? t("project.unusedPort") : String(project.port)} />
+          <Metric label={t("project.protocol")} value={noServer || !configuration ? "—" : configuration.tlsMode === "off" ? "HTTP" : "HTTPS"} />
+          <Metric label={t("project.preset")} value={preset === null ? t("overview.unknown") : t(`preset.${preset}`)} />
           <Metric label="PID" value={located && runtime.pid ? String(runtime.pid) : "—"} />
           <Metric label={t("project.started")} value={located && runtime.startedAt ? new Date(runtime.startedAt).toLocaleString(locale) : "—"} />
           {details ? <>
@@ -149,7 +153,7 @@ export function WorktreeRowActions({ snapshot, worktree, busy, pendingPath, view
         </dl>
         {details?.measuredAt ? <p className="text-xs text-muted-foreground">{t("worktreeLayout.measuredAt", { time: details.measuredAt })}</p> : null}
         {details?.mergeUnknown ? <p className="text-xs text-muted-foreground">{t("overview.mergeUnknown")}</p> : null}
-        {project.launchPreset !== "none" && <p className="break-all font-mono text-xs">{project.executable} {project.args.join(" ")}</p>}
+        {!noServer && configuration && <p className="break-all font-mono text-xs">{configuration.executable} {configuration.args.join(" ")}</p>}
       </DialogContent>
     </Dialog>
   </div>;

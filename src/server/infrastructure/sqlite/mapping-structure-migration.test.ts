@@ -391,25 +391,30 @@ describe("step 51 stamping through the product's write paths (maintenance observ
       setParent(database, "projects", project.id, "project-a");
       const before = stampOf(database, "projects", project.id), clockBefore = clock(database);
       expect(before).toEqual({ id: project.id, parent: "project-a", incarnation: 1, version: 2 });
-      const testProfile = { name: "fixture", policy: { mode: "clean", serverProfile: null }, environment: {}, nodeEnv: "test", requiredVariables: [] } as Parameters<SqliteStateStore["saveProjectTestEnvironmentProfile"]>[1];
-      const attribution = { principalId: "installation", credentialId: "fixture-credential", operationId: "fixture-operation" };
-      const scoped = (change: Parameters<SqliteStateStore["commitScopedConfiguration"]>[0]["change"]) =>
-        store.commitScopedConfiguration({ projectId: project.id, expectedRevision: store.getProjectConfigurationRevision(project.id)!, claim: null, change, attribution });
+      const registrationId = project.id;
+      const revision = () => store.getProjectConfigurationRevision(registrationId)!;
+      const change = (request: import("@/shared/contracts/configuration-operations").ConfigurationRequest) =>
+        store.writeConfiguration(request, "fixture", () => {});
       // Each product path that writes `projects` after creation (see the report of C2a), in an order whose preconditions hold.
       const paths: Array<[string, () => unknown]> = [
         ["setSelectedWorktree", () => store.setSelectedWorktree(project.id, "/code/worktree")],
         ["updateProjectLaunch", () => store.updateProjectLaunch(project.id, { tlsMode: "off", tlsKeyPath: null, tlsCertPath: null, tlsCaPath: null, executable: "node", args: ["dev"] })],
         ["setProjectGodotWeb", () => store.setProjectGodotWeb(project.id, { launchPreset: "node", godotWeb: null, executable: "node", args: [] }, "local-user")],
-        ["updateProjectEnvironment", () => store.updateProjectEnvironment(project.id, { FIXTURE: "1" }, "local-user")],
-        ["saveProjectEnvironmentProfile", () => store.saveProjectEnvironmentProfile(project.id, { name: "other", environment: {} }, "local-user")],
-        ["commitScopedConfiguration (profile)", () => expect(scoped({ kind: "select_environment_profile", profileName: "other" })).toMatchObject({ status: "completed" })],
-        ["selectProjectEnvironmentProfile", () => store.selectProjectEnvironmentProfile(project.id, "default", "local-user")],
-        ["deleteProjectEnvironmentProfile", () => store.deleteProjectEnvironmentProfile(project.id, "other", "local-user")],
-        ["saveProjectTestEnvironmentProfile", () => store.saveProjectTestEnvironmentProfile(project.id, testProfile, "local-user")],
-        ["assignProjectTestPresetProfile", () => store.assignProjectTestPresetProfile(project.id, "node:test", "fixture", "local-user")],
-        ["deleteProjectTestEnvironmentProfile", () => store.deleteProjectTestEnvironmentProfile(project.id, "fixture", "local-user")],
-        ["setProjectTestPresetTimeout", () => store.setProjectTestPresetTimeout(project.id, "node:test", 60_000, "local-user")],
-        ["commitScopedConfiguration (timeout)", () => expect(scoped({ kind: "set_test_preset_timeout", presetId: "node:check", timeoutMs: 1000, overrideLimit: 8 })).toMatchObject({ status: "completed" })],
+        ["config.environment_structure_set", () => change({ operation: "config.environment_structure_set", input: { registrationId, variableNames: ["FIXTURE"] } })],
+        ["config.environment_values_set", () => change({ operation: "config.environment_values_set", input: { registrationId, values: { FIXTURE: "1" } } })],
+        ["profile.structure_save", () => change({ operation: "profile.structure_save", input: { registrationId, name: "other", variableNames: [] } })],
+        ["profile.select", () => change({ operation: "profile.select", input: { registrationId, expectedRevision: revision(), expectedMappingVersion: 2, name: "other" } })],
+        ["profile.select default", () => change({ operation: "profile.select", input: { registrationId, expectedRevision: revision(), name: "default" } })],
+        ["profile.delete", () => change({ operation: "profile.delete", input: { registrationId, name: "other" } })],
+        ["test_profile.structure_save", () => change({ operation: "test_profile.structure_save",
+          input: { registrationId, name: "fixture", mode: "clean", serverProfile: null, variableNames: [], nodeEnv: "test", requiredVariables: [] } })],
+        ["test_preset.assign_profile", () => change({ operation: "test_preset.assign_profile", input: { registrationId, presetId: "node:test", name: "fixture" } })],
+        ["test_preset.assign_profile reset", () => change({ operation: "test_preset.assign_profile", input: { registrationId, presetId: "node:test", name: null } })],
+        ["test_profile.delete", () => change({ operation: "test_profile.delete", input: { registrationId, name: "fixture" } })],
+        ["preset.timeout_set", () => change({ operation: "preset.timeout_set",
+          input: { registrationId, expectedRevision: revision(), worktreePath: "/code/worktree", presetId: "node:test", timeoutMs: 60_000 } })],
+        ["preset.timeout_set check", () => change({ operation: "preset.timeout_set",
+          input: { registrationId, expectedRevision: revision(), worktreePath: "/code/worktree", presetId: "node:check", timeoutMs: 1000 } })],
       ];
       for (const [name, operation] of paths) {
         expect(operation, name).not.toThrow();

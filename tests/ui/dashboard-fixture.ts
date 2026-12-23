@@ -2,17 +2,27 @@ import { existsSync } from "node:fs";
 import { resolve, sep } from "node:path";
 
 import type { Page, Request, Route } from "@playwright/test";
-import type { ControllerDashboardResponse, ProjectSnapshot, TestRun } from "../../src/shared/contracts";
+import type { ProjectSnapshot, TestRun } from "../../src/shared/contracts";
 import { installationPermissions, projectPermissions } from "../../src/shared/contracts/operations";
 import { claimOperationIds, parseClaimInput, type ClaimOperationId } from "../../src/shared/contracts/claims";
 import { parseRuntimeInput, runtimeMutationIds, type RuntimeMutationId } from "../../src/shared/contracts/runtime-operations";
 import {
   parseProjectMutation, projectMutationIds, type ProjectMutationId, type ProjectMutationInput, type ProjectMutationResults,
 } from "../../src/shared/contracts/project-mutations";
+import { parseConfigurationInput, type ConfigurationMutationId, type ConfigurationOperationId } from "../../src/shared/contracts/configuration-operations";
+import {
+  decideConfiguration, isConfigurationMutation, isConfigurationOperation, releasedDashboard,
+  type ConfigurationContext, type FixtureDashboard, type FixtureSnapshot,
+} from "./configuration-fixture";
 import {
   COORDINATION_HEADER, createCoordination, installationIdentity, isCoordinationOperation,
   type CoordinationCredential, type CoordinationFixture, type OperationAnswer,
 } from "./coordination-fixture";
+
+export {
+  configurationValueReads, configurationValueWrites, isConfigurationMutation, isConfigurationOperation, releasedDashboard, releasedSnapshot, storedLiterals,
+  type FixtureDashboard, type FixtureEnvironment, type FixtureEnvironmentProfile, type FixtureProject, type FixtureSnapshot, type FixtureTestProfile,
+} from "./configuration-fixture";
 
 const worktreePath = "/fixture/web";
 const now = "2026-01-01T12:00:00.000Z";
@@ -92,6 +102,8 @@ export type FixtureOperationApi = (request: Request, operation: string) =>
   Promise<OperationAnswer | "abort" | null> | OperationAnswer | "abort" | null;
 
 const MAX_PROJECT_REGISTRATIONS = 16;
+/** The registration configuration suffixes retired by D3-6. */
+const RETIRED_CONFIGURATION_ROUTE = /^\/api\/projects\/[^/]+\/(tls|environment|environment-profiles|environment-profile-selection|test-environment-profiles|test-preset-profiles|test-preset-timeouts)(\/|$)/;
 /** The contract's project and registration ID grammar. */
 const ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$/;
 const operationError = (category: string, status: number, reason: string, retry: string) => ({ status, json: { error: { category, status, reason, retry, effect: null } } });
@@ -137,7 +149,7 @@ function claimDetail(registry: FixtureRegistry, id: string) {
  * Every `project.list` item in the controller's key order (`p:<project>` before `r:<registration>`), with every
  * registration of a project in `all` (the list releases the first 16).
  */
-function registryItems(data: ControllerDashboardResponse, registry: FixtureRegistry) {
+function registryItems(data: FixtureDashboard, registry: FixtureRegistry) {
   const unlisted = new Set(registry.unlisted ?? []);
   const snapshots = data.projects.filter(snapshot => !unlisted.has(snapshot.project.id));
   const parented = new Set((registry.projects ?? []).flatMap(project => project.registrationIds));
@@ -198,7 +210,7 @@ function installationCredential(request: Request, openMode: boolean, accepted: r
  * optional `afterRegistrationId` (an exclusive keyset: the anchor need not exist), in detail or
  * `compact` summary form, with the project's own `revision`.
  */
-export function fixtureRegistryAnswer(request: Request, operation: string, data: ControllerDashboardResponse, registry: FixtureRegistry, openMode: boolean): OperationAnswer {
+export function fixtureRegistryAnswer(request: Request, operation: string, data: FixtureDashboard, registry: FixtureRegistry, openMode: boolean): OperationAnswer {
   const headers = request.headers();
   if (!/^application\/json\b/i.test(headers["content-type"] ?? "")) return invalidRequest();
   let body: unknown;
@@ -280,7 +292,7 @@ const NO_CAPACITY = { enabled: false, limit: null, used: 0, available: null };
  * must be listed, then the claim rules (one claim per registration, an exact claim ID, the holder's relation), then
  * the runtime change. A claim never starts a server, and a start never acquires a claim.
  */
-function decideLifecycle(data: ControllerDashboardResponse, registry: FixtureRegistry, clock: LifecycleClock,
+function decideLifecycle(data: FixtureDashboard, registry: FixtureRegistry, clock: LifecycleClock,
   operation: ClaimOperationId | RuntimeMutationId, input: { registrationId: string; worktreePath?: string; claimId?: string }): { status: number; json: unknown } {
   const refusal = (category: string, status: number, reason: string) => mutationRefusal(category, status, reason);
   const unlisted = new Set(registry.unlisted ?? []);
@@ -364,8 +376,35 @@ export interface FixtureMutations {
   committed: Map<string, ProjectMutationId>;
 }
 
+/**
+ * The fixture's configuration surface (D3-6): the nineteen configuration, profile and preset operations, recorded in
+ * `calls` apart from `operations` (so the exact read sequences of other tests stay as they were) and decided over
+ * the fixture's snapshots by `decideConfiguration`. Like a project mutation, a write needs an `Idempotency-Key` in
+ * the runner's grammar and replays its retained answer for the same key and body; a read must carry no key.
+ */
+export interface FixtureConfiguration {
+  /** Every configuration request as it arrived, a refused or held one included. */
+  calls: FixtureOperationCall[];
+  /**
+   * Replaces the decision for one admitted call, with `MutationOutcome`'s meaning (a read's `commit` only delays the
+   * store's answer); `null` lets the store decide. It may wait first, so the page sees a pending request.
+   */
+  override: ((call: FixtureOperationCall) => MutationOutcome | null | Promise<MutationOutcome | null>) | null;
+  /** Keys of committed writes, with their operations. */
+  committed: Map<string, ConfigurationMutationId>;
+  /** The most requests of one operation the fixture held unanswered at once. */
+  peak: Map<string, number>;
+  /** The registration's current configuration revision (1 unless a write changed it). */
+  revision(registrationId: string): number;
+  /**
+   * Answers one configuration request a test's own route has admitted (its credential and coordination decided),
+   * from the same store, recording it in `calls`.
+   */
+  answer(route: Route, operation: ConfigurationOperationId): Promise<void>;
+}
+
 /** A stopped, unclaimed registration snapshot of a new repository, from the default fixture's template. */
-function registrationSnapshot(id: string, name: string, repositoryPath: string, port: number): ProjectSnapshot {
+function registrationSnapshot(id: string, name: string, repositoryPath: string, port: number): FixtureSnapshot {
   const snapshot = dashboardFixture().projects[0]!;
   snapshot.project = { ...snapshot.project, id, name, repositoryPath, port, selectedWorktreePath: repositoryPath };
   snapshot.worktrees = snapshot.worktrees.map(worktree => ({ ...worktree, path: repositoryPath }));
@@ -382,7 +421,7 @@ function registrationSnapshot(id: string, name: string, repositoryPath: string, 
  * the next bootstrap and the dialog's own reads show it. A created, attached or moved registration is stamped
  * with a mapping version above every earlier one; a detach removes only the machine registration.
  */
-function decideMutation(data: ControllerDashboardResponse, registry: FixtureRegistry, clock: { stamp: number; created: number },
+function decideMutation(data: FixtureDashboard, registry: FixtureRegistry, clock: { stamp: number; created: number },
   operation: ProjectMutationId, parsed: unknown): { status: number; json: unknown } {
   const conflict = (reason: string) => mutationRefusal("conflict", 409, reason);
   const missing = () => mutationRefusal("not_found", 404, "resource_not_found");
@@ -495,7 +534,12 @@ function decideMutation(data: ControllerDashboardResponse, registry: FixtureRegi
   return mutationRefusal("not_found", 404, "operation_not_found", "none", null);
 }
 
-export function dashboardFixture(): ControllerDashboardResponse {
+/**
+ * The default fixture: one parentless, stopped `web` registration with one worktree. Its stored configuration (launch
+ * preset, TLS, profiles with their literals, test profiles, assignments and timeouts) and its discovered presets live
+ * on the fixture's own snapshot type; the aggregate releases none of them (`releasedDashboard`).
+ */
+export function dashboardFixture(): FixtureDashboard {
   return {
     capacity: { enabled: false, limit: 2, used: 0, available: null, holders: [] },
     testQueue: { limit: 1, running: 0, queued: 0 },
@@ -504,9 +548,9 @@ export function dashboardFixture(): ControllerDashboardResponse {
       project: {
         id: "web", name: "Fixture Web", repositoryPath: worktreePath, port: 3000,
         launchPreset: "node", tlsMode: "off", tlsKeyPath: null, tlsCertPath: null, tlsCaPath: null,
-        executable: "pnpm", args: ["run", "dev"], environment: {},
+        executable: "pnpm", args: ["run", "dev"],
         environmentProfiles: [{ name: "default", environment: {} }], selectedEnvironmentProfile: "default",
-        testEnvironmentProfiles: [{ name: "unit", policy: { mode: "clean", serverProfile: null }, variableNames: [], nodeEnv: "test", requiredVariables: [] }],
+        testEnvironmentProfiles: [{ name: "unit", policy: { mode: "clean", serverProfile: null }, environment: {}, nodeEnv: "test", requiredVariables: [] }],
         testPresetProfiles: {}, testPresetTimeouts: {}, godotWeb: null, healthcheckPath: "/", startupTimeoutMs: 30_000,
         selectedWorktreePath: worktreePath, createdAt: now, updatedAt: now,
       },
@@ -551,8 +595,13 @@ export async function mountDashboard(
     registry?: FixtureRegistry;
     /** The controller's coordination store; pass another tab's to share sessions between tabs. */
     coordination?: CoordinationFixture;
-    /** Answers admitted operations before the registry answer, such as the Knowledge family (`knowledge-operations-fixture`). */
+    /**
+     * Answers admitted operations before the registry answer, such as the Knowledge family (`knowledge-operations-fixture`).
+     * A configuration operation reaches it after the fixture's contract checks and before the configuration store.
+     */
     operationApi?: FixtureOperationApi;
+    /** Configuration revisions by registration ID; 1 when omitted. */
+    configurationRevisions?: Record<string, number>;
     /** Runs once the fixture's routes are installed and before the first navigation, e.g. to add a route of its own. */
     beforeGoto?: () => Promise<void>;
     /**
@@ -572,8 +621,10 @@ export async function mountDashboard(
   const metricsCalls: FixtureOperationCall[] = [];
   const mutations: FixtureMutations = { override: null, committed: new Map() };
   const mutationClock = { stamp: 0, created: 0 };
-  /** Committed mutations by key: the operation, the body as sent and the retained answer, a snapshot. */
-  const retained = new Map<string, { operation: ProjectMutationId; body: string; answer: { status: number; json: unknown } }>();
+  /** Committed mutations by key (the runner's one key space): the operation, the body as sent and the retained answer, a snapshot. */
+  const retained = new Map<string, { operation: string; body: string; answer: { status: number; json: unknown } }>();
+  const revisions = new Map(Object.entries(options.configurationRevisions ?? {}));
+  const inFlight = new Map<string, number>();
   const coordination = options.coordination ?? createCoordination();
   // A loopback origin is a secure context, which Web Crypto requires; requests are still intercepted.
   const origin = options.origin ?? "http://switcher.test";
@@ -706,6 +757,104 @@ export async function mountDashboard(
     return reply(outcome);
   }
 
+  /** The registry's view of one registration for the configuration store. */
+  const configurationContext = (registrationId: string): ConfigurationContext => {
+    const unlisted = new Set(registry.unlisted ?? []);
+    const claim = registry.claims?.[registrationId];
+    return {
+      snapshot: unlisted.has(registrationId) ? undefined : data.projects.find(snapshot => snapshot.project.id === registrationId),
+      revision: revisions.get(registrationId) ?? 1,
+      mappingVersion: mappingVersionOf(registrationId, registry),
+      claim: claim ? { relation: claim.relation, worktreePath: claim.worktreePath } : undefined,
+      archived: (registry.projects ?? []).some(project => project.status === "archived" && project.registrationIds.includes(registrationId)),
+    };
+  };
+  const callOf = (request: Request, operation: string, body: unknown): FixtureOperationCall => {
+    const headers = request.headers();
+    return {
+      operation, method: request.method(), body, authorization: headers.authorization ?? null, productToken: headers["x-worktree-control-token"] ?? null,
+      cookie: headers.cookie ?? null, contentType: headers["content-type"] ?? null, accept: headers.accept ?? null,
+      idempotencyKey: headers["idempotency-key"] ?? null, coordination: headers[COORDINATION_HEADER] ?? null,
+    };
+  };
+  const configuration: FixtureConfiguration = {
+    calls: [], override: null, committed: new Map(), peak: new Map(),
+    revision: registrationId => revisions.get(registrationId) ?? 1,
+    async answer(route, operation) {
+      const request = route.request();
+      let body: unknown = null;
+      try { body = request.postDataJSON(); } catch { body = request.postData(); }
+      const call = callOf(request, operation, body);
+      configuration.calls.push(call);
+      await answerConfiguration(route, operation, call, null);
+    },
+  };
+  /**
+   * One configuration operation (D3-6), after the credential rules and the tab's coordination admission. Outside the
+   * contract (not JSON, a key on a read, no key or a malformed one on a write, an input the shared parser refuses) it
+   * is recorded as an error and refused. Then a test's `operationApi`, the replay of a retained write, the override
+   * and the store, in that order.
+   */
+  async function answerConfiguration(route: Route, operation: ConfigurationOperationId, call: FixtureOperationCall, refused: OperationAnswer | null) {
+    const mutation = isConfigurationMutation(operation);
+    const send = async (answer: OperationAnswer) => {
+      await route.fulfill({ status: answer.status, json: answer.json, ...(answer.headers ? { headers: answer.headers } : {}) }).catch(() => undefined);
+    };
+    const abort = async () => { await route.abort("connectionreset").catch(() => undefined); };
+    const held = (inFlight.get(operation) ?? 0) + 1;
+    inFlight.set(operation, held);
+    configuration.peak.set(operation, Math.max(configuration.peak.get(operation) ?? 0, held));
+    try {
+      if (refused) {
+        const error = (refused.json as { error?: object }).error;
+        return await send(!mutation || refused.status === 401 || !error ? refused : { status: refused.status, json: { error: { ...error, effect: "not_started" } } });
+      }
+      const key = call.idempotencyKey;
+      const body = call.body;
+      const keyFault = mutation ? key === null || !IDEMPOTENCY_KEY.test(key) : key !== null;
+      if (!/^application\/json\b/i.test(call.contentType ?? "") || typeof body !== "object" || body === null || Array.isArray(body) || Object.hasOwn(body, "idempotencyKey") || keyFault) {
+        errors.push(`Configuration operation ${operation} request outside the contract${!mutation && key !== null ? " (a read with an Idempotency-Key)" : ""}`);
+        const reason = mutation && key === null ? "idempotency_key_required" : mutation && key !== null && !IDEMPOTENCY_KEY.test(key) ? "invalid_idempotency_key" : "invalid_input";
+        return await send(mutationRefusal("invalid_request", 400, reason, "none", mutation ? "not_started" : null));
+      }
+      let input: ReturnType<typeof parseConfigurationInput>;
+      try { input = parseConfigurationInput(operation, body); } catch {
+        errors.push(`Configuration operation ${operation} input refused by the contract ${JSON.stringify(body).slice(0, 512)}`);
+        return await send(mutationRefusal("invalid_request", 400, "invalid_input", "none", mutation ? "not_started" : null));
+      }
+      const custom = await options.operationApi?.(route.request(), operation) ?? null;
+      if (custom === "abort") return await abort();
+      if (custom) return await send(custom);
+      const fingerprint = JSON.stringify(body);
+      if (mutation) {
+        const earlier = retained.get(key!);
+        if (earlier) return await send(earlier.operation === operation && earlier.body === fingerprint ? earlier.answer : mutationRefusal("conflict", 409, "idempotency_conflict"));
+      }
+      const decide = () => {
+        const registrationId = (input as { registrationId: string }).registrationId;
+        const decided = decideConfiguration(operation, input, configurationContext(registrationId));
+        if (decided.problem) errors.push(decided.problem);
+        if (decided.changed) revisions.set(registrationId, (revisions.get(registrationId) ?? 1) + 1);
+        const answer = { status: decided.status, json: decided.json };
+        if (mutation && decided.status === 200) {
+          retained.set(key!, { operation, body: fingerprint, answer: structuredClone(answer) });
+          configuration.committed.set(key!, operation as ConfigurationMutationId);
+        }
+        return answer;
+      };
+      const outcome = (await configuration.override?.(call)) ?? null;
+      if (outcome === null) return await send(decide());
+      if (outcome === "abort") return await abort();
+      if ("commit" in outcome) {
+        const decided = decide();
+        return await (outcome.deliver === "abort" ? abort() : send(mutation ? outcome.deliver : decided));
+      }
+      return await send(outcome);
+    } finally {
+      inFlight.set(operation, (inFlight.get(operation) ?? 1) - 1);
+    }
+  }
+
   await page.route("**/*", async (route) => {
     const url = new URL(route.request().url());
     if (url.origin !== origin) return route.abort();
@@ -736,11 +885,13 @@ export async function mountDashboard(
           if (answer === "abort") return route.abort("failed").catch(() => undefined);
           return route.fulfill({ status: answer.status, json: answer.json, ...(answer.headers ? { headers: answer.headers } : {}) }).catch(() => undefined);
         }
-        operations.push({
-          operation, method: request.method(), body, authorization: headers.authorization ?? null, productToken: headers["x-worktree-control-token"] ?? null,
-          cookie: headers.cookie ?? null, contentType: headers["content-type"] ?? null, accept: headers.accept ?? null,
-          idempotencyKey: headers["idempotency-key"] ?? null, coordination: headers[COORDINATION_HEADER] ?? null,
-        });
+        // Configuration (D3-6) is recorded apart as well, and admitted like every other operation.
+        if (isConfigurationOperation(operation)) {
+          const call = callOf(request, operation, body);
+          configuration.calls.push(call);
+          return answerConfiguration(route, operation, call, coordination.admit(request, operation, credential));
+        }
+        operations.push(callOf(request, operation, body));
         const refused = coordination.admit(request, operation, credential);
         if (isProjectMutation(operation)) return answerMutation(route, operation, operations.at(-1)!, refused);
         if (isClaimOperation(operation) || isRuntimeMutation(operation)) return answerLifecycle(route, operation, operations.at(-1)!, refused);
@@ -749,6 +900,11 @@ export async function mountDashboard(
         if (custom === "abort") return route.abort("failed").catch(() => undefined);
         const answer = refused ?? custom ?? fixtureRegistryAnswer(request, operation, data, registry, openMode);
         return route.fulfill({ status: answer.status, json: answer.json, ...(answer.headers ? { headers: answer.headers } : {}) }).catch(() => undefined);
+      }
+      // The registration configuration routes and the cookie configuration route are retired (D3-6): configuration uses the operations.
+      if (RETIRED_CONFIGURATION_ROUTE.test(url.pathname) || url.pathname.startsWith("/api/runtime/configuration")) {
+        errors.push(`Retired configuration route ${request.method()} ${url.pathname}`);
+        return route.fulfill({ status: 404, json: { error: "Not found" } });
       }
       if (!openMode && !acceptedTokens.includes(request.headers()["x-worktree-control-token"] ?? "")) {
         return route.fulfill({ status: 401, json: { error: "Missing fixture session" } });
@@ -759,7 +915,7 @@ export async function mountDashboard(
             return route.fulfill({ status: 503, json: { error: "Fixture dashboard refresh failed" } });
           }
           const withoutSnapshot = new Set(registry.withoutSnapshot ?? []);
-          return route.fulfill({ json: { ...data, projects: data.projects.filter(({ project }) => !withoutSnapshot.has(project.id)) } });
+          return route.fulfill({ json: releasedDashboard({ ...data, projects: data.projects.filter(({ project }) => !withoutSnapshot.has(project.id)) }) });
         }
         if (url.pathname === "/api/dashboard/live") {
           const sections = new Set(url.searchParams.getAll("section"));
@@ -797,12 +953,9 @@ export async function mountDashboard(
           break;
         case "/api/settings/capacity": Object.assign(data.capacity, body); break;
         case "/api/settings/test-queue": Object.assign(data.testQueue, body); break;
-        case "/api/projects/web/tls": snapshot.project.tlsMode = body.mode; break;
-        case "/api/projects/web/environment-profiles":
-          snapshot.project.environmentProfiles = [{ name: body.name, environment: body.environment }];
-          snapshot.project.environment = body.environment;
-          break;
         case "/api/projects/web/tests": {
+          // Legacy test admission (D3-7) cannot prove the holder: any live claim refuses it, the page's own included.
+          if (registry.claims?.web) return route.fulfill({ status: 409, json: { error: "Fixture claim blocks the legacy test route" } });
           const preset = snapshot.testPresets.find(p => p.worktreePath === body.worktreePath)?.presets.find(p => p.id === body.presetId);
           const run: TestRun = {
             id: "run-1", projectId: "web", worktreePath, worktreeHead: "abcdef123456", worktreeBranch: "main", worktreeDirty: false,
@@ -833,7 +986,7 @@ export async function mountDashboard(
   });
   await options.beforeGoto?.();
   await page.goto(options.openWithToken === false ? `${origin}/` : `${origin}/#token=${accessToken}`);
-  return { requests, errors, operations, metricsCalls, coordination, mutations };
+  return { requests, errors, operations, metricsCalls, coordination, mutations, configuration };
 }
 
 export function testRunFixture(overrides: Partial<TestRun> = {}): TestRun {

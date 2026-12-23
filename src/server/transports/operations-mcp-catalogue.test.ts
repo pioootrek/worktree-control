@@ -268,10 +268,10 @@ describe("operations MCP catalogue with the Knowledge content and attachment too
     expect(unfrozen).toEqual([]);
   });
 
-  it("lists 64 tools for full authority and 50 otherwise", () => {
-    expect(OPERATIONS_MCP_TOOLS).toHaveLength(64);
-    expect(operationsMcpCatalogue(true)).toHaveLength(64);
-    expect(operationsMcpCatalogue(false)).toHaveLength(50);
+  it("lists 83 tools for full authority and 69 otherwise", () => {
+    expect(OPERATIONS_MCP_TOOLS).toHaveLength(83);
+    expect(operationsMcpCatalogue(true)).toHaveLength(83);
+    expect(operationsMcpCatalogue(false)).toHaveLength(69);
     // Every other caller sees exactly the catalogue without the 14 handwritten M† operations, in the same order.
     expect(ALL_FULL_AUTHORITY_ONLY).toHaveLength(14);
     expect(OPERATIONS_MCP_TOOLS.filter(isFullAuthorityTool).map(tool => tool.operation)).toEqual([...ALL_FULL_AUTHORITY_ONLY]);
@@ -490,6 +490,29 @@ describe("claim and lifecycle tools", () => {
     }
     for (const id of ["claim.acquire", "runtime.start", "runtime.switch"]) {
       expect(toolOf(id).inputSchema.required).toEqual(["registrationId", "worktreePath"]);
+    }
+  });
+});
+
+describe("configuration tools", () => {
+  it.each([true, false])("advertises separate structure, literals and preset discovery with fullAuthority=%s", full => {
+    const tools = operationsMcpCatalogue(full).filter(tool => /^(config|profile|preset|test_profile|test_preset)\./.test(tool.operation));
+    expect(tools.map(tool => tool.name)).toEqual([
+      "config_environment_structure_set", "config_environment_values_read", "config_environment_values_set", "config_read", "config_tls_set",
+      "preset_timeout_set", "profile_delete", "profile_list", "profile_select", "profile_structure_save", "profile_values_read",
+      "profile_values_set", "test_preset_assign_profile", "test_preset_list", "test_profile_delete", "test_profile_list",
+      "test_profile_structure_save", "test_profile_values_read", "test_profile_values_set",
+    ]);
+    for (const { name, operation, inputSchema: schema } of tools) {
+      expect(name).toBe(operation.replace(".", "_"));
+      expect(schema.additionalProperties).toBe(false);
+      expect(schema.required).toContain("registrationId");
+      expect(schema.required).not.toContain(MCP_IDEMPOTENCY_ARGUMENT);
+      expect(Object.hasOwn(schema.properties, MCP_IDEMPOTENCY_ARGUMENT)).toBe(!/_(read|list)$/.test(name));
+      expect(Object.hasOwn(schema.properties, "values")).toBe(name.endsWith("_values_set"));
+      expect(Object.hasOwn(schema.properties, "variableNames")).toBe(/_structure_(save|set)$/.test(name));
+      expect(schema.properties).not.toHaveProperty("environment");
+      if (["preset_timeout_set", "profile_select"].includes(name)) expect(schema.required).toContain("expectedRevision");
     }
   });
 });

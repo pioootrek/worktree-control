@@ -1,4 +1,5 @@
 // test-tier: heavy (durable SQLite stores)
+import { configurationFixture } from "@/server/configuration-fixture";
 import { randomBytes, randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -11,6 +12,12 @@ import type { AuthenticatedPrincipal } from "../identity";
 const fixtures: ReturnType<typeof vaultFixture>[] = [];
 afterEach(() => { for (const f of fixtures.splice(0)) f.close(); });
 function fixture() { const f = vaultFixture(); fixtures.push(f); return f; }
+
+it("projects only Vault profile IDs and revisions into configuration, scoped to one registration", () => {
+  const f = fixture();
+  expect(f.productVault.configurationEntries(f.project.id)).toEqual([{ name: f.imported.profileId, revision: 1 }]);
+  expect(f.productVault.configurationEntries(f.otherProject.id)).toEqual([]);
+});
 
 describe("DEV dotenv data parser", () => {
   it("accepts bounded literal data without evaluating it", () => {
@@ -331,7 +338,7 @@ describe("vault authorization, persistence and versioning", () => {
   });
   it("preserves existing plaintext literal profile shapes and values without importing them", () => {
     const f = fixture();
-    f.store.saveProjectEnvironmentProfile(f.project.id, { name: "literal-fixture", environment: { LITERAL_TEST_FLAG: "fake-literal" } }, "fixture");
+    configurationFixture(f.store, f.project.id).profile("literal-fixture", { LITERAL_TEST_FLAG: "fake-literal" });
     const before = f.store.getProject(f.project.id)!;
     f.execute({ operation: "update", ...f.imported, dotenv: "X=fake" });
     f.reopen();

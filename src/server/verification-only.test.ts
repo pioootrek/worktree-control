@@ -69,7 +69,7 @@ const sessionClaim = (f: ReturnType<typeof fixture>, registrationId: string) => 
 };
 
 describe("verification-only application workflow", () => {
-  it.each([true, false])("registers %s and refuses runtime and TLS before ownership/capacity effects", async godot => {
+  it.each([true, false])("registers %s and refuses runtime before ownership/capacity effects", async godot => {
     const f = fixture(godot);
     const project = { id: await f.registrations.register("Verification", { repositoryPath: f.repository, port: 3210, launchPreset: godot ? "auto" : "none" }) };
     expect(f.store.getProject(project.id)).toMatchObject({ launchPreset: "none", executable: "", args: [], tlsMode: "off" });
@@ -97,7 +97,6 @@ describe("verification-only application workflow", () => {
       expect(gate.calls, action).toEqual([]);
     }
     expect(f.portInUse).not.toHaveBeenCalled();
-    await expect(f.service.setProjectTls(project.id, { mode: "generated", keyPath: null, certPath: null, caPath: null })).rejects.toThrow("no managed server");
     expect(f.store.claimSlots().readSlot(project.id, Date.now())?.claim ?? null).toBeNull();
     expect(f.store.getProject(project.id)?.selectedWorktreePath).toBe(selected);
     expect(f.service.serverCapacity()).toMatchObject({ used: 0, available: 1, holders: [] });
@@ -124,7 +123,7 @@ describe("verification-only application workflow", () => {
     const f = fixture();
     const project = { id: await f.registrations.register("Godot", { repositoryPath: f.repository, port: 3210 }) };
     const snapshot = await f.service.projectSnapshot(project.id);
-    expect(snapshot.testPresets[0].presets.map(p => [p.id, p.profile])).toEqual([["godot:check", "tooling"], ["godot:export-macos", "tooling"]]);
+    expect(snapshot).not.toHaveProperty("testPresets");
     const actor = { owner: "agent:mcp:verify" };
     for (const preset of ["godot:check", "godot:export-macos"]) {
       const run = await f.service.enqueueTest(project.id, f.repository, preset, actor, preset);
@@ -170,18 +169,16 @@ describe("verification-only HTTP/MCP handlers", () => {
       expect(retired.status, path).toBe(404); expect(await retired.json(), path).toEqual({ code: "not_found" });
     }
     const tls = await post(`/api/projects/${project.id}/tls`, { mode: "generated", keyPath: null, certPath: null, caPath: null });
-    expect(tls.status).toBe(400); expect(await tls.json()).toMatchObject({ error: expect.stringContaining("no managed server") });
+    expect(tls.status).toBe(404); expect(await tls.json()).toEqual({ code: "not_found" });
     const client = new Client({ name: "godot-fixture", version: "1" }); cleanup.push(() => client.close());
     await client.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${(mcp.server.address() as AddressInfo).port}/mcp`), { requestInit: { headers: { Authorization: "Bearer fixture-token" } } }));
     const names = (await client.listTools()).tools.map(tool => tool.name);
-    for (const name of ["claim_project", "renew_project_claim", "release_project_claim", "start_project", "restart_project", "stop_project"]) {
+    for (const name of ["list_test_presets", "claim_project", "renew_project_claim", "release_project_claim", "start_project", "restart_project", "stop_project"]) {
       expect(names).not.toContain(name);
       const retired = await client.callTool({ name, arguments: { projectId: project.id, worktreePath: f.repository, reason: "fixture", idempotencyKey: "no-server-claim" } });
       expect(retired).toMatchObject({ isError: true, content: [{ type: "text", text: `MCP error -32602: Tool ${name} not found` }] });
     }
     expect(f.store.claimSlots().readSlot(project.id, Date.now())?.claim ?? null).toBeNull();
-    const presets = await client.callTool({ name: "list_test_presets", arguments: { projectId: project.id } });
-    expect(JSON.stringify(presets.content)).toContain("godot:export-macos");
     const result = await client.callTool({ name: "run_test", arguments: { projectId: project.id, worktreePath: f.repository, presetId: "godot:check", idempotencyKey: "godot-run" } });
     expect(result.isError).not.toBe(true);
     const run = JSON.parse((result.content as Array<{ text: string }>)[0].text);
