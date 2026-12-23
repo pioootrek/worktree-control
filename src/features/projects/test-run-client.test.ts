@@ -119,9 +119,12 @@ describe("testRunOperation", () => {
   });
 
   it("delivers a refusal with its reason, for the session to explain, and never output in a status", async () => {
-    stub(() => refusal("forbidden", 403, "not_originating_session", "none", "not_started"));
-    const error = await failureOf(testRunOperation(installation, "test_run.read", { runId: RUN }));
-    expect(error).toMatchObject({ status: 403, reason: "not_originating_session" });
+    stub(() => refusal("forbidden", 403, "permission_denied"));
+    expect(await failureOf(testRunOperation(installation, "test_run.read", { runId: RUN }))).toMatchObject({ status: 403, reason: "permission_denied", effect: null });
+    stub(() => refusal("forbidden", 403, "permission_denied", "none", "not_started"));
+    expect(await failureOf(testRunOperation(installation, "test_queue.set", { limit: 2 }))).toMatchObject({ status: 403, reason: "permission_denied", effect: "not_started" });
+    // A read has no effect to report.
+    expect((await failureOf(testRunOperation(installation, "test_run.read", { runId: RUN }))).reason).toBe("malformed_error");
     // A status that carries output is not the safe DTO.
     stub(() => json(200, { ...status(), logs: ["secret"] }));
     expect((await failureOf(testRunOperation(installation, "test_run.read", { runId: RUN }))).reason).toBe("malformed_response");

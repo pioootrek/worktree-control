@@ -26,8 +26,8 @@ const minimal = {
   "test_queue.set": { limit: 2 },
 } satisfies Record<TestRunOperationId, unknown>;
 
-function refused(id: TestRunOperationId, raw: unknown) {
-  expect(() => parseTestRunInput(id, raw), `${id} ${JSON.stringify(raw)}`).toThrowError(new RegExp(`^${TEST_RUN_INVALID_INPUT}$`));
+function refused(id: TestRunOperationId, raw: unknown, label = JSON.stringify(raw)) {
+  expect(() => parseTestRunInput(id, raw), `${id} ${label}`).toThrowError(new RegExp(`^${TEST_RUN_INVALID_INPUT}$`));
 }
 
 describe("test-run operation inputs", () => {
@@ -97,9 +97,10 @@ describe("test-run operation inputs", () => {
   it("reads only own data properties and never runs caller code", () => {
     let called = false;
     const getter = Object.defineProperty({}, "runId", { enumerable: true, get: () => { called = true; return runId; } });
-    refused("test_run.read", getter);
-    refused("test_run.read", Object.create({ runId }));
-    refused("test_run.read", new Proxy({ runId }, { ownKeys: () => { throw new Error("secret"); } }));
+    // Each names itself: serializing it for the message would run the caller's code.
+    refused("test_run.read", getter, "getter");
+    refused("test_run.read", Object.create({ runId }), "inherited");
+    refused("test_run.read", new Proxy({ runId }, { ownKeys: () => { throw new Error("secret"); } }), "proxy");
     expect(called).toBe(false);
   });
 });
