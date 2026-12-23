@@ -2097,8 +2097,8 @@ test("a refusal clears the rows and leaves other views usable; late answers are 
 
 /** An installation bearer in the controller's exact grammar, which every operations client requires. */
 const INSTALLATION_TOKEN = `wsi_33333333-3333-4333-8333-333333333333_${"c".repeat(64)}`;
-/** The shared project reads; the dashboard fixture answers them, so this interceptor only records them. */
-const SHARED_READS = new Set(["session.describe", "project.list", "project.status", "project.worktrees"]);
+/** The dashboard fixture answers shared reads. Record their credentials separately from account administration. */
+const SHARED_READS = new Set(["session.describe", "project.list", "project.status", "project.worktrees", "config.read", "test_preset.list"]);
 
 /**
  * The installation dashboard with `/api/operations/account.*` answered by the
@@ -2154,6 +2154,7 @@ test("installation dashboard: the System menu explains disabled account administ
     expect(call).toMatchObject({ operation: "account.list", body: {}, key: null, authorization: `Bearer ${INSTALLATION_TOKEN}`, productToken: null, cookie: null });
   }
   // The shared reads the dashboard made went to its own fixture, with the installation bearer only, and so did its tab binding.
+  await expect.poll(() => reads.map(read => read.operation)).toEqual(expect.arrayContaining(["config.read", "test_preset.list"]));
   for (const read of reads) expect(read).toMatchObject({ authorization: `Bearer ${INSTALLATION_TOKEN}`, productToken: null, cookie: null });
   expect(shell.coordination.lifecycle("coordination.open").map(call => [call.authorization, call.productToken, call.cookie, call.status])).toEqual([
     [`Bearer ${INSTALLATION_TOKEN}`, null, null, 200],
@@ -2175,6 +2176,7 @@ test("installation dashboard: open mode sends no credential, not even the open-m
   expect(open.ops.calls).toHaveLength(1);
   expect(open.ops.calls[0]).toMatchObject({ operation: "account.list", authorization: null, productToken: null, cookie: null });
   expect(JSON.stringify(open.ops.calls)).not.toContain("open-mode");
+  await expect.poll(() => open.reads.map(read => read.operation)).toEqual(expect.arrayContaining(["config.read", "test_preset.list"]));
   for (const read of open.reads) expect(read).toMatchObject({ authorization: null, productToken: null, cookie: null });
   expect(JSON.stringify(open.reads)).not.toContain("open-mode");
   expect(open.shell.coordination.lifecycle("coordination.open").map(call => [call.identity, call.authorization, call.productToken, call.cookie, call.status])).toEqual([
