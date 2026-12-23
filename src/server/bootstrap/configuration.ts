@@ -183,13 +183,21 @@ export function configurationPorts(store: SqliteStateStore, options: Options): C
     async discover(repository, signal) {
       const paths = (await worktrees(repository, signal)).slice(0, 64);
       let remaining = 256;
-      return paths.map(({ path }) => {
+      const results = [];
+      for (const { path } of paths) {
         if (signal.aborted) throw unavailable("request_cancelled");
-        const presets = remaining === 0 ? [] : discover(path).slice(0, remaining)
+        // A broken manifest in one checkout must not hide other checkouts.
+        // An omitted tree is undiscovered, distinct from a successful empty list.
+        let found: TestPreset[];
+        try { found = remaining === 0 ? [] : tests.discover(path); }
+        catch { continue; }
+        const presets = found.slice(0, remaining)
           .map(({ id, name, adapter, timeoutMs }) => ({ id, name, adapter, timeoutMs }));
         remaining -= presets.length;
-        return { worktreePath: path, presets };
-      });
+        results.push({ worktreePath: path, presets });
+      }
+      if (paths.length && !results.length) throw unavailable("preset_discovery_unavailable");
+      return results;
     },
     presets({ registrationId, repositoryPath, worktrees }, release, canRun) {
       const project = projectOf(registrationId);

@@ -330,6 +330,138 @@ test("an activation decided on an outdated configuration is refused, and a reloa
   expect(errors).toEqual([]);
 });
 
+test("a values read that reveals a newer revision blocks names and deletion until a fresh read reloads the dialog", async ({ page }) => {
+  const data = profilesFixture();
+  const snapshot = data.projects[0]!;
+  // The first structure answer (revision 1), replayed later as an answer older than the revision the dialog saw.
+  let firstStructure: unknown = null;
+  page.on("response", response => {
+    if (firstStructure !== null || !response.ok() || new URL(response.url()).pathname !== "/api/operations/config.read") return;
+    void response.json().then(json => { firstStructure ??= json; }, () => undefined);
+  });
+  let structureAnswer: "store" | "unavailable" | "older" = "store";
+  const { configuration, operations, errors } = await mountDashboard(page, data, {
+    operationApi: (_request, operation) => {
+      if (operation !== "config.read" || structureAnswer === "store") return null;
+      return structureAnswer === "unavailable"
+        ? mutationRefusal("unavailable", 503, "temporarily_unavailable", "retry", null)
+        : { status: 200, json: structuredClone(firstStructure) };
+    },
+  });
+  await expect(card(page)).toBeVisible();
+  await expect.poll(() => calls(configuration, "test_preset.list").length).toBe(1);
+  await expect.poll(() => firstStructure).not.toBeNull();
+  await openSettings(page, "environment.settings");
+  const dialog = environmentDialog(page);
+  const names = dialog.getByLabel(en("environment.variables"), { exact: true });
+  const button = (key: TranslationKey) => dialog.getByRole("button", { name: en(key), exact: true });
+  const changed = dialog.locator("[data-configuration-changed]");
+  const reload = changed.getByRole("button", { name: en("environment.reload"), exact: true });
+  const failure = dialog.locator("[data-dialog-failure]");
+  await expect(names).toHaveValue("API_URL\nEMPTY_ONE\nFEATURE_FLAG\nUNSET_ONE");
+  await expect(changed).toHaveCount(0);
+
+  // Another client adds a name; no registry event follows, so the card keeps the structure of revision 1.
+  snapshot.project.environmentProfiles[0]!.environment.ADDED_ELSEWHERE = null;
+  configuration.touch("web");
+  const reads = calls(configuration, "config.read").length;
+  await button("environment.showValues").click();
+  await expect(valueField(dialog, "FEATURE_FLAG")).toHaveValue(FLAG_ON);
+  // Only the values read saw revision 2: names and deletion, which carry no revision, wait for a reload.
+  await expect(changed).toContainText(en("environment.changedElsewhere"));
+  expect(calls(configuration, "config.read")).toHaveLength(reads);
+  await names.fill("API_URL\nNEW_NAME");
+  await expect(button("environment.saveNames")).toBeDisabled();
+  await dialog.getByLabel(en("environment.profileName"), { exact: true }).press("Enter");
+  await chooseProfile(page, dialog, "staging");
+  await expect(button("environment.delete")).toBeDisabled();
+  await expect(button("environment.activate")).toBeDisabled();
+
+  // A reload the controller cannot answer keeps the past state, the warning and every block.
+  structureAnswer = "unavailable";
+  await reload.click();
+  await expect(failure).toContainText(en("configuration.read.unavailable"));
+  await expect(changed).toBeVisible();
+  await expect(names).toHaveValue("STAGING_ONLY");
+  await expect(button("environment.delete")).toBeDisabled();
+  // An answer older than the revision already seen restores nothing either: the cached state is not current.
+  structureAnswer = "older";
+  const before = calls(configuration, "config.read").length;
+  await reload.click();
+  await expect.poll(() => calls(configuration, "config.read").length).toBeGreaterThan(before);
+  await expect(failure).toContainText(en("configuration.stale"));
+  await expect(changed).toBeVisible();
+  await expect(names).toHaveValue("STAGING_ONLY");
+  await expect(button("environment.delete")).toBeDisabled();
+
+  // A fresh read of the current revision starts over: the active profile again, with the name added elsewhere.
+  structureAnswer = "store";
+  await reload.click();
+  await expect(changed).toHaveCount(0);
+  await expect(failure).toHaveCount(0);
+  await expect(names).toHaveValue("ADDED_ELSEWHERE\nAPI_URL\nEMPTY_ONE\nFEATURE_FLAG\nUNSET_ONE");
+  await expect(dialog.locator("[data-environment-value]")).toHaveCount(0);
+  await names.fill("ADDED_ELSEWHERE\nAPI_URL\nNEW_NAME");
+  await button("environment.saveNames").click();
+  // The only write was decided on revision 2 and keeps the name added elsewhere.
+  await expect.poll(() => writeBodies(configuration)).toEqual([
+    ["profile.structure_save", { registrationId: "web", expectedMappingVersion: 1, name: "default", variableNames: ["ADDED_ELSEWHERE", "API_URL", "NEW_NAME"] }],
+  ]);
+  await expect.poll(() => snapshot.project.environmentProfiles.find(profile => profile.name === "default")!.environment)
+    .toEqual({ ADDED_ELSEWHERE: null, API_URL, NEW_NAME: null });
+  await expect(changed).toHaveCount(0);
+  expect(lifecycleCalls(operations)).toEqual([]);
+  expectTransport(configuration);
+  expect(errors).toEqual([]);
+});
+
+test("a reload answered after the dialog closed changes nothing the reopened dialog shows", async ({ page }) => {
+  const data = profilesFixture();
+  const snapshot = data.projects[0]!;
+  let hold = false;
+  let release: () => void = () => undefined;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const { configuration, errors } = await mountDashboard(page, data, {
+    operationApi: async (_request, operation) => { if (operation === "config.read" && hold) await gate; return null; },
+  });
+  await expect(card(page)).toBeVisible();
+  await expect.poll(() => calls(configuration, "test_preset.list").length).toBe(1);
+  await openSettings(page, "environment.settings");
+  const dialog = environmentDialog(page);
+  const names = dialog.getByLabel(en("environment.variables"), { exact: true });
+  const changed = dialog.locator("[data-configuration-changed]");
+  const reload = changed.getByRole("button", { name: en("environment.reload"), exact: true });
+  snapshot.project.environmentProfiles[0]!.environment.ADDED_ELSEWHERE = null;
+  configuration.touch("web");
+  await dialog.getByRole("button", { name: en("environment.showValues"), exact: true }).click();
+  await expect(changed).toContainText(en("environment.changedElsewhere"));
+
+  // The reload is held; the dialog closes before it answers.
+  hold = true;
+  const reads = calls(configuration, "config.read").length;
+  await reload.click();
+  await expect.poll(() => calls(configuration, "config.read").length).toBe(reads + 1);
+  await page.keyboard.press("Escape");
+  await expect(dialog).toBeHidden();
+  hold = false;
+  // Reopened from the card's structure of revision 1, the dialog still knows revision 2 was seen.
+  await openSettings(page, "environment.settings");
+  await expect(names).toHaveValue("API_URL\nEMPTY_ONE\nFEATURE_FLAG\nUNSET_ONE");
+  await expect(changed).toContainText(en("environment.changedElsewhere"));
+  // The late answer would carry revision 2 and the new name; it is dropped, and so is its failure.
+  release();
+  await settle();
+  await expect(names).toHaveValue("API_URL\nEMPTY_ONE\nFEATURE_FLAG\nUNSET_ONE");
+  await expect(changed).toBeVisible();
+  await expect(dialog.locator("[data-dialog-failure]")).toHaveCount(0);
+  // A reload of this opening starts over on the current revision.
+  await reload.click();
+  await expect(changed).toHaveCount(0);
+  await expect(names).toHaveValue("ADDED_ELSEWHERE\nAPI_URL\nEMPTY_ONE\nFEATURE_FLAG\nUNSET_ONE");
+  expect(writes(configuration)).toEqual([]);
+  expect(errors).toEqual([]);
+});
+
 test("a values write naming a variable the profile lost is refused as invalid without a refresh", async ({ page }) => {
   const data = profilesFixture();
   const snapshot = data.projects[0]!;

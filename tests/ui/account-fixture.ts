@@ -771,12 +771,15 @@ function decideConfiguration(projects: FixtureProject[], operation: Configuratio
   const advance = () => { configuration.revision += 1; };
   const receipt = () => ({ status: 200, json: base() });
   const named = (name: string) => ({ status: 200, json: { ...base(), name } });
-  /** A values patch over declared names only: omitted names keep their literal, null unsets one. */
+  /**
+   * A values patch over declared names only: omitted names keep their literal, null unsets one. The receipt names the
+   * patched names only, sorted, as the controller's does.
+   */
   const patch = (profile: FixtureEnvironmentProfile, values: Record<string, string | null>) => {
     if (Object.keys(values).some(key => !Object.prototype.hasOwnProperty.call(profile.environment, key))) return null;
     Object.assign(profile.environment, values);
     advance();
-    return declaredNames(profile);
+    return Object.keys(values).sort();
   };
   const upsert = <T extends FixtureEnvironmentProfile>(list: T[], next: T) => {
     const index = list.findIndex(profile => profile.name === next.name);

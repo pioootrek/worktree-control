@@ -34,13 +34,15 @@ interface Values { profile: string; read: Record<string, string>; edits: ValuesD
  * - activation (`profile.select`, `profiles:select`) carries the revision of the configuration the dialog shows, so
  *   a change made elsewhere since is refused (`revision_conflict`) rather than overridden unseen. A write of the
  *   dialog advances that revision only when its receipt is the write's own increment (`ownIncrement`); a receipt
- *   past it keeps the revision shown and asks for a reload, and activation waits for it;
+ *   past it keeps the revision shown and asks for a reload. Activation, a names save and a deletion wait for it: the
+ *   last two carry no revision, so decided on a past structure they would undo a change made since, unseen;
  * - deletion (`profile.delete`, `config:write`) is offered for neither the default nor the active profile.
  * Nothing restarts the server. A change to the active profile and an activation need a stopped server, which the
- * dialog says before the controller refuses it (`runtime_active`). The draft starts from `config.read` whenever the
- * dialog opens, and again when the user reloads a configuration that changed elsewhere. A refusal is shown inside the
- * dialog, which stays open. While a request is pending the values cannot be edited, so a confirmed values write
- * never overwrites an edit made after it was sent.
+ * dialog says before the controller refuses it (`runtime_active`). The draft starts from the shown `config.read`
+ * whenever the dialog opens. A reload reads `config.read` again and starts over only from an answer no older than the
+ * newest revision seen; a failed or older answer keeps the warning, and an answer after the dialog closed or started
+ * again is dropped. A refusal is shown inside the dialog, which stays open. While a request is pending the values
+ * cannot be edited, so a confirmed values write never overwrites an edit made after it was sent.
  */
 export function EnvironmentSettingsDialog({
   name,
@@ -65,8 +67,13 @@ export function EnvironmentSettingsDialog({
   const [selected, setSelected] = useState(configuration?.selectedEnvironmentProfile ?? "default");
   /** The revision of the configuration the dialog shows: every decision is made on it. */
   const [revision, setRevision] = useState(configuration?.revision ?? 0);
-  /** The newest revision seen elsewhere (a values read): newer than `revision` means the dialog shows a past state. */
+  /**
+   * The newest revision seen (a structure, a values read, a write's receipt), kept while the dialog is closed: newer
+   * than `revision` means the dialog shows a past state. It never goes back, so neither an older cached structure on
+   * opening nor an older reload answer hides a change already seen. `observed` holds it for answers on their way.
+   */
   const [seen, setSeen] = useState(configuration?.revision ?? 0);
+  const observed = useRef(configuration?.revision ?? 0);
   const [profileName, setProfileName] = useState(selected);
   const [text, setText] = useState("");
   const [values, setValues] = useState<Values | null>(null);
@@ -80,6 +87,8 @@ export function EnvironmentSettingsDialog({
   const valuesRead = useRef<AbortController | null>(null);
   /** Advanced whenever the draft starts again from `config.read`: a write that answers after it changes nothing shown. */
   const generation = useRef(0);
+  /** The reload's `config.read` on its way; aborted when the dialog closes or its draft starts again. */
+  const reloadRead = useRef<AbortController | null>(null);
   const active = serverActive(phase);
   const mapping = mappingVersion === null ? {} : { expectedMappingVersion: mappingVersion };
   const saved = profiles.find(profile => profile.name === profileName) ?? null;
@@ -107,13 +116,25 @@ export function EnvironmentSettingsDialog({
     setValues(null);
   };
 
+  const cancelReload = () => {
+    reloadRead.current?.abort();
+    reloadRead.current = null;
+  };
+
+  /** Records a revision seen; the newest one decides whether the dialog shows a past state. */
+  const observe = (next: number) => {
+    observed.current = Math.max(observed.current, next);
+    setSeen(observed.current);
+  };
+
   const reset = (from: RegistrationConfiguration) => {
     generation.current += 1;
+    cancelReload();
     dropValues();
     setProfiles(from.environmentProfiles);
     setSelected(from.selectedEnvironmentProfile);
     setRevision(from.revision);
-    setSeen(from.revision);
+    observe(from.revision);
     setProfileName(from.selectedEnvironmentProfile);
     setText((from.environmentProfiles.find(profile => profile.name === from.selectedEnvironmentProfile)?.variableNames ?? []).join("\n"));
     setFailure(null);
@@ -135,7 +156,7 @@ export function EnvironmentSettingsDialog({
    * change made elsewhere, so the revision stays and the dialog asks for a reload (`changedElsewhere`).
    */
   const confirmed = (base: number, started: number, receipt: number): boolean => {
-    setSeen(value => Math.max(value, receipt));
+    observe(receipt);
     if (started !== generation.current) return false;
     if (ownIncrement(base, receipt)) setRevision(receipt);
     return true;
@@ -143,6 +164,8 @@ export function EnvironmentSettingsDialog({
 
   const saveNames = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
+    // Names carry no revision: saved on a past structure, they would drop names added since, unseen.
+    if (changedElsewhere) return;
     const profile = profileName;
     const base = revision;
     const started = generation.current;
@@ -171,13 +194,40 @@ export function EnvironmentSettingsDialog({
         const answer = await current.read("profile.values_read", { registrationId, name: profile }, controller.signal);
         // Closed, hidden or another profile meanwhile: the literals are dropped unseen.
         if (asked !== epoch.current || controller.signal.aborted) return;
-        setSeen(value => Math.max(value, answer.revision));
+        observe(answer.revision);
         setValues({ profile, read: answer.values, edits: {}, draft: nextValuesDraft() });
       } catch (cause) {
         if (asked !== epoch.current || controller.signal.aborted) return;
         throw cause;
       } finally {
         if (valuesRead.current === controller) valuesRead.current = null;
+      }
+    });
+  };
+
+  /**
+   * Starts the draft again from a fresh `config.read`, never from the cached structure, which may be older than a
+   * revision already seen (a values read or a receipt reveals one without any registry event). A failed answer, or
+   * one older than the newest revision seen, keeps the warning and every decision it blocks. Closing the dialog or
+   * starting its draft again drops the answer.
+   */
+  const reload = () => {
+    const started = generation.current;
+    const known = configuration?.revision ?? 0;
+    const controller = new AbortController();
+    cancelReload();
+    reloadRead.current = controller;
+    void run("reload", async current => {
+      try {
+        const answer = await current.read("config.read", { registrationId }, controller.signal);
+        if (started !== generation.current || controller.signal.aborted) return;
+        if (answer.revision < Math.max(observed.current, known)) throw new Error(t("configuration.stale"));
+        reset(answer);
+      } catch (cause) {
+        if (started !== generation.current || controller.signal.aborted) return;
+        throw cause;
+      } finally {
+        if (reloadRead.current === controller) reloadRead.current = null;
       }
     });
   };
@@ -227,6 +277,8 @@ export function EnvironmentSettingsDialog({
   };
 
   const remove = () => {
+    // A deletion carries no revision either: it is decided on the current structure only.
+    if (changedElsewhere) return;
     const profile = profileName;
     if (!window.confirm(t("environment.deleteConfirm", { profile }))) return;
     const base = revision;
@@ -252,7 +304,7 @@ export function EnvironmentSettingsDialog({
   const close = (next: boolean) => {
     if (next && configuration) reset(configuration);
     // Literal values never outlive the dialog, nor does a read still on its way.
-    if (!next) { dropValues(); setFailure(null); }
+    if (!next) { dropValues(); cancelReload(); setFailure(null); }
     setOpen(next);
   };
 
@@ -274,11 +326,9 @@ export function EnvironmentSettingsDialog({
               <AlertTriangle aria-hidden />
               <AlertDescription className="flex flex-wrap items-center gap-2">
                 {t("environment.changedElsewhere")}
-                {configuration && (
-                  <Button type="button" size="sm" variant="outline" onClick={() => reset(configuration)} disabled={pending !== null}>
-                    <RefreshCw aria-hidden />{t("environment.reload")}
-                  </Button>
-                )}
+                <Button type="button" size="sm" variant="outline" onClick={reload} disabled={pending !== null}>
+                  {pending === "reload" ? <LoaderCircle className="animate-spin" aria-hidden /> : <RefreshCw aria-hidden />}{t("environment.reload")}
+                </Button>
               </AlertDescription>
             </Alert>
           )}
@@ -371,14 +421,14 @@ export function EnvironmentSettingsDialog({
           )}
           <div className="flex flex-wrap justify-end gap-2">
             {structureWritable && saved && profileName !== "default" && profileName !== selected && (
-              <Button type="button" variant="destructive" onClick={remove} disabled={pending !== null}>{t("environment.delete")}</Button>
+              <Button type="button" variant="destructive" onClick={remove} disabled={pending !== null || changedElsewhere}>{t("environment.delete")}</Button>
             )}
             {selectable && saved && profileName !== selected && (
               <Button type="button" variant="secondary" onClick={activate} disabled={pending !== null || active || changedElsewhere}>{t("environment.activate")}</Button>
             )}
             <Button type="button" variant="ghost" onClick={() => close(false)}>{t("common.close")}</Button>
             {structureWritable && (
-              <Button type="submit" disabled={pending !== null || stopRequired || !namesChanged}>{pending === "names" && <LoaderCircle className="animate-spin" aria-hidden />}{t("environment.saveNames")}</Button>
+              <Button type="submit" disabled={pending !== null || stopRequired || !namesChanged || changedElsewhere}>{pending === "names" && <LoaderCircle className="animate-spin" aria-hidden />}{t("environment.saveNames")}</Button>
             )}
           </div>
         </form>

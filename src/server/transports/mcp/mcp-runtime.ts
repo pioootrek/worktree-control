@@ -699,7 +699,7 @@ export class McpRuntime {
     }, async ({ projectId }) => jsonContent((await english(() => this.service.projectSnapshot(projectId))).storage));
 
     server.registerTool("run_test", {
-      description: "Queue one discovered test preset for an exact worktree. Runs are globally bounded and serialized per worktree. Optional args are separate argv elements and must match the preset's repository-declared allowlist; presets without one refuse args.",
+      description: "Queue one discovered test preset for an exact worktree. Runs are globally bounded and serialized per worktree. Optional args are separate argv elements. Check scripts/worktree-control-presets.json in that worktree for the argument allowlist. Presets without one refuse args.",
       inputSchema: {
         projectId: z.string().uuid(),
         worktreePath: z.string().min(1).max(4096),

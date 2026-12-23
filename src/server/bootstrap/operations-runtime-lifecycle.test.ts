@@ -384,6 +384,22 @@ describe("configuration on the registration lifecycle", () => {
     await check(true);
   });
 
+  it("keeps healthy worktrees discoverable when another manifest cannot be read", async () => {
+    const discover = vi.fn((path: string) => {
+      if (path === other.worktreePath) throw new Error("private manifest diagnostic");
+      return [sample];
+    });
+    const f = await fixture(true, { testCommands: { discover } });
+    const result = await f.call("test_preset.list", registration);
+    expect(result).toEqual({ ok: true, value: { ...registration, worktrees: [
+      { worktreePath: main.worktreePath, presets: [{ id: sample.id, timeoutMs: sample.timeoutMs, enqueueable: true }] },
+    ] } });
+    discover.mockImplementation(() => { throw new Error("private manifest diagnostic"); });
+    const unavailable = await f.call("test_preset.list", registration);
+    expect(unavailable).toMatchObject({ ok: false, error: { category: "unavailable", reason: "preset_discovery_unavailable" } });
+    expect(JSON.stringify(unavailable)).not.toContain("private manifest diagnostic");
+  });
+
   it("caps discovery across trees, drops prunable paths and refuses an oversized page", async () => {
     const discover = vi.fn(() => Array.from({ length: 10 }, (_, n) => ({ ...sample, id: `node:test:${n}` })));
     const f = await fixture(true, { testCommands: { discover } });

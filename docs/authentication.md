@@ -628,6 +628,12 @@ For a timeout, use an exact `worktreePath` and `presetId` from
 The `enqueueable` flag describes eligibility at discovery time. Test
 admission checks again on its own endpoint.
 
+An omitted worktree has no discovery result. Check its manifest and
+package metadata before retrying. If every worktree fails discovery,
+the query reports that discovery is unavailable. The response omits
+argument values. For optional arguments to `run_test`, consult the
+allowlist in `scripts/worktree-control-presets.json` in that worktree.
+
 HTTP uses `POST /api/operations/<operation>`. The online CLI takes the
 same [operation ID and JSON input](authorization-contract.md#configuration-and-presets-d3-6)
 through a pipe. For example, to inspect profiles, substitute the ID of
