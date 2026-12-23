@@ -295,7 +295,10 @@ if (!existsSync(${JSON.stringify(started)})) {
     const f = fixture();
     writeFileSync(join(f.worktreePath, "package.json"), JSON.stringify({ scripts: { dev: "node server.js" } }));
     rmSync(join(f.worktreePath, "project.godot"));
-    expect(await f.service.configure(f.project.id, null)).toMatchObject({ launchPreset: "none", godotWeb: null });
+    const view = await f.service.configure(f.project.id, null);
+    expect(view).toMatchObject({ godotWeb: null });
+    expect(view).not.toHaveProperty("launchPreset");
+    expect(f.store.getProject(f.project.id)).toMatchObject({ launchPreset: "none", godotWeb: null });
   });
 
   it("reports initialization failure and can retry after storage recovers", async () => {

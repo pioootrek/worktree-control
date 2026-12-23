@@ -391,7 +391,7 @@ describe("configuration on the registration lifecycle", () => {
     });
     const f = await fixture(true, { testCommands: { discover } });
     const result = await f.call("test_preset.list", registration);
-    expect(result).toEqual({ ok: true, value: { ...registration, worktrees: [
+    expect(result).toEqual({ ok: true, replayed: false, value: { ...registration, worktrees: [
       { worktreePath: main.worktreePath, presets: [{ id: sample.id, timeoutMs: sample.timeoutMs, enqueueable: true }] },
     ] } });
     discover.mockImplementation(() => { throw new Error("private manifest diagnostic"); });
