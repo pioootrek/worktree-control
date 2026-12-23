@@ -11,7 +11,7 @@ for (const locale of ["en", "pl"] as Locale[]) for (const width of [390, 1440]) 
     snapshot.project.executable = ""; snapshot.project.args = [];
     snapshot.project.testEnvironmentProfiles = [{ name: "tooling", policy: { mode: "clean", serverProfile: null }, environment: {}, nodeEnv: null, requiredVariables: [] }];
     snapshot.testPresets[0].presets = ["check", "export-macos"].map(name => ({ id: `godot:${name}`, name, adapter: "godot", profile: "tooling", timeoutMs: 900_000 }));
-    const { requests, errors, configuration } = await mountDashboard(page, data);
+    const { requests, errors, configuration, tests } = await mountDashboard(page, data);
     if (locale === "pl") await selectLanguage(page);
     const t = (key: Parameters<typeof translate>[1]) => translate(locale, key);
     const row = page.locator("[data-worktree-row]").first();
@@ -35,8 +35,10 @@ for (const locale of ["en", "pl"] as Locale[]) for (const width of [390, 1440]) 
     await page.getByRole("option", { name: /export-macos/ }).click();
     await dialog.getByRole("button", { name: t("tests.run"), exact: true }).click();
     await expect(dialog).toBeHidden();
-    expect(requests.at(-1)).toEqual({ path: "/api/projects/web/tests", method: "POST", body: { worktreePath: snapshot.worktrees[0].path, presetId: "godot:export-macos" } });
-    expect(requests.some(r => /operation|tls|reservation/.test(r.path))).toBe(false);
+    // The run is queued through `test_run.enqueue` (D3-7); no legacy write is sent.
+    expect(tests.calls.filter(call => call.operation === "test_run.enqueue").map(call => call.body))
+      .toEqual([expect.objectContaining({ registrationId: "web", worktreePath: snapshot.worktrees[0].path, presetId: "godot:export-macos" })]);
+    expect(requests).toEqual([]);
     // The registration's structure and its presets came from the configuration operations (D3-6); nothing was written
     // and no literal value was read.
     expect(configuration.calls.filter(call => call.operation === "config.read").length).toBeGreaterThanOrEqual(1);

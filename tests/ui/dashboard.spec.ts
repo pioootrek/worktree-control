@@ -1336,7 +1336,7 @@ test("test launch dialog follows the chosen worktree and resets its preset", asy
   const snapshot = data.projects[0];
   snapshot.worktrees.push({ ...snapshot.worktrees[0], path: "/fixture/alt", branch: "feature/alt" });
   snapshot.testPresets.push({ worktreePath: "/fixture/alt", presets: [{ ...snapshot.testPresets[0].presets[0], id: "node:check", name: "check" }], error: null });
-  const { requests, errors } = await mountDashboard(page, data);
+  const { requests, errors, tests } = await mountDashboard(page, data);
   await page.getByRole("navigation").getByRole("button", { name: "Tests", exact: true }).click();
   await page.getByRole("button", { name: "Run test", exact: true }).click();
   const dialog = page.getByRole("dialog");
@@ -1345,7 +1345,9 @@ test("test launch dialog follows the chosen worktree and resets its preset", asy
   await expect(dialog.getByRole("combobox", { name: "Test preset", exact: true })).toContainText("check");
   await dialog.getByRole("button", { name: "Run test", exact: true }).click();
   await expect(dialog).toBeHidden();
-  expect(requests.at(-1)).toEqual({ path: "/api/projects/web/tests", method: "POST", body: { worktreePath: "/fixture/alt", presetId: "node:check" } });
+  const enqueued = tests.calls.filter(call => call.operation === "test_run.enqueue").map(call => call.body);
+  expect(enqueued).toEqual([expect.objectContaining({ registrationId: "web", worktreePath: "/fixture/alt", presetId: "node:check" })]);
+  expect(requests).toEqual([]);
   expect(errors).toEqual([]);
 });
 
@@ -1392,7 +1394,7 @@ test("a token session describes and lists with the installation bearer only, and
   page.on("request", request => {
     if (new URL(request.url()).pathname === "/api/dashboard") aggregateReads.push({ token: request.headers()["x-worktree-control-token"] ?? null, authorization: request.headers().authorization ?? null });
   });
-  const { operations, requests, errors, coordination, configuration } = await mountDashboard(page);
+  const { operations, requests, errors, coordination, configuration, tests } = await mountDashboard(page);
   await expect(page.locator('[data-project-id="web"]').getByText("Fixture Web", { exact: true })).toBeVisible();
   expect(operations.map(call => [call.operation, call.body])).toEqual([["session.describe", {}], ["project.list", { limit: 100 }]]);
   // Each bootstrap reads the registration's structure (D3-6); presets are discovered once the cards show.
@@ -1435,7 +1437,8 @@ test("a token session describes and lists with the installation bearer only, and
       `Bearer ${FIXTURE_INSTALLATION_TOKEN}`, null, null, binding!.secret, null, {}, 200,
     ]);
   }
-  expect(coordination.reads.filter(read => !isConfigurationOperation(read.operation)).map(read => [read.operation, read.session, read.outcome])).toEqual([
+  const testReads = ["test_run.history_list", "test_queue.read"];
+  expect(coordination.reads.filter(read => !isConfigurationOperation(read.operation) && !testReads.includes(read.operation)).map(read => [read.operation, read.session, read.outcome])).toEqual([
     ["session.describe", null, "unbound"], ["project.list", binding!.secret, "bound"],
     ["session.describe", null, "unbound"], ["project.list", binding!.secret, "bound"],
     ["session.describe", null, "unbound"], ["project.list", binding!.secret, "bound"],
@@ -1444,6 +1447,12 @@ test("a token session describes and lists with the installation bearer only, and
   for (const call of configuration.calls) {
     expect([call.authorization, call.productToken, call.cookie, call.coordination, call.idempotencyKey]).toEqual([`Bearer ${FIXTURE_INSTALLATION_TOKEN}`, null, null, binding!.secret, null]);
   }
+  // The runs and the queue (D3-7) are read the same way, and nothing else of theirs.
+  expect(new Set(tests.calls.map(call => call.operation))).toEqual(new Set(testReads));
+  for (const call of tests.calls) {
+    expect([call.authorization, call.productToken, call.cookie, call.coordination, call.idempotencyKey]).toEqual([`Bearer ${FIXTURE_INSTALLATION_TOKEN}`, null, null, binding!.secret, null]);
+  }
+  expect(coordination.reads.filter(read => testReads.includes(read.operation)).every(read => read.session === binding!.secret && read.outcome === "bound")).toBe(true);
   expect(coordination.reads.filter(read => isConfigurationOperation(read.operation)).every(read => read.session === binding!.secret && read.outcome === "bound")).toBe(true);
   expect(requests).toEqual([]);
   expect(errors).toEqual([]);

@@ -2098,7 +2098,7 @@ test("a refusal clears the rows and leaves other views usable; late answers are 
 /** An installation bearer in the controller's exact grammar, which every operations client requires. */
 const INSTALLATION_TOKEN = `wsi_33333333-3333-4333-8333-333333333333_${"c".repeat(64)}`;
 /** The dashboard fixture answers shared reads. Record their credentials separately from account administration. */
-const SHARED_READS = new Set(["session.describe", "project.list", "project.status", "project.worktrees", "config.read", "test_preset.list"]);
+const SHARED_READS = new Set(["session.describe", "project.list", "project.status", "project.worktrees", "config.read", "test_preset.list", "test_run.history_list", "test_queue.read"]);
 
 /**
  * The installation dashboard with `/api/operations/account.*` answered by the

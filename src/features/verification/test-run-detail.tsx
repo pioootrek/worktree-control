@@ -76,6 +76,7 @@ function SessionRunDetail({ session, entry, administer = false, onChanged }: Tes
   const [stopError, setStopError] = useState<string | null>(null);
   const stopPending = useRef(false);
   const stopOutcomeRef = useRef<HTMLDivElement | null>(null);
+  const stopOpenRef = useRef<HTMLButtonElement | null>(null);
   /** The stop confirmed from the dialog now open was answered: closing it keeps the focus the answer took. */
   const answeredSinceOpen = useRef(false);
   const reasonId = useId();
@@ -221,7 +222,7 @@ function SessionRunDetail({ session, entry, administer = false, onChanged }: Tes
           {cancelling ? <LoaderCircle className="animate-spin motion-reduce:animate-none" aria-hidden /> : <Square aria-hidden />}{t("tests.cancel")}
         </Button>
         {/* Never disabled while it stops: the confirmation returns focus here when it closes. */}
-        {administer ? <Button variant="destructive" aria-busy={stopping} disabled={!session} data-test-admin-stop-open
+        {administer ? <Button variant="destructive" aria-busy={stopping} disabled={!session} ref={stopOpenRef} data-test-admin-stop-open
           onClick={() => { if (!stopPending.current) { answeredSinceOpen.current = false; setStopOpen(true); } }}>
           {stopping ? <LoaderCircle className="animate-spin motion-reduce:animate-none" aria-hidden /> : <ShieldAlert aria-hidden />}{t("tests.adminStop.action")}
         </Button> : null}
@@ -238,11 +239,12 @@ function SessionRunDetail({ session, entry, administer = false, onChanged }: Tes
       <AlertDescription className="break-words">{t(stopOutcome.text)}</AlertDescription>
     </Alert> : null}
     {stopError ? <Alert variant="destructive" role="alert" data-test-admin-stop-error><AlertTriangle aria-hidden /><AlertDescription className="break-words">{stopError}</AlertDescription></Alert> : null}
-    {/* An answer that arrived before the confirmation finished closing keeps the focus: the control that opened it may be gone. */}
+    {/* The dialog has no trigger of its own, so the focus returns to the control here. An answer that arrived before the
+        confirmation finished closing keeps it: the control may be gone. */}
     {administer ? <ConfirmDialog open={stopOpen} onOpenChange={setStopOpen} title={t("tests.adminStop.action")}
       description={t("tests.adminStop.confirm", { seconds: ADMIN_STOP_WAIT_MS / 1000 })} confirmLabel={t("tests.adminStop.action")}
       disabled={!session || stopping || !reasonValid} onConfirm={() => void adminStop()}
-      onCloseAutoFocus={event => { if (answeredSinceOpen.current && stopOutcomeRef.current) { event.preventDefault(); stopOutcomeRef.current.focus(); } }}>
+      onCloseAutoFocus={event => { event.preventDefault(); ((answeredSinceOpen.current && stopOutcomeRef.current) || stopOpenRef.current)?.focus(); }}>
       <div className="space-y-2">
         <Label htmlFor={reasonId}>{t("tests.adminStop.reason")}</Label>
         <Input id={reasonId} value={stopReason} maxLength={ADMIN_STOP_REASON_MAX} autoComplete="off" aria-describedby={`${reasonId}-hint`}

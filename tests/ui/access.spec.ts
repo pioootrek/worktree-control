@@ -6,6 +6,7 @@ import {
 } from "./dashboard-fixture";
 import { answerOnce, createKnowledgeOperations, knowledgeRefusal, knowledgeRegistryProject, mountKnowledgeDashboard, type KnowledgeOperationsFixture } from "./knowledge-operations-fixture";
 import { openPreferences } from "./shell-actions";
+import { historyPage } from "./test-run-fixture";
 import { translate, type TranslationKey } from "../../src/i18n/messages";
 
 // Knowledge runs on the dashboard session (D3-2b): it describes the session as the shell does, discovers its projects
@@ -421,6 +422,12 @@ test("a registry refusal for open mode discards the token and starts an open ses
       if (operation === "project.list") return route.fulfill({ json: registryAnswer("Fixture Web") });
       // The open installation's configuration of the same registration (D3-6), from the fixture's store.
       if (isConfigurationOperation(operation)) return f.configuration.answer(route, operation);
+      // Its runs and queue (D3-7): none yet.
+      if (operation === "test_run.history_list") {
+        const { limit: _limit, cursor: _cursor, ...filter } = route.request().postDataJSON() as Parameters<typeof historyPage>[1] & { limit?: number; cursor?: string };
+        return route.fulfill({ json: historyPage([], filter) });
+      }
+      if (operation === "test_queue.read") return route.fulfill({ json: { limit: 1, running: 0, queued: 0, available: 1, admissionAvailable: true } });
       return route.fallback();
     });
     data.authentication = { mode: "open", listen: "127.0.0.1:47831" };
