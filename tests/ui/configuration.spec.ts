@@ -499,7 +499,7 @@ test("a structure read that fails keeps the card without configuration, and a re
   await expect(card(page).getByRole("button", { name: en("environment.settings"), exact: true })).toBeDisabled();
   await page.getByRole("navigation").getByRole("button", { name: en("dashboard.navTests"), exact: true }).click();
   await page.getByRole("button", { name: en("tests.run"), exact: true }).click();
-  await expect(page.getByRole("dialog")).toContainText(en("configuration.read.access"));
+  await expect(page.getByRole("dialog")).toContainText(en("tests.discovery.access"));
   await page.keyboard.press("Escape");
 
   // The next bootstrap reads the structure again; the failure is gone.
