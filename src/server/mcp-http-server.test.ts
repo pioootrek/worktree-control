@@ -332,6 +332,10 @@ describe("MCP loopback server", () => {
 
     const testPresetsResult = await client.callTool({ name: "list_test_presets", arguments: { projectId } });
     expect(JSON.stringify(testPresetsResult)).toContain("node:test");
+    expect(await client.callTool({ name: "list_test_presets", arguments: { projectId, worktreePath: "/code/web" } })).toEqual(testPresetsResult);
+    const unknownWorktree = await client.callTool({ name: "list_test_presets", arguments: { projectId, worktreePath: "/code/we" } });
+    expect(unknownWorktree.isError).toBe(true);
+    expect(JSON.stringify(unknownWorktree)).toContain("worktree_unavailable");
     await client.callTool({
       name: "run_test",
       arguments: { projectId, worktreePath: "/code/web", presetId: "node:test", idempotencyKey: "test-job-1" },

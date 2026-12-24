@@ -582,10 +582,17 @@ export class McpRuntime {
     }, async ({ projectId }) => jsonContent((await english(() => this.service.projectSnapshot(projectId))).worktrees));
 
     server.registerTool("list_test_presets", {
-      description: "List safe test and verification presets discovered in each worktree of one project.",
-      inputSchema: { projectId: z.string().uuid() },
+      description: "List safe test and verification presets discovered in each worktree of one project. Pass worktreePath (exact, from list_worktrees) to read one worktree; a project with many worktrees otherwise returns a very large result.",
+      inputSchema: { projectId: z.string().uuid(), worktreePath: z.string().min(1).max(4096).optional() },
       annotations: { readOnlyHint: true, idempotentHint: true },
-    }, async ({ projectId }) => jsonContent((await english(() => this.service.projectSnapshot(projectId))).testPresets));
+    }, async ({ projectId, worktreePath }) => {
+      const { testPresets } = await english(() => this.service.projectSnapshot(projectId));
+      if (worktreePath === undefined) return jsonContent(testPresets);
+      const selected = testPresets.filter(entry => entry.worktreePath === worktreePath);
+      // An empty list would read as "this worktree has no presets".
+      if (!selected.length) throw new Error("worktree_unavailable: No discovered worktree has this exact path. Use a path from list_worktrees.");
+      return jsonContent(selected);
+    });
 
     server.registerTool("run_test", {
       description: "Queue one discovered test preset for an exact worktree. Runs are globally bounded and serialized per worktree. Optional args are separate argv elements and must match the preset's repository-declared allowlist (see args in list_test_presets); presets without one refuse args.",
