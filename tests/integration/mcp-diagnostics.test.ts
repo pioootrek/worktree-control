@@ -1,8 +1,8 @@
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { afterEach, expect, it } from "vitest";
-import type { ServerCapacityStatus } from "../../src/shared/contracts";
-import type { McpCoordinationDiagnostics, McpDiagnosticsResponse } from "../../src/shared/contracts/mcp-diagnostics";
+import type { McpCoordinationDiagnostics } from "../../src/shared/contracts/mcp-diagnostics";
+import type { McpDiagnosticsDto } from "../../src/shared/contracts/system-results";
 import { startControllerFixture, type ControllerFixture } from "../support/controller-fixture";
 let fixture: ControllerFixture | undefined;
 const clients: Client[] = [];
@@ -12,18 +12,19 @@ afterEach(async () => {
 });
 it("reads bounded MCP observations through the built local admin CLI and reports absence", async () => {
   fixture = await startControllerFixture(0);
-  const before = JSON.parse(await fixture.cli(["mcp", "diagnostics"]));
+  const before = await cliRead(fixture);
   expect(before.mcp).toMatchObject({ logicalSessions: 0, operations: 0, lifetimeTimers: 0, controllerProcess: { cpuPercent: null } });
-  const client = await fixture.mcp();
-  // One completed tool call on a retained legacy read; the project (D3-1e) and test (D3-7) tools left /mcp.
-  expect(await client.call<ServerCapacityStatus>("get_server_capacity")).toMatchObject({ enabled: false, used: 0 });
-  const after = JSON.parse(await fixture.cli(["mcp", "diagnostics"], {}, "flags"));
+  const { mcp: { endpoint } } = await fixture.request<{ mcp: { endpoint: string } }>("/api/dashboard");
+  // One completed request on the legacy listener, which has no installation tool left since D3-8a.
+  const { client } = await sdk(new URL(endpoint), fixture.installationToken);
+  expect((await client.listTools()).tools).toEqual([]);
+  const after = await cliRead(fixture);
   expect(after.mcp).toMatchObject({ logicalSessions: 1, operations: 0, lifetimeTimers: 1, sessions: [{ agentState: "unknown", lastClientRequestAt: expect.any(String) }] });
   expect(Buffer.byteLength(JSON.stringify(after))).toBeLessThan(64 * 1024);
   expect(JSON.stringify(after)).not.toContain(fixture.installationToken);
-  expect((await fixture.requestResult("/api/mcp-diagnostics")).status).toBe(404);
+  for (const path of ["/api/mcp-diagnostics", "/api/mcp/diagnostics"]) expect((await fixture.requestResult(path)).status).toBe(404);
   await client.close();
-  expect(JSON.parse(await fixture.cli(["mcp", "diagnostics"])).mcp.logicalSessions).toBe(1);
+  expect((await cliRead(fixture)).mcp!.logicalSessions).toBe(1);
   await fixture.stop();
   await expect(fixture.cli(["mcp", "diagnostics"])).rejects.toThrow();
 });
@@ -35,20 +36,21 @@ const INITIALIZE = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize",
 /** Each CLI reading spawns the built CLI; settle a count that follows an asynchronous release. */
 const SETTLE = { timeout: 15_000, interval: 250 };
 
-async function cliRead(f: ControllerFixture): Promise<McpDiagnosticsResponse> {
-  const stdout = await f.cli(["mcp", "diagnostics"]);
+async function cliRead(f: ControllerFixture): Promise<McpDiagnosticsDto> {
+  const { stdout, stderr, code } = await f.cliResult(["system", "diagnostics.mcp", "--input-stdin"], {});
+  expect(code, stderr).toBe(0);
   expect(Buffer.byteLength(stdout)).toBeLessThan(64 * 1024);
-  return JSON.parse(stdout) as McpDiagnosticsResponse;
+  return JSON.parse(stdout) as McpDiagnosticsDto;
 }
-const httpGet = (f: ControllerFixture, headers: Record<string, string>, method = "GET") =>
-  fetch(`${f.endpoint}/api/mcp/diagnostics`, { method, headers });
-async function httpRead(f: ControllerFixture): Promise<McpDiagnosticsResponse> {
-  const response = await httpGet(f, { Authorization: `Bearer ${f.installationToken}` });
+const httpCall = (f: ControllerFixture, headers: Record<string, string>, method = "POST") =>
+  fetch(`${f.endpoint}/api/operations/diagnostics.mcp`, { method, headers: { "Content-Type": "application/json", ...headers }, body: method === "POST" ? "{}" : undefined });
+async function httpRead(f: ControllerFixture): Promise<McpDiagnosticsDto> {
+  const response = await httpCall(f, { Authorization: `Bearer ${f.installationToken}` });
   expect(response.status).toBe(200);
   expect(response.headers.get("Cache-Control")).toBe("no-store");
-  return await response.json() as McpDiagnosticsResponse;
+  return await response.json() as McpDiagnosticsDto;
 }
-function coordinationOf(read: McpDiagnosticsResponse): McpCoordinationDiagnostics {
+function coordinationOf(read: McpDiagnosticsDto): McpCoordinationDiagnostics {
   const coordination = read.mcp?.coordination;
   if (!coordination) throw new Error("The diagnostics read carried no shared MCP budget.");
   return coordination;
@@ -59,8 +61,8 @@ function counts(coordination: McpCoordinationDiagnostics) {
   return { ...rest, observed: typeof observedAt === "string", anyUnused: oldestUnusedSeconds !== null };
 }
 /** Polls the CLI reading until its shared budget matches; returns that reading. */
-async function settle(f: ControllerFixture, expected: Record<string, unknown>): Promise<McpDiagnosticsResponse> {
-  let last: McpDiagnosticsResponse | undefined;
+async function settle(f: ControllerFixture, expected: Record<string, unknown>): Promise<McpDiagnosticsDto> {
+  let last: McpDiagnosticsDto | undefined;
   await expect.poll(async () => { last = await cliRead(f); return coordinationOf(last); }, SETTLE).toMatchObject(expected);
   return last!;
 }
@@ -197,17 +199,17 @@ it("observes legacy and durable MCP sessions in the shared budget through the bu
 
   // Refused HTTP callers: missing or invalid credentials, a valid agent, a foreign origin and another method. None reads.
   const refusedCallers: Array<[Record<string, string>, number]> = [
-    [{}, 401], [{ Authorization: "Bearer invalid" }, 401], [{ Authorization: `Bearer ${agentToken}` }, 403],
+    [{}, 401], [{ Authorization: "Bearer invalid" }, 401], [{ Authorization: `Bearer ${agentToken}` }, 401],
     [{ Authorization: `Bearer ${token}`, Origin: "http://foreign.example.test" }, 403],
   ];
   for (const [headers, status] of refusedCallers) {
-    const response = await httpGet(f, headers);
+    const response = await httpCall(f, headers);
     expect(response.status).toBe(status);
     expectNoSecrets(await response.text(), secrets);
   }
-  const posted = await httpGet(f, { Authorization: `Bearer ${token}` }, "POST");
-  await posted.text();
-  expect(posted.status).toBe(405);
+  const got = await httpCall(f, { Authorization: `Bearer ${token}` }, "GET");
+  await got.text();
+  expect(got.status).toBe(405);
   expect(counts(coordinationOf(await cliRead(f)))).toEqual(limitedCounts);
 
   // Close everything: every place is released; the attempts stay as they were.

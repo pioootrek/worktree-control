@@ -3,10 +3,9 @@ import { spawn } from "node:child_process";
 import { afterEach, describe, expect, it } from "vitest";
 import type { ClaimHeldResult } from "../../src/shared/contracts/claims";
 import type { RuntimeReceipt } from "../../src/shared/contracts/runtime-results";
+import type { SystemResult } from "../../src/shared/contracts/system-results";
 import { closeFixtureChild, endpointIdentity, endpointUnavailable, startControllerFixture, waitFor, type ControllerFixture, type FixtureMcpClient, type FixtureProject } from "../support/controller-fixture";
 
-interface Capacity { enabled: boolean; limit: number; used: number; available: number | null; holders: Array<{ projectId: string; phase: string }> }
-interface Dashboard { capacity: Capacity; projects: Array<{ project: { id: string }; runtime: { phase: string } }> }
 type Action = "start" | "restart" | "stop" | "switch";
 
 /**
@@ -22,8 +21,14 @@ const exhausted = { status: 503, body: { error: { category: "busy", reason: "cap
 /** The same runtime tool on `/mcp/operations`; a refusal throws with its public error as JSON. */
 const mcpStart = (mcp: FixtureMcpClient, project: FixtureProject, idempotencyKey: string) =>
   mcp.call<RuntimeReceipt>("runtime_start", { registrationId: project.id, worktreePath: project.main, idempotencyKey });
-const capacity = (fixture: ControllerFixture) => fixture.request<Dashboard>("/api/dashboard").then((value) => value.capacity);
-const configure = (fixture: ControllerFixture, enabled: boolean, limit: number) => fixture.request<{ capacity: Capacity }>("/api/settings/capacity", { method: "POST", body: JSON.stringify({ enabled, limit }) });
+const capacity = async (fixture: ControllerFixture) => {
+  const read = await fixture.operation<SystemResult<"capacity.detail_read">>("capacity.detail_read", {});
+  expect(read.status).toBe(200);
+  return read.body as SystemResult<"capacity.detail_read">;
+};
+const configure = async (fixture: ControllerFixture, enabled: boolean, limit: number) => {
+  expect(await fixture.operation("capacity.set", { enabled, limit })).toMatchObject({ status: 200, body: { enabled, limit } });
+};
 
 describe("real server capacity", () => {
   let fixture: ControllerFixture | undefined;
@@ -57,7 +62,7 @@ describe("real server capacity", () => {
     await fixture.setMode(admitted, "gate");
     try {
       const pending = first === "http" ? operation(fixture, admitted, "start").then(result => result.body) : mcpStart(mcp, admitted, `c2-${first}`);
-      await waitFor(async () => (await capacity(fixture!)).holders.some((holder) => holder.projectId === admitted.id && holder.phase === "starting") || null, 10_000, () => "admitted start never occupied capacity");
+      await waitFor(async () => (await capacity(fixture!)).holders.some((holder) => holder.registrationId === admitted.id && holder.phase === "starting") || null, 10_000, () => "admitted start never occupied capacity");
       if (first === "http") await expect(mcpStart(mcp, rejected, "c2-rejected")).rejects.toThrow(/capacity_exhausted/);
       else expect(await operation(fixture, rejected, "start")).toMatchObject(exhausted);
       expect((await capacity(fixture)).used).toBe(2); await fixture.releaseGate(admitted);
@@ -70,11 +75,11 @@ describe("real server capacity", () => {
     fixture = await startControllerFixture(); const [a, b, c] = fixture.projects; await configure(fixture, true, 2);
     expect(completed(await operation(fixture, a!, "start"))).toBe(true); expect(completed(await operation(fixture, b!, "start"))).toBe(true);
     const bIdentity = await endpointIdentity(b!); await fixture.setMode(a!, "gate", a!.alternate); const switching = operation(fixture, a!, "switch", a!.alternate);
-    await waitFor(async () => (await capacity(fixture!)).holders.some((holder) => holder.projectId === a!.id && holder.phase === "starting") || null, 10_000, () => "switch did not reach gated start");
+    await waitFor(async () => (await capacity(fixture!)).holders.some((holder) => holder.registrationId === a!.id && holder.phase === "starting") || null, 10_000, () => "switch did not reach gated start");
     expect(await operation(fixture, c!, "start")).toMatchObject(exhausted); await fixture.releaseGate(a!, a!.alternate); expect(completed(await switching)).toBe(true);
     const switched = await endpointIdentity(a!, `${a!.name}:alternate`); expect(switched.identity).toContain("alternate"); expect(await endpointIdentity(b!)).toEqual(bIdentity);
     await fixture.setMode(a!, "gate", a!.alternate); const restarting = operation(fixture, a!, "restart");
-    await waitFor(async () => (await capacity(fixture!)).holders.some((holder) => holder.projectId === a!.id && holder.phase === "starting") || null, 10_000, () => "restart did not reach gated start");
+    await waitFor(async () => (await capacity(fixture!)).holders.some((holder) => holder.registrationId === a!.id && holder.phase === "starting") || null, 10_000, () => "restart did not reach gated start");
     expect(await operation(fixture, c!, "start")).toMatchObject(exhausted); await fixture.releaseGate(a!, a!.alternate); expect(completed(await restarting)).toBe(true);
     const restarted = await endpointIdentity(a!, `${a!.name}:alternate`); expect(restarted.boot).not.toBe(switched.boot); expect((await capacity(fixture)).used).toBe(2);
   });
