@@ -325,7 +325,7 @@ const APPROVED_IMPORTERS: Readonly<Record<string, string>> = Object.freeze({
   "tests/ui/system.spec.ts": "D3-8a system section browser tests type their permission combinations by the shared contract only",
   "src/server/bootstrap/event-hub.ts": "D3-8b event hub is the subscription source of events.subscribe: the module's public port types only",
   "src/server/bootstrap/event-hub.test.ts": "D3-8b event hub test builds its principals with the shared contract's accountId; not a production importer",
-  "src/server/transports/operations-events-http.ts": "D3-8b SSE adapter of the released event stream, called by no listener yet: the module's public types and the shared contract's PublicOperationError only",
+  "src/server/transports/operations-events-http.ts": "D3-8b SSE adapter of the released event stream, called by the HTTP operations adapter: the module's public types and the shared contract's PublicOperationError only",
   "src/server/transports/operations-events-http.test.ts": "D3-8b event stream test drives the real operation and runner over the module's in-memory world; not a production importer",
 });
 /**
@@ -1243,12 +1243,18 @@ describe("authorization contract stays unmounted", () => {
     }
     expect(guard.invalidImporters(importers)).toEqual([]);
   }, 30_000);
-  it("leaves events.subscribe unmounted: no production file constructs the operation or imports the hub or the SSE adapter", () => {
+
+  it("mounts events.subscribe once, over the hub of controller start and the SSE adapter of the HTTP listener", () => {
     expect(factoryMentions(repository, {
-      factory: "createEventsSubscribe", definition: "src/server/modules/operations/events.ts", from: "./events", composed: false,
+      factory: "createEventsSubscribe", definition: "src/server/modules/operations/events.ts", from: "./events", composed: true,
     })).toEqual([]);
-    for (const target of ["src/server/bootstrap/event-hub.ts", "src/server/transports/operations-events-http.ts"]) {
-      expect(createGuard(repository, false, target).violations(ALLOWLIST), target).toEqual([]);
+    for (const [target, importers] of [
+      ["src/server/bootstrap/event-hub.ts", { "src/cli/index.ts": "controller start owns the one hub, publishes to it and passes it to the composition" }],
+      ["src/server/transports/operations-events-http.ts", { "src/server/transports/operations-http.ts": "the operations adapter opens the stream after the mint" }],
+    ] as const) {
+      const guard = createGuard(repository, false, target);
+      expect(guard.violations(ALLOWLIST, importers), target).toEqual([]);
+      expect(guard.invalidImporters(importers), target).toEqual([]);
     }
   }, 60_000);
 
