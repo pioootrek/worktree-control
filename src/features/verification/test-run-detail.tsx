@@ -1,7 +1,8 @@
 "use client";
 
-import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { type ReactNode, useCallback, useEffect, useId, useRef, useState } from "react";
 import { AlertTriangle, CircleCheck, FileText, LoaderCircle, RefreshCw, ShieldAlert, Square } from "lucide-react";
+import { Value } from "@/components/value";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -13,6 +14,7 @@ import { useI18n } from "@/i18n/provider";
 import { TEST_RUN_LOGS_MAX_LIMIT } from "@/shared/contracts/test-run-operations";
 import type { TestRunFullStatus, TestRunResult, TestRunStatus } from "@/shared/contracts/test-run-results";
 import { activeRun, type TestRunEntry } from "./test-activity";
+import { RunOutput } from "./run-output";
 import { adminStopText } from "./test-run-model";
 import { TestRunFailure, testRunFailureMessage, type TestRunSession } from "./test-run-session";
 
@@ -30,7 +32,9 @@ const CONTROL = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/;
 
 /**
  * The live part of one run's detail (D3-7): its safe status from `test_run.read`, read when the detail opens and again
- * on request, and its output from `test_run.logs`, read only when the user asks for it. Status and output are separate
+ * on request, and its output from `test_run.logs`. The output of a run that had ended without success when the detail
+ * opened is read with it, once; of any other run only when the user asks. No event reads it again. A right to the
+ * output that goes takes the output along, and one that returns reads it once more. Status and output are separate
  * reads with separate failures: status never carries output, and output never decides the status shown. A
  * cancellation is `test_run.cancel` of this session: only the session that enqueued the run may cancel it, and the run
  * stays active until its cleanup is confirmed, so the status is read again after it, and again when the owner's list
@@ -56,19 +60,35 @@ interface TestRunLiveDetailProps {
   listed?: boolean;
   /** The viewer holds `runtime:administer` for the run's project; the controller still decides. */
   administer?: boolean;
+  /** False when the session may not cancel this project's runs (`tests:run`): the control is absent. */
+  mayCancel?: boolean;
+  /** False when the session may not read their output (`logs:read`): nothing is offered to load. */
+  mayReadOutput?: boolean;
+  /** The run ended and did not pass: its output is what the detail was opened for. Only its value on opening counts. */
+  unsuccessful?: boolean;
   /** The run may have changed through this detail (a cancellation), or its access was refused: the owner reads its runs again. */
   onChanged?: () => void;
+  /** What the owner offers once the run has ended. */
+  actions?: ReactNode;
+  /** Whether the run answers for the current code, in the owner's words. */
+  source?: ReactNode;
+  /** The owner's own technical details, folded with those of the status. */
+  details?: ReactNode;
 }
 
-function SessionRunDetail({ session, entry, listed = true, administer = false, onChanged }: TestRunLiveDetailProps) {
+function SessionRunDetail({ session, entry, listed = true, administer = false, mayCancel = true, mayReadOutput = true, unsuccessful = false, onChanged, actions, source, details }: TestRunLiveDetailProps) {
   const { t } = useI18n();
   const [status, setStatus] = useState<Loaded<TestRunFullStatus>>({ state: "idle" });
-  const [logs, setLogs] = useState<Loaded<{ lines: string[]; truncated: boolean }>>({ state: "idle" });
+  const [openedUnsuccessful] = useState(unsuccessful);
+  const readsOutput = openedUnsuccessful && mayReadOutput;
+  /** `asked`: the user pressed the button for it. */
+  const [logs, setLogs] = useState<Loaded<{ lines: string[]; truncated: boolean; asked: boolean }>>(session && readsOutput ? { state: "loading" } : { state: "idle" });
+  // Output that was read goes with the right to read it: only a new read shows it again.
+  if (!mayReadOutput && logs.state !== "idle") setLogs({ state: "idle" });
   const [cancelling, setCancelling] = useState(false);
   const [cancelError, setCancelError] = useState<string | null>(null);
   const statusRequest = useRef<AbortController | null>(null);
   const logsRequest = useRef<AbortController | null>(null);
-  const outputRef = useRef<HTMLPreElement | null>(null);
   /** Set before the first await: a second click before the re-render sends nothing. */
   const cancelPending = useRef(false);
   const [stopOpen, setStopOpen] = useState(false);
@@ -112,7 +132,7 @@ function SessionRunDetail({ session, entry, listed = true, administer = false, o
     }
   }, [entry.runId, session]);
 
-  const readLogs = useCallback(async () => {
+  const readLogs = useCallback(async (asked: boolean) => {
     if (!session) return;
     logsRequest.current?.abort();
     const controller = new AbortController();
@@ -121,7 +141,7 @@ function SessionRunDetail({ session, entry, listed = true, administer = false, o
     try {
       const value = await session.read("test_run.logs", { runId: entry.runId, limit: TEST_RUN_LOGS_MAX_LIMIT }, controller.signal);
       if (controller.signal.aborted) return;
-      setLogs({ state: "loaded", value: { lines: [...value.lines], truncated: value.truncated } });
+      setLogs({ state: "loaded", value: { lines: [...value.lines], truncated: value.truncated, asked } });
     } catch (cause) {
       if (!controller.signal.aborted) setLogs({ state: "failed", message: testRunFailureMessage(cause, latest.current.t("tests.output.failed")) });
     }
@@ -132,12 +152,15 @@ function SessionRunDetail({ session, entry, listed = true, administer = false, o
     const timer = setTimeout(() => void readStatus(), 0);
     return () => { clearTimeout(timer); statusRequest.current?.abort(); };
   }, [readStatus, entry.phase, listed]);
-  // An output request belongs to its session and run.
-  useEffect(() => () => logsRequest.current?.abort(), [entry.runId]);
-
+  // An output request belongs to its session and run, and to the right under which it was sent.
+  useEffect(() => () => logsRequest.current?.abort(), [entry.runId, mayReadOutput]);
+  // The one read that nobody asks for: neither the run's next phase nor a new list starts it.
   useEffect(() => {
-    if (logs.state === "loaded") outputRef.current?.focus({ preventScroll: false });
-  }, [logs.state]);
+    if (!readsOutput) return;
+    const timer = setTimeout(() => void readLogs(false), 0);
+    return () => clearTimeout(timer);
+  }, [readLogs, readsOutput]);
+
   // A confirmed stop ends the run and removes the control that had focus: the answer takes it.
   useEffect(() => {
     if (stopOutcome) stopOutcomeRef.current?.focus({ preventScroll: false });
@@ -197,39 +220,34 @@ function SessionRunDetail({ session, entry, listed = true, administer = false, o
   };
 
   return <div className="space-y-4" data-test-run-live>
-    <div className="space-y-2" aria-live="polite" aria-busy={status.state === "loading"}>
+    <div className="space-y-2">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <h4 className="text-sm font-medium">{t("tests.status.title")}</h4>
+        <h3 className="text-sm font-medium">{t("tests.output.title")}</h3>
         {/* Never disabled while it reads: the sheet focuses it on opening, and a disabled control would drop that focus. */}
-        <Button variant="ghost" size="sm" aria-busy={status.state === "loading"} onClick={() => { if (status.state !== "loading") void readStatus(); }} disabled={!session}>
-          {status.state === "loading" ? <LoaderCircle className="animate-spin motion-reduce:animate-none" aria-hidden /> : <RefreshCw aria-hidden />}{t("tests.status.refresh")}
-        </Button>
+        {mayReadOutput ? <Button variant="outline" size="sm" data-test-output-read aria-busy={logs.state === "loading"} onClick={() => { if (logs.state !== "loading") void readLogs(true); }} disabled={!session}>
+          {logs.state === "loading" ? <LoaderCircle className="animate-spin motion-reduce:animate-none" aria-hidden /> : <FileText aria-hidden />}
+          {t(logs.state === "loaded" ? "tests.output.reload" : "tests.output.load")}
+        </Button> : null}
       </div>
-      {status.state === "failed" ? <Alert variant="destructive" data-test-status-error><AlertTriangle aria-hidden /><AlertDescription>{status.message}</AlertDescription></Alert> : null}
-      {shown ? <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1 text-sm" data-test-run-status>
-        <dt className="text-muted-foreground">{t("testView.rawPhase")}</dt><dd><Badge variant="outline">{t(`testPhase.${shown.phase}`)}</Badge></dd>
-        {shown.queuePosition !== null ? <><dt className="text-muted-foreground">{t("tests.status.position")}</dt><dd>{shown.queuePosition}</dd></> : null}
-        {shown.exitCode !== null ? <><dt className="text-muted-foreground">{t("tests.status.exit")}</dt><dd className="font-mono">{shown.exitCode}</dd></> : null}
-        {shown.signal ? <><dt className="text-muted-foreground">{t("tests.status.signal")}</dt><dd className="break-all font-mono">{shown.signal}</dd></> : null}
-        {shown.errorCode ? <><dt className="text-muted-foreground">{t("tests.status.error")}</dt><dd>{t("tests.status.testError")}</dd></> : null}
-        <dt className="text-muted-foreground">{t("tests.status.cleanup")}</dt><dd>{t(shown.releaseSafe ? "tests.status.releaseSafe" : "tests.status.releasePending")}</dd>
-        {shown.source.queuedHead ? <><dt className="text-muted-foreground">{t("testView.queuedRevision")}</dt><dd className="break-all font-mono text-xs">{shown.source.queuedHead}</dd></> : null}
-        {shown.source.preflightHead ? <><dt className="text-muted-foreground">{t("testView.preflightRevision")}</dt><dd className="break-all font-mono text-xs">{shown.source.preflightHead}</dd></> : null}
-        {shown.source.finishHead && shown.source.finishHead !== shown.source.preflightHead ? <><dt className="text-muted-foreground">{t("testView.finishRevision")}</dt><dd className="break-all font-mono text-xs">{shown.source.finishHead}</dd></> : null}
-      </dl> : null}
+      {mayReadOutput && logs.state === "loading" ? <p role="status" className="text-xs text-muted-foreground">{t("tests.output.loading")}</p> : null}
+      {mayReadOutput && logs.state === "failed" ? <Alert variant="destructive" data-test-output-error><AlertTriangle aria-hidden /><AlertDescription>{logs.message}</AlertDescription></Alert> : null}
+      {mayReadOutput && logs.state === "loaded" ? <RunOutput lines={logs.value.lines} takeFocus={logs.value.asked} /> : null}
+      {mayReadOutput && logs.state === "loaded" && logs.value.truncated ? <p className="text-xs text-warning-foreground" data-test-output-truncated>{t("tests.output.truncated")}</p> : null}
+      <p className="text-xs text-muted-foreground">{mayReadOutput ? t("tests.output.hint", { limit: TEST_RUN_LOGS_MAX_LIMIT }) : t("tests.output.denied", { permission: "logs:read" })}</p>
     </div>
-    {active ? <div className="space-y-2">
+    {!active && actions ? <div className="space-y-2">{actions}</div> : null}
+    {active && (mayCancel || administer) ? <div className="space-y-2">
       <div className="flex flex-wrap items-center gap-2">
-        <Button variant="outline" disabled={!session || cancelling} onClick={() => void cancel()}>
+        {mayCancel ? <Button variant="outline" disabled={!session || cancelling} onClick={() => void cancel()}>
           {cancelling ? <LoaderCircle className="animate-spin motion-reduce:animate-none" aria-hidden /> : <Square aria-hidden />}{t("tests.cancel")}
-        </Button>
+        </Button> : null}
         {/* Never disabled while it stops: the confirmation returns focus here when it closes. */}
         {administer ? <Button variant="destructive" aria-busy={stopping} disabled={!session} ref={stopOpenRef} data-test-admin-stop-open
           onClick={() => { if (!stopPending.current) { answeredSinceOpen.current = false; setStopOpen(true); } }}>
           {stopping ? <LoaderCircle className="animate-spin motion-reduce:animate-none" aria-hidden /> : <ShieldAlert aria-hidden />}{t("tests.adminStop.action")}
         </Button> : null}
       </div>
-      <p className="text-xs text-muted-foreground">{t("tests.cancelHint")}</p>
+      {mayCancel ? <p className="text-xs text-muted-foreground">{t("tests.cancelHint")}</p> : null}
       {administer ? <p className="text-xs text-muted-foreground">{t("tests.adminStop.hint")}</p> : null}
     </div> : null}
     {/* A refusal stays visible after the re-read, also when it found the run ended. */}
@@ -254,19 +272,37 @@ function SessionRunDetail({ session, entry, listed = true, administer = false, o
         <p id={`${reasonId}-hint`} className="text-xs text-muted-foreground">{t("tests.adminStop.reasonHint")}</p>
       </div>
     </ConfirmDialog> : null}
-    <div className="space-y-2">
+    {source}
+    <div className="space-y-2" aria-live="polite" aria-busy={status.state === "loading"}>
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <h4 className="text-sm font-medium">{t("tests.output.title")}</h4>
-        <Button variant="outline" size="sm" aria-busy={logs.state === "loading"} onClick={() => { if (logs.state !== "loading") void readLogs(); }} disabled={!session}>
-          {logs.state === "loading" ? <LoaderCircle className="animate-spin motion-reduce:animate-none" aria-hidden /> : <FileText aria-hidden />}
-          {t(logs.state === "loaded" ? "tests.output.reload" : "tests.output.load")}
+        <h3 className="text-sm font-medium">{t("tests.status.title")}</h3>
+        {/* Never disabled while it reads: without the right to the output the sheet focuses it on opening. */}
+        <Button variant="ghost" size="sm" data-test-status-refresh aria-busy={status.state === "loading"} onClick={() => { if (status.state !== "loading") void readStatus(); }} disabled={!session}>
+          {status.state === "loading" ? <LoaderCircle className="animate-spin motion-reduce:animate-none" aria-hidden /> : <RefreshCw aria-hidden />}{t("tests.status.refresh")}
         </Button>
       </div>
-      <p className="text-xs text-muted-foreground">{t("tests.output.hint", { limit: TEST_RUN_LOGS_MAX_LIMIT })}</p>
-      {logs.state === "failed" ? <Alert variant="destructive" data-test-output-error><AlertTriangle aria-hidden /><AlertDescription>{logs.message}</AlertDescription></Alert> : null}
-      {logs.state === "loaded" && logs.value.truncated ? <p className="text-xs text-warning-foreground" data-test-output-truncated>{t("tests.output.truncated")}</p> : null}
-      {logs.state === "loaded" ? <pre ref={outputRef} tabIndex={0} role="region" aria-label={t("tests.output.title")} data-test-output
-        className="max-h-96 scroll-mt-4 overflow-auto whitespace-pre-wrap break-all rounded-md bg-muted p-3 font-mono text-xs focus-visible:outline-2 focus-visible:outline-primary">{logs.value.lines.join("\n") || "—"}</pre> : null}
+      {status.state === "failed" ? <Alert variant="destructive" data-test-status-error><AlertTriangle aria-hidden /><AlertDescription>{status.message}</AlertDescription></Alert> : null}
+      {shown ? <dl className="flex flex-wrap gap-x-6 gap-y-1 text-sm" data-test-run-status>
+        <Fact label={t("testView.rawPhase")}><Badge variant="outline">{t(`testPhase.${shown.phase}`)}</Badge></Fact>
+        {shown.queuePosition !== null ? <Fact label={t("tests.status.position")}>{shown.queuePosition}</Fact> : null}
+        {shown.exitCode !== null ? <Fact label={t("tests.status.exit")}><span className="font-mono">{shown.exitCode}</span></Fact> : null}
+        {shown.signal ? <Fact label={t("tests.status.signal")}><span className="font-mono break-all">{shown.signal}</span></Fact> : null}
+        {!active && !shown.releaseSafe ? <Fact label={t("tests.status.cleanup")}>{t("tests.status.releasePending")}</Fact> : null}
+        {shown.errorCode ? <Fact label={t("tests.status.error")}>{t("tests.status.testError")}</Fact> : null}
+      </dl> : null}
     </div>
+    {shown || details ? <details className="space-y-3"><summary className="cursor-pointer text-sm text-muted-foreground">{t("project.technicalDetails")}</summary>
+      {shown ? <div className="space-y-2" data-test-run-technical>
+        <p className="text-xs"><span className="text-muted-foreground">{t("tests.status.cleanup")}: </span>{t(shown.releaseSafe ? "tests.status.releaseSafe" : "tests.status.releasePending")}</p>
+        {shown.source.queuedHead ? <Value kind="commit" label={t("testView.queuedRevision")} value={shown.source.queuedHead} /> : null}
+        {shown.source.preflightHead ? <Value kind="commit" label={t("testView.preflightRevision")} value={shown.source.preflightHead} /> : null}
+        {shown.source.finishHead && shown.source.finishHead !== shown.source.preflightHead ? <Value kind="commit" label={t("testView.finishRevision")} value={shown.source.finishHead} /> : null}
+      </div> : null}
+      {details}
+    </details> : null}
   </div>;
+}
+
+function Fact({ label, children }: { label: string; children: ReactNode }) {
+  return <div className="flex min-w-0 items-baseline gap-2"><dt className="shrink-0 text-muted-foreground">{label}</dt><dd className="min-w-0">{children}</dd></div>;
 }

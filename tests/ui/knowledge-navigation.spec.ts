@@ -1,7 +1,7 @@
 import { expect, test, type Page } from "@playwright/test";
 import { dashboardFixture, FIXTURE_INSTALLATION_TOKEN, quiet } from "./dashboard-fixture";
 import { attachmentTransportProblems, createKnowledgeOperations, KNOWLEDGE_OPERATION_NAMES, knowledgeRefusal, knowledgeRegistryProject, mountKnowledgeDashboard } from "./knowledge-operations-fixture";
-import { selectLanguage } from "./shell-actions";
+import { knowledgeProject, selectLanguage } from "./shell-actions";
 
 const projectId = "navigation-project";
 const threadId = "thread-navigation";
@@ -77,9 +77,10 @@ async function mountNavigation(page: Page) {
   });
   const fixture = await mountKnowledgeDashboard(page, data, { accessToken: FIXTURE_INSTALLATION_TOKEN, registry: { projects: [knowledgeRegistryProject(projectId, "Navigation project")] } }, knowledge);
   const navigation = page.getByRole("button", { name: "Knowledge", exact: true });
+  await expect(page.getByRole("button", { name: "Toggle navigation" })).toBeVisible();
   if (!await navigation.isVisible()) await page.getByRole("button", { name: "Toggle navigation" }).click();
   await navigation.click();
-  await expect(page.getByLabel("Knowledge project", { exact: true })).toHaveValue(projectId);
+  await expect(knowledgeProject(page)).toHaveText("Navigation project");
   return { ...fixture, calls: knowledge.calls };
 }
 
@@ -87,8 +88,8 @@ test("advanced result opens the exact reply on page two and Back restores the re
   await page.setViewportSize({width:390,height:844});
   const fixture = await mountNavigation(page);
   await page.getByRole("tab", {name:"Memory",exact:true}).click();
-  await page.getByRole("button", {name:"More filters"}).click();
-  await page.getByLabel("Record type").selectOption("reply");
+  await page.getByLabel("Record type").click();
+  await page.getByRole("option", {name:"Reply",exact:true}).click();
   await page.getByLabel("Search titles, content and memory").fill("Needle");
   await page.getByRole("button", {name:"Filter",exact:true}).click();
   await page.locator("[data-memory-list]").getByRole("button", {name:"Next page"}).click();
@@ -105,7 +106,7 @@ test("advanced result opens the exact reply on page two and Back restores the re
   expect(fixture.calls.some(call=>call.name==="replies" && call.input.targetReplyId===target.id && call.input.projectId===projectId && call.idempotencyKey===null)).toBe(true);
   await page.goBack();
   await expect(page.getByLabel("Search titles, content and memory")).toHaveValue("Needle");
-  await expect(page.getByLabel("Record type")).toHaveValue("reply");
+  await expect(page.getByLabel("Record type")).toHaveText("Record type: Reply");
   await expect(result).toBeFocused();
   expect(new URL(page.url()).searchParams.get("memoryOffset")).toBe("25");
   expect(fixture.errors).toEqual([]);
@@ -115,8 +116,8 @@ test("a late search hit remains visibly readable at 320px", async ({page}) => {
   await page.setViewportSize({width:320,height:740});
   const fixture=await mountNavigation(page);
   await page.getByRole("tab",{name:"Memory",exact:true}).click();
-  await page.getByRole("button",{name:"More filters"}).click();
-  await page.getByLabel("Record type").selectOption("reply");
+  await page.getByLabel("Record type").click();
+  await page.getByRole("option",{name:"Reply",exact:true}).click();
   await page.getByLabel("Search titles, content and memory").fill("Needle");
   await page.getByRole("button",{name:"Filter",exact:true}).click();
   await page.locator("[data-memory-list]").getByRole("button",{name:"Next page"}).click();

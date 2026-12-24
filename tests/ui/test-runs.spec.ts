@@ -4,7 +4,7 @@ import {
   dashboardFixture, fixtureRunId, fixtureRunTime, mountDashboard, testRunFixture,
   type FixtureDashboard, type FixtureOperationCall, type FixtureTestRuns, type TestRunOutcome,
 } from "./dashboard-fixture";
-import { openSystemDialog } from "./shell-actions";
+import { mainNavigation, openSystemDialog } from "./shell-actions";
 
 // The installation dashboard's test runs (D3-7) over the fixture's store, which selects history by its window and
 // whose controller clock runs a second ahead of the browser's: a refresh right after an enqueue must reach past now.
@@ -16,7 +16,7 @@ const notice = (page: Page, key: TranslationKey) => page.getByRole("status").fil
 const cancelButtons = (page: Page) => page.locator("[data-tests-dashboard]").getByRole("button", { name: en("tests.cancelFor", { name: "test", branch: "main" }), exact: true });
 
 async function openTests(page: Page) {
-  await page.getByRole("navigation").getByRole("button", { name: en("dashboard.navTests"), exact: true }).click();
+  await mainNavigation(page).getByRole("button", { name: en("dashboard.navTests"), exact: true }).click();
   return page.locator("[data-tests-dashboard]");
 }
 async function openRunDialog(page: Page) {
@@ -158,7 +158,10 @@ test("a paused queue and a cut output are named, and neither is while the queue 
   await expect(page.locator("[data-test-queue-blocked]")).toHaveText(en("tests.queueBlocked"));
   await page.keyboard.press("Escape");
 
+  // Tests says the same above its active runs.
   const screen = await openTests(page);
+  await expect(screen.locator("[data-tests-active]")).toContainText("0/2");
+  await expect(screen.locator("[data-tests-queue-blocked]")).toHaveText(en("tests.queueBlocked"));
   await screen.getByRole("button", { name: en("testView.detailsFor", { name: "test", branch: "main" }), exact: true }).first().click();
   const detail = page.getByRole("dialog");
   await detail.getByRole("button", { name: en("tests.output.load"), exact: true }).click();
@@ -176,6 +179,10 @@ test("a paused queue and a cut output are named, and neither is while the queue 
   await openSystemDialog(page, "tests.openSettings");
   await expect(page.locator("[data-test-queue-usage]")).toHaveText(en("tests.queueUsageAvailable", { running: 0, queued: 0, available: 2 }));
   await expect(page.locator("[data-test-queue-blocked]")).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  await openTests(page);
+  await expect(screen.locator("[data-tests-active]")).toContainText("0/2");
+  await expect(screen.locator("[data-tests-queue-blocked]")).toHaveCount(0);
   expect(errors).toEqual([]);
 });
 

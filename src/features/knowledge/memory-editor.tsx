@@ -1,17 +1,26 @@
 "use client";
 
 import { useEffect, useId, useRef, useState } from "react";
+import { Plus, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { Textarea } from "@/components/ui/textarea";
+import { Alert, AlertDescription } from "@/components/ui/alert";
 import { useI18n } from "@/i18n/provider";
 import type { KnowledgeMemory, KnowledgeSource } from "@/shared/contracts/knowledge-memory";
 import type { KnowledgeFailure } from "@/shared/contracts/knowledge";
 import { knowledgeRequest, type KnowledgeAccess, type KnowledgeCredential } from "./knowledge-client";
 import { knowledgeDraftIdentity, openKnowledgeDraftStore, type KnowledgeDraftStore } from "./installation-draft-session";
-import { editorFailure, editorFailureMessage, fieldClass, unsentKeyRefusal } from "./knowledge-editor";
+import { ChoiceField } from "./choice-field";
+import { editorFailure, editorFailureMessage, unsentKeyRefusal } from "./knowledge-editor";
+import { sourceText } from "./memory-source";
+import { RecordConflict, type ConflictVersion } from "./record-conflict";
 
 export const knowledgeRetryKey = () => Array.from(crypto.getRandomValues(new Uint8Array(24)), byte => byte.toString(16).padStart(2, "0")).join("");
+const CATEGORIES = ["decision", "question", "note"] as const;
+const SOURCE_KINDS = ["task", "thread", "reply", "memory", "external"] as const;
+const splitTags = (tags: string) => tags.split(",").map(tag => tag.trim()).filter(Boolean);
 type Draft = { title: string; body: string; category: KnowledgeMemory["category"]; tags: string; legacyId: string; sources: KnowledgeSource[]; revision: number; key: string; error: KnowledgeFailure | null };
 
 export function MemoryEditor({ token, access, principalId, projectId, record, onSaved, onClose, onConflict }: {
@@ -53,7 +62,7 @@ export function MemoryEditor({ token, access, principalId, projectId, record, on
     setBusy(true); persist(draft);
     try {
       const input = { projectId, idempotencyKey: draft.key, title: draft.title, body: draft.body, category: draft.category,
-        tags: draft.tags.split(",").map(tag => tag.trim()).filter(Boolean), legacyId: draft.legacyId.trim() || null, sources: draft.sources };
+        tags: splitTags(draft.tags), legacyId: draft.legacyId.trim() || null, sources: draft.sources };
       const result = record
         ? await knowledgeRequest<{ value: KnowledgeMemory }>(token, "update_memory", { ...input, memoryId: record.id, expectedRevision: draft.revision })
         : await knowledgeRequest<{ value: KnowledgeMemory }>(token, "create_memory", input);
@@ -67,47 +76,61 @@ export function MemoryEditor({ token, access, principalId, projectId, record, on
       onConflict();
     } finally { if (mountedRef.current && storeRef.current === store) setBusy(false); }
   };
-  return <form className="space-y-4 rounded-xl border border-border p-4" onSubmit={event => { event.preventDefault(); void submit(); }}>
-    <h3 className="font-semibold">{t(record ? "knowledge.editMemory" : "knowledge.addMemory")}</h3>
-    <p className="text-sm text-muted-foreground">{t("knowledge.approvalHelp")}</p>
-    {draft.error && <p role="alert">{t(editorFailureMessage(draft.error.code))}</p>}
+  const version = (value: Pick<Draft, "title" | "body" | "category" | "sources">, tags: readonly string[], legacyId: string | null): ConflictVersion => ({
+    fields: {
+      [t("knowledge.recordTitle")]: value.title,
+      [t("knowledge.category")]: t(`knowledge.${value.category}`),
+      [t("knowledge.historyField.tags")]: tags.join(", "),
+      [t("knowledge.legacyId")]: legacyId ?? "",
+      [t("knowledge.sources")]: value.sources.map(source => sourceText(source, t)).join("\n"),
+    },
+    body: value.body,
+  });
+  const newer = record && record.revision > draft.revision ? record : null;
+  const discard = () => { storeRef.current?.discard(); setDraft(null); onClose(); };
+  return <form className="space-y-4" onSubmit={event => { event.preventDefault(); void submit(); }}>
+    {record?.approval && <p className="text-sm text-muted-foreground">{t("knowledge.approvalHelp")}</p>}
+    {draft.error && <Alert variant="destructive"><AlertDescription>{t(editorFailureMessage(draft.error.code))}</AlertDescription></Alert>}
     {draft.error?.code === "idempotency_conflict" && <div className="space-y-2">
       <p className="text-sm">{t("knowledge.discardDraftHelp")}</p>
-      <Button type="button" variant="outline" disabled={busy} onClick={() => {
-        storeRef.current?.discard();
-        setDraft(null); onClose();
-      }}>{t("knowledge.discardDraft")}</Button>
+      <Button type="button" variant="outline" disabled={busy} onClick={discard}>{t("knowledge.discardDraft")}</Button>
     </div>}
-    {conflict && <div className="space-y-2">
-      {record && <><p>{t("knowledge.savedVersion", { revision: record.revision })}</p><p className="whitespace-pre-wrap break-words">{record.body}</p></>}
-      <p className="text-sm">{t("knowledge.sourceConflict")}</p>
-      <Button type="button" variant="outline" disabled={busy} onClick={() => edit({ revision: record?.revision ?? draft.revision, error: null })}>{t("knowledge.rebaseDraft")}</Button>
-    </div>}
-    <div className="space-y-2"><Label htmlFor={`${id}-title`}>{t("knowledge.recordTitle")}</Label><Input id={`${id}-title`} autoFocus required maxLength={200} disabled={busy} value={draft.title} onChange={e => edit({ title: e.target.value })} /></div>
-    <div className="space-y-2"><Label htmlFor={`${id}-body`}>{t("knowledge.body")}</Label><textarea id={`${id}-body`} className={`${fieldClass} min-h-32`} required maxLength={65536} disabled={busy} value={draft.body} onChange={e => edit({ body: e.target.value })} /></div>
-    <div className="space-y-2"><Label htmlFor={`${id}-category`}>{t("knowledge.category")}</Label><select id={`${id}-category`} className={fieldClass} disabled={busy} value={draft.category} onChange={e => edit({ category: e.target.value as Draft["category"] })}>{(["decision", "question", "note"] as const).map(value => <option key={value} value={value}>{t(`knowledge.${value}`)}</option>)}</select></div>
-    <div className="space-y-2"><Label htmlFor={`${id}-tags`}>{t("knowledge.tags")}</Label><Input id={`${id}-tags`} disabled={busy} value={draft.tags} onChange={e => edit({ tags: e.target.value })} /></div>
-    <div className="space-y-2"><Label htmlFor={`${id}-legacy`}>{t("knowledge.legacyId")}</Label><Input id={`${id}-legacy`} maxLength={160} disabled={busy} value={draft.legacyId} onChange={e => edit({ legacyId: e.target.value })} /></div>
-    <fieldset className="space-y-3" disabled={busy}><legend className="font-medium">{t("knowledge.sources")}</legend>
-      {draft.sources.map((source, index) => {
-        const replace = (value: KnowledgeSource) => edit({ sources: draft.sources.map((item, at) => at === index ? value : item) });
-        return <div key={index} className="space-y-2 rounded-lg border border-border p-3">
-          <Label htmlFor={`${id}-kind-${index}`}>{t("knowledge.sourceKind")}</Label><select id={`${id}-kind-${index}`} className={fieldClass} value={source.kind} onChange={e => replace(e.target.value === "external" ? { kind: "external", url: "", label: "" } : { kind: e.target.value as "task", id: "", revision: 1 })}>
-            {(["task", "thread", "reply", "memory", "external"] as const).map(kind => <option key={kind} value={kind}>{t(`knowledge.source.${kind}`)}</option>)}
-            {source.kind === "repository" && <option value="repository">repository</option>}
-          </select>
-          {source.kind === "external" ? <>
-            <Label htmlFor={`${id}-url-${index}`}>{t("knowledge.sourceUrl")}</Label><Input id={`${id}-url-${index}`} type="url" required value={source.url} onChange={e => replace({ ...source, url: e.target.value })} />
-            <Label htmlFor={`${id}-label-${index}`}>{t("knowledge.sourceLabel")}</Label><Input id={`${id}-label-${index}`} required value={source.label} onChange={e => replace({ ...source, label: e.target.value })} />
-          </> : source.kind === "repository" ? <p className="break-all text-sm">{source.sourceId} · {source.repository} · {source.commit}:{source.path}</p> : <>
-            <Label htmlFor={`${id}-source-${index}`}>{t("knowledge.sourceId")}</Label><Input id={`${id}-source-${index}`} required value={source.id} onChange={e => replace({ ...source, id: e.target.value })} />
-            <Label htmlFor={`${id}-revision-${index}`}>{t("knowledge.sourceRevision")}</Label><Input id={`${id}-revision-${index}`} type="number" min={1} required value={source.revision} onChange={e => replace({ ...source, revision: Number(e.target.value) })} />
-          </>}
-          <Button type="button" variant="ghost" disabled={draft.sources.length === 1} onClick={() => edit({ sources: draft.sources.filter((_, at) => at !== index) })}>{t("knowledge.removeSource")}</Button>
-        </div>;
-      })}
-      <Button type="button" variant="outline" disabled={draft.sources.length >= 20} onClick={() => edit({ sources: [...draft.sources, { kind: "task", id: "", revision: 1 }] })}>{t("knowledge.addSource")}</Button>
+    {/* A changed source refuses the save as well, so the draft can be kept without a newer saved revision. */}
+    {conflict && <RecordConflict revision={newer?.revision ?? null} busy={busy} note={t("knowledge.sourceConflict")}
+      saved={version(record ?? draft, record?.tags ?? [], record?.legacyId ?? null)} draft={version(draft, splitTags(draft.tags), draft.legacyId.trim())}
+      onRebase={() => edit({ revision: record?.revision ?? draft.revision, error: null })} onDiscard={discard} />}
+    <div className="space-y-1.5"><Label htmlFor={`${id}-title`}>{t("knowledge.recordTitle")}</Label><Input id={`${id}-title`} autoFocus required maxLength={200} disabled={busy} value={draft.title} onChange={e => edit({ title: e.target.value })} /></div>
+    <div className="space-y-1.5"><Label htmlFor={`${id}-body`}>{t("knowledge.body")}</Label><Textarea id={`${id}-body`} className="max-h-[50dvh] min-h-32" required maxLength={65536} disabled={busy} value={draft.body} onChange={e => edit({ body: e.target.value })} /></div>
+    <div className="grid gap-4 sm:grid-cols-3">
+      <ChoiceField id={`${id}-category`} label={t("knowledge.category")} value={draft.category} disabled={busy} options={CATEGORIES.map(value => [value, t(`knowledge.${value}`)] as const)} onChange={category => edit({ category })} />
+      <div className="min-w-0 space-y-1.5"><Label htmlFor={`${id}-tags`}>{t("knowledge.tags")}</Label><Input id={`${id}-tags`} disabled={busy} value={draft.tags} onChange={e => edit({ tags: e.target.value })} /></div>
+      <div className="min-w-0 space-y-1.5"><Label htmlFor={`${id}-legacy`}>{t("knowledge.legacyId")}</Label><Input id={`${id}-legacy`} maxLength={160} disabled={busy} value={draft.legacyId} onChange={e => edit({ legacyId: e.target.value })} /></div>
+    </div>
+    <fieldset className="space-y-3 border-t pt-4" disabled={busy}><legend className="sr-only">{t("knowledge.sources")}</legend>
+      <div className="flex items-center justify-between gap-2"><p aria-hidden className="text-sm font-medium">{t("knowledge.sources")}</p>
+        <Button type="button" variant="outline" size="sm" disabled={draft.sources.length >= 20} onClick={() => edit({ sources: [...draft.sources, { kind: "task", id: "", revision: 1 }] })}><Plus aria-hidden />{t("knowledge.addSource")}</Button></div>
+      {draft.sources.map((source, index) => <SourceFields key={index} id={`${id}-${index}`} source={source} busy={busy}
+        onChange={value => edit({ sources: draft.sources.map((item, at) => at === index ? value : item) })}
+        onRemove={draft.sources.length === 1 ? undefined : () => edit({ sources: draft.sources.filter((_, at) => at !== index) })} />)}
     </fieldset>
-    <div className="flex gap-2"><Button type="submit" disabled={busy || conflict}>{t(busy ? "knowledge.saving" : "knowledge.save")}</Button><Button type="button" variant="outline" disabled={busy} onClick={onClose}>{t("knowledge.closeDraft")}</Button></div>
+    <div className="flex flex-wrap gap-2"><Button type="submit" disabled={busy || conflict}>{t(busy ? "knowledge.saving" : "knowledge.save")}</Button><Button type="button" variant="outline" disabled={busy} onClick={onClose}>{t("knowledge.closeDraft")}</Button></div>
   </form>;
+}
+
+function SourceFields({ id, source, busy, onChange, onRemove }: { id: string; source: KnowledgeSource; busy: boolean; onChange: (source: KnowledgeSource) => void; onRemove?: () => void }) {
+  const { t } = useI18n();
+  const kinds: readonly KnowledgeSource["kind"][] = source.kind === "repository" ? [...SOURCE_KINDS, "repository"] : SOURCE_KINDS;
+  return <div className="grid items-end gap-3 border-l pl-3 sm:grid-cols-[9rem_minmax(0,1fr)_minmax(0,10rem)_auto]">
+    <ChoiceField id={`${id}-kind`} label={t("knowledge.sourceKind")} value={source.kind} disabled={busy}
+      options={kinds.map(kind => [kind, kind === "repository" ? "repository" : t(`knowledge.source.${kind}`)] as const)}
+      onChange={kind => { if (kind !== source.kind && kind !== "repository") onChange(kind === "external" ? { kind, url: "", label: "" } : { kind, id: "", revision: 1 }); }} />
+    {source.kind === "external" ? <>
+      <div className="space-y-1.5"><Label htmlFor={`${id}-url`}>{t("knowledge.sourceUrl")}</Label><Input id={`${id}-url`} type="url" required value={source.url} onChange={e => onChange({ ...source, url: e.target.value })} /></div>
+      <div className="space-y-1.5"><Label htmlFor={`${id}-label`}>{t("knowledge.sourceLabel")}</Label><Input id={`${id}-label`} required value={source.label} onChange={e => onChange({ ...source, label: e.target.value })} /></div>
+    </> : source.kind === "repository" ? <p className="font-mono text-xs break-all sm:col-span-2">{sourceText(source, t)}</p> : <>
+      <div className="space-y-1.5"><Label htmlFor={`${id}-source`}>{t("knowledge.sourceId")}</Label><Input id={`${id}-source`} className="font-mono" required value={source.id} onChange={e => onChange({ ...source, id: e.target.value })} /></div>
+      <div className="space-y-1.5"><Label htmlFor={`${id}-revision`}>{t("knowledge.sourceRevision")}</Label><Input id={`${id}-revision`} type="number" min={1} required value={source.revision} onChange={e => onChange({ ...source, revision: Number(e.target.value) })} /></div>
+    </>}
+    <Button type="button" variant="ghost" size="icon" aria-label={t("knowledge.removeSource")} disabled={!onRemove} onClick={onRemove}><X aria-hidden /></Button>
+  </div>;
 }

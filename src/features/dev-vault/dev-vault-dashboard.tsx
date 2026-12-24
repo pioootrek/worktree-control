@@ -38,14 +38,12 @@ export function DevVaultDashboard({ snapshot, aggregate }: { snapshot: Registrat
         </AlertDescription>
       </Alert>
 
-      <details className="max-w-prose text-sm">
-        <summary className="cursor-pointer font-medium">{t("vault.agentContractTitle")}</summary>
-        <div className="mt-2 grid gap-2 text-muted-foreground">
-          <p>{t("vault.agentContract")}</p>
-          <p>{t("vault.legacyProfiles")}</p>
-          <p lang="en"><span className="font-medium text-foreground">{t("vault.controllerNotice")}</span> {DEV_VAULT_DISCLAIMER}</p>
-        </div>
-      </details>
+      <div className="grid max-w-prose gap-2 text-sm text-muted-foreground">
+        <h3 className="font-medium text-foreground">{t("vault.agentContractTitle")}</h3>
+        <p>{t("vault.agentContract")}</p>
+        <p>{t("vault.legacyProfiles")}</p>
+        <p lang="en"><span className="font-medium text-foreground">{t("vault.controllerNotice")}</span> {DEV_VAULT_DISCLAIMER}</p>
+      </div>
     </section>
   );
 }

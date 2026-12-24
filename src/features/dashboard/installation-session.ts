@@ -1,14 +1,14 @@
 import type { ReadFailure } from "@/features/projects/project-management-model";
-import type { ProjectId, ProjectListItem, ProjectReadCredential, ProjectStatusResult } from "@/features/projects/project-reads-client";
+import type { ProjectId, ProjectListItem, ProjectReadCredential, ProjectStatusResult, SessionDescription } from "@/features/projects/project-reads-client";
 import type { Outcome } from "@/features/projects/read-outcome";
 import { hasPlacement, type RegistrationEntry } from "@/features/projects/registration-snapshot";
 import { covers, type Scope } from "./refresh-plan";
 
 /**
- * The installation dashboard's session and its registry: `project.list` decides which registrations are shown and
+ * The installation's credential, and the registry as every session shows it: `project.list` decides which registrations are shown and
  * gives their summaries, `project.status` replaces a project's summaries with detail entries and completes a project
  * the list truncated. A parentless registration has no status; its list entry carries the detail. Pure functions;
- * `useDashboard` owns the requests.
+ * `useWorkspace` owns the requests.
  */
 
 /** In-memory marker of an open-mode session. It is never sent as a credential to the operations surface. */
@@ -47,6 +47,25 @@ export function relist(listed: readonly ProjectListItem[], previous: readonly Pr
       return !hasPlacement(entry) && detail && hasPlacement(detail) && agrees(detail, entry) ? { ...detail, ...entry } : entry;
     }),
   }));
+}
+
+/**
+ * The registry read before, without the projects whose rights the session has gained or lost since: their detail
+ * carries fields that depend on them (repository, failed output, claim), so it is read again.
+ */
+export function withSameRights(items: readonly ProjectListItem[], before: SessionDescription | null, now: SessionDescription): ProjectListItem[] {
+  if (before === null || before.fullAuthority && now.fullAuthority) return [...items];
+  const rights = (of: SessionDescription, id: ProjectId | null) => JSON.stringify([...of.projects.find(({ projectId }) => projectId === id)?.permissions ?? []].sort());
+  return items.filter(({ projectId }) => rights(before, projectId) === rights(now, projectId));
+}
+
+/** `items` without the projects the session may no longer read. One beyond a truncated description stays: nothing says it is gone. */
+export function withReadable(items: readonly ProjectListItem[], now: SessionDescription): ProjectListItem[] {
+  if (now.fullAuthority) return [...items];
+  return items.filter(({ projectId }) => {
+    const described = now.projects.find(project => project.projectId === projectId);
+    return described ? described.permissions.includes("project:read") : now.projectsTruncated && projectId !== null;
+  });
 }
 
 /**
@@ -122,6 +141,23 @@ export function registrationParents(items: readonly ProjectListItem[]): Readonly
     }
   }
   return parents;
+}
+
+/** A project as the listing names it, with the registrations it shows there; `projectId` is null for a registration of no project. */
+export interface ListedProject {
+  projectId: ProjectId | null;
+  name: string;
+  archived: boolean;
+  registrationIds: readonly string[];
+}
+
+/** The listed projects by name, also those without a registration; the registrations of no project come last. */
+export function listedProjects(items: readonly ProjectListItem[]): ListedProject[] {
+  const listed = new Set<string>();
+  return items.map(({ projectId, name, status, registrations }): ListedProject => ({
+    projectId, name, archived: status === "archived",
+    registrationIds: (registrations as RegistrationEntry[]).map(entry => entry.registrationId as string).filter(id => !listed.has(id) && listed.add(id)),
+  })).sort((a, b) => Number(a.projectId === null) - Number(b.projectId === null) || BY_NAME.compare(a.name, b.name));
 }
 
 const BY_NAME = new Intl.Collator("en", { sensitivity: "base", numeric: true });

@@ -9,7 +9,7 @@ import { Label } from "@/components/ui/label";
 import { useI18n } from "@/i18n/provider";
 import { AlertTriangle, CheckCircle2, Info, KeyRound, LoaderCircle } from "lucide-react";
 import { AccountApiError, passkeyOptions, passkeyVerify, signIn, totpVerify } from "./account-client";
-import type { SessionLostNotice } from "./account-dashboard";
+import type { SessionLostNotice } from "./session-lost-notice";
 import { serializeAssertion, toCredentialRequestOptions, webAuthnAvailable } from "./webauthn";
 
 type Step = { kind: "password" } | { kind: "totp" };
@@ -31,6 +31,9 @@ const NOTICE_TONES = {
   "account.sessionLost": "neutral",
 } as const satisfies Record<SessionLostNotice, NoticeTone>;
 
+const focusNode = (node: HTMLElement | null) => { node?.focus(); };
+
+const NOTICE_ID = "account-sign-in-notice";
 const noticeTone = (key: string): NoticeTone => Object.hasOwn(NOTICE_TONES, key) ? NOTICE_TONES[key as SessionLostNotice] : "neutral";
 const NOTICE_PRESENTATION = {
   success: { variant: "success", Icon: CheckCircle2 },
@@ -137,59 +140,61 @@ export function LoginForm({ onAuthenticated, notice }: { onAuthenticated: () => 
   };
 
   return (
-    <div className="mx-auto grid min-h-[60dvh] max-w-md place-items-center px-4 py-16">
-      <div className="w-full space-y-5 rounded-xl border border-border bg-card/30 p-6 sm:p-8">
-        <div className="space-y-1.5">
-          <h1 className="text-xl font-semibold">{t(step.kind === "totp" ? "account.totpTitle" : "account.title")}</h1>
-          <p className="text-sm text-muted-foreground">{t(step.kind === "totp" ? "account.totpHelp" : "account.signInHelp")}</p>
-        </div>
-        {notice && <SignInNotice notice={notice} text={t(notice as Parameters<typeof t>[0])} />}
-        {error && <Alert variant="destructive"><AlertTriangle aria-hidden /><AlertDescription>{error}</AlertDescription></Alert>}
-        {step.kind === "password" ? (
-          <form className="space-y-4" onSubmit={submitPassword}>
-            <div className="space-y-1.5">
-              <Label htmlFor="account-email">{t("account.email")}</Label>
-              <Input id="account-email" type="email" autoComplete="username" required maxLength={254} value={email} onChange={event => setEmail(event.target.value)} />
-            </div>
-            <div className="space-y-1.5">
-              <Label htmlFor="account-password">{t("account.password")}</Label>
-              <Input ref={passwordNode} id="account-password" type="password" autoComplete="current-password" required maxLength={256}
-                onChange={event => setPassword(event.target.value)} />
-            </div>
-            <Button type="submit" className="w-full" disabled={busy}>
-              {busy && <LoaderCircle className="size-4 animate-spin motion-reduce:animate-none" aria-hidden />}
-              {t("account.signIn")}
-            </Button>
-            {webAuthnAvailable() && (
-              <Button type="button" variant="outline" className="w-full" disabled={busy} onClick={() => void submitPasskey()}>
-                <KeyRound aria-hidden className="size-4" />
-                {t("account.passkeySignIn")}
-              </Button>
-            )}
-          </form>
-        ) : (
-          <form className="space-y-4" onSubmit={submitTotp}>
-            <div className="space-y-1.5">
-              <Label htmlFor="account-totp">{t("account.totpCode")}</Label>
-              <Input id="account-totp" inputMode="numeric" autoComplete="one-time-code" pattern="[0-9]{6}" minLength={6} maxLength={6} required value={code} onChange={event => setCode(event.target.value)} />
-            </div>
-            <Button type="submit" className="w-full" disabled={busy}>
-              {busy && <LoaderCircle className="size-4 animate-spin motion-reduce:animate-none" aria-hidden />}
-              {t("account.verify")}
-            </Button>
-            <Button type="button" variant="ghost" className="w-full" disabled={busy} onClick={() => { setStep({ kind: "password" }); setError(null); }}>
-              {t("account.backToSignIn")}
-            </Button>
-          </form>
-        )}
+    <div className="mx-auto grid min-h-[70dvh] w-full max-w-sm content-center gap-5 px-4 py-10">
+      <div className="grid gap-1">
+        <h1 className="text-xl font-semibold">{t(step.kind === "totp" ? "account.totpTitle" : "account.title")}</h1>
+        <p className="text-sm text-muted-foreground">{t(step.kind === "totp" ? "account.totpHelp" : "account.signInHelp")}</p>
       </div>
+      {notice && <SignInNotice notice={notice} text={t(notice as Parameters<typeof t>[0])} />}
+      {error && <Alert variant="destructive"><AlertTriangle aria-hidden /><AlertDescription>{error}</AlertDescription></Alert>}
+      {step.kind === "password" ? (
+        <form key="password" className="grid gap-4" onSubmit={submitPassword}>
+          <div className="grid gap-1.5">
+            <Label htmlFor="account-email">{t("account.email")}</Label>
+            <Input ref={focusNode} id="account-email" aria-describedby={notice ? NOTICE_ID : undefined} type="email" autoComplete="username" required maxLength={254} value={email} onChange={event => setEmail(event.target.value)} />
+          </div>
+          <div className="grid gap-1.5">
+            <Label htmlFor="account-password">{t("account.password")}</Label>
+            <Input ref={passwordNode} id="account-password" type="password" autoComplete="current-password" required maxLength={256}
+              onChange={event => setPassword(event.target.value)} />
+          </div>
+          <Button type="submit" size="lg" disabled={busy}>
+            {busy && <LoaderCircle className="animate-spin motion-reduce:animate-none" aria-hidden />}
+            {t("account.signIn")}
+          </Button>
+          {webAuthnAvailable() && (
+            <Button type="button" variant="ghost" size="lg" disabled={busy} onClick={() => void submitPasskey()}>
+              <KeyRound aria-hidden />
+              {t("account.passkeySignIn")}
+            </Button>
+          )}
+        </form>
+      ) : (
+        <form key="totp" className="grid gap-4" onSubmit={submitTotp}>
+          <div className="grid gap-1.5">
+            <Label htmlFor="account-totp">{t("account.totpCode")}</Label>
+            <Input ref={focusNode} id="account-totp" className="font-mono tracking-widest" inputMode="numeric" autoComplete="one-time-code" pattern="[0-9]{6}" minLength={6} maxLength={6} required value={code} onChange={event => setCode(event.target.value)} />
+          </div>
+          <Button type="submit" size="lg" disabled={busy}>
+            {busy && <LoaderCircle className="animate-spin motion-reduce:animate-none" aria-hidden />}
+            {t("account.verify")}
+          </Button>
+          <Button type="button" variant="ghost" size="lg" disabled={busy} onClick={() => { setStep({ kind: "password" }); setError(null); }}>
+            {t("account.backToSignIn")}
+          </Button>
+        </form>
+      )}
     </div>
   );
 }
 
-/** The reason the session ended. It stays an alert because it replaces the work area the user was in. */
+/**
+ * The reason the session ended. It stays an alert because it replaces the work area the user was in. The e-mail field,
+ * which takes the focus in the same render, names it as its description, so moving the focus never hides it from a
+ * screen reader.
+ */
 function SignInNotice({ notice, text }: { notice: string; text: string }) {
   const tone = noticeTone(notice);
   const { variant, Icon } = NOTICE_PRESENTATION[tone];
-  return <Alert variant={variant} data-sign-in-notice={tone}><Icon aria-hidden /><AlertDescription>{text}</AlertDescription></Alert>;
+  return <Alert id={NOTICE_ID} variant={variant} data-sign-in-notice={tone}><Icon aria-hidden /><AlertDescription>{text}</AlertDescription></Alert>;
 }

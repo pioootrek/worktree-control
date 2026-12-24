@@ -1,18 +1,17 @@
 import type { TestProcessOutcome, TestSourceAttribution } from "@/shared/contracts";
 import type { TestDurationKey, TestMetricPopulation } from "@/shared/contracts/verification-history";
+import { presetParts } from "@/features/configuration/configuration-model";
 import { testWindowEnd } from "@/features/verification/test-activity";
-import type { TelemetryComparison, TelemetryFilter, TelemetryMetrics, TelemetrySummary } from "./telemetry-types";
+import type { TelemetryComparison, TelemetryEntry, TelemetryFilter, TelemetryMetrics, TelemetrySummary } from "./telemetry-types";
 
 type TestRunSummary = TelemetrySummary;
 type TestRunResources = TelemetrySummary["telemetry"]["resources"];
 type TestRunComparison = TelemetryComparison;
-type TestDurationStatistic = TelemetryMetrics["populations"][TestMetricPopulation]["durations"][TestDurationKey];
 type TestResourceStatistic = TelemetryMetrics["resources"]["cpu"]["populations"][TestMetricPopulation];
 type TestResourceComparison = TelemetryComparison["resources"]["cpu"];
 
 /** Server bounds: 31-day enqueue window, 1–50 rows per page, 2,048-character cursor. */
 export const HISTORY_PAGE_SIZE = 25;
-export const MAX_WINDOW_DAYS = 31;
 /** Statistics from fewer valid observations are labelled as indicative only. */
 export const SMALL_SAMPLE = 5;
 
@@ -120,6 +119,46 @@ export function worktreeLabel(path: string): string {
   return parts.at(-1) ?? path;
 }
 
+export const presetLabel = (presetId: string): string => presetParts(presetId).name;
+
+/** Runs on each side of a trend, and the slowdown worth naming. */
+const TREND_RUNS = 3;
+const TREND_CHANGE = 0.2;
+const TREND_MIN_MS = 1000;
+
+const median = (values: readonly number[]): number => {
+  const sorted = [...values].sort((a, b) => a - b), middle = sorted.length >> 1;
+  return sorted.length % 2 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2;
+};
+
+export interface PresetTrends {
+  /** Presets with enough passed runs to compare. */
+  compared: number;
+  slower: { presetId: string; change: number }[];
+}
+
+/** Which presets' commands take longer in the newer half of the given runs, newest first, than in the older half. */
+export function presetTrends(newestFirst: readonly TelemetryEntry[]): PresetTrends {
+  const times = new Map<string, number[]>();
+  for (const { summary } of newestFirst) {
+    const ms = measured(summary.telemetry.durations.processMs);
+    if (summary.processOutcome === "passed" && ms !== null) times.set(summary.presetId, [...(times.get(summary.presetId) ?? []), ms]);
+  }
+  const comparable = [...times].filter(([, values]) => values.length >= 2 * TREND_RUNS);
+  const slower = comparable.flatMap(([presetId, values]) => {
+    const half = values.length >> 1;
+    const recent = median(values.slice(0, half)), earlier = median(values.slice(half));
+    const change = relativeChange(earlier, recent - earlier);
+    return change !== null && change >= TREND_CHANGE && recent - earlier >= TREND_MIN_MS ? [{ presetId, change }] : [];
+  });
+  return { compared: comparable.length, slower: slower.sort((a, b) => b.change - a.change) };
+}
+
+/** Commands that gave an answer: a cancelled or unrecorded one says nothing about reliability. */
+export function reliability(outcomes: TelemetryMetrics["processOutcomes"]): { passed: number; total: number } {
+  return { passed: outcomes.passed, total: outcomes.passed + outcomes.failed + outcomes.timed_out + outcomes.interrupted };
+}
+
 export type CommandResult = TestProcessOutcome | "unknown";
 export type RunVerdictNote = "source_overrode_command" | "finalization_overrode_command" | "command_not_started" | null;
 
@@ -163,10 +202,6 @@ export function dominantPhase(summary: TestRunSummary): PhaseSegment["key"] | nu
 export type SampleSize = "none" | "small" | "ok";
 export function sampleSize(valid: number): SampleSize {
   return valid === 0 ? "none" : valid < SMALL_SAMPLE ? "small" : "ok";
-}
-
-export function statisticCoverage(statistic: Pick<TestDurationStatistic, "valid" | "missing" | "denominator">) {
-  return { valid: statistic.valid, missing: statistic.missing, denominator: statistic.denominator, size: sampleSize(statistic.valid) };
 }
 
 /** Status counts in a stable order, without empty statuses. */

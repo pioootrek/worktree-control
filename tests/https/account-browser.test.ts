@@ -9,8 +9,10 @@ import { promisify } from "node:util";
 import { chromium, expect as pwExpect, type Browser, type BrowserContext, type Page, type Request } from "@playwright/test";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
+import { translate, type TranslationKey } from "../../src/i18n/messages";
 import { startControllerFixture, waitFor, type ControllerFixture } from "../support/controller-fixture";
 import { writeSyntheticMemberships } from "../support/synthetic-memberships";
+import { knowledgeProject, mainNavigation, openPreferences, openView, shellNotice } from "../ui/shell-actions";
 
 /**
  * Real browser against the actual controller in better-auth mode, behind the
@@ -32,12 +34,11 @@ const operatorEmail = "operator@fixture.invalid";
 const fixturePasswords = [maintainerPassword, readerPassword, operatorPassword, recoveredPassword];
 const PROVIDER_REVISION = /^[0-9a-f]{32}$/;
 const ROLE_REVISION = /^[0-9a-f]{32}$/;
-/** The fixture registration's name; the account dashboard heads it with exactly this name, one level below its project. */
+/** The fixture registration's name. */
 const registrationName = "project-a";
 /**
  * The project the fixture registration belongs to. The fixture creates both with one `project.create` (D3-3b), which
- * names the project after its registration, so the account dashboard tells them apart only by heading level: the
- * project is an h2, each of its registrations an h3.
+ * names the project after its registration. The workspace lists registrations, each found by its ID.
  */
 const runtimeProjectName = registrationName;
 /** The Knowledge-only project; only the operator holds a legacy Knowledge membership on it. */
@@ -198,24 +199,34 @@ async function signIn(page: Page, email: string, password: string): Promise<void
   await page.getByRole("button", { name: "Sign in", exact: true }).click();
 }
 
+const en = (key: TranslationKey, values?: Record<string, string | number>) => translate("en", key, values);
+async function chooseUserMenu(page: Page, item: TranslationKey): Promise<void> {
+  await openPreferences(page);
+  await page.getByRole("menuitem", { name: en(item), exact: true }).click();
+}
 async function signOut(page: Page): Promise<void> {
-  await page.getByRole("button", { name: "Sign out" }).click();
+  await chooseUserMenu(page, "access.signOut");
   await pwExpect(page.getByRole("heading", { name: "Account sign-in" })).toBeVisible();
 }
 
-/** The account work area is open on the Projects tab; it says nothing about which projects the account sees. */
-async function onProjects(page: Page, timeout?: number): Promise<void> {
-  await pwExpect(page.getByRole("tab", { name: "Projects" })).toHaveAttribute("aria-selected", "true", { timeout });
-  await pwExpect(page.getByRole("button", { name: "Sign out" })).toBeVisible();
+/** The workspace is open; it says nothing about which projects the account sees. */
+async function inWorkspace(page: Page, timeout?: number): Promise<void> {
+  await pwExpect(page.getByRole("button", { name: en("layout.preferences"), exact: true })).toBeVisible({ timeout });
 }
+/** The heading over the open view. */
+const onView = (page: Page, view: TranslationKey, timeout?: number) =>
+  pwExpect(page.getByRole("heading", { name: en(view), exact: true, level: 1 })).toBeVisible({ timeout });
 /**
- * The Projects view this visit mounted has shown its empty list. It shows that only after its own first list answered
- * successfully, and that list follows the tab binding's open and confirmation, so none of them is still in flight to
- * contend with a read the test sends next.
+ * A view of projects says that the session sees none, which it does only after a list answered, and the workspace has
+ * nothing in flight that would contend with what the test sends next (`workspaceSettled`; the page must carry
+ * `observeGuiReads`).
  */
 async function listsNoProject(page: Page, timeout?: number): Promise<void> {
-  await pwExpect(page.getByText("No project is available to this account.", { exact: true })).toBeVisible({ timeout });
+  await pwExpect(page.getByText(en("shell.noProjects"), { exact: true })).toBeVisible({ timeout });
+  await workspaceSettled(page);
 }
+/** The window regains the focus: the workspace reads its lists again, whatever view is open. */
+const regainFocus = (page: Page) => page.evaluate(() => { window.dispatchEvent(new Event("focus")); });
 
 interface PageAnswer { status: number; body: unknown }
 /**
@@ -635,11 +646,25 @@ const observedRead = (page: Page, path: string, mark: ObserverMark | null, prese
   await entry.done;
   return { input: entry.input, status: entry.status, text: entry.text, failed: entry.failed };
 }, { key: GUI_READ_OBSERVER, target: path, after: mark, bound: presented });
-/** Every identity read, project read and Knowledge operation the page's current document has sent so far is complete. */
-const guiReadsSettled = (page: Page) => page.evaluate(async key => {
-  const observer = (window as unknown as Record<string, GuiReadObserver | undefined>)[key];
-  await Promise.all((observer?.entries ?? []).map(entry => entry.done));
-}, GUI_READ_OBSERVER);
+/**
+ * The page's current document sent no operation for half a second and every one it sent was answered; its event stream
+ * counts as answered once it is open or refused. The workspace reads its list again when the stream was answered.
+ */
+async function workspaceSettled(page: Page): Promise<void> {
+  const settled = await page.evaluate(async key => {
+    const observer = (window as unknown as Record<string, GuiReadObserver | undefined>)[key];
+    if (!observer) return false;
+    let seq = -1, quietSince = 0;
+    for (const deadline = performance.now() + 20_000; performance.now() < deadline;) {
+      const now = performance.now();
+      if (seq !== observer.seq || observer.trace.some(entry => entry.status === null && !entry.failed)) { seq = observer.seq; quietSince = now; }
+      else if (now - quietSince >= 500) { await Promise.all(observer.entries.map(entry => entry.done)); return true; }
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    return false;
+  }, GUI_READ_OBSERVER);
+  if (!settled) throw new Error(`The workspace did not settle within 20 s. Operations its document sent: ${await tracedSince(page, null)}.`);
+}
 /**
  * The operations the page sent since `mark`, as traced so far (`TracedOperation`), one line each: name, bound or unbound,
  * the status (`pending` before an answer, `failed` without one) and a refusal's code. A reload since the mark is named,
@@ -732,9 +757,10 @@ async function guiReads(page: Page, ids: readonly ReadId[], action: () => Promis
 }
 const guiRead = async (page: Page, id: ReadId, action: () => Promise<unknown>) => (await guiReads(page, [id], action))[0]!;
 /**
- * The Knowledge view's own refresh after `action`, in its two stages (`useKnowledge`). Discovery sends the unbound
- * `session.describe` and the bound `project.list` together; only when both succeed and the list names a project while
- * none is selected does the selection send the bound `knowledge.tasks` and `project.status`. Every request of both
+ * What the workspace and its Knowledge view read after `action`, in two stages. Discovery sends the unbound
+ * `session.describe` and the bound `project.list`, first for the workspace, which opens the view only to a session
+ * described with `knowledge:read`, and then for the view itself; only when the list names a project while none is
+ * selected does the selection send the bound `knowledge.tasks` and `project.status`. Every request of both
  * stages is awaited from before the action. A first stage that is missing or not answered 200 fails as such, naming
  * what the page sent; otherwise `checkDiscovery` runs on its answers before the second stage is awaited, so a failure
  * names the stage it belongs to.
@@ -756,7 +782,7 @@ async function knowledgeRefreshReads(page: Page, action: () => Promise<unknown>,
   const [described, listed] = await Promise.all([readOf(page, "session.describe", describeRequest!, mark, false), readOf(page, "project.list", listRequest!, mark, true)])
     .catch(traced("Knowledge discovery"));
   if (described.status !== 200 || listed.status !== 200) {
-    throw new Error(`Knowledge discovery: session.describe answered ${described.status} and project.list ${listed.status}, so the view selects no project`
+    throw new Error(`Knowledge discovery: session.describe answered ${described.status} and project.list ${listed.status}, so no project is selected`
       + ` and sends no knowledge.tasks or project.status. Operations the page sent since the action: ${await tracedSince(page, mark)}.`);
   }
   checkDiscovery(described, listed);
@@ -829,6 +855,10 @@ const releaseOwnClaim = (page: Page, projectId: string, registration: string) =>
   const released = await send("claim.release", { registrationId: target, claimId }, { "Idempotency-Key": idempotencyKey });
   return released.status === 200 ? "released" : `claim.release answered ${released.status}`;
 }, { key: COORDINATION_STORAGE_KEY, project: projectId, target: registration, idempotencyKey: randomUUID() });
+
+/** The views a role that may only read opens, in the order of the sidebar. */
+const READER_VIEWS: readonly TranslationKey[] = ["dashboard.navWorktrees", "dashboard.navTests", "dashboard.navAnalysis", "dashboard.navResources",
+  "project.logs", "dashboard.navConfiguration", "knowledge.title", "layout.system"];
 
 describe("account GUI against the real controller over HTTPS", () => {
   let directory = "";
@@ -1024,6 +1054,8 @@ describe("account GUI against the real controller over HTTPS", () => {
     if (emitted) await rm(emitted, { recursive: true, force: true });
   });
 
+  /** The server and the claim of the fixture registration in the Worktrees view. */
+  const strip = (page: Page) => page.locator(`[data-registration-strip="${registrationId}"]`);
   /** The dashboard's own request came from the page: the real Origin, never `null`, and at most the origin as Referer. */
   const fromPage = ({ status, origin, referer }: GuiRead, expected = 200) => {
     expect(status).toBe(expected);
@@ -1083,8 +1115,9 @@ describe("account GUI against the real controller over HTTPS", () => {
       const listed = await guiRead(page, "project.list", () => signIn(page, maintainerEmail, maintainerPassword));
       fromPage(listed);
       expect(listed.body).toEqual(noProjects);
-      await onProjects(page);
-      await pwExpect(page.getByRole("heading", { name: runtimeProjectName, exact: true })).toHaveCount(0);
+      await inWorkspace(page);
+      await listsNoProject(page);
+      await pwExpect(strip(page)).toHaveCount(0);
       // Once the cookie proved the account, the first list opened the tab's binding with exactly `{}`, a bound describe
       // confirmed its account, and every project read presented it; the provider routes never saw it.
       const signedIn = sent.slice(mark);
@@ -1121,13 +1154,14 @@ describe("account GUI against the real controller over HTTPS", () => {
 
       // A reload continues the same binding: the new document inherited the entry, renewed it with exactly `{}` and no new
       // open, and its reads present it. The renewal after the first bound use extends the first-use deadline.
+      await workspaceSettled(page);
       mark = sent.length;
       since = await lifecycleMark(page);
       const reloaded = await guiRead(page, "project.list", () => page.reload());
       fromPage(reloaded);
       expect(reloaded.body).toEqual(noProjects);
       expect(reloaded.session).toEqual(first);
-      await onProjects(page);
+      await inWorkspace(page);
       expect(await inheritedEntry(page)).toEqual({ present: true, sessionId: first.sessionId });
       const renewals = lifecycleOf(sent.slice(mark), page);
       expect(renewals.length, "the reload renewed").toBeGreaterThanOrEqual(1);
@@ -1152,7 +1186,7 @@ describe("account GUI against the real controller over HTTPS", () => {
         const secondList = await guiRead(second, "project.list", () => second.goto(publicOrigin));
         fromPage(secondList);
         expect(secondList.body).toEqual(noProjects);
-        await onProjects(second);
+        await inWorkspace(second);
         expect(await inheritedEntry(second)).toEqual({ present: false, sessionId: null });
         // The tab loaded nothing before the dashboard, so every copy its document kept is of this slice.
         const own = (await freshOpen(sent.slice(mark), second, null)).binding;
@@ -1174,7 +1208,7 @@ describe("account GUI against the real controller over HTTPS", () => {
       const [copy] = await Promise.all([context.waitForEvent("page"), page.evaluate(() => { window.open(window.location.href, "_blank"); })]);
       const copyRuntime = recordRuntimeRequests(copy);
       try {
-        await onProjects(copy);
+        await inWorkspace(copy);
         await pwExpect.poll(() => sent.slice(mark).some(entry => entry.page === copy && entry.path === LIST), "the copy listed the projects").toBe(true);
         expect(await inheritedEntry(copy)).toEqual({ present: true, sessionId: first.sessionId });
         const own = (await freshOpen(sent.slice(mark), copy, null)).binding;
@@ -1184,8 +1218,9 @@ describe("account GUI against the real controller over HTTPS", () => {
         await pwExpect.poll(() => tabStorage(copy, maintainerId)).toEqual(storesOnly(own));
         expect(copyRuntime).toEqual([]);
         expect(await tabStorage(page, maintainerId)).toEqual(storesOnly(first));
+        await workspaceSettled(page);
         mark = sent.length;
-        const again = await guiRead(page, "project.list", () => page.getByRole("button", { name: "Refresh", exact: true }).click());
+        const again = await guiRead(page, "project.list", () => regainFocus(page));
         fromPage(again);
         expect(again.body).toEqual(noProjects);
         expect(again.session).toEqual(first);
@@ -1253,7 +1288,7 @@ describe("account GUI against the real controller over HTTPS", () => {
     const page = await browser!.newPage();
     const seen = recordRuntimeRequests(page);
     const { main, alternate, port } = fixture.projects[0]!;
-    const heading = () => page.getByRole("heading", { name: runtimeProjectName, exact: true, level: 2 });
+    const row = (path: string) => page.locator(`[data-worktree-row=${JSON.stringify(JSON.stringify([registrationId, path]))}]`);
     const status = () => operation(page, "project.status", { projectId: runtimeProjectId, compact: false });
     const worktrees = () => operation(page, "project.worktrees", { projectId: runtimeProjectId });
     try {
@@ -1266,9 +1301,10 @@ describe("account GUI against the real controller over HTTPS", () => {
       // The list presented the tab's binding, which the tab stores alone.
       const binding = before.session as Binding;
       expect(binding).toEqual({ sessionId: expect.stringMatching(SESSION_ID), digest: expect.stringMatching(DIGEST) });
-      await onProjects(page);
+      await inWorkspace(page);
       await pwExpect.poll(() => tabStorage(page, readerId)).toEqual(storesOnly(binding));
-      await pwExpect(heading()).toHaveCount(0);
+      await listsNoProject(page);
+      await pwExpect(strip(page)).toHaveCount(0);
       await seesNoProject(page, readerId);
 
       // An ordinary reader grant by the live operator; the same session sees it on its next read.
@@ -1277,19 +1313,22 @@ describe("account GUI against the real controller over HTTPS", () => {
       const granted = JSON.parse(grant.stdout) as { revision: string };
       expect(granted).toEqual({ projectId: runtimeProjectId, accountId: readerId, role: "reader", granted: true, changed: true, revision: expect.stringMatching(ROLE_REVISION) });
 
-      // The reloaded dashboard lists the project and reads its status through the same cookie.
-      const [listed, shown] = await guiReads(page, ["project.list", "project.status"], () => page.reload());
-      fromPage(listed!); fromPage(shown!);
-      // The reloaded tab continues its binding on the list and on the project's status.
-      expect([listed!.session, shown!.session]).toEqual([binding, binding]);
+      // The reloaded dashboard lists the project, reads its status and, for the view it opens on, discovers the
+      // worktrees, all through the same cookie.
+      await workspaceSettled(page);
+      const [listed, shown, discovered] = await guiReads(page, ["project.list", "project.status", "project.worktrees"], () => page.reload());
+      fromPage(listed!); fromPage(shown!); fromPage(discovered!);
+      // The reloaded tab continues its binding on every one of them.
+      expect([listed!.session, shown!.session, discovered!.session]).toEqual([binding, binding, binding]);
       const registration = { registrationId, name: registrationName, port, phase: "stopped", claim: "none", mappingVersion: registrationMappingVersion };
       expect(listed!.body).toMatchObject({ nextCursor: null, items: [{ projectId: runtimeProjectId, name: runtimeProjectName, status: "active", registrationsTruncated: false, registrations: [registration] }] });
       expect((listed!.body as { items: unknown[] }).items).toHaveLength(1);
       const statusBody = { projectId: runtimeProjectId, name: runtimeProjectName, status: "active", writable: false, compact: false, registrationsTruncated: false,
         registrations: [{ ...registration, managedServer: expect.any(Boolean) }] };
       expect(shown!.body).toMatchObject(statusBody);
-      await pwExpect(heading()).toBeVisible();
-      await pwExpect(page.getByRole("heading", { name: registrationName, exact: true, level: 3 })).toBeVisible();
+      await onView(page, "dashboard.navWorktrees");
+      await pwExpect(strip(page)).toContainText(en("phase.stopped"));
+      await pwExpect(strip(page)).toContainText(en("strip.unclaimed"));
 
       // The real identity and the reader's exact rights, with no installation permission and no wider project right.
       const described = await operation(page, "session.describe");
@@ -1304,45 +1343,47 @@ describe("account GUI against the real controller over HTTPS", () => {
         expect(answer.registrations[0]).not.toHaveProperty("claimHolder");
       }
 
-      // The dashboard discovers the actual worktrees of the registration on request.
-      const discovered = await guiRead(page, "project.worktrees", () => page.getByRole("button", { name: "Load worktrees" }).click());
-      fromPage(discovered);
-      expect(discovered.session).toEqual(binding);
-      expect(discovered.body).toMatchObject({ projectId: runtimeProjectId, registrationsTruncated: false, registrations: [{ registrationId, discovery: "complete", worktreesTruncated: false }] });
-      const paths = (discovered.body as { registrations: Array<{ worktrees: Array<{ path: string }> }> }).registrations[0]!.worktrees.map(tree => tree.path);
+      // The dashboard discovered the actual worktrees of the registration.
+      expect(discovered!.body).toMatchObject({ projectId: runtimeProjectId, registrationsTruncated: false, registrations: [{ registrationId, discovery: "complete", worktreesTruncated: false }] });
+      const paths = (discovered!.body as { registrations: Array<{ worktrees: Array<{ path: string }> }> }).registrations[0]!.worktrees.map(tree => tree.path);
       expect([...paths].sort()).toEqual([main, alternate].sort());
-      await pwExpect(page.getByText(alternate).first()).toBeVisible();
+      for (const path of [main, alternate]) await pwExpect(row(path)).toBeVisible();
       expect(await operation(page, "test_preset.list", { registrationId })).toMatchObject({
         status: 200, body: { registrationId, worktrees: expect.arrayContaining([
           expect.objectContaining({ worktreePath: main, presets: expect.arrayContaining([expect.objectContaining({ id: "node:test", enqueueable: false })]) }),
         ]) },
       });
 
-      // Reading confers nothing else, and the dashboard infers no claim, control or test right.
-      for (const name of ["Claim", "Renew", "Release", "Start", "Stop", "Restart", "Run"]) {
-        await pwExpect(page.getByRole("button", { name, exact: true }), name).toHaveCount(0);
-      }
-      await pwExpect(page.getByRole("heading", { name: "Tests" })).toHaveCount(0);
-      await pwExpect(page.getByRole("heading", { name: "Configuration" })).toHaveCount(0);
+      // Reading confers nothing else: the views are a reader's, and no claim, control or test right is inferred.
+      await pwExpect(mainNavigation(page).getByRole("button")).toHaveText(READER_VIEWS.map(view => en(view)));
+      await pwExpect(strip(page).getByRole("button", { name: /^(Claim|Extend|Release|Force release|Start|Restart|Stop|Force stop): / })).toHaveCount(0);
+      await row(main).getByRole("button").click();
+      await pwExpect(page.getByRole("menuitem")).toHaveText([en("row.details"), en("copy.branch"), en("copy.path")].map(name => new RegExp(`^${name}`)));
+      await page.keyboard.press("Escape");
+      await openView(page, "dashboard.navTests");
+      await pwExpect(page.locator("[data-tests-dashboard]")).toBeVisible();
+      await pwExpect(page.getByRole("button", { name: en("tests.run"), exact: true })).toHaveCount(0);
+      await openView(page, "dashboard.navWorktrees");
+      await pwExpect(row(alternate)).toBeVisible();
 
       // Revocation by the live operator invalidates the visible project on the dashboard's next read.
       const revoke = await fixture.cliResult(["role", "revoke", runtimeProjectId, readerId, "reader", "--expected-revision", granted.revision]);
       expect(revoke.code, revoke.stderr).toBe(0);
       expect(JSON.parse(revoke.stdout)).toEqual({ projectId: runtimeProjectId, accountId: readerId, role: "reader", granted: false, changed: true,
         revision: expect.stringMatching(ROLE_REVISION) });
-      // The view on screen is now stale. Whichever read sees the revocation first (the detail's own status poll or this
-      // refresh), the dashboard's next list is empty and it drops the project and the worktrees it showed.
-      const refreshed = await guiRead(page, "project.list", () => page.getByRole("button", { name: "Refresh", exact: true }).click());
+      // The view on screen is now stale. Whichever read sees the revocation first (the one after the event stream's end
+      // or this refresh), the dashboard's next list is empty and it drops the project and the worktrees it showed.
+      const refreshed = await guiRead(page, "project.list", () => regainFocus(page));
       fromPage(refreshed);
       // A role revocation is not a coordination refusal: the same binding reads the empty list.
       expect(refreshed.session).toEqual(binding);
       expect(refreshed.body).toEqual({ items: [], nextCursor: null });
-      await pwExpect(heading()).toHaveCount(0);
-      await pwExpect(page.getByRole("heading", { name: registrationName, exact: true, level: 3 })).toHaveCount(0);
-      await pwExpect(page.getByRole("button", { name: "Load worktrees" })).toHaveCount(0);
+      await pwExpect(strip(page)).toHaveCount(0);
       await pwExpect(page.getByText(alternate)).toHaveCount(0);
-      // A status refusal seen while that list ran asks for one more list; the direct reads below wait for it.
-      await guiReadsSettled(page);
+      // The view the address names stays and says which permission the session lost.
+      await pwExpect(page.getByText(en("shell.viewDenied", { view: en("dashboard.navWorktrees"), permission: "project:read" }), { exact: true })).toBeVisible();
+      // The refused event stream asks for one more list; the direct reads below wait for it.
+      await workspaceSettled(page);
       // No stale read survives: the same cookie is refused exactly as for a project that does not exist.
       expect(await status()).toMatchObject({ status: 404, body: NOT_FOUND });
       expect(await worktrees()).toMatchObject({ status: 404, body: NOT_FOUND });
@@ -1380,8 +1421,9 @@ describe("account GUI against the real controller over HTTPS", () => {
       await page.goto(publicOrigin);
       // Real TOTP self-service enrollment, then the session ends by contract.
       await signIn(page, operatorEmail, operatorPassword);
-      await onProjects(page);
-      await page.getByRole("tab", { name: "Security" }).click();
+      await inWorkspace(page);
+      await listsNoProject(page);
+      await chooseUserMenu(page, "account.tab.security");
       await page.getByLabel("Confirm with password").fill(operatorPassword);
       await page.getByRole("button", { name: "Enable TOTP" }).click();
       const uri = await page.getByLabel("Authenticator app URI").inputValue();
@@ -1397,33 +1439,31 @@ describe("account GUI against the real controller over HTTPS", () => {
       await pwExpect(page.getByRole("heading", { name: "Verification code" })).toBeVisible();
       await fillFreshTotp(page, secret!);
       await page.getByRole("button", { name: "Verify" }).click();
-      // Reauthentication preserves the URL-selected Security tab.
-      await pwExpect(page.getByRole("tab", { name: "Security" })).toHaveAttribute("aria-selected", "true");
-      await page.getByRole("tab", { name: "Projects" }).click();
-      await onProjects(page);
+      // Reauthentication preserves the Security view the address names.
+      await onView(page, "account.tab.security");
+      await openView(page, "dashboard.navConfiguration");
       await listsNoProject(page);
       // Neither the legacy runtime operator membership nor the Knowledge membership is a project role: no project,
-      // no configuration panel.
+      // and no view that needs a permission.
       await seesNoProject(page, operatorId);
-      await pwExpect(page.getByRole("heading", { name: runtimeProjectName, exact: true })).toHaveCount(0);
-      await pwExpect(page.getByRole("heading", { name: "Configuration" })).toHaveCount(0);
+      await pwExpect(strip(page)).toHaveCount(0);
+      await pwExpect(mainNavigation(page).getByRole("button")).toHaveText([en("dashboard.navConfiguration")]);
 
       // Knowledge after the D3-2b cutover: the operator's legacy Knowledge membership is no authority any more. The
-      // Knowledge view of the same session discovers projects through the shared list, which presents the tab's binding,
-      // finds none and sends no Knowledge operation.
+      // address of the Knowledge view names the permission the same session lacks, its list presents the tab's binding
+      // and names no project, and no Knowledge operation is sent.
       const knowledgeSelect = page.getByLabel("Knowledge project", { exact: true });
       const taskLink = page.getByRole("link", { name: knowledgeTaskTitle, exact: true });
-      const projectOption = page.getByRole("option", { name: knowledgeProjectName, exact: true });
-      const discovered = await guiRead(page, "project.list", () => page.getByRole("tab", { name: "Knowledge" }).click());
+      const knowledgeDenied = page.getByText(en("shell.viewDenied", { view: en("knowledge.title"), permission: "knowledge:read" }), { exact: true });
+      const discovered = await guiRead(page, "project.list", () => page.goto(`${publicOrigin}/?view=knowledge`));
       fromPage(discovered);
       expect(discovered.body).toEqual({ items: [], nextCursor: null });
       const binding = discovered.session as Binding;
       expect(binding).toEqual({ sessionId: expect.stringMatching(SESSION_ID), digest: expect.stringMatching(DIGEST) });
       await pwExpect.poll(() => tabStorage(page, operatorId)).toEqual(storesOnly(binding));
-      // The selector and the help show only once the view's identity and project reads both answered.
-      await pwExpect(knowledgeSelect).toHaveValue("");
-      await pwExpect(page.getByText("The owner needs to create a knowledge project and grant you read access. No repository or server is required.", { exact: true })).toBeVisible();
-      await pwExpect(projectOption).toHaveCount(0);
+      await pwExpect(knowledgeDenied).toBeVisible();
+      await workspaceSettled(page);
+      await pwExpect(knowledgeSelect).toHaveCount(0);
       await pwExpect(taskLink).toHaveCount(0);
       expect(knowledgeSeen.content, "no Knowledge operation without a listed project").toEqual([]);
       // The same cookie reads neither the project's tasks nor the seeded task: exactly like a project that does not exist.
@@ -1434,18 +1474,24 @@ describe("account GUI against the real controller over HTTPS", () => {
       // Every Knowledge request from here on is the dashboard's, until the direct reads after the grant.
       const sentBeforeGrant = knowledgeSeen.content.length;
 
-      // A real reader role on the Knowledge project, granted by the live operator while the view is idle.
-      const knowledgeGrant = await fixture.cliResult(["role", "grant", knowledgeProjectId, operatorId, "reader", "--expected-revision", "0"]);
-      expect(knowledgeGrant.code, knowledgeGrant.stderr).toBe(0);
-      const knowledgeGranted = JSON.parse(knowledgeGrant.stdout) as { revision: string };
-      expect(knowledgeGranted).toEqual({ projectId: knowledgeProjectId, accountId: operatorId, role: "reader", granted: true, changed: true,
-        revision: expect.stringMatching(ROLE_REVISION) });
-      // The mounted view's own refresh, with the same cookie and binding: its discovery describes the reader and lists the
-      // project, then the view selects it and reads its tasks and header on the operations surface. Discovery is proved
-      // before the selection's reads are awaited, by named checks only, so a failure says which stage broke and why
-      // without quoting an answer.
+      // A real reader role on the Knowledge project, granted by the live operator while the page is idle. The grant is
+      // part of the observed action: the event stream may be admitted, and the page read again, as soon as it is written.
+      let grantedKnowledgeRevision = "";
+      const grantKnowledge = async () => {
+        const grant = await fixture.cliResult(["role", "grant", knowledgeProjectId, operatorId, "reader", "--expected-revision", "0"]);
+        expect(grant.code, grant.stderr).toBe(0);
+        const granted = JSON.parse(grant.stdout) as { revision: string };
+        expect(granted).toEqual({ projectId: knowledgeProjectId, accountId: operatorId, role: "reader", granted: true, changed: true,
+          revision: expect.stringMatching(ROLE_REVISION) });
+        grantedKnowledgeRevision = granted.revision;
+        await regainFocus(page);
+      };
+      // The open page's own refresh, with the same cookie and binding: its discovery describes the reader and lists the
+      // project, then the Knowledge view opens, selects it and reads its tasks and header on the operations surface.
+      // Discovery is proved before the selection's reads are awaited, by named checks only, so a failure says which stage
+      // broke and why without quoting an answer.
       const { described: shownIdentity, listed: shownList, tasks: shownTasks, header: shownHeader } = await knowledgeRefreshReads(page,
-        () => page.getByRole("button", { name: "Refresh", exact: true }).click(), (described, listed) => {
+        grantKnowledge, (described, listed) => {
           const identity = (typeof described.body === "object" && described.body !== null ? described.body : {}) as Record<string, unknown>;
           const actor = (identity.actor ?? {}) as Record<string, unknown>, fresh = (identity.freshLogin ?? {}) as Record<string, unknown>;
           const projects = Array.isArray(identity.projects) ? identity.projects as Array<{ projectId?: unknown; permissions?: unknown }> : [];
@@ -1480,8 +1526,8 @@ describe("account GUI against the real controller over HTTPS", () => {
       expect(shownTasks.body).toMatchObject({ nextOffset: null, total: 1, items: [{ id: knowledgeTaskId, projectId: knowledgeProjectId, title: knowledgeTaskTitle }] });
       expect(shownHeader.body).toMatchObject({ projectId: knowledgeProjectId, name: knowledgeProjectName, status: "active", writable: false });
       // The seeded task is on screen; a reader may not add one.
-      await pwExpect(knowledgeSelect).toHaveValue(knowledgeProjectId);
-      await pwExpect(projectOption).toHaveCount(1);
+      await pwExpect(knowledgeDenied).toHaveCount(0);
+      await pwExpect(knowledgeProject(page)).toHaveText(knowledgeProjectName);
       await pwExpect(taskLink).toBeVisible();
       await pwExpect(page.getByText("This project is read only or archived.", { exact: true })).toBeVisible();
       await pwExpect(page.getByRole("button", { name: "Add task", exact: true })).toBeDisabled();
@@ -1495,25 +1541,23 @@ describe("account GUI against the real controller over HTTPS", () => {
       expect(describedReader).toMatchObject({ status: 200, body: { actor: { kind: "human", accountId: operatorId }, fullAuthority: false, installationPermissions: [], projectsTruncated: false } });
       expect((describedReader.body as { projects: Array<{ projectId: string; permissions: string[] }> }).projects
         .map(({ projectId, permissions }) => ({ projectId, permissions: [...permissions].sort() }))).toEqual([{ projectId: knowledgeProjectId, permissions: READER_PERMISSIONS }]);
-      await guiReadsSettled(page);
+      await workspaceSettled(page);
 
-      // Revocation by the live operator; the reloaded tab continues its binding and loses the project, its tasks and its header.
-      const knowledgeRevoke = await fixture.cliResult(["role", "revoke", knowledgeProjectId, operatorId, "reader", "--expected-revision", knowledgeGranted.revision]);
+      // Revocation by the live operator; the reloaded tab continues its binding and loses the view with the project.
+      const knowledgeRevoke = await fixture.cliResult(["role", "revoke", knowledgeProjectId, operatorId, "reader", "--expected-revision", grantedKnowledgeRevision]);
       expect(knowledgeRevoke.code, knowledgeRevoke.stderr).toBe(0);
       expect(JSON.parse(knowledgeRevoke.stdout)).toEqual({ projectId: knowledgeProjectId, accountId: operatorId, role: "reader", granted: false, changed: true,
         revision: expect.stringMatching(ROLE_REVISION) });
-      // A reload, not the view's refresh: the reloaded view reads the tasks only after its identity, so exactly once.
-      const lost = await guiReads(page, ["project.list", "knowledge.tasks", "project.status"], () => page.reload());
-      for (const read of lost) expect(read.session, "a role revocation is not a coordination refusal").toEqual(binding);
-      const [lostList, lostTasks, lostHeader] = lost as [GuiRead, GuiRead, GuiRead];
-      fromPage(lostList); fromPage(lostTasks, 404); fromPage(lostHeader, 404);
-      expect(lostList.body).toEqual({ items: [], nextCursor: null });
-      expect(lostTasks.body).toMatchObject(NOT_FOUND);
-      expect(lostHeader.body).toMatchObject(NOT_FOUND);
-      await pwExpect(page.getByText("Could not read knowledge. Check your access and refresh the view.", { exact: true })).toBeVisible();
+      const lost = await guiRead(page, "project.list", () => page.reload());
+      expect(lost.session, "a role revocation is not a coordination refusal").toEqual(binding);
+      fromPage(lost);
+      expect(lost.body).toEqual({ items: [], nextCursor: null });
+      const sentBeforeRevocation = knowledgeSeen.content.length;
+      await pwExpect(knowledgeDenied).toBeVisible();
+      await workspaceSettled(page);
       await pwExpect(taskLink).toHaveCount(0);
-      await pwExpect(projectOption).toHaveCount(0);
-      await guiReadsSettled(page);
+      await pwExpect(knowledgeSelect).toHaveCount(0);
+      expect(knowledgeSeen.content.length, "the reloaded page asks for no Knowledge").toBe(sentBeforeRevocation);
       await pwExpect.poll(() => tabStorage(page, operatorId)).toEqual(storesOnly(binding));
       expect(await tasksRead(), "tasks after the revocation").toMatchObject({ status: 404, body: NOT_FOUND });
       expect(await taskRead(), "the task after the revocation").toMatchObject({ status: 404, body: NOT_FOUND });
@@ -1525,8 +1569,7 @@ describe("account GUI against the real controller over HTTPS", () => {
         .toMatchObject({ account: { roles: { installation: [], projects: [] } } });
       expect(knowledgeSeen.legacy).toEqual([]);
       expect(runtimeSeen).toEqual([]);
-      await page.getByRole("tab", { name: "Projects" }).click();
-      await onProjects(page);
+      await openView(page, "dashboard.navConfiguration");
       await listsNoProject(page);
 
       // Real WebAuthn enrollment through a virtual authenticator.
@@ -1535,7 +1578,7 @@ describe("account GUI against the real controller over HTTPS", () => {
       const { authenticatorId } = await cdp.send("WebAuthn.addVirtualAuthenticator", {
         options: { protocol: "ctap2", transport: "internal", hasResidentKey: true, hasUserVerification: true, isUserVerified: true },
       }) as { authenticatorId: string };
-      await page.getByRole("tab", { name: "Security" }).click();
+      await chooseUserMenu(page, "account.tab.security");
       await page.getByRole("button", { name: "Register a passkey" }).click();
       await pwExpect(page.getByText("Passkey created. Confirm it to finish registration.")).toBeVisible({ timeout: 20_000 });
       await page.getByRole("button", { name: "Confirm passkey" }).click();
@@ -1543,10 +1586,9 @@ describe("account GUI against the real controller over HTTPS", () => {
       await pwExpect(page.getByText("The passkey was registered. Sign in again.")).toBeVisible();
 
       await page.getByRole("button", { name: "Sign in with a passkey" }).click();
-      await pwExpect(page.getByRole("tab", { name: "Security" })).toHaveAttribute("aria-selected", "true", { timeout: 20_000 });
-      await page.getByRole("tab", { name: "Projects" }).click();
-      await onProjects(page, 20_000);
-      // The CLI below shares the controller with the dashboard's first list of this visit.
+      await onView(page, "account.tab.security", 20_000);
+      await openView(page, "dashboard.navConfiguration");
+      // The CLI below shares the controller with the dashboard's first reads of this visit.
       await listsNoProject(page);
       await cdp.send("WebAuthn.removeVirtualAuthenticator", { authenticatorId });
 
@@ -1572,7 +1614,7 @@ describe("account GUI against the real controller over HTTPS", () => {
       await pwExpect(page.getByRole("heading", { name: "Verification code" })).toBeVisible();
       await fillFreshTotp(page, secret!);
       await page.getByRole("button", { name: "Verify" }).click();
-      await onProjects(page);
+      await inWorkspace(page);
       await listsNoProject(page);
       expect(await operation(page, "session.describe")).toMatchObject({ status: 200, body: { actor: { kind: "human", accountId: operatorId }, projects: [] } });
       expect(knowledgeSeen.legacy).toEqual([]);
@@ -1582,16 +1624,16 @@ describe("account GUI against the real controller over HTTPS", () => {
     }
   }, 240_000);
 
-  it("takes, extends and releases a claim and runs a test from the account panel under a project operator role, and starts no server", async () => {
+  it("takes, extends and releases a claim and runs a test from the workspace under a project operator role, and starts no server", async () => {
     // The first proof shows the maintainer's legacy operator membership confers no claim. Here the live operator grants
-    // that account the contract's operator role on the runtime project, and the account's own Projects panel takes,
-    // extends and releases the registration's claim and queues one test (D3-7) with the tab's binding.
+    // that account the contract's operator role on the runtime project, and the account's own workspace takes, extends
+    // and releases the registration's claim and queues one test (D3-7) with the tab's binding.
     // The role has no `runtime:administer`, so no forced action is offered, and nothing in the flow starts the server. This proof runs last: the operator
     // proof's restart leaves the provider's sign-in rate limit room for its one sign-in.
     const page = await browser!.newPage();
     const runtimeSeen = recordRuntimeRequests(page);
     const claimSent = recordClaimOperations(page);
-    const { main, alternate, port } = fixture.projects[0]!;
+    const { main, port } = fixture.projects[0]!;
     const roles = async () => {
       const result = await fixture.cliResult(["role", "list", runtimeProjectId]);
       expect(result.code, result.stderr).toBe(0);
@@ -1606,14 +1648,12 @@ describe("account GUI against the real controller over HTTPS", () => {
       return registrations[0]!;
     };
     const sentInput = (sent: ClaimSent) => JSON.parse(sent.input ?? "null") as unknown;
-    const item = page.locator(`[data-project-registration="${registrationId}"]`);
-    const controls = item.locator(`[data-registration-controls="${registrationId}"]`);
-    const action = (name: string) => controls.getByRole("button", { name, exact: true });
+    const action = (name: string) => strip(page).getByRole("button", { name: en("strip.actionFor", { action: name, branch: "main" }), exact: true });
     const absent = async (names: readonly string[]) => { for (const name of names) await pwExpect(action(name), name).toHaveCount(0); };
-    const claimField = item.locator("div", { has: page.locator("dt", { hasText: /^Claim$/ }) }).locator("dd");
-    const notice = page.locator("[data-registration-notice]");
-    const FORCED = ["Force release", "Force stop"];
-    const RUNNING = ["Stop", "Restart", "Switch"];
+    const notice = shellNotice(page);
+    const FORCED = [en("project.forceRelease"), en("registration.forceStop")];
+    const RUNNING = [en("row.stop"), en("row.restart")];
+    const [LOCK, EXTEND, RELEASE, START] = [en("project.reserve"), en("registration.renew"), en("project.release"), en("row.start")] as const;
     // Cleanup state: the role this proof granted and has not revoked yet, and whether its tab may hold a claim. A
     // failure releases the claim as its holder and revokes the role, then reports the original failure.
     let grantedRevision: string | null = null;
@@ -1631,49 +1671,33 @@ describe("account GUI against the real controller over HTTPS", () => {
 
       await page.goto(publicOrigin);
       await signIn(page, maintainerEmail, maintainerPassword);
-      await onProjects(page);
-      await pwExpect(page.getByRole("heading", { name: runtimeProjectName, exact: true, level: 2 })).toBeVisible();
-      await pwExpect(page.getByRole("heading", { name: registrationName, exact: true, level: 3 })).toBeVisible();
+      await inWorkspace(page);
+      await onView(page, "dashboard.navWorktrees");
       // Exactly the operator role's rights on the project, and no installation permission.
       const described = await operation(page, "session.describe");
       expect(described).toMatchObject({ status: 200, body: { actor: { kind: "human", accountId: maintainerId }, mode: "better-auth", listener: "api",
         fullAuthority: false, installationPermissions: [], projectsTruncated: false } });
       expect((described.body as { projects: Array<{ projectId: string; permissions: string[] }> }).projects
         .map(({ projectId, permissions }) => ({ projectId, permissions: [...permissions].sort() }))).toEqual([{ projectId: runtimeProjectId, permissions: OPERATOR_PERMISSIONS }]);
-      await pwExpect(claimField).toHaveText("none");
-      // Nothing is offered or sent until the account asks for the controls.
-      await pwExpect(item.locator("[data-registration-controls]")).toHaveCount(0);
-      await pwExpect(page.getByRole("button", { name: "Lock", exact: true })).toHaveCount(0);
-
-      // The discovered worktrees become targets; the controls read the role's permissions when asked.
-      await page.getByRole("button", { name: "Load worktrees", exact: true }).click();
-      await pwExpect(page.getByText(alternate).first()).toBeVisible();
-      const toggle = page.locator("[data-account-controls-toggle]");
-      await pwExpect(toggle).toHaveText("Claims and server control");
-      await toggle.click();
-      await pwExpect(toggle).toHaveAttribute("aria-expanded", "true");
-      await pwExpect(controls).toBeVisible({ timeout: 15_000 });
-      const target = controls.getByLabel("Worktree", { exact: true });
-      await pwExpect(target.locator("option")).toHaveCount(2);
-      await target.selectOption(main);
-      await pwExpect(target).toHaveValue(main);
       // Unclaimed and stopped: the role offers a claim and a start, no holder action and nothing forced.
-      await pwExpect(action("Lock")).toBeEnabled();
-      await pwExpect(action("Start")).toBeEnabled();
-      await absent(["Extend", "Release", ...FORCED, ...RUNNING]);
+      await pwExpect(strip(page)).toContainText(en("strip.unclaimed"));
+      await pwExpect(action(LOCK)).toBeEnabled();
+      await pwExpect(action(START)).toBeEnabled();
+      await absent([EXTEND, RELEASE, ...FORCED, ...RUNNING]);
       expect(claimSent, "nothing was sent before the account acted").toEqual([]);
 
-      // The claim: one keyed acquisition of the chosen worktree, under the tab's binding.
+      // The claim: one keyed acquisition of the worktree a start would use, under the tab's binding.
       mayHold = true;
-      await action("Lock").click();
-      await pwExpect(notice).toHaveText(`${registrationName}: lock acquired.`, { timeout: 15_000 });
-      await pwExpect(action("Release")).toBeVisible({ timeout: 15_000 });
+      await action(LOCK).click();
+      await pwExpect(notice).toContainText(`${registrationName}: claimed.`, { timeout: 15_000 });
+      await pwExpect(action(RELEASE)).toBeVisible({ timeout: 15_000 });
       // The holder's actions: extend and release; a start is still the holder's own choice, and nothing is forced.
-      await pwExpect(action("Extend")).toBeEnabled();
-      await pwExpect(action("Release")).toBeEnabled();
-      await pwExpect(action("Start")).toBeEnabled();
-      await absent(["Lock", ...FORCED, ...RUNNING]);
-      await pwExpect(claimField).toHaveText(`own · person ${maintainerId}`);
+      await pwExpect(action(EXTEND)).toBeEnabled();
+      await pwExpect(action(RELEASE)).toBeEnabled();
+      await pwExpect(action(START)).toBeEnabled();
+      await absent([LOCK, ...FORCED, ...RUNNING]);
+      await pwExpect(strip(page)).toContainText(en("strip.claimOwn"));
+      await pwExpect(strip(page)).toContainText(en("registration.heldBy", { holder: en("registration.holder.human") }));
       const stored = await tabStorage(page, maintainerId);
       expect(stored.entry, "the tab stores its binding").toMatchObject({ scope: "account", account: true, sessionId: expect.stringMatching(SESSION_ID), digest: expect.stringMatching(DIGEST) });
       const entry = stored.entry as Exclude<TabStorage["entry"], null | "malformed">;
@@ -1683,19 +1707,19 @@ describe("account GUI against the real controller over HTTPS", () => {
       ]);
       expect(await claimSent[0]!.status, "the acquisition was answered").toBe(200);
       // The controller holds the claim for the tab's session, not for the account: an unbound read of the same cookie
-      // sees another session's claim on the chosen worktree, held by this human, with no claim ID to act on.
+      // sees another session's claim on that worktree, held by this human, with no claim ID to act on.
       expect(await claimState(), "the claim is held").toBe("other");
       const held = await unboundRegistration();
       expect(held).toMatchObject({ registrationId, phase: "stopped", claim: "other", claimWorktreePath: main, claimHolder: { kind: "human", accountId: maintainerId } });
       for (const key of ["ownClaim", "forceReleaseClaimId"]) expect(held, key).not.toHaveProperty(key);
       // A claim only reserves: the server is still stopped and its port closed.
-      await pwExpect(item).toContainText("Stopped");
+      await pwExpect(strip(page)).toContainText(en("phase.stopped"));
       expect(await portOpen(port), "the claim started no server").toBe(false);
 
       // The holder extends its claim: one unkeyed renewal of the same claim under the same binding.
-      await action("Extend").click();
-      await pwExpect(notice).toHaveText(`${registrationName}: claim extended.`, { timeout: 15_000 });
-      await pwExpect(action("Release")).toBeEnabled();
+      await action(EXTEND).click();
+      await pwExpect(notice).toContainText(`${registrationName}: claim extended.`, { timeout: 15_000 });
+      await pwExpect(action(RELEASE)).toBeEnabled();
       const claimId = (sentInput(claimSent[1]!) as { claimId?: unknown } | null)?.claimId;
       expect(claimId, "the renewal names the claim").toEqual(expect.stringMatching(SESSION_ID));
       expect(claimSent.slice(1).map(sent => [sent.operation, sent.session, sent.keyed, sentInput(sent)])).toEqual([
@@ -1704,12 +1728,12 @@ describe("account GUI against the real controller over HTTPS", () => {
       expect(await claimSent[1]!.status, "the renewal was answered").toBe(200);
       expect(await claimState(), "the claim is still held").toBe("other");
 
-      // The holder releases it: one keyed release of the same claim; the panel offers a new claim again.
-      await action("Release").click();
-      await pwExpect(notice).toHaveText(`${registrationName}: lock released.`, { timeout: 15_000 });
-      await pwExpect(action("Lock")).toBeEnabled({ timeout: 15_000 });
-      await absent(["Extend", "Release", ...FORCED, ...RUNNING]);
-      await pwExpect(claimField).toHaveText("none");
+      // The holder releases it: one keyed release of the same claim; the strip offers a new claim again.
+      await action(RELEASE).click();
+      await pwExpect(notice).toContainText(`${registrationName}: claim released.`, { timeout: 15_000 });
+      await pwExpect(action(LOCK)).toBeEnabled({ timeout: 15_000 });
+      await absent([EXTEND, RELEASE, ...FORCED, ...RUNNING]);
+      await pwExpect(strip(page)).toContainText(en("strip.unclaimed"));
       expect(claimSent.slice(2).map(sent => [sent.operation, sent.session, sent.keyed, sentInput(sent)])).toEqual([
         ["claim.release", binding, true, { registrationId, claimId }],
       ]);
@@ -1721,19 +1745,22 @@ describe("account GUI against the real controller over HTTPS", () => {
       for (const key of ["claimWorktreePath", "claimHolder", "ownClaim", "forceReleaseClaimId"]) expect(cleared, key).not.toHaveProperty(key);
       expect(await portOpen(port), "the flow started no server").toBe(false);
 
-      // The role also runs a test: the panel discovers the presets on request, queues one run and shows its result; the
-      // output is read only when asked. The run takes no claim and starts no server.
-      await item.locator("[data-tests-toggle]").click();
-      const tests = item.locator(`[data-tests-section="${registrationId}"]`);
-      await pwExpect(tests).toContainText("No runs in the last 30 days.");
-      await tests.locator("[data-tests-discover]").click();
-      await tests.getByRole("combobox", { name: "Test preset", exact: true }).click();
-      await page.getByRole("option", { name: "test · node", exact: true }).click();
-      await tests.getByRole("button", { name: "Run test", exact: true }).click();
-      const run = tests.locator("li[data-account-test-run]");
+      // The role also runs a test: the form discovers the presets when it opens, queues one run, and the view shows its
+      // result; the output is read only when asked. The run takes no claim and starts no server.
+      await openView(page, "dashboard.navTests");
+      const tests = page.locator("[data-tests-dashboard]");
+      const run = tests.locator("[data-test-result]");
+      await pwExpect(tests).toBeVisible();
+      await pwExpect(run).toHaveCount(0);
+      await tests.getByRole("button", { name: en("tests.run"), exact: true }).click();
+      const form = page.getByRole("dialog", { name: en("tests.run"), exact: true });
+      await form.getByRole("combobox", { name: en("tests.preset") }).click();
+      await page.getByRole("option", { name: /^test · node/ }).click();
+      await form.getByRole("button", { name: en("tests.run"), exact: true }).click();
+      await pwExpect(form).toHaveCount(0);
       await pwExpect(run).toHaveCount(1, { timeout: 15_000 });
-      await pwExpect(run).toContainText("Passed", { timeout: 45_000 });
-      await run.getByRole("button", { name: /^Result: test · / }).click();
+      await pwExpect(run).toContainText(en("testPhase.passed"), { timeout: 45_000 });
+      await run.getByRole("button", { name: en("testView.detailsFor", { name: "test", branch: "main" }), exact: true }).click();
       const detail = page.getByRole("dialog");
       await pwExpect(detail.locator("[data-test-run-status]")).toContainText("Exit code0");
       await pwExpect(detail.locator("[data-test-output]")).toHaveCount(0);

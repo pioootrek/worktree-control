@@ -10,11 +10,13 @@ import {
   type AccountFixture, type FixtureAttachment, type FixtureProject, type KnowledgeAnswer, type KnowledgeCall,
 } from "./account-fixture";
 import { publicError } from "./account-operations-fixture";
+import { openSecurity, signOut } from "./account-support";
 import { COORDINATION_STORAGE_KEY, secretPlacement } from "./coordination-fixture";
 import { quiet } from "./event-fixture";
+import { mainNavigation } from "./shell-actions";
 
 // ---------------------------------------------------------------------------
-// Knowledge attachments in the account dashboard (D3-2c). A memory's
+// Knowledge attachments of an account session (D3-2c). A memory's
 // documents, a task's attachments and the project's attachment capacity run
 // on `/api/operations/knowledge.<name>` under the session cookie and the
 // tab's coordination binding alone, as content does: no bearer, no product
@@ -271,7 +273,7 @@ test("access lost between openings: the reopened attachment list and capacity sh
   expect(calls(fixture, "attachment_policy")).toHaveLength(2);
   expect(calls(fixture, "attachments")).toHaveLength(2);
   expect(calls(fixture, "attachment")).toEqual([]);
-  await expect(page.getByRole("button", { name: "Sign out" })).toBeVisible();
+  await expect(mainNavigation(page)).toBeVisible();
   await expect(page.getByRole("heading", { name: "Account sign-in" })).toHaveCount(0);
   expect(fixture.session).not.toBeNull();
   await expectCleanTransport(page, fixture);
@@ -334,12 +336,12 @@ test("a download answered after its view was torn down saves nothing; the sessio
     await downloadButton(documents(page), runLog).click();
     await expect.poll(() => calls(fixture, "attachment").length).toBe(1);
     // Leaving Knowledge unmounts the view while the download is out; its valid answer arrives afterwards.
-    await page.getByRole("tab", { name: "Security", exact: true }).click();
+    await openSecurity(page);
     await expect(page.getByRole("button", { name: "Enable TOTP" })).toBeVisible();
     fixture.holds.delete(DOWNLOAD);
     await fixture.releaseHeld(DOWNLOAD, { status: 200, json: attachmentDownload(runLog) });
 
-    await page.getByRole("tab", { name: "Knowledge", exact: true }).click();
+    await page.goBack();
     await expect(page.getByRole("heading", { name: memory.title, exact: true })).toBeVisible();
     await expectListedDocuments(page);
     // The person's next read, answered and rendered, is the barrier: the late answer saved no file.
@@ -370,7 +372,7 @@ test("a preview answered after sign-out shows nothing; the next session reads th
     await expect(preview(page).getByText(en("knowledge.documentLoading"), { exact: true })).toBeVisible();
     const [first] = calls(fixture, "attachment");
 
-    await page.getByRole("button", { name: "Sign out" }).click();
+    await signOut(page);
     await expect(page.getByRole("heading", { name: "Account sign-in" })).toBeVisible();
     // The valid answer to the ended session's read arrives now, where its view no longer exists.
     fixture.holds.delete(DOWNLOAD);
@@ -427,7 +429,7 @@ for (const [answer, tampered] of [
     expect(downloads).toHaveLength(1);
     expect(downloads[0]).toBe(saved);
     expect(calls(fixture, "attachment").map(call => call.input.attachmentId)).toEqual([plan.attachment.id, plan.attachment.id, runLog.attachment.id]);
-    await expect(page.getByRole("button", { name: "Sign out" })).toBeVisible();
+    await expect(mainNavigation(page)).toBeVisible();
     expect(fixture.session).not.toBeNull();
     await expectCleanTransport(page, fixture);
   });

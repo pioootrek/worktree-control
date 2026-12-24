@@ -23,6 +23,8 @@ export function worktreeInsights<S extends RegistrationSnapshot>(snapshot: S, no
     const sample = storage.get(worktree.path);
     const facts = worktree.insights;
     const running = livePhase(phase) && worktreePath === worktree.path;
+    // A failed start belongs only to the worktree path recorded by the runtime.
+    const failed = phase === "failed" && worktreePath === worktree.path;
     const lastLaunch = facts?.lastLaunchedAt ?? (running ? startedAt : null);
     const lastCommit = facts?.lastCommitAt ?? null;
     const protectedTree = facts?.isDefaultBranch === true || worktree.dirty === true || worktree.locked || running || claim.claimWorktreePath === worktree.path;
@@ -31,10 +33,13 @@ export function worktreeInsights<S extends RegistrationSnapshot>(snapshot: S, no
     const inactive = protectedTree ? false : known && lastLaunch !== null && lastCommit !== null
       ? now - Math.max(Date.parse(lastLaunch), Date.parse(lastCommit)) >= INACTIVE_MS : null;
     const merged = protectedTree ? false : known ? facts.merged : null;
-    return { snapshot, worktree, running, lastLaunch, lastCommit, inactive, merged, bytes: sample?.totalBytes ?? null, measuredAt: sample?.measuredAt ?? null, measurementStatus: sample?.status ?? "unmeasured" };
+    return { snapshot, worktree, running, failed, lastLaunch, lastCommit, inactive, merged, bytes: sample?.totalBytes ?? null, measuredAt: sample?.measuredAt ?? null, measurementStatus: sample?.status ?? "unmeasured" };
   });
 }
 export type WorktreeInsight<S extends RegistrationSnapshot = RegistrationSnapshot> = ReturnType<typeof worktreeInsights<S>>[number];
+
+/** The tree of a live server comes first in every order, then one whose server failed. */
+const rank = ({ running, failed }: WorktreeInsight) => running ? 0 : failed ? 1 : 2;
 
 export function filterWorktrees<R extends WorktreeInsight>(rows: R[], query: string, filter: WorktreeFilter, sort: WorktreeSort): R[] {
   const search = query.trim().toLowerCase();
@@ -49,6 +54,7 @@ export function filterWorktrees<R extends WorktreeInsight>(rows: R[], query: str
       : row.lastLaunch ? Date.parse(row.lastLaunch) : null;
   const name = (row: R) => row.worktree.branch ?? row.worktree.path;
   return filtered.sort((a, b) => {
+    if (rank(a) !== rank(b)) return rank(a) - rank(b);
     if (sort !== "name") {
       const av = value(a), bv = value(b);
       if (av === null && bv !== null) return 1;
@@ -57,4 +63,16 @@ export function filterWorktrees<R extends WorktreeInsight>(rows: R[], query: str
     }
     return name(a).localeCompare(name(b), undefined, { numeric: true }) || a.worktree.path.localeCompare(b.worktree.path);
   });
+}
+
+/** The rows by project, the project of the first row first, so a sort order also orders the projects. */
+export function groupByProject<R extends WorktreeInsight>(rows: R[]): R[][] {
+  const groups = new Map<string, R[]>();
+  for (const row of rows) {
+    const { id } = row.snapshot.project;
+    const group = groups.get(id);
+    if (group) group.push(row);
+    else groups.set(id, [row]);
+  }
+  return [...groups.values()];
 }

@@ -1,6 +1,6 @@
 ---
 audience: "contributors designing and implementing dashboard interfaces"
-last_reviewed: "2026-09-29"
+last_reviewed: "2026-12-24"
 source_of_truth: "UI composition and interaction standards for new dashboard work"
 status: "active"
 ---
@@ -23,12 +23,12 @@ owner. Adding a screen never creates a second refresh loop.
 
 The frame has one navigation sidebar, one context header and a main work area.
 Show the current project scope and section once where they remain easy to find.
-Keep navigation labels visible in expanded mode. Preferences and administration
-belong in named menus; important errors, unsafe authentication mode and stale
+Keep navigation labels visible in expanded mode. Installation-wide administration
+belongs in named views, personal settings in the **Preferences** menu; important errors, unsafe authentication mode and stale
 or unavailable data stay visible outside those menus. Session actions describe
-their actual scope: one global sign-out for a shared installation session; an
-independent Knowledge credential has a distinct disconnect action in Preferences,
-which preserves the runtime session. Keep these actions out of content toolbars.
+their actual scope: one global sign-out for the session; the separate
+credential for export schedules has its own disconnect action beside the
+schedules, which preserves the session. Keep these actions out of content toolbars.
 A green status must
 represent known state, not merely absence of a rendered error.
 
@@ -45,6 +45,35 @@ compositions and controls whose trigger disappears before focus can return.
 Do not make every section a card. Use spacing and typography before extra
 borders. Runtime project identity and Knowledge project identity remain
 separate until an explicit authorized mapping exists.
+
+## Shared components
+
+Use these before you write a new control. They are in `src/components` unless
+another path is given.
+
+- **Verdict.** A view that reports a state starts with one `Verdict`: a sentence
+  and the few figures behind it. Use the tone `unknown` for data that could not
+  be read.
+- **View states.** Use `ViewLoading` for the first read, `ViewEmpty` with the
+  next step when there is nothing, `ViewFailed` when there is nothing older to
+  show, and `ViewStale` above data that stays after a failed refresh.
+- **Values.** Show a path, branch, commit, address, port or ID that people carry
+  elsewhere with `Value`. Use `CopyButton` for other text, such as a command.
+- **Differences.** Use `DiffView` for two texts and `FieldDiffView` for two
+  records. Name secret fields in `masked`, so their values are never shown.
+- **Long lists.** Use `Combobox` where the list can grow, such as projects
+  and worktrees. Use `FilterSelect` for a short filter in a toolbar.
+- **Commands.** A view offers its actions with `useCommands` from
+  `src/features/commands`. Pass a memoized array. A command that cannot run now
+  stays in the list with a translated reason in `disabled`.
+- **Shortcuts.** Set them on the command, not in a separate key listener, so
+  that the palette and the shortcut list show them. Mark a view's search field
+  with `data-view-search`, so `/` finds it.
+- **Worktree actions.** Rows, the current worktree strip and the palette act
+  through the one host, `src/features/projects/worktree-action-host.tsx`. It
+  owns the confirmations. Do not send such an action from anywhere else.
+- **Live data.** `useWorkspace` opens the one event stream. A panel that reads
+  its own data follows it with `src/features/events/live-changes.ts`.
 
 ## Density and controls
 

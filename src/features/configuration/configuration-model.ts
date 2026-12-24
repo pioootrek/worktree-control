@@ -1,4 +1,5 @@
 import type { TranslationKey } from "@/i18n/messages";
+import { variableNames as variableNamesField } from "@/shared/contracts/configuration-fields";
 import type { ConfigurationResult } from "@/shared/contracts/configuration-results";
 import type { ProjectPermission, RegistrationPhase, SessionDescription } from "@/shared/contracts/operations";
 import { combineHints, FAILURE_KEYS, reasonKey, type FailureKind, type Hint, type ReadFailure } from "@/features/projects/project-management-model";
@@ -60,6 +61,14 @@ export function presetParts(id: string): { adapter: string; name: string } {
 /** The presets discovered in one worktree, or null when the discovery does not cover it. */
 export function presetsIn(discovery: PresetDiscovery | null, worktreePath: string): DiscoveredPresets | null {
   return discovery?.worktrees.find(tree => tree.worktreePath === worktreePath) ?? null;
+}
+
+const PLAIN_ARGUMENT = /^[A-Za-z0-9_@%+=:,./-]+$/;
+
+/** The server's command as a shell takes it: an argument with a space or a special character is quoted. Empty without a command. */
+export function commandText({ executable, args }: Pick<RegistrationConfiguration, "executable" | "args">): string {
+  if (executable === "") return "";
+  return [executable, ...args].map(part => (PLAIN_ARGUMENT.test(part) ? part : `'${part.replaceAll("'", `'\\''`)}'`)).join(" ");
 }
 
 /** The project override of a preset's timeout, or null when the discovered default applies. */
@@ -238,9 +247,143 @@ export function settleValues<T extends ValuesEdit>(state: T, submitted: string, 
 /** Whether a literal the user typed meets the contract: at most 8192 characters, one line, no surrounding space. */
 export const validLiteral = (value: string): boolean => value.length <= 8192 && !/[\0\n\r]/.test(value) && value.trim() === value;
 
+/** Whether the contract accepts a variable name: its grammar, without the names the controller manages (`PORT`, `NODE_ENV`, `PATH`). */
+export const validVariableName = (name: string): boolean => variableNamesField.safeParse([name]).success;
+
+/** The names of a draft the controller would refuse: outside the contract or repeated. */
+export const invalidNames = (names: readonly string[]): string[] =>
+  [...new Set(names.filter((name, index) => !validVariableName(name) || names.indexOf(name) !== index))];
+
 /** The names of a patch whose literal the controller would refuse as input. */
 export const invalidLiterals = (patch: Readonly<Record<string, string | null>>): string[] =>
   Object.entries(patch).flatMap(([name, value]) => (value !== null && !validLiteral(value) ? [name] : []));
+
+/** What a pasted `.env` text gives. `skipped` names what was left out, by its variable or its line, and never quotes the text. */
+export interface EnvironmentBlock {
+  /** `value` is null for a bare name. A repeated name keeps its last value. */
+  entries: { name: string; value: string | null }[];
+  skipped: { line: number; name: string | null }[];
+}
+
+const ASSIGNMENT = /^(?:export\s+)?([^\s=]+)\s*=(.*)$/;
+const IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
+const DOUBLE_QUOTED = /^"((?:\\.|[^"\\])*)"\s*(?:#.*)?$/;
+const SINGLE_QUOTED = /^(['`])(.*?)\1\s*(?:#.*)?$/;
+
+/** The value after `=`, or null for quotes that do not enclose it. */
+function assignedValue(raw: string): string | null {
+  const text = raw.trim();
+  if (/^["'`]/.test(text)) {
+    const double = DOUBLE_QUOTED.exec(text);
+    if (double) return double[1]!.replace(/\\([nr"\\$`])/g, (_match, char: string) => (char === "n" ? "\n" : char === "r" ? "\r" : char));
+    return SINGLE_QUOTED.exec(text)?.[2] ?? null;
+  }
+  return raw.replace(/\s+#.*$/, "").trim();
+}
+
+/**
+ * Reads `NAME=value` lines as a `.env` file has them: blank lines, `#` comments, `export` and quotes are understood,
+ * and nothing is expanded. A text without any `=` is a list of names. A name or a value outside the contract, such as
+ * `PORT` or a value of several lines, is skipped.
+ */
+export function parseEnvironmentBlock(text: string): EnvironmentBlock {
+  const lines = text.split(/\r?\n/).map(line => line.trim());
+  const assignments = lines.some(line => !line.startsWith("#") && line.includes("="));
+  const entries = new Map<string, string | null>();
+  const skipped: EnvironmentBlock["skipped"] = [];
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index]!;
+    if (!line || line.startsWith("#")) continue;
+    const start = index + 1;
+    const assignment = ASSIGNMENT.exec(line);
+    const name = assignment ? assignment[1]! : line;
+    const value = assignment ? assignedValue(assignment[2]!) : null;
+    const quote = assignment?.[2]!.trim()[0] ?? "";
+    if (assignment && value === null && !assignment[2]!.trim().slice(1).includes(quote)) {
+      // The value goes on to the line that closes its quote; those lines are not variables.
+      const end = lines.findIndex((next, at) => at > index && next.includes(quote));
+      if (end !== -1) index = end;
+    }
+    const usable = validVariableName(name) && (assignment ? value !== null && validLiteral(value) : !assignments);
+    if (usable) entries.set(name, value);
+    else skipped.push({ line: start, name: assignment && IDENTIFIER.test(name) ? name : null });
+  }
+  return { entries: [...entries].map(([name, value]) => ({ name, value })), skipped };
+}
+
+/** One variable of a profile draft, as the editor lists it. */
+export interface VariableRow {
+  name: string;
+  mark: "added" | "removed" | "changed" | null;
+  /** The user's edit, else the literal read; empty when neither gives one. */
+  value: string;
+  /** Why `value` is empty: the empty string, no literal, a literal to be removed, or a literal nobody read. */
+  empty: "empty" | "none" | "unset" | "unread";
+  edited: boolean;
+  /** Its literal can be removed: it has one, or whether it has one is unknown. */
+  unsettable: boolean;
+}
+
+interface VariablesDraft {
+  /** The names the controller holds, in their order. */
+  saved: readonly string[];
+  names: readonly string[];
+  /** Null while the literals were not read. */
+  read: Readonly<Record<string, string>> | null;
+}
+
+const own = (record: object, key: string): boolean => Object.prototype.hasOwnProperty.call(record, key);
+
+/**
+ * What a values write of this draft sends. Without a read every edit is sent as typed, since nothing is known of the
+ * current literals; removing the literal of a name that is not saved yet asks for nothing.
+ */
+export function draftPatch({ saved, names, read }: VariablesDraft, edits: ValuesDraft): Record<string, string | null> {
+  if (read !== null) return valuesPatch(read, edits, names);
+  return Object.fromEntries(Object.entries(edits).filter(([name, value]) => names.includes(name) && (value !== null || saved.includes(name))));
+}
+
+export function variableRows(draft: VariablesDraft, edits: ValuesDraft): VariableRow[] {
+  const { saved, names, read } = draft;
+  const patch = draftPatch(draft, edits);
+  return [...new Set([...saved, ...names])].map(name => {
+    const edited = own(edits, name);
+    const known = read !== null && own(read, name);
+    const isSaved = saved.includes(name);
+    return {
+      name,
+      mark: !names.includes(name) ? "removed" : !isSaved ? "added" : own(patch, name) ? "changed" : null,
+      value: edited ? edits[name] ?? "" : known ? read[name]! : "",
+      empty: edited && edits[name] === null ? "unset" : edited || known ? "empty" : read === null && isSaved ? "unread" : "none",
+      edited,
+      unsettable: !edited && isSaved && (known || read === null),
+    };
+  });
+}
+
+/**
+ * The variables a save changes, for `FieldDiffView`. The records carry no literal, only that one is there: every name
+ * whose literal is set, replaced or lost is in `masked`, and a name without one says `noValue`.
+ */
+export function variableChanges(draft: VariablesDraft, edits: ValuesDraft, noValue: string) {
+  const { saved, names, read } = draft;
+  const patch = draftPatch(draft, edits);
+  const before: Record<string, string> = {};
+  const after: Record<string, string> = {};
+  const masked: string[] = [];
+  for (const { name, mark } of variableRows(draft, edits)) {
+    if (mark === null) continue;
+    const had = saved.includes(name) && (read === null || own(read, name));
+    const sent = names.includes(name) && own(patch, name);
+    if (had || (sent && patch[name] !== null)) {
+      masked.push(name);
+      if (had) before[name] = "before";
+      if (sent && patch[name] !== null) after[name] = "after";
+    } else if (mark === "removed") before[name] = noValue;
+    else after[name] = noValue;
+  }
+  return { before, after, masked };
+}
 
 // Revisions ------------------------------------------------------------------------
 

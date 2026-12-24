@@ -1,12 +1,12 @@
 import {
   ACCOUNT_LIST_LIMIT, ACCOUNT_PASSWORD_MAX_LENGTH, ACCOUNT_PASSWORD_MIN_LENGTH, ACCOUNT_PROVIDER_TEXT_LENGTH, ACCOUNT_TOKENS_LIMIT, ROLE_LIST_LIMIT,
   accountId as parseAccountId, effectStates, errorCategories, errorCategoryStatus, isProjectRole, isRole, isRoleRevision,
-  projectId as parseProjectId, projectRoles, retryDispositions, roleDefinitions, roles as contractRoles,
+  projectId as parseProjectId, projectPermissions, projectRoles, retryDispositions, roleDefinitions, roles as contractRoles,
   type AccountCreateResult, type AccountDetail, type AccountDisableResult, type AccountEnrollInput, type AccountEnrollment, type AccountGetResult,
   type AccountId, type AccountKind, type AccountListResult, type AccountProjectRoles, type AccountProviderReceipt, type AccountRecoverInput,
   type AccountRoles, type AccountStatus, type AccountSummary, type AccountTokenIssueInput, type AccountTokenIssueResult, type AccountTokenReceipt,
   type AccountTokenRevokeInput, type AccountTokenRevokeResult, type AccountTokenSummary, type AdminRoleChangeInput, type EffectState,
-  type ErrorCategory, type ProjectId, type ProjectRole, type PublicOperationError, type RetryDisposition, type Role, type RoleChangeInput,
+  type ErrorCategory, type ProjectId, type ProjectPermission, type ProjectRole, type PublicOperationError, type RetryDisposition, type Role, type RoleChangeInput,
   type RoleChangeResult, type RoleListItem, type RoleListResult, type RoleRevision,
 } from "@/shared/contracts/operations";
 import { OPERATOR_PRINCIPAL_ID } from "@/shared/contracts/operator-provenance";
@@ -48,7 +48,7 @@ export {
   type AccountId, type AccountKind, type AccountListResult, type AccountProjectRoles, type AccountProviderReceipt, type AccountRecoverInput,
   type AccountRoles, type AccountStatus, type AccountSummary, type AccountTokenIssueInput, type AccountTokenIssueResult, type AccountTokenReceipt,
   type AccountTokenRevokeInput, type AccountTokenRevokeResult, type AccountTokenSummary, type AdminRoleChangeInput, type EffectState,
-  type ErrorCategory, type ProjectId, type ProjectRole, type PublicOperationError, type RetryDisposition, type Role, type RoleChangeInput,
+  type ErrorCategory, type ProjectId, type ProjectPermission, type ProjectRole, type PublicOperationError, type RetryDisposition, type Role, type RoleChangeInput,
   type RoleChangeResult, type RoleListItem, type RoleListResult, type RoleRevision,
 };
 
@@ -184,6 +184,14 @@ export function roleRecipient(role: ProjectRole): "any" | AccountKind {
 export function recipientAccepts(role: Role, kind: AccountKind): boolean {
   const recipient = roleDefinitions[role].recipient;
   return recipient === "any" || recipient === kind;
+}
+/**
+ * What these project roles let an active account of this kind do on the
+ * project, in the contract's order. A role its kind cannot hold gives nothing.
+ */
+export function rolePermissions(held: readonly ProjectRole[], kind: AccountKind): ProjectPermission[] {
+  const given = new Set<string>(held.filter(role => recipientAccepts(role, kind)).flatMap(role => roleDefinitions[role].permissions));
+  return projectPermissions.filter(permission => given.has(permission));
 }
 /**
  * Project roles that let the holder widen access or read secrets: `maintainer`

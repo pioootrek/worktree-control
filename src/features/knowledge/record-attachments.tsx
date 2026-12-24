@@ -1,7 +1,7 @@
 "use client";
 /* eslint-disable @next/next/no-img-element -- previews use short-lived, authorized blob URLs */
 
-import { isValidElement, memo, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { isValidElement, memo, useCallback, useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { ArrowLeft, Download, FileText, Paperclip } from "lucide-react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
@@ -11,6 +11,7 @@ import type { KnowledgePage } from "@/shared/contracts/knowledge";
 import type { KnowledgeAttachment, KnowledgeAttachmentRecordKind } from "@/shared/contracts/knowledge-attachments";
 import { knowledgeRequest, type KnowledgeCredential } from "./knowledge-client";
 import { credentialKey } from "./knowledge-hints";
+import { closesReader } from "./list-keyboard";
 import { ATTACHMENT_DISCOVERY_LIMIT, IMAGE_PREVIEW_LIMIT, attachmentMatchesScope, decodePreviewText, documentUrl, previewKind, resolveDocumentLink, verifiedAttachmentBytes, type AttachmentDownloadResult } from "./document-reader-policy";
 
 type Props = { token: KnowledgeCredential; projectId: string; recordId: string; recordKind: KnowledgeAttachmentRecordKind; changeVersion: number; presentation?: "attachments" | "documents"; onDocumentChange?: (open: boolean) => void };
@@ -117,14 +118,14 @@ function LegacyAttachments(props: Props) {
       .catch(() => { if (!abort.signal.aborted) { setPage(null); setError(true); } });
     return () => abort.abort();
   }, [props.token, props.projectId, props.recordId, props.recordKind, offset, open, props.changeVersion]);
-  return <section className="space-y-3 border-t border-border pt-4">
+  return <section className="space-y-2 border-t pt-3">
     {/* Collapsing drops the answer, so reopening never shows a listing that access may since have lost. */}
-    <Button variant="ghost" aria-expanded={open} onClick={() => { if (open) { setPage(null); setError(false); } setOpen(!open); }}><Paperclip aria-hidden className="size-4" />{t("knowledge.attachments")}</Button>
+    <Button variant="ghost" className="-ml-2.5" aria-expanded={open} onClick={() => { if (open) { setPage(null); setError(false); } setOpen(!open); }}><Paperclip aria-hidden className="size-4" />{t("knowledge.attachments")}</Button>
     {open && <>
-      {error && <p role="alert" className="text-sm">{t("knowledge.attachmentsFailed")}</p>}
-      {!error && !page && <p role="status">{t("knowledge.loading")}</p>}
+      {error && <p role="alert" className="text-sm text-destructive">{t("knowledge.attachmentsFailed")}</p>}
+      {!error && !page && <p role="status" className="text-sm text-muted-foreground">{t("knowledge.loading")}</p>}
       {page && !page.items.length && <p className="text-sm text-muted-foreground">{t("knowledge.noAttachments")}</p>}
-      {page?.items.map(item => <div key={item.id} className="flex items-center justify-between gap-3 rounded-lg border border-border p-3"><span className="min-w-0 break-words text-sm">{item.filename}<span className="block text-xs text-muted-foreground">{Math.ceil(item.size / 1024)} KB</span></span><Button variant="outline" size="sm" disabled={busy} aria-label={`${t("knowledge.downloadAttachment")}: ${item.filename}`} onClick={() => void download(item)}><Download aria-hidden className="size-4" />{t("knowledge.downloadAttachment")}</Button></div>)}
+      {page?.items.map(item => <div key={item.id} className="flex items-center justify-between gap-3 border-b py-2 last:border-b-0"><span className="min-w-0 break-words text-sm">{item.filename}<span className="block text-xs text-muted-foreground">{Math.ceil(item.size / 1024)} KB</span></span><Button variant="outline" size="sm" disabled={busy} aria-label={`${t("knowledge.downloadAttachment")}: ${item.filename}`} onClick={() => void download(item)}><Download aria-hidden className="size-4" />{t("knowledge.downloadAttachment")}</Button></div>)}
       {page && (offset > 0 || page.nextOffset !== null) && <div className="flex gap-2"><Button variant="outline" disabled={!offset} onClick={() => { setPage(null); setOffset(Math.max(0, offset - 25)); }}>{t("knowledge.previous")}</Button><Button variant="outline" disabled={page.nextOffset === null} onClick={() => { setOffset(page.nextOffset!); setPage(null); }}>{t("knowledge.nextPage")}</Button></div>}
     </>}
   </section>;
@@ -196,15 +197,19 @@ function Documents(props: Props) {
     if (!id) noteHashRef.current = null;
     setSelectedId(id ?? "");
   }, [selectedId]);
+  const closeOnEscape = (event: KeyboardEvent<HTMLElement>) => {
+    if (!selectedId || !closesReader(event)) return;
+    event.preventDefault(); navigate(null);
+  };
   const currentFiles = files;
   const selected = currentFiles?.find(file => file.id === selectedId);
-  return <section className="min-w-0 space-y-3 border-t border-border pt-4" aria-label={t("knowledge.documents")}>
-    <h4 className={selectedId ? "sr-only" : "flex items-center gap-2 font-medium"}><Paperclip aria-hidden className="size-4" />{t("knowledge.documents")}</h4>
+  return <section className="min-w-0 space-y-2 border-t pt-4" onKeyDown={closeOnEscape} aria-label={t("knowledge.documents")}>
+    <h4 className={selectedId ? "sr-only" : "flex items-center gap-2 text-sm font-medium"}><Paperclip aria-hidden className="size-4" />{t("knowledge.documents")}</h4>
     {listingError && <div role="alert" className="space-y-2 text-sm"><p>{t("knowledge.attachmentsFailed")}</p><Button variant="outline" size="sm" onClick={() => { setFiles(null); setListingError(false); setRetry(value => value + 1); }}>{t("knowledge.retry")}</Button></div>}
     {!currentFiles && !listingError && <p role="status" className="text-sm">{t("knowledge.loading")}</p>}
     {currentFiles?.length === 0 && <p className="text-sm text-muted-foreground">{t("knowledge.noAttachments")}</p>}
-    {currentFiles && <ul ref={listRef} hidden={Boolean(selectedId)} className="space-y-2">{currentFiles.map(file => <li key={file.id} className="flex min-w-0 flex-wrap items-center gap-2 rounded-lg border border-border p-3">
-      <FileText aria-hidden className="size-4 shrink-0" /><span className="min-w-0 flex-1 break-words text-sm">{displayPath(file)}<span className="block text-xs text-muted-foreground">{formatLabel(file)} · {Math.ceil(file.size / 1024)} KB</span></span>
+    {currentFiles && <ul ref={listRef} hidden={Boolean(selectedId)} className="divide-y">{currentFiles.map(file => <li key={file.id} className="flex min-w-0 flex-wrap items-center gap-2 py-2">
+      <FileText aria-hidden className="size-4 shrink-0 text-muted-foreground" /><span className="min-w-0 flex-1 break-words text-sm">{displayPath(file)}<span className="block text-xs text-muted-foreground">{formatLabel(file)} · {Math.ceil(file.size / 1024)} KB</span></span>
       <a data-document-id={file.id} href={documentUrl(file.id)} className="inline-flex min-h-8 items-center rounded-md px-2 text-sm font-medium text-primary underline-offset-4 hover:underline focus-visible:outline-2 focus-visible:outline-ring" aria-current={selectedId === file.id ? "page" : undefined} aria-label={`${t("knowledge.openDocument")}: ${file.filename}`} onClick={event => { if (event.button || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return; event.preventDefault(); triggerRef.current = event.currentTarget; navigate(file.id); }}>{t("knowledge.openDocument")}</a>
       <Button variant="outline" size="sm" disabled={busy} aria-label={`${t("knowledge.downloadAttachment")}: ${file.filename}`} onClick={() => void download(file)}><Download aria-hidden className="size-4" />{t("knowledge.downloadAttachment")}</Button>
     </li>)}</ul>}
@@ -220,12 +225,22 @@ function Documents(props: Props) {
   </section>;
 }
 
+/** An image of the document's own record. It is read when the reader comes near it: a document may name a thousand. */
 function SiblingImage({ file, alt, props }: { file: KnowledgeAttachment; alt: string; props: Props }) {
   const { t } = useI18n();
   const { token, projectId, recordId, recordKind } = props;
   const [url, setUrl] = useState<string | null>(null);
   const [failed, setFailed] = useState(false);
+  const [near, setNear] = useState(false);
+  const place = useRef<HTMLSpanElement>(null);
   useEffect(() => {
+    if (!place.current) return;
+    const observer = new IntersectionObserver(entries => { if (entries.some(entry => entry.isIntersecting)) { setNear(true); observer.disconnect(); } }, { rootMargin: "400px" });
+    observer.observe(place.current);
+    return () => observer.disconnect();
+  }, []);
+  useEffect(() => {
+    if (!near) return;
     const abort = new AbortController(); let blobUrl: string | null = null;
     void fetchChecked(file, { token, projectId, recordId, recordKind }, abort.signal).then(bytes => {
       if (abort.signal.aborted) return;
@@ -233,9 +248,9 @@ function SiblingImage({ file, alt, props }: { file: KnowledgeAttachment; alt: st
       blobUrl = URL.createObjectURL(new Blob([bytes], { type: imageMime(file) })); setUrl(blobUrl);
     }).catch(() => { if (!abort.signal.aborted) setFailed(true); });
     return () => { abort.abort(); if (blobUrl) URL.revokeObjectURL(blobUrl); };
-  }, [file, token, projectId, recordId, recordKind]);
+  }, [file, near, token, projectId, recordId, recordKind]);
   if (failed) return <span>{alt || file.filename} — {t("knowledge.documentInvalid")}</span>;
-  if (!url) return <span role="status">{alt || file.filename} — {t("knowledge.documentLoading")}</span>;
+  if (!url) return <span ref={place} role={near ? "status" : undefined}>{alt || file.filename} — {t("knowledge.documentLoading")}</span>;
   return <img src={url} alt={alt || file.filename} className="max-h-[70vh] max-w-full object-contain" onError={() => setFailed(true)} />;
 }
 

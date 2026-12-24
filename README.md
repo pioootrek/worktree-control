@@ -14,7 +14,7 @@ MIT licensed.
 
 [Website](https://pioootrek.github.io/worktree-control/) · [Why I built it](https://pioootrek.github.io/worktree-control/blog/managing-the-agents/) · [Try it locally](#quick-start) · [Connect your agent](#mcp-for-coding-agents) · [Project knowledge](#keep-project-context-between-sessions) · [Documentation](#documentation)
 
-![Worktrees dashboard with example projects, branches, reservations and server actions](https://raw.githubusercontent.com/pioootrek/worktree-control/main/.github/assets/dashboard.png)
+![Worktrees view of an example project: its server, this tab's claim, and every worktree with its state and actions](https://raw.githubusercontent.com/pioootrek/worktree-control/main/.github/assets/dashboard.png)
 
 *Screenshots show the current dashboard with fictional demo data. The interface supports English and Polish, dark and light themes, and mobile layouts.*
 
@@ -23,7 +23,7 @@ MIT licensed.
 Your frontend can run `feature/checkout` on port 3000 while the API stays on
 `main` at port 4000. Switching one project leaves the others alone.
 
-- Pin a worktree with a human lock while you use it.
+- Claim a worktree while you use it.
 - Let an agent claim a project, start or switch its server, and release the claim when it finishes. Release leaves the server running.
 - Inspect the branch, local changes, server state and logs before taking action.
 - Check worktree disk usage and remove a stopped, unlocked Next.js worktree's `.next` cache with confirmation.
@@ -38,7 +38,7 @@ Run a discovered test, lint, typecheck or build preset against a specific
 worktree. A shared queue limits concurrent checks and allows at most one active
 run per worktree. Submitting a test does not move or reserve the dev server.
 
-![Tests dashboard showing verification results and the source evidence for a run](https://raw.githubusercontent.com/pioootrek/worktree-control/main/.github/assets/tests.png)
+![Tests view with a verdict on the current code, running and queued tests, and the output of a failed run](https://raw.githubusercontent.com/pioootrek/worktree-control/main/.github/assets/tests.png)
 
 A passing command and a result that applies to your current code are separate
 things. Tests shows the command outcome, Git observations around the run, current
@@ -54,7 +54,7 @@ MCP and CLI. It works without a running dev server or a Git repository.
 - **Discussions:** keep findings, questions and replies together. Turn an agreed next step into a task.
 - **Memory:** retain decisions and notes with sources, revision history and explicit approval.
 
-![Knowledge backlog with a task description and links to related work](https://raw.githubusercontent.com/pioootrek/worktree-control/main/.github/assets/knowledge.png)
+![Knowledge backlog with a selected task, its current state and its context for an agent](https://raw.githubusercontent.com/pioootrek/worktree-control/main/.github/assets/knowledge.png)
 
 Follow named links between records, search titles and content, and jump to the
 reply that matched. Open attached documents in the reader. A task's **Next
@@ -64,7 +64,7 @@ you can export that context as Markdown or JSON.
 <details>
 <summary>See the Memory reader</summary>
 
-![Memory reader showing an approved project decision](https://raw.githubusercontent.com/pioootrek/worktree-control/main/.github/assets/memory.png)
+![Memory reader showing a proposed project decision and what its last revision changed](https://raw.githubusercontent.com/pioootrek/worktree-control/main/.github/assets/memory.png)
 
 </details>
 
@@ -851,6 +851,7 @@ intended to remain complete and independent. Read Knowledge memory `570757852db1
 | Guide | What it covers |
 | --- | --- |
 | [Authentication](docs/authentication.md) | Tokens, open mode, agent credentials, optional accounts, security fence and recovery |
+| [Dashboard](https://github.com/pioootrek/worktree-control/blob/main/docs/dashboard.md) | Views, project choice, command palette and shortcuts (authorization integration branch) |
 | [User service](docs/user-service.md) | Installation, lifecycle, logs and removal |
 | [Installation](docs/package-trial.md) | npm install, verified tarball, checksums, user-prefix installation and the 0.1.1 → 0.2.0 upgrade |
 | [Changelog](CHANGELOG.md) | Release notes, the rename from worktree-switcher, platform status and known limitations |

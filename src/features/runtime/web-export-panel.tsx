@@ -4,17 +4,12 @@ import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { useI18n } from "@/i18n/provider";
+import { bytes } from "@/features/storage/resource-summary";
 import { registrationTarget, webExportFailureText } from "@/features/system/system-model";
 import { systemFailureMessage, type SystemSession } from "@/features/system/system-session";
 import type { GodotWebStatusDto } from "@/shared/contracts/system-results";
 import { AlertTriangle, CheckCircle2, CircleDashed, ExternalLink, Eye, EyeOff, LoaderCircle, RefreshCw, XCircle } from "lucide-react";
 import { useState } from "react";
-
-function bytes(value: number) {
-  const units = ["B", "KiB", "MiB", "GiB"];
-  const unit = value > 0 ? Math.min(3, Math.floor(Math.log(value) / Math.log(1024))) : 0;
-  return `${(value / 1024 ** unit).toFixed(unit ? 1 : 0)} ${units[unit]}`;
-}
 
 type WebExportView = NonNullable<GodotWebStatusDto["export"]>;
 
@@ -23,7 +18,7 @@ const STATE_ICON: Record<WebExportView["state"], typeof CheckCircle2> = {
 };
 
 /** Status and actions of the managed Godot Web export of one registration. */
-export function WebExportPanel({ name, registrationId, mappingVersion, port, running, status, session, rebuildable = true, heading: Heading = "h3" }: {
+export function WebExportPanel({ name, registrationId, mappingVersion, port, running, status, session, rebuildable }: {
   name: string;
   registrationId: string;
   mappingVersion: number | null;
@@ -33,8 +28,7 @@ export function WebExportPanel({ name, registrationId, mappingVersion, port, run
   status: WebExportView | null;
   session: SystemSession | null;
   /** A hint of `runtime:control`; without it no rebuild is offered. */
-  rebuildable?: boolean;
-  heading?: "h3" | "h5";
+  rebuildable: boolean;
 }) {
   const { t, locale } = useI18n();
   const [pending, setPending] = useState(false);
@@ -55,10 +49,10 @@ export function WebExportPanel({ name, registrationId, mappingVersion, port, run
     finally { setPending(false); }
   };
 
-  return <section data-web-export className="mb-4 space-y-3 rounded-md border border-border bg-background/35 px-4 py-3" aria-labelledby={`web-export-${registrationId}`}>
+  return <section data-web-export className="mb-4 grid gap-2 rounded-lg border px-3 py-2.5" aria-labelledby={`web-export-${registrationId}`}>
     <div className="flex flex-wrap items-center justify-between gap-3">
       <div className="flex min-w-0 flex-wrap items-center gap-2">
-        <Heading id={`web-export-${registrationId}`} className="font-mono text-[10px] uppercase tracking-[0.16em] text-muted-foreground">{t("webExport.title")}</Heading>
+        <h3 id={`web-export-${registrationId}`} className="text-sm font-medium">{t("webExport.title")}</h3>
         <Badge variant={state === "failed" ? "destructive" : state === "ready" ? "secondary" : "outline"} role="status" aria-live="polite">
           <Icon className={state === "queued" || state === "building" ? "animate-spin motion-reduce:animate-none" : undefined} aria-hidden />
           {t(`webExport.state.${state}`)}
@@ -72,7 +66,7 @@ export function WebExportPanel({ name, registrationId, mappingVersion, port, run
           <a href={previewUrl} target="_blank" rel="noopener noreferrer"><ExternalLink aria-hidden />{t("webExport.open")}</a>
         </Button> : null}
         {rebuildable ? <Button size="sm" variant="secondary" onClick={() => void rebuild()} disabled={!running || pending || !session} aria-describedby={!running ? `web-export-reason-${registrationId}` : undefined}>
-          {pending ? <LoaderCircle className="animate-spin" aria-hidden /> : <RefreshCw aria-hidden />}{t("webExport.rebuild")}
+          {pending ? <LoaderCircle className="animate-spin motion-reduce:animate-none" aria-hidden /> : <RefreshCw aria-hidden />}{t("webExport.rebuild")}
         </Button> : null}
       </div>
     </div>

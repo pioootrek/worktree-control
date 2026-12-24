@@ -2,6 +2,7 @@ import { expect, test } from "@playwright/test";
 import { readFile } from "node:fs/promises";
 import { dashboardFixture, emitChange, mountDashboard, openStreams } from "./dashboard-fixture";
 import { selectLanguage } from "./shell-actions";
+import { en } from "./system-support";
 
 for (const width of [390, 1440]) {
   test(`log console scopes sources, searches literal text and exports clean logs at ${width}px`, async ({ page }) => {
@@ -41,12 +42,22 @@ for (const width of [390, 1440]) {
     await console.getByRole("button", { name: "Next match", exact: true }).click();
     await expect(console.locator('[data-current-hit="true"]')).toHaveText("error");
     await expect(text).toContainText("context line");
+    // Enter in the search walks the hits of every console in their order, and wraps from the last one to the first.
+    await search.press("Enter");
+    await expect(console.locator('[data-current-hit="true"]')).toHaveText("ERROR");
+    await search.press("Enter");
+    await expect(console.locator('[data-current-hit="true"]')).toHaveText("error");
+    await search.press("Enter");
+    await expect(otherConsole.locator('[data-current-hit="true"]')).toBeInViewport();
+    await search.press("Shift+Enter");
+    await search.press("Shift+Enter");
+    await expect(console.locator('[data-current-hit="true"]')).toHaveText("ERROR");
     await search.fill("[a].*");
     await expect(console.locator("mark")).toHaveCount(1);
-    await console.getByRole("button", { name: "Copy displayed buffer", exact: true }).click();
+    await console.getByRole("button", { name: "Copy shown lines", exact: true }).click();
     expect(await page.evaluate(() => (window as unknown as { copiedLogs: string }).copiedLogs)).toContain("ERROR one\ncontext line\nerror two");
     const downloadEvent = page.waitForEvent("download");
-    await console.getByRole("button", { name: "Download displayed buffer", exact: true }).click();
+    await console.getByRole("button", { name: "Download shown lines", exact: true }).click();
     const download = await downloadEvent;
     expect(download.suggestedFilename()).toBe("Fixture-Web-logs.txt");
     expect(await readFile((await download.path())!, "utf8")).not.toContain("\u001b");
@@ -90,6 +101,18 @@ test("log reading pauses a rolling buffer and resumes at new output without addi
   const viewport = console.getByRole("region", { name: "Log console" });
   const bottomDistance = () => viewport.evaluate((e) => e.scrollHeight - e.clientHeight - e.scrollTop);
   await expect.poll(bottomDistance).toBeLessThan(24);
+  // Whole lines alone: neither the height nor the end cuts one.
+  const cut = () => viewport.evaluate((e) => {
+    const top = e.getBoundingClientRect().top;
+    const first = [...e.querySelectorAll("[data-log-line]")].map(line => line.getBoundingClientRect()).find(line => line.bottom > top + 1)!;
+    return Math.abs(first.top - top) + e.clientHeight % first.height;
+  });
+  await expect.poll(cut).toBeLessThan(1);
+  // A smaller window is not the user's scrolling: the console keeps following, still in whole lines.
+  await page.setViewportSize({ width: 1100, height: 613 });
+  await expect.poll(bottomDistance).toBeLessThan(1);
+  await expect.poll(cut).toBeLessThan(1);
+  await expect(console.getByRole("button", { name: "Pause view", exact: true })).toBeVisible();
   await viewport.evaluate((e) => { e.scrollTop = 0; });
   await expect(console.getByRole("button", { name: "Follow output", exact: true })).toBeVisible();
   snapshot.runtime.logs = [...snapshot.runtime.logs.slice(1), "new-line-at-the-end"];
@@ -135,6 +158,12 @@ test("aggregate log search leaves empty and zero-match consoles compact", async 
   }
   await expect(consoleOf("failing")).toContainText("Matches: 1");
   await expect(consoleOf("failing").locator("mark")).toHaveText("ERROR");
+  // Folded, the console still says that its count is of held lines, and offers to follow again.
+  await consoleOf("failing").getByRole("button", { name: en("logsView.collapse", { project: "Failing worker" }) }).click();
+  await expect(consoleOf("failing").locator("[data-log-lines]")).toHaveCount(0);
+  await expect(consoleOf("failing")).toContainText(en("logsView.paused"));
+  await consoleOf("failing").getByRole("button", { name: en("logsView.follow"), exact: true }).click();
+  await expect(consoleOf("failing")).not.toContainText(en("logsView.paused"));
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
   expect(errors).toEqual([]);
 });
@@ -206,4 +235,52 @@ test("a zero-hit search follows live logs after its console remounts", async ({ 
   await expect(console.getByRole("button", { name: "Collapse logs: Fixture Web" })).toHaveAttribute("aria-expanded", "true");
   await expect(console.locator("mark")).toHaveText("READY");
   expect(errors).toEqual([]);
+});
+
+test("error lines are marked, reached from the newest one, and hold the console still", async ({ page }) => {
+  const data = dashboardFixture();
+  const snapshot = data.projects[0];
+  snapshot.runtime.phase = "running"; snapshot.runtime.startedAt = "2026-09-13T12:00:00Z"; snapshot.runtime.worktreePath = snapshot.worktrees[0].path;
+  snapshot.runtime.logs = Array.from({ length: 200 }, (_, i) => i === 20 ? "TypeError: first" : i === 120 ? "ERROR second" : i === 121 ? "warn - slow" : i === 122 ? "Compiled with 0 errors" : `line ${i}`);
+  const { errors } = await mountDashboard(page, data);
+  await page.getByRole("navigation").getByRole("button", { name: "Logs", exact: true }).click();
+  const console = page.locator("[data-log-console]");
+  await expect(console.locator('[data-log-level="error"]')).toHaveText(["TypeError: first", "ERROR second"]);
+  await expect(console.locator('[data-log-level="warning"]')).toHaveText(["warn - slow"]);
+  const next = console.getByRole("button", { name: en("logsView.errors", { count: 2 }), exact: true });
+  const current = console.locator("[data-current-error]");
+  await next.click();
+  await expect(current).toHaveText("ERROR second");
+  await expect(current).toBeInViewport();
+  await expect(console.getByRole("button", { name: "Follow output", exact: true })).toBeVisible();
+  await next.click();
+  await expect(current).toHaveText("TypeError: first");
+  await expect(current).toBeInViewport();
+  await next.click();
+  await expect(current).toHaveText("ERROR second");
+  await console.getByRole("button", { name: "Follow output", exact: true }).click();
+  await expect(current).toHaveCount(0);
+  await expect(console.getByText("line 199", { exact: true })).toBeInViewport();
+  expect(errors).toEqual([]);
+});
+
+test("the project's heading stays in view while its console scrolls past, and a server that never ran says so", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 420 });
+  const data = dashboardFixture();
+  const first = data.projects[0];
+  Object.assign(first.runtime, { phase: "running", startedAt: "2026-09-13T12:00:00Z", worktreePath: first.worktrees[0].path, logs: Array.from({ length: 60 }, (_, i) => `line ${i}`) });
+  const idle = structuredClone(first);
+  idle.project.id = "idle"; idle.project.name = "Idle API";
+  Object.assign(idle.runtime, { phase: "stopped", startedAt: null, worktreePath: null, logs: [] });
+  data.projects.push(idle);
+  await mountDashboard(page, data);
+  await page.getByRole("combobox", { name: /Choose project/ }).click();
+  await page.getByRole("option", { name: /All projects/ }).click();
+  await page.getByRole("navigation").getByRole("button", { name: "Logs", exact: true }).click();
+  const console = page.locator('[data-log-console][data-project-id="web"]');
+  await console.evaluate(element => window.scrollBy(0, element.getBoundingClientRect().bottom - 180));
+  await expect(console.getByRole("heading", { name: "Fixture Web" })).toBeInViewport({ ratio: 1 });
+  const idleConsole = page.locator('[data-log-console][data-project-id="idle"]');
+  await idleConsole.getByRole("button", { name: "Expand logs: Idle API" }).click();
+  await expect(idleConsole).toContainText(en("logsView.neverRan"));
 });

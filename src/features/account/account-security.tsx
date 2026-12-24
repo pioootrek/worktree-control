@@ -1,11 +1,13 @@
 "use client";
 
-import { useState } from "react";
+import { type ReactNode, useState } from "react";
+import { CopyButton } from "@/components/copy-button";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { useI18n } from "@/i18n/provider";
+import { cn } from "@/lib/utils";
 import { AlertTriangle, CheckCircle2, LoaderCircle } from "lucide-react";
 import { AccountApiError, changePassword, passkeyOptions, passkeyVerify, totpEnable, totpVerify } from "./account-client";
 import { serializeRegistration, serializeAssertion, toCredentialCreationOptions, toCredentialRequestOptions, webAuthnAvailable } from "./webauthn";
@@ -22,11 +24,39 @@ export function AccountSecurity({ onEnrollmentComplete, onSessionLost }: {
   onSessionLost: () => void;
 }) {
   return (
-    <div className="mx-auto grid max-w-2xl gap-8 px-4 py-8">
+    <div className="mx-auto grid max-w-2xl divide-y px-4 py-2">
       <ChangePasswordForm onSessionLost={onSessionLost} />
       <TotpEnrollment onComplete={() => onEnrollmentComplete("account.totpEnrolled")} onSessionLost={onSessionLost} />
       <PasskeyEnrollment onComplete={() => onEnrollmentComplete("account.passkeyEnrolled")} onSessionLost={onSessionLost} />
     </div>
+  );
+}
+
+const focusNode = (node: HTMLElement | null) => { node?.focus(); };
+
+/** One way to sign in: what it is, what changing it does, then the form. */
+function Method({ id, title, help, children }: { id: string; title: string; help?: string; children: ReactNode }) {
+  return (
+    <section aria-labelledby={id} className="grid gap-4 py-6">
+      <div className="grid gap-1">
+        <h2 id={id} className="text-base font-semibold">{title}</h2>
+        {help && <p className="text-sm text-pretty text-muted-foreground">{help}</p>}
+      </div>
+      {children}
+    </section>
+  );
+}
+
+/** The steps of an enrollment, so the user sees how far the end is. */
+function Steps({ steps, current }: { steps: readonly string[]; current: number }) {
+  return (
+    <ol className="flex flex-wrap gap-x-5 gap-y-1 text-xs">
+      {steps.map((step, index) => (
+        <li key={step} aria-current={index === current ? "step" : undefined} className={cn("flex items-baseline gap-1.5", index === current ? "font-medium" : "text-muted-foreground")}>
+          <span className="font-mono">{index + 1}</span>{step}
+        </li>
+      ))}
+    </ol>
   );
 }
 
@@ -59,20 +89,22 @@ function ChangePasswordForm({ onSessionLost }: { onSessionLost: () => void }) {
   };
 
   return (
-    <form className="space-y-4 rounded-xl border border-border bg-card/30 p-5" onSubmit={submit}>
-      <h2 className="text-lg font-semibold">{t("account.changePassword")}</h2>
+    <Method id="account-security-password" title={t("account.password")}>
       {error && <Alert variant="destructive"><AlertTriangle aria-hidden /><AlertDescription>{error}</AlertDescription></Alert>}
       {done && <Alert variant="success"><CheckCircle2 aria-hidden /><AlertDescription>{t("account.passwordChanged")}</AlertDescription></Alert>}
-      <div className="space-y-1.5">
-        <Label htmlFor="account-current-password">{t("account.currentPassword")}</Label>
-        <Input id="account-current-password" type="password" autoComplete="current-password" required maxLength={256} value={currentPassword} onChange={event => setCurrentPassword(event.target.value)} />
-      </div>
-      <div className="space-y-1.5">
-        <Label htmlFor="account-new-password">{t("account.newPassword")}</Label>
-        <Input id="account-new-password" type="password" autoComplete="new-password" required minLength={12} maxLength={256} value={newPassword} onChange={event => setNewPassword(event.target.value)} />
-      </div>
-      <Button type="submit" disabled={busy}>{busy && <LoaderCircle className="size-4 animate-spin motion-reduce:animate-none" aria-hidden />}{t("account.changePassword")}</Button>
-    </form>
+      <form className="grid max-w-sm gap-4" onSubmit={submit}>
+        <div className="grid gap-1.5">
+          <Label htmlFor="account-current-password">{t("account.currentPassword")}</Label>
+          <Input id="account-current-password" type="password" autoComplete="current-password" required maxLength={256} value={currentPassword} onChange={event => setCurrentPassword(event.target.value)} />
+        </div>
+        <div className="grid gap-1.5">
+          <Label htmlFor="account-new-password">{t("account.newPassword")}</Label>
+          <Input id="account-new-password" type="password" autoComplete="new-password" required minLength={12} maxLength={256} aria-describedby="account-new-password-help" value={newPassword} onChange={event => setNewPassword(event.target.value)} />
+          <p id="account-new-password-help" className="text-xs text-muted-foreground">{t("account.newPasswordHelp")}</p>
+        </div>
+        <Button type="submit" variant="outline" className="w-fit" disabled={busy}>{busy && <LoaderCircle className="animate-spin motion-reduce:animate-none" aria-hidden />}{t("account.changePassword")}</Button>
+      </form>
+    </Method>
   );
 }
 
@@ -113,34 +145,34 @@ function TotpEnrollment({ onComplete, onSessionLost }: { onComplete: () => void;
   };
 
   return (
-    <div className="space-y-4 rounded-xl border border-border bg-card/30 p-5">
-      <div className="space-y-1.5">
-        <h2 className="text-lg font-semibold">{t("account.totpEnable")}</h2>
-        <p className="text-sm text-muted-foreground">{t("account.totpEnableHelp")}</p>
-      </div>
+    <Method id="account-security-totp" title={t("account.totpHeading")} help={t("account.totpEnableHelp")}>
+      <Steps current={uri ? 1 : 0} steps={[t("account.totpStep.confirm"), t("account.totpStep.add")]} />
       {error && <Alert variant="destructive"><AlertTriangle aria-hidden /><AlertDescription>{error}</AlertDescription></Alert>}
       {!uri ? (
-        <form className="space-y-4" onSubmit={start}>
-          <div className="space-y-1.5">
+        <form className="grid max-w-sm gap-4" onSubmit={start}>
+          <div className="grid gap-1.5">
             <Label htmlFor="account-totp-password">{t("account.totpPasswordPrompt")}</Label>
             <Input id="account-totp-password" type="password" autoComplete="current-password" required maxLength={256} value={password} onChange={event => setPassword(event.target.value)} />
           </div>
-          <Button type="submit" disabled={busy}>{busy && <LoaderCircle className="size-4 animate-spin motion-reduce:animate-none" aria-hidden />}{t("account.totpEnable")}</Button>
+          <Button type="submit" variant="outline" className="w-fit" disabled={busy}>{busy && <LoaderCircle className="animate-spin motion-reduce:animate-none" aria-hidden />}{t("account.totpEnable")}</Button>
         </form>
       ) : (
-        <form className="space-y-4" onSubmit={confirm}>
-          <div className="space-y-1.5">
+        <form className="grid gap-4" onSubmit={confirm}>
+          <div className="grid gap-1.5">
             <Label htmlFor="account-totp-uri">{t("account.totpUri")}</Label>
-            <Input id="account-totp-uri" readOnly value={uri} className="font-mono text-xs" onFocus={event => event.currentTarget.select()} />
+            <div className="flex items-center gap-1">
+              <Input ref={focusNode} id="account-totp-uri" readOnly value={uri} className="font-mono text-xs" onFocus={event => event.currentTarget.select()} />
+              <CopyButton value={uri} label={t("account.totpUriCopy")} />
+            </div>
           </div>
-          <div className="space-y-1.5">
+          <div className="grid max-w-sm gap-1.5">
             <Label htmlFor="account-totp-confirm">{t("account.totpCode")}</Label>
-            <Input id="account-totp-confirm" inputMode="numeric" autoComplete="one-time-code" pattern="[0-9]{6}" minLength={6} maxLength={6} required value={code} onChange={event => setCode(event.target.value)} />
+            <Input id="account-totp-confirm" className="font-mono tracking-widest" inputMode="numeric" autoComplete="one-time-code" pattern="[0-9]{6}" minLength={6} maxLength={6} required value={code} onChange={event => setCode(event.target.value)} />
           </div>
-          <Button type="submit" disabled={busy}>{busy && <LoaderCircle className="size-4 animate-spin motion-reduce:animate-none" aria-hidden />}{t("account.verify")}</Button>
+          <Button type="submit" className="w-fit" disabled={busy}>{busy && <LoaderCircle className="animate-spin motion-reduce:animate-none" aria-hidden />}{t("account.verify")}</Button>
         </form>
       )}
-    </div>
+    </Method>
   );
 }
 
@@ -189,17 +221,14 @@ function PasskeyEnrollment({ onComplete, onSessionLost }: { onComplete: () => vo
 
   if (!webAuthnAvailable()) return null;
   return (
-    <div className="space-y-4 rounded-xl border border-border bg-card/30 p-5">
-      <div className="space-y-1.5">
-        <h2 className="text-lg font-semibold">{t("account.passkeyEnroll")}</h2>
-        <p className="text-sm text-muted-foreground">{t("account.passkeyEnrollHelp")}</p>
-      </div>
+    <Method id="account-security-passkey" title={t("account.passkeyHeading")} help={t("account.passkeyEnrollHelp")}>
+      <Steps current={staged ? 1 : 0} steps={[t("account.passkeyStep.create"), t("account.passkeyStep.confirm")]} />
       {error && <Alert variant="destructive"><AlertTriangle aria-hidden /><AlertDescription>{error}</AlertDescription></Alert>}
       {staged && <Alert variant="success"><CheckCircle2 aria-hidden /><AlertDescription>{t("account.passkeyStaged")}</AlertDescription></Alert>}
-      <Button type="button" disabled={busy} onClick={() => void enroll()}>
-        {busy && <LoaderCircle className="size-4 animate-spin motion-reduce:animate-none" aria-hidden />}
+      <Button type="button" variant={staged ? "default" : "outline"} className="w-fit" disabled={busy} onClick={() => void enroll()}>
+        {busy && <LoaderCircle className="animate-spin motion-reduce:animate-none" aria-hidden />}
         {t(staged ? "account.passkeyConfirm" : "account.passkeyEnroll")}
       </Button>
-    </div>
+    </Method>
   );
 }

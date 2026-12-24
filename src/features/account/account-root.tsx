@@ -5,20 +5,23 @@ import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { useI18n } from "@/i18n/provider";
 import { Dashboard } from "@/features/dashboard/dashboard";
+import { removeAccountSelection } from "@/features/dashboard/project-selection";
+import { forgetAddressedProject } from "@/features/shell/use-view-address";
 import { AlertTriangle, LoaderCircle } from "lucide-react";
 import type { BrowserAuthenticationStatus } from "@/shared/contracts/authentication";
 import { authStatus } from "./account-client";
-import { AccountDashboard, type SessionLostNotice } from "./account-dashboard";
+import { AccountWorkspace } from "./account-workspace";
 import { LoginForm } from "./login-form";
+import type { SessionLostNotice } from "./session-lost-notice";
 import { useAccountSession } from "./use-account-session";
 
 /**
  * Mode switch for the static export. The public `GET /api/auth/status`
  * decides which surface the controller offers: closed account mode renders
- * the account flow, open/token modes render the legacy dashboard untouched.
+ * the account flow, open/token modes render the dashboard of the installation.
  * Only a definitive, well-formed 200 answer selects a surface. Account mode
  * with an unavailable provider and every probe error or malformed answer
- * render a retriable state instead of a misleading legacy token dashboard.
+ * render a retriable state instead of a misleading token form.
  */
 type ProbeOutcome = "legacy" | "account" | "unavailable" | "error";
 
@@ -87,16 +90,22 @@ function AccountApp() {
   // A late answer from an earlier session generation is ignored, so it can neither end nor relabel the current one.
   const activeGeneration = state.phase === "authenticated" ? state.generation : null;
   const sessionLost = useCallback((noticeKey?: SessionLostNotice) => {
-    if (activeGeneration !== null && lost(activeGeneration)) setNotice(noticeKey ?? "account.sessionLost");
+    if (activeGeneration === null || !lost(activeGeneration)) return;
+    forgetAddressedProject();
+    setNotice(noticeKey ?? "account.sessionLost");
   }, [activeGeneration, lost]);
+  // The project chosen last does not wait here for the next account. An address opened without a session is a link and keeps what it names.
+  useEffect(removeAccountSelection, []);
+  const { phase } = state;
+  useEffect(() => { if (phase === "signingOut") forgetAddressedProject(); }, [phase]);
   const authenticated = async () => {
     setNotice(null);
     await established();
   };
-  const signOut = () => {
+  const signOut = useCallback(() => {
     setNotice(null);
     void end();
-  };
+  }, [end]);
 
   if (state.phase === "loading" || state.phase === "signingOut") {
     return <p role="status" className="grid min-h-dvh place-items-center text-muted-foreground">
@@ -123,8 +132,9 @@ function AccountApp() {
   }
   if (state.phase === "anonymous") return <LoginForm notice={notice} onAuthenticated={authenticated} />;
   return (
-    <AccountDashboard
+    <AccountWorkspace
       key={state.generation}
+      generation={state.generation}
       session={state.session}
       coordination={state.coordination}
       onSignOut={signOut}

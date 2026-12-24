@@ -1,13 +1,16 @@
+import type { ConfiguredSnapshot } from "@/features/configuration/configuration-model";
 import {
   ProjectReadError, projectRegistrations, registrationWorktrees, systemOperation, type ProjectStatusResult,
 } from "@/features/projects/project-reads-client";
 import { eachBounded, readOutcome, type Outcome, type RefreshReadOptions } from "@/features/projects/read-outcome";
+import { NO_TEST_ACTIVITY } from "@/features/verification/test-activity";
 import type { DiscoveredWorktree, RegistrationWorktrees } from "@/shared/contracts/operations";
 import { STORAGE_READ_MAX_PATHS } from "@/shared/contracts/system-operations";
 import type { StorageSnapshotDto } from "@/shared/contracts/system-results";
+import type { SessionAccess } from "./session-access";
 
 /**
- * The installation dashboard's own reads per project and registration, for `use-dashboard.ts`. Each answers for one
+ * The workspace's own reads per project and registration, for `use-dashboard.ts`. Each answers for one
  * registration or project alone: a failure is kept with it and never hides another. A refused credential and a
  * cancellation reject the whole refresh.
  */
@@ -71,4 +74,24 @@ export function readStorage(registrationId: string, paths: readonly string[], op
     }
     return snapshots;
   }, options);
+}
+
+/**
+ * The snapshot without what the session may not read any more. A denied read is not sent, so no refusal would clear what
+ * an earlier permission had shown; it is gone, not failed.
+ */
+export function keepPermitted(snapshot: ConfiguredSnapshot, access: SessionAccess): ConfiguredSnapshot {
+  const denied = (permission: "config:read" | "logs:read" | "storage:read" | "tests:read") => access.project(snapshot.project.id, permission) === "denied";
+  const { failure } = snapshot.runtime;
+  const exported = snapshot.godotWeb?.export;
+  return {
+    ...snapshot,
+    ...(denied("logs:read") && failure ? { runtime: { ...snapshot.runtime, failure: { code: failure.code } } } : {}),
+    ...(denied("logs:read") && exported?.lastFailure ? { godotWeb: { ...snapshot.godotWeb!, export: { ...exported, lastFailure: { ...exported.lastFailure, message: undefined } } } } : {}),
+    ...(denied("config:read") ? {
+      project: { ...snapshot.project, repositoryPath: null }, configuration: null, configurationFailure: null, godotWeb: null, godotWebFailure: null,
+    } : {}),
+    ...(denied("storage:read") ? { storage: [], storageFailure: null } : {}),
+    ...(denied("tests:read") ? { presets: null, presetsFailure: null, tests: NO_TEST_ACTIVITY } : {}),
+  };
 }

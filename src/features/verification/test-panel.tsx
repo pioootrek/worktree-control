@@ -1,29 +1,28 @@
 "use client";
 
+import { Combobox } from "@/components/combobox";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
-import { Label } from "@/components/ui/label";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Kbd } from "@/components/ui/kbd";
 import { presetParts, type ConfigurationAccess, type DiscoveredPreset, type RegistrationConfiguration } from "@/features/configuration/configuration-model";
 import { PresetSettings } from "@/features/configuration/preset-settings";
 import type { ConfigurationSession } from "@/features/configuration/use-configuration-session";
 import { useI18n } from "@/i18n/provider";
 import { AlertTriangle, LoaderCircle, Play } from "lucide-react";
-import { useRef, useState } from "react";
+import { type KeyboardEvent, type RefObject, useRef, useState } from "react";
 
-import { testRunFailureMessage, type TestRunSession } from "./test-run-session";
+import { enqueueTest, type EnqueueControls } from "./enqueue-test";
+import { lastTestChoice } from "./test-choice";
 
-/**
- * What a dashboard hands its enqueue controls (D3-7): the session that sends `test_run.enqueue` (bound to the tab's
- * coordination session, which becomes the run's originating session) and the exact own claim to present. A claim is
- * never acquired for a test: `reservation` resolves the ID of this session's own claim when it pins the same
- * worktree, and null otherwise; the controller still decides, and refuses a worktree another session reserved.
- */
-export interface EnqueueControls {
-  session: TestRunSession | null;
-  reservation: (registrationId: string, worktreePath: string) => Promise<string | null>;
-  /** Runs changed: the dashboard reads them again. */
-  onQueued?: () => void;
+export type { EnqueueControls };
+
+/** Enter on a closed list of a test's choice starts the test; Space opens the list. */
+export function startOnEnter(event: KeyboardEvent<HTMLElement>, start: HTMLButtonElement | null) {
+  // React also hands over what happens in the open list, which stands outside this element.
+  if (event.key !== "Enter" || !event.currentTarget.contains(event.target as Node)) return;
+  event.preventDefault();
+  // The Enter that chose an item may still be held down when its list has closed.
+  if (!event.repeat) start?.click();
 }
 
 /**
@@ -53,6 +52,7 @@ export function TestPanel({
   mappingVersion,
   onQueued,
   enqueue,
+  startRef,
 }: {
   projectId: string;
   worktreePath: string;
@@ -66,9 +66,11 @@ export function TestPanel({
   mappingVersion: number | null;
   onQueued: () => void;
   enqueue: EnqueueControls;
+  /** The button that starts the test, for the choices above this panel. */
+  startRef: RefObject<HTMLButtonElement | null>;
 }) {
   const { t } = useI18n();
-  const [presetId, setPresetId] = useState(presets[0]?.id ?? "");
+  const [presetId, setPresetId] = useState(() => lastTestChoice(enqueue.session?.owner, projectId)?.presetId ?? "");
   const effectivePresetId = presets.some((preset) => preset.id === presetId) ? presetId : presets[0]?.id ?? "";
   const [pending, setPending] = useState(false);
   /** Set before the first await: a second click before the re-render sends nothing. */
@@ -80,55 +82,32 @@ export function TestPanel({
   const [error, setError] = useState<string | null>(null);
 
   const run = async () => {
-    const testSession = enqueue.session;
-    if (sending.current || pending || settingsPending || !testSession) return;
+    if (sending.current || pending || settingsPending || !enqueue.session) return;
     sending.current = true;
     setPending(true);
     setError(null);
-    try {
-      // The exact own claim, read now: a claim that cannot be read is never guessed, and nothing is sent.
-      let reservationId: string | null;
-      try { reservationId = await enqueue.reservation(projectId, worktreePath); } catch {
-        setError(t("tests.reservationUnknown"));
-        return;
-      }
-      await testSession.write("test_run.enqueue", {
-        registrationId: projectId, worktreePath, presetId: effectivePresetId,
-        ...(mappingVersion === null ? {} : { expectedMappingVersion: mappingVersion }),
-        ...(reservationId === null ? {} : { reservationId }),
-      }, t("tests.queuedNotice"));
-      enqueue.onQueued?.();
-      onQueued();
-    } catch (cause) {
-      setError(testRunFailureMessage(cause, t("projectManage.failure.failed")));
-    } finally {
-      sending.current = false;
-      setPending(false);
-    }
+    const failure = await enqueueTest(enqueue, { registrationId: projectId, worktreePath, presetId: effectivePresetId, mappingVersion }, t);
+    sending.current = false;
+    setPending(false);
+    if (failure !== null) return setError(failure);
+    onQueued();
   };
 
   return (
     <section className="space-y-4" aria-label={t("tests.tab")}>
       {discoveryError ? <Alert variant="destructive" data-discovery-error><AlertTriangle aria-hidden /><AlertDescription>{discoveryError}</AlertDescription></Alert> : null}
       {discoveryWarning ? <Alert variant="warning" role="status" data-discovery-stale><AlertTriangle aria-hidden /><AlertTitle>{t("tests.discoveryStale")}</AlertTitle><AlertDescription>{discoveryWarning}</AlertDescription></Alert> : null}
-      <div className="grid gap-3 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-end">
-        <div className="space-y-2">
-          <Label htmlFor={`test-preset-${projectId}`}>{t("tests.preset")}</Label>
-          <Select value={effectivePresetId} onValueChange={setPresetId} disabled={pending || settingsPending || presets.length === 0}>
-            <SelectTrigger id={`test-preset-${projectId}`} className="w-full min-w-0 *:data-[slot=select-value]:min-w-0"><SelectValue placeholder={t("tests.noPresets")} /></SelectTrigger>
-            <SelectContent position="popper" className="max-w-[calc(100vw-2rem)]">{presets.map((preset) => {
-              const { name, adapter } = presetParts(preset.id);
-              return <SelectItem key={preset.id} value={preset.id}><span className="truncate" title={preset.id}>{name} · {adapter}</span></SelectItem>;
-            })}</SelectContent>
-          </Select>
-        </div>
-        <Button onClick={() => void run()} disabled={pending || settingsPending || !effectivePresetId || !worktreePath || !enqueue.session}>
-          {pending ? <LoaderCircle className="animate-spin" aria-hidden /> : <Play aria-hidden />}{t("tests.run")}
-        </Button>
+      <div onKeyDown={(event) => startOnEnter(event, startRef.current)}>
+        <Combobox label={t("tests.preset")} value={selectedPreset?.id ?? null} onValueChange={setPresetId} placeholder={t("tests.noPreset")}
+          disabled={pending || settingsPending || presets.length === 0} className="w-full sm:w-full sm:max-w-none"
+          items={presets.map(({ id }) => {
+            const { name, adapter } = presetParts(id);
+            return { value: id, label: adapter ? `${name} · ${adapter}` : name };
+          })} />
       </div>
       {selectedPreset && !selectedPreset.enqueueable && <p className="text-sm text-muted-foreground" data-preset-not-enqueueable>{t("tests.notEnqueueable")}</p>}
       {selectedPreset ? (
-        <details className="space-y-2 rounded-md border bg-muted/50 p-3"><summary className="cursor-pointer text-sm">{t("testView.advanced")}</summary>
+        <details className="space-y-2"><summary className="cursor-pointer text-sm text-muted-foreground">{t("testView.advanced")}</summary>
           <PresetSettings key={selectedPreset.id} registrationId={projectId} mappingVersion={mappingVersion} worktreePath={worktreePath} preset={selectedPreset}
             configuration={configuration} configurationFailure={configurationFailure} session={session} access={access} setError={setError}
             busy={pending} onPending={setSettingsPending} />
@@ -136,6 +115,12 @@ export function TestPanel({
       ) : null}
       {presets.length === 0 && !discoveryError ? <p className="text-sm text-muted-foreground">{t("tests.noPresets")}</p> : null}
       {error ? <Alert variant="destructive" role="alert" data-test-panel-error><AlertTriangle aria-hidden /><AlertDescription className="break-words">{error}</AlertDescription></Alert> : null}
+      <div className="flex items-center justify-end gap-3">
+        <p className="text-xs text-muted-foreground max-sm:hidden"><Kbd>Enter</Kbd> {t("tests.enterStarts")}</p>
+        <Button ref={startRef} onClick={() => void run()} disabled={pending || settingsPending || !effectivePresetId || !worktreePath || !enqueue.session}>
+          {pending ? <LoaderCircle className="animate-spin motion-reduce:animate-none" aria-hidden /> : <Play aria-hidden />}{t("tests.run")}
+        </Button>
+      </div>
     </section>
   );
 }

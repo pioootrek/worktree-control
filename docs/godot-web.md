@@ -124,8 +124,9 @@ watched path. **Export again** resumes them.
 
 ## Set it up
 
-Dashboard: open the project's **Godot Web settings**, choose the exporter and
-save while the server is stopped. **Disable Godot Web** returns the project to
+Dashboard: stop the server, open **Configuration → Godot Web**, choose the
+exporter and select **Save and enable Godot Web**. In released versions, open
+the project's **Godot Web settings** instead. **Disable Godot Web** returns the project to
 verification-only. Registration also offers the **Godot Web** preset; it starts
 with the standard `Web` preset configuration.
 

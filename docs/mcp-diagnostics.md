@@ -141,7 +141,15 @@ identifies how many agents are running.
 
 ## Dashboard Sessions
 
-Open **Resources → Sessions** in the installation dashboard, including when
+On the integration branch, open **System** and find **MCP sessions**. It is
+there also when no project is registered, and for an account with
+`diagnostics:read`. The session list comes first and covers the legacy
+endpoint alone. Expand **Shared MCP capacity** for the places on both
+endpoints, with **Place breakdown** and **Decisions since controller start**
+inside it. **Refresh sessions** reads everything again.
+
+In released versions, open **Resources → Sessions** in the installation
+dashboard, including when
 no runtime project is registered. **Shared MCP capacity** shows how many
 places both endpoints occupy, how many belong to the busiest owner and
 how many operations sessions await first use. Expand **Place breakdown**
@@ -176,7 +184,8 @@ renewal policy, the effective close deadline and remaining absolute lifetime.
 A null activity timestamp means no qualifying activity has been observed; it
 never proves an agent is dead. Local labels do not identify clients, credentials
 or projects, and the snapshot has no per-session claim project, worktree or
-lease expiry. Recent closures show time, reason and operations at close; they
+lease expiry. The **Claims** column counts the project claims a session holds;
+the line below the table says so. Recent closures show time, reason and operations at close; they
 have no session labels. Omitted details remain explicit beside aggregate counts.
 
 Controller RSS/CPU has its own scope and sample age, separate from the existing
@@ -184,7 +193,7 @@ managed-server resources. Unknown first CPU samples remain unknown. Effective
 policy values are positive; zero does not disable a limit.
 
 The dashboard's existing resource polling owner reads diagnostics approximately
-every five seconds while Sessions is active and the browser document is visible.
+every five seconds while the view with the sessions is open and the browser document is visible.
 Reads do not overlap and have a ten-second timeout. Leaving the view or changing
 credentials cancels the pending read. Manual refresh uses the same poll. Local
 one-second display ticks advance age and remaining-time labels without extra

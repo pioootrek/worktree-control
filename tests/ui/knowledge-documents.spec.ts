@@ -6,7 +6,7 @@ import {
   attachmentTransportProblems, createKnowledgeOperations, KNOWLEDGE_ATTACHMENT_NAMES, KNOWLEDGE_OPERATION_NAMES, knowledgeAttachmentDownload, knowledgeAttachmentFile,
   knowledgeRefusal, knowledgeRegistryProject, mountKnowledgeDashboard, sha256Hex, type KnowledgeAttachmentFields,
 } from "./knowledge-operations-fixture";
-import { openPreferences } from "./shell-actions";
+import { knowledgeProject, openPreferences } from "./shell-actions";
 
 const project = { id: "knowledge-only", name: "Knowledge" };
 const note = { id: "memory-1", projectId: project.id, title: "Storage decision", body: "Read the plan attached to this note.", category: "decision", tags: [], legacyId: null, sources: [], status: "active", supersededBy: null, approval: null, revision: 1, createdBy: "owner", createdAt: "2026-01-01", updatedAt: "2026-01-01" };
@@ -78,9 +78,10 @@ async function mountDocuments(page: Page) {
   });
   const fixture = await mountKnowledgeDashboard(page, data, { accessToken: FIXTURE_INSTALLATION_TOKEN, registry: { projects: [knowledgeRegistryProject(project.id, project.name)] } }, knowledge);
   const navigation = page.getByRole("button", { name: "Knowledge", exact: true });
+  await expect(page.getByRole("button", { name: "Toggle navigation" })).toBeVisible();
   if (!await navigation.isVisible()) await page.getByRole("button", { name: "Toggle navigation" }).click();
   await navigation.click();
-  await expect(page.getByLabel("Knowledge project", { exact: true })).toHaveValue(project.id);
+  await expect(knowledgeProject(page)).toHaveText(project.name);
   await page.getByRole("tab", { name: "Memory", exact: true }).click();
   await page.getByRole("link", { name: note.title, exact: true }).click();
   await expect(page.getByRole("heading", { name: "Documents" })).toBeVisible();
@@ -277,6 +278,37 @@ test("an empty imported document downloads as an empty file", async ({ page }) =
   expect((await readFile((await downloaded.path())!)).byteLength).toBe(0);
   await expect(page.getByText("Could not read attachments.", { exact: false })).toHaveCount(0);
   expect(fixture.requests.filter(call => call.name === "attachment").map(call => call.input)).toEqual([{ projectId: project.id, attachmentId: "empty" }]);
+  fixture.expectAttachmentTransport();
+  expect(fixture.errors).toEqual([]);
+});
+
+test("a document with many images reads those near the reader first and the others as they are reached", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  const fixture = await mountDocuments(page);
+  const count = 40;
+  const steps = Array.from({ length: count }, (_, index) => index + 1);
+  const shots = steps.map(step => noteFile({ id: `shot-${step}`, filename: `shot-${step}.png`, relativePath: `assets/shot-${step}.png`, mediaType: "image/png" }, bytesById.diagram));
+  // Every image stands well below the one before it, so that one screen holds only a few of the forty.
+  const gallery = noteFile({ id: "gallery", filename: "gallery.md", relativePath: "notes/gallery.md", mediaType: "text/markdown" }, Buffer.from(["# Gallery", ...steps.flatMap(step => [
+    `Step ${step}`, `![Shot ${step}](../assets/shot-${step}.png)`, ...Array.from({ length: 5 }, (_, line) => `Remark ${line + 1} on step ${step}.`),
+  ])].join("\n\n")));
+  fixture.setListing([...files, ...shots, gallery]);
+  await refreshKnowledge(page);
+  await page.getByRole("link", { name: "Open: gallery.md" }).click();
+  await expect(page.getByRole("heading", { name: "Gallery", exact: true })).toBeVisible();
+  const reads = () => fixture.requests.filter(call => call.name === "attachment" && String(call.input.attachmentId).startsWith("shot-")).map(call => String(call.input.attachmentId));
+  const image = (step: number) => page.getByRole("img", { name: `Shot ${step}`, exact: true });
+  await expect(image(1)).toBeVisible();
+  await quiet(page);
+  expect(reads().length).toBeLessThan(count / 2);
+  expect(reads()).not.toContain(`shot-${count}`);
+  await expect(page.getByText(`Shot ${count} — Loading document…`, { exact: true })).toBeAttached();
+  for (const step of steps) {
+    await page.getByText(`Remark 1 on step ${step}.`, { exact: true }).scrollIntoViewIfNeeded();
+    await expect(image(step)).toBeVisible();
+  }
+  // Each image was read once, however often the reader passed it.
+  expect(reads().sort()).toEqual(shots.map(shot => shot.id).sort());
   fixture.expectAttachmentTransport();
   expect(fixture.errors).toEqual([]);
 });

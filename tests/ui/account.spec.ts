@@ -1,42 +1,18 @@
-import { expect, test, type Locator, type Page, type Response, type Route } from "@playwright/test";
-
+import { expect, test, type Locator, type Page, type Route } from "@playwright/test";
 import { SIGN_OUT_ATTEMPT_TIMEOUT_MS, SIGN_OUT_UNCONFIRMED_KEY } from "../../src/features/account/use-account-session";
-import { knowledgeSourceHref } from "../../src/shared/contracts/knowledge-links";
-import type { AccountId } from "../../src/features/projects/project-reads-client";
-import {
-  answerAttachmentRead, answerProjectRead, defaultProjects, FIXTURE_PROJECT_ID, fixtureRegistration, fixtureWorktree, isKnowledgeWrite, mockWebAuthn, mountAccount, rolePermissions,
-  STALE_LOGIN, type AccountFixture, type FixtureProject, type FixtureRawAnswer, type KnowledgeAnswer, type KnowledgeCall,
-} from "./account-fixture";
+import { mockWebAuthn, mountAccount, type AccountFixture, type FixtureRawAnswer } from "./account-fixture";
 import { translate, type TranslationKey } from "../../src/i18n/messages";
 import { accountOperationsFixture, answerAccountOperation, LONG_LABEL, publicError, SELF_ID, tokenIdOf, type AccountOperationsFixture } from "./account-operations-fixture";
-import { COORDINATION_HEADER, COORDINATION_STORAGE_KEY, isCoordinationOperation, secretPlacement, type CoordinationReadCall } from "./coordination-fixture";
-import { dashboardFixture, mountDashboard, quiet } from "./dashboard-fixture";
-import { openSystemDialog, selectLanguage } from "./shell-actions";
+import { isCoordinationOperation } from "./coordination-fixture";
+import { dashboardFixture, mountDashboard } from "./dashboard-fixture";
+import { mainNavigation, openView, selectLanguage } from "./shell-actions";
+import {
+  administrator, en, expectOnlyTabBinding, expectSignInNotice, LIST_READ, openSecurity, signInNotice, signOut, STATUS_READ, unauthenticatedRead, workspace, WORKTREES_READ,
+} from "./account-support";
+import { refreshList, settle } from "./account-projects-support";
 
 /** An input held across the change that removes or empties it. */
 type HeldNode = Awaited<ReturnType<Locator["elementHandle"]>>;
-
-/**
- * Signed in with the projects listed: the tab's one live coordination session is the only thing it
- * stores, under the dedicated sessionStorage key, and its secret is nowhere else (no other storage,
- * cookie, address or window name). The cookie stays the sole credential.
- */
-async function expectOnlyTabBinding(page: Page, fixture: AccountFixture): Promise<void> {
-  const live = fixture.coordination.sessions.filter(session => session.state === "live");
-  expect(live).toHaveLength(1);
-  const { state, holders } = await secretPlacement(page, live[0]!.secret);
-  expect([Object.keys(state.local), Object.keys(state.session)]).toEqual([[], [COORDINATION_STORAGE_KEY]]);
-  expect(holders).toEqual([`session:${COORDINATION_STORAGE_KEY}`]);
-}
-
-/** The sign-in notice and its tone: only a confirmed effect is a success. */
-const signInNotice = (page: Page) => page.locator("[data-sign-in-notice]");
-async function expectSignInNotice(page: Page, text: string, tone: "success" | "caution" | "neutral"): Promise<void> {
-  await expect(signInNotice(page)).toHaveCount(1);
-  await expect(signInNotice(page)).toContainText(text);
-  await expect(signInNotice(page)).toHaveAttribute("data-sign-in-notice", tone);
-  await expect(signInNotice(page)).toHaveAttribute("role", "alert");
-}
 
 test("rejects a wrong password and signs in with the right one without storing any credential", async ({ page }) => {
   const fixture = await mountAccount(page);
@@ -55,14 +31,8 @@ test("rejects a wrong password and signs in with the right one without storing a
 
   await page.getByLabel("Password", { exact: true }).fill("fixture-password");
   await page.getByRole("button", { name: "Sign in", exact: true }).click();
-  await expect(page.getByRole("heading", { name: "Fixture Web" })).toBeVisible();
-  // The signed-in page shows the web registration's own claim: exactly the localized label, and exactly its value beside it.
-  const web = page.locator('[data-project-registration="web"]');
-  await expect(web.getByRole("heading", { name: "web", exact: true, level: 3 })).toBeVisible();
-  const claimTerm = web.locator("dt").filter({ hasText: new RegExp(`^${en("accountProjects.claim")}$`) });
-  await expect(claimTerm).toHaveCount(1);
-  await expect(claimTerm).toBeVisible();
-  await expect(claimTerm.locator("+ dd")).toHaveText(en("accountProjects.claim.none"));
+  await expect(workspace(page)).toBeVisible();
+  await expect(workspace(page)).toContainText(en("strip.unclaimed"));
 
   // The cookie is the sole authority: no token is stored or sent as a header; the tab keeps only its coordination handle.
   await expectOnlyTabBinding(page, fixture);
@@ -74,14 +44,17 @@ test("rejects a wrong password and signs in with the right one without storing a
 
 test("completes the TOTP challenge after a password sign-in", async ({ page }) => {
   await mountAccount(page, { totpCode: "123456" });
+  // Each step starts in its first field.
+  await expect(page.getByLabel("Email address")).toBeFocused();
   await page.getByLabel("Email address").fill("user@example.com");
   await page.getByLabel("Password", { exact: true }).fill("fixture-password");
   await page.getByRole("button", { name: "Sign in", exact: true }).click();
   await expect(page.getByRole("heading", { name: "Verification code" })).toBeVisible();
+  await expect(page.getByLabel("TOTP code")).toBeFocused();
 
   await page.getByLabel("TOTP code").fill("123456");
   await page.getByRole("button", { name: "Verify" }).click();
-  await expect(page.getByRole("heading", { name: "Fixture Web" })).toBeVisible();
+  await expect(workspace(page)).toBeVisible();
 });
 
 test("a sign-in password hidden with the page is emptied in the same node and in what a submit sends, and ordinary renders keep it", async ({ page }) => {
@@ -119,7 +92,7 @@ test("a sign-in password hidden with the page is emptied in the same node and in
   expect(await isTheField(node)).toBe(true);
   await password.fill("fixture-password");
   await page.getByRole("button", { name: "Sign in", exact: true }).click();
-  await expect(page.getByRole("heading", { name: "Fixture Web" })).toBeVisible();
+  await expect(workspace(page)).toBeVisible();
   expect(signIns()).toEqual(["", "fixture-password"]);
   expect(await node!.evaluate(element => [element.isConnected, (element as HTMLInputElement).value])).toEqual([false, ""]);
   expect(fixture.requests.filter(request => JSON.stringify(request.body).includes(secret))).toHaveLength(0);
@@ -136,7 +109,7 @@ test("a typed sign-in password left behind by a passkey sign-in is emptied in it
   await password.fill(secret);
   const node = await password.elementHandle();
   await page.getByRole("button", { name: "Sign in with a passkey" }).click();
-  await expect(page.getByRole("heading", { name: "Fixture Web" })).toBeVisible();
+  await expect(workspace(page)).toBeVisible();
   // The form left with the password typed and never sent: React detached the node, and the detach emptied it.
   expect(await node!.evaluate(element => [element.isConnected, (element as HTMLInputElement).value])).toEqual([false, ""]);
   expect(fixture.requests.filter(request => JSON.stringify(request.body).includes(secret))).toHaveLength(0);
@@ -149,12 +122,12 @@ test("signs in with a passkey through the platform credential API", async ({ pag
   await mountAccount(page, { passkey: true });
   await expect(page.getByRole("heading", { name: "Account sign-in" })).toBeVisible();
   await page.getByRole("button", { name: "Sign in with a passkey" }).click();
-  await expect(page.getByRole("heading", { name: "Fixture Web" })).toBeVisible();
+  await expect(workspace(page)).toBeVisible();
 });
 
 test("resumes a live session after a reload and drops to sign-in when it is gone", async ({ page }) => {
   const fixture = await mountAccount(page, { preAuthenticated: true });
-  await expect(page.getByRole("heading", { name: "Fixture Web" })).toBeVisible();
+  await expect(workspace(page)).toBeVisible();
 
   const sessionProbes = fixture.requests.filter(request => request.path === "/api/auth/get-session").length;
   const [resumed] = await Promise.all([
@@ -162,23 +135,18 @@ test("resumes a live session after a reload and drops to sign-in when it is gone
     page.reload(),
   ]);
   expect(await resumed.json()).toMatchObject({ authenticated: true, principal: { id: "acct-1", kind: "human" } });
-  await expect(page.getByRole("heading", { name: "Fixture Web" })).toBeVisible();
+  await expect(workspace(page)).toBeVisible();
   expect(fixture.requests.filter(request => request.path === "/api/auth/get-session")).toHaveLength(sessionProbes + 1);
   expect(fixture.requests.some(request => request.path === "/api/auth/sign-in/email")).toBe(false);
   await expectOnlyTabBinding(page, fixture);
 
   await expireSessionOnRefresh(page, fixture);
   await expect(page.getByRole("heading", { name: "Account sign-in" })).toBeVisible();
-  await expect(page.getByRole("heading", { name: "Fixture Web" })).toHaveCount(0);
+  await expect(workspace(page)).toHaveCount(0);
   expect(await page.evaluate(() => [localStorage.length, sessionStorage.length])).toEqual([0, 0]);
   expect(fixture.requests.every(request => request.authorization === null)).toBe(true);
   expect(fixture.errors).toEqual([]);
 });
-
-const LIST_READ = "/api/operations/project.list";
-const STATUS_READ = "/api/operations/project.status";
-const WORKTREES_READ = "/api/operations/project.worktrees";
-const unauthenticatedRead = { status: 401, json: { error: { category: "unauthenticated", status: 401, reason: "invalid_credential", retry: "reauthenticate", effect: null } } };
 
 /** Keep background reads from ending the session before the user can refresh. */
 async function expireSessionOnRefresh(page: Page, fixture: AccountFixture): Promise<void> {
@@ -187,9 +155,11 @@ async function expireSessionOnRefresh(page: Page, fixture: AccountFixture): Prom
   // Hold every project read while the session is live, the manual refresh's included.
   for (const path of [LIST_READ, STATUS_READ, WORKTREES_READ]) fixture.holds.add(path);
   try {
-    await page.getByRole("button", { name: "Refresh", exact: true }).first().click();
+    await refreshList(page);
     await expect.poll(lists).toBeGreaterThan(before);
-    await expect(page.getByRole("heading", { name: "Fixture Web" })).toBeVisible();
+    await expect(workspace(page)).toBeVisible();
+    // Whatever else the refresh asked for was answered meanwhile.
+    await settle();
 
     // The session ends server-side; the refresh's list read is the one answered 401.
     fixture.session = null;
@@ -199,7 +169,7 @@ async function expireSessionOnRefresh(page: Page, fixture: AccountFixture): Prom
     ]);
     expect(await expired.json()).toEqual(unauthenticatedRead.json);
     await expect(page.getByRole("heading", { name: "Account sign-in" })).toBeVisible();
-    await expect(page.getByRole("heading", { name: "Fixture Web" })).toHaveCount(0);
+    await expect(workspace(page)).toHaveCount(0);
   } finally {
     fixture.holds.clear();
     await fixture.releaseHeld();
@@ -208,896 +178,31 @@ async function expireSessionOnRefresh(page: Page, fixture: AccountFixture): Prom
 
 test("sign-out ends the session and leaves no stale project data", async ({ page }) => {
   const fixture = await mountAccount(page, { preAuthenticated: true });
-  await expect(page.getByRole("heading", { name: "Fixture Web" })).toBeVisible();
+  await expect(workspace(page)).toBeVisible();
 
-  await page.getByRole("button", { name: "Sign out" }).click();
+  await signOut(page);
   await expect(page.getByRole("heading", { name: "Account sign-in" })).toBeVisible();
-  await expect(page.getByRole("heading", { name: "Fixture Web" })).toHaveCount(0);
+  await expect(workspace(page)).toHaveCount(0);
   expect(fixture.session).toBeNull();
   expect(fixture.requests.some(request => request.path === "/api/auth/sign-out")).toBe(true);
 });
 
-// ---------------------------------------------------------------------------
-// Knowledge (D3-2b, D3-2c): the account's Knowledge view runs on the
-// operations surface with the session cookie and the tab's coordination
-// binding alone. Identity is `session.describe`, discovery and the header are
-// `project.list` and `project.status`, and content and attachments are
-// `/api/operations/knowledge.<name>`; the legacy `/api/knowledge` route,
-// retired in D3-3b, is never used (the fixture answers it 404 and records any
-// use as an error). There is no separate
-// Knowledge sign-in. The attachment views themselves are covered in
-// `account-attachments.spec.ts`; here a record has no attachments.
-// ---------------------------------------------------------------------------
-
-const DESCRIBE_READ = "/api/operations/session.describe";
-/** The operations-surface path of one Knowledge operation. */
-const knowledgePath = (name: string) => `/api/operations/knowledge.${name}`;
-const knowledgeCalls = (fixture: AccountFixture, name: string) => fixture.knowledgeCalls.filter(call => call.operation === name);
-const answeredAt = (response: Response, path: string, status: number) => new URL(response.url()).pathname === path && response.status() === status;
-/** A released Knowledge refusal: a write's refusal before any effect says `not_started`, a read's carries no effect. */
-const knowledgeRefusal = (name: string, category: string, status: number, reason: string, retry: string) =>
-  publicError(category, status, reason, retry, isKnowledgeWrite(name) ? "not_started" : null);
-const legacyKnowledgeRequests = (fixture: AccountFixture) => fixture.requests.filter(request => request.path === "/api/knowledge");
-const FRESH_LOGIN = { state: "satisfied", validUntil: "2030-01-01T00:00:00.000Z" } as const;
-/** Lets the page process whatever it would still send; a request that arrives meanwhile is counted by the caller. */
-const pause = (page: Page, ms = 300) => page.evaluate(delay => new Promise(resolve => setTimeout(resolve, delay)), ms);
-
-/**
- * The newest coordination session is live and is the only thing the tab stores: after a lost login and a new
- * sign-in the earlier session may still be live in the store, but its secret is gone from the tab.
- */
-async function expectLatestTabBinding(page: Page, fixture: AccountFixture): Promise<void> {
-  const latest = fixture.coordination.sessions.at(-1)!;
-  expect(latest.state).toBe("live");
-  const { state, holders } = await secretPlacement(page, latest.secret);
-  expect([Object.keys(state.local), Object.keys(state.session)]).toEqual([[], [COORDINATION_STORAGE_KEY]]);
-  expect(holders).toEqual([`session:${COORDINATION_STORAGE_KEY}`]);
-}
-
-test("Knowledge runs on the operations surface with the session cookie and the tab's binding, never a bearer or the legacy route", async ({ page }) => {
-  const fixture = await mountAccount(page, { preAuthenticated: true });
-  await expect(page.getByRole("heading", { name: "Fixture Web" })).toBeVisible();
-  const live = fixture.coordination.sessions.filter(session => session.state === "live");
-  expect(live).toHaveLength(1);
-  const secret = live[0]!.secret;
-  const presented = (reads: CoordinationReadCall[], operation: string) => reads.filter(read => read.operation === operation).map(read => read.session);
-
-  // The Projects panel acquired the tab's binding: acquiring it confirms the account with one `session.describe` that
-  // presents the new binding, and the panel shows its list only after that. It never reads unbound.
-  const projectsPhase = fixture.coordination.reads.length;
-  const beforeKnowledge = fixture.coordination.reads.slice(0, projectsPhase);
-  expect(presented(beforeKnowledge, "session.describe")).toEqual([secret]);
-  expect(beforeKnowledge.every(read => read.session === secret && read.outcome === "bound")).toBe(true);
-
-  await page.getByRole("tab", { name: "Knowledge" }).click();
-  // Knowledge discovers the projects the session may read; there is no separate Knowledge project list.
-  await expect(page.getByLabel("Knowledge project", { exact: true })).toHaveValue(FIXTURE_PROJECT_ID);
-  await expect.poll(() => knowledgeCalls(fixture, "tasks").length).toBeGreaterThan(0);
-  expect(knowledgeCalls(fixture, "tasks")[0]!.input).toMatchObject({ projectId: FIXTURE_PROJECT_ID, offset: 0 });
-  const knowledgePhase = () => fixture.coordination.reads.slice(projectsPhase);
-  for (const operation of ["session.describe", "project.list", "project.status"]) {
-    await expect.poll(() => presented(knowledgePhase(), operation).length).toBeGreaterThan(0);
-  }
-  for (const call of fixture.knowledgeCalls) {
-    expect(call).toMatchObject({ authorization: null, productToken: null, idempotencyKey: null, coordination: secret });
-  }
-  // After the switch the identity is read unbound, and it is the only unbound read; discovery, the project header and
-  // the content present the binding the Projects panel acquired, never another secret.
-  const afterSwitch = knowledgePhase();
-  expect(presented(afterSwitch, "session.describe").every(session => session === null)).toBe(true);
-  for (const operation of ["project.list", "project.status"]) {
-    expect(presented(afterSwitch, operation).every(session => session === secret)).toBe(true);
-  }
-  expect(afterSwitch.filter(read => read.session === null).every(read => read.operation === "session.describe" && read.outcome === "unbound")).toBe(true);
-  expect(afterSwitch.filter(read => read.session !== null).every(read => read.session === secret && read.outcome === "bound")).toBe(true);
-  // The switch neither opened nor replaced a binding.
-  expect(fixture.coordination.sessions.filter(session => session.state === "live").map(session => session.secret)).toEqual([secret]);
-  expect(fixture.requests.every(request => request.authorization === null)).toBe(true);
-  expect(legacyKnowledgeRequests(fixture)).toEqual([]);
-  await expectOnlyTabBinding(page, fixture);
-  expect(fixture.errors).toEqual([]);
-});
-
-const linkedProject = { id: "linked-project", name: "Linked knowledge" };
-const linkedTask = { id: "linked-task", projectId: linkedProject.id, title: "Linked account task", description: "Private task context", status: "open", priority: "next", revision: 1, createdBy: "acct-1", createdAt: "2026-01-01", updatedAt: "2026-01-01" };
-const secondLinkedTask = { ...linkedTask, id: "second-linked-task", title: "Second account task" };
-const linkedSearch = knowledgeSourceHref(linkedProject.id, { kind: "task", id: linkedTask.id, revision: linkedTask.revision }) + "&unrelated=kept";
-
-/** A Knowledge project without registrations, as `project.list` releases it, on which the account holds `permissions`. */
-const knowledgeOnlyProject = (projectId: string, name: string, permissions = rolePermissions("maintainer")): FixtureProject =>
-  ({ projectId, name, status: "active", registrations: [], permissions });
-/** The default project with a server, and two Knowledge projects; `linked` is what the account holds on the linked one. */
-const knowledgeProjects = (linked = rolePermissions("maintainer"), withServer = true): FixtureProject[] => [
-  ...(withServer ? defaultProjects() : []),
-  knowledgeOnlyProject(linkedProject.id, linkedProject.name, linked),
-  knowledgeOnlyProject("other-project", "Other knowledge"),
-];
-
-function accountKnowledge(call: KnowledgeCall): KnowledgeAnswer {
-  const { operation, input } = call;
-  // No record has attachments: a memory's documents list is an empty page, a valid answer rather than a refusal.
-  const attachment = answerAttachmentRead([], call);
-  if (attachment) return attachment;
-  const tasks = input.projectId === linkedProject.id ? [linkedTask, secondLinkedTask] : [];
-  const empty = { items: [], nextOffset: null };
-  if (operation === "tasks") return { json: { ...empty, items: tasks, total: tasks.length, counts: { active: tasks.length, now: 0, next: tasks.length, blocked: 0, done: 0, all: tasks.length } } };
-  if (operation === "task") {
-    const task = tasks.find(candidate => candidate.id === input.taskId);
-    return task ? { json: task } : knowledgeRefusal(operation, "not_found", 404, "resource_not_found", "none");
-  }
-  if (operation === "task_state") return { json: { state: null, assessment: {}, replyThreadIds: [], systemFacts: { approvedDecisions: 0, proposals: 0, openQuestions: 0, attachments: 0 } } };
-  if (operation === "relations") return { json: empty };
-  return knowledgeRefusal(operation, "invalid_request", 400, "invalid_input", "none");
-}
-
-async function expectLinkedTask(page: Page, task = linkedTask) {
-  await expect(page.getByRole("tab", { name: "Knowledge", exact: true })).toHaveAttribute("aria-selected", "true");
-  await expect(page.getByRole("tab", { name: "Backlog", exact: true })).toHaveAttribute("aria-selected", "true");
-  await expect(page.getByLabel("Knowledge project", { exact: true })).toHaveValue(linkedProject.id);
-  await expect(page.getByRole("heading", { name: task.title, exact: true })).toBeVisible();
-  const params = new URL(page.url()).searchParams;
-  expect(params.get("view")).toBe("knowledge");
-  expect(params.get("knowledgeProject")).toBe(linkedProject.id);
-  expect(params.get("knowledgeTab")).toBe("backlog");
-  expect(params.get("record")).toBe(task.id);
-}
-
-/** Never mounting the Projects panel means no worktree discovery and no status read beyond the linked project's header. */
-function expectNoProjectsPanel(fixture: AccountFixture) {
-  expect(fixture.requests.filter(request => request.path.startsWith("/api/runtime/") || request.path === WORKTREES_READ)).toEqual([]);
-  const statuses = fixture.projectCalls.filter(call => call.operation === "project.status");
-  expect(statuses.length).toBeGreaterThan(0);
-  expect(statuses.every(call => call.body.projectId === linkedProject.id)).toBe(true);
-}
-
-for (const knowledgeOnly of [false, true]) {
-  test(`account Knowledge deep link survives an actual reload${knowledgeOnly ? " with Knowledge-only access" : ""}`, async ({ page }) => {
-    const fixture = await mountAccount(page, {
-      preAuthenticated: true, search: linkedSearch, knowledge: accountKnowledge,
-      // Knowledge-only access: a reader of Knowledge projects that have no registration, and no project with a server.
-      projects: knowledgeOnly ? knowledgeProjects(rolePermissions("reader"), false) : knowledgeProjects(),
-    });
-    await expectLinkedTask(page);
-    expect(new URL(page.url()).search).toBe(linkedSearch);
-    const probes = fixture.requests.filter(request => request.path === "/api/auth/get-session").length;
-    await page.reload();
-    await expectLinkedTask(page);
-    expect(new URL(page.url()).search).toBe(linkedSearch);
-    expect(fixture.requests.filter(request => request.path === "/api/auth/get-session").length).toBeGreaterThan(probes);
-    expectNoProjectsPanel(fixture);
-    expect(legacyKnowledgeRequests(fixture)).toEqual([]);
-    expect(fixture.requests.every(request => request.authorization === null)).toBe(true);
-    // Knowledge presents the tab's one binding, renewed across the reload, and it is all the tab stores.
-    await expectOnlyTabBinding(page, fixture);
-    expect(fixture.errors).toEqual([]);
-  });
-}
-
-test("sign-in preserves the account Knowledge deep-link destination", async ({ page }) => {
-  const fixture = await mountAccount(page, { search: linkedSearch, knowledge: accountKnowledge, projects: knowledgeProjects() });
-  await expect(page.getByRole("heading", { name: "Account sign-in" })).toBeVisible();
-  await page.getByLabel("Email address").fill("user@example.com");
-  await page.getByLabel("Password", { exact: true }).fill("fixture-password");
-  await page.getByRole("button", { name: "Sign in", exact: true }).click();
-  await expectLinkedTask(page);
-  expect(new URL(page.url()).search).toBe(linkedSearch);
-  expectNoProjectsPanel(fixture);
-  expect(legacyKnowledgeRequests(fixture)).toEqual([]);
-  expect(fixture.errors).toEqual([]);
-});
-
-test("account tabs and Knowledge record links follow browser Back and Forward", async ({ page }) => {
-  const fixture = await mountAccount(page, { preAuthenticated: true, knowledge: accountKnowledge, projects: knowledgeProjects() });
-  await expect(page.getByRole("heading", { name: "Fixture Web" })).toBeVisible();
-  await page.getByRole("tab", { name: "Knowledge", exact: true }).click();
-  await page.getByLabel("Knowledge project", { exact: true }).selectOption(linkedProject.id);
-  await page.getByRole("link", { name: linkedTask.title, exact: true }).click();
-  await expectLinkedTask(page);
-  await page.getByRole("link", { name: secondLinkedTask.title, exact: true }).click();
-  await expectLinkedTask(page, secondLinkedTask);
-  await page.getByRole("tab", { name: "Security", exact: true }).click();
-  await expect(page.getByRole("button", { name: "Enable TOTP" })).toBeVisible();
-  expect(new URL(page.url()).searchParams.get("record")).toBe(secondLinkedTask.id);
-  await page.getByRole("tab", { name: "Projects", exact: true }).click();
-  await expect(page.getByRole("heading", { name: "Fixture Web" })).toBeVisible();
-
-  await page.goBack();
-  await expect(page.getByRole("tab", { name: "Security", exact: true })).toHaveAttribute("aria-selected", "true");
-  await page.goBack();
-  await expectLinkedTask(page, secondLinkedTask);
-  await page.goBack();
-  await expectLinkedTask(page);
-  await page.goBack();
-  await expect(page.getByRole("heading", { name: linkedTask.title, exact: true })).toHaveCount(0);
-  await expect(page.getByRole("link", { name: linkedTask.title, exact: true })).toBeVisible();
-  await page.goForward();
-  await expectLinkedTask(page);
-  await page.goForward();
-  await expectLinkedTask(page, secondLinkedTask);
-  await page.goForward();
-  await expect(page.getByRole("tab", { name: "Security", exact: true })).toHaveAttribute("aria-selected", "true");
-  await page.goForward();
-  await expect(page.getByRole("heading", { name: "Fixture Web" })).toBeVisible();
-  expect(fixture.errors).toEqual([]);
-});
-
-/** Every read a Knowledge refresh or record view can send: identity, discovery, the header, the content and the attachment reads. */
-const KNOWLEDGE_READS = [
-  DESCRIBE_READ, LIST_READ, STATUS_READ,
-  ...["tasks", "task", "threads", "thread", "replies", "relations", "task_state", "task_context", "search", "memory", "history"].map(knowledgePath),
-  ...["attachments", "attachment_policy", "attachment"].map(knowledgePath),
-];
-
-/** A read of the account's Knowledge session: the identity, discovery, a project header or any Knowledge content read. */
-const isSessionRead = (path: string) => path === DESCRIBE_READ || path === LIST_READ || path === STATUS_READ || path.startsWith("/api/operations/knowledge.");
-
-// A refresh sends the identity (`session.describe`, unbound) and then the content reads, one at a time in the order it
-// called them; it never asks the auth route. The 401 of either read alone ends the session while `get-session` is held
-// and not sent: the reads called before it were answered as the server answers them, and none called after it is sent.
-for (const source of [DESCRIBE_READ, knowledgePath("tasks")]) {
-  test(`Knowledge refresh 401 from ${source} clears the account view and permits sign-in`, async ({ page }) => {
-    const fixture = await mountAccount(page, { preAuthenticated: true, search: linkedSearch, knowledge: accountKnowledge, projects: knowledgeProjects() });
-    try {
-      await expectLinkedTask(page);
-      const reads = (path: string) => fixture.requests.filter(request => request.path === path).length;
-      const before = reads(source);
-      const sessionProbes = reads("/api/auth/get-session");
-      const clicked = fixture.requests.length;
-      fixture.holds.add("/api/auth/get-session");
-      fixture.holds.add(source);
-      await page.getByRole("button", { name: "Refresh", exact: true }).first().click();
-      // Only the refused read is held. For the task list the identity and the listing it waited behind were answered.
-      await expect.poll(() => reads(source)).toBe(before + 1);
-      const refreshed = fixture.requests.slice(clicked).map(request => request.path).filter(isSessionRead);
-      expect(refreshed.filter(path => path === source)).toHaveLength(1);
-      if (source !== DESCRIBE_READ) {
-        expect(refreshed.indexOf(DESCRIBE_READ)).toBeGreaterThanOrEqual(0);
-        expect(refreshed.indexOf(LIST_READ)).toBeGreaterThan(refreshed.indexOf(DESCRIBE_READ));
-        expect(refreshed.indexOf(source)).toBeGreaterThan(refreshed.indexOf(LIST_READ));
-      }
-      // Anything sent from here on is held and counted: the refused read is the only one answered under the ended session.
-      for (const path of KNOWLEDGE_READS) fixture.holds.add(path);
-      fixture.session = null;
-      const answered = fixture.requests.length;
-      const [expired] = await Promise.all([
-        page.waitForResponse(response => answeredAt(response, source, 401)),
-        fixture.releaseHeld(source, unauthenticatedRead),
-      ]);
-      expect(await expired.json()).toEqual(unauthenticatedRead.json);
-      await expect(page.getByRole("heading", { name: "Account sign-in" })).toBeVisible();
-      expect(reads("/api/auth/get-session")).toBe(sessionProbes);
-      // The reads the refresh called after the refused one were never sent: the lost login ended them, without a retry.
-      expect(fixture.requests.slice(answered).filter(request => isSessionRead(request.path))).toEqual([]);
-      await expect(page.getByText("The session expired or was revoked. Sign in again.")).toBeVisible();
-      await expect(page.locator("[data-knowledge-workspace]")).toHaveCount(0);
-      await expect(page.getByRole("heading", { name: linkedTask.title, exact: true })).toHaveCount(0);
-      await expect(page.getByRole("button", { name: "Sign out" })).toHaveCount(0);
-      fixture.holds.clear();
-      await fixture.releaseHeld();
-
-      await page.getByLabel("Email address").fill("user@example.com");
-      await page.getByLabel("Password", { exact: true }).fill("fixture-password");
-      await page.getByRole("button", { name: "Sign in", exact: true }).click();
-      await expectLinkedTask(page);
-      expect(new URL(page.url()).search).toBe(linkedSearch);
-      expect(fixture.requests.every(request => request.authorization === null)).toBe(true);
-      expect(legacyKnowledgeRequests(fixture)).toEqual([]);
-      await expectLatestTabBinding(page, fixture);
-      expect(fixture.errors).toEqual([]);
-    } finally {
-      fixture.holds.clear();
-      await fixture.releaseHeld();
-    }
-  });
-}
-
-// Only an actual reload (or a sign-in) asks the auth route again. A session ended server-side while Knowledge was
-// shown is then answered as the server answers an ended cookie, `{authenticated:false}`, without any 401: the view
-// is cleared, the tab keeps no binding and sends nothing more, and the deep link survives the sign-in that follows.
-test("an actual reload after the session ended server-side asks get-session once, clears Knowledge and keeps its deep link for sign-in", async ({ page }) => {
-  const fixture = await mountAccount(page, { preAuthenticated: true, search: linkedSearch, knowledge: accountKnowledge, projects: knowledgeProjects() });
-  await expectLinkedTask(page);
-  const ended = fixture.coordination.sessions.filter(session => session.state === "live");
-  expect(ended).toHaveLength(1);
-  const probes = () => fixture.requests.filter(request => request.path === "/api/auth/get-session").length;
-  const sessionProbes = probes();
-  fixture.session = null;
-  const [probe] = await Promise.all([
-    page.waitForResponse(response => answeredAt(response, "/api/auth/get-session", 200)),
-    page.reload(),
-  ]);
-  expect(await probe.json()).toEqual({ authenticated: false });
-  const probed = fixture.requests.findLastIndex(request => request.path === "/api/auth/get-session");
-  await expect(page.getByRole("heading", { name: "Account sign-in" })).toBeVisible();
-  await expect(page.locator("[data-knowledge-workspace]")).toHaveCount(0);
-  await expect(page.getByRole("heading", { name: linkedTask.title, exact: true })).toHaveCount(0);
-  await expect(page.getByRole("button", { name: "Sign out" })).toHaveCount(0);
-  expect(probes()).toBe(sessionProbes + 1);
-  // Nothing follows the anonymous answer: no Knowledge, discovery or lifecycle request, and the ended binding is gone.
-  expect(fixture.requests.slice(probed + 1)).toEqual([]);
-  expect((await secretPlacement(page, ended[0]!.secret)).holders).toEqual([]);
-
-  await page.getByLabel("Email address").fill("user@example.com");
-  await page.getByLabel("Password", { exact: true }).fill("fixture-password");
-  await page.getByRole("button", { name: "Sign in", exact: true }).click();
-  await expectLinkedTask(page);
-  expect(new URL(page.url()).search).toBe(linkedSearch);
-  expect(fixture.requests.every(request => request.authorization === null)).toBe(true);
-  expect(legacyKnowledgeRequests(fixture)).toEqual([]);
-  await expectLatestTabBinding(page, fixture);
-  expect(fixture.errors).toEqual([]);
-});
-
-// The tab's binding confirms its account with a bound `session.describe` once, when it is acquired (here by the
-// deep link's first bound read); a refresh with the binding held sends only the identity, unbound.
-for (const denial of ["session.describe", "tasks"] as const) {
-  test(`Knowledge ${denial} 403 retains the account session, is not repeated and can recover`, async ({ page }) => {
-    let denied = false;
-    const fixture = await mountAccount(page, {
-      preAuthenticated: true, search: linkedSearch, projects: knowledgeProjects(),
-      knowledge: call => denied && call.operation === denial ? knowledgeRefusal(call.operation, "forbidden", 403, "permission_denied", "none") : accountKnowledge(call),
-    });
-    fixture.projectReadOverride = call => denied && call.operation === denial ? publicError("forbidden", 403, "permission_denied", "none", null) : null;
-    const sent = () => denial === "session.describe" ? fixture.projectCalls.filter(call => call.operation === denial).length : knowledgeCalls(fixture, denial).length;
-    await expectLinkedTask(page);
-    const before = sent();
-    denied = true;
-    await page.getByRole("button", { name: "Refresh", exact: true }).first().click();
-    await expect(page.getByRole("alert").first()).toBeVisible();
-    await expect(page.getByRole("heading", { name: linkedTask.title, exact: true })).toHaveCount(0);
-    await expect(page.getByRole("heading", { name: "Account sign-in" })).toHaveCount(0);
-    await expect(page.getByRole("button", { name: "Sign out" })).toBeVisible();
-    expect(fixture.session).not.toBeNull();
-    // One refusal, one request: it is neither repeated nor tried on another route or credential.
-    await pause(page);
-    expect(sent()).toBe(before + 1);
-    expect(legacyKnowledgeRequests(fixture)).toEqual([]);
-    // Another authorized account panel remains usable after the denial.
-    await page.getByRole("tab", { name: "Projects", exact: true }).click();
-    await expect(page.getByRole("heading", { name: "Fixture Web" })).toBeVisible();
-    denied = false;
-    await page.getByRole("tab", { name: "Knowledge", exact: true }).click();
-    await expectLinkedTask(page);
-    expect(fixture.requests.some(request => request.path === "/api/auth/sign-in/email" || request.path === "/api/auth/sign-out")).toBe(false);
-    expect(fixture.errors).toEqual([]);
-  });
-}
-
-test("a Knowledge record-read 401 ends the account session while the identity probe is held", async ({ page }) => {
-  let denied = false;
-  const fixture = await mountAccount(page, {
-    preAuthenticated: true, search: linkedSearch, projects: knowledgeProjects(),
-    knowledge: call => denied && call.operation === "task" ? knowledgeRefusal("task", "unauthenticated", 401, "invalid_credential", "reauthenticate") : accountKnowledge(call),
-  });
-  try {
-    await expectLinkedTask(page);
-    fixture.holds.add("/api/auth/get-session");
-    denied = true;
-    const [expired] = await Promise.all([
-      page.waitForResponse(response => answeredAt(response, knowledgePath("task"), 401)),
-      page.getByRole("button", { name: "Refresh", exact: true }).first().click(),
-    ]);
-    expect(await expired.json()).toEqual(unauthenticatedRead.json);
-    await expect(page.getByRole("heading", { name: "Account sign-in" })).toBeVisible();
-    await expect(page.getByText("The session expired or was revoked. Sign in again.")).toBeVisible();
-    await expect(page.locator("[data-knowledge-workspace]")).toHaveCount(0);
-    expect(fixture.errors).toEqual([]);
-  } finally {
-    fixture.holds.clear();
-    await fixture.releaseHeld();
-  }
-});
-
-// Without a readable project the owner's help is shown once, and only after the identity and the listing both answered.
-// A refresh refused by either is the one localized alert in place of the help, on every tab, and nothing repeats it.
-// The manual refresh after the owner grants a first role, on a project without registrations, selects that project and
-// reads its backlog under the tab's original binding.
-for (const failing of ["session.describe", "project.list"] as const) {
-  test(`account Knowledge without projects reports a ${failing} 503 and shows a first granted project after a manual refresh`, async ({ page }) => {
-    const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=knowledge", projects: [], knowledge: accountKnowledge });
-    const workspace = page.locator("[data-knowledge-workspace]");
-    const help = workspace.getByText(en("knowledge.noProjectsHelp"), { exact: true });
-    const alerts = workspace.getByRole("alert");
-    const select = page.getByLabel("Knowledge project", { exact: true });
-    const refresh = workspace.getByRole("button", { name: en("knowledge.refresh"), exact: true });
-    const knowledgeTab = (key: TranslationKey) => workspace.getByRole("tab", { name: en(key), exact: true });
-    // The view's own identity reads are unbound; a bound `session.describe` only confirms a binding.
-    const identityReads = () => fixture.coordination.reads.filter(read => read.operation === "session.describe" && read.session === null).length;
-    const listReads = () => fixture.projectCalls.filter(call => call.operation === "project.list").length;
-    const statusReads = () => fixture.projectCalls.filter(call => call.operation === "project.status");
-
-    await expect(help).toHaveCount(1);
-    await expect(alerts).toHaveCount(0);
-    await expect(select).toHaveValue("");
-    // The empty Memory tab repeats nothing: the same help, once.
-    await knowledgeTab("knowledge.memory").click();
-    await expect(knowledgeTab("knowledge.memory")).toHaveAttribute("aria-selected", "true");
-    await expect(help).toHaveCount(1);
-    await knowledgeTab("knowledge.backlog").click();
-    await expect(knowledgeTab("knowledge.backlog")).toHaveAttribute("aria-selected", "true");
-    await expect(help).toHaveCount(1);
-    const live = fixture.coordination.sessions.filter(session => session.state === "live");
-    expect(live).toHaveLength(1);
-    const secret = live[0]!.secret;
-    expect(fixture.knowledgeCalls).toEqual([]);
-    expect(statusReads()).toEqual([]);
-    const emptyPhase = fixture.coordination.reads.length;
-    const [identities, lists] = [identityReads(), listReads()];
-
-    fixture.projectReadOverride = call => call.operation === failing ? publicError("unavailable", 503, "service_unavailable", "retry", null) : null;
-    await refresh.click();
-    await expect(alerts).toHaveCount(1);
-    await expect(alerts).toHaveText(en("knowledge.loadFailed"));
-    await expect(help).toHaveCount(0);
-    // The refresh sent the identity and then the listing, each once.
-    await expect.poll(() => [identityReads(), listReads()]).toEqual([identities + 1, lists + 1]);
-    await knowledgeTab("knowledge.memory").click();
-    await expect(knowledgeTab("knowledge.memory")).toHaveAttribute("aria-selected", "true");
-    await expect(alerts).toHaveCount(1);
-    await expect(help).toHaveCount(0);
-    await knowledgeTab("knowledge.backlog").click();
-    await expect(knowledgeTab("knowledge.backlog")).toHaveAttribute("aria-selected", "true");
-    await expect(alerts).toHaveCount(1);
-    await expect(help).toHaveCount(0);
-    await expect(select).toHaveValue("");
-    expect(fixture.knowledgeCalls).toEqual([]);
-    expect(statusReads()).toEqual([]);
-    await expect(page.getByRole("heading", { name: "Account sign-in" })).toHaveCount(0);
-    expect(fixture.session).not.toBeNull();
-
-    // The owner grants a first role, reader, on a project without registrations; the view learns of it on a manual refresh.
-    fixture.projectReadOverride = null;
-    fixture.projects = [knowledgeOnlyProject(linkedProject.id, linkedProject.name, rolePermissions("reader"))];
-    const refreshPhase = fixture.coordination.reads.length;
-    await refresh.click();
-    await expect(select).toHaveValue(linkedProject.id);
-    await expect(page.getByRole("link", { name: linkedTask.title, exact: true })).toBeVisible();
-    await expect(page.getByText(en("knowledge.readOnly"), { exact: true })).toBeVisible();
-    await expect(page.getByRole("button", { name: en("knowledge.addTask"), exact: true })).toBeDisabled();
-    await expect(alerts).toHaveCount(0);
-    await expect(help).toHaveCount(0);
-    // One refused and one manual refresh: neither read was repeated on its own.
-    expect([identityReads(), listReads()]).toEqual([identities + 2, lists + 2]);
-
-    // The identity is read unbound; the listing, the header and the backlog present the tab's original binding.
-    const refreshed = fixture.coordination.reads.slice(refreshPhase);
-    const presented = (operation: string) => refreshed.filter(read => read.operation === operation);
-    expect(presented("session.describe").length).toBeGreaterThan(0);
-    expect(presented("session.describe").every(read => read.session === null && read.outcome === "unbound")).toBe(true);
-    for (const operation of ["project.list", "project.status", "knowledge.tasks"]) {
-      expect(presented(operation).length, operation).toBeGreaterThan(0);
-      expect(presented(operation).every(read => read.session === secret && read.outcome === "bound"), operation).toBe(true);
-    }
-    const sinceEmpty = fixture.coordination.reads.slice(emptyPhase);
-    expect(sinceEmpty.filter(read => read.session === null).every(read => read.operation === "session.describe" && read.outcome === "unbound")).toBe(true);
-    expect(sinceEmpty.filter(read => read.session !== null).every(read => read.session === secret && read.outcome === "bound")).toBe(true);
-    // The header is the granted project's, and a backlog list reads only its tasks, with the cookie and the binding alone.
-    expect(statusReads().length).toBeGreaterThan(0);
-    expect(statusReads().every(call => call.body.projectId === linkedProject.id)).toBe(true);
-    expect(fixture.knowledgeCalls.length).toBeGreaterThan(0);
-    for (const call of fixture.knowledgeCalls) {
-      expect(call).toMatchObject({ operation: "tasks", input: { projectId: linkedProject.id, offset: 0 }, authorization: null, productToken: null, idempotencyKey: null, coordination: secret });
-    }
-    expect(fixture.coordination.sessions.filter(session => session.state === "live").map(session => session.secret)).toEqual([secret]);
-    await expectOnlyTabBinding(page, fixture);
-    expect(fixture.requests.every(request => request.authorization === null)).toBe(true);
-    expect(legacyKnowledgeRequests(fixture)).toEqual([]);
-    expect(fixture.errors).toEqual([]);
-  });
-}
-
-// The controller admits one read of a coordination session at a time and refuses a concurrent one as
-// `busy`/`admission_refused`: a refresh after a first role grant that sent the bound listing beside the unbound
-// identity lost the listing. The view therefore sends its reads one at a time in the order it called them. Each is held
-// here until it is answered, as the fixture answers it, and nothing else is sent while it is out.
-test("the manual refresh after a first role grant sends one Knowledge read at a time and then shows the granted project", async ({ page }) => {
-  const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=knowledge", projects: [], knowledge: accountKnowledge });
-  const workspace = page.locator("[data-knowledge-workspace]");
-  const help = workspace.getByText(en("knowledge.noProjectsHelp"), { exact: true });
-  const refresh = workspace.getByRole("button", { name: en("knowledge.refresh"), exact: true });
-  try {
-    await expect(help).toHaveCount(1);
-    const live = fixture.coordination.sessions.filter(session => session.state === "live");
-    expect(live).toHaveLength(1);
-    const secret = live[0]!.secret;
-    fixture.projects = [knowledgeOnlyProject(linkedProject.id, linkedProject.name, rolePermissions("reader"))];
-
-    // What the page sent and received, in the order Chromium reported it, with the binding each read presented.
-    const events: string[] = [];
-    const presented: Array<{ path: string; session: string | null }> = [];
-    page.on("request", request => {
-      const path = new URL(request.url()).pathname;
-      if (!isSessionRead(path)) return;
-      events.push(`sent ${path}`);
-      presented.push({ path, session: request.headers()[COORDINATION_HEADER] ?? null });
-    });
-    page.on("response", response => {
-      const path = new URL(response.url()).pathname;
-      if (isSessionRead(path)) events.push(`answered ${path}`);
-    });
-    const start = fixture.requests.length;
-    const sent = () => fixture.requests.slice(start).filter(request => isSessionRead(request.path));
-    for (const path of KNOWLEDGE_READS) fixture.holds.add(path);
-    await refresh.click();
-
-    // The identity, the listing, then the granted project's backlog and header, as the view called them.
-    const expected = [DESCRIBE_READ, LIST_READ, knowledgePath("tasks"), STATUS_READ];
-    for (const [step, path] of expected.entries()) {
-      await expect.poll(() => sent().map(request => request.path)).toEqual(expected.slice(0, step + 1));
-      const body = (sent()[step]!.body ?? {}) as Record<string, unknown>;
-      const answer = path === knowledgePath("tasks")
-        ? accountKnowledge(fixture.knowledgeCalls.at(-1)!)
-        : answerProjectRead(fixture.projects, "acct-1", path.slice("/api/operations/".length), body, fixture.freshLogin)!;
-      await fixture.releaseHeld(path, { status: answer.status ?? 200, json: answer.json });
-    }
-
-    await expect(page.getByLabel("Knowledge project", { exact: true })).toHaveValue(linkedProject.id);
-    await expect(page.getByRole("link", { name: linkedTask.title, exact: true })).toBeVisible();
-    await expect(page.getByText(en("knowledge.readOnly"), { exact: true })).toBeVisible();
-    await expect(page.getByRole("button", { name: en("knowledge.addTask"), exact: true })).toBeDisabled();
-    await expect(workspace.getByRole("alert")).toHaveCount(0);
-    await expect(help).toHaveCount(0);
-    // Each read was answered before the next was sent, and none was repeated.
-    expect(sent().map(request => request.path)).toEqual(expected);
-    expect(events).toEqual(expected.flatMap(path => [`sent ${path}`, `answered ${path}`]));
-    // The identity is read unbound; the listing, the backlog and the header present the tab's original binding.
-    expect(presented).toEqual(expected.map(path => ({ path, session: path === DESCRIBE_READ ? null : secret })));
-    expect(fixture.knowledgeCalls.at(-1)).toMatchObject({ operation: "tasks", input: { projectId: linkedProject.id, offset: 0 }, authorization: null, productToken: null, idempotencyKey: null, coordination: secret });
-    expect(fixture.projectCalls.filter(call => call.operation === "project.status").map(call => call.body.projectId)).toEqual([linkedProject.id]);
-    expect(fixture.coordination.sessions.filter(session => session.state === "live").map(session => session.secret)).toEqual([secret]);
-    await expectOnlyTabBinding(page, fixture);
-    expect(fixture.requests.every(request => request.authorization === null)).toBe(true);
-    expect(legacyKnowledgeRequests(fixture)).toEqual([]);
-    expect(fixture.errors).toEqual([]);
-  } finally {
-    fixture.holds.clear();
-    await fixture.releaseHeld();
-  }
-});
-
-const linkedMemory ={ id: "linked-memory", projectId: linkedProject.id, title: "Private account memory", body: "Private memory body", category: "decision", status: "active", revision: 1, tags: [], legacyId: null, sources: [], supersededBy: null, approval: null, createdBy: "acct-1", createdAt: "2026-01-01", updatedAt: "2026-01-01" };
-const memorySearch = knowledgeSourceHref(linkedProject.id, { kind: "memory", id: linkedMemory.id, revision: 1 });
-const independentOperations = ["task_context", "export_context", "search", "memory", "history", "task_state", "archive_memory"] as const;
-type IndependentOperation = typeof independentOperations[number];
-
-function independentKnowledge(call: KnowledgeCall): KnowledgeAnswer {
-  if (call.operation === "memory") return { json: linkedMemory };
-  if (call.operation === "search") return { json: { items: [{ kind: "memory", id: linkedMemory.id, projectId: linkedProject.id, title: linkedMemory.title, excerpt: linkedMemory.body, revision: 1, status: "active", accessible: true }], nextOffset: null } };
-  if (call.operation === "history") return { json: { items: [], nextOffset: null } };
-  if (call.operation === "task_context") return { json: { scope: "Private exported task scope", decisions: [], proposals: [], openQuestions: [], nextOffset: null, fingerprint: "fixture-context" } };
-  if (call.operation === "export_context") return { json: { content: "Private exported task scope", fingerprint: "fixture-context" } };
-  return accountKnowledge(call);
-}
-
-/**
- * Holds every other read once `operation` is held in flight. The session sends its reads one at a time in the order
- * called, so whatever the trigger called before `operation` was answered already, and anything called after it waits
- * behind it: what the test releases to `operation` is then the only answer the page receives.
- */
-function holdOtherKnowledge(fixture: AccountFixture, operation: IndependentOperation) {
-  for (const path of [DESCRIBE_READ, LIST_READ, STATUS_READ]) fixture.holds.add(path);
-  for (const other of ["tasks", "task", "threads", "thread", "replies", "relations", ...independentOperations]) {
-    if (other !== operation) fixture.holds.add(knowledgePath(other));
-  }
-}
-
-async function triggerIndependentKnowledge(page: Page, operation: IndependentOperation) {
-  if (operation === "task_context") await page.getByRole("button", { name: "Next session context", exact: true }).click();
-  else if (operation === "export_context") await page.getByRole("button", { name: "Copy context for agent", exact: true }).click();
-  else if (operation === "archive_memory") await page.getByRole("button", { name: "Archive memory", exact: true }).click();
-  else if (operation === "history") await page.locator("[data-memory-detail] summary").filter({ hasText: "Revision history" }).click();
-  else if (operation === "task_state") await page.locator("section").filter({ has: page.getByRole("heading", { name: "Current state", exact: true }) }).getByRole("button", { name: "Refresh", exact: true }).click();
-  else {
-    await page.getByLabel("Search titles, content and memory", { exact: true }).fill("Private");
-    await page.getByRole("button", { name: "Filter", exact: true }).click();
-  }
-}
-
-for (const operation of independentOperations) for (const status of [401, 403]) {
-  test(`independent Knowledge ${operation} ${status} ${status === 401 ? "clears privileged content" : "retains the session and recovers"}`, async ({ page }) => {
-    const memory = ["search", "memory", "history", "archive_memory"].includes(operation);
-    let denied = false;
-    let stateUnavailable = operation === "task_state";
-    const fixture = await mountAccount(page, {
-      preAuthenticated: true, search: memory ? memorySearch : linkedSearch, projects: knowledgeProjects(),
-      knowledge: call => call.operation !== operation || !(denied || stateUnavailable) ? independentKnowledge(call)
-        : !denied ? knowledgeRefusal(operation, "unavailable", 503, "service_unavailable", "retry")
-        : status === 401 ? knowledgeRefusal(operation, "unauthenticated", 401, "invalid_credential", "reauthenticate")
-        : knowledgeRefusal(operation, "forbidden", 403, "permission_denied", "none"),
-    });
-    try {
-      await expect(page.getByRole("heading", { name: memory ? linkedMemory.title : linkedTask.title, exact: true })).toBeVisible();
-      if (operation === "task_state") await expect(page.getByText("The current state could not be loaded.")).toBeVisible();
-      fixture.holds.add("/api/auth/get-session");
-      fixture.holds.add(knowledgePath(operation));
-      stateUnavailable = false;
-      denied = true;
-      const before = knowledgeCalls(fixture, operation).length;
-      await triggerIndependentKnowledge(page, operation);
-      await expect.poll(() => knowledgeCalls(fixture, operation).length).toBe(before + 1);
-      holdOtherKnowledge(fixture, operation);
-      // The cookie session itself ends for a 401, and the answer is the fixture's refusal of the ended cookie.
-      if (status === 401) fixture.session = null;
-      await Promise.all([
-        page.waitForResponse(response => answeredAt(response, knowledgePath(operation), status)),
-        fixture.releaseHeld(knowledgePath(operation), status === 401 ? unauthenticatedRead : knowledgeRefusal(operation, "forbidden", 403, "permission_denied", "none")),
-      ]);
-      // No finished(): a 401 unmounts Knowledge and aborts the body read, and an aborted response never resolves finished().
-      if (status === 401) {
-        await expect(page.getByRole("heading", { name: "Account sign-in" })).toBeVisible();
-        await expect(page.getByText("The session expired or was revoked. Sign in again.")).toBeVisible();
-        await expect(page.locator("[data-knowledge-workspace]")).toHaveCount(0);
-        await expect(page.getByRole("button", { name: "Sign out" })).toHaveCount(0);
-        await expect(page.getByText(memory ? linkedMemory.body : linkedTask.description, { exact: true })).toHaveCount(0);
-      } else {
-        if (operation === "task_state") await expect(page.getByText("The current state could not be loaded.")).toBeVisible();
-        else await expect(page.getByRole("alert").filter({ hasText: /Could not|Saving failed/i }).first()).toBeVisible();
-        await expect(page.getByRole("button", { name: "Sign out" })).toBeVisible();
-        await expect(page.getByRole("heading", { name: "Account sign-in" })).toHaveCount(0);
-        expect(fixture.session).not.toBeNull();
-        // The refusal is final: nothing repeats the request on its own.
-        await pause(page);
-        expect(knowledgeCalls(fixture, operation)).toHaveLength(before + 1);
-        // Recovery remounts Knowledge without another login, after removing the denial.
-        fixture.holds.clear(); await fixture.releaseHeld(); denied = false;
-        await page.getByRole("tab", { name: "Security", exact: true }).click();
-        await page.getByRole("tab", { name: "Knowledge", exact: true }).click();
-        await expect(page.getByRole("heading", { name: memory ? linkedMemory.title : linkedTask.title, exact: true })).toBeVisible();
-        if (operation === "task_context" || operation === "export_context" || operation === "history") {
-          await triggerIndependentKnowledge(page, operation);
-          const recovered = operation === "history" ? page.getByText("No recorded changes.", { exact: true })
-            : page.getByRole("paragraph").filter({ hasText: /^Private exported task scope$/ });
-          await expect(recovered).toBeVisible();
-        }
-        if (operation === "task_state") await expect(page.getByText("No current state recorded", { exact: true })).toBeVisible();
-        expect(fixture.requests.some(request => request.path === "/api/auth/sign-in/email" || request.path === "/api/auth/sign-out")).toBe(false);
-      }
-      expect(fixture.errors).toEqual([]);
-    } finally { fixture.holds.clear(); await fixture.releaseHeld(); }
-  });
-}
-
-for (const operation of ["task_context", "export_context"] as const) {
-  test(`obsolete independent Knowledge ${operation} 401 cannot end a newer session`, async ({ page }) => {
-    const fixture = await mountAccount(page, { preAuthenticated: true, search: linkedSearch, knowledge: independentKnowledge, projects: knowledgeProjects() });
-    try {
-      await expectLinkedTask(page);
-      fixture.holds.add(knowledgePath(operation));
-      await triggerIndependentKnowledge(page, operation);
-      await expect.poll(() => knowledgeCalls(fixture, operation).length).toBe(1);
-      await page.getByRole("button", { name: "Sign out" }).click();
-      await expect(page.getByRole("heading", { name: "Account sign-in" })).toBeVisible();
-      fixture.holds.clear();
-      await page.getByLabel("Email address").fill("user@example.com");
-      await page.getByLabel("Password", { exact: true }).fill("fixture-password");
-      await page.getByRole("button", { name: "Sign in", exact: true }).click();
-      // The new session's reads do not wait behind the ended session's read, which the fixture still holds unanswered.
-      await expectLinkedTask(page);
-      await quiet(page);
-      // task_context is cancelled on unmount; export_context has no AbortSignal and really arrives late, on an ended tab handle.
-      // Its 401 reaching the page is the proof that it arrived. No finished(), for it or for the fresh read below: it can stay
-      // pending for a fulfilled response whose body the page streams or aborts.
-      const late = operation === "export_context" ? page.waitForResponse(response => answeredAt(response, knowledgePath(operation), 401)) : null;
-      await fixture.releaseHeld(knowledgePath(operation), knowledgeRefusal(operation, "unauthenticated", 401, "invalid_credential", "reauthenticate"));
-      if (late) await late;
-      // A fresh context read, sent after the late answer arrived whole and rendered by the page, is the processing barrier,
-      // without sleeps: handling the late answer waits for nothing more from the network.
-      await Promise.all([
-        page.waitForResponse(response => answeredAt(response, knowledgePath("task_context"), 200)),
-        triggerIndependentKnowledge(page, "task_context"),
-      ]);
-      await expect(page.getByText("Private exported task scope", { exact: true })).toBeVisible();
-      await expectLinkedTask(page);
-      await expect(page.getByRole("heading", { name: "Account sign-in" })).toHaveCount(0);
-      await expect(page.getByText("The session expired or was revoked. Sign in again.")).toHaveCount(0);
-      expect(fixture.session).not.toBeNull();
-      // The obsolete request was sent once and never again.
-      expect(knowledgeCalls(fixture, operation)).toHaveLength(operation === "task_context" ? 2 : 1);
-      expect(fixture.errors).toEqual([]);
-    } finally { fixture.holds.clear(); await fixture.releaseHeld(); }
-  });
-}
-
-// Approval and export controls follow the session description as hints; the controller decides every request.
-const approveButton = (page: Page) => page.getByRole("button", { name: en("knowledge.approve"), exact: true });
-// The controller's confirmation of the approval: the next revision, approved at exactly that revision.
-const approvedMemory = { ...linkedMemory, revision: 2, approval: { revision: 2, principalId: "acct-1", approvedAt: "2026-01-02T00:00:00.000Z" }, updatedAt: "2026-01-02T00:00:00.000Z" };
-
-for (const [name, permissions, freshLogin, hint] of [
-  ["a maintainer with a stale login", rolePermissions("maintainer"), STALE_LOGIN, "knowledge.approveRelogin"],
-  ["a reader with a fresh login", rolePermissions("reader"), FRESH_LOGIN, "knowledge.approveNotPermitted"],
-] as const) {
-  test(`memory approval for ${name} is disabled with the reason it describes, and nothing is sent`, async ({ page }) => {
-    const fixture = await mountAccount(page, { preAuthenticated: true, search: memorySearch, projects: knowledgeProjects(permissions), freshLogin, knowledge: independentKnowledge });
-    await expect(page.getByRole("heading", { name: linkedMemory.title, exact: true })).toBeVisible();
-    await expect(approveButton(page)).toBeDisabled();
-    const help = page.getByText(en(hint), { exact: true });
-    await expect(help).toBeVisible();
-    await expect(approveButton(page)).toHaveAttribute("aria-describedby", `memory-approval-help-${linkedMemory.id}`);
-    await expect(help).toHaveAttribute("id", `memory-approval-help-${linkedMemory.id}`);
-    // The other reason is never shown beside it.
-    const other = hint === "knowledge.approveRelogin" ? "knowledge.approveNotPermitted" : "knowledge.approveRelogin";
-    await expect(page.getByText(en(other), { exact: true })).toHaveCount(0);
-    expect(knowledgeCalls(fixture, "approve_memory")).toEqual([]);
-    expect(fixture.errors).toEqual([]);
-  });
-}
-
-test("a fresh human maintainer approves with the cookie and a header key; a stale-login refusal is explained, not retried, and the next approval is a new request", async ({ page }) => {
-  let refuse = true;
-  let approved = false;
-  const fixture = await mountAccount(page, {
-    preAuthenticated: true, search: memorySearch, projects: knowledgeProjects(), freshLogin: FRESH_LOGIN,
-    knowledge: call => {
-      if (call.operation === "approve_memory") {
-        // The login aged before the first approval arrived; the controller refuses it before any effect.
-        if (refuse) { refuse = false; return knowledgeRefusal("approve_memory", "login_stale", 403, "fresh_login_required", "reauthenticate"); }
-        approved = true;
-        return { json: { value: approvedMemory } };
-      }
-      if (call.operation === "memory") return { json: approved ? approvedMemory : linkedMemory };
-      return independentKnowledge(call);
-    },
-  });
-  await expect(page.getByRole("heading", { name: linkedMemory.title, exact: true })).toBeVisible();
-  await expect(approveButton(page)).toBeEnabled();
-  await expect(page.getByText(en("knowledge.approveRelogin"), { exact: true })).toHaveCount(0);
-  await expect(page.getByText(en("knowledge.approveNotPermitted"), { exact: true })).toHaveCount(0);
-
-  await approveButton(page).click();
-  await expect(page.getByRole("alert").filter({ hasText: en("knowledge.approveRelogin") })).toBeVisible();
-  await expect(page.getByRole("button", { name: en("knowledge.retryOperation"), exact: true })).toHaveCount(0);
-  await expect(page.getByRole("heading", { name: "Account sign-in" })).toHaveCount(0);
-  expect(fixture.session).not.toBeNull();
-  await pause(page);
-  expect(knowledgeCalls(fixture, "approve_memory")).toHaveLength(1);
-
-  await approveButton(page).click();
-  await expect.poll(() => knowledgeCalls(fixture, "approve_memory").length).toBe(2);
-  await expect(approveButton(page)).toBeDisabled();
-  await expect(page.getByRole("alert").filter({ hasText: en("knowledge.approveRelogin") })).toHaveCount(0);
-  const [first, second] = knowledgeCalls(fixture, "approve_memory");
-  for (const call of [first!, second!]) {
-    // The key travels in the header alone; the input names the record and the revision being approved.
-    expect(call.input).toEqual({ projectId: linkedProject.id, memoryId: linkedMemory.id, expectedRevision: 1 });
-    expect(call).toMatchObject({ authorization: null, productToken: null });
-    expect(call.idempotencyKey).toMatch(/^[A-Za-z0-9._:-]{1,128}$/);
-  }
-  // A definite refusal released its key, so the person's next approval is a new request.
-  expect(second!.idempotencyKey).not.toBe(first!.idempotencyKey);
-  const live = fixture.coordination.sessions.filter(session => session.state === "live");
-  expect(live).toHaveLength(1);
-  expect(second!.coordination).toBe(live[0]!.secret);
-  expect(legacyKnowledgeRequests(fixture)).toEqual([]);
-  expect(fixture.errors).toEqual([]);
-});
-
-for (const [name, permissions, exportable] of [
-  ["a maintainer", rolePermissions("maintainer"), true],
-  ["a reader", rolePermissions("reader"), false],
-] as const) {
-  test(`task context for ${name}: reading needs knowledge:read, ${exportable ? "export and copy are offered" : "export and copy are disabled with the reason and never sent"}`, async ({ page }) => {
-    const fixture = await mountAccount(page, { preAuthenticated: true, search: linkedSearch, projects: knowledgeProjects(permissions), knowledge: independentKnowledge });
-    await expectLinkedTask(page);
-    const copy = page.getByRole("button", { name: en("knowledge.copyForAgent"), exact: true });
-    const help = page.getByText(en("knowledge.exportNotPermitted"), { exact: true });
-    await page.getByRole("button", { name: en("knowledge.taskContext"), exact: true }).click();
-    await expect(page.getByRole("paragraph").filter({ hasText: /^Private exported task scope$/ })).toBeVisible();
-    const downloads = [en("knowledge.exportJson"), en("knowledge.exportMarkdown")].map(label => page.getByRole("button", { name: label, exact: true }));
-    if (exportable) {
-      await expect(copy).toBeEnabled();
-      await expect(help).toHaveCount(0);
-      for (const download of downloads) await expect(download).toBeEnabled();
-      await copy.click();
-      await expect.poll(() => knowledgeCalls(fixture, "export_context").length).toBe(1);
-      expect(knowledgeCalls(fixture, "export_context")[0]).toMatchObject({
-        idempotencyKey: null, authorization: null, productToken: null, input: { projectId: linkedProject.id, taskId: linkedTask.id, format: "markdown" },
-      });
-    } else {
-      await expect(copy).toBeDisabled();
-      await expect(help).toBeVisible();
-      await expect(copy).toHaveAttribute("aria-describedby", `context-export-help-${linkedTask.id}`);
-      for (const download of downloads) await expect(download).toBeDisabled();
-      expect(knowledgeCalls(fixture, "export_context")).toEqual([]);
-    }
-    expect(knowledgeCalls(fixture, "task_context").length).toBeGreaterThan(0);
-    expect(fixture.errors).toEqual([]);
-  });
-}
-
-// A write whose answer arrives after its session or binding went stale.
-const archivedMemory = { ...linkedMemory, revision: 2, status: "archived" };
-const retryButton = (page: Page) => page.getByRole("button", { name: en("knowledge.retryOperation"), exact: true });
-
-function archiveKnowledge(state: { archived: boolean }) {
-  return (call: KnowledgeCall): KnowledgeAnswer => {
-    if (call.operation === "archive_memory") { state.archived = true; return { json: { value: archivedMemory } }; }
-    if (call.operation === "memory") return { json: state.archived ? archivedMemory : linkedMemory };
-    return independentKnowledge(call);
-  };
-}
-
-test("an archive committed as its binding ended is an unknown outcome: the login stays, nothing resends it, and only an explicit retry repeats it with the same key under a new binding", async ({ page }) => {
-  const state = { archived: false };
-  const fixture = await mountAccount(page, { preAuthenticated: true, search: memorySearch, projects: knowledgeProjects(), knowledge: archiveKnowledge(state) });
-  const ARCHIVE = knowledgePath("archive_memory");
-  try {
-    await expect(page.getByRole("heading", { name: linkedMemory.title, exact: true })).toBeVisible();
-    fixture.holds.add(ARCHIVE);
-    await page.getByRole("button", { name: en("knowledge.archiveMemory"), exact: true }).click();
-    await expect.poll(() => knowledgeCalls(fixture, "archive_memory").length).toBe(1);
-    const [first] = knowledgeCalls(fixture, "archive_memory");
-    const binding = fixture.coordination.bySecret(first!.coordination);
-    expect(binding?.state).toBe("live");
-    // The write commits, then its binding ends during the final phase: the refusal says so and keeps the effect.
-    state.archived = true;
-    fixture.coordination.expire(binding!.sessionId);
-    fixture.holds.delete(ARCHIVE);
-    await fixture.releaseHeld(ARCHIVE, publicError("unauthenticated", 401, "coordination_session_not_live", "reauthenticate", "committed"));
-
-    await expect(page.getByRole("alert").filter({ hasText: en("knowledge.outcomeUnknown") })).toBeVisible();
-    await expect(page.getByRole("heading", { name: "Account sign-in" })).toHaveCount(0);
-    await expect(page.getByRole("button", { name: "Sign out" })).toBeVisible();
-    expect(fixture.session).not.toBeNull();
-    await expect(retryButton(page)).toBeVisible();
-    await pause(page);
-    expect(knowledgeCalls(fixture, "archive_memory")).toHaveLength(1);
-
-    await retryButton(page).click();
-    await expect.poll(() => knowledgeCalls(fixture, "archive_memory").length).toBe(2);
-    const [, retry] = knowledgeCalls(fixture, "archive_memory");
-    expect(retry!.idempotencyKey).toBe(first!.idempotencyKey);
-    expect(retry!.input).toEqual(first!.input);
-    expect(retry!.coordination).not.toBe(first!.coordination);
-    expect(fixture.coordination.bySecret(retry!.coordination)?.state).toBe("live");
-    await expect(page.getByRole("alert").filter({ hasText: en("knowledge.outcomeUnknown") })).toHaveCount(0);
-    await expect(retryButton(page)).toHaveCount(0);
-    await expect(page.getByRole("button", { name: en("knowledge.restoreMemory"), exact: true })).toBeVisible();
-    expect(fixture.errors).toEqual([]);
-  } finally { fixture.holds.clear(); await fixture.releaseHeld(); }
-});
-
-test("an archive whose cookie session ended before a torn answer ends the login and is never sent again after the next sign-in", async ({ page }) => {
-  const state = { archived: false };
-  const fixture = await mountAccount(page, { preAuthenticated: true, search: memorySearch, projects: knowledgeProjects(), knowledge: archiveKnowledge(state) });
-  const ARCHIVE = knowledgePath("archive_memory");
-  try {
-    await expect(page.getByRole("heading", { name: linkedMemory.title, exact: true })).toBeVisible();
-    fixture.holds.add(ARCHIVE);
-    await page.getByRole("button", { name: en("knowledge.archiveMemory"), exact: true }).click();
-    await expect.poll(() => knowledgeCalls(fixture, "archive_memory").length).toBe(1);
-    // The session ends while the write is in flight; what arrives is a 401 that is no released error.
-    fixture.session = null;
-    fixture.holds.delete(ARCHIVE);
-    await Promise.all([
-      page.waitForResponse(response => answeredAt(response, ARCHIVE, 401)),
-      fixture.releaseHeld(ARCHIVE, { status: 401, json: { code: "invalid_credential" } }),
-    ]);
-    await expect(page.getByRole("heading", { name: "Account sign-in" })).toBeVisible();
-    await expect(page.getByText("The session expired or was revoked. Sign in again.")).toBeVisible();
-    await expect(page.locator("[data-knowledge-workspace]")).toHaveCount(0);
-
-    await page.getByLabel("Email address").fill("user@example.com");
-    await page.getByLabel("Password", { exact: true }).fill("fixture-password");
-    await page.getByRole("button", { name: "Sign in", exact: true }).click();
-    await expect(page.getByRole("heading", { name: linkedMemory.title, exact: true })).toBeVisible();
-    // The new session reads the record as it is; the earlier attempt is not resent and offers no retry.
-    await pause(page);
-    expect(knowledgeCalls(fixture, "archive_memory")).toHaveLength(1);
-    await expect(retryButton(page)).toHaveCount(0);
-    await expectLatestTabBinding(page, fixture);
-    expect(fixture.errors).toEqual([]);
-  } finally { fixture.holds.clear(); await fixture.releaseHeld(); }
-});
-
 test("enrolling TOTP ends the session and returns to sign-in with a notice", async ({ page }) => {
+  const clipboard = await recordClipboard(page);
   await mountAccount(page, { preAuthenticated: true, totpCode: "123456" });
-  await expect(page.getByRole("heading", { name: "Fixture Web" })).toBeVisible();
+  await expect(workspace(page)).toBeVisible();
 
-  await page.getByRole("tab", { name: "Security" }).click();
+  await openSecurity(page);
   await page.getByLabel("Confirm with password").fill("fixture-password");
   await page.getByRole("button", { name: "Enable TOTP" }).click();
-  await expect(page.getByLabel("Authenticator app URI")).toHaveValue(/otpauth:\/\/totp\//);
+  const uri = page.getByLabel("Authenticator app URI");
+  await expect(uri).toHaveValue(/otpauth:\/\/totp\//);
+  // The second step has the focus on what the app needs; it is copied only on request.
+  await expect(uri).toBeFocused();
+  await expect(page.locator('[aria-current="step"]').filter({ hasText: en("account.totpStep.add") })).toHaveCount(1);
+  expect(await clipboard()).toEqual([]);
+  await page.getByRole("button", { name: en("account.totpUriCopy"), exact: true }).click();
+  await expect.poll(clipboard).toEqual([await uri.inputValue()]);
   await page.getByLabel("TOTP code").fill("123456");
   await page.getByRole("button", { name: "Verify" }).click();
 
@@ -1109,10 +214,11 @@ test("enrolling TOTP ends the session and returns to sign-in with a notice", asy
 test("registers a passkey in two steps and returns to sign-in", async ({ page }) => {
   await mockWebAuthn(page);
   await mountAccount(page, { preAuthenticated: true, passkey: true });
-  await page.getByRole("tab", { name: "Security" }).click();
+  await openSecurity(page);
 
   await page.getByRole("button", { name: "Register a passkey" }).click();
   await expect(page.getByText("Passkey created. Confirm it to finish registration.")).toBeVisible();
+  await expect(page.locator('[aria-current="step"]').filter({ hasText: en("account.passkeyStep.confirm") })).toHaveCount(1);
   await page.getByRole("button", { name: "Confirm passkey" }).click();
   await expect(page.getByRole("heading", { name: "Account sign-in" })).toBeVisible();
   await expect(page.getByText("The passkey was registered. Sign in again.")).toBeVisible();
@@ -1163,18 +269,18 @@ test("a failed session probe hides account data and the sign-in form until a ret
   const fixture = await mountAccount(page, { preAuthenticated: true, getSessionFailures: 1 });
   await expect(page.getByText("Could not check the session")).toBeVisible();
   await expect(page.getByRole("heading", { name: "Account sign-in" })).toHaveCount(0);
-  await expect(page.getByRole("heading", { name: "Fixture Web" })).toHaveCount(0);
+  await expect(workspace(page)).toHaveCount(0);
 
   await page.getByRole("button", { name: "Try again" }).click();
-  await expect(page.getByRole("heading", { name: "Fixture Web" })).toBeVisible();
+  await expect(workspace(page)).toBeVisible();
   expect(fixture.requests.filter(request => request.path === "/api/auth/get-session")).toHaveLength(2);
 });
 
 test("sign-out retries once after a failure and then confirms", async ({ page }) => {
   const fixture = await mountAccount(page, { preAuthenticated: true, signOutFailures: 1 });
-  await expect(page.getByRole("heading", { name: "Fixture Web" })).toBeVisible();
+  await expect(workspace(page)).toBeVisible();
 
-  await page.getByRole("button", { name: "Sign out" }).click();
+  await signOut(page);
   await expect(page.getByRole("heading", { name: "Account sign-in" })).toBeVisible();
   // The first attempt failed with a 503; the bounded retry confirmed the sign-out.
   expect(fixture.requests.filter(request => request.path === "/api/auth/sign-out")).toHaveLength(2);
@@ -1185,13 +291,13 @@ test("sign-out retries once after a failure and then confirms", async ({ page })
 
 test("an unconfirmed sign-out blocks the account UI until a manual retry confirms it", async ({ page }) => {
   const fixture = await mountAccount(page, { preAuthenticated: true, signOutFailures: 2 });
-  await expect(page.getByRole("heading", { name: "Fixture Web" })).toBeVisible();
+  await expect(workspace(page)).toBeVisible();
 
-  await page.getByRole("button", { name: "Sign out" }).click();
+  await signOut(page);
   // Both bounded attempts failed: the honest unconfirmed state, never a fake sign-in screen.
   await expect(page.getByText("Sign-out was not confirmed")).toBeVisible();
   await expect(page.getByRole("heading", { name: "Account sign-in" })).toHaveCount(0);
-  await expect(page.getByRole("heading", { name: "Fixture Web" })).toHaveCount(0);
+  await expect(workspace(page)).toHaveCount(0);
   expect(fixture.session).not.toBeNull();
   expect(await page.evaluate(key => localStorage.getItem(key), SIGN_OUT_UNCONFIRMED_KEY)).not.toBeNull();
 
@@ -1204,7 +310,7 @@ test("an unconfirmed sign-out blocks the account UI until a manual retry confirm
 
 test("a reload with an unconfirmed sign-out marker finishes the sign-out instead of resuming the session", async ({ page }) => {
   const fixture = await mountAccount(page, { preAuthenticated: true, signOutFailures: 2 });
-  await page.getByRole("button", { name: "Sign out" }).click();
+  await signOut(page);
   await expect(page.getByText("Sign-out was not confirmed")).toBeVisible();
 
   // The session survived server-side and the marker remembers the intent: a reload
@@ -1212,21 +318,21 @@ test("a reload with an unconfirmed sign-out marker finishes the sign-out instead
   fixture.signOutFailures = 0;
   await page.reload();
   await expect(page.getByRole("heading", { name: "Account sign-in" })).toBeVisible();
-  await expect(page.getByRole("heading", { name: "Fixture Web" })).toHaveCount(0);
+  await expect(workspace(page)).toHaveCount(0);
   expect(fixture.session).toBeNull();
   expect(await page.evaluate(() => [localStorage.length, sessionStorage.length])).toEqual([0, 0]);
 });
 
 test("a reload whose session probe fails keeps a pending sign-out unconfirmed instead of offering sign-in", async ({ page }) => {
   const fixture = await mountAccount(page, { preAuthenticated: true, signOutFailures: 2 });
-  await page.getByRole("button", { name: "Sign out" }).click();
+  await signOut(page);
   await expect(page.getByText("Sign-out was not confirmed")).toBeVisible();
 
   fixture.getSessionFailures = 1;
   await page.reload();
   await expect(page.getByText("Sign-out was not confirmed")).toBeVisible();
   await expect(page.getByRole("heading", { name: "Account sign-in" })).toHaveCount(0);
-  await expect(page.getByRole("heading", { name: "Fixture Web" })).toHaveCount(0);
+  await expect(workspace(page)).toHaveCount(0);
   expect(fixture.session).not.toBeNull();
 
   await page.getByRole("button", { name: "Retry sign-out" }).click();
@@ -1244,7 +350,7 @@ test("a fresh sign-in supersedes a stale sign-out marker from another tab instea
   await page.getByLabel("Email address").fill("user@example.com");
   await page.getByLabel("Password", { exact: true }).fill("fixture-password");
   await page.getByRole("button", { name: "Sign in", exact: true }).click();
-  await expect(page.getByRole("heading", { name: "Fixture Web" })).toBeVisible();
+  await expect(workspace(page)).toBeVisible();
   expect(fixture.requests.filter(request => request.path === "/api/auth/sign-out")).toHaveLength(0);
   expect(fixture.session).not.toBeNull();
   expect(await page.evaluate(key => localStorage.getItem(key), SIGN_OUT_UNCONFIRMED_KEY)).toBeNull();
@@ -1252,23 +358,23 @@ test("a fresh sign-in supersedes a stale sign-out marker from another tab instea
 
 test("a reload that cannot confirm the sign-out stays on the unconfirmed screen until the user chooses", async ({ page }) => {
   const fixture = await mountAccount(page, { preAuthenticated: true, signOutFailures: 99 });
-  await page.getByRole("button", { name: "Sign out" }).click();
+  await signOut(page);
   await expect(page.getByText("Sign-out was not confirmed")).toBeVisible();
 
   await page.reload();
   await expect(page.getByText("Sign-out was not confirmed")).toBeVisible();
-  await expect(page.getByRole("heading", { name: "Fixture Web" })).toHaveCount(0);
+  await expect(workspace(page)).toHaveCount(0);
 
   // An explicit user choice returns to the account and clears the intent marker.
   await page.getByRole("button", { name: "Return to account" }).click();
-  await expect(page.getByRole("heading", { name: "Fixture Web" })).toBeVisible();
+  await expect(workspace(page)).toBeVisible();
   expect(await page.evaluate(key => localStorage.getItem(key), SIGN_OUT_UNCONFIRMED_KEY)).toBeNull();
   fixture.signOutFailures = 0;
 });
 
 test("losing the session mid-work returns to sign-in with a session-lost notice", async ({ page }) => {
   const fixture = await mountAccount(page, { preAuthenticated: true });
-  await expect(page.getByRole("heading", { name: "Fixture Web" })).toBeVisible();
+  await expect(workspace(page)).toBeVisible();
 
   await expireSessionOnRefresh(page, fixture);
   await expect(page.getByRole("heading", { name: "Account sign-in" })).toBeVisible();
@@ -1283,10 +389,10 @@ const marker = (page: Page) => page.evaluate(key => localStorage.getItem(key), S
 test("the sign-out intent is recorded before the request, so a reload during a stalled sign-out finishes it", async ({ page }) => {
   const fixture = await mountAccount(page, { preAuthenticated: true });
   try {
-    await expect(page.getByRole("heading", { name: "Fixture Web" })).toBeVisible();
+    await expect(workspace(page)).toBeVisible();
     fixture.holds.add("/api/auth/sign-out");
 
-    await page.getByRole("button", { name: "Sign out" }).click();
+    await signOut(page);
     await expect(page.getByText("Signing out…")).toBeVisible();
     await expect.poll(() => signOutRequests(fixture)).toBe(1);
     // No answer exists yet, but the intent is already durable and the session is still live.
@@ -1296,7 +402,7 @@ test("the sign-out intent is recorded before the request, so a reload during a s
     fixture.holds.clear();
     await page.reload();
     await expect(page.getByRole("heading", { name: "Account sign-in" })).toBeVisible();
-    await expect(page.getByRole("heading", { name: "Fixture Web" })).toHaveCount(0);
+    await expect(workspace(page)).toHaveCount(0);
     expect(fixture.session).toBeNull();
     expect(await page.evaluate(() => [localStorage.length, sessionStorage.length])).toEqual([0, 0]);
     await fixture.releaseHeld();
@@ -1310,17 +416,17 @@ test("a sign-out that never answers becomes unconfirmed in bounded time and keep
   await page.clock.install();
   const fixture = await mountAccount(page, { preAuthenticated: true });
   try {
-    await expect(page.getByRole("heading", { name: "Fixture Web" })).toBeVisible();
+    await expect(workspace(page)).toBeVisible();
     fixture.holds.add("/api/auth/sign-out");
 
-    await page.getByRole("button", { name: "Sign out" }).click();
+    await signOut(page);
     await expect.poll(() => signOutRequests(fixture)).toBe(1);
     await page.clock.fastForward(SIGN_OUT_ATTEMPT_TIMEOUT_MS);
     await expect.poll(() => signOutRequests(fixture)).toBe(2);
     await expect(page.getByText("Signing out…")).toBeVisible();
     await page.clock.fastForward(SIGN_OUT_ATTEMPT_TIMEOUT_MS);
     await expect(page.getByText("Sign-out was not confirmed")).toBeVisible();
-    await expect(page.getByRole("heading", { name: "Fixture Web" })).toHaveCount(0);
+    await expect(workspace(page)).toHaveCount(0);
     expect(await marker(page)).toBe("1");
     expect(fixture.session).not.toBeNull();
 
@@ -1338,10 +444,10 @@ test("a sign-out that never answers becomes unconfirmed in bounded time and keep
 
 test("a 200 sign-out without the server's sign-out proof is not a confirmation", async ({ page }) => {
   const fixture = await mountAccount(page, { preAuthenticated: true });
-  await expect(page.getByRole("heading", { name: "Fixture Web" })).toBeVisible();
+  await expect(workspace(page)).toBeVisible();
   fixture.signOutAnswer = { json: {} };
 
-  await page.getByRole("button", { name: "Sign out" }).click();
+  await signOut(page);
   await expect(page.getByText("Sign-out was not confirmed")).toBeVisible();
   expect(signOutRequests(fixture)).toBe(2);
   expect(fixture.session).not.toBeNull();
@@ -1365,24 +471,24 @@ for (const [name, answer] of [
     const fixture = await mountAccount(page, { preAuthenticated: true, getSessionAnswer: answer });
     await expect(page.getByText("Could not check the session")).toBeVisible();
     await expect(page.getByRole("heading", { name: "Account sign-in" })).toHaveCount(0);
-    await expect(page.getByRole("heading", { name: "Fixture Web" })).toHaveCount(0);
+    await expect(workspace(page)).toHaveCount(0);
 
     fixture.getSessionAnswer = null;
     await page.getByRole("button", { name: "Try again" }).click();
-    await expect(page.getByRole("heading", { name: "Fixture Web" })).toBeVisible();
+    await expect(workspace(page)).toBeVisible();
   });
 }
 
 test("a malformed get-session answer keeps a pending sign-out unconfirmed and its marker", async ({ page }) => {
   const fixture = await mountAccount(page, { preAuthenticated: true, signOutFailures: 2 });
-  await page.getByRole("button", { name: "Sign out" }).click();
+  await signOut(page);
   await expect(page.getByText("Sign-out was not confirmed")).toBeVisible();
 
   fixture.getSessionAnswer = { json: {} };
   await page.reload();
   await expect(page.getByText("Sign-out was not confirmed")).toBeVisible();
   await expect(page.getByRole("heading", { name: "Account sign-in" })).toHaveCount(0);
-  await expect(page.getByRole("heading", { name: "Fixture Web" })).toHaveCount(0);
+  await expect(workspace(page)).toHaveCount(0);
   // No proof arrived, so the intent survives.
   expect(await marker(page)).toBe("1");
 
@@ -1396,28 +502,28 @@ test("a malformed get-session answer keeps a pending sign-out unconfirmed and it
 test("a late 401 from the previous session's view cannot end the next session", async ({ page }) => {
   const fixture = await mountAccount(page, { preAuthenticated: true });
   try {
-    await expect(page.getByRole("heading", { name: "Fixture Web", exact: true })).toBeVisible();
+    await expect(workspace(page)).toBeVisible();
     const reads = () => fixture.requests.filter(request => request.path === LIST_READ).length;
     const before = reads();
 
     // Hold a manual refresh's list read across a whole session change.
     fixture.holds.add(LIST_READ);
-    await page.getByRole("button", { name: "Refresh", exact: true }).click();
+    await refreshList(page);
     await expect.poll(reads).toBeGreaterThan(before);
-    await page.getByRole("button", { name: "Sign out" }).click();
+    await signOut(page);
     await expect(page.getByRole("heading", { name: "Account sign-in" })).toBeVisible();
     fixture.holds.delete(LIST_READ);
 
     await page.getByLabel("Email address").fill("user@example.com");
     await page.getByLabel("Password", { exact: true }).fill("fixture-password");
     await page.getByRole("button", { name: "Sign in", exact: true }).click();
-    await expect(page.getByRole("heading", { name: "Fixture Web", exact: true })).toBeVisible();
+    await expect(workspace(page)).toBeVisible();
 
     // The previous view aborted its read when it unmounted; whether or not the
     // browser still takes the late 401, it reaches nothing of the new session.
     await fixture.releaseHeld(LIST_READ, unauthenticatedRead);
     await page.evaluate(() => new Promise(resolve => setTimeout(resolve, 100)));
-    await expect(page.getByRole("heading", { name: "Fixture Web", exact: true })).toBeVisible();
+    await expect(workspace(page)).toBeVisible();
     await expect(page.getByRole("heading", { name: "Account sign-in" })).toHaveCount(0);
     await expect(page.getByText("The session expired or was revoked. Sign in again.")).toHaveCount(0);
     expect(fixture.session).not.toBeNull();
@@ -1430,18 +536,17 @@ test("a late 401 from the previous session's view cannot end the next session", 
 });
 
 // ---------------------------------------------------------------------------
-// Account administration (D3-1a): the account-mode Accounts view and the
-// installation dashboard's System menu entry share one typed client.
+// Account administration (D3-1a): the Accounts view of an account and of the
+// installation share one typed client.
 // ---------------------------------------------------------------------------
 
-const en = (key: TranslationKey, values?: Record<string, string | number>) => translate("en", key, values);
 const rows = (page: Page) => page.locator("[data-account-row]");
 const row = (page: Page, id: string) => page.locator(`[data-account-row="${id}"]`);
 const detailHeading = (page: Page, id: string) => page.getByRole("heading", { name: en("accountAdmin.detailHeading", { id }), exact: true });
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 async function openAccounts(page: Page) {
-  await page.getByRole("tab", { name: en("account.tab.accounts"), exact: true }).click();
+  await openView(page, "accountAdmin.title");
   await expect(page.getByRole("heading", { name: en("accountAdmin.title"), level: 2 })).toBeVisible();
 }
 
@@ -1464,14 +569,14 @@ const selfWarning = (dialog: Locator) => dialog.getByRole("alert").filter({ hasT
 const attemptAlert = (dialog: Locator) => dialog.getByRole("alert").filter({ hasNotText: en("accountAdmin.disable.self") });
 
 test("Accounts view: paged list, explicit detail with roles and token metadata, refresh in place and Back focus", async ({ page }) => {
-  const fixture = await mountAccount(page, { preAuthenticated: true });
-  await expect(page.getByRole("heading", { name: "Fixture Web" })).toBeVisible();
+  const fixture = await mountAccount(page, administrator);
+  await expect(workspace(page)).toBeVisible();
   await openAccounts(page);
   await expect(page).toHaveURL(/\?view=accounts$/);
   await expect(rows(page)).toHaveCount(20);
   await expect(row(page, SELF_ID)).toContainText(en("accountAdmin.kind.human"));
   await expect(row(page, "agent-old")).toContainText(en("accountAdmin.status.disabled"));
-  await expect(row(page, "agent-ci")).toContainText(en("accountAdmin.rowTokensTruncated", { count: 8 }));
+  await expect(row(page, "agent-ci")).toContainText(en("accountAdmin.rowTokens", { count: 7 }));
   // Nothing beyond the first page is read before an explicit selection; the cookie is the only credential.
   expect(fixture.accountOperations.calls.map(call => [call.operation, call.body])).toEqual([["account.list", {}]]);
 
@@ -1492,8 +597,8 @@ test("Accounts view: paged list, explicit detail with roles and token metadata, 
   await expect(detail.locator("[data-account-tokens] li")).toHaveCount(8);
   await expect(detail).toContainText(en("accountAdmin.tokens.truncated", { limit: 8 }));
   await expect(detail).toContainText(en("accountAdmin.token.status.revoked"));
-  await expect(detail.locator("[data-account-project-roles]")).toContainText("operator");
-  await expect(detail.locator("[data-account-project-roles]")).toContainText("executor");
+  await expect(detail.locator("[data-account-project-roles]")).toContainText(en("accountRoles.role.operator"));
+  await expect(detail.locator("[data-account-project-roles]")).toContainText(en("accountRoles.role.executor"));
   await expect(detail).toContainText(en("accountAdmin.enrollment.agent"));
   expect(fixture.accountOperations.calls.at(-1)).toMatchObject({ operation: "account.get", body: { accountId: "agent-ci" } });
 
@@ -1516,110 +621,83 @@ test("Accounts view: paged list, explicit detail with roles and token metadata, 
   for (const call of fixture.accountOperations.calls) {
     expect(call).toMatchObject({ authorization: null, productToken: null, key: null });
   }
-  // Polish labels.
-  await page.getByRole("button", { name: en("language.label") }).click();
-  await expect(page.getByRole("tab", { name: translate("pl", "account.tab.accounts"), exact: true })).toHaveAttribute("aria-selected", "true");
+  // Polish labels, in the sidebar as well.
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await selectLanguage(page);
+  await expect(mainNavigation(page, "pl").getByRole("button", { name: translate("pl", "accountAdmin.title"), exact: true })).toHaveAttribute("aria-current", "page");
   await expect(page.getByRole("heading", { name: translate("pl", "accountAdmin.listHeading") })).toBeVisible();
   expect(fixture.errors).toEqual([]);
 });
 
-const ACCOUNT_TABS = ["account.tab.projects", "knowledge.title", "account.tab.accounts", "account.tab.roles", "account.tab.system", "account.tab.security"] as const satisfies readonly TranslationKey[];
+test("Accounts view: the search and filters narrow the loaded page, a full ID opens an account from another page, and IDs are copied on request", async ({ page }) => {
+  const clipboard = await recordClipboard(page);
+  const fixture = await mountAccount(page, { ...administrator, search: "?view=accounts" });
+  const ops = fixture.accountOperations;
+  await expect(rows(page)).toHaveCount(20);
+  const search = page.getByRole("searchbox", { name: en("accountAdmin.search"), exact: true });
+  await expect(search).toHaveAttribute("data-view-search");
+  const choose = async (filter: TranslationKey, option: TranslationKey) => {
+    await page.getByRole("combobox", { name: en(filter), exact: true }).click();
+    await page.getByRole("option", { name: en(option), exact: true }).click();
+  };
 
-/**
- * The account header's geometry: nothing scrolls sideways, every tab lies
- * inside its list and the header, no tab, control or the title overlaps
- * another, and the topmost element at the centre of each tab and control is
- * that tab or control, so a pointer reaches it.
- */
-async function headerLayout(page: Page) {
-  return page.evaluate(() => {
-    const header = document.querySelector<HTMLElement>("[data-account-header]")!;
-    const list = header.querySelector<HTMLElement>('[role="tablist"]')!;
-    const tabs = [...list.querySelectorAll<HTMLElement>('[role="tab"]')];
-    const controls = [...header.querySelectorAll<HTMLElement>('button:not([role="tab"])')];
-    const title = header.querySelector<HTMLElement>("h1")!;
-    const name = (element: HTMLElement) => (element.getAttribute("aria-label") ?? element.textContent ?? "").trim();
-    const box = (element: HTMLElement) => element.getBoundingClientRect();
-    const inside = (inner: DOMRect, outer: DOMRect) =>
-      inner.left >= outer.left - 0.5 && inner.right <= outer.right + 0.5 && inner.top >= outer.top - 0.5 && inner.bottom <= outer.bottom + 0.5;
-    const overlap = (a: DOMRect, b: DOMRect) => a.left < b.right - 0.5 && b.left < a.right - 0.5 && a.top < b.bottom - 0.5 && b.top < a.bottom - 0.5;
-    const reachable = (element: HTMLElement) => {
-      const rect = box(element);
-      const top = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
-      return top !== null && element.contains(top);
-    };
-    const items = [title, ...tabs, ...controls];
-    const overlapping: string[] = [];
-    items.forEach((a, index) => items.slice(index + 1).forEach(b => { if (overlap(box(a), box(b))) overlapping.push(`${name(a)} / ${name(b)}`); }));
-    return {
-      overflow: header.scrollWidth > header.clientWidth + 1 || list.scrollWidth > list.clientWidth + 1 || box(header).right > window.innerWidth + 0.5,
-      outsideList: tabs.filter(tab => !inside(box(tab), box(list))).map(name),
-      outsideHeader: items.filter(item => !inside(box(item), box(header))).map(name),
-      overlapping,
-      unreachable: [...tabs, ...controls].filter(element => !reachable(element)).map(name),
-      tabRows: new Set(tabs.map(tab => Math.round(box(tab).top))).size,
-      headerHeight: box(header).height,
-    };
+  // A part of an ID, whatever its case, or a token finds the account.
+  await search.fill("HUMAN");
+  await expect(rows(page)).toHaveCount(1);
+  await expect(row(page, "human-reader")).toBeVisible();
+  await search.fill(tokenIdOf(9));
+  await expect(rows(page)).toHaveCount(1);
+  await expect(row(page, "agent-old")).toBeVisible();
+  await search.fill("");
+  await choose("accountAdmin.detail.kind", "accountAdmin.kind.agent");
+  await expect(rows(page)).toHaveCount(2);
+  await choose("accountAdmin.detail.status", "accountAdmin.status.disabled");
+  await expect(rows(page)).toHaveCount(1);
+  await expect(row(page, "agent-old")).toBeVisible();
+
+  // An account of another page is not found here; its full ID opens it. Nothing was read for the search itself.
+  await search.fill("user-19");
+  await expect(page.getByText(en("accountAdmin.noMatchPage"), { exact: true })).toBeVisible();
+  expect(ops.calls.map(call => call.operation)).toEqual(["account.list"]);
+  await page.getByRole("button", { name: en("accountAdmin.openExact"), exact: true }).click();
+  await expect(detailHeading(page, "user-19")).toBeFocused();
+  expect(ops.calls.map(call => [call.operation, call.body])).toEqual([["account.list", {}], ["account.get", { accountId: "user-19" }]]);
+  await page.getByRole("button", { name: en("accountAdmin.clearFilters"), exact: true }).click();
+  await expect(rows(page)).toHaveCount(20);
+  await expect(search).toBeFocused();
+
+  // The account ID and a token ID are copied whole, each only on request.
+  expect(await clipboard()).toEqual([]);
+  await page.getByRole("button", { name: en("accountAdmin.copyId"), exact: true }).click();
+  await expect.poll(clipboard).toEqual(["user-19"]);
+  await openAgent(page, "agent-ci");
+  await page.getByRole("button", { name: en("accountAdmin.token.copyId", { id: tokenIdOf(2) }), exact: true }).click();
+  await expect.poll(clipboard).toEqual(["user-19", tokenIdOf(2)]);
+  expect(fixture.errors).toEqual([]);
+});
+
+test("Accounts view: a token whose expiry passed is not shown or counted as working, and can still be revoked", async ({ page }) => {
+  const ops = accountOperationsFixture();
+  const agent = ops.accounts.get("agent-ci")!;
+  const [first, second] = agent.tokens;
+  ops.accounts.set("agent-ci", {
+    ...agent, tokensTruncated: false,
+    tokens: [{ ...first!, createdAt: "2019-01-01T00:00:00.000Z", expiresAt: "2020-01-01T00:00:00.000Z" }, second!],
   });
-}
-
-async function expectUsableHeader(page: Page) {
-  const { tabRows, headerHeight, ...problems } = await headerLayout(page);
-  expect(problems).toEqual({ overflow: false, outsideList: [], outsideHeader: [], overlapping: [], unreachable: [] });
-  return { tabRows, headerHeight };
-}
-
-test("account header: six tabs and the controls stay reachable without overflow at phone widths in English and Polish, compact on desktop", async ({ page }) => {
-  const fixture = await mountAccount(page, { preAuthenticated: true });
-  await expect(page.getByRole("heading", { name: "Fixture Web" })).toBeVisible();
-
-  for (const locale of ["en", "pl"] as const) {
-    const tab = (key: TranslationKey) => page.getByRole("tab", { name: translate(locale, key), exact: true });
-    await expect(page.getByRole("tablist", { name: translate(locale, "account.navigation"), exact: true }).getByRole("tab")).toHaveCount(ACCOUNT_TABS.length);
-
-    // Desktop keeps one compact row.
-    await page.setViewportSize({ width: 1280, height: 800 });
-    const desktop = await expectUsableHeader(page);
-    expect(desktop.tabRows).toBe(1);
-    expect(desktop.headerHeight).toBeLessThanOrEqual(60);
-
-    for (const viewport of [{ width: 390, height: 800 }, { width: 320, height: 640 }]) {
-      await page.setViewportSize(viewport);
-      await expectUsableHeader(page);
-
-      // Pointer: every tab takes a real click and becomes the selected view.
-      for (const key of ACCOUNT_TABS) {
-        await tab(key).click();
-        await expect(tab(key)).toHaveAttribute("aria-selected", "true");
-        await expectUsableHeader(page);
-      }
-
-      // Keyboard: the selected tab is in the Tab order, and the arrow keys move through all six and loop.
-      await tab(ACCOUNT_TABS[0]).click();
-      for (const [index, key] of ACCOUNT_TABS.entries()) {
-        const next = ACCOUNT_TABS[(index + 1) % ACCOUNT_TABS.length]!;
-        await expect(tab(key)).toHaveAttribute("tabindex", "0");
-        await tab(key).focus();
-        await expect(tab(key)).toBeFocused();
-        await page.keyboard.press("ArrowRight");
-        await expect(tab(next)).toHaveAttribute("aria-selected", "true");
-      }
-      await expect(tab(ACCOUNT_TABS[0])).toHaveAttribute("aria-selected", "true");
-    }
-
-    // The language control takes a real click at the smallest width.
-    await page.getByRole("button", { name: translate(locale, "language.label"), exact: true }).click();
-    const other = locale === "en" ? "pl" : "en";
-    await expect(page.getByRole("tab", { name: translate(other, "account.tab.projects"), exact: true })).toHaveAttribute("aria-selected", "true");
-  }
-
-  // Back in English after two real switches.
-  await expect(page.getByRole("tab", { name: en("account.tab.security"), exact: true })).toBeVisible();
+  const fixture = await mountAccount(page, { preAuthenticated: true, accountOperations: ops, search: "?view=accounts" });
+  await expect(row(page, "agent-ci")).toContainText(en("accountAdmin.rowTokens", { count: 1 }));
+  await openAgent(page, "agent-ci");
+  const tokens = page.locator('[data-account-detail="agent-ci"] [data-account-tokens] li');
+  await expect(tokens).toHaveCount(2);
+  await expect(tokens.first().getByText(en("accountAdmin.token.status.expired"), { exact: true })).toBeVisible();
+  await expect(tokens.first().getByText(en("accountAdmin.token.status.active"), { exact: true })).toHaveCount(0);
+  await expect(tokens.nth(1).getByText(en("accountAdmin.token.status.active"), { exact: true })).toBeVisible();
+  await expect(page.locator(`[data-token-revoke="${first!.tokenId}"]`)).toBeEnabled();
   expect(fixture.errors).toEqual([]);
 });
 
 test("create: no issuance, one stable intent key across an explicit retry of an unknown outcome, a new key per intent", async ({ page }) => {
-  const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts" });
+  const fixture = await mountAccount(page, { ...administrator, search: "?view=accounts" });
   const ops = fixture.accountOperations;
   await expect(rows(page)).toHaveCount(20);
   // The first create commits, but its answer is lost in transit.
@@ -1669,7 +747,7 @@ test("create: no issuance, one stable intent key across an explicit retry of an 
 });
 
 test("disable: exact-ID confirmation, last-admin and stale-login refusals keep the account, success reports its effects", async ({ page }) => {
-  const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts" });
+  const fixture = await mountAccount(page, { ...administrator, search: "?view=accounts" });
   const ops = fixture.accountOperations;
   await expect(rows(page)).toHaveCount(20);
 
@@ -1728,7 +806,7 @@ test("self-disable that commits and then loses the session ends it with an expli
   const ops = accountOperationsFixture();
   const user = ops.accounts.get("user-01")!;
   ops.accounts.set("user-01", { ...user, roles: { installation: ["admin"], projects: [] } });
-  const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts", accountOperations: ops });
+  const fixture = await mountAccount(page, { ...administrator, search: "?view=accounts", accountOperations: ops });
   await expect(rows(page)).toHaveCount(20);
   // The release check refuses the answer after the commit: the session was reclaimed by the disable itself.
   ops.override = call => {
@@ -1764,7 +842,7 @@ for (const [name, answer, expected, locale] of [
     const ops = accountOperationsFixture();
     const user = ops.accounts.get("user-01")!;
     ops.accounts.set("user-01", { ...user, roles: { installation: ["admin"], projects: [] } });
-    const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts", accountOperations: ops });
+    const fixture = await mountAccount(page, { ...administrator, search: "?view=accounts", accountOperations: ops });
     const tr = (key: TranslationKey, values?: Record<string, string | number>) => translate(locale, key, values);
     await expect(rows(page)).toHaveCount(20);
     if (answer) {
@@ -1775,7 +853,7 @@ for (const [name, answer, expected, locale] of [
         return answer;
       };
     }
-    if (locale === "pl") await page.getByRole("button", { name: en("language.label") }).click();
+    if (locale === "pl") await selectLanguage(page);
     await row(page, SELF_ID).click();
     await expect(page.getByRole("heading", { name: tr("accountAdmin.detailHeading", { id: SELF_ID }), exact: true })).toBeFocused();
     await page.getByRole("button", { name: tr("accountAdmin.disable.open"), exact: true }).click();
@@ -1798,7 +876,7 @@ test("a self-disable answer about another account claims nothing; the next answe
   const ops = accountOperationsFixture();
   const user = ops.accounts.get("user-01")!;
   ops.accounts.set("user-01", { ...user, roles: { installation: ["admin"], projects: [] } });
-  const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts", accountOperations: ops });
+  const fixture = await mountAccount(page, { ...administrator, search: "?view=accounts", accountOperations: ops });
   await expect(rows(page)).toHaveCount(20);
   // The disable commits (the fixture ends the session), but the released answer names another account.
   ops.override = call => (call.operation === "account.disable"
@@ -1827,7 +905,7 @@ test("a self-disable answer about another account claims nothing; the next answe
 });
 
 test("mismatched and malformed mutation answers stay unknown; an explicit retry reuses the key and a cleanup uses a fresh one", async ({ page }) => {
-  const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts" });
+  const fixture = await mountAccount(page, { ...administrator, search: "?view=accounts" });
   const ops = fixture.accountOperations;
   await expect(rows(page)).toHaveCount(20);
 
@@ -1902,7 +980,7 @@ test("mismatched and malformed mutation answers stay unknown; an explicit retry 
 });
 
 test("a late refresh refusal clears an ID-bearing success notice, and re-admission shows no stale ID", async ({ page }) => {
-  const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts" });
+  const fixture = await mountAccount(page, { ...administrator, search: "?view=accounts" });
   try {
     await expect(rows(page)).toHaveCount(20);
     const dialog = await openDisable(page, "agent-ci");
@@ -1941,7 +1019,7 @@ test("a late refresh refusal clears an ID-bearing success notice, and re-admissi
 });
 
 test("a concurrent refusal closes the create dialog and cancels its pending create; its late answer is discarded even after a reload", async ({ page }) => {
-  const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts" });
+  const fixture = await mountAccount(page, { ...administrator, search: "?view=accounts" });
   const ops = fixture.accountOperations;
   try {
     await page.setViewportSize({ width: 390, height: 800 });
@@ -1996,7 +1074,7 @@ test("a concurrent refusal closes the create dialog and cancels its pending crea
 });
 
 test("a refusal clears the rows and leaves other views usable; late answers are discarded; a 401 ends the session", async ({ page }) => {
-  const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts" });
+  const fixture = await mountAccount(page, { ...administrator, search: "?view=accounts" });
   const ops = fixture.accountOperations;
   await expect(rows(page)).toHaveCount(20);
   await row(page, "agent-ci").click();
@@ -2024,8 +1102,8 @@ test("a refusal clears the rows and leaves other views usable; late answers are 
   await expect(page.getByText(LONG_LABEL)).toHaveCount(0);
   await expect(page.getByRole("button", { name: en("accountAdmin.create.open"), exact: true })).toBeDisabled();
   await expect(page.getByText(en("accountAdmin.create.unavailable"))).toBeVisible();
-  await page.getByRole("tab", { name: "Projects", exact: true }).click();
-  await expect(page.getByRole("heading", { name: "Fixture Web" })).toBeVisible();
+  await openView(page, "dashboard.navWorktrees");
+  await expect(workspace(page)).toBeVisible();
 
   // Permission regained: a fresh visit re-proves it.
   ops.mode = "allowed";
@@ -2053,10 +1131,10 @@ test("a refusal clears the rows and leaves other views usable; late answers are 
   mark = fixture.requests.length;
   await page.getByRole("button", { name: en("accountAdmin.refresh"), exact: true }).click();
   await expect.poll(() => since(mark, LIST_PATH)).toEqual([{}]);
-  await page.getByRole("tab", { name: "Projects", exact: true }).click();
+  await openView(page, "dashboard.navWorktrees");
   fixture.holds.delete(LIST_PATH);
   await fixture.releaseHeld(LIST_PATH, { status: 200, json: { items: [], nextCursor: null } });
-  await expect(page.getByRole("heading", { name: "Fixture Web" })).toBeVisible();
+  await expect(workspace(page)).toBeVisible();
 
   // The session ends server-side: the next account read returns to sign-in with the session notice.
   // The session stays live, so no background read can end it first; the
@@ -2067,7 +1145,7 @@ test("a refusal clears the rows and leaves other views usable; late answers are 
     mark = fixture.requests.length;
     const [listRequest] = await Promise.all([
       page.waitForRequest(request => new URL(request.url()).pathname === LIST_PATH),
-      page.getByRole("tab", { name: en("account.tab.accounts"), exact: true }).click(),
+      openView(page, "accountAdmin.title"),
     ]);
     // Exactly this visit's read is held, and the account view is still signed in.
     await expect.poll(() => since(mark, LIST_PATH)).toEqual([{}]);
@@ -2141,45 +1219,44 @@ async function mountInstallationAccounts(page: Page, options: Parameters<typeof 
   return { ops, shell, held, reads };
 }
 
-test("installation dashboard: the System menu explains disabled account administration with the installation bearer only", async ({ page }) => {
+/** The Accounts view of the installation. */
+const installationAccounts = (page: Page) => page.locator("[data-installation-accounts]");
+
+test("installation dashboard: the Accounts view explains disabled account administration with the installation bearer only", async ({ page }) => {
   const { ops, shell, reads } = await mountInstallationAccounts(page, { accessToken: INSTALLATION_TOKEN });
-  await openSystemDialog(page, "accountAdmin.title");
-  const dialog = page.getByRole("dialog");
-  await expect(dialog.locator('[data-account-refusal="disabled"]')).toContainText(en("accountAdmin.refusal.disabled"));
-  // Roles do not exist in open and token mode; the dialog says so instead of offering them.
-  await expect(dialog.locator("[data-installation-roles-note]")).toHaveText(en("accountAdmin.installation.roles"));
-  await expect(dialog.getByRole("button", { name: en("accountAdmin.create.open") })).toHaveCount(0);
-  await expect(dialog.getByRole("button", { name: en("accountAdmin.disable.open") })).toHaveCount(0);
-  await dialog.getByRole("button", { name: en("accountAdmin.refusal.retry"), exact: true }).click();
+  await openView(page, "accountAdmin.title");
+  const accounts = installationAccounts(page);
+  await expect(accounts.locator('[data-account-refusal="disabled"]')).toContainText(en("accountAdmin.refusal.disabled"));
+  // Roles do not exist in open and token mode; the view says so instead of offering them.
+  await expect(accounts.locator("[data-installation-roles-note]")).toHaveText(en("accountAdmin.installation.roles"));
+  await expect(accounts.getByRole("button", { name: en("accountAdmin.create.open") })).toHaveCount(0);
+  await expect(accounts.getByRole("button", { name: en("accountAdmin.disable.open") })).toHaveCount(0);
+  await accounts.getByRole("button", { name: en("accountAdmin.refusal.retry"), exact: true }).click();
   await expect.poll(() => ops.calls.length).toBe(2);
-  await expect(dialog.locator('[data-account-refusal="disabled"]')).toBeVisible();
+  await expect(accounts.locator('[data-account-refusal="disabled"]')).toBeVisible();
   for (const call of ops.calls) {
     expect(call).toMatchObject({ operation: "account.list", body: {}, key: null, authorization: `Bearer ${INSTALLATION_TOKEN}`, productToken: null, cookie: null });
   }
   // The shared reads the dashboard made went to its own fixture, with the installation bearer only, and so did its tab binding.
-  await expect.poll(() => reads.map(read => read.operation)).toEqual(expect.arrayContaining(["config.read", "test_preset.list"]));
+  await expect.poll(() => reads.map(read => read.operation)).toEqual(expect.arrayContaining(["config.read"]));
   for (const read of reads) expect(read).toMatchObject({ authorization: `Bearer ${INSTALLATION_TOKEN}`, productToken: null, cookie: null });
   expect(shell.coordination.lifecycle("coordination.open").map(call => [call.authorization, call.productToken, call.cookie, call.status])).toEqual([
     [`Bearer ${INSTALLATION_TOKEN}`, null, null, 200],
   ]);
-  await page.keyboard.press("Escape");
-  await expect(dialog).toHaveCount(0);
-  await expect(page.getByRole("button", { name: en("layout.system"), exact: true })).toBeFocused();
 
   await selectLanguage(page);
-  await openSystemDialog(page, "accountAdmin.title", "pl");
-  await expect(page.getByRole("dialog")).toContainText(translate("pl", "accountAdmin.refusal.disabled.title"));
+  await expect(accounts).toContainText(translate("pl", "accountAdmin.refusal.disabled.title"));
   expect(shell.errors).toEqual([]);
 });
 
 test("installation dashboard: open mode sends no credential, not even the open-mode placeholder", async ({ page }) => {
   const open = await mountInstallationAccounts(page, { openMode: true, openWithToken: false });
-  await openSystemDialog(page, "accountAdmin.title");
-  await expect(page.getByRole("dialog").locator('[data-account-refusal="disabled"]')).toBeVisible();
+  await openView(page, "accountAdmin.title");
+  await expect(installationAccounts(page).locator('[data-account-refusal="disabled"]')).toBeVisible();
   expect(open.ops.calls).toHaveLength(1);
   expect(open.ops.calls[0]).toMatchObject({ operation: "account.list", authorization: null, productToken: null, cookie: null });
   expect(JSON.stringify(open.ops.calls)).not.toContain("open-mode");
-  await expect.poll(() => open.reads.map(read => read.operation)).toEqual(expect.arrayContaining(["config.read", "test_preset.list"]));
+  await expect.poll(() => open.reads.map(read => read.operation)).toEqual(expect.arrayContaining(["config.read"]));
   for (const read of open.reads) expect(read).toMatchObject({ authorization: null, productToken: null, cookie: null });
   expect(JSON.stringify(open.reads)).not.toContain("open-mode");
   expect(open.shell.coordination.lifecycle("coordination.open").map(call => [call.identity, call.authorization, call.productToken, call.cookie, call.status])).toEqual([
@@ -2195,9 +1272,8 @@ test("installation dashboard: a legacy token is refused at sign-in, never stored
   await expect(page.getByRole("heading", { name: en("access.title"), exact: true })).toBeVisible();
   await expect(page.getByText(en("access.invalid"))).toBeVisible();
   await expect(page.getByText(en("dashboard.connecting"))).toHaveCount(0);
-  // The System menu still explains that account administration needs the installation bearer.
-  await openSystemDialog(page, "accountAdmin.title");
-  await expect(page.getByRole("dialog").locator('[data-account-refusal="credential"]')).toContainText(en("accountAdmin.installation.credentialRequired"));
+  // No view opens before a sign-in, whatever the address names.
+  await expect(mainNavigation(page)).toHaveCount(0);
   // Nothing was sent: no account operation, no shared read (no session was opened), no other request carrying it.
   expect(legacy.ops.calls).toEqual([]);
   expect(legacy.reads).toEqual([]);
@@ -2208,662 +1284,57 @@ test("installation dashboard: a legacy token is refused at sign-in, never stored
   expect(legacy.shell.errors).toEqual([]);
 });
 
-test("installation dashboard: a released list is read-only, keyboard detail returns focus, and closing discards a pending read", async ({ page }) => {
+test("installation dashboard: a released list is read-only, keyboard detail returns focus, and leaving discards a pending read", async ({ page }) => {
   const { ops, shell, held } = await mountInstallationAccounts(page, { accessToken: INSTALLATION_TOKEN });
   ops.mode = "allowed";
-  await openSystemDialog(page, "accountAdmin.title");
-  const dialog = page.getByRole("dialog");
-  await expect(dialog.locator("[data-account-row]")).toHaveCount(20);
-  await expect(dialog).toContainText(en("accountAdmin.installation.readOnly"));
+  // One column: the list or the detail.
+  await page.setViewportSize({ width: 900, height: 800 });
+  await openView(page, "accountAdmin.title");
+  const accounts = installationAccounts(page);
+  await expect(accounts.locator("[data-account-row]")).toHaveCount(20);
+  await expect(accounts).toContainText(en("accountAdmin.installation.readOnly"));
+  // The search works here too, and Back from the detail finds it as it was.
+  const search = accounts.getByRole("searchbox", { name: en("accountAdmin.search"), exact: true });
+  await search.fill("reader");
+  await expect(accounts.locator("[data-account-row]")).toHaveCount(1);
   await row(page, "human-reader").focus();
   await page.keyboard.press("Enter");
   await expect(detailHeading(page, "human-reader")).toBeFocused();
-  await expect(dialog.locator('[data-account-detail="human-reader"]')).toContainText("reader");
-  await expect(dialog.getByRole("button", { name: en("accountAdmin.disable.open") })).toHaveCount(0);
+  await expect(accounts.locator('[data-account-detail="human-reader"]')).toContainText("reader");
+  await expect(accounts.getByRole("button", { name: en("accountAdmin.disable.open") })).toHaveCount(0);
   // Roles are shown, never changed, here: no administrator control and no link into role management.
-  await expect(dialog.locator("[data-admin-role]")).toHaveCount(0);
-  await expect(dialog.getByRole("button", { name: en("accountAdmin.detail.manageRoles", { id: "fixture-web" }) })).toHaveCount(0);
-  await expect(dialog.getByRole("button", { name: en("accountAdmin.create.open") })).toHaveCount(0);
+  await expect(accounts.locator("[data-admin-role]")).toHaveCount(0);
+  await expect(accounts.getByRole("button", { name: en("accountAdmin.detail.manageRoles", { id: "fixture-web" }) })).toHaveCount(0);
+  await expect(accounts.getByRole("button", { name: en("accountAdmin.create.open") })).toHaveCount(0);
   // A human's sign-in is never set up or recovered here.
-  await expect(dialog.locator("[data-provider-credential], [data-provider-open]")).toHaveCount(0);
-  await expect(dialog.getByRole("button", { name: en("accountAdmin.provider.enroll") })).toHaveCount(0);
-  await dialog.getByRole("button", { name: en("accountAdmin.back"), exact: true }).click();
+  await expect(accounts.locator("[data-provider-credential], [data-provider-open]")).toHaveCount(0);
+  await expect(accounts.getByRole("button", { name: en("accountAdmin.provider.enroll") })).toHaveCount(0);
+  await accounts.getByRole("button", { name: en("accountAdmin.back"), exact: true }).click();
   await expect(row(page, "human-reader")).toBeFocused();
+  await expect(search).toHaveValue("reader");
+  await search.fill("");
   // Token metadata is shown read-only: no issue, replacement or revocation here.
   await row(page, "agent-ci").click();
   await expect(detailHeading(page, "agent-ci")).toBeFocused();
-  await expect(dialog.locator("[data-account-tokens] li")).toHaveCount(8);
-  await expect(dialog.locator("[data-token-revoke]")).toHaveCount(0);
-  await expect(dialog.locator("[data-token-issue]")).toHaveCount(0);
-  await expect(dialog.getByRole("button", { name: en("accountAdmin.tokenIssue.replace") })).toHaveCount(0);
-  await dialog.getByRole("button", { name: en("accountAdmin.back"), exact: true }).click();
+  await expect(accounts.locator("[data-account-tokens] li")).toHaveCount(8);
+  await expect(accounts.locator("[data-token-revoke]")).toHaveCount(0);
+  await expect(accounts.locator("[data-token-issue]")).toHaveCount(0);
+  await expect(accounts.getByRole("button", { name: en("accountAdmin.tokenIssue.replace") })).toHaveCount(0);
+  await accounts.getByRole("button", { name: en("accountAdmin.back"), exact: true }).click();
   await expect(row(page, "agent-ci")).toBeFocused();
 
-  // A pending read is cancelled with the dialog; its late answer has nowhere to go.
+  // A pending read is cancelled with the view; its late answer has nowhere to go.
   ops.override = call => (call.operation === "account.list" ? "hold" : null);
-  await dialog.getByRole("button", { name: en("accountAdmin.refresh"), exact: true }).click();
+  await accounts.getByRole("button", { name: en("accountAdmin.refresh"), exact: true }).click();
   await expect.poll(() => held.length).toBe(1);
-  await page.keyboard.press("Escape");
-  await expect(dialog).toHaveCount(0);
-  await expect(page.getByRole("button", { name: en("layout.system"), exact: true })).toBeFocused();
+  await openView(page, "dashboard.navWorktrees");
+  await expect(accounts).toHaveCount(0);
   await held[0]!.fulfill({ status: 200, json: { items: [], nextCursor: null } }).catch(() => undefined);
   ops.override = null;
-  await openSystemDialog(page, "accountAdmin.title");
-  await expect(page.getByRole("dialog").locator("[data-account-row]")).toHaveCount(20);
+  await openView(page, "accountAdmin.title");
+  await expect(installationAccounts(page).locator("[data-account-row]")).toHaveCount(20);
   for (const call of ops.calls) expect(call).toMatchObject({ authorization: `Bearer ${INSTALLATION_TOKEN}`, productToken: null, key: null });
   expect(shell.errors).toEqual([]);
-});
-
-// ---------------------------------------------------------------------------
-// Projects (D3-1e): the account-mode Projects tab is a read-only view of the
-// shared project reads on the session cookie. Worktrees are discovered only on
-// request; polls are bounded; access loss and session loss clear what was shown.
-// ---------------------------------------------------------------------------
-
-const OTHER_PROJECT_ID = "22222222-2222-4222-8222-222222222222";
-const projectHeading = (page: Page, name: string) => page.getByRole("heading", { name, exact: true, level: 2 });
-const registrationItem = (page: Page, id: string) => page.locator(`[data-project-registration="${id}"]`);
-const worktreeList = (page: Page, registration: string) => page.getByRole("list", { name: en("accountProjects.worktreesOf", { name: registration }), exact: true });
-const loadWorktreesButton = (page: Page) => page.getByRole("button", { name: en("accountProjects.loadWorktrees"), exact: true });
-const projectCalls = (fixture: AccountFixture, operation: string) => fixture.projectCalls.filter(call => call.operation === operation);
-const readCount = (fixture: AccountFixture, operation: string) => projectCalls(fixture, operation).length;
-const publicRefusal = (status: number, category: string, reason: string, retry = "none") => ({ status, json: { error: { category, status, reason, retry, effect: null } } });
-/** Real time for in-flight answers to land; the page's clock may be paused. */
-const settle = (ms = 300) => new Promise(resolve => setTimeout(resolve, ms));
-/** The status is read again this often without an event. */
-const STATUS_POLL_MS = 30_000;
-/** Stop the page's clock just ahead of now, so only an explicit fast-forward fires a poll. */
-const pauseClock = (page: Page) => page.clock.pauseAt(Date.now() + 1_000);
-
-const twoProjects = (): FixtureProject[] => [
-  { projectId: FIXTURE_PROJECT_ID, name: "Fixture Web", status: "active", registrations: [fixtureRegistration("web")] },
-  { projectId: OTHER_PROJECT_ID, name: "Fixture API", status: "active", registrations: [fixtureRegistration("api", { port: 3100 })] },
-];
-
-test("Projects: read-only session reads with real DTOs, no bearer and no runtime route; worktrees only on request, one discovery at a time", async ({ page }) => {
-  const fixture = await mountAccount(page, { preAuthenticated: true });
-  await expect(projectHeading(page, "Fixture Web")).toBeVisible();
-  const web = registrationItem(page, "web");
-  await expect(web.getByRole("heading", { name: "web", exact: true, level: 3 })).toBeVisible();
-  for (const text of [en("phase.stopped"), "3000", "/fixture/web", en("accountProjects.claim.none")]) await expect(web).toContainText(text);
-  await expect(page.getByText(en("accountProjects.readOnly"))).toBeVisible();
-  // Only the project management dialog's controls are offered (its own spec covers them, and no request is made for
-  // it before it opens): nothing to claim, control, test or configure, whatever the account's roles.
-  await expect(page.getByRole("button", { name: en("project.manage"), exact: true })).toBeVisible();
-  await expect(web.getByRole("button", { name: en("project.detach"), exact: true })).toBeVisible();
-  for (const name of ["Claim", "Renew", "Release", "Start", "Restart", "Stop", "Run", "Select profile", "Save"]) {
-    await expect(page.getByRole("button", { name, exact: true })).toHaveCount(0);
-  }
-  // The panel's own first read, and the one the stream's first `ready` asks for.
-  expect(projectCalls(fixture, "project.list").map(call => call.body)).toEqual([{ limit: 100 }, { limit: 100 }]);
-  await expect.poll(() => readCount(fixture, "project.status")).toBeGreaterThanOrEqual(1);
-  expect(projectCalls(fixture, "project.status")[0]!.body).toEqual({ projectId: FIXTURE_PROJECT_ID, compact: false });
-  expect(fixture.mutationCalls).toEqual([]);
-  // Discovery runs Git: never automatically.
-  expect(readCount(fixture, "project.worktrees")).toBe(0);
-  await expect(worktreeList(page, "web")).toHaveCount(0);
-
-  fixture.holds.add(WORKTREES_READ);
-  try {
-    await loadWorktreesButton(page).click();
-    await expect.poll(() => readCount(fixture, "project.worktrees")).toBe(1);
-    await expect(loadWorktreesButton(page)).toBeDisabled();
-    await expect(page.getByText(en("accountProjects.worktreesLoading"))).toBeVisible();
-    // A second press while the first discovery runs starts nothing.
-    await loadWorktreesButton(page).click({ force: true });
-    await settle();
-    expect(readCount(fixture, "project.worktrees")).toBe(1);
-    fixture.holds.delete(WORKTREES_READ);
-    await fixture.releaseHeld(WORKTREES_READ, answerProjectRead(fixture.projects, "acct-1", "project.worktrees", { projectId: FIXTURE_PROJECT_ID })!);
-  } finally {
-    fixture.holds.clear();
-    await fixture.releaseHeld();
-  }
-  const trees = worktreeList(page, "web");
-  await expect(trees.getByRole("listitem")).toHaveCount(1);
-  for (const text of ["/fixture/web", "main", "abcdef1", en("accountProjects.dirty.clean")]) await expect(trees).toContainText(text);
-  await expect(loadWorktreesButton(page)).toBeEnabled();
-  // Every further discovery is another explicit request.
-  await loadWorktreesButton(page).click();
-  await expect.poll(() => readCount(fixture, "project.worktrees")).toBe(2);
-  await settle();
-  expect(readCount(fixture, "project.worktrees")).toBe(2);
-  expect(projectCalls(fixture, "project.worktrees").map(call => call.body)).toEqual([{ projectId: FIXTURE_PROJECT_ID }, { projectId: FIXTURE_PROJECT_ID }]);
-
-  // The session cookie is the only credential: no bearer, no product token, and no retired or deferred runtime route.
-  for (const call of fixture.projectCalls) expect(call).toMatchObject({ authorization: null, productToken: null });
-  expect(fixture.requests.every(request => request.authorization === null)).toBe(true);
-  expect(fixture.requests.filter(request => request.path.startsWith("/api/runtime/"))).toEqual([]);
-  expect(fixture.requests.filter(request => request.path === "/api/identity")).toEqual([]);
-  await expectOnlyTabBinding(page, fixture);
-  expect(fixture.errors).toEqual([]);
-});
-
-test("Projects: every page of a long list, archived projects, none and many registrations, held claims, every status page and the discovery notice", async ({ page }) => {
-  const id = (index: number) => `p-${String(index).padStart(3, "0")}`;
-  const projects: FixtureProject[] = Array.from({ length: 101 }, (_, index) => ({ projectId: id(index), name: `Project ${id(index)}`, status: "active", registrations: [] }));
-  projects[0] = {
-    ...projects[0]!, name: "Alpha multi",
-    registrations: [
-      fixtureRegistration("alpha-web", { port: 3002, worktreePath: null, selectedWorktreePath: null }),
-      fixtureRegistration("alpha-api", {
-        port: 3001, phase: "running", worktreePath: "/fixture/alpha-api-feature", startedAt: "2030-01-01T00:00:00.000Z", claim: "other",
-        claimHolder: { kind: "agent", accountId: "agent-ci" as AccountId },
-      }),
-    ],
-  };
-  projects[1] = { ...projects[1]!, name: "Archived one", status: "archived" };
-  projects[2] = { ...projects[2]!, name: "Wide project", registrations: Array.from({ length: 17 }, (_, index) => fixtureRegistration(`wide-${String(index).padStart(2, "0")}`, { port: 4000 + index })) };
-  const fixture = await mountAccount(page, { preAuthenticated: true, projects });
-
-  await expect(projectHeading(page, "Alpha multi")).toBeVisible();
-  // Both pages were read, the second at the first one's cursor, and both again for the stream's first `ready`.
-  const pages = [{ limit: 100 }, { limit: 100, cursor: `p:${id(99)}` }];
-  expect(projectCalls(fixture, "project.list").map(call => call.body)).toEqual([...pages, ...pages]);
-  const select = page.getByLabel(en("account.projects"), { exact: true });
-  await expect(select.locator("option")).toHaveCount(101);
-  await expect(select.locator(`option[value="${id(100)}"]`)).toHaveText(`Project ${id(100)}`);
-  await expect(select.locator(`option[value="${id(1)}"]`)).toHaveText(en("accountProjects.archivedOption", { name: "Archived one" }));
-
-  // Many registrations, each its own entry, in registration order.
-  await expect(page.getByRole("list", { name: en("accountProjects.registrations"), exact: true }).getByRole("heading", { level: 3 })).toHaveText(["alpha-api", "alpha-web"]);
-  const api = registrationItem(page, "alpha-api");
-  for (const text of [en("phase.running"), "3001", "/fixture/alpha-api-feature", "/fixture/alpha-api", `${en("accountProjects.claim.other")} · ${en("accountProjects.holder.agent")} agent-ci`, en("accountProjects.startedAt")]) {
-    await expect(api).toContainText(text);
-  }
-  await expect(registrationItem(page, "alpha-web")).toContainText(en("accountProjects.noWorktree"));
-
-  // An archived project with no registration says both.
-  await select.selectOption(id(1));
-  await expect(projectHeading(page, "Archived one")).toBeVisible();
-  await expect(page.locator("[data-project-archived]")).toHaveText(en("accountProjects.archived"));
-  await expect(page.getByText(en("accountProjects.noRegistrations"))).toBeVisible();
-  await expect(projectHeading(page, "Alpha multi")).toHaveCount(0);
-
-  // More registrations than one page releases: the status reads every page, after the last ID of the one before, and
-  // shows all 17 without a notice; discovery still covers the first 16 and says so.
-  await select.selectOption(id(2));
-  await expect(projectHeading(page, "Wide project")).toBeVisible();
-  await expect(page.locator("[data-project-registration]")).toHaveCount(17);
-  await expect(registrationItem(page, "wide-16")).toContainText("4016");
-  await expect(page.getByText(en("accountProjects.registrationsTruncated", { count: 16 }))).toHaveCount(0);
-  const wideStatus = projectCalls(fixture, "project.status").filter(call => call.body.projectId === id(2)).map(call => call.body);
-  expect(wideStatus.slice(0, 2)).toEqual([{ projectId: id(2), compact: false }, { projectId: id(2), compact: false, afterRegistrationId: "wide-15" }]);
-  await loadWorktreesButton(page).click();
-  await expect(worktreeList(page, "wide-15")).toBeVisible();
-  await expect(page.getByText(en("accountProjects.worktreeRegistrationsTruncated", { count: 16 }))).toBeVisible();
-  // The 17th registration is shown, but discovery released nothing for it; it never claims to have no worktrees.
-  await expect(worktreeList(page, "wide-16")).toHaveCount(0);
-  await expect(registrationItem(page, "wide-16")).not.toContainText(en("accountProjects.noWorktrees"));
-  await expect(page.locator("[data-worktrees-failure]")).toHaveCount(0);
-  expect(projectCalls(fixture, "project.status").map(call => call.body)).toEqual(expect.arrayContaining([id(0), id(1), id(2)].map(projectId => ({ projectId, compact: false }))));
-  expect(fixture.errors).toEqual([]);
-});
-
-test("Projects: partial, unavailable, truncated and empty discoveries, detached heads and unknown status are explicit", async ({ page }) => {
-  const head = "1234567890abcdef1234567890abcdef12345678";
-  const fixture = await mountAccount(page, {
-    preAuthenticated: true,
-    projects: [{
-      projectId: FIXTURE_PROJECT_ID, name: "Discovery", status: "active", registrations: [
-        fixtureRegistration("disc-a", { discovered: { discovery: "complete", worktreesTruncated: false, worktrees: [
-          fixtureWorktree("/w/a-main"),
-          fixtureWorktree("/w/a-feature", { branch: null, detached: true, head, shortHead: "1234567", dirty: true, locked: true, prunable: true }),
-        ] } }),
-        fixtureRegistration("disc-b", { discovered: { discovery: "partial", worktreesTruncated: true, worktrees: [fixtureWorktree("/w/b", { dirty: null })] } }),
-        fixtureRegistration("disc-c", { discovered: { discovery: "unavailable", worktreesTruncated: false, worktrees: [] } }),
-        fixtureRegistration("disc-d", { discovered: { discovery: "complete", worktreesTruncated: false, worktrees: [] } }),
-      ],
-    }],
-  });
-  await expect(projectHeading(page, "Discovery")).toBeVisible();
-  await loadWorktreesButton(page).click();
-
-  const a = worktreeList(page, "disc-a");
-  await expect(a.getByRole("listitem")).toHaveCount(2);
-  const feature = a.locator('[data-project-worktree="/w/a-feature"]');
-  for (const text of [en("accountProjects.detached", { head: "1234567" }), en("accountProjects.dirty.dirty"), en("accountProjects.locked"), en("accountProjects.prunable")]) {
-    await expect(feature).toContainText(text);
-  }
-  await expect(a.locator('[data-project-worktree="/w/a-main"]')).toContainText(en("accountProjects.dirty.clean"));
-
-  const b = registrationItem(page, "disc-b");
-  await expect(b).toContainText(en("accountProjects.discoveryPartial"));
-  await expect(b.locator('[data-project-worktree="/w/b"]')).toContainText(en("accountProjects.dirty.unknown"));
-  await expect(b.locator("[data-worktrees-truncated]")).toHaveText(en("accountProjects.worktreesTruncated"));
-
-  const c = registrationItem(page, "disc-c");
-  await expect(c).toContainText(en("accountProjects.discoveryUnavailable"));
-  await expect(worktreeList(page, "disc-c")).toHaveCount(0);
-  await expect(registrationItem(page, "disc-d")).toContainText(en("accountProjects.noWorktrees"));
-  expect(readCount(fixture, "project.worktrees")).toBe(1);
-  expect(fixture.errors).toEqual([]);
-});
-
-test("Projects: an account with no readable project sees an honest empty state and can refresh it", async ({ page }) => {
-  const fixture = await mountAccount(page, { preAuthenticated: true, projects: [] });
-  await expect(page.getByText(en("account.noProjects"))).toBeVisible();
-  await expect(page.getByRole("heading", { level: 2 })).toHaveCount(0);
-  await expect(loadWorktreesButton(page)).toHaveCount(0);
-  const lists = readCount(fixture, "project.list");
-  await page.getByRole("button", { name: en("accountProjects.refresh"), exact: true }).click();
-  await expect.poll(() => readCount(fixture, "project.list")).toBe(lists + 1);
-  // A project granted meanwhile appears on the next read.
-  fixture.projects.push({ projectId: FIXTURE_PROJECT_ID, name: "Fixture Web", status: "active", registrations: [fixtureRegistration("web")] });
-  await page.getByRole("button", { name: en("accountProjects.refresh"), exact: true }).click();
-  await expect(projectHeading(page, "Fixture Web")).toBeVisible();
-  expect(fixture.errors).toEqual([]);
-});
-
-for (const [status, category, reason] of [[403, "forbidden", "permission_denied"], [404, "not_found", "resource_not_found"]] as const) {
-  test(`Projects: a ${status} on the selected project clears its data and refreshes visibility once, without a loop`, async ({ page }) => {
-    const fixture = await mountAccount(page, { preAuthenticated: true, clock: true });
-    await expect(projectHeading(page, "Fixture Web")).toBeVisible();
-    await loadWorktreesButton(page).click();
-    await expect(worktreeList(page, "web")).toBeVisible();
-    await pauseClock(page);
-    await settle();
-
-    // Still listed, no longer readable: the next status poll is refused.
-    fixture.projectReadOverride = call => (call.operation === "project.status" ? publicRefusal(status, category, reason) : null);
-    const lists = readCount(fixture, "project.list"), statuses = readCount(fixture, "project.status"), discoveries = readCount(fixture, "project.worktrees");
-    await page.clock.fastForward(STATUS_POLL_MS);
-    await expect(page.locator("[data-project-access-lost]")).toHaveText(en("accountProjects.accessLost"));
-    await expect(registrationItem(page, "web")).toHaveCount(0);
-    await expect(worktreeList(page, "web")).toHaveCount(0);
-    await expect(page.getByText("/fixture/web")).toHaveCount(0);
-    await expect(loadWorktreesButton(page)).toHaveCount(0);
-    await expect.poll(() => readCount(fixture, "project.list")).toBe(lists + 1);
-    // One refusal, one list read; nothing more until the next poll.
-    await settle();
-    expect([readCount(fixture, "project.status"), readCount(fixture, "project.list"), readCount(fixture, "project.worktrees")]).toEqual([statuses + 1, lists + 1, discoveries]);
-    await expect(projectHeading(page, "Fixture Web")).toBeVisible();
-    await expect(page.getByRole("heading", { name: "Account sign-in" })).toHaveCount(0);
-
-    // Access restored: the next poll shows the status again, and worktrees wait for a request.
-    fixture.projectReadOverride = null;
-    await page.clock.fastForward(STATUS_POLL_MS);
-    await expect(registrationItem(page, "web")).toBeVisible();
-    await expect(page.locator("[data-project-access-lost]")).toHaveCount(0);
-    await expect(worktreeList(page, "web")).toHaveCount(0);
-    expect(readCount(fixture, "project.worktrees")).toBe(discoveries);
-    expect(fixture.errors).toEqual([]);
-  });
-}
-
-test("Projects: restored access keeps the worktree button busy until the previous scan settles", async ({ page }) => {
-  const fixture = await mountAccount(page, { preAuthenticated: true, clock: true });
-  const button = loadWorktreesButton(page);
-  await expect(button).toBeEnabled();
-  await pauseClock(page);
-  fixture.holds.add(WORKTREES_READ);
-  try {
-    await button.click();
-    await expect.poll(() => readCount(fixture, "project.worktrees")).toBe(1);
-    fixture.projectReadOverride = call => call.operation === "project.status" ? publicRefusal(403, "forbidden", "permission_denied") : null;
-    await page.clock.fastForward(STATUS_POLL_MS);
-    await expect(page.locator("[data-project-access-lost]")).toBeVisible();
-    fixture.projectReadOverride = null;
-    await page.clock.fastForward(STATUS_POLL_MS);
-    await expect(registrationItem(page, "web")).toBeVisible();
-    await expect(button).toBeDisabled();
-    await expect(button).toHaveAttribute("aria-busy", "true");
-  } finally {
-    fixture.holds.delete(WORKTREES_READ);
-    await fixture.releaseHeld(WORKTREES_READ, answerProjectRead(fixture.projects, "acct-1", "project.worktrees", { projectId: FIXTURE_PROJECT_ID })!);
-  }
-  await expect(button).toBeEnabled();
-  await expect(worktreeList(page, "web")).toHaveCount(0);
-  await button.click();
-  await expect(worktreeList(page, "web")).toBeVisible();
-  expect(readCount(fixture, "project.worktrees")).toBe(2);
-  expect(fixture.errors).toEqual([]);
-});
-
-test("Projects: a project the list no longer releases is dropped with a notice, and the next one is shown", async ({ page }) => {
-  const fixture = await mountAccount(page, { preAuthenticated: true, clock: true, projects: twoProjects() });
-  await expect(projectHeading(page, "Fixture Web")).toBeVisible();
-  await loadWorktreesButton(page).click();
-  await expect(worktreeList(page, "web")).toBeVisible();
-  await pauseClock(page);
-  await settle();
-
-  fixture.projects.splice(0, 1);
-  await page.getByRole("button", { name: en("accountProjects.refresh"), exact: true }).click();
-  await expect(projectHeading(page, "Fixture API")).toBeVisible();
-  await expect(page.locator("[data-project-removed]")).toHaveText(en("accountProjects.removed", { name: "Fixture Web" }));
-  await expect(projectHeading(page, "Fixture Web")).toHaveCount(0);
-  await expect(registrationItem(page, "web")).toHaveCount(0);
-  await expect(worktreeList(page, "web")).toHaveCount(0);
-  await expect(page.getByLabel(en("account.projects"), { exact: true }).locator("option")).toHaveText(["Fixture API"]);
-  // Bounded: whatever the removed project's last status answer did, the reads stop.
-  await settle();
-  const counts = [readCount(fixture, "project.list"), readCount(fixture, "project.status")];
-  await settle();
-  expect([readCount(fixture, "project.list"), readCount(fixture, "project.status")]).toEqual(counts);
-  expect(fixture.errors).toEqual([]);
-});
-
-test("Projects: a remap makes loaded worktrees stale, and a discovery conflict or busy refusal says so without stale data", async ({ page }) => {
-  const fixture = await mountAccount(page, { preAuthenticated: true, clock: true, projects: twoProjects() });
-  await expect(projectHeading(page, "Fixture Web")).toBeVisible();
-  await loadWorktreesButton(page).click();
-  await expect(worktreeList(page, "web")).toBeVisible();
-  await pauseClock(page);
-  await settle();
-
-  // The registration moves to the other project and a new one takes its place.
-  const [web, api] = fixture.projects;
-  api!.registrations.push(web!.registrations[0]!);
-  web!.registrations = [fixtureRegistration("web-next", { port: 3200 })];
-  const discoveries = readCount(fixture, "project.worktrees");
-  await page.clock.fastForward(STATUS_POLL_MS);
-  await expect(registrationItem(page, "web-next")).toBeVisible();
-  await expect(registrationItem(page, "web")).toHaveCount(0);
-  await expect(worktreeList(page, "web")).toHaveCount(0);
-  await expect(page.locator('[data-worktrees-failure="changed"]')).toHaveText(en("accountProjects.worktreesChanged"));
-  expect(readCount(fixture, "project.worktrees")).toBe(discoveries);
-  await loadWorktreesButton(page).click();
-  await expect(worktreeList(page, "web-next")).toBeVisible();
-  await expect(page.locator("[data-worktrees-failure]")).toHaveCount(0);
-
-  // The registrations change during discovery: nothing is shown, and the status is read once more.
-  fixture.projectReadOverride = call => (call.operation === "project.worktrees" ? publicRefusal(409, "conflict", "resource_changed") : null);
-  const statuses = readCount(fixture, "project.status");
-  await loadWorktreesButton(page).click();
-  await expect(page.locator('[data-worktrees-failure="changed"]')).toHaveText(en("accountProjects.worktreesChanged"));
-  await expect(worktreeList(page, "web-next")).toHaveCount(0);
-  await expect.poll(() => readCount(fixture, "project.status")).toBe(statuses + 1);
-  await settle();
-  expect(readCount(fixture, "project.status")).toBe(statuses + 1);
-
-  // Discovery capacity is full: a retriable refusal, not a failed discovery.
-  fixture.projectReadOverride = call => (call.operation === "project.worktrees" ? publicRefusal(503, "busy", "discovery_capacity", "retry") : null);
-  await loadWorktreesButton(page).click();
-  await expect(page.locator('[data-worktrees-failure="busy"]')).toHaveText(`${en("accountProjects.worktreesFailed")} ${en("accountProjects.busy")}`);
-  await expect(registrationItem(page, "web-next")).toBeVisible();
-  expect(fixture.errors).toEqual([]);
-});
-
-/** Nothing of the selected project is shown: the access-lost notice only, no status, failure or worktrees. */
-async function expectProjectHidden(page: Page) {
-  await expect(page.locator("[data-project-access-lost]")).toHaveText(en("accountProjects.accessLost"));
-  await expect(page.locator("[data-project-registration]")).toHaveCount(0);
-  await expect(page.locator("[data-project-worktree]")).toHaveCount(0);
-  await expect(page.getByText("/fixture/web")).toHaveCount(0);
-  await expect(page.getByText(en("accountProjects.statusFailed"))).toHaveCount(0);
-  await expect(loadWorktreesButton(page)).toHaveCount(0);
-}
-const statusAnswer = (fixture: AccountFixture) => answerProjectRead(fixture.projects, "acct-1", "project.status", { projectId: FIXTURE_PROJECT_ID, compact: false })!;
-
-for (const [answer, list] of [["successful", "after"], ["successful", "before"], ["failed", "after"]] as const) {
-  test(`Projects: a ${answer} status asked before a discovery refusal and answered ${list} the list refresh shows nothing; a later poll does`, async ({ page }) => {
-    const fixture = await mountAccount(page, { preAuthenticated: true, clock: true });
-    await expect(registrationItem(page, "web")).toBeVisible();
-    await pauseClock(page);
-    // What the project looked like when the old status was asked; the list renames it afterwards.
-    const old = answer === "successful" ? statusAnswer(fixture) : publicRefusal(503, "unavailable", "service_unavailable", "retry");
-    try {
-      // A status read held in flight; the manual refresh's own list read answers at once.
-      const statuses = readCount(fixture, "project.status"), lists = readCount(fixture, "project.list");
-      fixture.holds.add(STATUS_READ);
-      await page.getByRole("button", { name: en("accountProjects.refresh"), exact: true }).click();
-      await expect.poll(() => readCount(fixture, "project.status")).toBe(statuses + 1);
-      await expect.poll(() => readCount(fixture, "project.list")).toBe(lists + 1);
-
-      // Still listed, but its discovery is refused: access is lost, and the panel refreshes its list once.
-      fixture.projects[0]!.name = "Fixture Web renamed";
-      if (list === "before") fixture.holds.add(LIST_READ);
-      fixture.projectReadOverride = call => (call.operation === "project.worktrees" ? publicRefusal(403, "forbidden", "permission_denied") : null);
-      await loadWorktreesButton(page).click();
-      await expectProjectHidden(page);
-      await expect.poll(() => readCount(fixture, "project.list")).toBe(lists + 2);
-      fixture.projectReadOverride = null;
-      // The list answered and was applied: the heading now comes from it.
-      if (list === "after") await expect(projectHeading(page, "Fixture Web renamed")).toBeVisible();
-
-      // A poll asked meanwhile waits behind the old read, so it is sent only once the old answer has been handled.
-      await page.clock.fastForward(STATUS_POLL_MS);
-      await Promise.all([
-        page.waitForResponse(response => new URL(response.url()).pathname === STATUS_READ),
-        fixture.releaseHeld(STATUS_READ, old),
-      ]);
-      await expect.poll(() => readCount(fixture, "project.status")).toBe(statuses + 2);
-      await expectProjectHidden(page);
-      await expect(projectHeading(page, list === "after" ? "Fixture Web renamed" : "Fixture Web")).toBeVisible();
-
-      if (list === "before") {
-        // The list refresh answers after the old status: it shows the project's name, and still none of its data.
-        fixture.holds.delete(LIST_READ);
-        await fixture.releaseHeld(LIST_READ, answerProjectRead(fixture.projects, "acct-1", "project.list", { limit: 100 })!);
-        await expect(projectHeading(page, "Fixture Web renamed")).toBeVisible();
-        await expectProjectHidden(page);
-      }
-
-      // Control: the poll asked after the loss is authorized and shows the project again; worktrees wait for a request.
-      fixture.holds.delete(STATUS_READ);
-      await fixture.releaseHeld(STATUS_READ, statusAnswer(fixture));
-      await expect(registrationItem(page, "web")).toBeVisible();
-      await expect(page.locator("[data-project-access-lost]")).toHaveCount(0);
-      await expect(projectHeading(page, "Fixture Web renamed")).toBeVisible();
-      await expect(worktreeList(page, "web")).toHaveCount(0);
-      expect([readCount(fixture, "project.status"), readCount(fixture, "project.list"), readCount(fixture, "project.worktrees")]).toEqual([statuses + 2, lists + 2, 1]);
-      expect(fixture.errors).toEqual([]);
-    } finally {
-      fixture.holds.clear();
-      await fixture.releaseHeld();
-    }
-  });
-}
-
-test("Projects: a 401 answering a status asked before an access loss still ends the session", async ({ page }) => {
-  const fixture = await mountAccount(page, { preAuthenticated: true, clock: true });
-  await expect(registrationItem(page, "web")).toBeVisible();
-  await pauseClock(page);
-  try {
-    const statuses = readCount(fixture, "project.status"), lists = readCount(fixture, "project.list");
-    fixture.holds.add(STATUS_READ);
-    await page.getByRole("button", { name: en("accountProjects.refresh"), exact: true }).click();
-    await expect.poll(() => readCount(fixture, "project.status")).toBe(statuses + 1);
-    await expect.poll(() => readCount(fixture, "project.list")).toBe(lists + 1);
-    fixture.projects[0]!.name = "Fixture Web renamed";
-    fixture.projectReadOverride = call => (call.operation === "project.worktrees" ? publicRefusal(404, "not_found", "resource_not_found") : null);
-    await loadWorktreesButton(page).click();
-    await expectProjectHidden(page);
-    // The list refresh has answered while the session was live, so the held status is the only read left to refuse it.
-    await expect(projectHeading(page, "Fixture Web renamed")).toBeVisible();
-
-    fixture.session = null;
-    await fixture.releaseHeld(STATUS_READ, unauthenticatedRead);
-    await expect(page.getByRole("heading", { name: "Account sign-in" })).toBeVisible();
-    await expectSignInNotice(page, en("account.sessionLost"), "neutral");
-    await expect(projectHeading(page, "Fixture Web renamed")).toHaveCount(0);
-    expect(readCount(fixture, "project.list")).toBe(lists + 2);
-    expect(fixture.errors).toEqual([]);
-  } finally {
-    fixture.holds.clear();
-    await fixture.releaseHeld();
-  }
-});
-
-test("Projects: worktrees a remap dropped stay dropped when the registrations return, and a discovery spanning a remap is never shown", async ({ page }) => {
-  const fixture = await mountAccount(page, { preAuthenticated: true, clock: true });
-  await expect(registrationItem(page, "web")).toBeVisible();
-  await pauseClock(page);
-  const project = fixture.projects[0]!;
-  const original = project.registrations;
-  const moved = [fixtureRegistration("web-next", { port: 3200 })];
-  const refresh = page.getByRole("button", { name: en("accountProjects.refresh"), exact: true });
-  const changed = page.locator('[data-worktrees-failure="changed"]');
-  const discoveries = () => readCount(fixture, "project.worktrees");
-
-  await loadWorktreesButton(page).click();
-  await expect(worktreeList(page, "web")).toBeVisible();
-  expect(discoveries()).toBe(1);
-
-  // A to B: the worktrees shown were found for a registration that no longer stands.
-  project.registrations = moved;
-  await refresh.click();
-  await expect(registrationItem(page, "web-next")).toBeVisible();
-  await expect(page.locator("[data-project-worktree]")).toHaveCount(0);
-  await expect(changed).toHaveText(en("accountProjects.worktreesChanged"));
-
-  // B to A: the first registration again, rendered in the same update that would bring its old worktrees back.
-  project.registrations = original;
-  await refresh.click();
-  await expect(registrationItem(page, "web")).toBeVisible();
-  await expect(registrationItem(page, "web-next")).toHaveCount(0);
-  await expect(page.locator("[data-project-worktree]")).toHaveCount(0);
-  await expect(changed).toHaveText(en("accountProjects.worktreesChanged"));
-  expect(discoveries()).toBe(1);
-  // Only an explicit request discovers again.
-  await loadWorktreesButton(page).click();
-  await expect(worktreeList(page, "web")).toBeVisible();
-  await expect(page.locator("[data-worktrees-failure]")).toHaveCount(0);
-  expect(discoveries()).toBe(2);
-
-  try {
-    // A discovery asked under A, still running while the status shows B and then A again.
-    fixture.holds.add(WORKTREES_READ);
-    await loadWorktreesButton(page).click();
-    await expect.poll(discoveries).toBe(3);
-    project.registrations = moved;
-    await refresh.click();
-    await expect(registrationItem(page, "web-next")).toBeVisible();
-    await expect(page.locator("[data-project-worktree]")).toHaveCount(0);
-    project.registrations = original;
-    await refresh.click();
-    await expect(registrationItem(page, "web")).toBeVisible();
-    // Its answer names the registrations shown now, yet it may have been found before the remap: it is not shown.
-    fixture.holds.delete(WORKTREES_READ);
-    await fixture.releaseHeld(WORKTREES_READ, answerProjectRead(fixture.projects, "acct-1", "project.worktrees", { projectId: FIXTURE_PROJECT_ID })!);
-    await expect(loadWorktreesButton(page)).toBeEnabled();
-    await expect(page.locator("[data-project-worktree]")).toHaveCount(0);
-    await expect(changed).toHaveText(en("accountProjects.worktreesChanged"));
-    expect(discoveries()).toBe(3);
-
-    // A discovery that sees a remap the status has not shown yet: not shown, and the status is read once to catch up.
-    fixture.holds.add(WORKTREES_READ);
-    await loadWorktreesButton(page).click();
-    await expect.poll(discoveries).toBe(4);
-    project.registrations = moved;
-    const statuses = readCount(fixture, "project.status");
-    fixture.holds.delete(WORKTREES_READ);
-    await fixture.releaseHeld(WORKTREES_READ, answerProjectRead(fixture.projects, "acct-1", "project.worktrees", { projectId: FIXTURE_PROJECT_ID })!);
-    await expect(registrationItem(page, "web-next")).toBeVisible();
-    await expect(page.locator("[data-project-worktree]")).toHaveCount(0);
-    await expect(changed).toHaveText(en("accountProjects.worktreesChanged"));
-    expect(readCount(fixture, "project.status")).toBe(statuses + 1);
-  } finally {
-    fixture.holds.clear();
-    await fixture.releaseHeld();
-  }
-  await loadWorktreesButton(page).click();
-  await expect(worktreeList(page, "web-next")).toBeVisible();
-  await expect(page.locator("[data-worktrees-failure]")).toHaveCount(0);
-  expect(discoveries()).toBe(5);
-  expect(fixture.errors).toEqual([]);
-});
-
-test("Projects: a 401 on the status poll ends the session and hides the project", async ({ page }) => {
-  const fixture = await mountAccount(page, { preAuthenticated: true, clock: true });
-  await expect(projectHeading(page, "Fixture Web")).toBeVisible();
-  await pauseClock(page);
-  await settle();
-  fixture.session = null;
-  await page.clock.fastForward(STATUS_POLL_MS);
-  await expect(page.getByRole("heading", { name: "Account sign-in" })).toBeVisible();
-  await expectSignInNotice(page, en("account.sessionLost"), "neutral");
-  await expect(projectHeading(page, "Fixture Web")).toHaveCount(0);
-  expect(fixture.errors).toEqual([]);
-});
-
-test("Projects: a 401 on a worktree discovery ends the session", async ({ page }) => {
-  const fixture = await mountAccount(page, { preAuthenticated: true });
-  await expect(projectHeading(page, "Fixture Web")).toBeVisible();
-  fixture.projectReadOverride = call => (call.operation === "project.worktrees" ? unauthenticatedRead : null);
-  await loadWorktreesButton(page).click();
-  await expect(page.getByRole("heading", { name: "Account sign-in" })).toBeVisible();
-  await expectSignInNotice(page, en("account.sessionLost"), "neutral");
-  await expect(page.getByText("/fixture/web")).toHaveCount(0);
-  expect(fixture.errors).toEqual([]);
-});
-
-test("Projects: changing the project abandons the previous project's pending reads; their late answers never render", async ({ page }) => {
-  const fixture = await mountAccount(page, { preAuthenticated: true, projects: twoProjects() });
-  await expect(projectHeading(page, "Fixture Web")).toBeVisible();
-  const select = page.getByLabel(en("account.projects"), { exact: true });
-  try {
-    // A held status read of Fixture Web, then a switch to Fixture API.
-    fixture.holds.add(STATUS_READ);
-    const statuses = readCount(fixture, "project.status");
-    await page.getByRole("button", { name: en("accountProjects.refresh"), exact: true }).click();
-    await expect.poll(() => readCount(fixture, "project.status")).toBe(statuses + 1);
-    fixture.holds.delete(STATUS_READ);
-    await select.selectOption(OTHER_PROJECT_ID);
-    await expect(registrationItem(page, "api")).toBeVisible();
-    await fixture.releaseHeld(STATUS_READ, answerProjectRead(fixture.projects, "acct-1", "project.status", { projectId: FIXTURE_PROJECT_ID, compact: false })!);
-    await settle();
-    await expect(projectHeading(page, "Fixture API")).toBeVisible();
-    await expect(registrationItem(page, "web")).toHaveCount(0);
-
-    // A held discovery of Fixture API, then a switch back to Fixture Web.
-    fixture.holds.add(WORKTREES_READ);
-    await loadWorktreesButton(page).click();
-    await expect.poll(() => readCount(fixture, "project.worktrees")).toBe(1);
-    fixture.holds.delete(WORKTREES_READ);
-    await select.selectOption(FIXTURE_PROJECT_ID);
-    await expect(registrationItem(page, "web")).toBeVisible();
-    await fixture.releaseHeld(WORKTREES_READ, answerProjectRead(fixture.projects, "acct-1", "project.worktrees", { projectId: OTHER_PROJECT_ID })!);
-    await settle();
-    await expect(page.locator("[data-project-worktree]")).toHaveCount(0);
-    await expect(loadWorktreesButton(page)).toBeEnabled();
-    expect(fixture.errors).toEqual([]);
-  } finally {
-    fixture.holds.clear();
-    await fixture.releaseHeld();
-  }
-});
-
-test("Projects: long names and paths fit 320 and 390 px in English and Polish with Refresh and Load worktrees reachable", async ({ page }) => {
-  const deep = "/home/developer/development/.worktrees/an-unusually-long-repository-name-for-layout/feature/with-a-very-long-branch-directory-name";
-  const fixture = await mountAccount(page, {
-    preAuthenticated: true,
-    projects: [{
-      projectId: FIXTURE_PROJECT_ID, name: "A project with a remarkably long name that has to wrap on a phone", status: "archived",
-      registrations: [fixtureRegistration("registration-with-a-long-identifier-for-layout", {
-        worktreePath: deep, selectedWorktreePath: `${deep}-selected`,
-        discovered: { discovery: "complete", worktreesTruncated: false, worktrees: [fixtureWorktree(deep, { branch: "feature/an-extremely-long-branch-name-without-any-natural-break-points" })] },
-      })],
-    }],
-  });
-  const name = "A project with a remarkably long name that has to wrap on a phone";
-  await expect(projectHeading(page, name)).toBeVisible();
-  await loadWorktreesButton(page).click();
-  await expect(page.locator(`[data-project-worktree="${deep}"]`)).toBeVisible();
-  for (const locale of ["en", "pl"] as const) {
-    if (locale === "pl") await page.getByRole("button", { name: translate("en", "language.label"), exact: true }).click();
-    for (const viewport of [{ width: 390, height: 800 }, { width: 320, height: 640 }]) {
-      await page.setViewportSize(viewport);
-      await expect(projectHeading(page, name)).toBeVisible();
-      expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(0);
-      for (const control of [
-        page.getByRole("button", { name: translate(locale, "accountProjects.refresh"), exact: true }),
-        page.getByRole("button", { name: translate(locale, "accountProjects.loadWorktrees"), exact: true }),
-        page.getByLabel(translate(locale, "account.projects"), { exact: true }),
-      ]) {
-        await control.scrollIntoViewIfNeeded();
-        await expect(control).toBeInViewport();
-        const box = (await control.boundingBox())!;
-        expect(box.x).toBeGreaterThanOrEqual(0);
-        expect(box.x + box.width).toBeLessThanOrEqual(viewport.width);
-      }
-      await expect(page.getByRole("list", { name: translate(locale, "accountProjects.worktreesOf", { name: "registration-with-a-long-identifier-for-layout" }), exact: true })).toBeVisible();
-    }
-  }
-  await expect(page.getByText(translate("pl", "accountProjects.archived"), { exact: true })).toBeVisible();
-  expect(readCount(fixture, "project.worktrees")).toBe(1);
-  expect(fixture.errors).toEqual([]);
 });
 
 // ---------------------------------------------------------------------------
@@ -2909,7 +1380,7 @@ test("token issue: explicit replacement shows the token once in a transient view
   const logs: string[] = [];
   page.on("console", message => logs.push(message.text()));
   const clipboard = await recordClipboard(page);
-  const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts" });
+  const fixture = await mountAccount(page, { ...administrator, search: "?view=accounts" });
   const ops = fixture.accountOperations;
   await expect(rows(page)).toHaveCount(20);
 
@@ -2989,7 +1460,7 @@ test("token issue: explicit replacement shows the token once in a transient view
 });
 
 test("token issue: a lost answer is retried with the same key only on request, yields a receipt without the token, and recovery is a new deliberate replacement", async ({ page }) => {
-  const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts" });
+  const fixture = await mountAccount(page, { ...administrator, search: "?view=accounts" });
   const ops = fixture.accountOperations;
   await expect(rows(page)).toHaveCount(20);
   await openAgent(page, "agent-ci");
@@ -3059,7 +1530,7 @@ test("token issue: an explicit retry resends the first request after its expiry 
   // The browser clock stands still and moves only when the test moves it; timers keep running. The fixture controller
   // judges expiry by the real clock, for which 2028 is in the future.
   await page.clock.setFixedTime(new Date("2028-01-01T00:00:00.000Z"));
-  const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts" });
+  const fixture = await mountAccount(page, { ...administrator, search: "?view=accounts" });
   const ops = fixture.accountOperations;
   await expect(rows(page)).toHaveCount(20);
   await openAgent(page, "agent-ci");
@@ -3118,7 +1589,7 @@ test("token issue: a first request that never reached the controller is retried 
   const ops = accountOperationsFixture();
   // No active token is shown when the dialog opens.
   ops.accounts.set("agent-ci", { ...ops.accounts.get("agent-ci")!, tokens: [], tokensTruncated: false });
-  const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts", accountOperations: ops });
+  const fixture = await mountAccount(page, { ...administrator, search: "?view=accounts", accountOperations: ops });
   await expect(rows(page)).toHaveCount(20);
   await openAgent(page, "agent-ci");
   const dialog = issueDialog(page);
@@ -3162,7 +1633,7 @@ test("token issue: a first request that never reached the controller is retried 
 });
 
 test("token issue: a stale login, a refusal while the token is shown, a late answer and leaving the page never keep or show a token", async ({ page }) => {
-  const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts" });
+  const fixture = await mountAccount(page, { ...administrator, search: "?view=accounts" });
   const ops = fixture.accountOperations;
   const dialog = issueDialog(page);
   try {
@@ -3254,7 +1725,7 @@ test("token issue: a stale login, a refusal while the token is shown, a late ans
 });
 
 test("token revoke: one exact token after an explicit confirmation, by keyboard, with already-revoked and unknown-token outcomes", async ({ page }) => {
-  const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts" });
+  const fixture = await mountAccount(page, { ...administrator, search: "?view=accounts" });
   const ops = fixture.accountOperations;
   await expect(rows(page)).toHaveCount(20);
   await openAgent(page, "agent-ci");
@@ -3310,7 +1781,7 @@ test("token revoke: one exact token after an explicit confirmation, by keyboard,
   expect(new Set(calls.map(call => call.key)).size).toBe(3);
 
   // Polish labels.
-  await page.getByRole("button", { name: en("language.label") }).click();
+  await selectLanguage(page);
   await expect(page.getByRole("button", { name: translate("pl", "accountAdmin.tokenIssue.replace"), exact: true })).toBeVisible();
   await expect(page.getByRole("button", { name: translate("pl", "accountAdmin.tokenRevoke.openNamed", { id: tokenIdOf(4) }), exact: true })).toBeVisible();
   expect(fixture.errors).toEqual([]);
@@ -3321,7 +1792,7 @@ const savedBeforeLoss = (page: Page) => page.locator('[data-saved-before-loss="s
 const detailReads = (ops: AccountOperationsFixture, id: string) => ops.calls.filter(call => call.operation === "account.get" && call.body.accountId === id).length;
 
 test("token issue and revoke saved before another administrator took accounts:manage say only that the change was saved, never the token", async ({ page }) => {
-  const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts" });
+  const fixture = await mountAccount(page, { ...administrator, search: "?view=accounts" });
   const ops = fixture.accountOperations;
   const self = ops.accounts.get(SELF_ID)!;
   const demote = () => ops.accounts.set(SELF_ID, { ...self, roles: { ...self.roles, installation: [] } });
@@ -3401,7 +1872,7 @@ test("token issue and revoke saved before another administrator took accounts:ma
 test("token issue: a first request answered request_in_progress keeps its key and exact input past the expiry, and only an explicit retry returns the receipt", async ({ page }) => {
   // The browser clock stands still and moves only when the test moves it; the fixture controller judges expiry by the real clock.
   await page.clock.setFixedTime(new Date("2028-01-01T00:00:00.000Z"));
-  const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts" });
+  const fixture = await mountAccount(page, { ...administrator, search: "?view=accounts" });
   const ops = fixture.accountOperations;
   await expect(rows(page)).toHaveCount(20);
   await openAgent(page, "agent-ci");
@@ -3452,10 +1923,10 @@ for (const locale of ["en", "pl"] as const) {
     // A message of its own in each language, not the lost-answer one.
     expect(tr("accountAdmin.tokenIssue.previousUnknown")).not.toBe(tr("accountAdmin.tokenIssue.uncertain"));
     expect(translate("pl", "accountAdmin.tokenIssue.previousUnknown")).not.toBe(translate("en", "accountAdmin.tokenIssue.previousUnknown"));
-    const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts" });
+    const fixture = await mountAccount(page, { ...administrator, search: "?view=accounts" });
     const ops = fixture.accountOperations;
     await expect(rows(page)).toHaveCount(20);
-    if (locale === "pl") await page.getByRole("button", { name: en("language.label") }).click();
+    if (locale === "pl") await selectLanguage(page);
     await row(page, "agent-ci").click();
     await expect(page.getByRole("heading", { name: tr("accountAdmin.detailHeading", { id: "agent-ci" }), exact: true })).toBeFocused();
     const trigger = page.getByRole("button", { name: tr("accountAdmin.tokenIssue.replace"), exact: true });
@@ -3508,7 +1979,7 @@ for (const locale of ["en", "pl"] as const) {
 }
 
 test("token issue: an agent disabled meanwhile is refused 409 account_disabled before any effect, with nothing to retry", async ({ page }) => {
-  const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts" });
+  const fixture = await mountAccount(page, { ...administrator, search: "?view=accounts" });
   const ops = fixture.accountOperations;
   await expect(rows(page)).toHaveCount(20);
   await openAgent(page, "agent-ci");
@@ -3528,10 +1999,10 @@ test("token issue: an agent disabled meanwhile is refused 409 account_disabled b
 });
 
 test("token issue: cancelling an unresolved attempt re-reads the token metadata, and browser Back drops a shown token for good", async ({ page }) => {
-  const fixture = await mountAccount(page, { preAuthenticated: true });
+  const fixture = await mountAccount(page, administrator);
   const ops = fixture.accountOperations;
-  await expect(page.getByRole("heading", { name: "Fixture Web" })).toBeVisible();
-  // A real tab switch, so Back has an entry to return to.
+  await expect(workspace(page)).toBeVisible();
+  // A real change of view, so Back has an entry to return to.
   await openAccounts(page);
   await expect(rows(page)).toHaveCount(20);
   await openAgent(page, "agent-ci");
@@ -3566,7 +2037,7 @@ test("token issue: cancelling an unresolved attempt re-reads the token metadata,
   await expect(secretField(page)).toHaveValue(shown);
   await page.goBack();
   await expect(page).not.toHaveURL(/view=accounts/);
-  await expect(page.getByRole("heading", { name: "Fixture Web" })).toBeVisible();
+  await expect(workspace(page)).toBeVisible();
   await expect(dialog).toHaveCount(0);
   await expect(secretField(page)).toHaveCount(0);
   expect(await pageText(page)).not.toContain(shown);
@@ -3623,7 +2094,7 @@ async function fillRecovery(dialog: Locator, password: string) {
 test("sign-in setup: only an active human without a sign-in offers it; the email is normalized and the password sent untrimmed, once, and kept nowhere", async ({ page }) => {
   const logs: string[] = [];
   page.on("console", message => logs.push(message.text()));
-  const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts" });
+  const fixture = await mountAccount(page, { ...administrator, search: "?view=accounts" });
   const ops = fixture.accountOperations;
   ops.accounts.set("user-02", { ...ops.accounts.get("user-02")!, status: "disabled" });
   ops.accounts.set("user-03", { ...ops.accounts.get("user-03")!, enrollment: "revoked" });
@@ -3716,14 +2187,14 @@ test("sign-in setup: only an active human without a sign-in offers it; the email
   for (const entry of ops.calls) expect(entry).toMatchObject({ authorization: null, productToken: null });
 
   // Polish labels.
-  await page.getByRole("button", { name: en("language.label") }).click();
+  await selectLanguage(page);
   await expect(page.getByRole("button", { name: translate("pl", "accountAdmin.provider.recover"), exact: true })).toBeVisible();
   await expect(page.locator("[data-provider-credential]")).toContainText(translate("pl", "accountAdmin.provider.heading"));
   expect(fixture.errors).toEqual([]);
 });
 
 test("password recovery keeps the factors unless removing them is confirmed by the account ID; refusals before any effect change nothing", async ({ page }) => {
-  const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts" });
+  const fixture = await mountAccount(page, { ...administrator, search: "?view=accounts" });
   const ops = fixture.accountOperations;
   await expect(rows(page)).toHaveCount(20);
   await openHuman(page, "user-01");
@@ -3831,7 +2302,7 @@ for (const [answer, refusal, expected, locale] of [
   ["non-contract 401 claiming a commit with a safe retry", publicError("unauthenticated", 401, "invalid_credential", "retry", "committed"), "accountAdmin.provider.selfRecoverUncertain", "en"],
 ] as const) {
   test(`recovering one's own password says beforehand that it ends this session, and a ${answer} returns to sign-in saying what is known`, async ({ page }) => {
-    const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts" });
+    const fixture = await mountAccount(page, { ...administrator, search: "?view=accounts" });
     const ops = fixture.accountOperations;
     const tr = (key: TranslationKey, values?: Record<string, string | number>) => translate(locale, key, values);
     // The provider ends the sessions of the recovered account.
@@ -3847,7 +2318,7 @@ for (const [answer, refusal, expected, locale] of [
       };
     }
     await expect(rows(page)).toHaveCount(20);
-    if (locale === "pl") await page.getByRole("button", { name: en("language.label") }).click();
+    if (locale === "pl") await selectLanguage(page);
     await row(page, SELF_ID).click();
     await expect(page.getByRole("heading", { name: tr("accountAdmin.detailHeading", { id: SELF_ID }), exact: true })).toBeFocused();
     await expect(page.locator("[data-provider-credential]")).toContainText(tr("accountAdmin.provider.selfRecoverHelp"));
@@ -3876,7 +2347,7 @@ for (const [answer, refusal, expected, locale] of [
 }
 
 test("recovering one's own password answered by a non-contract 403 claiming an unauthenticated commit is an access denial that confirms nothing", async ({ page }) => {
-  const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts" });
+  const fixture = await mountAccount(page, { ...administrator, search: "?view=accounts" });
   const ops = fixture.accountOperations;
   const denied = page.locator('[data-account-refusal="denied"]');
   // `unauthenticated` is released only with 401: the body is not believed. The 403 alone says that authority was lost
@@ -3931,7 +2402,7 @@ const accountReads = (ops: AccountOperationsFixture) => ops.calls.filter(call =>
 
 for (const branch of ["retry", "cancel"] as const) {
   test(`recovering one's own password: after a lost first answer, a bare lost session on the ${branch === "retry" ? "exact retry" : "re-read Cancel starts"} still says the outcome is unknown`, async ({ page }) => {
-    const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts" });
+    const fixture = await mountAccount(page, { ...administrator, search: "?view=accounts" });
     const ops = fixture.accountOperations;
     await expect(rows(page)).toHaveCount(20);
     const dialog = await loseRecoveryAnswer(page, ops, SELF_ID);
@@ -3966,7 +2437,7 @@ for (const branch of ["retry", "cancel"] as const) {
 
 for (const control of ["another account", "a later read"] as const) {
   test(`a lost recovery answer leaves an unrelated lost session neutral: ${control}`, async ({ page }) => {
-    const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts" });
+    const fixture = await mountAccount(page, { ...administrator, search: "?view=accounts" });
     const ops = fixture.accountOperations;
     await expect(rows(page)).toHaveCount(20);
     const cancel = (dialog: Locator) => dialog.getByRole("button", { name: en("common.cancel"), exact: true }).click();
@@ -4020,7 +2491,7 @@ const sessionLostAnswer = () => publicError("unauthenticated", 401, "invalid_cre
 
 for (const moment of ["after its answer was lost", "while it runs"] as const) {
   test(`recovering one's own password: a page hidden ${moment} and restored to a lost session says the outcome is unknown; hiding sends nothing and keeps no password`, async ({ page }) => {
-    const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts" });
+    const fixture = await mountAccount(page, { ...administrator, search: "?view=accounts" });
     const ops = fixture.accountOperations;
     try {
       await expect(rows(page)).toHaveCount(20);
@@ -4083,7 +2554,7 @@ for (const moment of ["after its answer was lost", "while it runs"] as const) {
 }
 
 test("recovering one's own password: the re-read Cancel starts, still running when the page is hidden, hands its unknown outcome to the restored page's re-read", async ({ page }) => {
-  const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts" });
+  const fixture = await mountAccount(page, { ...administrator, search: "?view=accounts" });
   const ops = fixture.accountOperations;
   const detailRequests = () => fixture.requests.filter(request => request.path === DETAIL_PATH).length;
   try {
@@ -4119,7 +2590,7 @@ test("recovering one's own password: the re-read Cancel starts, still running wh
 
 for (const control of ["another account", "no attempt", "a surviving session", "a refusal and restart"] as const) {
   test(`a page hidden and restored to a lost session stays neutral after ${control}`, async ({ page }) => {
-    const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts" });
+    const fixture = await mountAccount(page, { ...administrator, search: "?view=accounts" });
     const ops = fixture.accountOperations;
     const denied = page.locator('[data-account-refusal="denied"]');
     await expect(rows(page)).toHaveCount(20);
@@ -4175,7 +2646,7 @@ for (const control of ["another account", "no attempt", "a surviving session", "
 }
 
 test("sign-in setup: a lost answer is retried with the same key and exact request only on request; an edit is a new request; a forgotten outcome offers no retry", async ({ page }) => {
-  const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts" });
+  const fixture = await mountAccount(page, { ...administrator, search: "?view=accounts" });
   const ops = fixture.accountOperations;
   await expect(rows(page)).toHaveCount(20);
   await openHuman(page, "human-reader");
@@ -4259,7 +2730,7 @@ test("sign-in setup: a lost answer is retried with the same key and exact reques
 });
 
 test("sign-in setup: a refusal closes the dialog and discards a pending answer, a change refused at release is reported only as saved, and leaving the page drops typed passwords", async ({ page }) => {
-  const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts" });
+  const fixture = await mountAccount(page, { ...administrator, search: "?view=accounts" });
   const ops = fixture.accountOperations;
   const self = ops.accounts.get(SELF_ID)!;
   const denied = page.locator('[data-account-refusal="denied"]');
@@ -4360,7 +2831,7 @@ test("sign-in setup: a refusal closes the dialog and discards a pending answer, 
 });
 
 test("provider passwords stay out of the serialized page while typing, after a reveal, a validation re-render and pagehide, and keep their typed value until dropped", async ({ page }) => {
-  const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts" });
+  const fixture = await mountAccount(page, { ...administrator, search: "?view=accounts" });
   const ops = fixture.accountOperations;
   const secret = PASSWORD.trim();
   /** No secret text in the markup, and no `value` attribute on either password input: only their live values hold it. */
@@ -4448,7 +2919,7 @@ test("provider passwords stay out of the serialized page while typing, after a r
 });
 
 test("sign-in setup and recovery keep long values inside the dialog at 320 and 390 px, with UTF-16 limits named in words", async ({ page }) => {
-  const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts" });
+  const fixture = await mountAccount(page, { ...administrator, search: "?view=accounts" });
   const ops = fixture.accountOperations;
   const dialog = providerDialog(page);
   /** Neither the page nor the dialog scrolls sideways, and the dialog stays inside the viewport. */
@@ -4538,7 +3009,7 @@ test("sign-in setup and recovery keep long values inside the dialog at 320 and 3
 });
 
 test("subject_conflict names sign-in history, a revoked sign-in included, for a setup, and a changed sign-in for a recovery", async ({ page }) => {
-  const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts" });
+  const fixture = await mountAccount(page, { ...administrator, search: "?view=accounts" });
   const ops = fixture.accountOperations;
   const dialog = providerDialog(page);
   // The server keeps every mapping, revoked ones included, and refuses before any effect.

@@ -436,9 +436,11 @@ A project holds Knowledge and roles. A registration connects one repository
 on this machine to a project. Use the project ID to grant access, archive
 or restore. Use the registration ID to move or detach that repository.
 
-In the installation dashboard, open **System → Manage projects**.
-In an account session, open **Projects → Manage projects**. Select a
-project to add a repository or change its status. To move a repository,
+In the [dashboard](dashboard.md), open the project list at the top and
+select **Manage projects**. You can also find the command in the palette
+(`Ctrl+K`, or `⌘K` on a Mac). Select a project to add a repository or
+change its status. To detach a registration, you can also open it in
+**Configuration** and select **Detach registration**. To move a repository,
 choose **Move** beside its registration and check both project names.
 For a registration without a parent, choose **Assign to a project**.
 If the mapping changes while the dialog is open, review the new owner
@@ -895,15 +897,14 @@ If the controller explicitly refuses an expired or stale coordination
 handle, the dashboard can replace it and restart a safe read once. A
 paginated list starts again at the first page. This recovery keeps the
 login and never repeats a write. If the controller has no room for an
-initial session, the installation dashboard can still read projects and
+initial session, the dashboard can still read projects and
 use Knowledge in token and open modes. After losing a binding, the tab
-needs a new one to continue. Account dashboards always require a binding
+needs a new one to continue. An account session always requires a binding
 for project reads and Knowledge content because another tab can change
 the login cookie during a request.
 
-If the replacement binding also fails, the installation dashboard hides
-the projects and reports that they are unavailable. The account dashboard
-marks any previously loaded list as stale. Both keep you signed in.
+If the controller also refuses the replacement binding, the dashboard hides
+the projects and reports why. You stay signed in.
 After a capacity refusal the tab waits 30 seconds before trying to open
 another session. Refresh the project list once a place is available.
 
@@ -912,9 +913,8 @@ deadline. An unused session expires after two minutes. Once used, it
 expires after an hour of inactivity or eight hours from opening,
 whichever comes first.
 
-The installation dashboard accepts an installation token in token mode
-and starts without one in open mode. A legacy pairing link cannot open
-this dashboard. On an installation still in `legacy` mode, the local
+The dashboard accepts an installation token in token mode and starts
+without one in open mode. A legacy pairing link cannot open it. On an installation still in `legacy` mode, the local
 operator must select a supported mode and restart the controller before
 using the new reads. If the controller explicitly reports
 `credential_in_open_mode`, the dashboard discards the stored token and
@@ -932,10 +932,10 @@ one second to read the reason. If the reply breaks off or the reason
 does not arrive in time, you must sign in again. Only a complete, valid
 `credential_in_open_mode` refusal can switch the dashboard to open mode.
 
-The installation dashboard reads `project.list` and uses compact
+The dashboard reads `project.list` and uses compact
 `project.status` pages for projects with more than 16 registrations.
 If a listed registration has no corresponding runtime snapshot, the
-dashboard reports the incomplete view. It hides the project cards when
+dashboard reports the incomplete view. It hides the projects when
 the controller refuses the list, including during temporary unavailability.
 If the connection fails before the dashboard receives an answer, it can
 keep the last successful view of the same session with a warning.
@@ -947,12 +947,12 @@ In open mode it sends no credential. There is no separate Knowledge sign-in.
 The controller checks access to the content and decides each approval.
 
 After someone grants your first project role, select **Refresh** in
-Knowledge. The account dashboard checks your identity and lists the
+Knowledge. The dashboard checks your identity and lists the
 projects you can read. It selects the first project if you have none
 selected. If either check fails, the dashboard shows a read error.
 Try **Refresh** again when the controller is available.
 
-On the integration branch, both dashboards use the signed-in session for
+On the integration branch, the dashboard uses the signed-in session for
 attachment files and capacity. A project reader can list and download
 files and inspect capacity, including on an archived project. Operators
 can also check a batch and upload files to an active project through the
@@ -972,7 +972,7 @@ tab. A recovered draft can contain an earlier version of your text.
 If you see a retry conflict, check the saved record and its history
 before submitting another change.
 
-In the installation dashboard, you can reload the same tab and recover
+In token and open modes, you can reload the same tab and recover
 a Knowledge draft during the same session if session storage is available.
 Save your work before signing out, following a new sign-in link or switching
 modes. A new session cannot resume the previous session's drafts, including
@@ -988,21 +988,18 @@ session. The tab keeps its retry information so you can check the outcome
 and retry with the same request key after reconnecting with the same
 credential. Close the tab to discard its session storage.
 
-In the account dashboard, the **Projects** tab lists projects where your
-role grants `project:read`. A project can appear before anyone attaches
-a server. Open the project to see its registrations. Load worktrees when
-you need a fresh Git scan. A status refresh does not repeat the scan.
-The panel follows the status pages to show all registrations. Git
-discovery still covers at most the first 16 registrations and returns
-up to 64 worktrees in total.
+An account sees the same [dashboard](dashboard.md) as the installation. The
+project list contains the projects where your role grants `project:read`. A
+project can appear there before anyone attaches a repository to it. The
+sidebar shows only the views your roles allow, and a control you may not
+use is left out. The controller still checks every request.
 
-Both dashboards use the same [claim and server operations](#reserve-and-operate-a-server-integration-branch).
-The account dashboard checks the current project permissions before
-offering an action. Its configuration and test controls return with their
-[delivery steps](auth-phase-p-delivery-plan.md#explicit-deferrals-and-exclusions).
-Both dashboards read their data from the shared operations and follow changes
-with `events.subscribe`. The account dashboard also refreshes the Projects tab
-at an interval, for the case that the stream is not available.
+Every session uses the same [claim and server operations](#reserve-and-operate-a-server-integration-branch),
+reads its data from the shared operations and follows changes with
+`events.subscribe`. In an account session, the dashboard also reads your
+rights and the project list again every minute while the page is visible,
+because a role can change without an event. This does not scan Git. See
+[when the dashboard reads Git](dashboard.md#when-the-dashboard-reads-git).
 
 ## Use Knowledge content (integration branch)
 
@@ -1231,7 +1228,7 @@ key or omitting the key can create a second account.
 In account mode, open **Accounts** to select a person or agent and inspect
 their roles, enrollment and token metadata. A person without permission to
 manage accounts can still use their other views. In `open` and `token`,
-**System → Accounts** explains why account administration is unavailable.
+the **Accounts** view explains why account administration is unavailable.
 
 To disable an account, select it and type its full ID in the confirmation
 dialog. Disabling your own account ends your session. If a change requires
@@ -2514,11 +2511,13 @@ people and individual credentials for agents. It is optional. Choose it when
 more than one person or agent uses the controller and each needs its own,
 revocable, per-project permissions.
 
-Switching to account mode changes the browser interface: the dashboard shows a
-separate account dashboard (sign-in, **Projects**, **Knowledge** and
-**Security**) instead of the token-mode dashboard. Several token-mode
-dashboard features are not available there; see
+In the release candidate, switching to account mode changes the browser
+interface: the dashboard shows a separate account dashboard (sign-in,
+**Projects**, **Knowledge** and **Security**) instead of the token-mode
+dashboard. Several token-mode dashboard features are not available there; see
 [Account dashboard](#account-dashboard). Review that list before you switch.
+On the integration branch, accounts use the same
+[dashboard](dashboard.md) as the other modes.
 
 ### Requirements
 
@@ -2951,15 +2950,20 @@ ENV, vault, backup or administration permissions.
 
 ### Account dashboard
 
+On the integration branch there is no separate account dashboard. After
+sign-in you get the views of the [shared dashboard](dashboard.md) that your
+roles allow. **Security** is in the **Preferences** menu. Sign-in, sign-out
+and the security settings work as described below. The rest of this section
+describes the release candidate, unless it says otherwise.
+
 The dashboard asks `GET /api/auth/status` which mode is active. In account mode
 it shows the account dashboard; only an unambiguous answer selects a surface,
 and a failed probe shows a retry state rather than the token dashboard.
 
 - **Sign-in** with email and password, then a TOTP code or a passkey when the
   account selected one, or directly with a passkey.
-- **Projects** shows the runtime permissions above on the release candidate.
-  The integration branch shows [projects and registrations](#replace-old-browser-and-cli-reads-integration-branch)
-  according to the current project roles. The server checks each read.
+- **Projects** shows the runtime permissions above. The server checks each
+  read.
 - **Knowledge** shows tasks, discussions and memory within the person's
   Knowledge membership on the release candidate. On the integration branch,
   [project roles](#manage-roles-integration-branch) determine access.
@@ -2978,9 +2982,11 @@ or CSRF value reaches the URL, web storage or logs. A non-secret marker
 sign-out across a reload; it is never authority.
 
 The release candidate has no live updates in account mode. On the integration
-branch the account dashboard follows changes with `events.subscribe` on the
-same session cookie, and the Projects tab offers storage, logs and the Godot
-Web preview according to the permissions of the account.
+branch the dashboard follows changes with `events.subscribe` on the same
+session cookie. Accounts can also use storage, logs, configuration, project
+management and the Godot Web preview, as far as their permissions allow. The
+DEV vault, installation backups and export schedules are not offered to
+accounts.
 Account mode of the release candidate excludes runtime downloads, ENV and DEV vault administration, backups,
 schedules, project registration and settings, Godot Web preview, and the broad
 token-mode dashboard views. They are shown as unavailable or hidden, never

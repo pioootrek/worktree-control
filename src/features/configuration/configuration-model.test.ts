@@ -2,8 +2,9 @@ import { describe, expect, it } from "vitest";
 
 import type { SessionDescription } from "@/shared/contracts/operations";
 import {
-  accessFrom, accessOf, assignedTestProfile, FULL_ACCESS, invalidLiterals, nextValuesDraft, offered, ownIncrement, presetParts,
-  presetsIn, settleValues, timeoutOverride, tlsApplies, UNKNOWN_ACCESS, validLiteral, valuesPatch, withoutServer,
+  accessFrom, accessOf, assignedTestProfile, commandText, draftPatch, FULL_ACCESS, invalidLiterals, invalidNames, nextValuesDraft, offered, ownIncrement,
+  parseEnvironmentBlock, presetParts, presetsIn, settleValues, timeoutOverride, tlsApplies, UNKNOWN_ACCESS, validLiteral, valuesPatch, variableChanges,
+  variableRows, withoutServer,
   type RegistrationConfiguration,
 } from "./configuration-model";
 
@@ -155,5 +156,86 @@ describe("structure helpers", () => {
     expect(presetsIn(discovery, "/w/a")?.presets).toHaveLength(1);
     expect(presetsIn(discovery, "/w/b")).toBeNull();
     expect(presetsIn(null, "/w/a")).toBeNull();
+  });
+});
+
+describe("commandText", () => {
+  it("quotes only the arguments a shell would split or expand", () => {
+    expect(commandText({ executable: "pnpm", args: ["dev", "--port=3000"] })).toBe("pnpm dev --port=3000");
+    expect(commandText({ executable: "node", args: ["-e", "console.log('$HOME')", ""] })).toBe(String.raw`node -e 'console.log('\''$HOME'\'')' ''`);
+  });
+
+  it("is empty for a registration without a command", () => {
+    expect(commandText({ executable: "", args: [] })).toBe("");
+  });
+});
+
+describe("parseEnvironmentBlock", () => {
+  const values = (text: string) => Object.fromEntries(parseEnvironmentBlock(text).entries.map(entry => [entry.name, entry.value]));
+
+  it("reads assignments, export, quotes and comments of a .env text", () => {
+    const text = [
+      "# local settings", "", "API_URL=http://localhost:4000/#top", "export TOKEN = abc # the test one", 'QUOTED="a \\"b\\" # c" # note',
+      "SINGLE='$NOT_EXPANDED'", "EMPTY=", "API_URL=http://localhost:5000", "",
+    ].join("\r\n");
+    expect(values(text)).toEqual({ API_URL: "http://localhost:5000", TOKEN: "abc", QUOTED: 'a "b" # c', SINGLE: "$NOT_EXPANDED", EMPTY: "" });
+    expect(parseEnvironmentBlock(text).skipped).toEqual([]);
+  });
+
+  it("takes a text without any assignment as a list of names", () => {
+    expect(parseEnvironmentBlock("API_URL\n# note\nTOKEN")).toEqual({ entries: [{ name: "API_URL", value: null }, { name: "TOKEN", value: null }], skipped: [] });
+  });
+
+  it("skips what the contract refuses and never repeats a value", () => {
+    const { entries, skipped } = parseEnvironmentBlock(["PORT=3000", "1ST=x", "a stray secret-line", 'TWO_LINES="secret-a\\nsecret-b"', "OPEN='secret-c", "GOOD=1"].join("\n"));
+    expect(entries).toEqual([{ name: "GOOD", value: "1" }]);
+    expect(skipped).toEqual([
+      { line: 1, name: "PORT" }, { line: 2, name: null }, { line: 3, name: null }, { line: 4, name: "TWO_LINES" }, { line: 5, name: "OPEN" },
+    ]);
+    expect(JSON.stringify(skipped)).not.toContain("secret");
+  });
+
+  it("skips a value of several lines whole, so none of its lines becomes a variable", () => {
+    const { entries, skipped } = parseEnvironmentBlock(['KEY="-----BEGIN-----', "INNER=secret", '-----END-----"', "AFTER=1"].join("\n"));
+    expect(entries).toEqual([{ name: "AFTER", value: "1" }]);
+    expect(skipped).toEqual([{ line: 1, name: "KEY" }]);
+  });
+});
+
+describe("invalidNames", () => {
+  it("names what is outside the contract or repeated, once each", () => {
+    expect(invalidNames(["API_URL", "PORT", "1ST", "API_URL", "API_URL"])).toEqual(["PORT", "1ST", "API_URL"]);
+    expect(invalidNames(["API_URL", "_x"])).toEqual([]);
+  });
+});
+
+describe("a profile draft", () => {
+  const read = { KEEP: "literal-keep", CHANGE: "literal-old", DROP: "literal-drop" };
+  const draft = { saved: ["CHANGE", "DROP", "KEEP", "NONE"], names: ["CHANGE", "KEEP", "NONE", "NEW"], read };
+  const edits = { CHANGE: "literal-new", NEW: "literal-added", DROP: "literal-ignored" };
+
+  it("sends every edit as typed when nothing was read, but never unsets a name that is not saved", () => {
+    expect(draftPatch({ saved: ["A", "B"], names: ["A", "B", "NEW"], read: null }, { A: "1", B: null, NEW: null, GONE: "x" })).toEqual({ A: "1", B: null });
+    expect(draftPatch(draft, edits)).toEqual({ CHANGE: "literal-new", NEW: "literal-added" });
+  });
+
+  it("marks added, removed and changed variables and says why a value is empty", () => {
+    expect(variableRows(draft, edits).map(row => [row.name, row.mark, row.empty])).toEqual([
+      ["CHANGE", "changed", "empty"], ["DROP", "removed", "empty"], ["KEEP", null, "empty"], ["NONE", null, "none"], ["NEW", "added", "empty"],
+    ]);
+    expect(variableRows({ saved: ["A", "B"], names: ["A", "B"], read: null }, { B: null }).map(row => [row.name, row.mark, row.empty, row.unsettable])).toEqual([
+      ["A", null, "unread", true], ["B", "changed", "unset", false],
+    ]);
+    // An edit back to the literal read is no change.
+    expect(variableRows(draft, { KEEP: "literal-keep" }).find(row => row.name === "KEEP")?.mark).toBeNull();
+  });
+
+  it("describes the changes without a single literal", () => {
+    const changes = variableChanges({ ...draft, names: [...draft.names, "BARE"] }, edits, "(no value)");
+    expect(JSON.stringify(changes)).not.toContain("literal");
+    expect(Object.keys(changes.before).sort()).toEqual(["CHANGE", "DROP"]);
+    expect(Object.keys(changes.after).sort()).toEqual(["BARE", "CHANGE", "NEW"]);
+    expect(changes.after.BARE).toBe("(no value)");
+    expect(changes.masked).toEqual(["CHANGE", "DROP", "NEW"]);
   });
 });

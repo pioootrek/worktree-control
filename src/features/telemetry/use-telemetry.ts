@@ -22,11 +22,9 @@ const failure = telemetryFailure;
  * the view closes a detail it opened under an earlier generation. A refusal of any read, a page or a comparison
  * included, also drops the summary and the runs already read: both show the refusal until the user reads again.
  */
-export function useTelemetry({ registrationId, session, onRefused }: {
+export function useTelemetry({ registrationId, session }: {
   registrationId: string;
   session: TestRunSession;
-  /** Access to the registration's runs was refused here: an owner showing runs of its own reads them again. */
-  onRefused?: () => void;
 }) {
   const access = session;
   const projectId = registrationId;
@@ -35,6 +33,8 @@ export function useTelemetry({ registrationId, session, onRefused }: {
   const [trail, setTrail] = useState<PageTrail>(firstPage);
   const [metrics, setMetrics] = useState<Loaded<TelemetryMetrics> | null>(null);
   const [history, setHistory] = useState<Loaded<TelemetryPage> | null>(null);
+  /** The newest runs of the scope, whichever page is shown: what the trend is read from. */
+  const [newest, setNewest] = useState<{ scope: string; items: readonly TelemetryEntry[] } | null>(null);
   const [selected, setSelected] = useState<TelemetryEntry[]>([]);
   const [comparison, setComparison] = useState<{ pair: [string, string]; data: TelemetryComparison | null; error: TelemetryRequestError | null } | null>(null);
   const [metricsSlot] = useState(latestRequestSlot);
@@ -62,21 +62,21 @@ export function useTelemetry({ registrationId, session, onRefused }: {
   /** The refusal of this session, filter and anchor; another key reads again. */
   const [denial, setDenial] = useState<{ key: string; error: TelemetryRequestError } | null>(null);
   const denied = denial?.key === metricsKey ? denial.error : null;
-  const latest = useRef({ metricsKey, onRefused });
-  useEffect(() => { latest.current = { metricsKey, onRefused }; });
+  const latestKey = useRef(metricsKey);
+  useEffect(() => { latestKey.current = metricsKey; });
   /** A read refused access: nothing read or chosen under the earlier access stays, and nothing of it is still read. */
   const refused = useCallback((error: TelemetryRequestError) => {
     metricsSlot.cancel();
     historySlot.cancel();
     comparisonSlot.cancel();
-    setDenial({ key: latest.current.metricsKey, error });
+    setDenial({ key: latestKey.current, error });
     setMetrics(null);
     setHistory(null);
+    setNewest(null);
     setGeneration((current) => current + 1);
     setSelected([]);
     setComparison(null);
-    latest.current.onRefused?.();
-  }, [comparisonSlot, historySlot, metricsSlot, setComparison, setDenial, setGeneration, setHistory, setMetrics, setSelected]);
+  }, [comparisonSlot, historySlot, metricsSlot, setComparison, setDenial, setGeneration, setHistory, setMetrics, setNewest, setSelected]);
 
   useEffect(() => {
     const request = metricsSlot.begin();
@@ -95,7 +95,11 @@ export function useTelemetry({ registrationId, session, onRefused }: {
   useEffect(() => {
     const request = historySlot.begin();
     fetchTestHistory(access, filter, cursor, request.signal).then(
-      (data) => { if (request.current()) setHistory({ key: historyKey, scope: scopeKey, data, error: null }); },
+      (data) => {
+        if (!request.current()) return;
+        setHistory({ key: historyKey, scope: scopeKey, data, error: null });
+        if (cursor === null) setNewest({ scope: scopeKey, items: data.items });
+      },
       (cause) => {
         if (isAbort(cause) || !request.current()) return;
         const error = failure(cause);
@@ -163,6 +167,7 @@ export function useTelemetry({ registrationId, session, onRefused }: {
     metrics: denied ? { data: null, error: denied, loading: false, stale: false }
       : { data: shownMetrics?.data ?? null, error: currentMetrics?.error ?? null, loading: !currentMetrics, stale: !currentMetrics && !!shownMetrics },
     history: { data: denied ? null : historyPage?.data ?? null, error: denied ?? historyPage?.error ?? null, loading: !denied && !historyPage, pageIndex: trail.index, key: historyKey },
+    newest: newest?.scope === scopeKey ? newest.items : [],
     goNext, goPrevious,
     selected, toggle, clearSelection,
     comparison, compare, closeComparison,
