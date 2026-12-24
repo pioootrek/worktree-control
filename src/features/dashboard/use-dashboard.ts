@@ -33,6 +33,7 @@ import type { WorkspaceSession } from "./workspace-session";
 
 /** No registry read on screen: no registration has a known parent. */
 const NO_PARENTS: ReadonlyMap<string, ProjectId | null> = new Map();
+const NO_REGISTRATIONS: ReadonlySet<string> = new Set();
 /** An account's rights and projects change without an event: they are read again on this timer, which scans nothing. */
 const ACCOUNT_REFRESH_MS = 60_000;
 const NO_DIAGNOSTICS: McpDiagnosticsRead = Object.freeze({ body: null, receivedAt: 0, loading: false, error: null });
@@ -48,7 +49,7 @@ export interface DashboardData {
   listen: string | null;
 }
 const EMPTY_DATA: DashboardData = Object.freeze({ projects: [], capacity: null, testQueue: UNKNOWN_TEST_QUEUE, mcp: null, listen: null });
-const NO_SCAN: { worktrees: ReadonlySet<string>; presets: ReadonlySet<string> } = Object.freeze({ worktrees: new Set<string>(), presets: new Set<string>() });
+const NO_SCAN: { worktrees: ReadonlySet<string>; presets: ReadonlySet<string> } = Object.freeze({ worktrees: NO_REGISTRATIONS, presets: NO_REGISTRATIONS });
 
 const isAbort = (cause: unknown) => cause instanceof DOMException && cause.name === "AbortError";
 /** A registry answer that is not a transport failure: a refusal, or an answer the client could not trust. */
@@ -141,6 +142,8 @@ export function useWorkspace(session: WorkspaceSession | null, view: Demand & {
    * expiry, the exact claim a human may force to release), cleared with the cards.
    */
   const [registryViews, setRegistryViews] = useState<RegistrationViews>(NO_VIEWS);
+  /** The registrations whose worktrees may have changed since they were read. */
+  const [outdated, setOutdated] = useState(NO_REGISTRATIONS);
   const [mcpDiagnostics, setMcpDiagnostics] = useState<McpDiagnosticsRead>(NO_DIAGNOSTICS);
   const refreshDiagnostics = useRef<(() => void) | null>(null);
   const deniedDiagnostics = useRef<WorkspaceSession | null>(null);
@@ -198,6 +201,7 @@ export function useWorkspace(session: WorkspaceSession | null, view: Demand & {
     setIncompleteProjects([]);
     setRegistryParents(NO_PARENTS);
     setRegistryViews(NO_VIEWS);
+    setOutdated(NO_REGISTRATIONS);
     setMcpDiagnostics(NO_DIAGNOSTICS);
     setLoading(true);
     setRefreshFailure(null);
@@ -422,6 +426,16 @@ export function useWorkspace(session: WorkspaceSession | null, view: Demand & {
       return capacity?.ok !== false && mcp?.ok !== false;
     };
 
+    /** Marks the lists that wait again when the first of them may be scanned. A hidden page waits as long again. */
+    const scanLater = (wait: number | null) => {
+      if (scanTimer.current !== null) window.clearTimeout(scanTimer.current);
+      scanTimer.current = wait === null ? null : window.setTimeout(() => {
+        scanTimer.current = null;
+        if (document.hidden) scanLater(SCAN_INTERVAL_MS);
+        else run(owner, { outdated: unread.current.outdated });
+      }, wait);
+    };
+
     /** The registrations: details and configuration first, which complete the cards, then everything else. */
     const readRegistrations = async (plan: RefreshPlan, options: RefreshReadOptions, items: readonly ProjectListItem[], listed: boolean) => {
       // Projects a failed listing hid come back with the next listing only.
@@ -443,6 +457,7 @@ export function useWorkspace(session: WorkspaceSession | null, view: Demand & {
         access, demand: demand.current, ids, added, scannedAt: scannedAt.current, now: Date.now(),
       });
       unread.current = next.unread;
+      setOutdated(next.unread.outdated);
       scanLater(next.wait);
       const structure = await readConfigurations(next.read.configuration, { ...options, structure: true, discover: () => false });
       if (!current()) return;
@@ -496,16 +511,6 @@ export function useWorkspace(session: WorkspaceSession | null, view: Demand & {
       await Promise.all([runs, sizes, previews]);
       // A project the session may no longer read: the list decides whether it is still shown.
       if (current() && !listed && [...reads.values()].some(read => !read.ok && read.failure === "access")) pending.current = mergePlan(pending.current, { list: true });
-    };
-
-    /** Marks the lists that wait again when the first of them may be scanned. A hidden page waits as long again. */
-    const scanLater = (wait: number | null) => {
-      if (scanTimer.current !== null) window.clearTimeout(scanTimer.current);
-      scanTimer.current = wait === null ? null : window.setTimeout(() => {
-        scanTimer.current = null;
-        if (document.hidden) scanLater(SCAN_INTERVAL_MS);
-        else run(owner, { outdated: unread.current.outdated });
-      }, wait);
     };
 
     lane.current = {};
@@ -657,13 +662,17 @@ export function useWorkspace(session: WorkspaceSession | null, view: Demand & {
   const access = useMemo(() => sessionAccess(describedAs, registryParents), [describedAs, registryParents]);
   const mayDiagnose = access.installation("diagnostics:read") !== "denied";
   const mayMeasure = access.any("project:read") !== "denied";
-  // A list the open view shows and nobody read yet is on its way.
+  // Worktrees reads an unread list by itself, so there it is on its way. The other views compare runs and sizes with the
+  // trees: a list that may have changed since counts as unread there, which offers its read.
   const shownData = useMemo<DashboardData>(() => {
-    if (section !== "worktrees") return data;
-    const shown = new Set(shownOf({ all, selected }, data.projects.map(({ project }) => project.id)));
-    return { ...data, projects: data.projects.map(snapshot => (snapshot.discovery.result === null && shown.has(snapshot.project.id)
-      ? { ...snapshot, discovery: { ...snapshot.discovery, loading: true } } : snapshot)) };
-  }, [all, data, section, selected]);
+    const coming = new Set(section === "worktrees" ? shownOf({ all, selected }, data.projects.map(({ project }) => project.id)) : []);
+    return { ...data, projects: data.projects.map(snapshot => {
+      const { project: { id }, discovery } = snapshot;
+      if (coming.has(id) && discovery.result === null) return { ...snapshot, discovery: { ...discovery, loading: true } };
+      if (section !== "worktrees" && outdated.has(id) && discovery.result !== "unavailable") return { ...snapshot, discovery: { ...discovery, result: null } };
+      return snapshot;
+    }) };
+  }, [all, data, outdated, section, selected]);
 
   const runningCount = useMemo(
     () => data.projects.filter(({ runtime }) => runtime.phase === "running").length,

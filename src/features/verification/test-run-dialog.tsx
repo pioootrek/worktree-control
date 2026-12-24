@@ -54,12 +54,12 @@ function RunForm({ snapshots, configurationFor, enqueue, onShow, onDiscover, onQ
   const candidates = snapshot.worktrees.filter((w) => !w.prunable);
   const selected = candidates.find((w) => w.path === path) ?? candidates.find((w) => w.path === snapshot.project.selectedWorktreePath) ?? candidates[0];
   const presets = selected ? presetsIn(snapshot.presets, selected.path) : null;
-  // Presets not discovered yet, refused or failed with nothing kept leave none to offer, and say why. A failure that
+  // Opening the form asks for the presets. Refused or failed with nothing kept, there are none to offer: say why. A failure that
   // kept the last discovery leaves its presets usable and marks them as possibly stale. A worktree the discovery
   // does not cover is not yet discovered, not empty. A Git discovery error of the snapshot is always shown.
   const presetsFailure = snapshot.presetsFailure ? discoveryFailureText(snapshot.presetsFailure, t) : null;
   const presetsProblem = snapshot.presets === null
-    ? presetsFailure ?? t("tests.discoveryPending")
+    ? presetsFailure
     : selected && presets === null ? t("tests.worktreeNotDiscovered") : null;
   const discoveryError = [presetsProblem, snapshot.discovery.result === "unavailable" ? t("discovery.unavailable") : null].filter((part): part is string => !!part).join(" ") || null;
   const discoveryWarning = snapshot.presets !== null ? presetsFailure : null;
@@ -79,9 +79,10 @@ function RunForm({ snapshots, configurationFor, enqueue, onShow, onDiscover, onQ
       </Select>
     </div>
     <FindWorktrees snapshots={[snapshot]} onDiscover={onDiscover} />
-    <TestPanel key={JSON.stringify([snapshot.project.id, selected?.path])} projectId={snapshot.project.id} worktreePath={selected?.path ?? ""} presets={presets?.presets ?? []}
+    {snapshot.presets === null && presetsFailure === null ? <p role="status" className="text-sm text-muted-foreground">{t("tests.discoveryPending")}</p>
+    : <TestPanel key={JSON.stringify([snapshot.project.id, selected?.path])} projectId={snapshot.project.id} worktreePath={selected?.path ?? ""} presets={presets?.presets ?? []}
       discoveryError={discoveryError} discoveryWarning={discoveryWarning}
       configuration={snapshot.configuration} configurationFailure={configurationFailure} session={configuration.session} access={configuration.access} mappingVersion={configuration.mappingVersion(snapshot.project.id)}
-      enqueue={enqueue} onQueued={onQueued} />
+      enqueue={enqueue} onQueued={onQueued} />}
   </div>;
 }
