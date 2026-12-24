@@ -581,7 +581,8 @@ test("an account handle refused on the second page restarts the list from the fi
   const projects: FixtureProject[] = Array.from({ length: 101 }, (_, index) => ({ projectId: id(index), name: `Project ${id(index)}`, status: "active", registrations: index === 0 ? [fixtureRegistration("web")] : index === 100 ? [fixtureRegistration("last", { port: 3100 })] : [] }));
   const fixture = await mountAccount(page, { preAuthenticated: true, projects });
   const { coordination } = fixture;
-  await expect(workspace(page)).toBeVisible();
+  // By name, the registration of the second page comes first.
+  await expect(workspace(page, "last")).toBeVisible();
   const stale = coordination.sessions[0]!;
   const mark = { reads: coordination.reads.length, calls: coordination.calls.length };
   // The handle expires between the two pages of the refresh.

@@ -7,8 +7,8 @@ import { openPreferences } from "./shell-actions";
 /** Signed in as an installation administrator, who has the Accounts view. */
 export const administrator = { preAuthenticated: true, installationPermissions: ADMIN_INSTALLATION_PERMISSIONS } as const;
 
-/** The signed-in page: the server of the one registration the fixture lists. */
-export const workspace = (page: Page) => page.locator('[data-registration-strip="web"]');
+/** The signed-in page: the server of the registration it shows, "web" when the fixture lists only its default one. */
+export const workspace = (page: Page, registrationId = "web") => page.locator(`[data-registration-strip="${registrationId}"]`);
 
 export async function chooseUserMenu(page: Page, item: TranslationKey) {
   await openPreferences(page);
