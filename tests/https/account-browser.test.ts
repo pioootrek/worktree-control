@@ -12,7 +12,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { translate, type TranslationKey } from "../../src/i18n/messages";
 import { startControllerFixture, waitFor, type ControllerFixture } from "../support/controller-fixture";
 import { writeSyntheticMemberships } from "../support/synthetic-memberships";
-import { mainNavigation, openPreferences, openView, shellNotice } from "../ui/shell-actions";
+import { knowledgeProject, mainNavigation, openPreferences, openView, shellNotice } from "../ui/shell-actions";
 
 /**
  * Real browser against the actual controller in better-auth mode, behind the
@@ -1380,8 +1380,10 @@ describe("account GUI against the real controller over HTTPS", () => {
       expect(refreshed.body).toEqual({ items: [], nextCursor: null });
       await pwExpect(strip(page)).toHaveCount(0);
       await pwExpect(page.getByText(alternate)).toHaveCount(0);
+      // The view the address names stays and says which permission the session lost.
+      await pwExpect(page.getByText(en("shell.viewDenied", { view: en("dashboard.navWorktrees"), permission: "project:read" }), { exact: true })).toBeVisible();
       // The refused event stream asks for one more list; the direct reads below wait for it.
-      await listsNoProject(page);
+      await workspaceSettled(page);
       // No stale read survives: the same cookie is refused exactly as for a project that does not exist.
       expect(await status()).toMatchObject({ status: 404, body: NOT_FOUND });
       expect(await worktrees()).toMatchObject({ status: 404, body: NOT_FOUND });
@@ -1525,7 +1527,7 @@ describe("account GUI against the real controller over HTTPS", () => {
       expect(shownHeader.body).toMatchObject({ projectId: knowledgeProjectId, name: knowledgeProjectName, status: "active", writable: false });
       // The seeded task is on screen; a reader may not add one.
       await pwExpect(knowledgeDenied).toHaveCount(0);
-      await pwExpect(knowledgeSelect).toHaveText(knowledgeProjectName);
+      await pwExpect(knowledgeProject(page)).toHaveText(knowledgeProjectName);
       await pwExpect(taskLink).toBeVisible();
       await pwExpect(page.getByText("This project is read only or archived.", { exact: true })).toBeVisible();
       await pwExpect(page.getByRole("button", { name: "Add task", exact: true })).toBeDisabled();
@@ -1728,7 +1730,7 @@ describe("account GUI against the real controller over HTTPS", () => {
 
       // The holder releases it: one keyed release of the same claim; the strip offers a new claim again.
       await action(RELEASE).click();
-      await pwExpect(notice).toContainText(`${registrationName}: lock released.`, { timeout: 15_000 });
+      await pwExpect(notice).toContainText(`${registrationName}: claim released.`, { timeout: 15_000 });
       await pwExpect(action(LOCK)).toBeEnabled({ timeout: 15_000 });
       await absent([EXTEND, RELEASE, ...FORCED, ...RUNNING]);
       await pwExpect(strip(page)).toContainText(en("strip.unclaimed"));
@@ -1753,7 +1755,7 @@ describe("account GUI against the real controller over HTTPS", () => {
       await tests.getByRole("button", { name: en("tests.run"), exact: true }).click();
       const form = page.getByRole("dialog", { name: en("tests.run"), exact: true });
       await form.getByRole("combobox", { name: en("tests.preset") }).click();
-      await page.getByRole("option", { name: "test · node", exact: true }).click();
+      await page.getByRole("option", { name: /^test · node/ }).click();
       await form.getByRole("button", { name: en("tests.run"), exact: true }).click();
       await pwExpect(form).toHaveCount(0);
       await pwExpect(run).toHaveCount(1, { timeout: 15_000 });

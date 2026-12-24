@@ -27,8 +27,9 @@ test("the real dashboard configures, queues, cancels, and retains managed test r
       await expect(form).toBeHidden();
     };
     const openHistory = () => screen.getByRole("tab", { name: "History", exact: true }).click();
-    await selectDashboardProject(page, "project-a");
+    // The System view is of no project, so its header offers no choice of one.
     await openView(page, "dashboard.navTests");
+    await selectDashboardProject(page, "project-a");
     await launch("test:hold");
     await expect(screen.locator("tbody tr").filter({ hasText: "test:hold" }).first()).toContainText("Running");
     await expect(await openTestQueue(page)).toContainText("1/1");

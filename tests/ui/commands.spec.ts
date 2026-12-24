@@ -193,6 +193,8 @@ test("in Tests the palette opens the form and a result, and runs the last choice
   await expect(palette(page).getByRole("option")).not.toContainText(t("tests.command.sending"));
   expect(enqueued()).toHaveLength(2);
   await page.keyboard.press("Escape");
+  // The next opening remembers what has the focus, which is given back a moment after the palette is gone.
+  await expect(origin(page)).toBeFocused();
 
   await choose(page, t("tests.command.open").slice(0, -1));
   await palette(page).getByRole("option", { name: /^check-2/ }).click();
