@@ -101,6 +101,24 @@ browser or screen reader, open **Keyboard shortcuts** and turn off
 **Shortcuts without a modifier key**. The palette shortcut, the arrows and
 `Enter` keep working.
 
+## Read test results
+
+When something fails, Tests starts with what fails and where. With
+**All projects** it names up to three runs with their project and worktree;
+select one to open it.
+
+The details of a run show its result and then its output. If the run had
+already ended without passing, the dashboard reads the output as you open the
+details. For any other run, select **Show output**. New events never read it
+again; select **Refresh output** for that. Reading output requires the
+`logs:read` permission. **Why it may be outdated** explains why the result may
+not apply to the current code.
+
+**Test analysis** starts with how many runs passed. A run that was cancelled or
+has no recorded result counts only in the total. The list of runs comes next;
+select two and then **Compare**. Results, phase times, memory and CPU are under
+**Performance details**.
+
 ## Copy and compare
 
 Paths, branches, commits, addresses, ports and IDs have a copy button. The ID
