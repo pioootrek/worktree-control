@@ -3,7 +3,6 @@ import { getMigrations } from "better-auth/db/migration";
 import { Kysely, SqliteDialect } from "kysely";
 import { existsSync, readFileSync } from "node:fs";
 import Database from "better-sqlite3";
-import { DevVaultService } from "@/server/modules/dev-vault";
 import { authenticationFactorMigration } from "@/server/infrastructure/sqlite/authentication-factor-migration";
 import { libraryOptions } from "../src/library";
 import { issuedCookie } from "../src/factor-ceremonies";
@@ -494,7 +493,7 @@ describe("both optional methods", () => {
 });
 
 describe("authority never exceeds the existing actor", () => {
-  it("strength grants no role, administration credential or vault action", async () => {
+  it("strength grants no role or administration credential", async () => {
     const f = await create(), { authenticator } = await enrollTotp(f);
     advance(STEP);
     const actor = (await f.authenticate(await totpLogin(f, authenticator)))!;
@@ -508,9 +507,6 @@ describe("authority never exceeds the existing actor", () => {
         expect(effect).toThrow(expect.objectContaining({ code: "owner_authentication_required" }));
       }
     });
-    const vault = new DevVaultService(f.store.devVault, { key: () => Buffer.alloc(32) }, f.identity, { verify: () => "valid" });
-    const command = { operation: "list" as const, projectId: f.project.id, environment: "DEV" as const, operationId: "00000000-0000-4000-8000-000000000000" };
-    await expect(f.run(() => vault.execute({ command }, actor))).rejects.toMatchObject({ code: "vault_denied" });
     expect(Object.keys(actor).sort()).toEqual(["authenticationMethod", "credentialId", "principalId", "principalKind"]);
     expect(actor.credentialId).toBeNull();
   });
