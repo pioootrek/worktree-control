@@ -516,7 +516,8 @@ describe("Godot Web configuration", () => {
     const decided = await f.release(), holder = fixtureHolder();
     await f.claim(f.main, holder);
     expect(await refusal(configure(f, config(), { commit }))).toEqual({ category: "claim_held", reason: "claim_held_by_another_session" });
-    const own = { ...decided, now: Date.now(), ownsSession: () => true } as ReleaseContext;
+    // The instant is taken at the write, after the preparation read the slot.
+    const own = { ...decided, get now() { return Date.now(); }, ownsSession: () => true } as ReleaseContext;
     expect(await refusal(configure(f, config(), { commit, decided: own }))).toEqual(conflict("resource_changed"));
     expect(commit).not.toHaveBeenCalled();
     expect(await configure(f, config(), { commit, caller: holder })).toMatchObject({ configured: true });
