@@ -11,8 +11,8 @@ describe("i18n messages", () => {
   });
 
   it("interpolates values in both languages", () => {
-    expect(translate("pl", "project.lockedBy", { owner: "Piotr" })).toBe("Zablokowany przez Piotr");
-    expect(translate("en", "project.lockedBy", { owner: "Piotr" })).toBe("Locked by Piotr");
+    expect(translate("pl", "overview.mergedInto", { branch: "main" })).toBe("Commity zawarte w main");
+    expect(translate("en", "overview.mergedInto", { branch: "main" })).toBe("Commits contained in main");
   });
 
   it("uses natural project count forms", () => {
