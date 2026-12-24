@@ -23,7 +23,7 @@ three [coordination operations](#coordination-authority-d1c-1),
 [14 test run and queue operations](#local-test-runs-and-the-queue-d3-7) and
 [12 system operations](#storage-capacity-logs-diagnostics-and-godot-web-d3-8).
 The coordination operations serve the API, the online unix socket and MCP protocol
-messages. The MCP catalogue contains 83 tool descriptors for a full-authority caller.
+messages. The MCP catalogue contains 109 tool descriptors for a full-authority caller.
 Only `session.describe` reaches the worker listener. It
 is served through `POST /api/operations/session.describe` on the API listener,
 private unix socket and configured HTTPS worker listener, through the MCP
@@ -915,14 +915,15 @@ means 80. Host is not used to approve an Origin. Duplicate credentials remain vi
 transport singleton fields, including Accept and MCP protocol version, fail.
 Batches fail before SDK dispatch. GET returns 405 with `Allow: POST, DELETE`.
 
-The adapter declares 83 tool descriptors. Three additional operations
+The adapter declares 109 tool descriptors. Three additional operations
 in the MCP registry serve protocol messages. Initialize calls
 `coordination.open`, a bound ping calls `coordination.renew`, and DELETE
 calls `coordination.close`. They have no tool descriptors.
-Agents in account mode see 69 tools. These cover session description, three
+Agents in account mode see 95 tools. These cover session description, three
 project reads, one project wait, six project and registration writes,
-31 Knowledge operations, three claim operations, five runtime operations
-and 19 configuration and preset operations.
+31 Knowledge operations, three claim operations, five runtime operations,
+19 configuration and preset operations, 14 test run and queue operations
+and 12 system operations.
 The six writes require permissions held by humans or full authority under
 the current role table. Seeing a tool grants no permission. Calling a hidden account or role
 tool or `knowledge_approve_memory` gives the same answer as calling an unknown

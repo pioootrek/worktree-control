@@ -1221,11 +1221,11 @@ The HTTP operations are `POST /api/operations/account.list`, `account.get`,
 human needs installation permission `accounts:manage` and a login less
 than ten minutes old for writes. See the [request and response fields](authorization-contract.md#account-administration-d3-1a).
 In `open` and `token`, valid account requests return `accounts_not_enabled`.
-On `/mcp/operations` in those modes, the installation sees 83 tools.
+On `/mcp/operations` in those modes, the installation sees 109 tools.
 All eight account tools return the same refusal. They are `account_list`,
 `account_get`, `account_create`, `account_disable`, `account_enroll`,
 `account_recover`, `account_token_issue` and `account_token_revoke`.
-In `better-auth`, MCP accepts agents only. Agents see 69 tools. Account
+In `better-auth`, MCP accepts agents only. Agents see 95 tools. Account
 and role administration and memory approval are unavailable to them.
 Project management tools appear in the catalogue, but the roles available
 to agents grant neither `projects:create` nor `project:manage`.
