@@ -19,7 +19,7 @@ import type { TestRunSession } from "./test-run-session";
 /** Reasons that another read of the worktrees may settle. */
 const REREAD: readonly FreshnessReason[] = ["discovery_missing", "discovery_loading", "discovery_unavailable", "status_error", "current_dirty"];
 
-/** One run: its outcome, whether it answers for the current code, its live status and output, and the values to carry on. */
+/** One run: its outcome and its output first, then what can be done, whether it answers for the current code, its live status and the values to carry on. */
 export function RunSheet({ row, listed, now, session, administer, mayCancel, mayReadOutput, runAgain, onDiscover, onChanged }: {
   row: TestRow;
   /** False once the run left the list: `row` is its last sight of it. */
@@ -44,24 +44,28 @@ export function RunSheet({ row, listed, now, session, administer, mayCancel, may
       <SheetDescription className="break-all">{project.name} · {runPlace(row)}</SheetDescription>
     </SheetHeader>
     <div className="space-y-5 px-4 pb-6">
-      <div className="space-y-2 text-sm">
-        <p className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
-          <RunOutcome result={row.result} className="text-base" />
-          {listed ? null : <Badge variant="outline">{t("testView.leftList")}</Badge>}
-          {run.exitCode !== null ? <span className="text-muted-foreground">{t("tests.exitCode", { code: run.exitCode })}</span> : null}
-          <span className="font-mono text-muted-foreground tabular-nums">{testDuration(run, now)}</span>
-          <time dateTime={run.queuedAt} title={queuedAt.toLocaleString(locale)} className="text-muted-foreground">{formatAge(locale, queuedAt.getTime(), now)}</time>
-        </p>
-        <p data-test-source-at-run><span className="text-muted-foreground">{t("testView.atRun")}: </span>{sourceAtRun}</p>
-        <p data-test-source-now><span className="text-muted-foreground">{t("testView.currentCode")}: </span><RunCode row={row} /></p>
-        {row.reasons.length ? <ul className="list-disc space-y-1 pl-5 text-muted-foreground">{row.reasons.map(reason => <li key={reason}>{t(`testView.reasonDetail.${reason}`)}</li>)}</ul> : null}
-        {row.reasons.some(reason => REREAD.includes(reason)) ? (
-          <Button variant="outline" size="sm" disabled={discovery.loading} onClick={() => onDiscover([project.id])}><RefreshCw aria-hidden />{t("discovery.refresh")}</Button>
-        ) : null}
-      </div>
+      <p className="flex flex-wrap items-baseline gap-x-3 gap-y-1 text-sm">
+        <RunOutcome result={row.result} className="text-base" />
+        {listed ? null : <Badge variant="outline">{t("testView.leftList")}</Badge>}
+        {run.exitCode !== null ? <span className="text-muted-foreground">{t("tests.exitCode", { code: run.exitCode })}</span> : null}
+        <span className="font-mono text-muted-foreground tabular-nums">{testDuration(run, now)}</span>
+        <time dateTime={run.queuedAt} title={queuedAt.toLocaleString(locale)} className="text-muted-foreground">{formatAge(locale, queuedAt.getTime(), now)}</time>
+      </p>
       {/* Keyed by run: status and output of another run never show here; a new session reads them again. */}
       <TestRunLiveDetail key={run.runId} session={session} entry={run} listed={listed} administer={administer} mayCancel={mayCancel} mayReadOutput={mayReadOutput} onChanged={onChanged}
+        unsuccessful={!row.active && row.result !== "passed"}
         actions={runAgain ? <RunAgain {...runAgain} /> : undefined}
+        source={<div className="space-y-2 text-sm">
+          <p data-test-source-now><span className="text-muted-foreground">{t("testView.currentCode")}: </span><RunCode row={row} /></p>
+          <p data-test-source-at-run><span className="text-muted-foreground">{t("testView.atRun")}: </span>{sourceAtRun}</p>
+          {row.reasons.length ? <details data-test-source-reasons>
+            <summary className="min-h-6 cursor-pointer text-muted-foreground">{t("testView.whyOutdated")}</summary>
+            <ul className="mt-1 list-disc space-y-1 pl-5 text-muted-foreground">{row.reasons.map(reason => <li key={reason}>{t(`testView.reasonDetail.${reason}`)}</li>)}</ul>
+          </details> : null}
+          {row.reasons.some(reason => REREAD.includes(reason)) ? (
+            <Button variant="outline" size="sm" disabled={discovery.loading} onClick={() => onDiscover([project.id])}><RefreshCw aria-hidden />{t("discovery.refresh")}</Button>
+          ) : null}
+        </div>}
         details={<div className="space-y-2">
           {worktree?.head ? <Value kind="commit" label={t("testView.currentRevision")} value={worktree.head} /> : null}
           <p className="text-xs"><span className="text-muted-foreground">{t("testView.date")}: </span>{queuedAt.toLocaleString(locale)}</p>

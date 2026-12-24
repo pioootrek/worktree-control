@@ -97,6 +97,11 @@ for (const session of SESSIONS) for (const { width, theme, locale } of PASSES) {
         await close();
       }
       if (name === "analysis") {
+        const details = page.getByRole("button", { name: t("analysis.details"), exact: true });
+        await details.click();
+        await expect(page.locator("[data-analysis-phases]")).toBeVisible();
+        await shoot("analysis-details", true);
+        await details.click();
         const runs = page.locator("[data-analysis-run]").filter({ hasText: "typecheck" });
         for (const index of [0, 1]) await runs.nth(index).getByRole("checkbox").check();
         await page.getByRole("button", { name: t("analysis.compare.action"), exact: true }).click();

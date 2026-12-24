@@ -12,8 +12,12 @@ import { cn } from "@/lib/utils";
 import { isErrorLine, lastMeaningfulLines } from "./test-output";
 import type { TestRunSession } from "./test-run-session";
 
-/** A run's output: it opens at its end, takes the focus, marks error lines and can be searched and copied. */
-export function RunOutput({ lines: raw }: { lines: readonly string[] }) {
+/** A run's output: it opens at its end, marks error lines and can be searched and copied. */
+export function RunOutput({ lines: raw, takeFocus }: {
+  lines: readonly string[];
+  /** The user asked for it, so it takes the focus; output that came by itself leaves the focus where it is. */
+  takeFocus: boolean;
+}) {
   const { t } = useI18n();
   const [query, setQuery] = useState("");
   const [hit, setHit] = useState(0);
@@ -28,8 +32,8 @@ export function RunOutput({ lines: raw }: { lines: readonly string[] }) {
     const element = region.current;
     if (!element) return;
     element.scrollTop = element.scrollHeight;
-    element.focus();
-  }, [raw]);
+    if (takeFocus) element.focus();
+  }, [raw, takeFocus]);
   useEffect(() => {
     const element = region.current;
     const mark = element?.querySelector('[data-current-hit="true"]');
@@ -54,7 +58,7 @@ export function RunOutput({ lines: raw }: { lines: readonly string[] }) {
         <CopyButton value={lines.join("\n")} label={t("tests.output.copy")} />
       </div>
       <pre ref={region} tabIndex={0} role="region" aria-label={t("tests.output.title")} data-test-output
-        className="max-h-96 scroll-mt-4 overflow-auto bg-muted/40 p-3 font-mono text-xs leading-5 break-all whitespace-pre-wrap focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-primary">
+        className="max-h-[min(24rem,45dvh)] scroll-mt-4 overflow-auto bg-muted/40 p-3 font-mono text-xs leading-5 break-all whitespace-pre-wrap focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-primary">
         {lines.length ? lines.map((line, index) => (
           <span key={index} data-error-line={isErrorLine(line) || undefined} className={cn(isErrorLine(line) && "font-semibold text-destructive")}>
             <Marked line={line} matches={byLine.get(index) ?? []} current={hit} />{index < lines.length - 1 ? "\n" : ""}

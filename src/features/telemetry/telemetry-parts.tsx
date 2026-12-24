@@ -68,7 +68,7 @@ export function Distribution({ title, items, total, actionLabel }: { title: stri
       {items.map((item) => {
         const content = <><span className={cn("size-2 shrink-0 rounded-full", toneDot[item.tone])} aria-hidden /><span className="text-muted-foreground">{item.label}</span><span className="font-medium tabular-nums">{item.count}</span></>;
         return <li key={item.key}>{item.onSelect && item.count > 0
-          ? <button type="button" aria-pressed={item.selected ?? false} aria-label={actionLabel?.(`${item.label}: ${item.count}`)} onClick={item.onSelect} className={cn("inline-flex items-center gap-1.5 rounded-sm px-1 py-0.5 hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring", item.selected && "bg-primary/15 ring-1 ring-primary/50")}>{content}</button>
+          ? <button type="button" aria-pressed={item.selected ?? false} aria-label={actionLabel?.(`${item.label}: ${item.count}`)} onClick={item.onSelect} className={cn("inline-flex min-h-6 items-center gap-1.5 rounded-sm px-1 py-0.5 hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring", item.selected && "bg-primary/15 ring-1 ring-primary/50")}>{content}</button>
           : <span className="inline-flex items-center gap-1.5 px-1 py-0.5">{content}</span>}</li>;
       })}
     </ul>

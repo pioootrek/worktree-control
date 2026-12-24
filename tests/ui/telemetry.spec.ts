@@ -1,5 +1,5 @@
-import { expect, test, type Page } from "@playwright/test";
-import { translate } from "../../src/i18n/messages";
+import { expect, test, type Locator, type Page } from "@playwright/test";
+import { translate, type Locale } from "../../src/i18n/messages";
 import { pilotComparison, pilotEntry, pilotSummary } from "../../src/features/telemetry/telemetry-fixtures.test-support";
 import type { TelemetryComparison, TelemetryEntry, TelemetrySummary } from "../../src/features/telemetry/telemetry-types";
 import { dashboardFixture, mountDashboard, type FixtureOperationApi } from "./dashboard-fixture";
@@ -77,6 +77,8 @@ async function openAnalysis(page: Page, width: number) {
   return page.locator("[data-analysis-dashboard]");
 }
 
+const openDetails = (screen: Locator, locale: Locale = "en") => screen.getByRole("button", { name: translate(locale, "analysis.details"), exact: true }).click();
+
 const standardRoutes = (read: Read) => {
   const failedOnly = read.input.processOutcome === "failed";
   if (read.operation === "test_run.metrics") return { json: metricsFor(read, failedOnly ? [] : [pilotRight, pilotLeft]) };
@@ -99,6 +101,13 @@ test("summary, run detail and two-run comparison use the registry's history oper
   await expect(kpis).toContainText("Finished normally2");
   await expect(kpis).toContainText("Typical peak memory2.2 GiB");
   await expect(kpis).toContainText("2 of 2 measured");
+  // The runs and their comparison come next; what explains the figures waits below them, closed.
+  await expect(screen.getByRole("heading", { level: 3 })).toHaveText(["Runs", "Performance details"]);
+  await expect(screen.locator("[data-analysis-phases]")).toHaveCount(0);
+  await expect(screen.locator("[data-analysis-resources]")).toHaveCount(0);
+  await expect(screen.getByRole("button", { name: /^Show only/ })).toHaveCount(0);
+  await openDetails(screen);
+  await expect(screen.getByRole("heading", { level: 4 })).toHaveText(["Command result", "Source check", "Where the time goes"]);
   await expect(screen.locator("[data-analysis-phases]")).toContainText("small sample");
   await expect(screen.locator("[data-analysis-resources]")).toContainText("Partly sampled 2");
   await expect(screen.locator("[data-analysis-resources]")).toContainText("43 samples, 41 CPU intervals");
@@ -168,6 +177,8 @@ test("summary, run detail and two-run comparison use the registry's history oper
   await screen.getByRole("button", { name: "Show only Passed: 2" }).click();
   await expect.poll(() => reads.filter((read) => read.input.processOutcome === "passed").length).toBeGreaterThanOrEqual(2);
   await expect(screen.getByText("0 of 2 selected")).toBeVisible();
+  // The part the filter was chosen in stays open over the new figures.
+  await expect(screen.getByRole("button", { name: "Show only Passed: 2" })).toHaveAttribute("aria-pressed", "true");
   expect(errors).toEqual([]);
   await page.screenshot({ path: test.info().outputPath("analysis-1440.png"), fullPage: true, animations: "disabled" });
 });
@@ -321,7 +332,9 @@ test("mobile layout shows one line per run without horizontal scrolling, in Poli
   await expect(screen.locator("[data-analysis-runs] thead")).toBeHidden();
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
   await selectLanguage(page);
+  await openDetails(screen, "pl");
   await expect(screen.getByRole("heading", { name: "Gdzie idzie czas" })).toBeVisible();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
   await expect(screen.locator("[data-analysis-run]").filter({ hasText: "test:integration" })).toContainText("Uruchomienie nieudane przez kontrolę źródła");
   await screen.locator("[data-analysis-run]").first().getByRole("button", { name: /^Szczegóły:/ }).click();
   await expect(page.getByRole("dialog").getByRole("heading", { name: "Pamięć i CPU" })).toBeVisible();
@@ -346,6 +359,27 @@ test("the verdict names what became slower and how much of it passed, and a run 
   await expect(screen.locator("[data-analysis-run]")).toHaveCount(12);
   await screen.locator("[data-analysis-run]").first().getByText("Passed", { exact: true }).click({ force: true });
   await expect(page.getByRole("dialog").getByRole("heading", { name: "build", exact: true })).toBeVisible();
+  expect(errors).toEqual([]);
+});
+
+test("the verdict names the runs it counts when some gave no result, in both languages and in the singular", async ({ page }) => {
+  const outcome = (n: number, processOutcome: "passed" | "failed" | "cancelled"): TelemetryEntry => ({ detailAvailable: true, summary: summary({
+    runId: `5a1c0000-0000-4000-8000-${String(400 + n).padStart(12, "0")}`, presetId: "node:lint", queuedAt: new Date(Date.parse("2026-10-19T17:00:00.000Z") - n * 60_000).toISOString(),
+    phase: processOutcome, processOutcome, exitCode: processOutcome === "passed" ? 0 : processOutcome === "failed" ? 1 : null,
+  }) });
+  let entries = [outcome(1, "passed"), outcome(2, "passed"), outcome(3, "failed"), outcome(4, "cancelled"), outcome(5, "cancelled")];
+  const { handler } = api((read) => ({ json: read.operation === "test_run.metrics" ? metricsFor(read, entries) : historyPage(read, entries) }));
+  const { errors } = await mountDashboard(page, dashboardFixture(), { operationApi: handler });
+  const screen = await openAnalysis(page, 1440);
+  const kpis = screen.locator("[data-analysis-kpis]");
+  await expect(kpis).toContainText("2 of 3 runs with a result passed (5 in all). A typical run takes ");
+  await selectLanguage(page);
+  await expect(kpis).toContainText("Zaliczone: 2 z 3 uruchomień z wynikiem (wszystkich: 5). Typowy czas: ");
+  entries = [outcome(1, "passed"), outcome(4, "cancelled")];
+  await screen.getByRole("button", { name: translate("pl", "analysis.refresh"), exact: true }).click();
+  await expect(kpis).toContainText("Zaliczone: 1 z 1 uruchomienia z wynikiem (wszystkich: 2).");
+  await selectLanguage(page, "pl");
+  await expect(kpis).toContainText("1 of 1 run with a result passed (2 in all).");
   expect(errors).toEqual([]);
 });
 

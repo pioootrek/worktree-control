@@ -69,7 +69,8 @@ export function RunTable({ rows, group, aggregate, now, onOpen, stopFor, below }
           <TableHeader className="hidden @4xl:table-header-group">
             <TableRow className="hover:bg-transparent">
               {head("tests.preset")}{aggregate && head("aggregate.project")}{head("copy.name.branch")}
-              {head("testView.outcome", "w-32")}{head("testView.currentCode", "w-52")}{head("testView.duration", "w-20 text-right")}{head("testView.date", "w-32")}
+              {/* One line for the longest outcome in either language where there is room; it wraps where there is not. */}
+              {head("testView.outcome", "w-32 @6xl:w-40")}{head("testView.currentCode", "w-52")}{head("testView.duration", "w-20 text-right")}{head("testView.date", "w-32")}
               <TableHead className="w-24"><span className="sr-only">{t("row.actions")}</span></TableHead>
             </TableRow>
           </TableHeader>
@@ -91,7 +92,7 @@ export function RunTable({ rows, group, aggregate, now, onOpen, stopFor, below }
                     </TableCell>
                     {aggregate && <TableCell className={cn(CELL, "max-w-full truncate")}>{project.name}</TableCell>}
                     <TableCell className={cn(CELL, "max-w-full truncate font-mono")}>{place}</TableCell>
-                    <TableCell className={CELL}><RunOutcome result={row.result} /></TableCell>
+                    <TableCell className={cn(CELL, "whitespace-normal")}><RunOutcome result={row.result} /></TableCell>
                     <TableCell className={cn(CELL, "whitespace-normal")}><RunCode row={row} /></TableCell>
                     <TableCell className={cn(CELL, "font-mono tabular-nums @4xl:text-right")}>{testDuration(row.run, now)}</TableCell>
                     <TableCell className={CELL}><time dateTime={row.run.queuedAt}>{formatAge(locale, Date.parse(row.run.queuedAt), now)}</time></TableCell>

@@ -24,7 +24,7 @@ import {
   activeFilterCount, ATTRIBUTIONS, formatBytes, formatCpu, formatDuration, PERIODS, presetLabel, PROCESS_OUTCOMES, runFacts, worktreeLabel, type Period, type TelemetryFilters,
 } from "./telemetry-model";
 import { CommandBadge, SourceBadge, Value } from "./telemetry-parts";
-import { TelemetrySummary } from "./telemetry-summary";
+import { TelemetryDetails, TelemetrySummary } from "./telemetry-summary";
 import { useTelemetry } from "./use-telemetry";
 
 const ALL = "__all__";
@@ -75,6 +75,7 @@ function TelemetryView({ registrationId, presets, worktrees, session }: {
   const [opened, setDetail] = useState<{ entry: TestSummaryEntry; generation: number } | null>(null);
   const detail = opened?.generation === state.generation ? opened.entry : null;
   const [filtersOpen, setFiltersOpen] = useState(false);
+  const [detailsOpen, setDetailsOpen] = useState(false);
   const sectionRef = useRef<HTMLElement>(null);
   const runsHeading = useRef<HTMLHeadingElement>(null);
   const compareButton = useRef<HTMLButtonElement>(null);
@@ -140,7 +141,7 @@ function TelemetryView({ registrationId, presets, worktrees, session }: {
         {metrics.data.selection.truncated ? <p className="flex items-start gap-2 text-sm text-warning-foreground"><AlertTriangle className="mt-0.5 size-4 shrink-0" aria-hidden />{t("analysis.truncated", { limit: metrics.data.selection.scanLimit.toLocaleString(locale) })}</p> : null}
         {/* Without a match the list below says so. */}
         {metrics.data.selection.matched === 0 ? null
-          : <TelemetrySummary metrics={metrics.data} newest={state.newest} filters={filters} setFilters={changeFilters} />}
+          : <TelemetrySummary metrics={metrics.data} newest={state.newest} filters={filters} />}
       </div> : <ViewLoading shape="figures" label={t("analysis.loading")} />}
 
     <section aria-labelledby={runsId} className="space-y-3" data-analysis-runs>
@@ -177,6 +178,10 @@ function TelemetryView({ registrationId, presets, worktrees, session }: {
         </nav>
       </div> : null}
     </section>
+
+    {metrics.data && metrics.data.selection.matched > 0 ? <div aria-busy={metrics.loading} className={cn("transition-opacity motion-reduce:transition-none", metrics.stale && "opacity-60")}>
+      <TelemetryDetails metrics={metrics.data} filters={filters} setFilters={changeFilters} open={detailsOpen} onOpenChange={setDetailsOpen} />
+    </div> : null}
 
     {/* The read reaches a minute past the anchor for the controller's clock; the window is named as of the anchor. */}
     <div className="space-y-1 text-xs text-muted-foreground">
