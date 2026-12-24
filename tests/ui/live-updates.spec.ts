@@ -2,17 +2,16 @@ import { expect, test, type Page } from "@playwright/test";
 
 import { translate, type Locale, type TranslationKey } from "../../src/i18n/messages";
 import type { EventKind } from "../../src/shared/contracts/event-operations";
-import { FIXTURE_PROJECT_ID, fixtureRegistration, mountAccount, type AccountFixtureOptions, type FixtureProject } from "./account-fixture";
 import { publicError } from "./account-operations-fixture";
 import {
-  dashboardFixture, emitChange, emitEvent, emitKnowledgeChange, endStreams, FIXTURE_INSTALLATION_TOKEN, mountDashboard, openedStreams, openStreams, quiet,
+  dashboardFixture, emitChange, emitEvent, endStreams, FIXTURE_INSTALLATION_TOKEN, mountDashboard, openedStreams, openStreams, quiet,
   type FixtureRegistry,
 } from "./dashboard-fixture";
 import { openPreferences, selectLanguage } from "./shell-actions";
 import { systemRefusal } from "./system-fixture";
 
 /**
- * What the tab's one event stream (`events.subscribe`, D3-8b) makes each dashboard read again: exactly what an event
+ * What the tab's one event stream (`events.subscribe`, D3-8b) makes the installation's workspace read again: exactly what an event
  * names of what the open view shows, all of that whenever the stream opens, and a Git scan (`project.worktrees`) at most
  * once a minute and never for a heartbeat, a regained focus or a log line. `session-reads.spec.ts` holds the whole budget.
  */
@@ -402,180 +401,6 @@ test("Installation: a tree Git could not judge is neither merged nor inactive, a
   expect(errors).toEqual([]);
 });
 
-// Account dashboard --------------------------------------------------------------------------------------------------
-
-const OTHER_PROJECT_ID = "22222222-2222-4222-8222-222222222222";
-const LISTED = "project.list";
-const STATUS = `project.status ${FIXTURE_PROJECT_ID}`;
-const twoProjects = (): FixtureProject[] => [
-  { projectId: FIXTURE_PROJECT_ID, name: "Fixture Web", status: "active", registrations: [fixtureRegistration("web")] },
-  { projectId: OTHER_PROJECT_ID, name: "Fixture API", status: "active", registrations: [fixtureRegistration("api", { port: 3100 })] },
-];
-const projectHeading = (page: Page, name: string) => page.locator("[data-account-projects]").getByRole("heading", { name, exact: true });
-const accountTab = (page: Page, key: TranslationKey) => page.getByRole("tab", { name: en(key), exact: true });
-const accountSignIn = (page: Page) => page.getByRole("heading", { name: "Account sign-in" });
-const accountRegistration = (page: Page) => page.locator('[data-project-detail] [data-project-registration="web"]');
-
-/** Signed in on the Projects tab with everything read; the reads recorded so far are forgotten. */
-async function mountTwoProjects(page: Page, options: AccountFixtureOptions = {}) {
-  const reads = recordReads(page);
-  const fixture = await mountAccount(page, { preAuthenticated: true, projects: twoProjects(), ...options });
-  await expect(projectHeading(page, "Fixture Web")).toBeVisible();
-  await expect(accountRegistration(page)).toBeVisible();
-  reads.forget();
-  return { fixture, reads };
-}
-
-test("Account: an event reads exactly the shown data it names, never a Git scan, and nothing for another registration", async ({ page }) => {
-  const { fixture, reads } = await mountTwoProjects(page);
-  const events: Array<[EventKind[], string[], string[]]> = [
-    [["runtime"], ["web"], [STATUS]],
-    [["reservation"], ["web"], [STATUS]],
-    [["metadata"], ["web"], [LISTED, STATUS]],
-    // The registry changed: a registration may have moved here or away.
-    [["topology"], ["api"], [LISTED, STATUS]],
-    [["runtime"], [], [STATUS]],
-    [["runtime", "reservation"], ["api"], []],
-    // The sections that show these are closed.
-    [["tests", "storage", "controller"], ["web"], []],
-  ];
-  for (const [kinds, registrationIds, expected] of events) {
-    await test.step(`${kinds.join("+")} of ${registrationIds.join("+") || "all"}`, async () => {
-      await emitChange(page, kinds, registrationIds);
-      await reads.expect(expected);
-    });
-  }
-  await emitEvent(page, "heartbeat");
-  await focusWindow(page);
-  await reads.expect([]);
-
-  // An open Tests section reads its runs for its own registration alone.
-  await page.locator("[data-account-controls-toggle]").click();
-  await accountRegistration(page).locator("[data-tests-toggle]").click();
-  await expect(page.locator('[data-tests-section="web"]')).toBeVisible();
-  // The controls ask what the account may do when they open.
-  await reads.expect(["session.describe", "test_run.history_list web"]);
-  await emitChange(page, ["tests"], ["api"]);
-  await reads.expect([]);
-  await emitChange(page, ["tests"], ["web"]);
-  await reads.expect(["test_run.history_list web"]);
-
-  // Reopened: everything shown is read again, and the worktrees still wait for a request.
-  await endStreams(page);
-  await reads.expect(["session.describe", LISTED, STATUS, "test_run.history_list web"]);
-  expect(await streams(page)).toEqual([1, 2]);
-  expect(fixture.errors).toEqual([]);
-});
-
-test("Account: a Knowledge change rereads its own project, also when another project's change follows at once", async ({ page }) => {
-  const { fixture, reads } = await mountTwoProjects(page);
-  await accountTab(page, "knowledge.title").click();
-  const project = page.getByLabel(en("knowledge.project"), { exact: true });
-  await project.click();
-  await page.getByRole("option", { name: "Fixture Web", exact: true }).click();
-  await expect(project).toHaveText("Fixture Web");
-  await quiet(page);
-  reads.forget();
-  const backlog = () => reads.sent().filter(read => read === `knowledge.tasks ${FIXTURE_PROJECT_ID}`).length;
-
-  await emitKnowledgeChange(page, [OTHER_PROJECT_ID]);
-  await reads.expect([]);
-  await emitKnowledgeChange(page, [FIXTURE_PROJECT_ID]);
-  await expect.poll(backlog).toBe(1);
-  // Both frames arrive before the page renders again; the later one must not hide the earlier one.
-  await page.evaluate(ids => {
-    const { fixtureEvents } = window as unknown as { fixtureEvents: { emit(type: string, data: unknown): void } };
-    for (const id of ids) fixtureEvents.emit("knowledge-changed", { projectIds: [id] });
-  }, [FIXTURE_PROJECT_ID, OTHER_PROJECT_ID]);
-  await expect.poll(backlog).toBe(2);
-  await quiet(page);
-  expect(backlog()).toBe(2);
-  // A runtime event is not Knowledge's.
-  reads.forget();
-  await emitChange(page, ["runtime"], ["web"]);
-  await reads.expect([]);
-  await endStreams(page);
-  await expect.poll(backlog).toBe(1);
-  expect(fixture.errors).toEqual([]);
-});
-
-test("Account: a denied stream shows the authority that is left and keeps the session", async ({ page }) => {
-  const { fixture, reads } = await mountTwoProjects(page);
-  fixture.projects.splice(0, 1);
-  fixture.events.refusal = FORBIDDEN;
-  await endStreams(page);
-  await expect(projectHeading(page, "Fixture API")).toBeVisible();
-  await expect(page.locator("[data-project-removed]")).toHaveText(en("accountProjects.removed", { name: "Fixture Web" }));
-  await expect(accountRegistration(page)).toHaveCount(0);
-  await quiet(page);
-  expect(reads.sent().filter(read => read === LISTED).length).toBeGreaterThanOrEqual(1);
-  await expect(accountSignIn(page)).toHaveCount(0);
-  expect(fixture.session).not.toBeNull();
-  expect(fixture.events.calls).toHaveLength(2);
-  expect(fixture.errors).toEqual([]);
-});
-
-test("Account: open controls drop what a changed role no longer allows, within a minute and without an event", async ({ page }) => {
-  const { fixture, reads } = await mountTwoProjects(page, { clock: true });
-  await page.locator("[data-account-controls-toggle]").click();
-  const tests = accountRegistration(page).locator("[data-tests-toggle]");
-  await expect(tests).toBeVisible();
-  await quiet(page);
-  reads.forget();
-  fixture.projects[0]!.permissions = ["project:read"];
-  await page.clock.fastForward(60_000);
-  await expect(tests).toHaveCount(0);
-  expect(reads.sent().filter(read => read === "session.describe")).toHaveLength(1);
-  expect(fixture.errors).toEqual([]);
-});
-
-test("Account: a stream refused with 401 ends the session with its notice", async ({ page }) => {
-  const { fixture } = await mountTwoProjects(page);
-  fixture.session = null;
-  await endStreams(page);
-  await expect(accountSignIn(page)).toBeVisible();
-  await expect(page.locator("[data-sign-in-notice]")).toContainText(en("account.sessionLost"));
-  await expect(projectHeading(page, "Fixture Web")).toHaveCount(0);
-  // Longer than the first retry delay of a lost stream.
-  await page.waitForTimeout(1_500);
-  expect(fixture.events.calls).toHaveLength(2);
-  expect(await openStreams(page)).toBe(0);
-  expect(fixture.errors).toEqual([]);
-});
-
-test("Account: every tab shares the one stream, which carries the cookie alone and closes at sign-out", async ({ page }) => {
-  const { fixture } = await mountTwoProjects(page);
-  for (const tab of ["knowledge.title", "account.tab.security", "account.tab.projects"] as const) {
-    await accountTab(page, tab).click();
-    await quiet(page);
-    expect(await streams(page)).toEqual([1, 1]);
-  }
-  await page.getByRole("button", { name: "Sign out" }).click();
-  await expect(accountSignIn(page)).toBeVisible();
-  await expect.poll(() => openStreams(page)).toBe(0);
-  expect(fixture.events.calls).toMatchObject([{ method: "POST", body: {}, authorization: null, productToken: null, coordination: null }]);
-  expect(fixture.errors).toEqual([]);
-});
-
-test("Account: a tab hidden for a minute closes its stream, reads nothing meanwhile and reads again when it is shown", async ({ page }) => {
-  const { fixture, reads } = await mountTwoProjects(page, { clock: true });
-  await setHidden(page, true);
-  await page.clock.fastForward(50_000);
-  await quiet(page);
-  expect(await streams(page)).toEqual([1, 1]);
-  await page.clock.fastForward(10_000);
-  await expect.poll(() => streams(page)).toEqual([0, 1]);
-  await reads.expect([]);
-  Object.assign(fixture.projects[0]!.registrations[0]!, { phase: "running", startedAt: "2026-01-01T11:00:00.000Z" });
-  await setHidden(page, false);
-  await expect.poll(() => streams(page)).toEqual([1, 2]);
-  await expect(accountRegistration(page)).toContainText(en("phase.running"));
-  await reads.expect([LISTED, STATUS]);
-  expect(fixture.errors).toEqual([]);
-});
-
-// Both ---------------------------------------------------------------------------------------------------------------
-
 /** The localized reason of a conflict on the fixture's port 3000, within the page's width. */
 async function expectPortConflict(page: Page, locale: Locale) {
   const alert = page.locator('[data-runtime-failure="port_in_use"]');
@@ -596,16 +421,5 @@ for (const [locale, width] of [["en", 1280], ["en", 320], ["pl", 1280], ["pl", 3
     await emitChange(page, ["runtime"], ["web"]);
     await expectPortConflict(page, locale);
     expect(errors).toEqual([]);
-  });
-
-  test(`Account: a runtime event shows why a start failed, in ${locale} at ${width}px`, async ({ page }) => {
-    await page.setViewportSize({ width, height: 900 });
-    const { fixture } = await mountTwoProjects(page);
-    if (locale === "pl") await page.getByRole("button", { name: en("language.label"), exact: true }).click();
-    await expect(page.locator("[data-runtime-failure]")).toHaveCount(0);
-    Object.assign(fixture.projects[0]!.registrations[0]!, { phase: "failed", failure: { code: "port_in_use" } });
-    await emitChange(page, ["runtime"], ["web"]);
-    await expectPortConflict(page, locale);
-    expect(fixture.errors).toEqual([]);
   });
 }

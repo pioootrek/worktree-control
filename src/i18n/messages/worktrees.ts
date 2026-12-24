@@ -229,22 +229,9 @@ const pl = {
   "webExport.failure.other": "Eksport nie powiódł się.",
   "webExport.messageHidden": "Szczegóły błędu wymagają prawa odczytu logów.",
   "webExport.keptPrevious": "Poprzednia działająca paczka jest nadal serwowana.",
-
-  "accountControls.title": "Claim i serwer",
-  "accountControls.target": "Worktree",
-  "accountControls.noTarget": "Brak znanego worktree. Najpierw wczytaj worktree.",
-  "accountControls.readOnly": "Twoja rola nie pozwala tu na claimy ani sterowanie serwerem.",
-  "accountControls.working": "Trwa operacja…",
   "accountControls.confirm.stop": "Zatrzymać zarządzany serwer {name}? Połączenia z nim zostaną zakończone.",
   "accountControls.confirm.restart": "Zrestartować zarządzany serwer {name}? Połączenia z nim zostaną na chwilę przerwane.",
   "accountControls.confirm.switch": "Przełączyć zarządzany serwer {name} na worktree {worktree}? Uruchomi się tam ponownie.",
-  "accountControls.noServer": "Ta rejestracja nie ma zarządzanego serwera, więc są tu tylko claimy.",
-  "accountControls.show": "Claimy i sterowanie serwerem",
-  "accountControls.hide": "Ukryj sterowanie",
-  "accountControls.hint": "Uprawnienia sprawdzamy dopiero na Twoją prośbę.",
-  "accountControls.hintArchived": "Projekt jest zarchiwizowany: claim można tu tylko zwolnić.",
-  "accountControls.loading": "Sprawdzam uprawnienia…",
-  "accountControls.failed": "Nie udało się sprawdzić uprawnień. Spróbuj je wczytać ponownie.",
 } as const;
 
 const en: Record<keyof typeof pl, string> = {
@@ -478,22 +465,9 @@ const en: Record<keyof typeof pl, string> = {
   "webExport.failure.other": "The export failed.",
   "webExport.messageHidden": "The failure details need permission to read logs.",
   "webExport.keptPrevious": "The previous working build is still served.",
-
-  "accountControls.title": "Claim and server",
-  "accountControls.target": "Worktree",
-  "accountControls.noTarget": "No worktree is known yet. Load the worktrees first.",
-  "accountControls.readOnly": "Your role allows no claims or server control here.",
-  "accountControls.working": "Working…",
   "accountControls.confirm.stop": "Stop the managed server of {name}? Connections to it end.",
   "accountControls.confirm.restart": "Restart the managed server of {name}? Connections to it break briefly.",
   "accountControls.confirm.switch": "Switch the managed server of {name} to the worktree {worktree}? It restarts there.",
-  "accountControls.noServer": "This registration has no managed server, so only claims are offered here.",
-  "accountControls.show": "Claims and server control",
-  "accountControls.hide": "Hide controls",
-  "accountControls.hint": "Permissions are checked only when you ask.",
-  "accountControls.hintArchived": "This project is archived: a claim can only be released here.",
-  "accountControls.loading": "Checking permissions…",
-  "accountControls.failed": "Permissions could not be checked. Try loading them again.",
 };
 
 export const worktrees = { pl, en };
