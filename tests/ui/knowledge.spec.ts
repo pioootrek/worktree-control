@@ -340,7 +340,7 @@ test("attachment capacity shows WinPath logical usage, refresh, exceeded and den
   await expect(page.getByText("183,705,590 / 536,870,912 B", { exact: true })).toBeVisible();
   await expect(page.getByText("1,300 / 5,000", { exact: true })).toBeVisible();
   await expect(page.getByText("Remaining: 353,165,322 B", { exact: true })).toBeVisible();
-  await expect(page.getByText("Logical quota counts each record", { exact: false })).toBeVisible();
+  await expect(page.getByText("The limit counts every record", { exact: false })).toBeVisible();
   await page.screenshot({ path: "test-results/attachment-capacity-winpath.png", fullPage: true });
   used = { ...used, files: 5001 };
   await emitKnowledgeChange(page, ["knowledge-only"]);
@@ -974,7 +974,7 @@ test("the shared installation session offers only the global sign out in both la
   await page.keyboard.press("Escape");
   await selectLanguage(page);
   await openPreferences(page, "pl");
-  await expect(page.getByRole("menuitem", { name: "Wyloguj", exact: true })).toBeVisible();
+  await expect(page.getByRole("menuitem", { name: "Wyloguj się", exact: true })).toBeVisible();
   await expect(page.getByRole("menuitem", { name: "Odłącz dostęp do wiedzy", exact: true })).toHaveCount(0);
   expect(f.errors).toEqual([]);
 });
