@@ -16,9 +16,10 @@ now provides encrypted DEV profiles, bounded dotenv import, and owner-approved
 agent read/write/use grant records. Read and write work through HTTP, MCP and
 CLI. Execution use remains unavailable because local source observations do not
 provide immutable execution isolation. The dashboard now supports owner import
-and access approvals; there is no remote secret delivery. See the
-[vault contract](dev-environment-vault.md) for implemented
-operations, separate owner authentication, key provisioning and limits.
+and access approvals; there is no remote secret delivery. On the integration
+branch the `secrets` role replaces the approvals and the owner proof, and the
+fictional use grant is gone. See the [Vault guide](dev-environment-vault.md)
+for the operations, key provisioning and limits there.
 Existing literal profiles and separate test environments remain unchanged and
 unencrypted; nothing automatically imports them into the vault.
 

@@ -664,6 +664,32 @@ printf '%s' '{"registrationId":"my-registration"}' |
 Use a private source for literal writes. Literal reads print values to
 standard output. Keep that output out of logs and shared terminals.
 
+### Keep development credentials (integration branch)
+
+The [DEV Vault](dev-environment-vault.md) of a registration stores named,
+encrypted sets of variables. Configure its key file first.
+
+| Task | MCP tools on `/mcp/operations` | Required permission |
+| --- | --- | --- |
+| Find an entry and see its variable names | `vault_list` | `secrets:read` |
+| Read the values of one entry | `vault_read` | `secrets:read` |
+| Add or change an entry | `vault_import`, `vault_update` | `secrets:write` |
+| See who changed what | `vault_audit` | `roles:manage` |
+| Move every Vault to a new key | `vault_recover_key` | installation `vault:recover`, full authority |
+
+The `secrets` role covers the first three rows, for people and agents alike. No
+request or approval follows. Grant it with
+[role management](#manage-roles-integration-branch). No claim is needed. HTTP
+and the CLI take the same input:
+`worktree-control vault vault.list --input-stdin`.
+
+| Retired access | Replacement |
+| --- | --- |
+| `/api/dev-vault` and the `dev_vault` tool on `/mcp` | The operations above |
+| `vault --endpoint URL` with `WORKTREE_CONTROL_DEV_VAULT_TOKEN` or an owner key | `vault OPERATION --input-stdin` on the controller host |
+| Requests, approvals and grants of the Vault | The `secrets` role. Grants given earlier have no effect |
+| `WORKTREE_CONTROL_DEV_VAULT_OWNER_PUBLIC_KEY_FILE` | Remove it. Nothing is signed any more |
+
 ### Wait for a project change (integration branch)
 
 Use `project_wait` on `/mcp/operations` or send a POST request to
@@ -1557,10 +1583,9 @@ Update scripts when moving from the release candidate to the integration branch.
 
 The upgrade revokes the old runtime delegations and the credentials they
 depended on, even if the former sponsor retains an active human account.
-Operations that required a live owner session for runtime delegation,
-Vault owner proof or worker recovery remain unavailable until their respective
-authorization changes land. Creating a human or holding the controller lock
-does not supply that proof.
+Operations that required a live owner session for runtime delegation or worker
+recovery remain unavailable until their respective authorization changes land.
+Creating a human or holding the controller lock does not supply that proof.
 
 ## What this release provides
 
@@ -3226,8 +3251,9 @@ records account mode for the next start, which still requires the provider
 configuration, an enrolled active owner (recover its password first) and a
 matching `--public-url`; there is no fallback.
 
-The receipt adds a generation/time floor to `controllerRestoreBoundary` for
-schedules and encrypted vault grants/receipts. The existing Ed25519 owner proof,
+On the integration branch the Vault keeps no grants or proof, so this paragraph
+applies there to schedules only. The receipt adds a generation/time floor to
+`controllerRestoreBoundary` for schedules and encrypted vault grants/receipts. The existing Ed25519 owner proof,
 strict proof/grant `createdAt` checks, credential binding and encrypted state
 remain required. Recovery neither substitutes a provider session for that proof
 nor revives a previous vault grant. Process cleanup continues through existing

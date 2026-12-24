@@ -531,16 +531,34 @@ and brings the registry from 102 to 114. The second part adds the long-lived
 Use `node:test:system` for focused checks. Cache deletion and Godot Web each
 need a separate review.
 
+## D3-9 DEV Vault
+
+The base is `e5046042` (PR #219, schema 62). The
+[six Vault operations](authorization-contract.md#dev-vault-d3-9) bring the
+registry from 115 to 121. There is no schema step.
+[Rows 8.1 to 8.13](authorization-operation-dispositions.md#58-family-8-vault)
+apply, and deferral D4 is closed. The first pull request replaces the
+operations and removes every old path. The second adds the dashboard view.
+
+| Retired access | Replacement |
+| --- | --- |
+| `POST /api/dev-vault` and the `dev_vault` tool on `/mcp` | `vault.*` under `/api/operations` and on `/mcp/operations` |
+| CLI `vault --endpoint URL` with its token and owner key variables | `vault OPERATION --input-stdin` through the controller's private socket |
+| `WORKTREE_CONTROL_DEV_VAULT_OWNER_PUBLIC_KEY_FILE` and the signed owner proof | The `secrets` role |
+| Requests, approvals, once grants and their receipts | `role.grant` and `role.revoke` |
+| The Vault's own restore boundary | Not needed: a stored grant has no effect |
+
+Use `node:test:dev-vault` for focused checks. Review the encryption, the
+fenced table and the key change separately.
+
 ## Explicit deferrals and exclusions
 
 | Old path / unfinished obligation | Why it remains | Deleting or resolving step |
 | --- | --- | --- |
-| Legacy `/mcp` in `mcp-runtime.ts` | Principals still use `dev_vault` and remote verification there. An installation finds no tool or resource | D3-9 and D3-12 replace the tools. E removes the empty router and F removes legacy mode |
-| Internal `IdentityService.describeIdentity` calls | `dev-vault-service.ts`, `UserSchedules.authorize` in `src/cli/index.ts` and `remote-verification-controller.ts` recheck existing actors | D3-9, D3-10 and D3-12 replace those readers. D3-1a retired owner sessions and preserved historical author IDs |
-| Unmounted owner UI in `src/features/dev-vault/` (`owner-connect-form.tsx`, `use-owner-session.ts`, `owner-session.ts`, `owner-signer.ts`, `project-vault.tsx` and its panels) | The dashboard shows an unavailable notice. `vault-client.ts` refuses owner access locally. Only a test double in `vault-flow.test.ts` still exercises the historical signing flow | D3-9 replaces owner proof and removes the remaining owner components when the secrets role takes over |
+| Legacy `/mcp` in `mcp-runtime.ts` | Principals still use remote verification there. An installation finds no tool or resource | D3-12 replaces the tools. E removes the empty router and F removes legacy mode |
+| Internal `IdentityService.describeIdentity` calls | `UserSchedules.authorize` in `src/cli/index.ts` and `remote-verification-controller.ts` recheck existing actors | D3-10 and D3-12 replace those readers. D3-1a retired owner sessions and preserved historical author IDs |
 | Sensitive output field allowlists (D5) and source-reading residues (D8) | different application resources and awaited effects | each affected family, with exact DTO and await-site assertions |
 | Backup handoff adapter (deferred D3) | post-shutdown release differs from ordinary operations | D3-11 |
-| Vault recovery semantics (deferred D4) | encryption and independent grants need dedicated reading | D3-9 |
 
 D3-8b removed the last aggregate readers. Both dashboards compose
 `project.list`, `project.status`, `project.worktrees` with `insights`,
@@ -628,7 +646,7 @@ past this checkpoint is implied by approving P.
 | Local authorship of Knowledge threads | [P(d), S2](auth-phase-p-operator-plan.md) records `operator` with `local_socket` or `local_lock`. Verify history across replay and transfer, and keep historical authors separate from trusted requesters. |
 | No project grant writer / no installed authorized agent write | D3-1b, use the public new operation then the retained Knowledge write |
 | Project-ID grammar create/Hub import and manual nonconforming-ID migration | D3-2; inspect before release, explicit operator mapping, never silently rename |
-| Vault ciphertext embeds grants | D3-9: retained ciphertext grants have no authorization effect |
+| Vault ciphertext embeds grants | Closed in D3-9: the service reads only entries and audit events, and the next write drops the rest. The upgrade test opens a released state that holds an approved grant. |
 | Open worker listener off loopback | D3-12: explicit operator acknowledgement or refusal; no synthetic test certifies live exposure |
 | Live-credential in-place upgrade not rehearsed | isolated synthetic live-credential rehearsal after D3-1, full released-baseline matrix at F; any real-backup inspection requires its own owner-named source and current AGENTS exception |
 | HTTP read/query refusal outside admission (D2b-1) | D3-1e part 1, the runner delivers operation refusals inside admission. The adapter handles refused admission and release-policy failures. |
