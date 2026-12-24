@@ -3,7 +3,8 @@ import { expect, test, type Page } from "@playwright/test";
 import { translate, type TranslationKey } from "../../src/i18n/messages";
 import type { EventKind } from "../../src/shared/contracts/event-operations";
 import { ADMIN_INSTALLATION_PERMISSIONS, fixtureRegistration, mountAccount, rolePermissions, type FixtureProjectRole } from "./account-fixture";
-import { dashboardFixture, emitChange, endStreams, mountDashboard, openStreams, quiet, type FixtureRegistry } from "./dashboard-fixture";
+import { dashboardFixture, emitChange, endStreams, mountDashboard, openStreams, type FixtureRegistry } from "./dashboard-fixture";
+import { recordReads } from "./read-recorder";
 import { openView } from "./shell-actions";
 
 /**
@@ -42,37 +43,12 @@ import { openView } from "./shell-actions";
  */
 
 const en = (key: TranslationKey, values?: Record<string, string | number>) => translate("en", key, values);
-const OPERATIONS = "/api/operations/";
 const LIST = ["session.describe", "project.list"];
 const STATUSES = ["project.status p-web", "project.status p-api"];
 const COUNTS = ["test_queue.read", "capacity.detail_read", "diagnostics.mcp"];
 const COMMON = [...LIST, ...STATUSES, ...COUNTS];
 /** What one Git scan of a registration sends: the trees, then their recorded sizes. */
 const scanOf = (id: string) => [`project.worktrees ${id}`, `storage.read ${id}`];
-
-/** The reads the page sends, each as its operation and the registration or project it names. */
-function recordReads(page: Page) {
-  let reads: string[] = [];
-  page.on("request", request => {
-    const { pathname } = new URL(request.url());
-    if (!pathname.startsWith(OPERATIONS)) return;
-    const operation = pathname.slice(OPERATIONS.length);
-    // The tab's binding, the stream itself and the lines of the log view are not reads of the hook.
-    if (/^(coordination|events|runtime_logs)\./.test(operation)) return;
-    const { registrationId, projectId } = (request.postDataJSON() ?? {}) as { registrationId?: string; projectId?: string };
-    reads.push([operation, registrationId ?? projectId].filter(Boolean).join(" "));
-  });
-  return {
-    /** The page sends exactly these reads, in any order, and then none; the next call starts from here. */
-    async expect(expected: readonly string[]) {
-      const sorted = [...expected].sort();
-      await expect.poll(() => [...reads].sort()).toEqual(sorted);
-      await quiet(page);
-      expect([...reads].sort()).toEqual(sorted);
-      reads = [];
-    },
-  };
-}
 
 /** `web` and `api` in projects of their own and `solo` in none; `api`, the first by name, is selected. */
 async function mountThree(page: Page, { view, clock = false }: { view?: string; clock?: boolean } = {}) {
