@@ -138,7 +138,8 @@ export function WorktreeRow({ insight, view, aggregate, now, tabbable, lettersFr
       )}>
       <TableCell className="min-w-0 py-1.5 whitespace-normal @max-3xl:order-1 @max-3xl:flex-1 @max-3xl:p-0">
         {aggregate && <span className="sr-only">{t("aggregate.project")}: {project.name}. </span>}
-        <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 @3xl:flex-nowrap">
+        {/* Beside a phone's button a long badge wraps instead of running under it. */}
+        <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 @max-3xl:*:data-[slot=badge]:h-auto @max-3xl:*:data-[slot=badge]:min-h-5 @max-3xl:*:data-[slot=badge]:shrink @max-3xl:*:data-[slot=badge]:whitespace-normal @3xl:flex-nowrap">
           <span className="min-w-0 font-mono text-[0.8rem] font-medium wrap-anywhere @3xl:truncate" title={branch}>
             <span className="sr-only">{t("project.branch")}: </span>{branch}
           </span>

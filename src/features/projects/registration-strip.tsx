@@ -11,6 +11,7 @@ import { withoutServer, type ConfiguredSnapshot } from "@/features/configuration
 import { FailureAlert } from "@/features/runtime/failure-alert";
 import { RuntimeBadge } from "@/features/runtime/runtime-badge";
 import { useI18n } from "@/i18n/provider";
+import { cn } from "@/lib/utils";
 import type { RegistrationControls } from "./use-registration-actions";
 import { useWorktreeActionHost, worktreeName } from "./worktree-action-host";
 import type { WorktreeActionId } from "./worktree-actions";
@@ -19,8 +20,9 @@ import { serverAddress } from "./worktree-server";
 const SERVER_ACTIONS: Partial<Record<WorktreeActionId, LucideIcon>> = { open: ExternalLink, start: Play, restart: RotateCcw, stop: Square, "force-stop": Square };
 const CLAIM_ACTIONS: Partial<Record<WorktreeActionId, LucideIcon>> = { renew: Clock, release: UnlockKeyhole, "force-release": UnlockKeyhole };
 const FREE_ACTIONS: Partial<Record<WorktreeActionId, LucideIcon>> = { acquire: LockKeyhole };
+const PART = "flex min-h-11 min-w-0 flex-wrap items-center gap-x-3 gap-y-1.5 px-3 py-1.5";
 
-/** The server and the claim of one registration, without a scan of its worktrees. */
+/** The server and the claim of one registration, without a scan of its worktrees. A tree both share is named once. */
 export function RegistrationStrip({ snapshot, controls, onOpenLogs }: {
   snapshot: ConfiguredSnapshot;
   controls: RegistrationControls;
@@ -37,30 +39,36 @@ export function RegistrationStrip({ snapshot, controls, onOpenLogs }: {
   /** The list names a claim without its holder or tree when its detail was not read. */
   const unread = view.relation !== "none" && (view.holderKind === null || pin === null || (view.relation === "own" && view.own === null));
   const noServer = withoutServer(snapshot);
+  /** The server's part names the tree the claim is for, so both read as one row and share a line where they fit. */
+  const claimNamed = !noServer && pin !== null && pin === serverPath;
+  const together = view.relation === "none" || claimNamed || noServer;
   const url = runtime.phase === "running" && !noServer ? serverAddress(snapshot, window.location.origin) : null;
 
   return (
     <section ref={stripRef} onFocus={onFocus} onBlur={onBlur} tabIndex={-1} aria-label={t("strip.label", { name: project.name })} data-registration-strip={project.id}
-      className="min-w-0 divide-y rounded-lg border text-sm outline-none focus-visible:border-ring">
-      <div className="flex min-h-11 min-w-0 flex-wrap items-center gap-x-3 gap-y-1.5 px-3 py-1.5" data-strip-server>
-        <RuntimeBadge phase={runtime.phase} noServer={noServer} />
-        {!noServer && (serverPath ? <TreeValue snapshot={snapshot} path={serverPath} /> : <span className="text-muted-foreground">{t("strip.noTarget")}</span>)}
-        {url
-          ? <span className="flex min-w-0 items-center gap-1 font-mono text-xs"><span className="min-w-0 truncate">{url}</span><CopyButton value={url} label={t("copy.url")} /></span>
-          : !noServer && <PortValue port={project.port} className="text-muted-foreground" />}
-        <StripActions snapshot={snapshot} path={serverPath} icons={SERVER_ACTIONS} />
-      </div>
-      <div className="flex min-h-11 min-w-0 flex-wrap items-center gap-x-3 gap-y-1.5 px-3 py-1.5" data-claim={view.relation === "none" ? undefined : view.relation}>
-        {view.relation === "none" ? (
-          <span className="flex items-center gap-1.5 text-muted-foreground"><LockKeyholeOpen className="size-3.5" aria-hidden />{t("strip.unclaimed")}</span>
-        ) : <>
-          <span className="flex items-center gap-1.5"><LockKeyhole className="size-3.5" aria-hidden />{t(view.relation === "own" ? "strip.claimOwn" : "strip.claimOther")}</span>
-          {pin ? <TreeValue snapshot={snapshot} path={pin} /> : <span className="text-xs text-muted-foreground">{t("registration.pinUnknown")}</span>}
-          {view.holderKind && <span className="text-xs text-muted-foreground">{t("registration.heldBy", { holder: t(`registration.holder.${view.holderKind}`) })}</span>}
-          {view.own && <span className="text-xs text-muted-foreground tabular-nums">{t("project.expires", { time: new Date(view.own.expiresAt).toLocaleTimeString(locale === "pl" ? "pl-PL" : "en-US") })}</span>}
-          {unread && <Button variant="ghost" size="xs" onClick={() => void controls.load()}>{t("strip.readClaim")}</Button>}
-        </>}
-        <StripActions snapshot={snapshot} path={pin ?? serverPath} icons={view.relation === "none" ? FREE_ACTIONS : CLAIM_ACTIONS} />
+      className="@container min-w-0 divide-y rounded-lg border text-sm outline-none focus-visible:border-ring">
+      <div className={together ? "flex min-w-0 flex-wrap" : "min-w-0 divide-y"}>
+        <div className={cn(PART, together && "grow-999")} data-strip-server>
+          <RuntimeBadge phase={runtime.phase} noServer={noServer} />
+          {!noServer && (serverPath ? <TreeValue snapshot={snapshot} path={serverPath} /> : <span className="text-muted-foreground">{t("strip.noTarget")}</span>)}
+          {url
+            ? <span className="flex min-w-0 items-center gap-1 font-mono text-xs"><span className="min-w-0 truncate">{url}</span><CopyButton value={url} label={t("copy.url")} /></span>
+            : !noServer && <PortValue port={project.port} className="text-muted-foreground" />}
+          <StripActions snapshot={snapshot} path={serverPath} icons={SERVER_ACTIONS} />
+        </div>
+        <div className={cn(PART, together && "grow @max-3xl:min-h-0 @max-3xl:pt-0")} data-claim={view.relation === "none" ? undefined : view.relation}>
+          {view.relation === "none" ? (
+            <span className="flex items-center gap-1.5 text-muted-foreground"><LockKeyholeOpen className="size-3.5" aria-hidden />{t("strip.unclaimed")}</span>
+          ) : <>
+            <span className="flex items-center gap-1.5"><LockKeyhole className="size-3.5" aria-hidden />{t(view.relation === "own" ? "strip.claimOwn" : "strip.claimOther")}</span>
+            {pin ? !claimNamed && <TreeValue snapshot={snapshot} path={pin} /> : <span className="text-xs text-muted-foreground">{t("registration.pinUnknown")}</span>}
+            {/* Beside "by this tab" the holder is no news to the eye. */}
+            {view.holderKind && <span className={view.relation === "own" ? "sr-only" : "text-xs text-muted-foreground"}>{t("registration.heldBy", { holder: t(`registration.holder.${view.holderKind}`) })}</span>}
+            {view.own && <span className="text-xs text-muted-foreground tabular-nums">{t("project.expires", { time: new Date(view.own.expiresAt).toLocaleTimeString(locale === "pl" ? "pl-PL" : "en-US", { hour: "numeric", minute: "2-digit" }) })}</span>}
+            {unread && <Button variant="ghost" size="xs" onClick={() => void controls.load()}>{t("strip.readClaim")}</Button>}
+          </>}
+          <StripActions snapshot={snapshot} path={pin ?? serverPath} icons={view.relation === "none" ? FREE_ACTIONS : CLAIM_ACTIONS} />
+        </div>
       </div>
       {runtime.failure && (
         <div className="grid gap-2 p-3">
@@ -74,7 +82,7 @@ export function RegistrationStrip({ snapshot, controls, onOpenLogs }: {
 
 function TreeValue({ snapshot, path }: { snapshot: ConfiguredSnapshot; path: string }) {
   const branch = snapshot.worktrees.find(worktree => worktree.path === path)?.branch;
-  return <Value kind={branch ? "branch" : "path"} value={branch ?? path} hideLabel />;
+  return <Value kind={branch ? "branch" : "path"} value={branch ?? path} hideLabel className="@max-3xl:flex-1 @max-3xl:basis-32" />;
 }
 
 function StripActions({ snapshot, path, icons }: { snapshot: ConfiguredSnapshot; path: string | null; icons: Partial<Record<WorktreeActionId, LucideIcon>> }) {
@@ -85,12 +93,12 @@ function StripActions({ snapshot, path, icons }: { snapshot: ConfiguredSnapshot;
   const actions = host.actionsOf(target);
   const reason = actions.find(action => icons[action.id] && action.reason)?.reason;
   return (
-    <div className="ml-auto flex flex-wrap items-center justify-end gap-1.5">
+    <div className="ml-auto flex flex-wrap items-center justify-end gap-1.5 @max-3xl:gap-1">
       {reason && <span className="text-xs text-muted-foreground">{t(reason)}</span>}
       {actions.map(({ id, title, disabled }) => {
         const Icon = icons[id];
         return Icon && (
-          <Button key={id} variant="outline" size="sm" disabled={disabled} aria-label={t("strip.actionFor", { action: t(title), branch: worktreeName(snapshot, path) })}
+          <Button key={id} variant="outline" size="sm" className="@max-3xl:px-2" disabled={disabled} aria-label={t("strip.actionFor", { action: t(title), branch: worktreeName(snapshot, path) })}
             onClick={event => host.run(id, target, event.currentTarget)}>
             <Icon aria-hidden />{t(title)}
           </Button>
