@@ -33,17 +33,25 @@ The sidebar lists the views your session may use.
 only (`g` `y`). The same menu holds the language, the theme,
 **Keyboard shortcuts** and **Sign out**.
 
-The address names the open view, for example `?view=tests`, so you can
-bookmark it and use the browser's Back button. In Knowledge it also names the
-project and the record. If your session may not use the view in an address,
-the page says so and, where a permission would help, names it.
+The address names the open view and the chosen registration, for example
+`?view=tests&project=<registration ID>`. `project=*` means all projects. You
+can bookmark the address, send it to someone and use the browser's Back
+button. In Knowledge it names the Knowledge project and the record instead.
+If your session may not use the view in an address, the page says so and,
+where a permission would help, names it.
 
 ## Choose a project
 
 The list at the top selects one registration or **All projects**. Type to
 search by name or path. **Refresh list** and **Manage projects** are at the
-end of the list. The browser remembers your choice, but the address does not
-contain it. Knowledge, System, Accounts and Roles do not use this choice.
+end of the list. Knowledge, System, Accounts, Roles and Security do not use
+this choice.
+
+An address that names a registration opens it. If your session cannot see that
+registration, the page says **The project in this address was not found** and
+shows your earlier choice. When the address names none, the browser uses the
+choice it remembers. For an account it remembers nothing: the choice lasts
+until you sign out or the session ends, and the address then drops it.
 
 Worktrees reads the list from Git when you open the view. To read it again,
 select **Read the worktrees again**. See [when the dashboard reads Git](#when-the-dashboard-reads-git).
@@ -52,10 +60,18 @@ select **Read the worktrees again**. See [when the dashboard reads Git](#when-th
 
 Select **Find a command**, or press `Ctrl+K` (`⌘K` on a Mac). Type part of a
 command, a project or a path. You can open a view, choose a project or
-worktree, and act on the current worktree. That is the worktree you last
+worktree, and act on the current worktree. The current worktree is the worktree you last
 focused in the list or chose in the palette. If there is none, it is the one
 with the running server, then the one you claimed. A command you cannot use
 now stays in the list with the reason.
+
+Some commands depend on the view:
+
+- **Search Knowledge** opens Knowledge at its search field from any other view.
+- In Knowledge, **Open a listed record…** finds a record among those the list
+  shows.
+- In Tests, **Run test** opens the form, **Run again** repeats your last test
+  of a project, and **Open a test result…** offers the latest runs.
 
 | Keys | Action |
 | --- | --- |
@@ -63,7 +79,8 @@ now stays in the list with the reason.
 | `/` | Go to the search field of the view |
 | `g`, then a letter | Open a view |
 | `g` `p` | Choose a project |
-| `↑` `↓` | Move in the lists of Worktrees and Knowledge |
+| `↑` `↓` | Move in the lists of Worktrees, Tests, Resources and Knowledge |
+| `j` `k` | Move down or up in Worktrees, Tests and Resources |
 | `Enter` | Open the focused row |
 | `Esc` | Close a dialog, details or an open Knowledge record |
 
@@ -71,7 +88,6 @@ These keys also work in the Worktrees list:
 
 | Keys | Action |
 | --- | --- |
-| `j` `k` | Move down or up |
 | `s` | Start the server, or switch it to this worktree |
 | `o` | Open the running app |
 | `r` | Restart |
@@ -82,11 +98,13 @@ These keys also work in the Worktrees list:
 Stop, restart and switch ask for confirmation. Shortcuts do nothing while you
 type or while a dialog or menu is open. If single keys conflict with your
 browser or screen reader, open **Keyboard shortcuts** and turn off
-**Shortcuts without a modifier key**. The palette shortcut keeps working.
+**Shortcuts without a modifier key**. The palette shortcut, the arrows and
+`Enter` keep working.
 
 ## Copy and compare
 
-Paths, branches, commits, addresses and IDs have a copy button. With a mouse
+Paths, branches, commits, addresses, ports and IDs have a copy button. The ID
+of your own claim is in the details of its worktree. With a mouse
 it appears when you point at the value. If the browser does not allow
 copying, the dashboard selects the text so you can copy it yourself.
 
