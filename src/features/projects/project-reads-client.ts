@@ -10,6 +10,7 @@ import {
   type ProjectPermission, type ProjectStatusResult, type ProjectWorktreesResult, type RegistrationId, type RegistrationPhase,
   type RegistrationStatus, type RegistrationSummary, type RegistrationWorktrees, type RetryDisposition, type SessionDescription,
 } from "@/shared/contracts/operations";
+import { EVENTS_SUBSCRIBE } from "@/shared/contracts/event-operations";
 import { isKnowledgeContentWrite, knowledgeContentNames, type KnowledgeContentName } from "@/shared/contracts/knowledge-content";
 import {
   isKnowledgeAttachmentName, isKnowledgeAttachmentWrite, knowledgeAttachmentNames, knowledgeAttachmentRequestBytes, knowledgeAttachmentResponseBytes,
@@ -481,6 +482,31 @@ const COORDINATION_HEADER = "Coordination-Session";
 /** The header that carries a write's idempotency key; never sent with a read. */
 const IDEMPOTENCY_HEADER = "Idempotency-Key";
 
+/** One request under the credential's rules. */
+const requestInit = (prepared: Prepared, headers: Record<string, string>, body: string, signal: AbortSignal | undefined): RequestInit => ({
+  method: "POST",
+  mode: "same-origin",
+  cache: "no-store",
+  // Only a session carries the HttpOnly cookie; bearer and open requests send no ambient credential at all.
+  credentials: prepared.credentials,
+  redirect: "error",
+  // Not "no-referrer": under it a same-origin POST may carry `Origin: null` (Fetch, append a request
+  // `Origin` header), which the cookie boundary refuses. "strict-origin" keeps the real Origin and limits
+  // any Referer to the origin alone, never a path or query.
+  referrerPolicy: "strict-origin",
+  headers: { ...prepared.headers, ...headers },
+  body,
+  signal,
+});
+
+/**
+ * Opens `events.subscribe`, the one operation that answers with a stream, and gives its response as it is: the caller
+ * (`event-stream.ts`) reads the status and the frames. It never presents the tab's coordination session.
+ */
+export async function openEventStream(credential: ProjectReadCredential, signal: AbortSignal): Promise<Response> {
+  return fetch(`/api/operations/${EVENTS_SUBSCRIBE}`, requestInit(prepare(credential), { Accept: "text/event-stream" }, "{}", signal));
+}
+
 /**
  * One POST of one read, lifecycle, Knowledge or project mutation request. Resolves with the parsed JSON of a 200 answer; never
  * follows a redirect. `presentation` adds `Coordination-Session` beside the credential; `mutation` admits a
@@ -496,25 +522,10 @@ async function post(prepared: Prepared,
   checkAborted(signal);
   let response: Response;
   try {
-    response = await fetch(`/api/operations/${operation}`, {
-      method: "POST",
-      mode: "same-origin",
-      cache: "no-store",
-      // Only a session carries the HttpOnly cookie; bearer and open requests send no ambient credential at all.
-      credentials: prepared.credentials,
-      redirect: "error",
-      // Not "no-referrer": under it a same-origin POST may carry `Origin: null` (Fetch, append a request
-      // `Origin` header), which the cookie boundary refuses. "strict-origin" keeps the real Origin and limits
-      // any Referer to the origin alone, never a path or query.
-      referrerPolicy: "strict-origin",
-      headers: {
-        ...prepared.headers,
-        ...(options.presentation === undefined ? {} : { [COORDINATION_HEADER]: options.presentation }),
-        ...(options.idempotencyKey === undefined ? {} : { [IDEMPOTENCY_HEADER]: options.idempotencyKey }),
-      },
-      body: options.serialized ?? JSON.stringify(input),
-      signal,
-    });
+    response = await fetch(`/api/operations/${operation}`, requestInit(prepared, {
+      ...(options.presentation === undefined ? {} : { [COORDINATION_HEADER]: options.presentation }),
+      ...(options.idempotencyKey === undefined ? {} : { [IDEMPOTENCY_HEADER]: options.idempotencyKey }),
+    }, options.serialized ?? JSON.stringify(input), signal));
   } catch {
     checkAborted(signal);
     throw localError("transport_failed");
@@ -1631,8 +1642,6 @@ const SESSION_BOUND_TEST_OPERATIONS: ReadonlySet<string> = new Set(["test_run.en
  * of an administrative stop is also its audit request ID, which the answer names.
  */
 const KEYED_TEST_OPERATIONS: ReadonlySet<string> = new Set(["test_run.enqueue", "test_run.cancel", "test_run.admin_stop"]);
-/** Reads whose answer may exceed the transport's 256 KiB, up to the contract's own bound. */
-const LARGE_TEST_ANSWERS: ReadonlySet<string> = new Set(["test_run.history_list", "test_run.metrics", "test_run.compare", "test_run.summary"]);
 
 /** Whether a test-run mutation takes an idempotency key. */
 export function isKeyedTestRunMutation(operation: DashboardTestRunMutationId): boolean {
@@ -1697,7 +1706,8 @@ export async function testRunOperation<N extends DashboardTestRunOperationId>(cr
   if (key !== undefined && (!write || !KEYED_TEST_OPERATIONS.has(operation) || typeof key !== "string" || !IDEMPOTENCY_KEY.test(key))) {
     throw localError("invalid_idempotency_key");
   }
-  const responseBytes = LARGE_TEST_ANSWERS.has(operation) ? TEST_RUN_RESULT_MAX_BYTES : MAX_RESPONSE_BYTES;
+  // Only a history page may exceed the transport's own ceiling, as the controller allows it.
+  const responseBytes = operation === "test_run.history_list" ? TEST_RUN_RESULT_MAX_BYTES : MAX_RESPONSE_BYTES;
   let serialized: string;
   // The parsed body as sent: the answer is confirmed against it, never against `raw`, which the caller may change.
   let request: TestRunInput<N>;
