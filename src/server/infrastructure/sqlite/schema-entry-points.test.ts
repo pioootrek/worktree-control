@@ -530,7 +530,6 @@ const OPENINGS: ReadonlyArray<Opening & { class: OpeningClass; why: string }> = 
   { file: "src/server/modules/dev-vault/test-fixture.ts", kind: "SqliteStateStore", context: "body of vaultFixture", args: "path", class: "test support", why: "vault fixture, reopened" },
   { file: "src/server/modules/remote-verification/fixtures/remote-worker-process.ts", kind: "SqliteStateStore", context: "module level", args: "databasePath", class: "test support", why: "remote worker process" },
   { file: "src/server/modules/operations/knowledge-writes-fixture.ts", kind: "SqliteStateStore", context: "body of knowledgeFixture", args: "paths.databasePath", class: "test support", why: "thread write fixture, opened again on each reopen" },
-  { file: "src/server/modules/status/scoped-diagnostics-fixture.ts", kind: "SqliteStateStore", context: "body of diagnosticsFixture", args: "join(root,\"state.sqlite3\")", class: "test support", why: "diagnostics fixture" },
   { file: "src/server/unmanaged-sqlite-fixture.ts", kind: "better-sqlite3", context: "body of unmanagedFixtureDatabase", args: "filename,options", class: "test support", why: "unmanaged fixture connections" },
 ]);
 const openingKey = (opening: Opening) => `${opening.file} | ${opening.kind} | ${opening.context} | ${opening.args}`;

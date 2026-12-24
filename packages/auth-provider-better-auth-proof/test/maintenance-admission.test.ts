@@ -11,6 +11,11 @@ import type { ProofFaultInjection } from "../src/index";
 import { cleanupStrictRoots, closeStrictProof, gate, pauseProvisioning, sleep, strictProof } from "./strict-fixture";
 
 afterEach(cleanupStrictRoots);
+/** One accepted scan request, as the storage port queues it. Null when no scan is admitted. */
+function request(storage: WorktreeStorageManager, projectId: string, worktreePath: string) {
+  const reservation = storage.reserve(projectId, worktreePath);
+  try { return reservation?.queue() ?? null; } finally { reservation?.release(); }
+}
 describe("strict maintenance completion beside the provider", () => {
   it.each(["commit", "rollback"] as const)("retains one completed scan through provider %s and bounds duplicate pending work", async outcome => {
     const faults: ProofFaultInjection = {}, f = await strictProof(faults);
@@ -20,19 +25,19 @@ describe("strict maintenance completion beside the provider", () => {
     const scanner = { scan: vi.fn(async () => { scanned.open(); await finishScan.opened; return { worktreePath: f.root, totalBytes: 8192, nextBytes: 1024, nextCacheBytes: 512, nodeModulesBytes: 2048, topDirectories: [{ name: "src", bytes: 512 }] }; }) };
     const changes = vi.fn(), storage = new WorktreeStorageManager(f.store, lifecycle, scanner, changes);
     const save = vi.spyOn(f.store, "saveWorktreeStorage");
-    expect(await f.run(() => storage.queue(project.id, f.root))).toBe(true);
+    expect(await f.run(() => request(storage, project.id, f.root))).toBe("queued");
     await scanned.opened;
     const hold = pauseProvisioning(f, faults, outcome);
     try {
       await hold.paused; finishScan.open();
       await vi.waitFor(() => expect(f.store.admissionSnapshot().queuedCore).toBe(1));
-      for (let i = 0; i < 20; i++) expect(storage.queue(project.id, f.root, true)).toBe(false);
+      for (let i = 0; i < 20; i++) expect(request(storage, project.id, f.root)).toBe("already_pending");
       expect(save).not.toHaveBeenCalled(); expect(storage.isBusy(project.id, f.root)).toBe(true);
       hold.resume(); await hold.pending;
       await vi.waitFor(() => expect(storage.isBusy(project.id, f.root)).toBe(false));
       expect(save).toHaveBeenCalledOnce(); expect(scanner.scan).toHaveBeenCalledOnce();
       expect((await f.run(() => storage.snapshots(project.id, [f.root])))[0]).toMatchObject({ status: "available", totalBytes: 8192, nextBytes: 1024, error: null });
-      await storage.close(); expect(storage.queue(project.id, f.root, true)).toBe(false);
+      await storage.close(); expect(request(storage, project.id, f.root)).toBeNull();
       expect(lifecycle.acquireMaintenance(project.id, f.root)).not.toBeNull();
     } finally { finishScan.open(); hold.resume(); await hold.pending; await storage.close(); await closeStrictProof(f); }
   });
@@ -42,7 +47,7 @@ describe("strict maintenance completion beside the provider", () => {
     const project = await f.run(() => f.store.addProject({ name: "close scan", repositoryPath: f.root, port: 3891, executable: "node", args: [] }));
     const lifecycle = new ProjectLifecycle(f.store, new ProcessManager()), scan = gate(), finish = gate();
     const storage = new WorktreeStorageManager(f.store, lifecycle, { scan: async () => { scan.open(); await finish.opened; return { worktreePath: f.root, totalBytes: 1, nextBytes: 0, nextCacheBytes: 0, nodeModulesBytes: 0, topDirectories: [] }; } });
-    await f.run(() => storage.queue(project.id, f.root)); await scan.opened;
+    await f.run(() => request(storage, project.id, f.root)); await scan.opened;
     const hold = pauseProvisioning(f, faults, "rollback");
     try {
       await hold.paused; finish.open();

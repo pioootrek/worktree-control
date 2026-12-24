@@ -30,7 +30,10 @@ import {
 } from "../../src/shared/contracts/operations";
 import { accountOperationsFixture, answerAccountOperation, publicError, type AccountOperationsFixture } from "./account-operations-fixture";
 import { createCoordination, isCoordinationOperation, type CoordinationCredential, type CoordinationFixture } from "./coordination-fixture";
+import { answerSystem, createSystem, isSystemOperation, type FixtureSystem, type RetainedAnswers, type SystemCall, type SystemRegistration, type SystemStore } from "./system-fixture";
 import { admitTestRun, decideTestRun, isKeyedTestRunWrite, isTestRunMutation, isTestRunOperation, type FixtureTestRun } from "./test-run-fixture";
+import type { ServerCapacityStatus } from "../../src/shared/contracts";
+import type { GodotWebConfig } from "../../src/shared/contracts/godot-web";
 
 /**
  * Static-export fixture for the closed account mode. It stubs the closed
@@ -139,6 +142,11 @@ import { admitTestRun, decideTestRun, isKeyedTestRunWrite, isTestRunMutation, is
  * decides one call instead, with `MutationOutcome`'s meaning: `commit` applies
  * and retains the store's decision, then delivers or drops another answer.
  *
+ * System operations (D3-8a) run under the cookie alone, recorded in
+ * `system.calls` and decided by the shared `system-fixture.ts` over each
+ * registration's `system` state, `serverCapacity` and the account's
+ * permissions. `system.override` decides one call instead.
+ *
  * `coordination.*` is answered by `fixture.coordination` for the current
  * cookie session. Each session object is its own credential identity, so a
  * handle opened before a sign-out, an expiry or a new sign-in is refused
@@ -244,6 +252,10 @@ export interface AccountFixture {
   testRunOverride: ((call: TestRunCall) => MutationOutcome | null | Promise<MutationOutcome | null>) | null;
   /** Keys of the enqueues and cancellations the store committed and retained, with their operations. */
   committedTestRuns: Map<string, TestRunOperationId>;
+  /** The system operations (D3-8a): every call as it arrived, and a test's controls. */
+  system: FixtureSystem;
+  /** The installation's server limit and occupied slots. */
+  serverCapacity: ServerCapacityStatus;
   /** Answer (or, without an answer, abort) every held request for a path, or for all paths. Settles once delivered. */
   releaseHeld(path?: string, answer?: { status: number; json: unknown }): Promise<void>;
   establish(): void;
@@ -360,6 +372,16 @@ export interface FixtureRegistration extends Omit<RegistrationStatus, "registrat
   configuration?: FixtureConfiguration;
   /** Its test runs (D3-7), newest first; none when omitted. Never released by a project read. */
   testRuns?: FixtureTestRun[];
+  /** What the system operations (D3-8a) release for it; nothing measured, no log line and no Godot Web when omitted. */
+  system?: FixtureRegistrationSystem;
+}
+
+/** A registration's stored measurements, retained log lines and Godot Web preview; `godotWeb` null is not configured. */
+export interface FixtureRegistrationSystem {
+  storage: SystemRegistration["state"]["storage"];
+  webExport?: SystemRegistration["state"]["webExport"];
+  logs: string[];
+  godotWeb: GodotWebConfig | null;
 }
 
 /** One project the signed-in account may read (`project:read`). */
@@ -1157,6 +1179,26 @@ function decideAccountTestRun(projects: FixtureProject[], call: TestRunCall, inp
   });
 }
 
+/** The projects and the installation as the shared system store decides over them. */
+function systemStoreOf(fixture: AccountFixture): SystemStore {
+  return {
+    capacity: fixture.serverCapacity, installationPermissions: new Set(fixture.installationPermissions),
+    registrations: fixture.projects.flatMap(project => project.registrations.map((registration): SystemRegistration => {
+      const state = (registration.system ??= { storage: [], logs: [], godotWeb: null });
+      const active = ["starting", "running", "stopping"].includes(registration.phase);
+      const selected = registration.selectedWorktreePath ?? repositoryOf(registration);
+      return {
+        registrationId: registration.registrationId, permissions: new Set(permissionsOf(project)), mappingVersion: registration.mappingVersion,
+        archived: project.status === "archived", phase: registration.phase, runtimeWorktreePath: active ? registration.worktreePath : null,
+        selectedWorktreePath: selected, worktreePaths: [selected, ...(registration.discovered?.worktrees ?? []).map(({ path }) => path)],
+        claim: registration.claim === "none" ? null
+          : { relation: registration.claim, worktreePath: registration.ownClaim?.worktreePath ?? registration.claimWorktreePath ?? null },
+        logs: state.logs, configured: state.godotWeb !== null, config: state.godotWeb, configure(config) { state.godotWeb = config; }, state,
+      };
+    })),
+  };
+}
+
 /** Each simulated cookie session object is one credential identity for coordination, across tabs. */
 const cookieSessions = new WeakMap<object, string>();
 
@@ -1199,6 +1241,8 @@ export async function mountAccount(page: Page, options: AccountFixtureOptions = 
     committedTestRuns: new Map(),
     testRunCalls: [],
     testRunOverride: null,
+    system: createSystem(),
+    serverCapacity: { enabled: false, limit: 2, used: 0, available: null, holders: [] },
     async releaseHeld(path, answer) {
       const matching = held.filter(entry => path === undefined || entry.path === path);
       for (const entry of matching) held.splice(held.indexOf(entry), 1);
@@ -1225,6 +1269,8 @@ export async function mountAccount(page: Page, options: AccountFixtureOptions = 
   const retainedTestRuns = new Map<string, { operation: TestRunOperationId; body: string; answer: { status: number; json: unknown } }>();
   /** Committed configuration writes by key, as `retainedMutations`. */
   const retainedConfiguration = new Map<string, { operation: ConfigurationMutationId; body: string; answer: { status: number; json: unknown } }>();
+  /** Committed system writes by key, as `retainedMutations`. */
+  const retainedSystem: RetainedAnswers = new Map();
   const cookieCredential = (): CoordinationCredential => {
     const session = fixture.session;
     if (!session) return { refusal: publicError("unauthenticated", 401, "invalid_credential", "reauthenticate", null) };
@@ -1272,6 +1318,11 @@ export async function mountAccount(page: Page, options: AccountFixtureOptions = 
         authorization: headers.authorization ?? null, productToken: headers["x-worktree-control-token"] ?? null, coordination: headers["coordination-session"] ?? null,
       } : null;
       if (testRunCall) fixture.testRunCalls.push(testRunCall);
+      const systemCall: SystemCall | null = operation !== null && isSystemOperation(operation) ? {
+        operation, body, idempotencyKey: headers["idempotency-key"] ?? null,
+        authorization: headers.authorization ?? null, productToken: headers["x-worktree-control-token"] ?? null, coordination: headers["coordination-session"] ?? null,
+      } : null;
+      if (systemCall) fixture.system.calls.push(systemCall);
       if (fixture.holds.has(url.pathname)) { held.push({ path: url.pathname, route }); return; }
       const fail = (status: number, code: string) => route.fulfill({ status, json: { code, error: `Fixture ${code}` } });
       const requireSession = () => {
@@ -1513,6 +1564,16 @@ export async function mountAccount(page: Page, options: AccountFixtureOptions = 
                 return reply(isTestRunMutation(name) ? outcome.deliver : decided);
               }
               return reply(outcome);
+            }
+            if (systemCall) {
+              const leaked = systemCall.authorization !== null || systemCall.productToken !== null;
+              if (leaked) fixture.errors.push(`System operation ${systemCall.operation} carried a credential header`);
+              const refused = leaked ? publicError("unauthenticated", 401, "invalid_credential", "reauthenticate", null)
+                : fixture.coordination.admit(request, operation, cookieCredential());
+              const answer = await answerSystem(fixture.system, systemCall, refused, () => systemStoreOf(fixture), retainedSystem, fixture.errors);
+              // A closed section gives up on its read before the answer arrives.
+              return (answer === "abort" ? route.abort("connectionreset")
+                : route.fulfill({ status: answer.status, json: answer.json, headers: { "Cache-Control": "no-store" } })).catch(() => undefined);
             }
             if (mutationCall) {
               const reply = (answer: { status: number; json: unknown }) => route.fulfill({ status: answer.status, json: answer.json, headers: { "Cache-Control": "no-store" } });

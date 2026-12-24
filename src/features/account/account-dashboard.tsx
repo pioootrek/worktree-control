@@ -11,15 +11,16 @@ import { ProjectRolesView } from "@/features/account-admin/project-roles";
 import { Languages, LogOut, Moon, Sun } from "lucide-react";
 import { AccountProjects } from "./account-projects";
 import { AccountSecurity } from "./account-security";
+import { AccountSystem } from "./account-system";
 import type { TabCoordination } from "@/features/coordination/tab-coordination";
 import type { ProjectReadCredential } from "@/features/projects/project-reads-client";
 import type { AccountSession } from "./use-account-session";
 
-type AccountTab = "projects" | "knowledge" | "accounts" | "roles" | "security";
+type AccountTab = "projects" | "knowledge" | "accounts" | "roles" | "system" | "security";
 const subscribeLocation = (listener: () => void) => { window.addEventListener("popstate", listener); return () => window.removeEventListener("popstate", listener); };
 const accountTabSnapshot = (): AccountTab => {
   const view = new URLSearchParams(window.location.search).get("view");
-  return view === "knowledge" || view === "accounts" || view === "roles" || view === "security" ? view : "projects";
+  return view === "knowledge" || view === "accounts" || view === "roles" || view === "system" || view === "security" ? view : "projects";
 };
 /** The project of the Roles view (`rolesProject`), as typed in the URL; the view validates it before any request. */
 const rolesProjectSnapshot = (): string | null => new URLSearchParams(window.location.search).get("rolesProject");
@@ -43,7 +44,7 @@ export type SessionLostNotice = "account.sessionLost" | "account.totpEnrolled" |
  * denial is shown as a current-authority answer, never inferred from the
  * principal kind or a role. Projects is a view of the shared project reads with
  * the shared project management dialog, which offers only the writes the
- * session's permissions allow; no runtime action is offered there. There is no SSE in account mode;
+ * session's permissions allow; runtime, storage and Godot Web actions follow the same permissions. There is no SSE in account mode;
  * panels poll with bounded intervals and mutations refresh their own target.
  */
 export function AccountDashboard({ session, coordination, onSignOut, onSessionLost }: {
@@ -91,6 +92,7 @@ export function AccountDashboard({ session, coordination, onSignOut, onSessionLo
             <TabsTrigger className="min-h-9" value="knowledge">{t("knowledge.title")}</TabsTrigger>
             <TabsTrigger className="min-h-9" value="accounts">{t("account.tab.accounts")}</TabsTrigger>
             <TabsTrigger className="min-h-9" value="roles">{t("account.tab.roles")}</TabsTrigger>
+            <TabsTrigger className="min-h-9" value="system">{t("account.tab.system")}</TabsTrigger>
             <TabsTrigger className="min-h-9" value="security">{t("account.tab.security")}</TabsTrigger>
           </TabsList>
         </Tabs>
@@ -143,6 +145,9 @@ export function AccountDashboard({ session, coordination, onSignOut, onSessionLo
             onSessionLost={() => onSessionLost()}
             onReauthenticate={onSignOut}
           />
+        )}
+        {tab === "system" && (
+          <AccountSystem key={`${session.principal.id}:${session.expiresAt}`} credential={ACCOUNT_CREDENTIAL} coordination={coordination} onSessionLost={plainSessionLost} />
         )}
         {tab === "security" && <AccountSecurity onEnrollmentComplete={message => onSignOutAfterEnrollment(message)} onSessionLost={onSessionLost} />}
       </main>

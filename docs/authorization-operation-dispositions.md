@@ -184,7 +184,7 @@ authorization in a transport. `29cf8fa5` delta 1 specifies the shapes:
 
 | Shape | Operations | Phases and limits |
 | --- | --- | --- |
-| `query` | `project.worktrees`, `test_preset.list`, `test_run.lookup_intent`, `directory.browse`, `backup.preview` | (1) Initial authorization and resolution in an admitted phase; (2) asynchronous work outside admission; (3) a fresh decision with the resolution unchanged before anything is released; a changed resolution or revoked authority releases nothing and answers as the new decision does. Caller cancellation abandons the work and releases nothing. Discovery is bounded and coalesced rather than repeated (for example 64 trees, 256 presets and 64 KiB for presets; the real-path root for directories). Nothing a query does is an effect the caller authorized: it persists nothing in the caller's name (`backup.preview` persists no restore request). |
+| `query` | `project.worktrees`, `test_preset.list`, `test_run.lookup_intent`, `directory.browse`, `diagnostics.mcp`, `backup.preview` | (1) Initial authorization and resolution in an admitted phase; (2) asynchronous work outside admission; (3) a fresh decision with the resolution unchanged before anything is released; a changed resolution or revoked authority releases nothing and answers as the new decision does. Caller cancellation abandons the work and releases nothing. Discovery is bounded and coalesced rather than repeated (for example 64 trees, 256 presets and 64 KiB for presets; the real-path root for directories). Nothing a query does is an effect the caller authorized: it persists nothing in the caller's name (`backup.preview` persists no restore request). |
 | `stream`, one event | `project.wait`, `test_run.wait` | Initial authorization; idle waiting with no work in admission; re-resolution when the wait ends; authorization again before the event is released (release authorization); cancellation through `return()`; waiter limits; default timeout 10 s, maximum 20 s (the matrix, `status-service.ts:11-12`). At most one event is delivered. |
 | `stream`, long-lived | `events.subscribe` | Every event is authorized and projected per subscriber; SSE is the adapter. Controller-wide events are aggregates released under `any_project(project:read)`. |
 
@@ -347,7 +347,7 @@ for the claim to expire (owner decision `fb1567d5`). The preserved invariants pe
 
 Profile structure and literal values are separate operations, for reads and
 writes, for development and test profiles ([section 4.2](#42-profile-structure-and-literal-values)).
-Every mutation here except `godot_web.rebuild` carries `claim_holder_if_claimed`
+Every mutation here carries `claim_holder_if_claimed`
 on the slot `claim` (the project's claim, possibly absent): `allOf(<permission> on project,
 claim_holder_if_claimed on claim)`. Existing reservation and worktree checks
 stay as lifecycle invariants ([section 4.1](#41-lifecycle-invariants-and-the-claim-rule)).
@@ -373,8 +373,8 @@ stay as lifecycle invariants ([section 4.1](#41-lifecycle-invariants-and-the-cla
 | `test_profile.delete` | mutation | `project`, `claim` | `allOf(config:write on project, claim_holder_if_claimed on claim)` | `claim_holder_if_claimed` | - | declared: built-in and assigned profiles are refused before the delete | yes | H M C | |
 | `test_preset.assign_profile` | mutation | `project`, `claim` | `allOf(config:write on project, claim_holder_if_claimed on claim)` | `claim_holder_if_claimed` | - | declared: unknown profile refused before the write | yes | H M C | |
 | `godot_web.configure` | mutation | `project`, `claim` | `allOf(config:write on project, claim_holder_if_claimed on claim)` | `claim_holder_if_claimed` | - | declared: the stopped-server precondition and discovery before the write | yes | H M C | Rechecks after discovery; awaits discovery then writes without a recheck today (`575a4fe8`, point 1). The predicate is applied by the rule that covers every configuration write ([section 4.1](#41-lifecycle-invariants-and-the-claim-rule)). |
-| `godot_web.status` | read | `project` | `project:read on project` | - | - | - | no | H M C | Field allowlist ([section 4.9](#49-sensitive-output-allowlists)). |
-| `godot_web.rebuild` | mutation | `project` | `runtime:control on project` | - | - | declared: an in-flight export is coalesced, not refused | yes | H M C | OPEN-15. Background work keeps an immutable authorization specification carrying the requester's authority; lifecycle and queue guards stay. |
+| `godot_web.status` | read | `project` | `project:read on project` | - | - | - | no | H M C | The failure text needs `logs:read` and the configuration `config:read`. Field allowlist ([section 4.9](#49-sensitive-output-allowlists)). |
+| `godot_web.rebuild` | mutation | `project`, `claim` | `allOf(runtime:control on project, claim_holder_if_claimed on claim)` | `claim_holder_if_claimed` | - | declared: an in-flight export is coalesced, not refused | yes | H M C | OPEN-15. D3-8 keeps the released refusal under another holder's claim. Background work keeps an immutable authorization specification carrying the requester's authority; lifecycle and queue guards stay. |
 
 ### 3.6 Test runs
 
@@ -398,16 +398,16 @@ stay as lifecycle invariants ([section 4.1](#41-lifecycle-invariants-and-the-cla
 
 | Id | Kind | Resources | Requirement | Needs | Flags | Commit | Retain | Surfaces | Projection and notes |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `storage.read` | read | `project` | `storage:read on project` | - | - | - | no | H M C | One worktree path, last 16 history points. |
-| `storage.refresh` | mutation | `project` | `storage:manage on project` | - | - | declared: path validation before the scan is queued | yes | H M C | OPEN-15: explicit scans only. Queues a scan; the queued work carries the requester's immutable authority. Lifecycle and queue guards stay. |
-| `storage.cache_delete` | mutation | `project` | `storage:manage on project` | - | - | declared: path and cache kind are validated before the removal | yes | H M C | Deletes files. Rechecks after the filesystem awaits and before the removal. |
+| `storage.read` | read | `project` | `storage:read on project` | - | - | - | no | H M C | Stored measurements only; a supplied path is never opened. One worktree carries its last 16 history points and its five largest directories. Up to 64 worktrees can be read at once without them (D3-8). A failed scan is a flag without its message. |
+| `storage.refresh` | mutation | `project` | `storage:manage on project` | - | - | declared: path validation before the scan is queued | yes | H M C | OPEN-15: explicit scans only. Queues a scan; the queued work carries the requester's immutable authority, checked again when the scan starts. A scan that is already pending answers the request as well. Lifecycle and queue guards stay. |
+| `storage.cache_delete` | mutation | `project`, `claim` | `storage:manage on project` | - | - | declared: worktree, cache directory and guards are validated before the removal | yes | H M C | Deletes files. Any claim pinning the worktree refuses it, the caller's own included. Rechecks after the filesystem awaits and before the removal. |
 | `capacity.read` | read | none | `any_project(project:read)` | `any_project` | - | - | no | H M C | OPEN-4. Aggregate counts for a caller holding `project:read` on at least one project; slot holders filtered per project by `claims:manage`. A collection requirement alone is not the gate: the rule is implemented at release. |
 | `capacity.detail_read` | read | none | `installation capacity:read` | - | - | - | no | H M C | Installation-wide detail. Works for an `admin` on an installation with no projects. No matrix row: a split of row 6.4. |
 | `capacity.set` | mutation | none | `installation capacity:write` | - | - | entry: an absolute-value write, no typed refusal known | no | H M C | OPEN-16: capacity limits. Idempotent by nature. |
 | `test_queue.read` | read | none | `any_project(project:read)` | `any_project` | - | - | no | H M C | Limit, running, queued, available and whether the queue takes work; no reason, no identities. |
 | `test_queue.set` | mutation | none | `installation settings:write` | - | - | entry: as `capacity.set` | no | H M C | OPEN-16: the test-queue settings (maximum parallel runs). `settings:write` guards actual controller settings; no generic settings operation is invented to consume it. |
 | `runtime_logs.read` | read | `project` | `logs:read on project` | - | - | - | no | H M C | Always bounded and credential-redacted. Application output may still hold secrets. |
-| `diagnostics.mcp` | read | none | `installation diagnostics:read` | - | - | - | no | H M C | MCP session and diagnostic snapshot. Field allowlist ([section 4.9](#49-sensitive-output-allowlists)). |
+| `diagnostics.mcp` | query | none | `installation diagnostics:read` | `query` | - | - | no | H M C | MCP session and diagnostic snapshot, the state of the MCP server and the listen address of the controller. A query since D3-8, because the snapshot is collected asynchronously. Field allowlist ([section 4.9](#49-sensitive-output-allowlists)). |
 | `events.subscribe` | stream | none | `any_project(project:read)` for controller-wide events; per project events by `project:read on project` | `any_project` | - | - | no | H (SSE framing); M and C excluded (MCP keeps `project.wait`) | OPEN-9. A registry stream with SSE as its adapter: every event is authorized and projected per subscriber. Replaces the one-event-for-all broadcast. |
 | `directory.browse` | query | none | `installation projects:create` | `query` | - | - | no | H M C | OPEN-8. Listing confined to the configured browse root by real path. A maintainer without `projects:create` types the TLS path by hand. |
 
@@ -1280,7 +1280,7 @@ stream). Changes against it:
 | Added: capacity detail | `capacity.detail_read` |
 | Added: import by destination | `project.create_from_import` (`knowledge.project_import` stays for the existing project) |
 | Added: coordination sessions | `coordination.open`, `coordination.renew`, `coordination.close` |
-| Kind changed to `query` | `project.worktrees`, `test_preset.list`, `test_run.lookup_intent`, `directory.browse`, `backup.preview` |
+| Kind changed to `query` | `project.worktrees`, `test_preset.list`, `test_run.lookup_intent`, `directory.browse`, `diagnostics.mcp`, `backup.preview` |
 | Kind changed from `wait` to bounded `stream` | `project.wait`, `test_run.wait` |
 | Renamed | none; `vault.write` never was an id (the ids are `vault.import` and `vault.update`) |
 
@@ -1659,12 +1659,12 @@ Requirement forms that need a contract extension of section 1.2:
 
 | Form | Operations |
 | --- | --- |
-| `claim_holder_if_claimed` | `runtime.start`, `runtime.restart`, `runtime.stop`, `runtime.switch`, and the 13 configuration mutations of section 3.5 |
+| `claim_holder_if_claimed` | `runtime.start`, `runtime.restart`, `runtime.stop`, `runtime.switch`, and the 14 mutations of section 3.5 |
 | `any_project(P)` | `capacity.read`, `test_queue.read`, `events.subscribe` (controller-wide events) |
 | `schedule_owner` | `user_backup.overview`, `save`, `status`, `artifact` |
 | `request_submitter`, resource kind `remote_request` | `remote_verification.get`, `get_logs`, `cancel`, `worker.poll` |
 | `intent_origin` | `test_run.lookup_intent` |
-| Kind `query` | `project.worktrees`, `test_preset.list`, `test_run.lookup_intent`, `directory.browse`, `backup.preview` |
+| Kind `query` | `project.worktrees`, `test_preset.list`, `test_run.lookup_intent`, `directory.browse`, `diagnostics.mcp`, `backup.preview` |
 | Bounded one-event stream | `project.wait`, `test_run.wait` |
 | Expected transition | `registration.move`, `registration.detach`, `claim.acquire`, `claim.release`, `claim.force_release`, `runtime.switch`, `user_backup.save` |
 | Secret-safe retention | the nine operations of section 4.3; token delivery for `account.token_issue` |

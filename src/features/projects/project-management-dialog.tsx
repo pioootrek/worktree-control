@@ -19,6 +19,7 @@ import {
   projectMutation,
   type ProjectId, type ProjectMutationId, type ProjectMutationResults, type ProjectReadCredential, type RegistrationId,
 } from "@/features/projects/project-reads-client";
+import { useSystemSession } from "@/features/system/system-session";
 import type { TranslationKey, TranslationValues } from "@/i18n/messages";
 import { useI18n } from "@/i18n/provider";
 
@@ -139,6 +140,9 @@ export function ProjectManagementDialog({
   );
 }
 
+/** The dialog only browses with its system session: it writes nothing there. */
+const nothing = () => undefined;
+
 type Notice =
   | { tone: "success" | "warning"; key: TranslationKey; values?: TranslationValues }
   | { tone: "failure"; failure: MutationFailure };
@@ -174,6 +178,9 @@ function ManagementSession({ credential, coordination, onSessionLost, onChanged,
   const mounted = useRef(false);
   const heading = useRef<HTMLHeadingElement>(null);
   const { snapshot, load, refresh } = reads;
+  const system = useSystemSession({ credential, tab: coordination, notify: nothing, onChanged: nothing, onSessionLost });
+  // `directory.browse` needs `projects:create`; without it the path is typed.
+  const browse = snapshot && createHint(snapshot.description) === "allowed" ? system : null;
 
   const go = (next: View) => {
     current.current = next;
@@ -357,7 +364,7 @@ function ManagementSession({ credential, coordination, onSessionLost, onChanged,
       break;
     case "create":
       body = (
-        <CreateProjectForm credential={credential} hint={createHint(snapshot.description)} pending={pending} headingRef={heading}
+        <CreateProjectForm browse={browse} hint={createHint(snapshot.description)} pending={pending} headingRef={heading}
           onCancel={() => navigate({ kind: "list" })}
           onSubmit={input => void submit("project.create", input, result => ({
             view: { kind: "project", projectId: result.project.projectId as ProjectId },
@@ -387,7 +394,7 @@ function ManagementSession({ credential, coordination, onSessionLost, onChanged,
       const detail = snapshot.detailFor === projectId ? snapshot.detail : null;
       const project = detail ?? listed(projectId);
       body = (
-        <AttachRepositoryForm credential={credential} projectId={projectId} projectName={project?.name ?? projectId}
+        <AttachRepositoryForm browse={browse} projectId={projectId} projectName={project?.name ?? projectId}
           archived={project?.status === "archived"} hint={manageHint(snapshot.description, projectId)} pending={pending} headingRef={heading}
           onCancel={() => navigate({ kind: "project", projectId })}
           onSubmit={input => void submit("registration.attach", input, result => ({

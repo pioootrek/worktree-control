@@ -21,6 +21,7 @@ import { AccountRegistrationControls } from "@/features/account/account-registra
 import { AccountRegistrationConfiguration } from "@/features/account/account-registration-configuration";
 import { AccountRegistrationValues } from "@/features/account/account-registration-values";
 import { AccountRegistrationTests } from "@/features/account/account-registration-tests";
+import { AccountRegistrationSystem } from "@/features/account/account-registration-system";
 import type { ProjectPermission } from "@/shared/contracts/operations";
 import type { TabCoordination } from "@/features/coordination/tab-coordination";
 
@@ -46,7 +47,8 @@ import type { TabCoordination } from "@/features/coordination/tab-coordination";
  * coordination session, which originates the runs it enqueues and alone may
  * cancel them. They show with the controls, read the recent runs only when the
  * account opens them, and read a run's status and its output separately, in
- * its detail, on request.
+ * its detail, on request. Storage, runtime logs and Godot Web (D3-8a) are
+ * sections of `AccountRegistrationSystem`, read only once opened.
  * An account that holds `secrets:*` without `project:read` sees no project in
  * `project.list`; `AccountRegistrationValues`, below the list whatever it
  * shows, reaches the values of a registration it names by ID without reading
@@ -496,6 +498,7 @@ function ProjectDetail({ project, credential, coordination, refreshes, onAccessL
       ? new Set<ProjectPermission>([
         "claims:manage", "runtime:control", "runtime:administer",
         "config:read", "config:write", "secrets:read", "secrets:write", "profiles:select", "tests:read", "tests:run",
+        "project:read", "storage:read", "storage:manage", "logs:read",
       ])
       : new Set(entry?.permissions ?? []));
   }, [credential, onSessionLost, projectId, read]);
@@ -650,6 +653,8 @@ function RegistrationItem({ registration, controls, permissions, worktrees, cred
       <AccountRegistrationConfiguration registration={registration} permissions={permissions} mappingVersion={controls.view.mappingVersion}
         credential={credential} coordination={coordination} onSessionLost={onSessionLost} nameId={nameId} />
       <AccountRegistrationTests registration={registration} permissions={permissions} controls={controls}
+        credential={credential} coordination={coordination} onSessionLost={onSessionLost} nameId={nameId} />
+      <AccountRegistrationSystem registration={registration} permissions={permissions} view={controls.view} worktrees={worktrees}
         credential={credential} coordination={coordination} onSessionLost={onSessionLost} nameId={nameId} />
     </li>
   );

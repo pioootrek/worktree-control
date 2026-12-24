@@ -390,7 +390,7 @@ export interface CoordinationSubject {
 /** One presentation's admission for the whole life of its context. @internal */
 export interface CoordinationAdmission {
   readonly kind: CoordinationKind;
-  /** Revalidate the installation and policy alone for an accepted, unclaimed test job. */
+  /** Revalidate the installation and policy alone for accepted work without a claim. */
   checkPolicy(): void;
   /**
    * One phase: re-reads the live policy and the stored row and compares them

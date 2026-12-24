@@ -1,5 +1,6 @@
 import type { TestRunOperationId } from "../shared/contracts/test-run-operations";
 import type { ConfigurationOperationId } from "../shared/contracts/configuration-operations";
+import type { SystemOperationId } from "../shared/contracts/system-operations";
 import { decodeProviderJson } from "./authentication-provider-configuration";
 import { chmodSync, lstatSync, mkdirSync, unlinkSync, type Stats } from "node:fs";
 import { createServer, request as httpRequest, type Server } from "node:http";
@@ -15,8 +16,6 @@ import { ProviderAdminError, providerAdminErrorBody, parseStrictProviderJson } f
 import { createOperationsHttp, fallbackFailure, type OperationsHttpRuntime } from "./transports/operations-http";
 
 const BODY_LIMIT = 16 * 1024;
-/** Project commands carry Godot Web configuration files of up to 64 KiB plus the command envelope. */
-const PROJECT_BODY_LIMIT = 96 * 1024;
 
 export interface AdminSocketServer {
   server: Server;
@@ -71,18 +70,16 @@ export async function listenAdminSocket(
         let size = 0;
         for await (const chunk of request) {
           size += (chunk as Buffer).length;
-          if (size > PROJECT_BODY_LIMIT) throw new ProviderAdminError("invalid_input");
+          if (size > BODY_LIMIT) throw new ProviderAdminError("invalid_input");
           chunks.push(chunk as Buffer);
         }
         clearTimeout(deadline);
         let body: unknown;
         try { body = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks))); }
         catch { throw new ProviderAdminError("invalid_input"); }
-        const projectCommand = typeof body === "object" && body !== null && "command" in body && body.command === "project";
-        if (size > BODY_LIMIT && !projectCommand) throw new ProviderAdminError("invalid_input");
         // Retired commands are terminal even when the supplied handler accepts arbitrary input.
         if (typeof body === "object" && body !== null && "command" in body
-          && (body.command === "identity-admin" || body.command === "test-run-admin")) {
+          && (body.command === "identity-admin" || body.command === "test-run-admin" || body.command === "mcp-diagnostics")) {
           return reply(404, { error: "Unknown admin operation." });
         }
         provider = typeof body === "object" && body !== null && "command" in body && body.command === "auth-provider";
@@ -201,7 +198,7 @@ function replyHeaders(raw: readonly string[]): AdminReplyHeaders {
 export interface AdminSocketReply {
   path: "/api/operations/session.describe" | "/api/operations/project.list" | "/api/operations/project.status" | "/api/operations/project.worktrees"
     | "/api/operations/project.wait"
-    | `/api/operations/${ClaimOperationId | RuntimeOperationId | ConfigurationOperationId | TestRunOperationId}`
+    | `/api/operations/${ClaimOperationId | RuntimeOperationId | ConfigurationOperationId | TestRunOperationId | SystemOperationId}`
     | "/api/operations/knowledge.create_thread" | `/api/operations/knowledge.${KnowledgeContentName}`
     | `/api/operations/knowledge.${KnowledgeAttachmentName}`
     | "/api/operations/account.list" | "/api/operations/account.get" | "/api/operations/account.create" | "/api/operations/account.disable"

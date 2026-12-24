@@ -2,6 +2,7 @@ import { TEST_RUN_RESULT_MAX_BYTES } from "@/shared/contracts/test-run-results";
 import { isTestRunOperationId, parseTestRunInput } from "@/shared/contracts/test-run-operations";
 import { configurationLargeReads, configurationStructureWrites, configurationValueWrites, CONFIGURATION_VALUE_BYTES } from "@/shared/contracts/configuration-limits";
 import { isConfigurationOperationId } from "@/shared/contracts/configuration-operations";
+import { isSystemOperationId } from "@/shared/contracts/system-operations";
 import { RUNTIME_METRICS_RESPONSE_BYTES, runtimeExtensionMs, TEST_ARGUMENT_BODY_BYTES } from "./runtime-limits";
 import type { ServerResponse, IncomingMessage } from "node:http";
 import { CONTROLLER_TOKEN_HEADER, LEGACY_CONTROLLER_TOKEN_HEADER } from "@/shared/controller-token";
@@ -155,8 +156,15 @@ const KNOWLEDGE_ATTACHMENT_LARGE_RESPONSES = Object.freeze(["attachment", "attac
  */
 const PROJECT_REGISTRATION_BODY_BYTES = 256 * 1024;
 const PROJECT_REGISTRATION_WRITES = Object.freeze(["project.create", "registration.attach"] as const);
-/** The allowances the worker listener does not take: it serves no project mutation. */
-const WORKER_DEFAULT_OPERATIONS: ReadonlySet<string> = new Set([...PROJECT_REGISTRATION_WRITES, ...configurationStructureWrites, ...configurationValueWrites]);
+/**
+ * The two system operations whose valid input can exceed unix's 16 KiB and the
+ * 64 KiB of API and MCP: up to 64 worktree paths, and a Godot Web configuration.
+ */
+const SYSTEM_BODY_BYTES = 256 * 1024;
+const SYSTEM_LARGE_REQUESTS = Object.freeze(["storage.read", "godot_web.configure"] as const);
+/** The allowances the worker listener does not take: it serves none of these operations. */
+const WORKER_DEFAULT_OPERATIONS: ReadonlySet<string> = new Set([...PROJECT_REGISTRATION_WRITES, ...configurationStructureWrites, ...configurationValueWrites,
+  ...SYSTEM_LARGE_REQUESTS]);
 
 /**
  * A manifest's shape: at most 10,000 entries of at most five fields each,
@@ -192,6 +200,7 @@ export const OPERATIONS_HTTP_LIMITS = Object.freeze({ bodyBytes: 64 * 1024, unix
     ...configurationValueWrites.map((id): [string, number] => [id, CONFIGURATION_VALUE_BYTES]),
     ...configurationStructureWrites.map((id): [string, number] => [id, 64 * 1024]),
     ...PROJECT_REGISTRATION_WRITES.map((id): [string, number] => [id, PROJECT_REGISTRATION_BODY_BYTES]),
+    ...SYSTEM_LARGE_REQUESTS.map((id): [string, number] => [id, SYSTEM_BODY_BYTES]),
   ])) as Readonly<Record<string, number>>,
   operationJson: Object.freeze(Object.fromEntries<OperationsJsonCeiling>([
     ...KNOWLEDGE_CONTENT_SHAPED_WRITES.map((name): [string, OperationsJsonCeiling] => [`knowledge.${name}`, KNOWLEDGE_CONTENT_JSON]),
@@ -592,7 +601,7 @@ export function createOperationsHttp(options: {
       // Even a misconfigured registry cannot expose coordination-based work or
       // either human-only force operation to the worker listener.
       if (listener === "worker" && (parsed.operation === "project.wait" || isTestRunOperationId(parsed.operation) || isConfigurationOperationId(parsed.operation)
-        || parsed.operation.startsWith("claim.") || parsed.operation.startsWith("runtime."))) {
+        || isSystemOperationId(parsed.operation) || parsed.operation.startsWith("claim.") || parsed.operation.startsWith("runtime."))) {
         writeRefusal(failure("not_found", "operation_not_found")); return;
       }
       if (request.method !== "POST") {

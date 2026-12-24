@@ -1,6 +1,6 @@
 "use client";
 
-import { HardDrive, LoaderCircle, RefreshCw, Trash2 } from "lucide-react";
+import { AlertTriangle, HardDrive, LoaderCircle, RefreshCw, Trash2 } from "lucide-react";
 import { useState } from "react";
 
 import {
@@ -17,7 +17,9 @@ import {
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { useI18n } from "@/i18n/provider";
-import type { WorktreeStorageHistoryPoint, WorktreeStorageSnapshot } from "@/shared/contracts";
+import { systemFailureMessage } from "@/features/system/system-session";
+import type { WorktreeStorageHistoryPoint } from "@/shared/contracts";
+import type { StorageView } from "./resource-summary";
 
 function formatBytes(bytes: number | null): string {
   if (bytes === null) return "—";
@@ -39,39 +41,46 @@ function linePoints(history: WorktreeStorageHistoryPoint[], key: "totalBytes" | 
   }).join(" ");
 }
 
+/**
+ * One worktree's stored measurement and its two writes. Nothing here measures on its own: a scan runs only when the
+ * user asks for it. The deletion names the worktree and the directory before it is sent, and its refusal or unknown
+ * outcome stays in the open confirmation, where the same decision can be repeated.
+ */
 export function WorktreeStoragePanel({
+  worktreePath,
   selected,
   blockedReason,
   readOnly,
+  manageable = true,
   refresh,
   deleteCache,
 }: {
-  selected: WorktreeStorageSnapshot;
+  worktreePath: string;
+  /** Null when the measurement was not released to this session. */
+  selected: StorageView | null;
   blockedReason: string | null;
   readOnly: boolean;
+  /** A hint of `storage:manage`; without it neither write is offered. */
+  manageable?: boolean;
   refresh: (path: string) => Promise<void>;
   deleteCache: (path: string) => Promise<void>;
 }) {
-  const { locale, t } = useI18n();
+  const { t } = useI18n();
   const [operationError, setOperationError] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
   const [deletePending, setDeletePending] = useState(false);
   const [deleteOpen, setDeleteOpen] = useState(false);
 
-  const scanning = selected.status === "pending" || selected.status === "scanning";
+  const scanning = selected?.status === "pending" || selected?.status === "scanning";
   const deleteBlocked = scanning || blockedReason !== null;
-  const maximum = Math.max(...selected.history.flatMap(({ totalBytes, nextBytes }) => [totalBytes, nextBytes]), 1);
-  const totalPoints = linePoints(selected.history, "totalBytes", maximum);
-  const nextPoints = linePoints(selected.history, "nextBytes", maximum);
-  const largest = Math.max(...selected.topDirectories.map(({ bytes }) => bytes), 1);
 
   const requestRefresh = async () => {
     setOperationError(null);
     setPending(true);
     try {
-      await refresh(selected.worktreePath);
+      await refresh(worktreePath);
     } catch (cause) {
-      setOperationError(cause instanceof Error ? cause.message : String(cause));
+      setOperationError(systemFailureMessage(cause, t("projectManage.failure.failed")));
     } finally {
       setPending(false);
     }
@@ -82,33 +91,41 @@ export function WorktreeStoragePanel({
     setOperationError(null);
     setDeletePending(true);
     try {
-      await deleteCache(selected.worktreePath);
+      await deleteCache(worktreePath);
       setDeleteOpen(false);
     } catch (cause) {
-      setOperationError(cause instanceof Error ? cause.message : String(cause));
+      setOperationError(systemFailureMessage(cause, t("projectManage.failure.failed")));
     } finally {
       setDeletePending(false);
     }
   };
 
+  const failure = operationError
+    ? <Alert variant="destructive" role="alert" data-storage-failure><AlertTriangle aria-hidden /><AlertDescription className="break-words">{operationError}</AlertDescription></Alert>
+    : null;
+  const blocked = deleteBlocked ? blockedReason ?? t("storage.waitBeforeDelete") : null;
+
   return (
-    <div className="space-y-4">
-      {operationError ? <Alert variant="destructive"><AlertDescription>{operationError}</AlertDescription></Alert> : null}
-      <div>
+    <div className="space-y-4" data-storage-panel={selected?.status ?? "unread"}>
+      {deleteOpen ? null : failure}
+      {manageable ? <div>
         <div className="flex flex-wrap gap-2">
           <Button variant="outline" onClick={() => void requestRefresh()} disabled={pending || deletePending || scanning || readOnly}>
             {pending || scanning ? <LoaderCircle className="animate-spin motion-reduce:animate-none" aria-hidden /> : <RefreshCw aria-hidden />}
-            {t("storage.refresh")}
+            {t(selected && !selected.measuredAt ? "storage.measure" : "storage.refresh")}
           </Button>
-          <AlertDialog open={deleteOpen} onOpenChange={setDeleteOpen}>
+          <AlertDialog open={deleteOpen} onOpenChange={next => { if (next) setOperationError(null); setDeleteOpen(next); }}>
             <AlertDialogTrigger asChild>
               <Button variant="destructive" disabled={deleteBlocked || pending || deletePending || readOnly}><Trash2 aria-hidden />{t("storage.deleteNext")}</Button>
             </AlertDialogTrigger>
             <AlertDialogContent>
               <AlertDialogHeader>
                 <AlertDialogTitle>{t("storage.deleteTitle")}</AlertDialogTitle>
-                <AlertDialogDescription>{t("storage.deleteDescription", { worktree: selected.worktreePath })}</AlertDialogDescription>
+                <AlertDialogDescription>{t("storage.deleteDescription", { worktree: worktreePath })}</AlertDialogDescription>
               </AlertDialogHeader>
+              <p className="break-all rounded-md border bg-muted/50 p-2 font-mono text-xs" data-delete-target>{`${worktreePath}/.next`}</p>
+              {failure}
+              {blocked ? <p className="text-sm text-muted-foreground">{blocked}</p> : null}
               <AlertDialogFooter>
                 <AlertDialogCancel disabled={deletePending}>{t("common.cancel")}</AlertDialogCancel>
                 <AlertDialogAction
@@ -123,19 +140,32 @@ export function WorktreeStoragePanel({
             </AlertDialogContent>
           </AlertDialog>
         </div>
-      </div>
+      </div> : null}
 
-      {deleteBlocked ? <p className="text-xs text-muted-foreground">{blockedReason ?? t("storage.waitBeforeDelete")}</p> : null}
+      {manageable && blocked ? <p className="text-xs text-muted-foreground">{blocked}</p> : null}
+      {selected ? <StorageMeasurement selected={selected} scanning={scanning} /> : null}
+    </div>
+  );
+}
 
+function StorageMeasurement({ selected, scanning }: { selected: StorageView; scanning: boolean }) {
+  const { locale, t } = useI18n();
+  const maximum = Math.max(...selected.history.flatMap(({ totalBytes, nextBytes }) => [totalBytes, nextBytes]), 1);
+  const totalPoints = linePoints(selected.history, "totalBytes", maximum);
+  const nextPoints = linePoints(selected.history, "nextBytes", maximum);
+  const largest = Math.max(...selected.topDirectories.map(({ bytes }) => bytes), 1);
+
+  return (
+    <>
       {scanning && !selected.measuredAt ? (
-        <div className="flex items-center gap-2 rounded-lg border border-border p-4 text-sm text-muted-foreground">
+        <div role="status" className="flex items-center gap-2 rounded-lg border border-border p-4 text-sm text-muted-foreground">
           <LoaderCircle className="size-4 animate-spin motion-reduce:animate-none" aria-hidden />
           {selected.status === "scanning" ? t("storage.scanning") : t("storage.queued")}
         </div>
       ) : selected.status === "unmeasured" ? (
         <p className="rounded-lg border border-border p-4 text-sm text-muted-foreground">{t("storage.unmeasured")}</p>
       ) : selected.status === "unavailable" && !selected.measuredAt ? (
-        <p className="rounded-lg border border-destructive/30 p-4 text-sm text-destructive">{t("storage.unavailable")}{selected.error ? ` ${selected.error}` : ""}</p>
+        <p className="rounded-lg border border-destructive/30 p-4 text-sm text-destructive">{t("storage.unavailable")}</p>
       ) : (
         <>
           {scanning && selected.measuredAt && <p className="text-xs text-muted-foreground">{t("storage.refreshingPrevious")}</p>}
@@ -186,7 +216,7 @@ export function WorktreeStoragePanel({
           </div>
         </>
       )}
-    </div>
+    </>
   );
 }
 

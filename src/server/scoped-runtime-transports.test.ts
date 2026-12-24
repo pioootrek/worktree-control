@@ -16,7 +16,6 @@ import type { RuntimeSnapshot, Worktree } from "@/shared/contracts";
 import type { RuntimeAction } from "@/shared/contracts/runtime-access";
 import { IDENTITY_REMOVED, removedCommandRefusal } from "../cli/help";
 import { ControlService } from "./control-service";
-import type { DirectoryBrowser } from "./directory-browser";
 import { EventStream } from "./events";
 import type { GitWorktreeReader } from "./git-worktrees";
 import { createControllerServer } from "./http-server";
@@ -117,7 +116,7 @@ async function fixture(clock?: ManualMcpClock, eagerClients = true) {
   const issued = [issue(0), issue(1)];
   const events = new EventStream();
   cleanups.push(() => events.close());
-  const web = createControllerServer({ service, identity, authentication, events, directoryBrowser: {} as DirectoryBrowser, webRoot: directory, host: "127.0.0.1", port: 0, accessToken: "pairing", mcpStatus: () => ({ phase: "disabled", endpoint: null, transport: "streamable-http", network: "loopback", authentication: "bearer", activeSessions: 0 }) });
+  const web = createControllerServer({ service, identity, authentication, events, webRoot: directory, host: "127.0.0.1", port: 0, accessToken: "pairing", mcpStatus: () => ({ phase: "disabled", endpoint: null, transport: "streamable-http", network: "loopback", authentication: "bearer", activeSessions: 0 }) });
   const mcp = createMcpControllerServer({ service, identity, authentication, port: 0, accessToken: "legacy", sessionClock: clock });
   for (const controller of [web, mcp]) {
     await new Promise<void>((resolve, reject) => { controller.server.once("error", reject); controller.server.listen(0, "127.0.0.1", resolve); });
@@ -142,12 +141,6 @@ async function fixture(clock?: ManualMcpClock, eagerClients = true) {
   });
   const expectSecretFree = (output: string) => {
     for (const secret of [SENTINEL, "PRIVATE_API_KEY", "PRIVATE_STAGE_KEY", "agent:mcp:", ...issued.map(entry => entry.token)]) expect(output).not.toContain(secret);
-  };
-  const call = async (client: Client, name: string, input: Record<string, unknown> = {}) => {
-    const result = await client.callTool({ name, arguments: input });
-    const output = (result.content as Array<{ text: string }>)[0].text;
-    expectSecretFree(output);
-    return { error: result.isError === true, output, value: result.isError ? undefined : JSON.parse(output) };
   };
   // The project target left wait_for_status_change for project.wait on /mcp/operations (D3-3c), no /mcp tool reads a
   // project's status any more, and the scoped status view left with the scoped runtime service (D3-4/D3-5). `status`
@@ -222,7 +215,7 @@ async function fixture(clock?: ManualMcpClock, eagerClients = true) {
     return claimed.claim;
   };
   const liveClaim = (index = 0) => store.claimSlots().readSlot(projects[index].id, Date.now())?.claim ?? null;
-  return { paths, store, service, identity, authority, agentTokens, installation, installationToken, projects, agents, issued, clients, processes, runtimes, git, issue, grant, connect, admin, call, status, authenticated, toolNames, expectRetiredReadsAbsent, expectScopedToolsRetired, sessionClaim, liveClaim, base };
+  return { paths, store, service, identity, authority, agentTokens, installation, installationToken, projects, agents, issued, clients, processes, runtimes, git, issue, grant, connect, admin, status, authenticated, toolNames, expectUnknownTool, expectRetiredReadsAbsent, expectScopedToolsRetired, sessionClaim, liveClaim, base };
 }
 
 describe("scoped runtime HTTP/MCP/CLI boundaries", () => {
@@ -261,18 +254,13 @@ describe("scoped runtime HTTP/MCP/CLI boundaries", () => {
     const actions: RuntimeAction[] = [...configurationActions, "tests:run", "capacity:read"];
     f.grant(0, actions, undefined, 1);
     const client = await f.connect(f.issue(0, actions).token);
-    const names = (await client.listTools()).tools.map(tool => tool.name);
-    expect(names).toEqual(["get_server_capacity"]);
+    // D3-8a: capacity:read registers no tool or resource either; an agent reads the limit on /mcp/operations.
+    expect(await f.toolNames(client)).toEqual([]);
     const projectId = f.projects[0].id;
     const before = f.store.getProject(projectId);
     f.git.list.mockClear();
     for (const name of ["list_test_presets", "list_environment_profiles", "select_environment_profile",
-      "get_project_configuration", "set_test_preset_timeout"]) {
-      expect(names).not.toContain(name);
-      expect(await f.call(client, name, { projectId })).toEqual({
-        error: true, output: `MCP error -32602: Tool ${name} not found`, value: undefined,
-      });
-    }
+      "get_project_configuration", "set_test_preset_timeout", "get_server_capacity"]) await f.expectUnknownTool(client, name, { projectId });
     expect(f.git.list).not.toHaveBeenCalled();
     expect(f.store.getProject(projectId)).toEqual(before);
   });
@@ -311,15 +299,11 @@ describe("scoped runtime HTTP/MCP/CLI boundaries", () => {
       // After every refusal the stored scope still authorizes exactly as before.
       expect((await f.status(client, project.id)).value.actions).toEqual(all);
     }
-    // capacity:read keeps the one aggregate resource: the test queue and the retired project URIs are unknown resources there, with no template.
+    // D3-8a: capacity:read no longer brings the aggregate resource, so the session has no tool or resource method at all.
     f.grant(0, [...all, "capacity:read"], undefined, 1);
     const aggregate = await f.connect(f.issue(0, [...all, "capacity:read"]).token);
-    expect((await aggregate.listResources()).resources.map(resource => resource.uri)).toEqual(["worktree-switcher://capacity"]);
-    expect((await aggregate.listResourceTemplates()).resourceTemplates).toEqual([]);
-    for (const uri of ["worktree-switcher://tests/queue", "worktree-switcher://projects", `worktree-switcher://projects/${f.projects[0].id}/status`, `worktree-switcher://projects/${f.projects[0].id}/worktrees`]) {
-      await expect(aggregate.readResource({ uri })).rejects.toMatchObject({ code: -32602, message: expect.stringContaining(`Resource ${uri} not found`) });
-    }
-    for (const name of RETIRED_TOOLS) expect((await f.call(aggregate, name, { projectId: f.projects[0].id })).output).toBe(`MCP error -32602: Tool ${name} not found`);
+    await f.expectRetiredReadsAbsent(aggregate, [f.projects[0].id]);
+    await expect(aggregate.readResource({ uri: "worktree-switcher://capacity" })).rejects.toMatchObject({ code: METHOD_NOT_FOUND });
     expect(describeIdentity).not.toHaveBeenCalled();
     expect(f.processes.start).not.toHaveBeenCalled();
     expect(f.processes.stop).not.toHaveBeenCalled();

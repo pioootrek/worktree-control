@@ -24,6 +24,13 @@ wait for that interval before attempting a new initialize.
 
 ## Local administrative read
 
+On the **authorization integration branch** use the operation `diagnostics.mcp`
+with the installation permission `diagnostics:read`. On the controller host,
+run `printf '{}' | worktree-control system diagnostics.mcp --input-stdin`.
+The [operator guide](authentication.md#storage-capacity-logs-and-godot-web-integration-branch)
+lists the other surfaces. The observations below are unchanged. The rest of
+this section describes released versions.
+
 Run `worktree-control mcp diagnostics` against a running controller. For an
 isolated instance, supply `--data-dir PATH --state-dir PATH`, or use the existing
 path environment variables. The CLI sends the exact `mcp-diagnostics` command
@@ -142,6 +149,9 @@ to see which sessions still occupy places. Expand **Admission decisions
 and rate limit** to check why starts were refused. The session list below
 these readings covers the legacy endpoint alone.
 
+On the integration branch the view reads `POST /api/operations/diagnostics.mcp`,
+which decides on `diagnostics:read` in every mode and again before it answers.
+In released versions
 `GET /api/mcp/diagnostics` reads the same snapshot as the local operator
 CLI. In token mode it requires the current installation token. Legacy
 mode accepts the dashboard pairing header. Retired owner sessions and

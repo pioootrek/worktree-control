@@ -1522,7 +1522,7 @@ test("Accounts view: paged list, explicit detail with roles and token metadata, 
   expect(fixture.errors).toEqual([]);
 });
 
-const ACCOUNT_TABS = ["account.tab.projects", "knowledge.title", "account.tab.accounts", "account.tab.roles", "account.tab.security"] as const satisfies readonly TranslationKey[];
+const ACCOUNT_TABS = ["account.tab.projects", "knowledge.title", "account.tab.accounts", "account.tab.roles", "account.tab.system", "account.tab.security"] as const satisfies readonly TranslationKey[];
 
 /**
  * The account header's geometry: nothing scrolls sideways, every tab lies
@@ -1568,7 +1568,7 @@ async function expectUsableHeader(page: Page) {
   return { tabRows, headerHeight };
 }
 
-test("account header: five tabs and the controls stay reachable without overflow at phone widths in English and Polish, compact on desktop", async ({ page }) => {
+test("account header: six tabs and the controls stay reachable without overflow at phone widths in English and Polish, compact on desktop", async ({ page }) => {
   const fixture = await mountAccount(page, { preAuthenticated: true });
   await expect(page.getByRole("heading", { name: "Fixture Web" })).toBeVisible();
 
@@ -1593,7 +1593,7 @@ test("account header: five tabs and the controls stay reachable without overflow
         await expectUsableHeader(page);
       }
 
-      // Keyboard: the selected tab is in the Tab order, and the arrow keys move through all five and loop.
+      // Keyboard: the selected tab is in the Tab order, and the arrow keys move through all six and loop.
       await tab(ACCOUNT_TABS[0]).click();
       for (const [index, key] of ACCOUNT_TABS.entries()) {
         const next = ACCOUNT_TABS[(index + 1) % ACCOUNT_TABS.length]!;

@@ -11,10 +11,7 @@ import { webWorktreeKey } from "./launch-command";
 import { buildOperationsRuntime } from "./bootstrap/operations-runtime";
 import { ControlService } from "./control-service";
 import { runtimeStep, sessionClaimFixture, type RuntimeFixtureAction } from "./control-service-runtime-fixture";
-import { DirectoryBrowser } from "./directory-browser";
-import { EventStream } from "./events";
 import { SystemGitWorktreeReader } from "./git-worktrees";
-import { createControllerServer } from "./http-server";
 import { nullLogWriter } from "./log-writer";
 import { ProjectLifecycle } from "./modules/lifecycle";
 import { localPortInUse, ProcessManager } from "./process-manager";
@@ -60,7 +57,6 @@ writeFileSync("exports/web/index.pck", "pck");
   const state = join(root, "state");
   const store = new SqliteStateStore(join(root, "state.sqlite3")); cleanup.push(() => store.close());
   const admission = options.strict ? store.admission : undefined;
-  const events = new EventStream(admission);
   let runtimeChanged: (projectId: string) => void = () => undefined;
   const processes = new ProcessManager((projectId) => runtimeChanged(projectId), nullLogWriter, { admission });
   const gitReader = new SystemGitWorktreeReader();
@@ -87,19 +83,16 @@ writeFileSync("exports/web/index.pck", "pck");
   const settled = (id: string) => store.admission.run(() => service.registrationSettled(id));
   // Bootstrap construction above predates admission, as in the controller.
   if (options.strict) store.requireAdmission();
-  const http = createControllerServer({ service, directoryBrowser: new DirectoryBrowser(root), events, webRoot: root, host: "127.0.0.1", port: 0, accessToken: "fixture-token", admission,
-    mcpStatus: () => ({ phase: "running", endpoint: null, transport: "streamable-http", network: "loopback", authentication: "bearer", activeSessions: 0 }) });
-  cleanup.push(() => http.close());
-  await new Promise<void>((resolve) => http.server.listen(0, "127.0.0.1", resolve));
-  const base = `http://127.0.0.1:${(http.server.address() as AddressInfo).port}`;
-  const call = async (path: string, body?: unknown, method = body === undefined ? "GET" : "POST") => {
-    const response = await fetch(`${base}${path}`, { method, headers: { "Content-Type": "application/json", "X-Worktree-Control-Token": "fixture-token" }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
-    return { status: response.status, body: await response.json() as Record<string, unknown> };
+  const rebuild = (id: string) => godotWeb.rebuild(id, { recheck: () => undefined, dropped: () => undefined });
+  /** The admitted write of `godot_web.configure` with a null configuration; `bootstrap/system.test.ts` covers its guards. */
+  const disable = (id: string) => {
+    store.setProjectGodotWeb(id, godotWeb.resolveConfiguration(store.getProject(id)!, repository, null), "fixture");
+    godotWeb.configured(id, null);
   };
   // Runtime steps as the runtime operations take them: the service's effects with the real Git reader and port probe, under the registration hold.
   const effects = service.runtimeEffects({ git: gitReader, processes, portInUse: localPortInUse });
   const runtime = (id: string, action: RuntimeFixtureAction, worktreePath?: string) => runtimeStep(service, store, effects, id, action, worktreePath);
-  return { root, repository, store, service, processes, tests, call, gitReader, commands, lifecycle, godotWeb, registrations, detached, settled, runtime, port: await freePort() };
+  return { root, repository, store, service, processes, tests, gitReader, commands, lifecycle, godotWeb, rebuild, disable, registrations, detached, settled, runtime, port: await freePort() };
 }
 
 const config = { exporter: { kind: "command", command: ["node", "export.mjs"], outputDirectory: "exports/web" }, watch: { paths: ["game"], debounceMs: 100 } };
@@ -147,7 +140,7 @@ describe("godot-web application workflow", () => {
       await f.runtime(project.id, "stop");
       await vi.waitFor(() => expect(f.store.getTestRun(runId)).toMatchObject({ phase: "cancelled", telemetry: { finalizedAt: null } }));
       expect(f.store.countTestRuns(["queued", "running"], project.id)).toBe(0);
-      await f.godotWeb.configure(project.id, null);
+      f.disable(project.id);
       const exportStore = join(f.root, "state/godot-web", project.id);
       expect(existsSync(exportStore)).toBe(true);
       // The cancelled export's preflight still runs: the detach is refused and deletes nothing.
@@ -185,7 +178,7 @@ describe("godot-web application workflow", () => {
     await f.runtime(projectId, "start", f.repository);
     const preview = `http://127.0.0.1:${f.port}`;
     expect(await (await fetch(`${preview}/`)).text()).toContain("Waiting for the first complete Web export");
-    await vi.waitFor(async () => expect((await f.call(`/api/projects/${projectId}/godot-web`)).body.webExport).toMatchObject({ state: "ready" }), { timeout: 20_000, interval: 200 });
+    await vi.waitFor(() => expect(f.godotWeb.status(projectId)).toMatchObject({ state: "ready" }), { timeout: 20_000, interval: 200 });
     // The separate server observes the atomic pointer through fs.watch or its bounded poll.
     let entry!: Response;
     await vi.waitFor(async () => { entry = await fetch(`${preview}/`, { redirect: "manual" }); expect(entry.status).toBe(302); }, { timeout: 5_000, interval: 100 });
@@ -204,20 +197,17 @@ describe("godot-web application workflow", () => {
     // Dirty dev source is served but not certified.
     expect(f.store.listTestRuns(projectId)[0]).toMatchObject({ phase: "failed", source: { processOutcome: "passed", attribution: "uncertain" } });
 
-    const rebuild = await f.call(`/api/projects/${projectId}/godot-web/rebuild`, {});
-    expect(rebuild.status).toBe(202);
+    expect(["requested", "coalesced"]).toContain(f.rebuild(projectId));
     const snapshot = await f.service.projectSnapshot(projectId);
     expect(snapshot.webExport).toMatchObject({ worktreePath: f.repository, watcher: "watching" });
-    expect((await f.call(`/api/projects/${projectId}/godot-web`, { config: null })).status).toBe(400); // running server
 
     await f.runtime(projectId, "stop");
     await vi.waitFor(() => expect(f.store.countTestRuns(["queued", "running"], projectId)).toBe(0), { timeout: 20_000 });
-    expect(f.service.webExportStatus(projectId)).toMatchObject({ state: "stopped", watcher: "stopped" });
+    expect(f.godotWeb.status(projectId)).toMatchObject({ state: "stopped", watcher: "stopped" });
     await expect(fetch(`${preview}/`)).rejects.toThrow();
-    const disabled = await f.call(`/api/projects/${projectId}/godot-web`, { config: null });
-    expect(disabled.body.project).toMatchObject({ godotWeb: null });
-    expect(disabled.body.project).not.toHaveProperty("launchPreset");
-    expect(f.store.getProject(projectId)?.launchPreset).toBe("none");
+    f.disable(projectId);
+    expect(f.store.getProject(projectId)).toMatchObject({ launchPreset: "none", godotWeb: null });
+    expect(f.godotWeb.status(projectId)).toBeNull();
     const exportStore = join(f.root, "state/godot-web", projectId);
     expect(existsSync(exportStore)).toBe(true);
     await vi.waitFor(async () => expect(await f.settled(projectId)).toBe(true), { timeout: 20_000 });
@@ -232,16 +222,16 @@ describe("godot-web application workflow", () => {
     expect(existsSync(join(f.repository, "reports"))).toBe(false);
     await f.runtime(project.id, "start", f.repository);
     for (let iteration = 1; iteration <= 4; iteration += 1) {
-      if (iteration > 1) await f.call(`/api/projects/${project.id}/godot-web/rebuild`, {});
+      if (iteration > 1) f.rebuild(project.id);
       await vi.waitFor(() => {
-        expect(f.service.webExportStatus(project.id)).toMatchObject({ state: "ready", watcher: "watching", pendingRebuild: false });
+        expect(f.godotWeb.status(project.id)).toMatchObject({ state: "ready", watcher: "watching", pendingRebuild: false });
         expect(f.store.listTestRuns(project.id)).toHaveLength(iteration);
         expect(f.store.listTestRuns(project.id)[0]).toMatchObject({ phase: "passed", source: { attribution: "observed_match" } });
       }, { timeout: 20_000 });
       await new Promise((resolve) => setTimeout(resolve, 250));
       expect(f.store.listTestRuns(project.id)).toHaveLength(iteration);
     }
-    expect(f.service.webExportStatus(project.id)?.lastFailure).toBeNull();
+    expect(f.godotWeb.status(project.id)?.lastFailure).toBeNull();
     await f.runtime(project.id, "stop");
   }, 60_000);
 
@@ -249,7 +239,7 @@ describe("godot-web application workflow", () => {
     const f = await fixture();
     const project = { id: await game(f) };
     await f.runtime(project.id, "start", f.repository);
-    await vi.waitFor(() => expect(f.service.webExportStatus(project.id)?.state).toBe("ready"), { timeout: 20_000 });
+    await vi.waitFor(() => expect(f.godotWeb.status(project.id)?.state).toBe("ready"), { timeout: 20_000 });
     await vi.waitFor(() => expect(f.store.countTestRuns(["queued", "running"], project.id)).toBe(0));
     const before = f.processes.snapshot(project.id);
     f.tests.setLimit(1);
@@ -258,16 +248,16 @@ describe("godot-web application workflow", () => {
       command: { preset: { id: "node:test", name: "test", adapter: "node", timeoutMs: 20_000 }, executable: process.execPath, args: ["-e", "setInterval(() => {}, 1000)"], cwd: f.repository },
       environment: { environment: {}, mode: "clean", profile: "unit", inheritedServerProfile: null, variableNames: [] }, actor: "local-user" });
     await vi.waitFor(() => expect(f.store.getTestRun(userRun.id)?.phase).toBe("running"));
-    await f.service.rebuildWebExport(project.id);
-    await vi.waitFor(() => expect(f.service.webExportStatus(project.id)?.activeRunId).toBeTruthy());
-    const exportRunId = f.service.webExportStatus(project.id)!.activeRunId!;
+    f.rebuild(project.id);
+    await vi.waitFor(() => expect(f.godotWeb.status(project.id)?.activeRunId).toBeTruthy());
+    const exportRunId = f.godotWeb.status(project.id)!.activeRunId!;
     expect(f.store.getTestRun(exportRunId)?.phase).toBe("queued");
     // The running preview blocks the detach: nothing is stopped, cancelled or drained.
     expect(await f.registrations.detach(project.id)).toEqual(refused("registration_busy"));
     expect(f.processes.snapshot(project.id)).toMatchObject({ phase: "running", pid: before.pid });
     expect(f.store.getTestRun(exportRunId)?.phase).toBe("queued");
     expect(f.store.getTestRun(userRun.id)?.phase).toBe("running");
-    expect(f.service.webExportStatus(project.id)?.watcher).toBe("watching");
+    expect(f.godotWeb.status(project.id)?.watcher).toBe("watching");
     expect((await fetch(`http://127.0.0.1:${f.port}/`)).status).toBe(200);
 
     // The operator stops the preview separately; its own export ends with it, the unrelated run keeps running.
@@ -294,7 +284,7 @@ describe("godot-web application workflow", () => {
     writeFileSync(join(linked, "game/main.gd"), "feature");
     const project = { id: await game(f) };
     await f.runtime(project.id, "start", f.repository);
-    await vi.waitFor(() => expect(f.service.webExportStatus(project.id)?.state).toBe("ready"), { timeout: 20_000, interval: 200 });
+    await vi.waitFor(() => expect(f.godotWeb.status(project.id)?.state).toBe("ready"), { timeout: 20_000, interval: 200 });
     // A session claim moves with the switch to the destination worktree.
     const claimId = sessionClaimFixture(f.store, project.id, f.repository);
     expect(await f.runtime(project.id, "switch", linked)).toMatchObject({ outcome: "completed", claim: { claimId, worktreePath: linked } });
@@ -309,7 +299,7 @@ describe("godot-web application workflow", () => {
       expect(response.status).toBe(302);
       expect(await (await fetch(new URL(response.headers.get("location")!, preview))).text()).toContain("<body>feature</body>");
     }, { timeout: 20_000, interval: 200 });
-    expect(f.service.webExportStatus(project.id)).toMatchObject({ worktreePath: linked, state: "ready" });
+    expect(f.godotWeb.status(project.id)).toMatchObject({ worktreePath: linked, state: "ready" });
     expect(f.store.claimSlots().forceRelease({ registrationId: project.id, claimId, now: Date.now(), by: "operator" })).toMatchObject({ outcome: "released" });
     await f.runtime(project.id, "stop");
   }, 60_000);
@@ -332,7 +322,7 @@ describe("godot-web application workflow", () => {
       expect(response.status).toBe(302);
       expect(await (await fetch(new URL(response.headers.get("location")!, preview))).text()).toContain("<body>scoped</body>");
     }, { timeout: 20_000, interval: 200 });
-    expect(f.service.webExportStatus(project.id)).toMatchObject({ worktreePath: linked, state: "ready" });
+    expect(f.godotWeb.status(project.id)).toMatchObject({ worktreePath: linked, state: "ready" });
     await f.runtime(project.id, "stop");
   }, 60_000);
 
@@ -341,7 +331,7 @@ describe("godot-web application workflow", () => {
     const run = <T>(operation: () => T) => f.store.admission.run(operation);
     const projectId = await game(f);
     expect(await f.runtime(projectId, "start", f.repository)).toMatchObject({ outcome: "completed" });
-    const status = async () => (await f.call(`/api/projects/${projectId}/godot-web`)).body.webExport as { state: string; lastFailure: unknown; current: { runId: string } | null } | null;
+    const status = () => run(() => f.godotWeb.status(projectId));
     // The session starts from a runtime event and its export settles outside any request.
     await vi.waitFor(async () => expect(await status()).toMatchObject({ state: "ready", lastFailure: null }), { timeout: 20_000, interval: 200 });
     const first = (await status())!.current!.runId;

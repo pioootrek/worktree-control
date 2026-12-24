@@ -1,6 +1,5 @@
-// test-tier: heavy (git repositories, network listeners)
-import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+// test-tier: heavy (network listeners)
+import { mkdtempSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -10,9 +9,8 @@ import { afterEach, describe, expect, it } from "vitest";
 
 import { listenAdminSocket } from "../server/admin-socket";
 import { acquireControllerLock } from "../server/controller-lock";
-import { type AppPaths, resolveAppPaths } from "../server/paths";
-import { SqliteStateStore } from "../server/sqlite-store";
-import { findAvailablePort, openProjectGateway, PROJECT_USAGE, type ProjectGateway, REMOVED_PROJECT_ACTIONS, runDoctorCommand, runProjectCommand } from "./project-management";
+import { resolveAppPaths } from "../server/paths";
+import { findAvailablePort, openProjectGateway, runDoctorCommand } from "./project-management";
 import { writeServiceAccess } from "./service-access";
 
 const directories: string[] = [];
@@ -23,69 +21,11 @@ function temporaryDirectory(prefix: string): string {
   return directory;
 }
 
-function createNodeRepository(withDevScript = true): string {
-  const repository = temporaryDirectory("worktree-control-cli-repo-");
-  execFileSync("git", ["init", "--quiet", repository]);
-  writeFileSync(join(repository, "package.json"), JSON.stringify({
-    name: "fixture-app",
-    scripts: withDevScript ? { dev: "next dev" } : {},
-    dependencies: { next: "16.3.3" },
-  }));
-  return repository;
-}
-
 afterEach(() => {
   for (const directory of directories.splice(0)) rmSync(directory, { recursive: true, force: true });
 });
 
-/**
- * Test setup only: a registration written through the store, because no `project` action
- * registers one any more (`projects create` and `projects attach` run the shared operations).
- */
-function seedRegistration(paths: AppPaths, repository: string, port: number): string {
-  const store = new SqliteStateStore(paths.databasePath);
-  try {
-    const project = store.addProject({ name: "Fixture", repositoryPath: repository, port, executable: "", args: [], launchPreset: "none" });
-    store.setSelectedWorktree(project.id, repository);
-    return project.id;
-  } finally { store.close(); }
-}
-
-/** A gateway that fails the test on any call: the removed actions must be refused before it is used. */
-function untouchedGateway(): ProjectGateway {
-  const touched = () => { throw new Error("The gateway was used."); };
-  return { mode: "offline", dashboard: touched, configureGodotWeb: touched, rebuildWebExport: touched, close: async () => undefined };
-}
-
-describe("project management CLI", () => {
-  it("refuses the removed list, add and remove before the gateway is used, naming the replacement (D3-1e, D3-3b)", async () => {
-    const output: string[] = [];
-    const write = (line: string) => output.push(line);
-    for (const args of [["list"], ["list", "--json"], [], ["unknown"]]) {
-      await expect(runProjectCommand(args, untouchedGateway(), "en", { write }), args.join(" ")).rejects.toThrow(PROJECT_USAGE);
-    }
-    for (const args of [["add", "/srv/app"], ["add", "/srv/app", "--name", "App", "--port", "3001", "--preset", "node"], ["add"]]) {
-      await expect(runProjectCommand(args, untouchedGateway(), "pl", { write }), args.join(" ")).rejects.toThrow(REMOVED_PROJECT_ACTIONS.add);
-    }
-    for (const args of [["remove", "project-1"], ["remove"]]) {
-      await expect(runProjectCommand(args, untouchedGateway(), "en", { write }), args.join(" ")).rejects.toThrow(REMOVED_PROJECT_ACTIONS.remove);
-    }
-    expect(output).toEqual([]);
-  });
-
-  it("keeps an offline gateway without registration writes", async () => {
-    const paths = resolveAppPaths(temporaryDirectory("worktree-control-cli-data-"), temporaryDirectory("worktree-control-cli-state-"));
-    const gateway = await openProjectGateway(paths, "en");
-    try {
-      expect(gateway.mode).toBe("offline");
-      expect((await gateway.dashboard()).projects).toEqual([]);
-      expect("addProject" in gateway).toBe(false);
-      expect("removeProject" in gateway).toBe(false);
-    } finally {
-      await gateway.close();
-    }
-  });
-
+describe("the doctor gateway", () => {
   it("reports a healthy fresh installation", async () => {
     const dataDirectory = temporaryDirectory("worktree-control-cli-doctor-data-");
     const stateDirectory = temporaryDirectory("worktree-control-cli-doctor-state-");
@@ -100,7 +40,7 @@ describe("project management CLI", () => {
     }
   });
 
-  it("routes project commands through a running controller access record", async () => {
+  it("reads the overview through a running controller access record", async () => {
     const dataDirectory = temporaryDirectory("worktree-control-cli-online-data-");
     const stateDirectory = temporaryDirectory("worktree-control-cli-online-state-");
     const paths = resolveAppPaths(dataDirectory, stateDirectory);
@@ -108,13 +48,7 @@ describe("project management CLI", () => {
     const server = createServer((request, response) => {
       requests.push({ method: request.method, url: request.url, token: request.headers["x-worktree-control-token"] as string | undefined });
       response.setHeader("Content-Type", "application/json");
-      if (request.method === "GET") {
-        response.end(JSON.stringify({ projects: [], capacity: { enabled: false, limit: 2, used: 0, available: null, holders: [] } }));
-      } else if (request.url?.endsWith("/rebuild")) {
-        response.end(JSON.stringify({ webExport: { state: "queued" } }));
-      } else {
-        response.end(JSON.stringify({ project: { id: "project-1", name: "Remote App", launchPreset: "none" } }));
-      }
+      response.end(JSON.stringify({ projects: [] }));
     });
     await new Promise<void>((resolve, reject) => {
       server.once("error", reject);
@@ -137,21 +71,10 @@ describe("project management CLI", () => {
     const gateway = await openProjectGateway(paths, "en");
     try {
       expect(gateway.mode).toBe("controller");
-      // The removed actions send no request.
-      for (const args of [["list"], ["add", join(dataDirectory, "remote-app"), "--port", "3105"], ["remove", "project-1"]]) {
-        await expect(runProjectCommand(args, gateway, "en", { write: () => undefined }), args.join(" ")).rejects.toThrow();
-      }
-      expect(requests).toEqual([]);
-      const output: string[] = [];
-      await runProjectCommand(["godot-web", "project-1", "--disable"], gateway, "en", { write: (line) => output.push(line) });
-      await runProjectCommand(["rebuild-web", "project-1"], gateway, "en", { write: (line) => output.push(line) });
       expect((await gateway.dashboard()).projects).toEqual([]);
       expect(requests).toEqual([
-        { method: "POST", url: "/api/projects/project-1/godot-web", token: "controller-token" },
-        { method: "POST", url: "/api/projects/project-1/godot-web/rebuild", token: "controller-token" },
         { method: "GET", url: "/api/dashboard", token: "controller-token" },
       ]);
-      expect(output).toEqual(["Saved the Godot Web configuration of Remote App; preset: none.", "Web export requested; state: queued."]);
     } finally {
       await gateway.close();
       await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
@@ -251,18 +174,14 @@ describe("project management CLI", () => {
     }
   });
 
-  it("manages projects of a better-auth controller through its admin socket", async () => {
+  it("reads the overview of a better-auth controller through its admin socket", async () => {
     const dataDirectory = temporaryDirectory("worktree-control-cli-account-data-");
     const stateDirectory = temporaryDirectory("worktree-control-cli-account-state-");
     const paths = resolveAppPaths(dataDirectory, stateDirectory);
     const requests: unknown[] = [];
     const socket = await listenAdminSocket(paths.adminSocketPath, (body) => {
       requests.push(body);
-      const action = (body as { action?: string }).action;
-      if (action === "dashboard") return { projects: [] };
-      if (action === "configure-godot-web") return { project: { id: "project-1", name: "Fixture", launchPreset: "none" } };
-      if (action === "rebuild-web-export") return { webExport: { state: "queued" } };
-      throw new Error("Unexpected request.");
+      return { projects: [] };
     });
     writeServiceAccess(paths.serviceAccessPath, {
       pid: process.pid,
@@ -279,17 +198,8 @@ describe("project management CLI", () => {
     const gateway = await openProjectGateway(paths, "en");
     try {
       expect(gateway.mode).toBe("controller");
-      // The removed actions send nothing over the socket: no add or remove request exists.
-      for (const args of [["list", "--json"], ["add", join(dataDirectory, "fixture-repo"), "--name", "Fixture", "--port", "3105"], ["remove", "project-1"]]) {
-        await expect(runProjectCommand(args, gateway, "en", { write: () => undefined }), args.join(" ")).rejects.toThrow();
-      }
-      expect(requests).toEqual([]);
-      await runProjectCommand(["godot-web", "project-1", "--disable"], gateway, "en", { write: () => undefined });
-      await runProjectCommand(["rebuild-web", "project-1"], gateway, "en", { write: () => undefined });
       expect((await gateway.dashboard()).projects).toEqual([]);
       expect(requests).toEqual([
-        { command: "project", action: "configure-godot-web", projectId: "project-1", config: null },
-        { command: "project", action: "rebuild-web-export", projectId: "project-1" },
         { command: "project", action: "dashboard" },
       ]);
     } finally {
@@ -384,53 +294,5 @@ describe("project management CLI", () => {
     });
     expect(port).toBe(3002);
     expect(checked).toEqual([3001, 3002]);
-  });
-});
-
-describe("Godot Web project CLI", () => {
-  it("configures godot-web from a config file, disables and re-enables it offline", async () => {
-    const repository = temporaryDirectory("wtc-cli-godot-web-");
-    execFileSync("git", ["init", "--quiet", repository]);
-    writeFileSync(join(repository, "project.godot"), "config_version=5\n");
-    const config = join(temporaryDirectory("wtc-cli-godot-config-"), "godot-web.json");
-    writeFileSync(config, JSON.stringify({ exporter: { kind: "command", command: ["bash", "scripts/project.sh", "export-web"], outputDirectory: "exports/web" }, liveReload: false }));
-    const paths = resolveAppPaths(temporaryDirectory("wtc-cli-data-"), temporaryDirectory("wtc-cli-state-"));
-    const projectId = seedRegistration(paths, repository, 3211);
-    const gateway = await openProjectGateway(paths, "en"); const output: string[] = [];
-    try {
-      await runProjectCommand(["godot-web", projectId, "--config", config], gateway, "en", { write: line => output.push(line) });
-      const [snapshot] = (await gateway.dashboard()).projects;
-      expect(snapshot.project).toMatchObject({ godotWeb: { exporter: { kind: "command", outputDirectory: "exports/web" }, liveReload: false } });
-      for (const field of ["launchPreset", "executable", "args", "environment", "environmentProfiles"]) {
-        expect(snapshot.project).not.toHaveProperty(field);
-      }
-      expect(snapshot).not.toHaveProperty("reservation");
-      expect((snapshot as { webExport?: unknown }).webExport).toBeNull();
-      await runProjectCommand(["godot-web", projectId, "--disable"], gateway, "en", { write: line => output.push(line) });
-      expect((await gateway.dashboard()).projects[0].project).toMatchObject({ godotWeb: null });
-      await runProjectCommand(["godot-web", projectId, "--config", config], gateway, "en", { write: line => output.push(line) });
-      expect((await gateway.dashboard()).projects[0].project).toMatchObject({ godotWeb: { liveReload: false } });
-      await expect(runProjectCommand(["godot-web", projectId], gateway, "en", { write: () => undefined })).rejects.toThrow(/Usage: worktree-control project godot-web/);
-      await expect(runProjectCommand(["rebuild-web", projectId], gateway, "en", { write: () => undefined })).rejects.toThrow(/Start the Godot Web server/);
-      expect(output).toEqual([
-        "Saved the Godot Web configuration of Fixture; preset: godot-web.",
-        "Saved the Godot Web configuration of Fixture; preset: none.",
-        "Saved the Godot Web configuration of Fixture; preset: godot-web.",
-      ]);
-    } finally { await gateway.close(); }
-  });
-
-  it("refuses godot-web when the worktree has no project.godot", async () => {
-    const repository = createNodeRepository();
-    const config = join(temporaryDirectory("wtc-cli-godot-config-"), "godot-web.json");
-    writeFileSync(config, JSON.stringify({ exporter: { kind: "command", command: ["bash", "scripts/project.sh", "export-web"], outputDirectory: "exports/web" } }));
-    const paths = resolveAppPaths(temporaryDirectory("wtc-cli-data-"), temporaryDirectory("wtc-cli-state-"));
-    const projectId = seedRegistration(paths, repository, 3212);
-    const gateway = await openProjectGateway(paths, "en");
-    try {
-      await expect(runProjectCommand(["godot-web", projectId, "--config", config], gateway, "en", { write: () => undefined }))
-        .rejects.toThrow(/project.godot/);
-      expect((await gateway.dashboard()).projects[0].project).toMatchObject({ godotWeb: null });
-    } finally { await gateway.close(); }
   });
 });

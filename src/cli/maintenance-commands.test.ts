@@ -146,8 +146,8 @@ describe("the maintenance commands through the CLI entry", () => {
     expect(result.backup).toMatch(/\/pre-establishment-v40-[0-9a-f-]{36}$/);
     expect(readdirSync(backups)).toHaveLength(1);
     expect(marker(paths)).toEqual({ state: "pending", plan_hash: null });
-    // Ordinary access waits for the upgrade: the project gateway, the projects read and a projects write all refuse.
-    for (const args of [["project", "rebuild-web", "maintenance-fixture"], ["projects", "list"],
+    // Ordinary access waits for the upgrade: the projects read and a projects write both refuse.
+    for (const args of [["projects", "list"],
       ["projects", "detach", "maintenance-fixture", "--expected-mapping-version", "1"]]) {
       const refused = await cli(root, [...args, ...dirs(paths)]);
       expect(refused.code, args.join(" ")).toBe(1);

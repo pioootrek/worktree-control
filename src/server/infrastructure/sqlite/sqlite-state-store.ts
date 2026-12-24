@@ -687,7 +687,7 @@ export class SqliteStateStore implements StateStore, AuthenticationStore, Identi
     };
   }
 
-  setServerCapacitySettings(settings: ServerCapacitySettings): void {
+  setServerCapacitySettings(settings: ServerCapacitySettings, actor = "local-user"): void {
     this.database.transaction(() => {
       const now = new Date().toISOString();
       this.database.prepare(`
@@ -697,8 +697,8 @@ export class SqliteStateStore implements StateStore, AuthenticationStore, Identi
       `).run(JSON.stringify(settings), now);
       this.database.prepare(`
         INSERT INTO controller_audit_events(event_type, actor, details_json, created_at)
-        VALUES ('server_capacity.updated', 'local-user', ?, ?)
-      `).run(JSON.stringify(settings), now);
+        VALUES ('server_capacity.updated', ?, ?, ?)
+      `).run(actor, JSON.stringify(settings), now);
     })();
   }
 

@@ -238,7 +238,7 @@ export interface StateStore extends ConfigurationStore {
   getProjectConfigurationRevision(projectId: string): number | null;
   setSelectedWorktree(projectId: string, path: string, actor?: string): void;
   getServerCapacitySettings(): ServerCapacitySettings;
-  setServerCapacitySettings(settings: ServerCapacitySettings): void;
+  setServerCapacitySettings(settings: ServerCapacitySettings, actor?: string): void;
   getTestQueueSettings(): TestQueueSettings;
   setTestQueueSettings(settings: TestQueueSettings): void;
   countTestRuns(phases: TestRun["phase"][], projectId?: string, worktreePath?: string): number;

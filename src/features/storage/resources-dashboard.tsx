@@ -10,7 +10,6 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import type { Mutate } from "@/features/control-client";
 import { EMPTY_RESOURCES } from "@/features/runtime/defaults";
 import { ResourceMonitor } from "@/features/runtime/resource-monitor";
 import { RuntimeBadge } from "@/features/runtime/runtime-badge";
@@ -21,14 +20,16 @@ import { bytes, cacheBlock, currentMetrics, runtimeActive, storageRows, sumKnown
 import { McpSessionsPanel } from "@/features/mcp/mcp-sessions-panel";
 import { viewOf, type RegistrationViews } from "@/features/projects/registry-claims";
 import type { McpDiagnosticsRead } from "@/features/mcp/session-summary";
+import { registrationTarget } from "@/features/system/system-model";
+import { SystemFailure, type SystemSession } from "@/features/system/system-session";
 import { WorktreeStoragePanel } from "./worktree-storage-panel";
 
 const ALL = "__all__";
 const descending = (a: number | null, b: number | null) => a === null ? b === null ? 0 : 1 : b === null ? -1 : b - a;
 
-export function ResourcesDashboard({ snapshots, aggregate, mutate, setError, view, setView, diagnostics, refreshDiagnostics, views }: {
+export function ResourcesDashboard({ snapshots, aggregate, session, view, setView, diagnostics, refreshDiagnostics, views }: {
   view: string; setView: (value: string) => void; diagnostics: McpDiagnosticsRead; refreshDiagnostics: () => void;
-  snapshots: ConfiguredSnapshot[]; aggregate: boolean; mutate: Mutate; setError: (error: string | null) => void;
+  snapshots: ConfiguredSnapshot[]; aggregate: boolean; session: SystemSession | null;
   /** The registry's view of each registration's claim: the worktree it pins blocks the cache's deletion. */
   views: RegistrationViews;
 }) {
@@ -71,9 +72,14 @@ export function ResourcesDashboard({ snapshots, aggregate, mutate, setError, vie
     { label: t("overview.disk"), icon: HardDrive, value: bytes(sumKnown(rows.map((r) => r.storage.totalBytes))), hint: t("resourceView.diskCoverage", { measured: available.length, total: rows.length }), selected: view === "storage" && sort === "total", action: () => metricAction("storage", "total") },
     { label: ".next", icon: FolderArchive, value: bytes(sumKnown(rows.map((r) => r.storage.nextBytes))), hint: t("resourceView.nextHint"), selected: view === "storage" && sort === "next", action: () => metricAction("storage", "next") },
   ];
-  const request = async (row: StorageRow, path: string, remove = false) => {
-    try { await mutate(`/api/projects/${row.snapshot.project.id}/storage/${remove ? "cache" : "refresh"}`, remove ? { worktreePath: path, cache: "next" } : { worktreePath: path }, t(remove ? "storage.deleted" : "storage.refreshQueued"), remove ? "DELETE" : "POST"); }
-    catch (cause) { setError(`${row.snapshot.project.name}: ${cause instanceof Error ? cause.message : String(cause)}`); throw cause; }
+  const target = (row: StorageRow) => registrationTarget(row.snapshot.project.id, viewOf(views, row.snapshot.project.id).mappingVersion);
+  const refresh = async (row: StorageRow, worktreePath: string) => {
+    if (!session) throw new SystemFailure(t("dashboard.sessionPending"), false);
+    await session.write("storage.refresh", { ...target(row), worktreePath }, result => t(result.outcome === "queued" ? "storage.refreshQueued" : "storage.alreadyPending"));
+  };
+  const deleteCache = async (row: StorageRow, worktreePath: string) => {
+    if (!session) throw new SystemFailure(t("dashboard.sessionPending"), false);
+    await session.write("storage.cache_delete", { ...target(row), worktreePath, cache: "next" }, result => t(result.removed ? "storage.deleted" : "storage.nothingToDelete"));
   };
   const block = selectedRow ? cacheBlock(selectedRow, viewOf(views, selectedRow.snapshot.project.id).claimWorktreePath) : null;
   const blockText = block === "active" ? t("storage.stopBeforeDelete") : block === "reserved" ? t("storage.releaseBeforeDelete") : block === "scanning" ? t("storage.waitBeforeDelete") : block === "tests" ? t("resourceView.testsBlock") : block === "missing" ? t("resourceView.missingBlock") : null;
@@ -116,7 +122,7 @@ export function ResourcesDashboard({ snapshots, aggregate, mutate, setError, vie
     </Tabs>
     <Sheet open={!!selectedSnapshot} onOpenChange={(open) => { if (!open) setSelection(null); }}><SheetContent closeLabel={t("common.close")} className="overflow-y-auto data-[side=right]:w-full data-[side=right]:sm:max-w-xl" onCloseAutoFocus={(event) => { event.preventDefault(); restoreDetailFocus(sectionRef.current, focusReturn.current); focusReturn.current = null; }}>
       {selectedSnapshot ? <><SheetHeader className="pr-12"><SheetTitle className="break-all">{selectedSnapshot.project.name}{selectedRow ? ` · ${selectedRow.worktree.branch ?? "detached"}` : ""}</SheetTitle><SheetDescription className="break-all">{selectedRow?.worktree.path ?? selectedServer?.runtime.worktreePath ?? t("resourceView.noServers")}</SheetDescription></SheetHeader><div className="space-y-4 px-4 pb-6">
-        {selectedRow ? <WorktreeStoragePanel key={selectedRow.key} selected={selectedRow.storage} blockedReason={blockText} readOnly={selectedRow.worktree.prunable} refresh={(path) => request(selectedRow, path)} deleteCache={(path) => request(selectedRow, path, true)} /> : <ResourceMonitor resources={selectedServer?.runtime.resources ?? EMPTY_RESOURCES} />}
+        {selectedRow ? <WorktreeStoragePanel key={selectedRow.key} worktreePath={selectedRow.worktree.path} selected={selectedRow.storage} blockedReason={blockText} readOnly={selectedRow.worktree.prunable} refresh={(path) => refresh(selectedRow, path)} deleteCache={(path) => deleteCache(selectedRow, path)} /> : <ResourceMonitor resources={selectedServer?.runtime.resources ?? EMPTY_RESOURCES} />}
       </div></> : null}
     </SheetContent></Sheet>
   </section>;

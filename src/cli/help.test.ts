@@ -11,10 +11,10 @@ import packageJson from "../../package.json";
 import type { AppPaths } from "../server/paths";
 import { OperationError, publicError } from "../server/modules/operations";
 import { projectRoles } from "../shared/contracts/operations";
+import { systemOperationIds } from "../shared/contracts/system-operations";
 import { testRunOperationIds } from "../shared/contracts/test-run-operations";
 import { parseProviderArguments } from "./auth-provider-input";
-import { CLI_HELP, cliInformation, IDENTITY_REMOVED, removedCommandRefusal } from "./help";
-import { assertProjectAction, PROJECT_USAGE, REMOVED_PROJECT_ACTIONS } from "./project-management";
+import { CLI_HELP, cliInformation, IDENTITY_REMOVED, MCP_DIAGNOSTICS_REMOVED, PROJECT_REMOVED, REMOVED_PROJECT_ACTIONS, removedCommandRefusal } from "./help";
 import { isProjectsMutation, parseProjectsMutationCommand } from "./project-mutations";
 import { KNOWLEDGE_USAGE } from "./knowledge-management";
 import { isKnowledgeOperationsCommand, legacyKnowledgeRefusal, parseKnowledgeOperationCommand } from "./knowledge-operations";
@@ -62,8 +62,8 @@ describe("CLI help and version", () => {
   it("lists every real top-level command once", () => {
     const commands = CLI_HELP.split("\n").filter((line) => /^ {2}\S/.test(line)).map((line) => line.trim().split(/\s{2,}/)[0]);
     expect(commands).toEqual([
-      "start", "service", "auth", "session describe", "session open|renew|close", "claim", "runtime", "configuration", "projects", "account", "role", "admin-role", "backup", "project", "doctor", "test-run", "knowledge", "vault", "remote-verification",
-      "sandbox", "upgrade", "config mcp", "config path", "mcp diagnostics", "help, --help, -h", "--version, -v",
+      "start", "service", "auth", "session describe", "session open|renew|close", "claim", "runtime", "configuration", "projects", "account", "role", "admin-role", "backup", "doctor", "test-run", "system", "knowledge", "vault", "remote-verification",
+      "sandbox", "upgrade", "config mcp", "config path", "help, --help, -h", "--version, -v",
     ]);
   });
 
@@ -103,6 +103,16 @@ describe("CLI help and version", () => {
     expect(CLI_HELP).not.toMatch(/inspect <run-id>|stop <run-id>|--wait-seconds|--request-id/);
   });
 
+  it("lists the twelve system operations with their input and key rules (D3-8a)", () => {
+    const lines = CLI_HELP.split("\n"), start = lines.findIndex(line => line.startsWith("  system "));
+    const end = lines.findIndex((line, index) => index > start && /^ {2}\S/.test(line));
+    const section = lines.slice(start, end).join("\n");
+    expect(lines[start]).toContain("OPERATION --input-stdin [--data-dir PATH] [--state-dir PATH]");
+    const listed = section.slice(0, section.indexOf("--idempotency-key"));
+    expect([...listed.matchAll(/\b(?:storage|capacity|runtime_logs|diagnostics|directory|godot_web)\.[a-z_]+/g)].map(([id]) => id).sort()).toEqual([...systemOperationIds].sort());
+    expect(section).toContain("--idempotency-key KEY for storage.refresh, storage.cache_delete, godot_web.configure or godot_web.rebuild");
+  });
+
   it("lists as removed only identity commands the CLI really refuses, before any path or lock", () => {
     // A pure refusal: the entry calls it before the service file, lock or database is read.
     for (const retired of ["bootstrap-owner", "recover-owner", "renew-owner", "create-agent", "list-agents", "revoke-agent", "list-agent-tokens",
@@ -113,7 +123,7 @@ describe("CLI help and version", () => {
     }
     expect(removedCommandRefusal(["identity"])).toBe(IDENTITY_REMOVED);
     // Only the removed command: every other command keeps its own handling.
-    for (const args of [[], ["projects", "create"], ["project", "godot-web"], ["account", "list"], ["--data-dir", "identity"]]) {
+    for (const args of [[], ["projects", "create"], ["system", "godot_web.status"], ["config", "mcp"], ["mcp"], ["account", "list"], ["--data-dir", "identity"]]) {
       expect(removedCommandRefusal(args), args.join(" ")).toBeNull();
     }
   });
@@ -191,31 +201,22 @@ describe("CLI help and version", () => {
     }
   });
 
-  it("offers the project actions the CLI parses and names the legacy list, add and remove only as removed (D3-1e, D3-3b)", () => {
-    const lines = CLI_HELP.split("\n");
-    const project = lines.find((text) => text.startsWith("  project "))!;
-    for (const action of ["godot-web <id>", "rebuild-web <id>"]) {
-      expect(project).toContain(action);
-      expect(PROJECT_USAGE).toContain(action);
-      expect(() => assertProjectAction([action.split(" ")[0]!]), action).not.toThrow();
+  it("names the project and mcp diagnostics commands only as removed, each refusal with its replacement (D3-1e, D3-3b, D3-8a)", () => {
+    expect(CLI_HELP).not.toMatch(/^ {2}(project|mcp) /m);
+    for (const text of ["The legacy project list command is removed; use projects list.",
+      "The legacy project add and remove commands are removed; use projects create, attach and detach.",
+      "The project command is removed with its last actions, godot-web and rebuild-web; use system godot_web.configure and",
+      "The mcp diagnostics command is removed; use system diagnostics.mcp."]) expect(CLI_HELP).toContain(text);
+    // Whatever follows the action. An action that never existed, a flag and an inherited name get the general refusal.
+    for (const [action, replacement] of [["list", "projects list"], ["add", "projects create --name NAME --repository PATH"],
+      ["remove", "projects detach REGISTRATION_ID --expected-mapping-version N"], ["godot-web", "system godot_web.configure --input-stdin"],
+      ["rebuild-web", "system godot_web.rebuild --input-stdin"]] as const) {
+      expect(REMOVED_PROJECT_ACTIONS[action], action).toContain(replacement);
+      for (const rest of [[], ["project-1"], ["/srv/app", "--port", "3000"]]) expect(removedCommandRefusal(["project", action, ...rest]), action).toBe(REMOVED_PROJECT_ACTIONS[action]);
     }
-    expect(project).not.toMatch(/\b(list|add|remove)\b/);
-    expect(PROJECT_USAGE).not.toMatch(/\b(list|add|remove)\b/);
-    expect(lines.find((text) => text.startsWith("  projects "))).toContain("list [--limit N --cursor C]");
-    expect(CLI_HELP).toContain("The legacy project list command is removed; use projects list.");
-    expect(CLI_HELP).toContain("The legacy project add and remove commands are removed; use projects create, attach and detach.");
-    // No alias: list, its old flags and any other unknown action get the project usage.
-    for (const args of [["list"], ["list", "--json"], ["projects"], [], ["--json"], ["create"], ["detach"]]) {
-      expect(() => assertProjectAction(args), args.join(" ")).toThrow(PROJECT_USAGE);
-    }
-    // The removed registration actions name their replacement, whatever follows them.
-    for (const [action, message] of Object.entries(REMOVED_PROJECT_ACTIONS)) {
-      for (const args of [[action], [action, "/srv/app", "--port", "3000"], [action, "project-1"]]) {
-        expect(() => assertProjectAction(args), args.join(" ")).toThrow(message);
-      }
-    }
-    expect(REMOVED_PROJECT_ACTIONS.add).toContain("projects create --name NAME --repository PATH");
-    expect(REMOVED_PROJECT_ACTIONS.remove).toContain("projects detach REGISTRATION_ID --expected-mapping-version N");
+    for (const args of [[], ["--json"], ["create"], ["constructor"]]) expect(removedCommandRefusal(["project", ...args]), args.join(" ")).toBe(PROJECT_REMOVED);
+    expect(removedCommandRefusal(["mcp", "diagnostics"])).toBe(MCP_DIAGNOSTICS_REMOVED);
+    expect(MCP_DIAGNOSTICS_REMOVED).toContain("system diagnostics.mcp --input-stdin");
   });
 
   it("describes exactly the projects write verbs and flags the CLI parses (D3-3b)", () => {
@@ -365,7 +366,7 @@ describe("CLI help and version", () => {
     expect(readdirSync(home)).toEqual([]);
   }, 60_000);
 
-  it("refuses the removed project list, add and remove, identity, test-run inspect and stop and legacy Knowledge commands before any path, lock, store or controller request (D3-1e, D3-3b, D3-7)", async () => {
+  it("refuses the removed project, mcp diagnostics, identity, test-run inspect and stop and legacy Knowledge commands before any path, lock, store or controller request (D3-1e, D3-3b, D3-7, D3-8a)", async () => {
     const root = mkdtempSync(join(tmpdir(), "worktree-control-project-list-"));
     directories.push(root);
     const home = join(root, "home");
@@ -383,10 +384,16 @@ describe("CLI help and version", () => {
     const explicit = ["--data-dir", join(root, "explicit-data"), "--state-dir", join(root, "explicit-state")];
     const runId = "4f9a8b8e-3c51-4c55-9a0f-1d6d5a3f0b21";
     const testRunRefusal = JSON.stringify({ error: publicError(new OperationError("invalid_request", "invalid_test_run_input")) });
+    const systemRefusal = JSON.stringify({ error: publicError(new OperationError("invalid_request", "invalid_system_input")) });
     const cases: Array<[string[], string]> = [
-      [["project", "list"], PROJECT_USAGE], [["project", "list", "--json"], PROJECT_USAGE], [["project", "list", "--json", ...explicit], PROJECT_USAGE],
+      [["project"], PROJECT_REMOVED], [["project", "list", "--json", ...explicit], REMOVED_PROJECT_ACTIONS.list!],
       [["project", "add", join(root, "repository"), "--port", "3000", ...explicit], REMOVED_PROJECT_ACTIONS.add!],
       [["project", "remove", "project-1", ...explicit], REMOVED_PROJECT_ACTIONS.remove!],
+      // D3-8a: the Godot Web and diagnostics commands, and a system operation without its piped input.
+      [["project", "godot-web", "project-1", "--disable", ...explicit], REMOVED_PROJECT_ACTIONS["godot-web"]!],
+      [["project", "rebuild-web", "project-1", ...explicit], REMOVED_PROJECT_ACTIONS["rebuild-web"]!],
+      [["mcp", "diagnostics", ...explicit], MCP_DIAGNOSTICS_REMOVED],
+      [["system", "diagnostics.mcp", ...explicit], systemRefusal],
       [["identity", "create-knowledge-project", "--name", "Fixture", ...explicit], IDENTITY_REMOVED],
       [["identity", "bootstrap-owner"], IDENTITY_REMOVED],
       // The legacy Knowledge lifecycle names and any other unknown name never reach a path, lock or /api/knowledge.
@@ -398,7 +405,7 @@ describe("CLI help and version", () => {
       // The removed test-run verbs (D3-7) have no alias and are refused without reading standard input.
       ...[["inspect", runId], ["stop", runId, "--reason", "stuck run"]].map((args): [string[], string] => [["test-run", ...args, ...explicit], testRunRefusal]),
     ];
-    // At most three processes at a time: five rounds stay well inside the test's 60 s.
+    // At most three processes at a time: seven rounds stay well inside the test's 60 s.
     const results = await mapWithLimit(cases, 3, ([args]) => run(args));
     for (const [index, result] of results.entries()) {
       expect(result, cases[index]![0].join(" ")).toMatchObject({ code: 1, stdout: "" });

@@ -21,7 +21,7 @@ const fixtures: { [N in SystemOperationId]: SystemResult<N> } = {
   "capacity.read": { ...capacity, holders: [holder] },
   "capacity.detail_read": { ...capacity, holders: [holder], holdersTruncated: false },
   "capacity.set": capacity,
-  "runtime_logs.read": { registrationId, lines: ["ready"], truncated: false, observedAt: at },
+  "runtime_logs.read": { registrationId, lines: ["ready"], truncated: false },
   "diagnostics.mcp": {
     server: { phase: "running", endpoint: "http://127.0.0.1:4570/mcp", transport: "streamable-http", network: "loopback", authentication: "bearer", activeSessions: 0 },
     listen: "127.0.0.1:4569", status: "disabled", mcp: null, statusWaits: { waiters: 0, waiterTimers: 0 },

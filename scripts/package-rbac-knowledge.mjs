@@ -56,12 +56,18 @@ assert.equal(KNOWLEDGE_TOOLS.length, 32); assert.equal(new Set(KNOWLEDGE_TOOLS).
 export const KNOWLEDGE_FULL_AUTHORITY_TOOLS = Object.freeze(["knowledge_approve_memory"]);
 assert.equal(KNOWLEDGE_TOOLS.filter(name => !KNOWLEDGE_FULL_AUTHORITY_TOOLS.includes(name)).length, 31, "An agent lists 31 Knowledge tools.");
 /**
+ * Tool names in operation-ID order. Only the family `runtime_logs` sorts differently by name: its underscore follows
+ * the point of `runtime.`, so its tool comes after every `runtime` tool.
+ */
+const operationKey = name => name.startsWith("runtime_logs_") ? name : name.replace("_", ".");
+export const byOperation = (a, b) => byCodeUnits(operationKey(a), operationKey(b));
+/**
  * A catalogue of `local` tool names (which hold `knowledge_create_thread`) with the content and attachment tools
  * merged in: all 31 for full authority, 30 otherwise (the `M†` approval is full authority's alone).
  */
 export function withKnowledgeOperationTools(local, fullAuthority) {
   const merged = [...KNOWLEDGE_CONTENT_TOOLS, ...KNOWLEDGE_ATTACHMENT_TOOLS].filter(name => fullAuthority || !KNOWLEDGE_FULL_AUTHORITY_TOOLS.includes(name));
-  return Object.freeze([...local, ...merged].sort(byCodeUnits));
+  return Object.freeze([...local, ...merged].sort(byOperation));
 }
 
 /**

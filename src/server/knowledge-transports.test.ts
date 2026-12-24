@@ -19,7 +19,6 @@ import { ProcessManager } from "./process-manager";
 import { createControllerServer } from "./http-server";
 import { createMcpControllerServer } from "./mcp-http-server";
 import { EventStream } from "./events";
-import { DirectoryBrowser } from "./directory-browser";
 import { listenAdminSocket } from "./admin-socket";
 import { AuthenticationRequestBudget } from "./bootstrap/authentication-request-budget";
 import { initializeOperationRetention } from "./bootstrap/operation-retention";
@@ -91,7 +90,7 @@ async function setup(clock?: () => string) {
   const processes = new ProcessManager();
   // D3-3b: no Knowledge application; the legacy routes and tools serve no Knowledge operation.
   const service = new ControlService(store, git as never, processes);
-  const web = createControllerServer({ service, identity, authentication, events, directoryBrowser: {} as DirectoryBrowser, webRoot: directory, host: "127.0.0.1", port: 0, accessToken: "pairing", mcpStatus: () => ({ phase: "disabled", endpoint: null, transport: "streamable-http", network: "loopback", authentication: "bearer", activeSessions: 0 }) });
+  const web = createControllerServer({ service, identity, authentication, events, webRoot: directory, host: "127.0.0.1", port: 0, accessToken: "pairing", mcpStatus: () => ({ phase: "disabled", endpoint: null, transport: "streamable-http", network: "loopback", authentication: "bearer", activeSessions: 0 }) });
   const mcp = createMcpControllerServer({ service, identity, authentication, port: 0, accessToken: "legacy" });
   for (const controller of [web, mcp]) {
     await new Promise<void>(resolve => controller.server.listen(0, "127.0.0.1", resolve));

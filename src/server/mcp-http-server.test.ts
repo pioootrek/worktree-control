@@ -6,12 +6,14 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import type { AggregateProjectSnapshot as ProjectSnapshot } from "@/shared/contracts";
+import type { McpCoordinationDiagnostics } from "@/shared/contracts/mcp-diagnostics";
 import type { ControlService } from "./control-service";
 import { createMcpControllerServer, type McpControllerServer } from "./mcp-http-server";
+import type { DevVaultOperations } from "./modules/dev-vault";
+import type { OperationsHttpRuntime } from "./transports/operations-http";
 
 const controllers: McpControllerServer[] = [];
-/** Legacy project, identity and configuration handlers have no aliases. */
+/** Legacy project, identity, configuration, test and system handlers have no aliases. */
 const RETIRED_TOOLS = [
   "run_test", "get_test_run", "get_test_run_status", "get_test_run_logs", "cancel_test_run", "wait_for_status_change",
   "list_test_runs", "get_test_run_summary", "get_test_metrics", "compare_test_runs", "get_test_queue",
@@ -19,6 +21,7 @@ const RETIRED_TOOLS = [
   "list_test_presets", "get_project_configuration", "set_project_environment", "list_environment_profiles",
   "save_environment_profile", "select_environment_profile", "delete_environment_profile", "list_test_environment_profiles",
   "save_test_environment_profile", "delete_test_environment_profile", "set_test_preset_timeout", "assign_test_preset_profile",
+  "get_runtime_logs", "get_project_storage", "get_server_capacity", "configure_godot_web", "get_web_export_status", "rebuild_web_export",
 ] as const;
 const notFound = (name: string) => ({ isError: true, content: [{ type: "text", text: `MCP error -32602: Tool ${name} not found` }] });
 /**
@@ -40,52 +43,6 @@ const RETIRED_CLAIM_RUNTIME_TOOLS = ["claim_project", "start_project", "restart_
 
 const projectId = "09ca1e75-1f7a-4bb5-a607-a0af3a785260";
 const reservationId = "a3a76c68-c531-4dc8-838a-88416746a581";
-const snapshot: ProjectSnapshot = {
-  project: {
-    id: projectId,
-    name: "Web",
-    repositoryPath: "/code/web",
-    port: 3000,
-    godotWeb: null,
-    selectedWorktreePath: "/code/web",
-    createdAt: "2026-08-29T00:00:00.000Z",
-    updatedAt: "2026-08-29T00:00:00.000Z",
-  },
-  runtime: {
-    phase: "running",
-    pid: 123,
-    worktreePath: "/code/web",
-    startedAt: "2026-08-29T00:00:00.000Z",
-    error: null,
-    failure: null,
-    logs: [],
-    resources: { status: "available", currentRssBytes: 128_000_000, peakRssBytes: 140_000_000, cpuPercent: 12.5, processCount: 3, sampledAt: "2026-08-29T00:00:05.000Z", sampleAgeSeconds: 0, warningThresholdBytes: null, history: [] },
-  },
-  storage: [{
-    worktreePath: "/code/web",
-    status: "available",
-    totalBytes: 1_000_000,
-    nextBytes: 400_000,
-    nextCacheBytes: 300_000,
-    nodeModulesBytes: 200_000,
-    otherBytes: 400_000,
-    measuredAt: "2026-08-30T08:00:00.000Z",
-    topDirectories: [{ name: ".next", bytes: 400_000 }],
-    history: [],
-    error: null,
-  }],
-  worktrees: [{
-    path: "/code/web",
-    head: "abc",
-    shortHead: "abc",
-    branch: "main",
-    detached: false,
-    locked: false,
-    prunable: false,
-    dirty: false,
-  }],
-};
-
 afterEach(async () => {
   await Promise.all(controllers.splice(0).map((controller) => controller.close()));
 });
@@ -177,18 +134,13 @@ describe("MCP loopback server", () => {
     await client.close().catch(() => undefined);
   });
 
-  it("authenticates clients, exposes project tools, and never presents a lease or reaches a retired claim or runtime path", async () => {
-    const capacity = { enabled: true, limit: 2, used: 1, available: 1, holders: [{ projectId, projectName: "Web", phase: "running" as const }] };
-    const dashboard = vi.fn();
-    const projectSummaries = vi.fn(() => [{ project: snapshot.project, runtime: snapshot.runtime }]);
-    const projectSnapshot = vi.fn(async () => snapshot);
-    const service = {
-      dashboard,
-      projectSummaries,
-      serverCapacity: vi.fn(() => capacity),
-      projectSnapshot,
-      runtimeLogs: vi.fn(() => ({ projectId, lines: ["ready"], retainedLines: 1, truncated: false })),
-    } as unknown as ControlService;
+  it("authenticates clients and answers a session with no tool or resource left with empty lists", async () => {
+    // Any service call would fail the test: nothing on this listener reads the application any more.
+    const run = vi.fn(async (operation: () => unknown, _options?: { signal?: AbortSignal }) => operation());
+    const service = new Proxy({}, { get(_target, name) {
+      if (name === "admission") return { run, detached: run, idle: run, outside: (operation: () => unknown) => operation() };
+      throw new Error(`Unexpected service access: ${String(name)}`);
+    } }) as ControlService;
     const controller = createMcpControllerServer({ service, port: 0, accessToken: "mcp-test-token-with-enough-entropy" });
     controllers.push(controller);
     await new Promise<void>((resolve, reject) => {
@@ -233,37 +185,24 @@ describe("MCP loopback server", () => {
     });
     const client = new Client({ name: "worktree-control-test", version: "1.0.0" });
     await client.connect(transport);
-    expect((await client.listTools()).tools.map(({ name }) => name)).toEqual([
-      "get_server_capacity",
-      "get_runtime_logs",
-      "get_project_storage",
-      "configure_godot_web",
-      "get_web_export_status",
-      "rebuild_web_export",
-    ]);
-
-    const capacityResult = await client.callTool({ name: "get_server_capacity", arguments: {} });
-    const capacityText = (capacityResult as { content: Array<{ type: "text"; text: string }> }).content[0].text;
-    expect(JSON.parse(capacityText)).toMatchObject({ enabled: true, limit: 2, used: 1, available: 1 });
-
-    // Retired project and configuration tools must not fall through to a snapshot read.
-    const snapshots = projectSnapshot.mock.calls.length;
-    for (const name of RETIRED_TOOLS) expect(await client.callTool({ name, arguments: { projectId } })).toMatchObject(notFound(name));
-    expect(projectSnapshot).toHaveBeenCalledTimes(snapshots);
-    expect(projectSummaries).not.toHaveBeenCalled();
-    expect(dashboard).not.toHaveBeenCalled();
-    // Only the capacity view stays as a resource; the project URIs and both templates are gone.
-    expect((await client.listResources()).resources.map(({ uri }) => uri)).toEqual(["worktree-switcher://capacity"]);
-    expect((await client.listResourceTemplates()).resourceTemplates).toEqual([]);
-    for (const uri of ["worktree-switcher://tests/queue", "worktree-switcher://projects", `worktree-switcher://projects/${projectId}/status`, `worktree-switcher://projects/${projectId}/worktrees`]) {
-      await expect(client.readResource({ uri })).rejects.toMatchObject({ code: -32602, message: expect.stringContaining(`Resource ${uri} not found`) });
+    // D3-8a: the last ordinary tool and resource moved to /mcp/operations. The session still initializes, and each
+    // listing is an empty answer admitted like every other protocol request, never an unknown method.
+    const admitted = async <T,>(request: () => Promise<T>) => {
+      // A protocol request passes its abort signal to its admission; the credential checks around it have none.
+      const count = () => run.mock.calls.filter(([, options]) => options?.signal).length;
+      const before = count(), value = await request();
+      expect(count() - before).toBe(1);
+      return value;
+    };
+    expect(await admitted(() => client.listTools())).toEqual({ tools: [] });
+    expect(await admitted(() => client.listResources())).toEqual({ resources: [] });
+    expect(await admitted(() => client.listResourceTemplates())).toEqual({ resourceTemplates: [] });
+    // A retired name keeps the SDK's tool error, whatever its arguments.
+    for (const name of [...RETIRED_TOOLS, "constructor"]) expect(await client.callTool({ name, arguments: { projectId } }), name).toEqual(notFound(name));
+    for (const uri of ["worktree-switcher://capacity", "worktree-switcher://tests/queue", "worktree-switcher://projects",
+      `worktree-switcher://projects/${projectId}/status`, `worktree-switcher://projects/${projectId}/worktrees`]) {
+      await expect(client.readResource({ uri }), uri).rejects.toMatchObject({ code: -32602, message: expect.stringContaining(`Resource ${uri} not found`) });
     }
-    const capacityResource = await client.readResource({ uri: "worktree-switcher://capacity" });
-    expect(JSON.parse((capacityResource.contents[0] as { text: string }).text)).toMatchObject({ enabled: true, limit: 2, used: 1, available: 1 });
-    expect(projectSummaries).not.toHaveBeenCalled();
-    const storageResult = await client.callTool({ name: "get_project_storage", arguments: { projectId } });
-    const storageText = (storageResult as { content: Array<{ type: "text"; text: string }> }).content[0].text;
-    expect(JSON.parse(storageText)[0]).toMatchObject({ worktreePath: "/code/web", nextCacheBytes: 300_000 });
 
     // The claim and runtime tools left this listener (D3-4/D3-5): unknown tools, with the arguments they once accepted,
     // that leave no claim handle or renewal timer in the session.
@@ -273,6 +212,9 @@ describe("MCP loopback server", () => {
       } }), name).toMatchObject(notFound(name));
     }
     expect(await controller.diagnosticsSnapshot()).toMatchObject({ claims: 0, renewalTimers: 0 });
+    // A closed session answers none of them.
+    await controller.closeSessions();
+    await expect(client.listTools()).rejects.toThrow("MCP session not found");
     await client.close();
   });
 });
@@ -310,8 +252,16 @@ describe("bounded MCP diagnostics", () => {
   it("keeps a handler counted after closure until its actual completion", async () => {
     let finish!: () => void;
     const pending = new Promise<void>(resolve => { finish = resolve; });
-    const { controller, client } = await setup({ serverCapacity: async () => { await pending; return { enabled: false, limit: 0, used: 0, available: 0, holders: [] }; } } as unknown as Partial<ControlService>);
-    const call = client.callTool({ name: "get_server_capacity", arguments: {} }).catch(() => undefined);
+    const installation = { principalId: "installation", principalKind: "installation" as const, credentialId: "installation-token", authenticationMethod: "installation_token" as const };
+    const controller = createMcpControllerServer({ service: { remoteVerificationEnabled: () => false } as ControlService, port: 0, accessToken: "unused",
+      authentication: { mode: () => "token", authenticateInstallation: () => installation, anonymousInstallation: () => null },
+      devVault: { execute: async () => { await pending; return {}; } } as unknown as DevVaultOperations });
+    controllers.push(controller);
+    await new Promise<void>(resolve => controller.server.listen(0, "127.0.0.1", resolve));
+    const client = new Client({ name: "owned-fixture", version: "1" });
+    await client.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${(controller.server.address() as AddressInfo).port}/mcp`),
+      { requestInit: { headers: { Authorization: "Bearer wsi_diagnostics-fixture" } } }));
+    const call = client.callTool({ name: "dev_vault", arguments: { command: {} } }).catch(() => undefined);
     await expect.poll(async () => (await controller.diagnosticsSnapshot() as { operations: number }).operations).toBe(1);
     await controller.closeSessions();
     expect(await controller.diagnosticsSnapshot()).toMatchObject({ logicalSessions: 0, operations: 1, drainingSessions: 1, closeReasons: { "authentication-policy": 1 } });
@@ -358,5 +308,32 @@ describe("bounded MCP diagnostics", () => {
     await controller.closeSessions();
     await controller.close();
     expect(await controller.diagnosticsSnapshot()).toMatchObject({ closeReasons: { "initialization-failed": 1, "controller-shutdown": 0, "authentication-policy": 0 }, lifetimeTimers: 0 });
+  });
+  it("adds the shared budget's reading of the configured runtime, and null for an unavailable, failed or malformed one", async () => {
+    const reading: McpCoordinationDiagnostics = {
+      observedAt: "2026-12-20T12:00:00.000Z", slots: 3, limit: 64, ownerLimit: 32, largestOwnerSlots: 3,
+      legacy: 1, pending: 0, live: 2, unused: 1, draining: 0, oldestUnusedSeconds: 5, firstUseSeconds: 120,
+      limiter: { trackedOwners: 0, maxOwners: 256, ownerBurst: 8, ownerRefillMs: 10_000, globalBurst: 16, globalRefillMs: 5_000 },
+      attempts: { admitted: 3, rateRefused: 1, ownerRefused: 0, globalRefused: 0 },
+    };
+    const shared = vi.fn(async (): Promise<McpCoordinationDiagnostics | null> => reading);
+    const operations = {
+      supported: true, mint: vi.fn(), eligible: () => true, requestBudget: {}, resolveSession: vi.fn(), providerSessionEligibility: () => "eligible",
+      runtime: { now: () => Date.now() }, registry: { get: () => undefined, idsOn: () => [] }, runner: {}, coordinationDiagnostics: shared,
+    } as unknown as OperationsHttpRuntime;
+    const controller = createMcpControllerServer({ service: {} as ControlService, port: 0, accessToken: "unused", operations });
+    controllers.push(controller);
+    // Before the legacy runtime loads: its lazy gauges beside the shared budget.
+    expect(await controller.diagnosticsSnapshot()).toMatchObject({ logicalSessions: 0, sessions: [], coordination: reading });
+    for (const answer of [async () => null, async () => { throw new Error("owned read failure"); }, async () => ({ ...reading, credentialId: "credential-sentinel" })]) {
+      shared.mockImplementationOnce(answer as never);
+      const snapshot = await controller.diagnosticsSnapshot();
+      expect(snapshot).toMatchObject({ logicalSessions: 0, coordination: null });
+      expect(JSON.stringify(snapshot)).not.toContain("sentinel");
+    }
+    // A failure is not remembered. Without such a runtime the field is absent, not null.
+    expect((await controller.diagnosticsSnapshot()).coordination).toEqual(reading);
+    expect(shared).toHaveBeenCalledTimes(5);
+    expect(await (await listen()).controller.diagnosticsSnapshot()).not.toHaveProperty("coordination");
   });
 });

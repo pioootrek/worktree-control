@@ -9,14 +9,14 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
-import { ErrorCode, McpError, isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
-import * as z from "zod/v4";
+import {
+  CallToolRequestSchema, ErrorCode, isInitializeRequest, ListResourcesRequestSchema, ListResourceTemplatesRequestSchema, ListToolsRequestSchema, McpError,
+  ReadResourceRequestSchema,
+} from "@modelcontextprotocol/sdk/types.js";
 
 import packageJson from "../../../../package.json";
-import { localizeServerMessage } from "../../../i18n/server-errors";
 import type { ControlService } from "../../control-service";
 import type { ControllerAuthentication } from "../../modules/identity";
-import { registerScopedDiagnosticsTools } from "./scoped-diagnostics-tools";
 import { McpSessionGovernor, type GovernedMcpSession, type McpPolicyCloseReason } from "../../modules/mcp-sessions";
 
 interface McpSession {
@@ -24,7 +24,6 @@ interface McpSession {
   closeReason: McpCloseReason;
   authentication: ControllerAuthentication;
   authenticationKey: string;
-  owner: string;
   server: McpServer;
   transport: StreamableHTTPServerTransport;
   /** Admission, liveness and drain policy owned by the mcp-sessions module. */
@@ -101,17 +100,24 @@ function header(request: IncomingMessage, name: string): string | undefined {
   return Array.isArray(value) ? value[0] : value;
 }
 
-function jsonContent(value: unknown) {
-  return { content: [{ type: "text" as const, text: JSON.stringify(value, null, 2) }] };
+/**
+ * What an installation session without any registered tool answers: empty lists
+ * and the SDK's own refusal of an unknown name. Its tools and resources moved
+ * to /mcp/operations.
+ */
+function answerWithoutTools({ server }: McpServer): void {
+  server.registerCapabilities({ tools: {} });
+  server.setRequestHandler(ListToolsRequestSchema, () => ({ tools: [] }));
+  server.setRequestHandler(CallToolRequestSchema, ({ params }) => ({
+    isError: true, content: [{ type: "text", text: new McpError(ErrorCode.InvalidParams, `Tool ${params.name} not found`).message }],
+  }));
 }
 
-async function english<T>(operation: () => T | Promise<T>): Promise<T> {
-  try {
-    return await operation();
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    throw new Error(localizeServerMessage(message, "en"));
-  }
+function answerWithoutResources({ server }: McpServer): void {
+  server.registerCapabilities({ resources: {} });
+  server.setRequestHandler(ListResourcesRequestSchema, () => ({ resources: [] }));
+  server.setRequestHandler(ListResourceTemplatesRequestSchema, () => ({ resourceTemplates: [] }));
+  server.setRequestHandler(ReadResourceRequestSchema, ({ params }) => { throw new McpError(ErrorCode.InvalidParams, `Resource ${params.uri} not found`); });
 }
 
 export class McpRuntime {
@@ -480,7 +486,6 @@ export class McpRuntime {
         closeReason: "transport-close",
         authentication,
         authenticationKey: this.authenticationKey(authentication),
-        owner: "",
         server: null as unknown as McpServer,
         transport: null as unknown as StreamableHTTPServerTransport,
         governed,
@@ -496,7 +501,6 @@ export class McpRuntime {
         enableJsonResponse: true,
         onsessionclosed: () => { if (!session.closing) session.closeReason = "client-delete"; },
         onsessioninitialized: (sessionId) => {
-          session.owner = `agent:mcp:${sessionId}`;
           this.initializing.delete(session);
           // The client left before this response could deliver the session ID: nothing can route to it.
           if (!session.closing && session.initializeResponse?.destroyed) {
@@ -631,72 +635,16 @@ export class McpRuntime {
         settle();
       }
     });
+    let tools = false;
     if (session.authentication.kind !== "legacy") {
       const actor = session.authentication.actor;
-      registerDevVaultTools(server, this.devVault, actor);
-      registerRemoteVerificationTools(server, this.service, actor);
-      // Only the installation authority continues to the other legacy tools.
-      if (session.authentication.kind === "principal") {
-        if (actor.principalKind === "agent" && this.service.scopedRuntimeEnabled?.()) {
-          registerScopedDiagnosticsTools(server, this.service, actor);
-        }
-        return server;
-      }
+      const vault = registerDevVaultTools(server, this.devVault, actor);
+      const verification = registerRemoteVerificationTools(server, this.service, actor);
+      tools = vault || verification;
+      if (session.authentication.kind === "principal") return server;
     }
-    const owner = () => {
-      if (!session.owner) throw new Error("MCP session is not initialized.");
-      return session.owner;
-    };
-    // Resource URIs are a stable client contract like tool names, so they keep the
-    // `worktree-switcher://` scheme from before the product rename. The project
-    // list, status and worktree views moved to the project family on
-    // /mcp/operations (D3-1e); only the capacity view stays here.
-    server.registerResource(
-      "server-capacity",
-      "worktree-switcher://capacity",
-      { description: "Global managed-server capacity and current slot holders", mimeType: "application/json" },
-      async (uri) => ({ contents: [{ uri: uri.href, mimeType: "application/json", text: JSON.stringify(await english(() => this.service.serverCapacity()), null, 2) }] }),
-    );
-    server.registerTool("get_server_capacity", {
-      description: "Read the global managed-server limit, current usage, available slots, and slot holders.",
-      annotations: { readOnlyHint: true, idempotentHint: true },
-    }, async () => jsonContent(await english(() => this.service.serverCapacity())));
-
-    server.registerTool("get_runtime_logs", {
-      description: "Read a bounded tail of the managed runtime's in-memory logs.",
-      inputSchema: { projectId: z.string().uuid(), limit: z.number().int().min(1).max(100).optional() },
-      annotations: { readOnlyHint: true, idempotentHint: true },
-    }, async ({ projectId, limit }) => jsonContent(await english(() => this.service.runtimeLogs(projectId, limit))));
-
-    server.registerTool("get_project_storage", {
-      description: "Read cached disk-usage snapshots and bounded history for every discovered worktree in one project.",
-      inputSchema: { projectId: z.string().uuid() },
-      annotations: { readOnlyHint: true, idempotentHint: true },
-    }, async ({ projectId }) => jsonContent((await english(() => this.service.projectSnapshot(projectId))).storage));
-
-    server.registerTool("configure_godot_web", {
-      description: "Opt a stopped Godot project into the godot-web preset (or pass config null to return to verification-only). Exports use a standard Web preset or a project-owned command and run in the shared test queue.",
-      inputSchema: {
-        projectId: z.string().uuid(),
-        config: z.record(z.string(), z.unknown()).nullable(),
-      },
-      annotations: { destructiveHint: true, idempotentHint: true },
-    }, async ({ projectId, config }) => jsonContent({
-      project: await english(() => this.service.configureGodotWeb(projectId, config, { owner: owner() })),
-    }));
-
-    server.registerTool("get_web_export_status", {
-      description: "Read the Godot Web export state: served generation, build/queue state, watcher and last failure.",
-      inputSchema: { projectId: z.string().uuid() },
-      annotations: { readOnlyHint: true, idempotentHint: true },
-    }, async ({ projectId }) => jsonContent({ webExport: await english(() => this.service.webExportStatus(projectId)) }));
-
-    server.registerTool("rebuild_web_export", {
-      description: "Queue a fresh Godot Web export for the running preview (coalesced with any export in flight). Publication happens only after a complete successful export.",
-      inputSchema: { projectId: z.string().uuid() },
-      annotations: { idempotentHint: true },
-    }, async ({ projectId }) => jsonContent({ webExport: await english(() => this.service.rebuildWebExport(projectId, { owner: owner() })) }));
-
+    if (!tools) answerWithoutTools(server);
+    answerWithoutResources(server);
     return server;
   }
 }

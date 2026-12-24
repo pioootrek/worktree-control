@@ -17,7 +17,8 @@ import { useClaimRenewal } from "@/features/projects/use-claim-renewal";
 import { useRegistrationActions } from "@/features/projects/use-registration-actions";
 import { FULL_ACCESS } from "@/features/configuration/configuration-model";
 import { useConfigurationSession, type ConfigurationControls } from "@/features/configuration/use-configuration-session";
-import { CapacityDialog } from "@/features/runtime/capacity-dialog";
+import { CapacityDialog, type CapacityView } from "@/features/runtime/capacity-dialog";
+import { useSystemSession } from "@/features/system/system-session";
 import { LogsDashboard } from "@/features/logs/logs-dashboard";
 import { ResourcesDashboard } from "@/features/storage/resources-dashboard";
 import { TestsDashboard } from "@/features/verification/tests-dashboard";
@@ -37,7 +38,7 @@ import { ALL_PROJECTS, useProjectSelection } from "./project-selection";
 import { KnowledgeDashboard } from "@/features/knowledge/knowledge-dashboard";
 import { DevVaultDashboard } from "@/features/dev-vault/dev-vault-dashboard";
 import { AccessTokenForm } from "./access-token-form";
-import { OPEN_ACCESS, refreshFailureHidesProjects, type RefreshFailure, useDashboard } from "./use-dashboard";
+import { OPEN_ACCESS, refreshFailureHidesProjects, type DashboardData, type RefreshFailure, useDashboard } from "./use-dashboard";
 
 type SystemDialog = "capacity" | "queue" | "mcp" | "backups" | "user-backups" | "accounts";
 
@@ -74,11 +75,15 @@ const REFRESH_FAILURE_TEXT: Record<RefreshFailure, TranslationKey> = {
   connectionLost: "dashboard.connectionLost",
 };
 
+/** The aggregate's server limit in the operations' terms: a holder's `projectId` there is its registration. */
+const capacityView = ({ holders, ...status }: DashboardData["capacity"]): CapacityView =>
+  ({ ...status, holders: holders.map(({ projectId, projectName, phase }) => ({ registrationId: projectId, registrationName: projectName, phase })) });
+
 export function Dashboard() {
   const { locale, setLocale, t } = useI18n();
   const [section, setSection] = useState<ProjectSection>("worktrees");
   const [resourceView, setResourceView] = useState("storage");
-  const { mcpDiagnostics, refreshMcpDiagnostics, data, observedAt, token, accessRequired, signIn, signOut, loading, projectsUnavailable, incompleteProjects, registryParents, registryViews, refreshFailure, error, notice, notify, dismissNotice, mutate, setError, runningCount, knowledge, knowledgeChange, userBackupsSession, sessionGeneration, projectsListed, refreshProjects, refreshConfiguration, refreshTests } = useDashboard(section === "resources" && resourceView === "sessions");
+  const { mcpDiagnostics, refreshMcpDiagnostics, data, observedAt, token, accessRequired, signIn, signOut, loading, projectsUnavailable, incompleteProjects, registryParents, registryViews, refreshFailure, error, notice, notify, dismissNotice, mutate, setError, runningCount, knowledge, knowledgeChange, userBackupsSession, sessionGeneration, projectsListed, refreshProjects, refreshConfiguration, refreshTests, refreshSystem } = useDashboard(section === "resources" && resourceView === "sessions");
   useEffect(() => {
     const sync = () => {
       const view = new URLSearchParams(window.location.search).get("view");
@@ -143,6 +148,12 @@ export function Dashboard() {
   const testRunSession = useTestRunSession({
     credential: knowledge?.credential ?? null, tab: knowledge?.coordination ?? null,
     notify, onChanged: refreshTests, onSessionLost: knowledge?.onSessionLost ?? refreshProjects,
+  });
+  // Storage, the server limit, runtime logs, directories and Godot Web (D3-8a): the shared operations under the same
+  // credential and binding. What the panels show still comes with the aggregate, refreshed after a write.
+  const systemSession = useSystemSession({
+    credential: knowledge?.credential ?? null, tab: knowledge?.coordination ?? null,
+    notify, onChanged: refreshSystem, onSessionLost: knowledge?.onSessionLost ?? refreshProjects,
   });
   const enqueue = useMemo<EnqueueControls>(() => ({
     session: testRunSession,
@@ -308,7 +319,7 @@ export function Dashboard() {
         {systemDialog === "user-backups" && <UserSchedulesDialog key={`user-backups:${sessionGeneration}:${userBackupsSession}`} token="" restore={Boolean(token) && !loading && !accessRequired} onOpenChange={changeSystemDialog("user-backups")} returnFocus={returnToSystem} />}
         {systemDialog === "accounts" && <InstallationAccountsDialog key={`accounts:${sessionGeneration}`} token={token} openAccess={OPEN_ACCESS} onOpenChange={changeSystemDialog("accounts")} returnFocus={returnToSystem} />}
         {systemDialog === "backups" && <BackupsDialog key={`backups:${sessionGeneration}`} token={token} open onOpenChange={changeSystemDialog("backups")} returnFocus={returnToSystem} />}
-        <CapacityDialog key={`capacity:${sessionGeneration}`} status={data.capacity} mutate={mutate} setError={setError} open={systemDialog === "capacity"} onOpenChange={changeSystemDialog("capacity")} returnFocus={returnToSystem} />
+        <CapacityDialog key={`capacity:${sessionGeneration}`} status={capacityView(data.capacity)} session={systemSession} open={systemDialog === "capacity"} onOpenChange={changeSystemDialog("capacity")} returnFocus={returnToSystem} />
         <TestQueueDialog key={`queue:${sessionGeneration}`} queue={data.testQueue} session={testRunSession} open={systemDialog === "queue"} onOpenChange={changeSystemDialog("queue")} returnFocus={returnToSystem} />
         <McpStatusDialog key={`mcp:${sessionGeneration}`} status={data.mcp} open={systemDialog === "mcp"} onOpenChange={changeSystemDialog("mcp")} returnFocus={returnToSystem} />
         {/*
@@ -389,7 +400,7 @@ export function Dashboard() {
           projectsUnavailable || incompleteProjects.length > 0 || !projectManagement ? null : <EmptyState buttonRef={emptyAddTrigger} onAdd={() => openProjectDialog("create", "project", { trigger: emptyAddTrigger.current ?? undefined })} onManage={trigger => openProjectDialog("manage", "project", { trigger })} />
         ) : (
           <section id="projects" className="grid gap-7" aria-label={t("dashboard.projects")}>
-            {section === "vault" ? <DevVaultDashboard key={token} snapshot={allProjects ? undefined : selectedSnapshot} aggregate={allProjects} /> : section === "logs" ? <LogsDashboard key={allProjects ? ALL_PROJECTS : selectedSnapshot?.project.id} snapshots={allProjects ? data.projects : selectedSnapshot ? [selectedSnapshot] : []} aggregate={allProjects} /> : section === "resources" ? <ResourcesDashboard view={resourceView} setView={setResourceView} diagnostics={mcpDiagnostics} refreshDiagnostics={refreshMcpDiagnostics} key={allProjects ? ALL_PROJECTS : selectedSnapshot?.project.id} snapshots={allProjects ? data.projects : selectedSnapshot ? [selectedSnapshot] : []} aggregate={allProjects} mutate={mutate} setError={setError} views={registryViews} /> : section === "analysis" ? <TelemetryDashboard key={allProjects ? ALL_PROJECTS : selectedSnapshot?.project.id} snapshot={allProjects ? undefined : selectedSnapshot} aggregate={allProjects} session={testRunSession} /> : section === "tests" ? <TestsDashboard now={observedAt} key={allProjects ? ALL_PROJECTS : selectedSnapshot?.project.id} snapshots={allProjects ? data.projects : selectedSnapshot ? [selectedSnapshot] : []} aggregate={allProjects} configuration={configuration} enqueue={enqueue} session={testRunSession} onTestsChanged={refreshTests} mutate={mutate} setError={setError} /> : allProjects && section === "worktrees" ? <AllProjectsWorktrees snapshots={data.projects} controlsFor={controlsFor} mutate={mutate} setError={setError} onOpenLogs={openFailedLogs} /> : (allProjects ? data.projects : selectedSnapshot ? [selectedSnapshot] : []).map((snapshot) => <ProjectCard key={snapshot.project.id} snapshot={snapshot} section={section} controls={controlsFor(snapshot.project.id, snapshot.project.name)} configuration={configuration} mutate={mutate} setError={setError} token={token} onOpenLogs={openFailedLogs} onDetach={projectManagement ? (registrationId, trigger) => openProjectDialog("detach", "project", { registrationId, projectId: registryParents.get(registrationId) ?? null, trigger }) : undefined} />)}
+            {section === "vault" ? <DevVaultDashboard key={token} snapshot={allProjects ? undefined : selectedSnapshot} aggregate={allProjects} /> : section === "logs" ? <LogsDashboard key={allProjects ? ALL_PROJECTS : selectedSnapshot?.project.id} snapshots={allProjects ? data.projects : selectedSnapshot ? [selectedSnapshot] : []} aggregate={allProjects} session={systemSession} /> : section === "resources" ? <ResourcesDashboard view={resourceView} setView={setResourceView} diagnostics={mcpDiagnostics} refreshDiagnostics={refreshMcpDiagnostics} key={allProjects ? ALL_PROJECTS : selectedSnapshot?.project.id} snapshots={allProjects ? data.projects : selectedSnapshot ? [selectedSnapshot] : []} aggregate={allProjects} session={systemSession} views={registryViews} /> : section === "analysis" ? <TelemetryDashboard key={allProjects ? ALL_PROJECTS : selectedSnapshot?.project.id} snapshot={allProjects ? undefined : selectedSnapshot} aggregate={allProjects} session={testRunSession} /> : section === "tests" ? <TestsDashboard now={observedAt} key={allProjects ? ALL_PROJECTS : selectedSnapshot?.project.id} snapshots={allProjects ? data.projects : selectedSnapshot ? [selectedSnapshot] : []} aggregate={allProjects} configuration={configuration} enqueue={enqueue} session={testRunSession} onTestsChanged={refreshTests} mutate={mutate} setError={setError} /> : allProjects && section === "worktrees" ? <AllProjectsWorktrees snapshots={data.projects} controlsFor={controlsFor} mutate={mutate} setError={setError} onOpenLogs={openFailedLogs} /> : (allProjects ? data.projects : selectedSnapshot ? [selectedSnapshot] : []).map((snapshot) => <ProjectCard key={snapshot.project.id} snapshot={snapshot} section={section} controls={controlsFor(snapshot.project.id, snapshot.project.name)} configuration={configuration} mutate={mutate} setError={setError} system={systemSession} onOpenLogs={openFailedLogs} onDetach={projectManagement ? (registrationId, trigger) => openProjectDialog("detach", "project", { registrationId, projectId: registryParents.get(registrationId) ?? null, trigger }) : undefined} />)}
           </section>
         )}
         </div>

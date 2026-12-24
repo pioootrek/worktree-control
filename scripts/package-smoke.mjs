@@ -434,13 +434,16 @@ async function main() {
     catch (error) { refused = error; }
     check(refused?.code === 1 && refused.stdout === "" && refused.stderr.trim().startsWith(prefix), `The removed ${label} command was not refused.`);
   };
-  // The legacy `project list` is refused with the project usage.
-  const refuseRemovedProjectList = env => refuseRemoved(["project", "list", "--json"], env, "Available project commands:", "project list");
+  const refuseRemovedProjectList = env => refuseRemoved(["project", "list", "--json"], env, "project list was removed. Use: projects list", "project list");
   // D3-3b: `project add`, `project remove` and `identity` (with its last action, create-knowledge-project) are removed;
   // each refusal names its replacement. The arguments are well formed, so nothing but the removal can refuse them.
   const refuseRemovedRegistrationCommands = async (env, registrationId) => {
     await refuseRemoved(["project", "add", fixture, "--name", "Portable fixture", "--port", String(fixturePort), "--preset", "node"], env, "project add was removed. Use: projects create", "project add");
     await refuseRemoved(["project", "remove", registrationId], env, "project remove was removed. Use: projects detach", "project remove");
+    // D3-8a: `project godot-web`, `project rebuild-web` and `mcp diagnostics` moved to `system OPERATION`.
+    await refuseRemoved(["project", "godot-web", registrationId, "--disable"], env, "project godot-web was removed. Use: system godot_web.configure", "project godot-web");
+    await refuseRemoved(["project", "rebuild-web", registrationId], env, "project rebuild-web was removed. Use: system godot_web.rebuild", "project rebuild-web");
+    await refuseRemoved(["mcp", "diagnostics"], env, "mcp diagnostics was removed. Use: system diagnostics.mcp", "mcp diagnostics");
     await refuseRemoved(["identity", "create-knowledge-project", "--name", "Portable fixture"], env, "The identity command was removed.", "identity");
   };
   await step("doctor", () => run(cliCommand, ["doctor", ...common], { cwd: root, env: runtimeEnv }));
@@ -625,15 +628,18 @@ async function main() {
       // accounts_not_enabled outside better-auth mode, the 26 Knowledge content tools beside knowledge_create_thread
       // (D3-2b), knowledge_approve_memory among them for full authority only, and the five Knowledge attachment tools
       // (D3-2c), the six project and registration mutations (D3-3b) and project_wait right after project_status
-      // (D3-3c), plus the eight ordinary claim and runtime tools (D3-4/5), 19 configuration tools (D3-6) and 14 test-run and queue
-      // tools (D3-7), for 97 in all.
+      // (D3-3c), plus the eight ordinary claim and runtime tools (D3-4/5), 19 configuration tools (D3-6), 14 test-run and queue
+      // tools (D3-7) and 12 system tools (D3-8a), for 109 in all. The order is that of the operation IDs.
       check((await operations.listTools()).tools.map(tool => tool.name).join(",") === ["account_create", "account_disable", "account_enroll", "account_get", "account_list",
-        "account_recover", "account_token_issue", "account_token_revoke", "admin_role_grant", "admin_role_revoke", "claim_acquire", "claim_release", "claim_renew",
+        "account_recover", "account_token_issue", "account_token_revoke", "admin_role_grant", "admin_role_revoke",
+        "capacity_detail_read", "capacity_read", "capacity_set", "claim_acquire", "claim_release", "claim_renew",
         "config_environment_structure_set", "config_environment_values_read", "config_environment_values_set", "config_read", "config_tls_set",
+        "diagnostics_mcp", "directory_browse", "godot_web_configure", "godot_web_rebuild", "godot_web_status",
         ...KNOWLEDGE_OPERATIONS_TOOLS, "preset_timeout_set", "profile_delete", "profile_list", "profile_select", "profile_structure_save", "profile_values_read", "profile_values_set",
         "project_archive", "project_create", "project_list", "project_restore", "project_status", "project_wait", "project_worktrees",
         "registration_attach", "registration_detach", "registration_move", "role_grant", "role_list", "role_revoke",
-        "runtime_metrics", "runtime_restart", "runtime_start", "runtime_stop", "runtime_switch", "session_describe",
+        "runtime_metrics", "runtime_restart", "runtime_start", "runtime_stop", "runtime_switch", "runtime_logs_read", "session_describe",
+        "storage_cache_delete", "storage_read", "storage_refresh",
         "test_preset_assign_profile", "test_preset_list", "test_profile_delete", "test_profile_list", "test_profile_structure_save", "test_profile_values_read", "test_profile_values_set",
         "test_queue_read", "test_queue_set", "test_run_admin_inspect", "test_run_admin_stop", "test_run_cancel", "test_run_compare", "test_run_enqueue", "test_run_history_list",
         "test_run_logs", "test_run_lookup_intent", "test_run_metrics", "test_run_read", "test_run_summary", "test_run_wait"].join(","), "Installed operations descriptors differ.");
@@ -686,7 +692,7 @@ async function main() {
     const operations = new Client({ name: "portable-operations-resources", version: "1" });
     try {
       await operations.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${mcpPort}/mcp/operations`), { requestInit: { headers: { Authorization: `Bearer ${token}` } } }));
-      const rootUri = "worktree-switcher://projects", queueUri = "worktree-switcher://tests/queue";
+      const rootUri = "worktree-switcher://projects", queueUri = "worktree-switcher://tests/queue", capacityUri = "worktree-switcher://capacity";
       const listedTool = await operations.callTool({ name: "project_list", arguments: {} });
       check(!listedTool.isError, "Installed project_list failed.");
       const [owner] = listedTool.structuredContent.items;
@@ -694,8 +700,8 @@ async function main() {
         && owner.registrations[0].registrationId === project.id && listedTool.structuredContent.nextCursor === null,
       "The installation does not see the fixture registration under its one project.list project.");
       const listed = await operations.listResources();
-      check(JSON.stringify(listed.resources.map(resource => resource.uri)) === JSON.stringify([rootUri, queueUri, `${rootUri}/${parent.id}/status`, `${rootUri}/${parent.id}/worktrees`])
-        && listed.nextCursor === undefined, "resources/list must hold the root, the test queue and the fixture project's two views, without a cursor.");
+      check(JSON.stringify(listed.resources.map(resource => resource.uri)) === JSON.stringify([rootUri, queueUri, capacityUri, `${rootUri}/${parent.id}/status`, `${rootUri}/${parent.id}/worktrees`])
+        && listed.nextCursor === undefined, "resources/list must hold the root, the test queue, the capacity and the fixture project's two views, without a cursor.");
       const templates = (await operations.listResourceTemplates()).resourceTemplates.map(template => template.uriTemplate).sort();
       check(JSON.stringify(templates) === JSON.stringify([`${rootUri}/{projectId}/status`, `${rootUri}/{projectId}/worktrees`]), "resources/templates/list differs.");
       const read = await operations.readResource({ uri: rootUri });
@@ -706,6 +712,11 @@ async function main() {
       const queueRead = await operations.readResource({ uri: queueUri });
       check(!queueTool.isError && queueRead.contents.length === 1 && queueRead.contents[0].uri === queueUri && queueRead.contents[0].mimeType === "application/json"
         && queueRead.contents[0].text === queueTool.content[0].text, "The queue resource is not test_queue.read.");
+      // D3-8a: the capacity resource is the text of capacity.read.
+      const capacityTool = await operations.callTool({ name: "capacity_read", arguments: {} });
+      const capacityRead = await operations.readResource({ uri: capacityUri });
+      check(!capacityTool.isError && Array.isArray(capacityTool.structuredContent.holders) && capacityRead.contents.length === 1 && capacityRead.contents[0].uri === capacityUri
+        && capacityRead.contents[0].mimeType === "application/json" && capacityRead.contents[0].text === capacityTool.content[0].text, "The capacity resource is not capacity.read.");
       // The project's views resolve by its project ID and release its one registration.
       const statusRead = await operations.readResource({ uri: `${rootUri}/${parent.id}/status` });
       const status = JSON.parse(statusRead.contents[0].text);
@@ -725,7 +736,7 @@ async function main() {
       };
       for (const uri of [`${rootUri}/missing-project/status`, `${rootUri}/missing-project/worktrees`, `${rootUri}/${project.id}/status`, `${rootUri}/${project.id}/worktrees`,
         `${rootUri}?limit=1`, `${rootUri}/`, `${rootUri}/missing-project`, `${rootUri}/missing-project/status/`, `${rootUri}/missing-project/status?compact=true`,
-        "WORKTREE-SWITCHER://projects", "worktree-switcher://capacity", `${queueUri}/`]) {
+        "WORKTREE-SWITCHER://projects", `${queueUri}/`, `${capacityUri}/`]) {
         const error = await refusedRead(uri);
         check(error instanceof McpError && error.code === -32000 && error.message === "MCP error -32000: resource_not_found"
           && JSON.stringify({ error: error.data }) === JSON.stringify(missing), `Installed resource read of ${uri} is not refused like a missing project.`);
@@ -842,8 +853,9 @@ async function main() {
     const error = JSON.parse(refused.stderr.trim().split("\n").at(-1)).error;
     check(error?.category === "invalid_request" && error.reason === "invalid_project_wait", "Installed projects wait did not refuse a timeout over 20 s as invalid_project_wait.");
   });
-  // The legacy /mcp session no longer serves identity, project reads, claims, runtime operations or, since D3-7, test
-  // runs, their wait and the test queue. Only capacity keeps its resource there until its own family.
+  // The legacy /mcp session no longer serves identity, project reads, claims, runtime operations, test runs, their
+  // wait and the test queue or, since D3-8a, storage, logs, capacity and Godot Web. This installation configures no
+  // vault and no remote verification, so its lists are empty.
   await step("legacy-mcp-project-reads-removed", async () => {
     const { McpError } = await import(pathToFileURL(join(packageRoot, "node_modules", "@modelcontextprotocol", "sdk", "dist", "esm", "types.js")));
     const removed = ["get_identity", "list_projects", "get_project_status", "get_project_status_compact", "list_worktrees",
@@ -852,22 +864,19 @@ async function main() {
       "list_environment_profiles", "save_environment_profile", "select_environment_profile", "delete_environment_profile",
       "list_test_environment_profiles", "save_test_environment_profile", "delete_test_environment_profile", "assign_test_preset_profile", "set_test_preset_timeout",
       "run_test", "get_test_run", "get_test_run_status", "get_test_run_summary", "get_test_run_logs", "cancel_test_run", "list_test_runs", "get_test_metrics",
-      "compare_test_runs", "get_test_queue", "wait_for_status_change"];
+      "compare_test_runs", "get_test_queue", "wait_for_status_change",
+      "get_runtime_logs", "get_project_storage", "get_server_capacity", "configure_godot_web", "get_web_export_status", "rebuild_web_export"];
     const tools = (await client.listTools()).tools.map(({ name }) => name);
     for (const name of removed) {
       check(!tools.includes(name), `Removed legacy MCP tool is still listed: ${name}`);
       const result = await client.callTool({ name, arguments: name === "get_identity" || name === "list_projects" ? {} : { projectId: project.id } });
       check(result.isError === true && result.content.length === 1 && result.content[0].text === `MCP error -32602: Tool ${name} not found`, `Removed legacy MCP tool ${name} is not unknown.`);
     }
-    // D3-2b and D3-2c: the Knowledge content tools, knowledge_create_thread and the five attachment tools live on
-    // /mcp/operations only.
-    for (const name of ["project_wait", "test_run_wait", "test_run_enqueue", "test_queue_read"]) check(!tools.includes(name), `The legacy MCP lists the operations tool ${name}.`);
-    for (const name of KNOWLEDGE_OPERATIONS_TOOLS) check(!tools.includes(name), `Retired legacy Knowledge MCP tool is still listed: ${name}`);
-    const uris = (await client.listResources()).resources.map(resource => resource.uri).sort();
-    check(JSON.stringify(uris) === JSON.stringify(["worktree-switcher://capacity"]), "Legacy MCP resources differ.");
+    check(tools.length === 0, "Legacy MCP tools differ.");
+    check((await client.listResources()).resources.length === 0, "Legacy MCP resources differ.");
     check((await client.listResourceTemplates()).resourceTemplates.length === 0, "Legacy MCP still lists project resource templates.");
     // The SDK server sends its McpError's prefixed message, and the SDK client prefixes it again (SDK 1.30.0).
-    for (const uri of ["worktree-switcher://tests/queue", "worktree-switcher://projects", `worktree-switcher://projects/${project.id}/status`, `worktree-switcher://projects/${project.id}/worktrees`]) {
+    for (const uri of ["worktree-switcher://capacity", "worktree-switcher://tests/queue", "worktree-switcher://projects", `worktree-switcher://projects/${project.id}/status`, `worktree-switcher://projects/${project.id}/worktrees`]) {
       const outcome = await client.readResource({ uri }).then(value => ({ value }), error => ({ error }));
       check(!("value" in outcome) && outcome.error instanceof McpError && outcome.error.code === -32602 && outcome.error.message === `MCP error -32602: MCP error -32602: Resource ${uri} not found`,
         `Removed legacy MCP resource ${uri} is not unknown.`);

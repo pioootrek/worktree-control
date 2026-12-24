@@ -324,7 +324,7 @@ describe("controller HTTPS through Caddy", () => {
     const mutation = await secureRequest({
       port: publicPort,
       ca: caContents,
-      path: "/api/settings/capacity",
+      path: "/api/operations/capacity.set",
       method: "POST",
       token,
       origin: publicOrigin,

@@ -1,65 +1,35 @@
-import type { DashboardChangeKind, AggregateDashboardResponse as DashboardResponse, AggregateProjectSnapshot as ProjectSnapshot, ProjectView, RuntimeSnapshot } from "@/shared/contracts";
-import type { WebExportStatus } from "@/shared/contracts/godot-web";
+import type { AggregateDashboardResponse as DashboardResponse, AggregateProjectSnapshot as ProjectSnapshot, ProjectView, RuntimeSnapshot } from "@/shared/contracts";
 import { redactProject } from "../modules/environments";
 import type { DatabaseAdmission } from "../database-admission";
 
-export interface ProjectAdministrationService {
-  dashboard(): Promise<DashboardResponse>;
-  configureGodotWeb(projectId: string, config: unknown): Promise<ProjectView>;
-  rebuildWebExport(projectId: string): Promise<WebExportStatus>;
-}
-
 export interface ProjectAdministrationDependencies {
-  service: ProjectAdministrationService;
+  service: { dashboard(): Promise<DashboardResponse> };
   admission: DatabaseAdmission;
-  publish(change: { kinds: DashboardChangeKind[]; projectIds?: string[] }): void;
   maintenance(): boolean;
 }
 
-export type ProjectAdminAction = "dashboard" | "configure-godot-web" | "rebuild-web-export";
-
 /**
- * Project administration over the owner-only admin socket. Operating-system permissions are the
- * credential, as for offline CLI access with the controller lock, so a running controller in an
- * account mode stays manageable from the CLI. Validation and change events match the HTTP routes.
+ * The project overview of the local `doctor` report over the owner-only admin socket, until
+ * D3-8b. Operating-system permissions are the credential, as for offline CLI access with the
+ * controller lock, so `doctor` also reaches a running controller in an account mode.
  *
- * The overview serves the local `doctor` report until D3-8; the Godot Web configuration and
- * rebuild stay until their families move. `add` and `remove` were retired with no alias (D3-3b),
- * replaced by `project.create`, `registration.attach` and `registration.detach`: either spelling
- * is an unknown action here, refused before any service call or change event.
+ * Every other action was retired with no alias: `add` and `remove` (D3-3b), and the Godot Web
+ * configuration and rebuild (D3-8a), now `godot_web.configure` and `godot_web.rebuild`. Each is
+ * an unknown action here, refused before any service call.
  */
-export function projectAdminHandler(dependencies: ProjectAdministrationDependencies) {
-  const { service, admission, publish, maintenance } = dependencies;
+export function projectAdminHandler({ service, admission, maintenance }: ProjectAdministrationDependencies) {
   return (body: unknown): Promise<unknown> => admission.run(async () => {
     if (maintenance()) throw new Error("Controller is in maintenance.");
-    const request = parseRequest(body);
-    switch (request.action) {
-      case "dashboard":
-        return projectOverview(await service.dashboard());
-      case "configure-godot-web": {
-        const project = await service.configureGodotWeb(request.projectId, request.config);
-        publish({ kinds: ["topology", "metadata"], projectIds: [request.projectId] });
-        return { project: redactProject(project) };
-      }
-      case "rebuild-web-export": {
-        const webExport = await service.rebuildWebExport(request.projectId);
-        publish({ kinds: ["runtime", "tests"], projectIds: [request.projectId] });
-        return { webExport };
-      }
-    }
+    if (!isOverviewRequest(body)) throw new Error("Invalid project administration request.");
+    return projectOverview(await service.dashboard());
   });
 }
-
-export type ProjectSummary = ProjectView;
 
 /** Runtime state without its retained log tail. */
 export type RuntimeSummary = Omit<RuntimeSnapshot, "logs">;
 
-/**
- * Project fields in the unpaginated overview. A Godot Web configuration can be 64 KiB per project,
- * so the overview leaves it out; single-project receipts keep it.
- */
-export type OverviewProject = Omit<ProjectSummary, "godotWeb">;
+/** Project fields in the unpaginated overview. A Godot Web configuration can be 64 KiB per project, so it is left out. */
+export type OverviewProject = Omit<ProjectView, "godotWeb">;
 
 export interface ProjectOverviewEntry extends Pick<ProjectSnapshot, "discoveryError"> {
   project: OverviewProject;
@@ -84,7 +54,7 @@ function overviewProject(project: ProjectView): OverviewProject {
   return overview;
 }
 
-/** The fields project commands read. Test history, runtime logs and environment data stay out of the reply. */
+/** The fields `doctor` reads. Test history, runtime logs and environment data stay out of the reply. */
 function projectOverview(dashboard: DashboardResponse): { projects: ProjectOverviewEntry[] } {
   return {
     projects: dashboard.projects.map(({ project, runtime, discoveryError }) => ({
@@ -95,33 +65,8 @@ function projectOverview(dashboard: DashboardResponse): { projects: ProjectOverv
   };
 }
 
-type ProjectAdminRequest =
-  | { action: "dashboard" }
-  | { action: "rebuild-web-export"; projectId: string }
-  | { action: "configure-godot-web"; projectId: string; config: unknown };
-
-function parseRequest(body: unknown): ProjectAdminRequest {
-  const invalid = () => new Error("Invalid project administration request.");
-  if (!body || typeof body !== "object" || Array.isArray(body)) throw invalid();
+function isOverviewRequest(body: unknown): boolean {
+  if (!body || typeof body !== "object" || Array.isArray(body)) return false;
   const record = body as Record<string, unknown>;
-  const keys = Object.keys(record).sort().join(",");
-  if (record.command !== "project") throw invalid();
-  switch (record.action) {
-    case "dashboard":
-      if (keys !== "action,command") throw invalid();
-      return { action: "dashboard" };
-    case "rebuild-web-export":
-      if (keys !== "action,command,projectId") throw invalid();
-      return { action: record.action, projectId: projectId(record.projectId, invalid) };
-    case "configure-godot-web":
-      if (keys !== "action,command,config,projectId") throw invalid();
-      return { action: "configure-godot-web", projectId: projectId(record.projectId, invalid), config: record.config };
-    default:
-      throw invalid();
-  }
-}
-
-function projectId(value: unknown, invalid: () => Error): string {
-  if (typeof value !== "string" || value.length === 0 || value.length > 200) throw invalid();
-  return value;
+  return Object.keys(record).sort().join(",") === "action,command" && record.command === "project" && record.action === "dashboard";
 }

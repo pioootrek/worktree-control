@@ -268,10 +268,10 @@ describe("operations MCP catalogue with the Knowledge content and attachment too
     expect(unfrozen).toEqual([]);
   });
 
-  it("lists 97 tools for full authority and 83 otherwise", () => {
-    expect(OPERATIONS_MCP_TOOLS).toHaveLength(97);
-    expect(operationsMcpCatalogue(true)).toHaveLength(97);
-    expect(operationsMcpCatalogue(false)).toHaveLength(83);
+  it("lists 109 tools for full authority and 95 otherwise", () => {
+    expect(OPERATIONS_MCP_TOOLS).toHaveLength(109);
+    expect(operationsMcpCatalogue(true)).toHaveLength(109);
+    expect(operationsMcpCatalogue(false)).toHaveLength(95);
     // Every other caller sees exactly the catalogue without the 14 handwritten M† operations, in the same order.
     expect(ALL_FULL_AUTHORITY_ONLY).toHaveLength(14);
     expect(OPERATIONS_MCP_TOOLS.filter(isFullAuthorityTool).map(tool => tool.operation)).toEqual([...ALL_FULL_AUTHORITY_ONLY]);

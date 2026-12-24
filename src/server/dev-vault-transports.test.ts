@@ -13,7 +13,6 @@ import { ProcessManager } from "./process-manager";
 import { createControllerServer } from "./http-server";
 import { createMcpControllerServer } from "./mcp-http-server";
 import { EventStream } from "./events";
-import type { DirectoryBrowser } from "./directory-browser";
 import { runDevVaultCommand } from "../cli/dev-vault";
 import { DevVaultError, DevVaultOperations } from "./modules/dev-vault";
 import { devVaultFailure } from "./transports/dev-vault";
@@ -38,7 +37,7 @@ async function setup(mode: "token" | "open" = "token") {
     processes, undefined, undefined, undefined, undefined, undefined, undefined, lifecycle);
   const vault = new DevVaultOperations(f.productVault, lifecycle);
   const web = createControllerServer({ service, identity: f.identity, authentication, devVault: vault, events,
-    directoryBrowser: {} as DirectoryBrowser, webRoot: f.root, host: "127.0.0.1", port: 0, accessToken: "legacy-pairing",
+    webRoot: f.root, host: "127.0.0.1", port: 0, accessToken: "legacy-pairing",
     mcpStatus: () => ({ phase: "disabled", endpoint: null, transport: "streamable-http", network: "loopback", authentication: "bearer", activeSessions: 0 }) });
   const mcp = createMcpControllerServer({ service, identity: f.identity, authentication, devVault: vault, port: 0, accessToken: "legacy-mcp",
     onDiagnostic: (message, details) => diagnostics.push({ message, details }) });

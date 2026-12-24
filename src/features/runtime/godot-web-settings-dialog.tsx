@@ -6,9 +6,10 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
-import type { Mutate } from "@/features/control-client";
 import { useI18n } from "@/i18n/provider";
-import type { ProjectView, RuntimePhase } from "@/shared/contracts";
+import { registrationTarget } from "@/features/system/system-model";
+import { systemFailureMessage, type SystemSession } from "@/features/system/system-session";
+import type { RuntimePhase } from "@/shared/contracts";
 import { DEFAULT_GODOT_WEB_CONFIG, type GodotWebConfig } from "@/shared/contracts/godot-web";
 import { Gamepad2, LoaderCircle } from "lucide-react";
 import { type FormEvent, useState } from "react";
@@ -45,41 +46,41 @@ function draftFrom(config: GodotWebConfig | null): Draft {
   };
 }
 
-/**
- * Explicit Godot Web opt-in for stopped Godot projects; the server validates every field. `launchPreset` comes from
- * the registration's `config.read`; the aggregate keeps only the Godot settings themselves (D3-8).
- */
-export function GodotWebSettingsDialog({ project, launchPreset, phase, mutate, setError }: {
-  project: ProjectView;
-  launchPreset: "none" | "godot-web";
+/** Explicit Godot Web opt-in for stopped Godot projects (`godot_web.configure`); the server validates every field. */
+export function GodotWebSettingsDialog({ name, registrationId, mappingVersion, configured, config, phase, session }: {
+  name: string;
+  registrationId: string;
+  mappingVersion: number | null;
+  /** The registration uses the `godot-web` launch preset. */
+  configured: boolean;
+  /** The saved configuration; undefined when it was not released, so saving replaces what this dialog cannot show. */
+  config: GodotWebConfig | null | undefined;
   phase: RuntimePhase;
-  mutate: Mutate;
-  setError: (message: string | null) => void;
+  session: SystemSession | null;
 }) {
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
-  const [draft, setDraft] = useState<Draft>(() => draftFrom(project.godotWeb));
+  const [draft, setDraft] = useState<Draft>(() => draftFrom(config ?? null));
   const [pending, setPending] = useState<"save" | "disable" | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
   const active = phase === "running" || phase === "starting" || phase === "stopping";
-  const id = (name: string) => `godot-web-${name}-${project.id}`;
+  const id = (part: string) => `godot-web-${part}-${registrationId}`;
   const update = <K extends keyof Draft>(key: K, value: Draft[K]) => setDraft((current) => ({ ...current, [key]: value }));
   const changeOpen = (next: boolean) => {
     // Each opening starts from the current saved configuration.
-    if (next) { setDraft(draftFrom(project.godotWeb)); setFormError(null); }
+    if (next) { setDraft(draftFrom(config ?? null)); setFormError(null); }
     setOpen(next);
   };
 
-  const submit = async (config: unknown, kind: "save" | "disable", message: string) => {
+  const submit = async (next: unknown, kind: "save" | "disable", message: string) => {
+    if (!session) { setFormError(t("dashboard.sessionPending")); return; }
     setPending(kind);
     setFormError(null);
     try {
-      await mutate(`/api/projects/${project.id}/godot-web`, { config }, message);
+      await session.write("godot_web.configure", { ...registrationTarget(registrationId, mappingVersion), config: next }, message);
       setOpen(false);
     } catch (cause) {
-      const text = cause instanceof Error ? cause.message : String(cause);
-      setFormError(text);
-      setError(text);
+      setFormError(systemFailureMessage(cause, t("projectManage.failure.failed")));
     } finally {
       setPending(null);
     }
@@ -97,7 +98,7 @@ export function GodotWebSettingsDialog({ project, launchPreset, phase, mutate, s
       watch: { paths: lines(draft.paths).length ? lines(draft.paths) : ["."], ignore: lines(draft.ignore), debounceMs },
       liveReload: draft.liveReload,
       crossOriginIsolation: draft.crossOriginIsolation,
-    }, "save", t("godotWeb.saved", { name: project.name }));
+    }, "save", t("godotWeb.saved", { name }));
   };
 
   return (
@@ -114,6 +115,7 @@ export function GodotWebSettingsDialog({ project, launchPreset, phase, mutate, s
         </DialogHeader>
         <form className="flex min-h-0 flex-col gap-4" onSubmit={save}>
           <div className="min-h-0 space-y-4 overflow-y-auto overscroll-contain p-1">
+            {configured && config === undefined && <p className="rounded-md border border-warning-foreground/25 bg-warning p-2 text-sm text-warning-foreground" data-godot-config-hidden>{t("godotWeb.configHidden")}</p>}
             <div className="space-y-2">
               <Label htmlFor={id("exporter")}>{t("godotWeb.exporter")}</Label>
               <Select value={draft.kind} onValueChange={(value) => update("kind", value as Draft["kind"])}>
@@ -160,8 +162,8 @@ export function GodotWebSettingsDialog({ project, launchPreset, phase, mutate, s
             {formError && <p className="text-sm text-destructive" role="alert">{formError}</p>}
           </div>
           <div className="flex shrink-0 flex-wrap justify-end gap-2">
-            {launchPreset === "godot-web" && <Button type="button" variant="outline" disabled={active || pending !== null}
-              onClick={() => void submit(null, "disable", t("godotWeb.disabled", { name: project.name }))}>
+            {configured && <Button type="button" variant="outline" disabled={active || pending !== null}
+              onClick={() => void submit(null, "disable", t("godotWeb.disabled", { name }))}>
               {pending === "disable" && <LoaderCircle className="animate-spin" aria-hidden />}{t("godotWeb.disable")}
             </Button>}
             <Button type="button" variant="ghost" onClick={() => setOpen(false)}>{t("common.cancel")}</Button>

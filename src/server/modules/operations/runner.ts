@@ -3,7 +3,7 @@ import { idleWithCompletion, type DatabaseAdmission } from "@/server/database-ad
 import { configurationMutationIds } from "@/shared/contracts/configuration-operations";
 import type { EffectState, ListenerKind, ProjectId, PublicOperationError } from "@/shared/contracts/operations";
 import {
-  currentAuthorityWithCredential, isListenerClosure, matchesCoordinationPurpose, mintedListener, unclaimedTestRequester,
+  currentAuthorityWithCredential, isListenerClosure, matchesCoordinationPurpose, mintedListener, unclaimedRequester,
   type AuthenticationContext, type CoordinationPurpose, type CredentialRef, type CurrentAuthority,
 } from "./authentication-context";
 import { copySession } from "./coordination-binding";
@@ -559,20 +559,31 @@ const FINGERPRINT_VERSION = "hmac-sha256:v1:";
  */
 const ATTACHMENT_UPLOAD = "knowledge.create_attachment";
 const ATTACHMENT_BATCH = "knowledge.check_attachment_batch";
+/** The acquiring mutations (below) that decide once more inside `commit()`, on the live claim, grants and mapping. */
+const RECHECKED_ACQUIRING_MUTATIONS: ReadonlySet<string> = new Set([
+  ...configurationMutationIds, "test_run.enqueue", "storage.refresh", "godot_web.configure",
+]);
 /**
  * The mutations whose admitted effect with a declared commit point needs
  * SQL-free preparation first, held as the lease of `acquire`: the project
  * mutations (D3-3a: Git discovery, port selection) and `claim.acquire`
  * (D3-4 decision L4: the requested worktree checked against the
  * registration's discovered worktrees), and the configuration mutations
- * (D3-6: the same hold, discovery and TLS validation) and test enqueue (D3-7). Only these may bring `acquire` to
+ * (D3-6: the same hold, discovery and TLS validation), test enqueue (D3-7), the storage scan request and the Godot Web
+ * configuration (D3-8a). Only these may bring `acquire` to
  * `mutationRelease`; any other `acquire` there, and `acquire` with any other
  * effect shape, stays `internal`/`invalid_operation` before any reservation.
  */
-const CONFIGURATION_MUTATIONS: ReadonlySet<string> = new Set(configurationMutationIds);
 const ACQUIRING_MUTATIONS: ReadonlySet<string> = new Set([
-  "project.create", "registration.attach", "registration.move", "registration.detach", "claim.acquire", "claim.renew", "test_run.enqueue", ...CONFIGURATION_MUTATIONS,
+  "project.create", "registration.attach", "registration.move", "registration.detach", "claim.acquire", "claim.renew", ...RECHECKED_ACQUIRING_MUTATIONS,
 ]);
+/** Admitted mutations without a wait that decide once more inside `commit()` as well. */
+const RECHECKED_MUTATIONS: ReadonlySet<string> = new Set(["test_run.cancel", "godot_web.rebuild"]);
+/**
+ * D3-7, D3-8a: the mutations whose accepted work starts later, in its owner's
+ * own admission. Only these receive `AdmittedCommitScope.workDispatch`.
+ */
+const DEFERRED_WORK_MUTATIONS: ReadonlySet<string> = new Set(["test_run.enqueue", "storage.refresh", "godot_web.rebuild"]);
 /**
  * D3-5: the claim releases, whose admitted effect commits at entry and which
  * hold the registration's lifecycle coordination (the lease of `acquire`)
@@ -582,15 +593,17 @@ const ACQUIRING_MUTATIONS: ReadonlySet<string> = new Set([
  */
 const ENTRY_ACQUIRING_MUTATIONS: ReadonlySet<string> = new Set(["claim.release", "claim.force_release"]);
 /**
- * D3-5: the runtime lifecycle mutations. Their effect is idle (process
- * stops, spawns and readiness waits outside admission) under the
- * registration's lifecycle coordination, held as the lease of `acquire`.
+ * D3-5: the runtime lifecycle mutations, and the cache deletion (D3-8a).
+ * Their effect is idle (process stops, spawns and readiness waits, or the
+ * directory removal, outside admission) under the registration's lifecycle
+ * coordination, held as the lease of `acquire`.
  * Only these bring an idle effect together with `acquire` to
  * `mutationRelease`, and every one declares its commit point (the stops too,
  * so that their refusals before the signal are `not_started`).
  */
 const LIFECYCLE_MUTATIONS: Readonly<Record<string, "declared">> = Object.freeze({
   "runtime.start": "declared", "runtime.restart": "declared", "runtime.switch": "declared", "runtime.stop": "declared", "runtime.force_stop": "declared",
+  "storage.cache_delete": "declared",
 });
 /** Whether `id` is a lifecycle mutation whose effect has the shape that mutation is admitted with. */
 function lifecycleShape(id: unknown, plan: EffectPlan): boolean {
@@ -1028,32 +1041,37 @@ export class OperationRunner {
 
   /**
    * Capture only immutable server facts. No request, signal, delivery policy,
-   * admission lease or effect scope survives in the job's callback. Every
-   * call revalidates the original context and the exact registration and
-   * claim slot inside the job owner's admission.
+   * admission lease or effect scope survives in the work's callback. Every
+   * call revalidates the original context, the exact registration and, for an
+   * operation that resolves one, its claim slot inside the work owner's
+   * admission.
    */
-  private testDispatch(context: AuthenticationContext, gate: Gate, resources: ResolvedResources, idempotencyKey: string | undefined) {
-    const refs = Object.freeze({ registration: resources.registration.ref, slot: resources.slot.ref });
-    const original = resources.slot.relation;
-    if (original?.kind !== "claim") throw new OperationError("internal", "invalid_claim_slot");
+  private workDispatch(context: AuthenticationContext, gate: Gate, resources: ResolvedResources, idempotencyKey: string | undefined) {
+    const { registration, slot } = resources;
+    const refs: Record<string, ResourceRef> = { registration: registration.ref };
+    if (slot) refs.slot = slot.ref;
+    const claim = slot?.relation;
+    if (slot && claim?.kind !== "claim") throw new OperationError("internal", "invalid_claim_slot");
+    const claimed = claim?.kind === "claim" && claim.holder !== null;
     const requirement = frozenOperationRequirement(gate.requirement);
     const recheck = () => {
-      if (original.holder) {
+      if (claimed) {
         const { now } = this.recheck(context, gate, refs, resources, undefined);
         return Object.freeze({ now });
       }
       // Session closure alone cannot cancel accepted unclaimed work. This
       // authority carries no session, so any live claim blocks dispatch, the
       // requester's own later claim included. The slot must be empty now; a
-      // claim that came and went while the run was queued does not matter, so
+      // claim that came and went while the work was queued does not matter, so
       // only the registration's mapping is compared, never the slot version.
-      const authority = unclaimedTestRequester(context);
+      // Work without a slot (a storage scan) does not depend on claims.
+      const authority = unclaimedRequester(context);
       const now = synchronous(this.runtime.now(), "runtime_not_synchronous");
       const grants = synchronous(this.runtime.grants(), "runtime_not_synchronous");
       const permissions = effectivePermissions(authority.actor, grants);
       const current = resolveAll(this.runtime.resolver, refs, { now });
       this.decided({ authority, now, grants, permissions, credential: null, projects: undefined }, requirement, current);
-      if (!sameResolution({ registration: resources.registration }, { registration: current.registration })) {
+      if (!sameResolution({ registration }, { registration: current.registration })) {
         throw new OperationError("conflict", "resource_changed");
       }
       return Object.freeze({ now });
@@ -1760,8 +1778,8 @@ export class OperationRunner {
     const method: unknown = operation.acquire;
     const id: unknown = operation.id;
     if (plan.mode === "provider" && method !== undefined) throw new OperationError("internal", "invalid_operation");
-    const acquiringWrite = typeof id === "string" && (CONFIGURATION_MUTATIONS.has(id) || id === "test_run.enqueue");
-    const recheckAtCommit = acquiringWrite || id === "test_run.cancel";
+    const acquiringWrite = typeof id === "string" && RECHECKED_ACQUIRING_MUTATIONS.has(id);
+    const recheckAtCommit = acquiringWrite || (typeof id === "string" && RECHECKED_MUTATIONS.has(id));
     if (recheckAtCommit && (plan.mode !== "admitted" || plan.commitPoint !== "declared" || (acquiringWrite ? typeof method !== "function" : method !== undefined))) {
       throw new OperationError("internal", "invalid_operation");
     }
@@ -2343,10 +2361,10 @@ export class OperationRunner {
                 }
                 crossing.rechecked = true;
               };
-              const dispatch = operation.id === "test_run.enqueue" ? this.testDispatch(context, gate, phase.resources, idempotencyKey) : undefined;
+              const dispatch = DEFERRED_WORK_MUTATIONS.has(operation.id) ? this.workDispatch(context, gate, phase.resources, idempotencyKey) : undefined;
               const scope = plan.commitPoint === "declared"
                 ? Object.freeze({ ...base, commit: admittedCommit, ...(attachment ? { recheckAttachment: recheckAdmitted } : {}),
-                  ...(dispatch ? { testDispatch: dispatch } : {}) })
+                  ...(dispatch ? { workDispatch: dispatch } : {}) })
                 : Object.freeze(base);
               let value: unknown;
               try { value = plan.run(input, scope); } catch (error) { live.open = false; fail(error); return; }

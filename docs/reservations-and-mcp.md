@@ -22,7 +22,8 @@ The configuration and preset tools below also move to
 [registration operations](authentication.md#configure-a-registration-integration-branch).
 The test run and queue tools move to
 [test run operations](authentication.md#run-tests-integration-branch), and
-`wait_for_status_change` is retired.
+`wait_for_status_change` is retired. The capacity, log, storage and Godot Web tools move to
+[system operations](authentication.md#storage-capacity-logs-and-godot-web-integration-branch).
 An upgrade releases old reservations. Acquire a new claim on the chosen
 registration if you need exclusive access.
 
@@ -477,6 +478,7 @@ without mutating claims, runtimes, or tests.
 
 If controller-wide server capacity is exhausted, a new claim remains held but
 reports the startup error explicitly. Agents can call `get_server_capacity`
+([`capacity_read`](authentication.md#storage-capacity-logs-and-godot-web-integration-branch) on the integration branch)
 before claiming to read the configured limit, current usage, available slots,
 and projects holding them.
 
@@ -489,7 +491,8 @@ sampler.
 `get_project_storage` returns the latest persisted disk breakdown and bounded
 history for each discovered worktree. It does not start a filesystem scan;
 missing or stale measurements are scheduled by the dashboard or refreshed by
-an explicit authenticated browser action.
+an explicit authenticated browser action. The integration branch measures only
+on request, with `storage_refresh`.
 
 Listing and status remain available without acquiring a lease. Mutations that
 would violate an existing reservation return a typed conflict. Arbitrary shell

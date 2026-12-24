@@ -11,9 +11,8 @@ import { afterEach, describe, expect, it } from "vitest";
 import { resolveAppPaths, type AppPaths } from "../server/paths";
 import { createFencedAt49 } from "../server/infrastructure/sqlite/fixtures/released-schema";
 import { bootstrapServiceInstallationToken } from "./first-run-token";
-import { IDENTITY_REMOVED } from "./help";
+import { IDENTITY_REMOVED, MCP_DIAGNOSTICS_REMOVED, REMOVED_PROJECT_ACTIONS } from "./help";
 import { legacyKnowledgeRefusal } from "./knowledge-operations";
-import { PROJECT_USAGE, REMOVED_PROJECT_ACTIONS } from "./project-management";
 
 /**
  * The ordinary admission through the registered CLI (`src/cli/index.ts`, run
@@ -116,13 +115,11 @@ describe("the ordinary admission through the registered CLI", () => {
       ["projects create", paths => ["projects", "create", "--name", "Admission", "--data-dir", paths.dataDirectory, "--state-dir", paths.stateDirectory]],
       ["knowledge execute-import", (paths, root) => { const plan = join(root, "plan.json"); writeFileSync(plan, "{}");
         return ["knowledge", "execute-import", "--plan-file", plan, "--target-id", "target", "--target-name", "Target", "--data-dir", paths.dataDirectory, "--state-dir", paths.stateDirectory]; }],
-      // The project gateway (godot-web, rebuild-web): with no live controller it takes the lock and opens the store,
-      // which refuses before the registration lookup. The removed `project list`, `add` and `remove` never get this far.
-      ["project rebuild-web", paths => ["project", "rebuild-web", "admission-fixture", "--data-dir", paths.dataDirectory, "--state-dir", paths.stateDirectory]],
-      // Its replacement registration write, lock-first: the offline store refuses before the detach.
+      // The registration write, lock-first: the offline store refuses before the detach.
       ["projects detach", paths => ["projects", "detach", "admission-fixture", "--expected-mapping-version", "1", "--data-dir", paths.dataDirectory, "--state-dir", paths.stateDirectory]],
-      // Its replacement read, lock-first like session describe: the offline store refuses before the read.
+      // The projects read, lock-first like session describe: the offline store refuses before the read.
       ["projects list", paths => ["projects", "list", "--data-dir", paths.dataDirectory, "--state-dir", paths.stateDirectory]],
+      // The project gateway: with no live controller it takes the lock and opens the store.
       ["doctor", paths => ["doctor", "--data-dir", paths.dataDirectory, "--state-dir", paths.stateDirectory]],
       ["config mcp", paths => ["config", "mcp", "--data-dir", paths.dataDirectory, "--state-dir", paths.stateDirectory]],
       ["remote-verification inspect", paths => ["remote-verification", "inspect", "--data-dir", paths.dataDirectory, "--state-dir", paths.stateDirectory]],
@@ -148,13 +145,16 @@ describe("the ordinary admission through the registered CLI", () => {
     expect(await refused(port)).toBe(true);
   }, 90_000);
 
-  it("refuses the removed project, identity and legacy Knowledge commands before the store could answer upgrade_required", async () => {
+  it("refuses the removed project, mcp diagnostics, identity and legacy Knowledge commands before the store could answer upgrade_required", async () => {
     const { root, paths } = installation(), before = state(root, paths);
     const dirs = ["--data-dir", paths.dataDirectory, "--state-dir", paths.stateDirectory];
     const cases: Array<[string[], string]> = [
-      [["project", "list", "--json"], PROJECT_USAGE],
+      [["project", "list", "--json"], REMOVED_PROJECT_ACTIONS.list!],
       [["project", "add", join(root, "repository"), "--port", "3000"], REMOVED_PROJECT_ACTIONS.add!],
       [["project", "remove", "admission-fixture"], REMOVED_PROJECT_ACTIONS.remove!],
+      [["project", "godot-web", "admission-fixture", "--disable"], REMOVED_PROJECT_ACTIONS["godot-web"]!],
+      [["project", "rebuild-web", "admission-fixture"], REMOVED_PROJECT_ACTIONS["rebuild-web"]!],
+      [["mcp", "diagnostics"], MCP_DIAGNOSTICS_REMOVED],
       [["identity", "create-knowledge-project", "--name", "Admission"], IDENTITY_REMOVED],
       [["knowledge", "archive_project", "--json", '{"projectId":"admission-fixture","expectedRevision":1}'], legacyKnowledgeRefusal("archive_project")!],
       [["knowledge", "restore_project", "--json", '{"projectId":"admission-fixture","expectedRevision":1}'], legacyKnowledgeRefusal("restore_project")!],

@@ -143,7 +143,7 @@ async function accountsFixture(seed: "none" | "former-owner") {
       // The runner copied the fingerprint key; nothing outside it keeps the key's bytes.
       retention.fingerprintKey.fill(0);
       operations = built;
-      const http = createControllerServer({ service: {} as never, directoryBrowser: {} as never, events: new EventStream(),
+      const http = createControllerServer({ service: {} as never, events: new EventStream(),
         mcpStatus: () => ({} as never), webRoot: root, host: "127.0.0.1", port: 0, accessToken: "synthetic", authentication, admission: owned.admission,
         operations: built, publicOrigin: ORIGIN, browserAuthentication,
         operationsCookieBoundary: { origin: ORIGIN, cookieBytes: CONTROLLER_AUTHENTICATION_POLICY.limits.cookieBytes } });

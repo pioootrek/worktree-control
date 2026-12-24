@@ -1,4 +1,5 @@
 import { testRunOperationIds, testRunSchemas, type TestRunOperationId } from "@/shared/contracts/test-run-operations";
+import { systemOperationIds, systemSchemas, type SystemOperationId } from "@/shared/contracts/system-operations";
 import { configurationMutationIds, configurationOperationIds, configurationSchemas, type ConfigurationOperationId } from "@/shared/contracts/configuration-operations";
 import { runtimeExtensionMs } from "./runtime-limits";
 import { claimSchemas, CLAIM_WORKTREE_PATH_MAX_LENGTH } from "@/shared/contracts/claims";
@@ -92,6 +93,7 @@ export type OperationsMcpToolDescriptor = {
     readonly required?: readonly string[]; readonly properties: Readonly<Record<string, object>>;
   };
   readonly fullAuthorityOnly?: true;
+  readonly annotations?: { readonly destructiveHint: true };
 };
 /**
  * The 26 Knowledge content tools as catalogue entries. The annotation is the
@@ -298,7 +300,9 @@ const LOCAL_TOOLS = Object.freeze([
 ]);
 // A closed list even for full authority. Neither human-only force action
 // has a tool, so an unrecognized name never reaches the registry.
-const lifecycleSchemas = { ...claimSchemas, ...runtimeSchemas, ...configurationSchemas, ...testRunSchemas };
+const lifecycleSchemas = { ...claimSchemas, ...runtimeSchemas, ...configurationSchemas, ...testRunSchemas, ...systemSchemas };
+/** The retained system writes. `capacity.set` writes an absolute value and takes no key. */
+const KEYED_SYSTEM_WRITES: readonly string[] = ["storage.refresh", "storage.cache_delete", "godot_web.configure", "godot_web.rebuild"];
 function lifecycleTool(operation: Exclude<keyof typeof lifecycleSchemas, "claim.force_release" | "runtime.force_stop">,
   description: string): OperationsMcpToolDescriptor {
   const schema = z.toJSONSchema(lifecycleSchemas[operation], { io: "input", target: "draft-2020-12", reused: "inline" });
@@ -309,15 +313,21 @@ function lifecycleTool(operation: Exclude<keyof typeof lifecycleSchemas, "claim.
   // Zod custom refinements have no JSON Schema representation. Advertise the
   // path and identifier constraints while retaining the shared parser as authority.
   if (properties.worktreePath) properties.worktreePath = { ...properties.worktreePath, pattern: "^/", maxLength: CLAIM_WORKTREE_PATH_MAX_LENGTH };
+  if (properties.worktreePaths) {
+    properties.worktreePaths = { ...properties.worktreePaths, uniqueItems: true, items: { type: "string", pattern: "^/", maxLength: CLAIM_WORKTREE_PATH_MAX_LENGTH } };
+  }
+  if (operation === "directory.browse") properties.path = { ...properties.path, pattern: "^/" };
   if (properties.claimId) properties.claimId = { ...properties.claimId, format: "uuid", description: "The lowercase version 4 UUID from claim_acquire." };
   if (operation.startsWith("claim.") || (operation.startsWith("runtime.") && operation !== "runtime.metrics")
     || configurationMutationIds.some(id => id === operation)
-    || operation === "test_run.enqueue" || operation === "test_run.cancel" || operation === "test_run.admin_stop") {
+    || KEYED_SYSTEM_WRITES.includes(operation) || operation === "test_run.enqueue" || operation === "test_run.cancel" || operation === "test_run.admin_stop") {
     properties[MCP_IDEMPOTENCY_ARGUMENT] = IDEMPOTENCY_KEY_SCHEMA;
   }
-  return deepFreeze({ name: operation.replace(".", "_"), operation, description, inputSchema: {
-    type: "object" as const, additionalProperties: false, properties, ...(schema.required ? { required: [...schema.required] } : {}),
-  } });
+  return deepFreeze({ name: operation.replace(".", "_"), operation, description,
+    ...(operation === "storage.cache_delete" ? { annotations: { destructiveHint: true } } : {}),
+    inputSchema: {
+      type: "object" as const, additionalProperties: false, properties, ...(schema.required ? { required: [...schema.required] } : {}),
+    } });
 }
 const configurationDescriptions: Record<ConfigurationOperationId, string> = {
   "config.read": "Read launch settings, TLS paths, variable names, profiles and preset overrides without literal values.",
@@ -359,6 +369,21 @@ const testRunDescriptions: Record<TestRunOperationId, string> = {
   "test_queue.set": "Set the parallel test limit. Requires installation settings:write. No idempotency key.",
 };
 const TEST_RUN_TOOLS = testRunOperationIds.map(id => lifecycleTool(id, testRunDescriptions[id]));
+const systemDescriptions: Record<SystemOperationId, string> = {
+  "storage.read": "Read the stored disk measurements of up to 64 discovered worktrees; without worktreePaths, of the selected one. One path includes its history. Starts no scan: storage_refresh does. Requires storage:read.",
+  "storage.refresh": "Queue one disk scan of an exact discovered worktree. Read the result with storage_read. Requires storage:manage.",
+  "storage.cache_delete": "Delete one build cache (next is .next) of an exact discovered worktree. Refused while the managed server, a job or another process may use it. Requires storage:manage.",
+  "capacity.read": "Read the global managed-server limit, its usage and the slot holders in projects you can read. Requires project:read on at least one project.",
+  "capacity.detail_read": "Read the global managed-server limit with every slot holder. Requires installation capacity:read.",
+  "capacity.set": "Set the global managed-server limit. Requires installation capacity:write. No idempotency key.",
+  "runtime_logs.read": "Read bounded, redacted output of the managed server. Requires logs:read. Application logs may contain secrets.",
+  "diagnostics.mcp": "Read the MCP server state and coordination counters of the controller. Requires installation diagnostics:read.",
+  "directory.browse": "List one directory under the controller's browse root; files=certificates adds certificate files. Requires installation projects:create.",
+  "godot_web.configure": "Replace the Godot Web configuration of a stopped registration; null removes it. When claimed, only the holding session can write. Requires config:write.",
+  "godot_web.status": "Read the state of the managed Godot Web export. The configuration needs config:read. Requires project:read.",
+  "godot_web.rebuild": "Request one rebuild of the running Godot Web preview; repeated requests coalesce. When claimed, only the holding session can request it. Requires runtime:control.",
+};
+const SYSTEM_TOOLS = systemOperationIds.map(id => lifecycleTool(id, systemDescriptions[id]));
 const RUNTIME_CONTROL = "Requires runtime:control. Creates no claim. If claimed, only the holding session can act.";
 const LIFECYCLE_TOOLS = [
   lifecycleTool("claim.acquire", "Reserve a registration on an exact discovered worktree for this session. Requires claims:manage. Does not start or switch the server. TTL 30 to 1800 seconds, default 1800. Use the returned claimId for renewal and release."),
@@ -372,7 +397,7 @@ const LIFECYCLE_TOOLS = [
 ];
 /** The local descriptors, the Knowledge content and attachment tools and the project mutation tools, in one order by operation ID (UTF-16 code units). */
 export const OPERATIONS_MCP_TOOLS: readonly OperationsMcpToolDescriptor[] = Object.freeze(
-  [...LOCAL_TOOLS, ...LIFECYCLE_TOOLS, ...CONFIGURATION_TOOLS, ...TEST_RUN_TOOLS, ...KNOWLEDGE_CONTENT_TOOLS, ...KNOWLEDGE_ATTACHMENT_TOOLS, ...PROJECT_MUTATION_TOOLS].sort((a, b) => a.operation < b.operation ? -1 : a.operation > b.operation ? 1 : 0));
+  [...LOCAL_TOOLS, ...LIFECYCLE_TOOLS, ...CONFIGURATION_TOOLS, ...TEST_RUN_TOOLS, ...SYSTEM_TOOLS, ...KNOWLEDGE_CONTENT_TOOLS, ...KNOWLEDGE_ATTACHMENT_TOOLS, ...PROJECT_MUTATION_TOOLS].sort((a, b) => a.operation < b.operation ? -1 : a.operation > b.operation ? 1 : 0));
 type ToolDescriptor = OperationsMcpToolDescriptor;
 /** Whether a descriptor is an `M†` tool, listed and dispatched for full authority only. */
 export function isFullAuthorityTool(tool: ToolDescriptor): boolean {
@@ -1103,7 +1128,8 @@ export function createOperationsMcp(options: {
         // Resources without subscription or change notifications: the SDK answers subscribe as an unknown method.
         server = new Server({ name: "worktree-control-operations", version: "1" }, { capabilities: { tools: {}, resources: {} } });
         // The catalogue of this caller: `M†` tools only for the full authority of the witnessed description.
-        server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: operationsMcpCatalogue(listedFullAuthority).map(({ name, description, inputSchema }) => ({ name, description, inputSchema })) }));
+        server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: operationsMcpCatalogue(listedFullAuthority).map(({ name, description, inputSchema, annotations }) =>
+          ({ name, description, inputSchema, ...(annotations ? { annotations } : {}) })) }));
         server.setRequestHandler(CallToolRequestSchema, async call => {
           try {
             const result = await answer(call.params.name, call.params.arguments);

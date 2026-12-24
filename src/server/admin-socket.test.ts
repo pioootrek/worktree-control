@@ -146,7 +146,7 @@ describe("admin socket", () => {
     expect(seen).toEqual([{ command: "status" }]);
   });
 
-  it("refuses the removed test-run-admin command before any handler, so it can neither inspect nor stop a run (D3-7)", async () => {
+  it("refuses the removed test-run-admin (D3-7) and mcp-diagnostics (D3-8a) commands before any handler", async () => {
     const path = join(directory(), "state", "admin.sock");
     const execute = vi.fn(() => ({ ok: true }));
     const admin = await listenAdminSocket(path, execute);
@@ -156,6 +156,7 @@ describe("admin socket", () => {
       { command: "test-run-admin", action: "inspect", runId },
       { command: "test-run-admin", action: "stop", runId, reason: "stuck run", waitMs: 0, requestId: "request-0001" },
       { command: "test-run-admin" },
+      { command: "mcp-diagnostics" },
     ]) {
       await expect(requestAdminSocket(path, body)).rejects.toEqual(new AdminRequestError(undefined, "Unknown admin operation."));
     }
@@ -163,15 +164,16 @@ describe("admin socket", () => {
     expect(await requestAdminSocket(path, { command: "status" })).toEqual({ ok: true });
   });
 
-  it("accepts larger bodies only for project commands", async () => {
+  it("refuses a body over 16 KiB for every command", async () => {
     const root = directory(), path = join(root, "state", "admin.sock");
     const seen: unknown[] = [];
     const admin = await listenAdminSocket(path, (body) => { seen.push((body as { command: string }).command); return { ok: true }; });
     cleanups.push(() => admin.close());
-    const config = { padding: "x".repeat(40 * 1024) };
-    expect(await requestAdminSocket(path, { command: "project", action: "configure-godot-web", projectId: "p", config })).toEqual({ ok: true });
-    await expect(requestAdminSocket(path, { command: "backup", padding: config.padding })).rejects.toMatchObject({ code: "invalid_input" });
-    expect(seen).toEqual(["project"]);
+    expect(await requestAdminSocket(path, { command: "backup", padding: "x".repeat(15 * 1024) })).toEqual({ ok: true });
+    for (const command of ["project", "backup"]) {
+      await expect(requestAdminSocket(path, { command, padding: "x".repeat(17 * 1024) }), command).rejects.toMatchObject({ code: "invalid_input" });
+    }
+    expect(seen).toEqual(["backup"]);
   });
 
   it("opens one unpooled connection per request, closed after a large reply, even across sequential calls and an immediate teardown", async () => {
@@ -188,10 +190,10 @@ describe("admin socket", () => {
       closes.push(new Promise(resolve => socket.once("close", () => resolve())));
     });
     admin.server.on("request", (incoming: IncomingMessage) => { connectionHeaders.push(incoming.headers.connection); });
-    // Near the project body limit, so the request body spans several writes.
-    const config = { padding: "x".repeat(90 * 1024) };
+    // Near the body limit.
+    const padding = "x".repeat(15 * 1024);
     for (let call = 0; call < 3; call += 1) {
-      const result = await requestAdminSocket(path, { command: "project", action: "configure-godot-web", projectId: "p", config }) as { blob: string };
+      const result = await requestAdminSocket(path, { command: "backup", padding }) as { blob: string };
       expect(result.blob.length).toBe(blob.length);
     }
     // The owner goes right after the last reply.

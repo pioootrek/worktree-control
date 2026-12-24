@@ -9,8 +9,8 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
-import { DirectoryPicker, type DirectoryPickerAccess } from "@/features/projects/directory-picker";
-import type { ProjectReadCredential } from "@/features/projects/project-reads-client";
+import { DirectoryPicker } from "@/features/projects/directory-picker";
+import type { SystemSession } from "@/features/system/system-session";
 import {
   EMPTY_REGISTRATION, FIELD_ERROR_KEYS, validateAttach, validateCreate,
   type AttachInput, type CreateInput, type FieldErrors, type FormField, type Hint, type RegistrationDraft,
@@ -25,11 +25,9 @@ import { PROJECT_NAME_MAX_LENGTH, REGISTRATION_NAME_MAX_LENGTH } from "@/shared/
  * session that mounted them; nothing is stored. Validation mirrors the
  * input contract and runs on submit; the controller still decides.
  *
- * The installation dashboard browses the controller's directories
- * (`DirectoryPicker`): with the installation token in token mode, with no
- * credential in open mode. Every other credential (a cookie account, an
- * agent) types the absolute path: the directory browser is not part of the
- * operations surface.
+ * A session that may create projects browses the controller's directories
+ * (`DirectoryPicker`, `directory.browse`); every other one types the absolute
+ * path (`browse` is null).
  */
 
 const PRESETS: readonly LaunchPreset[] = ["auto", "node", "django", "none", "godot-web"];
@@ -48,14 +46,9 @@ function FieldMessage({ id, error }: { id: string; error: FieldErrors[FormField]
   return <p id={id} className="text-sm text-destructive">{t(FIELD_ERROR_KEYS[error])}</p>;
 }
 
-/** The installation dashboard's credential, token or open, which browses; null for every credential that types the path. */
-function browseAccess(credential: ProjectReadCredential): DirectoryPickerAccess | null {
-  return credential.kind === "installation" || credential.kind === "open" ? credential : null;
-}
-
 /** Repository path, optional port and launch preset of one registration. */
-function RegistrationFields({ credential, draft, onChange, errors, ids, disabled }: {
-  credential: ProjectReadCredential;
+function RegistrationFields({ browse, draft, onChange, errors, ids, disabled }: {
+  browse: SystemSession | null;
   draft: RegistrationDraft;
   onChange: (draft: RegistrationDraft) => void;
   errors: FieldErrors;
@@ -63,7 +56,6 @@ function RegistrationFields({ credential, draft, onChange, errors, ids, disabled
   disabled: boolean;
 }) {
   const { t } = useI18n();
-  const browse = browseAccess(credential);
   const describedPath = [`${ids.repositoryPath}-hint`, errors.repositoryPath ? `${ids.repositoryPath}-error` : null].filter(Boolean).join(" ");
   const describedPort = [`${ids.port}-hint`, errors.port ? `${ids.port}-error` : null].filter(Boolean).join(" ");
   return (
@@ -71,7 +63,7 @@ function RegistrationFields({ credential, draft, onChange, errors, ids, disabled
       <div className="grid min-w-0 gap-2">
         <Label htmlFor={ids.repositoryPath}>{t("add.repositoryPath")}</Label>
         {browse
-          ? <DirectoryPicker access={browse} value={draft.repositoryPath} onChange={repositoryPath => onChange({ ...draft, repositoryPath })} />
+          ? <DirectoryPicker session={browse} value={draft.repositoryPath} invalid={errors.repositoryPath !== undefined} describedBy={describedPath} onChange={repositoryPath => onChange({ ...draft, repositoryPath })} />
           : (
             <Input id={ids.repositoryPath} name="repositoryPath" value={draft.repositoryPath} autoComplete="off" spellCheck={false}
               placeholder="/home/me/code/app" className="font-mono" aria-invalid={errors.repositoryPath ? true : undefined}
@@ -112,9 +104,9 @@ function useFieldIds(): Record<FormField, string> {
   return { name: `${base}-name`, repositoryPath: `${base}-path`, port: `${base}-port` };
 }
 
-/** The ids the installation picker fixes for its own input. */
-function pathId(credential: ProjectReadCredential, ids: Record<FormField, string>): Record<FormField, string> {
-  return browseAccess(credential) ? { ...ids, repositoryPath: "repositoryPath" } : ids;
+/** The id the directory picker fixes for its own input. */
+function pathId(browse: SystemSession | null, ids: Record<FormField, string>): Record<FormField, string> {
+  return browse ? { ...ids, repositoryPath: "repositoryPath" } : ids;
 }
 
 function HintNotice({ hint, denied, unknown }: { hint: Hint; denied: string; unknown: string }) {
@@ -139,8 +131,8 @@ function FormActions({ pending, submitLabel, onCancel, disabled }: { pending: bo
 }
 
 /** `project.create`, with its first repository by default (the former Add project flow) or bare. */
-export function CreateProjectForm({ credential, hint, pending, headingRef, onSubmit, onCancel }: {
-  credential: ProjectReadCredential;
+export function CreateProjectForm({ browse, hint, pending, headingRef, onSubmit, onCancel }: {
+  browse: SystemSession | null;
   hint: Hint;
   pending: boolean;
   headingRef: RefObject<HTMLHeadingElement | null>;
@@ -148,7 +140,7 @@ export function CreateProjectForm({ credential, hint, pending, headingRef, onSub
   onCancel: () => void;
 }) {
   const { t } = useI18n();
-  const ids = pathId(credential, useFieldIds());
+  const ids = pathId(browse, useFieldIds());
   const switchId = useId();
   const [name, setName] = useState("");
   const [withRepository, setWithRepository] = useState(true);
@@ -198,15 +190,15 @@ export function CreateProjectForm({ credential, hint, pending, headingRef, onSub
           </div>
         </div>
       </fieldset>
-      {withRepository && <RegistrationFields credential={credential} draft={draft} onChange={setDraft} errors={errors} ids={ids} disabled={pending} />}
+      {withRepository && <RegistrationFields browse={browse} draft={draft} onChange={setDraft} errors={errors} ids={ids} disabled={pending} />}
       <FormActions pending={pending} submitLabel={t("add.submit")} onCancel={onCancel} disabled={hint === "denied"} />
     </form>
   );
 }
 
 /** `registration.attach`: another repository of an existing, active project. */
-export function AttachRepositoryForm({ credential, projectId, projectName, archived, hint, pending, headingRef, onSubmit, onCancel }: {
-  credential: ProjectReadCredential;
+export function AttachRepositoryForm({ browse, projectId, projectName, archived, hint, pending, headingRef, onSubmit, onCancel }: {
+  browse: SystemSession | null;
   projectId: string;
   projectName: string;
   archived: boolean;
@@ -217,7 +209,7 @@ export function AttachRepositoryForm({ credential, projectId, projectName, archi
   onCancel: () => void;
 }) {
   const { t } = useI18n();
-  const ids = pathId(credential, useFieldIds());
+  const ids = pathId(browse, useFieldIds());
   const [name, setName] = useState("");
   const [draft, setDraft] = useState<RegistrationDraft>(EMPTY_REGISTRATION);
   const [errors, setErrors] = useState<FieldErrors>({});
@@ -253,7 +245,7 @@ export function AttachRepositoryForm({ credential, projectId, projectName, archi
           aria-invalid={errors.name ? true : undefined} aria-describedby={nameDescribed} onChange={event => setName(event.target.value)} />
         <FieldMessage id={`${ids.name}-error`} error={errors.name} />
       </fieldset>
-      <RegistrationFields credential={credential} draft={draft} onChange={setDraft} errors={errors} ids={ids} disabled={pending} />
+      <RegistrationFields browse={browse} draft={draft} onChange={setDraft} errors={errors} ids={ids} disabled={pending} />
       <FormActions pending={pending} submitLabel={t("projectManage.attachSubmit")} onCancel={onCancel} disabled={blocked} />
     </form>
   );
