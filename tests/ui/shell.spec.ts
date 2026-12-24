@@ -170,7 +170,7 @@ for (const locale of ["en", "pl"] as const) {
     expect(tests.calls.findLastIndex(call => call.operation === "test_run.history_list")).toBeGreaterThan(tests.calls.indexOf(enqueue));
     await page.getByRole("button", { name: translate(locale, "testView.detailsFor", { name: "test", branch: "main" }), exact: true }).click();
     const drawer = page.getByRole("dialog");
-    // The status is read alone and carries no output; the output is read only on request.
+    // The status is read alone and carries no output; the output of a queued run is read only on request.
     await expect.poll(() => testCall("test_run.read")?.body).toMatchObject({ runId: fixtureRunId(101) });
     expect(testCall("test_run.logs")).toBeUndefined();
     await expect(drawer.getByText("fixture test output", { exact: true })).toHaveCount(0);

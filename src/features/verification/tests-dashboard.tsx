@@ -49,8 +49,8 @@ function useNow(observedAt: number, active: boolean): number {
 
 /**
  * The installation dashboard's test runs (D3-7). Every row is a retained run of `test_run.history_list` that the
- * dashboard read for the registration (`snapshot.tests`). A run's live status and its whole output are read in its
- * detail; the list itself reads only the end of the output of the newest failed results. Cancelling is
+ * dashboard read for the registration (`snapshot.tests`). A run's live status and its output (up to 200 lines) are
+ * read in its detail; the list itself reads only the end of the output of the newest failed results. Cancelling is
  * `test_run.cancel` of this tab's coordination session, which alone may cancel the runs it enqueued; the controller
  * refuses any other, and the refusal is shown where it was asked. With `runtime:administer` an active run of any
  * session can also be stopped as an administrator (`test_run.admin_stop`). A registration whose tests the session may
@@ -219,8 +219,8 @@ export function TestsDashboard({ snapshots: shown, access, aggregate, configurat
     </>}
     <Sheet open={!!selected} onOpenChange={(isOpen) => { if (!isOpen) setSelection(null); }}>
       <SheetContent ref={sheetRef} closeLabel={t("common.close")} className="overflow-y-auto data-[side=right]:w-full data-[side=right]:sm:max-w-2xl"
-        // The one control that stays through every state of the run; the controls above it come and go.
-        onOpenAutoFocus={(event) => { event.preventDefault(); (sheetRef.current?.querySelector<HTMLElement>("[data-test-status-refresh]:enabled") ?? sheetRef.current)?.focus({ preventScroll: true }); }}
+        // The output's button is on screen and stays through every state of the run; without the right to the output, the status's.
+        onOpenAutoFocus={(event) => { event.preventDefault(); (sheetRef.current?.querySelector<HTMLElement>("[data-test-output-read]:enabled") ?? sheetRef.current?.querySelector<HTMLElement>("[data-test-status-refresh]:enabled") ?? sheetRef.current)?.focus({ preventScroll: true }); }}
         onCloseAutoFocus={(event) => { event.preventDefault(); restoreDetailFocus(sectionRef.current, returnFocus.current); returnFocus.current = null; }}>
         {selected ? <RunSheet row={selected} listed={listed !== undefined} now={now} session={session} onDiscover={onDiscover} onChanged={onTestsChanged}
           administer={offered(access.project(selected.snapshot.project.id, "runtime:administer"))}

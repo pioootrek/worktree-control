@@ -2,13 +2,14 @@ import { expect, test, type Page } from "@playwright/test";
 import { translate, type TranslationKey } from "../../src/i18n/messages";
 import { mountAccount, rolePermissions, type AccountFixture } from "./account-fixture";
 import { fixtureRunId, fixtureRunTime, isTestRunMutation, testRunFixture, type FixtureTestRun } from "./test-run-fixture";
+import { emitChange, quiet } from "./event-fixture";
 import { en, KEY, openNarrowView, settle, PRESETS, configuredProjects, literalShown } from "./account-projects-support";
 import { mainNavigation, openView, selectLanguage, shellNotice } from "./shell-actions";
 
 // ---------------------------------------------------------------------------
 // The Tests and Test analysis views of an account (D3-7): the `test_run.*` operations under the cookie and the tab's
-// binding. Nothing is read before Tests opens; presets are discovered only for the open run form, and a run's output
-// is read only on request. The session that enqueued a run alone may cancel it. What is offered follows the
+// binding. Nothing is read before Tests opens; presets are discovered only for the open run form. A run's output
+// is read on request, and by itself once when the sheet of a run that did not pass opens. The session that enqueued a run alone may cancel it. What is offered follows the
 // permissions `session.describe` lists for the project.
 // ---------------------------------------------------------------------------
 
@@ -43,7 +44,7 @@ function expectTestRunTransport(fixture: AccountFixture) {
   expect(fixture.requests.filter(request => request.path.startsWith("/api/projects") || request.path.startsWith("/api/runtime/"))).toEqual([]);
 }
 
-test("Tests: no run is read until the view opens; a run is queued with one key and cancelled, and its output is read only on request", async ({ page }) => {
+test("Tests: no run is read until the view opens; a run is queued with one key and cancelled, and a passed run's output is read only on request", async ({ page }) => {
   const earlier = testRunFixture({ runId: fixtureRunId(1), logs: [OUTPUT] });
   const fixture = await mountAccount(page, { preAuthenticated: true, projects: configuredProjects({ presets: PRESETS }, { testRuns: [earlier] }) });
   expect(ofRuns(fixture)).toEqual([]);
@@ -193,6 +194,37 @@ for (const [view, label] of [["tests", "dashboard.navTests"], ["analysis", "dash
     expect(fixture.errors).toEqual([]);
   });
 }
+
+test("Tests: a failed run's output is read once as its sheet opens, goes with logs:read, and is read once more when the right returns", async ({ page }) => {
+  const failed = testRunFixture({ runId: fixtureRunId(1), logs: [OUTPUT], phase: "failed", processOutcome: "failed", exitCode: 1 });
+  const fixture = await mountAccount(page, { preAuthenticated: true, projects: configuredProjects({ presets: PRESETS }, { testRuns: [failed] }, rolePermissions("operator")) });
+  // The list reads the last 80 lines of a failed result for itself; the sheet asks for 200.
+  const reads = () => ofRuns(fixture).filter(call => call.operation === "test_run.logs" && (call.body as { limit: number }).limit === 200).length;
+  await openTests(page);
+  await run(page, failed.runId).getByRole("button", details).click();
+  const detail = page.getByRole("dialog");
+  const output = detail.locator("[data-test-output]");
+  await expect(output).toContainText(OUTPUT);
+  await emitChange(page, ["tests"], ["web"]);
+  await quiet(page);
+  expect(reads()).toBe(1);
+
+  fixture.projects[0]!.permissions = rolePermissions("operator").filter(permission => permission !== "logs:read");
+  await emitChange(page, ["metadata"], ["web"]);
+  await expect(detail).toContainText(en("tests.output.denied", { permission: "logs:read" }));
+  await expect(output).toHaveCount(0);
+  await expect.poll(() => literalShown(page, OUTPUT)).toBe(false);
+  await quiet(page);
+  expect(reads()).toBe(1);
+
+  fixture.projects[0]!.permissions = rolePermissions("operator");
+  await emitChange(page, ["metadata"], ["web"]);
+  await expect(output).toContainText(OUTPUT);
+  await quiet(page);
+  expect(reads()).toBe(2);
+  expectTestRunTransport(fixture);
+  expect(fixture.errors).toEqual([]);
+});
 
 test("Tests: a refusal of access closes the run's detail, drops the runs and the output, and the focus returns to the view", async ({ page }) => {
   const listed = testRunFixture({ runId: fixtureRunId(1), logs: [OUTPUT] });

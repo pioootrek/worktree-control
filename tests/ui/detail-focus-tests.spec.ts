@@ -2,7 +2,7 @@ import { expect, test } from "@playwright/test";
 import { dashboardFixture, emitChange, fixtureRunId, fixtureRunTime, mountDashboard, testRunFixture } from "./dashboard-fixture";
 import { openSection } from "./detail-focus-support";
 
-// The sheet focuses its first control on opening: the run status's refresh (D3-7), which stays enabled while it reads.
+// The sheet focuses its first control on opening: the button that reads the output, which stays enabled while it reads.
 
 test("mobile test details own Escape immediately after receiving focus", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 900 });
@@ -12,7 +12,7 @@ test("mobile test details own Escape immediately after receiving focus", async (
     const recordEscape = (window as unknown as { recordDetailEscape: () => Promise<void> }).recordDetailEscape;
     const onFocus = (event: FocusEvent) => {
       const target = event.target;
-      if (!(target instanceof HTMLElement) || target.textContent?.trim() !== "Refresh status"
+      if (!(target instanceof HTMLElement) || target.textContent?.trim() !== "Show output"
         || !target.closest('[role="dialog"][data-slot="sheet-content"]')) return;
       document.removeEventListener("focusin", onFocus, true);
       target.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
@@ -51,7 +51,7 @@ for (const width of [390, 1440]) {
     }
     const drawer = page.getByRole("dialog");
     await expect(drawer).toBeVisible();
-    if (width === 390) await expect(drawer.getByRole("button", { name: "Refresh status" })).toBeFocused();
+    if (width === 390) await expect(drawer.getByRole("button", { name: "Show output", exact: true })).toBeFocused();
     await page.keyboard.press("Escape");
     await expect(drawer).toBeHidden();
     await expect(details).toBeFocused();
@@ -122,7 +122,7 @@ test("focus reveals the same test result when its desktop button moves offscreen
   await page.keyboard.press("Enter");
   const drawer = page.getByRole("dialog");
   await expect(drawer).toBeVisible();
-  await expect(drawer.getByRole("button", { name: "Refresh status" })).toBeFocused();
+  await expect(drawer.getByRole("button", { name: "Show output", exact: true })).toBeFocused();
   await page.setViewportSize({ width: 1440, height: 320 });
   await page.evaluate(() => window.scrollTo(0, 0));
   const backgroundDetails = screen.locator("tbody tr").filter({ hasText: "target" }).locator("button[data-detail-identity]");
@@ -154,7 +154,7 @@ test("active run opened from History returns focus to History after a breakpoint
   await page.keyboard.press("Enter");
   const drawer = page.getByRole("dialog");
   await expect(drawer).toBeVisible();
-  await expect(drawer.getByRole("button", { name: "Refresh status" })).toBeFocused();
+  await expect(drawer.getByRole("button", { name: "Show output", exact: true })).toBeFocused();
   await page.setViewportSize({ width: 1440, height: 900 });
   await drawer.getByRole("button", { name: "Close", exact: true }).click();
   await expect(drawer).toBeHidden();
