@@ -46,4 +46,4 @@ The static-export browser tests exercise real components with a fixture API and
 no listening server. See [module development](../../docs/module-development.md)
 for setup and their integration limits.
 
-For layout, controls, readers or dialogs, follow the [UI standards](../../docs/ui-standards.md).
+For layout, controls, shared components, commands, readers or dialogs, follow the [UI standards](../../docs/ui-standards.md).
