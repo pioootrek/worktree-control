@@ -388,3 +388,32 @@ test("the run dialog offers the last choice again, and Enter starts it", async (
   expect(enqueued(tests).map(call => call.body)).toEqual([expect.objectContaining(target), expect.objectContaining(target)]);
   expect(errors).toEqual([]);
 });
+
+test("a run queued again becomes the choice the run dialog offers", async ({ page }) => {
+  const data = dashboardFixture();
+  const snapshot = data.projects[0];
+  const [preset] = snapshot.testPresets[0].presets;
+  snapshot.worktrees.push({ ...snapshot.worktrees[0], path: "/fixture/alt", branch: "feature/alt" });
+  snapshot.testPresets.push({ worktreePath: "/fixture/alt", presets: [preset, { ...preset, id: "node:check", name: "check" }], error: null });
+  snapshot.testRuns = [{ ...matchedRun(snapshot.worktrees[0].head), worktreePath: "/fixture/alt", presetId: "node:check" }];
+  const { errors, tests } = await mountDashboard(page, data);
+  await openSection(page, "Tests", 1440);
+  const screen = page.locator("[data-tests-dashboard]");
+  const run = screen.getByRole("button", { name: "Run test", exact: true });
+  const dialog = page.getByRole("dialog").filter({ has: page.getByRole("heading", { name: "Run test", exact: true }) });
+  const tree = dialog.getByRole("combobox", { name: /^Worktree/ }), choice = dialog.getByRole("combobox", { name: /^Test preset/ });
+  // Nothing was queued in this session yet: the dialog offers the first worktree.
+  await run.click();
+  await expect(tree).toContainText("main");
+  await page.keyboard.press("Escape");
+  await expect(dialog).toBeHidden();
+
+  await screen.getByRole("button", { name: "Result: check · feature/alt" }).click();
+  await page.getByRole("dialog").getByRole("button", { name: en("tests.runAgain"), exact: true }).click();
+  await expect(page.getByRole("dialog")).toBeHidden();
+  await run.click();
+  await expect(tree).toContainText("feature/alt");
+  await expect(choice).toContainText("check");
+  expect(enqueued(tests).map(call => call.body)).toEqual([expect.objectContaining({ registrationId: "web", worktreePath: "/fixture/alt", presetId: "node:check" })]);
+  expect(errors).toEqual([]);
+});

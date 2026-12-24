@@ -348,3 +348,21 @@ test("the verdict names what became slower and how much of it passed, and a run 
   await expect(page.getByRole("dialog").getByRole("heading", { name: "build", exact: true })).toBeVisible();
   expect(errors).toEqual([]);
 });
+
+for (const truncated of [false, true]) {
+  test(`a period without failures is ${truncated ? "not called good when runs were left out of it" : "good when every run was read"}`, async ({ page }) => {
+    const entries = Array.from({ length: 12 }, (_, index): TelemetryEntry => ({ detailAvailable: true, summary: summary({
+      runId: `5a1c0000-0000-4000-8000-${String(300 + index).padStart(12, "0")}`, presetId: "node:lint", queuedAt: new Date(Date.parse("2026-10-19T17:00:00.000Z") - index * 60_000).toISOString(),
+    }) }));
+    const { handler } = api((read) => {
+      if (read.operation !== "test_run.metrics") return { json: historyPage(read, entries) };
+      const metrics = metricsFor(read, entries);
+      return { json: { ...metrics, selection: { ...metrics.selection, truncated } } };
+    });
+    const { errors } = await mountDashboard(page, dashboardFixture(), { operationApi: handler });
+    const kpis = (await openAnalysis(page, 1440)).locator("[data-analysis-kpis]");
+    await expect(kpis).toContainText("12 of 12 runs passed.");
+    await expect(kpis).toHaveAttribute("data-analysis-tone", truncated ? "unknown" : "good");
+    expect(errors).toEqual([]);
+  });
+}
