@@ -4,10 +4,10 @@ import { useState, type ReactNode } from "react";
 import { FilterSelect } from "@/components/filter-select";
 import { Button } from "@/components/ui/button";
 import { Label } from "@/components/ui/label";
+import { ViewSearch } from "@/features/commands";
 import { useI18n } from "@/i18n/provider";
 import { cn } from "@/lib/utils";
 import type { KnowledgeFilters, KnowledgeTaskCounts } from "@/shared/contracts/knowledge";
-import { SearchInput } from "./search-input";
 
 const VIEWS = ["active", "now", "next", "blocked", "done", "all"] as const;
 const STATUSES = ["open", "in_progress", "blocked", "done", "archived"] as const;
@@ -55,7 +55,7 @@ export function RecordToolbar({ tasks, filters, counts, onApply, onClear, childr
     </nav>}
     <form className="contents items-center gap-2 sm:flex sm:min-w-72 sm:max-w-md sm:flex-1" onSubmit={event => { event.preventDefault(); apply(filters); }}>
       <Label htmlFor="knowledge-query" className="sr-only">{t(tasks ? "knowledge.searchTitle" : "knowledge.searchDiscussions")}</Label>
-      <SearchInput id="knowledge-query" value={text} onChange={setText} placeholder={t(tasks ? "knowledge.searchPlaceholder" : "knowledge.searchDiscussionPlaceholder")} />
+      <ViewSearch id="knowledge-query" type="text" maxLength={200} className="sm:w-auto sm:flex-1" value={text} onChange={event => setText(event.target.value)} placeholder={t(tasks ? "knowledge.searchPlaceholder" : "knowledge.searchDiscussionPlaceholder")} />
       <Button type="submit" variant="outline">{t("knowledge.filter")}</Button>
     </form>
     {tasks && <>

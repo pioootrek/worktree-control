@@ -63,6 +63,7 @@ const pl = {
   "commands.choice.none": "Brak pozycji.",
   "commands.choice.selected": "Wybrane",
   "commands.group.view": "W tym widoku",
+  "shortcuts.of": "Skrót: {keys}",
 
   "shortcuts.title": "Skróty klawiszowe",
   "shortcuts.description": "Działają poza polami tekstowymi, gdy nie jest otwarte żadne okno ani menu.",
@@ -160,6 +161,7 @@ const en: Record<keyof typeof pl, string> = {
   "commands.choice.none": "Nothing to choose from.",
   "commands.choice.selected": "Selected",
   "commands.group.view": "In this view",
+  "shortcuts.of": "Shortcut: {keys}",
 
   "shortcuts.title": "Keyboard shortcuts",
   "shortcuts.description": "They work outside text fields, while no dialog or menu is open.",

@@ -158,3 +158,27 @@ test("in Analysis the palette compares the two selected runs", async ({ page }) 
   await expect(page.locator("[data-analysis-comparison]")).toBeVisible();
   expect(errors).toEqual([]);
 });
+
+test("a view's button and its search field show their keys while single keys work, outside their names", async ({ page }) => {
+  await mountDashboard(page);
+  const nav = page.getByRole("navigation").getByRole("button", { name: t("dashboard.navTests"), exact: true });
+  const field = page.getByRole("searchbox", { name: t("project.searchWorktrees"), exact: true });
+  const keys = page.locator("main kbd:visible").filter({ hasText: "/" });
+  const tooltip = page.locator('[data-slot="tooltip-content"]');
+  await nav.hover();
+  await expect(tooltip.locator("kbd").first()).toBeVisible();
+  await expect(tooltip.locator("kbd")).toHaveText(["G", "T"]);
+  await expect(nav).toHaveAccessibleDescription("Shortcut: G then T");
+  await expect(keys).toHaveCount(1);
+  // The key gives way to what is typed.
+  await field.focus();
+  await expect(keys).toHaveCount(0);
+
+  await origin(page).focus();
+  await page.keyboard.press("?");
+  await shortcutList(page).getByRole("switch", { name: t("shortcuts.singleKeys") }).click();
+  await page.keyboard.press("Escape");
+  await expect(keys).toHaveCount(0);
+  await nav.hover();
+  await expect(tooltip).toHaveCount(0);
+});

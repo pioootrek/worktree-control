@@ -5,12 +5,12 @@ import { AlertTriangle, ListFilter, RefreshCw, Square, X } from "lucide-react";
 import { FilterSelect } from "@/components/filter-select";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
 import { Sheet, SheetContent } from "@/components/ui/sheet";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { Verdict, type VerdictTone } from "@/components/verdict";
 import { ViewEmpty, ViewFailed, ViewLoading } from "@/components/view-state";
+import { ViewSearch } from "@/features/commands";
 import { offered, type ConfiguredSnapshot } from "@/features/configuration/configuration-model";
 import type { ConfigurationControls } from "@/features/configuration/use-configuration-session";
 import type { SessionAccess } from "@/features/dashboard/session-access";
@@ -191,7 +191,7 @@ export function TestsDashboard({ snapshots: shown, access, aggregate, configurat
       <Tabs value={view} onValueChange={(next) => { setView(next); setPage(0); }} className="gap-3">
         <div className="flex flex-wrap items-center gap-2">
           <TabsList><TabsTrigger value="latest">{t("testView.latest")}</TabsTrigger><TabsTrigger value="history">{t("testView.history")}</TabsTrigger></TabsList>
-          <Input type="search" data-view-search aria-label={t("testView.search")} value={query} onChange={(e) => { setQuery(e.target.value); setPage(0); }} placeholder={t("testView.searchHint")} className="min-w-0 flex-1 basis-56" />
+          <ViewSearch aria-label={t("testView.search")} value={query} onChange={(e) => { setQuery(e.target.value); setPage(0); }} placeholder={t("testView.searchHint")} className="min-w-0 flex-1 basis-56" />
           <Button variant="outline" className="md:hidden" aria-expanded={filtersOpen} aria-controls="test-extra-filters" onClick={() => setFiltersOpen(!filtersOpen)}><ListFilter aria-hidden />{t("layout.filters")}{activeFilters ? ` (${activeFilters})` : ""}</Button>
         </div>
         <div id="test-extra-filters" className={cn("flex-wrap items-center gap-2 md:flex", filtersOpen ? "flex" : "hidden")}>

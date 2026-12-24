@@ -6,10 +6,10 @@ import { type KeyboardEvent, useEffect, useId, useRef, useState, useSyncExternal
 import { FilterSelect } from "@/components/filter-select";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
 import { Sheet, SheetContent } from "@/components/ui/sheet";
 import { TableBody, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { formatAge, ViewEmpty, ViewFailed, ViewLoading } from "@/components/view-state";
+import { ViewSearch } from "@/features/commands";
 import type { ConfiguredSnapshot } from "@/features/configuration/configuration-model";
 import { bytes } from "@/features/storage/resource-summary";
 import { useI18n } from "@/i18n/provider";
@@ -181,7 +181,7 @@ export function WorktreeOverview({ snapshots, aggregate = false, viewOf, busy, r
     <div data-worktree-overview className="@container grid min-w-0 gap-3">
       <WorktreeFigures figures={figures} review={{ inactive, merged, unknown }} onFilter={show} />
       <div className="flex min-w-0 flex-wrap items-center gap-2">
-        <Input ref={search} type="search" data-view-search aria-label={t("project.searchWorktrees")} placeholder={t("project.searchWorktreesHint")} className="min-w-0 flex-1 basis-56"
+        <ViewSearch ref={search} aria-label={t("project.searchWorktrees")} placeholder={t("project.searchWorktreesHint")} className="min-w-0 flex-1 basis-56"
           value={query} onChange={event => { setQuery(event.target.value); setPage(0); }}
           onKeyDown={event => { if (event.key === "ArrowDown" && !hasModifier(event) && visible.length > 0) { event.preventDefault(); focusRow(0); } }} />
         <FilterSelect label={t("overview.filter")} value={filter} onChange={value => changeFilter(value as WorktreeFilter)} options={FILTERS.map(value => [value, t(`overview.filter.${value}`)] as const)} />

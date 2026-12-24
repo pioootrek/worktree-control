@@ -8,10 +8,10 @@ import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { ViewSearch } from "@/features/commands";
 import { useI18n } from "@/i18n/provider";
 import { cn } from "@/lib/utils";
 import { defaultMemorySearch, type MemorySearchState } from "./memory-navigation";
-import { SearchInput } from "./search-input";
 
 const KINDS = ["memory", "task", "thread", "reply"] as const;
 const STATUSES = ["active", "archived", "superseded", "open", "in_progress", "blocked", "done"] as const;
@@ -37,7 +37,7 @@ export function MemoryToolbar({ search, onSearch, onClear, children }: {
   return <form className="flex flex-wrap items-center gap-2" onSubmit={event => { event.preventDefault(); apply({}); }}>
     <div className="contents sm:flex sm:min-w-72 sm:max-w-md sm:flex-1 sm:items-center sm:gap-2">
       <Label htmlFor="memory-query" className="sr-only">{t("knowledge.searchContent")}</Label>
-      <SearchInput id="memory-query" value={draft.query} placeholder={t("knowledge.searchContent")} onChange={query => edit({ query })} />
+      <ViewSearch id="memory-query" type="text" maxLength={200} className="sm:w-auto sm:flex-1" value={draft.query} placeholder={t("knowledge.searchContent")} onChange={event => edit({ query: event.target.value })} />
       <Button type="submit" variant="outline">{t("knowledge.filter")}</Button>
     </div>
     {/* Radix keeps a native select inside a form and may report it as emptied; no choice here is empty. */}

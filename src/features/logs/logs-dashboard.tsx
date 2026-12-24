@@ -1,6 +1,6 @@
 "use client";
 
-import { ArrowDown, ChevronDown, ChevronUp, CircleAlert, Download, Pause, Play, RefreshCw, Search, WrapText } from "lucide-react";
+import { ArrowDown, ChevronDown, ChevronUp, CircleAlert, Download, Pause, Play, RefreshCw, WrapText } from "lucide-react";
 import { type KeyboardEvent, type Ref, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from "react";
 
 import { CopyButton } from "@/components/copy-button";
@@ -8,9 +8,9 @@ import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
-import { Input } from "@/components/ui/input";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Value } from "@/components/value";
+import { ViewSearch } from "@/features/commands";
 import { withoutServer, type ConfiguredSnapshot } from "@/features/configuration/configuration-model";
 import { useChangeRevision } from "@/features/events/live-changes";
 import { RuntimeBadge } from "@/features/runtime/runtime-badge";
@@ -71,11 +71,8 @@ export function LogsDashboard({ snapshots, aggregate, session }: { snapshots: Co
   };
 
   return <section data-logs-dashboard className="min-w-0 space-y-3" aria-label={t("project.logs")}>
-    <div className="relative">
-      <Search className="pointer-events-none absolute top-2 left-2.5 size-4 text-muted-foreground" aria-hidden />
-      <Input type="search" data-view-search className="pl-8" aria-label={t(aggregate ? "logsView.searchAll" : "logsView.search")} placeholder={t("logsView.searchHint")}
-        value={query} onChange={event => { walking.current = null; setQuery(event.target.value); }} onKeyDown={walk} />
-    </div>
+    <ViewSearch aria-label={t(aggregate ? "logsView.searchAll" : "logsView.search")} placeholder={t("logsView.searchHint")}
+      value={query} onChange={event => { walking.current = null; setQuery(event.target.value); }} onKeyDown={walk} />
     {snapshots.map(snapshot => <SnapshotLogConsole key={JSON.stringify([snapshot.project.id, snapshot.runtime.startedAt, snapshot.runtime.worktreePath])}
       ref={handle => { if (handle) consoles.current.set(snapshot.project.id, handle); else consoles.current.delete(snapshot.project.id); }}
       snapshot={snapshot} session={session} aggregate={aggregate} query={query} clearQuery={() => setQuery("")} />)}

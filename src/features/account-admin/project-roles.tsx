@@ -14,6 +14,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { ViewEmpty, ViewLoading } from "@/components/view-state";
+import { ViewSearch } from "@/features/commands";
 import { useI18n } from "@/i18n/provider";
 import { cn } from "@/lib/utils";
 import { AlertTriangle, Check, ChevronLeft, ChevronRight, FolderKey, LoaderCircle, Plus, RefreshCw, ShieldAlert, UserPlus, X } from "lucide-react";
@@ -351,7 +352,7 @@ const RoleList = forwardRef<HTMLHeadingElement, {
         {paged && <span className="text-xs text-muted-foreground">{t("accountAdmin.page", { page: list.index + 1 })}</span>}
       </div>
       {items && items.length > 0 && (
-        <Input ref={search} type="search" data-view-search aria-label={t("accountRoles.search")} placeholder={t("accountRoles.searchHint")} value={query}
+        <ViewSearch ref={search} aria-label={t("accountRoles.search")} placeholder={t("accountRoles.searchHint")} value={query}
           autoComplete="off" spellCheck={false} className="max-w-sm" onChange={event => setQuery(event.target.value)} />
       )}
       {loading && !items && <ViewLoading shape="table" label={t("accountRoles.loading")} />}

@@ -14,6 +14,7 @@ import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
+import { ViewSearch } from "@/features/commands";
 import { variableChanges, variableRows } from "@/features/configuration/configuration-model";
 import { Busy, ChangePreview, FailureNotice, FormActions } from "@/features/configuration/section-parts";
 import { useI18n } from "@/i18n/provider";
@@ -203,7 +204,7 @@ export function ProfilesSection({ initialView = "list", nameAlwaysShown = false,
 
         <TabsContent value="list" className="grid min-w-0 gap-3">
           {searchable && (
-            <Input type="search" data-view-search value={query} onChange={event => { setQuery(event.target.value); setFocusName(null); }} aria-label={t("environment.search")}
+            <ViewSearch value={query} onChange={event => { setQuery(event.target.value); setFocusName(null); }} aria-label={t("environment.search")}
               placeholder={t("environment.search")} autoComplete="off" className="sm:max-w-xs"
               onKeyDown={event => { if (event.key === "Enter") event.preventDefault(); }} />
           )}
