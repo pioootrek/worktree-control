@@ -5,13 +5,15 @@ import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Card, CardContent } from "@/components/ui/card";
 import { useI18n } from "@/i18n/provider";
 import type { ConfiguredSnapshot } from "@/features/configuration/configuration-model";
+import type { SessionAccess } from "@/features/dashboard/session-access";
 import { localizedFailure } from "@/features/runtime/localized-failure";
 import { DiscoveryNotice } from "./discovery-notice";
 import type { RegistrationControls } from "./use-registration-actions";
 import { WorktreeOverview } from "./worktree-overview";
 
-export function AllProjectsWorktrees({ snapshots, controlsFor, onDiscover, setError, onOpenLogs }: {
+export function AllProjectsWorktrees({ snapshots, access, controlsFor, onDiscover, setError, onOpenLogs }: {
   snapshots: ConfiguredSnapshot[];
+  access: SessionAccess;
   /** The registry's claim view and the shared claim and runtime operations of one registration. */
   controlsFor: (registrationId: string, name: string) => RegistrationControls;
   /** Discovers the worktrees and test presets of the named registrations again; each outcome shows in its snapshot. */
@@ -41,7 +43,7 @@ export function AllProjectsWorktrees({ snapshots, controlsFor, onDiscover, setEr
         rowActions={(snapshot) => {
           const controls = controlsFor(snapshot.project.id, snapshot.project.name);
           return {
-            view: controls.view,
+            view: { ...controls.view, access },
             ready: controls.ready,
             busy: pending !== null || ["starting", "stopping"].includes(snapshot.runtime.phase),
             pendingPath: pending?.projectId === snapshot.project.id ? pending.path : null,

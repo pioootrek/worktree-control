@@ -1,10 +1,12 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+import type { ConfiguredSnapshot } from "@/features/configuration/configuration-model";
 import type { TabCoordination } from "@/features/coordination/tab-coordination";
 import { ProjectReadError } from "@/features/projects/project-reads-client";
 import type { RefreshReadOptions } from "@/features/projects/read-outcome";
 import type { DiscoveredWorktree, RegistrationWorktrees } from "@/shared/contracts/operations";
-import { MAX_SHOWN_WORKTREES, readDetails, readStorage, readWorktrees } from "./registration-reads";
+import { keepPermitted, MAX_SHOWN_WORKTREES, readDetails, readStorage, readWorktrees } from "./registration-reads";
+import { sessionAccess } from "./session-access";
 
 type Page = Partial<RegistrationWorktrees>;
 const mocked = vi.hoisted(() => ({
@@ -111,5 +113,25 @@ describe("readStorage", () => {
     const paths = trees(0, 70).map(tree => tree.path);
     expect(await readStorage("web", paths, options)).toEqual({ ok: true, value: paths.map(worktreePath => ({ worktreePath })) });
     expect(asked).toEqual([64, 6]);
+  });
+});
+
+describe("keepPermitted", () => {
+  const shown = {
+    project: { id: "web" }, worktrees: trees(0, 1), configuration: { launchPreset: "node" }, configurationFailure: "busy", storage: [{ worktreePath: "/w/0" }], storageFailure: "busy",
+    presets: { worktrees: [] }, presetsFailure: "busy", tests: { runs: [], failure: "busy", truncated: true },
+  } as unknown as ConfiguredSnapshot;
+  const parents = new Map([["web", "p-web"]]) as unknown as Parameters<typeof sessionAccess>[1];
+  const access = (...permissions: string[]) =>
+    sessionAccess({ fullAuthority: false, installationPermissions: [], projectsTruncated: false, projects: [{ projectId: "p-web", permissions }] } as unknown as Parameters<typeof sessionAccess>[0], parents);
+
+  it("drops what a lost permission had shown, without a failure in its place, and nothing else", () => {
+    expect(keepPermitted(shown, access("project:read"))).toEqual({
+      ...shown, configuration: null, configurationFailure: null, storage: [], storageFailure: null, presets: null, presetsFailure: null,
+      tests: { runs: null, failure: null, truncated: false },
+    });
+    expect(keepPermitted(shown, access("project:read", "storage:read"))).toMatchObject({ storage: shown.storage, storageFailure: "busy", configuration: null });
+    expect(keepPermitted(shown, access("project:read", "config:read", "storage:read", "tests:read"))).toEqual(shown);
+    expect(keepPermitted(shown, sessionAccess(null, parents))).toEqual(shown);
   });
 });

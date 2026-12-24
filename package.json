@@ -103,7 +103,7 @@
     "test:knowledge-attachment-limits": "vitest run --maxWorkers 1 src/server/modules/operations/knowledge-attachment-limits.test.ts",
     "test:knowledge-client": "vitest run src/features/knowledge/knowledge-client.test.ts",
     "test:ui:knowledge": "playwright test tests/ui/knowledge.spec.ts tests/ui/knowledge-navigation.spec.ts tests/ui/knowledge-reading.spec.ts tests/ui/knowledge-documents.spec.ts tests/ui/knowledge-attachments.spec.ts tests/ui/knowledge-account.spec.ts",
-    "test:ui:system": "playwright test tests/ui/system.spec.ts tests/ui/account-system.spec.ts tests/ui/live-updates.spec.ts",
+    "test:ui:system": "playwright test tests/ui/system.spec.ts tests/ui/account-system.spec.ts tests/ui/live-updates.spec.ts tests/ui/session-reads.spec.ts",
     "test:ui:detail-focus": "playwright test tests/ui/detail-focus-tests.spec.ts tests/ui/detail-focus-resources.spec.ts",
     "test:ui:worktrees": "playwright test tests/ui/worktrees.spec.ts tests/ui/worktrees-rework.spec.ts tests/ui/godot-web.spec.ts tests/ui/account-worktrees.spec.ts tests/ui/account-worktrees-list.spec.ts",
     "test:ui:tests": "playwright test tests/ui/tests-dashboard.spec.ts tests/ui/test-runs.spec.ts tests/ui/telemetry.spec.ts tests/ui/verification-only.spec.ts tests/ui/detail-focus-tests.spec.ts tests/ui/account-tests.spec.ts",

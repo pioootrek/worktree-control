@@ -1,14 +1,32 @@
 # Dashboard features
 
-`dashboard/use-dashboard.ts` owns the installation session, mutation
-notifications, one metrics polling timer and one event stream. It composes each
-registration's snapshot from separate operations; `dashboard/refresh-plan.ts`
-says what an event, a regained focus or an own change reads again. Worktree and
-preset discovery scan Git: only a new session, a `topology` or `metadata` event,
-an own change and the user's refresh may start one, never focus or a timer.
+`dashboard/use-installation-session.ts` signs in and out and gives a
+`WorkspaceSession`; `useWorkspace` in `dashboard/use-dashboard.ts` serves any
+such session. It owns the registry, one event stream and the polls, and composes
+each registration's snapshot from separate operations. An answer for a replaced
+session changes nothing.
+
+`dashboard/refresh-plan.ts` decides what is read: only what the open view shows
+(`VIEW_READS`) and the session may read. A view that needs another read is added
+there, and to the budget in `tests/ui/session-reads.spec.ts`. What is not shown
+stays marked as unread until a view shows it.
+
+Worktree and preset discovery scan Git. Opening Worktrees scans what is not
+current; Tests and Resources do so for the selected registration
+(`SCANNING_VIEWS`). The user's refresh scans what it names, and a test form that
+opens reads the presets. An event or a reopened stream may scan only the
+selected registration while one of these views is open, once in 60 seconds.
+Focus, timers and log events never scan. Where no scan starts by itself,
+`projects/find-worktrees.tsx` offers it.
+
+`dashboard/session-access.ts` answers what the session may do. A denied control
+is left out and a denied read is not sent; "unknown" offers the control, because
+the controller decides. What a worktree offers comes from
+`projects/worktree-actions.ts`, whatever the place that shows it. A stop, restart
+or switch is confirmed.
 
 A tab holds one event stream (`events/event-stream.ts`), opened by
-`use-dashboard.ts` or by `account/account-dashboard.tsx`. A panel that reads its
+`useWorkspace` or by `account/account-dashboard.tsx`. A panel that reads its
 own data follows it through `events/live-changes.ts`; adding a panel must not
 open another stream.
 

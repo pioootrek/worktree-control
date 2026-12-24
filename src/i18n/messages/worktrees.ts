@@ -140,6 +140,8 @@ const pl = {
   "worktreeLayout.serverFailureLogsFor": "Logi błędu serwera: {project} · {branch}",
 
   "discovery.refresh": "Odczytaj worktree ponownie",
+  "discovery.find": "Znajdź worktree",
+  "discovery.unread": "Lista worktree nie jest aktualna. Odczytaj ją z Gita.",
   "discovery.loading": "Odczytywanie worktree z Gita…",
   "discovery.partial": "Git nie odczytał stanu każdego worktree",
   "discovery.partialDetail": "Worktree o nieznanym stanie są oznaczone i nie trafiają do propozycji sprzątania.",
@@ -420,6 +422,8 @@ const en: Record<keyof typeof pl, string> = {
   "worktreeLayout.serverFailureLogsFor": "Server failure logs: {project} · {branch}",
 
   "discovery.refresh": "Read the worktrees again",
+  "discovery.find": "Find worktrees",
+  "discovery.unread": "The worktree list is not current. Read it from Git.",
   "discovery.loading": "Reading the worktrees from Git…",
   "discovery.partial": "Git could not read the status of every worktree",
   "discovery.partialDetail": "Worktrees with an unknown status are marked and never suggested for cleanup.",

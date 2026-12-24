@@ -5,10 +5,10 @@ import { hasPlacement, type RegistrationEntry } from "@/features/projects/regist
 import { covers, type Scope } from "./refresh-plan";
 
 /**
- * The installation dashboard's session and its registry: `project.list` decides which registrations are shown and
+ * The installation's credential, and the registry as every session shows it: `project.list` decides which registrations are shown and
  * gives their summaries, `project.status` replaces a project's summaries with detail entries and completes a project
  * the list truncated. A parentless registration has no status; its list entry carries the detail. Pure functions;
- * `useDashboard` owns the requests.
+ * `useWorkspace` owns the requests.
  */
 
 /** In-memory marker of an open-mode session. It is never sent as a credential to the operations surface. */
