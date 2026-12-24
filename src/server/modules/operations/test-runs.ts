@@ -90,14 +90,14 @@ function checked<N extends TestRunOperationId>(id: N, raw: unknown, release: Rel
 function identity(input: TestRunInput<"test_run.enqueue">, scope: AdmittedCommitScope): TestRunIdentity {
   const { registration, slot } = scope.resources;
   const session = scope.authority.coordinationSession;
-  if (!session || !scope.testDispatch) throw new OperationError("internal", "test_dispatch_unavailable");
+  if (!session || !scope.workDispatch) throw new OperationError("internal", "test_dispatch_unavailable");
   if (input.expectedMappingVersion !== undefined && registration.version !== input.expectedMappingVersion) {
     throw new OperationError("conflict", "mapping_version_conflict");
   }
   const principal = durablePrincipal(scope.authority);
   const binding = session.binding;
   const credential = binding.kind === "credential" ? Object.freeze({ credentialId: binding.credentialId, generation: binding.generation }) : null;
-  const { idempotencyKey, recheck } = scope.testDispatch;
+  const { idempotencyKey, recheck } = scope.workDispatch;
   const proof = credential && idempotencyKey ? {
     principal, credentialId: credential.credentialId, credentialGeneration: credential.generation, projectId: registration.projectId,
     worktree: input.worktreePath, preset: input.presetId, key: idempotencyKey,

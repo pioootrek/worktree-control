@@ -77,7 +77,7 @@ export function isListenerClosure(error: unknown): boolean {
 }
 
 /** Module-private registry of minted contexts and their revalidation closures. Never exported. */
-type Revalidate = (purpose?: "unclaimed_test_dispatch") => CurrentAuthority;
+type Revalidate = (purpose?: "unclaimed_work") => CurrentAuthority;
 const minted = new WeakMap<object, Revalidate>();
 /**
  * Module-private baseline credential of each minted context (`null` for the
@@ -161,15 +161,15 @@ export function currentAuthority(context: unknown): CurrentAuthority {
 }
 
 /**
- * An already accepted job with no claim does not depend on continued
+ * Already accepted work with no claim does not depend on continued
  * coordination activity. Re-read the same credential, listener and policy,
  * without authority to exercise any session predicate. Never mint a context.
  * @internal
  */
-export function unclaimedTestRequester(context: AuthenticationContext): CurrentAuthority {
+export function unclaimedRequester(context: AuthenticationContext): CurrentAuthority {
   const current = minted.get(context);
   if (!current || !fitsPurpose(presentations.get(context), undefined)) throw unauthenticated("unrecognized_context");
-  return current("unclaimed_test_dispatch");
+  return current("unclaimed_work");
 }
 
 function revalidated(context: unknown, purpose: unknown): CurrentAuthority {
@@ -365,7 +365,7 @@ export function createListenerBoundary(options: {
       const admission = beginCoordination(coordination, parsed, { mode, listener, actor, identity: null });
       const current: Revalidate = purpose => {
         if (!holds(open())) throw listenerClosed();
-        if (purpose === "unclaimed_test_dispatch") {
+        if (purpose === "unclaimed_work") {
           admission.checkPolicy();
           return authority(actor, mode, listener, null, null);
         }
@@ -389,7 +389,7 @@ export function createListenerBoundary(options: {
         throw unauthenticated("credential_no_longer_valid");
       }
       if (now.session !== null) throw unauthenticated("coordination_session_changed");
-      if (purpose === "unclaimed_test_dispatch") {
+      if (purpose === "unclaimed_work") {
         admission.checkPolicy();
         return authority(baseline.actor, mode, listener, now.evidence, null);
       }
@@ -427,7 +427,7 @@ export function createListenerBoundary(options: {
         if (!now || !sameIdentity(baseline.identity, now.identity) || !sameActor(baseline.actor, now.actor)) {
           throw unauthenticated("credential_no_longer_valid");
         }
-        if (purpose === "unclaimed_test_dispatch") return authority(baseline.actor, mode, listener, now.evidence, null);
+        if (purpose === "unclaimed_work") return authority(baseline.actor, mode, listener, now.evidence, null);
         if (!sameSession(baseline.session, now.session)) throw unauthenticated("coordination_session_changed");
         return authority(baseline.actor, mode, listener, now.evidence, now.session);
       };

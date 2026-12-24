@@ -200,8 +200,12 @@ export interface ReadOperation<Input, InternalResult, PublicResult extends objec
  */
 export interface AdmittedCommitScope extends EffectScope {
   commit(): void;
-  /** Only on test_run.enqueue. The job owner calls recheck inside its own synchronous admission, even after delivery. */
-  readonly testDispatch?: {
+  /**
+   * Only on test_run.enqueue, storage.refresh and godot_web.rebuild, whose
+   * accepted work starts later. The work owner calls recheck inside its own
+   * synchronous admission, even after delivery.
+   */
+  readonly workDispatch?: {
     readonly idempotencyKey: string | undefined;
     readonly recheck: () => { readonly now: number };
   };
