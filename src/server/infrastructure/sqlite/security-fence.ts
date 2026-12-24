@@ -1255,8 +1255,7 @@ function admissionReason(path: string, database: Database.Database): FenceFailur
   } catch { return "unreadable"; }
 }
 
-/** Additional floor for restored encrypted vault grants and scheduled work.
- * Does not replace the independent signed proof or the restore-request journal. */
+/** Additional floor for restored scheduled work. Does not replace the restore-request journal. */
 export function securityRecoveryBoundary(database: string): { receipt:string;createdAt:string;restore:string|null } | null {
   if(!existsSync(dirname(resolve(database))))return null;
   database=join(realpathSync(dirname(resolve(database))),basename(database));

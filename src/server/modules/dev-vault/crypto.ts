@@ -1,13 +1,25 @@
-import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
-import { canonicalJson } from "@/shared/contracts/dev-vault-signing";
+import { createCipheriv, createDecipheriv, randomBytes, timingSafeEqual } from "node:crypto";
 import { DevVaultError, type DevVaultKeyProvider } from "./contracts";
 
-/** Canonical JSON for signatures and encrypted idempotency comparisons, never a value hash. */
-export { canonicalJson };
+/**
+ * Object keys sorted by code unit, undefined members omitted, arrays in order.
+ * The AAD of every stored vault is this text, so its bytes must never change.
+ */
+export function canonicalJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
+  if (value !== null && typeof value === "object") return `{${Object.entries(value).filter(([, v]) => v !== undefined)
+    .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0).map(([k, v]) => `${JSON.stringify(k)}:${canonicalJson(v)}`).join(",")}}`;
+  return JSON.stringify(value) ?? "null";
+}
 
 export class DevVaultCipher {
   constructor(private readonly provider: DevVaultKeyProvider) {}
-  assertAvailable(): void { this.key(); }
+  /** The key read once, for the several seals and opens of one operation. */
+  unlocked(): DevVaultCipher {
+    const key = this.key();
+    return new DevVaultCipher({ key: () => key });
+  }
+  sameKey(other: DevVaultCipher): boolean { return timingSafeEqual(this.key(), other.key()); }
   private key(): Buffer {
     try {
       const key = this.provider.key();

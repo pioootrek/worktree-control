@@ -20,9 +20,8 @@ export interface KnowledgeRoleBinding {
 /** Resource namespaces cannot be substituted even when their IDs happen to match. */
 export type AuthorizationResource =
   | { kind: "knowledge-project"; id: string }
-  | { kind: "runtime-project"; id: string }
-  | { kind: "dev-vault"; id: string };
-export type AuthorizationAction = KnowledgePermission | RuntimeAction | "env:read" | "env:write" | "env:use";
+  | { kind: "runtime-project"; id: string };
+export type AuthorizationAction = KnowledgePermission | RuntimeAction;
 
 /**
  * The shape of a legacy Knowledge role binding request. Its administration was

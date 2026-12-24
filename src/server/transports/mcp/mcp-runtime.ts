@@ -1,5 +1,3 @@
-import type { DevVaultOperations } from "@/server/modules/dev-vault";
-import { registerDevVaultTools } from "./dev-vault-tools";
 import type { McpDiagnosticsSnapshot, McpSessionDiagnostics } from "@/shared/contracts/mcp-diagnostics";
 import { registerRemoteVerificationTools } from "./remote-verification-tools";
 import { McpDiagnostics, type McpSessionObservation, type McpCloseReason } from "../../mcp-diagnostics";
@@ -132,7 +130,6 @@ export class McpRuntime {
     private readonly diagnostic: (message: string, details?: Record<string, unknown>) => void = () => undefined,
     private readonly diagnostics = new McpDiagnostics(),
     private readonly governor = new McpSessionGovernor(),
-    private readonly devVault?: DevVaultOperations,
     private readonly sharedAdmission: McpSharedSessionAdmission = () => undefined,
   ) {}
 
@@ -638,9 +635,7 @@ export class McpRuntime {
     let tools = false;
     if (session.authentication.kind !== "legacy") {
       const actor = session.authentication.actor;
-      const vault = registerDevVaultTools(server, this.devVault, actor);
-      const verification = registerRemoteVerificationTools(server, this.service, actor);
-      tools = vault || verification;
+      tools = registerRemoteVerificationTools(server, this.service, actor);
       if (session.authentication.kind === "principal") return server;
     }
     if (!tools) answerWithoutTools(server);

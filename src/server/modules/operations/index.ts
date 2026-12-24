@@ -112,6 +112,8 @@ export { ProviderSessionVerifier } from "./adapters/provider-session-verifier";
 export { createConfigurationOperations, type ConfigurationOperations, type ConfigurationOperationPorts } from "./configuration";
 export { createTestRunOperations, type TestRunOperations } from "./test-runs";
 export { createSystemOperations, type SystemOperations } from "./system";
+export { createVaultOperations, type VaultOperations } from "./vault";
+export type { VaultOperationPorts, VaultReadRequest, VaultWriteRequest } from "./vault-ports";
 export type {
   CacheDeletionPreparation, GodotWebConfigurationPreparation, StorageRefreshPreparation, SystemOperationPorts, SystemReadGrants, SystemReadRequest,
   WorkRequester,

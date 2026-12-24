@@ -1,6 +1,4 @@
 import { authenticationJson, hasProviderCookie, type AuthenticationHttp } from "./transports/authentication-http";
-import type { DevVaultOperations } from "./modules/dev-vault";
-import { devVaultFailure, executeDevVault } from "./transports/dev-vault";
 import { handleUserBackupHttp } from "./transports/user-backup-http";
 import { handleBackupHttp } from "./transports/backup-http";
 import { createHttpServerCloser } from "./http-server-lifecycle";
@@ -78,7 +76,7 @@ function json(response: ServerResponse, status: number, body: unknown): void {
  * reached a handler is refused.
  */
 const RETIRED_API_PATHS: ReadonlySet<string> = new Set(["/api/runtime/tests", "/api/settings/test-queue", "/api/identity", "/api/runtime/read", "/api/runtime/mutate", "/api/runtime/configuration", "/api/metrics", "/api/projects", "/api/identity/admin", "/api/knowledge",
-  "/api/mcp/diagnostics", "/api/directories", "/api/settings/capacity", "/api/dashboard", "/api/dashboard/live", "/api/events"]);
+  "/api/mcp/diagnostics", "/api/directories", "/api/settings/capacity", "/api/dashboard", "/api/dashboard/live", "/api/events", "/api/dev-vault"]);
 /** Registration removal (D3-3b), the claim, runtime and configuration subpaths (D3-4 through D3-6), Godot Web and storage (D3-8a) and the metadata refresh (D3-8b). */
 const RETIRED_PROJECT_PATH = /^\/api\/projects\/[^/]+(?:\/(?:operation|reservation|tls|environment|environment-profiles|environment-profile-selection|test-environment-profiles|test-preset-timeouts|test-preset-profiles|godot-web(?:\/rebuild)?|storage\/(?:refresh|cache)|metadata\/refresh))?$/;
 
@@ -139,7 +137,6 @@ export function createControllerServer(options: {
   port: number;
   accessToken: string;
   identity?: IdentityService;
-  devVault?: DevVaultOperations;
   authentication?: ControllerAuthenticationDependencies["authentication"];
   publicOrigin?: string;
   /** Prepared by the controller-owned provider lifetime before account-mode listeners open. */
@@ -161,11 +158,6 @@ export function createControllerServer(options: {
     cookieBoundary: options.operationsCookieBoundary });
   const admission = options.admission ?? directAdmission;
   const readBody = (request: IncomingMessage, limit?: number) => admission.idle(() => readRequestJson(request, limit));
-  const readJson = async (request: IncomingMessage, limit?: number): Promise<unknown> => {
-    const input = await readBody(request, limit);
-    if (options.maintenance?.()) throw new BackupError("backup_busy", 503);
-    return input;
-  };
   const fallbackOrigin = `http://${options.host}:${options.port}`;
   const dependencies = { authentication: options.authentication, identity: options.identity };
   /** Backups and the unknown endpoints: the pairing token in legacy mode, the installation token in token mode. */
@@ -241,22 +233,6 @@ export function createControllerServer(options: {
           return;
         }
         if (options.maintenance?.()) { json(response, 503, { code: "backup_busy", error: "backup_busy" }); return; }
-        if (url.pathname === "/api/dev-vault") {
-          if (request.headers.origin && !hasValidOrigin(request, options.publicOrigin)) {
-            json(response, 403, { code: "vault_denied" }); return;
-          }
-          if (request.method !== "POST") { response.setHeader("Allow", "POST"); json(response, 405, { code: "method_not_allowed" }); return; }
-          try {
-            let input: unknown;
-            try { input = await readJson(request, 96 * 1024); }
-            catch (error) {
-              if (databaseAdmissionFailure(error)) throw error;
-              json(response, 400, { code: "vault_invalid_request" }); return;
-            }
-            json(response, 200, await executeDevVault(options.devVault, input, authenticateActor(request)));
-          } catch (error) { if (databaseAdmissionFailure(error)) throw error; const failure = devVaultFailure(error); json(response, failure.status, failure.body); }
-          return;
-        }
         // `/api/knowledge` and `/api/identity/admin` were retired (D3-3b) and
         // `/api/identity/bootstrap` with owner sessions (D3-1a); the first two
         // never reach this router, the last is an unknown endpoint behind

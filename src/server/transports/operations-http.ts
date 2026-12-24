@@ -3,6 +3,7 @@ import { isTestRunOperationId, parseTestRunInput } from "@/shared/contracts/test
 import { configurationLargeReads, configurationStructureWrites, configurationValueWrites, CONFIGURATION_VALUE_BYTES } from "@/shared/contracts/configuration-limits";
 import { isConfigurationOperationId } from "@/shared/contracts/configuration-operations";
 import { isSystemOperationId } from "@/shared/contracts/system-operations";
+import { isVaultOperationId, VAULT_BODY_BYTES, vaultValueWrites } from "@/shared/contracts/vault-operations";
 import { RUNTIME_METRICS_RESPONSE_BYTES, runtimeExtensionMs, TEST_ARGUMENT_BODY_BYTES } from "./runtime-limits";
 import type { ServerResponse, IncomingMessage } from "node:http";
 import { CONTROLLER_TOKEN_HEADER, LEGACY_CONTROLLER_TOKEN_HEADER } from "@/shared/controller-token";
@@ -168,7 +169,7 @@ const SYSTEM_BODY_BYTES = 256 * 1024;
 const SYSTEM_LARGE_REQUESTS = Object.freeze(["storage.read", "godot_web.configure"] as const);
 /** The allowances the worker listener does not take: it serves none of these operations. */
 const WORKER_DEFAULT_OPERATIONS: ReadonlySet<string> = new Set([...PROJECT_REGISTRATION_WRITES, ...configurationStructureWrites, ...configurationValueWrites,
-  ...SYSTEM_LARGE_REQUESTS]);
+  ...SYSTEM_LARGE_REQUESTS, ...vaultValueWrites]);
 
 /**
  * A manifest's shape: at most 10,000 entries of at most five fields each,
@@ -205,6 +206,7 @@ export const OPERATIONS_HTTP_LIMITS = Object.freeze({ bodyBytes: 64 * 1024, unix
     ...configurationStructureWrites.map((id): [string, number] => [id, 64 * 1024]),
     ...PROJECT_REGISTRATION_WRITES.map((id): [string, number] => [id, PROJECT_REGISTRATION_BODY_BYTES]),
     ...SYSTEM_LARGE_REQUESTS.map((id): [string, number] => [id, SYSTEM_BODY_BYTES]),
+    ...vaultValueWrites.map((id): [string, number] => [id, VAULT_BODY_BYTES]),
   ])) as Readonly<Record<string, number>>,
   operationJson: Object.freeze(Object.fromEntries<OperationsJsonCeiling>([
     ...KNOWLEDGE_CONTENT_SHAPED_WRITES.map((name): [string, OperationsJsonCeiling] => [`knowledge.${name}`, KNOWLEDGE_CONTENT_JSON]),
@@ -616,7 +618,7 @@ export function createOperationsHttp(options: {
       // Even a misconfigured registry cannot expose coordination-based work or
       // either human-only force operation to the worker listener.
       if (listener === "worker" && (parsed.operation === "project.wait" || isTestRunOperationId(parsed.operation) || isConfigurationOperationId(parsed.operation)
-        || isSystemOperationId(parsed.operation) || parsed.operation.startsWith("claim.") || parsed.operation.startsWith("runtime."))) {
+        || isSystemOperationId(parsed.operation) || isVaultOperationId(parsed.operation) || parsed.operation.startsWith("claim.") || parsed.operation.startsWith("runtime."))) {
         writeRefusal(failure("not_found", "operation_not_found")); return;
       }
       if (request.method !== "POST") {
