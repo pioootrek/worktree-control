@@ -14,7 +14,6 @@ import { testRunPorts } from "@/server/bootstrap/test-runs";
 import { configurationFixture } from "@/server/configuration-fixture";
 import { ControlService } from "@/server/control-service";
 import { acquireControllerLock } from "@/server/controller-lock";
-import { EventStream } from "@/server/events";
 import { SystemGitWorktreeReader } from "@/server/git-worktrees";
 import { createControllerServer } from "@/server/http-server";
 import { SqliteStateStore } from "@/server/infrastructure/sqlite";
@@ -206,8 +205,8 @@ export async function runtimeFixture(options: { tests?: boolean } = {}) {
         runtimeLifecycle: { service: control, git, processes, changed, portInUse: async () => false },
         listeners: { api: () => http.server.listening, unix: () => privateSocket.current?.server.listening === true } });
       retention.fingerprintKey.fill(0);
-      const http = createControllerServer({ service: {} as never, events: new EventStream(),
-        mcpStatus: () => ({} as never), webRoot: root, host: "127.0.0.1", port: 0, accessToken: "synthetic", authentication, admission: owned.admission,
+      const http = createControllerServer({
+        webRoot: root, host: "127.0.0.1", port: 0, accessToken: "synthetic", authentication, admission: owned.admission,
         operations: built, publicOrigin: ORIGIN, browserAuthentication,
         operationsCookieBoundary: { origin: ORIGIN, cookieBytes: CONTROLLER_AUTHENTICATION_POLICY.limits.cookieBytes } });
       undo.push(() => http.close());

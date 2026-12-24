@@ -4,7 +4,6 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { createControllerRestoreFailure, createControllerShutdown } from "@/server/bootstrap/controller-shutdown";
 import { ControlService } from "@/server/control-service";
 import { acquireControllerLock } from "@/server/controller-lock";
-import { EventStream } from "@/server/events";
 import { createControllerServer } from "@/server/http-server";
 import { AuthenticationService } from "@/server/modules/authentication";
 import { BackupOperations, backupPolicySchema, RestoreOperations } from "@/server/modules/backups";
@@ -46,9 +45,7 @@ describe("installed restore HTTP completion to owning launch", () => {
     const restores = new RestoreOperations(backups, f.path, join(f.root, "attachments"), {
       authentication: () => f.store.getAuthenticationPolicy(), executionMode: () => authentication.mode(), enterMaintenance: () => { maintenance = true; service.closeAdmission(); }, restart, failure: failed,
     });
-    const controller = createControllerServer({ service, identity: f.identity, authentication, admission: f.store.admission,
-      events: new EventStream(f.store.admission),
-      mcpStatus: () => ({ phase: "disabled", endpoint: null, transport: "streamable-http", network: "loopback", authentication: "bearer", activeSessions: 0 }),
+    const controller = createControllerServer({ identity: f.identity, authentication, admission: f.store.admission,
       backups, restores, maintenance: () => maintenance, webRoot: f.root, host: "127.0.0.1", port: 0, accessToken: "fixture" });
     const shutdown = createControllerShutdown({ service, stopping: () => undefined, userSchedules: undefined, backups,
       remoteVerification: null, mcp: null, controller, adminSocket: { close: async () => undefined }, removeServiceAccess: () => undefined, controllerLock });

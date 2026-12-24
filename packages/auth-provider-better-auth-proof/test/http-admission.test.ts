@@ -1,6 +1,4 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { ControlService } from "@/server/control-service";
-import { EventStream } from "@/server/events";
 import { createControllerServer } from "@/server/http-server";
 import type { BackupOperations, RestoreOperations, UserSchedules } from "@/server/modules/backups";
 import type { ProofFaultInjection } from "../src/index";
@@ -19,12 +17,8 @@ afterEach(cleanupStrictRoots);
  */
 const STATUS = JSON.stringify({ action: "status", idempotencyKey: "http-once" });
 function web(f: StrictProof) {
-  const events = new EventStream(f.store.admission);
   const backupCreate = vi.fn(), scheduleCommand = vi.fn((_actor: unknown, _command: unknown) => ({ status: "fixture" }));
-  const service = { dashboard: () => { throw new Error("an admission proof reached the dashboard"); } } as unknown as ControlService;
-  const controller = createControllerServer({ service,
-    identity: f.identity, admission: f.store.admission, events,
-    mcpStatus: () => ({ phase: "disabled", endpoint: null, transport: "streamable-http", network: "loopback", authentication: "bearer", activeSessions: 0 }),
+  const controller = createControllerServer({ identity: f.identity, admission: f.store.admission,
     // Admits every caller: these proofs pin admission and body-read classification, not backup authority.
     backups: { authorize: () => undefined, create: backupCreate } as unknown as BackupOperations,
     restores: {} as RestoreOperations,

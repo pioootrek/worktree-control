@@ -1,10 +1,8 @@
 import { existsSync } from "node:fs";
-import type { ServerResponse } from "node:http";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { SUPPORTED_SCHEMA_VERSION } from "@/server/infrastructure/sqlite";
 import { createControllerBackup } from "@/server/controller-backup";
-import { EventStream } from "@/server/events";
 import { nullLogWriter } from "@/server/log-writer";
 import { resolveControllerAuthentication } from "@/server/modules/authentication";
 import { TestJobManager } from "@/server/test-job-manager";
@@ -12,7 +10,8 @@ import type { ProofFaultInjection } from "../src/index";
 import { cleanupRoots, count, readCommitted } from "./fixture";
 import { PRESET, REGISTRATION, runtimeFixture } from "./runtime-operations-fixture";
 import { cleanupStrictRoots, gate, pauseProvisioning, pauseThenExpire, sleep, strictProof } from "./strict-fixture";
-import { revokeAgentKnowledgeGrant, revokeSeededToken, seedAgentKnowledgeGrant, seedAgentWithToken, seedKnowledgeProject } from "./account-seeds";
+import { revokeSeededToken, seedAgentWithToken, seedKnowledgeProject, seedProjectRole } from "./account-seeds";
+import { agentEventStream } from "./event-stream-proof";
 
 /**
  * Live coexistence of the real pinned provider with admitted controller work on
@@ -26,11 +25,6 @@ const errorCode = async (operation: () => Promise<unknown>) => {
   try { await operation(); } catch (error) { return (error as { code?: string }).code ?? String(error); }
   return undefined;
 };
-function fakeClient() {
-  const writes: string[] = [];
-  const client = { write: (chunk: string) => { writes.push(chunk); return true; }, once: () => client, end: () => undefined } as unknown as ServerResponse;
-  return { client, writes };
-}
 
 describe("live admission of controller work beside the real provider", () => {
   it("does not overwrite cancellation queued after the preflight read", async () => {
@@ -157,31 +151,27 @@ describe("live admission of controller work beside the real provider", () => {
   it("delivers knowledge events after the provider releases, authorized against current grants", async () => {
     const faults: ProofFaultInjection = {};
     const f = await strictProof(faults);
-    const events = new EventStream(f.store.admission);
+    let stream: Awaited<ReturnType<typeof agentEventStream>> | undefined, hold: ReturnType<typeof pauseProvisioning> | undefined;
     try {
-      const issued = await f.run(() => seedAgentWithToken(f.store, "reader")), agent = { id: issued.agentId };
-      const actor = await f.run(() => f.identity.authenticateBearer(issued.token));
+      const agent = await f.run(() => seedAgentWithToken(f.store, "reader"));
       const [kept, revoked] = await f.run(() => ["Kept", "Revoked"].map(name => {
         const project = seedKnowledgeProject(f.store, name);
-        seedAgentKnowledgeGrant(f.store, agent.id, project.id, ["knowledge:read"]);
+        seedProjectRole(f.store, agent.agentId, project.id, "reader");
         return project.id;
       }));
-      const { client, writes } = fakeClient();
-      events.add(client, projectId => { f.identity.authorizeKnowledge(actor, projectId, "knowledge:read"); });
-      const hold = pauseProvisioning(f, faults, "commit");
+      stream = await agentEventStream(f, agent.token);
+      hold = pauseProvisioning(f, faults, "commit");
       await hold.paused;
-      const revocation = f.run(() => revokeAgentKnowledgeGrant(f.store, agent.id, revoked));
-      events.publishKnowledge(kept);
-      events.publishKnowledge(revoked);
+      const revocation = f.run(() => { seedProjectRole(f.store, agent.agentId, revoked!, "reader", false); });
+      stream.hub.publishKnowledge(kept!);
+      stream.hub.publishKnowledge(revoked!);
       await sleep(400);
-      expect(writes.filter(entry => entry.startsWith("event: knowledge-changed"))).toEqual([]);
+      expect(stream.knowledge()).toEqual([]);
       hold.resume();
       expect(await hold.pending).toBe("committed");
       await revocation;
-      await vi.waitFor(() => expect(writes.filter(entry => entry.startsWith("event: knowledge-changed"))).toHaveLength(1));
-      const delivered = writes.find(entry => entry.startsWith("event: knowledge-changed"))!;
-      expect(JSON.parse(delivered.split("data: ")[1]!)).toEqual({ projectIds: [kept] });
-    } finally { events.close(); await f.runtime.dispose(); await f.store.closeAfterDrain(); }
+      await vi.waitFor(() => expect(stream!.knowledge()).toEqual([{ frame: { type: "knowledge-changed", projectIds: [kept] }, admitted: true }]));
+    } finally { hold?.resume(); await hold?.pending; await stream?.close(); await f.runtime.dispose(); await f.store.closeAfterDrain(); }
   });
 
   it("holds no admission during a parked test_run.wait, so the provider enrolls and signs in a human meanwhile", async () => {

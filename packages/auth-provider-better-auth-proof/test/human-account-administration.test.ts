@@ -5,7 +5,6 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createControllerServer } from "@/server/http-server";
 import { createMcpControllerServer } from "@/server/mcp-http-server";
-import { EventStream } from "@/server/events";
 import type { ControlService } from "@/server/control-service";
 import { ProviderAdminError } from "@/server/modules/authentication";
 import type { ProviderSessionActor } from "@/server/modules/identity";
@@ -93,10 +92,8 @@ async function setup(options: Parameters<typeof onlineCliFixture>[0] = {}) {
   const composed = composeIsolatedBrowser({ store: f.store, authentication: f.authentication,
     runtime: f.runtime(), origin: ORIGIN, maxInFlight: 8,
     trustedFixturePeer: `198.18.10.${peer++}`, limits: TRANSPORT_LIMITS });
-  const http = createControllerServer({ service: {} as ControlService,
-    identity: composed.identity, authentication: f.authentication, browserAuthentication: composed.browserAuthentication,
-    admission: f.store.admission, events: new EventStream(f.store.admission), webRoot: f.root, host: "127.0.0.1", port: 0, accessToken: "fixture",
-    mcpStatus: () => ({ phase: "disabled", endpoint: null, transport: "streamable-http", network: "loopback", authentication: "bearer", activeSessions: 0 }) });
+  const http = createControllerServer({ identity: composed.identity, authentication: f.authentication, browserAuthentication: composed.browserAuthentication,
+    admission: f.store.admission, webRoot: f.root, host: "127.0.0.1", port: 0, accessToken: "fixture" });
   cleanupHttp = http;
   const path = join(f.root, "human-browser.sock");
   await new Promise<void>((resolve, reject) => { http.server.once("error", reject); http.server.listen(path, resolve); });

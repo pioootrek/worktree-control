@@ -14,9 +14,6 @@ import { AuthenticationService } from "@/server/modules/authentication";
 import type { AccountProviderPort } from "@/server/modules/operations";
 import { SqliteStateStore } from "@/server/sqlite-store";
 import { createControllerServer } from "@/server/http-server";
-import { EventStream } from "@/server/events";
-import { ControlService } from "@/server/control-service";
-import { ProcessManager } from "@/server/process-manager";
 import { Authenticator } from "./factor-fixture";
 import { count, PROVIDER_ENTRY, readCommitted } from "./fixture";
 import { seedHuman } from "./account-seeds";
@@ -71,13 +68,11 @@ async function fixture(enrolled = true) {
   await composition.dispose(); await store.closeAfterDrain();
   store = new SqliteStateStore(join(root, "state.sqlite3")); authentication = new AuthenticationService(store);
   composition = createControllerAuthentication({ store, authentication, dataDirectory: root, actor: "local-cli" });
-  const service = new ControlService(store, { list: async () => [] } as never, new ProcessManager(), undefined, undefined, undefined, undefined,
-    undefined, undefined, undefined, undefined, undefined, composition.identity);
   await authentication.prepareAccountMode();
   await store.admission.run(() => authentication.assertStartupPolicy());
   const browserAuthentication = await composition.prepareBrowserAuthentication({ origin: "https://controller.test" });
-  const server = createControllerServer({ service, events: new EventStream(store.admission),
-    mcpStatus: () => ({} as never), webRoot: root, host: "127.0.0.1", port: 47831, accessToken: "old-pairing-secret",
+  const server = createControllerServer({
+    webRoot: root, host: "127.0.0.1", port: 47831, accessToken: "old-pairing-secret",
     identity: composition.identity, authentication, publicOrigin: "https://controller.test", browserAuthentication, admission: store.admission });
   closes.push(async () => { await server.close(); await composition.dispose(); await store.closeAfterDrain(); });
   // The operator enrolls the human on this better-auth lifetime: account.enroll through the runner over its
@@ -130,7 +125,7 @@ describe("actual controller production account composition", () => {
     expect(JSON.stringify(denied.body)).not.toContain(humanId);
     const session = await f.call("/api/auth/get-session");
     expect(session.body).toMatchObject({ authenticated: false }); expect(JSON.stringify(session.body)).not.toContain(humanId);
-    expect((await f.call("/api/dashboard", {})).status).toBe(401);
+    expect((await f.call("/api/identity/bootstrap", {})).status).toBe(401);
     expect(tables.map(table => count(path, table))).toEqual(before);
     expect(readCommitted(path, database => database.prepare("SELECT count(*) n FROM account_grants WHERE account_id=?").get(humanId))).toEqual({ n: 0 });
   });
