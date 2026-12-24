@@ -2097,12 +2097,9 @@ test("a refusal clears the rows and leaves other views usable; late answers are 
 
 /** An installation bearer in the controller's exact grammar, which every operations client requires. */
 const INSTALLATION_TOKEN = `wsi_33333333-3333-4333-8333-333333333333_${"c".repeat(64)}`;
-/** The dashboard fixture answers shared reads. Record their credentials separately from account administration. */
-const SHARED_READS = new Set(["session.describe", "project.list", "project.status", "project.worktrees", "config.read", "test_preset.list", "test_run.history_list", "test_queue.read"]);
-
 /**
  * The installation dashboard with `/api/operations/account.*` answered by the
- * fixture store. Shared project reads fall back to the dashboard fixture's own
+ * fixture store. Every other operation falls back to the dashboard fixture's own
  * handler; `reads` records the credential each one carried.
  */
 async function mountInstallationAccounts(page: Page, options: Parameters<typeof mountDashboard>[2] = {}, { awaitShell = true } = {}) {
@@ -2118,7 +2115,7 @@ async function mountInstallationAccounts(page: Page, options: Parameters<typeof 
     const operation = new URL(request.url()).pathname.slice("/api/operations/".length);
     // The tab binding belongs to the dashboard fixture's store, in the fixture's own mode.
     if (isCoordinationOperation(operation)) return route.fallback();
-    if (SHARED_READS.has(operation)) {
+    if (!/^(account|role)\./.test(operation)) {
       reads.push({ operation, authorization: headers.authorization ?? null, productToken: headers["x-worktree-control-token"] ?? null, cookie: headers.cookie ?? null });
       return route.fallback();
     }
@@ -2267,6 +2264,8 @@ const readCount = (fixture: AccountFixture, operation: string) => projectCalls(f
 const publicRefusal = (status: number, category: string, reason: string, retry = "none") => ({ status, json: { error: { category, status, reason, retry, effect: null } } });
 /** Real time for in-flight answers to land; the page's clock may be paused. */
 const settle = (ms = 300) => new Promise(resolve => setTimeout(resolve, ms));
+/** The status is read again this often without an event. */
+const STATUS_POLL_MS = 30_000;
 /** Stop the page's clock just ahead of now, so only an explicit fast-forward fires a poll. */
 const pauseClock = (page: Page) => page.clock.pauseAt(Date.now() + 1_000);
 
@@ -2459,7 +2458,7 @@ for (const [status, category, reason] of [[403, "forbidden", "permission_denied"
     // Still listed, no longer readable: the next status poll is refused.
     fixture.projectReadOverride = call => (call.operation === "project.status" ? publicRefusal(status, category, reason) : null);
     const lists = readCount(fixture, "project.list"), statuses = readCount(fixture, "project.status"), discoveries = readCount(fixture, "project.worktrees");
-    await page.clock.fastForward(10_000);
+    await page.clock.fastForward(STATUS_POLL_MS);
     await expect(page.locator("[data-project-access-lost]")).toHaveText(en("accountProjects.accessLost"));
     await expect(registrationItem(page, "web")).toHaveCount(0);
     await expect(worktreeList(page, "web")).toHaveCount(0);
@@ -2474,7 +2473,7 @@ for (const [status, category, reason] of [[403, "forbidden", "permission_denied"
 
     // Access restored: the next poll shows the status again, and worktrees wait for a request.
     fixture.projectReadOverride = null;
-    await page.clock.fastForward(10_000);
+    await page.clock.fastForward(STATUS_POLL_MS);
     await expect(registrationItem(page, "web")).toBeVisible();
     await expect(page.locator("[data-project-access-lost]")).toHaveCount(0);
     await expect(worktreeList(page, "web")).toHaveCount(0);
@@ -2493,10 +2492,10 @@ test("Projects: restored access keeps the worktree button busy until the previou
     await button.click();
     await expect.poll(() => readCount(fixture, "project.worktrees")).toBe(1);
     fixture.projectReadOverride = call => call.operation === "project.status" ? publicRefusal(403, "forbidden", "permission_denied") : null;
-    await page.clock.fastForward(10_000);
+    await page.clock.fastForward(STATUS_POLL_MS);
     await expect(page.locator("[data-project-access-lost]")).toBeVisible();
     fixture.projectReadOverride = null;
-    await page.clock.fastForward(10_000);
+    await page.clock.fastForward(STATUS_POLL_MS);
     await expect(registrationItem(page, "web")).toBeVisible();
     await expect(button).toBeDisabled();
     await expect(button).toHaveAttribute("aria-busy", "true");
@@ -2549,7 +2548,7 @@ test("Projects: a remap makes loaded worktrees stale, and a discovery conflict o
   api!.registrations.push(web!.registrations[0]!);
   web!.registrations = [fixtureRegistration("web-next", { port: 3200 })];
   const discoveries = readCount(fixture, "project.worktrees");
-  await page.clock.fastForward(10_000);
+  await page.clock.fastForward(STATUS_POLL_MS);
   await expect(registrationItem(page, "web-next")).toBeVisible();
   await expect(registrationItem(page, "web")).toHaveCount(0);
   await expect(worktreeList(page, "web")).toHaveCount(0);
@@ -2615,7 +2614,7 @@ for (const [answer, list] of [["successful", "after"], ["successful", "before"],
       if (list === "after") await expect(projectHeading(page, "Fixture Web renamed")).toBeVisible();
 
       // A poll asked meanwhile waits behind the old read, so it is sent only once the old answer has been handled.
-      await page.clock.fastForward(10_000);
+      await page.clock.fastForward(STATUS_POLL_MS);
       await Promise.all([
         page.waitForResponse(response => new URL(response.url()).pathname === STATUS_READ),
         fixture.releaseHeld(STATUS_READ, old),
@@ -2763,7 +2762,7 @@ test("Projects: a 401 on the status poll ends the session and hides the project"
   await pauseClock(page);
   await settle();
   fixture.session = null;
-  await page.clock.fastForward(10_000);
+  await page.clock.fastForward(STATUS_POLL_MS);
   await expect(page.getByRole("heading", { name: "Account sign-in" })).toBeVisible();
   await expectSignInNotice(page, en("account.sessionLost"), "neutral");
   await expect(projectHeading(page, "Fixture Web")).toHaveCount(0);
