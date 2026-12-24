@@ -39,6 +39,9 @@ describe("scoped agent runtime and verification retirement", () => {
       "enqueueScopedTest", "scopedTestRun", "cancelScopedTest", "waitForScopedTestChange", "scopedTestLogs", "scopedTestQueue",
       "humanVerificationOperation", "listTestHistory", "testRunSummary", "testMetrics", "compareTestRuns", "compactTestRunStatus",
       "waitForStatusChange", "cancelStatusWaits",
+      // D3-8a: storage, capacity, logs and Godot Web; the system operations replace them.
+      "scopedRuntimeLogs", "scopedProjectStorage", "scopedServerCapacity", "scopedDiagnosticActions", "serverCapacity", "setServerCapacity",
+      "runtimeLogs", "configureGodotWeb", "rebuildWebExport", "webExportStatus", "refreshWorktreeStorage", "deleteWorktreeCache",
     ]) expect(name in service, name).toBe(false);
     // The scoped diagnostics tools are still registered on this flag.
     expect(service.scopedRuntimeEnabled()).toBe(true);

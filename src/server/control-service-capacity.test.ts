@@ -10,6 +10,7 @@ import { ControlService } from "./control-service";
 import { runtimeEffectsOf, runtimeStep, sessionClaimFixture, type RuntimeFixtureAction } from "./control-service-runtime-fixture";
 import type { GitWorktreeReader } from "./git-worktrees";
 import { nullLogWriter } from "./log-writer";
+import { ProjectLifecycle } from "./modules/lifecycle";
 import type { ProcessManager } from "./process-manager";
 import { projectRegistrationFixture } from "./project-registration-fixture";
 import { SqliteStateStore } from "./sqlite-store";
@@ -100,8 +101,9 @@ function fixture(count = 3, onStart: (project: Project) => Promise<void> = async
       tls: { mode: "off" as const, keyPath: null, certPath: null, caPath: null },
     })),
   };
-  const service = new ControlService(store, git, processes, undefined, commands);
-  return { service, store, projects, runtimes, start, stop, worktrees, directory, git, processes, commands, ...registrations(store, service, git), ...runtimeSteps(store, service, processes, worktrees) };
+  const lifecycle = new ProjectLifecycle(store, processes);
+  const service = new ControlService(store, git, processes, undefined, commands, undefined, undefined, undefined, undefined, lifecycle);
+  return { service, capacity: () => lifecycle.capacityStatusCompact(), store, projects, runtimes, start, stop, worktrees, directory, git, processes, commands, ...registrations(store, service, git), ...runtimeSteps(store, service, processes, worktrees) };
 }
 
 /** Runtime steps through the facade's runtime effects under the registration hold; start and switch default to the registration's main worktree. */
@@ -138,22 +140,22 @@ describe("ControlService server capacity", () => {
   });
 
   it("refuses to detach a running registration without stopping it, then detaches it once stopped", async () => {
-    const { service, store, projects, stop, detach, operate } = fixture(1);
-    service.setServerCapacity({ enabled: true, limit: 1 });
+    const { capacity, service, store, projects, stop, detach, operate } = fixture(1);
+    store.setServerCapacitySettings({ enabled: true, limit: 1 });
     await operate(projects[0].id, "start");
 
     // A running server blocks the detach; removal no longer stops it.
     expect(await detach(projects[0].id)).toEqual(refused("registration_busy"));
     expect(stop).not.toHaveBeenCalled();
     expect(store.getProject(projects[0].id)).not.toBeNull();
-    expect(service.serverCapacity()).toMatchObject({ used: 1, available: 0 });
+    expect(capacity()).toMatchObject({ used: 1, available: 0 });
 
     expect(await operate(projects[0].id, "stop")).toMatchObject({ outcome: "completed", stopped: true });
     expect(stop).toHaveBeenCalledOnce();
     expect(await detach(projects[0].id)).toEqual({ ok: true, value: { registrationId: projects[0].id, projectId: null, detached: true } });
     expect(stop).toHaveBeenCalledOnce();
     expect(store.getProject(projects[0].id)).toBeNull();
-    expect(service.serverCapacity()).toMatchObject({ used: 0, available: 1, holders: [] });
+    expect(capacity()).toMatchObject({ used: 0, available: 1, holders: [] });
     await service.shutdown();
   });
 
@@ -213,18 +215,18 @@ describe("ControlService server capacity", () => {
   });
 
   it("rejects a third server at capacity two and keeps existing servers when the limit is lowered", async () => {
-    const { service, store, projects, start, operate } = fixture();
-    service.setServerCapacity({ enabled: true, limit: 2 });
+    const { capacity, store, projects, start, operate } = fixture();
+    store.setServerCapacitySettings({ enabled: true, limit: 2 });
     await operate(projects[0].id, "start");
     await operate(projects[1].id, "start");
 
     await expect(operate(projects[2].id, "start")).rejects.toMatchObject(capacityExhausted);
     expect(start).toHaveBeenCalledTimes(2);
-    expect(service.serverCapacity()).toMatchObject({ used: 2, available: 0 });
+    expect(capacity()).toMatchObject({ used: 2, available: 0 });
 
-    service.setServerCapacity({ enabled: true, limit: 1 });
-    expect(service.serverCapacity()).toMatchObject({ limit: 1, used: 2, available: 0 });
-    expect(projects.slice(0, 2).map(({ id }) => service.serverCapacity().holders.some((holder) => holder.projectId === id)))
+    store.setServerCapacitySettings({ enabled: true, limit: 1 });
+    expect(capacity()).toMatchObject({ limit: 1, used: 2, available: 0 });
+    expect(projects.slice(0, 2).map(({ id }) => capacity().holders.some((holder) => holder.projectId === id)))
       .toEqual([true, true]);
     store.close();
   });
@@ -232,14 +234,14 @@ describe("ControlService server capacity", () => {
   it("atomically grants the last slot to only one concurrent start", async () => {
     let releaseStart!: () => void;
     const heldStart = new Promise<void>((resolve) => { releaseStart = resolve; });
-    const { service, store, projects, runtimes, start, operate } = fixture(2, async (project) => {
+    const { capacity, store, projects, runtimes, start, operate } = fixture(2, async (project) => {
       if (project.id === projects[0].id) await heldStart;
     });
-    service.setServerCapacity({ enabled: true, limit: 1 });
+    store.setServerCapacitySettings({ enabled: true, limit: 1 });
 
     const first = operate(projects[0].id, "start");
     await vi.waitFor(() => expect(runtimes.get(projects[0].id)?.phase).toBe("starting"));
-    expect(service.serverCapacity().holders).toContainEqual(expect.objectContaining({
+    expect(capacity().holders).toContainEqual(expect.objectContaining({
       projectId: projects[0].id,
       phase: "starting",
     }));
@@ -251,52 +253,52 @@ describe("ControlService server capacity", () => {
   });
 
   it("retains one slot while switching a running project", async () => {
-    const { service, store, projects, worktrees, start, stop, operate } = fixture(1);
+    const { capacity, store, projects, worktrees, start, stop, operate } = fixture(1);
     const alternate = { ...worktrees.get(projects[0].repositoryPath)![0], path: `${projects[0].repositoryPath}-feature`, branch: "feature" };
     worktrees.get(projects[0].repositoryPath)!.push(alternate);
-    service.setServerCapacity({ enabled: true, limit: 1 });
+    store.setServerCapacitySettings({ enabled: true, limit: 1 });
     await operate(projects[0].id, "start");
 
     expect(await operate(projects[0].id, "switch", alternate.path)).toMatchObject({ outcome: "completed", occupiesCapacity: true, capacity: { used: 1 } });
 
     expect(stop).toHaveBeenCalledOnce();
     expect(start).toHaveBeenCalledTimes(2);
-    expect(service.serverCapacity()).toMatchObject({ used: 1, available: 0 });
+    expect(capacity()).toMatchObject({ used: 1, available: 0 });
     store.close();
   });
 
   it.each(["restart", "switch"] as const)("keeps capacity and blocks %s when cleanup fails", async (operation) => {
-    const { service, store, projects, runtimes, start, stop, operate } = fixture(2);
-    service.setServerCapacity({ enabled: true, limit: 1 });
+    const { capacity, store, projects, runtimes, start, stop, operate } = fixture(2);
+    store.setServerCapacitySettings({ enabled: true, limit: 1 });
     await operate(projects[0].id, "start");
     stop.mockImplementationOnce(async (id) => {
       runtimes.get(id)!.phase = "failed";
       throw new Error("cleanup unconfirmed");
     });
     expect(await operate(projects[0].id, operation)).toMatchObject({ outcome: "failed", error: { code: "cleanup_unconfirmed" }, stopped: true, spawned: false, occupiesCapacity: true });
-    expect(service.serverCapacity()).toMatchObject({ used: 1, available: 0, holders: [{ phase: "stopping" }] });
+    expect(capacity()).toMatchObject({ used: 1, available: 0, holders: [{ phase: "stopping" }] });
     await expect(operate(projects[1].id, "start")).rejects.toMatchObject(capacityExhausted);
     expect(start).toHaveBeenCalledTimes(1);
     expect(await operate(projects[0].id, "stop")).toMatchObject({ outcome: "completed" });
-    expect(service.serverCapacity()).toMatchObject({ used: 0, available: 1 });
+    expect(capacity()).toMatchObject({ used: 0, available: 1 });
     expect(await operate(projects[1].id, "start")).toMatchObject({ outcome: "completed" });
     expect(start).toHaveBeenCalledTimes(2);
-    expect(service.serverCapacity()).toMatchObject({ used: 1, available: 0 });
+    expect(capacity()).toMatchObject({ used: 1, available: 0 });
     expect(await operate(projects[0].id, "stop")).toMatchObject({ outcome: "noop" });
-    expect(service.serverCapacity().holders.map(({ projectId }) => projectId)).toEqual([projects[1].id]);
+    expect(capacity().holders.map(({ projectId }) => projectId)).toEqual([projects[1].id]);
     store.close();
   });
 
   it("releases a slot after a failed start", async () => {
-    const { service, store, projects, start, operate } = fixture(2, async (project) => {
+    const { capacity, store, projects, start, operate } = fixture(2, async (project) => {
       if (project.id === projects[0].id) throw new Error("broken start");
     });
-    service.setServerCapacity({ enabled: true, limit: 1 });
+    store.setServerCapacitySettings({ enabled: true, limit: 1 });
 
     expect(await operate(projects[0].id, "start")).toMatchObject({ outcome: "failed", error: { code: "launch_failed" }, occupiesCapacity: false });
     expect(await operate(projects[1].id, "start")).toMatchObject({ outcome: "completed" });
     expect(start).toHaveBeenCalledTimes(2);
-    expect(service.serverCapacity().holders.map(({ projectId }) => projectId)).toEqual([projects[1].id]);
+    expect(capacity().holders.map(({ projectId }) => projectId)).toEqual([projects[1].id]);
     store.close();
   });
 });

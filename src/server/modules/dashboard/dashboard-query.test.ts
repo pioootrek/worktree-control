@@ -34,9 +34,9 @@ function fixture(options: DashboardQueryOptions = {}) {
   };
   const list = vi.fn(async () => [worktree]);
   const git = { list } as unknown as GitWorktreeReader;
-  const ensureFresh = vi.fn();
+  const reserve = vi.fn();
   const snapshots = vi.fn(() => []);
-  const storage = { ensureFresh, snapshots } as unknown as WorktreeStorageManager;
+  const storage = { reserve, snapshots } as unknown as WorktreeStorageManager;
   let now = 1_000;
   const service = new DashboardQueryService({
     store,
@@ -45,7 +45,7 @@ function fixture(options: DashboardQueryOptions = {}) {
     storage,
     capacity: () => ({ enabled: false, limit: 2, used: 0, available: null, holders: [] }),
   }, { ...options, now: () => now, freshnessMs: options.freshnessMs ?? 30 });
-  return { ensureFresh, list, now: (value: number) => { now = value; }, project, service, store, worktree };
+  return { reserve, list, now: (value: number) => { now = value; }, project, service, store, worktree };
 }
 
 describe("DashboardQueryService", () => {
@@ -90,19 +90,18 @@ describe("DashboardQueryService", () => {
       expect(queue).not.toHaveBeenCalled();
     } finally { store.close(); }
   });
-  it("shares cold discovery and never rescans warm metadata merely because it expired", async () => {
-    const { ensureFresh, list, now, service, store } = fixture();
+  it("shares cold discovery, never rescans warm metadata merely because it expired and never asks for a storage scan", async () => {
+    const { reserve, list, now, service, store } = fixture();
     const [first, second] = await Promise.all([service.dashboard(), service.dashboard()]);
     expect(first.projects[0].worktrees).toHaveLength(1);
     expect(second.projects[0].worktrees).toHaveLength(1);
     expect(list).toHaveBeenCalledOnce();
-    expect(ensureFresh).toHaveBeenCalledOnce();
 
     now(50_000);
     const stale = await service.dashboard();
     expect(stale.projects[0].metadata?.status).toBe("stale");
     expect(list).toHaveBeenCalledOnce();
-    expect(ensureFresh).toHaveBeenCalledOnce();
+    expect(reserve).not.toHaveBeenCalled();
     store.close();
   });
 
@@ -156,7 +155,7 @@ describe("DashboardQueryService", () => {
   });
 
   it("serves runtime-only live reads and project summaries without Git, preset, storage scheduling or test history", async () => {
-    const { ensureFresh, list, project, service, store } = fixture();
+    const { reserve, list, project, service, store } = fixture();
     const listTestRuns = vi.spyOn(store, "listTestRuns");
     const live = service.live([project.id], ["runtime"]);
     const summaries = service.projectSummaries();
@@ -165,7 +164,7 @@ describe("DashboardQueryService", () => {
     expect(summaries[0].project).not.toHaveProperty("testEnvironmentProfiles");
     expect(listTestRuns).not.toHaveBeenCalled();
     expect(list).not.toHaveBeenCalled();
-    expect(ensureFresh).not.toHaveBeenCalled();
+    expect(reserve).not.toHaveBeenCalled();
     store.close();
   });
 });
