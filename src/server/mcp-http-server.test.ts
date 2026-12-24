@@ -207,12 +207,13 @@ describe("MCP loopback server", () => {
     const cancelTest = vi.fn(() => ({ ...queuedRun, phase: "cancelled" as const }));
     const compactProjectStatus = vi.fn(() => ({ schemaVersion: 1, epoch: "epoch", cursor: "project-cursor", observedAt: "2026-09-08T00:00:00.000Z", retryAfterMs: 5000, status: { projectId } }));
     const compactTestRunStatus = vi.fn(() => ({ schemaVersion: 1, epoch: "epoch", cursor: "run-cursor", observedAt: "2026-09-08T00:00:00.000Z", retryAfterMs: 1000, status: { runId: queuedRun.id } }));
+    const projectSnapshot = vi.fn(async (): Promise<ProjectSnapshot> => snapshot);
     const service = {
       dashboard,
       projectSummaries,
       serverCapacity: vi.fn(() => capacity),
       testQueueStatus: vi.fn(() => testQueue),
-      projectSnapshot: vi.fn(async () => snapshot),
+      projectSnapshot,
       enqueueTest,
       testRun,
       cancelTest,
@@ -332,10 +333,17 @@ describe("MCP loopback server", () => {
 
     const testPresetsResult = await client.callTool({ name: "list_test_presets", arguments: { projectId } });
     expect(JSON.stringify(testPresetsResult)).toContain("node:test");
+    const otherWorktree = { worktreePath: "/code/web-other", presets: [{ id: "node:other", name: "other", adapter: "node" as const, timeoutMs: 900_000 }], error: null };
+    projectSnapshot.mockResolvedValueOnce({ ...snapshot, testPresets: [otherWorktree, ...snapshot.testPresets] });
     expect(await client.callTool({ name: "list_test_presets", arguments: { projectId, worktreePath: "/code/web" } })).toEqual(testPresetsResult);
     const unknownWorktree = await client.callTool({ name: "list_test_presets", arguments: { projectId, worktreePath: "/code/we" } });
     expect(unknownWorktree.isError).toBe(true);
     expect(JSON.stringify(unknownWorktree)).toContain("worktree_unavailable");
+    projectSnapshot.mockResolvedValueOnce({ ...snapshot, worktrees: [], testPresets: [], discoveryError: "Git discovery failed." });
+    const failedDiscovery = await client.callTool({ name: "list_test_presets", arguments: { projectId, worktreePath: "/code/web" } });
+    expect(failedDiscovery.isError).toBe(true);
+    expect(JSON.stringify(failedDiscovery)).toContain("discovery_unavailable: Git discovery failed.");
+    expect(JSON.stringify(failedDiscovery)).not.toContain("worktree_unavailable");
     await client.callTool({
       name: "run_test",
       arguments: { projectId, worktreePath: "/code/web", presetId: "node:test", idempotencyKey: "test-job-1" },

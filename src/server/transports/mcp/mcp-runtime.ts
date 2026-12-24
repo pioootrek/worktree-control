@@ -586,9 +586,13 @@ export class McpRuntime {
       inputSchema: { projectId: z.string().uuid(), worktreePath: z.string().min(1).max(4096).optional() },
       annotations: { readOnlyHint: true, idempotentHint: true },
     }, async ({ projectId, worktreePath }) => {
-      const { testPresets } = await english(() => this.service.projectSnapshot(projectId));
+      const { testPresets, discoveryError, metadata } = await english(() => this.service.projectSnapshot(projectId));
       if (worktreePath === undefined) return jsonContent(testPresets);
       const selected = testPresets.filter(entry => entry.worktreePath === worktreePath);
+      // A missing entry proves a wrong path only when discovery worked.
+      if (!selected.length && (discoveryError || metadata?.status === "unavailable")) {
+        throw new Error(`discovery_unavailable: ${discoveryError ? localizeServerMessage(discoveryError, "en") : "Worktree discovery has not completed."} Retry before changing the path.`);
+      }
       // An empty list would read as "this worktree has no presets".
       if (!selected.length) throw new Error("worktree_unavailable: No discovered worktree has this exact path. Use a path from list_worktrees.");
       return jsonContent(selected);

@@ -485,7 +485,8 @@ Overrides belong to a project and preset ID, apply to all its discovered
 worktrees, and persist in SQLite. `list_test_presets` reports the effective
 `timeoutMs`. Compatibility sessions can pass `worktreePath`, an exact path from
 `list_worktrees`, to read one worktree in the same array shape; an unknown path
-fails with `worktree_unavailable`. Project snapshots expose
+fails with `worktree_unavailable`, and a failed worktree discovery with
+`discovery_unavailable`. Project snapshots expose
 `testPresetTimeouts`. Setting an override does not create a preset or authorize
 a command: enqueue still resolves only a supported command in an exact
 discovered worktree. An override can be
