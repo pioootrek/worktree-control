@@ -1,4 +1,4 @@
-import type { Page } from "@playwright/test";
+import { expect, type Page } from "@playwright/test";
 
 import { EVENTS_SUBSCRIBE, parseEventsSubscribe, type EventKind } from "../../src/shared/contracts/event-operations";
 import type { OperationAnswer } from "./coordination-fixture";
@@ -107,8 +107,11 @@ export async function installEventStreams(page: Page): Promise<void> {
 
 export const openStreams = (page: Page): Promise<number> => page.evaluate(() => (window as unknown as StreamWindow).fixtureEvents.active);
 export const openedStreams = (page: Page): Promise<number> => page.evaluate(() => (window as unknown as StreamWindow).fixtureEvents.opened);
-export const emitEvent = (page: Page, type: string, data: unknown = {}): Promise<void> =>
-  page.evaluate(([name, value]) => (window as unknown as StreamWindow).fixtureEvents.emit(name as string, value), [type, data]);
+/** Sends one frame on every open stream, once there is one. */
+export async function emitEvent(page: Page, type: string, data: unknown = {}): Promise<void> {
+  await expect.poll(() => openStreams(page)).toBeGreaterThan(0);
+  await page.evaluate(([name, value]) => (window as unknown as StreamWindow).fixtureEvents.emit(name as string, value), [type, data]);
+}
 /** A `changed` frame about the named registrations, or about every one when none is named. */
 export const emitChange = (page: Page, kinds: EventKind[], registrationIds: string[] = []): Promise<void> =>
   emitEvent(page, "changed", { kinds, registrationIds, all: registrationIds.length === 0 });
