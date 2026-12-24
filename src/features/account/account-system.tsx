@@ -119,6 +119,7 @@ function Diagnostics({ session }: { session: SystemSession | null }) {
           ].map(([label, value]) => <div key={label} className="min-w-0"><dt className="text-xs text-muted-foreground">{label}</dt><dd className="min-w-0 break-all font-mono text-sm">{value}</dd></div>)}
         </dl>
       )}
+      {read.exhausted && <p role="status" className="text-sm text-muted-foreground" data-system-poll-stopped>{t("accountSystem.pollStopped")}</p>}
       <McpSessionsPanel refresh={read.refresh}
         read={{ body, receivedAt: read.receivedAt, loading: read.loading, error: read.failure === null ? null : read.kind === "access" ? "forbidden" : "failed" }} />
     </section>
