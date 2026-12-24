@@ -132,7 +132,7 @@ export interface ControllerAuthenticationOptions {
 /** Busy means the policy could not run, not that it evaluated to false. */
 export type ProviderSessionEligibility = "eligible" | "ineligible" | "busy";
 
-/** The entry check could not obtain admission, or the request was cancelled before it. No credential verdict. */
+/** The entry check could not obtain admission in its bounded wait, or the request was cancelled before it. No credential verdict. */
 export class ControllerOperationSessionResolutionError extends Error {
   constructor(readonly code: "busy" | "cancelled") {
     super(code === "busy" ? "Session eligibility could not obtain admission." : "Session resolution was cancelled before admission.");
@@ -146,7 +146,10 @@ export interface ControllerOperationSessionAuthority {
   readonly reader: Pick<AuthenticationProviderStorage, "currentSession">;
   /** Evaluate inside core admission; no second admission attempt. */
   isSessionAuthorityEligible(): boolean;
-  /** Only an evaluated eligibility refusal returns null. An entry check that
+  /** Only an evaluated eligibility refusal returns null. The entry check runs
+   * at once when admission is free and otherwise waits for it in the gate's
+   * bounded queue: requests of one browser arrive together, and each one's
+   * provider work holds the gate for a moment. An entry check that
    * could not run, or a request cancelled before it, rejects result with
    * ControllerOperationSessionResolutionError. Connection errors from provider
    * work and from the queued delivery check reject unchanged: the operations
@@ -206,26 +209,39 @@ export function createControllerAuthentication(d: ControllerAuthenticationOption
         return { result, settled: Promise.resolve() };
       };
       if (options.signal?.aborted) return failed(new ControllerOperationSessionResolutionError("cancelled"));
+      /** The provider's work of one request whose entry check answered eligible. */
+      const resolve = (): ReturnType<ControllerOperationSessionAuthority["resolveRequest"]> => {
+        const current = runtime!;
+        try {
+          const resolution = current.resolveRequest(headers, options);
+          // Own real work even when its public result is cancelled or refused.
+          track(resolution.settled);
+          const result = resolution.result.then(value => d.store.admission.run(
+            () => eligibility.providerSessionEligible() && runtime === current ? value : null, { signal: options.signal },
+          ));
+          result.catch(() => undefined);
+          // Delivery now includes a queued eligibility check. Retain it as well
+          // as provider work until it has actually ended, including cancellation.
+          const delivery = track(result.then(() => undefined, () => undefined));
+          const settled = Promise.all([resolution.settled, delivery]).then(() => undefined);
+          settled.catch(() => undefined);
+          return { result, settled };
+        } catch (error) { return databaseAdmissionFailure(error) ? failed(error) : refused(); }
+      };
       let checked: ProviderSessionEligibility;
       try { checked = providerSessionEligibility(); } catch (error) { return failed(error); }
-      if (checked === "busy") return failed(new ControllerOperationSessionResolutionError("busy"));
-      if (checked === "ineligible") return refused();
-      const current = runtime!;
-      try {
-        const resolution = current.resolveRequest(headers, options);
-        // Own real work even when its public result is cancelled or refused.
-        track(resolution.settled);
-        const result = resolution.result.then(value => d.store.admission.run(
-          () => eligibility.providerSessionEligible() && runtime === current ? value : null, { signal: options.signal },
-        ));
-        result.catch(() => undefined);
-        // Delivery now includes a queued eligibility check. Retain it as well
-        // as provider work until it has actually ended, including cancellation.
-        const delivery = track(result.then(() => undefined, () => undefined));
-        const settled = Promise.all([resolution.settled, delivery]).then(() => undefined);
-        settled.catch(() => undefined);
-        return { result, settled };
-      } catch (error) { return databaseAdmissionFailure(error) ? failed(error) : refused(); }
+      if (checked !== "busy") return checked === "eligible" ? resolve() : refused();
+      const entered = d.store.admission.run(eligibility.providerSessionEligible, { signal: options.signal }).then(
+        eligible => eligible ? resolve() : refused(),
+        (error: unknown) => failed(databaseAdmissionFailure(error)
+          ? new ControllerOperationSessionResolutionError(options.signal?.aborted ? "cancelled" : "busy") : error),
+      );
+      const result = entered.then(resolution => resolution.result);
+      result.catch(() => undefined);
+      // The wait counts as this request's work, so shutdown joins it and whatever it started.
+      const settled = track(entered.then(resolution => resolution.settled));
+      settled.catch(() => undefined);
+      return { result, settled };
     },
   });
   // Reuse the ONE existing connection gate. New work checks the current config in its actual borrow.

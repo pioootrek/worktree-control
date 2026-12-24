@@ -4402,13 +4402,18 @@ the CLI owns lock-first socket/offline selection and offline drain before releas
   multiplicity. The returned `eligible` is the controller-level predicate for
   every request's read-release; human contexts enforce the additional provider
   condition through their own revalidation. Cookie transports check the returned
-  `providerSessionEligibility` before starting provider work. It answers
-  `eligible`, `ineligible` or `busy`; the boolean `providerSessionEligible`
+  `providerSessionEligibility` before reading the body and starting provider
+  work. It answers `eligible`, `ineligible` or `busy` at once. On `busy` they ask
+  `awaitProviderSessionEligibility`, which waits for the same decision in the
+  gate's bounded queue: one browser's requests arrive together, and the provider
+  work of each holds admission for a moment. The boolean `providerSessionEligible`
   convenience returns false for both ineligibility and contention. Provider
   administration owns a stable accessor with the fixed `better-auth` ID and the store's session reader,
   which exists before loading. Its synchronous eligibility check uses existing
-  core admission for configuration validation. Entry contention rejects resolution
-  with `busy` / `admission_refused`, without starting provider work. The same
+  core admission for configuration validation. Under contention the entry check
+  of resolution waits in the same queue, and what holds once it is admitted
+  decides; a wait that is refused or runs out rejects resolution with `busy` /
+  `admission_refused`, without starting provider work. The same
   composition and verifier work when that provider later becomes ready. Failed loads remain failed; configuration changes
   require a new controller boot, not replacement within this lifetime. Stage and
   verify share one synchronous admission callback, so no staged handle crosses
