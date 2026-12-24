@@ -7,6 +7,12 @@ pre-1.0: the CLI, configuration and data model may change between minor versions
 
 ### Added
 
+- **`worktree-control test-run wait <run-id>...`** blocks until up to 16 runs
+  are finalized and exits 0 only when all of them passed. One background
+  command replaces repeated 20-second status waits. On the authorization
+  integration branch it repeats `test_run.read`, and its lines have `errorCode`
+  in place of `error` and `reason`. See
+  [test run administration](docs/test-run-administration.md).
 - **Node.js presets from the repository manifest, with allowlisted arguments.**
   `scripts/worktree-control-presets.json` accepts an optional `node` section
   that adds `package.json` scripts outside the default names (for example

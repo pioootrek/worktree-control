@@ -1,14 +1,69 @@
 ---
 audience: "local operators of a running controller and contributors changing finite-job lifecycle"
-last_reviewed: "2026-11-12"
-source_of_truth: "protected single-run inspection and stop over the owner-only admin socket"
+last_reviewed: "2026-12-25"
+source_of_truth: "waiting for runs from the CLI, and protected single-run inspection and stop over the owner-only admin socket"
 status: "active"
 ---
 
-# Inspect and stop one orphaned test run
+# Wait for test runs, inspect and stop one
 
-On the **authorization integration branch** this interface is retired. Use the
+On the **authorization integration branch** only `test-run wait` below remains.
+`test-run inspect` and `test-run stop` are retired. Use the
 [test run operations](authentication.md#run-tests-integration-branch) instead.
+
+## Wait for runs in one command
+
+```bash
+worktree-control test-run wait <run-id>... [--timeout-seconds <1-14400>] \
+  [--data-dir PATH] [--state-dir PATH]
+```
+
+`wait` blocks until each of 1 to 16 runs is finalized, by default for at most
+one hour. It repeats the read-only `test_run.read` operation every three
+seconds on the controller's private socket. It never changes a run, so stopping
+the command leaves the runs queued or running. It needs no operator session and
+ignores a saved one.
+
+An agent on the controller's host can start it as a background command and be
+woken once, instead of repeating the 20-second `test_run_wait`. Then read the
+output of a failed run with `test_run_logs`.
+
+| Exit code | Meaning |
+| --- | --- |
+| 0 | Every run passed. |
+| 2 | At least one run was still pending at the timeout. |
+| 3 | At least one run could not be resolved: its ID is unknown, or its cleanup was not confirmed. |
+| 4 | Every run finished and at least one did not pass. |
+| 1 | Refused or failed: invalid arguments, a refused read or no controller. |
+
+When several codes apply, 3 takes precedence over 2, and 2 over 4.
+
+Each run gets one JSON line as soon as it settles. Runs still pending at the
+timeout are printed last. A line has these fields:
+
+- `runId`, `presetId`, `worktreePath`, `phase`, `exitCode`, `startedAt` and
+  `finishedAt`;
+- `processOutcome` and the source `attribution`;
+- `errorCode`: `test_error` when the run recorded an error, otherwise null. The
+  text is not part of a run's status;
+- `resolution`: `confirmed`, `pending` or `unresolved`. For an unknown run every
+  field except `runId` and `resolution` is null.
+
+The `error` and `reason` fields of the earlier form of this command, which used
+the retired inspection, have no counterpart in a run's status. For an
+unresolved run, `test_run.admin_inspect` returns the reason and the next step.
+
+A run whose phase is final but whose cleanup is not confirmed within one minute
+is reported as `unresolved`. This includes every run that a controller restart
+interrupted. A run that still says `running` stays pending, even if its cleanup
+failed.
+
+A controller restart, including its shutdown phase, is tolerated for up to one
+minute. Other failures end the command at once, for example a socket that
+belongs to another OS account.
+
+## Inspect and stop in released versions
+
 The rest of this page describes released versions.
 
 A test run can lose its client: an agent credential is rotated, the original

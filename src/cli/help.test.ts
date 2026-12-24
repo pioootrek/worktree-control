@@ -1,6 +1,7 @@
 // test-tier: heavy (child processes)
 import { execFile } from "node:child_process";
 import { mkdirSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
@@ -22,6 +23,7 @@ import { parseAccountCommand, parseRoleCommand } from "./session-describe";
 import { COORDINATION_USAGE, isCoordinationCommand, parseCoordinationCommand } from "./coordination-command";
 import { OPERATOR_SESSION_FILE_NAME, OPERATOR_SESSION_GUARD_NAME } from "./coordination-file";
 import { runRemoteVerificationCommand } from "./remote-verification";
+import { TEST_RUN_WAIT_USAGE } from "./test-run-commands";
 
 const exec = promisify(execFile);
 const repositoryRoot = resolve(import.meta.dirname, "../..");
@@ -101,6 +103,10 @@ describe("CLI help and version", () => {
     expect(section).toContain("--idempotency-key KEY for enqueue, cancel or administrative stop");
     expect(section).toContain("originalKey");
     expect(CLI_HELP).not.toMatch(/inspect <run-id>|stop <run-id>|--wait-seconds|--request-id/);
+    expect(section).toContain("wait             RUN_ID... [--timeout-seconds N] [--data-dir PATH] [--state-dir PATH]");
+    for (const code of ["0 every run passed", "2 still pending at the timeout", "3 a run could not be resolved", "4 all finished and at least one did not pass"]) {
+      expect(section).toContain(code);
+    }
   });
 
   it("lists the twelve system operations with their input and key rules (D3-8a)", () => {
@@ -414,5 +420,30 @@ describe("CLI help and version", () => {
     // No data, state, lock, store or socket directory was created or read into existence.
     expect(readdirSync(root)).toEqual(["home"]);
     expect(readdirSync(home)).toEqual([]);
+  }, 60_000);
+
+  it("runs test-run wait without a controller lock and exits with its code, and prints the usage for a bad form", async () => {
+    const root = mkdtempSync(join(tmpdir(), "wtc-cli-wait-"));
+    directories.push(root);
+    const state = join(root, "state"), runId = "4f9a8b8e-3c51-4c55-9a0f-1d6d5a3f0b21", at = "2026-12-20T10:00:00.000Z";
+    mkdirSync(state, { mode: 0o700 });
+    const status = { view: "compact", runId, registrationId: "reg", worktreePath: "/tree", presetId: "node:test", phase: "failed", queuePosition: null,
+      queuedAt: at, startedAt: at, finishedAt: at, exitCode: 1, errorCode: null, releaseSafe: true, cursor: "t1.last",
+      source: { attribution: "observed_match", processOutcome: "failed" } };
+    const server = createServer((request, response) => {
+      request.resume().on("end", () => { response.writeHead(200, { "Content-Type": "application/json" }); response.end(JSON.stringify(status)); });
+    });
+    await new Promise<void>(done => { server.listen(join(state, "admin.sock"), done); });
+    const run = (...args: string[]) => exec(process.execPath, ["--import", "tsx", join(repositoryRoot, "src/cli/index.ts"), "test-run", "wait", ...args,
+      "--data-dir", join(root, "data"), "--state-dir", state], {
+      cwd: repositoryRoot, env: { NODE_ENV: "test", PATH: process.env.PATH ?? "", HOME: root }, encoding: "utf8", timeout: 30_000,
+    }).then(() => null, (error: { code?: number; stdout?: string; stderr?: string }) => error);
+    try {
+      const failed = await run(runId);
+      expect(failed).toMatchObject({ code: 4, stderr: "" });
+      expect(failed?.stdout?.trimEnd().split("\n").map(line => JSON.parse(line))).toEqual([expect.objectContaining({ runId, phase: "failed", resolution: "confirmed" })]);
+      expect(await run("run-1")).toMatchObject({ code: 1, stdout: "", stderr: `${TEST_RUN_WAIT_USAGE}\n` });
+      expect(readdirSync(root)).toEqual(["state"]); expect(readdirSync(state)).toEqual(["admin.sock"]);
+    } finally { await new Promise(done => { server.close(done); }); }
   }, 60_000);
 });

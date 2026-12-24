@@ -10,7 +10,7 @@ import { resolveAppPaths } from "../server/paths";
 import { testRunMutationIds, testRunOperationIds, type TestRunMutationId, type TestRunOperationId } from "../shared/contracts/test-run-operations";
 import { decodeTestRunResult } from "../shared/contracts/test-run-results";
 import { OPERATOR_SESSION_FILE_NAME, saveOperatorSession } from "./coordination-file";
-import { parseTestRunCommand, runTestRunCommand, testRunWrite } from "./test-run-commands";
+import { parseTestRunCommand, parseTestRunWait, runTestRunCommand, runTestRunWait, TEST_RUN_WAIT_USAGE, testRunWrite } from "./test-run-commands";
 
 const RUN = "4f9a8b8e-3c51-4c55-9a0f-1d6d5a3f0b21", OTHER_RUN = "8b1c7d50-8c1d-4a7e-9a55-0c9f0e6f7a11";
 const KEY = "retry-1", CURSOR = "t1.first";
@@ -325,4 +325,124 @@ describe("test-run on the private operator socket", () => {
 it("names exactly the four writes", () => {
   const writes: TestRunMutationId[] = ["test_run.enqueue", "test_run.cancel", "test_run.admin_stop", "test_queue.set"];
   expect(ids.filter(testRunWrite).sort()).toEqual([...writes].sort());
+});
+
+describe("test-run wait", () => {
+  const running = { ...compact, phase: "running", queuePosition: null, startedAt: QUEUED };
+  const passed = { ...running, phase: "passed", finishedAt: TO, exitCode: 0, releaseSafe: true, cursor: "t1.third",
+    source: { attribution: "observed_match", processOutcome: "passed" } };
+  const failed = { ...passed, phase: "failed", exitCode: 1, errorCode: "test_error", source: { attribution: "observed_match", processOutcome: "failed" } };
+  const uncleaned = { ...failed, phase: "interrupted", exitCode: null, releaseSafe: false, source: { attribution: "uncertain", processOutcome: "interrupted" } };
+  const refused = (...args: ConstructorParameters<typeof OperationError>) => {
+    const error = publicError(new OperationError(...args));
+    return { status: error.status, body: { error } };
+  };
+  const unknown = refused("not_found", "resource_not_found");
+  const systemError = (code: string) => Object.assign(new Error("connect"), { code });
+
+  /** A fake clock: only sleeping moves it. `onSleep` gets the time before each pause. */
+  function waiter(f: Fixture, onSleep: (at: number) => void = () => undefined) {
+    const clock = { ms: 0 };
+    const wait = (...args: string[]) => runTestRunWait([...args, "--data-dir", f.paths.dataDirectory, "--state-dir", f.paths.stateDirectory], f.output.write,
+      { now: () => clock.ms, sleep: async ms => { onSleep(clock.ms); clock.ms += ms; } });
+    return { clock, wait };
+  }
+  /** Answers each run with its next status; the last one repeats. */
+  const statuses = (f: Fixture, runs: Record<string, object[]>) => controller(f, ({ body }) => {
+    const { runId } = body as { runId: string }, answers = runs[runId];
+    if (!answers) return unknown;
+    return { body: { ...(answers.length > 1 ? answers.shift()! : answers[0]!), runId } };
+  });
+
+  it("takes 1 to 16 distinct run IDs and its three options, and refuses any other form with the usage before a store, lock or socket", async () => {
+    expect(parseTestRunWait([RUN, OTHER_RUN, RUN])).toEqual({ runIds: [RUN, OTHER_RUN], timeoutSeconds: 3_600, dataDir: undefined, stateDir: undefined });
+    expect(parseTestRunWait([RUN, "--timeout-seconds", "14400", "--data-dir", "/data", "--state-dir", "/state"]))
+      .toEqual({ runIds: [RUN], timeoutSeconds: 14_400, dataDir: "/data", stateDir: "/state" });
+    const many = Array.from({ length: 17 }, (_, index) => `4f9a8b8e-3c51-4c55-9a0f-${String(index).padStart(12, "0")}`);
+    expect(parseTestRunWait(many.slice(1)).runIds).toHaveLength(16);
+
+    const f = fixture(false), request = vi.spyOn(adminSocket, "requestAdminSocket");
+    for (const args of [[], many, ["run-1"], [RUN, ""], [RUN, "--reason", "x"], [RUN, "--input-stdin"], [RUN, "--timeout-seconds"], [RUN, "--data-dir", "--state-dir"],
+      ...["0", "14401", "1.5", "-1", "1e3", "abc"].map(seconds => [RUN, "--timeout-seconds", seconds]),
+      [RUN, "--timeout-seconds", "5", "--timeout-seconds", "6"]]) {
+      await expect(runTestRunWait(args, f.output.write), args.join(" ")).rejects.toThrow(TEST_RUN_WAIT_USAGE);
+    }
+    expect(request).not.toHaveBeenCalled(); expect(f.lines).toEqual([]);
+    expect(existsSync(f.paths.dataDirectory)).toBe(false); expect(existsSync(f.paths.stateDirectory)).toBe(false);
+  });
+
+  it("prints one compact line per run as soon as it is finalized, over unbound compact reads only", async () => {
+    const f = fixture(), printed: number[] = [];
+    saveOperatorSession(f.paths.stateDirectory, SESSION);
+    const seen = await statuses(f, { [RUN]: [compact, running, running, passed], [OTHER_RUN]: [running, passed] });
+    const { clock, wait } = waiter(f, () => { printed.push(f.lines.length); });
+    expect(await wait(RUN, OTHER_RUN)).toBe(0);
+    expect(printed).toEqual([0, 1, 1]); expect(clock.ms).toBe(9_000);
+    const line = { presetId: "node:test", worktreePath: "/tree", phase: "passed", exitCode: 0, processOutcome: "passed", attribution: "observed_match",
+      startedAt: QUEUED, finishedAt: TO, errorCode: null, resolution: "confirmed" };
+    expect(f.lines).toEqual([JSON.stringify({ runId: OTHER_RUN, ...line }), JSON.stringify({ runId: RUN, ...line })]);
+    expect(seen).toHaveLength(6);
+    for (const { path, body, headers } of seen) {
+      expect(path).toBe("/api/operations/test_run.read"); expect(body).toMatchObject({ compact: true });
+      for (const name of ["coordination-session", "coordination-operator", "idempotency-key"]) expect(headers[name]).toBeUndefined();
+    }
+  });
+
+  it.each<[string, number, Record<string, object[]>, number, object[]]>([
+    ["every run passed", 0, { [RUN]: [passed], [OTHER_RUN]: [passed] }, 0, [{ runId: RUN, resolution: "confirmed" }, { runId: OTHER_RUN, resolution: "confirmed" }]],
+    ["a run finished without passing", 4, { [RUN]: [failed], [OTHER_RUN]: [passed] }, 0, [{ runId: RUN, phase: "failed", exitCode: 1, errorCode: "test_error" }, { runId: OTHER_RUN }]],
+    ["a run was still pending at the timeout, before one that failed", 2, { [RUN]: [running], [OTHER_RUN]: [failed] }, 100_000,
+      [{ runId: OTHER_RUN, phase: "failed" }, { runId: RUN, phase: "running", resolution: "pending" }]],
+    ["a run is unknown, before one that is pending", 3, { [RUN]: [running] }, 100_000,
+      [{ runId: OTHER_RUN, phase: null, presetId: null, resolution: "unresolved" }, { runId: RUN, resolution: "pending" }]],
+    ["the cleanup of an ended run is not confirmed within a minute", 3, { [RUN]: [running, uncleaned], [OTHER_RUN]: [passed] }, 63_000,
+      [{ runId: OTHER_RUN }, { runId: RUN, phase: "interrupted", resolution: "unresolved" }]],
+    ["the cleanup of an ended run is confirmed later", 4, { [RUN]: [uncleaned, uncleaned, { ...uncleaned, releaseSafe: true }], [OTHER_RUN]: [passed] }, 6_000,
+      [{ runId: OTHER_RUN }, { runId: RUN, phase: "interrupted", resolution: "confirmed" }]],
+  ])("answers when %s with exit code %i", async (_name, code, runs, elapsed, lines) => {
+    const f = fixture(); await statuses(f, runs);
+    const { clock, wait } = waiter(f);
+    expect(await wait(RUN, OTHER_RUN, "--timeout-seconds", "100")).toBe(code);
+    expect(clock.ms).toBe(elapsed);
+    expect(f.lines.map(line => JSON.parse(line))).toEqual(lines.map(line => expect.objectContaining(line)));
+  });
+
+  it("survives a controller that shuts down, is away and starts again within a minute", async () => {
+    const f = fixture(), request = vi.spyOn(adminSocket, "requestAdminSocket");
+    for (const code of ["ECONNRESET", "EPIPE", "ENOENT", "ECONNREFUSED", "admin_timeout"]) request.mockRejectedValueOnce(systemError(code));
+    const closing = [refused("busy", "listener_capacity"), refused("unavailable", "release_not_eligible"), refused("unauthenticated", "listener_closed"),
+      refused("unavailable", "request_cancelled", { retry: "retry" }), refused("unavailable", "database_unavailable")];
+    await controller(f, () => closing.shift() ?? { body: passed });
+    const { clock, wait } = waiter(f);
+    expect(await wait(RUN)).toBe(0);
+    expect(clock.ms).toBe(30_000); expect(closing).toEqual([]);
+  });
+
+  it("counts each outage on its own and gives up on one that lasts a minute", async () => {
+    const f = fixture(), request = vi.spyOn(adminSocket, "requestAdminSocket");
+    await controller(f, () => ({ body: running }));
+    for (let index = 0; index < 15; index++) request.mockRejectedValueOnce(systemError("ECONNREFUSED"));
+    const { clock, wait } = waiter(f, at => { if (at === 45_000) request.mockRejectedValue(systemError("ECONNREFUSED")); });
+    expect(await refusal(wait(RUN))).toMatchObject({ category: "unavailable", reason: "controller_unavailable" });
+    expect(clock.ms).toBe(48_000 + 60_000); expect(f.lines).toEqual([]);
+  });
+
+  it("without a controller gives up after a minute, and opens no database and takes no lock", async () => {
+    const f = fixture(false), { clock, wait } = waiter(f, () => { expect(existsSync(f.paths.controllerLockPath)).toBe(false); });
+    expect(await refusal(wait(RUN))).toMatchObject({ category: "unavailable", reason: "controller_unavailable" });
+    expect(clock.ms).toBe(60_000);
+    expect(existsSync(f.paths.dataDirectory)).toBe(false); expect(existsSync(f.paths.stateDirectory)).toBe(false);
+  });
+
+  it("fails at once on another account's socket, a refusal and a foreign answer", async () => {
+    const f = fixture(), request = vi.spyOn(adminSocket, "requestAdminSocket");
+    const forbidden = refused("forbidden", "permission_denied"), answers = [forbidden, { body: { ...passed, runId: OTHER_RUN } }, { body: full }];
+    await controller(f, () => answers.shift()!);
+    const { clock, wait } = waiter(f);
+    request.mockRejectedValueOnce(systemError("EACCES"));
+    expect(await refusal(wait(RUN))).toMatchObject({ category: "unavailable", reason: "admin_socket_denied" });
+    expect(await refusal(wait(RUN))).toEqual(forbidden.body.error);
+    for (let index = 0; index < 2; index++) expect(await refusal(wait(RUN))).toMatchObject({ reason: "admin_invalid_response" });
+    expect(clock.ms).toBe(0); expect(f.lines).toEqual([]);
+  });
 });
