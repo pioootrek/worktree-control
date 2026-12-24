@@ -47,8 +47,9 @@ export function ProjectCombobox({ projects, groups: listed, views, value, onChoo
       ...(snapshot.project.repositoryPath ? { detail: snapshot.project.repositoryPath } : {}),
     })),
   ], [parents, projects, t, views]);
+  // The project on screen may be chosen too: that corrects an address that names an unknown one.
   return (
-    <Combobox label={t("projectSwitcher.label")} items={items} value={value} onValueChange={onChoose} placeholder={t("projectSwitcher.none")} triggerRef={triggerRef}
+    <Combobox label={t("projectSwitcher.label")} items={items} value={value} onValueChange={onChoose} reportsSame placeholder={t("projectSwitcher.none")} triggerRef={triggerRef}
       groups={groups} actions={[
         { label: t("shell.refreshList"), icon: RefreshCw, run: onRefresh },
         ...(onManage ? [{ label: t("project.manage"), icon: FolderCog, run: onManage }] : []),

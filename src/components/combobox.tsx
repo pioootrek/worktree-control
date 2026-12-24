@@ -38,6 +38,8 @@ interface ComboboxProps {
   groups?: readonly ComboboxGroup[];
   value: string | null;
   onValueChange: (value: string) => void;
+  /** Reports the choice of the item already chosen as well. */
+  reportsSame?: boolean;
   /** Shown while no item is chosen. */
   placeholder: string;
   /** What the list offers below its items, such as project management. It runs when the list has closed. */
@@ -48,7 +50,7 @@ interface ComboboxProps {
 }
 
 /** A searchable choice of one item. */
-export function Combobox({ label, items, groups = [], value, onValueChange, placeholder, actions = [], disabled, triggerRef, className }: ComboboxProps) {
+export function Combobox({ label, items, groups = [], value, onValueChange, reportsSame = false, placeholder, actions = [], disabled, triggerRef, className }: ComboboxProps) {
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
@@ -110,7 +112,7 @@ export function Combobox({ label, items, groups = [], value, onValueChange, plac
                     <CommandItem
                       key={item.value}
                       value={item.value}
-                      onSelect={() => { setOpen(false); if (item.value !== value) onValueChange(item.value); }}
+                      onSelect={() => { setOpen(false); if (reportsSame || item.value !== value) onValueChange(item.value); }}
                     >
                       {Icon && <Icon className="text-muted-foreground" aria-hidden />}
                       <span className="min-w-0 flex-1">

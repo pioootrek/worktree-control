@@ -74,6 +74,8 @@ function SessionRunDetail({ session, entry, listed = true, administer = false, m
   const { t } = useI18n();
   const [status, setStatus] = useState<Loaded<TestRunFullStatus>>({ state: "idle" });
   const [logs, setLogs] = useState<Loaded<{ lines: string[]; truncated: boolean }>>({ state: "idle" });
+  // Output that was read goes with the right to read it: when it returns, only a new read shows it.
+  if (!mayReadOutput && logs.state !== "idle") setLogs({ state: "idle" });
   const [cancelling, setCancelling] = useState(false);
   const [cancelError, setCancelError] = useState<string | null>(null);
   const statusRequest = useRef<AbortController | null>(null);

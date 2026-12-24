@@ -59,6 +59,15 @@ export function withSameRights(items: readonly ProjectListItem[], before: Sessio
   return items.filter(({ projectId }) => rights(before, projectId) === rights(now, projectId));
 }
 
+/** `items` without the projects the session may no longer read. One beyond a truncated description stays: nothing says it is gone. */
+export function withReadable(items: readonly ProjectListItem[], now: SessionDescription): ProjectListItem[] {
+  if (now.fullAuthority) return [...items];
+  return items.filter(({ projectId }) => {
+    const described = now.projects.find(project => project.projectId === projectId);
+    return described ? described.permissions.includes("project:read") : now.projectsTruncated && projectId !== null;
+  });
+}
+
 /**
  * The projects whose status a refresh reads: those of the wanted registrations, those with an entry without placement
  * and those the list truncated.

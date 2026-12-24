@@ -170,6 +170,19 @@ test("output shown under a right since lost goes, also when the list cannot be r
   await expect(page.getByText(OUTPUT)).toHaveCount(0);
 });
 
+test("a project the role no longer reads goes, also when the list cannot be read", async ({ page }) => {
+  const { fixture } = await mountTwoProjects(page, { clock: true });
+  const gone = fixture.projects[1]!, kept = fixture.projects[0]!;
+  await page.route("**/api/operations/project.list", route => route.abort());
+  fixture.projects.splice(1, 1);
+  await page.clock.fastForward(60_000);
+  await expect(page.locator('[data-refresh-failure="stale"]')).toBeVisible();
+  await page.getByRole("combobox", { name: en("projectSwitcher.label") }).click();
+  await expect(page.getByRole("option", { name: new RegExp(kept.registrations[0]!.name) })).toHaveCount(1);
+  await expect(page.getByRole("listbox")).not.toContainText(gone.name);
+  await expect(page.getByRole("listbox")).not.toContainText(gone.registrations[0]!.name);
+});
+
 test("a stream refused with 401 ends the session with its notice", async ({ page }) => {
   const { fixture } = await mountTwoProjects(page);
   fixture.session = null;

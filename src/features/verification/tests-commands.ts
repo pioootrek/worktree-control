@@ -29,13 +29,13 @@ export function useTestsCommands({ runnable, rows, aggregate, enqueue, configura
   onOpen: (row: TestRow) => void;
 }) {
   const { t } = useI18n();
-  /** One run at a time: a command chosen twice queues once. */
-  const [sending, setSending] = useState(false);
+  /** The registrations with a request unanswered: a command chosen twice queues once. */
+  const [sending, setSending] = useState<readonly string[]>([]);
   const runAgain = useCallback(async (registrationId: string, choice: TestChoice) => {
-    if (sending) return;
-    setSending(true);
+    if (sending.includes(registrationId)) return;
+    setSending(current => [...current, registrationId]);
     const failure = await enqueueTest(enqueue, { registrationId, ...choice, mappingVersion: configurationFor(registrationId).mappingVersion(registrationId) }, t);
-    setSending(false);
+    setSending(current => current.filter(id => id !== registrationId));
     if (failure !== null) setError(failure);
   }, [configurationFor, enqueue, sending, setError, t]);
 

@@ -94,7 +94,7 @@ function AccountApp() {
     forgetAddressedProject();
     setNotice(noticeKey ?? "account.sessionLost");
   }, [activeGeneration, lost]);
-  // The next account in this browser is not pointed at the project of the one before.
+  // The project chosen last does not wait here for the next account. An address opened without a session is a link and keeps what it names.
   useEffect(removeAccountSelection, []);
   const { phase } = state;
   useEffect(() => { if (phase === "signingOut") forgetAddressedProject(); }, [phase]);

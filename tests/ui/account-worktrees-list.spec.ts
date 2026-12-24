@@ -76,6 +76,7 @@ test("Worktrees: session reads on the cookie and the tab's binding, one discover
   expect(fixture.requests.filter(request => request.path.startsWith("/api/runtime/") || request.path === "/api/identity")).toEqual([]);
   const { secret } = fixture.coordination.sessions[0]!;
   for (const read of fixture.coordination.reads) expect([read.operation, read.operation === "session.describe" && read.session === null ? secret : read.session]).toEqual([read.operation, secret]);
+  expect(fixture.coordination.reads.find(read => read.operation === "session.describe")).toMatchObject({ session: null });
   await expectOnlyTabBinding(page, fixture);
   expect([fixture.mutationCalls, fixture.lifecycleCalls, fixture.errors]).toEqual([[], [], []]);
 });

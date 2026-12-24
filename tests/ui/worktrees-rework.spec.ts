@@ -1,6 +1,7 @@
 import { expect, test } from "@playwright/test";
 import { translate } from "../../src/i18n/messages";
 import { dashboardFixture, fixtureClaimId, mountDashboard } from "./dashboard-fixture";
+import { refusal } from "./dashboard-support";
 
 async function selectAllProjects(page: import("@playwright/test").Page) {
   const picker = page.locator('header [role="combobox"]');
@@ -108,4 +109,19 @@ test("a failed startup belongs to its attempted worktree and a foreign claim blo
   await expect(claim).toContainText("Held by: an agent.");
   await expect(claim.getByRole("button", { name: translate("en", "strip.readClaim"), exact: true })).toHaveCount(0);
   expect(requests).toEqual([]);
+});
+
+test("a claim whose detail could not be read says so little, and reads the holder when asked", async ({ page }) => {
+  let failing = true;
+  const claims = { web: { relation: "other" as const, claimId: fixtureClaimId(1), worktreePath: "/fixture/web", expiresAt: "2026-01-01T12:15:00.000Z", holder: "operator" as const } };
+  await mountDashboard(page, dashboardFixture(), {
+    registry: { claims, projects: [{ projectId: "p-web", name: "Web project", registrationIds: ["web"] }] },
+    operationApi: (_request, operation) => (failing && operation === "project.status" ? refusal("unavailable", 503, "temporarily_unavailable", "retry") : null),
+  });
+  const claim = page.locator('[data-registration-strip="web"] [data-claim="other"]');
+  await expect(claim).toContainText(translate("en", "strip.claimOther"));
+  await expect(claim).not.toContainText("Held by:");
+  failing = false;
+  await claim.getByRole("button", { name: translate("en", "strip.readClaim"), exact: true }).click();
+  await expect(claim).toContainText(translate("en", "registration.heldBy", { holder: translate("en", "registration.holder.operator") }));
 });

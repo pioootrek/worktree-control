@@ -71,8 +71,10 @@ test("a link to an unknown project shows the remembered one, says so without a n
   expect(JSON.stringify([requests, operations, scans, configuration.calls, tests.calls])).not.toContain("secret-name");
   await expect(page.locator("main")).not.toContainText("secret-name");
 
-  await chooseRegistration(page, "Fixture Web");
+  // Choosing the project already on screen corrects the address as well.
+  await chooseRegistration(page, "Fixture Worker");
   await expect(notFound(page)).toHaveCount(0);
+  await expect(page).toHaveURL(/project=worker/);
   expect(errors).toEqual([]);
 });
 

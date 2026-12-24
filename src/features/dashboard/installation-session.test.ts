@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import type { ProjectListItem, ProjectStatusResult, RegistrationSummary, SessionDescription } from "@/features/projects/project-reads-client";
 import type { Outcome } from "@/features/projects/read-outcome";
-import { completeListing, installationCredential, listedEntries, listedProjects, MAX_LISTED_REGISTRATIONS, needsList, OPEN_ACCESS, projectsToRead, registrationParents, relist, withSameRights } from "./installation-session";
+import { completeListing, installationCredential, listedEntries, listedProjects, MAX_LISTED_REGISTRATIONS, needsList, OPEN_ACCESS, projectsToRead, registrationParents, relist, withReadable, withSameRights } from "./installation-session";
 
 const TOKEN = `wsi_11111111-1111-4111-8111-111111111111_${"a".repeat(64)}`;
 
@@ -112,6 +112,22 @@ describe("withSameRights", () => {
     expect(withSameRights(previous, before, before)).toEqual(previous);
     expect(withSameRights(previous, null, before)).toEqual(previous);
     expect(withSameRights(previous, described({}, true), described({ k: ["project:read"] }, true))).toEqual(previous);
+  });
+});
+
+describe("withReadable", () => {
+  const items = [item("k", "K", [registration("kept")]), item("m", "M", [registration("other")]), item("n", "N", []), item(null, "Solo", [registration("solo")])];
+  const now = (extra: object) => ({
+    fullAuthority: false, projectsTruncated: false, projects: [{ projectId: "k", permissions: ["project:read"] }, { projectId: "m", permissions: ["secrets:read"] }], ...extra,
+  }) as unknown as SessionDescription;
+
+  it("drops every project the session may no longer read, and a registration of no project", () => {
+    expect(withReadable(items, now({}))).toEqual([items[0]]);
+  });
+
+  it("keeps a project a truncated description does not name, and everything of full authority", () => {
+    expect(withReadable(items, now({ projectsTruncated: true }))).toEqual([items[0], items[2]]);
+    expect(withReadable(items, now({ fullAuthority: true, projects: [] }))).toEqual(items);
   });
 });
 

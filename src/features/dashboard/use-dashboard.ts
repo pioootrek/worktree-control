@@ -23,7 +23,7 @@ import type { McpDiagnosticsDto } from "@/shared/contracts/system-results";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { UNKNOWN_MCP_STATUS } from "./defaults";
 import {
-  completeListing, listedEntries, listedProjects, needsList, projectsToRead, registrationParents, relist, withSameRights, type ListedProject,
+  completeListing, listedEntries, listedProjects, needsList, projectsToRead, registrationParents, relist, withReadable, withSameRights, type ListedProject,
 } from "./installation-session";
 import {
   afterGap, EVERYTHING, isIdle, mergePlan, nextReads, NOTHING, NOTHING_UNREAD, ON_FOCUS, passing, permittedFlags, planAfter, planFor, RETRY_FIRST_MS, RETRY_MAX_MS,
@@ -404,8 +404,16 @@ export function useWorkspace(session: WorkspaceSession | null, view: Pick<Demand
       description.current = answer;
       setDescribedAs(answer);
       // What an earlier right had shown goes as soon as it is known to be gone, even when the listing below fails.
-      const access = sessionAccess(answer, registrationParents(registry.current));
-      update(current => ({ ...current, projects: current.projects.map(snapshot => keepPermitted(snapshot, access)) }));
+      const readable = withReadable(registry.current, answer);
+      if (readable.length < registry.current.length) {
+        registry.current = readable;
+        setRegistryProjects(listedProjects(readable));
+      }
+      const parents = registrationParents(readable);
+      const access = sessionAccess(answer, parents);
+      update(current => ({
+        ...current, projects: current.projects.filter(({ project }) => parents.has(project.id)).map(snapshot => keepPermitted(snapshot, access)),
+      }));
       // The tab's coordination session is begun only now, for the identity just proved and the current session:
       // a replaced session's late answer returned above and cannot adopt it. The identity probe stays unbound.
       // Knowledge presents this same handle. Repeating it for a refresh of the session keeps the state unchanged, so
