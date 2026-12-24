@@ -294,7 +294,7 @@ describe("writes", () => {
     f.demote(caller);
     expect(await again()).toMatchObject(refusal(...DENIED));
     f.world.grants.revokeAll(caller.id);
-    expect(await again()).toMatchObject(refusal(...(id === "vault.recover_key" ? DENIED : MASKED)));
+    expect(await again()).toMatchObject(id === "vault.recover_key" ? refusal(...DENIED) : refusal(...MASKED));
     f.grant(caller.id, id === "vault.recover_key" ? "admin" : "secrets");
     expect(await again()).toMatchObject({ ok: true, replayed: true });
     expect(f.calls).toEqual(["effect"]);
