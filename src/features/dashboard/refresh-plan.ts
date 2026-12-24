@@ -1,7 +1,7 @@
 import type { LiveChange } from "@/features/events/live-changes";
 import type { ReadFailure } from "@/features/projects/project-management-model";
 import type { SystemMutationId } from "@/shared/contracts/system-operations";
-import type { ProjectSection } from "./project-navigation";
+import { ALL_PROJECTS, type ProjectSection } from "./project-navigation";
 import type { ProjectPermission, SessionAccess } from "./session-access";
 
 /** The registrations a read covers: named ones, or every shown one. */
@@ -127,6 +127,12 @@ export interface Demand {
   selected: string | null;
   /** The registration whose test form is open: it shows the configuration and the presets. */
   testForm: string | null;
+}
+
+/** What is on screen of the listed `ids`: the first of the `wanted` choices that is listed. */
+export function selectionOf(wanted: readonly string[], ids: readonly string[]): Pick<Demand, "all" | "selected"> {
+  const found = wanted.find(id => id === ALL_PROJECTS || ids.includes(id)) ?? null;
+  return found === ALL_PROJECTS ? { all: true, selected: null } : { all: false, selected: found };
 }
 
 /** The registrations the open view shows, of the listed `ids`. */

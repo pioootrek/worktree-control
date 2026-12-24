@@ -5,6 +5,8 @@ import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { useI18n } from "@/i18n/provider";
 import { Dashboard } from "@/features/dashboard/dashboard";
+import { removeAccountSelection } from "@/features/dashboard/project-selection";
+import { forgetAddressedProject } from "@/features/shell/use-view-address";
 import { AlertTriangle, LoaderCircle } from "lucide-react";
 import type { BrowserAuthenticationStatus } from "@/shared/contracts/authentication";
 import { authStatus } from "./account-client";
@@ -88,8 +90,14 @@ function AccountApp() {
   // A late answer from an earlier session generation is ignored, so it can neither end nor relabel the current one.
   const activeGeneration = state.phase === "authenticated" ? state.generation : null;
   const sessionLost = useCallback((noticeKey?: SessionLostNotice) => {
-    if (activeGeneration !== null && lost(activeGeneration)) setNotice(noticeKey ?? "account.sessionLost");
+    if (activeGeneration === null || !lost(activeGeneration)) return;
+    forgetAddressedProject();
+    setNotice(noticeKey ?? "account.sessionLost");
   }, [activeGeneration, lost]);
+  // The next account in this browser is not pointed at the project of the one before.
+  useEffect(removeAccountSelection, []);
+  const { phase } = state;
+  useEffect(() => { if (phase === "signingOut") forgetAddressedProject(); }, [phase]);
   const authenticated = async () => {
     setNotice(null);
     await established();

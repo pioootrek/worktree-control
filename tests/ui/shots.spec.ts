@@ -19,16 +19,16 @@ const SESSIONS: readonly SessionName[] = ["installation", "maintainer"];
 
 /** Every view in the sidebar's order, by the address that opens it. */
 const VIEWS: readonly { name: string; search: string; title: TranslationKey; only?: SessionName }[] = [
-  { name: "worktrees", search: "", title: "dashboard.navWorktrees" },
-  { name: "tests", search: "?view=tests", title: "dashboard.navTests" },
-  { name: "analysis", search: "?view=analysis", title: "dashboard.navAnalysis" },
-  { name: "resources", search: "?view=resources", title: "dashboard.navResources" },
-  { name: "logs", search: "?view=logs", title: "project.logs" },
-  { name: "configuration", search: "?view=configuration", title: "dashboard.navConfiguration" },
+  { name: "worktrees", search: `?project=${WEB}`, title: "dashboard.navWorktrees" },
+  { name: "tests", search: `?view=tests&project=${WEB}`, title: "dashboard.navTests" },
+  { name: "analysis", search: `?view=analysis&project=${WEB}`, title: "dashboard.navAnalysis" },
+  { name: "resources", search: `?view=resources&project=${WEB}`, title: "dashboard.navResources" },
+  { name: "logs", search: `?view=logs&project=${WEB}`, title: "project.logs" },
+  { name: "configuration", search: `?view=configuration&project=${WEB}`, title: "dashboard.navConfiguration" },
   { name: "tasks", search: `?view=knowledge&knowledgeProject=${STOREFRONT}&knowledgeTab=backlog`, title: "knowledge.title" },
   { name: "discussions", search: `?view=knowledge&knowledgeProject=${STOREFRONT}&knowledgeTab=discussions`, title: "knowledge.title" },
   { name: "memory", search: `?view=knowledge&knowledgeProject=${STOREFRONT}&knowledgeTab=memory`, title: "knowledge.title" },
-  { name: "vault", search: "?view=vault", title: "dashboard.navVault", only: "installation" },
+  { name: "vault", search: `?view=vault&project=${WEB}`, title: "dashboard.navVault", only: "installation" },
   { name: "system", search: "?view=system", title: "layout.system" },
   { name: "roles", search: `?view=roles&rolesProject=${STOREFRONT}`, title: "account.tab.roles", only: "maintainer" },
   { name: "security", search: "?view=security", title: "account.tab.security", only: "maintainer" },
@@ -68,7 +68,6 @@ for (const session of SESSIONS) for (const { width, theme, locale } of PASSES) {
     await page.emulateMedia({ reducedMotion: "reduce" });
     await page.addInitScript(stored => { for (const [key, value] of stored) localStorage.setItem(key, value); }, [
       [storageKey("theme"), theme], [storageKey("locale"), locale],
-      ...["project-selection", "account-project-selection"].map(name => [storageKey(name), JSON.stringify({ version: 1, projectId: WEB })]),
     ] as [string, string][]);
     const errors = await mountWorld(page, session);
 
@@ -113,7 +112,7 @@ for (const session of SESSIONS) for (const { width, theme, locale } of PASSES) {
     await settled(page);
     await shoot("memory-changes", true);
 
-    await open(page, "", t("dashboard.navWorktrees"));
+    await open(page, `?project=${WEB}`, t("dashboard.navWorktrees"));
     await page.keyboard.press("Control+k");
     await expect(page.getByRole("dialog", { name: t("commands.title") })).toBeVisible();
     await shoot("palette");
@@ -123,7 +122,7 @@ for (const session of SESSIONS) for (const { width, theme, locale } of PASSES) {
     await page.getByRole("option", { name: t("projectSwitcher.all") }).click();
     await settled(page);
     await shoot("all-projects", true);
-    await open(page, "?view=tests", t("dashboard.navTests"));
+    await open(page, "?view=tests&project=*", t("dashboard.navTests"));
     await shoot("all-tests", true);
 
     expect.soft(errors, "requests the fixture refused").toEqual([]);

@@ -94,6 +94,7 @@ const pl = {
   "shell.projectWithoutRegistration": "Brak rejestracji w tej instalacji.",
   "shell.noRegistrations": "Żaden projekt nie ma rejestracji w tej instalacji",
   "shell.projectRemoved": "„{name}” nie jest już dostępne w tej sesji.",
+  "shell.projectNotFound": "Nie znaleziono projektu z tego adresu.",
   "shell.partUnavailable": "Nie udało się wczytać tej części strony.",
   "shell.partUnavailableHint": "Program mógł zostać zaktualizowany. Ponowna próba wczyta całą stronę od nowa.",
 } as const;
@@ -194,6 +195,7 @@ const en: Record<keyof typeof pl, string> = {
   "shell.projectWithoutRegistration": "No registration on this installation.",
   "shell.noRegistrations": "No project has a registration on this installation",
   "shell.projectRemoved": "{name} is no longer available in this session.",
+  "shell.projectNotFound": "The project in this address was not found.",
   "shell.partUnavailable": "This part of the page could not be loaded.",
   "shell.partUnavailableHint": "The program may have been updated. Trying again reloads the whole page.",
 };

@@ -22,11 +22,13 @@ export function ShellBanners({ open, workspace: { data } }: { open: boolean; wor
 }
 
 /** Why what is on the page is not current or not complete, and what went wrong. */
-export function ShellAlerts({ workspace, ofProjects, removed }: {
+export function ShellAlerts({ workspace, ofProjects, removed, notFound }: {
   workspace: Workspace;
   ofProjects: boolean;
   /** The name of the registration that was on screen until it was not listed any more. */
   removed: string | null;
+  /** The address names a project that is not listed. */
+  notFound: boolean;
 }) {
   const { t } = useI18n();
   const { refreshFailure, error, loading, incompleteProjects } = workspace;
@@ -49,6 +51,7 @@ export function ShellAlerts({ workspace, ofProjects, removed }: {
     {ofProjects && removed !== null && (
       <Alert role="status" data-project-removed><Info aria-hidden /><AlertDescription className="break-words">{t("shell.projectRemoved", { name: removed })}</AlertDescription></Alert>
     )}
+    {notFound && <Alert role="status" data-project-not-found><Info aria-hidden /><AlertDescription>{t("shell.projectNotFound")}</AlertDescription></Alert>}
     {ofProjects && !loading && incompleteProjects.length > 0 && (
       <Alert variant="warning" data-projects-incomplete>
         <AlertTriangle aria-hidden />

@@ -27,7 +27,7 @@ import {
 } from "./installation-session";
 import {
   afterGap, EVERYTHING, isIdle, mergePlan, nextReads, NOTHING, NOTHING_UNREAD, ON_FOCUS, passing, permittedFlags, planAfter, planFor, RETRY_FIRST_MS, RETRY_MAX_MS,
-  SCAN_INTERVAL_MS, scannedIn, scopeSize, type Demand, type ListedPlan, type RefreshPlan,
+  SCAN_INTERVAL_MS, scannedIn, scopeSize, selectionOf, type Demand, type ListedPlan, type RefreshPlan,
 } from "./refresh-plan";
 import { keepPermitted, readDetails, readStorage, readWorktrees } from "./registration-reads";
 import { sessionAccess } from "./session-access";
@@ -111,7 +111,9 @@ function newestResources(current: RuntimeResourceMetrics, incoming: RuntimeResou
  * the tab's one event stream and the polls. `view` says what is on screen; nothing else is read (`refresh-plan.ts`),
  * and nothing is asked for that the session's own description denies (`session-access.ts`).
  */
-export function useWorkspace(session: WorkspaceSession | null, view: Demand & {
+export function useWorkspace(session: WorkspaceSession | null, view: Pick<Demand, "section" | "testForm"> & {
+  /** The registrations (or `ALL_PROJECTS`) to show, best first. A read takes the first one the controller listed. */
+  wanted: readonly string[];
   /** The MCP session table is open: its diagnostics are polled. */
   diagnostics: boolean;
 }) {
@@ -182,7 +184,7 @@ export function useWorkspace(session: WorkspaceSession | null, view: Demand & {
   /** What is not current and waits: until a view shows it, or until the session may read it. */
   const unread = useRef<ListedPlan>(NOTHING_UNREAD);
   /** What the page shows. A pass takes it when it knows the registrations. */
-  const demand = useRef<Demand>(view);
+  const demand = useRef<Pick<typeof view, "section" | "testForm" | "wanted">>(view);
   /** When each registration's worktrees were last scanned, and the wait of an outdated list until it may be scanned again. */
   const scannedAt = useRef(new Map<string, number>());
   const scanTimer = useRef<number | null>(null);
@@ -475,7 +477,7 @@ export function useWorkspace(session: WorkspaceSession | null, view: Demand & {
       const opened = plan.opened || pending.current.opened;
       pending.current = { ...pending.current, opened: false };
       const next = nextReads({ ...plan, opened }, unread.current, {
-        access, demand: demand.current, ids, added, scannedAt: scannedAt.current, now: Date.now(),
+        access, demand: { ...demand.current, ...selectionOf(demand.current.wanted, ids) }, ids, added, scannedAt: scannedAt.current, now: Date.now(),
       });
       unread.current = next.unread;
       setOutdated(next.unread.outdated);
@@ -596,12 +598,12 @@ export function useWorkspace(session: WorkspaceSession | null, view: Demand & {
   }, [reconcile, resetRequests, session]);
 
   // Another view, selection or form: what it shows is read now. Before the first pass nothing waits for a view.
-  const { section, all, selected, testForm, diagnostics } = view;
+  const { section, wanted, testForm, diagnostics } = view;
   useLayoutEffect(() => {
-    demand.current = { section, all, selected, testForm };
+    demand.current = { section, wanted, testForm };
     const owner = live.current;
     if (owner && (lane.current || registry.current.length > 0)) reconcile(owner, { opened: true });
-  }, [all, reconcile, section, selected, testForm]);
+  }, [reconcile, section, testForm, wanted]);
 
   // The focus, timer and stream callbacks belong to the session of the render that set them up:
   // one that fires after the session was replaced, before React removes it, does nothing.
@@ -697,14 +699,15 @@ export function useWorkspace(session: WorkspaceSession | null, view: Demand & {
   // A view that reads the shown lists by itself has an unread one on its way, and keeps one that may have changed until
   // its next scan. Elsewhere runs and sizes are compared with the trees: such a list counts as unread, which offers its read.
   const shownData = useMemo<DashboardData>(() => {
-    const coming = new Set(scannedIn({ section, all, selected }, data.projects.map(({ project }) => project.id)));
+    const ids = data.projects.map(({ project }) => project.id);
+    const coming = new Set(scannedIn({ section, ...selectionOf(wanted, ids) }, ids));
     return { ...data, projects: data.projects.map(snapshot => {
       const { project: { id }, discovery } = snapshot;
       if (coming.has(id) && discovery.result === null) return { ...snapshot, discovery: { ...discovery, loading: true } };
       if (section !== "worktrees" && !coming.has(id) && outdated.has(id) && discovery.result !== "unavailable") return { ...snapshot, discovery: { ...discovery, result: null } };
       return snapshot;
     }) };
-  }, [all, data, outdated, section, selected]);
+  }, [data, outdated, section, wanted]);
 
   const runningCount = useMemo(
     () => data.projects.filter(({ runtime }) => runtime.phase === "running").length,

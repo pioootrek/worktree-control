@@ -8,7 +8,7 @@ import { useMemo } from "react";
 
 import { type Command, useCommands } from "@/features/commands";
 import type { ConfiguredSnapshot } from "@/features/configuration/configuration-model";
-import { ALL_PROJECTS } from "@/features/dashboard/project-selection";
+import { ALL_PROJECTS } from "@/features/dashboard/project-navigation";
 import { useWorktreeActionHost, worktreeName, type WorktreeTarget } from "@/features/projects/worktree-action-host";
 import type { WorktreeActionId } from "@/features/projects/worktree-actions";
 import { serverAddress } from "@/features/projects/worktree-server";
