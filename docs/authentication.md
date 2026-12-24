@@ -808,8 +808,9 @@ The controller no longer measures storage on its own. A worktree is
 Before deleting `.next`, stop the server on that worktree, release its claim
 and wait for its tests and measurements. The controller refuses otherwise. If
 the answer is `outcome_unknown`, repeat the call with the same
-`idempotencyKey` to read the recorded outcome. It does not delete again. Then measure the
-worktree to see what is left.
+`idempotencyKey`. It does not delete again and returns the recorded outcome if
+there is one. If it answers `outcome_unknown` too, measure the worktree to see
+what is left, and use a new key to delete again.
 
 On the controller host, pass the operation ID and its JSON input through a pipe.
 

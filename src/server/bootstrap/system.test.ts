@@ -293,6 +293,9 @@ describe("cache deletion", () => {
     expect(existsSync(replacement)).toBe(true);
     expect(await f.audit()).toEqual([{ event: "worktree_cache.delete_failed", actor: "account:alice",
       details: { worktreePath: f.main, cache: "next", reason: "cache_directory_changed" } }]);
+    // Nothing was removed, so there is nothing to measure again.
+    expect(f.storage.isBusy(registrationId, f.main)).toBe(false);
+    expect(f.scan).not.toHaveBeenCalled();
   });
 
   it("refuses with each guard, checked after the inspection and before the commit", async () => {

@@ -251,6 +251,8 @@ export function systemPorts(store: SqliteStateStore, options: SystemOptions): Sy
                 await cleaner.remove(inspected);
               }
             } catch (error) {
+              // A refusal comes before anything is removed; any other failure can leave a part of the cache.
+              if (error instanceof CacheRefusal) measure = false;
               const reason = error instanceof CacheRefusal ? error.reason : "cache_removal_failed";
               logs.controller("worktree_cache.delete_failed", { registrationId, worktreePath, cache, actor, error: String(error) });
               await audit("failed", { reason });
