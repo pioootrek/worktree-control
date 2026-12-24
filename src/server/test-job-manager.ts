@@ -462,10 +462,14 @@ export class TestJobManager implements AdministrableTestJobs {
     }
   }
 
-  /** Preparation has its own time budget, so a prepared run is never short. */
+  /**
+   * Only plain preset runs qualify. Runs with in-process adapter hooks (remote
+   * verification, Web exports) do work outside the preset timeout.
+   */
   private isShortRun(id: string): boolean {
+    if (this.preparations.has(id) || this.observers.has(id) || this.settlements.has(id)) return false;
     const timeout = this.timeouts.get(id);
-    return timeout !== undefined && timeout <= SHORT_RUN_MAX_TIMEOUT_MS && !this.preparations.has(id);
+    return timeout !== undefined && timeout <= SHORT_RUN_MAX_TIMEOUT_MS;
   }
 
   /** Queued runs in queue order, as seen with not yet durable state applied. */

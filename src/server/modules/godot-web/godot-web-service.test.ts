@@ -79,6 +79,29 @@ function fixture(options: { delayMs?: number; queueLimit?: number } = {}) {
 }
 
 describe("GodotWebService", () => {
+  it("never exports in the short-run slot, even with a short preset timeout", async () => {
+    const f = fixture();
+    f.store.setProjectTestPresetTimeout(f.project.id, "godot:web-export", 60_000, "local-user");
+    f.jobs.setLimit(1, true);
+    const environment = { environment: {}, mode: "clean" as const, profile: "unit", inheritedServerProfile: null, variableNames: [] };
+    const enqueue = (path: string, timeoutMs: number, script: string) => f.jobs.enqueue({
+      projectId: f.project.id, worktree: { ...f.worktrees[0], path }, environment, actor: "local-user",
+      command: { preset: { id: "node:test", name: "test", adapter: "node", timeoutMs }, executable: process.execPath, args: ["-e", script], cwd: f.root },
+    });
+    const heavy = enqueue("/tmp/heavy", 15 * 60_000, "setInterval(() => {}, 1000)");
+    await vi.waitFor(() => expect(f.store.getTestRun(heavy.id)?.phase).toBe("running"));
+    f.setRuntime("running");
+    await vi.waitFor(() => expect(f.runs()).toHaveLength(1));
+
+    // The export is older, yet the slot goes to the plain short run.
+    const short = enqueue("/tmp/short", 60_000, "");
+    await vi.waitFor(() => expect(f.store.getTestRun(short.id)?.phase).toBe("passed"));
+    expect(f.runs()[0].phase).toBe("queued");
+
+    await f.jobs.cancel(heavy.id, "local-user");
+    await vi.waitFor(() => expect(f.runs()[0].phase).toBe("passed"), { timeout: 10_000 });
+  }, 20_000);
+
   it("drains a finalized cancelled export after normal history retention removes its details", async () => {
     const f = fixture();
     let entered!: () => void, release!: () => void;
