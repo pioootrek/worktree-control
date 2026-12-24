@@ -1,7 +1,7 @@
 import type { LucideIcon } from "lucide-react";
 
 /** The groups in the order the palette and the shortcut list show them. */
-export const COMMAND_GROUPS = ["worktree", "navigation", "projects", "worktrees", "knowledge", "preferences"] as const;
+export const COMMAND_GROUPS = ["view", "worktree", "navigation", "projects", "worktrees", "knowledge", "preferences"] as const;
 export type CommandGroup = (typeof COMMAND_GROUPS)[number];
 
 interface CommandEntry {

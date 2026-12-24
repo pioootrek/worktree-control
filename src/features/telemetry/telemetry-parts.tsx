@@ -20,18 +20,18 @@ const commandTone: Record<CommandResult, string> = {
   passed: "text-success-foreground", failed: "text-destructive", timed_out: "text-destructive", interrupted: "text-warning-foreground",
   cancelled: "text-muted-foreground", unknown: "text-muted-foreground",
 };
-export function CommandBadge({ result, className }: { result: CommandResult; className?: string }) {
+export function CommandBadge({ result }: { result: CommandResult }) {
   const { t } = useI18n();
-  return <Badge variant="outline" className={cn(commandTone[result], className)}>{result === "unknown" ? t("analysis.command.unknown") : t(`testPhase.${result}`)}</Badge>;
+  return <Badge variant="outline" className={commandTone[result]}>{result === "unknown" ? t("analysis.command.unknown") : t(`testPhase.${result}`)}</Badge>;
 }
 
 const sourceTone: Record<TestSourceAttribution, string> = {
   observed_match: "text-success-foreground", changed: "text-destructive", uncertain: "text-warning-foreground",
   pending: "text-muted-foreground", legacy_unknown: "text-muted-foreground",
 };
-export function SourceBadge({ source, className }: { source: TestSourceAttribution; className?: string }) {
+export function SourceBadge({ source }: { source: TestSourceAttribution }) {
   const { t } = useI18n();
-  return <Badge variant="secondary" className={cn(sourceTone[source], className)}>{t(`analysis.source.${source}`)}</Badge>;
+  return <Badge variant="secondary" className={sourceTone[source]}>{t(`analysis.source.${source}`)}</Badge>;
 }
 
 export function PhaseBadge({ phase }: { phase: TestRunPhase }) {
@@ -57,11 +57,10 @@ export const sourceToneKey: Record<TestSourceAttribution, Tone> = { observed_mat
 export interface DistributionItem { key: string; label: string; count: number; tone: Tone; selected?: boolean; onSelect?: () => void }
 
 /** Counts as one proportional bar plus a labelled legend; the legend carries every value. */
-export function Distribution({ title, items, total, actionLabel, headingLevel = 4 }: { headingLevel?: 4 | 5; title: string; items: DistributionItem[]; total: number; actionLabel?: (label: string) => string }) {
+export function Distribution({ title, items, total, actionLabel }: { title: string; items: DistributionItem[]; total: number; actionLabel?: (label: string) => string }) {
   const visible = items.filter((item) => item.count > 0);
-  const Heading = `h${headingLevel}` as const;
   return <div className="min-w-0 space-y-2">
-    <Heading className="text-xs font-medium text-muted-foreground">{title}</Heading>
+    <h4 className="text-xs font-medium text-muted-foreground">{title}</h4>
     <div className="flex h-2 overflow-hidden rounded-full bg-muted" aria-hidden>
       {total > 0 ? visible.map((item) => <span key={item.key} className={cn("h-full", toneDot[item.tone])} style={{ width: `${(item.count / total) * 100}%` }} />) : null}
     </div>

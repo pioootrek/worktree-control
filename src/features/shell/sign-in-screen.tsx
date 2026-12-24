@@ -5,10 +5,10 @@ import { useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { ViewLoading } from "@/components/view-state";
-import { UserSchedulesDialog } from "@/features/backups/user-schedules-dialog";
 import { AccessTokenForm } from "@/features/dashboard/access-token-form";
 import { useTheme } from "@/features/dashboard/theme-toggle";
 import { useI18n } from "@/i18n/provider";
+import { UserSchedulesDialog } from "./lazy-parts";
 
 /** The page without a session: `required` is null until the first probe of the installation decided. */
 export function SignInScreen({ required, onSubmit, userBackupsSession }: {
@@ -35,7 +35,7 @@ export function SignInScreen({ required, onSubmit, userBackupsSession }: {
         </>}
       </div>
       {/* Export schedules have a credential of their own. Without a session none is restored; one can still be typed. */}
-      {schedules && <UserSchedulesDialog key={userBackupsSession} token="" restore={false} onOpenChange={setSchedules} returnFocus={() => schedulesTrigger.current?.focus()} />}
+      {schedules && <UserSchedulesDialog key={userBackupsSession} onOpenChange={setSchedules} returnFocus={() => schedulesTrigger.current?.focus()} />}
     </main>
   );
 }

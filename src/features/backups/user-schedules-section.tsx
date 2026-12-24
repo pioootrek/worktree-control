@@ -39,14 +39,14 @@ const focusNode = (node: HTMLElement | null) => { node?.focus(); };
  * The signed-in agent's own export schedules, or the form that connects its credential.
  *
  * `restore` is true only while an installation session is active. Until then (while the dashboard
- * loads or shows the sign-in form) neither the scoped `initialToken` nor the stored schedule
- * credential is offered or sent; only a credential typed into this form is. When the session
- * becomes active with the form still open, the saved credential is restored unless one was
- * connected meanwhile. Storage is left as it is either way.
+ * loads or shows the sign-in form) the stored schedule credential is neither offered nor sent;
+ * only a credential typed into this form is. When the session becomes active with the form still
+ * open, the saved credential is restored unless one was connected meanwhile. Storage is left as it
+ * is either way.
  */
-export function UserSchedulesSection({ token: initialToken, restore }: { token: string; restore: boolean }) {
+export function UserSchedulesSection({ restore }: { restore: boolean }) {
   const { t } = useI18n();
-  const [token, setToken] = useState(restore && initialToken.startsWith("wts_") ? initialToken : "");
+  const [token, setToken] = useState("");
   const [draftToken, setDraftToken] = useState("");
   /** The user connected or disconnected here, so the focus follows to what replaced the pressed button. */
   const [switched, setSwitched] = useState(false);
@@ -54,11 +54,10 @@ export function UserSchedulesSection({ token: initialToken, restore }: { token: 
   useEffect(() => {
     if (!restore) return;
     const frame = requestAnimationFrame(() => {
-      if (initialToken.startsWith("wts_")) { setToken(current => current || initialToken); return; }
       try { const stored = readStoredValue(sessionStorage, tokenStorageName); if (stored?.startsWith("wts_")) setToken(current => current || stored); } catch { /* A credential can still be supplied without persistence. */ }
     });
     return () => cancelAnimationFrame(frame);
-  }, [initialToken, restore]);
+  }, [restore]);
   const connect = () => {
     const value = draftToken.trim();
     if (!value) return;
@@ -199,8 +198,8 @@ function UserSchedulesPanel({ token, takeFocus, disconnect }: { token: string; t
               <ul className="divide-y border-y" aria-label={t("userBackups.exports")}>
                 {artifacts.map(value => (
                   <li key={value.executionId} className="flex flex-wrap items-center gap-x-4 gap-y-1 py-2">
-                    <div className="min-w-0 grow basis-56"><p className="tabular-nums">{date(value.dueAt)}</p><Value kind="id" value={value.executionId} hideLabel /></div>
-                    <Button type="button" variant="outline" size="sm" className="ml-auto" onClick={() => void download(value.executionId)}><Download aria-hidden />{t("userBackups.download")}</Button>
+                    <div className="min-w-0 grow basis-56"><p id={`export-${value.executionId}`} className="tabular-nums">{date(value.dueAt)}</p><Value kind="id" value={value.executionId} hideLabel /></div>
+                    <Button type="button" variant="outline" size="sm" className="ml-auto" aria-describedby={`export-${value.executionId}`} onClick={() => void download(value.executionId)}><Download aria-hidden />{t("userBackups.download")}</Button>
                   </li>
                 ))}
               </ul>
@@ -274,6 +273,7 @@ function ScheduleRow({ schedule, project, date, disabled, onEdit, onToggle }: {
   onToggle: () => void;
 }) {
   const { t, locale } = useI18n();
+  const nameId = useId();
   const { lastResult } = schedule;
   // The state is on the badge already, so only another reason needs its sentence.
   const reasons = [...new Set([schedule.reason, lastResult?.reason])].flatMap(reason => reason && !(reason === "disabled" && !schedule.enabled) ? [reason] : []);
@@ -281,7 +281,7 @@ function ScheduleRow({ schedule, project, date, disabled, onEdit, onToggle }: {
     <li className="flex flex-wrap items-start gap-x-4 gap-y-2 py-3">
       <div className="grid min-w-0 grow basis-64 gap-0.5">
         <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-          <p className="min-w-0 font-medium break-words">{`${project} / ${schedule.targetId}`}</p>
+          <p id={nameId} className="min-w-0 font-medium break-words">{`${project} / ${schedule.targetId}`}</p>
           <Badge variant={schedule.enabled ? "secondary" : "outline"}>{t(schedule.enabled ? "userBackups.stateOn" : "userBackups.stateOff")}</Badge>
         </div>
         <p>{`${t("backups.every", { interval: formatInterval(locale, schedule.intervalSeconds) })} · ${t("backups.retentionValue", { count: schedule.retainCount, days: schedule.retainDays })}`}</p>
@@ -291,8 +291,8 @@ function ScheduleRow({ schedule, project, date, disabled, onEdit, onToggle }: {
         {schedule.retention === "failed" && <p className="text-destructive">{t("backups.retentionState")}: {t("backups.retention.failed")}</p>}
       </div>
       <div className="ml-auto flex flex-wrap gap-2">
-        <Button type="button" variant="outline" size="sm" disabled={disabled} onClick={onEdit}>{t("userBackups.edit")}</Button>
-        <Button type="button" variant="outline" size="sm" disabled={disabled} onClick={onToggle}>{t(schedule.enabled ? "userBackups.disable" : "userBackups.enable")}</Button>
+        <Button type="button" variant="outline" size="sm" aria-describedby={nameId} disabled={disabled} onClick={onEdit}>{t("userBackups.edit")}</Button>
+        <Button type="button" variant="outline" size="sm" aria-describedby={nameId} disabled={disabled} onClick={onToggle}>{t(schedule.enabled ? "userBackups.disable" : "userBackups.enable")}</Button>
       </div>
     </li>
   );

@@ -22,11 +22,9 @@ const failure = telemetryFailure;
  * the view closes a detail it opened under an earlier generation. A refusal of any read, a page or a comparison
  * included, also drops the summary and the runs already read: both show the refusal until the user reads again.
  */
-export function useTelemetry({ registrationId, session, onRefused }: {
+export function useTelemetry({ registrationId, session }: {
   registrationId: string;
   session: TestRunSession;
-  /** Access to the registration's runs was refused here: an owner showing runs of its own reads them again. */
-  onRefused?: () => void;
 }) {
   const access = session;
   const projectId = registrationId;
@@ -64,21 +62,20 @@ export function useTelemetry({ registrationId, session, onRefused }: {
   /** The refusal of this session, filter and anchor; another key reads again. */
   const [denial, setDenial] = useState<{ key: string; error: TelemetryRequestError } | null>(null);
   const denied = denial?.key === metricsKey ? denial.error : null;
-  const latest = useRef({ metricsKey, onRefused });
-  useEffect(() => { latest.current = { metricsKey, onRefused }; });
+  const latestKey = useRef(metricsKey);
+  useEffect(() => { latestKey.current = metricsKey; });
   /** A read refused access: nothing read or chosen under the earlier access stays, and nothing of it is still read. */
   const refused = useCallback((error: TelemetryRequestError) => {
     metricsSlot.cancel();
     historySlot.cancel();
     comparisonSlot.cancel();
-    setDenial({ key: latest.current.metricsKey, error });
+    setDenial({ key: latestKey.current, error });
     setMetrics(null);
     setHistory(null);
     setNewest(null);
     setGeneration((current) => current + 1);
     setSelected([]);
     setComparison(null);
-    latest.current.onRefused?.();
   }, [comparisonSlot, historySlot, metricsSlot, setComparison, setDenial, setGeneration, setHistory, setMetrics, setNewest, setSelected]);
 
   useEffect(() => {

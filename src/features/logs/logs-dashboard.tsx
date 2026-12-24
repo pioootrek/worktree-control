@@ -1,16 +1,17 @@
 "use client";
 
-import { ArrowDown, ChevronDown, ChevronUp, CircleAlert, Download, Pause, Play, RefreshCw, Search, WrapText } from "lucide-react";
+import { ArrowDown, ChevronDown, ChevronUp, CircleAlert, Download, Pause, Play, RefreshCw, WrapText } from "lucide-react";
 import { type KeyboardEvent, type Ref, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from "react";
 
 import { CopyButton } from "@/components/copy-button";
+import { PortValue } from "@/components/port-value";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
-import { Input } from "@/components/ui/input";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Value } from "@/components/value";
+import { ViewSearch } from "@/features/commands";
 import { withoutServer, type ConfiguredSnapshot } from "@/features/configuration/configuration-model";
 import { useChangeRevision } from "@/features/events/live-changes";
 import { RuntimeBadge } from "@/features/runtime/runtime-badge";
@@ -22,7 +23,7 @@ import type { RegistrationPhase } from "@/shared/contracts/operations";
 import { RUNTIME_LOGS_MAX_LIMIT } from "@/shared/contracts/system-operations";
 import { cleanLogText, logLevel, logMatches } from "./log-text";
 
-export interface RuntimeLogs {
+interface RuntimeLogs {
   /** Null until they were read; a later failure keeps the lines read before it. */
   lines: string[] | null;
   /** Older or longer output is missing from `lines`. */
@@ -31,15 +32,10 @@ export interface RuntimeLogs {
   refresh?: () => void;
 }
 
-/**
- * A registration's retained lines (`runtime_logs.read`), read again when `revision` changes. `fallback` also reads them
- * at that slow interval on a visible page, for a view that does not say when the event stream is lost.
- */
-export function useRuntimeLogs(session: SystemSession | null, registrationId: string, revision: unknown, { enabled = true, fallback }: { enabled?: boolean; fallback?: number } = {}): RuntimeLogs & { loading: boolean; refresh: () => void } {
-  const { value, failure, loading, refresh } = useSystemRead(session, "runtime_logs.read", { registrationId, limit: RUNTIME_LOGS_MAX_LIMIT }, {
-    enabled, revision, ...(fallback === undefined ? {} : { polls: () => true, every: fallback, limit: Infinity }),
-  });
-  return { lines: value?.lines ?? null, truncated: value?.truncated ?? false, failure, loading, refresh };
+/** A registration's retained lines (`runtime_logs.read`), read again when `revision` changes. */
+function useRuntimeLogs(session: SystemSession | null, registrationId: string, revision: unknown, enabled: boolean): RuntimeLogs {
+  const { value, failure, refresh } = useSystemRead(session, "runtime_logs.read", { registrationId, limit: RUNTIME_LOGS_MAX_LIMIT }, { enabled, revision });
+  return { lines: value?.lines ?? null, truncated: value?.truncated ?? false, failure, refresh };
 }
 
 /** What the view's search field needs of a console to walk the hits of all of them. */
@@ -71,11 +67,8 @@ export function LogsDashboard({ snapshots, aggregate, session }: { snapshots: Co
   };
 
   return <section data-logs-dashboard className="min-w-0 space-y-3" aria-label={t("project.logs")}>
-    <div className="relative">
-      <Search className="pointer-events-none absolute top-2 left-2.5 size-4 text-muted-foreground" aria-hidden />
-      <Input type="search" data-view-search className="pl-8" aria-label={t(aggregate ? "logsView.searchAll" : "logsView.search")} placeholder={t("logsView.searchHint")}
-        value={query} onChange={event => { walking.current = null; setQuery(event.target.value); }} onKeyDown={walk} />
-    </div>
+    <ViewSearch aria-label={t(aggregate ? "logsView.searchAll" : "logsView.search")} placeholder={t("logsView.searchHint")}
+      value={query} onChange={event => { walking.current = null; setQuery(event.target.value); }} onKeyDown={walk} />
     {snapshots.map(snapshot => <SnapshotLogConsole key={JSON.stringify([snapshot.project.id, snapshot.runtime.startedAt, snapshot.runtime.worktreePath])}
       ref={handle => { if (handle) consoles.current.set(snapshot.project.id, handle); else consoles.current.delete(snapshot.project.id); }}
       snapshot={snapshot} session={session} aggregate={aggregate} query={query} clearQuery={() => setQuery("")} />)}
@@ -88,7 +81,7 @@ function SnapshotLogConsole({ snapshot, session, ...view }: { snapshot: Configur
   const revision = useChangeRevision(["runtime", "logs"], project.id);
   // A server that never ran has no lines to ask for.
   const enabled = runtime.phase !== "stopped" || runtime.startedAt !== null || snapshot.discovery.result === "unavailable" || snapshot.worktrees.some((w) => w.insights?.lastLaunchedAt);
-  const logs = useRuntimeLogs(session, project.id, `${revision}:${runtime.phase}`, { enabled });
+  const logs = useRuntimeLogs(session, project.id, `${revision}:${runtime.phase}`, enabled);
   return <LogConsole {...view} name={project.name} registrationId={project.id} port={project.port} phase={runtime.phase} startedAt={runtime.startedAt}
     noServer={withoutServer(snapshot)} place={snapshot.worktrees.find((w) => w.path === runtime.worktreePath)?.branch ?? runtime.worktreePath} logs={enabled ? logs : NO_LOGS} />;
 }
@@ -102,13 +95,11 @@ const LEVEL_CLASS = {
 } as const;
 
 /** The reader of one runtime's lines. Mount it per run (`startedAt` and worktree in its key): a new run starts a new view. */
-export function LogConsole({ name, registrationId, port, phase, startedAt, noServer, place, logs, aggregate, query, clearQuery, heading: Heading = "h3", ref }: {
+function LogConsole({ name, registrationId, port, phase, startedAt, noServer, place, logs, aggregate, query, clearQuery, ref }: {
   name: string; registrationId: string; port: number | null; phase: RegistrationPhase; startedAt: string | null; noServer: boolean;
   /** The branch or path of the runtime's worktree, when known. */
   place: string | null;
   logs: RuntimeLogs; aggregate: boolean; query: string; clearQuery: () => void;
-  /** `h5` inside a registration's own section, where the console is also shorter. */
-  heading?: "h3" | "h5";
   ref?: Ref<LogConsoleHandle>;
 }) {
   const { t, locale } = useI18n();
@@ -229,7 +220,7 @@ export function LogConsole({ name, registrationId, port, phase, startedAt, noSer
     {/* Below the page's own sticky header, so the project of the lines on screen is always named. */}
     <div className={cn("sticky top-[4.25rem] z-10 flex min-h-11 flex-wrap items-center gap-x-2 gap-y-1 rounded-t-lg bg-card px-3 py-1.5 sm:top-14", open ? "border-b" : "rounded-b-lg")}>
       {aggregate ? <CollapsibleTrigger asChild><Button variant="ghost" size="icon-sm" className="-ml-1.5" aria-label={t(expanded ? "logsView.collapse" : "logsView.expand", { project: name })}>{expanded ? <ChevronUp aria-hidden /> : <ChevronDown aria-hidden />}</Button></CollapsibleTrigger> : null}
-      <Heading tabIndex={-1} className="min-w-0 scroll-mt-20 rounded-sm text-sm font-semibold break-words focus-visible:outline-2 focus-visible:outline-primary">{name}</Heading>
+      <h3 tabIndex={-1} className="min-w-0 scroll-mt-20 rounded-sm text-sm font-semibold break-words focus-visible:outline-2 focus-visible:outline-primary">{name}</h3>
       <RuntimeBadge phase={phase} noServer={noServer} />
       <span className="text-xs text-muted-foreground">{t(active ? "logsView.currentRun" : phase === "failed" ? "logsView.serverFailureLogs" : startedAt ? "logsView.lastRun" : "logsView.noRun")}</span>
       <div className="ml-auto flex flex-wrap items-center gap-1">
@@ -259,7 +250,7 @@ export function LogConsole({ name, registrationId, port, phase, startedAt, noSer
         {logs.refresh ? <Button variant="outline" size="xs" onClick={logs.refresh}><RefreshCw aria-hidden />{t("viewState.retry")}</Button> : null}</AlertDescription></Alert> : null}
       {/* The viewport is a whole number of 1.25rem lines high and has no padding of its own: at the end no line is cut. */}
       <div className="bg-muted/30 py-2">
-        <ScrollArea className={cn("min-w-0", aggregate || Heading === "h5" ? "h-70" : "h-120 supports-[height:round(down,1px,1px)]:h-[max(20rem,round(down,100dvh_-_16rem,1.25rem))]")} horizontal={!wrap} viewportRef={viewport}
+        <ScrollArea className={cn("min-w-0", aggregate ? "h-70" : "h-120 supports-[height:round(down,1px,1px)]:h-[max(20rem,round(down,100dvh_-_16rem,1.25rem))]")} horizontal={!wrap} viewportRef={viewport}
           viewportProps={{ tabIndex: 0, role: "region", "aria-label": t("logsView.console"), onScroll, onKeyDown: (event) => { if (query && event.key === "Enter") { event.preventDefault(); move(event.shiftKey ? -1 : 1); } } }}>
           <pre className={cn("min-w-0 font-mono text-xs leading-5 [overflow-anchor:none]", wrap ? "whitespace-pre-wrap break-all" : "w-max min-w-full whitespace-pre")} data-log-lines>{lines.length ? lines.map((line, index) => {
             const parts = []; let cursor = 0;
@@ -277,7 +268,7 @@ export function LogConsole({ name, registrationId, port, phase, startedAt, noSer
       </div>
       <div className="flex min-h-11 flex-wrap items-center gap-x-4 gap-y-1 border-t px-3 py-1.5 text-xs text-muted-foreground">
         {place === null ? null : <Value kind={place.startsWith("/") ? "path" : "branch"} value={place} hideLabel className="max-w-full" />}
-        {noServer || port === null ? null : <span className="font-mono">{t("project.port")} {port}</span>}
+        {noServer || port === null ? null : <PortValue port={port} />}
         {startedAt ? <p>{t("logsView.started", { time: new Date(startedAt).toLocaleString(locale) })}</p> : null}
         <p>{t("logsView.retained", { count: lines.length })}{following ? "" : ` · ${t("logsView.paused")}`}{truncated ? ` · ${t("logsView.matchLimit")}` : ""}{logs.truncated ? ` · ${t("logsView.truncated")}` : ""}</p>
         {following ? null : <Button size="sm" className="ml-auto" variant={hasNew ? "default" : "outline"} onClick={resume}><ArrowDown aria-hidden />{t(hasNew ? "logsView.newEntries" : "logsView.bottom")}</Button>}

@@ -45,9 +45,11 @@ const EDITOR_TITLES = {
  * session. There is no separate Knowledge credential, sign-in or disconnect.
  * The credential is never rendered or put into a key.
  */
-export function KnowledgeDashboard({ credential, coordination, access, change, onSessionLost }: {
+export function KnowledgeDashboard({ credential, coordination, access, change, onSessionLost, takeSearchFocus }: {
   credential: ProjectReadCredential; coordination: TabCoordination; access: KnowledgeAccess;
   change: KnowledgeChange; onSessionLost?: () => void;
+  /** True once after the view was opened to search: its search field takes the focus. */
+  takeSearchFocus: () => boolean;
 }) {
   const { t } = useI18n();
   const [mode, setMode] = useEditorMode();
@@ -121,7 +123,7 @@ export function KnowledgeDashboard({ credential, coordination, access, change, o
       : !projects.items.length && <p className="max-w-prose text-sm text-muted-foreground">{t("knowledge.noProjectsHelp")}</p>)}
     {notice && <p role="status" className="text-sm text-success-foreground">{t("knowledge.saved")}</p>}
     {selection.tab === "memory" ? selection.projectId && <MemoryPanel key={scope} token={token} access={access} principalId={identity.principal.id} projectId={selection.projectId} recordId={selection.recordId}
-      writable={writable} approval={approval} changeVersion={model.refreshVersion} onSelect={(tab, id, replyId, fromSearch) => navigate(tab, id, selection.projectId, replyId, fromSearch)} /> : selection.projectId && <>
+      writable={writable} approval={approval} changeVersion={model.refreshVersion} takeSearchFocus={takeSearchFocus} onSelect={(tab, id, replyId, fromSearch) => navigate(tab, id, selection.projectId, replyId, fromSearch)} /> : selection.projectId && <>
       <div className={cn("shrink-0 space-y-2", selection.recordId && "hidden lg:block")}>
         {project && !writable && <p className="text-sm text-muted-foreground">{t("knowledge.readOnly")}</p>}
         <RecordToolbar key={`${selection.projectId}:${selection.tab}`} tasks={tasks} filters={filters} counts={model.counts} onApply={applyFilters} onClear={clearFilters}>

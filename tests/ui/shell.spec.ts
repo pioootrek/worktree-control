@@ -415,3 +415,19 @@ test("every view fits a 320 px screen with the sidebar in a sheet", async ({ pag
     expect(await page.evaluate(() => document.documentElement.scrollWidth), label).toBeLessThanOrEqual(320);
   }
 });
+
+test("a view whose code the controller no longer serves says so and offers to reload the page", async ({ page }) => {
+  await mountDashboard(page);
+  // As after an update, while the page of the earlier version is still open.
+  await page.route("**/_next/static/**", route => route.fulfill({ status: 404, body: "" }));
+  await openView(page, "dashboard.navAnalysis");
+  const failure = page.getByRole("main").getByRole("alert").filter({ hasText: en("shell.partUnavailable") });
+  await expect(failure).toBeVisible();
+  await openView(page, "dashboard.navTests");
+  await expect(page.locator("[data-tests-dashboard]")).toBeVisible();
+
+  await page.unroute("**/_next/static/**");
+  await openView(page, "dashboard.navAnalysis");
+  await failure.getByRole("button", { name: en("viewState.retry"), exact: true }).click();
+  await expect(page.locator("[data-analysis-dashboard]")).toBeVisible();
+});

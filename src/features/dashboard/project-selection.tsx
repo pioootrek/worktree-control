@@ -1,24 +1,17 @@
 "use client";
 
-import { useCallback, useSyncExternalStore } from "react";
+import { useCallback, useState } from "react";
 
-import { readStoredValue, storageKey, writeStoredValue } from "@/lib/browser-storage";
+import { readStoredValue, removeStoredValue, writeStoredValue } from "@/lib/browser-storage";
 import type { WorkspaceSession } from "./workspace-session";
 
-export const ALL_PROJECTS = "__all_projects__";
-
-/** An account sees other registrations than the installation, so each has a choice of its own. */
-const STORAGE_NAMES: Record<WorkspaceSession["kind"], string> = {
-  installation: "project-selection", open: "project-selection", account: "account-project-selection",
-};
+const STORAGE_NAME = "project-selection";
 const STORAGE_VERSION = 1;
 
 interface StoredProjectSelection {
   version: typeof STORAGE_VERSION;
   projectId: string;
 }
-
-const SELECTION_EVENT = "worktree-control-project-selection-change";
 
 function readSelection(value: string | null): string | null {
   if (!value) return null;
@@ -30,28 +23,29 @@ function readSelection(value: string | null): string | null {
   }
 }
 
-const getServerSnapshot = () => null;
-
-/** The registration chosen last in this browser (or `ALL_PROJECTS`), null before the first choice. It may not be listed any more. */
-export function useProjectSelection(kind: WorkspaceSession["kind"]): { selectedProjectId: string | null; selectProject: (projectId: string) => void } {
-  const name = STORAGE_NAMES[kind];
-  const subscribe = useCallback((notify: () => void) => {
-    const onStorage = (event: StorageEvent) => { if (event.key === storageKey(name)) notify(); };
-    window.addEventListener("storage", onStorage);
-    window.addEventListener(SELECTION_EVENT, notify);
-    return () => {
-      window.removeEventListener("storage", onStorage);
-      window.removeEventListener(SELECTION_EVENT, notify);
-    };
-  }, [name]);
-  const getSnapshot = useCallback(() => readSelection(readStoredValue(window.localStorage, name)), [name]);
-  const selectedProjectId = useSyncExternalStore(subscribe, getSnapshot, getServerSnapshot);
-
-  const selectProject = useCallback((projectId: string) => {
+/**
+ * The registration (or `ALL_PROJECTS`) a session works in when the address names none, null before the first choice. It
+ * may not be listed any more. The installation starts from the choice this browser remembers; an account's choice ends
+ * with its session, because the next one in this browser may belong to somebody else. For the browser only.
+ */
+export function useProjectSelection(kind: WorkspaceSession["kind"]) {
+  const remembered = kind !== "account";
+  const [choice, setChoice] = useState(() => (remembered ? readSelection(readStoredValue(window.localStorage, STORAGE_NAME)) : null));
+  const choose = useCallback((projectId: string) => {
+    setChoice(projectId);
+    if (!remembered) return;
     const stored: StoredProjectSelection = { version: STORAGE_VERSION, projectId };
-    writeStoredValue(window.localStorage, name, JSON.stringify(stored));
-    window.dispatchEvent(new Event(SELECTION_EVENT));
-  }, [name]);
+    writeStoredValue(window.localStorage, STORAGE_NAME, JSON.stringify(stored));
+  }, [remembered]);
+  /** `keep` holds a project that was opened, but not chosen, for this session alone. */
+  return { choice, choose, keep: setChoice };
+}
 
-  return { selectedProjectId, selectProject };
+/** Removes the account's choice that an earlier build stored. */
+export function removeAccountSelection(): void {
+  try {
+    removeStoredValue(window.localStorage, "account-project-selection");
+  } catch {
+    // Without storage nothing was stored.
+  }
 }

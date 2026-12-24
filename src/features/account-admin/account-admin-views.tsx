@@ -6,8 +6,8 @@ import { FilterSelect } from "@/components/filter-select";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
 import { ViewEmpty, ViewLoading } from "@/components/view-state";
+import { ViewSearch } from "@/features/commands";
 import { useI18n } from "@/i18n/provider";
 import { cn } from "@/lib/utils";
 import { AlertTriangle, ArrowLeft, ChevronLeft, ChevronRight, LogOut, RefreshCw, Settings2 } from "lucide-react";
@@ -207,7 +207,7 @@ export const AccountList = forwardRef<HTMLHeadingElement, {
       </div>
       {list.items && list.items.length > 0 && (
         <div className="flex flex-wrap gap-2">
-          <Input ref={search} type="search" data-view-search aria-label={t("accountAdmin.search")} placeholder={t("accountAdmin.searchHint")} value={filter.query}
+          <ViewSearch ref={search} aria-label={t("accountAdmin.search")} placeholder={t("accountAdmin.searchHint")} value={filter.query}
             autoComplete="off" spellCheck={false} className="min-w-0 flex-1 basis-48"
             onChange={event => setFilter({ ...filter, query: event.target.value })} />
           <FilterSelect label={t("accountAdmin.detail.kind")} value={filter.kind}

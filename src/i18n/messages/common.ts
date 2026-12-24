@@ -26,7 +26,6 @@ const pl = {
   "operation.restart": "restartu",
   "operation.switch": "przełączenia",
 
-  "http.error": "Błąd HTTP {status}",
 
   "copy.path": "Kopiuj ścieżkę",
   "copy.branch": "Kopiuj nazwę gałęzi",
@@ -99,7 +98,6 @@ const en: Record<keyof typeof pl, string> = {
   "operation.restart": "restart",
   "operation.switch": "switch",
 
-  "http.error": "HTTP error {status}",
 
   "copy.path": "Copy path",
   "copy.branch": "Copy branch",

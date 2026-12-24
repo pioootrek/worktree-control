@@ -2,7 +2,7 @@ import { expect, test, type Locator, type Page } from "@playwright/test";
 
 import { rolePermissions, type ProjectRole } from "../../src/features/account-admin/account-admin-client";
 import { translate, type TranslationKey } from "../../src/i18n/messages";
-import { mountAccount } from "./account-fixture";
+import { FIXTURE_PROJECT_ID, mountAccount } from "./account-fixture";
 import {
   accountOperationsFixture, nextRevision, OTHER_PROJECT, PROJECT, publicError, SELF_ID, setProjectRoles, type AccountOperationCall, type AccountOperationsFixture,
 } from "./account-operations-fixture";
@@ -143,6 +143,21 @@ test("a maintainer without account.list pages through every grantee, Back and Fo
 
   expectCookieOnly(ops.calls);
   for (const call of calls(ops, "role.list")) expect(call.key).toBeNull();
+  expect(fixture.errors).toEqual([]);
+});
+
+test("a listed project opens by its name, which then stands above its roles with its ID to copy", async ({ page }) => {
+  const ops = accountOperationsFixture();
+  setProjectRoles(ops, "agent-ci", FIXTURE_PROJECT_ID, ["executor"]);
+  const fixture = await mountAccount(page, { preAuthenticated: true, accountOperations: ops, search: "?view=roles" });
+  const choice = page.getByRole("combobox", { name: new RegExp(`^${en("aggregate.project")} `) });
+  await choice.click();
+  await page.getByRole("option", { name: /^Fixture Web/ }).click();
+  await expect(page).toHaveURL(new RegExp(`rolesProject=${FIXTURE_PROJECT_ID}$`));
+  await expect(page.getByRole("heading", { name: "Fixture Web", exact: true })).toBeVisible();
+  await expect(roleRow(page, "agent-ci")).toContainText(en("accountRoles.role.executor"));
+  await expect(page.locator("[data-roles-project]").getByRole("button", { name: en("copy.id"), exact: true }).first()).toBeAttached();
+  await expect(choice).toHaveAccessibleName(`${en("aggregate.project")} Fixture Web`);
   expect(fixture.errors).toEqual([]);
 });
 

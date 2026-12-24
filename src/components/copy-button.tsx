@@ -1,10 +1,10 @@
 "use client";
 
 import { Check, Copy } from "lucide-react";
-import { Popover } from "radix-ui";
 import { useEffect, useId, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
+import { Popover, PopoverAnchor, PopoverContent } from "@/components/ui/popover";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useI18n } from "@/i18n/provider";
 import { writeClipboard } from "@/lib/clipboard";
@@ -34,8 +34,8 @@ export function CopyButton({ value, label, showValue = false, className }: {
   const copy = async () => setState(await writeClipboard(value) ? "copied" : "manual");
 
   return (
-    <Popover.Root open={state === "manual"} onOpenChange={open => { if (!open) setState("idle"); }}>
-      <Popover.Anchor asChild>
+    <Popover open={state === "manual"} onOpenChange={open => { if (!open) setState("idle"); }}>
+      <PopoverAnchor asChild>
         <span className="relative inline-flex shrink-0">
           <Tooltip>
             <TooltipTrigger asChild>
@@ -52,25 +52,23 @@ export function CopyButton({ value, label, showValue = false, className }: {
           </Tooltip>
           <span aria-live="polite" className="sr-only select-none">{state === "copied" ? t("copy.done") : ""}</span>
         </span>
-      </Popover.Anchor>
-      <Popover.Portal>
-        <Popover.Content align="end" sideOffset={4} collisionPadding={8} aria-label={label}
-          className="z-50 grid w-80 max-w-[calc(100vw-1rem)] gap-2 rounded-lg border bg-popover p-3 text-xs text-popover-foreground shadow-md outline-none"
-          onOpenAutoFocus={event => {
-            event.preventDefault();
-            text.current?.focus();
-            text.current?.select();
-          }}
-          onCloseAutoFocus={event => {
-            event.preventDefault();
-            // Whatever the user moved to by closing keeps the focus.
-            if (document.activeElement === document.body) button.current?.focus({ preventScroll: true });
-          }}>
-          <p id={helpId}>{t("copy.manual")}</p>
-          <textarea ref={text} readOnly rows={3} value={value} aria-label={t("copy.manualText")} aria-describedby={helpId} spellCheck={false}
-            className="w-full min-w-0 resize-none rounded-md border border-input bg-muted px-2 py-1.5 font-mono text-xs break-all outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50" />
-        </Popover.Content>
-      </Popover.Portal>
-    </Popover.Root>
+      </PopoverAnchor>
+      <PopoverContent align="end" collisionPadding={8} aria-label={label}
+        className="w-80 max-w-[calc(100vw-1rem)] gap-2 text-xs"
+        onOpenAutoFocus={event => {
+          event.preventDefault();
+          text.current?.focus();
+          text.current?.select();
+        }}
+        onCloseAutoFocus={event => {
+          event.preventDefault();
+          // Whatever the user moved to by closing keeps the focus.
+          if (document.activeElement === document.body) button.current?.focus({ preventScroll: true });
+        }}>
+        <p id={helpId}>{t("copy.manual")}</p>
+        <textarea ref={text} readOnly rows={3} value={value} aria-label={t("copy.manualText")} aria-describedby={helpId} spellCheck={false}
+          className="w-full min-w-0 resize-none rounded-md border border-input bg-muted px-2 py-1.5 font-mono text-xs break-all outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50" />
+      </PopoverContent>
+    </Popover>
   );
 }

@@ -17,14 +17,13 @@ import { discoveryFailureText } from "./test-run-model";
  * Queues a test from the installation dashboard. A failed enqueue or preset write is shown inside the dialog by
  * `TestPanel`, never through the dashboard's error line behind the modal.
  */
-export function TestRunDialog({ snapshots, ...form }: RunFormProps) {
+export function TestRunDialog({ open, onOpenChange, snapshots, ...form }: RunFormProps & { open: boolean; onOpenChange: (open: boolean) => void }) {
   const { t } = useI18n();
-  const [open, setOpen] = useState(false);
-  return <Dialog open={open} onOpenChange={setOpen}>
+  return <Dialog open={open} onOpenChange={onOpenChange}>
     <DialogTrigger asChild><Button disabled={!snapshots.length}><Play aria-hidden />{t("tests.run")}</Button></DialogTrigger>
     <DialogContent closeLabel={t("common.close")} className="sm:max-w-lg">
       <DialogHeader><DialogTitle>{t("tests.run")}</DialogTitle><DialogDescription>{t("testView.runDescription")}</DialogDescription></DialogHeader>
-      {open ? <RunForm snapshots={snapshots} {...form} onQueued={() => setOpen(false)} /> : null}
+      {open ? <RunForm snapshots={snapshots} {...form} onQueued={() => onOpenChange(false)} /> : null}
     </DialogContent>
   </Dialog>;
 }

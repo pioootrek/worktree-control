@@ -5,7 +5,6 @@ import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { ViewEmpty } from "@/components/view-state";
 import { useI18n } from "@/i18n/provider";
-import { cn } from "@/lib/utils";
 import { AlertTriangle, RefreshCw } from "lucide-react";
 import { installationCredential, type AccountAdminCredential, type AccountId } from "./account-admin-client";
 import { AccountDetailPanel, AccountList, AdminRefusal } from "./account-admin-views";
@@ -21,16 +20,14 @@ import { useAccountAdministration } from "./use-account-administration";
  * Accounts and Roles views. Mount it under a key of the token: changing the
  * credential or leaving cancels reads and drops every row.
  */
-export function InstallationAccountsSection({ token, openAccess, split = false }: {
+export function InstallationAccountsSection({ token, openAccess }: {
   token: string;
   /** The dashboard's open-mode placeholder; it is recognized here and never sent. */
   openAccess: string;
-  /** Puts the detail beside the list on a wide screen, for a view; a dialog shows one at a time. */
-  split?: boolean;
 }) {
   const { t } = useI18n();
   const credential = useMemo(() => installationCredential(token, openAccess), [token, openAccess]);
-  return credential ? <InstallationAccounts credential={credential} split={split} /> : (
+  return credential ? <InstallationAccounts credential={credential} /> : (
     <Alert data-account-refusal="credential">
       <AlertTriangle aria-hidden />
       <AlertTitle>{t("accountAdmin.installation.credentialTitle")}</AlertTitle>
@@ -39,7 +36,7 @@ export function InstallationAccountsSection({ token, openAccess, split = false }
   );
 }
 
-function InstallationAccounts({ credential, split }: { credential: AccountAdminCredential; split: boolean }) {
+function InstallationAccounts({ credential }: { credential: AccountAdminCredential }) {
   const { t } = useI18n();
   const section = useRef<HTMLDivElement>(null);
   const listHeading = useRef<HTMLHeadingElement>(null);
@@ -80,11 +77,11 @@ function InstallationAccounts({ credential, split }: { credential: AccountAdminC
         )}
       </div>
       {refusal ? <AdminRefusal access={refusal} onRetry={admin.reload} /> : (
-        <div className={cn("grid min-w-0 gap-6", split && "lg:grid-cols-[minmax(0,1fr)_minmax(0,1.3fr)]")}>
+        <div className="grid min-w-0 gap-6 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.3fr)]">
           {/* The list stays mounted under an open detail, so Back finds its search as it was. */}
           <AccountList
             ref={listHeading}
-            className={detail ? cn("hidden", split && "lg:grid") : undefined}
+            className={detail ? "hidden lg:grid" : undefined}
             list={list}
             selectedId={detail?.accountId ?? null}
             hasPrevious={admin.hasPrevious}
@@ -99,9 +96,9 @@ function InstallationAccounts({ credential, split }: { credential: AccountAdminC
               detail={detail}
               isSelf={false}
               onBack={() => { returnTo.current = detail.accountId; admin.closeDetail(); }}
-              backClassName={split ? "lg:hidden" : undefined}
+              backClassName={"lg:hidden"}
             />
-          ) : split && <div className="hidden lg:block"><ViewEmpty title={t("accountAdmin.detail.choose")} /></div>}
+          ) : <div className="hidden lg:block"><ViewEmpty title={t("accountAdmin.detail.choose")} /></div>}
         </div>
       )}
     </div>

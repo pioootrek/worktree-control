@@ -5,9 +5,9 @@ import { Fragment, useEffect, useId, useState } from "react";
 
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { ViewEmpty, ViewLoading } from "@/components/view-state";
+import { ViewSearch } from "@/features/commands";
 import { bytes } from "@/features/storage/resource-summary";
 import { Disclosure, Figures } from "@/features/system/disclosure";
 import type { Translate } from "@/i18n/messages";
@@ -119,7 +119,7 @@ function SessionTable({ snapshot, now }: { snapshot: McpSnapshotView; now: numbe
   if (!snapshot.sessions.length) return <ViewEmpty title={t("mcpSessions.empty")} />;
   return (
     <div className="grid min-w-0 gap-2">
-      <Input type="search" data-view-search aria-label={t("mcpSessions.search")} placeholder={t("mcpSessions.searchHint")} className="max-w-sm" value={query} onChange={event => setQuery(event.target.value)} />
+      <ViewSearch aria-label={t("mcpSessions.search")} placeholder={t("mcpSessions.searchHint")} className="max-w-sm" value={query} onChange={event => setQuery(event.target.value)} />
       {rows.length ? (
         <div className="overflow-hidden rounded-lg border">
           <Table className="table-fixed">

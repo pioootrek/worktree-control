@@ -417,3 +417,28 @@ test("a run queued again becomes the choice the run dialog offers", async ({ pag
   expect(enqueued(tests).map(call => call.body)).toEqual([expect.objectContaining({ registrationId: "web", worktreePath: "/fixture/alt", presetId: "node:check" })]);
   expect(errors).toEqual([]);
 });
+
+test("arrows, j and k move between the runs, and Enter opens the one with the focus", async ({ page }) => {
+  const data = dashboardFixture();
+  data.projects[0].testRuns = [1, 2, 3].map(n => testRunFixture({ runId: fixtureRunId(n), presetId: `node:check-${n}`, queuedAt: new Date(Date.now() - n * 60_000).toISOString() }));
+  const { errors } = await mountDashboard(page, data);
+  await openSection(page, "Tests", 1280);
+  await page.getByRole("tab", { name: en("testView.history"), exact: true }).click();
+  const run = (n: number) => page.getByRole("tabpanel").getByRole("button", { name: en("testView.detailsFor", { name: `check-${n}`, branch: "main" }), exact: true });
+  await run(1).focus();
+  await page.keyboard.press("ArrowDown");
+  await expect(run(2)).toBeFocused();
+  await page.keyboard.press("j");
+  await page.keyboard.press("j");
+  await expect(run(3)).toBeFocused();
+  await page.keyboard.press("k");
+  await expect(run(2)).toBeFocused();
+  await page.keyboard.press("Home");
+  await expect(run(1)).toBeFocused();
+  await page.keyboard.press("End");
+  await page.keyboard.press("Enter");
+  await expect(page.getByRole("dialog", { name: "check-3", exact: true })).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(run(3)).toBeFocused();
+  expect(errors).toEqual([]);
+});

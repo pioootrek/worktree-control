@@ -19,6 +19,9 @@ export async function selectLanguage(page: Page, locale: Locale = "en") {
   await page.getByRole("menuitem", { name: translate(locale, "language.label"), exact: true }).click();
 }
 
+/** The project shown in Knowledge; the control's own name also says what it chooses. */
+export const knowledgeProject = (page: Page) => page.getByLabel(translate("en", "knowledge.project"), { exact: true }).locator("span").last();
+
 /** Project management, from the project list or, without any project, from the empty page. */
 export async function openProjectManagement(page: Page, locale: Locale = "en") {
   const manage = page.getByRole("button", { name: translate(locale, "project.manage"), exact: true });

@@ -9,7 +9,7 @@ import { COORDINATION_HEADER, COORDINATION_STORAGE_KEY, secretPlacement, type Co
 import { quiet } from "./dashboard-fixture";
 import { expectOnlyTabBinding, LIST_READ, openSecurity, signOut, STATUS_READ, WORKTREES_READ, unauthenticatedRead, workspace, en } from "./account-support";
 import { runCommand } from "./account-projects-support";
-import { mainNavigation, openView } from "./shell-actions";
+import { knowledgeProject, mainNavigation, openView } from "./shell-actions";
 
 // ---------------------------------------------------------------------------
 // Knowledge (D3-2b, D3-2c): the account's Knowledge view runs on the
@@ -66,7 +66,7 @@ test("Knowledge runs on the operations surface with the session cookie and the t
 
   await openView(page, "knowledge.title");
   // Knowledge discovers the projects the session may read; there is no separate Knowledge project list.
-  await expect(page.getByLabel("Knowledge project", { exact: true })).toHaveText("Fixture Web");
+  await expect(knowledgeProject(page)).toHaveText("Fixture Web");
   await expect.poll(() => knowledgeCalls(fixture, "tasks").length).toBeGreaterThan(0);
   expect(knowledgeCalls(fixture, "tasks")[0]!.input).toMatchObject({ projectId: FIXTURE_PROJECT_ID, offset: 0 });
   const knowledgePhase = () => fixture.coordination.reads.slice(projectsPhase);
@@ -128,7 +128,7 @@ function accountKnowledge(call: KnowledgeCall): KnowledgeAnswer {
 async function expectLinkedTask(page: Page, task = linkedTask) {
   await expect(mainNavigation(page).getByRole("button", { name: en("knowledge.title"), exact: true })).toHaveAttribute("aria-current", "page");
   await expect(page.getByRole("tab", { name: "Backlog", exact: true })).toHaveAttribute("aria-selected", "true");
-  await expect(page.getByLabel("Knowledge project", { exact: true })).toHaveText(linkedProject.name);
+  await expect(knowledgeProject(page)).toHaveText(linkedProject.name);
   await expect(page.getByRole("heading", { name: task.title, exact: true })).toBeVisible();
   const params = new URL(page.url()).searchParams;
   expect(params.get("view")).toBe("knowledge");
@@ -402,7 +402,7 @@ test("account Knowledge without a role names the missing permission, reads nothi
 
   fixture.projects = [knowledgeOnlyProject(linkedProject.id, linkedProject.name, rolePermissions("reader"))];
   await runCommand(page, "shell.refreshList");
-  await expect(page.getByLabel("Knowledge project", { exact: true })).toHaveText(linkedProject.name);
+  await expect(knowledgeProject(page)).toHaveText(linkedProject.name);
   await expect(page.getByRole("link", { name: linkedTask.title, exact: true })).toBeVisible();
   await expect(mainNavigation(page).getByRole("button", { name: en("knowledge.title"), exact: true })).toHaveAttribute("aria-current", "page");
   expect(legacyKnowledgeRequests(fixture)).toEqual([]);
@@ -419,7 +419,7 @@ for (const failing of ["session.describe", "project.list"] as const) {
     const knowledge = page.locator("[data-knowledge-workspace]");
     const help = knowledge.getByText(en("knowledge.noProjectsHelp"), { exact: true });
     const alerts = knowledge.getByRole("alert");
-    const select = page.getByLabel("Knowledge project", { exact: true });
+    const select = knowledgeProject(page);
     const refresh = knowledge.getByRole("button", { name: en("knowledge.refresh"), exact: true });
     const knowledgeTab = (key: TranslationKey) => knowledge.getByRole("tab", { name: en(key), exact: true });
     // The view's own identity reads are unbound; a bound `session.describe` only confirms a binding.
@@ -552,7 +552,7 @@ test("the manual refresh after a first role grant sends one Knowledge read at a 
       await fixture.releaseHeld(path, { status: answer.status ?? 200, json: answer.json });
     }
 
-    await expect(page.getByLabel("Knowledge project", { exact: true })).toHaveText(linkedProject.name);
+    await expect(knowledgeProject(page)).toHaveText(linkedProject.name);
     await expect(page.getByRole("link", { name: linkedTask.title, exact: true })).toBeVisible();
     await expect(page.getByText(en("knowledge.readOnly"), { exact: true })).toBeVisible();
     await expect(page.getByRole("button", { name: en("knowledge.addTask"), exact: true })).toBeDisabled();

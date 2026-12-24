@@ -18,7 +18,7 @@ const STATE_ICON: Record<WebExportView["state"], typeof CheckCircle2> = {
 };
 
 /** Status and actions of the managed Godot Web export of one registration. */
-export function WebExportPanel({ name, registrationId, mappingVersion, port, running, status, session, rebuildable = true, heading: Heading = "h3" }: {
+export function WebExportPanel({ name, registrationId, mappingVersion, port, running, status, session, rebuildable }: {
   name: string;
   registrationId: string;
   mappingVersion: number | null;
@@ -28,8 +28,7 @@ export function WebExportPanel({ name, registrationId, mappingVersion, port, run
   status: WebExportView | null;
   session: SystemSession | null;
   /** A hint of `runtime:control`; without it no rebuild is offered. */
-  rebuildable?: boolean;
-  heading?: "h3" | "h5";
+  rebuildable: boolean;
 }) {
   const { t, locale } = useI18n();
   const [pending, setPending] = useState(false);
@@ -53,7 +52,7 @@ export function WebExportPanel({ name, registrationId, mappingVersion, port, run
   return <section data-web-export className="mb-4 grid gap-2 rounded-lg border px-3 py-2.5" aria-labelledby={`web-export-${registrationId}`}>
     <div className="flex flex-wrap items-center justify-between gap-3">
       <div className="flex min-w-0 flex-wrap items-center gap-2">
-        <Heading id={`web-export-${registrationId}`} className="text-sm font-medium">{t("webExport.title")}</Heading>
+        <h3 id={`web-export-${registrationId}`} className="text-sm font-medium">{t("webExport.title")}</h3>
         <Badge variant={state === "failed" ? "destructive" : state === "ready" ? "secondary" : "outline"} role="status" aria-live="polite">
           <Icon className={state === "queued" || state === "building" ? "animate-spin motion-reduce:animate-none" : undefined} aria-hidden />
           {t(`webExport.state.${state}`)}

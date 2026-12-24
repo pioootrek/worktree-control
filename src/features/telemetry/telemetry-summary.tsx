@@ -19,14 +19,13 @@ type TestResourceStatistic = TestMetrics["resources"]["cpu"]["populations"][Test
 const POOR = 0.7;
 const GOOD = 0.9;
 
-export function TelemetrySummary({ metrics, newest, filters, setFilters, headingLevel = 3 }: {
+export function TelemetrySummary({ metrics, newest, filters, setFilters }: {
   metrics: TestMetrics;
   /** The newest runs of the period, newest first: what the trend is read from. */
-  newest: readonly TelemetryEntry[]; filters: TelemetryFilters; setFilters: (next: Partial<TelemetryFilters>) => void; headingLevel?: 3 | 5;
+  newest: readonly TelemetryEntry[]; filters: TelemetryFilters; setFilters: (next: Partial<TelemetryFilters>) => void;
 }) {
   const { t, locale } = useI18n();
   const phasesId = useId();
-  const Heading = `h${headingLevel}` as const;
   const [chosen, setChosen] = useState<TestMetricPopulation>("completed_execution");
   const population = metrics.populations[chosen].count > 0 || chosen === "completed_execution" ? chosen : "completed_execution";
   const completed = metrics.populations.completed_execution;
@@ -50,7 +49,6 @@ export function TelemetrySummary({ metrics, newest, filters, setFilters, heading
     ? t("analysis.verdict.slower", { presets: slower.slice(0, 3).map(({ presetId, change }) => `${presetLabel(presetId)} (+${Math.round(change * 100)}%)`).join(", ") })
     : t(compared ? "analysis.verdict.steady" : "analysis.verdict.noTrend");
   const note = (text: string, small: boolean) => <span className={small ? "text-warning-foreground" : undefined}>{text}</span>;
-  const level = headingLevel === 5 ? 5 : 4;
 
   return <div className="space-y-6">
     <div data-analysis-kpis data-analysis-tone={tone}>
@@ -63,18 +61,18 @@ export function TelemetrySummary({ metrics, newest, filters, setFilters, heading
     </div>
 
     <div className="grid gap-x-8 gap-y-4 md:grid-cols-2">
-      <Distribution headingLevel={level} title={t("analysis.commandResult")} total={matched} actionLabel={(label) => t("analysis.filterBy", { label })}
+      <Distribution title={t("analysis.commandResult")} total={matched} actionLabel={(label) => t("analysis.filterBy", { label })}
         items={PROCESS_OUTCOMES.map((outcome) => ({ key: outcome, count: metrics.processOutcomes[outcome], tone: commandToneKey[outcome],
           label: outcome === "unknown" ? t("analysis.command.unknown") : t(`testPhase.${outcome}`), selected: filters.processOutcome === outcome,
           onSelect: () => setFilters({ processOutcome: filters.processOutcome === outcome ? null : outcome }) }))} />
-      <Distribution headingLevel={level} title={t("analysis.sourceCheck")} total={matched} actionLabel={(label) => t("analysis.filterBy", { label })}
+      <Distribution title={t("analysis.sourceCheck")} total={matched} actionLabel={(label) => t("analysis.filterBy", { label })}
         items={ATTRIBUTIONS.map((source) => ({ key: source, count: metrics.sourceAttributions[source], tone: sourceToneKey[source],
           label: t(`analysis.source.${source}`), selected: filters.attribution === source,
           onSelect: () => setFilters({ attribution: filters.attribution === source ? null : source }) }))} />
     </div>
 
     <section aria-labelledby={phasesId} className="space-y-3">
-      <Heading id={phasesId} className="text-sm font-medium">{t("analysis.whereTime")}</Heading>
+      <h3 id={phasesId} className="text-sm font-medium">{t("analysis.whereTime")}</h3>
       <div role="group" aria-label={t("analysis.population.label")} className="flex flex-wrap gap-1.5">
         {POPULATIONS.filter((name) => name === "completed_execution" || metrics.populations[name].count > 0).map((name) => (
           <button key={name} type="button" aria-pressed={population === name} onClick={() => setChosen(name)}
@@ -117,7 +115,7 @@ function PhaseTable({ statistics }: { statistics: TestMetrics["populations"][Tes
         {[...PHASE_KEYS, "totalMs" as const].map((key) => {
           const statistic = statistics[key];
           return <TableRow key={key} className={key === "totalMs" ? "border-t-2 font-medium" : undefined}>
-            <TableCell className="min-w-36 whitespace-normal">
+            <TableCell className="min-w-28 whitespace-normal">
               <p>{t(`analysis.duration.${key}`)}</p>
               {key !== "totalMs" ? <div className="relative mt-1 h-1.5 w-full max-w-64 overflow-hidden rounded-full bg-muted" aria-hidden>
                 <span className="absolute inset-y-0 left-0 bg-primary/30" style={{ width: width(statistic.p95Ms) }} />

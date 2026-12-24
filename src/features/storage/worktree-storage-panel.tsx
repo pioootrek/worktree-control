@@ -37,7 +37,6 @@ export function WorktreeStoragePanel({
   manageable = true,
   refresh,
   deleteCache,
-  heading = "h3",
 }: {
   /** The registration both writes address; another one may list the same worktree. */
   name: string;
@@ -50,8 +49,6 @@ export function WorktreeStoragePanel({
   manageable?: boolean;
   refresh: (path: string) => Promise<void>;
   deleteCache: (path: string) => Promise<void>;
-  /** `h5` inside a registration's own section. */
-  heading?: "h3" | "h5";
 }) {
   const { locale, t } = useI18n();
   const [operationError, setOperationError] = useState<string | null>(null);
@@ -137,12 +134,12 @@ export function WorktreeStoragePanel({
         </div>
         {blocked ? <p className="text-xs text-muted-foreground">{blocked}</p> : null}
       </div> : null}
-      {selected ? <StorageMeasurement selected={selected} scanning={scanning} heading={heading} /> : null}
+      {selected ? <StorageMeasurement selected={selected} scanning={scanning} /> : null}
     </div>
   );
 }
 
-function StorageMeasurement({ selected, scanning, heading: Heading }: { selected: StorageView; scanning: boolean; heading: "h3" | "h5" }) {
+function StorageMeasurement({ selected, scanning }: { selected: StorageView; scanning: boolean }) {
   const { locale, t } = useI18n();
   if (!selected.measuredAt) {
     if (scanning) return (
@@ -180,7 +177,7 @@ function StorageMeasurement({ selected, scanning, heading: Heading }: { selected
 
       {history.length > 0 && (
         <div className="border-t pt-4">
-          <Heading className="text-sm font-medium">{t("storage.history")}</Heading>
+          <h3 className="text-sm font-medium">{t("storage.history")}</h3>
           <SizeChart className="mt-2 h-24" label={t("storage.historyDescription")} series={[
             { name: "total", values: history.map(point => point.totalBytes), className: "text-muted-foreground" },
             { name: "next", values: history.map(point => point.nextBytes), className: "text-primary" },
@@ -196,7 +193,7 @@ function StorageMeasurement({ selected, scanning, heading: Heading }: { selected
       )}
 
       <div className="border-t pt-4">
-        <Heading className="mb-2 text-sm font-medium">{t("storage.largestDirectories")}</Heading>
+        <h3 className="mb-2 text-sm font-medium">{t("storage.largestDirectories")}</h3>
         {topDirectories.length ? <SizeList items={topDirectories} /> : <p className="text-sm text-muted-foreground">{t("storage.noDirectories")}</p>}
       </div>
     </>

@@ -3,6 +3,7 @@ import type { ReactNode } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { withoutServer, type ConfiguredSnapshot } from "@/features/configuration/configuration-model";
+import { useRowKeys } from "@/features/projects/worktree-row-keys";
 import { RuntimeBadge } from "@/features/runtime/runtime-badge";
 import { useI18n } from "@/i18n/provider";
 import { cn } from "@/lib/utils";
@@ -18,6 +19,7 @@ export const percent = (value: number | null, locale: string) => value === null 
 
 const MIDDLE = "hidden md:table-cell";
 const WIDE = "hidden lg:table-cell";
+const ROW_BUTTON = "[data-detail-identity]";
 
 /** The row's name opens its details, and its hit area covers the whole row. */
 function RowButton({ kind, id, name, children, onOpen }: { kind: DetailKind; id: string; name: string; children: ReactNode; onOpen: OpenDetail }) {
@@ -44,6 +46,7 @@ const Swatch = ({ className }: { className: string }) => <span aria-hidden class
 /** One row per worktree; the bars share one scale, so the longest one takes the most space. */
 export function StorageTable({ rows, largest, aggregate, onOpen }: { rows: StorageRow[]; largest: number; aggregate: boolean; onOpen: OpenDetail }) {
   const { t, locale } = useI18n();
+  const onKeyDown = useRowKeys(ROW_BUTTON);
   return (
     <>
       <p className="mb-2 flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted-foreground">
@@ -51,7 +54,7 @@ export function StorageTable({ rows, largest, aggregate, onOpen }: { rows: Stora
         <span><Swatch className="bg-chart-2" />node_modules</span>
         <span><Swatch className="bg-muted-foreground/40" />{t("storage.other")}</span>
       </p>
-      <div className="overflow-hidden rounded-lg border">
+      <div className="overflow-hidden rounded-lg border" onKeyDown={onKeyDown}>
         <Table className="table-fixed">
           <TableHeader>
             <TableRow>
@@ -100,8 +103,9 @@ export function StorageTable({ rows, largest, aggregate, onOpen }: { rows: Stora
 /** One row per managed server; `scale` is what a full bar stands for. */
 export function ServersTable({ rows, scale, onOpen }: { rows: ConfiguredSnapshot[]; scale: { memory: number; cpu: number }; onOpen: OpenDetail }) {
   const { t, locale } = useI18n();
+  const onKeyDown = useRowKeys(ROW_BUTTON);
   return (
-    <div className="overflow-hidden rounded-lg border">
+    <div className="overflow-hidden rounded-lg border" onKeyDown={onKeyDown}>
       <Table className="table-fixed">
         <TableHeader>
           <TableRow>

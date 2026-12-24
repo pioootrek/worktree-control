@@ -284,6 +284,8 @@ test("Manage projects moves a parentless registration and detaches one beyond th
   await listedProject(page, "Wide knowledge").click();
   await expect(viewHeading(page, "Wide knowledge")).toBeFocused();
   await expect(dialogRow(page, "wide-17")).toBeVisible();
+  await expect(dialogRow(page, "wide-17").getByRole("button", { name: en("project.detach"), exact: true })).toHaveAccessibleDescription("Wide 17");
+  for (const key of ["copy.port", "copy.id"] as const) await expect(dialogRow(page, "wide-17").getByRole("button", { name: en(key), exact: true })).toBeVisible();
   const pages = widePages().slice(before);
   expect(pages).toContainEqual({ projectId: "k-wide", compact: true, afterRegistrationId: "wide-15" });
   for (const body of pages) expect([{ projectId: "k-wide", compact: true }, { projectId: "k-wide", compact: true, afterRegistrationId: "wide-15" }]).toContainEqual(body);

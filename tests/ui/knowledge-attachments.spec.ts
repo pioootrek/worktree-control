@@ -5,6 +5,7 @@ import {
   attachmentTransportProblems, createKnowledgeOperations, KNOWLEDGE_ATTACHMENT_NAMES, KNOWLEDGE_OPERATION_NAMES, knowledgeAttachmentDownload,
   knowledgeAttachmentFile, knowledgeAttachmentPolicy, knowledgeRefusal, knowledgeRegistryProject, mountKnowledgeDashboard, type KnowledgeOutcome,
 } from "./knowledge-operations-fixture";
+import { knowledgeProject } from "./shell-actions";
 
 // The attachment family on the operations surface (D3-2c), seen from a task's attachment disclosure and the project's
 // capacity panel of the installation dashboard. Every answer the fixture gives through `{ result }` is checked against
@@ -57,7 +58,7 @@ async function mountAttachments(page: Page) {
   await expect(page.getByRole("button", { name: "Toggle navigation" })).toBeVisible();
   if (!await navigation.isVisible()) await page.getByRole("button", { name: "Toggle navigation" }).click();
   await navigation.click();
-  await expect(page.getByLabel("Knowledge project", { exact: true })).toHaveText("Knowledge without server");
+  await expect(knowledgeProject(page)).toHaveText("Knowledge without server");
   const downloads: string[] = [];
   page.on("download", download => { void download.path().then(path => path && readFile(path, "utf8")).then(text => { downloads.push(`${download.suggestedFilename()}:${text ?? ""}`); }); });
   return {
@@ -217,7 +218,7 @@ test("capacity refuses a malformed or foreign policy and a denied refresh drops 
   await refreshKnowledge(page);
   await expect(panel.getByText("Attachment usage read permission is required.", { exact: true })).toBeVisible();
   await expect(figures).toBeHidden();
-  await expect(panel.getByText("Logical quota counts each record", { exact: false })).toBeHidden();
+  await expect(panel.getByText("The limit counts every record", { exact: false })).toBeHidden();
   expect(f.reads("attachment_policy")).toHaveLength(reads + 1);
   for (const call of f.reads("attachment_policy")) expect(call.input).toEqual({ projectId });
   f.expectAttachmentTransport();

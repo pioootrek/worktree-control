@@ -8,7 +8,7 @@ import { chooseRegistration, strip } from "./account-projects-support";
 import { en, openSecurity, signOut } from "./account-support";
 import { emitChange, emitEvent, emitKnowledgeChange, endStreams, openedStreams, openStreams, quiet } from "./event-fixture";
 import { recordReads } from "./read-recorder";
-import { mainNavigation, openView, selectLanguage } from "./shell-actions";
+import { knowledgeProject, mainNavigation, openView, selectLanguage } from "./shell-actions";
 
 /**
  * The tab's one event stream (`events.subscribe`, D3-8b) with an account's cookie: what an event makes the page read
@@ -90,10 +90,9 @@ test("an event reads exactly what it names of the open view, and never a Git sca
 test("a Knowledge change rereads its own project, also when another project's change follows at once", async ({ page }) => {
   const { fixture, reads } = await mountTwoProjects(page);
   await openView(page, "knowledge.title");
-  const project = page.getByLabel(en("knowledge.project"), { exact: true });
-  await project.click();
+  await page.getByLabel(en("knowledge.project"), { exact: true }).click();
   await page.getByRole("option", { name: "Fixture Web", exact: true }).click();
-  await expect(project).toHaveText("Fixture Web");
+  await expect(knowledgeProject(page)).toHaveText("Fixture Web");
   await quiet(page);
   reads.forget();
   const backlog = () => reads.sent().filter(read => read === `knowledge.tasks ${FIXTURE_PROJECT_ID}`).length;

@@ -25,10 +25,12 @@ type MemoryPanelProps = {
   /** Selects the editors' draft storage: account principal keys, or the installation dashboard's draft session. */
   access: KnowledgeAccess;
   onSelect: (tab: KnowledgeTab, id: string, replyId?: string, fromSearch?: boolean) => void;
+  /** True once after the view was opened to search. */
+  takeSearchFocus: () => boolean;
 };
 
 /** The search over every kind of record and the reader of memories. The search stays while records open and close. */
-export function MemoryPanel({ token, access, principalId, projectId, recordId, writable, approval, changeVersion, onSelect }: MemoryPanelProps) {
+export function MemoryPanel({ token, access, principalId, projectId, recordId, writable, approval, changeVersion, onSelect, takeSearchFocus }: MemoryPanelProps) {
   const { t } = useI18n();
   const [search, setSearch] = useState<MemorySearchState | null>(null);
   const [version, setVersion] = useState(0);
@@ -67,6 +69,8 @@ export function MemoryPanel({ token, access, principalId, projectId, recordId, w
     (link ?? document.getElementById("memory-query"))?.focus({ preventScroll: true });
     returnFocusKeyRef.current = "";
   }, [recordId, page.items, state]);
+  const searchShown = search !== null && !recordId;
+  useEffect(() => { if (searchShown && takeSearchFocus()) document.getElementById("memory-query")?.focus(); }, [searchShown, takeSearchFocus]);
 
   if (!search) return <ViewLoading shape="table" label={t("knowledge.loading")} />;
   const changeSearch = (next: MemorySearchState) => {

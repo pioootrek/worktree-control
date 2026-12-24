@@ -5,6 +5,7 @@ import { Alert, AlertDescription } from "@/components/ui/alert";
 import {
   AlertDialog, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
+import { Combobox } from "@/components/combobox";
 import { CopyButton } from "@/components/copy-button";
 import { DiffView } from "@/components/diff-view";
 import { Badge } from "@/components/ui/badge";
@@ -13,7 +14,9 @@ import { Dialog, DialogClose, DialogContent, DialogDescription, DialogFooter, Di
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { Value } from "@/components/value";
 import { ViewEmpty, ViewLoading } from "@/components/view-state";
+import { ViewSearch } from "@/features/commands";
 import { useI18n } from "@/i18n/provider";
 import { cn } from "@/lib/utils";
 import { AlertTriangle, Check, ChevronLeft, ChevronRight, FolderKey, LoaderCircle, Plus, RefreshCw, ShieldAlert, UserPlus, X } from "lucide-react";
@@ -45,10 +48,12 @@ type T = ReturnType<typeof useI18n>["t"];
  * previous project's reads and mutations and drops its rows. Projects opened
  * here are suggested again while the view stays mounted; nothing is stored.
  */
-export function ProjectRolesView({ currentAccountId, projectId, onOpenProject, onSessionLost, onReauthenticate }: {
+export function ProjectRolesView({ currentAccountId, projectId, projects, onOpenProject, onSessionLost, onReauthenticate }: {
   currentAccountId: string;
   /** The `rolesProject` URL parameter as given; validated here before any request. */
   projectId: string | null;
+  /** The listed projects whose roles the session may manage; another one is opened by its ID. */
+  projects: readonly { id: string; name: string }[];
   onOpenProject: (projectId: ProjectId) => void;
   onSessionLost: () => void;
   onReauthenticate: () => void;
@@ -69,6 +74,10 @@ export function ProjectRolesView({ currentAccountId, projectId, onOpenProject, o
         <h2 id="roles-heading" className="text-lg font-semibold">{t("accountRoles.title")}</h2>
         <p className="max-w-prose text-sm text-muted-foreground">{t("accountRoles.intro")}</p>
       </div>
+      {projects.length > 0 && (
+        <Combobox label={t("aggregate.project")} items={projects.map(({ id, name }) => ({ value: id, label: name, detail: id }))} value={projectId} placeholder={t("accountRoles.project.pick")}
+          onValueChange={id => { const chosen = toProjectId(id); if (chosen) onOpenProject(chosen); }} className="justify-self-start" />
+      )}
       <ProjectChooser key={projectId ?? ""} initial={projectId ?? ""} recent={recent} onOpen={onOpenProject} />
       {projectId === null ? (
         <ViewEmpty title={t("accountRoles.project.choose")} />
@@ -78,6 +87,7 @@ export function ProjectRolesView({ currentAccountId, projectId, onOpenProject, o
         <ProjectRolesPanel
           key={valid}
           projectId={valid}
+          name={projects.find(({ id }) => id === valid)?.name}
           currentAccountId={currentAccountId}
           onSessionLost={onSessionLost}
           onReauthenticate={onReauthenticate}
@@ -128,8 +138,10 @@ const committedBeforeRefusal = (result: AccountMutationResult<unknown>) =>
   result.outcome === "refused" && (isForbidden(result.error) || isResourceHidden(result.error)) && tookEffect(result.error);
 
 /** The roles of one project, keyed by it: a project change remounts this and discards everything it held. */
-function ProjectRolesPanel({ projectId, currentAccountId, onSessionLost, onReauthenticate }: {
+function ProjectRolesPanel({ projectId, name, currentAccountId, onSessionLost, onReauthenticate }: {
   projectId: ProjectId;
+  /** Left out for a project that is not listed. */
+  name?: string;
   currentAccountId: string;
   onSessionLost: () => void;
   onReauthenticate: () => void;
@@ -230,9 +242,12 @@ function ProjectRolesPanel({ projectId, currentAccountId, onSessionLost, onReaut
   return (
     <section aria-labelledby="roles-project-heading" className="grid gap-4" data-roles-project={projectId}>
       <div className="flex flex-wrap items-end justify-between gap-3">
-        <h3 id="roles-project-heading" ref={heading} tabIndex={-1} className="min-w-0 break-all text-base font-semibold outline-none" data-roles-focus>
-          {t("accountRoles.project.heading", { id: projectId })}
-        </h3>
+        <div className="min-w-0">
+          <h3 id="roles-project-heading" ref={heading} tabIndex={-1} className="text-base font-semibold wrap-anywhere outline-none" data-roles-focus>
+            {name ?? t("accountRoles.project.heading", { id: projectId })}
+          </h3>
+          {name && <Value kind="id" label={t("accountRoles.project.label")} value={projectId} hideLabel />}
+        </div>
         <div className="flex flex-wrap gap-2">
           <Button type="button" variant="outline" onClick={refusal ? reload : roles.refresh} disabled={access === "pending" && list.phase === "loading"}>
             <RefreshCw aria-hidden />{t("accountAdmin.refresh")}
@@ -351,7 +366,7 @@ const RoleList = forwardRef<HTMLHeadingElement, {
         {paged && <span className="text-xs text-muted-foreground">{t("accountAdmin.page", { page: list.index + 1 })}</span>}
       </div>
       {items && items.length > 0 && (
-        <Input ref={search} type="search" data-view-search aria-label={t("accountRoles.search")} placeholder={t("accountRoles.searchHint")} value={query}
+        <ViewSearch ref={search} aria-label={t("accountRoles.search")} placeholder={t("accountRoles.searchHint")} value={query}
           autoComplete="off" spellCheck={false} className="max-w-sm" onChange={event => setQuery(event.target.value)} />
       )}
       {loading && !items && <ViewLoading shape="table" label={t("accountRoles.loading")} />}

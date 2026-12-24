@@ -4,6 +4,7 @@ import { Clock, ExternalLink, LockKeyhole, LockKeyholeOpen, Play, RotateCcw, Scr
 import { type FocusEvent as ReactFocusEvent, useEffect, useRef } from "react";
 
 import { CopyButton } from "@/components/copy-button";
+import { PortValue } from "@/components/port-value";
 import { Button } from "@/components/ui/button";
 import { Value } from "@/components/value";
 import { withoutServer, type ConfiguredSnapshot } from "@/features/configuration/configuration-model";
@@ -46,7 +47,7 @@ export function RegistrationStrip({ snapshot, controls, onOpenLogs }: {
         {!noServer && (serverPath ? <TreeValue snapshot={snapshot} path={serverPath} /> : <span className="text-muted-foreground">{t("strip.noTarget")}</span>)}
         {url
           ? <span className="flex min-w-0 items-center gap-1 font-mono text-xs"><span className="min-w-0 truncate">{url}</span><CopyButton value={url} label={t("copy.url")} /></span>
-          : !noServer && <span className="text-xs text-muted-foreground tabular-nums">{t("projectManage.portValue", { port: project.port })}</span>}
+          : !noServer && <PortValue port={project.port} className="text-muted-foreground" />}
         <StripActions snapshot={snapshot} path={serverPath} icons={SERVER_ACTIONS} />
       </div>
       <div className="flex min-h-11 min-w-0 flex-wrap items-center gap-x-3 gap-y-1.5 px-3 py-1.5" data-claim={view.relation === "none" ? undefined : view.relation}>

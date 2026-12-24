@@ -6,7 +6,7 @@ import { type Ref, useMemo } from "react";
 import { Combobox, type ComboboxGroup, type ComboboxItem } from "@/components/combobox";
 import type { ConfiguredSnapshot } from "@/features/configuration/configuration-model";
 import type { ListedProject } from "@/features/dashboard/installation-session";
-import { ALL_PROJECTS } from "@/features/dashboard/project-selection";
+import { ALL_PROJECTS } from "@/features/dashboard/project-navigation";
 import type { RegistrationViews } from "@/features/projects/registry-claims";
 import type { Translate } from "@/i18n/messages";
 import { useI18n } from "@/i18n/provider";

@@ -196,10 +196,6 @@ export function isProjectConfirmation(view: ConfirmView): view is ProjectConfirm
   return view.kind === "archive" || view.kind === "restore";
 }
 
-export function isConfirmView(view: View): view is ConfirmView {
-  return view.kind === "archive" || view.kind === "restore" || view.kind === "detach" || view.kind === "move";
-}
-
 /** The project whose registrations a view needs read, if any. */
 export function detailTarget(view: View): ProjectId | null {
   return "projectId" in view ? view.projectId : null;

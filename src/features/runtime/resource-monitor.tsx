@@ -25,10 +25,10 @@ export function ResourceMonitor({ resources }: { resources: RuntimeResourceMetri
       </div>
       {warning && <p className="rounded-md border border-warning-foreground/25 bg-warning p-2 text-xs text-warning-foreground">{t("resources.warning", { threshold: bytes(warningThresholdBytes) })}</p>}
       <dl className="grid grid-cols-2 gap-3 text-sm sm:grid-cols-4">
-        <Metric label={t("resources.memoryNow")} value={bytes(currentRssBytes)} mono />
-        <Metric label={t("resources.memoryPeak")} value={bytes(resources.peakRssBytes)} mono />
-        <Metric label={t("resources.cpu")} value={resources.cpuPercent === null ? "—" : `${resources.cpuPercent.toLocaleString(locale, { maximumFractionDigits: 1 })}%`} mono />
-        <Metric label={t("resources.processes")} value={resources.processCount === null ? "—" : String(resources.processCount)} mono />
+        <Metric label={t("resources.memoryNow")} value={bytes(currentRssBytes)} />
+        <Metric label={t("resources.memoryPeak")} value={bytes(resources.peakRssBytes)} />
+        <Metric label={t("resources.cpu")} value={resources.cpuPercent === null ? "—" : `${resources.cpuPercent.toLocaleString(locale, { maximumFractionDigits: 1 })}%`} />
+        <Metric label={t("resources.processes")} value={resources.processCount === null ? "—" : String(resources.processCount)} />
       </dl>
       {history.length > 0 && <SizeChart className="h-16" label={t("resources.memoryHistory")} series={[{ name: "memory", values: history.map(({ rssBytes }) => rssBytes), className: "text-primary" }]} />}
     </section>

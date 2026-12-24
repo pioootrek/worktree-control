@@ -93,7 +93,7 @@ function RegistrationPage({
   } else if (configuration) {
     const { launchPreset } = configuration;
     sections.push(
-      { key: "overview", title: "configuration.section.overview", content: <Overview configuration={configuration} repositoryPath={registration.repositoryPath} /> },
+      { key: "overview", title: "configuration.section.overview", content: <Overview registrationId={registrationId} configuration={configuration} repositoryPath={registration.repositoryPath} /> },
       {
         key: "profiles", title: "configuration.section.profiles",
         content: <ProfilesSection {...shared} configuration={configuration} session={session} access={access} seen={seen} onSeen={onSeen} />,
@@ -178,7 +178,7 @@ function RegistrationPage({
 }
 
 /** What the server starts with, each value ready to copy. */
-function Overview({ configuration, repositoryPath }: { configuration: RegistrationConfiguration; repositoryPath: string | null }) {
+function Overview({ registrationId, configuration, repositoryPath }: { registrationId: string; configuration: RegistrationConfiguration; repositoryPath: string | null }) {
   const { t } = useI18n();
   const command = commandText(configuration);
   return (
@@ -186,6 +186,7 @@ function Overview({ configuration, repositoryPath }: { configuration: Registrati
       <Fact label={t("accountConfiguration.launchPreset")} value={t(`preset.${configuration.launchPreset}`)} />
       {command && <Fact label={t("accountConfiguration.command")} value={command} mono />}
       {repositoryPath && <Fact label={t("configuration.repositoryPath")} value={repositoryPath} mono />}
+      <Fact label={t("accountValues.registrationId")} value={registrationId} mono />
       <Fact label={t("accountConfiguration.profile")} value={configuration.selectedEnvironmentProfile} mono />
       {tlsApplies(configuration.launchPreset) && <Fact label={t("accountConfiguration.tls")} value={t(`tls.${configuration.tlsMode}`)} />}
     </dl>

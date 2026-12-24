@@ -104,7 +104,7 @@ export function DirectoryPicker({ session, value, onChange, invalid = false, des
                     className="h-9 w-full justify-start px-2 font-normal"
                     onClick={() => void load(directory.path)}
                   >
-                    <Folder className="text-indigo-300" aria-hidden />
+                    <Folder className="text-muted-foreground" aria-hidden />
                     <span className="truncate">{directory.name}</span>
                   </Button>
                 ))}

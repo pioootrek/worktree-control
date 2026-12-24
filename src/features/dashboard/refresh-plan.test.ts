@@ -2,9 +2,9 @@ import { describe, expect, it } from "vitest";
 
 import { EVERYTHING_CHANGED } from "@/features/events/live-changes";
 import { eventKinds, type EventKind } from "@/shared/contracts/event-operations";
-import type { ProjectSection } from "./project-navigation";
+import { ALL_PROJECTS, type ProjectSection } from "./project-navigation";
 import {
-  afterGap, covers, EVERYTHING, isIdle, mergePlan, nextReads, NOTHING, NOTHING_UNREAD, ON_FOCUS, passing, planAfter, planFor, SCAN_INTERVAL_MS, scopeSize, shownOf,
+  afterGap, covers, EVERYTHING, isIdle, mergePlan, nextReads, NOTHING, NOTHING_UNREAD, ON_FOCUS, passing, planAfter, planFor, SCAN_INTERVAL_MS, scopeSize, selectionOf, shownOf,
   type Demand, type ListedPlan, type RefreshPlan,
 } from "./refresh-plan";
 import type { InstallationPermission, ProjectPermission, SessionAccess } from "./session-access";
@@ -93,6 +93,16 @@ function pass(request: Partial<RefreshPlan>, demand: Demand, options: { unread?:
 }
 const start = (demand: Demand, access?: SessionAccess) => pass(EVERYTHING, demand, { added: IDS, ...(access ? { access } : {}) });
 const INSTALLATION = { list: true, queue: true, capacity: true, mcp: true };
+
+describe("selectionOf", () => {
+  it("takes the first wanted registration that is listed, or all of them", () => {
+    expect(selectionOf(["web", "api"], IDS)).toEqual({ all: false, selected: "web" });
+    expect(selectionOf(["gone", "web"], IDS)).toEqual({ all: false, selected: "web" });
+    expect(selectionOf(["gone", ALL_PROJECTS], IDS)).toEqual(ALL);
+    expect(selectionOf(["gone"], IDS)).toEqual({ all: false, selected: null });
+    expect(selectionOf([ALL_PROJECTS], [])).toEqual(ALL);
+  });
+});
 
 describe("shownOf", () => {
   it("falls back to the first registration when the selected one is not listed", () => {

@@ -6,12 +6,12 @@ import { useRef, useState } from "react";
 import { FilterSelect } from "@/components/filter-select";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Value } from "@/components/value";
 import { Verdict } from "@/components/verdict";
 import { ViewEmpty, ViewFailed, ViewLoading, ViewStale } from "@/components/view-state";
+import { ViewSearch } from "@/features/commands";
 import { offered, type ConfiguredSnapshot } from "@/features/configuration/configuration-model";
 import type { SessionAccess } from "@/features/dashboard/session-access";
 import { restoreDetailFocus, type DetailReturnTarget } from "@/features/detail-return-focus";
@@ -136,7 +136,7 @@ export function ResourcesDashboard({ snapshots, access, aggregate, session, view
         <TabsTrigger value="servers">{t("resourceView.servers")} ({snapshots.length})</TabsTrigger>
       </TabsList>
       <div className="my-3 flex flex-wrap items-center gap-2">
-        <Input type="search" data-view-search aria-label={t("resourceView.search")} placeholder={t("resourceView.searchHint")} className="min-w-0 flex-1 basis-60" value={query} onChange={(event) => { setQuery(event.target.value); setPage(0); }} />
+        <ViewSearch aria-label={t("resourceView.search")} placeholder={t("resourceView.searchHint")} className="min-w-0 flex-1 basis-60" value={query} onChange={(event) => { setQuery(event.target.value); setPage(0); }} />
         {aggregate && <FilterSelect label={t("aggregate.project")} value={project} onChange={(value) => { setProject(value); setPage(0); }} options={[[ALL, t("testView.all")], ...snapshots.map((s) => [s.project.id, s.project.name] as const)]} />}
         <FilterSelect label={t("overview.filter")} value={status} onChange={(value) => { setStatus(value); setPage(0); }} options={[[ALL, t("testView.all")], ...(tab === "storage"
           ? [["next", t("resourceView.withNext")], ["missing", t("resourceView.unmeasured")], ["scanning", t("resourceView.scanning")]] as const
