@@ -1,0 +1,36 @@
+import type { ConfiguredSnapshot } from "@/features/configuration/configuration-model";
+import type { WorkspaceSession } from "@/features/dashboard/workspace-session";
+import type { OpenProjectDialog } from "./use-project-dialog";
+import type { useWorkspaceActions, Workspace } from "./use-workspace-actions";
+
+/** What only the installation's own way of signing in has; an account session has none of it. */
+export interface InstallationExtras {
+  /** The session's token, or the open-mode marker. */
+  token: string;
+  /** Differs after the User backups credential was discarded, so no typed value stays. */
+  userBackupsSession: number;
+}
+
+/** What the shell gives every view. */
+export interface ViewProps {
+  session: WorkspaceSession;
+  installation: InstallationExtras | null;
+  workspace: Workspace;
+  actions: ReturnType<typeof useWorkspaceActions>;
+  /** "All projects" is chosen. */
+  all: boolean;
+  /** None with "All projects". */
+  selected: ConfiguredSnapshot | undefined;
+  /** Every listed registration, or the selected one. */
+  shown: ConfiguredSnapshot[];
+  /** Another selection mounts a view anew, without the filters and details of the one before. */
+  selectionKey: string | undefined;
+  /** The registration whose test presets are read. */
+  testForm: string | null;
+  setTestForm: (registrationId: string | null) => void;
+  resources: { view: string; setView: (view: string) => void };
+  /** Shows the logs of one registration and focuses them. */
+  openLogs: (registrationId: string) => void;
+  /** Null while project management cannot be opened. */
+  openProjectDialog: OpenProjectDialog | null;
+}
