@@ -88,6 +88,8 @@ test("test result actions remain visible with the expanded sidebar at 1366px", a
   await mountDashboard(page, data);
   await page.getByRole("combobox", { name: /Choose project/ }).click();
   await page.getByRole("option", { name: /All projects/ }).click();
+  // With "All projects" only Worktrees reads the trees, which name the runs' branches.
+  await expect(page.locator("[data-worktree-row]").first()).toBeVisible();
   await openSection(page, "Tests", 1366);
   const screen = page.locator("[data-tests-dashboard]");
   const details = screen.locator("[data-test-result]").getByRole("button", { name: "Result: test:hold · main" });

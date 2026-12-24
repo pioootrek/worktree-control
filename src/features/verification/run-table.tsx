@@ -33,12 +33,12 @@ export function RunOutcome({ result, className }: { result: TestResultKind; clas
 export function RunCode({ row }: { row: TestRow }) {
   const { t } = useI18n();
   const state = codeState(row);
-  const text = t(`testView.source.${state}`);
-  const cause = state === "older" ? undefined : row.reasons.map(reason => t(`testView.reason.${reason}`)).find(reason => reason !== text);
+  // Local changes are the state itself, not its cause.
+  const cause = state === "older" ? undefined : row.reasons.find(reason => reason !== "current_dirty");
   return (
     <span data-code-state={state}>
-      <span className={state === "current" ? "text-success-foreground" : state === "pending" || state === "unknown" ? undefined : "text-warning-foreground"}>{text}</span>
-      {cause && <> · {cause}</>}
+      <span className={state === "current" ? "text-success-foreground" : state === "pending" || state === "unknown" ? undefined : "text-warning-foreground"}>{t(`testView.source.${state}`)}</span>
+      {cause && <> · {t(`testView.reason.${cause}`)}</>}
     </span>
   );
 }

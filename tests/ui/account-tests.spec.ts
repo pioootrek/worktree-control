@@ -205,7 +205,7 @@ test("Tests: the section, its run form and a comparison of two runs fit 320 px i
   for (const index of [0, 1]) await analysis.locator("[data-analysis-run]").nth(index).getByRole("checkbox").check();
   await analysis.getByRole("button", { name: pl("analysis.compare.action"), exact: true }).click();
   const comparison = analysis.locator("[data-analysis-comparison]");
-  await expect(comparison.locator("table")).toBeVisible();
+  await expect(comparison.getByRole("group", { name: pl("analysis.compare.identity"), exact: true })).toBeVisible();
   await expect(comparison.getByRole("alert")).toHaveCount(0);
   expect(fixture.testRunCalls.find(call => call.operation === "test_run.compare")?.body).toEqual({ leftRunId: runs[1]!.runId, rightRunId: runs[0]!.runId });
   // Nested in the registration (h3) and its tests section (h4), the analysis' headings are h5.
