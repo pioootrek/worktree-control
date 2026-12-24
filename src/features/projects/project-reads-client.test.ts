@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   ProjectReadError, describeSession, isKnowledgeOperationName, isKnowledgeWrite, isProjectMutationId, knowledgeOperation, listAllProjects, projectMutation,
-  projectHeader, projectRegistrations, projectStatus, projectWorktrees, type ProjectMutationId, type ProjectReadCredential,
+  projectHeader, projectRegistrations, projectStatus, projectWorktrees, registrationWorktrees, type ProjectMutationId, type ProjectReadCredential,
 } from "./project-reads-client";
 
 const INSTALLATION_TOKEN = `wsi_${"0123abcd-".repeat(4)}_${"a".repeat(64)}`;
@@ -162,12 +162,15 @@ const summary = (registrationId: string, extra: Record<string, unknown> = {}) =>
 const item = (projectId: string, registrations: unknown[] = [], extra: Record<string, unknown> = {}) => ({
   projectId, name: `${projectId} project`, status: "active", registrations, registrationsTruncated: false, ...extra,
 });
-const parentless = (registrationId: string) => ({ projectId: null, name: `${registrationId} app`, status: null, registrations: [summary(registrationId)], registrationsTruncated: false });
+const placement = { selectedWorktreePath: "/work/main", startedAt: "2030-01-01T00:00:00.000Z", managedServer: true, failure: null, repositoryPath: "/work" };
+const parentless = (registrationId: string, extra: Record<string, unknown> = {}) => ({
+  projectId: null, name: `${registrationId} app`, status: null, registrations: [{ ...summary(registrationId), ...placement, ...extra }], registrationsTruncated: false,
+});
 const page = (items: unknown[], nextCursor: string | null = null) => json(200, { items, nextCursor });
 const ids = (count: number, prefix: string) => Array.from({ length: count }, (_, index) => `${prefix}${String(index).padStart(4, "0")}`);
 
 const detail = (registrationId: string, extra: Record<string, unknown> = {}) => ({
-  ...summary(registrationId), selectedWorktreePath: "/work/main", startedAt: "2030-01-01T00:00:00.000Z", managedServer: true,
+  ...summary(registrationId), ...placement,
   launch: { executable: "pnpm", args: ["dev"] }, ...extra,
 });
 const status = (extra: Record<string, unknown> = {}) => ({
@@ -368,7 +371,7 @@ describe("project reads client: project.list", () => {
   it("refuses malformed items and registrations", async () => {
     const cases: unknown[][] = [
       [{ ...parentless("loose"), status: "active" }],
-      [{ ...parentless("loose"), registrations: [summary("loose"), summary("loose-2")] }],
+      [{ ...parentless("loose"), registrations: [...parentless("loose").registrations, ...parentless("loose-2").registrations] }],
       [{ ...parentless("loose"), name: "another name" }],
       [{ ...parentless("loose"), registrationsTruncated: true }],
       [item("alpha", [], { status: null })],
@@ -474,10 +477,10 @@ describe("project reads client: project.status", () => {
   });
 
   it("lets a reader receive the status without gated fields", async () => {
-    const reader = status({ writable: false, registrations: [detail("reg-a", { claim: "other", launch: undefined }), detail("reg-b", { launch: undefined })] });
+    const reader = status({ writable: false, registrations: [detail("reg-a", { claim: "other", launch: undefined, repositoryPath: undefined }), detail("reg-b", { launch: undefined, repositoryPath: undefined })] });
     stub(json(200, reader));
     const result = await projectStatus(session, "alpha");
-    expect(result.registrations.map(registration => "launch" in registration || "claimHolder" in registration)).toEqual([false, false]);
+    expect(result.registrations.map(registration => "launch" in registration || "claimHolder" in registration || "repositoryPath" in registration)).toEqual([false, false]);
     expect(result.writable).toBe(false);
   });
 
@@ -488,6 +491,7 @@ describe("project reads client: project.status", () => {
       [installation, status({ compact: true })],
       [installation, status({ writable: false })],
       [installation, status({ registrations: [detail("reg-a", { launch: undefined })] })],
+      [installation, status({ registrations: [detail("reg-a", { repositoryPath: undefined })] })],
       [open, status({ registrations: [detail("reg-a", { claim: "other" })] })],
     ];
     for (const [credential, body] of cases) {
@@ -506,6 +510,10 @@ describe("project reads client: project.status", () => {
       status({ registrations: [detail("reg-a", { launch: { executable: "pnpm", args: [1] } })] }),
       status({ registrations: [detail("reg-a", { launch: null })] }),
       status({ registrations: [detail("reg-a", { startedAt: "yesterday" })] }),
+      status({ registrations: [detail("reg-a", { phase: "failed" })] }),
+      status({ registrations: [detail("reg-a", { failure: { code: "port_in_use" } })] }),
+      status({ registrations: [detail("reg-a", { phase: "failed", failure: { code: "Address in use" } })] }),
+      status({ registrations: [detail("reg-a", { phase: "failed", failure: { code: "unknown", message: "raw output" } })] }),
       status({ registrations: [detail("reg-b"), detail("reg-a")] }),
       status({ registrations: [detail("reg-a")], registrationsTruncated: true }),
       status({ revision: 0 }),
@@ -517,6 +525,15 @@ describe("project reads client: project.status", () => {
     for (const body of cases) {
       stub(json(200, body));
       await refused(projectStatus(installation, "alpha"), 0, "malformed_response");
+    }
+  });
+
+  it("releases why a registration failed, with its output only when the controller released it", async () => {
+    for (const failure of [{ code: "missing_dependency" }, { code: "unknown", details: "exit 1" }]) {
+      stub(json(200, status({ registrations: [detail("reg-a", { phase: "failed", failure })] })));
+      expect((await projectStatus(installation, "alpha")).registrations[0]).toMatchObject({ phase: "failed", failure });
+      stub(page([parentless("loose", { phase: "failed", failure })]));
+      expect((await listAllProjects(installation))[0]!.registrations[0]).toMatchObject({ failure, repositoryPath: "/work" });
     }
   });
 
@@ -583,6 +600,39 @@ describe("project reads client: project.worktrees", () => {
     stub(json(200, worktrees([discovered("reg-a", trees.slice(0, 32)), discovered("reg-b", trees.slice(32), { worktreesTruncated: true })])));
     const result = await projectWorktrees(installation, "alpha");
     expect(result.registrations.flatMap(registration => registration.worktrees)).toHaveLength(64);
+  });
+});
+
+describe("project reads client: one registration's worktrees", () => {
+  const insights = { lastCommitAt: "2030-01-01T00:00:00+02:00", merged: false, mergedInto: "main", isDefaultBranch: false, lastLaunchedAt: null };
+  const unknown = { lastCommitAt: null, merged: null, mergedInto: null, isDefaultBranch: null, lastLaunchedAt: null };
+
+  it("asks for insights and continues after a tree, for a parentless registration too", async () => {
+    const entry = discovered("reg-a", [tree("/work/z", { insights }), tree("/work/a", { insights: unknown })], { worktreesTruncated: true });
+    const fetch = stub(() => json(200, worktrees([entry], { projectId: null })));
+    expect(await registrationWorktrees(installation, "reg-a")).toEqual(entry);
+    await registrationWorktrees(installation, "reg-a", { after: "/work/a" });
+    expect([sent(fetch).body, sent(fetch, 1).body]).toEqual([
+      { registrationId: "reg-a", insights: true }, { registrationId: "reg-a", insights: true, afterWorktreePath: "/work/a" },
+    ]);
+  });
+
+  it("refuses missing or malformed insights, and insights nobody asked for", async () => {
+    for (const extra of [{}, { insights: null }, { insights: { ...insights, merged: "no" } }, { insights: { ...insights, statusError: "x" } }]) {
+      stub(json(200, worktrees([discovered("reg-a", [tree("/work/a", extra)])])));
+      await refused(registrationWorktrees(installation, "reg-a"), 0, "malformed_response");
+    }
+    stub(json(200, worktrees([discovered("reg-a", [tree("/work/a", { insights })])])));
+    await refused(projectWorktrees(installation, "alpha"), 0, "malformed_response");
+  });
+
+  it("refuses an answer about another registration and keeps the refusal of a vanished tree", async () => {
+    for (const body of [worktrees([discovered("reg-b", [])]), worktrees([])]) {
+      stub(json(200, body));
+      await refused(registrationWorktrees(installation, "reg-a"), 0, "mismatched_response");
+    }
+    stub(refusal("conflict", 409, "resource_changed"));
+    await refused(registrationWorktrees(installation, "reg-a", { after: "/work/gone" }), 409, "resource_changed");
   });
 });
 
@@ -1320,14 +1370,13 @@ describe("project reads client: claim fields (D3-4)", () => {
   });
 
   it("releases the claim fields on a parentless list entry alone, never on a compact or a project entry", async () => {
-    const loose = (id: string, extra: Record<string, unknown>) => ({ ...parentless(id), registrations: [summary(id, extra)] });
-    stub(page([item("alpha"), loose("loose-a", { claim: "own", ownClaim: own }), loose("loose-b", { claim: "other", forceReleaseClaimId: CLAIM })]));
+    stub(page([item("alpha"), parentless("loose-a", { claim: "own", ownClaim: own }), parentless("loose-b", { claim: "other", forceReleaseClaimId: CLAIM })]));
     const result = await listAllProjects(installation);
     expect(result[1]!.registrations[0]).toMatchObject({ ownClaim: own });
     expect(result[2]!.registrations[0]).toMatchObject({ forceReleaseClaimId: CLAIM });
     stub(page([item("alpha", [summary("a", { claim: "own", ownClaim: own })])]));
     await refused(listAllProjects(installation), 0, "malformed_response");
-    stub(page([loose("loose-c", { claim: "none", ownClaim: own })]));
+    stub(page([parentless("loose-c", { claim: "none", ownClaim: own })]));
     await refused(listAllProjects(installation), 0, "malformed_response");
     stub(json(200, status({ compact: true, registrations: [summary("reg-a", { claim: "own", ownClaim: own })] })));
     await refused(projectRegistrations(installation, "alpha", { compact: true }), 0, "malformed_response");
