@@ -33,8 +33,8 @@ type Registration = RegistrationStatus | RegistrationSummary;
  * Nothing is read before the account opens a section, and closing it drops what it read. Storage reads the stored
  * measurement of the chosen worktree; a scan runs only when the account asks for one. An open section reads again when
  * the event stream names what it shows; a pending scan and a running export also at a bounded interval that stops.
- * Logs are read when the section opens, when the run changes and on request. `permissions` is the hint from `session.describe`: a section or action it excludes is neither offered
- * nor requested, and the controller decides every request.
+ * `permissions` is the hint from `session.describe`: a section or action it excludes is neither offered nor requested,
+ * and the controller decides every request.
  *
  * The session of the writes stays while the registration is shown, so a write whose outcome is unknown keeps its
  * idempotency key when its section is closed and opened again.
