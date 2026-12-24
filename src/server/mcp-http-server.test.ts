@@ -333,7 +333,7 @@ describe("MCP loopback server", () => {
 
     const testPresetsResult = await client.callTool({ name: "list_test_presets", arguments: { projectId } });
     expect(JSON.stringify(testPresetsResult)).toContain("node:test");
-    const otherWorktree = { worktreePath: "/code/web-other", presets: [{ id: "node:other", name: "other", adapter: "node" as const, timeoutMs: 900_000 }], error: null };
+    const otherWorktree = { worktreePath: "/code/web-other", presets: [{ id: "node:other", name: "other", adapter: "node" as const, timeoutMs: 900_000, profile: "unit" }], error: null };
     projectSnapshot.mockResolvedValueOnce({ ...snapshot, testPresets: [otherWorktree, ...snapshot.testPresets] });
     expect(await client.callTool({ name: "list_test_presets", arguments: { projectId, worktreePath: "/code/web" } })).toEqual(testPresetsResult);
     const unknownWorktree = await client.callTool({ name: "list_test_presets", arguments: { projectId, worktreePath: "/code/we" } });
