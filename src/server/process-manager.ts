@@ -168,12 +168,6 @@ export class ProcessManager {
     };
   }
 
-  logTail(projectId: string, limit: number): { lines: string[]; retainedLines: number; truncated: boolean } {
-    const logs = this.runtimes.get(projectId)?.logs ?? [];
-    const bounded = Math.max(1, Math.min(100, limit));
-    return { lines: logs.slice(-bounded), retainedLines: logs.length, truncated: logs.length > bounded };
-  }
-
   async start(project: Project, worktreePath: string, beforeSpawn?: () => void): Promise<void> {
     if (project.launchPreset === "none") throw new Error(NO_SERVER_MESSAGE);
     this.assertStartAdmission();

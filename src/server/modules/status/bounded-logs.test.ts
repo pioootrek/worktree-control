@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { boundedLogs } from "./scoped-diagnostics";
+import { boundedLogs } from "./bounded-logs";
 
 describe("boundedLogs", () => {
   it("bounds lines/encoded bytes and redacts only known controller formats, preserving application text", () => {

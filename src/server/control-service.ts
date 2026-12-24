@@ -93,7 +93,7 @@ export class ControlService {
       capacity: (projects) => this.lifecycle.capacityStatus(projects),
       webExport: (projectId) => this.godotWeb?.status(projectId) ?? null,
     });
-    this.statusQueries = new StatusService(store, processes);
+    this.statusQueries = new StatusService();
   }
 
   /** Core admission of the store this facade operates on; transports admit each request with it. */
