@@ -1,16 +1,14 @@
 "use client";
 
 import { KeyRound } from "lucide-react";
-import { useId, useState, type FormEvent } from "react";
+import { useId, useState } from "react";
 
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
 import type { TabCoordination } from "@/features/coordination/tab-coordination";
 import type { Hint } from "@/features/projects/project-management-model";
 import type { ProjectReadCredential } from "@/features/projects/project-reads-client";
+import { RegistrationIdForm } from "@/features/projects/registration-id-form";
 import { useI18n } from "@/i18n/provider";
-import { registrationId as registrationIdField } from "@/shared/contracts/configuration-fields";
 import { UNKNOWN_ACCESS, type ConfigurationAccess } from "./configuration-model";
 import { ProfileValues } from "./profile-values";
 import { useConfigurationSession } from "./use-configuration-session";
@@ -51,49 +49,12 @@ export function RegistrationValues({ startsOpen, ...sender }: Sender & {
         <KeyRound aria-hidden />{t(open ? "accountValues.hide" : "accountValues.show")}
       </Button>
       {/* Unmounted when closed: the target, its session and everything read go with it. */}
-      {open && <RegistrationValuesForm id={id} {...sender} />}
+      {open && (
+        <RegistrationIdForm id={id} openLabel={t("accountValues.open")}>
+          {registrationId => <RegistrationValuesTarget registrationId={registrationId} {...sender} />}
+        </RegistrationIdForm>
+      )}
     </section>
-  );
-}
-
-function RegistrationValuesForm({ id, ...sender }: Sender & { id: string }) {
-  const { t } = useI18n();
-  const inputId = `${id}-registration`;
-  const invalidId = `${id}-invalid`;
-  const [typed, setTyped] = useState("");
-  const [invalid, setInvalid] = useState(false);
-  /** The registration whose values are shown; null until the user opens one. */
-  const [target, setTarget] = useState<string | null>(null);
-
-  const submit = (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    const value = typed.trim();
-    if (value === "") return;
-    const valid = registrationIdField.safeParse(value).success;
-    setInvalid(!valid);
-    setTarget(valid ? value : null);
-  };
-
-  return (
-    <div id={id} className="grid min-w-0 gap-3">
-      <form className="flex min-w-0 flex-wrap items-end gap-2" onSubmit={submit} data-registration-values-form>
-        <div className="min-w-0 space-y-1.5 sm:w-80">
-          <Label htmlFor={inputId}>{t("accountValues.registrationId")}</Label>
-          <Input id={inputId} value={typed} autoComplete="off" spellCheck={false} className="font-mono" maxLength={160}
-            aria-invalid={invalid || undefined} aria-describedby={invalid ? invalidId : undefined} data-registration-values-id
-            onChange={event => {
-              // Another ID closes the shown one: its values are dropped and a read on its way is ignored.
-              setTyped(event.target.value);
-              setTarget(null);
-              setInvalid(false);
-            }} />
-        </div>
-        <Button type="submit" variant="outline" disabled={typed.trim() === ""} data-registration-values-open>{t("accountValues.open")}</Button>
-      </form>
-      {invalid && <p id={invalidId} className="text-xs text-destructive" data-registration-values-invalid>{t("accountValues.invalid")}</p>}
-      {/* Keyed by the ID: another target mounts a fresh editor and session, so nothing of the last one shows. */}
-      {target !== null && <RegistrationValuesTarget key={target} registrationId={target} {...sender} />}
-    </div>
   );
 }
 

@@ -10,9 +10,10 @@ import type { Permission } from "@/shared/contracts/operations";
 import { AccountsPage, RolesPage, SecurityPage } from "./accounts-page";
 import { ConfigurationPage } from "./configuration-page";
 import { SystemPage } from "./system-page";
+import { VaultPage } from "./vault-page";
 import type { ViewId } from "./view-address";
 import type { ViewProps } from "./view-props";
-import { AnalysisPage, KnowledgePage, LogsPage, ResourcesPage, TestsPage, VaultPage, WorktreesPage } from "./workspace-pages";
+import { AnalysisPage, KnowledgePage, LogsPage, ResourcesPage, TestsPage, WorktreesPage } from "./workspace-pages";
 
 type Kind = WorkspaceSession["kind"];
 
@@ -51,7 +52,11 @@ export const VIEWS: readonly ViewDef[] = [
   // Values and the detaching of a registration have permissions of their own, and a role with values alone lists no project.
   { id: "configuration", icon: SlidersHorizontal, label: "dashboard.navConfiguration", key: "c", ofProjects: true, offered: always, permission: null, Page: ConfigurationPage },
   { id: "knowledge", icon: BookOpen, label: "knowledge.title", key: "k", ofProjects: false, offered: inAnyProject("knowledge:read"), permission: "knowledge:read", Page: KnowledgePage },
-  { id: "vault", icon: KeyRound, label: "dashboard.navVault", key: "v", ofProjects: true, kinds: ["installation", "open"], offered: always, permission: null, Page: VaultPage },
+  {
+    id: "vault", icon: KeyRound, label: "dashboard.navVault", key: "v", ofProjects: true, permission: "secrets:read",
+    offered: either(inAnyProject("secrets:read"), inAnyProject("secrets:write"), inAnyProject("roles:manage"), inInstallation("vault:recover")),
+    Page: VaultPage,
+  },
   {
     id: "system", icon: Gauge, label: "layout.system", key: "s", ofProjects: false, permission: "project:read",
     // Whoever reads a project sees how many servers and tests may run.

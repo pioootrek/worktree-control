@@ -59,6 +59,7 @@ another path is given.
   show, and `ViewStale` above data that stays after a failed refresh.
 - **Values.** Show a path, branch, commit, address, port or ID that people carry
   elsewhere with `Value`. Use `CopyButton` for other text, such as a command.
+  Give it a function when the page must not hold the text, such as a secret.
 - **Differences.** Use `DiffView` for two texts and `FieldDiffView` for two
   records. Name secret fields in `masked`, so their values are never shown.
 - **Long lists.** Use `Combobox` where the list can grow, such as projects
@@ -69,6 +70,10 @@ another path is given.
 - **Shortcuts.** Set them on the command, not in a separate key listener, so
   that the palette and the shortcut list show them. Mark a view's search field
   with `data-view-search`, so `/` finds it.
+- **Unsaved changes.** An editor that holds a draft calls `useUnsavedChanges`
+  from `src/features/navigation`. A control that would close it goes through
+  `useLeave`. The shell then asks once before another view, project, Back or
+  sign-out loses the draft.
 - **Worktree actions.** Rows, the current worktree strip and the palette act
   through the one host, `src/features/projects/worktree-action-host.tsx`. It
   owns the confirmations. Do not send such an action from anywhere else.
@@ -129,6 +134,14 @@ from the currently selected worktree. Failure labels describe observed facts:
 a generic failed phase does not prove a startup failure rather than a later
 crash or stop failure. If a diagnostic recommends a recovery action, expose
 that action in the same view whenever the user is authorized to perform it.
+
+Read a stored secret only when the user asks to see or copy it, and keep only
+what is shown, in component state. While it is hidden, its value is not on the
+page at all, not even in a field or an attribute. Hide it again on request, on
+another entry, view, project or session, when the browser tab is hidden and
+after a minute without interaction. A value never enters storage, the address,
+the title, a notice, a log or an idempotency record. `src/features/dev-vault`
+is the example.
 
 ## Focus, scrolling and small screens
 

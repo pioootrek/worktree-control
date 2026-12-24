@@ -1,6 +1,6 @@
 "use client";
 
-import { Check, Copy } from "lucide-react";
+import { Check, Copy, LoaderCircle } from "lucide-react";
 import { useEffect, useId, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
@@ -11,18 +11,33 @@ import { writeClipboard } from "@/lib/clipboard";
 import { cn } from "@/lib/utils";
 
 /** Copies `value`. Without a usable clipboard it shows the text, selected, for the user to copy. */
-export function CopyButton({ value, label, showValue = false, className }: {
-  value: string;
+export function CopyButton({ value, label, showValue = false, text, dropOn, onCopied, className }: {
+  /** The text, or a request for one the page does not hold; null when there is none, which the caller explains. */
+  value: string | (() => Promise<string | null>);
   /** What the button does, for example `t("copy.path")`. */
   label: string;
   /** Adds the whole value to the tooltip, for a value the page shows shortened. */
   showValue?: boolean;
+  /** Stands beside the icon. */
+  text?: string;
+  /** A change of it takes a text shown for manual copying off the page, for a value that may be shown only for a while. */
+  dropOn?: unknown;
+  onCopied?: () => void;
   className?: string;
 }) {
   const { t } = useI18n();
-  const [state, setState] = useState<"idle" | "copied" | "manual">("idle");
+  const [state, setState] = useState<"idle" | "busy" | "copied" | "manual">("idle");
+  const [manual, setManual] = useState("");
+  const [kept, setKept] = useState(dropOn);
+  if (kept !== dropOn) {
+    setKept(dropOn);
+    setManual("");
+    if (state === "manual") setState("idle");
+  }
+  const latestDrop = useRef(dropOn);
+  useEffect(() => { latestDrop.current = dropOn; }, [dropOn]);
   const button = useRef<HTMLButtonElement>(null);
-  const text = useRef<HTMLTextAreaElement>(null);
+  const field = useRef<HTMLTextAreaElement>(null);
   const helpId = useId();
 
   useEffect(() => {
@@ -31,23 +46,43 @@ export function CopyButton({ value, label, showValue = false, className }: {
     return () => window.clearTimeout(timer);
   }, [state]);
 
-  const copy = async () => setState(await writeClipboard(value) ? "copied" : "manual");
+  const copy = async () => {
+    if (state === "busy") return;
+    const from = dropOn;
+    let content: string | null;
+    if (typeof value === "string") content = value;
+    else {
+      setState("busy");
+      content = await value();
+    }
+    if (content === null) { setState("idle"); return; }
+    if (await writeClipboard(content)) {
+      setState("copied");
+      onCopied?.();
+    } else if (latestDrop.current === from) {
+      setManual(content);
+      setState("manual");
+    } else setState("idle");
+  };
+  const close = () => { setManual(""); setState("idle"); };
+  const icon = state === "copied" ? <Check aria-hidden className="text-success-foreground" />
+    : state === "busy" ? <LoaderCircle aria-hidden className="animate-spin motion-reduce:animate-none" /> : <Copy aria-hidden />;
 
   return (
-    <Popover open={state === "manual"} onOpenChange={open => { if (!open) setState("idle"); }}>
+    <Popover open={state === "manual"} onOpenChange={open => { if (!open) close(); }}>
       <PopoverAnchor asChild>
         <span className="relative inline-flex shrink-0">
           <Tooltip>
             <TooltipTrigger asChild>
-              <Button ref={button} type="button" variant="ghost" size="icon-xs" aria-label={label}
-                data-copy={state === "idle" ? undefined : state}
-                className={cn("text-muted-foreground motion-reduce:transition-none", className)}
+              <Button ref={button} type="button" variant={text === undefined ? "ghost" : "outline"} size={text === undefined ? "icon-xs" : "sm"} aria-label={label}
+                aria-busy={state === "busy" || undefined} data-copy={state === "idle" ? undefined : state}
+                className={cn("motion-reduce:transition-none", text === undefined && "text-muted-foreground", className)}
                 onClick={() => { void copy(); }}>
-                {state === "copied" ? <Check aria-hidden className="text-success-foreground" /> : <Copy aria-hidden />}
+                {icon}{text}
               </Button>
             </TooltipTrigger>
             <TooltipContent className={showValue ? "max-w-[min(32rem,calc(100vw-1rem))]" : undefined}>
-              {showValue ? <span className="grid gap-0.5">{label}<span className="font-mono break-all">{value}</span></span> : label}
+              {showValue && typeof value === "string" ? <span className="grid gap-0.5">{label}<span className="font-mono break-all">{value}</span></span> : label}
             </TooltipContent>
           </Tooltip>
           <span aria-live="polite" className="sr-only select-none">{state === "copied" ? t("copy.done") : ""}</span>
@@ -57,8 +92,8 @@ export function CopyButton({ value, label, showValue = false, className }: {
         className="w-80 max-w-[calc(100vw-1rem)] gap-2 text-xs"
         onOpenAutoFocus={event => {
           event.preventDefault();
-          text.current?.focus();
-          text.current?.select();
+          field.current?.focus();
+          field.current?.select();
         }}
         onCloseAutoFocus={event => {
           event.preventDefault();
@@ -66,7 +101,7 @@ export function CopyButton({ value, label, showValue = false, className }: {
           if (document.activeElement === document.body) button.current?.focus({ preventScroll: true });
         }}>
         <p id={helpId}>{t("copy.manual")}</p>
-        <textarea ref={text} readOnly rows={3} value={value} aria-label={t("copy.manualText")} aria-describedby={helpId} spellCheck={false}
+        <textarea ref={field} readOnly rows={3} value={manual} aria-label={t("copy.manualText")} aria-describedby={helpId} spellCheck={false}
           className="w-full min-w-0 resize-none rounded-md border border-input bg-muted px-2 py-1.5 font-mono text-xs break-all outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50" />
       </PopoverContent>
     </Popover>

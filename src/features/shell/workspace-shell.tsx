@@ -15,6 +15,7 @@ import { useTheme } from "@/features/dashboard/theme-toggle";
 import { useWorkspace } from "@/features/dashboard/use-dashboard";
 import type { WorkspaceSession } from "@/features/dashboard/workspace-session";
 import { LiveChanges } from "@/features/events/live-changes";
+import { UnsavedChangesProvider, useLeaveGuard } from "@/features/navigation/unsaved-changes";
 import { viewOf } from "@/features/projects/registry-claims";
 import { WorktreeActionProvider, type WorktreeTarget } from "@/features/projects/worktree-action-host";
 import { dashboardSummary } from "@/i18n/messages";
@@ -51,7 +52,9 @@ export function WorkspaceShell({ session, installation, account, who, onSignOut 
 }) {
   const { t, locale } = useI18n();
   const theme = useTheme();
-  const [address, openAddress] = useViewAddress();
+  const { guard, dialog: unsavedDialog } = useLeaveGuard();
+  const { leave } = guard;
+  const [address, openAddress] = useViewAddress(guard);
   /** The view of an address that names none; what the session may use is known only after its first read. */
   const [unnamed, setUnnamed] = useState<ViewId>("worktrees");
   const view = address.view ?? unnamed;
@@ -115,15 +118,22 @@ export function WorkspaceShell({ session, installation, account, who, onSignOut 
   }, [current, forgetFocus, onScreen, openAddress]);
   /** Opens a view about the project on screen. Before the list is read, what the address names stays in it. */
   const openView = useCallback<OpenView>((next, details) => {
-    if (onScreen !== null) keep(onScreen);
-    open(next, onScreen ?? linked, details);
-  }, [keep, linked, onScreen, open]);
+    const go = () => {
+      if (onScreen !== null) keep(onScreen);
+      open(next, onScreen ?? linked, details);
+    };
+    if (next === view) go(); else leave(go);
+  }, [keep, leave, linked, onScreen, open, view]);
   const openProject = useCallback((next: ViewId, project: string) => {
-    setRemoved(null);
-    choose(project);
-    open(next, project);
-  }, [choose, open]);
+    const go = () => {
+      setRemoved(null);
+      choose(project);
+      open(next, project);
+    };
+    if (next === view && project === onScreen) go(); else leave(go);
+  }, [choose, leave, onScreen, open, view]);
   const chooseProject = useCallback((project: string) => { point(null); openProject(view, project); }, [openProject, point, view]);
+  const signOut = useMemo(() => onSignOut && (() => leave(onSignOut)), [leave, onSignOut]);
   const chooseWorktree = useCallback((target: WorktreeTarget) => {
     if (all) openView("worktrees");
     else openProject("worktrees", target.registrationId);
@@ -155,15 +165,16 @@ export function WorkspaceShell({ session, installation, account, who, onSignOut 
     return () => cancelAnimationFrame(frame);
   }, [view, onScreen, loading, projects]);
 
-  /** Where an account that lists no registration names one by its ID. */
-  const valuesById = account !== null && view === "configuration" && (offered(access.any("secrets:read")) || offered(access.any("secrets:write")));
+  /** What an account that lists no registration still has here: values by the registration's ID, and the Vault's key. */
+  const useful = account !== null && ((view === "configuration" || view === "vault") && (offered(access.any("secrets:read")) || offered(access.any("secrets:write")))
+    || view === "vault" && offered(access.installation("vault:recover")));
   let content: ReactNode;
   if (loading) {
     content = <ViewLoading shape="table" label={t("dashboard.connecting")} />;
   } else if (!views.includes(current)) {
     const name = t(current.label);
     content = <ViewEmpty title={current.permission && existsFor(current, session.kind) ? t("shell.viewDenied", { view: name, permission: current.permission }) : t("shell.viewAbsent", { view: name })} />;
-  } else if (current.ofProjects && projects.length === 0 && !valuesById) {
+  } else if (current.ofProjects && projects.length === 0 && !useful) {
     // An empty registry answer offers registration; a refused or incomplete one is not an empty installation.
     content = projectsUnavailable || incompleteProjects.length > 0 ? null
       : creatable ? <EmptyState buttonRef={emptyTrigger} onAdd={trigger => openProjectDialog("create", { trigger })} onManage={trigger => openProjectDialog("manage", { trigger })} />
@@ -185,7 +196,7 @@ export function WorkspaceShell({ session, installation, account, who, onSignOut 
       <WorktreeActionProvider snapshots={projects} controlsFor={actions.controlsFor} access={access} aggregate={all} setError={workspace.setError}>
         <SidebarProvider open={sidebarOpen} onOpenChange={changeSidebar} style={{ "--sidebar-width": "13rem" } as CSSProperties}>
           <ShellCommands workspace={workspace} views={views} onOpenView={openView} onSearchKnowledge={view !== "knowledge" && views.some(({ id }) => id === "knowledge") ? searchKnowledge : null} onChooseProject={chooseProject} onChooseWorktree={chooseWorktree}
-            current={paletteWorktree} openProjectDialog={manageable ? openProjectDialog : null} mayCreateProject={creatable} theme={theme} onSignOut={onSignOut} />
+            current={paletteWorktree} openProjectDialog={manageable ? openProjectDialog : null} mayCreateProject={creatable} theme={theme} onSignOut={signOut} />
           <AppSidebar views={sidebarViews} view={view} onOpen={openView}
             scope={!current.ofProjects ? t(current.label) : all ? t("projectSwitcher.all") : selected?.project.name ?? t("projectSwitcher.none")} />
           <main className="min-w-0 flex-1">
@@ -194,16 +205,17 @@ export function WorkspaceShell({ session, installation, account, who, onSignOut 
                 <ProjectCombobox projects={projects} groups={registryProjects} views={registryViews} value={all ? ALL_PROJECTS : selected?.project.id ?? null} triggerRef={projectTrigger}
                   onChoose={chooseProject} onRefresh={workspace.refreshList} onManage={manageable ? () => openProjectDialog("manage", { trigger: projectTrigger.current }) : undefined} />
               )}
-              menu={<UserMenu who={who} summary={loading ? undefined : dashboardSummary(locale, workspace.runningCount, projects.length)} theme={theme} onSecurity={views.some(({ id }) => id === "security") ? () => openView("security") : undefined} onSignOut={onSignOut} />} />
+              menu={<UserMenu who={who} summary={loading ? undefined : dashboardSummary(locale, workspace.runningCount, projects.length)} theme={theme} onSecurity={views.some(({ id }) => id === "security") ? () => openView("security") : undefined} onSignOut={signOut} />} />
             <ShellBanners open={session.kind === "open"} workspace={workspace} />
             <div className="mx-auto grid max-w-[1460px] min-w-0 grid-cols-1 gap-4 px-3 py-4 sm:px-4 lg:px-6">
               <ShellAlerts workspace={workspace} ofProjects={current.ofProjects} removed={removed}
                 notFound={!loading && !projectsUnavailable && incompleteProjects.length === 0 && removed === null && linked !== null && linked !== onScreen} />
-              {content}
+              <UnsavedChangesProvider value={guard}>{content}</UnsavedChangesProvider>
             </div>
           </main>
           <ShellNotice workspace={workspace} />
           {dialog}
+          {unsavedDialog}
         </SidebarProvider>
       </WorktreeActionProvider>
     </LiveChanges>
