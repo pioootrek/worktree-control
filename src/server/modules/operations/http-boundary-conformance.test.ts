@@ -33,7 +33,6 @@ import * as authenticationHttp from "@/server/transports/authentication-http";
 import { createControllerOperationEligibility } from "@/server/bootstrap/authentication-provider-lifetime";
 import { createControllerShutdown } from "@/server/bootstrap/controller-shutdown";
 import { createControllerServer } from "@/server/http-server";
-import { EventStream } from "@/server/events";
 import type { ControlService } from "@/server/control-service";
 import type { McpCoordinationDiagnostics } from "@/shared/contracts/mcp-diagnostics";
 import { listenerKinds } from "@/shared/contracts/operations";
@@ -64,13 +63,13 @@ import { upgradeFixture } from "@/server/infrastructure/sqlite/fixtures/protecte
  * :630 credential revalidation     | revalidates grant/revoke/rotate/maintenance/shutdown/disconnect/deadline between mint and actual write
  * :236 no-store/JSON/security      | full wire matrix; uses security headers and terminal finite JSON replies
  * provider-lifetime.ts:20 reserve  | closes D1a-5a reserve deferral (real-provider CLI lifecycle cookie proof)
- * :673 SSE lifetime                | uses security headers and terminal finite JSON replies (finite read ends, no SSE owner applies)
+ * :673 SSE lifetime                | uses security headers and terminal finite JSON replies; the event stream has its own suite (transports/events-subscribe-route.test.ts)
  * :952 listener close/drain        | shutdown retains the real open SQLite handle and lock record; half-open and reset protocol clients
  * Unix (9 rows):
  * :32 directory/socket privacy     | keeps real admin directory/socket permissions private
  * :56 POST /auth                   | keeps legacy paths working in legacy mode (unix executor stubbed); preserves legacy h2c status and bodies
  * :35 work/closing/32              | shares the real unix ceiling and drain with a stubbed /auth executor; shutdown retains the real open SQLite handle
- * :65 body/project command         | %s enforces production byte ceilings; keeps one body ceiling for the project command
+ * :65 body/project command         | %s enforces production byte ceilings; keeps one body ceiling for the retired project command
  * :59 body deadline                | uses the socket's real ten second deadline; revalidates deadline between mint and actual write (real runtime clock)
  * :69 UTF-8/protected JSON         | rejects malformed UTF-8 and duplicate singleton headers; strict JSON, content type, path and all method refusals
  * :84 provider response ceiling    | controlled adapter: commits exactly one 413 envelope (DTO bound, provider-only ceiling does not apply)
@@ -193,16 +192,15 @@ async function fixture(mode = "open", limits?: Parameters<typeof createOperation
   const oldAuthentication = { mode: () => authentication.mode(),
     authenticateInstallation: vi.fn((secret: string) => authentication.authenticateInstallation(secret)),
     anonymousInstallation: vi.fn(() => authentication.anonymousInstallation()) };
-  // The legacy API write the boundary cases target: POST /api/projects/project-a/metadata/refresh, the last one of the legacy
-  // router after D3-8a retired the server limit. Its one service effect is counted and must never run in a refusal.
+  // The legacy API write the boundary cases target: POST /api/dev-vault, still on the legacy router after D3-8b.
+  // Its one service effect is counted and must never run in a refusal.
   const legacyWrite = vi.fn();
   // Real unix HTTP/parser/capacity/close; execute and its maintenance gate are
   // stubbed. The CLI command dispatcher is not exported independently of startup.
   const legacy = vi.fn((body: unknown) => { if (state.maintenance) throw new Error("Controller is in maintenance."); return hooks.legacy ? hooks.legacy(body) : { echo: body }; });
   writeFileSync(join(root, "index.html"), "fixture");
-  const controller = createControllerServer({ service: { refreshProjectMetadata: legacyWrite } as unknown as ControlService,
-    events: new EventStream(), webRoot: root, host: "127.0.0.1", port: 0, accessToken: "synthetic-pairing",
-    mcpStatus: () => ({ phase: "disabled", endpoint: null, transport: "streamable-http", network: "loopback", authentication: "none", activeSessions: 0 }),
+  const controller = createControllerServer({ devVault: { execute: legacyWrite } as unknown as Parameters<typeof createControllerServer>[0]["devVault"],
+    webRoot: root, host: "127.0.0.1", port: 0, accessToken: "synthetic-pairing",
     operationsCookieBoundary: cookieMount ? { origin: "https://controller.test", cookieBytes: 8192 } : undefined, authentication: oldAuthentication, operations: fault === "unmounted" ? undefined : runtime, maintenance: () => state.maintenance, admission: store.admission });
   await new Promise<void>(r => controller.server.listen(0, "127.0.0.1", r));
   cleanups.push(() => { apiOpen = false; return controller.close(); });
@@ -228,7 +226,7 @@ async function fixture(mode = "open", limits?: Parameters<typeof createOperation
   }
   const drivers = {
     api: createBoundaryDriver({ kind: "api", server: controller.server, close: () => controller.close(),
-      legacyPath: "/api/projects/project-a/metadata/refresh", acceptedCredentials: mode === "open" ? ["none"] : mode === "token" ? ["installation"] : mode === "better-auth" ? ["agent"] : [] }),
+      legacyPath: "/api/dev-vault", acceptedCredentials: mode === "open" ? ["none"] : mode === "token" ? ["installation"] : mode === "better-auth" ? ["agent"] : [] }),
     unix: createBoundaryDriver({ kind: "unix", server: admin.server, socketPath, close: () => admin.close(),
       legacyPath: "/auth", acceptedCredentials: mode === "legacy" ? [] : ["none"] }),
   };
@@ -525,12 +523,13 @@ describe("real API and unix acceptance", () => {
     expect(mint).not.toHaveBeenCalled();
   });
 
-  it("keeps one body ceiling for the project command on operations and the admin route (unix executor stubbed)", async () => {
+  it("keeps one body ceiling for the retired project command on operations and the admin route (unix executor stubbed)", async () => {
     const f = await fixture(), driver = f.drivers.unix;
     const body = JSON.stringify({ command: "project", padding: "x".repeat(17 * 1024) });
     const reply = await driver.send({ body }).reply;
     expect(reply.status).toBe(413); expect(reply.body).toEqual(refusal("request_too_large", "payload_too_large", 413, "none"));
     expect((await driver.send({ path: driver.legacyPath, body }).reply).body).toMatchObject({ code: "invalid_input" });
+    expect((await driver.send({ path: driver.legacyPath, body: '{"command":"project","action":"dashboard"}' }).reply).status).toBe(404);
     expect(f.legacy).not.toHaveBeenCalled();
   });
 
@@ -746,17 +745,19 @@ describe("real API and unix acceptance", () => {
   it("keeps legacy paths working in legacy mode, five per listener (unix executor stubbed)", async () => {
     const f = await fixture("legacy");
     f.legacy.mockClear();
-    const supported = ["status", "project", "backup", "auth-provider"];
+    const supported = ["status", "backup", "auth-provider"];
     for (const command of supported) {
       const reply = await f.send("unix", { path: "/auth", body: JSON.stringify({ command }) }).reply;
       expect(reply.status).toBe(200);
       expect(reply.body).toEqual({ result: { echo: { command } } });
     }
     expect(f.legacy.mock.calls.map(([body]) => body)).toEqual(supported.map(command => ({ command })));
-    // identity-admin was removed with owner sessions (D3-1a): the socket refuses it before the executor.
-    const removed = await f.send("unix", { path: "/auth", body: JSON.stringify({ command: "identity-admin" }) }).reply;
-    expect(removed.status).toBe(404);
-    expect(removed.body).toEqual({ error: "Unknown admin operation." });
+    // identity-admin was removed with owner sessions (D3-1a) and project with its dashboard read (D3-8b): the socket refuses both before the executor.
+    for (const command of ["identity-admin", "project"]) {
+      const removed = await f.send("unix", { path: "/auth", body: JSON.stringify({ command }) }).reply;
+      expect(removed.status).toBe(404);
+      expect(removed.body).toEqual({ error: "Unknown admin operation." });
+    }
     expect(f.legacy).toHaveBeenCalledTimes(supported.length);
     for (const path of ["/", "/index.html", "/api/auth/status", "/api/unknown", "/api/operations-old/session.describe"]) {
       const reply = await new Promise<number>((resolve, reject) => {
@@ -791,7 +792,9 @@ describe("boundary conformance through real listeners", () => {
     expect(reply.status).toBe(413); expect(reply.body).toEqual(refusal("request_too_large", "payload_too_large", 413, "none"));
     assertRefused(reply, mint.mock.calls.length);
     const effect = vi.fn(); f.hooks.legacy = effect;
-    assertRefused(await f.send(listener, { path: driver.legacyPath, body }).reply,
+    // The legacy write reads up to 96 KiB, above the operations ceiling.
+    const legacyBody = listener === "api" ? JSON.stringify({ padding: "x".repeat(96 * 1024) }) : body;
+    assertRefused(await f.send(listener, { path: driver.legacyPath, body: legacyBody }).reply,
       listener === "api" ? f.legacyWrite.mock.calls.length : effect.mock.calls.length);
   });
 
@@ -873,7 +876,8 @@ describe("boundary conformance through real listeners", () => {
       // Node's client sends a DELETE unchunked, so the driver's default `{}` body would arrive unframed after the
       // request and break the connection; the DELETE probe sends an empty body, as the other DELETE cases do.
       const admitted = vi.spyOn(f.store.admission, "run");
-      for (const [method, path, body] of [["POST", "/api/projects", "{}"], ["DELETE", "/api/projects/fixture", ""], ["POST", "/api/knowledge", "{}"], ["POST", "/api/identity/admin", "{}"]]) {
+      for (const [method, path, body] of [["POST", "/api/projects", "{}"], ["DELETE", "/api/projects/fixture", ""], ["POST", "/api/knowledge", "{}"], ["POST", "/api/identity/admin", "{}"],
+        ["POST", "/api/projects/fixture/metadata/refresh", "{}"], ["GET", "/api/dashboard", ""], ["GET", "/api/events", ""]]) {
         const retired = await f.drivers.api.send({ method, path, body }).reply
           .catch((error: unknown) => { throw new Error(`${method} ${path}: ${error instanceof Error ? error.message : String(error)}`, { cause: error }); });
         expect(retired.status, `${method} ${path}`).toBe(404); expect(retired.body, `${method} ${path}`).toEqual({ code: "not_found" });
@@ -1210,7 +1214,22 @@ describe("operations cookie listener conformance", () => {
     } finally { release.done(); }
   });
 
-  it("cookie admission contention is retryable busy, never invalid credential", async () => {
+  it("a cookie request that meets another one's provider work waits for it, before its body and its own provider work", async () => {
+    const f = await fixture("better-auth", undefined, undefined, true), entered = pause(), release = pause(), waiting = pause();
+    const wait = f.runtime.awaitProviderSessionEligibility;
+    vi.spyOn(f.runtime, "awaitProviderSessionEligibility").mockImplementation(signal => { const answer = wait(signal); waiting.done(); return answer; });
+    let reading = 0; f.controller.server.prependListener("request", req => req.on("newListener", event => { if (event === "data") reading++; }));
+    const borrow = f.store.authenticationProviderStorage().borrow(async () => { entered.done(); await release.promise; }); await entered.promise;
+    try {
+      const pending = f.send("api", { headers: cookieHeaders }); await waiting.promise;
+      expect(reading).toBe(0); expect(f.provider.resolveRequest).not.toHaveBeenCalled();
+      release.done(); await borrow;
+      const reply = await pending.reply;
+      expect(reply.status).toBe(200); expect(reply.body.actor.kind).toBe("human"); expect(f.provider.resolveRequest).toHaveBeenCalledTimes(1);
+    } finally { release.done(); await borrow; }
+  });
+
+  it("cookie admission contention that outlasts the bounded wait is retryable busy, never invalid credential", async () => {
     const f = await fixture("better-auth", undefined, undefined, true), entered = pause(), release = pause();
     const borrow = f.store.authenticationProviderStorage().borrow(async () => { entered.done(); await release.promise; }); await entered.promise;
     try {
@@ -1906,10 +1925,11 @@ describe("MCP listener boundary conformance", () => {
       expect(served.filter(id => id.startsWith("coordination."))).toEqual(coordination);
       expect(OPERATIONS_MCP_TOOLS.map(tool => tool.operation)).toEqual(served.filter(id => !coordination.includes(id)));
       expect(OPERATIONS_MCP_TOOLS.filter(tool => tool.name.startsWith("coordination") || tool.operation.startsWith("coordination."))).toEqual([]);
-      // Project and run waits are the registry's only streams, served on API, unix and MCP and on neither the worker nor an
-      // offline context. Its tool project_wait follows project_status in the catalogue and is offered to every caller (no M†).
+      // The registry's streams are the two waits, served on API, unix and MCP and on neither the worker nor an offline
+      // context, and the event stream, served on the API alone. Its tool project_wait follows project_status in the catalogue and is offered to every caller (no M†).
       const registry = f.built.registry, tools = OPERATIONS_MCP_TOOLS.map(tool => tool.name), wait = OPERATIONS_MCP_TOOLS.find(tool => tool.name === "project_wait");
-      expect(registry.ids().filter(id => registry.get(id)?.kind === "stream")).toEqual(["project.wait", "test_run.wait"]);
+      expect(registry.ids().filter(id => registry.get(id)?.kind === "stream")).toEqual(["events.subscribe", "project.wait", "test_run.wait"]);
+      expect(listenerKinds.filter(listener => registry.availableOn("events.subscribe", listener))).toEqual(["api"]);
       expect(listenerKinds.filter(listener => registry.availableOn("test_run.wait", listener))).toEqual(["api", "mcp", "unix"]);
       expect(listenerKinds.filter(listener => registry.availableOn("project.wait", listener))).toEqual(["api", "mcp", "unix"]);
       expect(tools.slice(tools.indexOf("project_status"), tools.indexOf("project_status") + 2)).toEqual(["project_status", "project_wait"]);

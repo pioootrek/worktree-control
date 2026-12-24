@@ -3,7 +3,8 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { BackupOverview, BackupOperation, RestoreOperation, RestorePreview } from "../../src/shared/contracts/backups";
-import type { ControllerDashboardResponse } from "../../src/shared/contracts";
+import type { ProjectListResult } from "../../src/shared/contracts/operations";
+import type { CapacityDto } from "../../src/shared/contracts/system-results";
 import type { TestRunFullStatus } from "../../src/shared/contracts/test-run-results";
 import type { RuntimeReceipt } from "../../src/shared/contracts/runtime-results";
 import { startControllerFixture, waitFor, type ControllerFixture } from "../support/controller-fixture";
@@ -116,9 +117,13 @@ describe("operational backups in the packaged controller", () => {
     for (const pid of pids) expect(() => process.kill(pid, 0)).toThrow();
     expect((await f.testEvents(project)).some(event => event.event === "cancel")).toBe(true);
     expect(run.runId).toBeTruthy();
-    const dashboard = await f.request<ControllerDashboardResponse>("/api/dashboard");
-    expect(dashboard.capacity.enabled).toBe(false);
-    expect(dashboard.projects[0]?.runtime.phase).toBe("stopped");
+    expect(await f.operation<CapacityDto>("capacity.read", {})).toMatchObject({ status: 200, body: { enabled: false } });
+    // The restore's quarantine clears every parent and the upgrade gives the registration a new one, so the old
+    // project is listed too, empty.
+    const listed = await f.operation<ProjectListResult>("project.list", {});
+    expect(listed.status).toBe(200);
+    expect(listed.body.items.map(item => item.registrations.length).sort()).toEqual([0, 1]);
+    expect(listed.body.items.flatMap(item => item.registrations)).toMatchObject([{ registrationId: project.id, phase: "stopped" }]);
     expect(await scopedProbe(f, scopedCredential.token)).toEqual(scopedRefused);
     expect(await retiredKnowledge(f, scopedCredential.token)).toEqual({ status: 404, ok: false, body: { code: "not_found" } });
     // The removed routes answer the same 404 to the fresh, the stale and the revoked scoped credential alike.
@@ -128,7 +133,7 @@ describe("operational backups in the packaged controller", () => {
     const policy = await f.request<BackupOverview>("/api/backups"); expect(policy.policy.uiActions).toEqual(["create", "restore"]); expect(policy.policy.intervalSeconds).toBeNull();
     expect((await f.operation("capacity.set", { enabled: true, limit: 2 })).status).toBe(200);
     const repeated=await f.requestResult("/api/backups",{method:"POST",headers:{Authorization:`Bearer ${previousToken}`,"x-worktree-control-token":previousToken},body:JSON.stringify(input)});expect(repeated.status).toBe(403);expect(repeated.body).toMatchObject({code:"backup_forbidden"});
-    expect((await f.request<ControllerDashboardResponse>("/api/dashboard")).capacity.enabled).toBe(true);
+    expect(await f.operation<CapacityDto>("capacity.read", {})).toMatchObject({ status: 200, body: { enabled: true, limit: 2 } });
     await mcp.close();
   });
   it("fences an offline CLI restore before listeners and resumes only through protected CLI with a fresh token",async()=>{
@@ -143,7 +148,7 @@ describe("operational backups in the packaged controller", () => {
     expect(f.installationToken).not.toBe(old);
     expect(await describeSession(f,old)).toMatchObject(installationRefused);
     expect(await describeSession(f,f.installationToken)).toMatchObject(installationDescribed);
-    expect((await f.requestResult("/api/dashboard")).status).toBe(200);
+    expect((await f.operation("project.list", {})).status).toBe(200);
   });
   it("defaults to disabled operations and refuses project authority and service-policy mutation", async () => {
     fixture = await startControllerFixture(0);

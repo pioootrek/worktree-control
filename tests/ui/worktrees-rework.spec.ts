@@ -85,9 +85,10 @@ test("a failed startup belongs to its attempted worktree and a foreign claim blo
   const data = dashboardFixture();
   const snapshot = data.projects[0];
   snapshot.worktrees.push({ ...snapshot.worktrees[0], path: "/fixture/alternate", branch: "feature/alternate" });
+  // A start selects the worktree it launches, so the released path of a failed start is the attempted one.
   snapshot.runtime.phase = "failed";
-  snapshot.runtime.worktreePath = "/fixture/alternate";
-  snapshot.runtime.error = "fixture startup failed";
+  snapshot.project.selectedWorktreePath = "/fixture/alternate";
+  snapshot.runtime.failure = { code: "process_exit" };
   // The registry releases the relation, the pinned worktree and the holder's kind: never an owner string or a reason.
   const claims = { web: { relation: "other" as const, claimId: fixtureClaimId(1), worktreePath: "/fixture/alternate", expiresAt: "2026-01-01T12:15:00.000Z", holder: "agent" as const } };
   // The holder is in the detail of the registration's project, read when the claim details open.

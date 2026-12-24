@@ -517,6 +517,8 @@ describe("real operations composition under strict admission", () => {
     checkKnowledgeExpectations();
     // D3-3c: the one project wait, a bounded stream, excluded from the worker and offline listeners.
     const projectWait = "project.wait";
+    // D3-8b: the event stream, a browser's and therefore on the API listener only.
+    const events = "events.subscribe";
     // D3-5: the four claim operations and the six runtime operations (five lifecycle mutations and the metrics read), all
     // excluded from the worker and offline listeners; the two forced ones are human-only and excluded from MCP as well.
     const claims = ["claim.acquire", "claim.force_release", "claim.release", "claim.renew"];
@@ -526,7 +528,7 @@ describe("real operations composition under strict admission", () => {
     const sessionless = [...claims, ...runtimeOperations];
     const humanOnly = ["claim.force_release", "runtime.force_stop"];
     expect(sessionless).toHaveLength(10);
-    const all = [...accounts, roles[0], roles[1], ...claims, ...coordination, ...EXPECTED_KNOWLEDGE_IDS, projectMutations[0], projectMutations[1], "project.list",
+    const all = [...accounts, roles[0], roles[1], ...claims, ...coordination, events, ...EXPECTED_KNOWLEDGE_IDS, projectMutations[0], projectMutations[1], "project.list",
       projectMutations[2], "project.status", projectWait, "project.worktrees", projectMutations[3], projectMutations[4], projectMutations[5],
       roles[2], roles[3], roles[4], ...runtimeOperations, "session.describe", ...EXPECTED_CONFIGURATION_IDS, ...EXPECTED_TEST_RUN_IDS,
       ...EXPECTED_SYSTEM_IDS].sort();
@@ -536,7 +538,7 @@ describe("real operations composition under strict admission", () => {
     // D3-8a: the twelve system operations.
     expect([...systemOperationIds].sort()).toEqual(EXPECTED_SYSTEM_IDS);
     expect(new Set(all).size).toBe(all.length);
-    expect(all).toHaveLength(114);
+    expect(all).toHaveLength(115);
     const testRunKinds: Record<string, string> = { "test_run.wait": "stream", "test_run.lookup_intent": "query" };
     for (const id of EXPECTED_TEST_RUN_IDS) {
       const kind = testRunMutationIds.some(mutation => mutation === id) ? "mutation" : testRunKinds[id] ?? "read";
@@ -565,8 +567,9 @@ describe("real operations composition under strict admission", () => {
     }
     expect(c.registry.get(projectWait)?.kind).toBe("stream");
     expect([...(c.registry.get(projectWait)?.excludedListeners ?? [])].sort()).toEqual(["offline", "worker"]);
-    // Every stream in the registry is one of the two waits.
-    expect(all.filter(id => c.registry.get(id)?.kind === "stream")).toEqual([projectWait, "test_run.wait"]);
+    expect([...(c.registry.get(events)?.excludedListeners ?? [])].sort()).toEqual(["mcp", "offline", "unix", "worker"]);
+    // Every stream in the registry is the event stream or one of the two waits.
+    expect(all.filter(id => c.registry.get(id)?.kind === "stream")).toEqual([events, projectWait, "test_run.wait"]);
     expect(Object.isFrozen(c.registry)).toBe(true);
     expect("register" in c.registry).toBe(false);
     const another = { ...sessionDescribe, id: "session.another" };
@@ -584,12 +587,13 @@ describe("real operations composition under strict admission", () => {
       // adapter lists and dispatches them for full authority only, so the registry does not exclude the listener. The coordination operations exclude
       // exactly the worker and offline listeners: no worker binding and no offline session (D1c-2). So do the project wait (D3-3c)
       // and the ten claim and runtime operations (D3-5), of which the forced claim release and runtime stop also exclude MCP.
-      const offlineExcluded = [...coordination, projectWait, ...sessionless, ...configurationOperationIds, ...EXPECTED_TEST_RUN_IDS, ...EXPECTED_SYSTEM_IDS];
+      // The event stream is on the API alone (D3-8b).
+      const offlineExcluded = [...coordination, events, projectWait, ...sessionless, ...configurationOperationIds, ...EXPECTED_TEST_RUN_IDS, ...EXPECTED_SYSTEM_IDS];
       const expected = listener === "worker" ? ["session.describe"] : listener === "offline" ? all.filter(id => !offlineExcluded.includes(id))
-        : listener === "mcp" ? all.filter(id => !humanOnly.includes(id)) : all;
-      expect(expected).toHaveLength(listener === "worker" ? 1 : listener === "offline" ? 55 : listener === "mcp" ? 112 : 114);
+        : listener === "mcp" ? all.filter(id => id !== events && !humanOnly.includes(id)) : listener === "unix" ? all.filter(id => id !== events) : all;
+      expect(expected).toHaveLength(listener === "worker" ? 1 : listener === "offline" ? 55 : listener === "mcp" ? 112 : listener === "unix" ? 114 : 115);
       for (const id of offlineExcluded) {
-        expect(availableOn(id, listener), `${id} ${listener}`).toBe(listener !== "worker" && listener !== "offline" && !(listener === "mcp" && humanOnly.includes(id)));
+        expect(availableOn(id, listener), `${id} ${listener}`).toBe(id === events ? listener === "api" : listener !== "worker" && listener !== "offline" && !(listener === "mcp" && humanOnly.includes(id)));
       }
       // Eight of the ten are on MCP.
       if (listener === "mcp") expect(sessionless.filter(id => availableOn(id, listener))).toHaveLength(8);
@@ -657,6 +661,15 @@ describe("system operations without ports (D3-8a)", () => {
   });
 });
 
+describe("the event stream without a source (D3-8b)", () => {
+  it("keeps events.subscribe registered and refuses it as closed", async () => {
+    const f = await fixture("open"), c = f.composition!;
+    const operation = c.registry.get("events.subscribe") as unknown as StreamOperation<unknown, unknown, object>;
+    expect(await c.runner.stream(operation, await f.context(), {}))
+      .toMatchObject({ ok: false, error: { category: "unavailable", reason: "stream_closed", retry: "retry" } });
+  });
+});
+
 describe("project and registration mutations (D3-3b)", () => {
   /** The six mutations, each with an input that passes parsing, authorization and resolution on the fixture below. */
   const inputs = (repositoryPath: string, mappingVersion: number): ReadonlyArray<readonly [string, Record<string, unknown>]> => [
@@ -713,7 +726,7 @@ describe("project and registration mutations (D3-3b)", () => {
     const built = f.build({ projectMutations: configured });
     for (const id of projectMutationIds) expect(built.registry.get(id)?.kind, id).toBe("mutation");
     expect(built.registry.ids()).toEqual(f.composition!.registry.ids());
-    expect(built.registry.ids()).toHaveLength(114);
+    expect(built.registry.ids()).toHaveLength(115);
     // Both runtime hooks are required on configured options; a missing or non-function one fails the composition.
     for (const projectMutations of [
       { ...configured, registrationSettled: undefined }, { ...configured, registrationDetached: undefined },

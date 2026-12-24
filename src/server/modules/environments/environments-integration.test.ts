@@ -81,31 +81,6 @@ async function childEnvironment(store: SqliteStateStore, runId: string): Promise
 }
 
 describe("test runs against a selected server profile", () => {
-  it("omits configuration and preset discovery from every aggregate projection", async () => {
-    const { config, project, service } = fixture();
-    config.testProfile({
-      name: "e2e", policy: { mode: "clean", serverProfile: null }, nodeEnv: null, requiredVariables: [],
-      environment: { DATABASE_PASSWORD: "top-secret" },
-    });
-    config.assign("node:test", "e2e");
-    config.timeout(project.repositoryPath, "node:test", 12345);
-
-    const snapshots = [
-      (await service.dashboard()).projects[0], await service.projectSnapshot(project.id),
-      await service.refreshProjectMetadata(project.id), service.projectSummaries()[0],
-    ];
-    for (const snapshot of snapshots) {
-      expect(snapshot).not.toHaveProperty("testPresets");
-      expect(snapshot.project).toStrictEqual({
-        id: project.id, name: project.name, repositoryPath: project.repositoryPath, port: project.port,
-        selectedWorktreePath: project.selectedWorktreePath, godotWeb: null, createdAt: project.createdAt, updatedAt: expect.any(String),
-      });
-    }
-    const live = service.dashboardLive([project.id], ["runtime", "tests", "storage", "controller"]);
-    expect(live.projects[0]).not.toHaveProperty("testPresets");
-    expect(JSON.stringify({ snapshots, live })).not.toMatch(/DATABASE_PASSWORD|top-secret|PLAYWRIGHT_E2E|qa-shots|QA_SHOTS_FROZEN_CLOCK_ISO/);
-  });
-
   it("keeps test profile values out of registration results", async () => {
     const { config, controllerEvents, git, project, registrations, store } = fixture();
     config.testProfile({
@@ -128,7 +103,7 @@ describe("test runs against a selected server profile", () => {
     }
     expect(removed).toEqual({ ok: true, value: { registrationId: project.id, projectId: null, detached: true } });
     expect(store.getProject(project.id)).toBeNull();
-    // The detach's cleanup (dashboard cache, test logs) settles before the stores close.
+    // The detach's cleanup (test logs) settles before the stores close.
     await vi.waitFor(() => expect(controllerEvents).toContainEqual({ event: "registration.detached", details: { registrationId: project.id, cleanup: "completed" } }));
   });
 

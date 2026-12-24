@@ -535,9 +535,6 @@ need a separate review.
 
 | Old path / unfinished obligation | Why it remains | Deleting or resolving step |
 | --- | --- | --- |
-| `GET /api/dashboard` in `http-server.ts`, socket `dashboard` in `bootstrap/project-administration.ts` | `project-management.ts` still uses `gateway.dashboard()` for the local `doctor` report | D3-8 removes the aggregate dependency of the local report |
-| `GET /api/dashboard` and `GET /api/dashboard/live` in `http-server.ts` | `reconcile` in `features/dashboard/use-dashboard.ts` still needs the fields listed below | Remove each field with its family. D3-8 deletes the final aggregate endpoints |
-| `GET /api/events` in `http-server.ts` | `connectDashboardEvents` in `dashboard-events.ts` supplies refresh notifications to `useDashboard` | D3-8 replaces the subscription with `events.subscribe`. Events confer no authority |
 | Legacy `/mcp` in `mcp-runtime.ts` | Principals still use `dev_vault` and remote verification there. An installation finds no tool or resource | D3-9 and D3-12 replace the tools. E removes the empty router and F removes legacy mode |
 | Internal `IdentityService.describeIdentity` calls | `dev-vault-service.ts`, `UserSchedules.authorize` in `src/cli/index.ts` and `remote-verification-controller.ts` recheck existing actors | D3-9, D3-10 and D3-12 replace those readers. D3-1a retired owner sessions and preserved historical author IDs |
 | Unmounted owner UI in `src/features/dev-vault/` (`owner-connect-form.tsx`, `use-owner-session.ts`, `owner-session.ts`, `owner-signer.ts`, `project-vault.tsx` and its panels) | The dashboard shows an unavailable notice. `vault-client.ts` refuses owner access locally. Only a test double in `vault-flow.test.ts` still exercises the historical signing flow | D3-9 replaces owner proof and removes the remaining owner components when the secrets role takes over |
@@ -545,25 +542,20 @@ need a separate review.
 | Backup handoff adapter (deferred D3) | post-shutdown release differs from ordinary operations | D3-11 |
 | Vault recovery semantics (deferred D4) | encryption and independent grants need dedicated reading | D3-9 |
 
-The installation dashboard uses `session.describe` for the mode and
-`project.list` for visibility, registration name and port. It joins each
-listed registration to its snapshot by `registrationId`. For claimed registrations, the dashboard
-can request `project.status` for the actions available to this session. The aggregate
-still supplies the following fields.
+D3-8b removed the last aggregate readers. Both dashboards compose
+`project.list`, `project.status`, `project.worktrees` with `insights`,
+`storage.read`, `godot_web.status`, `runtime.metrics`, the capacity reads and
+the D3-7 test operations, and read again what an `events.subscribe` event names.
+`diagnostics.mcp` supplies the MCP status and the listen address of the
+open-mode banner. `doctor` composes `project.list` and `project.worktrees`, and
+`service status` reads `capacity.detail_read`. An unknown default branch, merge
+state or worktree status protects the worktree from cleanup, as the snapshot did.
 
-- D3-3 owns the registration mapping, including registrations without a
-  parent. Address access to registrations beyond the 16 released per
-  project before relying on the dashboard for all registration actions.
-  The dashboard cannot infer visibility from an aggregate snapshot.
-  Keep worktree metadata used by `worktree-insights.ts` until a
-  replacement preserves default-branch protection, merge state and age.
-  D3-8 removes the remaining snapshot metadata and discovery diagnostics.
-- Claim details come from project reads and resource samples from
-  `runtime.metrics`. D3-6 moves configuration and test presets to registration operations.
-- Test runs, history and the queue come from the D3-7 operations. Storage, capacity
-  and Godot web export come from D3-8a. `diagnostics.mcp` also carries the MCP
-  status and the listen address, which the open-mode banner still takes from the snapshot.
-  The listener kind in `session.describe` cannot supply a host and port.
+| Retired with D3-8b | Replacement |
+| --- | --- |
+| `GET /api/dashboard`, `GET /api/dashboard/live` and the socket command `project` with `dashboard` | The reads above |
+| `POST /api/projects/<id>/metadata/refresh` | `project.worktrees` and `test_preset.list` |
+| `GET /api/events` | `events.subscribe` |
 
 The deferral inventory is bounded by these deletion steps. Add each newly
 found caller to its family before accepting the change.

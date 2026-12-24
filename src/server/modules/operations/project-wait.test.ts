@@ -114,6 +114,7 @@ function fixture() {
     projects: vi.fn(() => [...projects.values()].map(project => ({ ...project }))),
     project: vi.fn((id: string) => { const project = projects.get(id); return project ? { ...project } : null; }),
     registrations: vi.fn((_now: string, projectId?: string) => rows.filter(each => projectId === undefined || each.projectId === projectId).map(each => ({ ...each }))),
+    launches: () => ({}),
   };
   const placement = { statusSummary: vi.fn((id: string) => ({ ...placements.get(id)! })) };
   const pool = new FakePool();

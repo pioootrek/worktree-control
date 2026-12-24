@@ -23,6 +23,7 @@ import { OperationRegistry, type Operation } from "./operation";
 import type { ProjectListResult, ProjectStatusResult } from "@/shared/contracts/operations";
 import { A, createWorld, credentialSession, localOperatorSession, presented } from "./operations-fixture";
 import { createProjectReads, MAX_PROJECT_REGISTRATIONS, MAX_PROJECT_WORKTREES, PROJECT_WORKTREES_TIMEOUT_MS } from "./project-reads";
+import type { ReleaseContext } from "./release";
 import { OperationRunner, type RunResult } from "./runner";
 
 /**
@@ -61,8 +62,8 @@ function fixture(processes?: ProcessManager) {
   const database = ownedFixtureDatabase(store);
   const world = createWorld();
   const tree = (path: string, branch: string) => ({ path, branch, head: "a".repeat(40), shortHead: "aaaaaaaa", detached: false, locked: false, prunable: false, dirty: true,
-    // Fields outside the allowlist that the Git reader really returns; they must never be released.
-    statusError: "private Git error text", lastCommitAt: AT, merged: false, mergedInto: "main", isDefaultBranch: false });
+    // A field outside the allowlist: it must never be released.
+    statusError: "private Git error text" });
   const gates = new Map<string, ReturnType<typeof deferred<unknown[]>>>();
   const git = {
     listTrees: vi.fn((path: string): Promise<unknown[]> => {
@@ -72,6 +73,10 @@ function fixture(processes?: ProcessManager) {
       return Promise.resolve([tree(path, "main"), tree(`${path}-feature`, "feature")]);
     }),
     worktreeDirty: vi.fn(async (_path: string) => true),
+    branchFacts: vi.fn(async (_path: string): Promise<ReadonlyMap<string, unknown>> => new Map([
+      ["main", { lastCommitAt: AT, merged: false, mergedInto: "main", isDefaultBranch: true }],
+      ["feature", { lastCommitAt: AT, merged: true, mergedInto: "main", isDefaultBranch: false }],
+    ])),
   };
   const discovery = new CoalescingWorktreeDiscovery(git);
   const placement = processes ?? { statusSummary: vi.fn((id: string) => id === ids.alpha
@@ -379,6 +384,9 @@ describe("project reads (D2a)", () => {
       [f.list, { limit: 0 }, "invalid_limit"], [f.list, { limit: 101 }, "invalid_limit"], [f.list, { cursor: "" }, "invalid_cursor"], [f.list, { extra: 1 }, "unexpected_input"],
       [f.list, { cursor: "not-a-cursor" }, "invalid_cursor"], [f.status, {}, "invalid_project_id"], [f.status, { projectId: "a b" }, "invalid_project_id"],
       [f.status, { projectId: "project-a", compact: "yes" }, "invalid_input"], [f.worktrees, { projectId: "project-a", extra: true }, "unexpected_input"],
+      [f.worktrees, {}, "invalid_project_id"], [f.worktrees, { registrationId: "a b" }, "invalid_registration_id"], [f.worktrees, { projectId: "project-a", insights: 1 }, "invalid_input"],
+      [f.worktrees, { projectId: "project-a", registrationId: f.ids.alpha }, "unexpected_input"], [f.worktrees, { projectId: "project-a", afterWorktreePath: "/code/alpha" }, "unexpected_input"],
+      [f.worktrees, { registrationId: f.ids.alpha, afterWorktreePath: "relative" }, "invalid_cursor"],
     ] as const) {
       expect(await f.runner.run(operation as unknown as Operation<unknown, unknown, object>, context, input), JSON.stringify(input)).toMatchObject({ ok: false, error: { category: "invalid_request", reason } });
     }
@@ -405,7 +413,8 @@ describe("project reads (D2a)", () => {
       { path: "/code/beta-feature", branch: "feature", head: "a".repeat(40), shortHead: "aaaaaaaa", detached: false, locked: false, prunable: false, dirty: true },
     ] });
     expect(byId[f.ids.broken]).toEqual({ registrationId: f.ids.broken, discovery: "unavailable", worktrees: [], worktreesTruncated: false });
-    expect(JSON.stringify(found.value)).not.toMatch(/statusError|private|lastCommitAt|mergedInto/);
+    expect(JSON.stringify(found.value)).not.toMatch(/statusError|private|insights/);
+    expect(f.git.branchFacts).not.toHaveBeenCalled();
   });
 
   it("coalesces concurrent discovery of one repository and discovers again on the next call", async () => {
@@ -488,6 +497,115 @@ describe("project reads (D2a)", () => {
     expect([second.worktrees.length, second.worktreesTruncated, second.discovery]).toEqual([MAX_PROJECT_WORKTREES - 40, true, "complete"]);
     // Exactly the released trees were read, nothing past the budget.
     expect(new Set(f.git.worktreeDirty.mock.calls.map(([path]) => path))).toEqual(new Set(found.value.registrations.flatMap(entry => entry.worktrees.map(tree => tree.path))));
+  });
+});
+
+describe("reads that replace the dashboard snapshot (D3-8b)", () => {
+  const trees = async (f: Fixture, context: AuthenticationContext, input: Record<string, unknown>) => {
+    const found = await f.runner.run(f.worktrees, context, input);
+    if (!found.ok) throw new Error(found.error.reason);
+    return found.value;
+  };
+
+  it("discovers one registration by its ID under the project's rules, and a parentless one for full authority only", async () => {
+    const f = fixture(), installation = f.world.installation("api").context, reader = f.agent("reader", "reader");
+    expect(await trees(f, reader, { registrationId: f.ids.alpha })).toMatchObject({ projectId: "project-a", registrationsTruncated: false,
+      registrations: [{ registrationId: f.ids.alpha, discovery: "complete", worktrees: [{ path: "/code/alpha" }, { path: "/code/alpha-feature" }] }] });
+    expect(f.git.listTrees.mock.calls.map(([path]) => path)).toEqual(["/code/alpha"]);
+    expect(await trees(f, installation, { registrationId: f.ids.parentless })).toMatchObject({ projectId: null, registrations: [{ registrationId: f.ids.parentless }] });
+    f.git.listTrees.mockClear();
+    for (const context of [reader, f.human("admin", "admin", null)]) {
+      for (const registrationId of [f.ids.parentless, "missing"]) expect(await f.runner.run(f.worktrees, context, { registrationId })).toEqual(notFound);
+    }
+    expect(await f.runner.run(f.worktrees, reader, { registrationId: f.ids.beta })).toEqual(notFound);
+    expect(await f.runner.run(f.worktrees, f.agent("secrets-only", "secrets"), { registrationId: f.ids.alpha })).toMatchObject({ ok: false, error: { category: "forbidden" } });
+    expect(f.git.listTrees).not.toHaveBeenCalled();
+  });
+
+  it("releases nothing of one registration that moved, was repointed or detached while its discovery waited", async () => {
+    for (const [change, reason] of [
+      [(f: Fixture) => f.reparent(f.ids.beta, "project-a"), "resource_changed"],
+      [(f: Fixture) => { f.database.prepare("UPDATE projects SET repository_path='/code/elsewhere' WHERE id=?").run(f.ids.beta); }, "resource_changed"],
+      [(f: Fixture) => { f.store.removeProject(f.ids.beta, "fixture"); }, "resource_not_found"],
+    ] as const) {
+      const f = fixture(), gate = deferred<unknown[]>();
+      f.gates.set("/code/beta", gate);
+      const pending = f.runner.run(f.worktrees, f.world.installation("api").context, { registrationId: f.ids.beta });
+      await vi.waitFor(() => expect(f.discovery.inFlight).toBe(1));
+      change(f);
+      gate.resolve([f.tree("/code/beta", "main")]);
+      expect(await pending).toMatchObject({ ok: false, error: { reason } });
+    }
+  });
+
+  it("continues one registration's listing after a tree, in Git's order", async () => {
+    const f = fixture(), context = f.world.installation("api").context;
+    const all = Array.from({ length: MAX_PROJECT_WORKTREES + 2 }, (_, i) => f.tree(`/code/beta/${i}`, `b${i}`));
+    f.git.listTrees.mockResolvedValue(all);
+    const first = (await trees(f, context, { registrationId: f.ids.beta })).registrations[0];
+    expect([first.worktrees.length, first.worktreesTruncated]).toEqual([MAX_PROJECT_WORKTREES, true]);
+    const next = (await trees(f, context, { registrationId: f.ids.beta, afterWorktreePath: first.worktrees.at(-1)!.path })).registrations[0];
+    expect([next.worktrees.map(tree => tree.path), next.worktreesTruncated]).toEqual([all.slice(MAX_PROJECT_WORKTREES).map(tree => tree.path), false]);
+    expect(await f.runner.run(f.worktrees, context, { registrationId: f.ids.beta, afterWorktreePath: "/code/beta/gone" }))
+      .toMatchObject({ ok: false, error: { category: "conflict", reason: "resource_changed" } });
+  });
+
+  it("releases insights only when asked, with the recorded launch, and an unknown fact as null, never as false", async () => {
+    const f = fixture(), reader = f.agent("reader", "reader");
+    f.store.recordProjectEvent(f.ids.alpha, "worktree.launched", "fixture", { worktreePath: "/code/alpha-feature" });
+    const insights = async () => (await trees(f, reader, { registrationId: f.ids.alpha, insights: true })).registrations[0].worktrees.map(tree => tree.insights);
+    expect(await insights()).toEqual([
+      { lastCommitAt: AT, merged: false, mergedInto: "main", isDefaultBranch: true, lastLaunchedAt: null },
+      { lastCommitAt: AT, merged: true, mergedInto: "main", isDefaultBranch: false, lastLaunchedAt: expect.any(String) },
+    ]);
+    // A launch from the same path belongs to the registration it was recorded for.
+    const other = await trees(f, reader, { projectId: "project-a", insights: true });
+    expect(other.registrations.find(entry => entry.registrationId === f.ids.alpha2)!.worktrees.map(tree => tree.insights?.lastLaunchedAt)).toEqual([null, null]);
+    f.git.branchFacts.mockRejectedValueOnce(new Error("private"));
+    const unknown = { lastCommitAt: null, merged: null, mergedInto: null, isDefaultBranch: null };
+    expect(await insights()).toEqual([{ ...unknown, lastLaunchedAt: null }, { ...unknown, lastLaunchedAt: expect.any(String) }]);
+    f.git.branchFacts.mockResolvedValueOnce(new Map([["main", { lastCommitAt: AT, merged: undefined, mergedInto: null, isDefaultBranch: "no" }]]));
+    expect((await trees(f, reader, { registrationId: f.ids.alpha, insights: true })).registrations[0]).toMatchObject({ discovery: "unavailable", worktrees: [] });
+  });
+
+  it("classifies a failed start, and releases its redacted output only with logs:read and the repository path only with config:read", async () => {
+    const f = fixture(), secret = `wsi_${"a".repeat(8)}-0000-4000-8000-${"b".repeat(12)}_${"c".repeat(64)}`;
+    const summaries = f.placement.statusSummary as unknown as ReturnType<typeof vi.fn>;
+    const fail = (failure: object) => summaries.mockImplementation(() => ({ phase: "failed", worktreePath: null, startedAt: null, ...failure }));
+    const context = f.world.installation("api").context;
+    // Every role with project:read also holds both gated permissions today, so the projection is given a caller without one.
+    const detail = async (denied?: string) => {
+      const gated = new OperationRegistry().register({ ...f.status,
+        project: (result: Parameters<typeof f.status.project>[0], release: ReleaseContext) => f.status.project(result, { ...release, can: (permission, project) => permission !== denied && release.can(permission, project) }) });
+      const status = await f.runner.run(gated, context, { projectId: "project-a" });
+      if (!status.ok) throw new Error(status.error.reason);
+      return status.value.registrations.find(row => row.registrationId === f.ids.alpha) as unknown as Record<string, unknown>;
+    };
+    fail({ failureCode: "process_exit", failureDetails: `exit_code=1 ${secret} ${"x".repeat(5_000)}` });
+    const full = await detail();
+    expect(full).toMatchObject({ repositoryPath: "/code/alpha", failure: { code: "process_exit", details: expect.stringContaining("exit_code=1 [controller-credential]") } });
+    expect((full.failure as { details: string }).details.length).toBeLessThanOrEqual(4_000);
+    expect(await detail("logs:read")).toMatchObject({ repositoryPath: "/code/alpha", failure: { code: "process_exit" } });
+    expect((await detail("logs:read")).failure).not.toHaveProperty("details");
+    expect(await detail("config:read")).not.toHaveProperty("repositoryPath");
+    // An unclassified or unknown failure is `unknown`; without a failed phase there is none.
+    for (const failure of [{}, { failureCode: null }, { failureCode: "runtime_error", failureDetails: null }]) {
+      fail(failure);
+      expect((await detail()).failure).toEqual({ code: "unknown" });
+    }
+    summaries.mockImplementation(() => ({ phase: "running", worktreePath: null, startedAt: AT, failureCode: "process_exit", failureDetails: "stale" }));
+    expect((await detail()).failure).toBeNull();
+  });
+
+  it("gives a parentless list item the detail it has no page for, and no other item", async () => {
+    const f = fixture();
+    const listed = await f.runner.run(f.list, f.world.installation("api").context, {});
+    if (!listed.ok) throw new Error(listed.error.reason);
+    const detail = { selectedWorktreePath: null, startedAt: null, managedServer: true, failure: null, repositoryPath: "/code/loose" };
+    for (const item of listed.value.items) for (const registration of item.registrations) {
+      if (item.projectId === null) expect(registration).toMatchObject(detail);
+      else for (const field of Object.keys(detail)) expect(registration, field).not.toHaveProperty(field);
+    }
   });
 });
 
@@ -619,14 +737,15 @@ describe("project.status registration pages and mapping versions (D3-3b)", () =>
       expect(database.prepare("SELECT parent_project_id AS parent,mapping_version AS version FROM projects WHERE id='legacy'").get()).toEqual({ parent: null, version: 0 });
       const world = createWorld();
       const placement = { statusSummary: vi.fn(() => ({ phase: "stopped", worktreePath: null, startedAt: null })) };
-      const reads = createProjectReads({ catalog: new ProjectCatalogQueries(database), placement, discovery: { discover: vi.fn(async () => []) } });
+      const reads = createProjectReads({ catalog: Object.assign(new ProjectCatalogQueries(database), { launches: () => ({}) }), placement, discovery: { discover: vi.fn(async () => []) } });
       const list = new OperationRegistry().register(reads.list);
       const runner = new OperationRunner({ ...world.runtime(), grants: sqliteGrants(new AccountGrantsQueries(database)),
         resolver: new SqliteResourceResolver(new ProjectDirectoryQueries(database)) });
       for (const context of [world.installation("api").context, world.operator()]) {
         expect(await runner.run(list, context, {})).toEqual({ ok: true, replayed: false, value: { nextCursor: null, items: [{
           projectId: null, name: "legacy", status: null, registrationsTruncated: false,
-          registrations: [{ registrationId: "legacy", name: "legacy", port: 5499, phase: "stopped", worktreePath: null, claim: "none", mappingVersion: null }],
+          registrations: [{ registrationId: "legacy", name: "legacy", port: 5499, phase: "stopped", worktreePath: null, claim: "none", mappingVersion: null,
+            selectedWorktreePath: null, startedAt: null, managedServer: true, failure: null, repositoryPath: "/code/legacy" }],
         }] } });
       }
     } finally {
@@ -780,13 +899,49 @@ describe("CoalescingWorktreeDiscovery (D2a)", () => {
     expect(WORKTREE_DISCOVERY_LIMITS.statusBudgetMs).toBeLessThan(PROJECT_WORKTREES_TIMEOUT_MS);
   });
 
-  it("keeps at most maxTrees from one listing and marks it truncated", async () => {
-    const reader = git();
+  it("reads the statuses of one budget of trees, starting after the named one, and refuses a name the listing lost", async () => {
+    const reader = git(), signal = new AbortController().signal;
     reader.listTrees.mockResolvedValue(Array.from({ length: 5 }, (_, i) => fact(`/r/${i}`)));
-    const [found] = await new CoalescingWorktreeDiscovery(reader, { maxTrees: 3 }).discover(["/r"], 64, new AbortController().signal);
-    expect(found).toMatchObject({ state: "complete", truncated: true });
-    expect(found.state !== "unavailable" && found.worktrees.map(tree => tree.path)).toEqual(["/r/0", "/r/1", "/r/2"]);
+    const discovery = new CoalescingWorktreeDiscovery(reader);
+    const page = async (after?: string) => {
+      const [found] = await discovery.discover(["/r"], 3, signal, { after });
+      if (found.state === "unavailable") throw new Error("unavailable");
+      return [found.worktrees.map(tree => tree.path), found.truncated];
+    };
+    expect(await page()).toEqual([["/r/0", "/r/1", "/r/2"], true]);
     expect(reader.worktreeDirty).toHaveBeenCalledTimes(3);
+    expect(await page("/r/2")).toEqual([["/r/3", "/r/4"], false]);
+    expect(await page("/r/4")).toEqual([[], false]);
+    expect(reader.worktreeDirty).toHaveBeenCalledTimes(5);
+    await expect(discovery.discover(["/r"], 3, signal, { after: "/r/gone" })).rejects.toMatchObject({ category: "conflict", reason: "resource_changed" });
+    await expect(discovery.discover(["/r", "/s"], 3, signal, { after: "/r/0" })).rejects.toMatchObject({ category: "internal" });
+  });
+
+  it("shares one read of branch facts per repository, and answers null for a branch it does not know, a detached tree and a failed or slow read", async () => {
+    const facts = { lastCommitAt: null, merged: false, mergedInto: "main", isDefaultBranch: true };
+    const reader = { ...git(), branchFacts: vi.fn(async (_path: string, _options: { signal: AbortSignal }): Promise<ReadonlyMap<string, unknown>> => new Map([["main", facts]])) };
+    reader.listTrees.mockResolvedValue([fact("/r/main"), { ...fact("/r/new"), branch: "new" }, { ...fact("/r/detached"), branch: null, detached: true }]);
+    const discovery = new CoalescingWorktreeDiscovery(reader, { statusBudgetMs: 200 });
+    const insights = async () => {
+      const [found] = await discovery.discover(["/r"], 64, new AbortController().signal, { insights: true });
+      if (found.state === "unavailable") throw new Error("unavailable");
+      return [found.state, found.worktrees.map(tree => tree.insights)];
+    };
+    expect(await Promise.all([insights(), insights()])).toEqual([["complete", [facts, null, null]], ["complete", [facts, null, null]]]);
+    expect(reader.branchFacts).toHaveBeenCalledTimes(1);
+    // The listing survives every failure of the branch read, Git's capacity included.
+    for (const error of [new Error("private"), new GitCommandCapacityError()]) {
+      reader.branchFacts.mockRejectedValueOnce(error);
+      expect(await insights()).toEqual(["complete", [null, null, null]]);
+    }
+    let abandoned: AbortSignal | undefined;
+    reader.branchFacts.mockImplementationOnce((_path, { signal }) => { abandoned = signal; return never(); });
+    expect(await insights()).toEqual(["complete", [null, null, null]]);
+    expect(abandoned?.aborted).toBe(true);
+    // Without `insights` no tree has the field and no branch is read.
+    const [plain] = await discovery.discover(["/r"], 64, new AbortController().signal);
+    expect(plain.state !== "unavailable" && plain.worktrees.some(tree => "insights" in tree)).toBe(false);
+    expect(reader.branchFacts).toHaveBeenCalledTimes(4);
   });
 });
 

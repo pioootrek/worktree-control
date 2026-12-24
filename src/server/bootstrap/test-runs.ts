@@ -143,7 +143,7 @@ export function testRunPorts(store: SqliteStateStore, options: TestRunOptions): 
       try {
         const repository = await store.admission.run(() => store.getProject(registrationId)?.repositoryPath, { signal });
         if (!repository) throw missing();
-        const trees = await gitRead(() => git.list(repository, { includeInsights: false }), signal, "worktree_discovery_failed");
+        const trees = await gitRead(() => git.list(repository), signal, "worktree_discovery_failed");
         const worktree = trees.find(tree => !tree.prunable && tree.path === worktreePath);
         if (!worktree) throw conflict("worktree_unavailable");
         const sourceObservation = await gitRead(() => git.observe(worktree.path, { signal }), signal, "source_observation_failed");

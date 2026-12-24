@@ -77,7 +77,7 @@ export function projectRegistrationFixture(options: ProjectRegistrationFixtureOp
         isPortAvailable: options.isPortAvailable ?? (async () => true),
         acquireRegistration: options.acquireRegistration ?? (async (id: string) => service.tryAcquireRegistration(id)),
         registrationSettled: (id: string) => service.registrationSettled(id),
-        registrationDetached: (id: string, repositoryPath: string) => service.registrationDetached(id, repositoryPath),
+        registrationDetached: (id: string) => service.registrationDetached(id),
         changed: () => undefined,
       },
     } as never) as Composition;

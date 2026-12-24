@@ -73,7 +73,7 @@ describe("PR117 real process completion under admission contention", () => {
           expect(fetchMock).toHaveBeenCalledTimes(operation === "stop" ? 0 : 1);
           expect(processes.snapshot(x.registrationId).phase).toBe(operation === "stop" ? "stopped" : "running");
           expect(processes.statusSummary(x.registrationId).ownsProcess).toBe(operation !== "stop");
-          expect(x.publish).toHaveBeenCalledWith({ kinds: ["runtime", "reservation"], projectIds: [x.registrationId] });
+          expect(x.publish).toHaveBeenCalledWith({ kinds: ["runtime", "reservation"], registrationIds: [x.registrationId] });
           expect(x.publish).toHaveBeenCalledTimes(operation === "switch" ? 3 : operation === "restart" ? 2 : 1);
           if (operation !== "stop") expect(await f.run(() => f.store.listWorktreeLaunches(x.registrationId))).toHaveProperty(f.root);
         } finally {

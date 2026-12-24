@@ -21,7 +21,7 @@ export type FixtureProjectKind = "node" | "django";
  * One fixture repository, registered with `project.create` (D3-3b) under a parent project of the same name.
  *
  * - `id` is the registration ID. The claim and runtime operations (`registrationId`), the remaining
- *   `/api/projects/<id>/...` settings routes, test runs and the dashboard snapshot's `project.id` address it.
+ *   `/api/projects/<id>/...` settings routes and test runs address it.
  * - `projectId` is the parent project: Knowledge, roles, `project.status` and the project mutations address it.
  *   It is never the registration ID.
  * - `mappingVersion` is the registration's mapping version as `project.create` answered it. A detach or move takes

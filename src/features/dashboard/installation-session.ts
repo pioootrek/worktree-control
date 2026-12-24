@@ -1,20 +1,14 @@
-import type { AggregateProjectSnapshot as ProjectSnapshot, ControllerDashboardResponse } from "@/shared/contracts";
-import type { ProjectId, ProjectListItem, ProjectReadCredential, ProjectStatusResult, RegistrationSummary, SessionDescription } from "@/features/projects/project-reads-client";
+import type { ReadFailure } from "@/features/projects/project-management-model";
+import type { ProjectId, ProjectListItem, ProjectReadCredential, ProjectStatusResult } from "@/features/projects/project-reads-client";
+import type { Outcome } from "@/features/projects/read-outcome";
+import { hasPlacement, type RegistrationEntry } from "@/features/projects/registration-snapshot";
+import { covers, type Scope } from "./refresh-plan";
 
 /**
- * The installation dashboard's session and its join of the project registry
- * with the aggregate snapshot. Pure functions; `useDashboard` owns requests.
- *
- * The registry (`project.list`, read with the session's own credential) decides
- * which registrations the dashboard shows and supplies their summary fields.
- * The aggregate `GET /api/dashboard` still supplies the fields that later
- * families own (runtime details, configuration, tests, storage, worktree
- * metadata and diagnostics; see the deferral inventory of the phase P delivery
- * plan). It supplies nothing about claims: the claim of each registration is the
- * registry's (`registrationViews`), never the aggregate's retired `reservation`. Snapshots are joined by registration ID: a legacy snapshot's
- * `project.id` is the registration ID, never a Knowledge project ID. A project
- * whose registrations the list truncated is completed by `expandTruncated`
- * before the join.
+ * The installation dashboard's session and its registry: `project.list` decides which registrations are shown and
+ * gives their summaries, `project.status` replaces a project's summaries with detail entries and completes a project
+ * the list truncated. A parentless registration has no status; its list entry carries the detail. Pure functions;
+ * `useDashboard` owns the requests.
  */
 
 /** In-memory marker of an open-mode session. It is never sent as a credential to the operations surface. */
@@ -34,60 +28,91 @@ export function installationCredential(token: string): ProjectReadCredential | n
   return token.length === 105 && INSTALLATION_TOKEN.test(token) ? { kind: "installation", token } : null;
 }
 
+const entriesOf = (items: readonly ProjectListItem[]): RegistrationEntry[] => items.flatMap(item => item.registrations as RegistrationEntry[]);
+
+/** Whether a detail read earlier still describes what the list now says of the registration. */
+const agrees = (detail: RegistrationEntry, listed: RegistrationEntry) => detail.phase === listed.phase && detail.worktreePath === listed.worktreePath
+  && detail.claim === listed.claim && detail.claimWorktreePath === listed.claimWorktreePath && detail.mappingVersion === listed.mappingVersion;
+
 /**
- * The aggregate must describe the same installation mode as the session. An
- * aggregate without an authentication block (an older answer) is accepted; one
- * naming another mode is a race with a mode change or a foreign answer.
+ * A new listing with the detail entries of the previous registry that still agree with it. An entry left without
+ * placement has to be read (`projectsToRead`).
  */
-export function aggregateMatchesSession(session: SessionDescription, dashboard: Pick<ControllerDashboardResponse, "authentication">): boolean {
-  return dashboard.authentication === undefined || dashboard.authentication.mode === session.mode;
+export function relist(listed: readonly ProjectListItem[], previous: readonly ProjectListItem[]): ProjectListItem[] {
+  const known = new Map(entriesOf(previous).map(entry => [entry.registrationId, entry]));
+  return listed.map(item => ({
+    ...item,
+    registrations: (item.registrations as RegistrationEntry[]).map(entry => {
+      const detail = known.get(entry.registrationId);
+      return !hasPlacement(entry) && detail && hasPlacement(detail) && agrees(detail, entry) ? { ...detail, ...entry } : entry;
+    }),
+  }));
 }
 
-export interface RegistryJoin<S extends ProjectSnapshot = ProjectSnapshot> {
-  /** Aggregate snapshots of listed registrations, in aggregate order, with the registry's summary fields. */
-  projects: S[];
-  /**
-   * Names of what the dashboard cannot show completely: a project whose
-   * registrations the registry truncated, and a listed registration that the
-   * aggregate does not describe. Empty when the view is complete.
-   */
+/**
+ * The projects whose status a refresh reads: those of the wanted registrations, those with an entry without placement
+ * and those the list truncated.
+ */
+export function projectsToRead(items: readonly ProjectListItem[], wanted: Scope): ProjectId[] {
+  return items.flatMap(item => (item.projectId !== null && (item.registrationsTruncated
+    || (item.registrations as RegistrationEntry[]).some(entry => covers(wanted, entry.registrationId) || !hasPlacement(entry))) ? [item.projectId] : []));
+}
+
+/**
+ * Whether a detail refresh needs the list as well: a parentless registration's detail is only there, and an unknown
+ * one may have been added.
+ */
+export function needsList(items: readonly ProjectListItem[], wanted: Scope): boolean {
+  if (wanted === "all") return true;
+  const parents = registrationParents(items);
+  return [...wanted].some(id => (parents.get(id) ?? null) === null);
+}
+
+/** The catalogue's registration bound (contract: project reads), across every project of one listing. */
+export const MAX_LISTED_REGISTRATIONS = 5000;
+
+export interface CompletedListing {
+  items: ProjectListItem[];
+  /** Why a registration's detail is missing or old, for those whose status read failed. */
+  failures: Map<string, ReadFailure>;
+  /** Names of the projects whose registrations are not all listed. */
   incomplete: string[];
 }
 
 /**
- * Joins registry items with aggregate snapshots by registration ID. A snapshot
- * whose registration is not listed is dropped: the registry decides visibility,
- * so the aggregate can never add a registration. A project without
- * registrations contributes nothing; a parentless registration is joined like
- * any other.
+ * The listing with the status answers of the projects read. The list decides access: only a project it released was
+ * read. A project keeps the list's own entries when its read failed, or when its answer is for another project, not
+ * complete, or would take the listing past `MAX_LISTED_REGISTRATIONS`; one the list truncated then stays incomplete.
+ * A registration already listed under another item (a move between the reads) stays with that item, so every
+ * registration ID appears at most once.
  */
-export function joinRegistry<S extends ProjectSnapshot>(items: readonly ProjectListItem[], snapshots: readonly S[]): RegistryJoin<S> {
-  const listed = new Map<string, RegistrationSummary>();
-  const incomplete: string[] = [];
-  const note = (name: string) => { if (!incomplete.includes(name)) incomplete.push(name); };
-  for (const item of items) {
-    if (item.registrationsTruncated) note(item.name);
-    for (const registration of item.registrations) listed.set(registration.registrationId, registration);
-  }
-  const joined = new Set<string>();
-  const projects: S[] = [];
-  for (const snapshot of snapshots) {
-    const summary = listed.get(snapshot.project.id);
-    if (!summary || joined.has(summary.registrationId)) continue;
-    joined.add(summary.registrationId);
-    projects.push({ ...snapshot, project: { ...snapshot.project, name: summary.name, port: summary.port } });
-  }
-  for (const summary of listed.values()) if (!joined.has(summary.registrationId)) note(summary.name);
-  return { projects, incomplete };
+export function completeListing(items: readonly ProjectListItem[], reads: ReadonlyMap<string, Outcome<ProjectStatusResult>>): CompletedListing {
+  const owner = new Map<string, number>();
+  items.forEach((item, index) => { for (const entry of item.registrations) owner.set(entry.registrationId, index); });
+  const failures = new Map<string, ReadFailure>();
+  const completed = items.map((item, index): ProjectListItem => {
+    const read = item.projectId === null ? undefined : reads.get(item.projectId);
+    if (!read) return item;
+    const answer = read.ok && read.value.projectId === item.projectId && !read.value.registrationsTruncated ? read.value : null;
+    const own = answer?.registrations.filter(entry => (owner.get(entry.registrationId) ?? index) === index) ?? [];
+    if (!answer || owner.size - item.registrations.length + own.length > MAX_LISTED_REGISTRATIONS) {
+      for (const entry of item.registrations) failures.set(entry.registrationId, read.ok ? "failed" : read.failure);
+      return item;
+    }
+    for (const entry of item.registrations) owner.delete(entry.registrationId);
+    for (const entry of own) owner.set(entry.registrationId, index);
+    return { ...item, registrations: own, registrationsTruncated: own.length !== answer.registrations.length };
+  });
+  const incomplete = [...new Set(completed.filter(item => item.registrationsTruncated).map(item => item.name))];
+  return { items: completed, failures, incomplete };
 }
 
 /**
  * The parent each listed registration had in the registry read that produced
- * the cards: its project's ID, or null for a parentless item. Built from the
- * items after `expandTruncated`, so a registration beyond a project's first 16
- * keeps its parent. A card's detach passes it to project management, which
- * reads that project again and confirms only what the fresh read shows; a
- * registration not listed here has no known parent.
+ * the cards: its project's ID, or null for a parentless item. A card's detach
+ * passes it to project management, which reads that project again and confirms
+ * only what the fresh read shows; a registration not listed here has no known
+ * parent.
  */
 export function registrationParents(items: readonly ProjectListItem[]): ReadonlyMap<string, ProjectId | null> {
   const parents = new Map<string, ProjectId | null>();
@@ -99,63 +124,9 @@ export function registrationParents(items: readonly ProjectListItem[]): Readonly
   return parents;
 }
 
-/** The catalogue's registration bound (contract: project reads), across every project of one listing. */
-export const MAX_LISTED_REGISTRATIONS = 5000;
-
-export interface ExpandOptions {
-  /** True once the session that started the read was replaced; the expansion then ends without a result. */
-  stopped: () => boolean;
-  /** A failure that ends the whole bootstrap (a refused credential, a cancellation); any other failure leaves the project incomplete. */
-  fatal: (cause: unknown) => boolean;
-}
-
-/**
- * Completes, one project at a time and in list order, the registrations of
- * every project that `project.list` truncated, with `read` (every compact
- * `project.status` page of that project, under the session's credential and
- * tab binding). Nothing else is read: a complete project, a parentless
- * registration and a project without registrations keep their list entry.
- *
- * The list decides access. Only a project the list released is expanded, and
- * the expansion can show nothing the session may not read, since it is the
- * session's own authorized read; the aggregate never fills a gap. A project
- * stays `registrationsTruncated`, with the list's own first registrations,
- * when its read fails without ending the bootstrap (a refusal, a changed
- * project, a lost binding, a transport failure), when its answer is not for
- * that project or not complete, or when its registrations would take the
- * listing past `MAX_LISTED_REGISTRATIONS`; once the bound is reached no further
- * project is read. A registration already listed under another item (a move
- * between the reads) stays with that item and leaves the expanded project
- * marked truncated, so every registration ID appears at most once and the join
- * reports the project as incomplete. Resolves null when `stopped`.
- */
-export async function expandTruncated(items: readonly ProjectListItem[], read: (projectId: string) => Promise<ProjectStatusResult>,
-  options: ExpandOptions): Promise<ProjectListItem[] | null> {
-  const owner = new Map<string, number>();
-  items.forEach((item, index) => { for (const registration of item.registrations) owner.set(registration.registrationId, index); });
-  const result = [...items];
-  let exhausted = false;
-  for (const [index, item] of items.entries()) {
-    if (exhausted || item.projectId === null || !item.registrationsTruncated) continue;
-    if (options.stopped()) return null;
-    let expanded: ProjectStatusResult;
-    try {
-      expanded = await read(item.projectId);
-    } catch (cause) {
-      if (options.stopped()) return null;
-      if (options.fatal(cause)) throw cause;
-      continue;
-    }
-    if (options.stopped()) return null;
-    if (expanded.projectId !== item.projectId || expanded.registrationsTruncated) continue;
-    const own = expanded.registrations.filter(registration => (owner.get(registration.registrationId) ?? index) === index);
-    if (owner.size - item.registrations.length + own.length > MAX_LISTED_REGISTRATIONS) {
-      exhausted = true;
-      continue;
-    }
-    for (const registration of item.registrations) owner.delete(registration.registrationId);
-    for (const registration of own) owner.set(registration.registrationId, index);
-    result[index] = { ...item, registrations: own, registrationsTruncated: own.length !== expanded.registrations.length };
-  }
-  return result;
+const BY_NAME = new Intl.Collator("en", { sensitivity: "base", numeric: true });
+/** Every listed registration once, by name; the registry's own order follows IDs, which say nothing to a person. */
+export function listedEntries(items: readonly ProjectListItem[]): RegistrationEntry[] {
+  return [...new Map(entriesOf(items).reverse().map(entry => [entry.registrationId, entry])).values()].reverse()
+    .sort((a, b) => BY_NAME.compare(a.name, b.name));
 }

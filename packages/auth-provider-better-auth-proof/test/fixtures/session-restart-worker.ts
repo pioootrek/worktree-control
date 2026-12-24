@@ -17,8 +17,6 @@ import { openControllerStore } from "@/server/controller-storage";
 import { establishSecurityFenceWithBackup, maintainSecurityFence } from "@/server/bootstrap/security-maintenance";
 import { applyUpgrade, inspectUpgrade } from "@/server/bootstrap/upgrade-maintenance";
 import { resolveAppPaths } from "@/server/paths";
-import type { ControlService } from "@/server/control-service";
-import { EventStream } from "@/server/events";
 import { createControllerServer } from "@/server/http-server";
 import { OwnedSqliteDatabase, SqliteStateStore } from "@/server/infrastructure/sqlite";
 import { AuthenticationService, loadAuthenticationProvider, type AuthenticationProviderRuntime, type ProviderFactorLimits } from "@/server/modules/authentication";
@@ -250,9 +248,7 @@ async function owner(): Promise<void> {
     }
     return lifetime;
   };
-  const service = { dashboard: () => { throw new Error("unconverted provider route reached installation authority"); } } as unknown as ControlService;
-  const http = createControllerServer({ service, identity: composed, authentication, admission: store.admission, browserAuthentication,
-    events: new EventStream(store.admission), mcpStatus: () => ({ phase: "disabled" as const, endpoint: null, transport: "streamable-http" as const, network: "loopback" as const, authentication: "bearer" as const, activeSessions: 0 }),
+  const http = createControllerServer({ identity: composed, authentication, admission: store.admission, browserAuthentication,
     webRoot: boot.root, host: "127.0.0.1", port: 0, accessToken: "fixture" });
   await new Promise<void>((resolve, reject) => { http.server.once("error", reject); http.server.listen(socketPath, resolve); });
   const shutdown = createControllerShutdown({ service: { closeAdmission: () => { maintenance = true; }, shutdown: () => store.closeAfterDrain() },

@@ -12,6 +12,7 @@ import { PresetSettings } from "@/features/configuration/preset-settings";
 import { AccountProfileValues } from "@/features/account/account-profile-values";
 import { ConfigurationFailure, useConfigurationSession } from "@/features/configuration/use-configuration-session";
 import type { TabCoordination } from "@/features/coordination/tab-coordination";
+import { concerns, useLiveChange } from "@/features/events/live-changes";
 import { EnvironmentSettingsDialog } from "@/features/environments/environment-settings-dialog";
 import type { ProjectReadCredential, RegistrationStatus, RegistrationSummary } from "@/features/projects/project-reads-client";
 import { TlsSettingsDialog } from "@/features/runtime/tls-settings-dialog";
@@ -27,7 +28,7 @@ import type { ProjectPermission } from "@/shared/contracts/operations";
  * values are read only inside the environment dialog, on its own request. An account with `secrets:*` but without
  * `config:read` gets only the values of a profile it names (`AccountProfileValues`): no structure is requested. `permissions` is the hint from
  * `session.describe`: a control is offered unless the hint denies it, and the controller decides every request.
- * After a write, or a refusal that says the state moved, the section reads `config.read` again; it never restarts
+ * After a write, a refusal that says the state moved, or an event that names the registration's metadata, the section reads `config.read` again; it never restarts
  * the server. Closing the section, leaving the project or ending the session drops what it read.
  */
 export function AccountRegistrationConfiguration({ registration, permissions, mappingVersion, credential, coordination, onSessionLost, nameId }: {
@@ -184,6 +185,7 @@ function ConfigurationSection({ id, registration, permissions, mappingVersion, c
     };
   });
   useEffect(() => { void readConfiguration(); }, [readConfiguration]);
+  useLiveChange(change => { if (concerns(change, ["metadata"], registrationId)) void readConfiguration(); });
 
   const showError = (message: string | null) => { setError(message); if (message) setNotice(null); };
   const tls = configuration ? tlsApplies(configuration.launchPreset) : false;

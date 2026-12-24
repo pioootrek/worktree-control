@@ -2,8 +2,6 @@ import { request as httpRequest, type OutgoingHttpHeaders } from "node:http";
 import { isIP, type Server, type Socket } from "node:net";
 import { join } from "node:path";
 import { expect } from "vitest";
-import type { ControlService } from "@/server/control-service";
-import { EventStream } from "@/server/events";
 import { createControllerServer } from "@/server/http-server";
 import { AuthenticationService, type AuthenticationProviderRuntime, type ProviderFactorOptions } from "@/server/modules/authentication";
 import type { ProofFaultInjection } from "../src/index";
@@ -57,10 +55,7 @@ export async function browserFixture(faults: ProofFaultInjection = {}, options =
     // A Unix peer has no IP. Explicitly trusted ONLY for temporary isolated fixture transport.
     trustedFixturePeer: peer, maintenance: () => maintenance, limits: transport });
   const { operations, changes } = await isolatedOperations({ store: f.store, runtime: f.runtime, maintenance: () => maintenance, listening: () => http.server.listening });
-  const service = { dashboard: () => { throw new Error("unconverted provider route reached installation authority"); } } as unknown as ControlService;
-  const httpOptions = { service, identity, authentication, admission: f.store.admission, browserAuthentication: adapter,
-    events: new EventStream(f.store.admission),
-    mcpStatus: () => ({ phase: "disabled" as const, endpoint: null, transport: "streamable-http" as const, network: "loopback" as const, authentication: "bearer" as const, activeSessions: 0 }),
+  const httpOptions = { identity, authentication, admission: f.store.admission, browserAuthentication: adapter,
     webRoot: f.root, host: "127.0.0.1", port: 0, accessToken: "fixture",
     operations, publicOrigin: ORIGIN, operationsCookieBoundary: { origin: ORIGIN, cookieBytes: transport.cookieBytes } };
   const http = createControllerServer(httpOptions);

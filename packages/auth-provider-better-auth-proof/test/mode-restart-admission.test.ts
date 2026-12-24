@@ -8,12 +8,15 @@ import { mcpConfigToken, INSTALLATION_TOKEN_PLACEHOLDER } from "@/cli/mcp-config
 import { removeServiceAccess, writeServiceAccess } from "@/cli/service-access";
 import { listenAdminSocket } from "@/server/admin-socket";
 import { authenticationAdminHandler } from "@/server/authentication-admin";
+import { AuthenticationRequestBudget } from "@/server/bootstrap/authentication-request-budget";
 import { createControllerShutdown } from "@/server/bootstrap/controller-shutdown";
+import { EventHub } from "@/server/bootstrap/event-hub";
+import { buildOperationsRuntime } from "@/server/bootstrap/operations-runtime";
 import { ControlService } from "@/server/control-service";
 import { acquireControllerLock } from "@/server/controller-lock";
-import { EventStream } from "@/server/events";
 import { createControllerServer } from "@/server/http-server";
 import { SqliteStateStore } from "@/server/infrastructure/sqlite";
+import { nullLogWriter } from "@/server/log-writer";
 import { createMcpControllerServer } from "@/server/mcp-http-server";
 import { AuthenticationService, type AuthenticationStatus } from "@/server/modules/authentication";
 import { IdentityService } from "@/server/modules/identity";
@@ -24,11 +27,6 @@ import { loadProof } from "./fixture";
 import { seedHuman } from "./account-seeds";
 import { pauseProvisioning } from "./strict-fixture";
 
-/**
- * The live installation-authorized runtime read whose answer shows the active mode's authority: `GET /api/dashboard`,
- * behind the same runtime authentication as the retired `GET /api/metrics` (D3-5), which every mode now answers 404.
- */
-const DASHBOARD = "/api/dashboard";
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
 async function listen(server: Server, path: string) {
@@ -47,6 +45,8 @@ function call(socketPath: string, path: string, token?: string, body?: unknown, 
     req.on("error", reject); req.end(body === undefined ? undefined : JSON.stringify(body));
   });
 }
+/** `session.describe` on the API listener: its status shows the active mode's authority over the presented credential. */
+const describeStatus = async (socketPath: string, token?: string) => (await call(socketPath, "/api/operations/session.describe", token, {})).status;
 async function cli(paths: AppPaths, args: string[]): Promise<AuthenticationStatus> {
   const output: string[] = [];
   await runAuthCommand(args, paths, { write: line => output.push(line) });
@@ -76,12 +76,13 @@ async function boot(root: string, paths: AppPaths) {
   const run = <T>(op: () => T | Promise<T>) => store.admission.run(op);
   const faults: ProofFaultInjection = {}, { runtime, evidence } = await loadProof(store, faults);
   const service = new ControlService(store, { list: async () => [] } as never, new ProcessManager());
-  const events = new EventStream(store.admission);
+  const events = new EventHub();
   let maintenance = false;
-  const controller = createControllerServer({ service, identity, authentication, admission: store.admission,
-    events, webRoot: root, host: "127.0.0.1", port: 0, accessToken: "legacy-pairing",
-    maintenance: () => maintenance,
-    mcpStatus: () => ({ phase: "running", endpoint: null, transport: "streamable-http", network: "loopback", authentication: authentication.mode() === "open" ? "none" : "bearer", activeSessions: 0 }) });
+  const operations = buildOperationsRuntime({ store, activeMode: authentication.mode(), now: Date.now, logs: nullLogWriter, listeners: { api: () => true },
+    eligibility: { controllerEligible: () => !maintenance, providerSessionEligible: () => false }, provider: null, requestBudget: new AuthenticationRequestBudget(16, 4),
+    projectReads: { placement: { statusSummary: () => ({ phase: "stopped", worktreePath: null, startedAt: null }) }, git: { listTrees: async () => [], worktreeDirty: async () => false } }, events });
+  const controller = createControllerServer({ identity, authentication, admission: store.admission, operations,
+    webRoot: root, host: "127.0.0.1", port: 0, accessToken: "legacy-pairing", maintenance: () => maintenance });
   const mcp = createMcpControllerServer({ service, identity, authentication, port: 0, accessToken: "legacy-mcp" });
   const disconnect = vi.spyOn(events, "disconnectAll"), closeSessions = vi.spyOn(mcp, "closeSessions");
   const publish = vi.fn(() => writeServiceAccess(paths.serviceAccessPath, { pid: process.pid, startedAt: new Date().toISOString(), version: "fixture",
@@ -116,7 +117,7 @@ describe("restart-only CLI mode selection across real private/public listeners",
       expect(readFileSync(f.paths.serviceAccessPath, "utf8")).toBe(access);
       expect(await mcpConfigToken(f.paths, { environment: {}, processExists: () => false })).toEqual(mode === "open" ? null : mode === "legacy" ? expect.any(String) : INSTALLATION_TOKEN_PLACEHOLDER);
       expect(await mcpConfigToken(f.paths, { environment: {} })).toEqual(mode === "open" ? null : mode === "legacy" ? expect.any(String) : INSTALLATION_TOKEN_PLACEHOLDER);
-      expect((await call(live.httpPath, DASHBOARD)).status).toBe(mode === "open" ? 200 : 401);
+      expect(await describeStatus(live.httpPath)).toBe(mode === "open" ? 200 : 401);
       expect(() => new SqliteStateStore(f.paths.databasePath)).toThrow();
     } finally { await live.shutdown(); }
     expect(existsSync(f.paths.controllerLockPath)).toBe(false); expect(existsSync(`${f.paths.databasePath}.owner.lock`)).toBe(false);
@@ -124,7 +125,7 @@ describe("restart-only CLI mode selection across real private/public listeners",
     const restarted = await boot(f.root, f.paths);
     try {
       expect(await cli(f.paths, ["status"])).toMatchObject({ mode: next, activeMode: next, configuredMode: next, restartRequired: false });
-      expect((await call(restarted.httpPath, DASHBOARD)).status).toBe(next === "open" ? 200 : 401);
+      expect(await describeStatus(restarted.httpPath)).toBe(next === "open" ? 200 : 401);
       expect((await restarted.initialize(next === "token" ? f.token : undefined)).status).toBe(200);
       if (next === "token") expect((await restarted.initialize("legacy-mcp")).status).toBe(401);
     } finally { await restarted.shutdown(); }
@@ -142,7 +143,7 @@ describe("restart-only CLI mode selection across real private/public listeners",
       expect(await cli(f.paths, ["mode", "set", "open"])).toMatchObject({ restartRequired: false, generation: 1 });
       await expect(cli(f.paths, ["mode", "set", "legacy"])).rejects.toThrow("Dostępne tryby");
       await expect(cli(f.paths, ["mode", "set", "better-auth"])).rejects.toThrow("Account authentication");
-      expect((await call(live.httpPath, DASHBOARD)).status).toBe(200);
+      expect(await describeStatus(live.httpPath)).toBe(200);
       expect(live.closeSessions).not.toHaveBeenCalled(); expect(live.disconnect).not.toHaveBeenCalled();
     } finally { await live.shutdown(); }
   });
@@ -157,8 +158,9 @@ describe("restart-only CLI mode selection across real private/public listeners",
       expect((await live.rpc(mode === "token" ? f.token : undefined, "tools/list", {}, session.session)).status).toBe(200);
       const output: string[] = []; await runAuthCommand(["token", "rotate"], f.paths, { write: line => output.push(line) });
       const rotated = JSON.parse(output[0]!) as { token: string };
-      expect((await call(live.httpPath, DASHBOARD, f.token)).status).toBe(mode === "token" ? 401 : 200);
-      expect((await call(live.httpPath, DASHBOARD, rotated.token)).status).toBe(200);
+      // Open mode accepts no credential and stays open without one.
+      expect(await describeStatus(live.httpPath, f.token)).toBe(401);
+      expect(await describeStatus(live.httpPath, mode === "token" ? rotated.token : undefined)).toBe(200);
       expect(await live.run(() => live.authentication.isCurrentInstallationActor(actor))).toBe(mode === "open");
       expect(live.closeSessions).toHaveBeenCalledOnce(); expect(live.disconnect).toHaveBeenCalledOnce();
       expect((await live.rpc(mode === "token" ? rotated.token : undefined, "tools/list", {}, session.session)).status).toBe(404);

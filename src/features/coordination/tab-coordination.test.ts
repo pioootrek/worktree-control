@@ -42,7 +42,7 @@ const statusBody = { projectId: "alpha", name: "Alpha", status: "active", revisi
 const worktreesBody = { projectId: "alpha", registrations: [], registrationsTruncated: false };
 const registrationDetail = (registrationId: string) => ({
   registrationId, name: `${registrationId} app`, port: 3000, phase: "stopped", worktreePath: null, claim: "none", mappingVersion: 1,
-  selectedWorktreePath: null, startedAt: null, managedServer: false, launch: { executable: "pnpm", args: ["dev"] },
+  selectedWorktreePath: null, startedAt: null, managedServer: false, failure: null, repositoryPath: "/work", launch: { executable: "pnpm", args: ["dev"] },
 });
 /** A full first `project.status` page: the most registrations one page releases. */
 const REGISTRATIONS = Array.from({ length: 16 }, (_, index) => registrationDetail(`r${String(index).padStart(4, "0")}`));

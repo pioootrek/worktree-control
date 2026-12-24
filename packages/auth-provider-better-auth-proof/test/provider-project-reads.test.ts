@@ -12,7 +12,6 @@ import { initializeOperationRetention } from "@/server/bootstrap/operation-reten
 import { buildOperationsRuntime } from "@/server/bootstrap/operations-runtime";
 import { configurationFixture } from "@/server/configuration-fixture";
 import { acquireControllerLock } from "@/server/controller-lock";
-import { EventStream } from "@/server/events";
 import { createControllerServer } from "@/server/http-server";
 import { SqliteStateStore } from "@/server/infrastructure/sqlite";
 import { AuthenticationService, loadAuthenticationProvider, type AuthenticationProviderRuntime } from "@/server/modules/authentication";
@@ -180,8 +179,8 @@ async function projectsFixture() {
         projectReads: { placement, git },
         listeners: { api: () => http.server.listening, unix: () => privateSocket.current?.server.listening === true } });
       retention.fingerprintKey.fill(0);
-      const http = createControllerServer({ service: {} as never, events: new EventStream(),
-        mcpStatus: () => ({} as never), webRoot: root, host: "127.0.0.1", port: 0, accessToken: "synthetic", authentication, admission: owned.admission,
+      const http = createControllerServer({
+        webRoot: root, host: "127.0.0.1", port: 0, accessToken: "synthetic", authentication, admission: owned.admission,
         operations: built, publicOrigin: ORIGIN, browserAuthentication,
         operationsCookieBoundary: { origin: ORIGIN, cookieBytes: CONTROLLER_AUTHENTICATION_POLICY.limits.cookieBytes } });
       undo.push(() => http.close());

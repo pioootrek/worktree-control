@@ -2,8 +2,11 @@ import { isClaimId, isClaimInstant, isClaimWorktreePath } from "@/shared/contrac
 import {
   accountId, projectId, registrationId,
   type ClaimHolder, type DiscoveredWorktree, type ProjectId, type ProjectListItem, type ProjectListResult, type ProjectStatusResult,
-  type ProjectWorktreesResult, type RegistrationClaimActions, type RegistrationId, type RegistrationPhase, type RegistrationStatus, type RegistrationSummary, type RegistrationWorktrees,
+  type ProjectWorktreesResult, type RegistrationClaimActions, type RegistrationFailure, type RegistrationId, type RegistrationPhase, type RegistrationPlacementDetail,
+  type RegistrationPlacementFacts, type RegistrationStatus, type RegistrationSummary, type RegistrationWorktrees, type WorktreeInsights,
 } from "@/shared/contracts/operations";
+import { RUNTIME_LOGS_MAX_BYTES } from "@/shared/contracts/system-results";
+import { boundedLogs } from "../status";
 import { copySession, type CoordinationSessionRef } from "./coordination-binding";
 import { OperationError } from "./errors";
 import type { QueryOperation, ReadOperation } from "./operation";
@@ -19,7 +22,8 @@ import { absorb, isThenable } from "./synchronous";
  * (`projects` rows whose parent it is) carry the runtime placement. A project
  * may have no registration or several. A registration without a parent is a
  * parentless resource: only full authority sees it, as its own `project.list`
- * item with `projectId: null`, and no project-addressed read reaches it.
+ * item with `projectId: null` and the detail fields it has no page for, and by
+ * its registration ID in `project.worktrees`. No project-addressed read reaches it.
  * Archived projects are read like active ones; their status is released.
  *
  * The definitions are built once by bootstrap over three ports: the store's
@@ -49,10 +53,20 @@ export interface ProjectCatalogReader {
   registrations(now: string, projectId?: string): ReadonlyArray<unknown>;
 }
 
+/** Admitted: the controller's last recorded launch of a registration from each worktree path, as ISO instants. */
+export interface WorktreeLaunchReader {
+  launches(registrationId: string): Readonly<Record<string, unknown>>;
+}
+
 /** In-memory runtime placement of a registration (the process manager). Synchronous. */
 export interface RegistrationPlacementReader {
-  /** `ownsProcess` (the process group or its cleanup is still held) may be absent, which reads as false. */
-  statusSummary(registrationId: string): { phase: unknown; worktreePath: unknown; startedAt: unknown; ownsProcess?: unknown };
+  /**
+   * `ownsProcess` (the process group or its cleanup is still held) may be absent, which reads as false.
+   * `failureCode` and `failureDetails` tell why a `failed` phase was reached; an absent or unlisted code is `unknown`.
+   */
+  statusSummary(registrationId: string): {
+    phase: unknown; worktreePath: unknown; startedAt: unknown; ownsProcess?: unknown; failureCode?: unknown; failureDetails?: unknown;
+  };
 }
 
 /** One discovered worktree, before the allowlist. */
@@ -60,22 +74,28 @@ export type WorktreeFact = Readonly<Record<string, unknown>>;
 /**
  * What discovery found for one repository. `partial`: Git listed the trees but
  * could not read the status of at least one, released with `dirty: null`.
- * `truncated`: trees were left out by the per-repository bound or the call's budget.
+ * `truncated`: trees were left out by the call's budget.
  */
 export type RepositoryDiscovery =
   | { state: "unavailable" }
   | { state: "complete" | "partial"; worktrees: readonly WorktreeFact[]; truncated: boolean };
+export interface WorktreeDiscoveryOptions {
+  /** Give every tree an `insights` field: the facts of its branch, or null when Git could not answer them. */
+  insights?: boolean;
+  /** Only with one repository: start after this tree. A listing without it is `conflict`/`resource_changed`. */
+  after?: string;
+}
 /**
  * Bounded, coalesced worktree discovery of one project's repositories, in the
  * given order, with one budget of status reads across all of them. Answers one
  * entry per path; rejects with `busy` on capacity and on abort.
  */
 export interface WorktreeDiscoveryPort {
-  discover(repositoryPaths: readonly string[], budget: number, signal: AbortSignal): Promise<readonly RepositoryDiscovery[]>;
+  discover(repositoryPaths: readonly string[], budget: number, signal: AbortSignal, options?: WorktreeDiscoveryOptions): Promise<readonly RepositoryDiscovery[]>;
 }
 
 export interface ProjectReadPorts {
-  catalog: ProjectCatalogReader;
+  catalog: ProjectCatalogReader & WorktreeLaunchReader;
   placement: RegistrationPlacementReader;
   discovery: WorktreeDiscoveryPort;
 }
@@ -102,9 +122,15 @@ interface CatalogRegistration {
   selectedWorktreePath: string | null;
   claim: CatalogClaim | null;
 }
-interface Placed extends CatalogRegistration { phase: RegistrationPhase; worktreePath: string | null; startedAt: string | null }
+interface Placed extends CatalogRegistration {
+  phase: RegistrationPhase; worktreePath: string | null; startedAt: string | null;
+  failure: { code: RegistrationFailure["code"]; details: string | null } | null;
+}
 
 const PHASES: readonly unknown[] = Object.freeze(["stopped", "starting", "running", "stopping", "failed"]);
+const FAILURE_CODES: readonly unknown[] = Object.freeze([
+  "port_in_use", "missing_dev_script", "missing_dependency", "invalid_arguments", "missing_executable", "resource_limit", "startup_timeout", "process_exit",
+] satisfies RegistrationFailure["code"][]);
 const corrupt = (reason = "invalid_stored_project") => new OperationError("internal", reason);
 const isText = (value: unknown): value is string => typeof value === "string";
 const optionalText = (value: unknown): value is string | null => value === null || typeof value === "string";
@@ -167,6 +193,7 @@ function registrationRow(row: unknown, now: number): CatalogRegistration | null 
 function placed(placement: RegistrationPlacementReader, registration: CatalogRegistration): Placed {
   const current = port(() => placement.statusSummary(registration.id), "placement_unavailable");
   const phase = own(current, "phase"), worktreePath = own(current, "worktreePath"), startedAt = own(current, "startedAt"), owns = own(current, "ownsProcess");
+  const code = own(current, "failureCode"), details = own(current, "failureDetails");
   if (!PHASES.includes(phase) || !optionalText(worktreePath) || !optionalText(startedAt) || !(owns === undefined || typeof owns === "boolean")) {
     throw corrupt("placement_unavailable");
   }
@@ -174,7 +201,9 @@ function placed(placement: RegistrationPlacementReader, registration: CatalogReg
   // group, which may still run there). A stopped runtime, or a failed one that owns nothing, keeps its last path, but the
   // next default start resolves the selected worktree, so that is the one reported.
   const live = phase === "starting" || phase === "running" || phase === "stopping" || owns === true;
-  return { ...registration, phase: phase as RegistrationPhase, worktreePath: live ? worktreePath ?? registration.selectedWorktreePath : registration.selectedWorktreePath, startedAt };
+  return { ...registration, phase: phase as RegistrationPhase, worktreePath: live ? worktreePath ?? registration.selectedWorktreePath : registration.selectedWorktreePath, startedAt,
+    failure: phase !== "failed" ? null
+      : { code: FAILURE_CODES.includes(code) ? code as RegistrationFailure["code"] : "unknown", details: isText(details) && details ? details : null } };
 }
 
 function registrations(catalog: ProjectCatalogReader, now: number, project?: ProjectId): CatalogRegistration[] {
@@ -208,6 +237,21 @@ function claimActions(claim: CatalogClaim | null, relation: RegistrationSummary[
   if (relation === "other" && release.actorKind !== "agent" && (release.listener === "api" || release.listener === "unix")
     && release.can("runtime:administer", project)) return { forceReleaseClaimId: claim.claimId };
   return {};
+}
+
+/** Why and from where a registration runs. Failure output needs `logs:read`, the repository path `config:read`. */
+function placementDetail(registration: Placed, project: ProjectId | null, release: ReleaseContext): RegistrationPlacementDetail & RegistrationPlacementFacts {
+  const { failure } = registration;
+  return {
+    selectedWorktreePath: registration.selectedWorktreePath, startedAt: registration.startedAt, managedServer: registration.managedServer,
+    failure: failure && {
+      code: failure.code,
+      // The redaction and line bound of `runtime_logs.read`; a cut can split a surrogate pair.
+      ...(failure.details !== null && release.can("logs:read", project)
+        ? { details: Buffer.from(boundedLogs([failure.details], 1, false, RUNTIME_LOGS_MAX_BYTES).lines.join("\n"), "utf8").toString("utf8") } : {}),
+    },
+    ...(release.can("config:read", project) ? { repositoryPath: registration.repositoryPath } : {}),
+  };
 }
 
 function bounded<T>(items: readonly T[]): { items: T[]; truncated: boolean } {
@@ -286,9 +330,9 @@ function listOperation(ports: ProjectReadPorts): ReadOperation<ListInput, ListIn
       const items: ProjectListItem[] = page.items.map(entry => {
         const listed = bounded(entry.registrations);
         const registrations = listed.items.map(item => {
-          const compact = summary(placed(ports.placement, item), release);
+          const registration = placed(ports.placement, item), compact = summary(registration, release);
           return entry.projectId === null && release.fullAuthority
-            ? { ...compact, ...claimActions(item.claim, compact.claim, null, release) } : compact;
+            ? { ...compact, ...claimActions(item.claim, compact.claim, null, release), ...placementDetail(registration, null, release) } : compact;
         });
         return { projectId: entry.projectId, name: entry.name, status: entry.status, registrations, registrationsTruncated: listed.truncated };
       });
@@ -309,8 +353,7 @@ const statusKeys = Object.freeze(["projectId", "name", "status", "revision", "wr
 function statusDetail(registration: Placed, projectId: ProjectId, release: ReleaseContext): RegistrationStatus {
   const compact = summary(registration, release);
   const detail: RegistrationStatus = {
-    ...compact, ...claimActions(registration.claim, compact.claim, projectId, release),
-    selectedWorktreePath: registration.selectedWorktreePath, startedAt: registration.startedAt, managedServer: registration.managedServer,
+    ...compact, ...claimActions(registration.claim, compact.claim, projectId, release), ...placementDetail(registration, projectId, release),
   };
   // Gated categories (section 4.9): the raw command only with config:read, holder identity only with claims:manage.
   if (release.can("config:read", projectId)) detail.launch = pick({ executable: registration.executable, args: [...registration.args] }, LAUNCH_KEYS);
@@ -369,7 +412,7 @@ export interface CompactProjectState {
   registrations: RegistrationSummary[];
 }
 
-export function compactProjectState(ports: Pick<ProjectReadPorts, "catalog" | "placement">, id: ProjectId, now: number, release: ReleaseContext): CompactProjectState {
+export function compactProjectState(ports: { catalog: ProjectCatalogReader; placement: RegistrationPlacementReader }, id: ProjectId, now: number, release: ReleaseContext): CompactProjectState {
   const project = projectRow(port(() => ports.catalog.project(id), "project_read_failed"));
   if (!project || project.id !== id) throw corrupt();
   return { project, registrations: registrations(ports.catalog, now, project.id).map(registration => summary(placed(ports.placement, registration), release)) };
@@ -387,27 +430,61 @@ export function compactStatusPage(state: CompactProjectState, writable: boolean)
 
 // project.worktrees -------------------------------------------------------
 
-interface WorktreesInput { projectId: ProjectId }
+type WorktreesInput = { insights: boolean } & ({ projectId: ProjectId } | { registrationId: RegistrationId; after: string | undefined });
 interface PlannedRegistration { id: RegistrationId; mappingVersion: number; repositoryPath: string }
-interface WorktreesPlan { projectId: ProjectId; registrations: PlannedRegistration[]; truncated: boolean }
-interface WorktreesResult { id: RegistrationId; discovery: RegistrationWorktrees["discovery"]; worktrees: DiscoveredWorktree[]; truncated: boolean }
+interface WorktreesPlan { input: WorktreesInput; projectId: ProjectId | null; registrations: PlannedRegistration[]; truncated: boolean }
+type BranchInsights = Omit<WorktreeInsights, "lastLaunchedAt">;
+interface WorktreesResult {
+  id: RegistrationId; discovery: RegistrationWorktrees["discovery"]; truncated: boolean;
+  worktrees: Array<{ tree: DiscoveredWorktree; insights: BranchInsights }>;
+}
 interface WorktreesInternal { plan: WorktreesPlan; results: WorktreesResult[] }
 
 const worktreesKeys = Object.freeze(["projectId", "registrations", "registrationsTruncated"] as const);
 const WORKTREE_KEYS = Object.freeze(["path", "branch", "head", "shortHead", "detached", "locked", "prunable", "dirty"] as const);
+const UNKNOWN_INSIGHTS: BranchInsights = Object.freeze({ lastCommitAt: null, merged: null, mergedInto: null, isDefaultBranch: null });
+const optionalFlag = (value: unknown): value is boolean | null => value === null || typeof value === "boolean";
 
 /** Copies only the allowlisted fields; a malformed tree fails that registration's discovery, never the call. */
 function worktreeFact(fact: WorktreeFact): DiscoveredWorktree {
   const path = own(fact, "path"), branch = own(fact, "branch"), head = own(fact, "head"), shortHead = own(fact, "shortHead");
   const detached = own(fact, "detached"), locked = own(fact, "locked"), prunable = own(fact, "prunable"), dirty = own(fact, "dirty");
   if (!isText(path) || !optionalText(branch) || !isText(head) || !isText(shortHead) || typeof detached !== "boolean" || typeof locked !== "boolean"
-    || typeof prunable !== "boolean" || (typeof dirty !== "boolean" && dirty !== null)) throw new Error("Malformed worktree.");
+    || typeof prunable !== "boolean" || !optionalFlag(dirty)) throw new Error("Malformed worktree.");
   return pick({ path, branch, head, shortHead, detached, locked, prunable, dirty }, WORKTREE_KEYS);
 }
 
-function plannedRegistrations(catalog: ProjectCatalogReader, now: number, project: ProjectId): { registrations: PlannedRegistration[]; truncated: boolean } {
-  const listed = bounded(registrations(catalog, now, project));
+/** An unknown fact stays null: it is never released as `false`. */
+function branchInsights(fact: unknown): BranchInsights {
+  if (fact === null || fact === undefined) return UNKNOWN_INSIGHTS;
+  const lastCommitAt = own(fact, "lastCommitAt"), merged = own(fact, "merged"), mergedInto = own(fact, "mergedInto"), isDefaultBranch = own(fact, "isDefaultBranch");
+  if (!optionalText(lastCommitAt) || !optionalFlag(merged) || !optionalText(mergedInto) || !optionalFlag(isDefaultBranch)) throw new Error("Malformed branch facts.");
+  return { lastCommitAt, merged, mergedInto, isDefaultBranch };
+}
+
+/** The registrations a call discovers: those of `project`, or the one named by the input, whose current project is `project`. */
+function plannedRegistrations(catalog: ProjectCatalogReader, now: number, input: WorktreesInput, project: ProjectId | null): Omit<WorktreesPlan, "input" | "projectId"> {
+  const rows = registrations(catalog, now, project ?? undefined);
+  const listed = bounded("registrationId" in input ? rows.filter(row => row.id === input.registrationId) : rows);
   return { registrations: listed.items.map(({ id, mappingVersion, repositoryPath }) => ({ id, mappingVersion, repositoryPath })), truncated: listed.truncated };
+}
+
+function worktreesInput(raw: unknown): WorktreesInput {
+  const { projectId: project, registrationId: registration, insights = false, afterWorktreePath: after } =
+    plainInput(raw, ["projectId", "registrationId", "insights", "afterWorktreePath"]);
+  if (typeof insights !== "boolean") throw new OperationError("invalid_request", "invalid_input");
+  if (registration === undefined) {
+    const id = tryId(projectId, project);
+    if (id === undefined) throw new OperationError("invalid_request", "invalid_project_id");
+    // One listing continues; a project's registrations have one each.
+    if (after !== undefined) throw new OperationError("invalid_request", "unexpected_input");
+    return { projectId: id, insights };
+  }
+  if (project !== undefined) throw new OperationError("invalid_request", "unexpected_input");
+  const id = tryId(registrationId, registration);
+  if (id === undefined) throw new OperationError("invalid_request", "invalid_registration_id");
+  if (after !== undefined && !isClaimWorktreePath(after)) throw new OperationError("invalid_request", "invalid_cursor");
+  return { registrationId: id, insights, after };
 }
 
 function worktreesOperation(ports: ProjectReadPorts): QueryOperation<WorktreesInput, WorktreesInternal, ProjectWorktreesResult, WorktreesPlan> {
@@ -415,21 +492,26 @@ function worktreesOperation(ports: ProjectReadPorts): QueryOperation<WorktreesIn
     id: "project.worktrees",
     kind: "query",
     excludedListeners: Object.freeze(["worker"] as const),
-    requirement: Object.freeze({ require: onProject("project:read", "project") }),
+    requirement: Object.freeze({ require: onProject("project:read", "target") }),
     timeoutMs: PROJECT_WORKTREES_TIMEOUT_MS,
-    parse(raw) { return { projectId: projectInput(raw, ["projectId"]).projectId }; },
-    resources: input => ({ project: { kind: "project", id: input.projectId } }),
+    parse: worktreesInput,
+    resources: input => ({ target: "registrationId" in input ? { kind: "registration", id: input.registrationId } : { kind: "project", id: input.projectId } }),
     plan(input, scope) {
-      return { projectId: input.projectId, ...plannedRegistrations(ports.catalog, scope.now, input.projectId) };
+      const { projectId } = scope.resources.target, planned = plannedRegistrations(ports.catalog, scope.now, input, projectId);
+      // Resolved in this same admitted phase, so its row exists.
+      if ("registrationId" in input && planned.registrations.length !== 1) throw corrupt("invalid_stored_registration");
+      return { input, projectId, ...planned };
     },
     async work(plan, signal) {
       // Every call discovers (no refresh operation). One discovery for the whole project, so the
       // budget of MAX_PROJECT_WORKTREES status reads covers all its registrations, not each one.
+      const { input } = plan;
       let found: unknown;
       try {
-        found = await ports.discovery.discover(plan.registrations.map(registration => registration.repositoryPath), MAX_PROJECT_WORKTREES, signal);
+        found = await ports.discovery.discover(plan.registrations.map(registration => registration.repositoryPath), MAX_PROJECT_WORKTREES, signal,
+          { insights: input.insights, ...("registrationId" in input && input.after !== undefined ? { after: input.after } : {}) });
       } catch (error) {
-        // Cancellation and capacity keep their public answer; anything else says nothing about its cause.
+        // Cancellation, capacity and a lost continuation keep their public answer; anything else says nothing about its cause.
         if (signal.aborted || error instanceof OperationError) throw error;
         throw new OperationError("unavailable", "discovery_failed", { retry: "retry" });
       }
@@ -441,8 +523,8 @@ function worktreesOperation(ports: ProjectReadPorts): QueryOperation<WorktreesIn
         if (state !== "complete" && state !== "partial") return unavailable;
         if (!Array.isArray(facts) || typeof truncated !== "boolean") return unavailable;
         // A malformed tree fails that registration's discovery, never the call.
-        let worktrees: DiscoveredWorktree[];
-        try { worktrees = facts.map(worktreeFact); } catch { return unavailable; }
+        let worktrees: WorktreesResult["worktrees"];
+        try { worktrees = facts.map(fact => ({ tree: worktreeFact(fact), insights: branchInsights(own(fact, "insights")) })); } catch { return unavailable; }
         // The port answers within its budget; the cut here keeps the bound whatever it answers.
         const kept = worktrees.slice(0, remaining);
         remaining -= kept.length;
@@ -454,16 +536,23 @@ function worktreesOperation(ports: ProjectReadPorts): QueryOperation<WorktreesIn
     project({ plan, results }, release) {
       // The project resolution cannot see a registration moving or changing its repository during discovery.
       // Release only what was discovered for the registrations the project still has, unchanged.
-      const current = plannedRegistrations(ports.catalog, release.now, plan.projectId);
+      const current = plannedRegistrations(ports.catalog, release.now, plan.input, plan.projectId);
       const same = current.truncated === plan.truncated && current.registrations.length === plan.registrations.length
         && current.registrations.every((registration, index) => {
           const planned = plan.registrations[index];
           return registration.id === planned.id && registration.mappingVersion === planned.mappingVersion && registration.repositoryPath === planned.repositoryPath;
         });
       if (!same) throw new OperationError("conflict", "resource_changed");
-      const entries: RegistrationWorktrees[] = results.map(result => ({
-        registrationId: result.id, discovery: result.discovery, worktrees: result.worktrees, worktreesTruncated: result.truncated,
-      }));
+      const entries = results.map((result): RegistrationWorktrees => {
+        const launches = plan.input.insights ? port(() => ports.catalog.launches(result.id), "launch_read_failed") : null;
+        const worktrees = result.worktrees.map(({ tree, insights }): DiscoveredWorktree => {
+          if (!launches) return tree;
+          const lastLaunchedAt = own(launches, tree.path) ?? null;
+          if (!optionalText(lastLaunchedAt)) throw corrupt("launch_read_failed");
+          return { ...tree, insights: { ...insights, lastLaunchedAt } };
+        });
+        return { registrationId: result.id, discovery: result.discovery, worktrees, worktreesTruncated: result.truncated };
+      });
       return pick({ projectId: plan.projectId, registrations: entries, registrationsTruncated: plan.truncated }, worktreesKeys);
     },
   };
@@ -472,7 +561,7 @@ function worktreesOperation(ports: ProjectReadPorts): QueryOperation<WorktreesIn
 /** The three frozen definitions over bootstrap's ports. */
 export function createProjectReads(ports: ProjectReadPorts) {
   if (typeof ports?.catalog?.projects !== "function" || typeof ports.catalog.project !== "function" || typeof ports.catalog.registrations !== "function"
-    || typeof ports.placement?.statusSummary !== "function" || typeof ports.discovery?.discover !== "function") {
+    || typeof ports.catalog.launches !== "function" || typeof ports.placement?.statusSummary !== "function" || typeof ports.discovery?.discover !== "function") {
     throw new TypeError("Invalid project read ports.");
   }
   return Object.freeze({

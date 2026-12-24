@@ -49,7 +49,7 @@ function RunForm({ snapshots, configuration, enqueue, onQueued }: {
   const presetsProblem = snapshot.presets === null
     ? presetsFailure ?? t("tests.discoveryPending")
     : selected && presets === null ? t("tests.worktreeNotDiscovered") : null;
-  const discoveryError = [presetsProblem, snapshot.discoveryError ?? null].filter((part): part is string => !!part).join(" ") || null;
+  const discoveryError = [presetsProblem, snapshot.discovery.result === "unavailable" ? t("discovery.unavailable") : null].filter((part): part is string => !!part).join(" ") || null;
   const discoveryWarning = snapshot.presets !== null ? presetsFailure : null;
   // A configuration kept beside a failed read is possibly stale; none at all is unknown (`PresetSettings` says which).
   const configurationFailure = snapshot.configurationFailure ? readFailureText(snapshot.configurationFailure, t) : null;

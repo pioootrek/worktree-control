@@ -1,6 +1,6 @@
 ---
 audience: "people running Worktree Control and choosing how callers authenticate"
-last_reviewed: "2026-12-22"
+last_reviewed: "2026-12-24"
 source_of_truth: "authentication modes, identities, optional account mode and protected recovery for the 0.2.0 release candidate"
 status: "active"
 ---
@@ -337,13 +337,15 @@ A registration without a project appears only to full authority, as an item with
 
 `project.status` adds the project's Knowledge `revision`, whether the caller may
 write Knowledge there (`writable`), and per registration `selectedWorktreePath`,
-`startedAt` and `managedServer`. `launch` (executable and arguments) appears only
+`startedAt`, `managedServer` and `failure`. `failure` tells why a server in the
+phase `failed` is not running: a `code`, and with `logs:read` the redacted
+`details`. `repositoryPath` and `launch` (executable and arguments) appear only
 with `config:read` on the project. `claimHolder` appears only with `claims:manage`
 and an active claim, and names only the holder (`kind`, `accountId`), never the
 claim's reason or times. An authorized holder sees the ID, path and expiry
 in `ownClaim`. A human administrator on API or unix can see another
-session's `forceReleaseClaimId`. For parentless registrations these action
-fields appear on the list instead. `{"compact":true}` returns the list's registration
+session's `forceReleaseClaimId`. For parentless registrations the claim action
+fields and the placement, `failure` and `repositoryPath` appear on the list instead. `{"compact":true}` returns the list's registration
 entries instead. When `registrationsTruncated` is true, call `project.status`
 with the same project ID and the last registration ID in `afterRegistrationId`.
 Repeat until the flag is false. Use `--after-registration-id` in the CLI.
@@ -355,6 +357,11 @@ not read a tree's status within 6 s of the call's start, or `unavailable`) and
 up to 64 worktrees in total with
 `path`, `branch`, `head`, `shortHead`, `detached`, `locked`, `prunable` and
 `dirty` (null when its status could not be read).
+To read one registration, also one without a project, send
+`{"registrationId":"..."}` instead of the project ID. When its
+`worktreesTruncated` is true, repeat the call with the last path returned in
+`afterWorktreePath`. `"insights":true` adds the last commit, merge state,
+default-branch flag and last launch of each tree; null means unknown, not "no".
 
 An account with no role on any project gets an empty list. A hidden project and a
 missing project both refuse `resource_not_found` (404). A project visible only
@@ -412,7 +419,7 @@ JSON-RPC errors for application refusals as well. A targeted project call
 reads neither `session describe` nor the full project list. A call the MCP SDK
 refuses, for example without `text/event-stream` in `Accept` or with an
 unsupported `Mcp-Protocol-Version`, gets the SDK's error and runs no project
-read or Git discovery. The three CLI commands below use the private socket
+read or Git discovery. The CLI commands below use the private socket
 while a controller owns the lock. They also work offline, where every
 registration reports `phase: "stopped"`.
 
@@ -420,6 +427,7 @@ registration reports `phase: "stopped"`.
 worktree-control projects list --data-dir /tmp/wtc-example/data --state-dir /tmp/wtc-example/state
 worktree-control projects status example --data-dir /tmp/wtc-example/data --state-dir /tmp/wtc-example/state
 worktree-control projects worktrees example --data-dir /tmp/wtc-example/data --state-dir /tmp/wtc-example/state
+worktree-control projects worktrees --registration-id example-app --insights --data-dir /tmp/wtc-example/data --state-dir /tmp/wtc-example/state
 ```
 
 ### Manage projects and registrations (integration branch)
@@ -850,12 +858,28 @@ without a parent has no project details to open.
 | `/api/runtime/read` with `list-projects` | `project.list` | `{}` for the first page |
 | `/api/runtime/read` with `project-status` | `project.status` | `{"projectId":"example"}` |
 | `/api/runtime/read` with `list-worktrees` | `project.worktrees` | `{"projectId":"example"}` |
+| `GET /api/dashboard`, `GET /api/dashboard/live` | `project.list`, `project.status`, `runtime.metrics`, `capacity.read`, `test_queue.read`, `storage.read`, `test_run.history_list` | One read for each part you need |
+| `GET /api/events` | `events.subscribe` | `{}` |
+| `/api/projects/<id>/metadata/refresh` | `project.worktrees`, `test_preset.list` | The IDs of the project and registration |
 
 A browser in account mode uses its session cookie. In token mode send only
 the installation bearer. In open mode send no credential. Use one credential
 per request. A refusal ends the request. The session description gives a
 bounded summary of access. Each project operation checks current permissions
 again, including after Git discovery.
+
+`events.subscribe` keeps its response open and sends server-sent events. Each
+one says what changed, for example `changed` with the kinds and registration
+IDs, and you read the new state from the operations above. Read everything
+again after each `ready`, because changes missed while disconnected are not
+sent later. The stream ends after 30 minutes, when your access ends or when the
+installation token is rotated. Connect again after a short pause.
+
+```sh
+curl --no-buffer "$WTC_API/api/operations/events.subscribe" \
+  -H "Authorization: Bearer $WORKTREE_CONTROL_TOKEN" \
+  -H 'Content-Type: application/json' --data '{}'
+```
 
 The dashboard opens a coordination session for the tab when it first
 requests the project list. It sends the handle in `Coordination-Session`
@@ -976,8 +1000,9 @@ Both dashboards use the same [claim and server operations](#reserve-and-operate-
 The account dashboard checks the current project permissions before
 offering an action. Its configuration and test controls return with their
 [delivery steps](auth-phase-p-delivery-plan.md#explicit-deferrals-and-exclusions).
-The installation dashboard still uses snapshots for test results and
-worktree metadata such as default-branch protection.
+Both dashboards read their data from the shared operations and follow changes
+with `events.subscribe`. The account dashboard also refreshes the Projects tab
+at an interval, for the case that the stream is not available.
 
 ## Use Knowledge content (integration branch)
 
@@ -2667,7 +2692,7 @@ The table below describes the release candidate unless marked otherwise.
 | Agent remote verification | Existing submitter/project and worker/project/preset checks remain independent |
 | Agent DEV vault | Existing explicit vault grants and separate Ed25519 owner proof remain required |
 | Public identity bootstrap/admin, broad dashboard/runtime API, directories, ENV, TLS and storage cleanup | Denied before effects; cookies and machine tokens gain no installation authority |
-| Cookie downloads/attachments/exports, SSE, Godot preview, backups/restore and schedules | Unsupported and denied; use converted operations or protected operator workflows |
+| Cookie downloads/attachments/exports, SSE (release candidate only; the integration branch uses `events.subscribe`), Godot preview, backups/restore and schedules | Unsupported and denied; use converted operations or protected operator workflows |
 | Agent attachments/exports/schedules | Only existing explicit Knowledge permissions and resource checks; no runtime right implies them |
 | Protected Unix admin socket | OS owner channel; provider/mode maintenance, project registration and current-owner identity administration on the same store |
 | Protected stopped CLI and recovery | Both singleton locks, current owner credential where required, protected fence preflight and existing recovery operations |
@@ -2952,8 +2977,11 @@ or CSRF value reaches the URL, web storage or logs. A non-secret marker
 (`worktree-control.signOutUnconfirmed`) in web storage keeps an unconfirmed
 sign-out across a reload; it is never authority.
 
-Account mode excludes live updates (server-sent events), runtime downloads,
-ENV and DEV vault administration, backups,
+The release candidate has no live updates in account mode. On the integration
+branch the account dashboard follows changes with `events.subscribe` on the
+same session cookie, and the Projects tab offers storage, logs and the Godot
+Web preview according to the permissions of the account.
+Account mode of the release candidate excludes runtime downloads, ENV and DEV vault administration, backups,
 schedules, project registration and settings, Godot Web preview, and the broad
 token-mode dashboard views. They are shown as unavailable or hidden, never
 silently retried. The dashboard creates no owner and offers no signup,

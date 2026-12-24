@@ -164,7 +164,7 @@ async function run(number) {
       check(response.ok, `Controller request failed (${response.status}): ${path}`);
       return response.json();
     }
-    await request("/api/dashboard");
+    await request("/api/operations/project.list", {});
     result.phases.empty = await sample(controller, "empty");
     for (let i = 0; i < 3; i++) {
       const main = join(base, `project-${i}`), alternate = join(base, `project-${i}-alternate`);
@@ -186,7 +186,7 @@ async function run(number) {
         && created.registration.registrationId !== created.project.projectId, "projects create did not answer the fixture registration.");
       projects.push({ id: created.registration.registrationId, main, alternate, port: projectPort });
     }
-    await request("/api/dashboard");
+    await request("/api/operations/project.list", {});
     result.phases.registered = await sample(controller, "registered");
     async function operate(project, operation, worktreePath) {
       const receipt = await request(`/api/operations/runtime.${operation}`, { registrationId: project.id, worktreePath });
@@ -209,11 +209,13 @@ async function run(number) {
       result.injectedBytes = response.retainedBytes;
     }
     result.phases.afterCycles = await sample(controller, "afterCycles");
-    const dashboard = await request("/api/dashboard");
     const metrics = await request("/api/operations/runtime.metrics", {});
     check(metrics.nextCursor === null && metrics.items.length === projects.length, "Missing runtime samples.");
-    result.retained = dashboard.projects.map(p => ({ logs: p.runtime.logs.length,
-      history: metrics.items.find(row => row.registrationId === p.project.id).resources.history.length }));
+    result.retained = [];
+    for (const project of projects) {
+      const logs = await request("/api/operations/runtime_logs.read", { registrationId: project.id, limit: 400 });
+      result.retained.push({ logs: logs.lines.length, history: metrics.items.find(row => row.registrationId === project.id).resources.history.length });
+    }
     check(result.retained.every(p => p.logs <= 400 && p.history <= 60), "Runtime logs/history exceeded their bounds.");
     result.checks = assess(result.phases);
   } catch (error) { failure = error; }

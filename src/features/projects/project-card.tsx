@@ -9,9 +9,8 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Separator } from "@/components/ui/separator";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import type { ProjectSection } from "@/features/dashboard/project-navigation";
-import type { Mutate } from "@/features/control-client";
 import { EnvironmentSettingsDialog } from "@/features/environments/environment-settings-dialog";
-import { localizedFailure } from "@/features/runtime/localized-failure";
+import { FailureAlert } from "@/features/runtime/failure-alert";
 import { RuntimeBadge } from "@/features/runtime/runtime-badge";
 import { TlsSettingsDialog } from "@/features/runtime/tls-settings-dialog";
 import { GodotWebSettingsDialog } from "@/features/runtime/godot-web-settings-dialog";
@@ -23,6 +22,8 @@ import type { ConfigurationControls } from "@/features/configuration/use-configu
 import { AlertTriangle, Clock, GitBranch, LockKeyhole, Play, RefreshCw, RotateCcw, Server, Square, Unlink, UnlockKeyhole } from "lucide-react";
 import { useState } from "react";
 import { ForceReleaseDialog, ForceStopDialog } from "./confirm-dialog";
+import { DiscoveryNotice } from "./discovery-notice";
+import { READ_FAILURE_KEYS } from "./project-management-model";
 import { useForceTarget } from "./use-force-target";
 import type { ReserveAction, RuntimeAction } from "./registration-actions";
 import type { ForceTarget } from "./registry-claims";
@@ -34,7 +35,7 @@ export function ProjectCard({
   section,
   controls,
   configuration,
-  mutate,
+  onDiscover,
   setError,
   system,
   onOpenLogs,
@@ -46,7 +47,8 @@ export function ProjectCard({
   controls: RegistrationControls;
   /** The configuration operations (D3-6) of this session; the structure shown comes from the snapshot's `config.read`. */
   configuration: ConfigurationControls;
-  mutate: Mutate;
+  /** Discovers the registration's worktrees and test presets again; the outcome shows in the snapshot. */
+  onDiscover: () => void;
   setError: (message: string | null) => void;
   /** The system operations (D3-8a) of this session: Godot Web and the directory listing of the certificate picker. */
   system: SystemSession | null;
@@ -68,6 +70,8 @@ export function ProjectCard({
   const [forceStopOpen, setForceStopOpen] = useState(false);
   const initial = project.selectedWorktreePath ?? worktrees[0]?.path ?? "";
   const [selected, setSelected] = useState(initial);
+  // The selected path and the trees arrive after the card; a choice, once made, stays.
+  if (!selected && initial) setSelected(initial);
   const [pendingPath, setPendingPath] = useState<string | null>(null);
   const [pending, setPending] = useState<string | null>(null);
   const selectedWorktree = worktrees.find((worktree) => worktree.path === selected);
@@ -76,24 +80,7 @@ export function ProjectCard({
   // Known to have no managed server; an unknown preset keeps the server controls and the controller decides.
   const noServer = preset === "none";
   const structure = snapshot.configuration;
-  const failureCopy = runtime.failure ? localizedFailure(project, structure?.executable ?? null, runtime.failure, t) : null;
-  const metadata = snapshot.metadata;
   const hasActiveRuntime = runtime.phase === "running" || runtime.phase === "starting" || runtime.phase === "stopping";
-
-  const refreshMetadata = async () => {
-    setPending("metadata");
-    try {
-      await mutate(
-        `/api/projects/${project.id}/metadata/refresh`,
-        {},
-        t("metadata.refreshed", { name: project.name }),
-      );
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause));
-    } finally {
-      setPending(null);
-    }
-  };
 
   const act = async (operation: RuntimeAction, worktreePath = selected) => {
     setPendingPath(worktreePath);
@@ -122,8 +109,9 @@ export function ProjectCard({
   const projectHeaderActions = <>
     <EnvironmentSettingsDialog name={project.name} registrationId={project.id} mappingVersion={view.mappingVersion} configuration={structure}
       phase={runtime.phase} session={configuration.session} access={configuration.access} />
-    {(preset === "none" || preset === "godot-web") && <GodotWebSettingsDialog name={project.name} registrationId={project.id} mappingVersion={view.mappingVersion}
-      configured={preset === "godot-web"} config={project.godotWeb} phase={runtime.phase} session={system} />}
+    {/* Not before the saved configuration was read: the dialog would offer the defaults in its place. */}
+    {(preset === "none" || (preset === "godot-web" && snapshot.godotWeb)) && <GodotWebSettingsDialog name={project.name} registrationId={project.id} mappingVersion={view.mappingVersion}
+      configured={preset === "godot-web"} config={snapshot.godotWeb?.config} phase={runtime.phase} session={system} />}
     {tlsApplies(preset) && <TlsSettingsDialog name={project.name} registrationId={project.id} mappingVersion={view.mappingVersion} configuration={structure}
       phase={runtime.phase} session={configuration.session} access={configuration.access} browse={system} />}
     {onDetach && <Button variant="ghost" size="icon" disabled={isBusy} aria-label={t("project.detach")} onClick={(event) => onDetach(project.id, event.currentTarget)}><Unlink aria-hidden /></Button>}
@@ -138,29 +126,24 @@ export function ProjectCard({
               <Server className="size-5 shrink-0 text-primary" aria-hidden />
               {project.name}
             </CardTitle>
-            {section !== "worktrees" ? <CardDescription className="mt-1 truncate font-mono text-xs" title={project.repositoryPath}>
+            {section !== "worktrees" ? <CardDescription className="mt-1 truncate font-mono text-xs" title={project.repositoryPath ?? undefined}>
               {project.repositoryPath}
             </CardDescription> : null}
           </div>
           {section === "worktrees" ? <details className="min-w-0 w-full max-w-full text-xs text-muted-foreground sm:w-auto">
             <summary className="w-fit cursor-pointer">{t("worktreeLayout.projectSettings")}</summary>
-            <p className="mt-2 break-all font-mono">{t("worktreeLayout.projectPath")}: {project.repositoryPath}</p>
+            <p className="mt-2 break-all font-mono">{t("worktreeLayout.projectPath")}: {project.repositoryPath ?? "—"}</p>
             <div className="mt-2 flex items-center gap-2">{projectHeaderActions}</div>
           </details> : <div className="flex shrink-0 items-center gap-2">{projectHeaderActions}</div>}
         </div>
       </CardHeader>
       <CardContent className="px-0">
-        {metadata?.status === "stale" && !metadata.error && !snapshot.discoveryError && metadata.lastSuccessfulAt ? (
-          null
-        ) : metadata && metadata.status !== "fresh" && (
-          <Alert variant="warning" className="mx-5 mt-5 sm:mx-6">
+        <DiscoveryNotice snapshot={snapshot} className="mx-5 mt-5 w-auto sm:mx-6" />
+        {snapshot.detailFailure && (
+          <Alert variant="warning" className="mx-5 mt-5 w-auto sm:mx-6" data-detail-failure={snapshot.detailFailure}>
             <AlertTriangle aria-hidden />
-            <AlertTitle>{t(`metadata.${metadata.status}`)}</AlertTitle>
-            <AlertDescription>
-              {metadata.lastSuccessfulAt
-                ? t("metadata.lastSuccess", { time: new Date(metadata.lastSuccessfulAt).toLocaleString(locale === "pl" ? "pl-PL" : "en-US") })
-                : t("metadata.noSuccess")}
-            </AlertDescription>
+            <AlertTitle>{t("registration.detailFailed")}</AlertTitle>
+            <AlertDescription>{t(READ_FAILURE_KEYS[snapshot.detailFailure])}</AlertDescription>
           </Alert>
         )}
         {snapshot.configurationFailure && (
@@ -170,9 +153,6 @@ export function ProjectCard({
             <AlertDescription>{readFailureText(snapshot.configurationFailure, t)}</AlertDescription>
           </Alert>
         )}
-        {snapshot.discoveryError && (
-          <Alert variant="destructive" className="mx-5 mt-5 sm:mx-6"><AlertTriangle aria-hidden /><AlertDescription>{snapshot.discoveryError}</AlertDescription></Alert>
-        )}
         {section !== "worktrees" && <div className="mx-5 mt-5 grid gap-4 rounded-md border border-border bg-background/35 px-5 py-4 sm:mx-6 lg:grid-cols-[minmax(0,1.4fr)_repeat(2,minmax(120px,.6fr))] lg:items-center">
           <div>
             <p className="mb-2 font-mono text-[10px] uppercase tracking-[0.16em] text-muted-foreground">{t("project.runningServer")}</p>
@@ -180,7 +160,7 @@ export function ProjectCard({
               <RuntimeBadge phase={runtime.phase} noServer={noServer} />
               <span className="flex min-w-0 items-center gap-2 font-mono text-sm font-medium">
                 <GitBranch className="size-4 text-muted-foreground" aria-hidden />
-                <span className="truncate">{worktrees.find((worktree) => worktree.path === runtime.worktreePath)?.branch ?? t("project.noRuntime")}</span>
+                <span className="truncate">{worktrees.find((worktree) => worktree.path === runtime.worktreePath)?.branch ?? runtime.worktreePath ?? t("project.noRuntime")}</span>
               </span>
             </div>
           </div>
@@ -209,8 +189,10 @@ export function ProjectCard({
             </AlertDescription>
           </Alert>
         )}
-        {preset === "godot-web" && <WebExportPanel name={project.name} registrationId={project.id} mappingVersion={view.mappingVersion} port={project.port}
-          running={runtime.phase === "running"} status={snapshot.webExport ?? null} session={system} />}
+        {preset === "godot-web" && !snapshot.godotWeb && !snapshot.godotWebFailure && <p role="status" className="mb-4 text-sm text-muted-foreground" data-godot-web-unread>{t("accountSystem.loading")}</p>}
+        {preset === "godot-web" && snapshot.godotWeb && <WebExportPanel name={project.name} registrationId={project.id} mappingVersion={view.mappingVersion} port={project.port}
+          running={runtime.phase === "running"} status={snapshot.godotWeb.export ?? null} session={system} />}
+        {snapshot.godotWebFailure && <p className="mb-4 text-sm text-muted-foreground" data-godot-web-failure={snapshot.godotWebFailure}>{t("webExport.readFailed")} {t(READ_FAILURE_KEYS[snapshot.godotWebFailure])}</p>}
         {section !== "worktrees" && selectedWorktree?.dirty && (
           <Alert variant="warning" className="mb-4">
             <AlertTriangle aria-hidden />
@@ -218,31 +200,16 @@ export function ProjectCard({
           </Alert>
         )}
 
-            {failureCopy && runtime.failure ? (
-              <Alert variant="destructive" className="mt-4">
-                <AlertTriangle aria-hidden />
-                <AlertTitle>{failureCopy.title}</AlertTitle>
-                <AlertDescription className="space-y-2">
-                  <p>{failureCopy.message}</p>
-                  <p><span className="font-medium">{t("project.actionHint")}</span> {failureCopy.suggestion}</p>
-                  <details>
-                    <summary className="cursor-pointer select-none text-xs">{t("project.technicalDetails")}</summary>
-                    <p className="mt-1 font-mono text-xs">{runtime.failure.technicalDetails}</p>
-                  </details>
-                </AlertDescription>
-              </Alert>
-            ) : runtime.error ? (
-              <p className="mt-4 text-sm text-destructive">{runtime.error}</p>
-            ) : null}
+        {runtime.failure && <FailureAlert className="mt-4" port={project.port} executable={structure?.executable ?? null} failure={runtime.failure} />}
 
-        {section === "worktrees" && <WorktreeOverview snapshots={[snapshot]} rowActions={() => ({ view, ready: controls.ready, pendingPath, busy: isBusy, onOperate: (operation, path) => void act(operation, path), onReserve: (action, path, target) => void reserve(action, path, target), onLoadClaim: () => void controls.load(), prepareForce: controls.prepareForce, owner: controls.owner })} busy={isBusy} refreshing={metadata?.status === "refreshing"} onRefresh={() => void refreshMetadata()} onOpenLogs={onOpenLogs} />}
+        {section === "worktrees" && <WorktreeOverview snapshots={[snapshot]} rowActions={() => ({ view, ready: controls.ready, pendingPath, busy: isBusy, onOperate: (operation, path) => void act(operation, path), onReserve: (action, path, target) => void reserve(action, path, target), onLoadClaim: () => void controls.load(), prepareForce: controls.prepareForce, owner: controls.owner })} busy={isBusy} refreshing={snapshot.discovery.loading} onRefresh={onDiscover} onOpenLogs={onOpenLogs} />}
 
         {section !== "worktrees" && <><div className="mt-4 grid gap-4 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-end">
           <div className="min-w-0 space-y-2">
             <Label htmlFor={`worktree-${project.id}`}>{t("project.selectedWorktree")}</Label>
             <Select value={selected} onValueChange={setSelected} disabled={isBusy || worktrees.length === 0}>
               <SelectTrigger id={`worktree-${project.id}`} className="w-full min-w-0 *:data-[slot=select-value]:min-w-0">
-                <SelectValue placeholder={t("project.noWorktree")} />
+                <SelectValue placeholder={t(snapshot.discovery.loading ? "discovery.loading" : "project.noWorktree")} />
               </SelectTrigger>
               <SelectContent position="popper" className="max-w-[calc(100vw-2rem)]">
                 {worktrees.map((worktree) => (
@@ -250,7 +217,7 @@ export function ProjectCard({
                     <span className="flex min-w-0 items-center gap-2">
                       <span className="truncate" title={worktree.branch ?? "detached HEAD"}>{worktree.branch ?? "detached HEAD"}</span>
                       <span className="shrink-0 font-mono text-xs text-muted-foreground">{worktree.shortHead}</span>
-                      {worktree.dirty && <span className="shrink-0 text-warning-foreground">● dirty</span>}
+                      {worktree.dirty !== false && <span className="shrink-0 text-warning-foreground">● {t(worktree.dirty ? "project.dirty" : "project.dirtyUnknown")}</span>}
                     </span>
                   </SelectItem>
                 ))}

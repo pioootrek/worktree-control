@@ -4,7 +4,7 @@ import { ALL_PROJECTS } from "./project-selection";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { useI18n } from "@/i18n/provider";
-import type { ProjectView } from "@/shared/contracts";
+import type { RegistrationSnapshot } from "@/features/projects/registration-snapshot";
 import { Check, ChevronsUpDown, FolderGit2, Layers, Plus, Search } from "lucide-react";
 import { Popover as PopoverPrimitive } from "radix-ui";
 import { type Ref, useId, useRef, useState } from "react";
@@ -12,7 +12,7 @@ import { type Ref, useId, useRef, useState } from "react";
 const PROJECT_LIST_ID = "global-project-switcher-list";
 
 interface ProjectSwitcherProps {
-  projects: ProjectView[];
+  projects: RegistrationSnapshot["project"][];
   selectedProjectId: string | null;
   onSelect: (projectId: string) => void;
   onAddProject?: () => void;
@@ -29,7 +29,7 @@ export function ProjectSwitcher({ projects, selectedProjectId, onSelect, onAddPr
   const options = [{ id: ALL_PROJECTS, name: t("projectSwitcher.all"), repositoryPath: t("aggregate.projectCount", { count: projects.length }) }, ...projects];
   const selected = options.find((project) => project.id === selectedProjectId) ?? projects[0];
   const normalized = query.trim().toLocaleLowerCase();
-  const filtered = options.filter((project) => `${project.name} ${project.repositoryPath}`.toLocaleLowerCase().includes(normalized));
+  const filtered = options.filter((project) => `${project.name} ${project.repositoryPath ?? ""}`.toLocaleLowerCase().includes(normalized));
 
   return (
     <PopoverPrimitive.Root open={open} onOpenChange={(next) => { setOpen(next); if (!next) setQuery(""); }}>

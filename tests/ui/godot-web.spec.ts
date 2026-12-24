@@ -4,6 +4,8 @@ import { DEFAULT_GODOT_WEB_CONFIG } from "../../src/shared/contracts/godot-web";
 import { dashboardFixture, mountDashboard } from "./dashboard-fixture";
 import { selectLanguage } from "./shell-actions";
 
+const EXPORT_RUN = "44444444-4444-4444-8444-444444444444";
+
 for (const locale of ["en", "pl"] as Locale[]) for (const width of [390, 1440]) {
   test(`Godot Web preview status and settings ${locale} at ${width}px`, async ({ page }) => {
     await page.setViewportSize({ width, height: 900 });
@@ -15,9 +17,9 @@ for (const locale of ["en", "pl"] as Locale[]) for (const width of [390, 1440]) 
     snapshot.runtime.phase = "running"; snapshot.runtime.worktreePath = snapshot.worktrees[0].path;
     snapshot.webExport = {
       state: "failed", watcher: "watching", worktreePath: snapshot.worktrees[0].path,
-      current: { id: "m1abcdef-0a0b0c0d", publishedAt: "2026-01-01T11:00:00.000Z", runId: "export-1", head: "abcdef123456", dirty: true, files: 6, bytes: 42 * 1024 * 1024 },
-      currentStale: true, activeRunId: null, pendingRebuild: false, lastRunId: "export-1", lastChangeAt: "2026-01-01T11:30:00.000Z",
-      lastFailure: { code: "export_failed", message: "The export command exited with code 3.", runId: "export-1", at: "2026-01-01T11:31:00.000Z" },
+      current: { id: "m1abcdef-0a0b0c0d", publishedAt: "2026-01-01T11:00:00.000Z", runId: EXPORT_RUN, head: "abcdef123456", dirty: true, files: 6, bytes: 42 * 1024 * 1024 },
+      currentStale: true, activeRunId: null, pendingRebuild: false, lastRunId: EXPORT_RUN, lastChangeAt: "2026-01-01T11:30:00.000Z",
+      lastFailure: { code: "export_failed", message: "The export command exited with code 3.", runId: EXPORT_RUN, at: "2026-01-01T11:31:00.000Z" },
     };
     const { errors, system } = await mountDashboard(page, data);
     if (locale === "pl") await selectLanguage(page);
@@ -33,7 +35,7 @@ for (const locale of ["en", "pl"] as Locale[]) for (const width of [390, 1440]) 
     await expect(page.getByRole("button", { name: /HTTPS/ })).toHaveCount(0);
     await panel.getByRole("button", { name: t("webExport.rebuild") }).click();
     await expect(page.getByRole("status").filter({ hasText: t("webExport.rebuildRequested", { name: "Fixture Godot Web" }) })).toBeVisible();
-    expect(system.calls.at(-1)).toMatchObject({ operation: "godot_web.rebuild", body: { registrationId: "web", expectedMappingVersion: 1 }, idempotencyKey: expect.stringMatching(/^[0-9a-f]{48}$/) });
+    expect(system.calls.find(call => call.operation === "godot_web.rebuild")).toMatchObject({ body: { registrationId: "web", expectedMappingVersion: 1 }, idempotencyKey: expect.stringMatching(/^[0-9a-f]{48}$/) });
     await page.screenshot({ path: test.info().outputPath(`godot-web-${locale}-${width}.png`), fullPage: true, animations: "disabled" });
 
     const settings = page.getByRole("button", { name: t("godotWeb.settings") });
@@ -68,8 +70,7 @@ test("opts a stopped verification-only Godot project into a project-command expo
   await dialog.getByRole("switch", { name: t("godotWeb.liveReload") }).click();
   await dialog.getByRole("button", { name: t("godotWeb.save") }).click();
   await expect(dialog).toBeHidden();
-  expect(system.calls.at(-1)).toMatchObject({
-    operation: "godot_web.configure",
+  expect(system.calls.find(call => call.operation === "godot_web.configure")).toMatchObject({
     body: { registrationId: "web", expectedMappingVersion: 1, config: {
       exporter: { kind: "command", command: ["bash", "scripts/project.sh", "export-playable-web"], outputDirectory: "exports/playable-web" },
       watch: { paths: ["game", "scenes", "project.godot"], ignore: [], debounceMs: 750 },

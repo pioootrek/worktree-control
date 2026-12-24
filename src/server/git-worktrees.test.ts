@@ -6,22 +6,49 @@ import { join } from "node:path";
 
 import { GitCommandAdmission, parseWorktreePorcelain, SystemGitWorktreeReader } from "./git-worktrees";
 
-describe("parseWorktreePorcelain", () => {
-  it("reports commit dates and merged branches against main, without classifying main as merged", async () => {
-    const directory = mkdtempSync(join(tmpdir(), "switcher-insights-"));
+describe("SystemGitWorktreeReader.branchFacts", () => {
+  function repository() {
+    const directory = mkdtempSync(join(tmpdir(), "worktree-control-branches-"));
     const reader = new SystemGitWorktreeReader();
     const git = (...args: string[]) => execFileSync("git", ["-C", directory, ...args], { stdio: "pipe" });
+    git("init", "-b", "main"); git("config", "user.name", "Test"); git("config", "user.email", "test@example.test");
+    git("commit", "--allow-empty", "-m", "initial");
+    return { directory, reader, git, close() { reader.close(); rmSync(directory, { recursive: true, force: true }); } };
+  }
+
+  it("reports commit dates and the merge state against the default branch, which is never merged itself", async () => {
+    const { directory, reader, git, close } = repository();
     try {
-      git("init", "-b", "main"); git("config", "user.name", "Test"); git("config", "user.email", "test@example.test");
-      git("commit", "--allow-empty", "-m", "initial");
-      git("worktree", "add", "-b", "finished", join(directory, "finished"));
-      const rows = await reader.list(directory, { includeInsights: true });
-      expect(rows.find((w) => w.branch === "main")).toMatchObject({ isDefaultBranch: true, merged: false, mergedInto: "main" });
-      expect(rows.find((w) => w.branch === "finished")).toMatchObject({ merged: true, mergedInto: "main", lastCommitAt: expect.any(String) });
-      execFileSync("git", ["-C", join(directory, "finished"), "commit", "--allow-empty", "-m", "new work"], { stdio: "pipe" });
-      expect((await reader.list(directory, { includeInsights: true })).find((w) => w.branch === "finished")?.merged).toBe(false);
-    } finally { reader.close(); rmSync(directory, { recursive: true, force: true }); }
+      git("branch", "finished"); git("checkout", "-q", "-b", "open"); git("commit", "--allow-empty", "-m", "new work");
+      // A tag with a branch's name does not hide the branch.
+      git("tag", "main", "main");
+      const facts = await reader.branchFacts(directory);
+      expect(facts.get("main")).toEqual({ isDefaultBranch: true, merged: false, mergedInto: "main", lastCommitAt: expect.any(String) });
+      expect(facts.get("finished")).toEqual({ isDefaultBranch: false, merged: true, mergedInto: "main", lastCommitAt: expect.any(String) });
+      expect(facts.get("open")).toMatchObject({ isDefaultBranch: false, merged: false });
+    } finally { close(); }
   });
+
+  it("follows the remote's default branch, and leaves it and the merge state unknown when Git cannot name or read it", async () => {
+    const { directory, reader, git, close } = repository();
+    const unknown = { isDefaultBranch: null, merged: null, mergedInto: null };
+    try {
+      git("branch", "develop");
+      git("update-ref", "refs/remotes/origin/develop", "main");
+      git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/develop");
+      expect((await reader.branchFacts(directory)).get("develop")).toMatchObject({ isDefaultBranch: true, merged: false, mergedInto: "develop" });
+      // The named default branch exists nowhere: `main` is not presented as an ordinary branch.
+      git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/gone");
+      expect((await reader.branchFacts(directory)).get("main")).toMatchObject({ ...unknown, lastCommitAt: expect.any(String) });
+      git("symbolic-ref", "--delete", "refs/remotes/origin/HEAD");
+      git("branch", "-m", "main", "trunk");
+      expect((await reader.branchFacts(directory)).get("trunk")).toMatchObject(unknown);
+      await expect(reader.branchFacts(join(directory, "missing"))).rejects.toThrow();
+    } finally { close(); }
+  });
+});
+
+describe("parseWorktreePorcelain", () => {
   it("parses branches, detached worktrees, and flags from nul-delimited output", () => {
     const output = [
       "worktree /code/app",

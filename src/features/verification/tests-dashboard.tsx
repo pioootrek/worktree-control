@@ -13,7 +13,6 @@ import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import type { Mutate } from "@/features/control-client";
 import { useI18n } from "@/i18n/provider";
 import type { ConfiguredSnapshot } from "@/features/configuration/configuration-model";
 import type { ConfigurationControls } from "@/features/configuration/use-configuration-session";
@@ -22,16 +21,14 @@ import { TestRunDialog, type EnqueueControls } from "./test-run-dialog";
 import { TestRunLiveDetail } from "./test-run-detail";
 import { testReadFailureText } from "./test-run-model";
 import { testRunFailureMessage, type TestRunSession } from "./test-run-session";
-import { latestTestResults, runsAvailability, testDuration, testResults, type TestResult } from "./test-results-model";
+import { discoveryCurrent, latestTestResults, runsAvailability, testDuration, testResults, type TestResult } from "./test-results-model";
 
 const ALL = "__all__";
 type Row = TestResult<ConfiguredSnapshot>;
 
 function currentCodeState(row: Row) {
   if (row.freshness !== "unknown") return row.freshness;
-  return row.worktree?.dirty && !row.worktree.statusError
-    ? row.snapshot.metadata?.status === "fresh" ? "local" : "localLastRead"
-    : "unknown";
+  return row.worktree?.dirty ? discoveryCurrent(row.snapshot.discovery) ? "local" : "localLastRead" : "unknown";
 }
 const shortWorktree = (path: string) => path.split("/").filter(Boolean).at(-1) ?? path;
 
@@ -43,9 +40,11 @@ const shortWorktree = (path: string) => path.split("/").filter(Boolean).at(-1) ?
  * refuses any other, and the refusal is shown where it was asked. The installation dashboard holds full authority, so
  * an active run of any session can also be stopped as an administrator (`test_run.admin_stop`).
  */
-export function TestsDashboard({ snapshots, aggregate, configuration, enqueue, session, onTestsChanged, mutate, setError, now }: {
+export function TestsDashboard({ snapshots, aggregate, configuration, enqueue, session, onTestsChanged, onDiscover, setError, now }: {
   snapshots: ConfiguredSnapshot[]; configuration: ConfigurationControls; enqueue: EnqueueControls; session: TestRunSession | null;
-  onTestsChanged: () => void; now: number; aggregate: boolean; mutate: Mutate; setError: (message: string | null) => void;
+  onTestsChanged: () => void; now: number; aggregate: boolean; setError: (message: string | null) => void;
+  /** Discovers the worktrees of the named registrations again; the outcome shows in the snapshots. */
+  onDiscover: (registrationIds: readonly string[]) => void;
 }) {
   const { t, locale } = useI18n();
   const [view, setView] = useState("latest");
@@ -58,18 +57,20 @@ export function TestsDashboard({ snapshots, aggregate, configuration, enqueue, s
   const [period, setPeriod] = useState(ALL);
   const [page, setPage] = useState(0);
   const [filtersOpen, setFiltersOpen] = useState(false);
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  /** The run whose detail is open, as last listed. */
+  const [selection, setSelection] = useState<Row | null>(null);
   const [cancelling, setCancelling] = useState<string | null>(null);
-  const [refreshing, setRefreshing] = useState<string | null>(null);
-  const [refreshError, setRefreshError] = useState<string | null>(null);
   const sectionRef = useRef<HTMLElement | null>(null);
   const returnFocus = useRef<DetailReturnTarget | null>(null);
   const rows = testResults(snapshots);
   const latest = latestTestResults(rows);
   const active = rows.filter((row) => row.active).sort((a, b) => Number(b.result === "running") - Number(a.result === "running") || Date.parse(a.run.queuedAt) - Date.parse(b.run.queuedAt));
-  const selected = rows.find((row) => row.run.runId === selectedId);
+  const listed = rows.find((row) => row.run.runId === selection?.run.runId);
+  if (listed && selection && listed.run !== selection.run) setSelection(listed);
+  // An old active run leaves the list when it ends, behind 50 newer ones: its detail stays. A refused registration's does not.
+  const selected = listed ?? (selection && snapshots.some((snapshot) => snapshot.project.id === selection.snapshot.project.id && snapshot.tests.runs !== null) ? selection : undefined);
   const selectedCodeState = selected ? currentCodeState(selected) : "unknown";
-  const selectedNeedsRefresh = selected?.reasons.some((reason) => ["metadata_missing", "metadata_stale", "metadata_unavailable", "status_error", "current_dirty"].includes(reason));
+  const selectedNeedsRefresh = selected?.reasons.some((reason) => ["discovery_missing", "discovery_loading", "discovery_unavailable", "status_error", "current_dirty"].includes(reason));
   // A registration whose runs were never read shows no counts; one read before keeps them, possibly stale.
   const unread = snapshots.filter((snapshot) => snapshot.tests.failure !== null && snapshot.tests.runs === null);
   const stale = snapshots.filter((snapshot) => snapshot.tests.failure !== null && snapshot.tests.runs !== null);
@@ -104,13 +105,6 @@ export function TestsDashboard({ snapshots, aggregate, configuration, enqueue, s
     catch (cause) { setError(testRunFailureMessage(cause, t("projectManage.failure.failed"))); }
     finally { cancelPending.current = false; setCancelling(null); }
   };
-  const refresh = async (id: string, name: string) => {
-    setRefreshing(id);
-    setRefreshError(null);
-    try { await mutate(`/api/projects/${id}/metadata/refresh`, {}, t("metadata.refreshed", { name })); }
-    catch (cause) { setRefreshError(cause instanceof Error ? cause.message : String(cause)); }
-    finally { setRefreshing(null); }
-  };
   const atRun = (row: Row) => t(row.sourceAtRun === "not_started" ? "testView.notStarted" : row.sourceAtRun === "unfinished" ? "testView.sourceUnfinished" : `testSource.${row.sourceAtRun}`);
   const relevance = (row: Row) => t(`testView.source.${currentCodeState(row)}`);
   const reason = (row: Row) => row.reasons.map((item) => t(`testView.reason.${item}`)).find((text) => text !== relevance(row)) ?? null;
@@ -122,8 +116,7 @@ export function TestsDashboard({ snapshots, aggregate, configuration, enqueue, s
   ];
   const open = (row: Row) => (event: MouseEvent<HTMLButtonElement>) => {
     returnFocus.current = { button: event.currentTarget, identity: event.currentTarget.dataset.detailIdentity! };
-    setRefreshError(null);
-    setSelectedId(row.run.runId);
+    setSelection(row);
   };
   const cancelButton = (row: Row) => (row.active ? <Button variant="ghost" size="icon-sm" aria-label={t("tests.cancelFor", { name: row.presetName, branch: label(row) })} disabled={cancelling !== null || !session} onClick={() => void cancel(row.run.runId)}><Square aria-hidden /></Button> : null);
   const table = (entries: Row[], group: "active" | "latest" | "history") => <><div className="space-y-2 min-[1440px]:hidden">
@@ -180,15 +173,15 @@ export function TestsDashboard({ snapshots, aggregate, configuration, enqueue, s
       <div className="mt-3 flex flex-wrap items-center justify-between gap-3"><p className="text-xs text-muted-foreground" aria-live="polite">{t("testView.results", { from: filtered.length ? currentPage * 10 + 1 : 0, to: Math.min(filtered.length, currentPage * 10 + 10), count: filtered.length })}</p><nav aria-label={t("testView.resultPages")} className="flex items-center gap-2"><Button size="sm" variant="outline" disabled={!currentPage} onClick={() => setPage(currentPage - 1)}>{t("project.previousPage")}</Button><span className="text-xs">{currentPage + 1} / {pages}</span><Button size="sm" variant="outline" disabled={currentPage + 1 >= pages} onClick={() => setPage(currentPage + 1)}>{t("project.nextPage")}</Button></nav></div>
     </Tabs>
     </>}
-    <Sheet open={!!selected} onOpenChange={(isOpen) => { if (!isOpen) setSelectedId(null); }}>
+    <Sheet open={!!selected} onOpenChange={(isOpen) => { if (!isOpen) setSelection(null); }}>
       <SheetContent closeLabel={t("common.close")} className="overflow-y-auto data-[side=right]:w-full data-[side=right]:sm:max-w-xl" onCloseAutoFocus={(event) => { event.preventDefault(); restoreDetailFocus(sectionRef.current, returnFocus.current); returnFocus.current = null; }}>
         {selected ? <><SheetHeader className="pr-12"><SheetTitle className="break-all">{selected.presetName}</SheetTitle><SheetDescription>{t("testView.detailsDescription")}</SheetDescription></SheetHeader><div className="space-y-5 px-4 pb-6">
           <p className="break-all text-sm">{selected.snapshot.project.name} · {label(selected)}</p>
-          <div className="space-y-2"><p>{t("testView.result")}: <Badge variant="outline" className={selected.failed ? "text-destructive" : selected.result === "passed" ? "text-success-foreground" : ""}>{t(`testPhase.${selected.result}`)}</Badge>{selected.run.exitCode !== null ? <span className="ml-2 text-sm text-muted-foreground">{t("tests.exitCode", { code: selected.run.exitCode })}</span> : null}</p><p>{t("testView.atRun")}: {atRun(selected)}</p><p>{t("testView.currentCode")}: <Badge variant="secondary" className={selected.freshness === "current" ? "text-success-foreground" : ""}>{t(`testView.source.${selectedCodeState}`)}</Badge></p>{selected.reasons.length ? <div className="space-y-1 text-sm text-muted-foreground"><p className="font-medium text-foreground">{t("testView.why")}</p><ul className="list-disc space-y-1 pl-5">{selected.reasons.map((item) => <li key={item}>{t(`testView.reasonDetail.${item}`)}</li>)}</ul></div> : null}<p className="text-xs text-muted-foreground">{t("testView.freshnessNote")}</p></div>
+          <div className="space-y-2"><p>{t("testView.result")}: <Badge variant="outline" className={selected.failed ? "text-destructive" : selected.result === "passed" ? "text-success-foreground" : ""}>{t(listed ? `testPhase.${selected.result}` : "testView.leftList")}</Badge>{selected.run.exitCode !== null ? <span className="ml-2 text-sm text-muted-foreground">{t("tests.exitCode", { code: selected.run.exitCode })}</span> : null}</p><p>{t("testView.atRun")}: {atRun(selected)}</p><p>{t("testView.currentCode")}: <Badge variant="secondary" className={selected.freshness === "current" ? "text-success-foreground" : ""}>{t(`testView.source.${selectedCodeState}`)}</Badge></p>{selected.reasons.length ? <div className="space-y-1 text-sm text-muted-foreground"><p className="font-medium text-foreground">{t("testView.why")}</p><ul className="list-disc space-y-1 pl-5">{selected.reasons.map((item) => <li key={item}>{t(`testView.reasonDetail.${item}`)}</li>)}</ul></div> : null}<p className="text-xs text-muted-foreground">{t("testView.freshnessNote")}</p></div>
           <div className="space-y-1 break-all text-xs"><p>{selected.run.worktreePath}</p>{selected.run.sourceIdentity.head ? <p>{t("testView.observedRevision")}: <span className="font-mono">{selected.run.sourceIdentity.head}</span></p> : null}{selected.worktree?.head ? <p>{t("testView.currentRevision")}: <span className="font-mono">{selected.worktree.head}</span></p> : null}<p>{t("testView.date")}: {new Date(selected.run.queuedAt).toLocaleString(locale)}</p><p>{t("testView.duration")}: {testDuration(selected.run, now)}</p></div>
-          {selectedNeedsRefresh ? <div className="space-y-2"><Button variant="outline" size="sm" disabled={refreshing !== null} onClick={() => void refresh(selected.snapshot.project.id, selected.snapshot.project.name)}><RefreshCw aria-hidden />{t("metadata.refresh")}</Button>{refreshError ? <p role="alert" className="text-sm text-destructive">{refreshError}</p> : null}</div> : null}
+          {selectedNeedsRefresh ? <div className="space-y-2"><Button variant="outline" size="sm" disabled={selected.snapshot.discovery.loading} onClick={() => onDiscover([selected.snapshot.project.id])}><RefreshCw aria-hidden />{t("discovery.refresh")}</Button></div> : null}
           {/* Keyed by run: status and output of another run never show here; a new session reads them again. */}
-          <TestRunLiveDetail key={selected.run.runId} session={session} entry={selected.run} administer onChanged={onTestsChanged} />
+          <TestRunLiveDetail key={selected.run.runId} session={session} entry={selected.run} listed={listed !== undefined} administer onChanged={onTestsChanged} />
           <details className="space-y-3"><summary className="cursor-pointer text-sm">{t("project.technicalDetails")}</summary><p className="break-all font-mono text-xs">{selected.run.runId}</p><p>{t("testView.rawPhase")}: {t(`testPhase.${selected.run.phase}`)}</p>{selected.run.sourceReasonCodes.length ? <p className="break-all font-mono text-xs">{selected.run.sourceReasonCodes.join(", ")}</p> : null}</details>
         </div></> : null}
       </SheetContent>

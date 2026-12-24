@@ -10,7 +10,6 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { McpError } from "@modelcontextprotocol/sdk/types.js";
 import { ControlService } from "@/server/control-service";
-import { EventStream } from "@/server/events";
 import { createControllerServer } from "@/server/http-server";
 import { createMcpControllerServer } from "@/server/mcp-http-server";
 import type { IdentityService } from "@/server/modules/identity";
@@ -331,9 +330,8 @@ async function transports() {
   const actor = { principalId: "scoped-agent", principalKind: "agent" as const, credentialId: "credential", authenticationMethod: "agent_token" as const };
   const identity = { authenticateBearer: (token: string) => { if (token !== "scoped") throw Error("invalid credential"); return actor; } } as IdentityService;
   const http = createControllerServer({
-    service, events: new EventStream(), webRoot: f.root,
+    webRoot: f.root,
     host: "127.0.0.1", port: 0, accessToken: "runtime-token", identity,
-    mcpStatus: () => ({ phase: "running", endpoint: null, transport: "streamable-http", network: "loopback", authentication: "bearer", activeSessions: 0 }),
   });
   const mcp = createMcpControllerServer({ service, port: 0, accessToken: "runtime-token", identity });
   for (const controller of [http, mcp]) {

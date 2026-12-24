@@ -22,7 +22,8 @@ import {
   type AccountOperationId, type AccountProviderOperationId, type AuthenticationContext, type ReadReleaseResult,
 } from "../server/modules/operations";
 import { accountId as releasedAccountIdOf, authenticationModes, effectStates, errorCategories, errorCategoryStatus, installationPermissions, isRoleRevision,
-  projectPermissions, retryDispositions, ROLE_LIST_LIMIT, type PublicOperationError, type SessionDescription } from "../shared/contracts/operations";
+  projectPermissions, retryDispositions, ROLE_LIST_LIMIT, type ProjectListResult, type ProjectStatusResult, type ProjectWorktreesResult,
+  type PublicOperationError, type RegistrationFailure, type SessionDescription } from "../shared/contracts/operations";
 import { AUTH_CLI_ACTOR } from "./auth-management";
 import { AccountProviderInputError, isAccountProviderVerb, parseAccountProviderArguments, readAccountProviderInput, type AccountProviderSource } from "./account-provider-input";
 import { OperatorSessionFileError, readOperatorSession, type OperatorSessionFile } from "./coordination-file";
@@ -159,7 +160,8 @@ export function createThreadsCreateOutput(stdout: OutputStream = process.stdout,
 export type Validator = (value: unknown) => boolean;
 const zodValidator = (schema: z.ZodType): Validator => value => schema.safeParse(value).success;
 
-function replyDecoder(success: Validator) {
+/** Accepts only a released DTO, or a released refusal whose status matches; anything else is `admin_invalid_response`. */
+export function replyDecoder(success: Validator) {
   return (status: number | undefined, value: unknown): unknown => {
     if (status === 200) {
       if (!success(value)) throw localFailure("admin_invalid_response");
@@ -192,19 +194,30 @@ const consistentClaim = (entry: z.infer<typeof registrationBase> & {
   && (!entry.ownClaim || (entry.claim === "own" && (entry.claimWorktreePath === undefined || entry.claimWorktreePath === entry.ownClaim.worktreePath)))
   && (!entry.forceReleaseClaimId || entry.claim === "other");
 const registrationSummary = registrationBase.refine(consistentClaim);
-const orphanRegistration = registrationBase.extend(claimFields).refine(consistentClaim);
-const registrationStatus = registrationBase.extend({ ...claimFields, selectedWorktreePath: z.string().nullable(), startedAt: z.string().nullable(), managedServer: z.boolean(),
+const placementFields = {
+  selectedWorktreePath: z.string().nullable(), startedAt: z.string().nullable(), managedServer: z.boolean(), repositoryPath: z.string().optional(),
+  failure: z.object({ code: z.enum(["port_in_use", "missing_dev_script", "missing_dependency", "invalid_arguments", "missing_executable", "resource_limit",
+    "startup_timeout", "process_exit", "unknown"] satisfies RegistrationFailure["code"][]), details: z.string().optional() }).strict().nullable(),
+};
+const consistentFailure = (entry: { phase: string; failure: unknown }) => (entry.phase === "failed") === (entry.failure !== null);
+const parentlessRegistration = registrationBase.extend({ ...claimFields, ...placementFields }).strict().refine(consistentClaim).refine(consistentFailure);
+const registrationStatus = registrationBase.extend({ ...claimFields, ...placementFields,
   launch: z.object({ executable: z.string(), args: z.array(z.string()) }).strict().optional(),
-  claimHolder: z.object({ kind: z.enum(["human", "agent", "installation", "operator"]), accountId: projectIdText.nullable() }).strict().optional() }).strict().refine(consistentClaim);
+  claimHolder: z.object({ kind: z.enum(["human", "agent", "installation", "operator"]), accountId: projectIdText.nullable() }).strict().optional() }).strict()
+  .refine(consistentClaim).refine(consistentFailure);
 /** The released DTOs of the project reads, as the operator receives them. Unknown fields are errors. */
-const projectList = z.object({ items: z.array(z.object({ projectId: projectIdText.nullable(), name: z.string(), status: z.enum(["active", "archived"]).nullable(),
-  registrations: z.array(orphanRegistration).max(16), registrationsTruncated: z.boolean() }).strict()
-  .refine(item => item.projectId === null || item.registrations.every(entry => !entry.ownClaim && !entry.forceReleaseClaimId))).max(100), nextCursor: z.string().nullable() }).strict();
+const projectList = z.object({ items: z.array(z.union([
+  z.object({ projectId: projectIdText, name: z.string(), status: z.enum(["active", "archived"]), registrations: z.array(registrationSummary).max(16),
+    registrationsTruncated: z.boolean() }).strict(),
+  z.object({ projectId: z.null(), name: z.string(), status: z.null(), registrations: z.array(parentlessRegistration).length(1), registrationsTruncated: z.literal(false) }).strict(),
+])).max(100), nextCursor: z.string().nullable() }).strict();
 const projectStatus = z.object({ projectId: projectIdText, name: z.string(), status: z.enum(["active", "archived"]), revision: z.number().int().positive(),
   writable: z.boolean(), compact: z.boolean(), registrations: z.array(z.union([registrationStatus, registrationSummary])).max(16), registrationsTruncated: z.boolean() }).strict();
-const projectWorktrees = z.object({ projectId: projectIdText, registrations: z.array(z.object({ registrationId, discovery: z.enum(["complete", "partial", "unavailable"]),
+const worktreeInsights = z.object({ lastCommitAt: z.string().nullable(), merged: z.boolean().nullable(), mergedInto: z.string().nullable(),
+  isDefaultBranch: z.boolean().nullable(), lastLaunchedAt: z.string().nullable() }).strict();
+const projectWorktrees = z.object({ projectId: projectIdText.nullable(), registrations: z.array(z.object({ registrationId, discovery: z.enum(["complete", "partial", "unavailable"]),
   worktrees: z.array(z.object({ path: z.string(), branch: z.string().nullable(), head: z.string(), shortHead: z.string(), detached: z.boolean(), locked: z.boolean(),
-    prunable: z.boolean(), dirty: z.boolean().nullable() }).strict()).max(64), worktreesTruncated: z.boolean() }).strict()).max(16), registrationsTruncated: z.boolean() }).strict();
+    prunable: z.boolean(), dirty: z.boolean().nullable(), insights: worktreeInsights.optional() }).strict()).max(64), worktreesTruncated: z.boolean() }).strict()).max(16), registrationsTruncated: z.boolean() }).strict();
 
 /**
  * The fixed reason of an operator session file refusal (D1c-2). It names
@@ -235,7 +248,8 @@ function boundPresentation(paths: AppPaths): OperatorSessionFile | null {
   return session;
 }
 
-type OfflineRuntime = Extract<ReturnType<typeof buildOfflineOperationsRuntime>, { supported: true }>;
+type OfflineOperationsRuntime = ReturnType<typeof buildOfflineOperationsRuntime>;
+type OfflineRuntime = Extract<OfflineOperationsRuntime, { supported: true }>;
 /** One read of the lock-first CLI (`runLockFirstRead`). */
 interface LockFirstRead {
   /** The operation's exact path on the private socket. */
@@ -278,7 +292,7 @@ export async function runSessionDescribe(args: string[], paths: AppPaths, write:
 }
 
 const PROJECTS_USAGE = "Usage: projects list [--limit N] [--cursor CURSOR] | projects status PROJECT_ID [--compact] [--after-registration-id ID]"
-  + " | projects worktrees PROJECT_ID | projects wait PROJECT_ID --cursor CURSOR [--timeout-ms N] [--data-dir PATH] [--state-dir PATH]";
+  + " | projects worktrees (PROJECT_ID | --registration-id ID [--after-worktree-path PATH]) [--insights] | projects wait PROJECT_ID --cursor CURSOR [--timeout-ms N] [--data-dir PATH] [--state-dir PATH]";
 
 const WAIT_PATH_FLAGS: ReadonlySet<string> = new Set(["--data-dir", "--state-dir"]);
 const WAIT_FLAGS: ReadonlySet<string> = new Set(["--cursor", "--timeout-ms", ...WAIT_PATH_FLAGS]);
@@ -381,21 +395,27 @@ export function parseProjectsCommand(args: string[]): { operation: "project.list
     }
     return { operation: "project.list", input };
   }
-  if ((verb === "status" || verb === "worktrees") && rest[0] !== undefined && !rest[0].startsWith("--")) {
-    const [projectId, ...flags] = rest;
-    if (verb === "worktrees" && flags.length === 0) return { operation: "project.worktrees", input: { projectId } };
-    if (verb === "status") {
-      // Each flag at most once, in either order; the boundary is validated by the operation on every path.
-      const input: Record<string, unknown> = { projectId };
-      for (let i = 0; i < flags.length; i++) {
-        const flag = flags[i];
-        if (flag === "--compact" && input.compact === undefined) { input.compact = true; continue; }
-        const value = flags[i + 1];
-        if (flag !== "--after-registration-id" || input.afterRegistrationId !== undefined || value === undefined || value.startsWith("--")) throw usage();
-        input.afterRegistrationId = value; i++;
-      }
-      return { operation: "project.status", input };
+  // Each flag at most once, in any order; the operation validates the values on every path.
+  const flagged = (flags: string[], input: Record<string, unknown>, bare: Record<string, string>, valued: Record<string, string>) => {
+    for (let i = 0; i < flags.length; i++) {
+      const flag = flags[i]!, field = flag.startsWith("--") ? bare[flag] ?? valued[flag] : undefined;
+      if (field === undefined || input[field] !== undefined) throw usage();
+      if (bare[flag] !== undefined) { input[field] = true; continue; }
+      const value = flags[++i];
+      if (value === undefined || value.startsWith("--")) throw usage();
+      input[field] = value;
     }
+    return input;
+  };
+  const byProject = rest[0] !== undefined && !rest[0].startsWith("--");
+  if (verb === "status" && byProject) {
+    return { operation: "project.status", input: flagged(rest.slice(1), { projectId: rest[0] }, { "--compact": "compact" }, { "--after-registration-id": "afterRegistrationId" }) };
+  }
+  if (verb === "worktrees" && byProject) return { operation: "project.worktrees", input: flagged(rest.slice(1), { projectId: rest[0] }, { "--insights": "insights" }, {}) };
+  if (verb === "worktrees") {
+    const input = flagged(rest, {}, { "--insights": "insights" }, { "--registration-id": "registrationId", "--after-worktree-path": "afterWorktreePath" });
+    if (input.registrationId === undefined) throw usage();
+    return { operation: "project.worktrees", input };
   }
   throw usage();
 }
@@ -425,16 +445,42 @@ function answersStatusRequest(input: Record<string, unknown>, value: unknown): b
   return !answer.registrationsTruncated || answer.registrations.length === MAX_PROJECT_REGISTRATIONS;
 }
 
-export async function runProjectsCommand(args: string[], paths: AppPaths, write: (line: string) => void = console.log): Promise<void> {
-  const { operation, input } = parseProjectsCommand(args);
-  if (operation === "project.wait") { await runProjectWait(input, paths, write); return; }
+/**
+ * Whether a `project.worktrees` reply answers exactly this request: the
+ * requested project, or the one requested registration, and insights on every
+ * tree exactly when they were asked for.
+ */
+function answersWorktreesRequest(input: Record<string, unknown>, value: unknown): boolean {
+  const parsed = projectWorktrees.safeParse(value);
+  if (!parsed.success) return false;
+  const { projectId, registrations, registrationsTruncated } = parsed.data;
+  const addressed = input.registrationId === undefined ? projectId === input.projectId
+    : registrations.length === 1 && registrations[0]!.registrationId === input.registrationId && !registrationsTruncated;
+  return addressed && registrations.every(({ worktrees }) => worktrees.every(tree => (tree.insights !== undefined) === (input.insights === true)));
+}
+
+/** The results of the project reads by operation. */
+export interface ProjectReadResults {
+  "project.list": ProjectListResult;
+  "project.status": ProjectStatusResult;
+  "project.worktrees": ProjectWorktreesResult;
+}
+
+/** One project read, for the private socket and the API alike (`path`, `success`) and for the offline runner (`release`). */
+export function projectRead(operation: keyof ProjectReadResults, input: Record<string, unknown>): LockFirstRead {
   const success: Validator = operation === "project.list" ? zodValidator(projectList)
-    : operation === "project.status" ? value => answersStatusRequest(input, value) : zodValidator(projectWorktrees);
-  await runLockFirstRead({ path: `/api/operations/${operation}`, input, success, bound: true, release(runtime, context, options) {
+    : operation === "project.status" ? value => answersStatusRequest(input, value) : value => answersWorktreesRequest(input, value);
+  return { path: `/api/operations/${operation}`, input, success, release(runtime, context, options) {
     const registered = runtime.registry.get(operation);
     if (!registered) return Promise.resolve({ status: "refused" as const, error: publicError(new OperationError("not_found", "operation_not_found")) });
     return registered.kind === "query" ? runtime.runner.queryRelease(registered, context, input, options) : runtime.runner.readRelease(registered, context, input, options);
-  } }, paths, write);
+  } };
+}
+
+export async function runProjectsCommand(args: string[], paths: AppPaths, write: (line: string) => void = console.log): Promise<void> {
+  const { operation, input } = parseProjectsCommand(args);
+  if (operation === "project.wait") { await runProjectWait(input, paths, write); return; }
+  await runLockFirstRead({ ...projectRead(operation, input), bound: true }, paths, write);
 }
 
 // projects wait (D3-3c): one bounded wait, online only ------------------
@@ -539,7 +585,7 @@ export async function runOnlineRead(read: Pick<LockFirstRead, "path" | "input" |
  * the strict decoder. Every failure is a sanitized refusal; nothing falls
  * back to an offline invocation.
  */
-async function requestLockOwner(read: Pick<LockFirstRead, "path" | "input" | "success" | "bound" | "maxResponseBytes">, paths: AppPaths,
+export async function requestLockOwner(read: Pick<LockFirstRead, "path" | "input" | "success" | "bound" | "maxResponseBytes">, paths: AppPaths,
   timeoutMs: number): Promise<unknown> {
   const presented = read.bound ? boundPresentation(paths) : null;
   const decode = replyDecoder(read.success);
@@ -579,8 +625,34 @@ async function runLockFirstRead(read: LockFirstRead, paths: AppPaths, write: (li
     if (!(error instanceof ControllerAlreadyRunningError)) throw localFailure("offline_lock_unavailable");
     emit(await requestLockOwner(read, paths, 15_000)); return;
   }
+  await withOfflineRuntime(lock, paths, async runtime => {
+    try { await releaseOffline(runtime, read, emit); }
+    catch (error) {
+      if (outputFailed) throw localFailure("output_unavailable");
+      throw error;
+    }
+  }, read.attachments);
+}
+
+/** One release of a read through the offline runner. `commit` receives the result inside admission; a refusal is thrown. */
+export async function releaseOffline(runtime: OfflineOperationsRuntime, read: Pick<LockFirstRead, "release">, commit: (value: unknown) => void): Promise<void> {
+  const minted = await runtime.mintOffline({});
+  if (!minted.ok) throw new SessionDescribeError(minted.error);
+  if (!runtime.supported) throw localFailure("unknown_mode");
+  const released = await read.release(runtime, minted.context, { eligible: runtime.eligible, connected: () => true, deadline: Date.now() + 15_000, commit });
+  if (released.status !== "committed") throw new SessionDescribeError(released.error);
+}
+
+/**
+ * Opens the offline store under the held lock, runs `work` over its reads and
+ * then closes both, whatever `work` does. No controller runs managed servers
+ * then, so every placement is stopped; discovery uses this command's own Git
+ * reader. Only refusals and storage errors made for the operator leave it
+ * unchanged.
+ */
+export async function withOfflineRuntime<T>(lock: ControllerLock, paths: AppPaths, work: (runtime: OfflineOperationsRuntime) => Promise<T>,
+  withAttachments?: true): Promise<T> {
   let store: SqliteStateStore | null = null;
-  // Offline, no controller runs managed servers; discovery uses this command's own Git reader.
   let git: SystemGitWorktreeReader | null = null;
   try {
     try { assertBackupHandoffCompleted(paths.databasePath); }
@@ -591,25 +663,13 @@ async function runLockFirstRead(read: LockFirstRead, paths: AppPaths, write: (li
     }
     store = SqliteStateStore.open(paths.databasePath, lock);
     const activeMode = await store.admission.run(() => store!.getAuthenticationPolicy().mode);
-    const attachments = read.attachments ? offlineAttachments(paths) : undefined;
+    const attachments = withAttachments ? offlineAttachments(paths) : undefined;
     git = new SystemGitWorktreeReader();
-    const runtime = buildOfflineOperationsRuntime({ store, controllerLock: lock, activeMode, now: Date.now,
+    return await work(buildOfflineOperationsRuntime({ store, controllerLock: lock, activeMode, now: Date.now,
       logs: { controller() {} }, requestBudget: new AuthenticationRequestBudget(16, 4),
       projectReads: { placement: { statusSummary: () => ({ phase: "stopped", worktreePath: null, startedAt: null }) }, git },
       eligibility: { controllerEligible: () => true, providerSessionEligible: () => false },
-      ...(attachments !== undefined ? { attachments } : {}) });
-    const minted = await runtime.mintOffline({});
-    if (!minted.ok) throw new SessionDescribeError(minted.error);
-    if (!runtime.supported) throw localFailure("unknown_mode");
-    const released = await read.release(runtime, minted.context, {
-      // Output availability is checked by the synchronous commit, within admission.
-      eligible: runtime.eligible, connected: () => true, deadline: Date.now() + 15_000,
-      commit(value) { emit(value); },
-    });
-    if (released.status !== "committed") {
-      if (outputFailed) throw localFailure("output_unavailable");
-      throw new SessionDescribeError(released.error);
-    }
+      ...(attachments !== undefined ? { attachments } : {}) }));
   } catch (error) {
     if (error instanceof SessionDescribeError || error instanceof BackupHandoffPendingError
       || error instanceof SecurityFenceError || error instanceof UpgradeError) throw error;

@@ -323,6 +323,25 @@ const APPROVED_IMPORTERS: Readonly<Record<string, string>> = Object.freeze({
   "src/features/account/account-system.tsx": "D3-8a browser account system view types its permissions by the shared contract's InstallationPermission only; never the module or a server path",
   "tests/ui/system-fixture.ts": "D3-8a UI fixture of the system operations types its session description by the shared contract only; test support, not a production importer",
   "tests/ui/system.spec.ts": "D3-8a system section browser tests type their permission combinations by the shared contract only",
+  "src/server/bootstrap/event-hub.ts": "D3-8b event hub is the subscription source of events.subscribe: the module's public port types only",
+  "src/server/bootstrap/event-hub.test.ts": "D3-8b event hub test builds its principals with the shared contract's accountId; not a production importer",
+  "src/server/transports/operations-events-http.ts": "D3-8b SSE adapter of the released event stream, called by the HTTP operations adapter: the module's public types and the shared contract's PublicOperationError only",
+  "src/server/transports/operations-events-http.test.ts": "D3-8b event stream test drives the real operation and runner over the module's in-memory world; not a production importer",
+  "src/server/transports/events-subscribe-route.test.ts": "D3-8b route test drives the mounted event stream over the module's store and credential fixtures; not a production importer",
+  "src/features/dashboard/registration-reads.ts": "D3-8b dashboard types a registration's released status and worktrees by the shared contract only; never the module or a server path",
+  "src/features/dashboard/registration-reads.test.ts": "D3-8b dashboard read test types its released answers by the shared contract only; not a production importer",
+  "src/features/projects/registration-snapshot.ts": "D3-8b registration snapshot joins the released status and worktree types of the shared contract only; never the module or a server path",
+  "src/features/projects/registration-snapshot.test.ts": "D3-8b registration snapshot test types its released answers by the shared contract only; not a production importer",
+  "src/features/projects/worktree-overview.tsx": "D3-8b worktree overview types what it shows by the shared contract only; never the module or a server path",
+  "src/features/projects/worktree-row-actions.tsx": "D3-8b worktree row types what it shows by the shared contract only; never the module or a server path",
+  "src/features/runtime/failure-alert.tsx": "D3-8b failure alert types the released failure by the shared contract only; never the module or a server path",
+  "src/features/runtime/localized-failure.ts": "D3-8b failure texts are chosen by the released failure type of the shared contract only; never the module or a server path",
+  "src/features/logs/logs-dashboard.tsx": "D3-8b logs view types the released phase by the shared contract only; never the module or a server path",
+  "packages/auth-provider-better-auth-proof/test/event-stream-proof.ts": "D3-8b event stream proof verifies credentials with the module's verifier fixture; test support, not a production importer",
+  "tests/integration/backup-operations.test.ts": "D3-8b integration test types the released project list by the shared contract only; not a production importer",
+  "tests/integration/knowledge-flow.test.ts": "D3-8b integration test types the released project list by the shared contract only; not a production importer",
+  "tests/integration/multi-project-switching.test.ts": "D3-8b integration test types the released project status by the shared contract only; not a production importer",
+  "tests/ui/configuration-fixture.ts": "D3-8b UI fixture types its released registration facts by the shared contract only; test support, not a production importer",
 });
 /**
  * The D3-1a to D3-1e entries of {@link APPROVED_IMPORTERS}, and the cookie
@@ -384,6 +403,8 @@ const APPROVED_IMPORTERS: Readonly<Record<string, string>> = Object.freeze({
  * behind the index; the directory browser, which reaches the public index
  * alone; the browser system views, which reach the shared contract alone; and
  * the tests and the UI fixture of the system operations.
+ * D3-8b adds the event hub and the SSE adapter, which reach the public index
+ * and, for the adapter, the contract, and their tests.
  */
 const NARROW_IMPORTERS: Readonly<Record<string, readonly string[]>> = Object.freeze({
   "packages/auth-provider-better-auth-proof/test/account-lifecycle.test.ts": ["src/server/modules/operations/http-boundary-driver.ts", "src/shared/contracts/operations.ts"],
@@ -457,6 +478,25 @@ const NARROW_IMPORTERS: Readonly<Record<string, readonly string[]>> = Object.fre
   "src/features/account/account-system.tsx": ["src/shared/contracts/operations.ts"],
   "tests/ui/system-fixture.ts": ["src/shared/contracts/operations.ts"],
   "tests/ui/system.spec.ts": ["src/shared/contracts/operations.ts"],
+  "src/server/bootstrap/event-hub.ts": ["src/server/modules/operations/index.ts"],
+  "src/server/bootstrap/event-hub.test.ts": ["src/shared/contracts/operations.ts"],
+  "src/server/transports/operations-events-http.ts": ["src/server/modules/operations/index.ts", "src/shared/contracts/operations.ts"],
+  "src/server/transports/operations-events-http.test.ts": ["src/server/modules/operations/index.ts", "src/server/modules/operations/operations-fixture.ts"],
+  "src/server/transports/events-subscribe-route.test.ts": ["src/server/modules/operations/adapters/credential-verifier-fixture.ts", "src/server/modules/operations/knowledge-writes-fixture.ts"],
+  "src/features/dashboard/registration-reads.ts": ["src/shared/contracts/operations.ts"],
+  "src/features/dashboard/registration-reads.test.ts": ["src/shared/contracts/operations.ts"],
+  "src/features/projects/registration-snapshot.ts": ["src/shared/contracts/operations.ts"],
+  "src/features/projects/registration-snapshot.test.ts": ["src/shared/contracts/operations.ts"],
+  "src/features/projects/worktree-overview.tsx": ["src/shared/contracts/operations.ts"],
+  "src/features/projects/worktree-row-actions.tsx": ["src/shared/contracts/operations.ts"],
+  "src/features/runtime/failure-alert.tsx": ["src/shared/contracts/operations.ts"],
+  "src/features/runtime/localized-failure.ts": ["src/shared/contracts/operations.ts"],
+  "src/features/logs/logs-dashboard.tsx": ["src/shared/contracts/operations.ts"],
+  "packages/auth-provider-better-auth-proof/test/event-stream-proof.ts": ["src/server/modules/operations/adapters/credential-verifier-fixture.ts"],
+  "tests/integration/backup-operations.test.ts": ["src/shared/contracts/operations.ts"],
+  "tests/integration/knowledge-flow.test.ts": ["src/shared/contracts/operations.ts"],
+  "tests/integration/multi-project-switching.test.ts": ["src/shared/contracts/operations.ts"],
+  "tests/ui/configuration-fixture.ts": ["src/shared/contracts/operations.ts"],
 });
 /** D1c-2 browser coordination helper: it imports nothing, so neither the module, the contract nor any server path. */
 const TAB_COORDINATION = "src/features/coordination/tab-coordination.ts";
@@ -474,6 +514,9 @@ const ISOLATED_BROWSER_COMPOSITION = "packages/auth-provider-better-auth-proof/t
 const BROWSER_PROOF_FIXTURE = "packages/auth-provider-better-auth-proof/test/browser-authentication-fixture.ts";
 const SESSION_RESTART_WORKER = "packages/auth-provider-better-auth-proof/test/fixtures/session-restart-worker.ts";
 const BROWSER_FACTOR_HELPERS = "packages/auth-provider-better-auth-proof/test/browser-factor-helpers.ts";
+/** The D3-8b proof of the event stream over the real provider: test support without a test file name, so the guards scan it. */
+const EVENT_STREAM_PROOF = "packages/auth-provider-better-auth-proof/test/event-stream-proof.ts";
+const LIFECYCLE_PROOF = "packages/auth-provider-better-auth-proof/test/lifecycle-proof.ts";
 const ISOLATED_BROWSER_APPROVAL = "D3-3b isolated browser proof composition builds the operations runtime behind the provider proofs' isolated listener over production code; test support, not a production importer";
 
 interface Analysis { literals: string[]; dynamic: string[] }
@@ -1162,7 +1205,8 @@ describe("authorization contract stays unmounted", () => {
       [OFFLINE_PROJECT_MUTATIONS]: "D3-3b offline project mutation composition types its options by the composition's ConfiguredProjectMutationOptions; a type-only import",
       [RUNTIME_OPERATIONS_FIXTURE]: "D3-6 provider fixture builds the runtime for mounted claim, runtime and configuration proofs only",
       [CLI_PROVIDER_FIXTURE]: "D3-1d provider proof fixture builds the controller runtime behind the online CLI's operations socket; test support, not a production importer",
-      [ISOLATED_BROWSER_COMPOSITION]: ISOLATED_BROWSER_APPROVAL };
+      [ISOLATED_BROWSER_COMPOSITION]: ISOLATED_BROWSER_APPROVAL,
+      [EVENT_STREAM_PROOF]: "D3-8b event stream proof builds the operations runtime over a real provider session; test support, not a production importer" };
     const guard = createGuard(repository, true);
     expect(guard.violations(ALLOWLIST, approved)).toEqual([]);
     expect(guard.invalidImporters(approved)).toEqual([]);
@@ -1233,6 +1277,24 @@ describe("authorization contract stays unmounted", () => {
     }
     expect(guard.invalidImporters(importers)).toEqual([]);
   }, 30_000);
+
+  it("mounts events.subscribe once, over the hub of controller start and the SSE adapter of the HTTP listener", () => {
+    expect(factoryMentions(repository, {
+      factory: "createEventsSubscribe", definition: "src/server/modules/operations/events.ts", from: "./events", composed: true,
+    })).toEqual([]);
+    for (const [target, importers] of [
+      ["src/server/bootstrap/event-hub.ts", {
+        "src/cli/index.ts": "controller start owns the one hub, publishes to it and passes it to the composition",
+        [EVENT_STREAM_PROOF]: "the provider proof publishes to a hub of its own; test support, not a production importer",
+        [LIFECYCLE_PROOF]: "the provider proof types the changes it publishes; a type-only import in test support",
+      }],
+      ["src/server/transports/operations-events-http.ts", { "src/server/transports/operations-http.ts": "the operations adapter opens the stream after the mint" }],
+    ] as const) {
+      const guard = createGuard(repository, false, target);
+      expect(guard.violations(ALLOWLIST, importers), target).toEqual([]);
+      expect(guard.invalidImporters(importers), target).toEqual([]);
+    }
+  }, 60_000);
 
   it("keeps the test-run transport fixture out of production reach", () => {
     expect(createGuard(repository, false, TEST_RUN_TRANSPORTS_FIXTURE).violations(ALLOWLIST)).toEqual([]);

@@ -27,6 +27,8 @@ import {
 import { acquireLargeOperation, isLargeOperation } from "./operations-large-body";
 import { startOperationsRequestTimer } from "./operations-request-timer";
 import { parseProjectWait } from "@/shared/contracts/project-wait";
+import { EVENTS_SUBSCRIBE } from "@/shared/contracts/event-operations";
+import { openOperationsEvents } from "./operations-events-http";
 
 /**
  * A coordination presentation the listener supplies beside the credential
@@ -93,10 +95,12 @@ export type OperationsHttpRuntime = { supported: false; mint: Mint } | {
   requestBudget: AuthenticationRequestBudget;
   resolveSession: AuthenticationProviderRuntime["resolveRequest"];
   providerSessionEligibility(): ProviderSessionEligibility;
+  /** The same decision, waiting for a contended admission within its bounds; rejects instead of answering `busy`. */
+  awaitProviderSessionEligibility(signal?: AbortSignal): Promise<Exclude<ProviderSessionEligibility, "busy">>;
   runtime: Pick<OperationRuntime, "now">;
   registry: Pick<OperationRegistry, "get" | "idsOn">;
-  /** Only the two one-event waits have a stream mount. */
-  runner: Pick<OperationRunner, "readRelease" | "queryRelease" | "mutationRelease" | "waitRelease">;
+  /** `waitRelease` serves the two one-event waits, `streamRelease` serves `events.subscribe`. */
+  runner: Pick<OperationRunner, "readRelease" | "queryRelease" | "mutationRelease" | "waitRelease" | "streamRelease">;
 };
 
 export function isOperationsWait(id: string): boolean {
@@ -243,8 +247,8 @@ const invalidPresentation = () => new OperationError("unauthenticated", "invalid
  * `unauthenticated`/`invalid_coordination_presentation` for a duplicate, an
  * `Mcp-Session-Id`, any presentation on the worker listener, a
  * `Coordination-Operator` off unix or without the session on unix (and the
- * reverse), a session on open, and a missing session on renew or close. An
- * ordinary operation without either header stays unbound.
+ * reverse), a session on open or on `events.subscribe`, and a missing session
+ * on renew or close. An ordinary operation without either header stays unbound.
  */
 export function operationsCoordination(request: IncomingMessage, listener: "api" | "unix" | "worker", operation: string):
   { presentation?: OperationsCoordinationPresentation; operatorBinding?: string } {
@@ -270,7 +274,8 @@ export function operationsCoordination(request: IncomingMessage, listener: "api"
     if (purpose !== undefined) throw invalidPresentation();
     return {};
   }
-  if (secret.length === 0) throw invalidPresentation();
+  // A stream is no activity of a session and would outlive the request that presented it.
+  if (secret.length === 0 || operation === EVENTS_SUBSCRIBE) throw invalidPresentation();
   const presentation = Object.freeze({ kind: purpose ?? "active", secret });
   return operator === undefined ? { presentation } : { presentation, operatorBinding: operator };
 }
@@ -449,6 +454,8 @@ export function operationsRequestFailure(error: unknown, signal: AbortSignal, ti
  * Upgrade requests use normal HTTP dispatch on every supported Node 22/24 release,
  * including those before shouldUpgradeCallback (22.21 / 24.9).
  * Lifetime includes Node response completion AND all started application work.
+ * An opened event stream leaves that lifetime: it gives its request and browser
+ * slots back and is only ended by `stop` and awaited by `drain`.
  */
 export function createOperationsHttp(options: {
   runtime: OperationsHttpRuntime; listener: "api" | "unix" | "worker";
@@ -461,6 +468,8 @@ export function createOperationsHttp(options: {
   const { runtime, listener } = options, limits = { ...OPERATIONS_HTTP_LIMITS, ...options.limits };
   const accepted = new Set<Promise<void>>();
   const cancellations = new Set<() => void>();
+  /** Open event streams, each until it released everything. They hold no request slot. */
+  const streams = new Set<Promise<void>>();
   let closing = false;
   const path = (request: IncomingMessage) => parseOperationsPath(request.url ?? "", runtime.supported ? runtime.registry.idsOn(listener) : ["session.describe"]);
   const preflight = (request: IncomingMessage, response: ServerResponse): boolean => {
@@ -510,6 +519,12 @@ export function createOperationsHttp(options: {
     // Each lease a mint returned gives its hold back once, after all started work and the response settled.
     // A large slot is registered here as well, and given back with them.
     const leases: (() => void)[] = [];
+    const detach = () => {
+      cancellations.delete(cancel);
+      request.off("aborted", cancel); request.off("error", cancel);
+      response.off("finish", finished); response.off("close", closed);
+    };
+    let streaming = false;
     /**
      * Captures a minted lease's members once. Its release is registered even
      * when the lease is unusable; it is synchronous, idempotent and never throws.
@@ -637,8 +652,9 @@ export function createOperationsHttp(options: {
         if (response.writableFinished || response.destroyed) slot.responseFinished();
         // The browser checks the pinned configuration before any body read.
         // Reuse the current policy; preserve mint's acceptance-table refusals.
-        const eligibility = runtime.providerSessionEligibility();
-        if (eligibility === "busy") throw new OperationError("busy", "admission_refused");
+        // One browser's requests arrive together, so a contended check waits its turn while this request holds its slot.
+        const checked = runtime.providerSessionEligibility();
+        const eligibility = checked === "busy" ? await runtime.awaitProviderSessionEligibility(abort.signal) : checked;
         if (eligibility === "ineligible") {
           const minted = await mint(presented, null);
           // No session was resolved. Readiness may change during mint, but it
@@ -695,6 +711,25 @@ export function createOperationsHttp(options: {
       const operation = runtime.registry.get(parsed.operation);
       if (!operation) { writeRefusal(failure("not_found", "operation_not_found")); return; }
       const { lease } = minted;
+      if (operation.id === EVENTS_SUBSCRIBE) {
+        const header = request.headers[IDEMPOTENCY_KEY_HEADER];
+        const opening = await openOperationsEvents({
+          runner: runtime.runner, operation, context: minted.context, body, response, idempotencyKey: typeof header === "string" ? header : undefined,
+          eligible: () => !closing && runtime.eligible(), deadline, signal: abort.signal,
+          refuse(error: PublicOperationError) { admitted(() => { operationsFailure(response, error); }); },
+        });
+        if (opening.status === "opened") {
+          written = true;
+          streaming = true;
+          // From here the stream has its own budget: the request's deadline and slots end now, `stop` still ends it.
+          timer.stop();
+          finished();
+          const open: Promise<void> = opening.closed.then(() => { streams.delete(open); detach(); });
+          streams.add(open);
+        } else if (opening.status === "commit_failed") { written = true; terminateOperationsResponse(response); }
+        else if (opening.status === "refused") writeRefusal(opening.error);
+        return;
+      }
       // A bound project or application request records qualifying use when its accepted work starts and settles.
       const qualifying = lease !== undefined && !UNQUALIFIED.has(operation.id);
       if (qualifying) await startActivity(lease);
@@ -767,9 +802,7 @@ export function createOperationsHttp(options: {
         // After the actual work and the response's finish or close, whatever the outcome.
         for (const release of leases.splice(0)) release();
         timer.stop();
-        cancellations.delete(cancel);
-        request.off("aborted", cancel); request.off("error", cancel);
-        response.off("finish", finished); response.off("close", closed);
+        if (!streaming) detach();
       }
     }
   };
@@ -789,7 +822,10 @@ export function createOperationsHttp(options: {
       return work;
     },
     stop() { closing = true; for (const cancel of cancellations) cancel(); },
-    async drain() { await Promise.allSettled([...accepted]); },
+    async drain() {
+      await Promise.allSettled([...accepted]);
+      await Promise.allSettled([...streams]);
+    },
   };
 }
 

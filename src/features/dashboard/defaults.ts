@@ -1,8 +1,7 @@
-import type { McpStatus, ServerCapacityStatus } from "@/shared/contracts";
+import type { McpDiagnosticsDto } from "@/shared/contracts/system-results";
 
-export const EMPTY_CAPACITY: ServerCapacityStatus = { enabled: false, limit: 2, used: 0, available: null, holders: [] };
-
-export const EMPTY_MCP_STATUS: McpStatus = {
+/** Shown when the MCP listener's state could not be read. */
+export const UNKNOWN_MCP_STATUS: McpDiagnosticsDto["server"] = {
   phase: "unknown",
   endpoint: null,
   transport: "streamable-http",

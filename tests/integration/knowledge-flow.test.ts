@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { startControllerFixture, type ControllerFixture, type HttpResult } from "../support/controller-fixture";
 import { issueLegacyAgentTokens } from "../support/legacy-agent-tokens";
 import type { KnowledgePage, KnowledgeTask, KnowledgeThread } from "../../src/shared/contracts/knowledge";
+import type { ProjectListResult } from "../../src/shared/contracts/operations";
 
 /** A retained content write on the operations surface answers `{ value }`; `create_thread` alone answers `{ thread }`. */
 type Written<T> = { value: T };
@@ -27,6 +28,12 @@ type DownloadAnswer = Omit<KnowledgeAttachmentDownload, "data"> & { dataBase64: 
 function operation<T>(f: ControllerFixture, name: string, input: unknown, options: { token?: string; key?: string } = {}): Promise<HttpResult<T>> {
   return f.requestResult<T>(`/api/operations/knowledge.${name}`, { method: "POST", body: JSON.stringify(input),
     headers: { "x-worktree-control-token": options.token ?? f.installationToken, ...(options.key !== undefined ? { "Idempotency-Key": options.key } : {}) } });
+}
+/** Every registration the installation lists. */
+async function registrations(f: ControllerFixture) {
+  const { status, body } = await f.operation<ProjectListResult>("project.list", {});
+  expect(status).toBe(200);
+  return body.items.flatMap(item => item.registrations);
 }
 /** The retired legacy Knowledge route with one token in both of the fixture's credential headers and nothing else. */
 function legacy<T>(f: ControllerFixture, token: string, name: string, input: unknown): Promise<HttpResult<T>> {
@@ -208,8 +215,7 @@ describe("built knowledge controller and CLI", () => {
     const listing = ["knowledge", "attachments", "--json", JSON.stringify(target)];
     const attachmentIds = () => f.cli(listing).then(text => (JSON.parse(text) as KnowledgePage<KnowledgeAttachment>).items.map(item => item.id));
     expect(await attachmentIds()).toEqual([uploaded.value.id]);
-    const dashboard = await f.request<{ projects: unknown[] }>("/api/dashboard");
-    expect(dashboard.projects).toEqual([]);
+    expect(await registrations(f)).toEqual([]);
     // Revocation through the same offline writer: after restart the agent still reaches nothing, while the operator
     // still reads what was retained.
     await f.stop();
@@ -278,7 +284,7 @@ describe("built knowledge controller and CLI", () => {
       expect(updated.decisions).toEqual([]); expect(updated.proposals.map(item => item.id)).toEqual([replacement.id]);
       expect(await third.call("knowledge_memory", { projectId, memoryId: decision.id })).toMatchObject({ status: "superseded", supersededBy: { id: replacement.id, revision: 1 } });
       // One read restores scope/decisions/questions; three later reads inspect freshness, updated context and provenance.
-      expect((await f.request<{ projects: unknown[] }>("/api/dashboard")).projects).toEqual([]);
+      expect(await registrations(f)).toEqual([]);
     } finally { await third.close(); }
   });
 

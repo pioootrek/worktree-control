@@ -1,25 +1,25 @@
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 
-import type { AggregateProjectSnapshot as ProjectSnapshot, ControllerDashboardResponse } from "@/shared/contracts";
-import { ProjectReadError, type ProjectListItem, type ProjectStatusResult, type RegistrationSummary, type SessionDescription } from "@/features/projects/project-reads-client";
-import { aggregateMatchesSession, expandTruncated, installationCredential, joinRegistry, MAX_LISTED_REGISTRATIONS, OPEN_ACCESS, registrationParents } from "./installation-session";
+import type { ProjectListItem, ProjectStatusResult, RegistrationSummary } from "@/features/projects/project-reads-client";
+import type { Outcome } from "@/features/projects/read-outcome";
+import { completeListing, installationCredential, listedEntries, MAX_LISTED_REGISTRATIONS, needsList, OPEN_ACCESS, projectsToRead, registrationParents, relist } from "./installation-session";
 
 const TOKEN = `wsi_11111111-1111-4111-8111-111111111111_${"a".repeat(64)}`;
 
-function snapshot(id: string, name = `Snapshot ${id}`, port = 3000): ProjectSnapshot {
-  return {
-    project: { id, name, port } as ProjectSnapshot["project"],
-    runtime: { phase: "stopped" } as ProjectSnapshot["runtime"],
-    worktrees: [{ path: `/w/${id}`, head: "abc1234", shortHead: "abc1234", branch: "main", detached: false, locked: false, prunable: false, dirty: true }],
-    storage: [],
-  };
+function registration(id: string, extra: object = {}): RegistrationSummary {
+  return { registrationId: id, name: `Registry ${id}`, port: 4000, phase: "stopped", worktreePath: null, claim: "none", mappingVersion: 1, ...extra } as RegistrationSummary;
 }
-function registration(id: string, name = `Registry ${id}`, port = 4000): RegistrationSummary {
-  return { registrationId: id, name, port, phase: "stopped", worktreePath: null, claim: "none" } as RegistrationSummary;
-}
+/** An entry with its placement, as `project.status` and a parentless list item carry it. */
+const detail = (id: string, extra: object = {}) =>
+  registration(id, { selectedWorktreePath: null, startedAt: null, managedServer: true, failure: null, repositoryPath: `/r/${id}`, ...extra });
 function item(projectId: string | null, name: string, registrations: RegistrationSummary[], registrationsTruncated = false): ProjectListItem {
   return { projectId, name, status: projectId === null ? null : "active", registrations, registrationsTruncated } as ProjectListItem;
 }
+const status = (projectId: string, registrations: RegistrationSummary[], registrationsTruncated = false): Outcome<ProjectStatusResult> => ({
+  ok: true, value: { projectId, name: projectId, status: "active", revision: 1, writable: true, compact: false, registrations, registrationsTruncated } as ProjectStatusResult,
+});
+const idsOf = (entries: ReadonlyArray<{ registrationId: string }>) => entries.map(entry => entry.registrationId);
+const ids = (prefix: string, count: number) => Array.from({ length: count }, (_, index) => `${prefix}${String(index).padStart(5, "0")}`);
 
 describe("installationCredential", () => {
   it("maps the open-mode marker to no credential and only an exact installation bearer to a bearer", () => {
@@ -40,38 +40,6 @@ describe("installationCredential", () => {
   });
 });
 
-describe("joinRegistry", () => {
-  it("joins by registration ID with the registry's name and port and keeps the aggregate's other fields", () => {
-    const aggregate = [snapshot("web", "Aggregate Web", 3000), snapshot("api"), snapshot("solo")];
-    const { projects, incomplete } = joinRegistry([
-      item("k-web", "Web knowledge", [registration("api"), registration("web", "Registry Web", 3100)]),
-      item("k-empty", "Empty knowledge", []),
-      item(null, "Registry solo", [registration("solo")]),
-    ], aggregate);
-    expect(projects.map(entry => [entry.project.id, entry.project.name, entry.project.port])).toEqual([
-      ["web", "Registry Web", 3100], ["api", "Registry api", 4000], ["solo", "Registry solo", 4000],
-    ]);
-    // Worktree safety metadata comes from the aggregate, unchanged.
-    expect(projects[0]!.worktrees).toBe(aggregate[0]!.worktrees);
-    expect(incomplete).toEqual([]);
-    // The Knowledge project's own ID is never a join key.
-    expect(joinRegistry([item("web", "Knowledge named web", [])], [snapshot("web")]).projects).toEqual([]);
-  });
-
-  it("drops unlisted snapshots and reports truncated projects and listed registrations without a snapshot", () => {
-    const { projects, incomplete } = joinRegistry([
-      item("k-many", "Many knowledge", [registration("a")], true),
-      item(null, "Registry late", [registration("late")]),
-    ], [snapshot("a"), snapshot("hidden"), snapshot("a")]);
-    expect(projects.map(entry => entry.project.id)).toEqual(["a"]);
-    expect(incomplete).toEqual(["Many knowledge", "Registry late"]);
-  });
-
-  it("is empty and complete for an empty registry whatever the aggregate holds", () => {
-    expect(joinRegistry([], [snapshot("web")])).toEqual({ projects: [], incomplete: [] });
-  });
-});
-
 describe("registrationParents", () => {
   it("maps every listed registration to its item's project, a parentless one to null, and the first listing wins", () => {
     const parents = registrationParents([
@@ -83,90 +51,88 @@ describe("registrationParents", () => {
     expect([...parents]).toEqual([["api", "k-web"], ["web", "k-web"], ["solo", null]]);
     expect(parents.has("unlisted")).toBe(false);
     expect(registrationParents([]).size).toBe(0);
+    expect(idsOf(listedEntries([item("k-web", "Web", [registration("web")]), item(null, "Solo", [detail("solo")]), item("k-late", "Late", [registration("web")])]))).toEqual(["solo", "web"]);
+  });
+
+  it("orders the entries by name whatever their case and number, and keeps the registry's order for equal names", () => {
+    const named = (id: string, name: string) => registration(id, { name });
+    expect(idsOf(listedEntries([
+      item("k-b", "B", [named("1", "beta"), named("2", "Alpha 10"), named("3", "same")]), item("k-a", "A", [named("4", "alpha 2"), named("0", "Same")]),
+    ]))).toEqual(["4", "2", "1", "3", "0"]);
   });
 });
 
-describe("aggregateMatchesSession", () => {
-  const session = { mode: "token" } as SessionDescription;
-  const aggregate = (mode?: "open" | "token") => ({ projects: [], ...(mode ? { authentication: { mode, listen: "127.0.0.1:1" } } : {}) }) as unknown as ControllerDashboardResponse;
-  it("accepts the same mode or no authentication block and refuses another mode", () => {
-    expect(aggregateMatchesSession(session, aggregate("token"))).toBe(true);
-    expect(aggregateMatchesSession(session, aggregate())).toBe(true);
-    expect(aggregateMatchesSession(session, aggregate("open"))).toBe(false);
+describe("relist", () => {
+  it("keeps the detail that still agrees with the list and drops one that does not", () => {
+    const previous = [item("k", "K", [detail("same"), detail("started"), detail("claimed"), detail("gone")])];
+    const [listed] = relist([item("k", "K", [
+      registration("same", { name: "Renamed" }), registration("started", { phase: "running", worktreePath: "/w" }), registration("claimed", { claim: "other" }), registration("new"),
+    ])], previous);
+    expect(listed.registrations[0]).toMatchObject({ name: "Renamed", repositoryPath: "/r/same" });
+    for (const entry of listed.registrations.slice(1)) expect(entry).not.toHaveProperty("failure");
+    // Those without a detail are what the refresh reads.
+    expect(projectsToRead([listed], new Set())).toEqual(["k"]);
+    expect(projectsToRead(relist([item("k", "K", [registration("same")])], previous), new Set())).toEqual([]);
+  });
+
+  it("takes a parentless entry's detail from the list itself", () => {
+    const previous = [item(null, "Solo", [detail("solo", { startedAt: "2026-01-01T00:00:00Z" })])];
+    expect(relist([item(null, "Solo", [detail("solo")])], previous)[0].registrations[0]).toMatchObject({ startedAt: null });
   });
 });
 
-describe("expandTruncated", () => {
-  const ids = (prefix: string, count: number) => Array.from({ length: count }, (_, index) => registration(`${prefix}${String(index).padStart(5, "0")}`));
-  const status = (projectId: string, registrations: RegistrationSummary[], registrationsTruncated = false) =>
-    ({ projectId, name: projectId, status: "active", revision: 1, writable: true, compact: true, registrations, registrationsTruncated }) as ProjectStatusResult;
-  const options = { stopped: () => false, fatal: (cause: unknown) => cause instanceof ProjectReadError && cause.status === 401 };
+describe("projectsToRead", () => {
+  const items = [
+    item("k-a", "A", [detail("a1"), detail("a2")]), item("k-b", "B", [detail("b1")]), item("k-many", "Many", [detail("m1")], true),
+    item("k-bare", "Bare", []), item(null, "Solo", [detail("solo")]),
+  ];
+  it("names each project of a wanted registration once, and every truncated one", () => {
+    expect(projectsToRead(items, new Set(["a1", "a2"]))).toEqual(["k-a", "k-many"]);
+    expect(projectsToRead(items, "all")).toEqual(["k-a", "k-b", "k-many"]);
+    // A parentless registration has no status to read.
+    expect(projectsToRead(items, new Set(["solo"]))).toEqual(["k-many"]);
+  });
 
-  it("reads only truncated projects, one at a time in list order, and replaces their registrations", async () => {
-    const many = ids("m", 20);
-    const reads: string[] = [];
-    let active = 0;
-    const read = vi.fn(async (projectId: string) => {
-      expect(active).toBe(0);
-      active += 1;
-      reads.push(projectId);
-      await Promise.resolve();
-      active -= 1;
-      return status(projectId, projectId === "k-many" ? many : ids("o", 17));
-    });
+  it("asks for the list as well for a parentless or an unknown registration", () => {
+    expect(needsList(items, new Set(["a1", "b1"]))).toBe(false);
+    expect(needsList(items, new Set(["a1", "solo"]))).toBe(true);
+    expect(needsList(items, new Set(["added"]))).toBe(true);
+    expect(needsList(items, "all")).toBe(true);
+  });
+});
+
+describe("completeListing", () => {
+  it("replaces a project's summaries with its whole status and leaves the others", () => {
+    const many = ids("m", 20).map(id => detail(id));
+    const small = item("k-small", "Small", [registration("s")]);
+    const completed = completeListing([item("k-many", "Many", many.slice(0, 16), true), small, item(null, "Solo", [detail("solo")])], new Map([["k-many", status("k-many", many)]]));
+    expect(completed.items.map(entry => [entry.projectId, entry.registrations.length, entry.registrationsTruncated])).toEqual([["k-many", 20, false], ["k-small", 1, false], [null, 1, false]]);
+    expect(completed.items[1]).toBe(small);
+    expect([completed.incomplete, completed.failures.size]).toEqual([[], 0]);
+  });
+
+  it("keeps the list's entries and names the failure with each when the read failed, answered for another project or is incomplete", () => {
     const items = [
-      item("k-many", "Many", many.slice(0, 16), true),
-      item("k-small", "Small", [registration("s")]),
-      item(null, "Solo", [registration("solo")]),
-      item("k-bare", "Bare", []),
-      item("k-other", "Other", ids("o", 16), true),
+      item("k-a", "A", [registration("a")]), item("k-b", "B", [registration("b")], true), item("k-c", "C", [registration("c")]), item("k-d", "D", [registration("d")]),
     ];
-    const result = await expandTruncated(items, read, options);
-    expect(reads).toEqual(["k-many", "k-other"]);
-    expect(result!.map(entry => [entry.projectId, entry.registrations.length, entry.registrationsTruncated])).toEqual([
-      ["k-many", 20, false], ["k-small", 1, false], [null, 1, false], ["k-bare", 0, false], ["k-other", 17, false],
-    ]);
-    const joined = joinRegistry(result!, result!.flatMap(entry => entry.registrations.map(summary => snapshot(summary.registrationId))));
-    expect(joined.incomplete).toEqual([]);
-    expect(joined.projects).toHaveLength(20 + 1 + 1 + 17);
+    const { items: completed, failures, incomplete } = completeListing(items, new Map<string, Outcome<ProjectStatusResult>>([
+      ["k-a", { ok: false, failure: "access" }], ["k-b", { ok: false, failure: "busy" }], ["k-c", status("k-other", [detail("c")])], ["k-d", status("k-d", [detail("d")], true)],
+    ]));
+    expect(completed).toEqual(items);
+    expect([...failures]).toEqual([["a", "access"], ["b", "busy"], ["c", "failed"], ["d", "failed"]]);
+    expect(incomplete).toEqual(["B"]);
   });
 
-  it("keeps the list's registrations and stays truncated when the read fails, answers for another project or is incomplete", async () => {
-    const listed = ids("a", 16);
-    const items = [item("k-a", "A", listed, true), item("k-b", "B", ids("b", 16), true), item("k-c", "C", ids("c", 16), true)];
-    const read = async (projectId: string) => {
-      if (projectId === "k-a") throw new ProjectReadError(403, "project_forbidden", "forbidden", "none");
-      if (projectId === "k-b") return status("k-other", ids("b", 18));
-      return status("k-c", ids("c", 16), true);
-    };
-    const result = await expandTruncated(items, read, options);
-    expect(result).toEqual(items);
-    expect(result![0]!.registrations).toBe(listed);
+  it("keeps every registration ID once: one listed under another item stays there and marks the project read", () => {
+    const { items: [a, b], incomplete } = completeListing([item("k-a", "A", [registration("a")]), item("k-b", "B", [registration("moved")])],
+      new Map([["k-a", status("k-a", [detail("a"), detail("moved")])]]));
+    expect([idsOf(a.registrations), idsOf(b.registrations), incomplete]).toEqual([["a"], ["moved"], ["A"]]);
   });
 
-  it("rethrows a fatal failure and resolves null once stopped", async () => {
-    const items = [item("k-a", "A", ids("a", 16), true), item("k-b", "B", ids("b", 16), true)];
-    const refused = new ProjectReadError(401, "unauthenticated", "unauthenticated", "reauthenticate");
-    await expect(expandTruncated(items, async () => { throw refused; }, options)).rejects.toBe(refused);
-    let stopped = false;
-    const read = vi.fn(async (projectId: string) => { stopped = true; return status(projectId, ids("a", 17)); });
-    expect(await expandTruncated(items, read, { ...options, stopped: () => stopped })).toBeNull();
-    expect(read).toHaveBeenCalledTimes(1);
-  });
-
-  it("keeps every registration ID once: one listed under another item stays there and marks the expanded project", async () => {
-    const items = [item("k-a", "A", ids("a", 16), true), item("k-b", "B", [registration("moved")])];
-    const result = await expandTruncated(items, async () => status("k-a", [...ids("a", 17), registration("moved")]), options);
-    expect(result![0]!.registrations.map(entry => entry.registrationId)).not.toContain("moved");
-    expect(result![0]!.registrationsTruncated).toBe(true);
-    expect(result![1]!.registrations.map(entry => entry.registrationId)).toEqual(["moved"]);
-  });
-
-  it("stops expanding at the listing's registration bound", async () => {
-    const items = [item("k-a", "A", ids("a", 16), true), item("k-b", "B", ids("b", 16), true)];
-    const read = vi.fn(async (projectId: string) => status(projectId, ids(projectId === "k-a" ? "a" : "b", MAX_LISTED_REGISTRATIONS)));
-    const result = await expandTruncated(items, read, options);
-    expect(read).toHaveBeenCalledTimes(1);
-    expect(result).toEqual(items);
+  it("stops at the listing's registration bound", () => {
+    const items = [item("k-a", "A", [registration("a00000")], true), item("k-b", "B", [registration("b00000")], true)];
+    const all = (prefix: string) => ids(prefix, MAX_LISTED_REGISTRATIONS - 1).map(id => detail(id));
+    const { items: [a, b], incomplete } = completeListing(items, new Map([["k-a", status("k-a", all("a"))], ["k-b", status("k-b", all("b"))]]));
+    expect([a.registrations.length, b.registrations.length, incomplete]).toEqual([MAX_LISTED_REGISTRATIONS - 1, 1, ["B"]]);
   });
 });

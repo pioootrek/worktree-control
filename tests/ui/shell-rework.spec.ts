@@ -1,5 +1,5 @@
 import { expect, test, type Locator, type Page, type Route } from "@playwright/test";
-import { dashboardFixture, FIXTURE_INSTALLATION_TOKEN, mountDashboard } from "./dashboard-fixture";
+import { dashboardFixture, emitChange, FIXTURE_INSTALLATION_TOKEN, mountDashboard } from "./dashboard-fixture";
 import { translate, type TranslationKey } from "../../src/i18n/messages";
 import { openPreferences, openSystemDialog, selectLanguage } from "./shell-actions";
 import { directoryListing, systemRefusal } from "./system-fixture";
@@ -47,7 +47,7 @@ test("system settings discard cancelled drafts and reopen from the latest snapsh
   data.capacity.enabled = true;
   data.capacity.limit = 4;
   data.testQueue.limit = 3;
-  await page.evaluate(() => (window as unknown as { fixtureEvents: { emit(type: string, data: unknown): void } }).fixtureEvents.emit("changed", { kinds: ["controller"], projectIds: [], allProjects: true }));
+  await emitChange(page, ["controller"]);
   await page.getByRole("button", { name: "System", exact: true }).click();
   const capacityAction = page.getByRole("menuitem").filter({ hasText: t("capacity.openSettings") });
   await expect(capacityAction).toContainText("0/4");
@@ -82,7 +82,7 @@ for (const width of [320, 390]) {
   test(`mobile shell keeps navigation, runtime scope and section visible at ${width}px`, async ({ page }) => {
     await page.setViewportSize({ width, height: 640 });
     const data = dashboardFixture();
-    data.authentication = { mode: "open", listen: "127.0.0.1:47831" };
+    data.listen = "127.0.0.1:47831";
     const { errors } = await mountDashboard(page, data, { openMode: true, openWithToken: false });
     const header = page.locator("main > header");
     await expect(header.getByRole("button", { name: "Toggle navigation" })).toBeVisible();
@@ -101,11 +101,6 @@ const NEXT_INSTALLATION_TOKEN = `wsi_33333333-3333-4333-8333-333333333333_${"c".
 /** A machine-readable reason, so the dialog would show it as a reason code if the stale refusal reached it. */
 const STALE_ADD_FAILURE = "fixture_stale_add_refusal_sentinel";
 const en = (key: TranslationKey) => translate("en", key);
-const emitTopologyChange = (page: Page, revision: number) => page.evaluate(revision => {
-  (window as unknown as { fixtureEvents: { emit(type: string, data: unknown): void } }).fixtureEvents.emit(
-    "changed", { epoch: "fixture", revision, kinds: ["topology"], projectIds: ["web"], allProjects: false, at: "2026-01-01T12:00:01.000Z" },
-  );
-}, revision);
 
 /** Refuses the next session description as an invalid credential; later descriptions reach the fixture. */
 async function refuseNextDescription(page: Page) {
@@ -146,7 +141,7 @@ function recordRetiredAdds(page: Page) {
 /** A topology change whose refresh is refused ends the session while the dialog is open; then a sign-in starts the next one. */
 async function refuseAndSignIn(page: Page, dialog: Locator, token: string) {
   await refuseNextDescription(page);
-  await emitTopologyChange(page, 1);
+  await emitChange(page, ["topology"], ["web"]);
   const tokenField = page.getByLabel(en("access.token"), { exact: true });
   await expect(tokenField).toBeVisible();
   // The old session's dialog closes with it, and focus stays in the sign-in field that replaced it.
@@ -370,7 +365,7 @@ for (const outcome of ["success", "refusal"] as const) {
 
 test("User backups opened from the sign-in form after a transient probe failure offers no stored credential and keeps it", async ({ page }) => {
   const data = dashboardFixture();
-  data.authentication = { mode: "open", listen: "0.0.0.0:47831" };
+  data.listen = "0.0.0.0:47831";
   const { errors } = await mountDashboard(page, data, { openMode: true, openWithToken: false });
   let unavailable = false;
   await page.route("**/api/operations/session.describe", route => unavailable

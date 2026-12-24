@@ -12,10 +12,11 @@ import { Label } from "@/components/ui/label";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { RuntimeBadge } from "@/features/runtime/runtime-badge";
 import { useI18n } from "@/i18n/provider";
+import { useChangeRevision } from "@/features/events/live-changes";
 import { withoutServer, type ConfiguredSnapshot } from "@/features/configuration/configuration-model";
 import type { SystemSession } from "@/features/system/system-session";
 import { useSystemRead } from "@/features/system/use-system-read";
-import type { RuntimePhase } from "@/shared/contracts";
+import type { RegistrationPhase } from "@/shared/contracts/operations";
 import { RUNTIME_LOGS_MAX_LIMIT } from "@/shared/contracts/system-operations";
 import { cleanLogText, logMatches } from "./log-text";
 
@@ -27,9 +28,14 @@ export interface RuntimeLogs {
   failure: string | null;
 }
 
-/** A registration's retained lines (`runtime_logs.read`), read again when `revision` changes and never on a timer. */
-export function useRuntimeLogs(session: SystemSession | null, registrationId: string, revision: unknown, enabled = true): RuntimeLogs & { loading: boolean; refresh: () => void } {
-  const { value, failure, loading, refresh } = useSystemRead(session, "runtime_logs.read", { registrationId, limit: RUNTIME_LOGS_MAX_LIMIT }, { enabled, revision });
+/**
+ * A registration's retained lines (`runtime_logs.read`), read again when `revision` changes. `fallback` also reads them
+ * at that slow interval on a visible page, for a view that does not say when the event stream is lost.
+ */
+export function useRuntimeLogs(session: SystemSession | null, registrationId: string, revision: unknown, { enabled = true, fallback }: { enabled?: boolean; fallback?: number } = {}): RuntimeLogs & { loading: boolean; refresh: () => void } {
+  const { value, failure, loading, refresh } = useSystemRead(session, "runtime_logs.read", { registrationId, limit: RUNTIME_LOGS_MAX_LIMIT }, {
+    enabled, revision, ...(fallback === undefined ? {} : { polls: () => true, every: fallback, limit: Infinity }),
+  });
   return { lines: value?.lines ?? null, truncated: value?.truncated ?? false, failure, loading, refresh };
 }
 
@@ -43,11 +49,13 @@ export function LogsDashboard({ snapshots, aggregate, session }: { snapshots: Co
   </section>;
 }
 
-/** One registration of the installation dashboard: its lines are read again when the snapshot reports a runtime change. */
+/** One registration of the installation dashboard: its lines are read again when the event stream names its runtime or output. */
 function SnapshotLogConsole({ snapshot, session, ...view }: { snapshot: ConfiguredSnapshot; session: SystemSession | null; aggregate: boolean; query: string; clearQuery: () => void }) {
   const { project, runtime } = snapshot;
-  const enabled = runtime.phase !== "stopped" || runtime.startedAt !== null || runtime.logs.length > 0;
-  const logs = useRuntimeLogs(session, project.id, runtime.logs, enabled);
+  const revision = useChangeRevision(["runtime", "logs"], project.id);
+  // A server that never ran has no lines to ask for.
+  const enabled = runtime.phase !== "stopped" || runtime.startedAt !== null || snapshot.discovery.result === "unavailable" || snapshot.worktrees.some((w) => w.insights?.lastLaunchedAt);
+  const logs = useRuntimeLogs(session, project.id, `${revision}:${runtime.phase}`, { enabled });
   return <LogConsole {...view} name={project.name} registrationId={project.id} port={project.port} phase={runtime.phase} startedAt={runtime.startedAt}
     noServer={withoutServer(snapshot)} place={snapshot.worktrees.find((w) => w.path === runtime.worktreePath)?.branch ?? runtime.worktreePath} logs={enabled ? logs : NO_LOGS} />;
 }
@@ -57,7 +65,7 @@ const NO_LOGS: RuntimeLogs = { lines: NO_LINES, truncated: false, failure: null 
 
 /** The reader of one runtime's lines. Mount it per run (`startedAt` and worktree in its key): a new run starts a new view. */
 export function LogConsole({ name, registrationId, port, phase, startedAt, noServer, place, logs, aggregate, query, clearQuery, heading: Heading = "h3" }: {
-  name: string; registrationId: string; port: number | null; phase: RuntimePhase; startedAt: string | null; noServer: boolean;
+  name: string; registrationId: string; port: number | null; phase: RegistrationPhase; startedAt: string | null; noServer: boolean;
   /** The branch or path of the runtime's worktree, when known. */
   place: string | null;
   logs: RuntimeLogs; aggregate: boolean; query: string; clearQuery: () => void;

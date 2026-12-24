@@ -43,7 +43,7 @@ describe("PR117 completed lifecycle effects", () => {
         const launches = await x.f.run(() => x.f.store.listWorktreeLaunches(x.registrationId));
         if (operation === "start") expect(launches).toHaveProperty(x.f.root);
         else expect(launches).not.toHaveProperty(x.f.root);
-        expect(x.publish).toHaveBeenCalledExactlyOnceWith({ kinds: ["runtime", "reservation"], projectIds: [x.registrationId] });
+        expect(x.publish).toHaveBeenCalledExactlyOnceWith({ kinds: ["runtime", "reservation"], registrationIds: [x.registrationId] });
       } finally { resume.open(); await x.close(); }
     });
 
@@ -69,7 +69,7 @@ describe("PR117 completed lifecycle effects", () => {
         const { claim } = await x.slot();
         if (action === "acquire") expect(claim).toMatchObject({ ...x.target, holder: { binding: { path: "installation_token" } } });
         else expect(claim).toBeNull();
-        expect(x.publish).toHaveBeenCalledExactlyOnceWith({ kinds: ["runtime", "reservation"], projectIds: [x.registrationId] });
+        expect(x.publish).toHaveBeenCalledExactlyOnceWith({ kinds: ["runtime", "reservation"], registrationIds: [x.registrationId] });
         expect(x.processes.statusSummary(x.registrationId).ownsProcess).toBe(false);
       } finally { await x.close(); }
     });

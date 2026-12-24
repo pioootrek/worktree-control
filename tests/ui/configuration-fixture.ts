@@ -1,17 +1,19 @@
-import type {
-  AggregateProjectSnapshot as ProjectSnapshot, ControllerDashboardResponse, Project, ProjectView, TestEnvironmentPolicy, WorktreeTestPresets,
-} from "../../src/shared/contracts";
+import type { ConfiguredSnapshot } from "../../src/features/configuration/configuration-model";
+import { NO_TEST_ACTIVITY } from "../../src/features/verification/test-activity";
+import type { Project, RuntimeResourceMetrics, ServerCapacityStatus, TestEnvironmentPolicy, WorktreeStorageSnapshot, WorktreeTestPresets } from "../../src/shared/contracts";
 import {
   configurationMutationIds, isConfigurationOperationId, type ConfigurationInput, type ConfigurationMutationId, type ConfigurationOperationId,
 } from "../../src/shared/contracts/configuration-operations";
 import { decodeConfigurationResult } from "../../src/shared/contracts/configuration-results";
+import type { WebExportStatus } from "../../src/shared/contracts/godot-web";
+import type { DiscoveredWorktree, RegistrationFailure, RegistrationPhase, WorktreeInsights } from "../../src/shared/contracts/operations";
+import type { McpDiagnosticsDto } from "../../src/shared/contracts/system-results";
 import type { FixtureTestQueue, FixtureTestRun } from "./test-run-fixture";
 
 /**
- * The fixture's configuration store (D3-6). The aggregate no longer carries a registration's configuration: the
- * fixture keeps it on its own snapshot type, releases the aggregate without it, and answers the nineteen
- * configuration, profile and preset operations from it as the controller's SQLite configuration port and its
- * preparation decide them (`configuration-queries.ts`, `bootstrap/configuration.ts`):
+ * The fixture's stored state of one installation, and its configuration store (D3-6). The fixture keeps a
+ * registration's configuration on its own snapshot type and answers the nineteen configuration, profile and preset
+ * operations from it as the controller's SQLite configuration port and its preparation decide them (`configuration-queries.ts`, `bootstrap/configuration.ts`):
  *
  * - structure and literal values are separate: only the three values reads answer with literals;
  * - a stored name whose value is `null` has no literal (unset), and an empty string is a literal;
@@ -35,37 +37,74 @@ export interface FixtureTestProfile {
   requiredVariables: string[];
 }
 
-/** A registration as the fixture's controller stores it: the released view plus the configuration the aggregate no longer carries. */
+/** A registration as the fixture's controller stores it. */
 export type FixtureProject = Omit<Project, "environment" | "environmentProfiles" | "testEnvironmentProfiles"> & {
   environmentProfiles: FixtureEnvironmentProfile[];
   testEnvironmentProfiles: FixtureTestProfile[];
 };
+/** The managed server: `project.status` releases all of it but the lines and the samples, which have their own reads. */
+export interface FixtureRuntime {
+  phase: RegistrationPhase;
+  worktreePath: string | null;
+  startedAt: string | null;
+  /** Why a `failed` server is not running; `unknown` is released when null. */
+  failure: RegistrationFailure | null;
+  logs: string[];
+  resources: RuntimeResourceMetrics;
+}
 /**
- * A snapshot of the fixture: the stored registration, the presets each worktree's discovery finds (an `error` fails
- * it) and the retained runs, which only the `test_run.*` operations release (D3-7).
+ * A tree as Git lists it. `dirty: null` is a status Git could not read. An omitted insight takes the ordinary answer:
+ * `main` is the default branch, nothing is merged and no commit time is known; null is Git's failure to answer.
  */
-export type FixtureSnapshot = Omit<ProjectSnapshot, "project"> & { project: FixtureProject; testPresets: WorktreeTestPresets[]; testRuns: FixtureTestRun[] };
-/** The fixture's dashboard: the aggregate plus the test queue, which only `test_queue.*` releases. */
-export type FixtureDashboard = Omit<ControllerDashboardResponse, "projects" | "testQueue"> & { projects: FixtureSnapshot[]; testQueue: FixtureTestQueue };
-/** The aggregate as the controller releases it: no runs, no queue. */
-export type ReleasedDashboard = Omit<ControllerDashboardResponse, "projects" | "testQueue"> & { projects: ProjectSnapshot[] };
-
-const RELEASED_PROJECT_KEYS = [
-  "id", "name", "repositoryPath", "port", "godotWeb", "selectedWorktreePath", "createdAt", "updatedAt",
-] as const satisfies readonly (keyof ProjectView)[];
-
-/** A snapshot as `GET /api/dashboard` releases it: the registration's view alone, no test presets and no runs. */
-export function releasedSnapshot(snapshot: FixtureSnapshot): ProjectSnapshot {
-  const project = Object.fromEntries(RELEASED_PROJECT_KEYS.map(key => [key, snapshot.project[key]])) as ProjectView;
-  const kept = (key: string) => key !== "project" && key !== "testPresets" && key !== "testRuns" && key !== "testHistoryComplete";
-  const rest = Object.fromEntries(Object.entries(snapshot).filter(([key]) => kept(key))) as Omit<ProjectSnapshot, "project">;
-  return structuredClone({ ...rest, project });
+export type FixtureWorktree = Omit<DiscoveredWorktree, "insights"> & Partial<Omit<WorktreeInsights, "lastLaunchedAt">>;
+/**
+ * A registration of the fixture: the stored project, its server, what Git lists, the presets each worktree's
+ * discovery finds (an `error` fails it) and the retained runs, which only the `test_run.*` operations release (D3-7).
+ */
+export interface FixtureSnapshot {
+  project: FixtureProject;
+  runtime: FixtureRuntime;
+  worktrees: FixtureWorktree[];
+  /** Git cannot list the trees: `project.worktrees` answers `unavailable`. */
+  discoveryFails?: boolean;
+  /** The controller's last recorded launch by worktree path. */
+  lastLaunchedAt?: Record<string, string>;
+  storage: WorktreeStorageSnapshot[];
+  webExport?: WebExportStatus | null;
+  testPresets: WorktreeTestPresets[];
+  testRuns: FixtureTestRun[];
+}
+export interface FixtureDashboard {
+  projects: FixtureSnapshot[];
+  capacity: ServerCapacityStatus;
+  testQueue: FixtureTestQueue;
+  /** What `diagnostics.mcp` answers of the MCP listener and of the API listener's address. */
+  mcp: McpDiagnosticsDto["server"];
+  listen: string;
 }
 
-/** The aggregate as `GET /api/dashboard` releases it: no configuration, no test presets, no runs and no queue. */
-export function releasedDashboard(data: FixtureDashboard): ReleasedDashboard {
-  const { testQueue: _queue, ...rest } = data;
-  return { ...rest, projects: data.projects.map(releasedSnapshot) };
+/** Every tree of one registration with its insights, as `project.worktrees` releases them. */
+export function discoveredWorktrees({ worktrees, lastLaunchedAt }: Pick<FixtureSnapshot, "worktrees" | "lastLaunchedAt">): DiscoveredWorktree[] {
+  return worktrees.map(({ lastCommitAt = null, merged = false, mergedInto = "main", isDefaultBranch, ...tree }) => ({
+    ...tree,
+    insights: {
+      lastCommitAt, merged, mergedInto, isDefaultBranch: isDefaultBranch === undefined ? tree.branch === "main" : isDefaultBranch,
+      lastLaunchedAt: lastLaunchedAt?.[tree.path] ?? null,
+    },
+  }));
+}
+
+/** What the installation dashboard composes for the registration once its status, worktrees and storage were read, for unit tests. */
+export function browserSnapshot(snapshot: FixtureSnapshot): ConfiguredSnapshot {
+  const { project: { id, name, port, repositoryPath, selectedWorktreePath }, runtime: { logs: _logs, ...runtime } } = snapshot;
+  const worktrees = discoveredWorktrees(snapshot);
+  return structuredClone({
+    project: { id, name, port, repositoryPath, selectedWorktreePath }, runtime, detailFailure: null, worktrees,
+    discovery: { result: worktrees.some(({ dirty }) => dirty === null) ? "partial" : "complete", truncated: false, receivedAt: Date.parse("2026-01-01T12:00:00.000Z"), loading: false },
+    storage: snapshot.storage.map(({ history: _history, topDirectories: _top, error, ...entry }) => ({ ...entry, scanFailed: error !== null })), storageFailure: null,
+    godotWeb: null, godotWebFailure: null, configuration: null, configurationFailure: null, presets: null, presetsFailure: null,
+    tests: { ...NO_TEST_ACTIVITY },
+  });
 }
 
 export const isConfigurationOperation = (operation: string): operation is ConfigurationOperationId => isConfigurationOperationId(operation);

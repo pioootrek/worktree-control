@@ -653,10 +653,16 @@ describe("projects CLI mount (D2a)", () => {
       expect(parseProjectsCommand(args), args.join(" ")).toEqual({ operation: "project.status", input: { projectId: "project-a", compact: true, afterRegistrationId: "r-1" } });
     }
     expect(parseProjectsCommand(["worktrees", "project-a"])).toEqual({ operation: "project.worktrees", input: { projectId: "project-a" } });
+    expect(parseProjectsCommand(["worktrees", "project-a", "--insights"])).toEqual({ operation: "project.worktrees", input: { projectId: "project-a", insights: true } });
+    expect(parseProjectsCommand(["worktrees", "--registration-id", "r-1"])).toEqual({ operation: "project.worktrees", input: { registrationId: "r-1" } });
+    expect(parseProjectsCommand(["worktrees", "--insights", "--after-worktree-path", "/tree", "--registration-id", "r-1"]))
+      .toEqual({ operation: "project.worktrees", input: { registrationId: "r-1", insights: true, afterWorktreePath: "/tree" } });
     for (const args of [[], ["list", "--limit"], ["list", "--limit", "x"], ["list", "--limit", "1", "--limit", "2"], ["list", "--other", "1"], ["status"],
       ["status", "--compact"], ["status", "a", "--other"], ["worktrees", "a", "--compact"], ["remove", "a"],
       ["status", "a", "--compact", "--compact"], ["status", "a", "--after-registration-id"], ["status", "a", "--after-registration-id", "--compact"],
-      ["status", "a", "--after-registration-id", "r", "--after-registration-id", "s"], ["status", "a", "r"], ["worktrees", "a", "--after-registration-id", "r"]]) {
+      ["status", "a", "--after-registration-id", "r", "--after-registration-id", "s"], ["status", "a", "r"], ["worktrees", "a", "--after-registration-id", "r"],
+      ["status", "a", "constructor"], ["worktrees"], ["worktrees", "--insights"], ["worktrees", "a", "--registration-id", "r"], ["worktrees", "a", "--after-worktree-path", "/t"],
+      ["worktrees", "a", "--insights", "--insights"], ["worktrees", "--registration-id"], ["worktrees", "--registration-id", "r", "--registration-id", "s"], ["worktrees", "--registration-id", "r", "s"]]) {
       expect(() => parseProjectsCommand(args), args.join(" ")).toThrow(/Usage: projects/);
     }
   });
@@ -684,7 +690,8 @@ describe("projects CLI mount (D2a)", () => {
     expect(offlineList).toEqual({ nextCursor: null, items: [{ projectId: "project-a", name: "Alpha", status: "active", registrationsTruncated: false,
       registrations: [{ registrationId: registration, name: "alpha", port: 7411, phase: "stopped", worktreePath: null, claim: "none", mappingVersion }] }] });
     expect(offlineStatus).toMatchObject({ projectId: "project-a", revision: 1, writable: true, compact: false,
-      registrations: [{ registrationId: registration, launch: { executable: "node", args: ["server.js"] }, managedServer: true, mappingVersion }] });
+      registrations: [{ registrationId: registration, launch: { executable: "node", args: ["server.js"] }, managedServer: true, mappingVersion,
+        failure: null, repositoryPath: join(f.root, "missing-repository") }] });
     // Both forms continue after a boundary: one past the only registration is an empty last page.
     const compact = await run(["status", "project-a", "--compact"]);
     expect(compact).toMatchObject({ compact: true, registrationsTruncated: false, registrations: [offlineList.items[0].registrations[0]] });
@@ -695,6 +702,7 @@ describe("projects CLI mount (D2a)", () => {
     // A path that is no Git repository: discovery is unavailable, and nothing about why is released.
     expect(offlineWorktrees).toEqual({ projectId: "project-a", registrationsTruncated: false,
       registrations: [{ registrationId: registration, discovery: "unavailable", worktrees: [], worktreesTruncated: false }] });
+    expect(await run(["worktrees", "--registration-id", registration, "--insights"])).toEqual(offlineWorktrees);
     await expect(runProjectsCommand(["status", "missing"], f.paths, f.write)).rejects.toMatchObject({ error: operationError("resource_not_found", "not_found", "none", 404) });
     expect(existsSync(f.paths.controllerLockPath)).toBe(false);
 
@@ -710,6 +718,7 @@ describe("projects CLI mount (D2a)", () => {
     expect(await run(["status", "project-a", "--compact"])).toEqual(compact);
     expect(await run(["status", "project-a", "--after-registration-id", registration])).toMatchObject({ registrations: [], registrationsTruncated: false });
     expect(await run(["worktrees", "project-a"])).toEqual(offlineWorktrees);
+    expect(await run(["worktrees", "--registration-id", registration, "--insights"])).toEqual(offlineWorktrees);
     await expect(runProjectsCommand(["status", "missing"], f.paths, f.write)).rejects.toMatchObject({ error: operationError("resource_not_found", "not_found", "none", 404) });
   });
 
@@ -729,7 +738,7 @@ describe("projects CLI mount (D2a)", () => {
     await new Promise<void>(resolve => fake.listen(f.paths.adminSocketPath, resolve));
     cleanup.push(() => { fake.closeAllConnections(); return new Promise<void>(resolve => fake.close(() => resolve())); });
     const summary = (id: string, mappingVersion: number | null = 3) => ({ registrationId: id, name: id, port: 4100, phase: "stopped", worktreePath: null, claim: "none", mappingVersion });
-    const detail = (id: string) => ({ ...summary(id), selectedWorktreePath: null, startedAt: null, managedServer: false });
+    const detail = (id: string) => ({ ...summary(id), selectedWorktreePath: null, startedAt: null, managedServer: false, failure: null });
     const page = (registrations: unknown[], extra: Record<string, unknown> = {}) => ({ projectId: "project-a", name: "Alpha", status: "active", revision: 2,
       writable: true, compact: true, registrations, registrationsTruncated: false, ...extra });
     const full = Array.from({ length: 16 }, (_, index) => summary(`r-${String(index + 10)}`));
@@ -753,23 +762,33 @@ describe("projects CLI mount (D2a)", () => {
     const claimed = { ...summary("r-2"), claim: "own", claimWorktreePath: "/tree" };
     const own = { ...detail("r-2"), ...claimed, ownClaim, claimHolder: { kind: "operator", accountId: null } };
     const other = { ...detail("r-2"), claim: "other", forceReleaseClaimId: ownClaim.claimId, claimHolder: { kind: "installation", accountId: null } };
-    for (const registration of [own, other]) {
+    const failed = { ...detail("r-2"), phase: "failed", failure: { code: "port_in_use", details: "EADDRINUSE" }, repositoryPath: "/repo" };
+    for (const registration of [own, other, failed, { ...failed, failure: { code: "unknown" } }]) {
       next = page([registration], { compact: false });
       await runProjectsCommand(["status", "project-a"], f.paths, f.write);
       expect(JSON.parse(f.lines.pop()!)).toEqual(next);
     }
-    const list = (projectId: string | null) => ({ items: [{ projectId, name: "Alpha", status: projectId ? "active" : null,
-      registrations: [{ ...claimed, ownClaim }], registrationsTruncated: false }], nextCursor: null });
-    next = list(null);
-    await runProjectsCommand(["list"], f.paths, f.write);
-    expect(JSON.parse(f.lines.pop()!)).toEqual(next);
-    next = list("project-a");
-    await expect(runProjectsCommand(["list"], f.paths, f.write)).rejects.toMatchObject({ error: operationError("admin_invalid_response") });
+    const list = (projectId: string | null, registration: unknown) => ({ items: [{ projectId, name: "Alpha", status: projectId ? "active" : null,
+      registrations: [registration], registrationsTruncated: false }], nextCursor: null });
+    // Only a parentless item carries the placement detail, and it always does.
+    const { claimHolder: _claimHolder, ...parentless } = own; void _claimHolder;
+    for (const listed of [list(null, parentless), list(null, failed), list("project-a", claimed)]) {
+      next = listed;
+      await runProjectsCommand(["list"], f.paths, f.write);
+      expect(JSON.parse(f.lines.pop()!)).toEqual(next);
+    }
+    for (const listed of [list("project-a", { ...claimed, ownClaim }), list("project-a", detail("r-2")), list(null, claimed)]) {
+      next = listed;
+      await expect(runProjectsCommand(["list"], f.paths, f.write)).rejects.toMatchObject({ error: operationError("admin_invalid_response") });
+    }
     const rejected: ReadonlyArray<[name: string, args: string[], body: unknown]> = [
       ["own receipt in a compact page", ["--compact"], page([{ ...claimed, ownClaim }])],
       ["pin without a claim", ["--compact"], page([{ ...summary("r-2"), claimWorktreePath: "/tree" }])],
       ["force ID on own claim", [], page([{ ...own, forceReleaseClaimId: ownClaim.claimId }], { compact: false })],
       ["mismatched pin", [], page([{ ...own, claimWorktreePath: "/elsewhere" }], { compact: false })],
+      ["a failure of a running server", [], page([{ ...failed, phase: "running" }], { compact: false })],
+      ["a failed server without its failure", [], page([{ ...failed, failure: null }], { compact: false })],
+      ["an unlisted failure code", [], page([{ ...failed, failure: { code: "other" } }], { compact: false })],
       ["another project", ["--compact"], page([], { projectId: "project-b" })],
       ["the other form", ["--compact"], page([], { compact: false })],
       ["detail entries for a compact request", ["--compact"], page([detail("r-2")])],
@@ -789,6 +808,26 @@ describe("projects CLI mount (D2a)", () => {
     for (const [name, args, body] of rejected) {
       next = body;
       await expect(runProjectsCommand(["status", "project-a", ...args], f.paths, f.write), name).rejects.toMatchObject({ error: operationError("admin_invalid_response") });
+    }
+
+    const tree = { path: "/tree", branch: "main", head: "0".repeat(40), shortHead: "0".repeat(8), detached: false, locked: false, prunable: false, dirty: null };
+    const insights = { lastCommitAt: null, merged: null, mergedInto: null, isDefaultBranch: null, lastLaunchedAt: null };
+    const discovered = (projectId: string | null, registrationId: string, worktree: unknown) => ({ projectId, registrationsTruncated: false,
+      registrations: [{ registrationId, discovery: "partial", worktrees: [worktree], worktreesTruncated: false }] });
+    const byProject = ["project-a"], byRegistration = ["--registration-id", "r-2", "--insights"];
+    for (const [args, body] of [[byProject, discovered("project-a", "r-2", tree)], [byRegistration, discovered(null, "r-2", { ...tree, insights })]] as const) {
+      next = body;
+      await runProjectsCommand(["worktrees", ...args], f.paths, f.write);
+      expect(JSON.parse(f.lines.pop()!)).toEqual(body);
+    }
+    for (const [name, args, body] of [
+      ["another project's worktrees", byProject, discovered("project-b", "r-2", tree)],
+      ["insights nobody asked for", byProject, discovered("project-a", "r-2", { ...tree, insights })],
+      ["missing insights", byRegistration, discovered(null, "r-2", tree)],
+      ["another registration", byRegistration, discovered(null, "r-3", { ...tree, insights })],
+    ] as const) {
+      next = body;
+      await expect(runProjectsCommand(["worktrees", ...args], f.paths, f.write), name).rejects.toMatchObject({ error: operationError("admin_invalid_response") });
     }
     expect(f.lines).toEqual([]);
   });

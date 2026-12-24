@@ -1,6 +1,6 @@
 ---
 audience: "contributors implementing the controller and user interface"
-last_reviewed: "2026-12-23"
+last_reviewed: "2026-12-24"
 source_of_truth: "runtime, persistence, configuration, and distribution decisions"
 status: "active"
 ---
@@ -57,8 +57,8 @@ no `next start` process and no server rendering at runtime.
 
 The process contains four replaceable layers:
 
-1. A thin HTTP layer serving static assets, JSON endpoints, and an SSE event
-   stream on the configured local interface.
+1. A thin HTTP layer serving static assets, JSON endpoints, and the SSE
+   response of `events.subscribe` on the configured local interface.
 2. Application services coordinating projects, switching, readiness, and
    configuration.
 3. Domain interfaces for persistence, Git inspection, process execution,
@@ -399,9 +399,9 @@ controller must be event-driven and have bounded memory use:
   (opt-in, Git-ignored and output paths skipped, at most 4,096 directories,
   disposed when the runtime stops; see [Godot Web preview](godot-web.md));
 - no continuous Git polling while the dashboard is closed;
-- a repository-keyed dashboard metadata projection with single-flight refresh,
-  30-second freshness/error disclosure, at most 128 entries and an 8 MiB
-  serialized metadata budget;
+- no server-side cache of worktrees: the dashboards compose shared reads, and
+  only an explicit `project.worktrees` runs Git, with concurrent reads of one
+  repository shared (see [project reads](authorization-contract.md#project-reads-d2a));
 - at most four Git subprocesses with separately bounded queues of 128 operational
   and 128 background commands, prioritizing fresh operational validation even
   when the display queue is full;
@@ -419,6 +419,9 @@ controller must be event-driven and have bounded memory use:
   controller's own large-request budget: configuration structure reads,
   literal value reads and writes, and each metrics page wait for a slot, and a
   dashboard's bulk structure refresh yields to metrics and dialog requests;
+- at most 32 event streams, whose changes are collected for 250 ms and whose
+  decisions take one place in the database admission queue together (see the
+  [event stream](authorization-contract.md#event-stream-d3-8b));
 - one controller process and no resident Next.js runtime;
 - release benchmarks report idle RSS, idle CPU, startup time, and growth while
   managing several fixture projects.
@@ -933,11 +936,7 @@ from core admission to provider borrowing fail immediately.
 `idle` releases the participant for a SQL-free wait, then waits for admission
 again before returning. It suspends the whole participant, including joined
 calls. Joined branches must therefore run sequential phases; independently
-idling branches need separate `detached` admissions. The dashboard's existing
-`Promise.all` projection does not idle during bounded Git discovery and retains
-admission until its branches settle. This avoids sibling suspension there but
-can delay provider access. It is not a general proof that all future fan-out is
-safe.
+idling branches need separate `detached` admissions.
 
 The current `ProjectLifecycle.serialized` implementation releases the caller's
 admission before waiting for the project lock. The callback runs admitted under
@@ -1028,7 +1027,8 @@ worktree-control projects create --name <name> [--repository <path> [--port <por
 worktree-control projects list
 worktree-control projects status <project-id> [--compact] [--after-registration-id <registration-id>]
 worktree-control projects wait <project-id> --cursor <cursor> [--timeout-ms <ms>]
-worktree-control projects worktrees <project-id>
+worktree-control projects worktrees <project-id> [--insights]
+worktree-control projects worktrees --registration-id <registration-id> [--after-worktree-path <path>] [--insights]
 worktree-control projects attach <project-id> --name <name> --repository <path>
 worktree-control projects move <registration-id> --destination-project <project-id> --expected-mapping-version <version>
 worktree-control projects detach <registration-id> --expected-mapping-version <version>
@@ -1046,12 +1046,13 @@ it releases the lock and reports `controller_unavailable` without opening
 the database. The release
 candidate used `project list [--json]` for its dashboard snapshot.
 
-Project mutations share `ControlService` with HTTP and MCP. When the user
-service is running, project CLI commands use its owner-only access record and
-HTTP API. Token mode requires `WORKTREE_CONTROL_TOKEN`; open mode does not.
-Account mode issues no CLI credential, so project commands and `doctor` use the
-controller's owner-only admin socket. Its handler validates input like the HTTP
-route, runs under database admission and publishes the same dashboard events.
+The `projects` commands run the shared operations over the controller's
+owner-only admin socket in every mode, and publish the same events as the API.
+`doctor` reads `project.list` and then `project.worktrees` for each registration,
+and reports each repository that Git cannot read. With a running user service it uses
+the owner-only access record and the HTTP API: token mode requires
+`WORKTREE_CONTROL_TOKEN`; open mode does not. Account mode issues no CLI
+credential, so `doctor` uses the socket there.
 When no controller owns the state, the CLI acquires the same
 singleton lock before opening SQLite. A foreground controller without a safe
 access record causes a clear refusal instead of concurrent database access.
@@ -1096,7 +1097,8 @@ printing it; `service url` prints it only after an explicit request.
 `service status` combines manager state with the runtime access record and a
 single `ps` sample. It reports PID, uptime, version, endpoints, restart and exit
 data when the platform provides them, controller RSS, controller CPU, and log
-locations. Full process-tree resource monitoring for managed servers remains a
+locations. The used and free server slots come from `capacity.detail_read` over
+the owner-only socket, so they need no token in any mode. Full process-tree resource monitoring for managed servers remains a
 separate feature.
 
 The controller acquires an atomic state-directory lock before opening SQLite,

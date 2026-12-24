@@ -1,9 +1,9 @@
 import { type Translate } from "@/i18n/messages";
-import type { ProjectView, RuntimeFailure } from "@/shared/contracts";
+import type { RegistrationFailure } from "@/shared/contracts/operations";
 
 /** `executable` is the launch command's program from `config.read`, or null while it is not known. */
-export function localizedFailure(project: ProjectView, executable: string | null, failure: RuntimeFailure, t: Translate) {
-  const values = { port: project.port, executable: executable ?? "—" };
+export function localizedFailure(port: number, executable: string | null, failure: RegistrationFailure, t: Translate) {
+  const values = { port, executable: executable ?? "—" };
   switch (failure.code) {
     case "port_in_use":
       return {
@@ -16,6 +16,12 @@ export function localizedFailure(project: ProjectView, executable: string | null
         title: t("failure.missing_dev_script.title"),
         message: t("failure.missing_dev_script.message"),
         suggestion: t("failure.missing_dev_script.suggestion"),
+      };
+    case "missing_dependency":
+      return {
+        title: t("failure.missing_dependency.title"),
+        message: t("failure.missing_dependency.message"),
+        suggestion: t("failure.missing_dependency.suggestion"),
       };
     case "invalid_arguments":
       return {
@@ -46,6 +52,12 @@ export function localizedFailure(project: ProjectView, executable: string | null
         title: t("failure.process_exit.title"),
         message: t("failure.process_exit.message"),
         suggestion: t("failure.process_exit.suggestion"),
+      };
+    case "unknown":
+      return {
+        title: t("failure.unknown.title"),
+        message: t("failure.unknown.message"),
+        suggestion: t("failure.unknown.suggestion"),
       };
   }
 }

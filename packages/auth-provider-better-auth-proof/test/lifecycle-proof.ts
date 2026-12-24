@@ -3,8 +3,8 @@ import { join } from "node:path";
 import { expect, vi } from "vitest";
 import { AuthenticationRequestBudget } from "@/server/bootstrap/authentication-request-budget";
 import { activateCoordinationSessions } from "@/server/bootstrap/coordination-activation";
+import type { EventChange } from "@/server/bootstrap/event-hub";
 import { ControlService } from "@/server/control-service";
-import { EventStream } from "@/server/events";
 import { SystemGitWorktreeReader } from "@/server/git-worktrees";
 import { createControllerServer } from "@/server/http-server";
 import { nullLogWriter } from "@/server/log-writer";
@@ -35,8 +35,7 @@ export async function lifecycleProof(f: StrictProof, processes = new ProcessMana
     branch: "main", detached: false, locked: false, prunable: false }]);
   const service = new ControlService(store, git, processes, nullLogWriter,
     { resolve: () => ({ preset: "node", executable: "node", args: [], portMethod: "environment", tls: { mode: "off", keyPath: null, certPath: null, caPath: null } }) });
-  const events = new EventStream(store.admission);
-  const publish = vi.spyOn(events, "publish").mockImplementation(() => undefined);
+  const publish = vi.fn((_change: EventChange): void => undefined);
   let maintenance = false;
   const options = {
     store, activeMode: authentication.mode(), now: Date.now, logs: nullLogWriter,
@@ -45,15 +44,13 @@ export async function lifecycleProof(f: StrictProof, processes = new ProcessMana
     provider: null, requestBudget: new AuthenticationRequestBudget(16, 4),
     projectReads: { placement: processes, git },
     runtimeLifecycle: { service, git, processes, portInUse: async () => false,
-      changed: (id: string) => events.publish({ kinds: ["runtime", "reservation"], projectIds: [id] }) },
+      changed: (id: string) => publish({ kinds: ["runtime", "reservation"], registrationIds: [id] }) },
   };
   const slot = () => run(() => store.claimSlots().readSlot(registrationId, Date.now())!);
   const socketPath = join(root, "lifecycle.sock");
   let http: ReturnType<typeof createControllerServer> | undefined;
   async function listen(operations: NonNullable<Parameters<typeof createControllerServer>[0]["operations"]>) {
-    http = createControllerServer({ service, authentication, identity: f.identity, admission: store.admission, operations,
-      events, maintenance: () => maintenance,
-      mcpStatus: () => ({ phase: "disabled", endpoint: null, transport: "streamable-http", network: "loopback", authentication: "bearer", activeSessions: 0 }),
+    http = createControllerServer({ authentication, identity: f.identity, admission: store.admission, operations, maintenance: () => maintenance,
       webRoot: root, host: "127.0.0.1", port: 0, accessToken: "fixture" });
     const { server } = http;
     await new Promise<void>((resolve, reject) => {

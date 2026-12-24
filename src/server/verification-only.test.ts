@@ -4,7 +4,6 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { createControllerServer } from "./http-server";
 import { createMcpControllerServer } from "./mcp-http-server";
-import { EventStream } from "./events";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -159,8 +158,7 @@ describe("verification-only application workflow", () => {
 describe("verification-only HTTP/MCP handlers", () => {
   it("keeps the retired claim, runtime and test routes and tools closed", async () => {
     const f = fixture();
-    const http = createControllerServer({ service: f.service, events: new EventStream(), webRoot: f.root, host: "127.0.0.1", port: 0, accessToken: "fixture-token",
-      mcpStatus: () => ({ phase: "running", endpoint: null, transport: "streamable-http", network: "loopback", authentication: "bearer", activeSessions: 0 }) });
+    const http = createControllerServer({ webRoot: f.root, host: "127.0.0.1", port: 0, accessToken: "fixture-token" });
     const mcp = createMcpControllerServer({ service: f.service, port: 0, accessToken: "fixture-token" });
     for (const controller of [http, mcp]) {
       cleanup.push(() => controller.close());

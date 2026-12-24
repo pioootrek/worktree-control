@@ -1,5 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
-import { dashboardFixture, fixtureRunId, fixtureRunTime, mountDashboard, testRunFixture } from "./dashboard-fixture";
+import { dashboardFixture, emitChange, fixtureRunId, fixtureRunTime, mountDashboard, testRunFixture } from "./dashboard-fixture";
 
 // The sheet focuses its first control on opening: the run status's refresh (D3-7), which stays enabled while it reads.
 
@@ -94,17 +94,21 @@ for (const width of [390, 1440]) {
   });
 }
 
-test("test detail falls back to search when a refresh removes its result", async ({ page }) => {
+test("test detail stays when a refresh removes its result, says so, and closes to the search", async ({ page }) => {
   const data = dashboardFixture();
   data.projects[0].testRuns = [testRunFixture()];
   await mountDashboard(page, data);
   await openSection(page, "Tests", 1440);
   const screen = page.locator("[data-tests-dashboard]");
   await screen.getByRole("button", { name: "Result: test · main", exact: true }).click();
-  await expect(page.getByRole("dialog")).toBeVisible();
+  const drawer = page.getByRole("dialog");
+  await expect(drawer).toBeVisible();
   data.projects[0].testRuns = [];
-  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
-  await expect(page.getByRole("dialog")).toBeHidden();
+  await emitChange(page, ["tests"], ["web"]);
+  // An open detail is never taken away: a run that left the list may still be the one being read.
+  await expect(drawer).toContainText("No longer listed");
+  await page.keyboard.press("Escape");
+  await expect(drawer).toBeHidden();
   await expect(screen.getByRole("searchbox", { name: "Search runs" })).toBeFocused();
 });
 
@@ -118,7 +122,7 @@ test("resource detail falls back to search when a refresh removes its worktree",
   await expect(page.getByRole("dialog")).toBeVisible();
   data.projects[0].worktrees = [];
   data.projects[0].storage = [];
-  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await emitChange(page, ["topology"], ["web"]);
   await expect(page.getByRole("dialog")).toBeHidden();
   await expect(screen.getByRole("searchbox", { name: "Search resources" })).toBeFocused();
 });

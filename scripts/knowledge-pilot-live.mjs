@@ -65,9 +65,10 @@ async function signInThroughForm(target) {
 try {
   // Token mode rejects anonymous and wrong credentials on every transport before any write.
   const wrong = `wsi_${randomUUID()}_${"0".repeat(64)}`;
-  assert.equal((await fetch(new URL("/api/dashboard", endpoint))).status, 401);
-  assert.equal((await fetch(new URL("/api/dashboard", endpoint), { headers: { "X-Worktree-Control-Token": wrong } })).status, 401);
-  assert.equal((await fetch(new URL("/api/dashboard", endpoint), { headers: { "X-Worktree-Control-Token": installation } })).status, 200);
+  const describeStatus = async headers => (await fetch(new URL("/api/operations/session.describe", endpoint), { method: "POST", headers: { "Content-Type": "application/json", ...headers }, body: "{}" })).status;
+  assert.equal(await describeStatus({}), 401);
+  assert.equal(await describeStatus({ "X-Worktree-Control-Token": wrong }), 401);
+  assert.equal(await describeStatus({ "X-Worktree-Control-Token": installation }), 200);
   for (const token of [null, wrong]) await assert.rejects(new Client({ name: "k7a-denied", version: "1" }).connect(new StreamableHTTPClientTransport(new URL(access.mcpEndpoint), token ? { requestInit: { headers: { Authorization: `Bearer ${token}` } } } : undefined)));
   const anonymous = cli(["knowledge", "tasks", "--json", JSON.stringify({ projectId, limit: 1 })]);
   assert.equal(anonymous.status, 1);

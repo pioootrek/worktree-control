@@ -498,7 +498,7 @@ describe("Godot Web configuration", () => {
     const f = await fixture();
     expect(await configure(f)).toEqual({ registrationId, configured: true });
     expect(await f.project()).toMatchObject({ launchPreset: "godot-web", godotWeb: { exporter: { kind: "command" } } });
-    expect(f.changed).toHaveBeenCalledExactlyOnceWith({ kinds: ["topology", "metadata"], projectIds: [registrationId] });
+    expect(f.changed).toHaveBeenCalledExactlyOnceWith({ kinds: ["topology", "metadata"], registrationIds: [registrationId] });
     expect(await configure(f, null)).toEqual({ registrationId, configured: false });
     expect(await f.project()).toMatchObject({ launchPreset: "none", godotWeb: null });
     await f.free();

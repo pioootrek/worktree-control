@@ -8,8 +8,6 @@ import { createControllerShutdown } from "@/server/bootstrap/controller-shutdown
 import { createControllerBackup, restoreControllerBackup } from "@/server/controller-backup";
 import { acquireControllerLock } from "@/server/controller-lock";
 import { SqliteStateStore } from "@/server/infrastructure/sqlite";
-import type { ControlService } from "@/server/control-service";
-import { EventStream } from "@/server/events";
 import { createControllerServer } from "@/server/http-server";
 import { AuthenticationService, loadAuthenticationProvider, type AuthenticationProviderRuntime } from "@/server/modules/authentication";
 import { IdentityService, OPERATOR_PRINCIPAL_ID, type ProviderSessionActor } from "@/server/modules/identity";
@@ -114,10 +112,7 @@ async function compositionFixture(options: { beforeLoad?(): Promise<void>; after
   const listen = async () => {
     const socket = join(files.root, "composition.sock");
     const unixAdapter = await composition.prepareBrowserAuthentication({ origin: ORIGIN, trustedFixturePeer: peer });
-    const service = { dashboard: () => { throw new Error("unconverted provider route reached installation authority"); } } as unknown as ControlService;
-    const server = createControllerServer({ service, identity: composition.identity, authentication, admission: store.admission, browserAuthentication: unixAdapter,
-      events: new EventStream(store.admission),
-      mcpStatus: () => ({ phase: "disabled" as const, endpoint: null, transport: "streamable-http" as const, network: "loopback" as const, authentication: "bearer" as const, activeSessions: 0 }),
+    const server = createControllerServer({ identity: composition.identity, authentication, admission: store.admission, browserAuthentication: unixAdapter,
       webRoot: files.root, host: "127.0.0.1", port: 0, accessToken: "fixture", maintenance: () => maintenance,
       operations, publicOrigin: ORIGIN, operationsCookieBoundary: { origin: ORIGIN, cookieBytes: CONTROLLER_AUTHENTICATION_POLICY.limits.cookieBytes } });
     // The adapter's explicit peer, also for the operations cookie route on this Unix listener (see `trustFixturePeer`).

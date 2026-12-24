@@ -1,68 +1,47 @@
-import type { ServerResponse } from "node:http";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { EventStream } from "@/server/events";
 import type { ProofFaultInjection } from "../src/index";
 import { cleanupRoots } from "./fixture";
 import { cleanupStrictRoots, closeStrictProof, pauseProvisioning, strictProof } from "./strict-fixture";
-import { revokeAgentKnowledgeGrant, revokeSeededToken, seedAgentKnowledgeGrant, seedAgentWithToken, seedKnowledgeProject } from "./account-seeds";
+import { revokeSeededToken, seedAgentWithToken, seedKnowledgeProject, seedProjectRole } from "./account-seeds";
+import { agentEventStream } from "./event-stream-proof";
 
 afterEach(() => { cleanupRoots(); cleanupStrictRoots(); });
 
 describe("Knowledge delivery and queued revocation", () => {
-  it.each(["grant", "credential"] as const)("delivers atomically before a queued %s revocation and denies subsequent events", async kind => {
+  it.each(["grant", "credential"] as const)("delivers atomically before a queued %s revocation, then ends the stream without another event", async kind => {
     const faults: ProofFaultInjection = {}, f = await strictProof(faults);
-    const events = new EventStream(f.store.admission);
-    let hold: ReturnType<typeof pauseProvisioning> | undefined;
+    let hold: ReturnType<typeof pauseProvisioning> | undefined, stream: Awaited<ReturnType<typeof agentEventStream>> | undefined;
     try {
-      const issued = await f.run(() => seedAgentWithToken(f.store, "event-reader")), agent = { id: issued.agentId };
-      const actor = await f.run(() => f.identity.authenticateBearer(issued.token));
-      const project = await f.run(() => {
-        const project = seedKnowledgeProject(f.store, "Private activity");
-        seedAgentKnowledgeGrant(f.store, agent.id, project.id, ["knowledge:read"]);
-        return project;
+      const { agent, project } = await f.run(() => {
+        const agent = seedAgentWithToken(f.store, "event-reader"), project = seedKnowledgeProject(f.store, "Private activity");
+        seedProjectRole(f.store, agent.agentId, project.id, "reader");
+        return { agent, project };
       });
-      const order: string[] = [], writes: string[] = [], admittedWrites: boolean[] = [];
-      const client = {
-        write: (message: string) => {
-          if (message.startsWith("event: knowledge-changed")) {
-            order.push("delivery"); writes.push(message);
-            admittedWrites.push(f.store.admissionSnapshot().coreActive > 0);
-          }
-          return true;
-        },
-        once: () => client,
-        end: () => undefined,
-      } as unknown as ServerResponse;
-      const authorize = vi.fn((id: string) => { f.identity.authorizeKnowledge(actor, id, "knowledge:read"); });
-      events.add(client, authorize);
+      const { hub, ended, knowledge } = stream = await agentEventStream(f, agent.token);
       hold = pauseProvisioning(f, faults, "commit");
       await hold.paused;
-      events.publishKnowledge(project.id);
+      hub.publishKnowledge(project.id);
       await vi.waitFor(() => expect(f.store.admissionSnapshot().queuedCore).toBe(1));
       const revoked = f.run(() => {
-        if (kind === "grant") revokeAgentKnowledgeGrant(f.store, agent.id, project.id);
-        else revokeSeededToken(f.store, issued.credential.id);
-        order.push("revocation");
+        const deliveredBefore = knowledge().length;
+        if (kind === "grant") seedProjectRole(f.store, agent.agentId, project.id, "reader", false);
+        else revokeSeededToken(f.store, agent.credential.id);
+        return deliveredBefore;
       });
       expect(f.store.admissionSnapshot().queuedCore).toBe(2);
-      expect(writes).toEqual([]);
+      expect(knowledge()).toEqual([]);
       hold.resume();
       expect(await hold.pending).toBe("committed");
-      await revoked;
-      await vi.waitFor(() => expect(writes).toHaveLength(1));
-      expect(order).toEqual(["delivery", "revocation"]);
-      expect(admittedWrites).toEqual([true]);
-      expect(JSON.parse(writes[0]!.split("data: ")[1]!)).toEqual({ projectIds: [project.id] });
-      events.publishKnowledge(project.id);
-      await vi.waitFor(() => expect(authorize).toHaveBeenCalledTimes(2));
-      expect(writes).toHaveLength(1);
-      expect(await f.run(() => {
-        try { f.identity.authorizeKnowledge(actor, project.id, "knowledge:read"); return true; }
-        catch { return false; }
-      })).toBe(false);
+      expect(await revoked).toBe(1);
+      const delivered = [{ frame: { type: "knowledge-changed", projectIds: [project.id] }, admitted: true }];
+      expect(knowledge()).toEqual(delivered);
+      hub.publishKnowledge(project.id);
+      expect(await ended).toMatchObject({ status: "ended", error: { status: kind === "grant" ? 403 : 401 } });
+      expect(knowledge()).toEqual(delivered);
+      expect(hub.streams).toBe(0);
     } finally {
       hold?.resume(); await hold?.pending;
-      events.close(); await closeStrictProof(f);
+      await stream?.close(); await closeStrictProof(f);
     }
   });
 });

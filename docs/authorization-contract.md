@@ -1,13 +1,13 @@
 ---
 audience: "owner, implementers and reviewers of the authentication and authorization unification"
-last_reviewed: "2026-12-22"
+last_reviewed: "2026-12-24"
 source_of_truth: "shared operations and authorization for the unreleased breaking auth unification, Knowledge task 040062b4"
 status: "active"
 ---
 
 # Authorization contract
 
-**Unreleased breaking change.** The registry contains 114 operations.
+**Unreleased breaking change.** The registry contains 115 operations.
 The original four reads now run alongside [thread creation](#knowledge-thread-write-d2b-2),
 26 other [Knowledge content operations](#knowledge-content-and-approvals-d3-2a),
 five [attachment operations](#knowledge-attachments-d3-2c),
@@ -20,8 +20,9 @@ four [account operations](#account-administration-d3-1a), five
 three [coordination operations](#coordination-authority-d1c-1),
 [four claim and six runtime operations](#claims-and-runtime-d3-4-and-d3-5)
 [19 configuration and preset operations](#configuration-and-presets-d3-6),
-[14 test run and queue operations](#local-test-runs-and-the-queue-d3-7) and
-[12 system operations](#storage-capacity-logs-diagnostics-and-godot-web-d3-8).
+[14 test run and queue operations](#local-test-runs-and-the-queue-d3-7),
+[12 system operations](#storage-capacity-logs-diagnostics-and-godot-web-d3-8) and
+one [event stream](#event-stream-d3-8b), which only the API listener serves.
 The coordination operations serve the API, the online unix socket and MCP protocol
 messages. The MCP catalogue contains 109 tool descriptors for a full-authority caller.
 Only `session.describe` reaches the worker listener. It
@@ -1941,7 +1942,7 @@ so a clock rollback after restart cannot revive an expired claim.
 | --- | --- | --- | --- |
 | `project.list` | read | `collection(project:read)` | API, unix, MCP (`project_list`), CLI `projects list` |
 | `project.status` | read | `project:read` on `project` | API, unix, MCP (`project_status`), CLI `projects status` |
-| `project.worktrees` | query | `project:read` on `project` | API, unix, MCP (`project_worktrees`), CLI `projects worktrees` |
+| `project.worktrees` | query | `project:read` on `project`, or on the project of `registration` | API, unix, MCP (`project_worktrees`), CLI `projects worktrees` |
 | [`project.wait`](#waits) (D3-3c) | bounded stream | `project:read` on `project` | API, unix, MCP (`project_wait`), online CLI `projects wait` |
 
 The first three operations exclude the worker. The wait also excludes
@@ -1961,18 +1962,26 @@ registrations are the `projects` rows whose parent it is, sorted by ID. A
 project may have none or several. Archived projects are read like active ones
 and release their `status`. A parentless registration is its own
 `project.list` item with `projectId: null`. Because `projectOf` is `null`, it is
-released to full authority only. No project-addressed read reaches it. A project
-or registration whose stored ID the contract grammar cannot carry is left out,
-as the resolver's listing does, and so are the registrations of such a project.
+released to full authority only. No project-addressed read reaches it;
+`project.worktrees` reaches it by its registration ID, again with full authority
+only. A project or registration whose stored ID the contract grammar cannot
+carry is left out, as the resolver's listing does, and so are the registrations
+of such a project.
 
 **Field allowlists (D5 for these operations).** Every holder of `project:read`
 receives the project's `projectId`, `name` and `status`. Each registration has
 `registrationId`, `mappingVersion`, `name`, `port`, `phase` and `worktreePath` (running, otherwise
 selected, otherwise null), plus `claim`. `project.status` adds `revision`,
 `writable` (`knowledge:write` on the project) and `compact`. Its detailed
-registrations add `selectedWorktreePath`, `startedAt` and `managedServer`. Gated
-fields are absent, never null, when not released:
+registrations add `selectedWorktreePath`, `startedAt`, `managedServer` and
+`failure`. `failure` is null unless the phase is `failed`. Its `code` names why
+the server is not running; a failure the runtime did not classify is `unknown`.
+Gated fields are absent, never null, when not released:
 
+- `failure.details`: the short technical detail of the failed start (an exit
+  code, a port or the spawn error), redacted and bounded like
+  `runtime_logs.read`, only with `logs:read` on the project.
+- `repositoryPath`: only with `config:read` on the project.
 - `launch` (`executable`, `args`): only with `config:read` on the project.
 - `claimHolder` (`kind`, `accountId`) requires `claims:manage` and an
   active claim. A missing account ID stays null. The
@@ -1980,6 +1989,9 @@ fields are absent, never null, when not released:
   also governs the worktree pin, the holder's own claim details and the
   target of a forced release. No client receives a coordination binding,
   credential, owner string, reason or another holder's expiry.
+
+A parentless `project.list` item has no detail page, so its registration carries
+the detail fields and gates itself, except `launch` and `claimHolder`.
 
 The mapping version is a positive safe integer. An older registration
 without a recorded version returns `null`. Clients cannot move or detach
@@ -1993,7 +2005,8 @@ requested project. The boundary need not exist. When
 boundary. Each page is a new authorized read. A concurrent change can
 affect later pages. The boundary conveys no authority over a registration.
 
-`project.worktrees`
+`project.worktrees` takes exactly one of `projectId`, for all registrations of a
+project, and `registrationId`, for one registration. It
 releases per registration `discovery` and the worktree allowlist `path`,
 `branch`, `head`, `shortHead`, `detached`, `locked`, `prunable` and `dirty`.
 `discovery` is `complete` when every released tree has its status, `partial`
@@ -2001,6 +2014,18 @@ when Git listed the trees but could not read the status of at least one, or
 not within the call's status budget of 6 s (its `dirty` is null), and
 `unavailable` when the listing failed or was malformed.
 Nothing about a cause is released.
+
+`insights: true` adds `insights` to every tree: `lastCommitAt`, `merged`,
+`mergedInto` and `isDefaultBranch` of its branch, and `lastLaunchedAt`, the last
+start of this registration that the controller recorded from the tree. Null means
+unknown, never "no": a client that offers to clean up a tree treats it as in use.
+A failed branch read leaves those facts null and the listing as it is.
+A detached tree has no branch, so its branch facts are null too.
+
+`afterWorktreePath`, with `registrationId` only, continues one listing after that
+tree in Git's order. When `worktreesTruncated` is true, pass the path of the last
+tree returned. A tree that Git no longer lists answers
+`conflict`/`resource_changed`: start again without it.
 
 **Claim relation.** The relation is `none` without an active claim.
 Only the exact coordination session that holds the live claim sees
@@ -2018,8 +2043,12 @@ truncated. One call lists every repository of the project first, with no status
 read. It then assigns its budget of 64 status reads in registration order, so
 the first registration's trees come first, and runs `git status` only on the
 assigned trees. Trees past the budget are never read and set
-`worktreesTruncated`. Discovery keeps at most 16 distinct listings and 64
-distinct status reads in flight and at most 64 trees from one listing. A call
+`worktreesTruncated`. With `insights` it also reads the branches of each
+repository once, for all its trees, next to the listing. Discovery keeps at most
+16 distinct listings, 16 distinct branch reads and 64
+distinct status reads in flight; the Git reader bounds the output of a listing at
+2 MiB. These reads wait behind operational Git commands, so a dashboard cannot
+delay a server start. A call
 that would exceed a bound starts nothing new and is refused as
 `busy`/`discovery_capacity` with retry, as is a call whose Git command admission
 is full; neither is reported as a failed discovery. The query bound is 8000 ms,
@@ -2027,8 +2056,8 @@ below the 10 s transport deadline, so slow Git answers
 `unavailable`/`query_timed_out` with retry.
 
 **Discovery and release.** Concurrent callers share the one Git listing of a
-repository, and the one status read of a worktree, while it is in flight.
-Nothing is cached after it settles, so every call discovers. A caller's
+repository, its one branch read and the one status read of a worktree, while it
+is in flight. Nothing is cached after it settles, so every call discovers. A caller's
 cancellation detaches only that caller. When the last caller of a shared read
 leaves before it settles, the read is aborted: Git command admission drops it
 from its queue or stops its process. Release of `project.worktrees`
@@ -3296,6 +3325,74 @@ only then is it removed. A failure after the commit point is
 server. `capacity.set` writes an absolute value and keeps no receipt.
 The other four writes accept an idempotency key.
 
+### Event stream (D3-8b)
+
+`POST /api/operations/events.subscribe` with `{}` answers a browser with
+`text/event-stream`. Only the API listener serves it. MCP keeps the bounded
+waits. Open mode, the installation token, an account cookie and an agent token
+use the same route. The [event contract](../src/shared/contracts/event-operations.ts)
+defines the frames `ready`, `changed`, `knowledge-changed` and `heartbeat`.
+A frame says what to read again and carries no value. There is no revision
+and no replay: after each `ready` the client reads everything again.
+
+**Access.** Opening needs `project:read` on any project. The runner decides
+that again for every frame, the heartbeat included, and writes the frame in
+the admitted phase that decided it. After a revoked credential, an ended
+session, a lost last grant, maintenance or shutdown nothing more is written
+and the response ends. A frame names only registrations whose current project
+the caller may read, and only projects in which it holds `knowledge:read` for
+Knowledge changes. A change with nothing for the caller sends no frame.
+
+**Names.** A publisher names the registrations that changed. Output of a
+server is the kind `logs` alone, so a client that shows no log reads nothing
+for it, and output of a test run is `tests` alone. A detached
+registration no longer resolves, so its former project is named instead. A
+move names both projects as well, so the side that lost the registration
+reads again without seeing its ID. A named project becomes a frame with `all`
+and the kind `topology`: the list of registrations changed, and nothing about
+the worktrees of those that stay. Named registrations and changes without a
+name of one window are separate frames, so an unnamed change never widens a
+named one. A stored registration row the resolver refuses, such as an unstamped
+one, is withheld from everybody and ends no stream; when registrations cannot
+be read at all, the connection of the stream is cut.
+
+**Accepted timing signals.** Two kinds of change reach every subscriber,
+without a name:
+
+- changes of the whole controller: the server limit, the test queue setting,
+  the start or end of a diagnosed MCP session, and the detachment of a
+  registration that had no project;
+- more than 128 changed registrations, or more than 128 changed projects,
+  within one window of 250 ms. They become one frame with `all`: every
+  pending kind of the registrations, or `topology` for the projects.
+
+Such a frame can tell a reader that something changed, and of which kind, in a
+project it cannot read. It never tells which project or registration. The cut
+connection of a controller that cannot read its registrations tells the same.
+Knowledge changes have no `all`: more than 128 projects in one window end the
+stream.
+
+**Admission.** One change wakes every open stream. The streams take their
+decisions one after another, so together they hold at most one place in the
+admission queue and cannot fill it for ordinary requests. A stream whose
+decision is refused by the queue, for example after 5 seconds behind provider
+work, ends. The client connects again and reads after `ready`. The first
+decision, which opens a stream, is admitted like any other request.
+
+**Limits.** At most 32 streams are open: 4 for one account, 24 for all accounts
+together and 16 for the installation. An agent token shares the four of its
+account. A stream above the limit is refused as `busy` /
+`too_many_streams`. A stream ends normally after 30 minutes. A client that
+does not take a frame at once is disconnected. A client that hears nothing for
+more than three heartbeats of 20 seconds opens another stream. An open stream holds no request
+slot, no browser slot and no request deadline. Shutdown ends every stream and
+waits until each has released its source.
+
+**Coordination.** A subscription is no activity of a coordination session. A
+request that presents one is refused with `invalid_coordination_presentation`
+before the credentials are resolved. An installation token rotation and the
+start of maintenance end all streams.
+
 ### Commit point
 
 Decision N. The operation definition fixes the commit point through
@@ -4039,6 +4136,7 @@ The claim and runtime definitions also exclude `worker` and `offline`:
 `claim.acquire`, `claim.renew` and `claim.release` exclude exactly those
 two, as their live-session requirement demands, and `claim.force_release`
 excludes `mcp`, `worker` and `offline`, so it is online only.
+`events.subscribe` excludes every listener but `api`.
 
 The human-only rule for `claim.force_release` is enforced in two ways,
 depending on the mode. This applies the existing decision `fb1567d5` and is
@@ -4192,7 +4290,8 @@ shared composition and admitted read-release. The API cookie path also shares
 the browser boundary and budget. MCP owns bounded per-request SDK lifetimes;
 the CLI owns lock-first socket/offline selection and offline drain before release.
 
-- **Transport handling of streams.** A transport must call `return()` when its
+- **Transport handling of streams.** Met by the event stream (D3-8b), which
+  releases through `streamRelease`. A transport must call `return()` when its
   consumer goes away or stops reading (abandonment). The runner provides no
   `throw()`. A transport that needs one must map it to `return()` and must not
   forward a consumer error into the source.
@@ -4314,13 +4413,18 @@ the CLI owns lock-first socket/offline selection and offline drain before releas
   multiplicity. The returned `eligible` is the controller-level predicate for
   every request's read-release; human contexts enforce the additional provider
   condition through their own revalidation. Cookie transports check the returned
-  `providerSessionEligibility` before starting provider work. It answers
-  `eligible`, `ineligible` or `busy`; the boolean `providerSessionEligible`
+  `providerSessionEligibility` before reading the body and starting provider
+  work. It answers `eligible`, `ineligible` or `busy` at once. On `busy` they ask
+  `awaitProviderSessionEligibility`, which waits for the same decision in the
+  gate's bounded queue: one browser's requests arrive together, and the provider
+  work of each holds admission for a moment. The boolean `providerSessionEligible`
   convenience returns false for both ineligibility and contention. Provider
   administration owns a stable accessor with the fixed `better-auth` ID and the store's session reader,
   which exists before loading. Its synchronous eligibility check uses existing
-  core admission for configuration validation. Entry contention rejects resolution
-  with `busy` / `admission_refused`, without starting provider work. The same
+  core admission for configuration validation. Under contention the entry check
+  of resolution waits in the same queue, and what holds once it is admitted
+  decides; a wait that is refused or runs out rejects resolution with `busy` /
+  `admission_refused`, without starting provider work. The same
   composition and verifier work when that provider later becomes ready. Failed loads remain failed; configuration changes
   require a new controller boot, not replacement within this lifetime. Stage and
   verify share one synchronous admission callback, so no staged handle crosses

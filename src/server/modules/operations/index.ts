@@ -47,6 +47,7 @@ export {
   type IdempotencyKey, type IdempotencyRecord, type IdempotencyState, type IdempotencyStore, type OperationObserver, type OperationRuntime, type ProviderDecisionPhase,
   type RunOptions, type RunResult,
   type MutationReleaseOptions, type MutationReleaseResult, type ReadReleaseOptions, type ReadReleaseResult, type StreamItem,
+  type StreamReleaseOptions, type StreamReleaseResult,
 } from "./runner";
 export { MAX_DESCRIBED_BYTES, MAX_DESCRIBED_PROJECTS, sessionDescribe } from "./session-describe";
 export {
@@ -116,3 +117,5 @@ export type {
   WorkRequester,
 } from "./system-ports";
 export type { TestRunOperationPorts, TestRunIdentity, TestRunInspectionGrants, TestRunPreparation, TestIntentAddress, TestRunResolutionPorts } from "./test-run-ports";
+export { createEventsSubscribe, type EventsSubscribeOperation } from "./events";
+export type { EventPorts, EventSource, EventSourceItem } from "./event-ports";

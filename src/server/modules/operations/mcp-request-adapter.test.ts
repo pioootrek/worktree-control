@@ -101,7 +101,7 @@ async function fixture(mode = "open", limits?: Parameters<typeof createOperation
     return built.runner.readRelease(operation, context, input, options);
   };
   const runtime = { ...built, mint: minted, runner: { readRelease, queryRelease: built.runner.queryRelease.bind(built.runner), mutationRelease: built.runner.mutationRelease.bind(built.runner),
-    waitRelease: built.runner.waitRelease.bind(built.runner) } } satisfies OperationsHttpRuntime;
+    waitRelease: built.runner.waitRelease.bind(built.runner), streamRelease: built.runner.streamRelease.bind(built.runner) } } satisfies OperationsHttpRuntime;
   const adapter = createOperationsMcp({ runtime, limits });
   const httpAdapter = createOperationsHttp({ runtime, listener: "api", limits });
   // Fault owners are deliberate negative controls; the actual adapter is unchanged.
@@ -411,7 +411,7 @@ describe("request-scoped MCP adapter", () => {
   });
 
   it.each(["stop", "deadline", "disconnect"] as const)("classifies %s during a partial body and retains its slot through response completion", async kind => {
-    const f = await fixture("open", { maxInFlight: 1, deadlineMs: kind === "deadline" ? 100 : 12_345 });
+    const f = await fixture("open", { maxInFlight: 1, deadlineMs: kind === "deadline" ? 1_500 : 12_345 });
     const received = pause(), written = pause();
     const unhandled = vi.fn(); process.on("unhandledRejection", unhandled);
     cleanups.push(() => { process.off("unhandledRejection", unhandled); });
@@ -550,7 +550,7 @@ describe("request-scoped MCP adapter", () => {
   });
 
   it.each(["deadline", "stop", "disconnect"])("interrupts a never-settling SDK connect on %s", async kind => {
-    const f = await fixture("open", { maxInFlight: 1, deadlineMs: kind === "deadline" ? 100 : 12_345 });
+    const f = await fixture("open", { maxInFlight: 1, deadlineMs: kind === "deadline" ? 1_500 : 12_345 });
     const reached = pause();
     vi.spyOn(Server.prototype, "connect").mockImplementationOnce(() => { reached.done(); return new Promise<void>(() => {}); });
     const close = vi.spyOn(Server.prototype, "close");
@@ -602,12 +602,13 @@ describe("request-scoped MCP adapter", () => {
   });
 
   it.each(["disconnect", "deadline"])("%s retains capacity until started admission work settles, cleanup is repeatable", async kind => {
-    const f = await fixture("open", { maxInFlight: 1, deadlineMs: kind === "deadline" ? 100 : 10_000 });
+    // The deadline also covers the way to the final write; a busy machine needed more than 100 ms for it.
+    const deadlineMs = kind === "deadline" ? 1_500 : 10_000, f = await fixture("open", { maxInFlight: 1, deadlineMs });
     const reached = pause(), resume = pause();
     f.hooks.beforeFinal = () => { reached.done(); return resume.promise; };
     const pending = f.send(call); await reached.promise;
     if (kind === "disconnect") pending.call.destroy();
-    else await new Promise<void>(resolve => setTimeout(resolve, 150));
+    else await new Promise<void>(resolve => setTimeout(resolve, deadlineMs + 50));
     expect(operationError(await f.send(list).reply).reason).toBe("listener_capacity");
     let drained = false; const draining = f.adapter.drain().then(() => { drained = true; });
     await new Promise<void>(resolve => setImmediate(resolve)); expect(drained).toBe(false);

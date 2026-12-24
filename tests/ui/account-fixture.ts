@@ -30,6 +30,7 @@ import {
 } from "../../src/shared/contracts/operations";
 import { accountOperationsFixture, answerAccountOperation, publicError, type AccountOperationsFixture } from "./account-operations-fixture";
 import { createCoordination, isCoordinationOperation, type CoordinationCredential, type CoordinationFixture } from "./coordination-fixture";
+import { answerSubscription, installEventStreams, isEventSubscription, quiet, type FixtureEventSubscriptions } from "./event-fixture";
 import { answerSystem, createSystem, isSystemOperation, type FixtureSystem, type RetainedAnswers, type SystemCall, type SystemRegistration, type SystemStore } from "./system-fixture";
 import { admitTestRun, decideTestRun, isKeyedTestRunWrite, isTestRunMutation, isTestRunOperation, type FixtureTestRun } from "./test-run-fixture";
 import type { ServerCapacityStatus } from "../../src/shared/contracts";
@@ -147,6 +148,10 @@ import type { GodotWebConfig } from "../../src/shared/contracts/godot-web";
  * registration's `system` state, `serverCapacity` and the account's
  * permissions. `system.override` decides one call instead.
  *
+ * The event stream (`events.subscribe`, D3-8b) runs on the cookie alone and is
+ * recorded only in `fixture.events.calls`, not in `requests`; `event-fixture.ts`
+ * serves its frames.
+ *
  * `coordination.*` is answered by `fixture.coordination` for the current
  * cookie session. Each session object is its own credential identity, so a
  * handle opened before a sign-out, an expiry or a new sign-in is refused
@@ -254,6 +259,8 @@ export interface AccountFixture {
   committedTestRuns: Map<string, TestRunOperationId>;
   /** The system operations (D3-8a): every call as it arrived, and a test's controls. */
   system: FixtureSystem;
+  /** The event subscriptions as they arrived, and a test's refusal of the next ones. */
+  events: FixtureEventSubscriptions;
   /** The installation's server limit and occupied slots. */
   serverCapacity: ServerCapacityStatus;
   /** Answer (or, without an answer, abort) every held request for a path, or for all paths. Settles once delivered. */
@@ -364,7 +371,7 @@ export const FIXTURE_PROJECT_ID = "11111111-1111-4111-8111-111111111111";
 /** One registration as stored: its status detail and, optionally, what discovery finds for it. */
 export interface FixtureRegistration extends Omit<RegistrationStatus, "registrationId"> {
   registrationId: string;
-  /** The registered repository; `/fixture/<registrationId>` when omitted. Never released by a read. */
+  /** The registered repository; `/fixture/<registrationId>` when omitted. */
   repositoryPath?: string;
   /** What discovery finds for it; `complete` with no worktrees when omitted. */
   discovered?: Omit<RegistrationWorktrees, "registrationId">;
@@ -421,7 +428,7 @@ export function fixtureRegistration(registrationId: string, extra: Partial<Fixtu
   const path = `/fixture/${registrationId}`;
   return {
     registrationId, name: registrationId, port: 3000, phase: "stopped", worktreePath: path, claim: "none", mappingVersion: 1,
-    selectedWorktreePath: path, startedAt: null, managedServer: true,
+    selectedWorktreePath: path, startedAt: null, managedServer: true, failure: null,
     discovered: { discovery: "complete", worktrees: [fixtureWorktree(path)], worktreesTruncated: false },
     ...extra,
   };
@@ -458,12 +465,14 @@ function summary({ registrationId, name, port, phase, worktreePath, claim, claim
   };
 }
 
-/** The detail entry for an account holding `held` on the project: the holder and the claim actions are gated, as the controller gates them. */
+/** The detail entry for an account holding `held` on the project: its gated fields follow the permissions, as the controller releases them. */
 function detail(registration: FixtureRegistration, held: readonly ProjectPermission[]): RegistrationStatus {
-  const { selectedWorktreePath, startedAt, managedServer, launch, claimHolder, ownClaim, forceReleaseClaimId, claim } = registration;
+  const { selectedWorktreePath, startedAt, managedServer, launch, claimHolder, ownClaim, forceReleaseClaimId, claim, failure } = registration;
   const manages = held.includes("claims:manage");
   return {
     ...summary(registration), selectedWorktreePath, startedAt, managedServer,
+    failure: failure && !held.includes("logs:read") ? { code: failure.code } : failure,
+    ...(held.includes("config:read") ? { repositoryPath: repositoryOf(registration) } : {}),
     ...(launch ? { launch } : {}), ...(claimHolder && manages ? { claimHolder } : {}),
     ...(claim === "own" && ownClaim && manages ? { ownClaim } : {}),
     ...(claim === "other" && forceReleaseClaimId !== undefined && held.includes("runtime:administer") ? { forceReleaseClaimId } : {}),
@@ -1242,6 +1251,7 @@ export async function mountAccount(page: Page, options: AccountFixtureOptions = 
     testRunCalls: [],
     testRunOverride: null,
     system: createSystem(),
+    events: { calls: [], refusal: null },
     serverCapacity: { enabled: false, limit: 2, used: 0, available: null, holders: [] },
     async releaseHeld(path, answer) {
       const matching = held.filter(entry => path === undefined || entry.path === path);
@@ -1278,6 +1288,7 @@ export async function mountAccount(page: Page, options: AccountFixtureOptions = 
     return { identity: cookieSessions.get(session)! };
   };
   page.on("pageerror", error => fixture.errors.push(error.message));
+  await installEventStreams(page);
 
   await page.route("**/*", async route => {
     const url = new URL(route.request().url());
@@ -1285,9 +1296,19 @@ export async function mountAccount(page: Page, options: AccountFixtureOptions = 
     if (url.pathname.startsWith("/api/")) {
       const request = route.request();
       const body = request.method() === "POST" ? request.postDataJSON() : null;
-      fixture.requests.push({ path: url.pathname, method: request.method(), body, authorization: request.headers()["authorization"] ?? null });
       const operation = url.pathname.startsWith("/api/operations/") ? url.pathname.slice("/api/operations/".length) : null;
       const headers = request.headers();
+      if (operation !== null && isEventSubscription(operation)) {
+        const call = {
+          method: request.method(), body, authorization: headers.authorization ?? null, productToken: headers["x-worktree-control-token"] ?? null,
+          cookie: headers.cookie ?? null, coordination: headers["coordination-session"] ?? null,
+        };
+        if (call.authorization !== null || call.productToken !== null) fixture.errors.push("Event subscription with a credential beside the cookie");
+        const credential = cookieCredential();
+        const answer = answerSubscription(fixture.events, call, "refusal" in credential ? credential.refusal : null, fixture.errors);
+        return route.fulfill({ status: answer.status, json: answer.json }).catch(() => undefined);
+      }
+      fixture.requests.push({ path: url.pathname, method: request.method(), body, authorization: headers.authorization ?? null });
       // A project read counts when it is sent, so a test can wait for one it holds.
       const projectCall: ProjectReadCall | null = operation !== null && PROJECT_READS.has(operation)
         ? { operation, body: body ?? {}, authorization: headers.authorization ?? null, productToken: headers["x-worktree-control-token"] ?? null }
@@ -1647,6 +1668,7 @@ export async function mountAccount(page: Page, options: AccountFixtureOptions = 
   });
   if (options.clock) await page.clock.install();
   await page.goto(`${origin}/${options.search ?? ""}`);
+  await quiet(page);
   return fixture;
 }
 

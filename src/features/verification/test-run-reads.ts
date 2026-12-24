@@ -1,6 +1,5 @@
-import type { TabCoordination } from "@/features/coordination/tab-coordination";
-import { classifyReadFailure, type ReadFailure } from "@/features/projects/project-management-model";
-import { testRunOperation, type ProjectReadCredential } from "@/features/projects/project-reads-client";
+import { testRunOperation } from "@/features/projects/project-reads-client";
+import { eachBounded, readOutcome, type Outcome, type RefreshReadOptions } from "@/features/projects/read-outcome";
 import { TEST_RUN_HISTORY_MAX_LIMIT, type TestRunInput } from "@/shared/contracts/test-run-operations";
 import type { TestRunResult } from "@/shared/contracts/test-run-results";
 import { activeRun, testWindowEnd, type TestActivity, type TestQueueView, type TestRunEntry } from "./test-activity";
@@ -15,28 +14,10 @@ import { activeRun, testWindowEnd, type TestActivity, type TestQueueView, type T
 
 /** The window of the dashboard's runs: inside the contract's 31 days. */
 export const TEST_ACTIVITY_WINDOW_MS = 30 * 24 * 60 * 60_000;
-const CONCURRENCY = 4;
 /** Bound of the pages of active runs: 50 a page, and the controller admits at most 100 queued and 16 running runs. */
 const ACTIVE_PAGES = 4;
 
-type Outcome<T> = { ok: true; value: T } | { ok: false; failure: ReadFailure };
-
-export interface TestReadOptions {
-  credential: ProjectReadCredential;
-  tab: TabCoordination;
-  signal: AbortSignal;
-  now: number;
-  fatal: (cause: unknown) => boolean;
-}
-
-async function outcome<T>(run: () => Promise<T>, { signal, fatal }: Pick<TestReadOptions, "signal" | "fatal">): Promise<Outcome<T>> {
-  try { return { ok: true, value: await run() }; } catch (cause) {
-    if (fatal(cause) || signal.aborted) throw cause;
-    const failure = classifyReadFailure(cause);
-    if (failure === "session") throw cause;
-    return { ok: false, failure };
-  }
-}
+export interface TestReadOptions extends RefreshReadOptions { now: number }
 
 /** The input of the dashboard's history page: the 30-day window ending just past now (`testWindowEnd`). */
 export function activityInput(registrationId: string, now: number) {
@@ -73,26 +54,21 @@ export async function readRecentRuns(read: HistoryRead, registrationId: string, 
   return { runs, truncated };
 }
 
-export async function readTestActivity(registrationIds: readonly string[], options: TestReadOptions): Promise<Map<string, Outcome<TestActivity>>> {
+export async function readTestActivity(registrationIds: Iterable<string>, options: TestReadOptions): Promise<Map<string, Outcome<TestActivity>>> {
   const { credential, tab, signal, now } = options;
   const results = new Map<string, Outcome<TestActivity>>();
-  const queue = [...new Set(registrationIds)];
-  const worker = async () => {
-    for (let id = queue.shift(); id !== undefined; id = queue.shift()) {
-      const registrationId = id;
-      results.set(registrationId, await outcome(async () => {
-        const recent = await readRecentRuns(input => testRunOperation(credential, "test_run.history_list", input, { signal, tab }), registrationId, now);
-        return { ...recent, failure: null } satisfies TestActivity;
-      }, options));
-    }
-  };
-  await Promise.all(Array.from({ length: Math.min(CONCURRENCY, queue.length) }, worker));
+  await eachBounded(registrationIds, async registrationId => {
+    results.set(registrationId, await readOutcome(async () => {
+      const recent = await readRecentRuns(input => testRunOperation(credential, "test_run.history_list", input, { signal, tab }), registrationId, now);
+      return { ...recent, failure: null } satisfies TestActivity;
+    }, options));
+  });
   return results;
 }
 
-export async function readTestQueue(options: Omit<TestReadOptions, "now">): Promise<Outcome<NonNullable<TestQueueView["status"]>>> {
+export function readTestQueue(options: RefreshReadOptions): Promise<Outcome<NonNullable<TestQueueView["status"]>>> {
   const { credential, tab, signal } = options;
-  return outcome(() => testRunOperation(credential, "test_queue.read", {}, { signal, tab }), options);
+  return readOutcome(() => testRunOperation(credential, "test_queue.read", {}, { signal, tab }), options);
 }
 
 /** This refresh's read merged with what was shown: a refusal of access clears it, another failure keeps it as stale. */

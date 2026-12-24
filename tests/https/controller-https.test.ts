@@ -179,34 +179,45 @@ async function secureRequest(options: {
   });
 }
 
-async function firstEvent(options: { port: number; ca: Buffer; token: string; origin: string }): Promise<string> {
-  return new Promise((resolveEvent, reject) => {
+/** One `events.subscribe` request: a stream answers with its first frame while it is still open, a refusal with its body. */
+async function openEventStream(options: { port: number; ca: Buffer; token: string; origin: string }): Promise<{ status: number; text: string; open: boolean; close(): void }> {
+  return new Promise((resolveStream, reject) => {
+    const body = "{}";
     const request = httpsRequest({
       hostname: "127.0.0.1",
       port: options.port,
       servername: "switcher.localhost",
-      path: "/api/events",
+      path: "/api/operations/events.subscribe",
+      method: "POST",
+      agent: false,
       ca: options.ca,
       headers: {
         Accept: "text/event-stream",
+        "Content-Type": "application/json",
+        "Content-Length": Buffer.byteLength(body),
         Host: `switcher.localhost:${options.port}`,
         Origin: options.origin,
         "X-Worktree-Control-Token": options.token,
       },
     }, (response) => {
-      let frame = "";
+      let text = "";
+      const answer = () => {
+        // A held stream must stay open until its client closes it.
+        request.setTimeout(0);
+        resolveStream({ status: response.statusCode ?? 0, text, open: !response.complete, close: () => request.destroy() });
+      };
       response.setEncoding("utf8");
       response.on("data", (chunk) => {
-        frame += chunk;
-        if (!frame.includes("\n\n")) return;
-        request.destroy();
-        resolveEvent(frame);
+        text += chunk;
+        if (text.includes("\n\n")) answer();
       });
+      response.once("end", answer);
+      response.once("error", reject);
     });
-    request.once("error", (error) => {
-      if ((error as NodeJS.ErrnoException).code !== "ECONNRESET") reject(error);
-    });
-    request.end();
+    request.setTimeout(10_000, () => request.destroy(new Error("The event stream sent nothing through the proxy.")));
+    // After the stream is resolved this only absorbs the reset that `close` causes.
+    request.on("error", reject);
+    request.end(body);
   });
 }
 
@@ -310,16 +321,11 @@ describe("controller HTTPS through Caddy", () => {
     expect(landing.status).toBe(200);
     expect(landing.body).toContain("Worktree Control");
 
-    const dashboard = await secureRequest({ port: publicPort, ca: caContents, path: "/api/dashboard", token, origin: publicOrigin });
-    expect(dashboard.status).toBe(200);
-    expect(JSON.parse(dashboard.body).projects).toEqual([]);
-    const foreignRead = await secureRequest({
-      port: publicPort,
-      ca: caContents,
-      path: "/api/dashboard",
-      token,
-      origin: "https://attacker.invalid",
-    });
+    const projectList = { port: publicPort, ca: caContents, path: "/api/operations/project.list", method: "POST", token, origin: publicOrigin, body: "{}" };
+    const listed = await secureRequest(projectList);
+    expect(listed.status).toBe(200);
+    expect(JSON.parse(listed.body)).toEqual({ items: [], nextCursor: null });
+    const foreignRead = await secureRequest({ ...projectList, origin: "https://attacker.invalid" });
     expect(foreignRead.status).toBe(403);
     const mutation = await secureRequest({
       port: publicPort,
@@ -331,11 +337,26 @@ describe("controller HTTPS through Caddy", () => {
       body: JSON.stringify({ enabled: true, limit: 2 }),
     });
     expect(mutation.status).toBe(200);
-    expect(await firstEvent({ port: publicPort, ca: caContents, token, origin: publicOrigin })).toContain("event: ready");
-    expect(await firstEvent({ port: publicPort, ca: caContents, token, origin: publicOrigin })).toContain("event: ready");
+    // The first frame passes the proxy while the stream stays open. The installation may hold 16 streams, so the next
+    // one is refused until the controller saw one client leave through the proxy.
+    const subscribe = () => openEventStream({ port: publicPort, ca: caContents, token, origin: publicOrigin });
+    const streams = await Promise.all(Array.from({ length: 16 }, subscribe));
+    for (const stream of streams) {
+      expect(stream).toMatchObject({ status: 200, open: true });
+      expect(stream.text).toMatch(/^event: ready\n/);
+    }
+    const refused = await subscribe();
+    expect([refused.status, JSON.parse(refused.text)]).toMatchObject([503, { error: { reason: "too_many_streams" } }]);
+    streams.pop()!.close();
+    const reopened = await waitFor(async () => {
+      const stream = await subscribe();
+      return stream.status === 200 ? stream : null;
+    }, "Closing a client did not end its event stream behind the proxy.");
+    expect(reopened.text).toMatch(/^event: ready\n/);
+    for (const stream of [...streams, reopened]) stream.close();
 
     // The local CLI behind the public HTTPS origin: the `projects list` read through the controller's private socket,
-    // and doctor's dashboard read through the recorded local endpoint with the installation token.
+    // and doctor's project reads through the recorded local endpoint with the installation token.
     const cli = await execFileAsync(process.execPath, [
       join(repositoryRoot, "dist/cli/index.js"), "projects", "list", "--data-dir", data, "--state-dir", state,
     ], { env: controlledEnvironment });
@@ -357,13 +378,13 @@ describe("controller HTTPS through Caddy", () => {
     expect(plaintext.status).toBe(400);
     expect(await plaintext.text()).not.toContain("Worktree Control");
 
-    const firstFingerprint = dashboard.fingerprint;
+    const firstFingerprint = listed.fingerprint;
     await stopProcess(caddy);
     caddy = null;
     await expect(secureRequest({ port: publicPort, ca: caContents })).rejects.toThrow();
     expect(controller.child.exitCode).toBeNull();
     await startCaddy(backendPort, replacementCertificate);
-    const replacement = await secureRequest({ port: publicPort, ca: caContents, path: "/api/dashboard", token, origin: publicOrigin });
+    const replacement = await secureRequest(projectList);
     expect(replacement.status).toBe(200);
     expect(replacement.fingerprint).not.toBe(firstFingerprint);
     expect(access.pid).toBe(controller.child.pid);
@@ -371,7 +392,7 @@ describe("controller HTTPS through Caddy", () => {
     await stopProcess(caddy);
     caddy = null;
     await startCaddy(unusedPort, replacementCertificate);
-    const unavailableBackend = await secureRequest({ port: publicPort, ca: caContents, path: "/api/dashboard", token, origin: publicOrigin });
+    const unavailableBackend = await secureRequest(projectList);
     expect(unavailableBackend.status).toBe(502);
     await stopProcess(caddy);
     caddy = null;

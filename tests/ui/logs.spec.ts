@@ -1,6 +1,6 @@
 import { expect, test } from "@playwright/test";
 import { readFile } from "node:fs/promises";
-import { dashboardFixture, mountDashboard } from "./dashboard-fixture";
+import { dashboardFixture, emitChange, mountDashboard, openStreams } from "./dashboard-fixture";
 import { selectLanguage } from "./shell-actions";
 
 for (const width of [390, 1440]) {
@@ -93,7 +93,7 @@ test("log reading pauses a rolling buffer and resumes at new output without addi
   await viewport.evaluate((e) => { e.scrollTop = 0; });
   await expect(console.getByRole("button", { name: "Follow output", exact: true })).toBeVisible();
   snapshot.runtime.logs = [...snapshot.runtime.logs.slice(1), "new-line-at-the-end"];
-  await page.evaluate(() => (window as unknown as { fixtureEvents: { emit: (type: string, data: unknown) => void } }).fixtureEvents.emit("changed", { kinds: ["runtime"], projectIds: ["web"] }));
+  await emitChange(page, ["runtime"], ["web"]);
   await expect(console.getByRole("button", { name: "New entries", exact: true })).toBeVisible();
   await expect(console.locator("[data-log-lines]")).not.toContainText("new-line-at-the-end");
   await expect(console.locator("[data-log-lines]")).toContainText("original-line-0");
@@ -105,7 +105,7 @@ test("log reading pauses a rolling buffer and resumes at new output without addi
   await page.getByRole("searchbox", { name: "Search logs" }).fill("not-present");
   await expect(console.getByRole("button", { name: "Next match" })).toBeDisabled();
   await expect(console.locator("[data-log-lines]")).toContainText("original-line-399");
-  await expect.poll(() => page.evaluate(() => (window as unknown as { fixtureEvents: { active: number } }).fixtureEvents.active)).toBe(1);
+  await expect.poll(() => openStreams(page)).toBe(1);
   expect(errors).toEqual([]);
 });
 
@@ -115,8 +115,10 @@ test("aggregate log search leaves empty and zero-match consoles compact", async 
   data.projects[0].runtime.logs = [];
   const quiet = structuredClone(data.projects[0]);
   quiet.project.id = "quiet"; quiet.project.name = "Quiet API"; quiet.runtime.logs = ["service ready"];
+  quiet.lastLaunchedAt = { "/fixture/web": "2026-09-13T12:00:00.000Z" };
   const failing = structuredClone(data.projects[0]);
   failing.project.id = "failing"; failing.project.name = "Failing worker"; failing.runtime.logs = ["ERROR from worker"];
+  failing.lastLaunchedAt = { ...quiet.lastLaunchedAt };
   data.projects.push(quiet, failing);
   const { errors } = await mountDashboard(page, data);
   await page.getByRole("combobox", { name: /Choose project/ }).click();
@@ -126,12 +128,13 @@ test("aggregate log search leaves empty and zero-match consoles compact", async 
   await page.getByRole("searchbox", { name: "Search logs across all projects" }).fill("ERROR");
   const consoles = page.locator("[data-log-console]");
   await expect(consoles).toHaveCount(3);
-  await expect(consoles.nth(0)).toContainText("Matches: 0");
-  await expect(consoles.nth(1)).toContainText("Matches: 0");
-  await expect(consoles.nth(0).locator("[data-log-lines]")).toHaveCount(0);
-  await expect(consoles.nth(1).locator("[data-log-lines]")).toHaveCount(0);
-  await expect(consoles.nth(2)).toContainText("Matches: 1");
-  await expect(consoles.nth(2).locator("mark")).toHaveText("ERROR");
+  const consoleOf = (id: string) => page.locator(`[data-log-console][data-project-id="${id}"]`);
+  for (const id of ["web", "quiet"]) {
+    await expect(consoleOf(id)).toContainText("Matches: 0");
+    await expect(consoleOf(id).locator("[data-log-lines]")).toHaveCount(0);
+  }
+  await expect(consoleOf("failing")).toContainText("Matches: 1");
+  await expect(consoleOf("failing").locator("mark")).toHaveText("ERROR");
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
   expect(errors).toEqual([]);
 });
@@ -156,7 +159,7 @@ test("narrowing a matching log search to zero hits follows later output", async 
   await expect(console).toContainText("Matches: 0");
   await expect(console.getByRole("button", { name: "Expand logs: Fixture Web" })).toHaveAttribute("aria-expanded", "false");
   snapshot.runtime.logs.push("beta from live output");
-  await page.evaluate(() => (window as unknown as { fixtureEvents: { emit: (type: string, data: unknown) => void } }).fixtureEvents.emit("changed", { kinds: ["runtime"], projectIds: ["web"] }));
+  await emitChange(page, ["runtime"], ["web"]);
   await expect(console).toContainText("Matches: 1");
   await expect(console.getByRole("button", { name: "Collapse logs: Fixture Web" })).toHaveAttribute("aria-expanded", "true");
   await expect(console.locator("mark")).toHaveText("beta");
@@ -167,7 +170,7 @@ test("narrowing a matching log search to zero hits follows later output", async 
   await search.fill("gamma");
   await expect(console.getByRole("button", { name: "Follow output" })).toBeVisible();
   snapshot.runtime.logs.push("gamma while paused");
-  await page.evaluate(() => (window as unknown as { fixtureEvents: { emit: (type: string, data: unknown) => void } }).fixtureEvents.emit("changed", { kinds: ["runtime"], projectIds: ["web"] }));
+  await emitChange(page, ["runtime"], ["web"]);
   await expect(console).toContainText("Matches: 0");
   await expect(console.locator("[data-log-lines]")).not.toContainText("gamma while paused");
   await console.getByRole("button", { name: "Follow output" }).click();
@@ -194,11 +197,11 @@ test("a zero-hit search follows live logs after its console remounts", async ({ 
   if (!previousConsole) throw new Error("Expected the first log console to be mounted");
   snapshot.runtime.startedAt = "2026-09-13T12:05:00Z";
   snapshot.runtime.logs = ["restarted"];
-  await page.evaluate(() => (window as unknown as { fixtureEvents: { emit: (type: string, data: unknown) => void } }).fixtureEvents.emit("changed", { kinds: ["runtime"], projectIds: ["web"] }));
+  await emitChange(page, ["runtime"], ["web"]);
   await expect.poll(() => previousConsole.evaluate((element) => element.isConnected)).toBe(false);
   await expect(console).toContainText("Matches: 0");
   snapshot.runtime.logs.push("READY after restart");
-  await page.evaluate(() => (window as unknown as { fixtureEvents: { emit: (type: string, data: unknown) => void } }).fixtureEvents.emit("changed", { kinds: ["runtime"], projectIds: ["web"] }));
+  await emitChange(page, ["runtime"], ["web"]);
   await expect(console).toContainText("Matches: 1");
   await expect(console.getByRole("button", { name: "Collapse logs: Fixture Web" })).toHaveAttribute("aria-expanded", "true");
   await expect(console.locator("mark")).toHaveText("READY");

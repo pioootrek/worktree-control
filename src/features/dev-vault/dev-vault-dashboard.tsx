@@ -2,7 +2,7 @@
 
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { useI18n } from "@/i18n/provider";
-import type { AggregateProjectSnapshot as ProjectSnapshot } from "@/shared/contracts";
+import type { RegistrationSnapshot } from "@/features/projects/registration-snapshot";
 import { DEV_VAULT_DISCLAIMER } from "@/shared/contracts/dev-vault";
 import { Ban, KeyRound, ShieldAlert } from "lucide-react";
 
@@ -12,7 +12,7 @@ import { Ban, KeyRound, ShieldAlert } from "lucide-react";
  * storage and sends no Vault request. The historical owner flow modules stay unmounted until the
  * Vault family (D3-9) replaces them.
  */
-export function DevVaultDashboard({ snapshot, aggregate }: { snapshot: ProjectSnapshot | undefined; aggregate: boolean }) {
+export function DevVaultDashboard({ snapshot, aggregate }: { snapshot: RegistrationSnapshot | undefined; aggregate: boolean }) {
   const { t } = useI18n();
 
   return (

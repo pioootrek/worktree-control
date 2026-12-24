@@ -5,14 +5,15 @@ import { join } from "node:path";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { ControlService } from "./control-service";
-import { EventStream } from "./events";
 import { createControllerServer, type ControllerServer } from "./http-server";
 import { IdentityError, type IdentityService } from "./modules/identity";
 import { directAdmission, type DatabaseAdmission } from "./database-admission";
 
 const controllers: ControllerServer[] = [];
 const directories: string[] = [];
+
+/** No route answers here: 401 without runtime authentication, 403 from a foreign origin, 404 once authenticated. */
+const UNKNOWN = "/api/unknown";
 
 async function fixture(options: {
   publicOrigin?: string;
@@ -24,38 +25,7 @@ async function fixture(options: {
   directories.push(directory);
   mkdirSync(directory, { recursive: true });
   writeFileSync(join(directory, "index.html"), "<!doctype html><title>Switcher</title>");
-  const capacity = { enabled: true, limit: 2, used: 0, available: 2, holders: [] };
-  const dashboard = vi.fn(async () => ({ projects: [], capacity }));
-  const dashboardLive = vi.fn(() => ({ projects: [], capacity }));
-  const refreshProjectMetadata = vi.fn(async () => ({
-    project: { id: "project-1" }, runtime: { error: null },
-    worktrees: [], storage: [],
-  }));
-  const addProject = vi.fn(async () => ({ id: "project-1" }));
-  const removeProject = vi.fn(async () => ({ id: "project-1", name: "App" }));
-  const executeKnowledge = vi.fn(() => ({ ok: true }));
-  const setServerCapacity = vi.fn(() => capacity);
-  const setTestQueueLimit = vi.fn();
-  const enqueueTest = vi.fn(async () => ({ id: "run-1", phase: "queued" }));
-  const cancelTest = vi.fn(async () => ({ id: "run-1", phase: "cancelled" }));
-  const testRun = vi.fn(() => ({ id: "run-1", phase: "running" }));
-  const runtimeMetrics = vi.fn(() => ({ projects: [] }));
-  const refreshWorktreeStorage = vi.fn(async () => undefined);
-  const deleteWorktreeCache = vi.fn(async () => ({ cache: "next" as const, worktreePath: "/code/web-feature", removed: true }));
-  const configureGodotWeb = vi.fn();
-  const rebuildWebExport = vi.fn();
-  const service = { addProject, configureGodotWeb, executeKnowledge, cancelTest, dashboard, dashboardLive, deleteWorktreeCache, enqueueTest, rebuildWebExport, refreshProjectMetadata, refreshWorktreeStorage, removeProject, runtimeMetrics, setServerCapacity, setTestQueueLimit, testRun } as unknown as ControlService;
   const controller = createControllerServer({
-    service,
-    events: new EventStream(),
-    mcpStatus: () => ({
-      phase: "running",
-      endpoint: "http://127.0.0.1:47832/mcp",
-      transport: "streamable-http",
-      network: "loopback",
-      authentication: "bearer",
-      activeSessions: 2,
-    }),
     webRoot: directory,
     host: "0.0.0.0",
     port: 0,
@@ -71,7 +41,7 @@ async function fixture(options: {
     controller.server.listen(0, "127.0.0.1", resolve);
   });
   const address = controller.server.address() as AddressInfo;
-  return { addProject, executeKnowledge, base: `http://127.0.0.1:${address.port}`, cancelTest, configureGodotWeb, dashboard, dashboardLive, deleteWorktreeCache, enqueueTest, rebuildWebExport, refreshProjectMetadata, refreshWorktreeStorage, removeProject, runtimeMetrics, setServerCapacity, setTestQueueLimit, testRun };
+  return { base: `http://127.0.0.1:${address.port}` };
 }
 
 afterEach(async () => {
@@ -87,35 +57,18 @@ describe("controller access boundary", () => {
     expect(response.headers.get("content-security-policy")).toContain("script-src 'self' 'unsafe-inline'");
   });
 
-  it("protects dashboard data with the pairing token", async () => {
-    const { base, dashboard } = await fixture();
-    expect((await fetch(`${base}/api/dashboard`)).status).toBe(401);
-
-    const response = await fetch(`${base}/api/dashboard`, {
-      headers: { "X-Worktree-Control-Token": "test-access-token" },
-    });
-    expect(response.status).toBe(200);
-    expect(await response.json()).toEqual({
-      projects: [],
-      capacity: { enabled: true, limit: 2, used: 0, available: 2, holders: [] },
-      mcp: {
-        phase: "running",
-        endpoint: "http://127.0.0.1:47832/mcp",
-        transport: "streamable-http",
-        network: "loopback",
-        authentication: "bearer",
-        activeSessions: 2,
-      },
-      authentication: { mode: "legacy", listen: "0.0.0.0:0" },
-    });
-    expect(dashboard).toHaveBeenCalledOnce();
+  it("asks for the pairing token before it names an unknown endpoint", async () => {
+    const { base } = await fixture();
+    expect((await fetch(`${base}${UNKNOWN}`)).status).toBe(401);
+    expect((await fetch(`${base}${UNKNOWN}?token=test-access-token`)).status).toBe(401);
+    expect((await fetch(`${base}${UNKNOWN}`, { headers: { "X-Worktree-Control-Token": "test-access-token" } })).status).toBe(404);
   });
 
   it("accepts the pre-rename token header during the transition and prefers the current one", async () => {
     const { base } = await fixture();
-    expect((await fetch(`${base}/api/dashboard`, { headers: { "X-Worktree-Switcher-Token": "test-access-token" } })).status).toBe(200);
-    expect((await fetch(`${base}/api/dashboard`, { headers: { "X-Worktree-Switcher-Token": "wrong-token" } })).status).toBe(401);
-    expect((await fetch(`${base}/api/dashboard`, {
+    expect((await fetch(`${base}${UNKNOWN}`, { headers: { "X-Worktree-Switcher-Token": "test-access-token" } })).status).toBe(404);
+    expect((await fetch(`${base}${UNKNOWN}`, { headers: { "X-Worktree-Switcher-Token": "wrong-token" } })).status).toBe(401);
+    expect((await fetch(`${base}${UNKNOWN}`, {
       headers: { "X-Worktree-Control-Token": "wrong-token", "X-Worktree-Switcher-Token": "test-access-token" },
     })).status).toBe(401);
   });
@@ -138,7 +91,7 @@ describe("controller access boundary", () => {
     const run = vi.fn(<T,>(operation: () => T | Promise<T>) => busy
       ? Promise.reject(Object.assign(new Error("fixture contention"), { name: "ExclusiveConnectionError", code: "busy" }))
       : directAdmission.run(operation));
-    const { base, dashboard, runtimeMetrics } = await fixture({ identity, admission: { ...directAdmission, run: run as DatabaseAdmission["run"] } });
+    const { base } = await fixture({ identity, admission: { ...directAdmission, run: run as DatabaseAdmission["run"] } });
 
     const credentials: Array<[string, Record<string, string>]> = [
       ["none", {}],
@@ -174,7 +127,6 @@ describe("controller access boundary", () => {
     expect(authenticateBearer).not.toHaveBeenCalled();
     for (const [name, spy] of Object.entries(readers)) expect(spy, name).not.toHaveBeenCalled();
     expect(createKnowledgeProject).not.toHaveBeenCalled();
-    expect(dashboard).not.toHaveBeenCalled();
 
     // A provider cookie keeps its fixed terminal refusal on the retired paths, before the 404.
     for (const path of retired) for (const method of ["GET", "POST"]) {
@@ -183,8 +135,8 @@ describe("controller access boundary", () => {
       expect(await refused.json(), `${method} ${path}`).toEqual({ code: "invalid_credential" });
     }
     expect(run).not.toHaveBeenCalled();
-    // Contention on a supported route is still reported as such, never as an invalid credential.
-    const contended = await fetch(`${base}/api/dashboard`, { headers: { "X-Worktree-Control-Token": "test-access-token" } });
+    // Contention behind the retired paths is still reported as such, never as an invalid credential.
+    const contended = await fetch(`${base}${UNKNOWN}`, { headers: { "X-Worktree-Control-Token": "test-access-token" } });
     expect(contended.status).toBe(503);
     expect(await contended.json()).toMatchObject({ code: "database_busy" });
     expect(run).toHaveBeenCalledOnce();
@@ -202,12 +154,10 @@ describe("controller access boundary", () => {
 
     // Equivalent evidence through supported surfaces: the scoped credential still opens no runtime
     // API, the pairing token still does. Identity administration itself was retired (D3-3b).
-    expect((await fetch(`${base}/api/dashboard`, { headers: { Authorization: "Bearer scoped-token" } })).status).toBe(401);
-    expect((await fetch(`${base}/api/dashboard`, { headers: { "X-Worktree-Control-Token": "test-access-token" } })).status).toBe(200);
-    expect(runtimeMetrics).not.toHaveBeenCalled();
+    expect((await fetch(`${base}${UNKNOWN}`, { headers: { Authorization: "Bearer scoped-token" } })).status).toBe(401);
+    expect((await fetch(`${base}${UNKNOWN}`, { headers: { "X-Worktree-Control-Token": "test-access-token" } })).status).toBe(404);
     expect(run).toHaveBeenCalled();
     expect(createKnowledgeProject).not.toHaveBeenCalled();
-    expect(dashboard).toHaveBeenCalledOnce();
     for (const [name, spy] of Object.entries(readers)) expect(spy, name).not.toHaveBeenCalled();
   });
 
@@ -216,7 +166,7 @@ describe("controller access boundary", () => {
     const describeIdentity = vi.fn(), authenticateInstallation = vi.fn(() => null), anonymousInstallation = vi.fn(() => null);
     const identity = { authenticateBearer, describeIdentity } as unknown as IdentityService;
     const run = vi.fn(directAdmission.run);
-    const { base, dashboard } = await fixture({ identity, admission: { ...directAdmission, run: run as DatabaseAdmission["run"] },
+    const { base } = await fixture({ identity, admission: { ...directAdmission, run: run as DatabaseAdmission["run"] },
       authentication: { mode: () => "better-auth", authenticateInstallation, anonymousInstallation } });
     // Product tokens and a cookie beside an Authorization header are refused first, as on every API path.
     const refusedHeaders: Record<string, string>[] = [
@@ -242,11 +192,10 @@ describe("controller access boundary", () => {
     }
     expect(run).not.toHaveBeenCalled();
     for (const spy of [authenticateBearer, describeIdentity, authenticateInstallation, anonymousInstallation]) expect(spy).not.toHaveBeenCalled();
-    expect(dashboard).not.toHaveBeenCalled();
-    // Negative controls: a neighbouring unknown path and a project subpath still enter legacy
+    // Negative controls: a neighbouring unknown path and an unknown project subpath still enter legacy
     // routing and its runtime authentication.
     expect((await fetch(`${base}/api/identity/describe`, { headers: { Authorization: "Bearer agent" } })).status).toBe(401);
-    expect((await fetch(`${base}/api/projects/project-1/metadata/refresh`, { method: "POST", headers: { Authorization: "Bearer agent" }, body: "{}" })).status).toBe(401);
+    expect((await fetch(`${base}/api/projects/project-1/metadata`, { method: "POST", headers: { Authorization: "Bearer agent" }, body: "{}" })).status).toBe(401);
     expect(run).toHaveBeenCalledTimes(2);
     expect(describeIdentity).not.toHaveBeenCalled();
   });
@@ -272,9 +221,7 @@ describe("controller access boundary", () => {
     const run = vi.fn(<T,>(operation: () => T | Promise<T>) => busy
       ? Promise.reject(Object.assign(new Error("fixture contention"), { name: "ExclusiveConnectionError", code: "busy" }))
       : directAdmission.run(operation));
-    const f = await fixture({ identity, admission: { ...directAdmission, run: run as DatabaseAdmission["run"] } });
-    const { base } = f;
-    const services = { addProject: f.addProject, removeProject: f.removeProject, executeKnowledge: f.executeKnowledge, dashboard: f.dashboard };
+    const { base } = await fixture({ identity, admission: { ...directAdmission, run: run as DatabaseAdmission["run"] } });
 
     const credentials: Array<[string, Record<string, string>]> = [
       ["none", {}],
@@ -318,7 +265,7 @@ describe("controller access boundary", () => {
     busy = false;
     expect(run).not.toHaveBeenCalled();
     expect(authenticateBearer).not.toHaveBeenCalled();
-    for (const [name, spy] of Object.entries({ ...writers, ...services })) expect(spy, name).not.toHaveBeenCalled();
+    for (const [name, spy] of Object.entries(writers)) expect(spy, name).not.toHaveBeenCalled();
 
     // A provider cookie keeps its fixed terminal refusal on the retired paths, before the 404.
     for (const path of ["/api/projects", "/api/projects/project-1", "/api/knowledge", "/api/identity/admin"]) for (const method of ["POST", "DELETE"]) {
@@ -337,11 +284,7 @@ describe("controller access boundary", () => {
       expect(await unknown.json(), path).not.toEqual({ code: "not_found" });
     }
     expect(run).toHaveBeenCalledTimes(neighbours.length * 2);
-    // The metadata refresh is kept.
-    const token = { "X-Worktree-Control-Token": "test-access-token", "Content-Type": "application/json" };
-    expect((await fetch(`${base}/api/projects/project-1/metadata/refresh`, { method: "POST", headers: token, body: "{}" })).status).toBe(200);
-    expect(f.refreshProjectMetadata).toHaveBeenCalledWith("project-1");
-    for (const [name, spy] of Object.entries({ ...writers, ...services })) expect(spy, name).not.toHaveBeenCalled();
+    for (const [name, spy] of Object.entries(writers)) expect(spy, name).not.toHaveBeenCalled();
   });
 
   it("has no owner bootstrap endpoint", async () => {
@@ -364,136 +307,37 @@ describe("controller access boundary", () => {
     expect(bootstrapOwnerSession).not.toHaveBeenCalled();
   });
 
-  it("requires the event token in a header and rejects cross-origin event reads", async () => {
-    const { base } = await fixture({ publicOrigin: "https://switcher.example.test" });
-    expect((await fetch(`${base}/api/events?token=test-access-token`)).status).toBe(401);
-    expect((await fetch(`${base}/api/dashboard`, {
-      headers: {
-        Origin: "https://attacker.invalid",
-        "X-Worktree-Control-Token": "test-access-token",
-      },
-    })).status).toBe(403);
-    expect((await fetch(`${base}/api/events`, {
-      headers: {
-        Origin: "https://attacker.invalid",
-        "X-Worktree-Control-Token": "test-access-token",
-      },
-    })).status).toBe(403);
-    expect((await fetch(`${base}/api/events`, {
-      headers: {
-        Origin: "null",
-        "X-Worktree-Control-Token": "test-access-token",
-      },
-    })).status).toBe(403);
-
-    const controller = new AbortController();
-    const response = await fetch(`${base}/api/events`, {
-      headers: {
-        Origin: "https://switcher.example.test",
-        "X-Worktree-Control-Token": "test-access-token",
-      },
-      signal: controller.signal,
-    });
-    expect(response.status).toBe(200);
-    expect(response.headers.get("content-type")).toBe("text/event-stream");
-    controller.abort();
-  });
-
-  it("serves bounded authenticated live sections without invoking the full dashboard", async () => {
-    const { base, dashboard, dashboardLive } = await fixture();
-    const response = await fetch(`${base}/api/dashboard/live?project=project-1&section=runtime&section=controller`, {
-      headers: { "X-Worktree-Control-Token": "test-access-token" },
-    });
-    expect(response.status).toBe(200);
-    expect(dashboardLive).toHaveBeenCalledWith(["project-1"], ["runtime", "controller"]);
-    expect(dashboard).not.toHaveBeenCalled();
-    expect((await response.json()).version).toMatchObject({ revision: 0 });
-
-    for (const sections of ["section=metadata", "section=reservation", "section=runtime&section=reservation"]) {
-      const invalid = await fetch(`${base}/api/dashboard/live?${sections}`, {
-        headers: { "X-Worktree-Control-Token": "test-access-token" },
-      });
-      expect(invalid.status).toBe(400);
-    }
-    expect(dashboardLive).toHaveBeenCalledOnce();
-  });
-
-  it("validates and authorizes explicit metadata refresh", async () => {
-    const { base, refreshProjectMetadata } = await fixture();
-    expect((await fetch(`${base}/api/projects/project-1/metadata/refresh`, { method: "POST", body: "{}" })).status).toBe(401);
-    const foreign = await fetch(`${base}/api/projects/project-1/metadata/refresh`, {
-      method: "POST",
-      headers: { Origin: "http://attacker.invalid", "Content-Type": "application/json", "X-Worktree-Control-Token": "test-access-token" },
-      body: "{}",
-    });
-    expect(foreign.status).toBe(403);
-    const response = await fetch(`${base}/api/projects/project-1/metadata/refresh`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "X-Worktree-Control-Token": "test-access-token" },
-      body: "{}",
-    });
-    expect(response.status).toBe(200);
-    expect(refreshProjectMetadata).toHaveBeenCalledWith("project-1");
-  });
-
   it("authorizes the configured HTTPS origin without trusting Host or forwarding headers", async () => {
-    const { base, refreshProjectMetadata } = await fixture({ publicOrigin: "https://switcher.example.test" });
-    const accepted = await fetch(`${base}/api/projects/project-1/metadata/refresh`, {
-      method: "POST",
-      headers: {
-        Origin: "https://switcher.example.test",
-        Host: "forged.example.test",
-        "Forwarded": "host=forged.example.test;proto=https",
-        "X-Forwarded-Host": "forged.example.test",
-        "X-Forwarded-Proto": "https",
-        "Content-Type": "application/json",
-        "X-Worktree-Control-Token": "test-access-token",
-      },
-      body: "{}",
+    const { base } = await fixture({ publicOrigin: "https://switcher.example.test" });
+    const send = (headers: Record<string, string>) => fetch(`${base}${UNKNOWN}`, { headers: { "X-Worktree-Control-Token": "test-access-token", ...headers } });
+    const accepted = await send({
+      Origin: "https://switcher.example.test",
+      Host: "forged.example.test",
+      "Forwarded": "host=forged.example.test;proto=https",
+      "X-Forwarded-Host": "forged.example.test",
+      "X-Forwarded-Proto": "https",
     });
-    expect(accepted.status).toBe(200);
-    expect(refreshProjectMetadata).toHaveBeenCalledOnce();
+    expect(accepted.status).toBe(404);
 
-    const rejected = await fetch(`${base}/api/projects/project-1/metadata/refresh`, {
-      method: "POST",
-      headers: {
-        Origin: "https://attacker.invalid",
-        Host: "switcher.example.test",
-        "X-Forwarded-Host": "switcher.example.test",
-        "X-Forwarded-Proto": "https",
-        "Content-Type": "application/json",
-        "X-Worktree-Control-Token": "test-access-token",
-      },
-      body: "{}",
+    const rejected = await send({
+      Origin: "https://attacker.invalid",
+      Host: "switcher.example.test",
+      "X-Forwarded-Host": "switcher.example.test",
+      "X-Forwarded-Proto": "https",
     });
     expect(rejected.status).toBe(403);
+    expect((await send({ Origin: "null" })).status).toBe(403);
   });
 
   it("localizes API errors from Accept-Language", async () => {
     const { base } = await fixture();
-    const response = await fetch(`${base}/api/dashboard`, { headers: { "Accept-Language": "en-US" } });
+    const response = await fetch(`${base}${UNKNOWN}`, { headers: { "Accept-Language": "en-US" } });
     expect(response.status).toBe(401);
     expect(await response.json()).toEqual({ error: "A valid access token is required." });
   });
 
-  it("keeps conflict status codes when localizing an error", async () => {
-    const { base, refreshProjectMetadata } = await fixture();
-    refreshProjectMetadata.mockRejectedValueOnce(new Error("Projekt jest zablokowany przez agent:test."));
-    const response = await fetch(`${base}/api/projects/project-1/metadata/refresh`, {
-      method: "POST",
-      headers: {
-        "Accept-Language": "en-US",
-        "Content-Type": "application/json",
-        "X-Worktree-Control-Token": "test-access-token",
-      },
-      body: "{}",
-    });
-    expect(response.status).toBe(409);
-    expect(await response.json()).toEqual({ error: "The project is locked by agent:test." });
-  });
-
   it("refuses retired test routes before legacy authentication or dispatch, even with a token", async () => {
-    const { base, cancelTest, enqueueTest, setTestQueueLimit, testRun } = await fixture();
+    const { base } = await fixture();
     for (const path of ["/api/settings/test-queue", "/api/runtime/tests", "/api/projects/project-1/tests", "/api/test-runs/run-1",
       "/api/test-runs/run-1/cancel", "/api/projects/project-1/test-runs?limit=1", "/api/projects/project-1/test-runs/run-1",
       "/api/projects/project-1/test-metrics", "/api/projects/project-1/test-run-comparison"]) {
@@ -503,10 +347,9 @@ describe("controller access boundary", () => {
         expect(await response.json()).toEqual({ code: "not_found" });
       }
     }
-    for (const call of [cancelTest, enqueueTest, setTestQueueLimit, testRun]) expect(call).not.toHaveBeenCalled();
   });
 
-  it("refuses the retired system routes with a terminal 404 for every method and credential, before authentication, admission or any service (D3-8a)", async () => {
+  it("refuses the retired system, dashboard and event routes with a terminal 404 for every method and credential, before authentication or admission (D3-8)", async () => {
     const run = vi.fn(directAdmission.run);
     const f = await fixture({ admission: { ...directAdmission, run: run as DatabaseAdmission["run"] } });
     const credentials: Record<string, string>[] = [{}, { "X-Worktree-Control-Token": "test-access-token" }, { Authorization: `Bearer wsi_${"a".repeat(64)}` },
@@ -518,6 +361,8 @@ describe("controller access boundary", () => {
       ["/api/projects/project-1/storage/refresh", { worktreePath: "/code/web-feature" }],
       ["/api/projects/project-1/storage/cache", { worktreePath: "/code/web-feature", cache: "next" }],
       ["/api/projects/project-1/godot-web", { config: null }], ["/api/projects/project-1/godot-web/rebuild", {}],
+      ["/api/dashboard", {}], ["/api/dashboard/live?project=project-1&section=runtime", {}], ["/api/events", {}],
+      ["/api/projects/project-1/metadata/refresh", {}],
     ];
     for (const [path, payload] of retired) for (const method of ["GET", "HEAD", "POST", "PUT", "DELETE"]) for (const headers of credentials) {
       const label = `${method} ${path} with ${Object.keys(headers).join("+")}`;
@@ -527,6 +372,8 @@ describe("controller access boundary", () => {
       if (method !== "HEAD") expect(await response.json(), label).toEqual({ code: "not_found" });
     }
     expect(run).not.toHaveBeenCalled();
-    for (const call of [f.setServerCapacity, f.refreshWorktreeStorage, f.deleteWorktreeCache, f.configureGodotWeb, f.rebuildWebExport, f.dashboard]) expect(call).not.toHaveBeenCalled();
+    // The public status and the static dashboard stay.
+    expect(await (await fetch(`${f.base}/api/auth/status`)).json()).toEqual({ mode: "legacy", loginAvailable: false });
+    expect((await fetch(`${f.base}/`)).status).toBe(200);
   });
 });

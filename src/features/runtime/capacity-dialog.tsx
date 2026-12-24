@@ -16,7 +16,8 @@ import { FormEvent, useId, useRef, useState } from "react";
 export type CapacityView = Omit<CapacityDto, "available"> & { holdersTruncated?: boolean };
 
 interface CapacityDialogProps {
-  status: CapacityView;
+  /** Null until it was read: nothing may be saved over a limit the user has not seen. */
+  status: CapacityView | null;
   session: SystemSession | null;
   open?: boolean;
   onOpenChange?: (open: boolean) => void;
@@ -34,11 +35,12 @@ export function CapacityDialog({ status, session, open: controlledOpen, onOpenCh
 
   return <Dialog open={isOpen} onOpenChange={changeOpen}>
     {controlledOpen === undefined && <DialogTrigger asChild>
-      <Button variant="outline" size="sm" className="gap-2" aria-label={t("capacity.openSettings")}><Gauge aria-hidden />{status.enabled ? `${status.used}/${status.limit}` : status.used}</Button>
+      <Button variant="outline" size="sm" className="gap-2" aria-label={t("capacity.openSettings")}><Gauge aria-hidden />{!status ? "—" : status.enabled ? `${status.used}/${status.limit}` : status.used}</Button>
     </DialogTrigger>}
     <DialogContent className="sm:max-w-lg" onCloseAutoFocus={returnFocus ? (event) => { event.preventDefault(); returnFocus(); } : undefined}>
       <DialogHeader><DialogTitle>{t("capacity.title")}</DialogTitle><DialogDescription>{t("capacity.description")}</DialogDescription></DialogHeader>
-      <CapacityForm key={isOpen ? "open" : "closed"} status={status} session={session} close={() => changeOpen(false)} />
+      {status ? <CapacityForm key={isOpen ? "open" : "closed"} status={status} session={session} close={() => changeOpen(false)} />
+        : <p role="status" className="text-sm text-muted-foreground" data-capacity-unread>{t("capacity.unread")}</p>}
     </DialogContent>
   </Dialog>;
 }

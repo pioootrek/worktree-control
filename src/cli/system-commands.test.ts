@@ -9,7 +9,7 @@ import { resolveAppPaths } from "../server/paths";
 import { systemMutationIds, systemOperationIds, type SystemOperationId } from "../shared/contracts/system-operations";
 import { decodeSystemResult } from "../shared/contracts/system-results";
 import { saveOperatorSession } from "./coordination-file";
-import { parseSystemCommand, runSystemCommand, systemWrite } from "./system-commands";
+import { parseSystemCommand, readServerCapacity, runSystemCommand, systemWrite } from "./system-commands";
 
 const KEY = "retry-1", AT = "2026-12-24T10:00:00.000Z";
 const SESSION_ID = "11111111-2222-4333-8444-555555555555", SECRET_HEX = "0123456789abcdef".repeat(4);
@@ -217,4 +217,21 @@ describe("system on the private operator socket", () => {
 it("names exactly the five writes", () => {
   expect(ids.filter(systemWrite).sort()).toEqual([...systemMutationIds].sort());
   expect([...systemMutationIds].sort()).toEqual([...keyed, "capacity.set"].sort());
+});
+
+describe("the capacity of service status", () => {
+  it("reads the detail over the socket without a credential or a saved session", async () => {
+    const f = fixture();
+    saveOperatorSession(f.paths.stateDirectory, SESSION);
+    const answer = { ...capacity, used: 1, available: 1, holders: [{ registrationId: "reg", registrationName: "App", phase: "running" }], holdersTruncated: false };
+    const seen = await controller(f, () => ({ body: answer }));
+    expect(await readServerCapacity(f.paths)).toEqual(answer);
+    expect(seen.map(({ path, body }) => ({ path, body }))).toEqual([{ path: "/api/operations/capacity.detail_read", body: {} }]);
+    expect(seen[0].headers).not.toHaveProperty("authorization");
+    expect(seen[0].headers).not.toHaveProperty("coordination-session");
+  });
+
+  it("refuses without a reachable controller", async () => {
+    expect(await refusal(readServerCapacity(fixture(false).paths))).toMatchObject({ category: "unavailable", reason: "admin_socket_missing" });
+  });
 });

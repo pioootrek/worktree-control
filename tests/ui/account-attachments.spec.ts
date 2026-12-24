@@ -11,6 +11,7 @@ import {
 } from "./account-fixture";
 import { publicError } from "./account-operations-fixture";
 import { COORDINATION_STORAGE_KEY, secretPlacement } from "./coordination-fixture";
+import { quiet } from "./event-fixture";
 
 // ---------------------------------------------------------------------------
 // Knowledge attachments in the account dashboard (D3-2c). A memory's
@@ -306,6 +307,7 @@ test("an attachment listing answered 401 ends the session like any Knowledge rea
     await expect(page.getByRole("heading", { name: task.title, exact: true })).toBeVisible();
     await expect(attachmentsToggle(page)).toHaveAttribute("aria-expanded", "false");
     await expect(page.getByText(report.attachment.filename)).toHaveCount(0);
+    await quiet(page);
     await attachmentsToggle(page).click();
     await expect(attachmentsSection(page)).toContainText(report.attachment.filename);
     // The refused listing was not resent: the second is the person's new opening, under the new session's binding.
@@ -446,13 +448,13 @@ test("a documents page naming another record's file is refused whole; an explici
   await expect(documents(page).getByRole("listitem")).toHaveCount(0);
   await expect(documents(page)).not.toContainText("notes/plan.md");
   await expect(documents(page)).not.toContainText(report.attachment.filename);
-  expect(calls(fixture, "attachments")).toHaveLength(1);
+  const refused = calls(fixture, "attachments").length;
 
   foreign = false;
   await documents(page).getByRole("button", { name: en("knowledge.retry"), exact: true }).click();
   await expectListedDocuments(page);
   await expect(documents(page).getByRole("alert")).toHaveCount(0);
-  expect(calls(fixture, "attachments")).toHaveLength(2);
+  expect(calls(fixture, "attachments")).toHaveLength(refused + 1);
   expect(calls(fixture, "attachment")).toEqual([]);
   expectCookieAndBinding(calls(fixture, "attachments"), liveSecret(fixture));
   await expectCleanTransport(page, fixture);

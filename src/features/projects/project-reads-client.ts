@@ -7,9 +7,11 @@ import {
   projectPermissions as contractProjectPermissions, registrationId as parseRegistrationId, accountId as parseAccountId, retryDispositions,
   type AccountId, type ActorKind, type AuthenticationMode, type ClaimHolder, type ClaimRelation, type DiscoveredWorktree, type ErrorCategory,
   type EffectState, type FreshLoginState, type InstallationPermission, type KnowledgeThreadDto, type ProjectId, type ProjectListItem,
-  type ProjectPermission, type ProjectStatusResult, type ProjectWorktreesResult, type RegistrationId, type RegistrationPhase,
-  type RegistrationStatus, type RegistrationSummary, type RegistrationWorktrees, type RetryDisposition, type SessionDescription,
+  type ProjectPermission, type ProjectStatusResult, type ProjectWorktreesResult, type RegistrationFailure, type RegistrationId, type RegistrationPhase,
+  type RegistrationPlacementDetail, type RegistrationPlacementFacts, type RegistrationStatus, type RegistrationSummary, type RegistrationWorktrees,
+  type RetryDisposition, type SessionDescription, type WorktreeInsights,
 } from "@/shared/contracts/operations";
+import { EVENTS_SUBSCRIBE } from "@/shared/contracts/event-operations";
 import { isKnowledgeContentWrite, knowledgeContentNames, type KnowledgeContentName } from "@/shared/contracts/knowledge-content";
 import {
   isKnowledgeAttachmentName, isKnowledgeAttachmentWrite, knowledgeAttachmentNames, knowledgeAttachmentRequestBytes, knowledgeAttachmentResponseBytes,
@@ -63,9 +65,9 @@ import { knowledgeAttachmentAnswer } from "@/features/knowledge/knowledge-attach
  * with the signal's reason. A 401 refuses by its status: its body, which only
  * names the reason, is awaited for at most one second from the headers.
  *
- * Tab coordination (D1c-2). `listAllProjects`, `projectStatus` and
- * `projectWorktrees` take an optional last `tab` (from `beginTabCoordination`);
- * without it they are the unbound reads above. With it, each read acquires
+ * Tab coordination (D1c-2). `listAllProjects`, `projectStatus`,
+ * `projectWorktrees` and `registrationWorktrees` take an optional `tab` (from
+ * `beginTabCoordination`); without it they are the unbound reads above. With it, each read acquires
  * the tab's binding on its first actual request, after its own input checks,
  * and every request of the read, every list page included, carries the
  * original credential and `Coordination-Session`. The binding is opened with
@@ -481,6 +483,31 @@ const COORDINATION_HEADER = "Coordination-Session";
 /** The header that carries a write's idempotency key; never sent with a read. */
 const IDEMPOTENCY_HEADER = "Idempotency-Key";
 
+/** One request under the credential's rules. */
+const requestInit = (prepared: Prepared, headers: Record<string, string>, body: string, signal: AbortSignal | undefined): RequestInit => ({
+  method: "POST",
+  mode: "same-origin",
+  cache: "no-store",
+  // Only a session carries the HttpOnly cookie; bearer and open requests send no ambient credential at all.
+  credentials: prepared.credentials,
+  redirect: "error",
+  // Not "no-referrer": under it a same-origin POST may carry `Origin: null` (Fetch, append a request
+  // `Origin` header), which the cookie boundary refuses. "strict-origin" keeps the real Origin and limits
+  // any Referer to the origin alone, never a path or query.
+  referrerPolicy: "strict-origin",
+  headers: { ...prepared.headers, ...headers },
+  body,
+  signal,
+});
+
+/**
+ * Opens `events.subscribe`, the one operation that answers with a stream, and gives its response as it is: the caller
+ * (`event-stream.ts`) reads the status and the frames. It never presents the tab's coordination session.
+ */
+export async function openEventStream(credential: ProjectReadCredential, signal: AbortSignal): Promise<Response> {
+  return fetch(`/api/operations/${EVENTS_SUBSCRIBE}`, requestInit(prepare(credential), { Accept: "text/event-stream" }, "{}", signal));
+}
+
 /**
  * One POST of one read, lifecycle, Knowledge or project mutation request. Resolves with the parsed JSON of a 200 answer; never
  * follows a redirect. `presentation` adds `Coordination-Session` beside the credential; `mutation` admits a
@@ -496,25 +523,10 @@ async function post(prepared: Prepared,
   checkAborted(signal);
   let response: Response;
   try {
-    response = await fetch(`/api/operations/${operation}`, {
-      method: "POST",
-      mode: "same-origin",
-      cache: "no-store",
-      // Only a session carries the HttpOnly cookie; bearer and open requests send no ambient credential at all.
-      credentials: prepared.credentials,
-      redirect: "error",
-      // Not "no-referrer": under it a same-origin POST may carry `Origin: null` (Fetch, append a request
-      // `Origin` header), which the cookie boundary refuses. "strict-origin" keeps the real Origin and limits
-      // any Referer to the origin alone, never a path or query.
-      referrerPolicy: "strict-origin",
-      headers: {
-        ...prepared.headers,
-        ...(options.presentation === undefined ? {} : { [COORDINATION_HEADER]: options.presentation }),
-        ...(options.idempotencyKey === undefined ? {} : { [IDEMPOTENCY_HEADER]: options.idempotencyKey }),
-      },
-      body: options.serialized ?? JSON.stringify(input),
-      signal,
-    });
+    response = await fetch(`/api/operations/${operation}`, requestInit(prepared, {
+      ...(options.presentation === undefined ? {} : { [COORDINATION_HEADER]: options.presentation }),
+      ...(options.idempotencyKey === undefined ? {} : { [IDEMPOTENCY_HEADER]: options.idempotencyKey }),
+    }, options.serialized ?? JSON.stringify(input), signal));
   } catch {
     checkAborted(signal);
     throw localError("transport_failed");
@@ -887,6 +899,9 @@ export type ClaimedRegistrationStatus = RegistrationStatus & ClaimFields & {
 /** A registration read from `project.list` or compact `project.status`, which may carry the pin and, if parentless, the claim fields. */
 export type ClaimedRegistration = ListedRegistration & ClaimFields;
 
+/** A parentless registration's list entry: a detail entry without the launch command and the holder's identity. */
+export type ParentlessRegistration = ClaimedRegistration & RegistrationPlacementFacts & RegistrationPlacementDetail;
+
 /** Who holds a claim, as the detail form names it. */
 const HOLDER_KINDS = ["human", "agent", "installation", "operator"] as const;
 
@@ -896,12 +911,30 @@ function parseOwnClaim(value: unknown): OwnClaim {
   return { claimId: claim.claimId, worktreePath: claim.worktreePath, expiresAt: canonicalInstant(claim.expiresAt) };
 }
 
-function parseStatusRegistration(value: unknown, fullAuthority: boolean): ClaimedRegistrationStatus {
-  const { summary, raw } = parseSummary(value, ["selectedWorktreePath", "startedAt", "managedServer"], ["launch", "claimHolder", "ownClaim", "forceReleaseClaimId"]);
-  const detail: ClaimedRegistrationStatus = {
-    ...summary, selectedWorktreePath: nullableText(raw.selectedWorktreePath),
-    startedAt: raw.startedAt === null ? null : instant(raw.startedAt), managedServer: bool(raw.managedServer),
+const FAILURE_CODES: readonly RegistrationFailure["code"][] = [
+  "port_in_use", "missing_dev_script", "missing_dependency", "invalid_arguments", "missing_executable", "resource_limit", "startup_timeout", "process_exit", "unknown",
+];
+const PLACEMENT_KEYS = ["selectedWorktreePath", "startedAt", "managedServer", "failure"];
+
+/** Where and since when a registration runs, and why it failed; full authority always receives the repository path. */
+function parsePlacement(raw: Record<string, unknown>, phase: RegistrationPhase, fullAuthority: boolean): RegistrationPlacementFacts & RegistrationPlacementDetail {
+  if ((raw.failure === null) === (phase === "failed")) throw malformed();
+  const placement: RegistrationPlacementFacts & RegistrationPlacementDetail = {
+    selectedWorktreePath: nullableText(raw.selectedWorktreePath), startedAt: raw.startedAt === null ? null : instant(raw.startedAt),
+    managedServer: bool(raw.managedServer), failure: null,
   };
+  if (raw.failure !== null) {
+    const failure = exact(raw.failure, ["code"], ["details"]);
+    placement.failure = { code: oneOf(failure.code, FAILURE_CODES), ...(has(failure, "details") ? { details: text(failure.details) } : {}) };
+  }
+  if (has(raw, "repositoryPath")) placement.repositoryPath = nonEmpty(raw.repositoryPath);
+  else if (fullAuthority) throw mismatched();
+  return placement;
+}
+
+function parseStatusRegistration(value: unknown, fullAuthority: boolean): ClaimedRegistrationStatus {
+  const { summary, raw } = parseSummary(value, PLACEMENT_KEYS, ["repositoryPath", "launch", "claimHolder", "ownClaim", "forceReleaseClaimId"]);
+  const detail: ClaimedRegistrationStatus = { ...summary, ...parsePlacement(raw, summary.phase, fullAuthority) };
   // Full authority holds config:read and claims:manage everywhere, so its gated fields are always released.
   if (has(raw, "launch")) {
     const launch = exact(raw.launch, ["executable", "args"]);
@@ -935,10 +968,10 @@ function parseClaimFields(summary: ListedRegistration, raw: Record<string, unkno
   }
 }
 
-/** A parentless list entry: the summary with the claim fields of a detail entry, which it has no status to carry. */
-function parseParentlessRegistration(value: unknown): ClaimedRegistration {
-  const { summary, raw } = parseSummary(value, [], ["ownClaim", "forceReleaseClaimId"]);
-  const entry: ClaimedRegistration = { ...summary };
+/** A parentless list entry carries the claim and placement of a detail entry, which it has no status to carry. */
+function parseParentlessRegistration(value: unknown): ParentlessRegistration {
+  const { summary, raw } = parseSummary(value, PLACEMENT_KEYS, ["repositoryPath", "ownClaim", "forceReleaseClaimId"]);
+  const entry: ParentlessRegistration = { ...summary, ...parsePlacement(raw, summary.phase, true) };
   parseClaimFields(summary, raw, entry);
   return entry;
 }
@@ -1132,24 +1165,38 @@ export async function projectHeader(credential: ProjectReadCredential, projectId
 
 const WORKTREE_KEYS = ["path", "branch", "head", "shortHead", "detached", "locked", "prunable", "dirty"];
 
-function parseWorktree(value: unknown): DiscoveredWorktree {
-  const raw = exact(value, WORKTREE_KEYS);
+const INSIGHT_KEYS = ["lastCommitAt", "merged", "mergedInto", "isDefaultBranch", "lastLaunchedAt"];
+const nullableBool = (value: unknown): boolean | null => (value === null ? null : bool(value));
+const nullableInstant = (value: unknown): string | null => (value === null ? null : instant(value));
+
+function parseInsights(value: unknown): WorktreeInsights {
+  const raw = exact(value, INSIGHT_KEYS);
+  return {
+    lastCommitAt: nullableInstant(raw.lastCommitAt), merged: nullableBool(raw.merged), mergedInto: nullableText(raw.mergedInto),
+    isDefaultBranch: nullableBool(raw.isDefaultBranch), lastLaunchedAt: nullableInstant(raw.lastLaunchedAt),
+  };
+}
+
+/** Every tree carries its insights when the call asked for them, and none otherwise. */
+function parseWorktree(value: unknown, insights: boolean): DiscoveredWorktree {
+  const raw = exact(value, insights ? [...WORKTREE_KEYS, "insights"] : WORKTREE_KEYS);
   const head = nonEmpty(raw.head), shortHead = nonEmpty(raw.shortHead);
   if (!head.startsWith(shortHead)) throw malformed();
   return {
     path: nonEmpty(raw.path), branch: nullableText(raw.branch), head, shortHead, detached: bool(raw.detached), locked: bool(raw.locked),
-    prunable: bool(raw.prunable), dirty: raw.dirty === null ? null : bool(raw.dirty),
+    prunable: bool(raw.prunable), dirty: nullableBool(raw.dirty), ...(insights ? { insights: parseInsights(raw.insights) } : {}),
   };
 }
 
-function parseWorktrees(value: unknown, requested: ProjectId): ProjectWorktreesResult {
+function parseWorktrees(value: unknown, requested: { projectId: ProjectId } | { registrationId: RegistrationId }, insights: boolean): ProjectWorktreesResult {
   const body = exact(value, ["projectId", "registrations", "registrationsTruncated"]);
-  if (projectIdOf(body.projectId) !== requested) throw mismatched();
+  const parent = body.projectId === null && "registrationId" in requested ? null : projectIdOf(body.projectId);
+  if ("projectId" in requested && parent !== requested.projectId) throw mismatched();
   let released = 0;
   const registrations = array(body.registrations, MAX_PROJECT_REGISTRATIONS).map((entry): RegistrationWorktrees => {
     const raw = exact(entry, ["registrationId", "discovery", "worktrees", "worktreesTruncated"]);
     const discovery = oneOf(raw.discovery, ["complete", "partial", "unavailable"] as const);
-    const worktrees = array(raw.worktrees, MAX_PROJECT_WORKTREES).map(parseWorktree);
+    const worktrees = array(raw.worktrees, MAX_PROJECT_WORKTREES).map(tree => parseWorktree(tree, insights));
     const truncated = bool(raw.worktreesTruncated);
     // Nothing about a failed listing is released; a complete one has every status.
     if (discovery === "unavailable" && (worktrees.length || truncated)) throw malformed();
@@ -1162,7 +1209,8 @@ function parseWorktrees(value: unknown, requested: ProjectId): ProjectWorktreesR
   ascending(registrations.map(registration => registration.registrationId));
   const truncated = bool(body.registrationsTruncated);
   registrationBound(registrations, truncated);
-  return { projectId: requested, registrations, registrationsTruncated: truncated };
+  if ("registrationId" in requested && (truncated || registrations.length !== 1 || registrations[0].registrationId !== requested.registrationId)) throw mismatched();
+  return { projectId: parent, registrations, registrationsTruncated: truncated };
 }
 
 /** The discovered worktrees of one project's registrations; every call discovers. */
@@ -1170,7 +1218,22 @@ export async function projectWorktrees(credential: ProjectReadCredential, projec
   const prepared = prepare(credential);
   const requested = requestedProject(projectId);
   return coordinated(prepared, tab, signal, async presentation => parseWorktrees(
-    await post(prepared, "project.worktrees", { projectId: requested }, signal, presentation === undefined ? {} : { presentation }), requested));
+    await post(prepared, "project.worktrees", { projectId: requested }, signal, presentation === undefined ? {} : { presentation }), { projectId: requested }, false));
+}
+
+/**
+ * One page of one registration's worktrees with the insights that decide whether a tree may be cleaned up, in Git's
+ * order and after `after` when given. It also reaches a parentless registration. Every call discovers.
+ */
+export async function registrationWorktrees(credential: ProjectReadCredential, registrationId: string,
+  options: { after?: string; signal?: AbortSignal; tab?: TabCoordination } = {}): Promise<RegistrationWorktrees> {
+  const { after, signal, tab } = options;
+  const prepared = prepare(credential);
+  let requested: RegistrationId;
+  try { requested = parseRegistrationId(registrationId); } catch { throw localError("invalid_registration_id"); }
+  const input = { registrationId: requested, insights: true, ...(after === undefined ? {} : { afterWorktreePath: after }) };
+  return coordinated(prepared, tab, signal, async presentation => parseWorktrees(
+    await post(prepared, "project.worktrees", input, signal, presentation === undefined ? {} : { presentation }), { registrationId: requested }, true).registrations[0]);
 }
 
 // Knowledge ---------------------------------------------------------------------
@@ -1631,8 +1694,6 @@ const SESSION_BOUND_TEST_OPERATIONS: ReadonlySet<string> = new Set(["test_run.en
  * of an administrative stop is also its audit request ID, which the answer names.
  */
 const KEYED_TEST_OPERATIONS: ReadonlySet<string> = new Set(["test_run.enqueue", "test_run.cancel", "test_run.admin_stop"]);
-/** Reads whose answer may exceed the transport's 256 KiB, up to the contract's own bound. */
-const LARGE_TEST_ANSWERS: ReadonlySet<string> = new Set(["test_run.history_list", "test_run.metrics", "test_run.compare", "test_run.summary"]);
 
 /** Whether a test-run mutation takes an idempotency key. */
 export function isKeyedTestRunMutation(operation: DashboardTestRunMutationId): boolean {
@@ -1697,7 +1758,8 @@ export async function testRunOperation<N extends DashboardTestRunOperationId>(cr
   if (key !== undefined && (!write || !KEYED_TEST_OPERATIONS.has(operation) || typeof key !== "string" || !IDEMPOTENCY_KEY.test(key))) {
     throw localError("invalid_idempotency_key");
   }
-  const responseBytes = LARGE_TEST_ANSWERS.has(operation) ? TEST_RUN_RESULT_MAX_BYTES : MAX_RESPONSE_BYTES;
+  // Only a history page may exceed the transport's own ceiling, as the controller allows it.
+  const responseBytes = operation === "test_run.history_list" ? TEST_RUN_RESULT_MAX_BYTES : MAX_RESPONSE_BYTES;
   let serialized: string;
   // The parsed body as sent: the answer is confirmed against it, never against `raw`, which the caller may change.
   let request: TestRunInput<N>;

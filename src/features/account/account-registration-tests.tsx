@@ -12,6 +12,7 @@ import { presetParts, type PresetDiscovery } from "@/features/configuration/conf
 import { ConfigurationFailure, useConfigurationSession } from "@/features/configuration/use-configuration-session";
 import type { TabCoordination } from "@/features/coordination/tab-coordination";
 import { restoreDetailFocus, type DetailReturnTarget } from "@/features/detail-return-focus";
+import { concerns, useLiveChange } from "@/features/events/live-changes";
 import type { ClaimedRegistrationStatus, ProjectReadCredential, RegistrationStatus, RegistrationSummary } from "@/features/projects/project-reads-client";
 import type { RegistrationControls } from "@/features/projects/use-registration-actions";
 import { TelemetryView } from "@/features/telemetry/telemetry-dashboard";
@@ -25,15 +26,15 @@ import { ownReservation } from "@/features/verification/own-reservation";
 import { useI18n } from "@/i18n/provider";
 import type { ProjectPermission } from "@/shared/contracts/operations";
 
-/** Active runs are read again at this interval while the section is shown and the page visible; nothing else polls. */
-const ACTIVE_POLL_MS = 10_000;
+/** Without an event, active runs are read again at this interval while the section is shown and the page visible. */
+const ACTIVE_POLL_MS = 60_000;
 
 /**
  * The test runs of one registration on the account Projects tab (D3-7), on the account's cookie and the tab's
  * coordination session, through the same registry operations as the installation dashboard. Nothing is read before
  * the account opens the section. It then reads the newest runs of the last 30 days (`test_run.history_list`), again
- * on request, after the account's own enqueue or cancellation, and every 10 s while a run is active and the page is
- * visible. A run's status (`test_run.read`) and its output (`test_run.logs`) are read in its detail, separately and
+ * on request, after the account's own enqueue or cancellation, when the event stream names the registration's tests and,
+ * as a fallback, every 60 s while a run is active and the page is visible. A run's status (`test_run.read`) and its output (`test_run.logs`) are read in its detail, separately and
  * only there. Presets are discovered (`test_preset.list`) only on their own request.
  *
  * An enqueue is `test_run.enqueue`: no claim is acquired, and the account's exact own claim is presented only when it
@@ -95,9 +96,11 @@ function TestsSection({ id, registration, mayRun, mayAdminister, controls, crede
   const [loading, setLoading] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  // The detail shows the run as the latest list read has it: it follows a polled phase and closes when the run is gone.
-  const [selectedId, setSelectedId] = useState<string | null>(null);
-  const selected = runs.runs?.find(run => run.runId === selectedId) ?? null;
+  // The detail shows the run as the latest list read has it. An old active run leaves the list when it ends, behind 50
+  // newer ones: its detail stays, on the last entry seen. A refusal of access closes it.
+  const [selected, setSelected] = useState<TestRunEntry | null>(null);
+  const listed = selected && runs.runs?.find(run => run.runId === selected.runId);
+  if (listed && listed !== selected) setSelected(listed);
   const [cancelling, setCancelling] = useState<string | null>(null);
   /** Set before the first await: a second click before the re-render sends nothing. */
   const cancelPending = useRef(false);
@@ -148,7 +151,7 @@ function TestsSection({ id, registration, mayRun, mayAdminister, controls, crede
           const message = testRunFailureMessage(cause, latest.current.t("tests.read.failed"));
           // A refusal of access clears what was shown, its detail and its analysis; another failure keeps the runs as stale.
           setRuns(current => (access ? { runs: null, failure: message, truncated: false } : { ...current, failure: message }));
-          if (access) { setSelectedId(null); setAnalysis(false); }
+          if (access) { setSelected(null); setAnalysis(false); }
         } finally {
           owned.current.delete(controller);
         }
@@ -160,6 +163,7 @@ function TestsSection({ id, registration, mayRun, mayAdminister, controls, crede
   }, [registrationId]);
   useEffect(() => { reload.current = () => void readRuns(); });
   useEffect(() => { void readRuns(); }, [readRuns, owner]);
+  useLiveChange(change => { if (concerns(change, ["tests"], registrationId)) void readRuns(); });
 
   const anyActive = (runs.runs ?? []).some(activeRun);
   useEffect(() => {
@@ -177,9 +181,9 @@ function TestsSection({ id, registration, mayRun, mayAdminister, controls, crede
     catch (cause) { setNotice(null); setError(testRunFailureMessage(cause, t("projectManage.failure.failed"))); }
     finally { cancelPending.current = false; setCancelling(null); }
   };
-  const openDetail = (runId: string) => (event: MouseEvent<HTMLButtonElement>) => {
-    returnFocus.current = { button: event.currentTarget, identity: runId };
-    setSelectedId(runId);
+  const openDetail = (run: TestRunEntry) => (event: MouseEvent<HTMLButtonElement>) => {
+    returnFocus.current = { button: event.currentTarget, identity: run.runId };
+    setSelected(run);
   };
   const closedDetail = (event: Event) => {
     event.preventDefault();
@@ -222,7 +226,7 @@ function TestsSection({ id, registration, mayRun, mayAdminister, controls, crede
                 </div>
                 <div className="flex flex-wrap items-center gap-1">
                   <Badge variant="outline" className={["failed", "timed_out", "interrupted"].includes(result) ? "text-destructive" : result === "passed" ? "text-success-foreground" : ""}>{t(`testPhase.${result}`)}</Badge>
-                  <Button variant="ghost" size="sm" aria-haspopup="dialog" data-detail-identity={run.runId} aria-label={t("testView.detailsFor", { name, branch: worktreeOf(run.worktreePath) })} onClick={openDetail(run.runId)}>{t("row.details")}</Button>
+                  <Button variant="ghost" size="sm" aria-haspopup="dialog" data-detail-identity={run.runId} aria-label={t("testView.detailsFor", { name, branch: worktreeOf(run.worktreePath) })} onClick={openDetail(run)}>{t("row.details")}</Button>
                   {activeRun(run) && <Button variant="ghost" size="icon-sm" aria-label={t("tests.cancelFor", { name, branch: worktreeOf(run.worktreePath) })}
                     disabled={cancelling !== null || !session} onClick={() => void cancel(run.runId)}><Square aria-hidden /></Button>}
                 </div>
@@ -240,7 +244,7 @@ function TestsSection({ id, registration, mayRun, mayAdminister, controls, crede
         {analysis && session && <TelemetryView key={registrationId} registrationId={registrationId} presets={null} headingLevel={5}
           worktrees={registration.worktreePath ? [{ path: registration.worktreePath, branch: null }] : []} session={session} onRefused={() => reload.current()} />}
       </div>
-      <Sheet open={selected !== null} onOpenChange={isOpen => { if (!isOpen) setSelectedId(null); }}>
+      <Sheet open={selected !== null} onOpenChange={isOpen => { if (!isOpen) setSelected(null); }}>
         <SheetContent closeLabel={t("common.close")} className="overflow-y-auto data-[side=right]:w-full data-[side=right]:sm:max-w-xl" onCloseAutoFocus={closedDetail}>
           {selected && <>
             <SheetHeader className="pr-12">
@@ -248,9 +252,9 @@ function TestsSection({ id, registration, mayRun, mayAdminister, controls, crede
               <SheetDescription className="break-all">{registration.name} · {selected.worktreePath}</SheetDescription>
             </SheetHeader>
             <div className="space-y-4 px-4 pb-6">
-              <p>{t("testView.result")}: <Badge variant="outline">{t(`testPhase.${executionResult(selected)}`)}</Badge>{selected.exitCode !== null ? <span className="ml-2 text-sm text-muted-foreground">{t("tests.exitCode", { code: selected.exitCode })}</span> : null}</p>
+              <p>{t("testView.result")}: <Badge variant="outline">{t(listed ? `testPhase.${executionResult(selected)}` : "testView.leftList")}</Badge>{selected.exitCode !== null ? <span className="ml-2 text-sm text-muted-foreground">{t("tests.exitCode", { code: selected.exitCode })}</span> : null}</p>
               <p className="text-sm">{t("testView.atRun")}: {t(`testSource.${selected.attribution}`)}</p>
-              <TestRunLiveDetail key={selected.runId} session={session} entry={selected} administer={mayAdminister} onChanged={() => reload.current()} />
+              <TestRunLiveDetail key={selected.runId} session={session} entry={selected} listed={!!listed} administer={mayAdminister} onChanged={() => reload.current()} />
             </div>
           </>}
         </SheetContent>

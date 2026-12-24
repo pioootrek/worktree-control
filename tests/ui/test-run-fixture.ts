@@ -6,9 +6,8 @@ import {
 import { decodeTestRunResult, type TestRunQueue } from "../../src/shared/contracts/test-run-results";
 
 /**
- * The fixture's test-run store (D3-7). The aggregate no longer carries runs or the queue: the fixture keeps them on
- * its own snapshot (`testRuns`) and dashboard (`testQueue`) and answers the dashboard's eleven `test_run.*` and
- * `test_queue.*` operations from them as the runner decides them (`bootstrap/test-runs.ts`, `test-job-manager.ts`):
+ * The fixture's test-run store (D3-7). The fixture keeps runs on its own snapshot (`testRuns`) and the queue on its
+ * dashboard (`testQueue`) and answers the dashboard's eleven `test_run.*` and `test_queue.*` operations from them as the runner decides them (`bootstrap/test-runs.ts`, `test-job-manager.ts`):
  *
  * - an enqueue and a cancellation carry an idempotency key and the tab's coordination handle; the queue limit carries
  *   no key; a read carries neither a key nor a need for a handle;
@@ -176,7 +175,7 @@ const refusal = (category: string, status: number, reason: string, effect: strin
   ({ status, json: { error: { category, status, reason, retry: "none", effect } } });
 
 export interface TestRunContext {
-  snapshots: Array<{ project: { id: string }; testRuns: FixtureTestRun[]; testPresets: Array<{ worktreePath: string; presets: Array<{ id: string }> }>; worktrees: Array<{ path: string; head: string | null; dirty?: boolean }> }>;
+  snapshots: Array<{ project: { id: string }; testRuns: FixtureTestRun[]; testPresets: Array<{ worktreePath: string; presets: Array<{ id: string }> }>; worktrees: Array<{ path: string; head: string | null; dirty?: boolean | null }> }>;
   queue: FixtureTestQueue;
   /** The registration's claim as the registry holds it. */
   claim: (registrationId: string) => { relation: "own" | "other"; claimId: string; worktreePath: string } | undefined;

@@ -1,6 +1,6 @@
 import { expect, test, type Page } from "@playwright/test";
 import { readFile } from "node:fs/promises";
-import { dashboardFixture, FIXTURE_INSTALLATION_TOKEN } from "./dashboard-fixture";
+import { dashboardFixture, emitKnowledgeChange, FIXTURE_INSTALLATION_TOKEN } from "./dashboard-fixture";
 import {
   attachmentTransportProblems, createKnowledgeOperations, KNOWLEDGE_ATTACHMENT_NAMES, KNOWLEDGE_OPERATION_NAMES, knowledgeAttachmentDownload,
   knowledgeAttachmentFile, knowledgeAttachmentPolicy, knowledgeRefusal, knowledgeRegistryProject, mountKnowledgeDashboard, type KnowledgeOutcome,
@@ -78,7 +78,7 @@ async function openTaskAttachments(page: Page) {
 }
 
 async function refreshKnowledge(page: Page) {
-  await page.evaluate(ids => (window as unknown as { fixtureEvents: { emit: (event: string, value: unknown) => void } }).fixtureEvents.emit("knowledge-changed", { projectIds: ids }), [projectId]);
+  await emitKnowledgeChange(page, [projectId]);
 }
 
 const FAILED = "Could not read attachments. Check your permissions and try again.";

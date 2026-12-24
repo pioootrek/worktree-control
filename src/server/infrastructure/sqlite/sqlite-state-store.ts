@@ -961,6 +961,7 @@ export class SqliteStateStore implements StateStore, AuthenticationStore, Identi
       projects: () => catalog.projects(),
       project: (id: string) => catalog.project(id),
       registrations: (now: string, projectId?: string) => catalog.registrations(now, projectId),
+      launches: (registrationId: string) => this.listWorktreeLaunches(registrationId),
     };
   }
 

@@ -419,6 +419,19 @@ describe("operations MCP catalogue with the project and registration mutations (
     expect(Object.prototype.hasOwnProperty.call(schema.properties, MCP_IDEMPOTENCY_ARGUMENT)).toBe(false);
     expect(toolOf("project.status").description).toMatch(/afterRegistrationId/);
   });
+
+  it("advertises project_worktrees by project or by registration, with insights and the continuation of one listing", () => {
+    const { description, inputSchema: schema } = toolOf("project.worktrees");
+    expect(schema.additionalProperties).toBe(false);
+    // Exactly one of the two IDs: the operation's own parse decides it, so neither is required here.
+    expect(schema).not.toHaveProperty("required");
+    expect(schema.properties).toEqual({
+      projectId: { type: "string", pattern: ID_PATTERN }, registrationId: { type: "string", pattern: ID_PATTERN }, insights: { type: "boolean" },
+      afterWorktreePath: { type: "string", pattern: "^/", maxLength: 2048 },
+    });
+    expect(description).toMatch(/exactly one of projectId and registrationId/);
+    expect(description).toMatch(/afterWorktreePath/);
+  });
 });
 
 describe("operations MCP catalogue with project_wait (D3-3c)", () => {

@@ -1,6 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
-import { isCoordinationOperation, type CoordinationFixture } from "./coordination-fixture";
-import { dashboardFixture, FIXTURE_INSTALLATION_TOKEN, fixtureRegistryAnswer, releasedDashboard, type FixtureRegistry } from "./dashboard-fixture";
+import { dashboardFixture, emitChange, emitKnowledgeChange, FIXTURE_INSTALLATION_TOKEN, openedStreams, openStreams, quiet, type FixtureRegistry } from "./dashboard-fixture";
 import {
   answerOnce, attachmentTransportProblems, createKnowledgeOperations, isKnowledgeWriteName, KNOWLEDGE_OPERATION_NAMES, knowledgeAttachmentDownload,
   knowledgeAttachmentFile, knowledgeAttachmentPolicy, knowledgeRefusal, knowledgeRegistryProject, mountKnowledgeDashboard, type KnowledgeOutcome,
@@ -31,7 +30,7 @@ const FIXTURE_AT = "2026-01-01T00:00:00.000Z";
 // projects the registry's `project.list` and `project.status`, and its content `/api/operations/knowledge.*`
 // (`knowledge-operations-fixture`). Tests refuse a shared read only once, right after a Knowledge action, while the
 // shell is idle; the shell's own reads keep the fixture's answer.
-/** `acceptedTokens` adds bearers the fixture accepts, such as the open-mode marker of a session that switches to open mode. */
+/** `acceptedTokens` replaces the bearers the fixture accepts; a test empties it to rotate the token. */
 interface KnowledgeMountOptions { withRuntimeProject?: boolean; acceptedTokens?: string[] }
 
 type FixtureRecord = { id: string; projectId: string; title: string; body?: string; description?: string; priority?: string; status?: string; revision: number; createdBy: string; createdAt?: string; updatedAt?: string; presentation?: { displayTitle: string; preview: string; imported: boolean; replyCount: number } };
@@ -337,11 +336,10 @@ test("attachment capacity shows WinPath logical usage, refresh, exceeded and den
   await expect(page.getByText("Logical quota counts each record", { exact: false })).toBeVisible();
   await page.screenshot({ path: "test-results/attachment-capacity-winpath.png", fullPage: true });
   used = { ...used, files: 5001 };
-  await page.evaluate(() => (window as unknown as { fixtureEvents: { emit: (type: string, value: unknown) => void } }).fixtureEvents.emit("knowledge-changed", { projectIds: ["knowledge-only"] }));
+  await emitKnowledgeChange(page, ["knowledge-only"]);
   await expect(page.getByText("Quota exceeded. New writes require a capacity check.", { exact: true })).toBeVisible();
   await selectLanguage(page);
-  // Changing language bootstraps the existing dashboard and remounts its disclosures.
-  await page.getByText("Wykorzystanie załączników", { exact: true }).click();
+  // A change of language reads nothing again and keeps an open disclosure open.
   await expect(page.getByText("Przekroczona kwota. Nowe zapisy wymagają sprawdzenia pojemności.", { exact: true })).toBeVisible();
   await page.setViewportSize({ width: 390, height: 844 });
   await expect(page.getByText("Kwota logiczna liczy każdy rekord", { exact: false })).toBeVisible();
@@ -368,7 +366,6 @@ test("historical imported replies distinguish source attribution from the record
   await expect(page.getByText("Recorded by: import-owner",{exact:false})).toBeHidden();
   await page.getByRole("region",{name:"Record reader"}).getByRole("region",{name:"Replies"}).getByText("Record details").click();await expect(page.getByText("Recorded by: import-owner",{exact:false})).toBeVisible();
   await selectLanguage(page);await expect(page.getByText("Źródło historyczne importu — autor: Ada · data: 2026-09-13",{exact:true})).toBeVisible();
-  await page.getByRole("region",{name:"Czytnik wpisu"}).getByRole("region",{name:"Odpowiedzi"}).getByText("Szczegóły zapisu").click();
   await expect(page.getByText("Zapis: import-owner",{exact:false})).toBeVisible();
 });
 
@@ -633,7 +630,7 @@ test("knowledge without runtime: discussion, reply, task, filters and static dee
   expect(new Set(writes.map(call => call.idempotencyKey)).size).toBe(3);
   expectKnowledgeTransport(f);
   expect(f.requests).toEqual([]); expect(f.errors).toEqual([]);
-  expect(await page.evaluate(() => (window as unknown as { fixtureEvents: { active: number } }).fixtureEvents.active)).toBe(1);
+  expect(await openStreams(page)).toBe(1);
 });
 
 test("conflict and failed save keep drafts after reload; knowledge events avoid dashboard refresh", async ({ page }) => {
@@ -665,11 +662,13 @@ test("conflict and failed save keep drafts after reload; knowledge events avoid 
   await expect(page.getByText("Saved.", { exact: true })).toBeVisible();
   expect(updates()).toHaveLength(refused + 1);
   expect(updates().at(-1)!.idempotencyKey).toBe(failedKey);
-  let dashboardReads = 0;
-  page.on("request", request => { if (new URL(request.url()).pathname.startsWith("/api/dashboard")) dashboardReads++; });
+  // What only the shell reads: the registrations' trees, sizes and configuration, and the installation's own status.
+  const shellReads = () => f.scans.length + f.system.calls.length + f.configuration.calls.length;
+  await quiet(page);
+  const before = shellReads();
   f.records[0].description = "Live update"; f.records[0].revision = 4;
-  await page.evaluate(() => (window as unknown as { fixtureEvents: { emit: (type: string, value: unknown) => void } }).fixtureEvents.emit("knowledge-changed", { projectIds: ["knowledge-only"] }));
-  await expect(page.getByText("Live update", { exact: true })).toBeVisible(); expect(dashboardReads).toBe(0);
+  await emitKnowledgeChange(page, ["knowledge-only"]);
+  await expect(page.getByText("Live update", { exact: true })).toBeVisible(); expect(shellReads()).toBe(before);
   expect(f.errors).toEqual([]);
 });
 
@@ -873,14 +872,13 @@ test("a transient project discovery failure preserves the session and draft and 
 
 for (const status of [401, 403] as const) {
   test(`a Knowledge discovery refusal (HTTP ${status}) removes its data and offers a refresh without a separate sign-in`, async ({ page }) => {
-    let aggregateReads = 0;
-    page.on("request", request => { if (new URL(request.url()).pathname === "/api/dashboard") aggregateReads++; });
     const f = await mountKnowledge(page);
+    const lists = () => f.operations.filter(call => call.operation === "project.list").length;
     f.records.push({ id: "visible", projectId: "knowledge-only", title: "Visible task", description: "Visible content", status: "open", priority: "now", revision: 1, createdBy: "owner" });
     await page.getByRole("button", { name: "Refresh", exact: true }).click();
     await page.getByRole("link", { name: "Visible task", exact: true }).click();
     await expect(page.getByText("Visible content", { exact: true })).toBeVisible();
-    const before = aggregateReads;
+    const before = lists();
     const refusal = answerOnce(f.knowledge, "project.list", status === 401 ? knowledgeRefusal.unauthenticated() : knowledgeRefusal.forbidden());
     await page.getByRole("button", { name: "Refresh", exact: true }).click();
     await expect(page.getByText("Knowledge rejected the current Worktree Control session.", { exact: false })).toBeVisible();
@@ -888,9 +886,9 @@ for (const status of [401, 403] as const) {
     await expect(page.getByText("Visible content", { exact: true })).toHaveCount(0);
     await expect(page.getByLabel("Knowledge credential", { exact: true })).toHaveCount(0);
     await expect(page.getByRole("button", { name: "Sign in to knowledge", exact: true })).toHaveCount(0);
-    // A 401 reports a lost login: the dashboard reads its bootstrap again, which the same token still passes. A 403 reports nothing.
-    if (status === 401) await expect.poll(() => aggregateReads).toBeGreaterThan(before);
-    else expect(aggregateReads).toBe(before);
+    // A 401 reports a lost login: the dashboard lists the registry again, which the same token still passes. A 403 reports nothing.
+    if (status === 401) await expect.poll(lists).toBeGreaterThan(before + 1);
+    else expect(lists()).toBe(before + 1);
     await expect(page.getByRole("heading", { name: "Sign in to Worktree Control" })).toHaveCount(0);
     expect(await page.evaluate(() => sessionStorage.getItem("worktree-control-token"))).toBe(FIXTURE_INSTALLATION_TOKEN);
     await page.getByRole("button", { name: "Refresh", exact: true }).click();
@@ -928,18 +926,13 @@ test("a Knowledge read refused for a revoked token ends the dashboard session an
 });
 
 test("Knowledge shares the installation session's one stream; sign-out closes it and sign-in reopens exactly one", async ({ page }) => {
-  let dashboardReads = 0;
-  page.on("request", request => { if (new URL(request.url()).pathname.startsWith("/api/dashboard")) dashboardReads++; });
   const f = await mountKnowledge(page, { withRuntimeProject: true });
-  const events = () => page.evaluate(() => {
-    const value = (window as unknown as { fixtureEvents: { active: number; opened: number; lastUrl: string; lastToken: string; lastKnowledgeToken: string } }).fixtureEvents;
-    return { active: value.active, opened: value.opened, url: value.lastUrl, token: value.lastToken, bearer: value.lastKnowledgeToken };
-  });
-  // The stream carries the session's own credential in X-Worktree-Control-Token alone: no bearer, nothing in the URL.
-  const stream = (active: number, opened: number) => ({ active, opened, url: "/api/events", token: FIXTURE_INSTALLATION_TOKEN, bearer: "" });
+  const streams = async () => [await openStreams(page), await openedStreams(page)];
+  /** The installation's status, which only a new session of the shell reads here: once itself, once for its stream's `ready`. */
+  const statusReads = () => f.system.calls.filter(call => call.operation === "capacity.detail_read").length;
   const describes = () => f.operations.filter(call => call.operation === "session.describe");
-  await expect.poll(events).toEqual(stream(1, 1));
-  expect(dashboardReads).toBe(1);
+  await expect.poll(streams).toEqual([1, 1]);
+  await expect.poll(statusReads).toBe(2);
   // The shell and Knowledge each describe the session, with the installation bearer alone.
   expect(describes().length).toBeGreaterThanOrEqual(2);
   expect(describes().every(call => call.authorization === `Bearer ${FIXTURE_INSTALLATION_TOKEN}` && call.cookie === null && call.productToken === null)).toBe(true);
@@ -948,15 +941,18 @@ test("Knowledge shares the installation session's one stream; sign-out closes it
   await page.getByRole("button", { name: "Knowledge", exact: true }).click();
   await expect(page.getByLabel("Knowledge project", { exact: true })).toHaveValue("knowledge-only");
   // Switching sections reuses the subscription and the runtime snapshot.
-  await expect.poll(events).toEqual(stream(1, 1));
-  expect(dashboardReads).toBe(1);
+  await expect.poll(streams).toEqual([1, 1]);
+  await expect.poll(statusReads).toBe(2);
   await signOut(page);
-  await expect.poll(events).toEqual(stream(0, 1));
+  await expect.poll(streams).toEqual([0, 1]);
   expect(await page.evaluate(() => [sessionStorage.getItem("worktree-control-token"), sessionStorage.getItem("worktree-control-knowledge-token")])).toEqual([null, null]);
   await signIn(page);
   await expect(page.getByLabel("Knowledge project", { exact: true })).toHaveValue("knowledge-only");
-  await expect.poll(events).toEqual(stream(1, 2));
-  await expect.poll(() => dashboardReads).toBe(2);
+  await expect.poll(streams).toEqual([1, 2]);
+  await expect.poll(statusReads).toBe(4);
+  // Each subscription carries the session's own bearer alone: no product token, no cookie, no coordination handle.
+  expect(f.events.calls.map(({ authorization, productToken, cookie, coordination, body }) => ({ authorization, productToken, cookie, coordination, body }))).toEqual(
+    Array(2).fill({ authorization: `Bearer ${FIXTURE_INSTALLATION_TOKEN}`, productToken: null, cookie: null, coordination: null, body: {} }));
   await expect(page.getByLabel("Knowledge credential", { exact: true })).toHaveCount(0);
   expect(f.errors).toEqual([]);
 });
@@ -1015,8 +1011,8 @@ test("Back and Forward never initialize an editor from the previous record", asy
   expect(f.errors).toEqual([]);
 });
 
-async function mountMemory(page: Page, options: Pick<KnowledgeMountOptions, "acceptedTokens"> = {}) {
-  const fixture = await mountKnowledge(page, options);
+async function mountMemory(page: Page) {
+  const fixture = await mountKnowledge(page);
   const memories: import("../../src/shared/contracts/knowledge-memory").KnowledgeMemory[] = [];
   const entries: import("../../src/shared/contracts/knowledge").KnowledgeHistoryEntry[] = [];
   const memoryWrites = ["create_memory", "update_memory", "approve_memory", "archive_memory", "restore_memory", "supersede_memory"];
@@ -1583,7 +1579,7 @@ for (const mode of ["edit", "reply", "from_thread"] as const) {
     let fail = true;
     // A 503 without the released error envelope, as a proxy may answer.
     f.knowledge.handle(({ name }) => fail && name === (task ? "task" : "thread") ? { status: 503, json: { error: "Unavailable" } } : undefined);
-    await page.evaluate(() => (window as unknown as { fixtureEvents: { emit: (type: string, value: unknown) => void } }).fixtureEvents.emit("knowledge-changed", { projectIds: ["knowledge-only"] }));
+    await emitKnowledgeChange(page, ["knowledge-only"]);
     await expect(page.getByRole("alert").filter({ hasText: "Could not read knowledge." })).toBeVisible();
     await expect(page.getByRole("dialog")).toHaveCount(0);
     await expect(page.getByLabel("Knowledge credential", { exact: true })).toHaveCount(0);
@@ -1607,12 +1603,10 @@ for (const mode of ["edit", "reply", "from_thread"] as const) {
 // to the next session. Each step waits on an observed request or a rendered state, never on a delay,
 // and the held save is answered in `finally`.
 
-const OPEN_MARKER = "open-mode";
 const OPEN_BANNER = "Open mode — no authentication (127.0.0.1:47831)";
 const BOUNDARIES = ["sign-out and sign-in", "token to open mode"] as const;
 const LATE_OUTCOMES = ["success", "error"] as const;
 type LateOutcome = typeof LATE_OUTCOMES[number];
-const operationRefusal = (reason: string) => knowledgeRefusal.unauthenticated(reason);
 type KnowledgeMount = Awaited<ReturnType<typeof mountKnowledge>>;
 
 /** Rendered text with every form field's value, and every value in this tab's session storage. */
@@ -1668,13 +1662,10 @@ function holdSave(f: KnowledgeMount, operation: string, title: string, committed
 /**
  * Returns how the test ends the token session with an editor's save still in flight. Sign-out first
  * closes the modal editor, which covers the shell; the save stays in flight. The switch to open mode
- * happens under the open editor: the installation refuses the token's registry read as
- * `credential_in_open_mode`, and answers only requests without any credential afterwards.
- * Coordination follows the same mode: once open, a credentialed lifecycle call is refused and an
- * uncredentialed one belongs to the open installation, whose reads admit only its own handles.
+ * happens under the open editor: from then on the installation refuses every request with a credential as
+ * `credential_in_open_mode`, coordination calls included, and serves the same Knowledge without one.
  */
-async function prepareBoundary(page: Page, boundary: typeof BOUNDARIES[number], f: KnowledgeMount) {
-  const coordination: CoordinationFixture = f.coordination;
+async function prepareBoundary(page: Page, boundary: typeof BOUNDARIES[number], f: Pick<KnowledgeMount, "coordination" | "openInstallation">) {
   if (boundary === "sign-out and sign-in") return async () => {
     await page.keyboard.press("Escape");
     await expect(page.getByRole("dialog")).toHaveCount(0);
@@ -1684,40 +1675,15 @@ async function prepareBoundary(page: Page, boundary: typeof BOUNDARIES[number], 
     await expect(page.getByLabel("Knowledge project", { exact: true })).toHaveValue("knowledge-only");
     expect(await page.evaluate(() => sessionStorage.getItem("worktree-control-token"))).toBe(FIXTURE_INSTALLATION_TOKEN);
   };
-  let open = false;
-  await page.route("**/api/operations/*", async route => {
-    if (!open) return route.fallback();
-    const headers = route.request().headers();
-    const operation = new URL(route.request().url()).pathname.slice("/api/operations/".length);
-    const credentialed = headers.authorization !== undefined || headers.cookie !== undefined || headers["x-worktree-control-token"] !== undefined;
-    if (isCoordinationOperation(operation)) {
-      return coordination.answer(route, operation, credentialed ? { refusal: operationRefusal("credential_in_open_mode") } : { identity: "open" });
-    }
-    if (headers.authorization === `Bearer ${FIXTURE_INSTALLATION_TOKEN}`) return operation === "project.list" ? route.fulfill(operationRefusal("credential_in_open_mode")) : route.fallback();
-    if (credentialed) return route.fulfill(operationRefusal("credential_in_open_mode"));
-    const refused = coordination.admit(route.request(), operation, { identity: "open" });
-    if (refused) return route.fulfill(refused);
-    // The open installation serves the same Knowledge and registry to requests without any credential.
-    const answer = await f.knowledge.serve(route.request(), operation)
-      ?? fixtureRegistryAnswer(route.request(), operation, { ...dashboardFixture(), projects: [] }, f.registry, true);
-    // The page may abandon a request (reload, sign-out) before the fixture answers.
-    if (answer === "abort") return route.abort("failed").catch(() => undefined);
-    return route.fulfill({ status: answer.status, json: answer.json }).catch(() => undefined);
-  });
-  await page.route("**/api/dashboard", route => open && route.request().headers()["x-worktree-control-token"] === OPEN_MARKER
-    ? route.fulfill({ json: { ...releasedDashboard(dashboardFixture()), projects: [], authentication: { mode: "open", listen: "127.0.0.1:47831" } } })
-    : route.fallback());
   return async () => {
-    open = true;
+    f.openInstallation();
     // A topology change makes the token session read its registry again.
-    await page.evaluate(() => (window as unknown as { fixtureEvents: { emit(type: string, data: unknown): void } }).fixtureEvents.emit(
-      "changed", { epoch: "fixture", revision: 1, kinds: ["topology"], projectIds: [], allProjects: true, at: "2026-01-01T12:00:01.000Z" },
-    ));
+    await emitChange(page, ["topology"]);
     await expect(page.getByText(OPEN_BANNER)).toBeVisible();
     await expect(page.getByLabel("Knowledge project", { exact: true })).toHaveValue("knowledge-only");
     expect(await page.evaluate(() => sessionStorage.getItem("worktree-control-token"))).toBeNull();
     // The open session never presented the token session's handle: each of its reads was admitted.
-    expect(coordination.reads.filter(read => read.identity === "open" && read.outcome !== "bound" && read.outcome !== "unbound")).toEqual([]);
+    expect(f.coordination.reads.filter(read => read.identity === "open" && read.outcome !== "bound" && read.outcome !== "unbound")).toEqual([]);
   };
 }
 
@@ -1743,7 +1709,7 @@ const OLD_TASK = { title: "Old in-flight task", body: "Old in-flight body" };
 
 for (const boundary of BOUNDARIES) for (const outcome of LATE_OUTCOMES) {
   test(`task and discussion drafts and a late save ${outcome} stay with their session across ${boundary}`, async ({ page }) => {
-    const f = await mountKnowledge(page, { acceptedTokens: [FIXTURE_INSTALLATION_TOKEN, OPEN_MARKER] });
+    const f = await mountKnowledge(page);
     const cross = await prepareBoundary(page, boundary, f);
     const save = holdSave(f, "create_task", OLD_TASK.title,
       { id: "late-task", projectId: "knowledge-only", title: "Late committed task", description: OLD_TASK.body, status: "open", priority: "later", revision: 1, createdBy: "installation", createdAt: FIXTURE_AT, updatedAt: FIXTURE_AT });
@@ -1851,7 +1817,7 @@ const OLD_MEMORY = { title: "Old in-flight memory", body: "Old in-flight memory 
 
 for (const boundary of BOUNDARIES) for (const outcome of LATE_OUTCOMES) {
   test(`memory drafts and a late save ${outcome} stay with their session across ${boundary}`, async ({ page }) => {
-    const f = await mountMemory(page, { acceptedTokens: [FIXTURE_INSTALLATION_TOKEN, OPEN_MARKER] });
+    const f = await mountMemory(page);
     const cross = await prepareBoundary(page, boundary, f);
     const save = holdSave(f, "create_memory", OLD_MEMORY.title, {
       id: "late-memory", projectId: "knowledge-only", title: OLD_MEMORY.title, body: OLD_MEMORY.body, category: "decision", tags: [], legacyId: null,

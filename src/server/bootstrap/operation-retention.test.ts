@@ -270,11 +270,11 @@ describe("composition", () => {
     const expected = ["account.create", "account.disable", "account.enroll", "account.get", "account.list",
       "account.recover", "account.token_issue", "account.token_revoke", "admin_role.grant", "admin_role.revoke",
       "claim.acquire", "claim.force_release", "claim.release", "claim.renew",
-      "coordination.close", "coordination.open", "coordination.renew", ...EXPECTED_KNOWLEDGE_IDS, "project.archive", "project.create", "project.list",
+      "coordination.close", "coordination.open", "coordination.renew", "events.subscribe", ...EXPECTED_KNOWLEDGE_IDS, "project.archive", "project.create", "project.list",
       "project.restore", "project.status", "project.wait", "project.worktrees", "registration.attach", "registration.detach", "registration.move",
       "role.grant", "role.list", "role.revoke", "runtime.force_stop", "runtime.metrics", "runtime.restart", "runtime.start",
       "runtime.stop", "runtime.switch", "session.describe", ...EXPECTED_CONFIGURATION_IDS, ...EXPECTED_TEST_RUN_IDS, ...EXPECTED_SYSTEM_IDS].sort();
-    expect(expected).toHaveLength(114);
+    expect(expected).toHaveLength(115);
     expect([...built.registry.ids()].sort()).toEqual(expected);
     expect("fingerprintKey" in built.runtime).toBe(false);
     expect("idempotency" in built.runtime).toBe(false);

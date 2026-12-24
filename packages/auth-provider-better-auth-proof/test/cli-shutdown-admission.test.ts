@@ -7,7 +7,6 @@ import { listenAdminSocket, requestAdminSocket } from "@/server/admin-socket";
 import { createControllerShutdown } from "@/server/bootstrap/controller-shutdown";
 import { ControlService } from "@/server/control-service";
 import { acquireControllerLock } from "@/server/controller-lock";
-import { EventStream } from "@/server/events";
 import { createControllerServer } from "@/server/http-server";
 import { SqliteStateStore } from "@/server/infrastructure/sqlite";
 import { createMcpControllerServer } from "@/server/mcp-http-server";
@@ -46,10 +45,8 @@ async function fixture(options = {}) {
   let maintenance = false;
   // The dev-vault port: a dispatched request would reach it with the authenticated actor.
   const vault = vi.fn(async (_input: unknown, _actor: unknown) => ({ ok: true }));
-  const controller = createControllerServer({ service, identity: f.identity, admission: f.store.admission,
+  const controller = createControllerServer({ identity: f.identity, admission: f.store.admission,
     maintenance: () => maintenance, devVault: { execute: vault } as unknown as DevVaultOperations,
-    events: new EventStream(f.store.admission),
-    mcpStatus: () => ({ phase: "disabled", endpoint: null, transport: "streamable-http", network: "loopback", authentication: "bearer", activeSessions: 0 }),
     webRoot: f.root, host: "127.0.0.1", port: 0, accessToken: "fixture" });
   const mcp = createMcpControllerServer({ service, identity: f.identity, accessToken: "fixture", port: 0 });
   const remote = createRemoteVerificationServer({ controller: {} as RemoteVerificationController, identity: f.identity, admission: f.store.admission, allowLoopbackHttpFixture: true });

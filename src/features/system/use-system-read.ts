@@ -31,11 +31,13 @@ export interface SystemRead<N extends SystemReadId> extends State<N> {
 /**
  * One system read of a mounted view, which drops its value when it is disabled: it reads when it is enabled, when `revision` changes and on `refresh`, one read
  * at a time, and once more after it for changes made meanwhile. While `polls` accepts the value it reads again at
- * `every`, only on a visible page and at most `SYSTEM_POLL_LIMIT` times. Mount it per target: a view of another
+ * `every`, only on a visible page and at most `limit` times. Mount it per target: a view of another
  * registration or worktree needs another key.
  */
 export function useSystemRead<N extends SystemReadId>(session: SystemSession | null, operation: N, input: object,
-  { enabled = true, revision = null, polls, every = SYSTEM_POLL_MS }: { enabled?: boolean; revision?: unknown; polls?: (value: SystemResult<N>) => boolean; every?: number } = {}): SystemRead<N> {
+  { enabled = true, revision = null, polls, every = SYSTEM_POLL_MS, limit = SYSTEM_POLL_LIMIT }: {
+    enabled?: boolean; revision?: unknown; polls?: (value: SystemResult<N>) => boolean; every?: number; limit?: number;
+  } = {}): SystemRead<N> {
   const { t } = useI18n();
   const [state, setState] = useState<State<N>>({ value: null, receivedAt: 0, failure: null, kind: null, polls: 0 });
   const [loading, setLoading] = useState(false);
@@ -84,7 +86,7 @@ export function useSystemRead<N extends SystemReadId>(session: SystemSession | n
   useEffect(() => { if (enabled) reader.current?.(false); }, [enabled, operation, request, revision, session]);
 
   const waiting = enabled && state.value !== null && polls?.(state.value) === true;
-  const exhausted = waiting && state.polls >= SYSTEM_POLL_LIMIT;
+  const exhausted = waiting && state.polls >= limit;
   useEffect(() => {
     if (!waiting || exhausted) return;
     const timer = window.setInterval(() => { if (!document.hidden) reader.current?.(true); }, every);

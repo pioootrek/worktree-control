@@ -1,7 +1,7 @@
 import { admissionOf, type DatabaseAdmission } from "@/server/database-admission";
 import type { ProcessManager } from "@/server/process-manager";
 import { ReservationError, type ReservationBinding, type StateStore } from "@/server/state-store";
-import type { Project, ProjectSnapshot, ServerCapacityStatus, Worktree } from "@/shared/contracts";
+import type { Project, ServerCapacityStatus, Worktree } from "@/shared/contracts";
 import { createHash } from "node:crypto";
 import { basename } from "node:path";
 
@@ -158,14 +158,10 @@ export class ProjectLifecycle {
     this.pendingStarts.add(project.id);
   }
 
-  capacityStatus(snapshots?: Pick<ProjectSnapshot, "project" | "runtime">[]): ServerCapacityStatus {
+  capacityStatus(): ServerCapacityStatus {
     const settings = this.store.getServerCapacitySettings();
-    const projects: Array<{ project: Pick<Project, "id" | "name">; runtime: ProjectSnapshot["runtime"] }> = snapshots
-      ?? this.store.listProjects().map((project) => ({
-        project,
-        runtime: this.processes.snapshot(project.id),
-      }));
-    const holders = projects.flatMap(({ project, runtime }) => {
+    const holders = this.store.listProjects().flatMap((project) => {
+      const runtime = this.processes.snapshot(project.id);
       const pending = this.pendingStarts.has(project.id);
       if (!pending && !runtime.pid && runtime.phase !== "starting" && runtime.phase !== "running" && runtime.phase !== "stopping") return [];
       const phase: ServerCapacityStatus["holders"][number]["phase"] = runtime.phase === "starting" || runtime.phase === "running" || runtime.phase === "stopping"

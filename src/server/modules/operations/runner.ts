@@ -258,6 +258,37 @@ export type MutationReleaseResult = ReadReleaseResult;
 
 export type StreamItem<T> = { event: T } | { error: PublicOperationError };
 
+/**
+ * The release of a long-lived stream (`OperationRunner.streamRelease`).
+ * Callbacks are captured once, before the first admission, and called with
+ * this options object as receiver.
+ */
+export interface StreamReleaseOptions<P> extends RunOptions {
+  /** As in `ReadReleaseOptions`, asked again for every event. */
+  eligible(): boolean;
+  /** As in `ReadReleaseOptions`, asked again for every event. */
+  connected(): boolean;
+  /** Absolute deadline of the opening, in the runtime clock's milliseconds: until the first event is released. */
+  deadline: number;
+  /**
+   * Synchronous write of one released event, inside the admitted phase that
+   * decided it. Only `true` keeps the stream open: `false` says the event was
+   * written but the caller does not keep up. A throw or a thenable is
+   * `commit_failed`. Nothing is written after either.
+   */
+  commit(event: P): boolean;
+  /** Direct write of a refusal before the first event, as in `ReadReleaseOptions`. Never called after an event. */
+  refuse?(error: PublicOperationError): void;
+}
+/**
+ * `ended`: at least one event was released; `error` is what ended the stream
+ * (a denial, the release policy, a refused admission, a source failure), or
+ * `null` when the source, the caller or a slow connection did. Every other
+ * status is a stream that released no event, except `commit_failed`, which
+ * may follow released events.
+ */
+export type StreamReleaseResult = { status: "ended"; error: PublicOperationError | null } | ReadReleaseResult;
+
 /** Everything a phase reads before it resolves any reference (decision Y). */
 interface Prepared {
   authority: CurrentAuthority;
@@ -794,6 +825,31 @@ function untilAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<{ valu
   });
 }
 
+/** Lets one caller at a time in, in the order they came. */
+class Turnstile {
+  #busy = false;
+  readonly #waiting = new Set<() => void>();
+
+  /** Runs `work` in this caller's turn. A caller whose `signal` aborts first leaves at once and `work` never runs. */
+  async run<T>(work: () => Promise<T>, signal: AbortSignal): Promise<T> {
+    if (signal.aborted) throw cancelled();
+    if (this.#busy) {
+      await new Promise<void>((resolve, reject) => {
+        const enter = () => { signal.removeEventListener("abort", leave); resolve(); };
+        const leave = () => { this.#waiting.delete(enter); reject(cancelled()); };
+        this.#waiting.add(enter);
+        signal.addEventListener("abort", leave, { once: true });
+      });
+    }
+    this.#busy = true;
+    try { return await work(); } finally {
+      // The next caller takes over without a moment in which a newcomer could pass it.
+      const [next] = this.#waiting;
+      if (next) { this.#waiting.delete(next); next(); } else this.#busy = false;
+    }
+  }
+}
+
 type CommitPoint = "entry" | "declared";
 interface EffectPlan { mode: "admitted" | "idle" | "provider"; commitPoint: CommitPoint; run: (input: unknown, scope: PhaseScope) => unknown }
 
@@ -856,6 +912,8 @@ export class OperationRunner {
   readonly #fingerprintKey: Buffer | null;
   /** Open bounded one-event streams per operation ID (`StreamOperation.wait`). */
   readonly #waiters = new Map<string, number>();
+  /** Shared by every `streamRelease`: one of them at a time asks for an event's admission. */
+  readonly #eventTurns = new Turnstile();
 
   constructor(private readonly runtime: OperationRuntime) {
     const key: unknown = runtime.fingerprintKey;
@@ -2914,13 +2972,16 @@ export class OperationRunner {
    * frees it (`releaseSlot`, once). A refusal comes back as thrown, with the
    * opening's references when its input parsed, so the caller can tell a
    * release policy's refusal by identity and take a fresh decision without
-   * opening the source again.
+   * opening the source again. `hooks.deliver` (`streamRelease`) receives each
+   * released event inside the admitted phase that decided it; a throw ends the
+   * stream like a denial. With `hooks.turns` an event waits for its turn there
+   * before it asks for admission.
    */
   private async openStream<I, E, P extends object>(operation: StreamOperation<I, E, P>, context: AuthenticationContext, raw: unknown,
-    options: RunOptions, hooks: { check?: (now: number) => void; holdSlot?: boolean }): Promise<StreamOpening<I, P>> {
+    options: RunOptions, hooks: { check?: (now: number) => void; holdSlot?: boolean; deliver?: (event: P) => void; turns?: Turnstile }): Promise<StreamOpening<I, P>> {
     const { admission } = this.runtime;
     const { signal } = options;
-    const { check, holdSlot } = hooks;
+    const { check, holdSlot, deliver, turns } = hooks;
     const operationId = typeof operation.id === "string" ? operation.id : "unknown";
     const created: { iterator: AsyncIterator<E> | null } = { iterator: null };
     let opened: { input: I; refs: Readonly<Record<string, ResourceRef>>; phase: Phase; iterator: AsyncIterator<E> };
@@ -3050,13 +3111,16 @@ export class OperationRunner {
         }
         let item: P | null;
         try {
-          item = await admission.run(() => {
+          const release = () => admission.run(() => {
             if (finished) return null;
             const phase = this.admit(context, gate, refs, check);
             if (!sameResolution(opened.phase.resources, phase.resources)) throw new OperationError("conflict", "resource_changed");
             const projected = synchronous(operation.projectEvent(value as E, phase.release), "projection_not_synchronous");
-            return projected === null ? null : releaseValue<P>(projected, operation.publicKeys);
+            const released = projected === null ? null : releaseValue<P>(projected, operation.publicKeys);
+            if (released !== null) deliver?.(released);
+            return released;
           }, { signal: stop.signal });
+          item = await (turns ? turns.run(release, stop.signal) : release());
         } catch (error) {
           if (finished) return done();
           return endWith(error);
@@ -3204,6 +3268,83 @@ export class OperationRunner {
         await opened.finish();
         opened.releaseSlot();
       }
+    }
+  }
+
+  /**
+   * Releases a long-lived stream (D3-8b), one that defines no `wait`: every
+   * event is decided, projected and written by `commit` in one synchronous
+   * admitted phase, so no revocation commits between the decision and the
+   * write. The stream runs through the shared core: no admission is held while
+   * the source is awaited, and the source is disposed exactly once, whatever
+   * ends the stream. An event the projection withholds writes nothing.
+   *
+   * One change reaches every open stream at once. The runner's streams take
+   * their events' phases one after another, so together they never hold more
+   * than one ticket of the admission queue and cannot fill it for ordinary
+   * requests. A stream that waits for its turn still ends at once on abort.
+   *
+   * The release policy (`eligible`, `connected`, `signal`) is checked first in
+   * the opening phase and in every event's phase; `deadline` bounds only the
+   * time until the first event. A refusal before the first event is written by
+   * `refuse` in a fresh admitted phase, or returned, exactly as for a wait's
+   * opening. After the first event nothing but events is ever written, and a
+   * denial ends the stream in silence. Resolves once the stream ended and its
+   * source was disposed; never rejects.
+   */
+  async streamRelease<P extends object>(operation: AnyOperation, context: AuthenticationContext, raw: unknown,
+    options: StreamReleaseOptions<P>): Promise<StreamReleaseResult> {
+    const { signal } = options;
+    const delivery: { state: "opening" | "open" | "stalled" | "failed" } = { state: "opening" };
+    try {
+      if (operation.kind !== "stream" || operation.wait !== undefined) throw new OperationError("internal", "invalid_operation");
+      // Capture the call's policy and writes before waiting for admission.
+      const { eligible, connected, deadline, commit, refuse, idempotencyKey } = options;
+      if (typeof eligible !== "function" || typeof connected !== "function" || typeof commit !== "function"
+        || !Number.isFinite(deadline) || (refuse !== undefined && typeof refuse !== "function")) {
+        throw new OperationError("invalid_request", "invalid_input");
+      }
+      const active = readDelivery(options, eligible, connected, deadline, signal, refuse);
+      const live = releaseCheck(options, eligible, connected, Number.POSITIVE_INFINITY, signal);
+      const check = (now: number) => { (delivery.state === "opening" ? active.check : live)(now); };
+      const deliver = (event: P) => {
+        let flowing: unknown;
+        try { flowing = synchronous(Reflect.apply(commit, options, [event]), "release_commit_failed"); } catch {
+          // Part of the event may be written: nothing follows it, and the thrown value goes nowhere.
+          delivery.state = "failed";
+          throw new OperationError("internal", "release_commit_failed");
+        }
+        delivery.state = flowing === true ? "open" : "stalled";
+        if (delivery.state === "stalled") throw new OperationError("unavailable", "stream_stalled", { retry: "retry" });
+      };
+      const opening = await this.openStream(operation as StreamOperation<unknown, unknown, P>, context, raw, { signal, idempotencyKey }, { check, deliver, turns: this.#eventTurns });
+      if (!opening.ok) {
+        const { error, gate, refs } = opening;
+        return await this.waitRefusal(active, error, () => {
+          if (refs) this.admit(context, gate, refs, active.check); else this.revalidate(context, gate, active.check);
+          throw error;
+        });
+      }
+      const { opened } = opening;
+      // Every event was already written in its own phase; an error item or `done` is the end.
+      for (;;) {
+        const item = await opened.events.next();
+        if (item.done || "error" in item.value) break;
+      }
+      await opened.finish();
+      const end = opened.state.end;
+      if (delivery.state === "failed") return { status: "commit_failed", error: failure(new OperationError("internal", "release_commit_failed"), null, undefined) };
+      if (delivery.state !== "opening") {
+        return { status: "ended", error: end.kind === "failed" && delivery.state === "open" ? failure(end.error, null, signal) : null };
+      }
+      if (signal?.aborted) throw cancelled();
+      const error = end.kind === "failed" ? end.error : new OperationError("unavailable", "stream_closed", { retry: "retry" });
+      return await this.waitRefusal(active, error, () => {
+        this.recheck(context, opened.gate, opened.refs, opened.resources, signal, active.check);
+        throw error;
+      });
+    } catch (error) {
+      return { status: "refused", error: failure(error, null, signal) };
     }
   }
 

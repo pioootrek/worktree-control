@@ -1,7 +1,8 @@
 "use client";
 
 import { useId, useRef, useState } from "react";
-import { Cpu, HardDrive, MemoryStick, FolderArchive, ListFilter } from "lucide-react";
+import { AlertTriangle, Cpu, HardDrive, MemoryStick, FolderArchive, ListFilter } from "lucide-react";
+import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -20,8 +21,11 @@ import { bytes, cacheBlock, currentMetrics, runtimeActive, storageRows, sumKnown
 import { McpSessionsPanel } from "@/features/mcp/mcp-sessions-panel";
 import { viewOf, type RegistrationViews } from "@/features/projects/registry-claims";
 import type { McpDiagnosticsRead } from "@/features/mcp/session-summary";
+import { useChangeRevision } from "@/features/events/live-changes";
+import { READ_FAILURE_KEYS } from "@/features/projects/project-management-model";
 import { registrationTarget } from "@/features/system/system-model";
 import { SystemFailure, type SystemSession } from "@/features/system/system-session";
+import { useSystemRead } from "@/features/system/use-system-read";
 import { WorktreeStoragePanel } from "./worktree-storage-panel";
 
 const ALL = "__all__";
@@ -44,6 +48,7 @@ export function ResourcesDashboard({ snapshots, aggregate, session, view, setVie
   const sectionRef = useRef<HTMLElement | null>(null);
   const focusReturn = useRef<DetailReturnTarget | null>(null);
   const rows = storageRows(snapshots);
+  const unread = snapshots.filter((snapshot) => snapshot.storageFailure !== null);
   const active = snapshots.filter(runtimeActive);
   const measured = snapshots.filter(currentMetrics);
   const available = rows.filter((row) => row.storage.totalBytes !== null);
@@ -104,6 +109,9 @@ export function ResourcesDashboard({ snapshots, aggregate, session, view, setVie
       <TabsContent value="sessions">{view === "sessions" && <McpSessionsPanel read={diagnostics} refresh={refreshDiagnostics} />}</TabsContent>
       <TabsContent value="storage">
         <p className="mb-3 text-xs text-muted-foreground">{t("resourceView.storageHint")}</p>
+        {unread.length ? <Alert variant="warning" className="mb-3" data-storage-unread><AlertTriangle aria-hidden /><AlertDescription>
+          <ul className="space-y-1">{unread.map(({ project: { id, name }, storageFailure }) => <li key={id}>{t("resourceView.storageUnread", { name })} {t(READ_FAILURE_KEYS[storageFailure!])}</li>)}</ul>
+        </AlertDescription></Alert> : null}
         <div className="space-y-2 xl:hidden">{range(diskRows).map((row) => <article key={row.key} data-resource-row className="rounded-lg border p-3"><div className="flex items-start justify-between gap-2"><div className="min-w-0"><p className="break-all font-medium">{row.worktree.branch ?? row.worktree.path}</p>{aggregate && <p className="text-xs text-muted-foreground">{row.snapshot.project.name}</p>}</div><strong className="shrink-0 font-mono text-sm">{bytes(row.storage.totalBytes)}</strong></div><div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground"><span>.next {bytes(row.storage.nextBytes)}</span>{row.storage.status !== "available" && <Badge variant="outline">{t(`resourceView.status.${row.storage.status}`)}</Badge>}{row.storage.measuredAt && <span>{new Date(row.storage.measuredAt).toLocaleString(locale)}</span>}</div><div className="mt-2 flex justify-end">{details("storage", row.key, `${row.snapshot.project.name} · ${row.worktree.branch ?? row.worktree.path}`)}</div></article>)}{!count && <p className="rounded-lg border p-4 text-sm text-muted-foreground">{t("resourceView.empty")}</p>}</div>
         <div className="hidden overflow-hidden rounded-lg border xl:block"><Table className="min-w-[850px]"><TableHeader><TableRow>{aggregate ? <TableHead>{t("aggregate.project")}</TableHead> : null}<TableHead>{t("storage.worktree")}</TableHead><TableHead>{t("storage.total")}</TableHead><TableHead>.next</TableHead><TableHead>node_modules</TableHead><TableHead>{t("resourceView.measured")}</TableHead><TableHead className="text-right">{t("row.actions")}</TableHead></TableRow></TableHeader><TableBody>
           {range(diskRows).map((row) => <TableRow key={row.key}>{aggregate ? <TableCell className="max-w-36 truncate" title={row.snapshot.project.name}>{row.snapshot.project.name}</TableCell> : null}<TableCell className="max-w-72"><p className="truncate font-mono text-xs font-semibold" title={row.worktree.branch ?? row.worktree.path}>{row.worktree.branch ?? "detached"}</p><p className="truncate text-xs text-muted-foreground" title={row.worktree.path}>{row.worktree.path}</p></TableCell><TableCell className="whitespace-nowrap font-mono text-xs">{bytes(row.storage.totalBytes)}</TableCell><TableCell className="whitespace-nowrap font-mono text-xs">{bytes(row.storage.nextBytes)}</TableCell><TableCell className="whitespace-nowrap font-mono text-xs">{bytes(row.storage.nodeModulesBytes)}</TableCell><TableCell className="text-xs text-muted-foreground">{row.storage.measuredAt ? <p className="whitespace-nowrap">{new Date(row.storage.measuredAt).toLocaleString(locale, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })}</p> : null}{row.storage.status !== "available" ? <Badge variant="outline">{t(`resourceView.status.${row.storage.status}`)}</Badge> : null}</TableCell><TableCell className="text-right">{details("storage", row.key, `${row.snapshot.project.name} · ${row.worktree.branch ?? row.worktree.path}`)}</TableCell></TableRow>)}
@@ -114,7 +122,7 @@ export function ResourcesDashboard({ snapshots, aggregate, session, view, setVie
         <p className="mb-3 text-xs text-muted-foreground">{t("resourceView.serverHint")}</p>
         <div className="space-y-2 xl:hidden">{serverRows.slice(currentPage * 10, currentPage * 10 + 10).map((snapshot) => <article key={snapshot.project.id} data-resource-row className="rounded-lg border p-3"><div className="flex items-start justify-between gap-2"><div className="min-w-0"><p className="break-words font-medium">{snapshot.project.name}</p>{runtimeActive(snapshot) && <p className="break-all text-xs text-muted-foreground">{snapshot.worktrees.find((w) => w.path === snapshot.runtime.worktreePath)?.branch ?? snapshot.runtime.worktreePath}</p>}</div><RuntimeBadge phase={snapshot.runtime.phase} noServer={withoutServer(snapshot)} /></div><p className="mt-2 text-sm">{t("resources.memoryNow")}: {bytes(currentMetrics(snapshot) ? snapshot.runtime.resources.currentRssBytes : null)} · {t("resources.cpu")}: {percent(currentMetrics(snapshot) ? snapshot.runtime.resources.cpuPercent : null)}</p><div className="mt-2 flex justify-end">{details("servers", snapshot.project.id, snapshot.project.name)}</div></article>)}{!count && <p className="rounded-lg border p-4 text-sm text-muted-foreground">{t("resourceView.empty")}</p>}</div>
         <div className="hidden overflow-hidden rounded-lg border xl:block"><Table className="min-w-[850px]"><TableHeader><TableRow><TableHead>{t("aggregate.project")}</TableHead><TableHead>{t("storage.worktree")}</TableHead><TableHead>{t("resourceView.state")}</TableHead><TableHead>{t("resources.memoryNow")}</TableHead><TableHead>{t("resources.cpu")}</TableHead><TableHead>{t("resources.processes")}</TableHead><TableHead>{t("resourceView.measured")}</TableHead><TableHead className="text-right">{t("row.actions")}</TableHead></TableRow></TableHeader><TableBody>
-          {serverRows.slice(currentPage * 10, currentPage * 10 + 10).map((snapshot) => <TableRow key={snapshot.project.id}><TableCell>{snapshot.project.name}</TableCell><TableCell className="max-w-64 truncate font-mono text-xs" title={snapshot.runtime.worktreePath ?? undefined}>{runtimeActive(snapshot) ? snapshot.worktrees.find((w) => w.path === snapshot.runtime.worktreePath)?.branch ?? snapshot.runtime.worktreePath ?? "—" : "—"}</TableCell><TableCell><RuntimeBadge phase={snapshot.runtime.phase} noServer={withoutServer(snapshot)} /></TableCell><TableCell className="whitespace-nowrap">{bytes(currentMetrics(snapshot) ? snapshot.runtime.resources.currentRssBytes : null)}</TableCell><TableCell>{percent(currentMetrics(snapshot) ? snapshot.runtime.resources.cpuPercent : null)}</TableCell><TableCell>{currentMetrics(snapshot) ? snapshot.runtime.resources.processCount ?? "—" : "—"}</TableCell><TableCell className="text-xs text-muted-foreground">{currentMetrics(snapshot) && snapshot.runtime.resources.sampleAgeSeconds !== null ? t("resources.sampleAge", { seconds: snapshot.runtime.resources.sampleAgeSeconds }) : t(`resources.status.${snapshot.runtime.resources?.status ?? "idle"}`)}</TableCell><TableCell className="text-right">{details("servers", snapshot.project.id, snapshot.project.name)}</TableCell></TableRow>)}
+          {serverRows.slice(currentPage * 10, currentPage * 10 + 10).map((snapshot) => <TableRow key={snapshot.project.id}><TableCell>{snapshot.project.name}</TableCell><TableCell className="max-w-64 truncate font-mono text-xs" title={snapshot.runtime.worktreePath ?? undefined}>{runtimeActive(snapshot) ? snapshot.worktrees.find((w) => w.path === snapshot.runtime.worktreePath)?.branch ?? snapshot.runtime.worktreePath ?? "—" : "—"}</TableCell><TableCell><RuntimeBadge phase={snapshot.runtime.phase} noServer={withoutServer(snapshot)} /></TableCell><TableCell className="whitespace-nowrap">{bytes(currentMetrics(snapshot) ? snapshot.runtime.resources.currentRssBytes : null)}</TableCell><TableCell>{percent(currentMetrics(snapshot) ? snapshot.runtime.resources.cpuPercent : null)}</TableCell><TableCell>{currentMetrics(snapshot) ? snapshot.runtime.resources.processCount ?? "—" : "—"}</TableCell><TableCell className="text-xs text-muted-foreground">{currentMetrics(snapshot) && snapshot.runtime.resources.sampleAgeSeconds !== null ? t("resources.sampleAge", { seconds: snapshot.runtime.resources.sampleAgeSeconds }) : t(`resources.status.${snapshot.runtime.resources.status}`)}</TableCell><TableCell className="text-right">{details("servers", snapshot.project.id, snapshot.project.name)}</TableCell></TableRow>)}
           {!count ? <TableRow><TableCell colSpan={8} className="h-24 text-center text-muted-foreground">{t("resourceView.empty")}</TableCell></TableRow> : null}
         </TableBody></Table></div>
       </TabsContent>
@@ -122,10 +130,34 @@ export function ResourcesDashboard({ snapshots, aggregate, session, view, setVie
     </Tabs>
     <Sheet open={!!selectedSnapshot} onOpenChange={(open) => { if (!open) setSelection(null); }}><SheetContent closeLabel={t("common.close")} className="overflow-y-auto data-[side=right]:w-full data-[side=right]:sm:max-w-xl" onCloseAutoFocus={(event) => { event.preventDefault(); restoreDetailFocus(sectionRef.current, focusReturn.current); focusReturn.current = null; }}>
       {selectedSnapshot ? <><SheetHeader className="pr-12"><SheetTitle className="break-all">{selectedSnapshot.project.name}{selectedRow ? ` · ${selectedRow.worktree.branch ?? "detached"}` : ""}</SheetTitle><SheetDescription className="break-all">{selectedRow?.worktree.path ?? selectedServer?.runtime.worktreePath ?? t("resourceView.noServers")}</SheetDescription></SheetHeader><div className="space-y-4 px-4 pb-6">
-        {selectedRow ? <WorktreeStoragePanel key={selectedRow.key} name={selectedRow.snapshot.project.name} worktreePath={selectedRow.worktree.path} selected={selectedRow.storage} blockedReason={blockText} readOnly={selectedRow.worktree.prunable} refresh={(path) => refresh(selectedRow, path)} deleteCache={(path) => deleteCache(selectedRow, path)} /> : <ResourceMonitor resources={selectedServer?.runtime.resources ?? EMPTY_RESOURCES} />}
+        {selectedRow ? <StorageDetails key={selectedRow.key} row={selectedRow} session={session} blockedReason={blockText} refresh={(path) => refresh(selectedRow, path)} deleteCache={(path) => deleteCache(selectedRow, path)} /> : <ResourceMonitor resources={selectedServer?.runtime.resources ?? EMPTY_RESOURCES} />}
       </div></> : null}
     </SheetContent></Sheet>
   </section>;
+}
+
+/** The history and largest directories of one worktree, which only a read of that tree alone releases. */
+function StorageDetails({ row, session, blockedReason, refresh, deleteCache }: {
+  row: StorageRow; session: SystemSession | null; blockedReason: string | null;
+  refresh: (path: string) => Promise<void>; deleteCache: (path: string) => Promise<void>;
+}) {
+  const { t } = useI18n();
+  const registrationId = row.snapshot.project.id;
+  const changes = useChangeRevision(["storage"], registrationId);
+  // The own writes read again as well, for a time without the event stream; a failed one may have had an effect.
+  const [writes, setWrites] = useState(0);
+  const thenRead = (write: (path: string) => Promise<void>) => async (path: string) => {
+    try { await write(path); } finally { setWrites(count => count + 1); }
+  };
+  const read = useSystemRead(session, "storage.read", { registrationId, worktreePaths: [row.worktree.path] }, { revision: `${changes}:${writes}` });
+  const { value } = read;
+  return <>
+    {read.failure && <Alert variant="warning" role="alert" data-storage-detail-failure><AlertTriangle aria-hidden /><AlertDescription>{read.failure}</AlertDescription></Alert>}
+    {!value && !read.failure && <p role="status" className="text-sm text-muted-foreground">{t("accountSystem.loading")}</p>}
+    <WorktreeStoragePanel name={row.snapshot.project.name} worktreePath={row.worktree.path} readOnly={row.worktree.prunable} blockedReason={blockedReason}
+      refresh={thenRead(refresh)} deleteCache={thenRead(deleteCache)}
+      selected={value && { ...value.snapshots[0], history: value.detail?.history ?? [], topDirectories: value.detail?.topDirectories ?? [] }} />
+  </>;
 }
 
 function Filter({ label, value, onChange, options }: { label: string; value: string; onChange: (value: string) => void; options: string[][] }) {

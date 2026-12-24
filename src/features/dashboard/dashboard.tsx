@@ -17,7 +17,8 @@ import { useClaimRenewal } from "@/features/projects/use-claim-renewal";
 import { useRegistrationActions } from "@/features/projects/use-registration-actions";
 import { FULL_ACCESS } from "@/features/configuration/configuration-model";
 import { useConfigurationSession, type ConfigurationControls } from "@/features/configuration/use-configuration-session";
-import { CapacityDialog, type CapacityView } from "@/features/runtime/capacity-dialog";
+import { CapacityDialog } from "@/features/runtime/capacity-dialog";
+import { LiveChanges } from "@/features/events/live-changes";
 import { useSystemSession } from "@/features/system/system-session";
 import { LogsDashboard } from "@/features/logs/logs-dashboard";
 import { ResourcesDashboard } from "@/features/storage/resources-dashboard";
@@ -38,7 +39,8 @@ import { ALL_PROJECTS, useProjectSelection } from "./project-selection";
 import { KnowledgeDashboard } from "@/features/knowledge/knowledge-dashboard";
 import { DevVaultDashboard } from "@/features/dev-vault/dev-vault-dashboard";
 import { AccessTokenForm } from "./access-token-form";
-import { OPEN_ACCESS, refreshFailureHidesProjects, type DashboardData, type RefreshFailure, useDashboard } from "./use-dashboard";
+import { UNKNOWN_MCP_STATUS } from "./defaults";
+import { OPEN_ACCESS, refreshFailureHidesProjects, type RefreshFailure, useDashboard } from "./use-dashboard";
 
 type SystemDialog = "capacity" | "queue" | "mcp" | "backups" | "user-backups" | "accounts";
 
@@ -75,15 +77,11 @@ const REFRESH_FAILURE_TEXT: Record<RefreshFailure, TranslationKey> = {
   connectionLost: "dashboard.connectionLost",
 };
 
-/** The aggregate's server limit in the operations' terms: a holder's `projectId` there is its registration. */
-const capacityView = ({ holders, ...status }: DashboardData["capacity"]): CapacityView =>
-  ({ ...status, holders: holders.map(({ projectId, projectName, phase }) => ({ registrationId: projectId, registrationName: projectName, phase })) });
-
 export function Dashboard() {
   const { locale, setLocale, t } = useI18n();
   const [section, setSection] = useState<ProjectSection>("worktrees");
   const [resourceView, setResourceView] = useState("storage");
-  const { mcpDiagnostics, refreshMcpDiagnostics, data, observedAt, token, accessRequired, signIn, signOut, loading, projectsUnavailable, incompleteProjects, registryParents, registryViews, refreshFailure, error, notice, notify, dismissNotice, mutate, setError, runningCount, knowledge, knowledgeChange, userBackupsSession, sessionGeneration, projectsListed, refreshProjects, refreshConfiguration, refreshTests, refreshSystem } = useDashboard(section === "resources" && resourceView === "sessions");
+  const { mcpDiagnostics, refreshMcpDiagnostics, data, changes, observedAt, token, accessRequired, signIn, signOut, loading, projectsUnavailable, incompleteProjects, registryParents, registryViews, refreshFailure, error, notice, notify, dismissNotice, setError, runningCount, knowledge, knowledgeChange, userBackupsSession, sessionGeneration, projectsListed, refreshProjects, refreshRegistration, refreshConfiguration, refreshWorktrees, refreshTests, refreshSystem } = useDashboard(section === "resources" && resourceView === "sessions");
   useEffect(() => {
     const sync = () => {
       const view = new URLSearchParams(window.location.search).get("view");
@@ -120,7 +118,7 @@ export function Dashboard() {
    */
   const projectManagement = knowledge !== null && projectsListed;
   // Claim and runtime actions of every registration: the shared operations under this session's own credential and
-  // the tab's coordination handle. A claim comes from the registry's views, never from the aggregate.
+  // the tab's coordination handle.
   const resolveDetail = useCallback(async (registrationId: string, signal?: AbortSignal): Promise<ClaimedRegistrationStatus | null> => {
     const projectId = registryParents.get(registrationId);
     // A registration of no project carries its claim fields in the list; there is no detail to read for it.
@@ -131,7 +129,7 @@ export function Dashboard() {
   }, [knowledge, registryParents]);
   const { controlsFor, renewOwn } = useRegistrationActions({
     credential: knowledge?.credential ?? null, tab: knowledge?.coordination ?? null, views: registryViews,
-    notify, onChanged: refreshProjects, onSessionLost: knowledge?.onSessionLost ?? refreshProjects, resolveDetail,
+    notify, onChanged: refreshRegistration, onSessionLost: knowledge?.onSessionLost ?? refreshProjects, resolveDetail,
   });
   // Configuration, profiles and presets (D3-6) of every registration: the shared operations under the same credential and
   // binding. An installation session holds full authority, so every control is offered; the controller decides each.
@@ -150,7 +148,7 @@ export function Dashboard() {
     notify, onChanged: refreshTests, onSessionLost: knowledge?.onSessionLost ?? refreshProjects,
   });
   // Storage, the server limit, runtime logs, directories and Godot Web (D3-8a): the shared operations under the same
-  // credential and binding. What the panels show still comes with the aggregate, refreshed after a write.
+  // credential and binding.
   const systemSession = useSystemSession({
     credential: knowledge?.credential ?? null, tab: knowledge?.coordination ?? null,
     notify, onChanged: refreshSystem, onSessionLost: knowledge?.onSessionLost ?? refreshProjects,
@@ -244,6 +242,9 @@ export function Dashboard() {
   const { dark, toggle: toggleTheme } = useTheme();
   const { selectedProjectId, selectProject } = useProjectSelection();
   const allProjects = selectedProjectId === ALL_PROJECTS;
+  // Unknown until its first read answered: an unread state is not an unavailable one.
+  const mcpUnavailable = !loading && !accessRequired && (data.mcp?.phase === "stopped" || data.mcp?.phase === "unknown");
+  const mcp = data.mcp ?? UNKNOWN_MCP_STATUS;
   const selectedSnapshot = data.projects.find(({ project }) => project.id === selectedProjectId) ?? data.projects[0];
 
   const selectSection = (next: ProjectSection) => {
@@ -275,6 +276,7 @@ export function Dashboard() {
   const sectionLabel = t(projectSections.find((item) => item.id === section)!.label);
 
   return (
+    <LiveChanges value={changes}>
     <SidebarProvider style={{ "--sidebar-width": "13.5rem" } as CSSProperties}>
       <ProjectNavigation section={section} projectName={allProjects ? t("projectSwitcher.all") : selectedSnapshot?.project.name} onSelect={selectSection} />
       <main className="min-w-0 flex-1">
@@ -288,16 +290,16 @@ export function Dashboard() {
           </div>
           <div className="flex shrink-0 items-center gap-1 sm:gap-2">
             <DropdownMenu open={systemOpen} onOpenChange={setSystemOpen}>
-              <DropdownMenuTrigger asChild><Button ref={systemTrigger} variant="ghost" size="sm" aria-label={t("layout.system")} className="px-2 sm:px-3"><Gauge aria-hidden /><span className="hidden sm:inline">{t("layout.system")}</span>{(error || refreshFailure || (!loading && !accessRequired && (data.mcp.phase === "stopped" || data.mcp.phase === "unknown"))) && <span className="size-2 rounded-full bg-destructive" aria-hidden />}</Button></DropdownMenuTrigger>
+              <DropdownMenuTrigger asChild><Button ref={systemTrigger} variant="ghost" size="sm" aria-label={t("layout.system")} className="px-2 sm:px-3"><Gauge aria-hidden /><span className="hidden sm:inline">{t("layout.system")}</span>{(error || refreshFailure || mcpUnavailable) && <span className="size-2 rounded-full bg-destructive" aria-hidden />}</Button></DropdownMenuTrigger>
               <DropdownMenuContent align="end" className="w-64" onCloseAutoFocus={(event) => { if (systemDialog || projectDialogOpen) event.preventDefault(); }}>
                 {!loading && !accessRequired && <DropdownMenuLabel>{dashboardSummary(locale, runningCount, data.projects.length)}</DropdownMenuLabel>}
                 {projectManagement && <DropdownMenuItem onSelect={() => openProjectDialog("manage", "system")}><FolderCog aria-hidden />{t("project.manage")}</DropdownMenuItem>}
-                <DropdownMenuItem onSelect={() => openSystemDialog("capacity")}><Gauge aria-hidden />{t("capacity.openSettings")}<span className="ml-auto tabular-nums text-muted-foreground">{data.capacity.enabled ? `${data.capacity.used}/${data.capacity.limit}` : data.capacity.used}</span></DropdownMenuItem>
+                <DropdownMenuItem onSelect={() => openSystemDialog("capacity")}><Gauge aria-hidden />{t("capacity.openSettings")}<span className="ml-auto tabular-nums text-muted-foreground">{!data.capacity ? "—" : data.capacity.enabled ? `${data.capacity.used}/${data.capacity.limit}` : data.capacity.used}</span></DropdownMenuItem>
                 <DropdownMenuItem onSelect={() => openSystemDialog("queue")}><TestTube2 aria-hidden />{t("tests.openSettings")}<span className="ml-auto tabular-nums text-muted-foreground">{data.testQueue.status ? `${data.testQueue.status.running}/${data.testQueue.status.limit}${data.testQueue.status.queued ? ` +${data.testQueue.status.queued}` : ""}` : "—"}</span></DropdownMenuItem>
                 <DropdownMenuItem onSelect={() => openSystemDialog("user-backups")}><Gauge aria-hidden />{t("userBackups.title")}</DropdownMenuItem>
                 {token.startsWith("wsi_") && <DropdownMenuItem onSelect={() => openSystemDialog("backups")}><Gauge aria-hidden />{t("backups.title")}</DropdownMenuItem>}
                 <DropdownMenuItem onSelect={() => openSystemDialog("accounts")}><Users aria-hidden />{t("accountAdmin.title")}</DropdownMenuItem>
-                <DropdownMenuItem onSelect={() => openSystemDialog("mcp")}><Radio aria-hidden />{t("mcp.openStatus")}<span className="ml-auto text-muted-foreground">{t(`mcp.phase.${data.mcp.phase}`)}</span></DropdownMenuItem>
+                <DropdownMenuItem onSelect={() => openSystemDialog("mcp")}><Radio aria-hidden />{t("mcp.openStatus")}<span className="ml-auto text-muted-foreground">{data.mcp ? t(`mcp.phase.${data.mcp.phase}`) : "—"}</span></DropdownMenuItem>
               </DropdownMenuContent>
             </DropdownMenu>
             <DropdownMenu open={preferencesOpen} onOpenChange={setPreferencesOpen}>
@@ -319,9 +321,9 @@ export function Dashboard() {
         {systemDialog === "user-backups" && <UserSchedulesDialog key={`user-backups:${sessionGeneration}:${userBackupsSession}`} token="" restore={Boolean(token) && !loading && !accessRequired} onOpenChange={changeSystemDialog("user-backups")} returnFocus={returnToSystem} />}
         {systemDialog === "accounts" && <InstallationAccountsDialog key={`accounts:${sessionGeneration}`} token={token} openAccess={OPEN_ACCESS} onOpenChange={changeSystemDialog("accounts")} returnFocus={returnToSystem} />}
         {systemDialog === "backups" && <BackupsDialog key={`backups:${sessionGeneration}`} token={token} open onOpenChange={changeSystemDialog("backups")} returnFocus={returnToSystem} />}
-        <CapacityDialog key={`capacity:${sessionGeneration}`} status={capacityView(data.capacity)} session={systemSession} open={systemDialog === "capacity"} onOpenChange={changeSystemDialog("capacity")} returnFocus={returnToSystem} />
+        <CapacityDialog key={`capacity:${sessionGeneration}`} status={data.capacity} session={systemSession} open={systemDialog === "capacity"} onOpenChange={changeSystemDialog("capacity")} returnFocus={returnToSystem} />
         <TestQueueDialog key={`queue:${sessionGeneration}`} queue={data.testQueue} session={testRunSession} open={systemDialog === "queue"} onOpenChange={changeSystemDialog("queue")} returnFocus={returnToSystem} />
-        <McpStatusDialog key={`mcp:${sessionGeneration}`} status={data.mcp} open={systemDialog === "mcp"} onOpenChange={changeSystemDialog("mcp")} returnFocus={returnToSystem} />
+        <McpStatusDialog key={`mcp:${sessionGeneration}`} status={mcp} open={systemDialog === "mcp"} onOpenChange={changeSystemDialog("mcp")} returnFocus={returnToSystem} />
         {/*
           The one project management dialog: Add project, Manage projects and a card's detach all open it. It reads the
           registry itself on opening, with this session's credential and tab binding, and reports a change it made,
@@ -342,8 +344,8 @@ export function Dashboard() {
             {...(projectDialog.projectId === null ? {} : { initialProjectId: projectDialog.projectId })}
           />
         )}
-        {data.authentication?.mode === "open" && <p className="border-b border-destructive/30 bg-destructive/10 px-4 py-1.5 text-xs font-medium text-destructive sm:px-5">{t("access.openMode", { listen: data.authentication.listen })}</p>}
-        {!loading && !accessRequired && (data.mcp.phase === "stopped" || data.mcp.phase === "unknown") && <p className="border-b border-destructive/30 bg-destructive/10 px-4 py-1.5 text-xs font-medium text-destructive sm:px-5">{t("layout.mcpUnavailable", { state: t(`mcp.phase.${data.mcp.phase}`) })}</p>}
+        {token === OPEN_ACCESS && <p className="border-b border-destructive/30 bg-destructive/10 px-4 py-1.5 text-xs font-medium text-destructive sm:px-5">{t("access.openMode", { listen: data.listen ?? "—" })}</p>}
+        {mcpUnavailable && <p className="border-b border-destructive/30 bg-destructive/10 px-4 py-1.5 text-xs font-medium text-destructive sm:px-5">{t("layout.mcpUnavailable", { state: t(`mcp.phase.${mcp.phase}`) })}</p>}
 
         <div className="mx-auto max-w-[1460px] px-3 py-4 sm:px-5 sm:py-5 lg:px-6">
 
@@ -400,7 +402,7 @@ export function Dashboard() {
           projectsUnavailable || incompleteProjects.length > 0 || !projectManagement ? null : <EmptyState buttonRef={emptyAddTrigger} onAdd={() => openProjectDialog("create", "project", { trigger: emptyAddTrigger.current ?? undefined })} onManage={trigger => openProjectDialog("manage", "project", { trigger })} />
         ) : (
           <section id="projects" className="grid gap-7" aria-label={t("dashboard.projects")}>
-            {section === "vault" ? <DevVaultDashboard key={token} snapshot={allProjects ? undefined : selectedSnapshot} aggregate={allProjects} /> : section === "logs" ? <LogsDashboard key={allProjects ? ALL_PROJECTS : selectedSnapshot?.project.id} snapshots={allProjects ? data.projects : selectedSnapshot ? [selectedSnapshot] : []} aggregate={allProjects} session={systemSession} /> : section === "resources" ? <ResourcesDashboard view={resourceView} setView={setResourceView} diagnostics={mcpDiagnostics} refreshDiagnostics={refreshMcpDiagnostics} key={allProjects ? ALL_PROJECTS : selectedSnapshot?.project.id} snapshots={allProjects ? data.projects : selectedSnapshot ? [selectedSnapshot] : []} aggregate={allProjects} session={systemSession} views={registryViews} /> : section === "analysis" ? <TelemetryDashboard key={allProjects ? ALL_PROJECTS : selectedSnapshot?.project.id} snapshot={allProjects ? undefined : selectedSnapshot} aggregate={allProjects} session={testRunSession} /> : section === "tests" ? <TestsDashboard now={observedAt} key={allProjects ? ALL_PROJECTS : selectedSnapshot?.project.id} snapshots={allProjects ? data.projects : selectedSnapshot ? [selectedSnapshot] : []} aggregate={allProjects} configuration={configuration} enqueue={enqueue} session={testRunSession} onTestsChanged={refreshTests} mutate={mutate} setError={setError} /> : allProjects && section === "worktrees" ? <AllProjectsWorktrees snapshots={data.projects} controlsFor={controlsFor} mutate={mutate} setError={setError} onOpenLogs={openFailedLogs} /> : (allProjects ? data.projects : selectedSnapshot ? [selectedSnapshot] : []).map((snapshot) => <ProjectCard key={snapshot.project.id} snapshot={snapshot} section={section} controls={controlsFor(snapshot.project.id, snapshot.project.name)} configuration={configuration} mutate={mutate} setError={setError} system={systemSession} onOpenLogs={openFailedLogs} onDetach={projectManagement ? (registrationId, trigger) => openProjectDialog("detach", "project", { registrationId, projectId: registryParents.get(registrationId) ?? null, trigger }) : undefined} />)}
+            {section === "vault" ? <DevVaultDashboard key={token} snapshot={allProjects ? undefined : selectedSnapshot} aggregate={allProjects} /> : section === "logs" ? <LogsDashboard key={allProjects ? ALL_PROJECTS : selectedSnapshot?.project.id} snapshots={allProjects ? data.projects : selectedSnapshot ? [selectedSnapshot] : []} aggregate={allProjects} session={systemSession} /> : section === "resources" ? <ResourcesDashboard view={resourceView} setView={setResourceView} diagnostics={mcpDiagnostics} refreshDiagnostics={refreshMcpDiagnostics} key={allProjects ? ALL_PROJECTS : selectedSnapshot?.project.id} snapshots={allProjects ? data.projects : selectedSnapshot ? [selectedSnapshot] : []} aggregate={allProjects} session={systemSession} views={registryViews} /> : section === "analysis" ? <TelemetryDashboard key={allProjects ? ALL_PROJECTS : selectedSnapshot?.project.id} snapshot={allProjects ? undefined : selectedSnapshot} aggregate={allProjects} session={testRunSession} /> : section === "tests" ? <TestsDashboard now={observedAt} key={allProjects ? ALL_PROJECTS : selectedSnapshot?.project.id} snapshots={allProjects ? data.projects : selectedSnapshot ? [selectedSnapshot] : []} aggregate={allProjects} configuration={configuration} enqueue={enqueue} session={testRunSession} onTestsChanged={refreshTests} onDiscover={refreshWorktrees} setError={setError} /> : allProjects && section === "worktrees" ? <AllProjectsWorktrees snapshots={data.projects} controlsFor={controlsFor} onDiscover={refreshWorktrees} setError={setError} onOpenLogs={openFailedLogs} /> : (allProjects ? data.projects : selectedSnapshot ? [selectedSnapshot] : []).map((snapshot) => <ProjectCard key={snapshot.project.id} snapshot={snapshot} section={section} controls={controlsFor(snapshot.project.id, snapshot.project.name)} configuration={configuration} onDiscover={() => refreshWorktrees([snapshot.project.id])} setError={setError} system={systemSession} onOpenLogs={openFailedLogs} onDetach={projectManagement ? (registrationId, trigger) => openProjectDialog("detach", "project", { registrationId, projectId: registryParents.get(registrationId) ?? null, trigger }) : undefined} />)}
           </section>
         )}
         </div>
@@ -409,5 +411,6 @@ export function Dashboard() {
         </footer>
       </main>
     </SidebarProvider>
+    </LiveChanges>
   );
 }

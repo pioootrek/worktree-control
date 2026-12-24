@@ -1,11 +1,18 @@
 import { expect, test, type Locator, type Page } from "@playwright/test";
-import { dashboardFixture, FIXTURE_INSTALLATION_TOKEN, mountDashboard } from "./dashboard-fixture";
+import { dashboardFixture, emitChange, FIXTURE_INSTALLATION_TOKEN, mountDashboard, openStreams, type FixtureDashboard } from "./dashboard-fixture";
 import { mcpCoordinationFixture, mcpDiagnosticsFixture } from "./mcp-sessions-fixture";
 import { openPreferences, selectLanguage } from "./shell-actions";
 import { disabledDiagnostics, systemRefusal } from "./system-fixture";
 import { translate } from "../../src/i18n/messages";
 
 const DENIED = systemRefusal("forbidden", 403, "permission_denied", null);
+
+/** The dashboard after its own first reads of the diagnostics, so a test counts the Sessions view's reads alone. */
+async function mountStarted(page: Page, data: FixtureDashboard) {
+  const f = await mountDashboard(page, data);
+  await expect.poll(() => f.system.calls.filter(call => call.operation === "diagnostics.mcp").length).toBe(2);
+  return f;
+}
 
 for (const width of [320, 390, 1366, 1440]) {
   test(`MCP sessions observations and accessible sorting at ${width}px`, async ({ page }) => {
@@ -52,7 +59,7 @@ for (const width of [320, 390, 1366, 1440]) {
 test("MCP polling is active-only, non-overlapping, stale on error and clears denied observations", async ({ page }) => {
   await page.clock.install();
   const data = dashboardFixture();
-  const { errors } = await mountDashboard(page, data);
+  const { errors } = await mountStarted(page, data);
   let reads = 0;
   let outcome: "ok" | "error" | "denied" = "ok";
   await page.route("**/api/operations/diagnostics.mcp", route => { reads++; return route.fulfill(outcome === "ok" ? { json: mcpDiagnosticsFixture() } : outcome === "denied" ? DENIED : systemRefusal("unavailable", 503, "diagnostics_unavailable", null, "retry")); });
@@ -94,11 +101,7 @@ test("MCP polling is active-only, non-overlapping, stale on error and clears den
   await page.clock.runFor(10_000);
   expect(reads).toBe(deniedReads);
   data.projects[0].runtime.phase = "running";
-  await page.evaluate(() => {
-    (window as unknown as { fixtureEvents: { emit(type: string, data: unknown): void } }).fixtureEvents.emit("changed", {
-      epoch: "fixture", revision: 1, kinds: ["runtime"], projectIds: ["web"], allProjects: false,
-    });
-  });
+  await emitChange(page, ["runtime"], ["web"]);
   await expect(page.locator("[data-resources-dashboard]")).toContainText(translate("pl", "resourceView.activeServers", { count: 1 }));
   await page.clock.runFor(10_000);
   expect(reads).toBe(deniedReads);
@@ -113,7 +116,7 @@ test("MCP loading read is cancelled when leaving Sessions; empty and disabled re
   await page.clock.install();
   const data = dashboardFixture();
   data.projects = [];
-  await mountDashboard(page, data);
+  await mountStarted(page, data);
   let release = () => {};
   let reads = 0;
   await page.route("**/api/operations/diagnostics.mcp", async route => {
@@ -153,7 +156,7 @@ test("held and timed-out diagnostics leave runtime metrics updating independentl
   });
   const data = dashboardFixture();
   data.projects[0].runtime.phase = "running";
-  const { errors } = await mountDashboard(page, data);
+  const { errors } = await mountStarted(page, data);
   let metricsReads = 0;
   let diagnosticsReads = 0;
   let release = () => {};
@@ -185,7 +188,7 @@ test("held and timed-out diagnostics leave runtime metrics updating independentl
   await expect(panel).toContainText("Could not refresh sessions");
   await expect.poll(() => metricsReads).toBeGreaterThan(heldReads);
   await expect(page.locator("[data-resource-metrics]")).toContainText(`${metricsReads.toFixed(1)} MiB`);
-  await expect.poll(() => page.evaluate(() => (window as unknown as { fixtureEvents: { active: number } }).fixtureEvents.active)).toBe(1);
+  await expect.poll(() => openStreams(page)).toBe(1);
   release();
   expect(errors).toEqual([]);
 });
