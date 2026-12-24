@@ -10,6 +10,17 @@ export type SettlementDecision =
   | { kind: "failed"; code: WebExportFailureCode; message: string }
   | { kind: "ignored" };
 
+/** A rebuild that somebody asked for. Its requester is checked again when the export is enqueued. */
+export interface ManualRebuild {
+  /** Throws when the requester may no longer rebuild. */
+  recheck(): unknown;
+  /** The request was refused. Exports the preview starts by itself are unaffected. */
+  dropped(): void;
+}
+
+/** What one export is for: the preview's own reasons, manual requests, or both. */
+export interface ExportWork { readonly automatic: boolean; readonly manual: readonly ManualRebuild[] }
+
 /**
  * State of one active Godot Web runtime: at most one export in flight and
  * at most one coalesced follow-up. A disposed session never publishes.
@@ -21,9 +32,10 @@ export class WebExportSession {
   activeRunId: string | null = null;
   enqueueing = false;
   initializing = false;
-  /** Set when a request arrives while an export is queued, running or being enqueued. */
+  /** The preview itself (start, source change, supersession) needs an export that has not been taken yet. */
   pending = false;
-  manualPending = false;
+  /** Manual requests that no export has taken yet. */
+  private manual: ManualRebuild[] = [];
   autoPaused = false;
   consecutiveSuperseded = 0;
   lastRunId: string | null = null;
@@ -41,17 +53,34 @@ export class WebExportSession {
   }
 
   /** Returns true when the caller should enqueue a new export now. */
-  request(reason: "start" | "change" | "manual"): boolean {
+  request(reason: "start" | "change"): boolean {
     if (this.disposed) return false;
     if (reason === "change") this.sourceChanged();
-    if (reason === "manual") { this.autoPaused = false; this.consecutiveSuperseded = 0; }
     if (reason === "change" && this.autoPaused) return false;
-    if (this.busy) {
-      this.pending = true;
-      if (reason === "manual") this.manualPending = true;
-      return false;
-    }
-    return true;
+    this.pending = true;
+    return !this.busy;
+  }
+
+  /** As `request`. A pause of automatic rebuilds ends only when the request passes its check (`resume`). */
+  requestManual(request: ManualRebuild): boolean {
+    if (this.disposed) return false;
+    this.manual.push(request);
+    return !this.busy;
+  }
+
+  get hasWork(): boolean { return this.pending || this.manual.length > 0; }
+
+  /** Hands the waiting work to one export. Later requests wait for the next one. */
+  takeWork(): ExportWork {
+    const work = { automatic: this.pending, manual: this.manual };
+    this.pending = false;
+    this.manual = [];
+    return work;
+  }
+
+  resume(): void {
+    this.autoPaused = false;
+    this.consecutiveSuperseded = 0;
   }
 
   /** Classifies a settled export run. Source edits after process start supersede its output. */
@@ -76,24 +105,19 @@ export class WebExportSession {
 
   /** Predict the terminal pause while the run still owns settlement and public state. */
   willPause(decision: SettlementDecision): boolean {
-    return decision.kind === "superseded" && this.consecutiveSuperseded + 1 >= MAX_CONSECUTIVE_SUPERSEDED && !this.manualPending;
+    return decision.kind === "superseded" && this.consecutiveSuperseded + 1 >= MAX_CONSECUTIVE_SUPERSEDED;
   }
 
-  /** Clears the in-flight run and reports whether one coalesced follow-up export should start. */
+  /** Clears the in-flight run and reports whether one coalesced follow-up export should start. A pause keeps manual requests. */
   finish(decision: SettlementDecision): boolean {
     const pause = this.willPause(decision);
     this.activeRunId = null;
-    const manual = this.manualPending;
-    this.manualPending = false;
-    let rerun = this.pending;
-    this.pending = false;
     if (decision.kind === "publish") { this.consecutiveSuperseded = 0; }
     if (decision.kind === "superseded") {
       this.consecutiveSuperseded += 1;
-      rerun = true;
+      this.pending = !pause;
       if (pause) {
         this.autoPaused = true;
-        rerun = false;
         this.lastFailure = {
           code: "superseded", runId: this.lastRunId, at: new Date(this.now()).toISOString(),
           message: `Sources changed during ${MAX_CONSECUTIVE_SUPERSEDED} consecutive exports. Automatic rebuilds are paused; check that the exporter does not write into watched paths, then rebuild.`,
@@ -101,7 +125,7 @@ export class WebExportSession {
       }
     }
     for (const resolve of this.settledWaiters.splice(0)) resolve();
-    return !this.disposed && (rerun || manual) && (!this.autoPaused || manual);
+    return !this.disposed && this.hasWork;
   }
 
   fail(code: WebExportFailureCode, message: string, runId: string | null): void {
@@ -136,7 +160,7 @@ export class WebExportSession {
       current: this.current,
       currentStale: this.current !== null && (active || changedAfterPublish),
       activeRunId: this.activeRunId,
-      pendingRebuild: this.pending,
+      pendingRebuild: active && this.hasWork,
       lastRunId: this.lastRunId,
       lastChangeAt: this.lastChangeAt === null ? null : new Date(this.lastChangeAt).toISOString(),
       lastFailure: failedLatest ? this.lastFailure : null,

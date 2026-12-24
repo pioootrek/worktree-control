@@ -1,54 +1,75 @@
 import { lstat, opendir, readFile, rm } from "node:fs/promises";
-import { dirname, relative, resolve, sep } from "node:path";
+import { relative, resolve, sep } from "node:path";
 
-import type { CacheDeletionResult, SafeCacheKind, WorktreeStorageSnapshot } from "@/shared/contracts";
+import type { SafeCacheKind, WorktreeStorageSnapshot } from "@/shared/contracts";
 import type { StateStore, WorktreeStorageSample } from "./state-store";
 import { admissionOf, admitWithRetry } from "./database-admission";
 import type { WorktreeMaintenanceAccess } from "./modules/lifecycle";
-
-const AUTO_REFRESH_MS = 6 * 60 * 60_000;
-const FAILED_ATTEMPT_COOLDOWN_MS = 30_000;
 
 export interface WorktreeDiskScanner {
   scan(worktreePath: string, signal?: AbortSignal): Promise<Omit<WorktreeStorageSample, "projectId" | "measuredAt">>;
 }
 
+/** An inspected cache directory. `dev` and `ino` tell it and its worktree from a later replacement. */
+export interface InspectedCache {
+  readonly worktree: InspectedDirectory;
+  readonly directory: InspectedDirectory;
+}
+interface InspectedDirectory { readonly path: string; readonly dev: bigint; readonly ino: bigint }
+
 export interface WorktreeCacheCleaner {
-  remove(worktreePath: string, cache: SafeCacheKind): Promise<CacheDeletionResult>;
+  /** Reads only. Null when the worktree has no cache directory; refuses everything that is not one. */
+  inspect(worktreePath: string, cache: SafeCacheKind): Promise<InspectedCache | null>;
+  /** Refuses unless the worktree and the directory are still the inspected ones, then removes the directory. */
+  remove(inspected: InspectedCache): Promise<void>;
+}
+
+export type CacheRefusalReason = "worktree_not_a_directory" | "not_a_nextjs_project" | "cache_not_a_directory" | "cache_directory_changed";
+
+export class CacheRefusal extends Error {
+  constructor(readonly reason: CacheRefusalReason) {
+    super(reason);
+    this.name = "CacheRefusal";
+  }
 }
 
 const SAFE_CACHE_DIRECTORIES: Record<SafeCacheKind, string> = { next: ".next" };
 
+/** The entry itself, never a link's target. Null when it does not exist. */
+async function realDirectory(path: string, refusal: CacheRefusalReason): Promise<InspectedDirectory | null> {
+  let stats;
+  try {
+    stats = await lstat(path, { bigint: true });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
+  }
+  if (!stats.isDirectory()) throw new CacheRefusal(refusal);
+  return { path, dev: stats.dev, ino: stats.ino };
+}
+
 export class AllowlistedWorktreeCacheCleaner implements WorktreeCacheCleaner {
-  async remove(worktreePath: string, cache: SafeCacheKind): Promise<CacheDeletionResult> {
-    const root = resolve(worktreePath);
-    const rootStats = await lstat(root);
-    if (rootStats.isSymbolicLink() || !rootStats.isDirectory()) {
-      throw new Error("Worktree nie jest zwykłym katalogiem. Pamięć podręczna nie została usunięta.");
-    }
-    let packageJson: { dependencies?: Record<string, unknown>; devDependencies?: Record<string, unknown> };
+  async inspect(worktreePath: string, cache: SafeCacheKind): Promise<InspectedCache | null> {
+    const worktree = await realDirectory(resolve(worktreePath), "worktree_not_a_directory");
+    if (!worktree) throw new CacheRefusal("worktree_not_a_directory");
+    let dependencies: Record<string, unknown>;
     try {
-      packageJson = JSON.parse(await readFile(resolve(root, "package.json"), "utf8")) as typeof packageJson;
+      const manifest = JSON.parse(await readFile(resolve(worktree.path, "package.json"), "utf8")) as Record<string, Record<string, unknown> | undefined>;
+      dependencies = { ...manifest.dependencies, ...manifest.devDependencies };
     } catch {
-      throw new Error("Ta operacja jest dostępna tylko dla projektów Next.js.");
+      throw new CacheRefusal("not_a_nextjs_project");
     }
-    if (!("next" in (packageJson.dependencies ?? {})) && !("next" in (packageJson.devDependencies ?? {}))) {
-      throw new Error("Ta operacja jest dostępna tylko dla projektów Next.js.");
+    if (!Object.hasOwn(dependencies, "next")) throw new CacheRefusal("not_a_nextjs_project");
+    const directory = await realDirectory(resolve(worktree.path, SAFE_CACHE_DIRECTORIES[cache]), "cache_not_a_directory");
+    return directory && { worktree, directory };
+  }
+
+  async remove({ worktree, directory }: InspectedCache): Promise<void> {
+    for (const expected of [worktree, directory]) {
+      const current = await realDirectory(expected.path, "cache_directory_changed");
+      if (!current || current.dev !== expected.dev || current.ino !== expected.ino) throw new CacheRefusal("cache_directory_changed");
     }
-    const target = resolve(root, SAFE_CACHE_DIRECTORIES[cache]);
-    if (dirname(target) !== root) throw new Error("Nieprawidłowy katalog pamięci podręcznej.");
-    let stats: Awaited<ReturnType<typeof lstat>>;
-    try {
-      stats = await lstat(target);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return { cache, worktreePath: root, removed: false };
-      throw error;
-    }
-    if (stats.isSymbolicLink() || !stats.isDirectory()) {
-      throw new Error("Katalog .next nie jest zwykłym katalogiem. Nie został usunięty.");
-    }
-    await rm(target, { recursive: true, force: false, maxRetries: 2, retryDelay: 100 });
-    return { cache, worktreePath: root, removed: true };
+    await rm(directory.path, { recursive: true, force: false, maxRetries: 2, retryDelay: 100 });
   }
 }
 
@@ -108,11 +129,34 @@ export class FilesystemWorktreeDiskScanner implements WorktreeDiskScanner {
   }
 }
 
+/** Who asked for a scan. Without a request the scan belongs to an effect that was already decided. */
+export interface ScanRequest {
+  /** Decides again, synchronously in the manager's admission immediately before the scan starts. Throws on denial. */
+  recheck(): unknown;
+  /** This request was refused at the start. The scan still runs when another request or an effect needs it. */
+  dropped(): void;
+}
+
+/** A share in the scan permit of one worktree. */
+export interface ScanReservation {
+  /** Queue one scan, or join the pending one. A scan that already runs answers the request as it is. */
+  queue(request?: ScanRequest): "queued" | "already_pending";
+  release(): void;
+}
+
+type ScanState = { status: "pending" | "scanning" | "unavailable"; error: string | null };
+interface QueuedScan { readonly requests: ScanRequest[]; unconditional: boolean; running: boolean }
+
+/**
+ * Scans one worktree at a time, on request only. The scan permit of a
+ * worktree is shared by its reservations and its queued scan, so a second
+ * request joins the pending scan and maintenance stays out until all of them end.
+ */
 export class WorktreeStorageManager {
   private tail: Promise<void> = Promise.resolve();
-  private readonly queued = new Set<string>();
-  private readonly states = new Map<string, { status: "pending" | "scanning" | "unavailable"; error: string | null }>();
-  private readonly lastAttempts = new Map<string, number>();
+  private readonly permits = new Map<string, { shares: number; release(): void }>();
+  private readonly queued = new Map<string, QueuedScan>();
+  private readonly states = new Map<string, ScanState>();
   private readonly abortController = new AbortController();
   private closing = false;
 
@@ -129,6 +173,8 @@ export class WorktreeStorageManager {
     }
   }
 
+  get accepting(): boolean { return !this.closing; }
+
   snapshots(projectId: string, worktreePaths: string[]): WorktreeStorageSnapshot[] {
     return worktreePaths.map((worktreePath) => {
       const stored = this.store.getWorktreeStorage(projectId, worktreePath);
@@ -143,61 +189,15 @@ export class WorktreeStorageManager {
     });
   }
 
-  ensureFresh(projectId: string, worktreePaths: string[]): void {
-    const staleBefore = Date.now() - AUTO_REFRESH_MS;
-    for (const worktreePath of worktreePaths) {
-      const current = this.store.getWorktreeStorage(projectId, worktreePath);
-      if (!current?.measuredAt || new Date(current.measuredAt).getTime() < staleBefore) this.queue(projectId, worktreePath);
-    }
-  }
-
   isBusy(projectId: string, worktreePath: string): boolean {
     return this.queued.has(this.key(projectId, worktreePath));
   }
 
-  queue(projectId: string, worktreePath: string, force = false): boolean {
-    if (this.closing) return false;
-    const key = this.key(projectId, worktreePath);
-    if (this.queued.has(key)) return false;
-    if (!force) {
-      const current = this.store.getWorktreeStorage(projectId, worktreePath);
-      if (current?.measuredAt && Date.now() - new Date(current.measuredAt).getTime() < AUTO_REFRESH_MS) return false;
-      const lastAttempt = this.lastAttempts.get(key);
-      if (lastAttempt !== undefined && Date.now() - lastAttempt < FAILED_ATTEMPT_COOLDOWN_MS) return false;
-    }
-    const releaseScan = this.lifecycle.acquireScan(projectId, worktreePath);
-    if (!releaseScan) return false;
-    this.queued.add(key);
-    this.states.set(key, { status: "pending", error: null });
-    this.tail = this.tail.catch(() => undefined).then(async () => {
-      try {
-        this.lastAttempts.set(key, Date.now());
-        if (this.closing) return;
-        this.states.set(key, { status: "scanning", error: null });
-        this.onChange(projectId);
-        try {
-          // The scan holds no database admission; only its result is saved under a fresh one.
-          const sample = await this.scanner.scan(worktreePath, this.abortController.signal);
-          if (this.closing) return;
-          const measuredAt = new Date().toISOString();
-          const saved = await admitWithRetry(admissionOf(this.store), () => {
-            if (this.closing) return false;
-            this.store.saveWorktreeStorage({ ...sample, projectId, measuredAt });
-            return true;
-          });
-          if (!saved) return;
-          this.states.delete(key);
-        } catch (error) {
-          this.lastAttempts.set(key, Date.now());
-          if (!this.closing) this.states.set(key, { status: "unavailable", error: error instanceof Error ? error.message : String(error) });
-        }
-      } finally {
-        this.queued.delete(key);
-        releaseScan();
-        if (!this.closing) this.onChange(projectId);
-      }
-    });
-    return true;
+  /** Null while maintenance of the worktree or a hold of its registration excludes a scan, and when closing. */
+  reserve(projectId: string, worktreePath: string): ScanReservation | null {
+    if (this.closing) return null;
+    const release = this.share(projectId, worktreePath);
+    return release && { queue: (request) => this.enqueue(projectId, worktreePath, request), release };
   }
 
   async close(): Promise<void> {
@@ -206,7 +206,106 @@ export class WorktreeStorageManager {
     await this.tail.catch(() => undefined);
     this.queued.clear();
     this.states.clear();
-    this.lastAttempts.clear();
+  }
+
+  private share(projectId: string, worktreePath: string): (() => void) | null {
+    const key = this.key(projectId, worktreePath);
+    let permit = this.permits.get(key);
+    if (!permit) {
+      const release = this.lifecycle.acquireScan(projectId, worktreePath);
+      if (!release) return null;
+      permit = { shares: 0, release };
+      this.permits.set(key, permit);
+    }
+    const shared = permit;
+    shared.shares += 1;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      if (--shared.shares > 0) return;
+      this.permits.delete(key);
+      shared.release();
+    };
+  }
+
+  private enqueue(projectId: string, worktreePath: string, request: ScanRequest | undefined): "queued" | "already_pending" {
+    const key = this.key(projectId, worktreePath);
+    const joined = this.queued.get(key);
+    if (joined?.running) return "already_pending";
+    const scan = joined ?? { requests: [], unconditional: false, running: false };
+    if (request) scan.requests.push(request); else scan.unconditional = true;
+    if (joined) return "already_pending";
+    const release = this.share(projectId, worktreePath);
+    if (!release) throw new Error("A scan is queued only under its reservation.");
+    const previous = this.states.get(key);
+    this.queued.set(key, scan);
+    this.states.set(key, { status: "pending", error: null });
+    this.notify(projectId);
+    this.tail = this.tail.catch(() => undefined).then(async () => {
+      try {
+        if (!await this.start(key, scan, previous)) return;
+        this.notify(projectId);
+        await this.scan(projectId, worktreePath);
+        this.queued.delete(key);
+      } finally {
+        release();
+        if (!this.closing) this.notify(projectId);
+      }
+    });
+    return "queued";
+  }
+
+  /**
+   * One authorized request is enough. The decision and its bookkeeping are one
+   * synchronous step: a request that arrives later joins the running scan, or
+   * queues a new one after a drop.
+   */
+  private async start(key: string, scan: QueuedScan, previous: ScanState | undefined): Promise<boolean> {
+    let refused: ScanRequest[] = [];
+    const drop = () => {
+      this.queued.delete(key);
+      if (previous) this.states.set(key, previous); else this.states.delete(key);
+    };
+    try {
+      await admitWithRetry(admissionOf(this.store), () => {
+        if (this.closing) return;
+        refused = scan.requests.filter((request) => {
+          try { request.recheck(); return false; } catch { return true; }
+        });
+        scan.running = scan.unconditional || refused.length < scan.requests.length;
+        if (scan.running) this.states.set(key, { status: "scanning", error: null });
+        else drop();
+      }, { reserved: true });
+    } catch {
+      refused = scan.requests;
+      scan.running = false;
+      drop();
+    }
+    for (const request of refused) request.dropped();
+    return scan.running;
+  }
+
+  private async scan(projectId: string, worktreePath: string): Promise<void> {
+    const key = this.key(projectId, worktreePath);
+    try {
+      // The scan holds no database admission; only its result is saved under a fresh one.
+      const sample = await this.scanner.scan(worktreePath, this.abortController.signal);
+      if (this.closing) return;
+      const measuredAt = new Date().toISOString();
+      const saved = await admitWithRetry(admissionOf(this.store), () => {
+        if (this.closing) return false;
+        this.store.saveWorktreeStorage({ ...sample, projectId, measuredAt });
+        return true;
+      });
+      if (saved) this.states.delete(key);
+    } catch (error) {
+      if (!this.closing) this.states.set(key, { status: "unavailable", error: error instanceof Error ? error.message : String(error) });
+    }
+  }
+
+  private notify(projectId: string): void {
+    try { this.onChange(projectId); } catch { /* A lost notification never decides about a scan. */ }
   }
 
   private empty(worktreePath: string, status: "unmeasured" | "pending" | "scanning" | "unavailable"): WorktreeStorageSnapshot {

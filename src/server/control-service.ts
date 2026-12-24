@@ -1,25 +1,18 @@
-import { ScopedDiagnostics } from "./modules/status";
 import { DashboardQueryService } from "./modules/dashboard";
 import type { AuthenticatedPrincipal } from "./modules/identity";
 import { type OperationActor, ProjectLifecycle } from "./modules/lifecycle";
-import { RuntimeEffects, type RuntimeEffectsPorts, RuntimeAccessDenied, type RuntimeAuthorizer } from "./modules/runtime";
+import { RuntimeEffects, type RuntimeEffectsPorts } from "./modules/runtime";
 import { StatusService, type StatusWaitPool } from "./modules/status";
 import { VerificationService } from "./modules/verification";
 import type { RemoteVerificationController } from "./modules/remote-verification";
 import { GODOT_WEB_ACTOR, type GodotWebService } from "./modules/godot-web";
-import type { WebExportStatus } from "@/shared/contracts/godot-web";
 
 import type {
-  CacheDeletionResult,
   DashboardLiveResponse,
   AggregateDashboardResponse as DashboardResponse,
   DashboardSection,
   AggregateProjectSnapshot as ProjectSnapshot,
   ProjectSummary,
-  ProjectView,
-  SafeCacheKind,
-  ServerCapacitySettings,
-  ServerCapacityStatus,
   TestQueueStatus,
   TestRun,
 } from "@/shared/contracts";
@@ -31,7 +24,7 @@ import type { StateStore } from "./state-store";
 import { admissionOf, type DatabaseAdmission } from "./database-admission";
 import { ProjectTestCommandResolver } from "./test-command";
 import type { TestJobManager } from "./test-job-manager";
-import { AllowlistedWorktreeCacheCleaner, type WorktreeCacheCleaner, type WorktreeStorageManager } from "./worktree-storage";
+import type { WorktreeStorageManager } from "./worktree-storage";
 
 /** A service's synchronous answer whether it still has work for a registration (the test queue, Godot Web). */
 interface RegistrationSettlement {
@@ -61,7 +54,6 @@ export class ControlService {
   private readonly verification: VerificationService;
   private readonly dashboardQueries: DashboardQueryService;
   private readonly statusQueries: StatusService;
-  private readonly diagnostics?: ScopedDiagnostics;
 
   constructor(
     private readonly store: StateStore,
@@ -70,7 +62,8 @@ export class ControlService {
     private readonly logs: LogWriter = nullLogWriter,
     private readonly commands: LaunchCommandResolver = new ProjectLaunchCommandResolver(),
     private readonly storage?: WorktreeStorageManager,
-    private readonly cacheCleaner: WorktreeCacheCleaner = new AllowlistedWorktreeCacheCleaner(),
+    /** The retired cache cleaner slot (D3-8a), kept for positional callers: `systemPorts` owns the cleaner. */
+    _retiredCacheCleaner?: undefined,
     testCommands: ProjectTestCommandResolver = new ProjectTestCommandResolver(),
     private readonly tests?: TestJobManager,
     lifecycle?: ProjectLifecycle,
@@ -82,7 +75,8 @@ export class ControlService {
      */
     _retiredKnowledge?: undefined,
     private readonly remoteVerification?: RemoteVerificationController,
-    runtimeAuthorizer?: RuntimeAuthorizer,
+    /** The retired runtime authorizer slot (D3-8a), ignored: the operations runtime decides every diagnostic read. */
+    _retiredRuntimeAuthorizer?: unknown,
     private readonly godotWeb?: GodotWebService,
   ) {
     this.lifecycle = lifecycle ?? new ProjectLifecycle(store, processes);
@@ -100,23 +94,10 @@ export class ControlService {
       webExport: (projectId) => this.godotWeb?.status(projectId) ?? null,
     });
     this.statusQueries = new StatusService(store, processes);
-    if (runtimeAuthorizer) {
-      this.diagnostics = new ScopedDiagnostics(runtimeAuthorizer, store, {
-        logs: (id, limit) => this.statusQueries.logs(id, limit),
-        capacity: () => this.lifecycle.capacityStatusCompact(),
-      });
-    }
   }
 
   /** Core admission of the store this facade operates on; transports admit each request with it. */
   get admission(): DatabaseAdmission { return admissionOf(this.store); }
-
-  scopedRuntimeEnabled(): boolean { return !!this.diagnostics; }
-  scopedDiagnosticActions(actor: AuthenticatedPrincipal) { return this.requireDiagnostics().actions(actor); }
-  scopedRuntimeLogs(actor: AuthenticatedPrincipal, input: unknown) { return this.requireDiagnostics().runtimeLogs(actor, input); }
-  scopedProjectStorage(actor: AuthenticatedPrincipal, input: unknown) { return this.requireDiagnostics().projectStorage(actor, input); }
-  scopedServerCapacity(actor: AuthenticatedPrincipal) { return this.requireDiagnostics().capacity(actor); }
-  private requireDiagnostics() { if (!this.diagnostics) throw new RuntimeAccessDenied(); return this.diagnostics; }
 
   remoteVerificationEnabled(): boolean { return !!this.remoteVerification; }
   submitRemoteVerification(input: unknown, actor: AuthenticatedPrincipal) { return this.requireRemoteVerification().submit(input, actor); }
@@ -137,19 +118,6 @@ export class ControlService {
 
   projectSummaries(): ProjectSummary[] {
     return this.dashboardQueries.projectSummaries();
-  }
-
-  serverCapacity(): ServerCapacityStatus {
-    return this.lifecycle.capacityStatus();
-  }
-
-  setServerCapacity(settings: ServerCapacitySettings): ServerCapacityStatus {
-    if (typeof settings.enabled !== "boolean" || !Number.isInteger(settings.limit) || settings.limit < 1 || settings.limit > 64) {
-      throw new Error("Limit serwerów musi być liczbą całkowitą od 1 do 64.");
-    }
-    this.store.setServerCapacitySettings(settings);
-    this.logs.controller("server_capacity.updated", { ...settings });
-    return this.lifecycle.capacityStatus();
   }
 
   testQueueStatus(): TestQueueStatus {
@@ -177,10 +145,6 @@ export class ControlService {
 
   testRun(runId: string): TestRun {
     return this.verification.testRun(runId);
-  }
-
-  runtimeLogs(projectId: string, limit?: number) {
-    return this.statusQueries.logs(projectId, limit);
   }
 
   statusWaitDiagnostics() { return this.statusQueries.diagnostics(); }
@@ -319,92 +283,12 @@ export class ControlService {
     this.registrationCleanupClosed = true;
   }
 
-  async configureGodotWeb(projectId: string, input: unknown, actor: OperationActor = { owner: "local-user" }): Promise<ProjectView> {
-    const project = await this.requireGodotWeb().configure(projectId, input, actor);
-    this.invalidateDashboardMetadata(projectId);
-    return project;
-  }
-
-  rebuildWebExport(projectId: string, actor: OperationActor = { owner: "local-user" }): Promise<WebExportStatus> {
-    return this.requireGodotWeb().rebuild(projectId, actor);
-  }
-
-  webExportStatus(projectId: string): WebExportStatus | null {
-    this.lifecycle.requireProject(projectId);
-    return this.godotWeb?.status(projectId) ?? null;
-  }
-
-  private requireGodotWeb(): GodotWebService {
-    if (!this.godotWeb) throw new Error("The Godot Web runtime is unavailable in this controller mode.");
-    return this.godotWeb;
-  }
-
   async projectSnapshot(projectId: string): Promise<ProjectSnapshot> {
     return this.dashboardQueries.projectSnapshot(this.lifecycle.requireProject(projectId));
   }
 
   async refreshProjectMetadata(projectId: string): Promise<ProjectSnapshot> {
     return this.dashboardQueries.refresh(this.lifecycle.requireProject(projectId));
-  }
-
-  async refreshWorktreeStorage(projectId: string, worktreePath: string): Promise<void> {
-    await this.lifecycle.serialized(projectId, async () => {
-      const project = this.lifecycle.requireProject(projectId);
-      const worktrees = await this.git.list(project.repositoryPath);
-      const selected = this.lifecycle.resolveWorktree(project, worktrees, worktreePath);
-      this.storage?.queue(project.id, selected.path, true);
-      this.logs.controller("worktree_storage.refresh_requested", { projectId, worktreePath: selected.path });
-    });
-  }
-
-  async deleteWorktreeCache(projectId: string, worktreePath: string, cache: SafeCacheKind): Promise<CacheDeletionResult> {
-    return this.lifecycle.serialized(projectId, async () => {
-      const project = this.lifecycle.requireProject(projectId);
-      const worktrees = await this.git.list(project.repositoryPath);
-      const selected = this.lifecycle.resolveWorktree(project, worktrees, worktreePath);
-      const auditDetails = { worktreePath: selected.path, cache, target: `${selected.path}/.next` };
-      let releaseMaintenance: (() => void) | null = null;
-      try {
-        const runtime = this.processes.snapshot(projectId);
-        if (
-          runtime.worktreePath === selected.path
-          && (runtime.phase === "starting" || runtime.phase === "running" || runtime.phase === "stopping")
-        ) {
-          throw new Error("Zatrzymaj serwer tego worktree przed usunięciem katalogu .next.");
-        }
-        const reservation = this.store.getActiveReservation(projectId);
-        // Cutover (D3-5): a live session claim protects its pinned worktree whatever the legacy projection says.
-        if (reservation?.worktreePath === selected.path || this.lifecycle.sessionClaimWorktree(projectId) === selected.path) {
-          throw new Error("Zwolnij blokadę tego worktree przed usunięciem katalogu .next.");
-        }
-        if (this.storage?.isBusy(projectId, selected.path)) {
-          throw new Error("Poczekaj na zakończenie pomiaru dysku przed usunięciem katalogu .next.");
-        }
-        if (this.store.countTestRuns(["queued", "running"], projectId, selected.path) > 0) {
-          throw new Error("Poczekaj na zakończenie testów tego worktree przed usunięciem katalogu .next.");
-        }
-        releaseMaintenance = this.lifecycle.acquireMaintenance(projectId, selected.path);
-        if (!releaseMaintenance) {
-          throw new Error("Poczekaj na zakończenie pomiaru dysku przed usunięciem katalogu .next.");
-        }
-        // Deletion is SQL-free and may be long; the maintenance permit keeps the worktree reserved meanwhile.
-        const result = await this.admission.idle(() => this.cacheCleaner.remove(selected.path, cache));
-        this.store.recordProjectEvent(projectId, "worktree_cache.delete_succeeded", "local-user", { ...auditDetails, removed: result.removed });
-        releaseMaintenance();
-        releaseMaintenance = null;
-        this.storage?.queue(projectId, selected.path, true);
-        this.logs.controller("worktree_cache.deleted", { projectId, ...auditDetails, removed: result.removed });
-        return result;
-      } catch (error) {
-        this.store.recordProjectEvent(projectId, "worktree_cache.delete_failed", "local-user", {
-          ...auditDetails,
-          error: error instanceof Error ? error.message : String(error),
-        });
-        throw error;
-      } finally {
-        releaseMaintenance?.();
-      }
-    });
   }
 
   closeAdmission(): void {
