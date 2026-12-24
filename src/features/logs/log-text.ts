@@ -23,3 +23,13 @@ export function logMatches(lines: string[], query: string, limit = 1000) {
   }
   return { matches, truncated: false };
 }
+
+const NO_ERROR = /\b(?:0|no|without) errors?\b/i;
+const ERROR = /⨯|(?:^|[^\w-])(?:\w*error|err(?:!|_\w+)|fatal|panic|uncaught|unhandled|\w*exception)(?![\w-])/i;
+const WARNING = /⚠|(?:^|[^\w-])warn(?:ing)?(?![\w-])/i;
+
+/** What a line's own words say it is. The controller keeps no level, so this is a reading aid, never a fact. */
+export function logLevel(line: string): "error" | "warning" | null {
+  if (ERROR.test(line) && !NO_ERROR.test(line)) return "error";
+  return WARNING.test(line) ? "warning" : null;
+}
