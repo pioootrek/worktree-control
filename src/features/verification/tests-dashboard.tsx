@@ -14,9 +14,11 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useI18n } from "@/i18n/provider";
-import type { ConfiguredSnapshot } from "@/features/configuration/configuration-model";
+import { offered, type ConfiguredSnapshot } from "@/features/configuration/configuration-model";
 import type { ConfigurationControls } from "@/features/configuration/use-configuration-session";
+import type { SessionAccess } from "@/features/dashboard/session-access";
 import { restoreDetailFocus, type DetailReturnTarget } from "@/features/detail-return-focus";
+import { FindWorktrees } from "@/features/projects/find-worktrees";
 import { TestRunDialog, type EnqueueControls } from "./test-run-dialog";
 import { TestRunLiveDetail } from "./test-run-detail";
 import { testReadFailureText } from "./test-run-model";
@@ -37,16 +39,21 @@ const shortWorktree = (path: string) => path.split("/").filter(Boolean).at(-1) ?
  * dashboard read for the registration (`snapshot.tests`): ids, preset, phase, outcome, timestamps and the source
  * identity only. A run's live status and its output are read separately, in its detail, and only there. Cancelling is
  * `test_run.cancel` of this tab's coordination session, which alone may cancel the runs it enqueued; the controller
- * refuses any other, and the refusal is shown where it was asked. The installation dashboard holds full authority, so
- * an active run of any session can also be stopped as an administrator (`test_run.admin_stop`).
+ * refuses any other, and the refusal is shown where it was asked. With `runtime:administer` an active run of any
+ * session can also be stopped as an administrator (`test_run.admin_stop`). A registration whose tests the session may
+ * not read is left out.
  */
-export function TestsDashboard({ snapshots, aggregate, configuration, enqueue, session, onTestsChanged, onDiscover, setError, now }: {
-  snapshots: ConfiguredSnapshot[]; configuration: ConfigurationControls; enqueue: EnqueueControls; session: TestRunSession | null;
+export function TestsDashboard({ snapshots: shown, access, aggregate, configurationFor, enqueue, session, onTestsChanged, onDiscover, onShowForm, setError, now }: {
+  snapshots: ConfiguredSnapshot[]; access: SessionAccess; configurationFor: (registrationId: string) => ConfigurationControls; enqueue: EnqueueControls; session: TestRunSession | null;
   onTestsChanged: () => void; now: number; aggregate: boolean; setError: (message: string | null) => void;
   /** Discovers the worktrees of the named registrations again; the outcome shows in the snapshots. */
   onDiscover: (registrationIds: readonly string[]) => void;
+  /** The registration whose test form is open, or null. */
+  onShowForm: (registrationId: string | null) => void;
 }) {
   const { t, locale } = useI18n();
+  const snapshots = shown.filter(({ project: { id } }) => offered(access.project(id, "tests:read")));
+  const runnable = snapshots.filter(({ project: { id } }) => offered(access.project(id, "tests:run")));
   const [view, setView] = useState("latest");
   const [query, setQuery] = useState("");
   const [project, setProject] = useState(ALL);
@@ -118,7 +125,7 @@ export function TestsDashboard({ snapshots, aggregate, configuration, enqueue, s
     returnFocus.current = { button: event.currentTarget, identity: event.currentTarget.dataset.detailIdentity! };
     setSelection(row);
   };
-  const cancelButton = (row: Row) => (row.active ? <Button variant="ghost" size="icon-sm" aria-label={t("tests.cancelFor", { name: row.presetName, branch: label(row) })} disabled={cancelling !== null || !session} onClick={() => void cancel(row.run.runId)}><Square aria-hidden /></Button> : null);
+  const cancelButton = (row: Row) => (row.active && offered(access.project(row.snapshot.project.id, "tests:run")) ? <Button variant="ghost" size="icon-sm" aria-label={t("tests.cancelFor", { name: row.presetName, branch: label(row) })} disabled={cancelling !== null || !session} onClick={() => void cancel(row.run.runId)}><Square aria-hidden /></Button> : null);
   const table = (entries: Row[], group: "active" | "latest" | "history") => <><div className="space-y-2 min-[1440px]:hidden">
     {entries.length ? entries.map((row) => <article key={row.run.runId} data-test-result className="rounded-lg border p-3">
       <div className="flex items-start justify-between gap-2"><div className="min-w-0"><p className="break-words font-medium">{row.presetName}</p><p className="break-all text-xs text-muted-foreground">{aggregate ? `${row.snapshot.project.name} · ` : ""}{label(row)}</p></div><Badge variant="outline" className={row.failed ? "shrink-0 text-destructive" : "shrink-0"}>{t(`testPhase.${row.result}`)}</Badge></div>
@@ -140,8 +147,11 @@ export function TestsDashboard({ snapshots, aggregate, configuration, enqueue, s
       </TableRow>)}{!entries.length ? <TableRow><TableCell colSpan={aggregate ? 8 : 7} className="h-24 text-center text-muted-foreground">{t("testView.noResults")}</TableCell></TableRow> : null}</TableBody>
     </Table>
   </div></>;
+  if (shown.length > 0 && snapshots.length === 0) return <p data-tests-denied className="rounded-lg border p-4 text-sm text-muted-foreground">{t("accountTests.denied")}</p>;
   return <section ref={sectionRef} data-tests-dashboard className="min-w-0 space-y-5" aria-label={t("tests.tab")}>
-    <div className="flex flex-wrap items-center justify-between gap-3"><p className="text-sm text-muted-foreground">{t("testView.lead")}</p><TestRunDialog snapshots={snapshots} configuration={configuration} enqueue={enqueue} /></div>
+    <div className="flex flex-wrap items-center justify-between gap-3"><p className="text-sm text-muted-foreground">{t("testView.lead")}</p>{runnable.length ? <TestRunDialog snapshots={runnable} configurationFor={configurationFor} enqueue={enqueue} onShow={onShowForm} onDiscover={onDiscover} /> : null}</div>
+    {/* The trees name the branches of the runs and tell whether a run saw the current code. */}
+    <FindWorktrees snapshots={snapshots.filter(({ tests }) => tests.runs?.length)} onDiscover={onDiscover} />
     {unread.length ? <Alert variant="destructive" data-test-runs-unread><AlertTriangle aria-hidden /><AlertDescription>
       <ul className="space-y-1">{unread.map((snapshot) => <li key={snapshot.project.id}>{t("tests.runsUnread", { name: snapshot.project.name })} {testReadFailureText(snapshot.tests.failure!, t)}</li>)}</ul>
     </AlertDescription></Alert> : null}
@@ -181,7 +191,7 @@ export function TestsDashboard({ snapshots, aggregate, configuration, enqueue, s
           <div className="space-y-1 break-all text-xs"><p>{selected.run.worktreePath}</p>{selected.run.sourceIdentity.head ? <p>{t("testView.observedRevision")}: <span className="font-mono">{selected.run.sourceIdentity.head}</span></p> : null}{selected.worktree?.head ? <p>{t("testView.currentRevision")}: <span className="font-mono">{selected.worktree.head}</span></p> : null}<p>{t("testView.date")}: {new Date(selected.run.queuedAt).toLocaleString(locale)}</p><p>{t("testView.duration")}: {testDuration(selected.run, now)}</p></div>
           {selectedNeedsRefresh ? <div className="space-y-2"><Button variant="outline" size="sm" disabled={selected.snapshot.discovery.loading} onClick={() => onDiscover([selected.snapshot.project.id])}><RefreshCw aria-hidden />{t("discovery.refresh")}</Button></div> : null}
           {/* Keyed by run: status and output of another run never show here; a new session reads them again. */}
-          <TestRunLiveDetail key={selected.run.runId} session={session} entry={selected.run} listed={listed !== undefined} administer onChanged={onTestsChanged} />
+          <TestRunLiveDetail key={selected.run.runId} session={session} entry={selected.run} listed={listed !== undefined} administer={offered(access.project(selected.snapshot.project.id, "runtime:administer"))} onChanged={onTestsChanged} />
           <details className="space-y-3"><summary className="cursor-pointer text-sm">{t("project.technicalDetails")}</summary><p className="break-all font-mono text-xs">{selected.run.runId}</p><p>{t("testView.rawPhase")}: {t(`testPhase.${selected.run.phase}`)}</p>{selected.run.sourceReasonCodes.length ? <p className="break-all font-mono text-xs">{selected.run.sourceReasonCodes.join(", ")}</p> : null}</details>
         </div></> : null}
       </SheetContent>

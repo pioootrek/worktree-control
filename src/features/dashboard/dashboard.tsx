@@ -13,9 +13,10 @@ import { McpStatusDialog } from "@/features/mcp/mcp-status-dialog";
 import { ProjectCard } from "@/features/projects/project-card";
 import { ProjectManagementDialog } from "@/features/projects/project-management-dialog";
 import { projectRegistrations, type ClaimedRegistrationStatus, type ProjectId } from "@/features/projects/project-reads-client";
+import type { RegistrationView } from "@/features/projects/registry-claims";
 import { useClaimRenewal } from "@/features/projects/use-claim-renewal";
 import { useRegistrationActions } from "@/features/projects/use-registration-actions";
-import { FULL_ACCESS } from "@/features/configuration/configuration-model";
+import { offered, type ConfiguredSnapshot } from "@/features/configuration/configuration-model";
 import { useConfigurationSession, type ConfigurationControls } from "@/features/configuration/use-configuration-session";
 import { CapacityDialog } from "@/features/runtime/capacity-dialog";
 import { LiveChanges } from "@/features/events/live-changes";
@@ -36,11 +37,13 @@ import { ProjectNavigation, projectSections, type ProjectSection } from "./proje
 import { ProjectSwitcher } from "./project-switcher";
 import { AllProjectsWorktrees } from "@/features/projects/all-projects-worktrees";
 import { ALL_PROJECTS, useProjectSelection } from "./project-selection";
+import { OPEN_ACCESS } from "./installation-session";
+import { useInstallationSession } from "./use-installation-session";
 import { KnowledgeDashboard } from "@/features/knowledge/knowledge-dashboard";
 import { DevVaultDashboard } from "@/features/dev-vault/dev-vault-dashboard";
 import { AccessTokenForm } from "./access-token-form";
 import { UNKNOWN_MCP_STATUS } from "./defaults";
-import { OPEN_ACCESS, refreshFailureHidesProjects, type RefreshFailure, useDashboard } from "./use-dashboard";
+import { refreshFailureHidesProjects, type RefreshFailure, useWorkspace } from "./use-dashboard";
 
 type SystemDialog = "capacity" | "queue" | "mcp" | "backups" | "user-backups" | "accounts";
 
@@ -65,8 +68,9 @@ interface ProjectDialogState {
   trigger: HTMLElement | null;
 }
 
-/** An archived project's claims are never renewed; they may only be released. */
-const renewable = (view: { archived: boolean }) => !view.archived;
+/** The log view offers a stopped server's lines when a discovery shows a launch or failed; without any, it is not known. */
+const forLogs = (snapshot: ConfiguredSnapshot): ConfiguredSnapshot =>
+  snapshot.discovery.result === null ? { ...snapshot, discovery: { ...snapshot.discovery, result: "unavailable" } } : snapshot;
 
 const REFRESH_FAILURE_TEXT: Record<RefreshFailure, TranslationKey> = {
   refused: "dashboard.refresh.refused",
@@ -81,7 +85,15 @@ export function Dashboard() {
   const { locale, setLocale, t } = useI18n();
   const [section, setSection] = useState<ProjectSection>("worktrees");
   const [resourceView, setResourceView] = useState("storage");
-  const { mcpDiagnostics, refreshMcpDiagnostics, data, changes, observedAt, token, accessRequired, signIn, signOut, loading, projectsUnavailable, incompleteProjects, registryParents, registryViews, refreshFailure, error, notice, notify, dismissNotice, setError, runningCount, knowledge, knowledgeChange, userBackupsSession, sessionGeneration, projectsListed, refreshProjects, refreshRegistration, refreshConfiguration, refreshWorktrees, refreshTests, refreshSystem } = useDashboard(section === "resources" && resourceView === "sessions");
+  /** The registration whose test form is open. */
+  const [testForm, setTestForm] = useState<string | null>(null);
+  const { selectedProjectId, selectProject } = useProjectSelection();
+  const allProjects = selectedProjectId === ALL_PROJECTS;
+  const { session, token, generation: sessionGeneration, accessRequired, userBackupsSession, signIn, signOut } = useInstallationSession();
+  const workspace = useWorkspace(session, { section, all: allProjects, selected: selectedProjectId, testForm, diagnostics: section === "resources" && resourceView === "sessions" });
+  // Without a session the page waits for the first probe, or shows the sign-in form.
+  const loading = session ? workspace.loading : accessRequired === null;
+  const { mcpDiagnostics, refreshMcpDiagnostics, data, access, changes, observedAt, projectsUnavailable, incompleteProjects, registryParents, registryViews, refreshFailure, error, notice, notify, dismissNotice, setError, runningCount, knowledge, knowledgeChange, projectsListed, refreshProjects, refreshRegistration, refreshConfiguration, refreshWorktrees, refreshTests, refreshSystem } = workspace;
   useEffect(() => {
     const sync = () => {
       const view = new URLSearchParams(window.location.search).get("view");
@@ -132,14 +144,14 @@ export function Dashboard() {
     notify, onChanged: refreshRegistration, onSessionLost: knowledge?.onSessionLost ?? refreshProjects, resolveDetail,
   });
   // Configuration, profiles and presets (D3-6) of every registration: the shared operations under the same credential and
-  // binding. An installation session holds full authority, so every control is offered; the controller decides each.
+  // binding.
   const configurationSession = useConfigurationSession({
     credential: knowledge?.credential ?? null, tab: knowledge?.coordination ?? null,
     notify, onChanged: refreshConfiguration, onSessionLost: knowledge?.onSessionLost ?? refreshProjects,
   });
-  const configuration = useMemo<ConfigurationControls>(() => ({
-    session: configurationSession, access: FULL_ACCESS, mappingVersion: registrationId => registryViews.get(registrationId)?.mappingVersion ?? null,
-  }), [configurationSession, registryViews]);
+  const configurationFor = (registrationId: string): ConfigurationControls => ({
+    session: configurationSession, access: access.configuration(registrationId), mappingVersion: id => registryViews.get(id)?.mappingVersion ?? null,
+  });
   // Test runs and the queue (D3-7): the shared operations under the same credential and binding. The tab's coordination
   // session originates every run it enqueues and alone may cancel it; an enqueue presents this session's exact own
   // claim only when it pins the run's worktree.
@@ -157,7 +169,9 @@ export function Dashboard() {
     session: testRunSession,
     reservation: (registrationId, worktreePath) => ownReservation(registryViews.get(registrationId), worktreePath, () => resolveDetail(registrationId)),
   }), [registryViews, resolveDetail, testRunSession]);
-  // Own claims are renewed only while the user works (a click or a key press), and only in a live session.
+  // Own claims are renewed only while the user works (a click or a key press), and only in a live session. An archived
+  // project's claims are never renewed; they may only be released.
+  const renewable = (view: RegistrationView) => !view.archived && offered(access.project(view.registrationId, "claims:manage"));
   useClaimRenewal({ views: registryViews, enabled: knowledge !== null, allowed: renewable, renew: renewOwn });
   const projectDialogOpen = knowledge !== null && projectDialog?.open === true;
   const [systemDialogState, setSystemDialogState] = useState<{ session: number; kind: SystemDialog } | null>(null);
@@ -240,12 +254,15 @@ export function Dashboard() {
     (projectTrigger.current ?? emptyAddTrigger.current ?? systemTrigger.current)?.focus();
   }, [data.projects, sessionGeneration]);
   const { dark, toggle: toggleTheme } = useTheme();
-  const { selectedProjectId, selectProject } = useProjectSelection();
-  const allProjects = selectedProjectId === ALL_PROJECTS;
   // Unknown until its first read answered: an unread state is not an unavailable one.
   const mcpUnavailable = !loading && !accessRequired && (data.mcp?.phase === "stopped" || data.mcp?.phase === "unknown");
   const mcp = data.mcp ?? UNKNOWN_MCP_STATUS;
   const selectedSnapshot = data.projects.find(({ project }) => project.id === selectedProjectId) ?? data.projects[0];
+  const shown = allProjects ? data.projects : selectedSnapshot ? [selectedSnapshot] : [];
+  /** Another selection mounts the view anew, without the filters and details of the one before. */
+  const viewKey = allProjects ? ALL_PROJECTS : selectedSnapshot?.project.id;
+  /** Adding a project is offered apart from managing the listed ones. */
+  const projectCreation = projectManagement && offered(access.installation("projects:create"));
 
   const selectSection = (next: ProjectSection) => {
     focusFallback.current = null;
@@ -284,7 +301,7 @@ export function Dashboard() {
           <div className="flex min-w-0 flex-1 items-center gap-1.5 sm:gap-3">
             <SidebarTrigger aria-label={t("dashboard.toggleNavigation")} />
             {section !== "knowledge" && data.projects.length > 0 ? (
-              <ProjectSwitcher triggerRef={projectTrigger} projects={data.projects.map(({ project }) => project)} selectedProjectId={allProjects ? ALL_PROJECTS : selectedSnapshot?.project.id ?? null} onSelect={(id) => { focusFallback.current = null; selectProject(id); window.scrollTo({ top: 0, behavior: "instant" }); }} onAddProject={projectManagement ? () => openProjectDialog("create", "project") : undefined} />
+              <ProjectSwitcher triggerRef={projectTrigger} projects={data.projects.map(({ project }) => project)} selectedProjectId={allProjects ? ALL_PROJECTS : selectedSnapshot?.project.id ?? null} onSelect={(id) => { focusFallback.current = null; selectProject(id); window.scrollTo({ top: 0, behavior: "instant" }); }} onAddProject={projectCreation ? () => openProjectDialog("create", "project") : undefined} />
             ) : null}
             <h1 className={section !== "knowledge" && data.projects.length > 0 ? "sr-only sm:not-sr-only sm:min-w-0 sm:truncate sm:border-l sm:border-border sm:pl-3 sm:text-lg sm:font-semibold" : "min-w-0 truncate text-base font-semibold sm:text-lg"}>{sectionLabel}</h1>
           </div>
@@ -399,10 +416,28 @@ export function Dashboard() {
           knowledge && <KnowledgeDashboard key={`knowledge:${sessionGeneration}`} credential={knowledge.credential} coordination={knowledge.coordination} access={knowledge.access} change={knowledgeChange} onSessionLost={knowledge.onSessionLost} />
         ) : data.projects.length === 0 && section !== "resources" ? (
           // An empty registry answer offers registration; a refused or incomplete one is not an empty installation.
-          projectsUnavailable || incompleteProjects.length > 0 || !projectManagement ? null : <EmptyState buttonRef={emptyAddTrigger} onAdd={() => openProjectDialog("create", "project", { trigger: emptyAddTrigger.current ?? undefined })} onManage={trigger => openProjectDialog("manage", "project", { trigger })} />
+          projectsUnavailable || incompleteProjects.length > 0 || !projectCreation ? null : <EmptyState buttonRef={emptyAddTrigger} onAdd={() => openProjectDialog("create", "project", { trigger: emptyAddTrigger.current ?? undefined })} onManage={trigger => openProjectDialog("manage", "project", { trigger })} />
         ) : (
           <section id="projects" className="grid gap-7" aria-label={t("dashboard.projects")}>
-            {section === "vault" ? <DevVaultDashboard key={token} snapshot={allProjects ? undefined : selectedSnapshot} aggregate={allProjects} /> : section === "logs" ? <LogsDashboard key={allProjects ? ALL_PROJECTS : selectedSnapshot?.project.id} snapshots={allProjects ? data.projects : selectedSnapshot ? [selectedSnapshot] : []} aggregate={allProjects} session={systemSession} /> : section === "resources" ? <ResourcesDashboard view={resourceView} setView={setResourceView} diagnostics={mcpDiagnostics} refreshDiagnostics={refreshMcpDiagnostics} key={allProjects ? ALL_PROJECTS : selectedSnapshot?.project.id} snapshots={allProjects ? data.projects : selectedSnapshot ? [selectedSnapshot] : []} aggregate={allProjects} session={systemSession} views={registryViews} /> : section === "analysis" ? <TelemetryDashboard key={allProjects ? ALL_PROJECTS : selectedSnapshot?.project.id} snapshot={allProjects ? undefined : selectedSnapshot} aggregate={allProjects} session={testRunSession} /> : section === "tests" ? <TestsDashboard now={observedAt} key={allProjects ? ALL_PROJECTS : selectedSnapshot?.project.id} snapshots={allProjects ? data.projects : selectedSnapshot ? [selectedSnapshot] : []} aggregate={allProjects} configuration={configuration} enqueue={enqueue} session={testRunSession} onTestsChanged={refreshTests} onDiscover={refreshWorktrees} setError={setError} /> : allProjects && section === "worktrees" ? <AllProjectsWorktrees snapshots={data.projects} controlsFor={controlsFor} onDiscover={refreshWorktrees} setError={setError} onOpenLogs={openFailedLogs} /> : (allProjects ? data.projects : selectedSnapshot ? [selectedSnapshot] : []).map((snapshot) => <ProjectCard key={snapshot.project.id} snapshot={snapshot} section={section} controls={controlsFor(snapshot.project.id, snapshot.project.name)} configuration={configuration} onDiscover={() => refreshWorktrees([snapshot.project.id])} setError={setError} system={systemSession} onOpenLogs={openFailedLogs} onDetach={projectManagement ? (registrationId, trigger) => openProjectDialog("detach", "project", { registrationId, projectId: registryParents.get(registrationId) ?? null, trigger }) : undefined} />)}
+            {section === "vault" ? (
+              <DevVaultDashboard key={token} snapshot={allProjects ? undefined : selectedSnapshot} aggregate={allProjects} />
+            ) : section === "logs" ? (
+              <LogsDashboard key={viewKey} snapshots={shown.filter(({ project }) => offered(access.project(project.id, "logs:read"))).map(forLogs)} aggregate={allProjects} session={systemSession} />
+            ) : section === "resources" ? (
+              <ResourcesDashboard key={viewKey} snapshots={shown} access={access} aggregate={allProjects} view={resourceView} setView={setResourceView}
+                diagnostics={mcpDiagnostics} refreshDiagnostics={refreshMcpDiagnostics} session={systemSession} views={registryViews} onDiscover={refreshWorktrees} />
+            ) : section === "analysis" ? (
+              <TelemetryDashboard key={viewKey} snapshot={allProjects ? undefined : selectedSnapshot} aggregate={allProjects} session={testRunSession} />
+            ) : section === "tests" ? (
+              <TestsDashboard key={viewKey} snapshots={shown} access={access} aggregate={allProjects} now={observedAt} configurationFor={configurationFor} enqueue={enqueue}
+                session={testRunSession} onTestsChanged={refreshTests} onDiscover={refreshWorktrees} onShowForm={setTestForm} setError={setError} />
+            ) : allProjects ? (
+              <AllProjectsWorktrees snapshots={shown} access={access} controlsFor={controlsFor} onDiscover={refreshWorktrees} setError={setError} onOpenLogs={openFailedLogs} />
+            ) : shown.map(snapshot => (
+              <ProjectCard key={snapshot.project.id} snapshot={snapshot} access={access} controls={controlsFor(snapshot.project.id, snapshot.project.name)}
+                configuration={configurationFor(snapshot.project.id)} onDiscover={() => refreshWorktrees([snapshot.project.id])} setError={setError} system={systemSession} onOpenLogs={openFailedLogs}
+                onDetach={projectManagement ? (registrationId, trigger) => openProjectDialog("detach", "project", { registrationId, projectId: registryParents.get(registrationId) ?? null, trigger }) : undefined} />
+            ))}
           </section>
         )}
         </div>

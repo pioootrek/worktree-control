@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import { Label } from "@/components/ui/label";
@@ -9,6 +9,7 @@ import { Play } from "lucide-react";
 import { useI18n } from "@/i18n/provider";
 import { presetsIn, readFailureText, type ConfiguredSnapshot } from "@/features/configuration/configuration-model";
 import type { ConfigurationControls } from "@/features/configuration/use-configuration-session";
+import { FindWorktrees } from "@/features/projects/find-worktrees";
 import { TestPanel, type EnqueueControls } from "./test-panel";
 import { discoveryFailureText } from "./test-run-model";
 
@@ -18,26 +19,37 @@ export type { EnqueueControls };
  * Queues a test from the installation dashboard. A failed enqueue or preset write is shown inside the dialog by
  * `TestPanel`, never through the dashboard's error line behind the modal.
  */
-export function TestRunDialog({ snapshots, configuration, enqueue }: {
-  snapshots: ConfiguredSnapshot[]; configuration: ConfigurationControls; enqueue: EnqueueControls;
-}) {
+export function TestRunDialog({ snapshots, ...form }: RunFormProps) {
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
   return <Dialog open={open} onOpenChange={setOpen}>
     <DialogTrigger asChild><Button disabled={!snapshots.length}><Play aria-hidden />{t("tests.run")}</Button></DialogTrigger>
     <DialogContent closeLabel={t("common.close")} className="sm:max-w-lg">
       <DialogHeader><DialogTitle>{t("tests.run")}</DialogTitle><DialogDescription>{t("testView.runDescription")}</DialogDescription></DialogHeader>
-      {open ? <RunForm snapshots={snapshots} configuration={configuration} enqueue={enqueue} onQueued={() => setOpen(false)} /> : null}
+      {open ? <RunForm snapshots={snapshots} {...form} onQueued={() => setOpen(false)} /> : null}
     </DialogContent>
   </Dialog>;
 }
 
-function RunForm({ snapshots, configuration, enqueue, onQueued }: {
-  snapshots: ConfiguredSnapshot[]; configuration: ConfigurationControls; enqueue: EnqueueControls; onQueued: () => void;
-}) {
+interface RunFormProps {
+  snapshots: ConfiguredSnapshot[];
+  configurationFor: (registrationId: string) => ConfigurationControls;
+  enqueue: EnqueueControls;
+  /** The registration whose configuration and presets the form shows, and null once it closed: they are read only then. */
+  onShow: (registrationId: string | null) => void;
+  onDiscover: (registrationIds: readonly string[]) => void;
+}
+
+function RunForm({ snapshots, configurationFor, enqueue, onShow, onDiscover, onQueued }: RunFormProps & { onQueued: () => void }) {
   const { t } = useI18n();
   const [projectId, setProjectId] = useState(snapshots[0]?.project.id ?? "");
   const snapshot = snapshots.find((s) => s.project.id === projectId) ?? snapshots[0];
+  const registrationId = snapshot.project.id;
+  useEffect(() => {
+    onShow(registrationId);
+    return () => onShow(null);
+  }, [onShow, registrationId]);
+  const configuration = configurationFor(registrationId);
   const [path, setPath] = useState("");
   const candidates = snapshot.worktrees.filter((w) => !w.prunable);
   const selected = candidates.find((w) => w.path === path) ?? candidates.find((w) => w.path === snapshot.project.selectedWorktreePath) ?? candidates[0];
@@ -66,6 +78,7 @@ function RunForm({ snapshots, configuration, enqueue, onQueued }: {
         <SelectContent position="popper" className="max-w-[calc(100vw-2rem)]">{candidates.map((w) => <SelectItem key={w.path} value={w.path}><span className="truncate" title={w.path}>{w.branch ?? "detached HEAD"} · {w.shortHead}</span></SelectItem>)}</SelectContent>
       </Select>
     </div>
+    <FindWorktrees snapshots={[snapshot]} onDiscover={onDiscover} />
     <TestPanel key={JSON.stringify([snapshot.project.id, selected?.path])} projectId={snapshot.project.id} worktreePath={selected?.path ?? ""} presets={presets?.presets ?? []}
       discoveryError={discoveryError} discoveryWarning={discoveryWarning}
       configuration={snapshot.configuration} configurationFailure={configurationFailure} session={configuration.session} access={configuration.access} mappingVersion={configuration.mappingVersion(snapshot.project.id)}

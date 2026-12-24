@@ -15,10 +15,12 @@ import { EMPTY_RESOURCES } from "@/features/runtime/defaults";
 import { ResourceMonitor } from "@/features/runtime/resource-monitor";
 import { RuntimeBadge } from "@/features/runtime/runtime-badge";
 import { useI18n } from "@/i18n/provider";
-import { withoutServer, type ConfiguredSnapshot } from "@/features/configuration/configuration-model";
+import { offered, withoutServer, type ConfiguredSnapshot } from "@/features/configuration/configuration-model";
+import type { SessionAccess } from "@/features/dashboard/session-access";
 import { restoreDetailFocus, type DetailReturnTarget } from "@/features/detail-return-focus";
 import { bytes, cacheBlock, currentMetrics, runtimeActive, storageRows, sumKnown, type StorageRow } from "./resource-summary";
 import { McpSessionsPanel } from "@/features/mcp/mcp-sessions-panel";
+import { FindWorktrees } from "@/features/projects/find-worktrees";
 import { viewOf, type RegistrationViews } from "@/features/projects/registry-claims";
 import type { McpDiagnosticsRead } from "@/features/mcp/session-summary";
 import { useChangeRevision } from "@/features/events/live-changes";
@@ -31,9 +33,10 @@ import { WorktreeStoragePanel } from "./worktree-storage-panel";
 const ALL = "__all__";
 const descending = (a: number | null, b: number | null) => a === null ? b === null ? 0 : 1 : b === null ? -1 : b - a;
 
-export function ResourcesDashboard({ snapshots, aggregate, session, view, setView, diagnostics, refreshDiagnostics, views }: {
+export function ResourcesDashboard({ snapshots, access, aggregate, session, view: requestedView, setView, diagnostics, refreshDiagnostics, onDiscover, views }: {
   view: string; setView: (value: string) => void; diagnostics: McpDiagnosticsRead; refreshDiagnostics: () => void;
-  snapshots: ConfiguredSnapshot[]; aggregate: boolean; session: SystemSession | null;
+  snapshots: ConfiguredSnapshot[]; access: SessionAccess; aggregate: boolean; session: SystemSession | null;
+  onDiscover: (registrationIds: readonly string[]) => void;
   /** The registry's view of each registration's claim: the worktree it pins blocks the cache's deletion. */
   views: RegistrationViews;
 }) {
@@ -47,7 +50,10 @@ export function ResourcesDashboard({ snapshots, aggregate, session, view, setVie
   const [selection, setSelection] = useState<{ kind: string; key: string } | null>(null);
   const sectionRef = useRef<HTMLElement | null>(null);
   const focusReturn = useRef<DetailReturnTarget | null>(null);
-  const rows = storageRows(snapshots);
+  const sessionsOffered = offered(access.installation("diagnostics:read"));
+  const view = requestedView === "sessions" && !sessionsOffered ? "storage" : requestedView;
+  const readable = snapshots.filter(({ project: { id } }) => offered(access.project(id, "storage:read")));
+  const rows = storageRows(readable);
   const unread = snapshots.filter((snapshot) => snapshot.storageFailure !== null);
   const active = snapshots.filter(runtimeActive);
   const measured = snapshots.filter(currentMetrics);
@@ -96,7 +102,7 @@ export function ResourcesDashboard({ snapshots, aggregate, session, view, setVie
     <div className="grid grid-cols-2 gap-2 lg:grid-cols-4" data-resource-metrics>{metrics.map(({ label, icon: Icon, value, hint, action, selected }) => <Button key={label} variant="outline" aria-pressed={selected} className={`h-auto min-h-20 w-full flex-col items-start justify-start gap-1 whitespace-normal px-3 py-2 text-left ${selected ? "border-primary/60 bg-primary/10" : ""}`} onClick={action}><span className="flex items-center gap-1.5 text-xs text-muted-foreground"><Icon className="size-4 shrink-0" aria-hidden />{label}</span><span className="text-base font-semibold tabular-nums sm:text-lg">{value}</span><span className="text-xs font-normal leading-snug text-muted-foreground">{hint}</span></Button>)}</div>
     <p className="text-sm text-muted-foreground">{active.length ? t("resourceView.activeServers", { count: active.length }) : t("resourceView.noServers")}</p>
     <Tabs value={view} onValueChange={changeView}>
-      <TabsList><TabsTrigger value="storage">{t("storage.tab")} ({rows.length})</TabsTrigger><TabsTrigger value="servers">{t("resourceView.servers")} ({snapshots.length})</TabsTrigger><TabsTrigger value="sessions">{t("mcpSessions.tab")}</TabsTrigger></TabsList>
+      <TabsList><TabsTrigger value="storage">{t("storage.tab")} ({rows.length})</TabsTrigger><TabsTrigger value="servers">{t("resourceView.servers")} ({snapshots.length})</TabsTrigger>{sessionsOffered && <TabsTrigger value="sessions">{t("mcpSessions.tab")}</TabsTrigger>}</TabsList>
       {view !== "sessions" && <div className="my-4 flex flex-wrap items-end gap-3">
         <div className="min-w-0 flex-1 basis-60 space-y-2"><Label htmlFor="resources-search">{t("resourceView.search")}</Label><Input id="resources-search" type="search" placeholder={t("resourceView.searchHint")} value={query} onChange={(event) => { setQuery(event.target.value); setPage(0); }} /></div>
         <Button variant="outline" className="md:hidden" aria-expanded={filtersOpen} aria-controls="resource-extra-filters" onClick={() => setFiltersOpen(!filtersOpen)}><ListFilter aria-hidden />{t("layout.filters")}{activeFilters ? ` (${activeFilters})` : ""}</Button>
@@ -108,6 +114,7 @@ export function ResourcesDashboard({ snapshots, aggregate, session, view, setVie
       </div>}
       <TabsContent value="sessions">{view === "sessions" && <McpSessionsPanel read={diagnostics} refresh={refreshDiagnostics} />}</TabsContent>
       <TabsContent value="storage">
+        <div className="mb-3 empty:hidden"><FindWorktrees snapshots={readable} onDiscover={onDiscover} /></div>
         <p className="mb-3 text-xs text-muted-foreground">{t("resourceView.storageHint")}</p>
         {unread.length ? <Alert variant="warning" className="mb-3" data-storage-unread><AlertTriangle aria-hidden /><AlertDescription>
           <ul className="space-y-1">{unread.map(({ project: { id, name }, storageFailure }) => <li key={id}>{t("resourceView.storageUnread", { name })} {t(READ_FAILURE_KEYS[storageFailure!])}</li>)}</ul>
@@ -130,15 +137,15 @@ export function ResourcesDashboard({ snapshots, aggregate, session, view, setVie
     </Tabs>
     <Sheet open={!!selectedSnapshot} onOpenChange={(open) => { if (!open) setSelection(null); }}><SheetContent closeLabel={t("common.close")} className="overflow-y-auto data-[side=right]:w-full data-[side=right]:sm:max-w-xl" onCloseAutoFocus={(event) => { event.preventDefault(); restoreDetailFocus(sectionRef.current, focusReturn.current); focusReturn.current = null; }}>
       {selectedSnapshot ? <><SheetHeader className="pr-12"><SheetTitle className="break-all">{selectedSnapshot.project.name}{selectedRow ? ` · ${selectedRow.worktree.branch ?? "detached"}` : ""}</SheetTitle><SheetDescription className="break-all">{selectedRow?.worktree.path ?? selectedServer?.runtime.worktreePath ?? t("resourceView.noServers")}</SheetDescription></SheetHeader><div className="space-y-4 px-4 pb-6">
-        {selectedRow ? <StorageDetails key={selectedRow.key} row={selectedRow} session={session} blockedReason={blockText} refresh={(path) => refresh(selectedRow, path)} deleteCache={(path) => deleteCache(selectedRow, path)} /> : <ResourceMonitor resources={selectedServer?.runtime.resources ?? EMPTY_RESOURCES} />}
+        {selectedRow ? <StorageDetails key={selectedRow.key} row={selectedRow} session={session} manageable={offered(access.project(selectedRow.snapshot.project.id, "storage:manage"))} blockedReason={blockText} refresh={(path) => refresh(selectedRow, path)} deleteCache={(path) => deleteCache(selectedRow, path)} /> : <ResourceMonitor resources={selectedServer?.runtime.resources ?? EMPTY_RESOURCES} />}
       </div></> : null}
     </SheetContent></Sheet>
   </section>;
 }
 
 /** The history and largest directories of one worktree, which only a read of that tree alone releases. */
-function StorageDetails({ row, session, blockedReason, refresh, deleteCache }: {
-  row: StorageRow; session: SystemSession | null; blockedReason: string | null;
+function StorageDetails({ row, session, manageable, blockedReason, refresh, deleteCache }: {
+  row: StorageRow; session: SystemSession | null; manageable: boolean; blockedReason: string | null;
   refresh: (path: string) => Promise<void>; deleteCache: (path: string) => Promise<void>;
 }) {
   const { t } = useI18n();
@@ -154,7 +161,7 @@ function StorageDetails({ row, session, blockedReason, refresh, deleteCache }: {
   return <>
     {read.failure && <Alert variant="warning" role="alert" data-storage-detail-failure><AlertTriangle aria-hidden /><AlertDescription>{read.failure}</AlertDescription></Alert>}
     {!value && !read.failure && <p role="status" className="text-sm text-muted-foreground">{t("accountSystem.loading")}</p>}
-    <WorktreeStoragePanel name={row.snapshot.project.name} worktreePath={row.worktree.path} readOnly={row.worktree.prunable} blockedReason={blockedReason}
+    <WorktreeStoragePanel name={row.snapshot.project.name} worktreePath={row.worktree.path} readOnly={row.worktree.prunable} manageable={manageable} blockedReason={blockedReason}
       refresh={thenRead(refresh)} deleteCache={thenRead(deleteCache)}
       selected={value && { ...value.snapshots[0], history: value.detail?.history ?? [], topDirectories: value.detail?.topDirectories ?? [] }} />
   </>;
