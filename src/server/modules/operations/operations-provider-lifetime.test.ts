@@ -219,8 +219,8 @@ describe("production provider administration and operations composition", () => 
     }
   });
 
-  it("reports busy without starting provider work when entry cannot obtain synchronous admission", async () => {
-    const f = await fixture(); f.configure(); const prepared = f.prepare(); await f.started.promise; f.resume.resolve(); await prepared;
+  it("reports busy without starting provider work when entry cannot obtain admission within its bounded wait", async () => {
+    const f = await fixture(false, { admissionTimeoutMs: 20 }); f.configure(); const prepared = f.prepare(); await f.started.promise; f.resume.resolve(); await prepared;
     const entered = gate(), release = gate();
     const borrowing = f.store.authenticationProviderStorage().borrow(async () => { entered.resolve(); await release.promise; });
     try {
@@ -228,6 +228,7 @@ describe("production provider administration and operations composition", () => 
       expect(f.operations.providerSessionEligible()).toBe(false);
       expect(f.operations.providerSessionEligibility()).toBe("busy");
       expect(f.admin.providerSessionEligibility()).toBe("busy");
+      await expect(f.operations.awaitProviderSessionEligibility()).rejects.toMatchObject({ category: "busy", reason: "admission_refused", retry: "retry" });
       const resolution = f.operations.resolveSession(new Headers());
       await expect(resolution.result).rejects.toMatchObject({ category: "busy", reason: "admission_refused", retry: "retry" });
       await resolution.settled;
@@ -238,6 +239,52 @@ describe("production provider administration and operations composition", () => 
     } finally { release.resolve(); await borrowing; }
     expect(f.operations.providerSessionEligible()).toBe(true);
     expect(await f.mintHuman()).toMatchObject({ ok: true });
+  });
+
+  // One browser's requests arrive together: a reloaded page renews its binding while it opens its event stream.
+  it("waits behind another request's provider work and then resolves, instead of refusing", async () => {
+    const f = await fixture(); f.configure(); const prepared = f.prepare(); await f.started.promise; f.resume.resolve(); await prepared;
+    const entered = gate(), release = gate();
+    const borrowing = f.store.authenticationProviderStorage().borrow(async () => { entered.resolve(); await release.promise; });
+    try {
+      await entered.promise;
+      const checked = f.operations.awaitProviderSessionEligibility();
+      const resolution = f.operations.resolveSession(new Headers());
+      const direct = f.admin.operationSessionAuthority().resolveRequest(new Headers());
+      let settled = false; void resolution.settled.then(() => { settled = true; });
+      expect(f.store.admissionSnapshot().queuedCore).toBe(3);
+      await new Promise<void>(done => setImmediate(done));
+      expect(f.resolveRequest).not.toHaveBeenCalled(); expect(settled).toBe(false);
+      release.resolve(); await borrowing;
+      expect(await checked).toBe("eligible");
+      expect(await resolution.result).toMatchObject({ principalId: "human", session: f.session });
+      expect(await direct.result).toMatchObject({ principalId: "human", session: f.session });
+      await resolution.settled; await direct.settled;
+      expect(f.resolveRequest).toHaveBeenCalledTimes(2);
+    } finally { release.resolve(); await borrowing; }
+  });
+
+  it.each(["maintenance", "configuration", "cancelled"] as const)("decides a waiting entry by what holds once it is admitted: %s", async change => {
+    const f = await fixture(); f.configure(); const prepared = f.prepare(); await f.started.promise; f.resume.resolve(); await prepared;
+    const entered = gate(), release = gate(), signal = new AbortController();
+    const borrowing = f.store.authenticationProviderStorage().borrow(async () => { entered.resolve(); await release.promise; });
+    try {
+      await entered.promise;
+      const checked = f.operations.awaitProviderSessionEligibility(signal.signal).catch((error: unknown) => error);
+      const resolution = f.operations.resolveSession(new Headers(), { signal: signal.signal });
+      const direct = f.admin.operationSessionAuthority().resolveRequest(new Headers(), { signal: signal.signal });
+      const answers = Promise.all([checked, resolution.result.catch((error: unknown) => error), direct.result.catch((error: unknown) => error)]);
+      if (change === "maintenance") f.setMaintenance(true);
+      if (change === "configuration") f.configure("https://changed.example");
+      if (change === "cancelled") signal.abort();
+      else { release.resolve(); await borrowing; }
+      const cancelled = { category: "unavailable", reason: "request_cancelled", retry: "retry" };
+      expect(await answers).toEqual(change === "cancelled"
+        ? [expect.objectContaining(cancelled), expect.objectContaining(cancelled), expect.objectContaining({ name: "ControllerOperationSessionResolutionError", code: "cancelled" })]
+        : ["ineligible", null, null]);
+      await resolution.settled; await direct.settled;
+      expect(f.resolveRequest).not.toHaveBeenCalled();
+    } finally { release.resolve(); await borrowing; }
   });
 
   it("queues the delivery check behind an unrelated ticket instead of discarding a valid session", async () => {

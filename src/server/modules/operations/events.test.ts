@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { EventKind } from "@/shared/contracts/event-operations";
 import type { AuthenticationContext } from "./authentication-context";
 import type { EventSourceItem } from "./event-ports";
@@ -14,10 +14,9 @@ const visible = P("project-visible"), second = P("project-second"), hidden = P("
 const registration = (id: string) => ({ kind: "registration" as const, id });
 const turns = async () => { for (let index = 0; index < 5; index++) await tick(); };
 
-type Changed = Extract<EventSourceItem, { type: "changed" }>;
-const marks = (entries: Record<string, EventKind[]> = {}) => new Map(Object.entries(entries).map(([id, kinds]) => [id, new Set(kinds)]));
-const changed = (parts: { registrations?: Record<string, EventKind[]>; projects?: Record<string, EventKind[]>; kinds?: EventKind[] }): Changed =>
-  ({ type: "changed", registrations: marks(parts.registrations), projects: marks(parts.projects), kinds: new Set(parts.kinds) });
+const registrations = (entries: Record<string, EventKind[]>): EventSourceItem =>
+  ({ type: "registrations-changed", registrations: new Map(Object.entries(entries).map(([id, kinds]) => [id, new Set(kinds)])) });
+const unnamed = (kinds: EventKind[], ...projects: string[]): EventSourceItem => ({ type: "changed", projects: new Set(projects), kinds: new Set(kinds) });
 
 function world() {
   const fixture = createWorld();
@@ -115,7 +114,7 @@ describe("events.subscribe: what a frame may tell", () => {
   it("names visible registrations with their own kinds only", async () => {
     const { contexts, abort, subscribe, send } = world();
     const result = subscribe(contexts.reader);
-    expect(await send(changed({ registrations: { "reg-x": ["runtime"], "reg-a": ["tests", "storage"], "reg-gone": ["metadata"], "reg-none": ["topology"] } })))
+    expect(await send(registrations({ "reg-x": ["runtime"], "reg-a": ["tests", "storage"], "reg-gone": ["metadata"], "reg-none": ["topology"] })))
       .toEqual([{ type: "changed", kinds: ["tests", "storage"], registrationIds: ["reg-a"], all: false }]);
     abort.abort();
     await result;
@@ -124,21 +123,36 @@ describe("events.subscribe: what a frame may tell", () => {
   it("releases no frame at all for hidden, parentless and removed registrations, hidden projects and hidden Knowledge", async () => {
     const { contexts, abort, subscribe, send } = world();
     const result = subscribe(contexts.reader);
-    expect(await send(changed({ registrations: { "reg-x": ["runtime"], "reg-none": ["runtime"], "reg-gone": ["runtime"] } }))).toEqual([]);
-    expect(await send(changed({ projects: { [hidden]: ["topology"] } }))).toEqual([]);
+    expect(await send(registrations({ "reg-x": ["runtime"], "reg-none": ["runtime"], "reg-gone": ["runtime"] }))).toEqual([]);
+    expect(await send(unnamed([], hidden))).toEqual([]);
     expect(await send({ type: "knowledge-changed", projectIds: [hidden] })).toEqual([]);
     expect(await send({ type: "heartbeat" })).toEqual([{ type: "heartbeat" }]);
     abort.abort();
     await result;
   });
 
-  it("answers `all` for the controller and for a visible project, without names or hidden kinds", async () => {
+  it("answers `all` for the controller and for a visible project, without names", async () => {
     const { contexts, abort, subscribe, send } = world();
     const result = subscribe(contexts.reader);
-    expect(await send(changed({ kinds: ["controller"], registrations: { "reg-x": ["runtime"], "reg-a": ["tests"] }, projects: { [hidden]: ["topology"] } })))
-      .toEqual([{ type: "changed", kinds: ["tests", "controller"], registrationIds: [], all: true }]);
-    expect(await send(changed({ projects: { [visible]: ["topology", "metadata"], [hidden]: ["storage"] } })))
-      .toEqual([{ type: "changed", kinds: ["topology", "metadata"], registrationIds: [], all: true }]);
+    expect(await send(unnamed(["controller"], hidden))).toEqual([{ type: "changed", kinds: ["controller"], registrationIds: [], all: true }]);
+    expect(await send(unnamed([], visible, hidden))).toEqual([{ type: "changed", kinds: ["topology"], registrationIds: [], all: true }]);
+    expect(await send(unnamed(["storage"], visible))).toEqual([{ type: "changed", kinds: ["storage", "topology"], registrationIds: [], all: true }]);
+    abort.abort();
+    await result;
+  });
+
+  it("withholds a registration the resolver cannot carry and keeps every stream and the other names", async () => {
+    const { fixture, contexts, abort, subscribe, send } = world();
+    const resolve = fixture.resolver.resolve.bind(fixture.resolver);
+    vi.spyOn(fixture.resolver, "resolve").mockImplementation((reference, ...rest) => {
+      if (reference.id === "reg-broken") throw new Error("synthetic unstamped row");
+      return resolve(reference, ...rest);
+    });
+    const result = subscribe(contexts.reader);
+    expect(await send(registrations({ "reg-broken": ["runtime"] }))).toEqual([]);
+    expect(await send(registrations({ "reg-broken": ["runtime"], "reg-a": ["tests"], "reg-x": ["storage"] })))
+      .toEqual([{ type: "changed", kinds: ["tests"], registrationIds: ["reg-a"], all: false }]);
+    expect(await send({ type: "heartbeat" })).toEqual([{ type: "heartbeat" }]);
     abort.abort();
     await result;
   });
@@ -146,7 +160,7 @@ describe("events.subscribe: what a frame may tell", () => {
   it("shows full authority a registration without a parent, never one that no longer exists", async () => {
     const { contexts, principals, abort, subscribe, send } = world();
     const result = subscribe(contexts.installation);
-    expect(await send(changed({ registrations: { "reg-none": ["runtime"], "reg-x": ["runtime"], "reg-gone": ["tests"] } })))
+    expect(await send(registrations({ "reg-none": ["runtime"], "reg-x": ["runtime"], "reg-gone": ["tests"] })))
       .toEqual([{ type: "changed", kinds: ["runtime"], registrationIds: ["reg-none", "reg-x"], all: false }]);
     expect(principals).toEqual([{ kind: "installation" }]);
     abort.abort();
@@ -156,7 +170,7 @@ describe("events.subscribe: what a frame may tell", () => {
   it("follows a moved registration to its parent at release", async () => {
     const { fixture, contexts, abort, subscribe, send } = world();
     const result = subscribe(contexts.reader);
-    const both = changed({ registrations: { "reg-a": ["runtime"], "reg-x": ["storage"] } });
+    const both = registrations({ "reg-a": ["runtime"], "reg-x": ["storage"] });
     fixture.resolver.move(registration("reg-a"), hidden).move(registration("reg-x"), visible);
     expect(await send(both)).toEqual([{ type: "changed", kinds: ["storage"], registrationIds: ["reg-x"], all: false }]);
     abort.abort();
@@ -176,11 +190,11 @@ describe("events.subscribe: losing access", () => {
   it("keeps the stream after the loss of one project, and ends it silently with the last", async () => {
     const { fixture, reader, contexts, state, subscribe, send } = world();
     const result = subscribe(contexts.reader);
-    const both = () => changed({ registrations: { "reg-a": ["runtime"], "reg-b": ["tests"] } });
+    const both = () => registrations({ "reg-a": ["runtime"], "reg-b": ["tests"] });
     expect(await send(both())).toMatchObject([{ registrationIds: ["reg-a", "reg-b"] }]);
     fixture.grants.revokeAll(reader).grant({ accountId: reader, role: "reader", scope: { kind: "project", projectId: visible } });
     expect(await send(both())).toEqual([{ type: "changed", kinds: ["runtime"], registrationIds: ["reg-a"], all: false }]);
-    expect(await send(changed({ registrations: { "reg-b": ["tests"] } }))).toEqual([]);
+    expect(await send(registrations({ "reg-b": ["tests"] }))).toEqual([]);
     fixture.grants.revokeAll(reader);
     expect(await send(both())).toEqual([]);
     expect(await result).toMatchObject({ status: "ended", error: { reason: "permission_denied" } });

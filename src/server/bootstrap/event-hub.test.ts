@@ -41,10 +41,10 @@ describe("event hub: items", () => {
     const read = first.next();
     expect(await settled(read)).toBe(false);
     await vi.advanceTimersByTimeAsync(windowMs);
-    expect(await read).toMatchObject({ value: { type: "changed" } });
+    expect(await read).toMatchObject({ value: { type: "registrations-changed" } });
   });
 
-  it("coalesces many publishes of one window into one item, with the kinds of each registration apart", async () => {
+  it("coalesces many publishes of one window, with the kinds of each registration apart and what names none by itself", async () => {
     const hub = new EventHub();
     const subscription = await ready(hub);
     const read = subscription.next();
@@ -54,9 +54,9 @@ describe("event hub: items", () => {
     hub.publish({ kinds: ["controller"] });
     await vi.advanceTimersByTimeAsync(windowMs);
     expect((await read).value).toEqual({
-      type: "changed", registrations: new Map([["reg-1", new Set(["tests", "runtime"])], ["reg-2", new Set(["storage"])]]),
-      projects: new Map([["project-1", new Set(["topology"])]]), kinds: new Set(["controller"]),
+      type: "registrations-changed", registrations: new Map([["reg-1", new Set(["tests", "runtime"])], ["reg-2", new Set(["storage"])]]),
     });
+    expect((await subscription.next()).value).toEqual({ type: "changed", projects: new Set(["project-1"]), kinds: new Set(["controller"]) });
     expect(await settled(subscription.next())).toBe(false);
   });
 
@@ -67,7 +67,7 @@ describe("event hub: items", () => {
     hub.publishKnowledge("project-1");
     hub.publish({ kinds: ["runtime"], registrationIds: ["reg-1"] });
     await vi.advanceTimersByTimeAsync(windowMs);
-    expect((await subscription.next()).value).toMatchObject({ type: "changed" });
+    expect((await subscription.next()).value).toMatchObject({ type: "registrations-changed" });
     expect((await subscription.next()).value).toEqual({ type: "knowledge-changed", projectIds: ["project-1"] });
     const next = subscription.next();
     hub.publishKnowledge("project-2");
@@ -81,10 +81,15 @@ describe("event hub: items", () => {
     const subscription = await ready(hub);
     for (let index = 0; index < EVENT_MAX_IDS; index++) hub.publish({ kinds: ["runtime"], registrationIds: [`reg-${index}`] });
     await vi.advanceTimersByTimeAsync(windowMs);
-    expect((await subscription.next()).value).toMatchObject({ registrations: { size: EVENT_MAX_IDS }, kinds: new Set() });
+    expect((await subscription.next()).value).toMatchObject({ type: "registrations-changed", registrations: { size: EVENT_MAX_IDS } });
     for (let index = 0; index <= EVENT_MAX_IDS; index++) hub.publish({ kinds: [index === 0 ? "tests" : "storage"], registrationIds: [`reg-${index}`] });
     await vi.advanceTimersByTimeAsync(windowMs);
-    expect((await subscription.next()).value).toEqual({ type: "changed", registrations: new Map(), projects: new Map(), kinds: new Set(["tests", "storage"]) });
+    expect((await subscription.next()).value).toEqual({ type: "changed", projects: new Set(), kinds: new Set(["tests", "storage"]) });
+    hub.publish({ kinds: ["metadata"], registrationIds: ["reg-1"] });
+    for (let index = 0; index <= EVENT_MAX_IDS; index++) hub.publish({ kinds: ["topology"], projectIds: [`project-${index}`] });
+    await vi.advanceTimersByTimeAsync(windowMs);
+    expect((await subscription.next()).value).toEqual({ type: "registrations-changed", registrations: new Map([["reg-1", new Set(["metadata"])]]) });
+    expect((await subscription.next()).value).toEqual({ type: "changed", projects: new Set(), kinds: new Set(["topology"]) });
   });
 
   it("ends a subscription that would lose a Knowledge project", async () => {
@@ -101,7 +106,7 @@ describe("event hub: items", () => {
     await vi.advanceTimersByTimeAsync(heartbeatMs - 2 * windowMs);
     hub.publish({ kinds: ["runtime"], registrationIds: ["reg-1"] });
     await vi.advanceTimersByTimeAsync(windowMs);
-    expect((await subscription.next()).value).toMatchObject({ type: "changed" });
+    expect((await subscription.next()).value).toMatchObject({ type: "registrations-changed" });
     const beat = subscription.next();
     await vi.advanceTimersByTimeAsync(windowMs - 1);
     expect(await settled(beat)).toBe(false);
@@ -123,6 +128,15 @@ describe("event hub: items", () => {
 });
 
 describe("event hub: budget", () => {
+  it("keeps a share for the installation, whatever all accounts hold", () => {
+    const hub = new EventHub();
+    for (let index = 0; index < 24; index++) open(hub, account(`account-${index}`));
+    expect(hub.subscribe(account("one-more"))).toBe("busy");
+    for (let index = 0; index < 8; index++) open(hub);
+    expect(hub.subscribe(installation)).toBe("busy");
+    hub.close();
+  });
+
   it("limits each account, the installation and the total, and frees a slot once", async () => {
     const hub = new EventHub();
     const alice = Array.from({ length: 4 }, () => open(hub, account("alice")));
@@ -180,14 +194,14 @@ describe("event hub: ends", () => {
 });
 
 describe("event hub: the change of a project or registration mutation", () => {
-  it.each<[string, Parameters<typeof projectMutationChange>, { registrationIds: string[]; projectIds: string[] }]>([
+  it.each<[string, Parameters<typeof projectMutationChange>, { kinds?: string[]; registrationIds: string[]; projectIds: string[] }]>([
     ["an attached registration by its own name", ["project-1", "reg-1", "registration.attach"], { registrationIds: ["reg-1"], projectIds: [] }],
-    ["a created project without a registration by the project", ["project-1", null, "project.create"], { registrationIds: [], projectIds: ["project-1"] }],
-    ["an archived project by the project", ["project-1", null, "project.archive"], { registrationIds: [], projectIds: ["project-1"] }],
-    ["a detached registration by its former project alone", ["project-1", "reg-1", "registration.detach"], { registrationIds: [], projectIds: ["project-1"] }],
+    ["a created project without a registration by the project", ["project-1", null, "project.create"], { kinds: ["topology"], registrationIds: [], projectIds: ["project-1"] }],
+    ["an archived project by the project", ["project-1", null, "project.archive"], { kinds: ["topology"], registrationIds: [], projectIds: ["project-1"] }],
+    ["a detached registration by its former project alone", ["project-1", "reg-1", "registration.detach"], { kinds: ["topology"], registrationIds: [], projectIds: ["project-1"] }],
     ["a moved registration by both", ["project-1", "reg-1", "registration.move"], { registrationIds: ["reg-1"], projectIds: ["project-1"] }],
     ["a registration moved from no project by its own name", [null, "reg-1", "registration.move"], { registrationIds: ["reg-1"], projectIds: [] }],
-    ["a detached registration without a project by nothing", [null, "reg-1", "registration.detach"], { registrationIds: [], projectIds: [] }],
+    ["a detached registration without a project by nothing", [null, "reg-1", "registration.detach"], { kinds: ["topology"], registrationIds: [], projectIds: [] }],
   ])("names %s", (_name, args, names) => {
     expect(projectMutationChange(...args)).toEqual({ kinds: ["topology", "metadata"], ...names });
   });

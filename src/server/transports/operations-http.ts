@@ -95,6 +95,8 @@ export type OperationsHttpRuntime = { supported: false; mint: Mint } | {
   requestBudget: AuthenticationRequestBudget;
   resolveSession: AuthenticationProviderRuntime["resolveRequest"];
   providerSessionEligibility(): ProviderSessionEligibility;
+  /** The same decision, waiting for a contended admission within its bounds; rejects instead of answering `busy`. */
+  awaitProviderSessionEligibility(signal?: AbortSignal): Promise<Exclude<ProviderSessionEligibility, "busy">>;
   runtime: Pick<OperationRuntime, "now">;
   registry: Pick<OperationRegistry, "get" | "idsOn">;
   /** `waitRelease` serves the two one-event waits, `streamRelease` serves `events.subscribe`. */
@@ -650,8 +652,9 @@ export function createOperationsHttp(options: {
         if (response.writableFinished || response.destroyed) slot.responseFinished();
         // The browser checks the pinned configuration before any body read.
         // Reuse the current policy; preserve mint's acceptance-table refusals.
-        const eligibility = runtime.providerSessionEligibility();
-        if (eligibility === "busy") throw new OperationError("busy", "admission_refused");
+        // One browser's requests arrive together, so a contended check waits its turn while this request holds its slot.
+        const checked = runtime.providerSessionEligibility();
+        const eligibility = checked === "busy" ? await runtime.awaitProviderSessionEligibility(abort.signal) : checked;
         if (eligibility === "ineligible") {
           const minted = await mint(presented, null);
           // No session was resolved. Readiness may change during mint, but it

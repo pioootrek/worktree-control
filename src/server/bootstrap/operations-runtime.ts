@@ -236,6 +236,22 @@ export function buildOperationsRuntime(options: OperationsRuntimeOptions) {
     const checked = store.admission.tryRun(admittedProviderSessionEligible);
     return !checked.ran ? "busy" : checked.value ? "eligible" : "ineligible";
   };
+  /**
+   * The same decision for a request that may wait: at once when admission is
+   * free, otherwise in the gate's bounded queue behind its current holder.
+   * Rejects with `busy`/`admission_refused` when the wait is refused or runs
+   * out, and with `unavailable`/`request_cancelled` when `signal` ended it.
+   */
+  const awaitProviderSessionEligibility = async (signal?: AbortSignal): Promise<Exclude<ProviderSessionEligibility, "busy">> => {
+    const checked = providerSessionEligibility();
+    if (checked !== "busy") return checked;
+    try {
+      return await store.admission.run(() => admittedProviderSessionEligible() ? "eligible" as const : "ineligible" as const, { signal });
+    } catch (error) {
+      if (!admissionFailureOf(error)) throw error;
+      throw signal?.aborted ? new OperationError("unavailable", "request_cancelled", { retry: "retry" }) : classify(error, null);
+    }
+  };
   /** False includes contention; use providerSessionEligibility to distinguish it. */
   const providerSessionEligible = () => providerSessionEligibility() === "eligible";
   const resolveSession: ControllerOperationSessionAuthority["resolveRequest"] = (headers, requestOptions) => {
@@ -258,12 +274,18 @@ export function buildOperationsRuntime(options: OperationsRuntimeOptions) {
     try {
       if (requestOptions?.signal?.aborted) throw new OperationError("unavailable", "request_cancelled", { retry: "retry" });
       const checked = providerSessionEligibility();
-      if (checked === "busy") throw new OperationError("busy", "admission_refused");
       if (checked === "ineligible") return { result: Promise.resolve(null), settled: Promise.resolve() };
-      const resolution = provider!.resolveRequest(headers, requestOptions);
-      const result = resolution.result.catch(error => { throw resolutionFailure(error); });
+      if (checked === "eligible") {
+        const resolution = provider!.resolveRequest(headers, requestOptions);
+        const result = resolution.result.catch(error => { throw resolutionFailure(error); });
+        result.catch(() => undefined);
+        return { result, settled: resolution.settled };
+      }
+      const entered = awaitProviderSessionEligibility(requestOptions?.signal)
+        .then(answer => answer === "eligible" ? provider!.resolveRequest(headers, requestOptions) : null);
+      const result = entered.then(resolution => resolution ? resolution.result : null).catch(error => { throw resolutionFailure(error); });
       result.catch(() => undefined);
-      return { result, settled: resolution.settled };
+      return { result, settled: entered.then(resolution => resolution?.settled, () => undefined) };
     } catch (error) {
       const result = Promise.reject(resolutionFailure(error));
       result.catch(() => undefined);
@@ -272,7 +294,7 @@ export function buildOperationsRuntime(options: OperationsRuntimeOptions) {
   };
   // In particular, legacy boot must not construct a boundary or verifier.
   if (!supported) {
-    return Object.freeze({ supported: false as const, eligible: () => false, providerSessionEligible, providerSessionEligibility, resolveSession, requestBudget: options.requestBudget,
+    return Object.freeze({ supported: false as const, eligible: () => false, providerSessionEligible, providerSessionEligibility, awaitProviderSessionEligibility, resolveSession, requestBudget: options.requestBudget,
       mint: async (): Promise<MintResult> => refused("unknown_mode"),
       mintOffline: async (): Promise<MintResult> => refused("unknown_mode") });
   }
@@ -740,6 +762,7 @@ export function buildOperationsRuntime(options: OperationsRuntimeOptions) {
      */
     providerSessionEligible,
     providerSessionEligibility,
+    awaitProviderSessionEligibility,
     resolveSession,
     requestBudget: options.requestBudget,
     /**

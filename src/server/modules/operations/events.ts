@@ -23,27 +23,38 @@ export type EventsSubscribeOperation = StreamOperation<EventsSubscribeInput, Eve
 
 const readable = (release: ReleaseContext, projectId: string | null) => release.can("project:read", projectId as ProjectId | null);
 
-/** The registrations among `ids` the caller may read now, by their current parent. One that no longer exists is nobody's. */
+/**
+ * The registrations among `ids` the caller may read now, by their current parent. One that no longer exists is nobody's,
+ * and so is one the resolver cannot carry (a stored row it refuses): it must not end the streams of everybody else.
+ */
 function visibleRegistrations(resolver: Pick<ResourceResolver, "resolve">, ids: readonly string[], release: ReleaseContext): string[] {
-  const refs: Record<string, ResourceRef> = {};
-  ids.forEach((id, index) => { refs[`r${index}`] = { kind: "registration", id }; });
-  const resolved = resolveAllowingMissing(resolver as ResourceResolver, refs, new Set(Object.keys(refs)), { now: release.now });
-  return ids.filter((_id, index) => {
-    const registration = resolved[`r${index}`];
-    return registration !== undefined && readable(release, registration.projectId);
-  });
+  const resolve = (names: readonly string[]) => {
+    const refs: Record<string, ResourceRef> = {};
+    names.forEach((id, index) => { refs[`r${index}`] = { kind: "registration", id }; });
+    const resolved = resolveAllowingMissing(resolver as ResourceResolver, refs, new Set(Object.keys(refs)), { now: release.now });
+    return names.filter((_id, index) => {
+      const registration = resolved[`r${index}`];
+      return registration !== undefined && readable(release, registration.projectId);
+    });
+  };
+  try { return resolve(ids); } catch {
+    return ids.filter(id => { try { return resolve([id]).length > 0; } catch { return false; } });
+  }
 }
 
-function changedFrame(ports: EventPorts, item: Extract<EventSourceItem, { type: "changed" }>, release: ReleaseContext): EventFrame | null {
-  const registrationIds = visibleRegistrations(ports.resolver, [...item.registrations.keys()], release);
-  const projects = [...item.projects].filter(([projectId]) => readable(release, projectId));
-  const all = item.kinds.size > 0 || projects.length > 0;
-  if (!all && registrationIds.length === 0) return null;
-  const kinds = new Set<EventKind>(item.kinds);
-  for (const [, changed] of projects) for (const kind of changed) kinds.add(kind);
-  for (const id of registrationIds) for (const kind of item.registrations.get(id)!) kinds.add(kind);
+const changed = (kinds: ReadonlySet<EventKind>, registrationIds: string[]): EventFrame =>
   // In the contract's order, never in the order in which something changed.
-  return { type: "changed", kinds: eventKinds.filter(kind => kinds.has(kind)), registrationIds: all ? [] : registrationIds, all };
+  ({ type: "changed", kinds: eventKinds.filter(kind => kinds.has(kind)), registrationIds, all: registrationIds.length === 0 });
+
+function registrationsFrame(ports: EventPorts, { registrations }: Extract<EventSourceItem, { type: "registrations-changed" }>, release: ReleaseContext): EventFrame | null {
+  const ids = visibleRegistrations(ports.resolver, [...registrations.keys()], release);
+  return ids.length === 0 ? null : changed(new Set(ids.flatMap(id => [...registrations.get(id)!])), ids);
+}
+
+function unnamedFrame({ projects, kinds }: Extract<EventSourceItem, { type: "changed" }>, release: ReleaseContext): EventFrame | null {
+  const registry = [...projects].some(projectId => readable(release, projectId));
+  if (!registry && kinds.size === 0) return null;
+  return changed(registry ? new Set([...kinds, "topology" as const]) : kinds, []);
 }
 
 /**
@@ -77,7 +88,8 @@ export function createEventsSubscribe(ports: EventPorts): EventsSubscribeOperati
       switch (item.type) {
         case "ready": return { type: "ready", epoch: item.epoch };
         case "heartbeat": return { type: "heartbeat" };
-        case "changed": return changedFrame(ports, item, release);
+        case "registrations-changed": return registrationsFrame(ports, item, release);
+        case "changed": return unnamedFrame(item, release);
         case "knowledge-changed": {
           const projectIds = item.projectIds.filter(id => release.can("knowledge:read", id as ProjectId));
           return projectIds.length > 0 ? { type: "knowledge-changed", projectIds } : null;

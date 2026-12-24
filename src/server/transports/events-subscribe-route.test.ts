@@ -193,13 +193,14 @@ describe("events.subscribe: access is decided again for every frame", () => {
     const moved = await w.f.release(w.runtime.runner, w.runtime.registry.get("registration.move")!, operator.context,
       { registrationId: "registration-a", expectedMappingVersion: mappingVersion, destinationProjectId: "project-b" });
     expect(moved.result).toEqual({ status: "committed" });
-    const everything = { type: "changed", kinds: ["topology", "metadata"], registrationIds: [], all: true };
-    await vi.waitFor(() => { expect([source.frames().slice(1), destination.frames().slice(1)]).toEqual([[everything], [everything]]); });
+    const registry = { type: "changed", kinds: ["topology"], registrationIds: [], all: true };
+    const arrived = { ...registry, kinds: ["topology", "metadata"], registrationIds: ["registration-a"], all: false };
+    await vi.waitFor(() => { expect([source.frames().slice(1), destination.frames().slice(1)]).toEqual([[registry], [arrived, registry]]); });
 
     w.hub.publish({ kinds: ["runtime"], registrationIds: ["registration-a", "registration-b"] });
     await vi.waitFor(() => {
       expect(source.frames().slice(2)).toEqual([{ ...RUNTIME_A, registrationIds: ["registration-b"] }]);
-      expect(destination.frames().slice(2)).toEqual([RUNTIME_A]);
+      expect(destination.frames().slice(3)).toEqual([RUNTIME_A]);
     });
     expect(source.received.text).not.toContain("registration-a");
   });

@@ -118,7 +118,11 @@ describe("operational backups in the packaged controller", () => {
     expect((await f.testEvents(project)).some(event => event.event === "cancel")).toBe(true);
     expect(run.runId).toBeTruthy();
     expect(await f.operation<CapacityDto>("capacity.read", {})).toMatchObject({ status: 200, body: { enabled: false } });
-    expect(await f.operation<ProjectListResult>("project.list", {})).toMatchObject({ status: 200, body: { items: [{ registrations: [{ registrationId: project.id, phase: "stopped" }] }] } });
+    // The restore's quarantine clears every parent and the upgrade gives the registration a new one, so the old
+    // project is listed too, empty.
+    const listed = await f.operation<ProjectListResult>("project.list", {});
+    expect(listed.status).toBe(200);
+    expect(listed.body.items.flatMap(item => item.registrations)).toMatchObject([{ registrationId: project.id, phase: "stopped" }]);
     expect(await scopedProbe(f, scopedCredential.token)).toEqual(scopedRefused);
     expect(await retiredKnowledge(f, scopedCredential.token)).toEqual({ status: 404, ok: false, body: { code: "not_found" } });
     // The removed routes answer the same 404 to the fresh, the stale and the revoked scoped credential alike.

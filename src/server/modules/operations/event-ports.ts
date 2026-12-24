@@ -10,17 +10,17 @@ import type { ResourceResolver } from "./resolver";
 export type EventSourceItem =
   | { readonly type: "ready"; readonly epoch: string }
   /**
-   * Changes since the last item, each with its own kinds, so a hidden change
-   * never colours a visible one. `projects`: a project itself, or a
-   * registration of it that no longer resolves (a detach). `kinds`: changes
-   * of the whole controller.
+   * Registrations that changed since the last item, each with its own kinds,
+   * so a hidden change never colours a visible one.
    */
-  | {
-    readonly type: "changed";
-    readonly registrations: ReadonlyMap<string, ReadonlySet<EventKind>>;
-    readonly projects: ReadonlyMap<string, ReadonlySet<EventKind>>;
-    readonly kinds: ReadonlySet<EventKind>;
-  }
+  | { readonly type: "registrations-changed"; readonly registrations: ReadonlyMap<string, ReadonlySet<EventKind>> }
+  /**
+   * What no registration names. `projects`: a project itself, or a
+   * registration of it that no longer resolves (a detach); its kind is
+   * `topology`. `kinds`: changes of the whole controller. Apart from the named
+   * registrations, whose kinds a client would otherwise read again for all.
+   */
+  | { readonly type: "changed"; readonly projects: ReadonlySet<string>; readonly kinds: ReadonlySet<EventKind> }
   | { readonly type: "knowledge-changed"; readonly projectIds: readonly string[] }
   | { readonly type: "heartbeat" };
 

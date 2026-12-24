@@ -387,8 +387,9 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
     logs.controller("run_directory.root_unavailable", { error: String(error) });
     return unavailableRunDirectories();
   });
-  const tests = new TestJobManager(store, logs, (registrationId) => events.publish({
-    kinds: ["tests", "controller"],
+  // Output changes no queue: a line of it is about its run alone.
+  const tests = new TestJobManager(store, logs, (registrationId, change) => events.publish({
+    kinds: change === "output" ? ["tests"] : ["tests", "controller"],
     ...(registrationId ? { registrationIds: [registrationId] } : {}),
   }));
   tests.configureRunDirectories(runDirectories);

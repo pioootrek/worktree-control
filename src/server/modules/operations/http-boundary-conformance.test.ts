@@ -1214,7 +1214,22 @@ describe("operations cookie listener conformance", () => {
     } finally { release.done(); }
   });
 
-  it("cookie admission contention is retryable busy, never invalid credential", async () => {
+  it("a cookie request that meets another one's provider work waits for it, before its body and its own provider work", async () => {
+    const f = await fixture("better-auth", undefined, undefined, true), entered = pause(), release = pause(), waiting = pause();
+    const wait = f.runtime.awaitProviderSessionEligibility;
+    vi.spyOn(f.runtime, "awaitProviderSessionEligibility").mockImplementation(signal => { const answer = wait(signal); waiting.done(); return answer; });
+    let reading = 0; f.controller.server.prependListener("request", req => req.on("newListener", event => { if (event === "data") reading++; }));
+    const borrow = f.store.authenticationProviderStorage().borrow(async () => { entered.done(); await release.promise; }); await entered.promise;
+    try {
+      const pending = f.send("api", { headers: cookieHeaders }); await waiting.promise;
+      expect(reading).toBe(0); expect(f.provider.resolveRequest).not.toHaveBeenCalled();
+      release.done(); await borrow;
+      const reply = await pending.reply;
+      expect(reply.status).toBe(200); expect(reply.body.actor.kind).toBe("human"); expect(f.provider.resolveRequest).toHaveBeenCalledTimes(1);
+    } finally { release.done(); await borrow; }
+  });
+
+  it("cookie admission contention that outlasts the bounded wait is retryable busy, never invalid credential", async () => {
     const f = await fixture("better-auth", undefined, undefined, true), entered = pause(), release = pause();
     const borrow = f.store.authenticationProviderStorage().borrow(async () => { entered.done(); await release.promise; }); await entered.promise;
     try {

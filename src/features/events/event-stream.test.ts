@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { consumeEventStream, HIDDEN_STREAM_LIMIT_MS, subscribeEvents, type EventSubscription } from "./event-stream";
+import { consumeEventStream, HIDDEN_STREAM_LIMIT_MS, SILENT_STREAM_LIMIT_MS, subscribeEvents, type EventSubscription } from "./event-stream";
 
 const TOKEN = `wsi_11111111-1111-4111-8111-111111111111_${"a".repeat(64)}`;
 const READY = "event: ready\ndata: {\"epoch\":\"run-1\"}\n\n";
@@ -140,7 +140,7 @@ describe("event stream", () => {
     events.close();
   });
 
-  it.each([429, 503])("retries a stream refused with %i slowly and reports nothing", async (status) => {
+  it.each([429, 503])("retries a stream refused with %i slowly and reports that nothing is live", async (status) => {
     vi.useFakeTimers();
     const cancel = vi.fn();
     fetcher.mockResolvedValueOnce(new Response(new ReadableStream({ cancel }), { status })).mockResolvedValue(held(READY).response);
@@ -148,12 +148,31 @@ describe("event stream", () => {
     await vi.advanceTimersByTimeAsync(14_999);
     expect(fetcher).toHaveBeenCalledTimes(1);
     expect(cancel).toHaveBeenCalledOnce();
+    expect(events.onLost).toHaveBeenCalledOnce();
     await vi.advanceTimersByTimeAsync(1);
     expect(fetcher).toHaveBeenCalledTimes(2);
     expect(events.onReady).toHaveBeenCalledOnce();
     expect(events.onDenied).not.toHaveBeenCalled();
-    expect(events.onLost).not.toHaveBeenCalled();
+    expect(events.onLost).toHaveBeenCalledOnce();
     events.close();
+  });
+
+  it("gives up a stream without a heartbeat, reports it and opens another", async () => {
+    vi.useFakeTimers();
+    const first = held(READY);
+    fetcher.mockResolvedValueOnce(first.response).mockResolvedValue(held(READY).response);
+    const events = subscribe();
+    await vi.advanceTimersByTimeAsync(SILENT_STREAM_LIMIT_MS - 1);
+    first.send("event: heartbeat\ndata: {}\n\n");
+    await vi.advanceTimersByTimeAsync(SILENT_STREAM_LIMIT_MS - 1);
+    expect([first.cancel.mock.calls.length, events.onLost.mock.calls.length]).toEqual([0, 0]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(first.cancel).toHaveBeenCalledOnce();
+    expect(events.onLost).toHaveBeenCalledOnce();
+    expect(events.onReady).toHaveBeenCalledTimes(2);
+    events.close();
+    await vi.advanceTimersByTimeAsync(2 * SILENT_STREAM_LIMIT_MS);
+    expect(fetcher).toHaveBeenCalledTimes(2);
   });
 
   it("reports missing authority once until the stream opens again, and keeps asking for it slowly", async () => {
@@ -249,9 +268,11 @@ describe("event stream", () => {
     show(true);
     await vi.advanceTimersByTimeAsync(HIDDEN_STREAM_LIMIT_MS - 1);
     show(false);
+    first.send("event: heartbeat\ndata: {}\n\n");
     await vi.advanceTimersByTimeAsync(HIDDEN_STREAM_LIMIT_MS);
     expect(first.cancel).not.toHaveBeenCalled();
 
+    first.send("event: heartbeat\ndata: {}\n\n");
     show(true);
     await vi.advanceTimersByTimeAsync(HIDDEN_STREAM_LIMIT_MS);
     expect(first.cancel).toHaveBeenCalledOnce();
