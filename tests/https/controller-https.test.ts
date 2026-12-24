@@ -349,7 +349,7 @@ describe("controller HTTPS through Caddy", () => {
       join(repositoryRoot, "dist/cli/index.js"), "project", "list", "--json", "--data-dir", data, "--state-dir", state,
     ], { env: { ...controlledEnvironment, WORKTREE_CONTROL_TOKEN: token } }).then(() => null, (error: { code?: number; stdout?: string; stderr?: string }) => error);
     expect(removed).toMatchObject({ code: 1, stdout: "" });
-    expect(removed?.stderr?.trim()).toMatch(/^Available project commands: /);
+    expect(removed?.stderr?.trim()).toBe("project list was removed. Use: projects list");
 
     await expect(secureRequest({ port: publicPort, ca: caContents, servername: "wrong.localhost" })).rejects.toThrow();
     await expect(secureRequest({ port: publicPort })).rejects.toThrow();

@@ -2923,7 +2923,21 @@ async function installationSystem(mode, secret, { registrationId, worktreePath }
     assert.deepEqual(testRunValue(await call("storage.refresh", target, key), `${label}: replay`), refreshed, `${label}: the key returns its first receipt`);
     const measured = await measuredStorage(api, target, `${label}: storage.read`);
     assert.deepEqual([measured.registrationId, measured.snapshots.length, measured.detail?.worktreePath], [registrationId, 1, worktreePath], `${label}: one worktree with its history`);
-    assert.deepEqual(await cliSystem("storage.cache_delete", { ...target, cache: "next" }, `installed-cache-delete-${mode}`), { ...target, cache: "next", removed: false }, `${label}: there is no build cache to delete`);
+    // The fixture repository is no Next.js project, so nothing in it counts as a build cache.
+    assert.deepEqual(await refusal(currentCli, ["system", "storage.cache_delete", "--input-stdin", "--idempotency-key", `installed-cache-delete-${mode}`], {}, { ...target, cache: "next" }),
+      mutationRefusal("not_a_nextjs_project", "conflict", 409), `${label}: no cache is deleted outside a Next.js project`);
+    // As a Next.js project for a moment: its build cache goes, and the key repeats the first receipt.
+    const manifest = join(worktreePath, "package.json"), written = await readFile(manifest, "utf8"), cache = join(worktreePath, ".next");
+    try {
+      await writeFile(manifest, JSON.stringify({ ...JSON.parse(written), dependencies: { next: "0.0.0" } }));
+      await mkdir(join(cache, "cache"), { recursive: true }); await writeFile(join(cache, "cache", "entry"), "cached\n");
+      const remove = () => cliSystem("storage.cache_delete", { ...target, cache: "next" }, `installed-cache-deleted-${mode}`), removed = { ...target, cache: "next", removed: true };
+      assert.deepEqual(await remove(), removed, `${label}: the build cache is deleted`);
+      assert(!existsSync(cache), `${label}: nothing is left of the build cache`);
+      await mkdir(cache);
+      assert.deepEqual(await remove(), removed, `${label}: the key returns its first receipt`);
+      assert(existsSync(cache), `${label}: a repeated key deletes nothing`);
+    } finally { await rm(cache, { recursive: true, force: true }); await writeFile(manifest, written); }
 
     for (const [surface, read] of [["API", api], ["MCP", call]]) {
       const logs = testRunValue(await read("runtime_logs.read", { registrationId }), `${label}: runtime logs over ${surface}`);
@@ -2936,7 +2950,7 @@ async function installationSystem(mode, secret, { registrationId, worktreePath }
     assert.deepEqual([diagnostics.status, diagnostics.server.phase], ["enabled", "running"], `${label}: the MCP listener`);
     const directory = testRunValue(await call("directory.browse", {}), `${label}: directory.browse`);
     assert.deepEqual([directory.current, directory.parent, directory.files], [directory.root, null, []], `${label}: browsing starts at the root, without files`);
-    systemEvidence.installation.push({ mode, surfaces: ["api", "mcp", "cli"], refreshReplayed: true, cacheDeletion: "nothing to remove", diagnostics: "running" });
+    systemEvidence.installation.push({ mode, surfaces: ["api", "mcp", "cli"], refreshReplayed: true, cacheDeletion: "deleted once, refused outside a Next.js project", diagnostics: "running" });
   } finally { await closeClient(client); }
 }
 /**
