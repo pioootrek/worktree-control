@@ -231,7 +231,7 @@ function decideSystem(system: FixtureSystem, operation: SystemOperationId, parse
     }
     case "runtime_logs.read": {
       const { limit } = parsed as SystemInput<"runtime_logs.read">;
-      return ok({ registrationId, lines: target.logs.slice(-limit), truncated: target.logs.length > limit || target.logs.length >= RUNTIME_LOGS_MAX_LIMIT, observedAt: new Date().toISOString() });
+      return ok({ registrationId, lines: target.logs.slice(-limit), truncated: target.logs.length > limit || target.logs.length >= RUNTIME_LOGS_MAX_LIMIT });
     }
     case "godot_web.status": {
       const status = state.webExport ?? null;

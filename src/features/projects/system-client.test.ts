@@ -65,7 +65,7 @@ describe("systemOperation", () => {
   });
 
   it("refuses an answer about anything but what was asked", async () => {
-    const logs = { registrationId: "web", lines: ["one", "two"], truncated: false, observedAt: "2026-12-24T10:00:00.000Z" };
+    const logs = { registrationId: "web", lines: ["one", "two"], truncated: false };
     const reads = [
       ["storage.read", { registrationId: "web", worktreePaths: [WORKTREE] }, stored("other", WORKTREE)],
       ["storage.read", { registrationId: "web", worktreePaths: [WORKTREE] }, stored("web", "/fixture/other")],
