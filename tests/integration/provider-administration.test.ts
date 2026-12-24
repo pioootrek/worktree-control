@@ -323,7 +323,10 @@ describe("actual built CLI provider administration (isolated controller, zero ma
     expect(authorityRows(f)).toEqual(authority);
     expect(inspect(f, database => database.prepare("SELECT count(*) n FROM principal_credentials").get())).toEqual({ n: 0 });
     expect(await (await fetch(`${f.endpoint}/api/auth/status`)).json()).toEqual({ mode, loginAvailable: false });
-    expect((await f.requestResult("/api/dashboard")).status).toBe(200);
+    // Open mode serves the operations surface without a credential, token mode with the installation's.
+    const described = await fetch(`${f.endpoint}/api/operations/session.describe`, { method: "POST", body: "{}",
+      headers: { "Content-Type": "application/json", ...(mode === "token" ? { "X-Worktree-Control-Token": f.installationToken } : {}) } });
+    expect([described.status, await described.json()]).toMatchObject([200, { mode, fullAuthority: true }]);
     expect((await f.requestResult("/api/auth/sign-in/email", { method: "POST", body: JSON.stringify({ email: EMAIL, password: replacement }) })).status).toBe(401);
     expect(await accountRefusal(f, ["list"])).toMatchObject({ category: "unavailable", reason: "accounts_not_enabled" });
     await assertRolesNotEnabled(f, PROBE, id);

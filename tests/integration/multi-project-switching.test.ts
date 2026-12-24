@@ -1,11 +1,8 @@
 import { afterEach, describe, expect, it } from "vitest";
 
+import type { ProjectListResult, ProjectStatusResult } from "../../src/shared/contracts/operations";
 import type { RuntimeReceipt } from "../../src/shared/contracts/runtime-results";
 import { endpointIdentity, startControllerFixture, type ControllerFixture } from "../support/controller-fixture";
-
-interface Dashboard {
-  projects: Array<{ project: { id: string; selectedWorktreePath: string | null }; runtime: { phase: string; worktreePath: string | null } }>;
-}
 
 describe("real multi-project switching", () => {
   let fixture: ControllerFixture | undefined;
@@ -29,11 +26,11 @@ describe("real multi-project switching", () => {
     expect(after[0]).toMatchObject({ identity: `${target.name}:alternate` });
     expect(after[0]!.boot).not.toBe(before[0]!.boot);
     expect(after.slice(1)).toEqual(before.slice(1));
-    const dashboard = await fixture.request<Dashboard>("/api/dashboard");
-    expect(dashboard.projects).toHaveLength(3);
-    expect(dashboard.projects.find(({ project }) => project.id === target.id)).toMatchObject({
-      project: { selectedWorktreePath: target.alternate },
-      runtime: { phase: "running", worktreePath: target.alternate },
-    });
+    const list = await f.operation<ProjectListResult>("project.list", {});
+    expect(list.status).toBe(200);
+    expect(list.body.items.flatMap(item => item.registrations.map(({ registrationId }) => registrationId)).sort()).toEqual(f.projects.map(({ id }) => id).sort());
+    expect(await f.operation<ProjectStatusResult>("project.status", { projectId: target.projectId })).toMatchObject({ status: 200, body: { registrations: [
+      { registrationId: target.id, selectedWorktreePath: target.alternate, phase: "running", worktreePath: target.alternate },
+    ] } });
   });
 });

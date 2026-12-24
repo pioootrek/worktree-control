@@ -14,7 +14,8 @@ it("reads bounded MCP observations through the built local admin CLI and reports
   fixture = await startControllerFixture(0);
   const before = await cliRead(fixture);
   expect(before.mcp).toMatchObject({ logicalSessions: 0, operations: 0, lifetimeTimers: 0, controllerProcess: { cpuPercent: null } });
-  const { mcp: { endpoint } } = await fixture.request<{ mcp: { endpoint: string } }>("/api/dashboard");
+  const { endpoint } = before.server;
+  if (!endpoint) throw new Error("The fixture controller serves no MCP endpoint.");
   // One completed request on the legacy listener, which has no installation tool left since D3-8a.
   const { client } = await sdk(new URL(endpoint), fixture.installationToken);
   expect((await client.listTools()).tools).toEqual([]);
@@ -102,7 +103,7 @@ async function closeHandle(url: URL, token: string, handle: string) {
 it("observes legacy and durable MCP sessions in the shared budget through the built CLI and HTTP owner reads, across a same-policy restart", async () => {
   fixture = await startControllerFixture(0, [], { agents: 1, agentTokenLabels: ["diagnostics agent"] });
   const f = fixture, token = f.installationToken, agentToken = f.agentTokens[0]!.token;
-  const { mcp: { endpoint } } = await f.request<{ mcp: { endpoint: string | null } }>("/api/dashboard");
+  const { server: { endpoint } } = await httpRead(f);
   if (!endpoint) throw new Error("The fixture controller serves no MCP endpoint.");
   const legacyUrl = new URL(endpoint), operationsUrl = new URL("/mcp/operations", legacyUrl);
   const secrets = [token, agentToken];
