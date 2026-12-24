@@ -1,19 +1,17 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { Combobox } from "@/components/combobox";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
-import { Label } from "@/components/ui/label";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Play } from "lucide-react";
 import { useI18n } from "@/i18n/provider";
 import { presetsIn, readFailureText, type ConfiguredSnapshot } from "@/features/configuration/configuration-model";
 import type { ConfigurationControls } from "@/features/configuration/use-configuration-session";
 import { FindWorktrees } from "@/features/projects/find-worktrees";
-import { TestPanel, type EnqueueControls } from "./test-panel";
+import { lastTestChoice } from "./test-choice";
+import { startOnEnter, TestPanel, type EnqueueControls } from "./test-panel";
 import { discoveryFailureText } from "./test-run-model";
-
-export type { EnqueueControls };
 
 /**
  * Queues a test from the installation dashboard. A failed enqueue or preset write is shown inside the dialog by
@@ -52,7 +50,9 @@ function RunForm({ snapshots, configurationFor, enqueue, onShow, onDiscover, onQ
   const configuration = configurationFor(registrationId);
   const [path, setPath] = useState("");
   const candidates = snapshot.worktrees.filter((w) => !w.prunable);
-  const selected = candidates.find((w) => w.path === path) ?? candidates.find((w) => w.path === snapshot.project.selectedWorktreePath) ?? candidates[0];
+  const remembered = lastTestChoice(enqueue.session?.owner, registrationId)?.worktreePath;
+  const start = useRef<HTMLButtonElement>(null);
+  const selected = candidates.find((w) => w.path === path) ?? candidates.find((w) => w.path === remembered) ?? candidates.find((w) => w.path === snapshot.project.selectedWorktreePath) ?? candidates[0];
   const presets = selected ? presetsIn(snapshot.presets, selected.path) : null;
   // Opening the form asks for the presets. Refused or failed with nothing kept, there are none to offer: say why. A failure that
   // kept the last discovery leaves its presets usable and marks them as possibly stale. A worktree the discovery
@@ -65,24 +65,18 @@ function RunForm({ snapshots, configurationFor, enqueue, onShow, onDiscover, onQ
   const discoveryWarning = snapshot.presets !== null ? presetsFailure : null;
   // A configuration kept beside a failed read is possibly stale; none at all is unknown (`PresetSettings` says which).
   const configurationFailure = snapshot.configurationFailure ? readFailureText(snapshot.configurationFailure, t) : null;
-  return <div className="min-w-0 space-y-4">
-    <div className="space-y-2"><Label htmlFor="run-project">{t("aggregate.project")}</Label>
-      <Select value={snapshot.project.id} onValueChange={(id) => { setProjectId(id); setPath(""); }}>
-        <SelectTrigger id="run-project" className="w-full"><SelectValue /></SelectTrigger>
-        <SelectContent>{snapshots.map((s) => <SelectItem key={s.project.id} value={s.project.id}>{s.project.name}</SelectItem>)}</SelectContent>
-      </Select>
-    </div>
-    <div className="space-y-2"><Label htmlFor="run-worktree">{t("testView.worktree")}</Label>
-      <Select value={selected?.path ?? ""} onValueChange={setPath} disabled={!candidates.length}>
-        <SelectTrigger id="run-worktree" className="w-full min-w-0 *:data-[slot=select-value]:min-w-0"><SelectValue placeholder={t("project.noWorktree")} /></SelectTrigger>
-        <SelectContent position="popper" className="max-w-[calc(100vw-2rem)]">{candidates.map((w) => <SelectItem key={w.path} value={w.path}><span className="truncate" title={w.path}>{w.branch ?? "detached HEAD"} · {w.shortHead}</span></SelectItem>)}</SelectContent>
-      </Select>
+  return <div className="min-w-0 space-y-3">
+    <div className="grid gap-3" onKeyDown={(event) => startOnEnter(event, start.current)}>
+      {snapshots.length > 1 ? <Combobox label={t("aggregate.project")} value={registrationId} onValueChange={(id) => { setProjectId(id); setPath(""); }} placeholder=""
+        items={snapshots.map(({ project }) => ({ value: project.id, label: project.name }))} className="w-full sm:w-full sm:max-w-none" /> : null}
+      <Combobox label={t("testView.worktree")} value={selected?.path ?? null} onValueChange={setPath} placeholder={t("project.noWorktree")} disabled={!candidates.length}
+        items={candidates.map((w) => ({ value: w.path, label: `${w.branch ?? "detached HEAD"} · ${w.shortHead}`, detail: w.path }))} className="w-full sm:w-full sm:max-w-none" />
     </div>
     <FindWorktrees snapshots={[snapshot]} onDiscover={onDiscover} />
     {snapshot.presets === null && presetsFailure === null ? <p role="status" className="text-sm text-muted-foreground">{t("tests.discoveryPending")}</p>
     : <TestPanel key={JSON.stringify([snapshot.project.id, selected?.path])} projectId={snapshot.project.id} worktreePath={selected?.path ?? ""} presets={presets?.presets ?? []}
       discoveryError={discoveryError} discoveryWarning={discoveryWarning}
       configuration={snapshot.configuration} configurationFailure={configurationFailure} session={configuration.session} access={configuration.access} mappingVersion={configuration.mappingVersion(snapshot.project.id)}
-      enqueue={enqueue} onQueued={onQueued} />}
+      enqueue={enqueue} onQueued={onQueued} startRef={start} />}
   </div>;
 }

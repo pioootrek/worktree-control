@@ -75,6 +75,35 @@ export function runsAvailability(snapshots: ReadonlyArray<{ tests: Pick<Configur
   return snapshots.some(({ tests }) => tests.failure === null) ? "loading" : "unread";
 }
 
+export type CodeState = TestResult["freshness"] | "local" | "localLastRead";
+
+/** Whether the run saw the code as the last discovery found it; local changes are known, not unknown. */
+export function codeState(row: Pick<TestResult, "freshness" | "worktree"> & { snapshot: Pick<Snapshot, "discovery"> }): CodeState {
+  if (row.freshness !== "unknown" || !row.worktree?.dirty) return row.freshness;
+  return discoveryCurrent(row.snapshot.discovery) ? "local" : "localLastRead";
+}
+
+export const runPlace = (row: Pick<TestResult, "branch" | "run">): string =>
+  row.branch ?? row.run.worktreePath.split("/").filter(Boolean).at(-1) ?? row.run.worktreePath;
+
+export type TestsState = "none" | "failing" | "failed" | "outdated" | "unknown" | "passed";
+
+/**
+ * What the latest results say about the code on screen, and the results that decide it. `read` is false when the last
+ * read of the runs failed: they may be old, so nothing is called passed or untested.
+ */
+export function testsState<R extends Pick<TestResult, "failed" | "freshness" | "worktree">>(latest: readonly R[], read: boolean): { state: TestsState; rows: R[] } {
+  const failed = latest.filter(row => row.failed);
+  const failing = failed.filter(row => row.freshness === "current");
+  if (failing.length) return { state: "failing", rows: failing };
+  if (failed.length) return { state: "failed", rows: failed };
+  const outdated = latest.filter(row => row.freshness === "older" || row.worktree?.dirty);
+  if (outdated.length) return { state: "outdated", rows: outdated };
+  const unknown = latest.filter(row => row.freshness !== "current");
+  if (unknown.length || !read) return { state: "unknown", rows: unknown };
+  return { state: latest.length ? "passed" : "none", rows: [...latest] };
+}
+
 /** Latest completed, non-cancelled run per registration/worktree/preset. */
 export function latestTestResults<R extends { active: boolean; result: TestResultKind; snapshot: { project: { id: string } }; run: { worktreePath: string; presetId: string } }>(rows: readonly R[]): R[] {
   const latest = new Map<string, R>();
