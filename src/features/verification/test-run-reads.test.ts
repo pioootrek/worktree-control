@@ -54,7 +54,7 @@ describe("activityInput", () => {
 
 describe("readTestActivity", () => {
   it("reads one page per distinct registration, unbound by key, and keeps only the summaries", async () => {
-    mocked.answer = async (_operation, input) => input.registrationId === "a"
+    mocked.answer = async (_operation, input) => input.active ? page([]) : input.registrationId === "a"
       ? page([run("1", "running")], { nextCursor: "next" }) : page([run("2", "passed")], { scanLimitReached: input.registrationId === "c" });
     const read = await readTestActivity(["a", "b", "a", "c"], options());
     // One page each; only the two whose page did not cover the window are asked for their active runs.
