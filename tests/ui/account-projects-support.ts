@@ -1,9 +1,10 @@
 import { expect, type Page } from "@playwright/test";
-import { translate, type TranslationKey } from "../../src/i18n/messages";
+import { translate, type Locale, type TranslationKey } from "../../src/i18n/messages";
 import type { ProjectPermission } from "../../src/shared/contracts/operations";
 import {
   FIXTURE_PROJECT_ID, fixtureConfiguration, fixtureRegistration, type AccountFixture, type FixtureConfiguration, type FixtureProject, type FixtureRegistration,
 } from "./account-fixture";
+import { mainNavigation, openView } from "./shell-actions";
 
 export const en = (key: TranslationKey, values?: Record<string, string | number>) => translate("en", key, values);
 
@@ -34,6 +35,13 @@ export async function runCommand(page: Page, title: TranslationKey): Promise<voi
   const palette = page.getByRole("dialog", { name: en("commands.title"), exact: true });
   await palette.getByRole("combobox").fill(en(title));
   await palette.getByRole("option", { name: new RegExp(`^${en(title)}`) }).first().click();
+}
+
+/** Opens a view of the sidebar, which a narrow page keeps behind a button. */
+export async function openNarrowView(page: Page, label: TranslationKey, locale: Locale = "en"): Promise<void> {
+  await page.getByRole("button", { name: translate(locale, "dashboard.toggleNavigation"), exact: true }).click();
+  await openView(page, label, locale);
+  await expect(mainNavigation(page, locale)).toHaveCount(0);
 }
 
 /** Real time for whatever the page would still send. */
