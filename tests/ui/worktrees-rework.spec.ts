@@ -93,7 +93,7 @@ test("a failed startup belongs to its attempted worktree and a foreign claim blo
   snapshot.runtime.failure = { code: "process_exit" };
   // The registry releases the relation, the pinned worktree and the holder's kind: never an owner string or a reason.
   const claims = { web: { relation: "other" as const, claimId: fixtureClaimId(1), worktreePath: "/fixture/alternate", expiresAt: "2026-01-01T12:15:00.000Z", holder: "agent" as const } };
-  // The holder is in the detail of the registration's project, read when the claim's details are asked for.
+  // The holder is in the detail of the registration's project, which the page reads with the list.
   const { requests } = await mountDashboard(page, data, { registry: { claims, projects: [{ projectId: "p-web", name: "Web project", registrationIds: ["web"] }] } });
   const rows = page.locator("[data-worktree-overview] [data-worktree-row]");
   await expect(rows.filter({ hasText: "main" })).toContainText("Stopped");
@@ -105,8 +105,7 @@ test("a failed startup belongs to its attempted worktree and a foreign claim blo
   const claim = page.locator('[data-registration-strip="web"] [data-claim="other"]');
   await expect(claim).toContainText(translate("en", "strip.claimOther"));
   await expect(claim).toContainText("feature/alternate");
-  await expect(claim).not.toContainText("Held by:");
-  await claim.getByRole("button", { name: translate("en", "strip.readClaim"), exact: true }).click();
   await expect(claim).toContainText("Held by: an agent.");
+  await expect(claim.getByRole("button", { name: translate("en", "strip.readClaim"), exact: true })).toHaveCount(0);
   expect(requests).toEqual([]);
 });

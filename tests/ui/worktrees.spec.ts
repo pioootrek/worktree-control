@@ -657,18 +657,19 @@ for (const { width, count } of [{ width: 390, count: 12 }, { width: 1440, count:
     if (width < 768) await page.getByRole("button", { name: "Toggle navigation", exact: true }).click();
     await page.getByRole("navigation").getByRole("button", { name: "Tests", exact: true }).click();
     await page.getByRole("button", { name: "Run test", exact: true }).click();
-    const trigger = page.getByRole("dialog").getByRole("combobox", { name: "Worktree", exact: true });
+    const trigger = page.getByRole("dialog").getByRole("combobox", { name: /^Worktree/ });
     await trigger.click();
     const options = page.getByRole("option");
     await expect(options).toHaveCount(count);
-    const viewport = page.locator("[data-radix-select-viewport]");
     const firstBox = await options.first().boundingBox();
-    const viewportBox = await viewport.boundingBox();
-    expect(viewportBox!.height).toBeGreaterThanOrEqual(firstBox!.height * 3);
+    const listBox = await page.getByRole("listbox").boundingBox();
+    expect(listBox!.height).toBeGreaterThanOrEqual(firstBox!.height * 3);
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
-    await expect(options.first()).toBeFocused();
+    // The search field keeps the focus, and the keys move the choice.
+    await expect(page.getByPlaceholder(translate("en", "commands.choice.search"))).toBeFocused();
+    await expect(options.first()).toHaveAttribute("aria-selected", "true");
     await page.keyboard.press("End");
-    await expect(options.last()).toBeFocused();
+    await expect(options.last()).toHaveAttribute("aria-selected", "true");
     await expect(options.last()).toBeInViewport();
     await page.keyboard.press("Enter");
     await expect(trigger).toContainText(`feature-${count - 1}-with-a-long-worktree-name`);
@@ -848,10 +849,13 @@ test("the rows are walked with the arrows, j and k, and Enter opens the details"
   await expect(page.getByRole("alertdialog")).toContainText("gamma");
   await page.keyboard.press("Escape");
   await expect(rowOf(page, "gamma")).toBeFocused();
-  // After `g` a letter belongs to the page, not to the row.
+  // After `g` a letter belongs to the page, not to the row: it opens a view.
   await page.keyboard.press("g");
   await page.keyboard.press("s");
+  await expect(page.locator("[data-system-capacity]")).toBeVisible();
   await expect(page.getByRole("alertdialog")).toHaveCount(0);
+  await page.keyboard.press("g");
+  await page.keyboard.press("w");
   expect(lifecycleCalls(operations)).toEqual([]);
 
   // The letters type in the search field.

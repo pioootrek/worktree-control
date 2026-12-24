@@ -92,6 +92,8 @@ async function mountThree(page: Page, options: Parameters<typeof mountDashboard>
 async function choose(page: Page, name: string) {
   await page.getByRole("combobox", { name: en("projectSwitcher.label") }).click();
   await page.getByRole("option", { name: new RegExp(name) }).click();
+  // The list gives the focus back to its button when it has closed.
+  await expect(page.getByRole("listbox")).toHaveCount(0);
 }
 const card = (page: Page, id: string) => page.locator(`[data-project-id="${id}"]`);
 const signInHeading = (page: Page) => page.getByRole("heading", { name: en("access.title"), exact: true });

@@ -23,8 +23,9 @@ test("sidebar scopes the test dashboard and follows the project picker", async (
   await expect(page.locator("[data-tests-dashboard]")).toBeVisible();
   await expect(page.locator("#worktree-web")).toHaveCount(0);
   await page.getByRole("button", { name: "Run test", exact: true }).click();
-  await page.getByRole("dialog").getByRole("combobox", { name: "Worktree", exact: true }).click();
+  await page.getByRole("dialog").getByRole("combobox", { name: /^Worktree/ }).click();
   await page.getByRole("option", { name: /feature\/alternate/ }).click();
+  await expect(page.getByRole("listbox")).toHaveCount(0);
   await page.getByRole("dialog").getByRole("button", { name: "Close", exact: true }).click();
   await expect(page.getByRole("dialog")).toBeHidden();
   await nav.getByRole("button", { name: "Resources", exact: true }).click();

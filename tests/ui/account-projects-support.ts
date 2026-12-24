@@ -22,11 +22,18 @@ export const stripAction = (page: Page, action: TranslationKey, branch = "main",
 export async function chooseRegistration(page: Page, name: string): Promise<void> {
   await page.getByRole("combobox", { name: en("projectSwitcher.label") }).click();
   await page.getByRole("option", { name: new RegExp(`^${name}`) }).click();
+  await listClosed(page);
 }
+/**
+ * The project list is gone. Until then it hides the rest of the page from the roles, takes the shortcuts, and gives the
+ * focus back to its button when it closes.
+ */
+export const listClosed = (page: Page): Promise<void> => expect(page.getByRole("listbox")).toHaveCount(0);
 /** Asks for the current list from the project list. */
 export async function refreshList(page: Page): Promise<void> {
   await page.getByRole("combobox", { name: en("projectSwitcher.label") }).click();
   await page.getByRole("button", { name: en("shell.refreshList"), exact: true }).click();
+  await listClosed(page);
 }
 
 /** Runs a command of the palette by its name. */

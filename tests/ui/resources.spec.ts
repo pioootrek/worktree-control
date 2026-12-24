@@ -155,6 +155,8 @@ test("a server over its memory threshold is the first thing the page says", asyn
 
 test("arrows, j and k move between the rows of storage and servers, and Enter opens the one with the focus", async ({ page }) => {
   const { errors } = await mountDashboard(page, fixture());
+  await page.getByRole("combobox", { name: /Choose project/ }).click();
+  await page.getByRole("option", { name: /Fixture Web/ }).click();
   await page.getByRole("navigation").getByRole("button", { name: "Resources", exact: true }).click();
   const rows = page.locator("[data-resources-dashboard]").getByRole("tabpanel").locator("tbody").getByRole("button");
   await expect(rows).toHaveCount(10);
