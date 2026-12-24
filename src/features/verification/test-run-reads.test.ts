@@ -83,6 +83,26 @@ describe("readTestActivity", () => {
     expect(mocked.calls.map(call => call.input)).toEqual([mocked.calls[0]!.input, { ...mocked.calls[0]!.input, attribution: "pending" }]);
   });
 
+  it("reads every page of pending runs, also past an empty one, and stops at its bound", async () => {
+    const newest = Array.from({ length: 50 }, (_, index) => run(`new-${index}`, "queued"));
+    const pages: Record<string, unknown> = {
+      first: page(newest, { nextCursor: "p2" }),
+      // A scan that stopped at its limit can release a page without a match and still continue.
+      p2: page([], { nextCursor: "p3", scanLimitReached: true }),
+      p3: page([run("old-running", "running")]),
+    };
+    mocked.answer = async (_operation, input) => input.attribution === "pending"
+      ? pages[String(input.cursor ?? "first")] : page(newest, { nextCursor: "next" });
+    const read = await readTestActivity(["a"], options());
+    expect(read.get("a")).toEqual({ ok: true, value: { runs: [...newest, run("old-running", "running")], failure: null, truncated: true } });
+    expect(mocked.calls.map(call => call.input.cursor)).toEqual([undefined, undefined, "p2", "p3"]);
+
+    mocked.calls.length = 0;
+    mocked.answer = async () => page([], { nextCursor: "again" });
+    await readTestActivity(["a"], options());
+    expect(mocked.calls).toHaveLength(11);
+  });
+
   it("keeps a failure with its registration alone and rejects the refresh for a fatal one", async () => {
     mocked.answer = async (_operation, input) => {
       if (input.registrationId === "denied") throw new ProjectReadError(403, "permission_denied");
