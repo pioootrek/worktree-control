@@ -1,6 +1,8 @@
 "use client";
 
+import { ChevronRight } from "lucide-react";
 import { useId, useState } from "react";
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Verdict } from "@/components/verdict";
 import { useI18n } from "@/i18n/provider";
@@ -19,15 +21,13 @@ type TestResourceStatistic = TestMetrics["resources"]["cpu"]["populations"][Test
 const POOR = 0.7;
 const GOOD = 0.9;
 
-export function TelemetrySummary({ metrics, newest, filters, setFilters }: {
+/** The answer of the period: how much of it passed, the typical time, whether tests slow down, and the few figures behind it. */
+export function TelemetrySummary({ metrics, newest, filters }: {
   metrics: TestMetrics;
   /** The newest runs of the period, newest first: what the trend is read from. */
-  newest: readonly TelemetryEntry[]; filters: TelemetryFilters; setFilters: (next: Partial<TelemetryFilters>) => void;
+  newest: readonly TelemetryEntry[]; filters: TelemetryFilters;
 }) {
   const { t, locale } = useI18n();
-  const phasesId = useId();
-  const [chosen, setChosen] = useState<TestMetricPopulation>("completed_execution");
-  const population = metrics.populations[chosen].count > 0 || chosen === "completed_execution" ? chosen : "completed_execution";
   const completed = metrics.populations.completed_execution;
   const matched = metrics.selection.matched;
   const otherCount = matched - completed.count;
@@ -43,52 +43,78 @@ export function TelemetrySummary({ metrics, newest, filters, setFilters }: {
   const share = judged ? passed / answered : null;
   // Runs left out of the period could be failures: such a period may be called bad, never good.
   const tone = share === null || sampleSize(answered) !== "ok" ? "unknown" : share < POOR ? "problem" : share < GOOD || slower.length ? "attention" : metrics.selection.truncated ? "unknown" : "good";
-  const verdict = judged ? time ? t("analysis.verdict.passedTime", { passed, total: answered, time }) : t("analysis.verdict.passed", { passed, total: answered })
+  // Runs without a result count for neither side, so the sentence names both numbers where they differ.
+  const runs = t(answered === 1 ? "analysis.verdict.run" : "analysis.verdict.runs");
+  const verdict = judged
+    ? `${answered === matched ? t("analysis.verdict.passed", { passed, total: answered, runs }) : t("analysis.verdict.passedOf", { passed, total: answered, runs, all: matched })} ${time ? t("analysis.verdict.typical", { time }) : t("analysis.verdict.unmeasured")}`
     : filters.processOutcome !== null && time ? t("analysis.verdict.time", { time }) : t("analysis.verdict.none");
   const trend = slower.length
     ? t("analysis.verdict.slower", { presets: slower.slice(0, 3).map(({ presetId, change }) => `${presetLabel(presetId)} (+${Math.round(change * 100)}%)`).join(", ") })
     : t(compared ? "analysis.verdict.steady" : "analysis.verdict.noTrend");
   const note = (text: string, small: boolean) => <span className={small ? "text-warning-foreground" : undefined}>{text}</span>;
 
-  return <div className="space-y-6">
-    <div data-analysis-kpis data-analysis-tone={tone}>
-      <Verdict tone={tone} text={<>{verdict}<span className="block text-sm font-normal text-muted-foreground">{trend}</span></>} figures={[
-        { label: t("analysis.kpi.runs"), value: String(matched), hint: metrics.selection.truncated ? note(t("analysis.kpi.runsTruncated", { limit: metrics.selection.scanLimit.toLocaleString(locale) }), true) : undefined },
-        { label: t("analysis.kpi.completed"), value: String(completed.count), hint: otherCount > 0 ? t("analysis.kpi.otherRuns", { count: otherCount }) : t("analysis.kpi.noOtherRuns") },
-        { label: t("analysis.kpi.medianTotal"), value: <Value text={time} />, hint: note(statNote(t, total, ms(total.p95Ms)), sampleSize(total.valid) === "small") },
-        { label: t("analysis.kpi.medianMemory"), value: <Value text={formatBytes(rss.median)} />, hint: note(statNote(t, rss, formatBytes(rss.p95)), sampleSize(rss.valid) === "small") },
-      ]} />
-    </div>
-
-    <div className="grid gap-x-8 gap-y-4 md:grid-cols-2">
-      <Distribution title={t("analysis.commandResult")} total={matched} actionLabel={(label) => t("analysis.filterBy", { label })}
-        items={PROCESS_OUTCOMES.map((outcome) => ({ key: outcome, count: metrics.processOutcomes[outcome], tone: commandToneKey[outcome],
-          label: outcome === "unknown" ? t("analysis.command.unknown") : t(`testPhase.${outcome}`), selected: filters.processOutcome === outcome,
-          onSelect: () => setFilters({ processOutcome: filters.processOutcome === outcome ? null : outcome }) }))} />
-      <Distribution title={t("analysis.sourceCheck")} total={matched} actionLabel={(label) => t("analysis.filterBy", { label })}
-        items={ATTRIBUTIONS.map((source) => ({ key: source, count: metrics.sourceAttributions[source], tone: sourceToneKey[source],
-          label: t(`analysis.source.${source}`), selected: filters.attribution === source,
-          onSelect: () => setFilters({ attribution: filters.attribution === source ? null : source }) }))} />
-    </div>
-
-    <section aria-labelledby={phasesId} className="space-y-3">
-      <h3 id={phasesId} className="text-sm font-medium">{t("analysis.whereTime")}</h3>
-      <div role="group" aria-label={t("analysis.population.label")} className="flex flex-wrap gap-1.5">
-        {POPULATIONS.filter((name) => name === "completed_execution" || metrics.populations[name].count > 0).map((name) => (
-          <button key={name} type="button" aria-pressed={population === name} onClick={() => setChosen(name)}
-            className={cn("inline-flex min-h-6 items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs focus-visible:outline-2 focus-visible:outline-ring", population === name ? "border-primary/60 bg-primary/10 text-foreground" : "text-muted-foreground hover:bg-muted")}>
-            {t(`analysis.population.${name}`)}<span className="font-medium tabular-nums text-foreground">{metrics.populations[name].count}</span>
-          </button>
-        ))}
-      </div>
-      {population === "completed_execution" ? null : <p className="text-xs text-warning-foreground">{t(`analysis.populationHint.${population}`)}</p>}
-      <PhaseTable statistics={metrics.populations[population].durations} />
-      <ResourceTable cpu={metrics.resources.cpu.populations[population]} rss={metrics.resources.rss.populations[population]} />
-      <details className="space-y-1 text-xs text-muted-foreground"><summary className="cursor-pointer">{t("analysis.howMeasured")}</summary>
-        <p>{t("analysis.method")}</p><p>{t("analysis.phaseNote")}</p><p>{t("analysis.resourceNote")}</p>
-      </details>
-    </section>
+  return <div data-analysis-kpis data-analysis-tone={tone}>
+    <Verdict tone={tone} text={<>{verdict}<span className="block text-sm font-normal text-muted-foreground">{trend}</span></>} figures={[
+      { label: t("analysis.kpi.runs"), value: String(matched), hint: metrics.selection.truncated ? note(t("analysis.kpi.runsTruncated", { limit: metrics.selection.scanLimit.toLocaleString(locale) }), true) : undefined },
+      { label: t("analysis.kpi.completed"), value: String(completed.count), hint: otherCount > 0 ? t("analysis.kpi.otherRuns", { count: otherCount }) : t("analysis.kpi.noOtherRuns") },
+      { label: t("analysis.kpi.medianTotal"), value: <Value text={time} />, hint: note(statNote(t, total, ms(total.p95Ms)), sampleSize(total.valid) === "small") },
+      { label: t("analysis.kpi.medianMemory"), value: <Value text={formatBytes(rss.median)} />, hint: note(statNote(t, rss, formatBytes(rss.p95)), sampleSize(rss.valid) === "small") },
+    ]} />
   </div>;
+}
+
+/** What explains the figures: how the runs ended, where their time went, and their memory and CPU. Closed until it is asked for. */
+export function TelemetryDetails({ metrics, filters, setFilters, open, onOpenChange }: {
+  metrics: TestMetrics; filters: TelemetryFilters; setFilters: (next: Partial<TelemetryFilters>) => void;
+  /** Kept by the view: a filter chosen inside reads new figures, and the part stays open for them. */
+  open: boolean; onOpenChange: (open: boolean) => void;
+}) {
+  const { t } = useI18n();
+  const phasesId = useId();
+  const [chosen, setChosen] = useState<TestMetricPopulation>("completed_execution");
+  const population = metrics.populations[chosen].count > 0 || chosen === "completed_execution" ? chosen : "completed_execution";
+  const matched = metrics.selection.matched;
+
+  return <Collapsible open={open} onOpenChange={onOpenChange} className="border-t" data-analysis-details>
+    <h3 className="text-sm font-medium">
+      <CollapsibleTrigger className="group flex min-h-10 w-full items-center gap-1.5 rounded-sm text-left outline-none focus-visible:ring-2 focus-visible:ring-ring">
+        <ChevronRight aria-hidden className="size-4 shrink-0 text-muted-foreground transition-transform duration-150 group-data-[state=open]:rotate-90 motion-reduce:transition-none" />
+        {t("analysis.details")}
+      </CollapsibleTrigger>
+    </h3>
+    <CollapsibleContent>
+      <div className="space-y-6 pt-2">
+        <div className="grid gap-x-8 gap-y-4 md:grid-cols-2">
+          <Distribution title={t("analysis.commandResult")} total={matched} actionLabel={(label) => t("analysis.filterBy", { label })}
+            items={PROCESS_OUTCOMES.map((outcome) => ({ key: outcome, count: metrics.processOutcomes[outcome], tone: commandToneKey[outcome],
+              label: outcome === "unknown" ? t("analysis.command.unknown") : t(`testPhase.${outcome}`), selected: filters.processOutcome === outcome,
+              onSelect: () => setFilters({ processOutcome: filters.processOutcome === outcome ? null : outcome }) }))} />
+          <Distribution title={t("analysis.sourceCheck")} total={matched} actionLabel={(label) => t("analysis.filterBy", { label })}
+            items={ATTRIBUTIONS.map((source) => ({ key: source, count: metrics.sourceAttributions[source], tone: sourceToneKey[source],
+              label: t(`analysis.source.${source}`), selected: filters.attribution === source,
+              onSelect: () => setFilters({ attribution: filters.attribution === source ? null : source }) }))} />
+        </div>
+
+        <section aria-labelledby={phasesId} className="space-y-3">
+          <h4 id={phasesId} className="text-sm font-medium">{t("analysis.whereTime")}</h4>
+          <div role="group" aria-label={t("analysis.population.label")} className="flex flex-wrap gap-1.5">
+            {POPULATIONS.filter((name) => name === "completed_execution" || metrics.populations[name].count > 0).map((name) => (
+              <button key={name} type="button" aria-pressed={population === name} onClick={() => setChosen(name)}
+                className={cn("inline-flex min-h-6 items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs focus-visible:outline-2 focus-visible:outline-ring", population === name ? "border-primary/60 bg-primary/10 text-foreground" : "text-muted-foreground hover:bg-muted")}>
+                {t(`analysis.population.${name}`)}<span className="font-medium tabular-nums text-foreground">{metrics.populations[name].count}</span>
+              </button>
+            ))}
+          </div>
+          {population === "completed_execution" ? null : <p className="text-xs text-warning-foreground">{t(`analysis.populationHint.${population}`)}</p>}
+          <PhaseTable statistics={metrics.populations[population].durations} />
+          <ResourceTable cpu={metrics.resources.cpu.populations[population]} rss={metrics.resources.rss.populations[population]} />
+          <details className="space-y-1 text-xs text-muted-foreground"><summary className="cursor-pointer">{t("analysis.howMeasured")}</summary>
+            <p>{t("analysis.method")}</p><p>{t("analysis.phaseNote")}</p><p>{t("analysis.resourceNote")}</p>
+          </details>
+        </section>
+      </div>
+    </CollapsibleContent>
+  </Collapsible>;
 }
 
 function statNote(t: ReturnType<typeof useI18n>["t"], statistic: Pick<TestDurationStatistic | TestResourceStatistic, "valid" | "denominator">, p95: string | null) {
