@@ -8,7 +8,7 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } f
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { Metric } from "@/components/metric";
 import { useI18n } from "@/i18n/provider";
-import type { Worktree } from "@/shared/contracts";
+import type { DiscoveredWorktree } from "@/shared/contracts/operations";
 import { launchPresetOf, withoutServer, type ConfiguredSnapshot } from "@/features/configuration/configuration-model";
 import { ForceReleaseDialog, ForceStopDialog } from "./confirm-dialog";
 import type { ReserveAction, RuntimeAction } from "./registration-actions";
@@ -17,7 +17,7 @@ import { useForceTarget } from "./use-force-target";
 
 export interface WorktreeRowActionsProps {
   snapshot: ConfiguredSnapshot;
-  worktree: Worktree;
+  worktree: DiscoveredWorktree;
   busy: boolean;
   pendingPath: string | null;
   /** The registry's view of the registration's claim; nothing of a claim comes from the snapshot. */
@@ -149,7 +149,6 @@ export function WorktreeRowActions({ snapshot, worktree, busy, pendingPath, view
           <Metric label={t("project.port")} value={noServer ? t("project.unusedPort") : String(project.port)} />
           <Metric label={t("project.protocol")} value={noServer || !configuration ? "—" : configuration.tlsMode === "off" ? "HTTP" : "HTTPS"} />
           <Metric label={t("project.preset")} value={preset === null ? t("overview.unknown") : t(`preset.${preset}`)} />
-          <Metric label="PID" value={located && runtime.pid ? String(runtime.pid) : "—"} />
           <Metric label={t("project.started")} value={located && runtime.startedAt ? new Date(runtime.startedAt).toLocaleString(locale) : "—"} />
           {details ? <>
             <Metric label={t("overview.disk")} value={details.size} />

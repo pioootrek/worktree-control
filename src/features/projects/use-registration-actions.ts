@@ -47,8 +47,8 @@ export interface RegistrationActionsOptions {
   views: RegistrationViews;
   /** Shows a success notice. */
   notify: (message: string) => void;
-  /** The registry changed (or may have): read it again. */
-  onChanged: () => void;
+  /** The registration's claim or runtime changed (or may have): read it again. */
+  onChanged: (registrationId: string) => void;
   /** The login is gone. */
   onSessionLost: () => void;
   /**
@@ -175,13 +175,13 @@ export function useRegistrationActions({ credential, tab, views, notify, onChang
       forget(owner, registrationId);
       if (failureEndsSession(error)) latest.current.onSessionLost();
       // An unsent action (the registry changed under the dialog) and an unconfirmed one both read the registry again.
-      else if (failureNeedsRefresh(error) || error instanceof ActionUnavailable) latest.current.onChanged();
+      else if (failureNeedsRefresh(error) || error instanceof ActionUnavailable) latest.current.onChanged(registrationId);
       throw new Error(failureMessage(error, t) ?? t("account.sessionLost"));
     }
     if (!isCurrent(owner)) return;
     forget(owner, registrationId);
     latest.current.notify(success);
-    latest.current.onChanged();
+    latest.current.onChanged(registrationId);
   }), [forget, isCurrent, t, working]);
 
   const renewOwn = useCallback(async (registrationId: string) => {
@@ -202,7 +202,7 @@ export function useRegistrationActions({ credential, tab, views, notify, onChang
     } catch (error) {
       if (isCurrent(scope)) {
         if (failureEndsSession(error)) latest.current.onSessionLost();
-        else if (failureNeedsRefresh(error) || error instanceof ActionUnavailable) latest.current.onChanged();
+        else if (failureNeedsRefresh(error) || error instanceof ActionUnavailable) latest.current.onChanged(registrationId);
       }
       throw error;
     }

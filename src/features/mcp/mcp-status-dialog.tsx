@@ -5,12 +5,12 @@ import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import { Label } from "@/components/ui/label";
 import { useI18n } from "@/i18n/provider";
-import type { McpStatus } from "@/shared/contracts";
+import type { McpDiagnosticsDto } from "@/shared/contracts/system-results";
 import { AlertTriangle, Radio, ShieldCheck } from "lucide-react";
 
 import { Metric } from "@/components/metric";
 
-export function McpStatusDialog({ status, open, onOpenChange, returnFocus }: { status: McpStatus; open?: boolean; onOpenChange?: (open: boolean) => void; returnFocus?: () => void }) {
+export function McpStatusDialog({ status, open, onOpenChange, returnFocus }: { status: McpDiagnosticsDto["server"]; open?: boolean; onOpenChange?: (open: boolean) => void; returnFocus?: () => void }) {
   const { t } = useI18n();
   const running = status.phase === "running";
   const description = status.phase === "running"

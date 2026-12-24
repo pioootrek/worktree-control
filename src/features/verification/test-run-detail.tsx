@@ -52,13 +52,15 @@ export function TestRunLiveDetail(props: TestRunLiveDetailProps) {
 interface TestRunLiveDetailProps {
   session: TestRunSession | null;
   entry: Pick<TestRunEntry, "runId" | "phase">;
+  /** False once the run left the owner's list, which shows only the newest and the active runs: `entry` is its last sight of it. */
+  listed?: boolean;
   /** The viewer holds `runtime:administer` for the run's project; the controller still decides. */
   administer?: boolean;
   /** The run may have changed through this detail (a cancellation), or its access was refused: the owner reads its runs again. */
   onChanged?: () => void;
 }
 
-function SessionRunDetail({ session, entry, administer = false, onChanged }: TestRunLiveDetailProps) {
+function SessionRunDetail({ session, entry, listed = true, administer = false, onChanged }: TestRunLiveDetailProps) {
   const { t } = useI18n();
   const [status, setStatus] = useState<Loaded<TestRunFullStatus>>({ state: "idle" });
   const [logs, setLogs] = useState<Loaded<{ lines: string[]; truncated: boolean }>>({ state: "idle" });
@@ -126,10 +128,10 @@ function SessionRunDetail({ session, entry, administer = false, onChanged }: Tes
   }, [entry.runId, session]);
 
   useEffect(() => {
-    // Read when the detail opens, for a new session, and when the owner's list shows another phase.
+    // Read when the detail opens, for a new session, and when the owner's list shows another phase or drops the run.
     const timer = setTimeout(() => void readStatus(), 0);
     return () => { clearTimeout(timer); statusRequest.current?.abort(); };
-  }, [readStatus, entry.phase]);
+  }, [readStatus, entry.phase, listed]);
   // An output request belongs to its session and run.
   useEffect(() => () => logsRequest.current?.abort(), [entry.runId]);
 

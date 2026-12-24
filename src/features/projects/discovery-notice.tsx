@@ -1,0 +1,23 @@
+import { AlertTriangle } from "lucide-react";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import type { TranslationKey } from "@/i18n/messages";
+import { useI18n } from "@/i18n/provider";
+import type { RegistrationSnapshot } from "./registration-snapshot";
+
+/** What the last worktree discovery of a registration left out; nothing while it is complete or not read yet. */
+export function DiscoveryNotice({ snapshot, name, className }: { snapshot: RegistrationSnapshot; name?: string; className?: string }) {
+  const { locale, t } = useI18n();
+  const { result, truncated, receivedAt } = snapshot.discovery;
+  const state = result === "partial" || result === "unavailable" ? result : null;
+  if (state === null && !truncated) return null;
+  const title: TranslationKey = state === null ? "discovery.truncated" : `discovery.${state}`;
+  return <Alert variant="warning" className={className} data-discovery={state ?? "truncated"}>
+    <AlertTriangle aria-hidden />
+    <AlertTitle>{name ? `${name}: ` : ""}{t(title)}</AlertTitle>
+    <AlertDescription>
+      {state === "partial" && <p>{t("discovery.partialDetail")}</p>}
+      {truncated && <p>{t("discovery.truncatedDetail", { count: snapshot.worktrees.length })}</p>}
+      <p>{receivedAt === null ? t("discovery.noRead") : t("discovery.lastRead", { time: new Date(receivedAt).toLocaleString(locale === "pl" ? "pl-PL" : "en-US") })}</p>
+    </AlertDescription>
+  </Alert>;
+}

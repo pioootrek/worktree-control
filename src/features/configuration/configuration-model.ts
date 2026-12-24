@@ -1,9 +1,9 @@
 import type { TranslationKey } from "@/i18n/messages";
-import type { AggregateProjectSnapshot, RuntimePhase } from "@/shared/contracts";
 import type { ConfigurationResult } from "@/shared/contracts/configuration-results";
-import type { ProjectPermission, SessionDescription } from "@/shared/contracts/operations";
+import type { ProjectPermission, RegistrationPhase, SessionDescription } from "@/shared/contracts/operations";
 import { combineHints, FAILURE_KEYS, reasonKey, type FailureKind, type Hint, type ReadFailure } from "@/features/projects/project-management-model";
-import { NO_TEST_ACTIVITY, type TestActivity } from "@/features/verification/test-activity";
+import type { RegistrationSnapshot } from "@/features/projects/registration-snapshot";
+import type { TestActivity } from "@/features/verification/test-activity";
 
 /**
  * The pure part of the dashboards' configuration views (D3-6): what one registration's configuration reads give, the
@@ -25,22 +25,17 @@ export type ConfiguredLaunchPreset = RegistrationConfiguration["launchPreset"];
 export type ConfiguredTestProfile = RegistrationConfiguration["testEnvironmentProfiles"][number];
 
 /**
- * An aggregate snapshot of one registration with what its configuration reads gave, for the installation dashboard's
- * own views. `configuration` and `presets` are null until read and after a refusal; a failure that is not a refusal
- * keeps the last value and names the failure, so a stale value is never shown as current. The aggregate carries no
- * verification data: `tests` is the registration's recent runs as the registry released them (D3-7).
+ * A registration's snapshot with what its configuration reads gave, for the installation dashboard's own views.
+ * `configuration` and `presets` are null until read and after a refusal; a failure that is not a refusal keeps the
+ * last value and names the failure, so a stale value is never shown as current. `tests` is the registration's recent
+ * runs (D3-7).
  */
-export interface ConfiguredSnapshot extends AggregateProjectSnapshot {
+export interface ConfiguredSnapshot extends RegistrationSnapshot {
   configuration: RegistrationConfiguration | null;
   configurationFailure: ReadFailure | null;
   presets: PresetDiscovery | null;
   presetsFailure: ReadFailure | null;
   tests: TestActivity;
-}
-
-/** A snapshot whose configuration and runs have not been read yet. */
-export function unconfigured(snapshot: AggregateProjectSnapshot): ConfiguredSnapshot {
-  return { ...snapshot, configuration: null, configurationFailure: null, presets: null, presetsFailure: null, tests: NO_TEST_ACTIVITY };
 }
 
 /** The registration's launch preset, or null while it is not known. */
@@ -51,7 +46,7 @@ export const launchPresetOf = (snapshot: Pick<ConfiguredSnapshot, "configuration
 export const withoutServer = (snapshot: Pick<ConfiguredSnapshot, "configuration">): boolean => launchPresetOf(snapshot) === "none";
 
 /** Whether the managed server is live, so the writes that need a stopped server are refused. */
-export const serverActive = (phase: RuntimePhase): boolean => phase === "running" || phase === "starting" || phase === "stopping";
+export const serverActive = (phase: RegistrationPhase): boolean => phase === "running" || phase === "starting" || phase === "stopping";
 
 /** HTTPS applies to a Node launch, as the controller decides for `config.tls_set` (`tls_unsupported` otherwise). */
 export const tlsApplies = (preset: ConfiguredLaunchPreset | null): boolean => preset === "node" || preset === "auto";

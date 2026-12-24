@@ -11,7 +11,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { WorktreeRowActions, type WorktreeRowActionsProps } from "./worktree-row-actions";
 import { RuntimeBadge } from "@/features/runtime/runtime-badge";
 import { useI18n } from "@/i18n/provider";
-import type { RuntimePhase } from "@/shared/contracts";
+import type { RegistrationPhase } from "@/shared/contracts/operations";
 import { withoutServer, type ConfiguredSnapshot } from "@/features/configuration/configuration-model";
 import { claimPins } from "./registry-claims";
 import { filterWorktrees, worktreeInsights, worktreeSorts, type WorktreeFilter, type WorktreeSort } from "./worktree-insights";
@@ -43,9 +43,9 @@ export function WorktreeOverview({ snapshots, aggregate = false, rowActions, bus
   const [filter, setFilter] = useState<WorktreeFilter>("all");
   const [showFilters, setShowFilters] = useState(false);
   const [page, setPage] = useState(0);
-  // Only advances when a dashboard snapshot changes, without an additional polling timer.
+  // Advances only when a read changes what is shown, without a polling timer.
   const now = new Date().getTime();
-  const rows = snapshots.flatMap((entry) => worktreeInsights(entry, now, rowActions(entry).view.claimWorktreePath));
+  const rows = snapshots.flatMap((entry) => worktreeInsights(entry, now, rowActions(entry).view));
   const sort = useSyncExternalStore(subscribe, readSort, () => "launched-desc" as WorktreeSort);
   const changeSort = (value: WorktreeSort) => {
     try { window.localStorage.setItem(SORT_KEY, value); window.dispatchEvent(new Event(SORT_KEY)); } catch { /* Storage unavailable. */ }
@@ -59,18 +59,22 @@ export function WorktreeOverview({ snapshots, aggregate = false, rowActions, bus
   const measured = rows.filter((r) => r.bytes !== null);
   const totalBytes = measured.reduce((sum, row) => sum + row.bytes!, 0);
   const inactive = rows.filter((r) => r.inactive === true).length;
-  const merged = rows.filter((r) => r.worktree.merged === true).length;
-  const review = rows.filter((r) => r.inactive === true || r.worktree.merged === true).length;
-  const unknown = rows.filter((r) => r.inactive === null || r.worktree.merged == null).length;
+  const merged = rows.filter((r) => r.merged === true).length;
+  const review = rows.filter((r) => r.inactive === true || r.merged === true).length;
+  const unknown = rows.filter((r) => r.inactive === null || r.merged === null).length;
+  // An unread or incomplete list is never counted as the whole one.
+  const unread = snapshots.filter((entry) => entry.discovery.receivedAt === null);
+  const incomplete = unread.length > 0 || snapshots.some((entry) => entry.discovery.truncated);
+  const count = (value: number) => unread.length === snapshots.length ? "—" : incomplete ? `${value}+` : String(value);
   const activeSnapshots = snapshots.filter((entry) => ["running", "starting", "stopping"].includes(entry.runtime.phase));
   const hasRuntime = activeSnapshots.length > 0;
   const runtimeBranch = snapshot.worktrees.find((w) => w.path === snapshot.runtime.worktreePath)?.branch ?? snapshot.runtime.worktreePath;
   const date = (value: string | null) => value ? new Date(value).toLocaleDateString(locale === "pl" ? "pl-PL" : "en-GB") : t("overview.unknown");
   const metrics = [
     { label: t(aggregate ? "aggregate.servers" : "overview.server"), value: aggregate && hasRuntime ? String(activeSnapshots.length) : hasRuntime ? runtimeBranch ?? "—" : t("overview.noServer"), icon: Server, hint: aggregate ? t("aggregate.projectCount", { count: snapshots.length }) : t("overview.oneServer"), active: filter === "running", action: () => { setQuery(""); changeFilter(hasRuntime ? "running" : "all"); } },
-    { label: t("overview.worktrees"), value: String(rows.length), icon: GitBranch, hint: t(aggregate ? "projectSwitcher.all" : "overview.allWorktrees"), active: filter === "all", action: () => { setQuery(""); changeFilter("all"); } },
+    { label: t("overview.worktrees"), value: count(rows.length), icon: GitBranch, hint: t(aggregate ? "projectSwitcher.all" : "overview.allWorktrees"), active: filter === "all", action: () => { setQuery(""); changeFilter("all"); } },
     { label: t("overview.disk"), value: measured.length ? `${measured.length < rows.length ? "≥ " : ""}${bytes(totalBytes)}` : t("overview.unknown"), icon: HardDrive, hint: t("overview.measured", { count: measured.length, total: rows.length }), active: sort === "size-desc", action: () => { setQuery(""); changeFilter("all"); changeSort("size-desc"); } },
-    { label: t("overview.review"), value: unknown ? `${review}+` : String(review), icon: Clock3, hint: t("overview.reviewCounts", { inactive, merged }), active: filter === "review", action: () => { setQuery(""); changeFilter("review"); } },
+    { label: t("overview.review"), value: unknown && !incomplete ? `${review}+` : count(review), icon: Clock3, hint: t("overview.reviewCounts", { inactive, merged }), active: filter === "review", action: () => { setQuery(""); changeFilter("review"); } },
   ];
 
   return <div data-worktree-overview className="min-w-0 space-y-4">
@@ -110,7 +114,7 @@ export function WorktreeOverview({ snapshots, aggregate = false, rowActions, bus
           </Select>
         </div>
       </div>
-      <Button variant="outline" size="icon" onClick={onRefresh} disabled={busy || refreshing} aria-label={t("metadata.refresh")}><RefreshCw className={refreshing ? "animate-spin motion-reduce:animate-none" : undefined} aria-hidden /></Button>
+      <Button variant="outline" size="icon" onClick={onRefresh} disabled={busy || refreshing} aria-label={t("discovery.refresh")}><RefreshCw className={refreshing ? "animate-spin motion-reduce:animate-none" : undefined} aria-hidden /></Button>
     </div>
     {filter !== "all" ? <p className="text-xs text-muted-foreground">{t("worktreeLayout.activeFilter", { filter: t(`overview.filter.${filter}`) })} <Button variant="link" size="sm" className="h-auto px-1 py-0 text-xs" onClick={() => changeFilter("all")}>{t("worktreeLayout.clearFilter")}</Button></p> : null}
     <div className="min-w-0 rounded-md border border-border" role="region" aria-label={t("project.worktreeTable")}>
@@ -120,9 +124,9 @@ export function WorktreeOverview({ snapshots, aggregate = false, rowActions, bus
           <TableHead className="w-[33%]">{t("overview.condition")}</TableHead>
           <TableHead className="w-[25%] text-right">{t("row.actions")}</TableHead>
         </TableRow></TableHeader>
-        <TableBody className="max-md:block max-md:space-y-2 max-md:p-2">{visible.map(({ snapshot: rowSnapshot, worktree: w, running, bytes: size, lastLaunch, lastCommit, inactive: idle, measuredAt, measurementStatus }) => {
+        <TableBody className="max-md:block max-md:space-y-2 max-md:p-2">{visible.map(({ snapshot: rowSnapshot, worktree: w, running, bytes: size, lastLaunch, lastCommit, inactive: idle, merged: mergedTree, measuredAt, measurementStatus }) => {
           // A failed start belongs only to the worktree path recorded by the runtime.
-          const phase: RuntimePhase = rowSnapshot.runtime.worktreePath === w.path ? rowSnapshot.runtime.phase : "stopped";
+          const phase: RegistrationPhase = rowSnapshot.runtime.worktreePath === w.path ? rowSnapshot.runtime.phase : "stopped";
           const actions = rowActions(rowSnapshot);
           return <TableRow key={JSON.stringify([rowSnapshot.project.id, w.path])} data-worktree-row className={`${running ? "bg-primary/[0.04]" : ""} max-md:block max-md:w-full max-md:rounded-md max-md:border max-md:bg-card/40`}>
             <TableCell className="min-w-0 whitespace-normal py-3 align-top max-md:block max-md:px-3 max-md:pb-1">
@@ -132,16 +136,16 @@ export function WorktreeOverview({ snapshots, aggregate = false, rowActions, bus
             <TableCell className="min-w-0 whitespace-normal align-top max-md:block max-md:px-3 max-md:py-1">
               <div className="flex flex-wrap items-center gap-1.5">
                 <RuntimeBadge phase={phase} noServer={withoutServer(rowSnapshot)} />
-                <Badge variant="outline" className={w.dirty ? "text-warning-foreground" : "text-muted-foreground"}>{w.dirty ? t("project.dirty") : t("project.clean")}</Badge>
-                {w.isDefaultBranch ? <Badge variant="secondary">{t("overview.defaultBranch")}</Badge> : w.merged === true ? <Badge variant="secondary" title={t("overview.mergedInto", { branch: w.mergedInto ?? "?" })}><GitMerge aria-hidden />{t("overview.filter.merged")}</Badge> : null}
+                <Badge variant="outline" className={w.dirty === false ? "text-muted-foreground" : "text-warning-foreground"}>{t(w.dirty === null ? "project.dirtyUnknown" : w.dirty ? "project.dirty" : "project.clean")}</Badge>
+                {w.insights?.isDefaultBranch ? <Badge variant="secondary">{t("overview.defaultBranch")}</Badge> : mergedTree ? <Badge variant="secondary" title={t("overview.mergedInto", { branch: w.insights?.mergedInto ?? "?" })}><GitMerge aria-hidden />{t("overview.filter.merged")}</Badge> : null}
                 {idle ? <Badge variant="outline"><Clock3 aria-hidden />{t("overview.filter.inactive")}</Badge> : null}
                 {w.locked || claimPins(actions.view, w.path) ? <Badge variant="outline"><ShieldCheck aria-hidden />{t("overview.reserved")}</Badge> : null}
               </div>
             </TableCell>
-            <TableCell className="whitespace-normal align-top max-md:block max-md:px-3 max-md:pb-3 max-md:pt-2"><WorktreeRowActions snapshot={rowSnapshot} worktree={w} onOpenLogs={() => onOpenLogs(rowSnapshot.project.id)} details={{ size: size === null ? t("overview.unknown") : bytes(size), measuredAt: measuredAt ? `${date(measuredAt)} · ${measurementStatus}` : null, lastLaunch: date(lastLaunch), lastCommit: date(lastCommit), mergeUnknown: w.merged == null }} {...actions} /></TableCell>
+            <TableCell className="whitespace-normal align-top max-md:block max-md:px-3 max-md:pb-3 max-md:pt-2"><WorktreeRowActions snapshot={rowSnapshot} worktree={w} onOpenLogs={() => onOpenLogs(rowSnapshot.project.id)} details={{ size: size === null ? t("overview.unknown") : bytes(size), measuredAt: measuredAt ? `${date(measuredAt)} · ${measurementStatus}` : null, lastLaunch: date(lastLaunch), lastCommit: date(lastCommit), mergeUnknown: w.insights === undefined || w.insights.merged === null }} {...actions} /></TableCell>
           </TableRow>;
         })}
-        {!visible.length ? <TableRow className="max-md:block"><TableCell colSpan={3} className="h-24 text-center text-muted-foreground max-md:block">{t("project.noMatchingWorktrees")}</TableCell></TableRow> : null}
+        {!visible.length ? <TableRow className="max-md:block"><TableCell colSpan={3} className="h-24 text-center text-muted-foreground max-md:block">{unread.length ? <span role="status">{t(unread.some((entry) => entry.discovery.loading) ? "discovery.loading" : "discovery.unavailable")}</span> : t("project.noMatchingWorktrees")}</TableCell></TableRow> : null}
         </TableBody>
       </Table>
     </div>
@@ -154,7 +158,7 @@ export function WorktreeOverview({ snapshots, aggregate = false, rowActions, bus
       <p className="mt-2 max-w-4xl leading-relaxed">{t("overview.method")}</p>
       <p className="mt-1">{t("overview.storageMethod")}</p>
       <p className="mt-1">{t("overview.measured", { count: measured.length, total: rows.length })}</p>
-      {!aggregate && snapshot.metadata?.lastSuccessfulAt ? <p className="mt-1">{t("metadata.lastSuccess", { time: new Date(snapshot.metadata.lastSuccessfulAt).toLocaleString(locale === "pl" ? "pl-PL" : "en-US") })}</p> : null}
+      {!aggregate && snapshot.discovery.receivedAt !== null ? <p className="mt-1">{t("discovery.lastRead", { time: new Date(snapshot.discovery.receivedAt).toLocaleString(locale === "pl" ? "pl-PL" : "en-US") })}</p> : null}
     </details>
   </div>;
 }

@@ -3,7 +3,7 @@ import { claimWorktreePathOf, type ClaimedRegistration, type ClaimedRegistration
 
 /**
  * What the dashboard knows about the claim of each registration it shows, from the registry alone
- * (D3-4/D3-5): never from the aggregate's retired `reservation`.
+ * (D3-4/D3-5).
  *
  * - `relation` is the registry's `claim` for the presenting coordination session: `own` only for a bound
  *   read, `other` for a claim of any other session, a legacy holder included;

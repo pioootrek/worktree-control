@@ -7,11 +7,11 @@ import { activeRun, type TestRunEntry } from "./test-activity";
 /**
  * How the dashboards present retained runs (D3-7). Every row comes from `test_run.history_list`: ids, preset, phase,
  * outcome, timestamps and the source identity, never a command, output or holder. Freshness compares that identity
- * with the snapshot's last Git read, so it can only ever confirm a clean, matching HEAD.
+ * with the snapshot's last worktree discovery, so it can only ever confirm a clean, matching HEAD.
  */
 export type FreshnessReason = "not_started" | "source_changed" | "source_uncertain" | "legacy_source" | "source_pending"
   | "observed_dirty" | "missing_worktree" | "status_error" | "current_dirty" | "missing_head"
-  | "metadata_missing" | "metadata_stale" | "metadata_refreshing" | "metadata_unavailable" | "head_changed";
+  | "discovery_missing" | "discovery_loading" | "discovery_unavailable" | "head_changed";
 
 export type TestResultKind = TestRunEntry["phase"];
 
@@ -20,7 +20,10 @@ export function executionResult(run: Pick<TestRunEntry, "phase" | "processOutcom
   return run.phase === "queued" || run.phase === "running" ? run.phase : run.processOutcome ?? run.phase;
 }
 
-type Snapshot = Pick<ConfiguredSnapshot, "project" | "worktrees" | "metadata" | "tests">;
+type Snapshot = Pick<ConfiguredSnapshot, "project" | "worktrees" | "discovery" | "tests">;
+
+/** The trees shown are those of the last discovery, which succeeded and is not being repeated. */
+export const discoveryCurrent = ({ result, loading }: Snapshot["discovery"]): boolean => !loading && result !== null && result !== "unavailable";
 
 export function testResults<S extends Snapshot>(snapshots: readonly S[]) {
   return snapshots.flatMap((snapshot) => (snapshot.tests.runs ?? []).map((run) => {
@@ -29,7 +32,7 @@ export function testResults<S extends Snapshot>(snapshots: readonly S[]) {
     const worktree = snapshot.worktrees.find((w) => w.path === run.worktreePath);
     const head = run.sourceIdentity.head;
     const current = !active && run.attribution === "observed_match" && run.sourceIdentity.dirty === false && head !== null
-      && head === worktree?.head && worktree?.dirty === false && !worktree.statusError && snapshot.metadata?.status === "fresh";
+      && head === worktree?.head && worktree?.dirty === false && discoveryCurrent(snapshot.discovery);
     const freshness: "pending" | "current" | "older" | "unknown" = active ? "pending" : current ? "current"
       : head && worktree?.head && head !== worktree.head ? "older" : "unknown";
     const reasons: FreshnessReason[] = [];
@@ -43,14 +46,13 @@ export function testResults<S extends Snapshot>(snapshots: readonly S[]) {
       add(run.attribution === "uncertain", "source_uncertain");
       add(run.attribution === "pending" && !!run.startedAt, "source_pending");
       add(run.sourceIdentity.dirty === true, "observed_dirty");
-      add(!worktree, "missing_worktree");
-      add(!!worktree?.statusError, "status_error");
+      add(!worktree && snapshot.discovery.receivedAt !== null, "missing_worktree");
+      add(worktree?.dirty === null, "status_error");
       add(worktree?.dirty === true, "current_dirty");
       add(!!worktree && !worktree.head || !head, "missing_head");
-      add(!snapshot.metadata, "metadata_missing");
-      add(snapshot.metadata?.status === "stale", "metadata_stale");
-      add(snapshot.metadata?.status === "refreshing", "metadata_refreshing");
-      add(snapshot.metadata?.status === "unavailable", "metadata_unavailable");
+      add(snapshot.discovery.loading, "discovery_loading");
+      add(!snapshot.discovery.loading && snapshot.discovery.result === null, "discovery_missing");
+      add(!snapshot.discovery.loading && snapshot.discovery.result === "unavailable", "discovery_unavailable");
     }
     const sourceAtRun: TestSourceAttribution | "not_started" | "unfinished" = !active && run.attribution === "pending"
       ? run.startedAt ? "unfinished" : "not_started" : run.attribution;

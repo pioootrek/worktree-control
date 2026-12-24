@@ -57,7 +57,7 @@ export interface ConfigurationSessionOptions {
   tab: TabCoordination | null;
   notify: (message: string) => void;
   /** Configuration changed (or may have): read it again. Never restarts anything. */
-  onChanged: () => void;
+  onChanged: (registrationId: string) => void;
   onSessionLost: () => void;
 }
 
@@ -107,13 +107,13 @@ export function useConfigurationSession({ credential, tab, notify, onChanged, on
         latest.current.onSessionLost();
         throw new ConfigurationFailure(latest.current.t("account.sessionLost"), false);
       }
-      if (failure.refresh) latest.current.onChanged();
+      if (failure.refresh) latest.current.onChanged((input as { registrationId: string }).registrationId);
       throw new ConfigurationFailure(writeFailureText(failure.kind, failure.reason, latest.current.t), failure.refresh, null, failure.reason);
     }
     owner.keys.forget(operation, identity);
     if (live.current !== owner) throw replaced();
     latest.current.notify(success);
-    latest.current.onChanged();
+    latest.current.onChanged((input as { registrationId: string }).registrationId);
     return result;
   }, [replaced]);
 

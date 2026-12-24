@@ -18,7 +18,6 @@ import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { useI18n } from "@/i18n/provider";
 import { systemFailureMessage } from "@/features/system/system-session";
-import type { WorktreeStorageHistoryPoint } from "@/shared/contracts";
 import type { StorageView } from "./resource-summary";
 
 function formatBytes(bytes: number | null): string {
@@ -33,7 +32,7 @@ function formatBytes(bytes: number | null): string {
   return `${value >= 100 || unit === 0 ? value.toFixed(0) : value.toFixed(1)} ${units[unit]}`;
 }
 
-function linePoints(history: WorktreeStorageHistoryPoint[], key: "totalBytes" | "nextBytes", maximum: number): string {
+function linePoints(history: StorageView["history"], key: "totalBytes" | "nextBytes", maximum: number): string {
   return history.map((point, index) => {
     const x = history.length <= 1 ? 50 : (index / (history.length - 1)) * 100;
     const y = 32 - (point[key] / maximum) * 28;
