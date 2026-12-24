@@ -53,6 +53,14 @@ shows your earlier choice. When the address names none, the browser uses the
 choice it remembers. For an account it remembers nothing: the choice lasts
 until you sign out or the session ends, and the address then drops it.
 
+## Worktrees
+
+The strip at the top shows the server and the claim of the project. When both
+are for the same worktree, it names that worktree once. Below it, the figures
+filter or sort the list. In a narrow window they are small buttons on one
+wrapping line, and the server has none because the strip shows it. The help
+button beside **To review** says how the figures are counted.
+
 Worktrees reads the list from Git when you open the view. To read it again,
 select **Read the worktrees again**. See [when the dashboard reads Git](#when-the-dashboard-reads-git).
 
@@ -62,8 +70,10 @@ Select **Find a command**, or press `Ctrl+K` (`⌘K` on a Mac). Type part of a
 command, a project or a path. You can open a view, choose a project or
 worktree, and act on the current worktree: the one you last focused in the
 list or chose in the palette. If there is none, it is the one with the running
-server, then the one you claimed. A command you cannot use now stays in the
-list with the reason.
+server, then the one you claimed. The heading **This worktree** names it, and
+its commands follow in this order: the server, copying, the claim. If the
+server or the claim is on another worktree, the command says which one. A
+command you cannot use now stays in the list with the reason.
 
 Some commands depend on the view:
 
