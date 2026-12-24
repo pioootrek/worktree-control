@@ -174,7 +174,9 @@ Runner wait remains unavailable.
 ## Dashboard analysis view
 
 The dashboard's **Test analysis** section (`?view=analysis`) reads these HTTP
-routes for one selected project; it adds no endpoint or browser-side analytics
+routes for one selected project. On the integration branch it reads the
+operations `test_run.metrics`, `test_run.history_list` and `test_run.compare`
+instead. It adds no endpoint or browser-side analytics
 backend. All-projects scope shows a project-selection state because history is
 project-scoped. The view anchors one enqueue window (24 hours, 7 or 30 days) at
 the moment of a user action and sends only set exact filters: preset,

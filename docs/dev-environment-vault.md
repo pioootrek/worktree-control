@@ -222,7 +222,9 @@ credentials through an LLM conversation.
 
 ## Dashboard owner workflow
 
-These steps apply only to releases that still support owner sessions.
+These steps apply only to releases that still support owner sessions. On the
+integration branch the **DEV vault** view only explains why owner access is
+unavailable, and accounts do not have the view.
 
 The **DEV vault** section manages the selected runtime project. It shows the
 DEV-only disclaimer, the agent request contract and the controller's notice.

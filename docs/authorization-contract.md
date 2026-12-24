@@ -2597,7 +2597,7 @@ Writing to one gives `conflict` / `project_archived`.
 The new `knowledge.task_state` result carries `replyThreadIds` as a list
 of `{ replyId, threadId }` pairs. Each cited reply with a known parent
 appears once, up to 60 distinct sources. Imported reply IDs such as
-`__proto__` and `toJSON` travel as string values. Both dashboards use
+`__proto__` and `toJSON` travel as string values. The dashboard uses
 this list to navigate from a citation to its discussion.
 
 On `knowledge.history`, `previousJson` is the original stored string or
