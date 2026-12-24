@@ -67,9 +67,12 @@ function PaletteLevel({ commands, recent, parent, onBack, onSelect }: {
   const singleKeys = useSingleKeysEnabled();
   const [query, setQuery] = useState("");
 
-  const sections: { key: string; heading: string; commands: readonly PaletteCommand[] }[] = parent
+  const sections: { key: string; heading: string; target?: string; commands: readonly (PaletteCommand & { target?: string })[] }[] = parent
     ? [{ key: parent.id, heading: parent.title, commands: matchCommands<PaletteCommand>(parent.choices ?? [], query) }]
-    : paletteSections(commands, query, recent).map((section) => ({ key: section.group, heading: t(`commands.group.${section.group}`), commands: section.commands }));
+    : paletteSections(commands, query, recent).map(({ group, target, commands: own }) => {
+      const name = t(`commands.group.${group}`);
+      return { key: group, heading: target ? t("commands.groupTarget", { group: name, target }) : name, target, commands: own };
+    });
   const empty = sections.every((section) => section.commands.length === 0);
 
   return (
@@ -95,8 +98,8 @@ function PaletteLevel({ commands, recent, parent, onBack, onSelect }: {
       />
       <CommandList label={parent?.title ?? t("commands.title")}>
         {sections.map((section) => section.commands.length > 0 && (
-          <CommandGroup key={section.key} heading={section.heading}>
-            {section.commands.map((command) => <PaletteItem key={command.id} command={command} showShortcut={singleKeys} onSelect={() => onSelect(command)} />)}
+          <CommandGroup key={section.key} heading={section.heading} className="**:[[cmdk-group-heading]]:truncate">
+            {section.commands.map((command) => <PaletteItem key={command.id} command={command} target={command.target === section.target ? undefined : command.target} showShortcut={singleKeys} onSelect={() => onSelect(command)} />)}
           </CommandGroup>
         ))}
       </CommandList>
@@ -105,8 +108,11 @@ function PaletteLevel({ commands, recent, parent, onBack, onSelect }: {
   );
 }
 
-/** An unavailable command stays reachable, so that its reason can be read and heard; choosing it does nothing. */
-function PaletteItem({ command, showShortcut, onSelect }: { command: PaletteCommand; showShortcut: boolean; onSelect: () => void }) {
+/**
+ * An unavailable command stays reachable, so that its reason can be read and heard; choosing it does nothing. `target`
+ * is what the command acts on where the heading does not say it, as among the recent ones.
+ */
+function PaletteItem({ command, target, showShortcut, onSelect }: { command: PaletteCommand; target?: string; showShortcut: boolean; onSelect: () => void }) {
   const { t } = useI18n();
   const Icon = command.icon;
   return (
@@ -114,6 +120,7 @@ function PaletteItem({ command, showShortcut, onSelect }: { command: PaletteComm
       {Icon && <Icon className="text-muted-foreground" aria-hidden />}
       <span className="min-w-0 flex-1">
         <span className={cn("block wrap-anywhere", command.disabled && "text-muted-foreground")}>{command.title}</span>
+        {target && <CommandItemDetail className="truncate font-mono" title={target}>{target}</CommandItemDetail>}
         {command.hint && <CommandItemDetail className="font-mono">{command.hint}</CommandItemDetail>}
         {command.disabled && <CommandItemDetail>{t("commands.unavailable", { reason: command.disabled })}</CommandItemDetail>}
       </span>

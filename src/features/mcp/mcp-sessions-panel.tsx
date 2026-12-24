@@ -127,7 +127,7 @@ function SessionTable({ snapshot, now }: { snapshot: McpSnapshotView; now: numbe
             <TableHeader>
               <TableRow>
                 <TableHead scope="col">{t("mcpSessions.label")}</TableHead>
-                {sortHead("claims", "w-20 sm:w-28")}
+                {sortHead("claims", "w-26 sm:w-32")}
                 {sortHead("idle", "w-28 sm:w-44")}
               </TableRow>
             </TableHeader>
@@ -144,7 +144,7 @@ function SessionTable({ snapshot, now }: { snapshot: McpSnapshotView; now: numbe
                           onClick={() => setOpened(open ? opened.filter(label => label !== session.label) : [...opened, session.label])}>
                           <ChevronRight aria-hidden className="size-3.5 text-muted-foreground transition-transform duration-150 group-aria-expanded:rotate-90 motion-reduce:transition-none" />#{session.label}
                         </button>
-                        <p className="pl-4.5 text-xs text-muted-foreground">{stateLabel(session, t)}</p>
+                        <p className="text-xs wrap-anywhere text-muted-foreground sm:pl-4.5">{stateLabel(session, t)}</p>
                       </TableCell>
                       <TableCell className="font-mono text-xs tabular-nums">{session.claims}</TableCell>
                       <TableCell className="text-xs whitespace-normal tabular-nums">{idle(session)}</TableCell>
@@ -157,6 +157,7 @@ function SessionTable({ snapshot, now }: { snapshot: McpSnapshotView; now: numbe
           </Table>
         </div>
       ) : <ViewEmpty title={t("mcpSessions.noMatch")} action={<Button size="sm" variant="outline" onClick={() => setQuery("")}>{t("mcpSessions.clearSearch")}</Button>} />}
+      <Hint>{t("mcpSessions.claimScope")}</Hint>
       <Hint>{t("mcpSessions.coverage", { shown: rows.length, omitted: snapshot.omittedSessions })}</Hint>
       {snapshot.truncated > 0 && <p role="status" className="text-xs font-medium">{t("mcpSessions.incomplete")}</p>}
     </div>
@@ -201,7 +202,6 @@ export function McpSessionsPanel({ read, refresh }: { read: McpDiagnosticsRead; 
               ["connections", snapshot.connections], ["claims", snapshot.claims], ["renewalTimers", snapshot.renewalTimers],
               ["refusals", snapshot.closeReasons["admission-refused"] ?? 0],
             ] as const).map(([key, value]) => ({ label: t(`mcpSessions.${key}`), value }))} />
-            <Hint>{t("mcpSessions.claimScope")}</Hint>
           </Disclosure>
           <Disclosure title={t("mcpSessions.controller")} value={`RSS ${bytes(snapshot.controllerProcess.rssBytes)} · CPU ${cpu === null ? t("mcpSessions.unknown") : `${cpu.toLocaleString(locale, { maximumFractionDigits: 1 })}%`}`}>
             <Hint>{t("mcpSessions.sample", { at: date(snapshot.controllerProcess.sampledAt), seconds: Math.floor((snapshot.processSampleAgeMs + elapsed) / 1000), interval: snapshot.processSampleIntervalMs / 1000 })}</Hint>

@@ -124,19 +124,21 @@ export function WorktreeOverview({ snapshots, aggregate = false, viewOf, busy, r
   const incomplete = unread.length > 0 || snapshots.some(({ discovery }) => discovery.truncated);
   const count = (value: number, partial = incomplete) => unread.length === snapshots.length ? "—" : partial ? `${value}+` : String(value);
   const active = snapshots.filter(({ runtime }) => livePhase(runtime.phase));
-  const serverTree = ({ worktrees, runtime }: ConfiguredSnapshot) => worktrees.find(({ path }) => path === runtime.worktreePath)?.branch ?? runtime.worktreePath ?? "—";
+  const startedAt = aggregate ? null : active[0]?.runtime.startedAt ?? null;
+  const measuredPart = measured.length < rows.length ? t("overview.measured", { count: measured.length, total: rows.length }) : undefined;
   const toggle = (value: WorktreeFilter) => () => show(filter === value ? "all" : value);
   const figures: WorktreeFigure[] = [
     {
-      id: "server", label: t(aggregate ? "aggregate.servers" : "overview.server"), active: filter === "running", onSelect: toggle("running"),
-      value: active.length === 0 ? t("overview.noServer") : aggregate ? String(active.length) : serverTree(active[0]),
-      hint: aggregate ? t("aggregate.projectCount", { count: snapshots.length }) : undefined,
+      // One project's strip and row name the tree of its server; the figure says how it is.
+      id: "server", wideOnly: !aggregate, label: t(aggregate ? "aggregate.servers" : "overview.server"), active: filter === "running", onSelect: toggle("running"),
+      value: active.length === 0 ? t("overview.noServer") : aggregate ? String(active.length) : t(`phase.${active[0].runtime.phase}`),
+      hint: aggregate ? t("aggregate.projectCount", { count: snapshots.length }) : startedAt ? `${t("project.started")}: ${formatAge(locale, Date.parse(startedAt), now)}` : undefined,
     },
     { id: "worktrees", label: t("overview.worktrees"), value: count(rows.length), active: filter === "all", onSelect: () => show("all") },
     {
       id: "disk", label: t("overview.disk"), active: sort === "size-desc", onSelect: () => { show("all"); changeSort(sort === "size-desc" ? DEFAULT_SORT : "size-desc"); },
       value: measured.length === 0 ? t("overview.unknown") : `${measured.length < rows.length || incomplete ? "≥ " : ""}${bytes(measured.reduce((sum, row) => sum + (row.bytes ?? 0), 0))}`,
-      hint: measured.length < rows.length ? t("overview.measured", { count: measured.length, total: rows.length }) : undefined,
+      hint: measuredPart,
     },
     {
       id: "review", label: t("overview.review"), value: count(review, incomplete || unknown > 0), active: filter === "review", onSelect: toggle("review"),
@@ -179,13 +181,14 @@ export function WorktreeOverview({ snapshots, aggregate = false, viewOf, busy, r
 
   return (
     <div data-worktree-overview className="@container grid min-w-0 gap-3">
-      <WorktreeFigures figures={figures} review={{ inactive, merged, unknown }} onFilter={show} />
+      <WorktreeFigures figures={figures} review={{ inactive, merged, unknown }} measured={measuredPart} onFilter={show} />
+      {/* On a phone the refresh shares the line of the search, before the two filters. */}
       <div className="flex min-w-0 flex-wrap items-center gap-2">
         <ViewSearch ref={search} aria-label={t("project.searchWorktrees")} placeholder={t("project.searchWorktreesHint")} className="min-w-0 flex-1 basis-56"
           value={query} onChange={event => { setQuery(event.target.value); setPage(0); }}
           onKeyDown={event => { if (event.key === "ArrowDown" && !hasModifier(event) && visible.length > 0) { event.preventDefault(); focusRow(0); } }} />
-        <FilterSelect label={t("overview.filter")} value={filter} onChange={value => changeFilter(value as WorktreeFilter)} options={FILTERS.map(value => [value, t(`overview.filter.${value}`)] as const)} />
-        <FilterSelect label={t("overview.sort")} value={sort} onChange={value => changeSort(value as WorktreeSort)} options={worktreeSorts.map(value => [value, t(`overview.sort.${value}`)] as const)} />
+        <FilterSelect className="@max-3xl:order-1" label={t("overview.filter")} value={filter} onChange={value => changeFilter(value as WorktreeFilter)} options={FILTERS.map(value => [value, t(`overview.filter.${value}`)] as const)} />
+        <FilterSelect className="@max-3xl:order-1" label={t("overview.sort")} value={sort} onChange={value => changeSort(value as WorktreeSort)} options={worktreeSorts.map(value => [value, t(`overview.sort.${value}`)] as const)} />
         <Button variant="outline" size="icon" onClick={onRefresh} disabled={busy || refreshing} aria-label={t("discovery.refresh")} title={t("discovery.refresh")}>
           <RefreshCw className={refreshing ? "animate-spin motion-reduce:animate-none" : undefined} aria-hidden />
         </Button>

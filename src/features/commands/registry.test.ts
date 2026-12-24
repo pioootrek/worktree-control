@@ -46,6 +46,13 @@ describe("command registry", () => {
     expect(notify).toHaveBeenCalledTimes(2);
   });
 
+  it("gives every command of a registration what it acts on", () => {
+    const registry = createCommandRegistry();
+    registry.set(registry.nextOrder(), "worktree", [command("start"), command("stop")], "web · main");
+    registry.set(registry.nextOrder(), "navigation", [command("go.tests")]);
+    expect(registry.getSnapshot().map(({ target }) => target)).toEqual(["web · main", "web · main", undefined]);
+  });
+
   it("gives a shortcut to the last command that asks for it", () => {
     const registry = createCommandRegistry();
     registry.set(registry.nextOrder(), "navigation", [command("old", "Old", "g w"), command("other", "Other", "g t")]);

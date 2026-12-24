@@ -40,7 +40,7 @@ export function ProjectCard({ snapshot, access, controls, system, onDiscover, on
     <section data-project-id={project.id} aria-labelledby={`project-${project.id}`} className="grid min-w-0 gap-4">
       <div className="flex min-w-0 flex-wrap items-baseline gap-x-3 gap-y-0.5">
         <h2 id={`project-${project.id}`} className="min-w-0 text-base font-semibold break-words">{project.name}</h2>
-        {project.repositoryPath && <Value kind="path" value={project.repositoryPath} hideLabel className="text-muted-foreground" />}
+        {project.repositoryPath && <Value kind="path" value={project.repositoryPath} hideLabel className="flex-1 basis-32 text-muted-foreground" />}
       </div>
       <RegistrationStrip snapshot={snapshot} controls={controls} onOpenLogs={openLogs} />
       <DiscoveryNotice snapshot={snapshot} />

@@ -29,12 +29,16 @@ export type Command = CommandEntry & {
   | { choices: readonly CommandChoice[]; run?: undefined }
 );
 
-export type RegisteredCommand = Command & { group: CommandGroup };
+export type RegisteredCommand = Command & {
+  group: CommandGroup;
+  /** What every command of its registration acts on, already translated. The group's heading names it once. */
+  target?: string;
+};
 
 export interface CommandRegistry {
   /** The place of a registration. Taken while rendering, so a view is newer than the shell around it. */
   nextOrder: () => number;
-  set: (order: number, group: CommandGroup, commands: readonly Command[]) => void;
+  set: (order: number, group: CommandGroup, commands: readonly Command[], target?: string) => void;
   remove: (order: number) => void;
   /** One command per ID: the one of the newest registration. */
   getSnapshot: () => readonly RegisteredCommand[];
@@ -58,8 +62,8 @@ export function createCommandRegistry(): CommandRegistry {
 
   return {
     nextOrder: () => ++lastOrder,
-    set(order, group, commands) {
-      registrations.set(order, commands.map((command) => ({ ...command, group })));
+    set(order, group, commands, target) {
+      registrations.set(order, commands.map((command) => ({ ...command, group, target })));
       publish();
     },
     remove(order) {
