@@ -50,7 +50,10 @@ const humanDescription = (accountId: string) => ({
 const project = (projectId: string, name: string, status = "active") => ({ projectId, name, status, registrations: [], registrationsTruncated: false });
 const parentless = (registrationId: string) => ({
   projectId: null, name: "loose", status: null, registrationsTruncated: false,
-  registrations: [{ registrationId, name: "loose", port: 3000, phase: "stopped", worktreePath: null, claim: "none", mappingVersion: 1 }],
+  registrations: [{
+    registrationId, name: "loose", port: 3000, phase: "stopped", worktreePath: null, claim: "none", mappingVersion: 1,
+    selectedWorktreePath: null, startedAt: null, managedServer: true, failure: null, repositoryPath: "/work/loose",
+  }],
 });
 const statusBody = { projectId: "alpha", name: "Alpha", status: "active", revision: 7, writable: true, compact: false, registrations: [], registrationsTruncated: false };
 const thread = { id: "t1", projectId: "alpha", title: "Title", body: "Body", revision: 1, createdBy: "installation", createdAt: "2030-01-01T00:00:00.000Z", updatedAt: "2030-01-01T00:00:00.000Z" };
@@ -622,7 +625,7 @@ describe("knowledge client: project discovery", () => {
     const { server, client, token } = await setup("token");
     const row = (registrationId: string) => ({
       registrationId, name: `${registrationId} app`, port: 3000, phase: "running", worktreePath: "/work/main", claim: "none", mappingVersion: 1,
-      selectedWorktreePath: "/work/main", startedAt: AT, managedServer: true, launch: { executable: "pnpm", args: ["dev"] },
+      selectedWorktreePath: "/work/main", startedAt: AT, managedServer: true, failure: null, repositoryPath: "/work", launch: { executable: "pnpm", args: ["dev"] },
     });
     const registrations = Array.from({ length: 16 }, (_, index) => row(`r${String(index).padStart(4, "0")}`));
     server.overrides.push(call => call.op === "project.status" ? json(200, { ...statusBody, registrations, registrationsTruncated: true }) : undefined);
