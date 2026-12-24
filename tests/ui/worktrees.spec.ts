@@ -923,8 +923,23 @@ test("the details hold every fact with its copy, and a click on the row opens th
   for (const name of ["Copy branch", "Copy path", "Copy commit", "Copy URL", "Copy command"]) await dialog.getByRole("button", { name, exact: true }).click();
   await expect.poll(async () => (await copied()).slice(0, 4)).toEqual(["main", "/fixture/web", data.projects[0].worktrees[0].head, "http://switcher.test:3000/"]);
   await expect.poll(async () => (await copied()).length).toBe(5);
+  await dialog.getByRole("button", { name: "Copy port", exact: true }).click();
+  await expect.poll(async () => (await copied()).at(-1)).toBe("3000");
+  await expect(dialog.getByText("Claim ID", { exact: true })).toHaveCount(0);
   await page.keyboard.press("Escape");
   await expect(rowOf(page, "main")).toBeFocused();
+  expect(errors).toEqual([]);
+});
+
+test("the details of a worktree under the page's own claim hold the claim's ID with its copy", async ({ page }) => {
+  const claims: FixtureRegistry["claims"] = { web: { relation: "own", claimId: fixtureClaimId(5), worktreePath: "/fixture/web", expiresAt: "2099-01-01T12:15:00.000Z" } };
+  const { errors } = await mountDashboard(page, fourTrees(), { registry: { claims } });
+  const copied = await recordClipboard(page);
+  await rowOf(page, "main").getByText("Ready", { exact: true }).click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog.getByText("Claim ID", { exact: true })).toBeVisible();
+  await dialog.getByRole("button", { name: "Copy ID", exact: true }).click();
+  await expect.poll(copied).toEqual([fixtureClaimId(5)]);
   expect(errors).toEqual([]);
 });
 

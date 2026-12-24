@@ -27,7 +27,7 @@ function Facts({ title, children }: { title: string; children: ReactNode }) {
 }
 
 /** Wraps rather than shortens: this is the place that shows everything. */
-function Fact({ label, value, mono = false }: { label: string; value: string; mono?: boolean }) {
+function Fact({ label, value, mono = false }: { label: string; value: ReactNode; mono?: boolean }) {
   return <div className="min-w-0"><dt className="text-xs text-muted-foreground">{label}</dt><dd className={cn("pt-0.5 wrap-anywhere", mono && "font-mono text-xs")}>{value}</dd></div>;
 }
 
@@ -71,10 +71,11 @@ export function WorktreeDetails({ insight, view, now, onOpenLogs }: {
           <Value kind="path" value={worktree.path} />
           <Value kind="commit" value={worktree.head} />
           {address && <Value kind="url" value={address} />}
+          {view.own && claimPins(view, worktree.path) && <Value kind="id" label={t("worktreeLayout.claimId")} value={view.own.claimId} />}
         </div>
         <Facts title={t("overview.server")}>
           <Fact label={t("project.runtimeState")} value={noServer ? t("project.noServer") : t(`phase.${located ? runtime.phase : "stopped"}`)} />
-          <Fact label={t("project.port")} value={noServer ? t("project.unusedPort") : String(project.port)} mono={!noServer} />
+          <Fact label={t("project.port")} value={noServer ? t("project.unusedPort") : <span className="inline-flex items-center gap-1">{project.port}<CopyButton value={String(project.port)} label={t("copy.port")} /></span>} mono={!noServer} />
           <Fact label={t("project.protocol")} value={noServer || !configuration ? "—" : configuration.tlsMode === "off" ? "HTTP" : "HTTPS"} />
           <Fact label={t("project.preset")} value={preset === null ? t("overview.unknown") : t(`preset.${preset}`)} />
           <Fact label={t("project.started")} value={located && runtime.startedAt ? moment(runtime.startedAt) : "—"} />

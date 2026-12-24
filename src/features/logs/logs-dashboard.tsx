@@ -4,6 +4,7 @@ import { ArrowDown, ChevronDown, ChevronUp, CircleAlert, Download, Pause, Play, 
 import { type KeyboardEvent, type Ref, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from "react";
 
 import { CopyButton } from "@/components/copy-button";
+import { PortValue } from "@/components/port-value";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -267,7 +268,7 @@ function LogConsole({ name, registrationId, port, phase, startedAt, noServer, pl
       </div>
       <div className="flex min-h-11 flex-wrap items-center gap-x-4 gap-y-1 border-t px-3 py-1.5 text-xs text-muted-foreground">
         {place === null ? null : <Value kind={place.startsWith("/") ? "path" : "branch"} value={place} hideLabel className="max-w-full" />}
-        {noServer || port === null ? null : <span className="font-mono">{t("project.port")} {port}</span>}
+        {noServer || port === null ? null : <PortValue port={port} />}
         {startedAt ? <p>{t("logsView.started", { time: new Date(startedAt).toLocaleString(locale) })}</p> : null}
         <p>{t("logsView.retained", { count: lines.length })}{following ? "" : ` · ${t("logsView.paused")}`}{truncated ? ` · ${t("logsView.matchLimit")}` : ""}{logs.truncated ? ` · ${t("logsView.truncated")}` : ""}</p>
         {following ? null : <Button size="sm" className="ml-auto" variant={hasNew ? "default" : "outline"} onClick={resume}><ArrowDown aria-hidden />{t(hasNew ? "logsView.newEntries" : "logsView.bottom")}</Button>}

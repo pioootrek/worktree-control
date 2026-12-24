@@ -107,6 +107,7 @@ const pl = {
   "worktreeLayout.clearFilters": "Wyczyść filtry",
   "worktreeLayout.command": "Polecenie",
   "worktreeLayout.copyCommand": "Kopiuj polecenie",
+  "worktreeLayout.claimId": "ID claimu",
 
   "discovery.refresh": "Odczytaj worktree ponownie",
   "discovery.find": "Znajdź worktree",
@@ -343,6 +344,7 @@ const en: Record<keyof typeof pl, string> = {
   "worktreeLayout.clearFilters": "Clear filters",
   "worktreeLayout.command": "Command",
   "worktreeLayout.copyCommand": "Copy command",
+  "worktreeLayout.claimId": "Claim ID",
 
   "discovery.refresh": "Read the worktrees again",
   "discovery.find": "Find worktrees",

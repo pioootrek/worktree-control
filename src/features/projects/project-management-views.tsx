@@ -3,6 +3,8 @@
 import { AlertTriangle, ArrowLeft, Archive, ArchiveRestore, FolderPlus, LoaderCircle, MoveRight, Plus, Unlink } from "lucide-react";
 import type { ReactNode, RefObject } from "react";
 
+import { CopyButton } from "@/components/copy-button";
+import { PortValue } from "@/components/port-value";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -124,7 +126,7 @@ function RegistrationRow({ registration, pending, hint, moveLabel, noDestination
       <div className="grid min-w-0 gap-0.5">
         <span className="font-medium break-words">{registration.name}</span>
         <span className="flex min-w-0 flex-wrap gap-x-3 gap-y-0.5 text-xs text-muted-foreground">
-          <span>{t("projectManage.portValue", { port: registration.port })}</span>
+          <PortValue port={registration.port} />
           <span>{t(`projectManage.phase.${registration.phase}`)}</span>
           <span>{unstamped ? t("projectManage.unstamped") : t("projectManage.mappingVersion", { version: registration.mappingVersion ?? 0 })}</span>
           <Id>{registration.registrationId}</Id>
@@ -284,7 +286,7 @@ function RegistrationFacts({ registration }: { registration: ObservedRegistratio
       <Fact label={t("projectManage.fact.parent")}>
         {registration.projectId === null ? t("projectManage.noParent") : <>{registration.projectName} <Id>{registration.projectId}</Id></>}
       </Fact>
-      <Fact label={t("project.port")}>{registration.port}</Fact>
+      <Fact label={t("project.port")}><span className="inline-flex items-center gap-1">{registration.port}<CopyButton value={String(registration.port)} label={t("copy.port")} /></span></Fact>
       <Fact label={t("projectManage.fact.server")}>{t(`projectManage.phase.${registration.phase}`)}</Fact>
       <Fact label={t("projectManage.fact.mappingVersion")}>
         {registration.mappingVersion === null ? t("projectManage.unstamped") : registration.mappingVersion}
