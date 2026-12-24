@@ -82,7 +82,7 @@ export function WorkspaceShell({ session, installation, account, who, onSignOut 
   const selectProject = useCallback((id: string) => { setRemoved(null); storeProject(id); }, [storeProject]);
   const now = selected?.project;
   if (!loading && !projectsUnavailable && (shownAs?.id !== now?.id || shownAs?.name !== now?.name)) {
-    if (shownAs && !projects.some(({ project }) => project.id === shownAs.id)) setRemoved(shownAs.name);
+    if (shownAs?.id !== now?.id) setRemoved(shownAs && !projects.some(({ project }) => project.id === shownAs.id) ? shownAs.name : null);
     setShownAs(now ? { id: now.id, name: now.name } : null);
   }
 

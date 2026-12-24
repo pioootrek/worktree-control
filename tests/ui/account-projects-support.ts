@@ -28,6 +28,14 @@ export async function refreshList(page: Page): Promise<void> {
   await page.getByRole("button", { name: en("shell.refreshList"), exact: true }).click();
 }
 
+/** Runs a command of the palette by its name. */
+export async function runCommand(page: Page, title: TranslationKey): Promise<void> {
+  await page.keyboard.press("Control+k");
+  const palette = page.getByRole("dialog", { name: en("commands.title"), exact: true });
+  await palette.getByRole("combobox").fill(en(title));
+  await palette.getByRole("option", { name: new RegExp(`^${en(title)}`) }).first().click();
+}
+
 /** Real time for whatever the page would still send. */
 export const settle = (ms = 400) => new Promise(resolve => setTimeout(resolve, ms));
 
