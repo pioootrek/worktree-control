@@ -31,6 +31,8 @@ const attachmentResponses: Record<string, number> = { "knowledge.attachment": 14
 const batchShape = { maxDepth: 8, maxFields: 50_016 };
 /** D3-3b: the two project mutations that carry a registration, at the ordinary 256 KiB allowance (`operations-http.test.ts`). */
 const projectRegistrationWrites = ["project.create", "registration.attach"];
+/** Up to 64 worktree paths, and a Godot Web configuration: the ordinary 256 KiB operation allowance, without a large slot. */
+const systemRequests = ["storage.read", "godot_web.configure"];
 
 /** Object fields of a JSON text as the strict parser counts them. */
 function fieldsOf(value: unknown): number {
@@ -95,11 +97,11 @@ it("fits a complete page of runtime histories without raising the default read c
 });
 
 describe("operations HTTP per-operation request allowances", () => {
-  it("declares 256 KiB raw for knowledge.create_thread, the 11 content writes and the two project registration writes, and the attachment upload and manifest their own", () => {
+  it("declares 256 KiB raw for knowledge.create_thread, the 11 content writes, the two project registration writes and the two system requests that carry lists, and the attachment upload and manifest their own", () => {
     expect(writes).toHaveLength(11);
     expect(Object.keys(OPERATIONS_HTTP_LIMITS.operationBodyBytes).sort())
-      .toEqual(["knowledge.create_thread", ...writes, ...Object.keys(attachmentBodies), ...projectRegistrationWrites, ...valueWrites, ...structureWrites, "test_run.enqueue", "test_run.lookup_intent"].sort());
-    for (const operation of ["knowledge.create_thread", ...writes, ...projectRegistrationWrites]) {
+      .toEqual(["knowledge.create_thread", ...writes, ...Object.keys(attachmentBodies), ...projectRegistrationWrites, ...valueWrites, ...structureWrites, ...systemRequests, "test_run.enqueue", "test_run.lookup_intent"].sort());
+    for (const operation of ["knowledge.create_thread", ...writes, ...projectRegistrationWrites, ...systemRequests]) {
       expect(OPERATIONS_HTTP_LIMITS.operationBodyBytes[operation], operation).toBe(256 * KIB);
     }
     for (const operation of ["test_run.enqueue", "test_run.lookup_intent"]) {
@@ -124,8 +126,8 @@ describe("operations HTTP per-operation request allowances", () => {
     for (const operation of ["knowledge.create_thread", ...writes]) {
       for (const listener of ["api", "unix", "worker"]) expect(operationsBodyLimit(OPERATIONS_HTTP_LIMITS, listener, operation), `${listener} ${operation}`).toBe(256 * KIB);
     }
-    // The worker listener serves no project mutation and keeps its default for the two registration writes.
-    for (const operation of projectRegistrationWrites) {
+    // The worker listener serves no project mutation and no system operation, and keeps its default for these four.
+    for (const operation of [...projectRegistrationWrites, ...systemRequests]) {
       for (const listener of ["api", "unix"]) expect(operationsBodyLimit(OPERATIONS_HTTP_LIMITS, listener, operation), `${listener} ${operation}`).toBe(256 * KIB);
       expect(operationsBodyLimit(OPERATIONS_HTTP_LIMITS, "worker", operation), operation).toBe(64 * KIB);
     }

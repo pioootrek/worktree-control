@@ -451,14 +451,14 @@ describe("installation token mode across transports", () => {
     // The open session is reauthenticated on its next request: a transport 401, not the unknown method above.
     await expect(reader.listTools()).rejects.toMatchObject({ code: 401 });
     expect(f.store.getKnowledgeProject(f.project.id)).toMatchObject({ status: "active" });
-    // The installation token is unaffected.
-    expect((await (await f.mcpClient(f.installationToken)).listTools()).tools.length).toBeGreaterThan(0);
+    // The installation token is unaffected: its session still answers, with the empty list of a composition that has no legacy tool left.
+    await expect((await f.mcpClient(f.installationToken)).listTools()).resolves.toMatchObject({ tools: [] });
   });
 
   it("ends live MCP sessions and event streams when the admin channel changes the policy", async () => {
     const f = await setup();
     const client = await f.mcpClient(f.installationToken);
-    expect((await client.listTools()).tools.length).toBeGreaterThan(0);
+    await expect(client.listTools()).resolves.toMatchObject({ tools: [] });
     const stream = await fetch(`${f.base}/api/events`, { headers: { "X-Worktree-Control-Token": f.installationToken } });
     expect(stream.status).toBe(200);
     const reader = stream.body!.getReader();
@@ -470,14 +470,14 @@ describe("installation token mode across transports", () => {
       disconnectEvents: () => f.events.disconnectAll(),
     });
     expect(await admin({ command: "status" })).toMatchObject({ mode: "token" });
-    await expect(client.listTools()).resolves.toBeDefined();
+    await expect(client.listTools()).resolves.toMatchObject({ tools: [] });
 
     const rotated = await admin({ command: "token rotate" }) as { token: string };
     let ended = false;
     while (!ended) ended = (await reader.read()).done;
     await expect(client.listTools()).rejects.toThrow();
     const fresh = await f.mcpClient(rotated.token);
-    expect((await fresh.listTools()).tools.length).toBeGreaterThan(0);
+    await expect(fresh.listTools()).resolves.toMatchObject({ tools: [] });
     await expect(admin({ command: "mode set", value: "legacy" })).rejects.toThrow("Dostępne tryby");
     await expect(admin({ command: "drop tables" })).rejects.toThrow("Available auth commands");
   });
