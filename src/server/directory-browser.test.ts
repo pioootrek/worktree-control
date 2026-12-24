@@ -48,6 +48,9 @@ describe("DirectoryBrowser", () => {
     for (const base of [outside, join(root, "escape")]) {
       for (const path of ["present", "missing", "missing/deeper"]) await expect(list(root, join(base, path)), path).rejects.toMatchObject(refused);
     }
+    symlinkSync(join(outside, "missing"), join(root, "dangling"));
+    symlinkSync(join(root, "loop"), join(root, "loop"));
+    for (const path of ["dangling", "dangling/deeper", "loop"]) await expect(list(root, join(root, path)), path).rejects.toMatchObject(refused);
     expect((await list(root)).directories).toEqual([]);
   });
 

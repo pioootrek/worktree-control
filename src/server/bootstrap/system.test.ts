@@ -232,9 +232,7 @@ describe("storage", () => {
     const f = await fixture();
     const abort = new AbortController();
     const first = await f.lifecycle.holdRegistration(registrationId);
-    const hold = vi.spyOn(f.lifecycle, "holdRegistration");
     const waiting = refusal(f.ports.prepareStorageRefresh({ registrationId, worktreePath: f.main }, abort.signal));
-    await vi.waitFor(() => expect(hold).toHaveBeenCalledOnce());
     // Queued behind the request: it is granted between the request's permit and its second hold.
     const second = f.lifecycle.holdRegistration(registrationId);
     first.release();
@@ -355,15 +353,25 @@ describe("cache deletion", () => {
     expect(f.lifecycle.underMaintenance(f.main)).toBe(false);
   });
 
-  it("takes no permit for a path that is not a worktree of the registration, even while the registration is busy", async () => {
+  it("takes no permit for a path that is not a worktree of the registration", async () => {
     const f = await fixture(), foreign = "/srv/another-project";
     const permits = [vi.spyOn(f.lifecycle, "acquireMaintenance"), vi.spyOn(f.lifecycle, "acquireScan")];
-    const held = await f.lifecycle.holdRegistration(registrationId);
-    try {
-      expect(await refusal(deleteCache(f, async () => undefined, foreign))).toEqual(conflict("worktree_unavailable"));
-      expect(await refusal(refresh(f, foreign))).toEqual(conflict("worktree_unavailable"));
-    } finally { held.release(); }
+    expect(await refusal(deleteCache(f, async () => undefined, foreign))).toEqual(conflict("worktree_unavailable"));
+    expect(await refusal(refresh(f, foreign))).toEqual(conflict("worktree_unavailable"));
     for (const permit of permits) expect(permit).not.toHaveBeenCalled();
+  });
+
+  it("lets no detach in between the discovery that earns the permit and the end of the work", async () => {
+    const f = await fixture();
+    const detachable: boolean[] = [];
+    const probe = () => { const lease = f.lifecycle.tryAcquireRegistration(registrationId); lease?.release(); detachable.push(lease !== null); };
+    const listed = [{ path: f.main, prunable: false }];
+    for (const work of [() => deleteCache(f), () => refresh(f)]) {
+      for (let read = 0; read < 2; read++) f.listTrees.mockImplementationOnce(async () => { probe(); return listed; });
+      await work();
+    }
+    expect(detachable).toEqual([false, false, false, false]);
+    await vi.waitFor(() => f.free());
   });
 
   it("does not mind a server or a claim of another worktree", async () => {

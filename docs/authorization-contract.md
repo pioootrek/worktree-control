@@ -3267,9 +3267,9 @@ tell whether a path outside it exists.
 and start the work later. The runner keeps the immutable authority of the
 requester. The owner of the work checks it in its own admission: a scan
 immediately before it starts, a rebuild immediately before its export enters
-the test queue. A queued export is not checked again. A
+the test queue. Until that check, a
 revoked credential, a removed grant or a changed parent mapping cancels accepted
-work. The end of the web session does so only when the session held the claim at the request;
+work. A queued export is not checked again. The end of the web session does so only when the session held the claim at the request;
 for unclaimed work it does not. Archiving the parent project cancels nothing,
 and an archived project can still be measured, cleaned and rebuilt; only
 `godot_web.configure` refuses it. A refused

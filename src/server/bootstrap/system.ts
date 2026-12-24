@@ -89,7 +89,6 @@ export function systemPorts(store: SqliteStateStore, options: SystemOptions): Sy
   };
   /** The repository of the registration, after `worktreePath` was found among its worktrees. */
   const discover = async (id: string, worktreePath: string, signal: AbortSignal | undefined): Promise<string> => {
-    if (signal?.aborted) throw unavailable("request_cancelled");
     const { repositoryPath } = await store.admission.run(() => projectOf(id), { signal });
     if (!(await worktrees(repositoryPath, signal)).includes(worktreePath)) throw conflict("worktree_unavailable");
     return repositoryPath;
@@ -98,9 +97,15 @@ export function systemPorts(store: SqliteStateStore, options: SystemOptions): Sy
    * The lifecycle refuses new permits of a held registration, so the permit
    * comes first: when the work ahead in the chain has ended, in the same
    * synchronous step, and then the hold behind whatever queued meanwhile.
+   *
+   * A permit excludes other registrations' work on the path, so it is never
+   * taken for a path the caller only named: the worktree is discovered under
+   * the first hold. That hold, and then the permit, refuse a detach. The
+   * discovery under the second hold decides.
    */
-  const holdWithPermit = async <P extends Lease>(id: string, signal: AbortSignal | undefined, take: () => P): Promise<Lease & { permit: P }> => {
-    (await hold(id, signal)).release();
+  const holdWithPermit = async <P extends Lease>(id: string, worktreePath: string, signal: AbortSignal | undefined, take: () => P): Promise<Lease & { permit: P }> => {
+    const first = await hold(id, signal);
+    try { await discover(id, worktreePath, signal); } finally { first.release(); }
     const permit = take();
     try {
       const lease = await hold(id, signal);
@@ -163,9 +168,7 @@ export function systemPorts(store: SqliteStateStore, options: SystemOptions): Sy
     },
 
     async prepareStorageRefresh({ registrationId, worktreePath }, signal) {
-      // A permit excludes other registrations' work on the path, so it is never taken for a path the caller only named.
-      await discover(registrationId, worktreePath, signal);
-      const held = await holdWithPermit(registrationId, signal, () => {
+      const held = await holdWithPermit(registrationId, worktreePath, signal, () => {
         const reservation = storage.reserve(registrationId, worktreePath);
         if (!reservation) throw storage.accepting ? conflict("worktree_busy") : closing();
         return reservation;
@@ -195,9 +198,7 @@ export function systemPorts(store: SqliteStateStore, options: SystemOptions): Sy
     },
 
     async prepareCacheDeletion({ registrationId, worktreePath, cache }, signal) {
-      // As above. The discovery under the hold decides; this one only earns the permit.
-      await discover(registrationId, worktreePath, signal);
-      const held = await holdWithPermit(registrationId, signal, () => {
+      const held = await holdWithPermit(registrationId, worktreePath, signal, () => {
         const release = lifecycle.acquireMaintenance(registrationId, worktreePath);
         if (!release) throw conflict(storage.isBusy(registrationId, worktreePath) ? "storage_scan_active" : "worktree_busy");
         return { release };
