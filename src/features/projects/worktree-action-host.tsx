@@ -14,6 +14,7 @@ import type { ForceTarget } from "./registry-claims";
 import type { RegistrationControls } from "./use-registration-actions";
 import { useForceTarget } from "./use-force-target";
 import { worktreeActions, type WorktreeAction, type WorktreeActionId } from "./worktree-actions";
+import { serverAddress } from "./worktree-server";
 
 export interface WorktreeTarget { registrationId: string; path: string }
 
@@ -45,16 +46,6 @@ export function useWorktreeActionHost(): WorktreeActionHost {
   const host = useContext(HostContext);
   if (!host) throw new Error("useWorktreeActionHost must be used inside WorktreeActionProvider");
   return host;
-}
-
-/** The running server's address, or null while its protocol is unknown. */
-export function serverUrl({ project, configuration }: Pick<ConfiguredSnapshot, "project" | "configuration">): string | null {
-  if (!configuration) return null;
-  // Build a fresh origin: dashboard pairing query parameters must never be forwarded.
-  const url = new URL(window.location.origin);
-  url.protocol = configuration.tlsMode !== "off" ? "https:" : "http:";
-  url.port = String(project.port);
-  return url.href;
 }
 
 /** The branch of a tree, or its path while it was not discovered. */
@@ -134,7 +125,7 @@ export function WorktreeActionProvider({ snapshots, controlsFor, access, aggrega
     if (!found || found.actions.find(action => action.id === id)?.disabled !== false) return;
     switch (id) {
       case "open": {
-        const url = serverUrl(found.snapshot);
+        const url = serverAddress(found.snapshot, window.location.origin);
         if (url) window.open(url, "_blank", "noopener,noreferrer");
         return;
       }

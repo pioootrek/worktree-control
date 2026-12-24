@@ -11,8 +11,9 @@ import { FailureAlert } from "@/features/runtime/failure-alert";
 import { RuntimeBadge } from "@/features/runtime/runtime-badge";
 import { useI18n } from "@/i18n/provider";
 import type { RegistrationControls } from "./use-registration-actions";
-import { serverUrl, useWorktreeActionHost, worktreeName } from "./worktree-action-host";
+import { useWorktreeActionHost, worktreeName } from "./worktree-action-host";
 import type { WorktreeActionId } from "./worktree-actions";
+import { serverAddress } from "./worktree-server";
 
 const SERVER_ACTIONS: Partial<Record<WorktreeActionId, LucideIcon>> = { open: ExternalLink, start: Play, restart: RotateCcw, stop: Square, "force-stop": Square };
 const CLAIM_ACTIONS: Partial<Record<WorktreeActionId, LucideIcon>> = { renew: Clock, release: UnlockKeyhole, "force-release": UnlockKeyhole };
@@ -35,7 +36,7 @@ export function RegistrationStrip({ snapshot, controls, onOpenLogs }: {
   /** The list names a claim without its holder or tree when its detail was not read. */
   const unread = view.relation !== "none" && (view.holderKind === null || pin === null || (view.relation === "own" && view.own === null));
   const noServer = withoutServer(snapshot);
-  const url = runtime.phase === "running" && !noServer ? serverUrl(snapshot) : null;
+  const url = runtime.phase === "running" && !noServer ? serverAddress(snapshot, window.location.origin) : null;
 
   return (
     <section ref={stripRef} onFocus={onFocus} onBlur={onBlur} tabIndex={-1} aria-label={t("strip.label", { name: project.name })} data-registration-strip={project.id}

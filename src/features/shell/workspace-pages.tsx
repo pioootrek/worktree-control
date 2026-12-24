@@ -20,13 +20,14 @@ export function WorktreesPage({ workspace, actions, all, selected, shown, openLo
 }
 
 export function TestsPage({ workspace, actions, all, shown, selectionKey, setTestForm }: ViewProps) {
-  const { access, observedAt, refreshTests, refreshWorktrees, setError } = workspace;
+  const { access, data, observedAt, refreshTests, refreshWorktrees, setError } = workspace;
   return <TestsDashboard key={selectionKey} snapshots={shown} access={access} aggregate={all} now={observedAt} configurationFor={actions.configurationFor} enqueue={actions.enqueue}
-    session={actions.testRunSession} onTestsChanged={refreshTests} onDiscover={refreshWorktrees} onShowForm={setTestForm} setError={setError} />;
+    session={actions.testRunSession} onTestsChanged={refreshTests} onDiscover={refreshWorktrees} onShowForm={setTestForm} setError={setError} queue={data.testQueue} />;
 }
 
-export function AnalysisPage({ actions, all, selected, selectionKey }: ViewProps) {
-  return <TelemetryDashboard key={selectionKey} snapshot={selected} aggregate={all} session={actions.testRunSession} />;
+export function AnalysisPage({ workspace, actions, all, selected, selectionKey }: ViewProps) {
+  return <TelemetryDashboard key={selectionKey} snapshot={selected} aggregate={all} session={actions.testRunSession}
+    access={selected && workspace.access.project(selected.project.id, "tests:read")} />;
 }
 
 export function ResourcesPage({ workspace, actions, all, shown, selectionKey, resources }: ViewProps) {

@@ -9,8 +9,9 @@ import { useMemo } from "react";
 import { type Command, useCommands } from "@/features/commands";
 import type { ConfiguredSnapshot } from "@/features/configuration/configuration-model";
 import { ALL_PROJECTS } from "@/features/dashboard/project-selection";
-import { serverUrl, useWorktreeActionHost, worktreeName, type WorktreeTarget } from "@/features/projects/worktree-action-host";
+import { useWorktreeActionHost, worktreeName, type WorktreeTarget } from "@/features/projects/worktree-action-host";
 import type { WorktreeActionId } from "@/features/projects/worktree-actions";
+import { serverAddress } from "@/features/projects/worktree-server";
 import { useI18n } from "@/i18n/provider";
 import { writeClipboard } from "@/lib/clipboard";
 import { registrationState } from "./project-combobox";
@@ -53,7 +54,7 @@ export function ShellCommands({ workspace, views, onOpenView, onChooseProject, o
     const copy = (value: string) => () => void writeClipboard(value).then(copied => notify(copied ? t("copy.done") : t("shell.copyByHand", { value })));
     const hint = `${snapshot.project.name} · ${worktreeName(snapshot, current.path)}`;
     const branch = snapshot.worktrees.find(({ path }) => path === current.path)?.branch;
-    const url = snapshot.runtime.phase === "running" && snapshot.runtime.worktreePath === current.path ? serverUrl(snapshot) : null;
+    const url = snapshot.runtime.phase === "running" && snapshot.runtime.worktreePath === current.path ? serverAddress(snapshot, window.location.origin) : null;
     const commands: Command[] = host.actionsOf(current).map(({ id, title, disabled, reason }) => ({
       id: `worktree.${id}`, title: t(title), icon: ACTION_ICONS[id], hint, run: () => host.run(id, current, focused()),
       ...(disabled ? { disabled: t(reason ?? "shell.command.notNow") } : {}),

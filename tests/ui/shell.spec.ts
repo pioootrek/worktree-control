@@ -389,6 +389,13 @@ test("a palette action asks in the same confirmation and returns focus to where 
   await page.keyboard.press("Escape");
   await expect(confirmation).toHaveCount(0);
   await expect(origin).toBeFocused();
+  // With a row focused, the palette acts on its worktree.
+  await page.locator("[data-worktree-row]").filter({ hasText: "feature/alternate" }).focus();
+  await page.keyboard.press("Control+k");
+  await palette.getByRole("combobox").fill(en("row.switch"));
+  await palette.getByRole("option", { name: new RegExp(`^${en("row.switch")}`) }).first().click();
+  await expect(confirmation).toContainText(en("row.switchTitle", { branch: "feature/alternate" }));
+  await page.keyboard.press("Escape");
   // The palette read nothing for its commands, and nothing was sent.
   expect(scans).toHaveLength(read);
   expect(lifecycleCalls(operations)).toEqual([]);
