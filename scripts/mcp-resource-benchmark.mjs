@@ -105,9 +105,9 @@ async function run(number) {
     await point('owned-client-connected', { client: clientResource });
     await ipc(ownedClient, 'disconnect'); await wait(async () => (await diag()).mcp.openResponses === 0, 'transport disconnect');
     await point('transport-disconnected'); await delay(1000); await ipc(ownedClient, 'reconnect'); await point('transport-reconnected');
-    // D3-8a removed the last ordinary tool of /mcp, so the reconnected session is probed with its empty tool list.
+    // /mcp keeps dev_vault alone until D3-9, so the reconnected session is probed with its tool list.
     const reconnected = await ipc(ownedClient, 'list');
-    assert.deepEqual(reconnected.tools, [], 'The reconnected session lists its tools.');
+    assert.deepEqual(reconnected.tools.map(tool => tool.name), ['dev_vault'], 'The reconnected session lists its tools.');
     // The original /mcp has no wait (D3-3c, D3-7), so project sampling uses project_wait on /mcp/operations,
     // in a separate SDK session of the same installation credential. A cursor binds to its session, so the seed and the
     // long wait share one. A cursor never issued answers at once as a change with a fresh cursor and the first compact

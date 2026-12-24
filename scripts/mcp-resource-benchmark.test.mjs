@@ -32,6 +32,10 @@ test('the finite job runs through the test-run operations, never the retired tes
   assert.match(source, /observer\.c\.callTool\(\{ name: 'test_run_read', arguments: \{ runId: run\.runId \} \}\)/, 'Another session reads the finished job.');
 });
 
+test('the reconnected session is probed with the one tool /mcp still offers', () => {
+  assert.match(source, /assert\.deepEqual\(reconnected\.tools\.map\(tool => tool\.name\), \['dev_vault'\]/);
+});
+
 test('the report names its probes under schema version 4', () => {
   assert.match(source, /const report = \{ schemaVersion: 4, probes: \{ reconnect: 'tools\/list on \/mcp', waitSession: '[^']*\/mcp\/operations[^']*', waitCursor: 'project_wait seed[^']*', longWait: `project_wait \$\{LONG_WAIT_MS\} ms timeout[^`]*`, runtimeAfterCallerLoss: /);
   assert.match(source, /const LONG_WAIT_MS = 20000, SEED_WAIT_MS = 1000;/);
