@@ -39,14 +39,14 @@ const focusNode = (node: HTMLElement | null) => { node?.focus(); };
  * The signed-in agent's own export schedules, or the form that connects its credential.
  *
  * `restore` is true only while an installation session is active. Until then (while the dashboard
- * loads or shows the sign-in form) neither the scoped `initialToken` nor the stored schedule
- * credential is offered or sent; only a credential typed into this form is. When the session
- * becomes active with the form still open, the saved credential is restored unless one was
- * connected meanwhile. Storage is left as it is either way.
+ * loads or shows the sign-in form) the stored schedule credential is neither offered nor sent;
+ * only a credential typed into this form is. When the session becomes active with the form still
+ * open, the saved credential is restored unless one was connected meanwhile. Storage is left as it
+ * is either way.
  */
-export function UserSchedulesSection({ token: initialToken, restore }: { token: string; restore: boolean }) {
+export function UserSchedulesSection({ restore }: { restore: boolean }) {
   const { t } = useI18n();
-  const [token, setToken] = useState(restore && initialToken.startsWith("wts_") ? initialToken : "");
+  const [token, setToken] = useState("");
   const [draftToken, setDraftToken] = useState("");
   /** The user connected or disconnected here, so the focus follows to what replaced the pressed button. */
   const [switched, setSwitched] = useState(false);
@@ -54,11 +54,10 @@ export function UserSchedulesSection({ token: initialToken, restore }: { token: 
   useEffect(() => {
     if (!restore) return;
     const frame = requestAnimationFrame(() => {
-      if (initialToken.startsWith("wts_")) { setToken(current => current || initialToken); return; }
       try { const stored = readStoredValue(sessionStorage, tokenStorageName); if (stored?.startsWith("wts_")) setToken(current => current || stored); } catch { /* A credential can still be supplied without persistence. */ }
     });
     return () => cancelAnimationFrame(frame);
-  }, [initialToken, restore]);
+  }, [restore]);
   const connect = () => {
     const value = draftToken.trim();
     if (!value) return;

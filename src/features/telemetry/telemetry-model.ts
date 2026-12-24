@@ -7,13 +7,11 @@ import type { TelemetryComparison, TelemetryEntry, TelemetryFilter, TelemetryMet
 type TestRunSummary = TelemetrySummary;
 type TestRunResources = TelemetrySummary["telemetry"]["resources"];
 type TestRunComparison = TelemetryComparison;
-type TestDurationStatistic = TelemetryMetrics["populations"][TestMetricPopulation]["durations"][TestDurationKey];
 type TestResourceStatistic = TelemetryMetrics["resources"]["cpu"]["populations"][TestMetricPopulation];
 type TestResourceComparison = TelemetryComparison["resources"]["cpu"];
 
 /** Server bounds: 31-day enqueue window, 1–50 rows per page, 2,048-character cursor. */
 export const HISTORY_PAGE_SIZE = 25;
-export const MAX_WINDOW_DAYS = 31;
 /** Statistics from fewer valid observations are labelled as indicative only. */
 export const SMALL_SAMPLE = 5;
 
@@ -204,10 +202,6 @@ export function dominantPhase(summary: TestRunSummary): PhaseSegment["key"] | nu
 export type SampleSize = "none" | "small" | "ok";
 export function sampleSize(valid: number): SampleSize {
   return valid === 0 ? "none" : valid < SMALL_SAMPLE ? "small" : "ok";
-}
-
-export function statisticCoverage(statistic: Pick<TestDurationStatistic, "valid" | "missing" | "denominator">) {
-  return { valid: statistic.valid, missing: statistic.missing, denominator: statistic.denominator, size: sampleSize(statistic.valid) };
 }
 
 /** Status counts in a stable order, without empty statuses. */

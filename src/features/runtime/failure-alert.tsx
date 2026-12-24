@@ -6,10 +6,10 @@ import type { RegistrationFailure } from "@/shared/contracts/operations";
 import { localizedFailure } from "./localized-failure";
 
 /** Why a registration's server failed, in fixed text; the captured output only when the controller released it. */
-export function FailureAlert({ port, executable, failure, className }: { port: number; executable: string | null; failure: RegistrationFailure; className?: string }) {
+export function FailureAlert({ port, executable, failure }: { port: number; executable: string | null; failure: RegistrationFailure }) {
   const { t } = useI18n();
   const copy = localizedFailure(port, executable, failure, t);
-  return <Alert variant="destructive" className={className} data-runtime-failure={failure.code}>
+  return <Alert variant="destructive" data-runtime-failure={failure.code}>
     <CircleAlert aria-hidden />
     <AlertTitle>{copy.title}</AlertTitle>
     <AlertDescription className="space-y-2">

@@ -15,23 +15,21 @@ import {
 interface Field { label: string; before: string; after: string }
 
 /** Two runs side by side: what changed first, equal values folded. Each measure's label carries its difference. */
-export function RunComparison({ state, onClose, errorMessage, worktreeName, headingLevel = 3 }: {
+export function RunComparison({ state, onClose, errorMessage, worktreeName }: {
   state: { pair: [string, string]; data: TelemetryComparison | null; error: TelemetryRequestError | null };
   onClose: () => void;
   errorMessage: (error: TelemetryRequestError) => string;
   worktreeName: (path: string) => string;
-  headingLevel?: 3 | 5;
 }) {
   const { t } = useI18n();
   const headingId = useId();
-  const Heading = `h${headingLevel}` as const;
   const heading = useRef<HTMLHeadingElement>(null);
   const pairKey = state.pair.join(":");
   useEffect(() => { heading.current?.focus({ preventScroll: false }); }, [pairKey]);
 
   return <section aria-labelledby={headingId} className="space-y-3 rounded-lg border border-primary/40 p-3" data-analysis-comparison>
     <div className="flex items-center justify-between gap-3">
-      <Heading id={headingId} ref={heading} tabIndex={-1} className="text-sm font-medium focus-visible:outline-2 focus-visible:outline-ring">{t("analysis.compare.title")}</Heading>
+      <h3 id={headingId} ref={heading} tabIndex={-1} className="text-sm font-medium focus-visible:outline-2 focus-visible:outline-ring">{t("analysis.compare.title")}</h3>
       <Button variant="ghost" size="icon-sm" aria-label={t("analysis.compare.close")} onClick={onClose}><X aria-hidden /></Button>
     </div>
     {!state.data && !state.error ? <p className="flex items-center gap-2 text-sm text-muted-foreground" role="status"><LoaderCircle className="size-4 animate-spin motion-reduce:animate-none" aria-hidden />{t("analysis.compare.loading")}</p> : null}

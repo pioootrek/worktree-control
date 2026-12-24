@@ -33,7 +33,7 @@ export function SystemPage({ installation, workspace, actions }: ViewProps) {
         </Part>}
         {installation?.token.startsWith("wsi_") && <Part title={t("backups.title")} description={t("backups.description")}><BackupsSection token={installation.token} /></Part>}
         {/* It has a credential and a storage of its own and restores only what it saved itself. */}
-        {installation && <Part title={t("userBackups.title")} description={t("userBackups.description")}><UserSchedulesSection key={installation.userBackupsSession} token="" restore={!workspace.loading} /></Part>}
+        {installation && <Part title={t("userBackups.title")} description={t("userBackups.description")}><UserSchedulesSection key={installation.userBackupsSession} restore={!workspace.loading} /></Part>}
       </>}
     />
   );

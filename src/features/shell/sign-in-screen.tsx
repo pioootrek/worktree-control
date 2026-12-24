@@ -35,7 +35,7 @@ export function SignInScreen({ required, onSubmit, userBackupsSession }: {
         </>}
       </div>
       {/* Export schedules have a credential of their own. Without a session none is restored; one can still be typed. */}
-      {schedules && <UserSchedulesDialog key={userBackupsSession} token="" restore={false} onOpenChange={setSchedules} returnFocus={() => schedulesTrigger.current?.focus()} />}
+      {schedules && <UserSchedulesDialog key={userBackupsSession} onOpenChange={setSchedules} returnFocus={() => schedulesTrigger.current?.focus()} />}
     </main>
   );
 }

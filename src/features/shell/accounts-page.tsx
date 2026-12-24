@@ -8,7 +8,7 @@ import type { ViewProps } from "./view-props";
 
 /** The installation reads the accounts; a signed-in administrator also changes them. */
 export function AccountsPage({ installation, account, openView }: ViewProps) {
-  if (installation) return <InstallationAccountsSection token={installation.token} openAccess={OPEN_ACCESS} split />;
+  if (installation) return <InstallationAccountsSection token={installation.token} openAccess={OPEN_ACCESS} />;
   return account && (
     <AccountAdministration currentAccountId={account.id} onSessionLost={account.onSessionLost} onReauthenticate={account.onReauthenticate}
       onManageProject={projectId => openView("roles", { rolesProject: projectId })} />

@@ -55,29 +55,22 @@ export function TelemetryDashboard({ snapshot, aggregate, session, access = "unk
   return <TelemetryView key={snapshot.project.id} registrationId={snapshot.project.id} presets={snapshot.presets} worktrees={snapshot.worktrees} session={session} />;
 }
 
-/** The level of the analysis' section headings; nested ones go one level deeper. */
-export type AnalysisHeadingLevel = 3 | 5;
-
 /**
  * The analysis of one registration, for either dashboard: `presets` and `worktrees` only name the filter options
  * (a run outside them is still listed under its own path and preset ID). Key it by the registration. Its DOM IDs are
- * its own, so two registrations' analyses can be open on one page; `headingLevel` fits it under the page's outline.
+ * its own, so two registrations' analyses can be open on one page.
  */
-export function TelemetryView({ registrationId, presets, worktrees, session, headingLevel = 3, onRefused }: {
+function TelemetryView({ registrationId, presets, worktrees, session }: {
   registrationId: string;
   presets: Pick<NonNullable<ConfiguredSnapshot["presets"]>, "worktrees"> | null;
   worktrees: readonly { path: string; branch: string | null }[];
   session: TestRunSession;
-  headingLevel?: AnalysisHeadingLevel;
-  /** Access was refused by a read of this analysis: an owner showing the registration's runs reads them again. */
-  onRefused?: () => void;
 }) {
   const { t, locale } = useI18n();
-  const state = useTelemetry({ registrationId, session, onRefused });
+  const state = useTelemetry({ registrationId, session });
   const { filters, metrics, history } = state;
   const ids = useId();
   const filtersId = `${ids}-filters`, runsId = `${ids}-runs`;
-  const Heading = `h${headingLevel}` as const;
   // A detail opened under an earlier session or access is closed: it is shown only for the generation that opened it.
   const [opened, setDetail] = useState<{ entry: TestSummaryEntry; generation: number } | null>(null);
   const detail = opened?.generation === state.generation ? opened.entry : null;
@@ -147,11 +140,11 @@ export function TelemetryView({ registrationId, presets, worktrees, session, hea
         {metrics.data.selection.truncated ? <p className="flex items-start gap-2 text-sm text-warning-foreground"><AlertTriangle className="mt-0.5 size-4 shrink-0" aria-hidden />{t("analysis.truncated", { limit: metrics.data.selection.scanLimit.toLocaleString(locale) })}</p> : null}
         {/* Without a match the list below says so. */}
         {metrics.data.selection.matched === 0 ? null
-          : <TelemetrySummary metrics={metrics.data} newest={state.newest} filters={filters} setFilters={changeFilters} headingLevel={headingLevel} />}
+          : <TelemetrySummary metrics={metrics.data} newest={state.newest} filters={filters} setFilters={changeFilters} />}
       </div> : <ViewLoading shape="figures" label={t("analysis.loading")} />}
 
     <section aria-labelledby={runsId} className="space-y-3" data-analysis-runs>
-      <Heading id={runsId} ref={runsHeading} tabIndex={-1} className="scroll-mt-20 text-sm font-medium focus-visible:outline-2 focus-visible:outline-ring">{t("analysis.runs")}</Heading>
+      <h3 id={runsId} ref={runsHeading} tabIndex={-1} className="scroll-mt-20 text-sm font-medium focus-visible:outline-2 focus-visible:outline-ring">{t("analysis.runs")}</h3>
 
       <div className="flex min-h-7 flex-wrap items-center gap-2 text-xs" data-analysis-compare-bar>
         {state.selected.length ? state.selected.map((entry) => {
@@ -168,7 +161,7 @@ export function TelemetryView({ registrationId, presets, worktrees, session, hea
         </div>
       </div>
 
-      {state.comparison ? <RunComparison state={state.comparison} onClose={closeComparison} errorMessage={errorMessage} worktreeName={worktreeName} headingLevel={headingLevel} /> : null}
+      {state.comparison ? <RunComparison state={state.comparison} onClose={closeComparison} errorMessage={errorMessage} worktreeName={worktreeName} /> : null}
 
       {history.error ? <ErrorPanel message={errorMessage(history.error)} retry={history.error.kind === "forbidden" ? null : state.refresh} />
         : history.loading ? <ViewLoading shape="table" label={t("analysis.loadingRuns")} />

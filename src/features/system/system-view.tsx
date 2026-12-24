@@ -25,8 +25,6 @@ export interface SystemCapacity extends CapacityReading {
 export interface SystemDiagnostics {
   read: McpDiagnosticsRead;
   refresh: () => void;
-  /** The automatic refreshing gave up; only `refresh` reads again. */
-  pollStopped?: boolean;
 }
 
 /**
@@ -73,7 +71,6 @@ export function SystemView({ session, capacity, diagnostics, backups }: {
       {diagnostics ? (
         <div className="grid min-w-0 gap-4" data-system-mcp>
           <McpSessionsPanel read={diagnostics.read} refresh={diagnostics.refresh} />
-          {diagnostics.pollStopped && <p role="status" className="text-sm text-muted-foreground" data-system-poll-stopped>{t("accountSystem.pollStopped")}</p>}
           {body && <Disclosure className="border-b" title={t("accountSystem.mcpPhase")} value={t(`accountSystem.mcpPhase.${body.server.phase}`)}><McpServerFacts server={body.server} listen={body.listen} /></Disclosure>}
         </div>
       ) : (
