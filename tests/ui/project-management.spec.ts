@@ -4,11 +4,11 @@ import type { CoordinationFixture } from "./coordination-fixture";
 import {
   dashboardFixture, FIXTURE_INSTALLATION_TOKEN, isProjectMutation, mountDashboard, mutationRefusal, type FixtureMutations, type FixtureOperationCall, type FixtureRegistry, type MutationOutcome,
 } from "./dashboard-fixture";
-import { openSystemDialog } from "./shell-actions";
+import { openAddProject, openProjectManagement, openView } from "./shell-actions";
 import { en, KEY, settle, refusal, extraSnapshot } from "./dashboard-support";
 
-// Project management (D3-3b): the shared dialog the installation dashboard opens from Add project, the System
-// menu's and the empty state's "Manage projects" and a card's detach. It reads `session.describe`, every
+// Project management (D3-3b): the shared dialog the installation dashboard opens from the project list's and the empty
+// state's "Manage projects" and from the Configuration view's detach. It reads `session.describe`, every
 // `project.list` page and every compact registration page of an open project, and sends the six mutations on
 // `/api/operations/<id>` with the installation bearer, the tab's binding and one idempotency key per intent.
 const manageDialog = (page: Page) => page.getByRole("dialog", { name: en("project.manage") });
@@ -27,6 +27,14 @@ const expectDone = (page: Page, key: TranslationKey, values: Record<string, stri
 const mutationCalls = (operations: FixtureOperationCall[], operation?: string) =>
   operations.filter(call => isProjectMutation(call.operation) && (operation === undefined || call.operation === operation));
 const mutationBodies = (operations: FixtureOperationCall[]) => mutationCalls(operations).map(call => [call.operation, call.body]);
+
+/** The view that offers the detach, once it shows the registration's configuration. */
+async function openConfiguration(page: Page, registrationId: string) {
+  await openView(page, "dashboard.navConfiguration");
+  const view = page.locator(`[data-configuration-view="${registrationId}"]`);
+  await expect(view.locator('[data-configuration-part="overview"]')).toBeVisible();
+  return view;
+}
 
 async function chooseDestination(page: Page, name: string) {
   await manageDialog(page).getByLabel(en("projectManage.destination"), { exact: true }).click();
@@ -65,23 +73,23 @@ function once(mutations: FixtureMutations, outcome: MutationOutcome | ((call: Fi
   };
 }
 
-test("a failed refresh after a detach does not leave the stale card disabled", async ({ page }) => {
+test("a failed refresh after a detach does not leave the stale registration disabled", async ({ page }) => {
   const { requests, operations, errors } = await mountDashboard(page, dashboardFixture(), {
     operationApi: (_request, operation) => operation === "project.list" && mutationCalls(operations).length > 0 ? "abort" : null,
   });
 
-  await page.getByText(translate("en", "worktreeLayout.projectSettings"), { exact: true }).click();
-  const detach = page.getByRole("button", { name: translate("en", "project.detach"), exact: true });
+  const view = await openConfiguration(page, "web");
+  const detach = view.getByRole("button", { name: translate("en", "project.detach"), exact: true });
   await detach.click();
   await expect(viewHeading(page, en("projectManage.detachTitle", { name: "Fixture Web" }))).toBeFocused();
   await dialogButton(page, "project.detach").click();
   await expectDone(page, "projectManage.done.detached", { name: "Fixture Web" });
 
-  // The card stays from the last successful read and is reported as possibly out of date, in fixed text only.
+  // The registration stays from the last successful read and is reported as possibly out of date, in fixed text only.
   const failure = page.locator('[data-refresh-failure="stale"]');
   await expect(failure).toContainText(translate("en", "dashboard.refresh.staleTitle"));
   await expect(failure).toContainText(translate("en", "dashboard.refresh.stale"));
-  // Focus returns to the control that asked, which the stale card still shows, enabled.
+  // Focus returns to the control that asked, which the stale view still shows, enabled.
   await page.keyboard.press("Escape");
   await expect(manageDialog(page)).toHaveCount(0);
   await expect(detach).toBeFocused();
@@ -103,10 +111,8 @@ test("Add project creates a project with or without its repository; Manage proje
   // The dashboard's own reads: nothing is read for project management before it opens.
   expect(operations.map(call => call.operation)).toEqual(Array(2).fill(["session.describe", "project.list", "project.status"]).flat());
 
-  // project.create with its first repository, from the switcher's Add project; the controller picks the port.
-  await switcher.click();
-  await page.getByRole("button", { name: en("add.trigger"), exact: true }).click();
-  await expect(viewHeading(page, en("add.trigger"))).toBeFocused();
+  // project.create with its first repository; the controller picks the port.
+  await openAddProject(page);
   await manageDialog(page).getByLabel(en("add.name"), { exact: true }).fill("Fixture Docs");
   await manageDialog(page).getByLabel(en("add.repositoryPath"), { exact: true }).fill("/fixture/docs");
   await dialogButton(page, "add.submit").click();
@@ -122,7 +128,7 @@ test("Add project creates a project with or without its repository; Manage proje
   await expectDone(page, "projectManage.done.created", { name: "Notes only" });
   await expect(manageDialog(page).getByText(en("projectManage.noRegistrationsDetail"))).toBeVisible();
 
-  // Opened from the switcher without a control of its own: focus returns to the switcher.
+  // Opened from the switcher: focus returns to it.
   await page.keyboard.press("Escape");
   await expect(manageDialog(page)).toHaveCount(0);
   await expect(switcher).toBeFocused();
@@ -133,8 +139,8 @@ test("Add project creates a project with or without its repository; Manage proje
   await expect(options.filter({ hasText: "Notes only" })).toHaveCount(0);
   await page.keyboard.press("Escape");
 
-  // Manage projects from the System menu: registration.attach with an explicit port, then archive and restore.
-  await openSystemDialog(page, "project.manage");
+  // Manage projects: registration.attach with an explicit port, then archive and restore.
+  await openProjectManagement(page);
   await expect(viewHeading(page, en("projectManage.listTitle"))).toBeFocused();
   await listedProject(page, "Web knowledge").click();
   await expect(viewHeading(page, "Web knowledge")).toBeFocused();
@@ -160,10 +166,9 @@ test("Add project creates a project with or without its repository; Manage proje
   await expectDone(page, "projectManage.done.restored", { name: "Web knowledge" });
   await expect(dialogButton(page, "projectManage.attach")).toBeEnabled();
 
-  // Opened from the System menu: focus returns to it.
   await page.keyboard.press("Escape");
   await expect(manageDialog(page)).toHaveCount(0);
-  await expect(page.getByRole("button", { name: en("layout.system"), exact: true })).toBeFocused();
+  await expect(switcher).toBeFocused();
 
   const created = registry.projects!.find(project => project.name === "Fixture Docs")!;
   const calls = mutationCalls(operations);
@@ -196,9 +201,7 @@ for (const failing of ["session.describe", "project.list"] as const) {
     const { operations, coordination, errors } = await mountDashboard(page, dashboardFixture(), { registry });
     const switcher = page.getByRole("combobox", { name: en("projectSwitcher.label") });
     await expect(switcher).toContainText("Fixture Web");
-    await switcher.click();
-    await page.getByRole("button", { name: en("add.trigger"), exact: true }).click();
-    await expect(viewHeading(page, en("add.trigger"))).toBeFocused();
+    await openAddProject(page);
     await manageDialog(page).getByRole("switch", { name: en("projectManage.withRepository") }).click();
     await manageDialog(page).getByLabel(en("add.name"), { exact: true }).fill("Notes only");
 
@@ -254,7 +257,7 @@ test("Manage projects moves a parentless registration and detaches one beyond th
   for (const name of ["Wide 16", "Wide 17", "Fixture Web", "Fixture Solo"]) await expect(page.getByRole("listbox").getByRole("option").filter({ hasText: name })).toHaveCount(1);
   await page.keyboard.press("Escape");
 
-  await openSystemDialog(page, "project.manage");
+  await openProjectManagement(page);
   await expect(viewHeading(page, en("projectManage.listTitle"))).toBeFocused();
   // The list caps a project at 16 entries and says there are more; parentless registrations are shown to full authority.
   await expect(manageDialog(page).getByRole("listitem").filter({ hasText: "Wide knowledge" })).toContainText(en("projectManage.registrationCountMore", { count: 16 }));
@@ -306,7 +309,7 @@ test("Manage projects moves a parentless registration and detaches one beyond th
   await expect(manageDialog(page).getByRole("heading", { name: en("projectManage.parentlessTitle"), exact: true })).toHaveCount(0);
 
   await page.keyboard.press("Escape");
-  await expect(page.getByRole("button", { name: en("layout.system"), exact: true })).toBeFocused();
+  await expect(switcher).toBeFocused();
   const calls = mutationCalls(operations);
   expect(calls.map(call => [call.operation, call.body])).toEqual([
     ["registration.move", { registrationId: "web", expectedMappingVersion: 1, destinationProjectId: "k-api" }],
@@ -327,10 +330,10 @@ test("Manage projects moves a parentless registration and detaches one beyond th
   expect(errors).toEqual([]);
 });
 
-// `project.list` releases at most 16 registrations per project, so a card's detach cannot be located in the list
+// `project.list` releases at most 16 registrations per project, so the Configuration view's detach cannot be located in the list
 // alone. The dashboard passes the parent its expanded registry read showed, as the account dashboard does, and the
 // dialog reads that project's every registration again and confirms only what that read shows.
-test("a card's detach reaches a registration beyond the first 16 of its project", async ({ page }) => {
+test("the Configuration view's detach reaches a registration beyond the first 16 of its project", async ({ page }) => {
   const data = dashboardFixture();
   const wide = Array.from({ length: 18 }, (_, index) => extraSnapshot(data, `wide-${String(index).padStart(2, "0")}`, `Wide ${index}`, 3100 + index));
   data.projects = wide;
@@ -342,8 +345,8 @@ test("a card's detach reaches a registration beyond the first 16 of its project"
   const switcher = page.getByRole("combobox", { name: en("projectSwitcher.label") });
   await switcher.click();
   await page.getByRole("listbox").getByRole("option").filter({ hasText: "Wide 16" }).click();
-  await page.getByText(en("worktreeLayout.projectSettings"), { exact: true }).click();
-  await page.getByRole("button", { name: en("project.detach"), exact: true }).click();
+  const view = await openConfiguration(page, "wide-16");
+  await view.getByRole("button", { name: en("project.detach"), exact: true }).click();
   await expect(viewHeading(page, en("projectManage.detachTitle", { name: "Wide 16" }))).toBeFocused();
   await expect(fact(page, "projectManage.fact.parent")).toContainText("Wide knowledge");
   await expect(fact(page, "projectManage.fact.mappingVersion")).toHaveText("26");
@@ -355,7 +358,7 @@ test("a card's detach reaches a registration beyond the first 16 of its project"
   expect(errors).toEqual([]);
 });
 
-test("a card's detach whose parent changed since the dashboard read is blocked, and a parentless card's detach confirms it parentless", async ({ page }) => {
+test("a detach whose parent changed since the dashboard read is blocked, and a parentless registration's detach confirms it parentless", async ({ page }) => {
   const data = dashboardFixture();
   const wide = Array.from({ length: 18 }, (_, index) => extraSnapshot(data, `wide-${String(index).padStart(2, "0")}`, `Wide ${index}`, 3100 + index));
   data.projects = [...wide, extraSnapshot(data, "solo", "Fixture Solo", 3200)];
@@ -370,14 +373,14 @@ test("a card's detach whose parent changed since the dashboard read is blocked, 
   const switcher = page.getByRole("combobox", { name: en("projectSwitcher.label") });
   await switcher.click();
   await page.getByRole("listbox").getByRole("option").filter({ hasText: "Wide 17" }).click();
-  await page.getByText(en("worktreeLayout.projectSettings"), { exact: true }).click();
+  const wideView = await openConfiguration(page, "wide-17");
 
   // Another client moved the registration to another project after the dashboard read it under Wide knowledge.
   registry.projects![1]!.registrationIds = registry.projects![1]!.registrationIds.filter(id => id !== "wide-17");
   registry.projects![0]!.registrationIds.push("wide-17");
   registry.mappingVersions!["wide-17"] = 40;
   const readBefore = operations.length;
-  await page.getByRole("button", { name: en("project.detach"), exact: true }).click();
+  await wideView.getByRole("button", { name: en("project.detach"), exact: true }).click();
   // The dialog read the dashboard's parent again: it no longer shows the registration, so nothing can be confirmed.
   await expect(viewHeading(page, en("projectManage.detachTitle", { name: "wide-17" }))).toBeFocused();
   await expect(manageDialog(page).getByText(en("projectManage.blocker.gone"))).toBeVisible();
@@ -389,11 +392,10 @@ test("a card's detach whose parent changed since the dashboard read is blocked, 
   await page.keyboard.press("Escape");
   await expect(manageDialog(page)).toHaveCount(0);
 
-  // A card the dashboard read parentless: the dialog finds it among the list's parentless items and shows no parent.
+  // A registration the dashboard read parentless: the dialog finds it among the list's parentless items and shows no parent.
   await switcher.click();
   await page.getByRole("listbox").getByRole("option").filter({ hasText: "Fixture Solo" }).click();
-  await page.getByText(en("worktreeLayout.projectSettings"), { exact: true }).click();
-  await page.getByRole("button", { name: en("project.detach"), exact: true }).click();
+  await page.locator('[data-configuration-view="solo"]').getByRole("button", { name: en("project.detach"), exact: true }).click();
   await expect(viewHeading(page, en("projectManage.detachTitle", { name: "Fixture Solo" }))).toBeFocused();
   await expect(fact(page, "projectManage.fact.parent")).toHaveText(en("projectManage.noParent"));
   await expect(fact(page, "projectManage.fact.mappingVersion")).toHaveText("1");
@@ -413,7 +415,7 @@ test("a stale mapping is refused or seen by a refresh, read again before the use
   const retired = recordRetiredProjectRoutes(page);
   const { operations, coordination, errors } = await mountDashboard(page, data, { registry });
   await expect(page.locator('[data-project-id="api"]')).toBeVisible();
-  await openSystemDialog(page, "project.manage");
+  await openProjectManagement(page);
   await listedProject(page, "Web knowledge").click();
 
   // Another client moved the registration away and back after the dialog read mapping version 1.
@@ -471,10 +473,8 @@ test("a running registration's detach is refused as busy and not resent; once it
   Object.assign(data.projects[0]!.runtime, { phase: "running", worktreePath: "/fixture/web", startedAt: "2026-01-01T12:00:00.000Z" });
   const retired = recordRetiredProjectRoutes(page);
   const { operations, coordination, errors } = await mountDashboard(page, data);
-  const card = page.locator('[data-project-id="web"]');
-  await expect(card).toBeVisible();
-  await page.getByText(en("worktreeLayout.projectSettings"), { exact: true }).click();
-  await page.getByRole("button", { name: en("project.detach"), exact: true }).click();
+  const view = await openConfiguration(page, "web");
+  await view.getByRole("button", { name: en("project.detach"), exact: true }).click();
   await expect(viewHeading(page, en("projectManage.detachTitle", { name: "Fixture Web" }))).toBeFocused();
   // The dialog warns before the decision; the controller still decides.
   await expect(manageDialog(page).getByText(en("projectManage.warning.running", { phase: en("projectManage.phase.running") }))).toBeVisible();
@@ -483,10 +483,10 @@ test("a running registration's detach is refused as busy and not resent; once it
   await expect(manageDialog(page).getByText(en("projectManage.reason.registrationBusy"))).toBeVisible();
   await expect(manageDialog(page).getByText(en("projectManage.reasonCode", { reason: "registration_busy" }))).toBeVisible();
   await settle();
-  // Nothing changed and nothing was resent: the registration and its card stay.
+  // Nothing changed and nothing was resent: the registration stays.
   expect(mutationCalls(operations)).toHaveLength(1);
   expect(data.projects.map(snapshot => snapshot.project.id)).toEqual(["web"]);
-  await expect(card).toHaveCount(1);
+  await expect(view).toHaveCount(1);
 
   // The server stops elsewhere; a refresh shows the change, which the user reviews before deciding again.
   data.projects[0]!.runtime.phase = "stopped";
@@ -497,9 +497,9 @@ test("a running registration's detach is refused as busy and not resent; once it
   await expect(manageDialog(page).getByText(en("projectManage.warning.running", { phase: en("projectManage.phase.running") }))).toHaveCount(0);
   await dialogButton(page, "project.detach").click();
   await expectDone(page, "projectManage.done.detached", { name: "Fixture Web" });
-  await expect(card).toHaveCount(0);
+  await expect(view).toHaveCount(0);
 
-  // The detached card's control is gone, so focus returns to the empty installation's Add repository.
+  // The detached registration's control is gone, so focus returns to the empty installation's Add repository.
   await page.keyboard.press("Escape");
   await expect(manageDialog(page)).toHaveCount(0);
   await expect(page.getByRole("button", { name: en("empty.action"), exact: true })).toBeFocused();
@@ -517,7 +517,7 @@ test("an unconfirmed create keeps its key through a request in progress and a bu
   const retired = recordRetiredProjectRoutes(page);
   const { operations, mutations, coordination, errors } = await mountDashboard(page, dashboardFixture(), { registry });
   await expect(page.locator('[data-project-id="web"]')).toBeVisible();
-  await openSystemDialog(page, "project.manage");
+  await openProjectManagement(page);
   await dialogButton(page, "add.trigger").click();
   await expect(viewHeading(page, en("add.trigger"))).toBeFocused();
   await manageDialog(page).getByLabel(en("add.name"), { exact: true }).fill("Fixture Docs");
@@ -589,12 +589,10 @@ test("an unconfirmed create keeps its key through a request in progress and a bu
 test("project management holds while a change is pending and returns focus to the asking control or a stable trigger", async ({ page }) => {
   const retired = recordRetiredProjectRoutes(page);
   const { operations, mutations, errors } = await mountDashboard(page);
-  const card = page.locator('[data-project-id="web"]');
-  await expect(card).toBeVisible();
-  await page.getByText(en("worktreeLayout.projectSettings"), { exact: true }).click();
-  const detach = page.getByRole("button", { name: en("project.detach"), exact: true });
+  const view = await openConfiguration(page, "web");
+  const detach = view.getByRole("button", { name: en("project.detach"), exact: true });
 
-  // Dismissed without a change: focus returns to the card's own control.
+  // Dismissed without a change: focus returns to the view's own control.
   await detach.click();
   await expect(viewHeading(page, en("projectManage.detachTitle", { name: "Fixture Web" }))).toBeFocused();
   await page.keyboard.press("Escape");
@@ -614,7 +612,7 @@ test("project management holds while a change is pending and returns focus to th
   expect(mutationCalls(operations)).toHaveLength(1);
   open();
   await expectDone(page, "projectManage.done.detached", { name: "Fixture Web" });
-  await expect(card).toHaveCount(0);
+  await expect(view).toHaveCount(0);
 
   // The asking control left with the change: focus goes to the empty installation's stable trigger.
   await page.keyboard.press("Escape");
