@@ -60,6 +60,19 @@ describe("worktreeActions", () => {
     expect(offered({ ...RUNNING_HERE, ready: false })).toEqual(["open", "(restart)", "(stop)", "(acquire)"]);
   });
 
+  it("says why an action is not possible now, and nothing about one that is", () => {
+    const reasons = (options?: Parameters<typeof input>[0]) => Object.fromEntries(worktreeActions(input(options)).map(({ id, reason }) => [id, reason]));
+    expect(reasons(RUNNING_HERE)).toEqual({ open: null, restart: null, stop: null, acquire: null });
+    expect(reasons({ ...RUNNING_HERE, busy: true })).toEqual({ open: "row.reasonBusy", restart: "row.reasonBusy", stop: "row.reasonBusy", acquire: "row.reasonBusy" });
+    expect(reasons({ ready: false })).toEqual({ start: "row.reasonNotReady", acquire: "row.reasonNotReady" });
+    expect(reasons({ prunable: true, busy: true })).toEqual({ start: "row.reasonPrunable", acquire: "row.reasonPrunable" });
+    // A claim outlives the action under way, so it is the reason that is named.
+    expect(reasons({ busy: true, view: { ...OTHER, claimWorktreePath: "/repo/other" } })).toEqual({ start: "row.reserved", acquire: "row.reserved" });
+    expect(reasons({ view: { ...OWN, claimWorktreePath: "/repo/other" } })).toEqual({ start: null, acquire: "row.reasonClaimElsewhere" });
+    expect(reasons({ view: { archived: true } })).toEqual({ start: null, acquire: "row.reasonArchived" });
+    expect(reasons({ view: OWN, busy: true })).toEqual({ start: "row.reasonBusy", renew: "row.reasonBusy", release: "row.reasonBusy" });
+  });
+
   it("keeps the own claim's actions, and only its release in an archived project", () => {
     expect(offered({ view: OWN })).toEqual(["start", "renew", "release"]);
     expect(offered({ view: { ...OWN, archived: true } })).toEqual(["start", "release"]);

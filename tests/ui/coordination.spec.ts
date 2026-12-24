@@ -46,11 +46,10 @@ function outgoing(page: Page): string[] {
 
 const lists = (reads: CoordinationReadCall[]) => reads.filter(read => read.operation === "project.list");
 const presentation = (read: CoordinationReadCall) => [read.session, read.outcome];
-/** Every read of a new session with the default fixture's one registration, after the description that proves its credential. */
-const SESSION_READS = [
-  "project.list", "capacity.detail_read", "diagnostics.mcp", "test_queue.read", "config.read", "test_run.history_list",
-  "project.worktrees", "storage.read", "test_preset.list",
-];
+/** What Worktrees reads for the default fixture's one registration, after the description that proves the credential. */
+const REPEATED_READS = ["project.list", "capacity.detail_read", "diagnostics.mcp", "test_queue.read", "config.read"];
+/** With the one Git scan of a new session and the sizes it finds. */
+const SESSION_READS = [...REPEATED_READS, "project.worktrees", "storage.read"];
 /**
  * The new session's reads have all reached the store: none is still on its way to present the binding a test is about
  * to invalidate.
@@ -135,11 +134,12 @@ test("a token tab opens one binding after the identity probe, presents it on eve
   expectFreshOpen(opens[0]!, BEARER);
   expect(opens[0]).toMatchObject({ cookie: null, status: 200, reason: null });
   const { secret } = opened(coordination, opens[0]!);
-  // Every read of the session follows the list under the same binding, once for the session and once for the stream's
-  // first `ready`; their order is the network's.
+  // Every read of the session follows the list under the same binding, once for the session and once, without the scan
+  // and the sizes, for the stream's first `ready`; their order is the network's.
   expect(coordination.reads.slice(0, 2).map(read => [read.operation, ...presentation(read)])).toEqual([["session.describe", null, "unbound"], ["project.list", secret, "bound"]]);
-  expect(coordination.reads.map(read => read.operation).sort()).toEqual(Array(2).fill(["session.describe", ...SESSION_READS]).flat().sort());
-  expect(coordination.reads.filter(read => read.operation !== "session.describe").map(presentation)).toEqual(Array(2 * SESSION_READS.length).fill([secret, "bound"]));
+  const both = ["session.describe", ...SESSION_READS, "session.describe", ...REPEATED_READS].sort();
+  await expect.poll(() => coordination.reads.map(read => read.operation).sort()).toEqual(both);
+  expect(coordination.reads.filter(read => read.operation !== "session.describe").map(presentation)).toEqual(Array(SESSION_READS.length + REPEATED_READS.length).fill([secret, "bound"]));
   // The event stream presents the credential alone.
   expect(events.calls.map(call => [call.authorization, call.coordination])).toEqual([[BEARER, null]]);
 
@@ -442,7 +442,7 @@ test("a credential lost while a reopen is pending ends the login, and the late h
   });
   let late = "";
   try {
-    await emitChange(page, ["topology"], ["web"]);
+    await page.getByRole("button", { name: en("discovery.refresh"), exact: true }).click();
     await expect.poll(() => scan.route !== null).toBe(true);
     coordination.expire(first.sessionId);
     coordination.holds.add("coordination.open");

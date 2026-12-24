@@ -13,8 +13,8 @@ import { systemRefusal } from "./system-fixture";
 
 /**
  * What the tab's one event stream (`events.subscribe`, D3-8b) makes each dashboard read again: exactly what an event
- * names, everything whenever the stream opens, and a Git scan (`project.worktrees`, `test_preset.list`) never for a
- * heartbeat, a regained focus or a log line.
+ * names of what the open view shows, all of that whenever the stream opens, and a Git scan (`project.worktrees`) at most
+ * once a minute and never for a heartbeat, a regained focus or a log line. `session-reads.spec.ts` holds the whole budget.
  */
 
 const en = (key: TranslationKey, values?: Record<string, string | number>) => translate("en", key, values);
@@ -61,14 +61,15 @@ const streams = async (page: Page) => [await openStreams(page), await openedStre
 
 const LIST = ["session.describe", "project.list"];
 const STATUSES = ["project.status p-web", "project.status p-api"];
-const REGISTRATIONS = ["web", "api", "solo"];
-const each = (operation: string) => REGISTRATIONS.map(id => `${operation} ${id}`);
-const EVERYTHING = [
-  ...LIST, ...STATUSES, ...["config.read", "project.worktrees", "storage.read", "test_preset.list", "test_run.history_list"].flatMap(each),
-  "test_queue.read", "capacity.detail_read", "diagnostics.mcp",
-];
+const COMMON = [...LIST, ...STATUSES, "test_queue.read", "capacity.detail_read", "diagnostics.mcp"];
+/** Worktrees opened on one registration: its structure, its trees from Git and their sizes. */
+const shown = (id: string) => [...COMMON, `config.read ${id}`, `project.worktrees ${id}`, `storage.read ${id}`];
+/** The same view within a minute of its last scan. */
+const reread = (id: string) => [...COMMON, `config.read ${id}`, `storage.read ${id}`];
+/** The start, and the first `ready`, which repeats it without the scan and the sizes. */
+const START = [...shown("api"), ...COMMON, "config.read api"];
 
-/** `web` and `api` in projects of their own, and `solo` in none. */
+/** `web` and `api` in projects of their own, and `solo` in none; `api`, the first by name, is selected. */
 function threeRegistrations() {
   const data = dashboardFixture();
   for (const [id, name, port] of [["api", "Fixture API", 3001], ["solo", "Fixture Solo", 3002]] as const) {
@@ -96,24 +97,26 @@ async function choose(page: Page, name: string) {
 const card = (page: Page, id: string) => page.locator(`[data-project-id="${id}"]`);
 const signInHeading = (page: Page) => page.getByRole("heading", { name: en("access.title"), exact: true });
 
-test("Installation: the first ready reads everything once more, and each event reads exactly what it names", async ({ page }) => {
+test("Installation: the first ready reads what the view shows once more, and each event exactly what it names of that", async ({ page }) => {
   const { reads, errors, requests } = await mountThree(page);
-  await reads.expect([...EVERYTHING, ...EVERYTHING]);
+  await reads.expect(START);
 
   const events: Array<[EventKind[], string[], string[]]> = [
     [["runtime"], ["web"], ["project.status p-web", "capacity.detail_read"]],
-    [["tests"], ["web"], ["test_run.history_list web", "test_queue.read"]],
-    [["storage"], ["web"], ["storage.read web"]],
+    // The runs show in Tests and the sizes of another registration nowhere here; the queue's count shows everywhere.
+    [["tests"], ["web"], ["test_queue.read"]],
+    [["storage"], ["web"], []],
+    [["storage"], ["api"], ["storage.read api"]],
     [["controller"], [], ["test_queue.read", "capacity.detail_read", "diagnostics.mcp"]],
     [["reservation"], ["web"], [...LIST, "project.status p-web"]],
-    [["topology"], ["web"], [...LIST, "project.status p-web", "config.read web", "project.worktrees web", "storage.read web", "test_preset.list web"]],
-    [["metadata"], ["api"], [...LIST, "project.status p-api", "config.read api", "project.worktrees api", "storage.read api", "test_preset.list api"]],
+    // Another registration's trees are marked and read when it is shown.
+    [["topology"], ["web"], [...LIST, "project.status p-web"]],
+    [["metadata"], ["api"], [...LIST, "project.status p-api", "config.read api"]],
     // A parentless registration has no status of its own: the list carries its placement.
     [["runtime"], ["solo"], [...LIST, "capacity.detail_read"]],
     // One frame about two kinds and two registrations.
-    [["runtime", "tests"], ["web", "api"], [...STATUSES, "capacity.detail_read", "test_run.history_list web", "test_run.history_list api", "test_queue.read"]],
-    // No registration named: every one.
-    [["tests"], [], [...each("test_run.history_list"), "test_queue.read"]],
+    [["runtime", "tests"], ["web", "api"], [...STATUSES, "capacity.detail_read", "test_queue.read"]],
+    [["tests"], [], ["test_queue.read"]],
   ];
   for (const [kinds, registrationIds, expected] of events) {
     await test.step(`${kinds.join("+")} of ${registrationIds.join("+") || "all"}`, async () => {
@@ -126,19 +129,19 @@ test("Installation: the first ready reads everything once more, and each event r
   await reads.expect([]);
   // A regained focus reads the lists and details, and scans nothing.
   await focusWindow(page);
-  await reads.expect([...LIST, ...STATUSES, ...each("config.read"), ...each("test_run.history_list"), "test_queue.read", "capacity.detail_read", "diagnostics.mcp"]);
+  await reads.expect([...COMMON, "config.read api"]);
   expect(await streams(page)).toEqual([1, 1]);
   expect(requests).toEqual([]);
   expect(errors).toEqual([]);
 });
 
-test("Installation: a stream ended in order is reopened without a notice; a broken one says so until it is back. Both read everything once", async ({ page }) => {
+test("Installation: a stream ended in order is reopened without a notice; a broken one says so until it is back. Both reread the view once", async ({ page }) => {
   const { reads, events, errors } = await mountThree(page);
   const notice = page.locator('[data-refresh-failure="connectionLost"]');
-  reads.forget();
+  await reads.expect(START);
 
   await endStreams(page);
-  await reads.expect(EVERYTHING);
+  await reads.expect(reread("api"));
   expect(await streams(page)).toEqual([1, 2]);
   await expect(page.locator("[data-refresh-failure]")).toHaveCount(0);
 
@@ -150,15 +153,16 @@ test("Installation: a stream ended in order is reopened without a notice; a brok
   await reads.expect([]);
   events.refusal = null;
   await expect.poll(() => openStreams(page), { timeout: 15_000 }).toBe(1);
-  await reads.expect(EVERYTHING);
+  await reads.expect(reread("api"));
   await expect(notice).toHaveCount(0);
   expect(errors).toEqual([]);
 });
 
-test("Installation: a denied stream reads everything once, keeps the session and is asked for again slowly", async ({ page }) => {
+test("Installation: a denied stream rereads the view once, keeps the session and is asked for again slowly", async ({ page }) => {
   const { reads, events, errors, data, registry } = await mountThree(page, { beforeGoto: () => page.clock.install() });
   await choose(page, "Fixture Web");
   await expect(card(page, "web")).toBeVisible();
+  await quiet(page);
   reads.forget();
 
   // The session lost its grant on `p-web` together with the stream: the reread shows what is left.
@@ -168,7 +172,7 @@ test("Installation: a denied stream reads everything once, keeps the session and
   await endStreams(page);
   await expect(card(page, "web")).toHaveCount(0);
   await expect(card(page, "api")).toBeVisible();
-  const left = EVERYTHING.filter(read => !/ (p-)?web$/.test(read));
+  const left = reread("api").filter(read => read !== "project.status p-web");
   await reads.expect(left);
   expect(events.calls).toHaveLength(2);
   await expect(page.locator("[data-refresh-failure]")).toHaveCount(0);
@@ -226,10 +230,11 @@ test("Installation: every section shares the tab's one stream; sign-out closes i
   expect(errors).toEqual([]);
 });
 
-test("Installation: a tab hidden for a minute closes its stream and reads everything when it is shown; a shorter while changes nothing", async ({ page }) => {
+test("Installation: a tab hidden for a minute closes its stream and reads the view, trees included, when it is shown; a shorter while changes nothing", async ({ page }) => {
   const { reads, data, errors } = await mountThree(page, { beforeGoto: () => page.clock.install() });
   await choose(page, "Fixture Web");
   await expect(card(page, "web")).toBeVisible();
+  await quiet(page);
   reads.forget();
 
   await setHidden(page, true);
@@ -252,7 +257,7 @@ test("Installation: a tab hidden for a minute closes its stream and reads everyt
 
   await setHidden(page, false);
   await expect.poll(() => streams(page)).toEqual([1, 2]);
-  await reads.expect(EVERYTHING);
+  await reads.expect(shown("web"));
   await expect(card(page, "web").getByText(en("phase.running"), { exact: true }).first()).toBeVisible();
   await expect(page.locator("[data-refresh-failure]")).toHaveCount(0);
   expect(errors).toEqual([]);
@@ -268,17 +273,17 @@ test("Installation: a read the controller could not answer is asked for again af
   await quiet(page);
   reads.forget();
   busy = true;
-  await emitChange(page, ["storage"], ["web"]);
-  await reads.expect(["storage.read web"]);
+  await emitChange(page, ["storage"], ["api"]);
+  await reads.expect(["storage.read api"]);
   await page.clock.fastForward(14_000);
   await reads.expect([]);
   await page.clock.fastForward(1_000);
-  await reads.expect(["storage.read web"]);
+  await reads.expect(["storage.read api"]);
   busy = false;
   await page.clock.fastForward(29_000);
   await reads.expect([]);
   await page.clock.fastForward(1_000);
-  await reads.expect(["storage.read web"]);
+  await reads.expect(["storage.read api"]);
   await page.clock.fastForward(60_000);
   await reads.expect([]);
   expect(errors).toEqual([]);
@@ -290,13 +295,14 @@ test("Installation: a parentless registration follows its server, and a reread k
   await expect(card(page, "solo").getByText(en("phase.stopped"), { exact: true }).first()).toBeVisible();
   const search = page.getByRole("searchbox", { name: en("project.searchWorktrees"), exact: true });
   await search.fill("mai");
+  await quiet(page);
   reads.forget();
   Object.assign(data.projects.find(({ project }) => project.id === "solo")!.runtime, { phase: "running", worktreePath: "/fixture/web", startedAt: "2026-01-01T11:00:00.000Z" });
   await emitChange(page, ["runtime"], ["solo"]);
   await expect(card(page, "solo").getByText(en("phase.running"), { exact: true }).first()).toBeVisible();
   await reads.expect([...LIST, "capacity.detail_read"]);
   await emitChange(page, ["topology"], ["solo"]);
-  await reads.expect([...LIST, "config.read solo", "project.worktrees solo", "storage.read solo", "test_preset.list solo"]);
+  await reads.expect([...LIST, "config.read solo"]);
   await expect(search).toBeFocused();
   await expect(search).toHaveValue("mai");
   await expect(page.locator("[data-worktree-row]")).toHaveCount(1);
@@ -329,9 +335,9 @@ for (const [locale, width] of [["en", 1280], ["en", 320], ["pl", 1280], ["pl", 3
     await expect(notice).toContainText(t("discovery.truncated"));
     await expect(notice).toContainText(t("discovery.truncatedDetail", { count: 512 }));
     await expect(page.locator("[data-worktree-overview]").getByRole("button", { name: /512\+/ })).toBeVisible();
-    // Eight pages, each after the last tree of the one before; the first `ready` lists them once more.
+    // Eight pages, each after the last tree of the one before; the first `ready` lists none again.
     const pages = [undefined, ...Array.from({ length: 7 }, (_, index) => `/fixture/tree-${(index + 1) * 64 - 1}`)];
-    expect(scans.map(call => (call.body as { afterWorktreePath?: string }).afterWorktreePath)).toEqual([...pages, ...pages]);
+    expect(scans.map(call => (call.body as { afterWorktreePath?: string }).afterWorktreePath)).toEqual(pages);
     expect(await overflow(page)).toBeLessThanOrEqual(0);
     await page.screenshot({ path: test.info().outputPath(`worktrees-truncated-${locale}-${width}.png`), animations: "disabled" });
     expect(errors).toEqual([]);
@@ -366,7 +372,12 @@ test("Installation: a tree Git could not judge is neither merged nor inactive, a
   }
   await expect(row("status-unknown")).toContainText(en("project.dirtyUnknown"));
   await expect(page.locator('[data-discovery="partial"]')).toContainText(en("discovery.partialDetail"));
-  await expect(overview.locator("details").last().locator("summary")).toContainText(en("overview.unknownCount", { count: 3 }));
+  // What the "to review" figure left out is said where it explains itself.
+  const help = overview.getByRole("button", { name: en("overview.definitions"), exact: true });
+  await help.click();
+  await expect(page.getByRole("dialog", { name: en("overview.definitions"), exact: true })).toContainText(en("overview.reviewUnknown", { count: 3 }));
+  await page.keyboard.press("Escape");
+  await expect(help).toBeFocused();
 
   const show = async (filter: "inactive" | "merged" | "review") => {
     await page.getByRole("combobox", { name: en("overview.filter"), exact: true }).click();
@@ -380,7 +391,7 @@ test("Installation: a tree Git could not judge is neither merged nor inactive, a
 
   // The trees read before stay on screen, but nothing of them is offered for cleanup any more.
   snapshot.discoveryFails = true;
-  await emitChange(page, ["metadata"], ["web"]);
+  await page.getByRole("button", { name: en("discovery.refresh"), exact: true }).click();
   await expect(page.locator('[data-discovery="unavailable"]')).toBeVisible();
   await expect(rows).toHaveCount(0);
   await show("merged");
@@ -460,8 +471,9 @@ test("Account: a Knowledge change rereads its own project, also when another pro
   const { fixture, reads } = await mountTwoProjects(page);
   await accountTab(page, "knowledge.title").click();
   const project = page.getByLabel(en("knowledge.project"), { exact: true });
-  await project.selectOption(FIXTURE_PROJECT_ID);
-  await expect(project).toHaveValue(FIXTURE_PROJECT_ID);
+  await project.click();
+  await page.getByRole("option", { name: "Fixture Web", exact: true }).click();
+  await expect(project).toHaveText("Fixture Web");
   await quiet(page);
   reads.forget();
   const backlog = () => reads.sent().filter(read => read === `knowledge.tasks ${FIXTURE_PROJECT_ID}`).length;

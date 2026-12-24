@@ -6,6 +6,18 @@ import {
 import { selectLanguage } from "./shell-actions";
 import { KEY, lifecycleCalls, settle } from "./dashboard-support";
 
+/** Records what the page copies, in place of a clipboard the browser may refuse. */
+async function recordClipboard(page: Page) {
+  await page.evaluate(() => {
+    const record = window as unknown as { copied: string[] };
+    record.copied = [];
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: (text: string) => { record.copied.push(text); return Promise.resolve(); } } });
+  });
+  return () => page.evaluate(() => (window as unknown as { copied: string[] }).copied);
+}
+const rowOf = (page: Page, branch: string, project = "Fixture Web") =>
+  page.locator("[data-worktree-row]").filter({ has: page.getByRole("button", { name: `Actions for ${branch} in ${project}`, exact: true }) });
+
 test("overview metrics lead to combined filters and persistent size sorting", async ({ page }) => {
   const data = dashboardFixture();
   const snapshot = data.projects[0];
@@ -16,7 +28,6 @@ test("overview metrics lead to combined filters and persistent size sorting", as
   const { requests, errors } = await mountDashboard(page, data);
   const overview = page.locator("[data-worktree-overview]");
   await expect(overview.getByText("No server is running", { exact: true })).toBeVisible();
-  await overview.locator("details").last().locator("summary").click();
   await expect(overview.getByText("Measured 2 of 3 worktrees", { exact: true })).toBeVisible();
   await overview.getByRole("button", { name: /Disk usage/ }).click();
   await expect(page.locator("tbody tr").first()).toContainText("done");
@@ -46,17 +57,20 @@ for (const width of [390, 1440]) {
     const pagination = page.getByRole("navigation", { name: "Worktree list pages" });
     const previous = pagination.getByRole("button", { name: "Previous", exact: true });
     const next = pagination.getByRole("button", { name: "Next", exact: true });
-    await expect(rows).toHaveCount(10);
+    await expect(rows).toHaveCount(20);
     await expect(previous).toBeDisabled();
     await next.click();
-    await expect(rows.first()).toContainText("feature-10");
-    await next.click();
+    await expect(rows.first()).toContainText("feature-20");
     await expect(rows).toHaveCount(5);
     await expect(next).toBeDisabled();
     await expect(rows.last().getByRole("button", { name: "Start", exact: true })).toBeEnabled();
     const search = page.getByRole("searchbox", { name: "Search worktrees" });
+    // A narrower list starts on its first page again; one page needs no pager.
     await search.fill("FEATURE-1");
-    await expect(rows).toHaveCount(10);
+    await expect(rows).toHaveCount(11);
+    await expect(pagination).toHaveCount(0);
+    await search.fill("FEATURE");
+    await expect(rows).toHaveCount(20);
     await expect(previous).toBeDisabled();
     await expect(pagination).toContainText("1 / 2");
     await search.fill("checkout-7");
@@ -67,12 +81,10 @@ for (const width of [390, 1440]) {
     await expect(rows).toContainText("feature-24");
     await search.fill("no-such-worktree");
     await expect(page.getByText("No matching worktrees.", { exact: true })).toBeVisible();
-    await expect(previous).toBeDisabled();
-    await expect(next).toBeDisabled();
-    await expect(page.locator("#worktree-web")).toHaveCount(0);
-    await search.fill("");
-    await expect(rows).toHaveCount(10);
-    await expect(page.locator("#worktree-web")).toHaveCount(0);
+    await expect(pagination).toHaveCount(0);
+    await page.getByRole("button", { name: "Clear filters", exact: true }).click();
+    await expect(search).toHaveValue("");
+    await expect(rows).toHaveCount(20);
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
     await page.screenshot({ path: test.info().outputPath("worktree-pagination.png"), animations: "disabled", fullPage: true });
     expect(requests).toEqual([]);
@@ -108,9 +120,16 @@ test("row actions target the clicked worktree and confirm switching the running 
   await expect(main.locator(":focus")).toHaveCount(1);
   await main.getByRole("button", { name: "Actions for main in Fixture Web", exact: true }).click();
   await page.getByRole("menuitem", { name: "Restart", exact: true }).click();
+  // Enter confirms a restart; a stop starts on Cancel.
+  await expect(dialog.getByRole("button", { name: "Restart", exact: true })).toBeFocused();
+  expect(lifecycleCalls(operations)).toHaveLength(2);
+  await page.keyboard.press("Enter");
   await expect.poll(() => lifecycleCalls(operations).at(-1)).toEqual(["runtime.restart", { registrationId: "web", expectedMappingVersion: 1 }]);
   await main.getByRole("button", { name: "Actions for main in Fixture Web", exact: true }).click();
   await page.getByRole("menuitem", { name: "Stop", exact: true }).click();
+  await expect(dialog.getByRole("button", { name: "Cancel", exact: true })).toBeFocused();
+  expect(lifecycleCalls(operations)).toHaveLength(3);
+  await dialog.getByRole("button", { name: "Stop", exact: true }).click();
   await expect.poll(() => lifecycleCalls(operations).at(-1)).toEqual(["runtime.stop", { registrationId: "web", expectedMappingVersion: 1 }]);
   await expect(main.getByRole("button", { name: "Start", exact: true })).toBeEnabled();
   const alternateMenu = alternate.getByRole("button", { name: "Actions for feature/alternate in Fixture Web", exact: true });
@@ -138,6 +157,9 @@ for (const state of ["reserved", "starting", "prunable"] as const) {
     const rowMenu = row.getByRole("button", { name: "Actions for main in Fixture Web", exact: true });
     await rowMenu.click();
     await expect(page.getByRole("menuitem", { name: "Restart", exact: true })).toHaveCount(0);
+    // What cannot be done now says why, once.
+    const reason = translate("en", ({ reserved: "row.reserved", starting: "row.reasonBusy", prunable: "row.reasonPrunable" } as const)[state]);
+    await expect(page.getByRole("menu").getByText(reason, { exact: true })).toHaveCount(1);
     await page.getByRole("menuitem", { name: "Details", exact: true }).click();
     await expect(page.getByRole("dialog")).toContainText("/fixture/web");
     await page.keyboard.press("Escape");
@@ -514,10 +536,24 @@ for (const state of ["partial", "unavailable"] as const) {
     if (state === "partial") data.projects[0].worktrees[0].dirty = null;
     else data.projects[0].discoveryFails = true;
     await mountDashboard(page, data);
-    const warning = page.locator(`[data-discovery="${state}"]`);
-    await expect(warning).toContainText(translate("en", `discovery.${state}`));
-    await expect(warning).toContainText(state === "partial" ? /Last successful read:/ : translate("en", "discovery.noRead"));
-    await expect(page.locator("[data-worktree-row]")).toHaveCount(state === "partial" ? 1 : 0);
+    const title = translate("en", `discovery.${state}`);
+    if (state === "partial") {
+      const warning = page.locator('[data-discovery="partial"]');
+      await expect(warning).toContainText(title);
+      await expect(warning).toContainText(/Last successful read:/);
+      await expect(page.locator("[data-worktree-row]")).toHaveCount(1);
+      return;
+    }
+    // Nothing was ever read, so the list says so in its own place, once, and offers the next try.
+    const failure = page.locator("[data-worktree-list]").getByRole("alert");
+    await expect(failure).toContainText(title);
+    await expect(page.getByText(title, { exact: true })).toHaveCount(1);
+    await expect(page.locator("[data-worktree-row]")).toHaveCount(0);
+    await expect(page.locator("[data-worktree-overview]").getByRole("button", { name: /^Worktrees/ })).toContainText("—");
+    data.projects[0].discoveryFails = false;
+    await failure.getByRole("button", { name: "Try again", exact: true }).click();
+    await expect(page.locator("[data-worktree-row]")).toHaveCount(1);
+    await expect(failure).toHaveCount(0);
   });
 }
 
@@ -615,6 +651,10 @@ for (const width of [390, 1440]) {
     const apiRow = overview.locator("tbody tr").filter({ hasText: "Fixture API" });
     await apiRow.getByRole("button", { name: "Actions for main in Fixture API", exact: true }).click();
     await page.getByRole("menuitem", { name: "Restart", exact: true }).click();
+    const restart = page.getByRole("alertdialog");
+    await expect(restart).toContainText("Fixture API · main");
+    expect(lifecycleCalls(operations)).toEqual([]);
+    await restart.getByRole("button", { name: "Restart", exact: true }).click();
     await expect.poll(() => lifecycleCalls(operations)).toEqual([["runtime.restart", { registrationId: "api", expectedMappingVersion: 1 }]]);
     expect(requests).toEqual([]);
     const search = page.getByRole("searchbox", { name: "Search worktrees" });
@@ -683,3 +723,239 @@ for (const aggregate of [false, true]) {
     expect(errors).toEqual([]);
   });
 }
+
+/** `main` runs; `alpha` is dirty, `beta` cannot be judged and `gamma` is the one to review. */
+function fourTrees() {
+  const data = dashboardFixture();
+  const snapshot = data.projects[0];
+  const initial = snapshot.worktrees[0];
+  const old = "2020-01-01T00:00:00Z";
+  snapshot.worktrees = [
+    { ...initial, isDefaultBranch: true },
+    { ...initial, path: "/fixture/trees/alpha", branch: "alpha", isDefaultBranch: false, merged: false, dirty: true },
+    { ...initial, path: "/fixture/trees/beta", branch: "beta", isDefaultBranch: false, merged: false, dirty: null },
+    { ...initial, path: "/fixture/trees/gamma", branch: "gamma", isDefaultBranch: false, merged: true, mergedInto: "main", lastCommitAt: old },
+  ];
+  snapshot.lastLaunchedAt = { "/fixture/trees/alpha": old, "/fixture/trees/beta": old, "/fixture/trees/gamma": old };
+  snapshot.runtime.phase = "running";
+  snapshot.runtime.worktreePath = initial.path;
+  return data;
+}
+const byName = (page: Page) => page.addInitScript(() => localStorage.setItem("worktree-list-sort-v1", "name"));
+
+test("the running worktree leads every order, and each row says what changed", async ({ page }) => {
+  await byName(page);
+  const { errors } = await mountDashboard(page, fourTrees());
+  const rows = page.locator("[data-worktree-row]");
+  await expect(rows).toHaveCount(4);
+  await expect(rows.first()).toContainText("main");
+  await expect(rows.first()).toContainText("Ready");
+  await expect(rows.nth(1)).toContainText("alpha");
+  await expect(rowOf(page, "alpha")).toContainText("Local changes");
+  await expect(rowOf(page, "beta")).toContainText("Status unknown");
+  // A status Git could not read is never shown as clean.
+  await expect(rowOf(page, "beta")).not.toContainText("Clean");
+  await expect(rowOf(page, "gamma")).toContainText("Clean");
+  expect(errors).toEqual([]);
+});
+
+test("the rows are walked with the arrows, j and k, and Enter opens the details", async ({ page }) => {
+  await byName(page);
+  const { errors, operations } = await mountDashboard(page, fourTrees());
+  const search = page.getByRole("searchbox", { name: "Search worktrees" });
+  await search.focus();
+  await page.keyboard.press("ArrowDown");
+  await expect(rowOf(page, "main")).toBeFocused();
+  await page.keyboard.press("j");
+  await expect(rowOf(page, "alpha")).toBeFocused();
+  await page.keyboard.press("ArrowDown");
+  await expect(rowOf(page, "beta")).toBeFocused();
+  await page.keyboard.press("k");
+  await page.keyboard.press("ArrowUp");
+  await page.keyboard.press("ArrowUp");
+  await expect(rowOf(page, "main")).toBeFocused();
+  await page.keyboard.press("End");
+  await expect(rowOf(page, "gamma")).toBeFocused();
+  // One tab stop for the rows: the one that had the focus.
+  await expect(page.locator('[data-worktree-row][tabindex="0"]')).toHaveCount(1);
+  await expect(rowOf(page, "gamma")).toHaveAttribute("tabindex", "0");
+
+  await page.keyboard.press("Enter");
+  const dialog = page.getByRole("dialog");
+  await expect(dialog.getByRole("heading", { name: "gamma", exact: true })).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(dialog).toBeHidden();
+  await expect(rowOf(page, "gamma")).toBeFocused();
+
+  // A letter asks for the action of the focused row, with the same confirmation as its button.
+  await page.keyboard.press("s");
+  await expect(page.getByRole("alertdialog")).toContainText("gamma");
+  await page.keyboard.press("Escape");
+  await expect(rowOf(page, "gamma")).toBeFocused();
+  // After `g` a letter belongs to the page, not to the row.
+  await page.keyboard.press("g");
+  await page.keyboard.press("s");
+  await expect(page.getByRole("alertdialog")).toHaveCount(0);
+  expect(lifecycleCalls(operations)).toEqual([]);
+
+  // The letters type in the search field.
+  await search.fill("");
+  await search.pressSequentially("jks");
+  await expect(search).toHaveValue("jks");
+  expect(errors).toEqual([]);
+});
+
+test("switched off single keys leave the arrows, and the menu shows no letters", async ({ page }) => {
+  await byName(page);
+  const { errors } = await mountDashboard(page, fourTrees());
+  const menu = page.getByRole("button", { name: "Actions for main in Fixture Web", exact: true });
+  await menu.click();
+  await expect(page.getByRole("menuitem", { name: "Restart", exact: true }).locator("kbd").first()).toBeVisible();
+  await page.keyboard.press("Escape");
+  await page.evaluate(() => localStorage.setItem("worktree-control-single-key-shortcuts", "off"));
+  await page.reload();
+  await rowOf(page, "main").focus();
+  await page.keyboard.press("j");
+  await expect(rowOf(page, "main")).toBeFocused();
+  await page.keyboard.press("ArrowDown");
+  await expect(rowOf(page, "alpha")).toBeFocused();
+  await menu.click();
+  await expect(page.getByRole("menuitem", { name: "Restart", exact: true }).locator("kbd")).toHaveCount(0);
+  expect(errors).toEqual([]);
+});
+
+test("a row copies its branch and path from the menu and with a key", async ({ page }) => {
+  const { errors } = await mountDashboard(page, fourTrees());
+  const copied = await recordClipboard(page);
+  const menu = page.getByRole("button", { name: "Actions for alpha in Fixture Web", exact: true });
+  await menu.click();
+  await page.getByRole("menuitem", { name: "Copy branch", exact: true }).click();
+  await expect(rowOf(page, "alpha")).toContainText("Copied.");
+  await menu.click();
+  await page.getByRole("menuitem", { name: "Copy path", exact: true }).click();
+  await expect.poll(copied).toEqual(["alpha", "/fixture/trees/alpha"]);
+  await rowOf(page, "beta").focus();
+  await page.keyboard.press("c");
+  await page.keyboard.press("p");
+  await expect.poll(copied).toEqual(["alpha", "/fixture/trees/alpha", "beta", "/fixture/trees/beta"]);
+  expect(errors).toEqual([]);
+});
+
+test("without a clipboard a copy opens the details, where the text can be taken by hand", async ({ page }) => {
+  await mountDashboard(page, fourTrees());
+  await page.evaluate(() => Object.defineProperty(navigator, "clipboard", { configurable: true, value: undefined }));
+  const menu = page.getByRole("button", { name: "Actions for alpha in Fixture Web", exact: true });
+  await menu.click();
+  await page.getByRole("menuitem", { name: "Copy path", exact: true }).click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog).toContainText("/fixture/trees/alpha");
+  await page.keyboard.press("Escape");
+  await expect(menu).toBeFocused();
+});
+
+test("the details hold every fact with its copy, and a click on the row opens them", async ({ page }) => {
+  const data = fourTrees();
+  data.projects[0].storage = [{ worktreePath: "/fixture/web", status: "available", totalBytes: 2048, nextBytes: 0, nextCacheBytes: 0, nodeModulesBytes: 0, otherBytes: 0, measuredAt: "2026-01-01T00:00:00Z", topDirectories: [], history: [], error: null }];
+  const { errors } = await mountDashboard(page, data);
+  const copied = await recordClipboard(page);
+  await rowOf(page, "main").getByText("Ready", { exact: true }).click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog.getByRole("heading", { name: "main", exact: true })).toBeVisible();
+  const fact = (name: string) => dialog.locator("dt").filter({ hasText: new RegExp(`^${name}$`) }).locator("+ dd");
+  await expect(fact("Server state")).toHaveText("Ready");
+  await expect(fact("Merge")).toHaveText("Default branch");
+  await expect(fact("Size")).toHaveText("2.0 KiB");
+  await expect(fact("Measurement")).toContainText(/ago/);
+  for (const name of ["Copy branch", "Copy path", "Copy commit", "Copy URL", "Copy command"]) await dialog.getByRole("button", { name, exact: true }).click();
+  await expect.poll(async () => (await copied()).slice(0, 4)).toEqual(["main", "/fixture/web", data.projects[0].worktrees[0].head, "http://switcher.test:3000/"]);
+  await expect.poll(async () => (await copied()).length).toBe(5);
+  await page.keyboard.press("Escape");
+  await expect(rowOf(page, "main")).toBeFocused();
+  expect(errors).toEqual([]);
+});
+
+test("the details of a failed start begin with the failure and lead to its logs", async ({ page }) => {
+  const data = fourTrees();
+  Object.assign(data.projects[0].runtime, { phase: "failed", failure: { code: "startup_timeout" } });
+  await mountDashboard(page, data);
+  await rowOf(page, "main").focus();
+  await page.keyboard.press("Enter");
+  const dialog = page.getByRole("dialog");
+  await expect(dialog.locator('[data-runtime-failure="startup_timeout"]')).toBeVisible();
+  const [failure, path] = await Promise.all([dialog.locator("[data-runtime-failure]").boundingBox(), dialog.getByText("Path", { exact: true }).boundingBox()]);
+  expect(failure!.y).toBeLessThan(path!.y);
+  await dialog.getByRole("button", { name: "Server failure logs", exact: true }).click();
+  await expect(page).toHaveURL(/view=logs/);
+});
+
+test("the figures narrow the list and let go again, and the review figure explains itself", async ({ page }) => {
+  const { errors } = await mountDashboard(page, fourTrees());
+  const overview = page.locator("[data-worktree-overview]");
+  const rows = overview.locator("[data-worktree-row]");
+  const server = overview.getByRole("button", { name: /^Server/ });
+  await server.click();
+  await expect(server).toHaveAttribute("aria-pressed", "true");
+  await expect(rows).toHaveCount(1);
+  await expect(rows).toContainText("main");
+  await server.click();
+  await expect(rows).toHaveCount(4);
+
+  // One tree could not be judged, so the figure is a lower bound.
+  await expect(overview.getByRole("button", { name: /^To review/ })).toContainText("1+");
+  await overview.getByRole("button", { name: "How these metrics are calculated", exact: true }).click();
+  const help = page.getByRole("dialog", { name: "How these metrics are calculated", exact: true });
+  await expect(help).toContainText(translate("en", "overview.reviewIntro"));
+  await expect(help).toContainText(translate("en", "overview.reviewUnknown", { count: 1 }));
+  await help.getByRole("button", { name: /^Merged/ }).click();
+  await expect(help).toBeHidden();
+  await expect(rows).toHaveCount(1);
+  await expect(rows).toContainText("gamma");
+  await expect(page.getByRole("combobox", { name: "Show", exact: true })).toContainText("Merged");
+  expect(errors).toEqual([]);
+});
+
+test("the first read shows a skeleton in the place of the list", async ({ page }) => {
+  let release: () => void = () => undefined;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const { errors } = await mountDashboard(page, undefined, {
+    beforeGoto: () => page.route("**/api/operations/project.worktrees", async route => { await gate; await route.fallback(); }),
+  });
+  const list = page.locator("[data-worktree-list]");
+  await expect(list.getByRole("status")).toContainText(translate("en", "discovery.loading"));
+  await expect(list).toHaveAttribute("aria-busy", "true");
+  await expect(list.locator("[data-worktree-row]")).toHaveCount(0);
+  release();
+  await expect(list.locator("[data-worktree-row]")).toHaveCount(1);
+  await expect(list.getByRole("status")).toHaveCount(0);
+  expect(errors).toEqual([]);
+});
+
+test("all projects groups the rows under headings that stay in sight", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 600 });
+  await byName(page);
+  const data = dashboardFixture();
+  const first = data.projects[0];
+  const tree = first.worktrees[0];
+  first.worktrees = Array.from({ length: 12 }, (_, index) => ({ ...tree, path: `/fixture/web-${index}`, branch: `web-${index}` }));
+  const second = structuredClone(first);
+  Object.assign(second.project, { id: "api", name: "Fixture API", port: 3002 });
+  second.worktrees = Array.from({ length: 4 }, (_, index) => ({ ...tree, path: `/fixture/api-${index}`, branch: `api-${index}` }));
+  Object.assign(second.runtime, { phase: "running", worktreePath: "/fixture/api-3" });
+  data.projects.push(second);
+  const { errors } = await mountDashboard(page, data);
+  await page.locator('header [role="combobox"]').click();
+  await page.getByRole("option", { name: /All projects/ }).click();
+  const groups = page.locator("[data-worktree-group]");
+  await expect(groups).toHaveCount(2);
+  // The project with the running server comes first, and its running tree leads it.
+  await expect(groups.first().getByRole("heading", { name: "Fixture API", exact: true })).toBeVisible();
+  await expect(groups.first().locator("[data-worktree-row]").first()).toContainText("api-3");
+  await expect(groups.last().locator("[data-worktree-row]")).toHaveCount(12);
+  await groups.last().locator("[data-worktree-row]").nth(8).evaluate(row => row.scrollIntoView({ block: "center" }));
+  await expect(groups.last().getByRole("heading", { name: "Fixture Web", exact: true })).toBeInViewport();
+  // The arrows cross from one project to the next.
+  await groups.first().locator("[data-worktree-row]").last().focus();
+  await page.keyboard.press("ArrowDown");
+  await expect(groups.last().locator("[data-worktree-row]").first()).toBeFocused();
+  expect(errors).toEqual([]);
+});
