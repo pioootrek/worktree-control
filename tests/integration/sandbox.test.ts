@@ -238,13 +238,12 @@ describe("worktree-control sandbox", () => {
     } finally {
       await client.close();
     }
-    // The agent still opens the older listener, which lists no Knowledge tool any more: the lifecycle writes left it
-    // with D3-3b, after the content and attachment tools. It cannot open the operations listener.
+    // The agent still opens the older listener. Without remote verification an agent's session there registers no tool
+    // since the Vault left it (D3-9), so listing and calling are unknown methods. It cannot open the operations listener.
     const scoped = new Client({ name: "sandbox-integration-agent", version: "1.0.0" });
     await scoped.connect(new StreamableHTTPClientTransport(new URL(descriptor.mcpUrl), { requestInit: { headers: { Authorization: `Bearer ${descriptor.agent.token}` } } }));
     try {
-      const names = (await scoped.listTools()).tools.map(tool => tool.name);
-      expect(names.filter(name => name.startsWith("knowledge_"))).toEqual([]);
+      await expect(scoped.listTools()).rejects.toMatchObject({ code: -32601 });
       const moved: Array<[string, Record<string, unknown>]> = [
         ["knowledge_task", { projectId, taskId: task.id }],
         ["knowledge_attachment_policy", { projectId }],
@@ -257,8 +256,7 @@ describe("worktree-control sandbox", () => {
         ["knowledge_link_runtime", { projectId, runtimeProjectId: "retired", idempotencyKey: "legacy-mcp-link" }],
       ];
       for (const [name, args] of moved) {
-        expect(await scoped.callTool({ name, arguments: args }), name)
-          .toMatchObject({ isError: true, content: [{ type: "text", text: `MCP error -32602: Tool ${name} not found` }] });
+        await expect(scoped.callTool({ name, arguments: args }), name).rejects.toMatchObject({ code: -32601 });
       }
     } finally {
       await scoped.close();
