@@ -13,7 +13,8 @@ import { SqliteStateStore } from "./sqlite-store";
 // scoped verification one: claims, runtime control and test runs are the
 // `claim.*`, `runtime.*` and `test_run.*` operations, covered in the
 // operations module, its composition tests, control-service-runtime.test.ts and
-// transports/test-runs-transports.test.ts. What stays here is the retirement itself.
+// transports/test-runs-transports.test.ts. D3-8a retired the diagnostics, storage,
+// capacity and Godot Web entries (bootstrap/system.test.ts). What stays here is the retirement itself.
 const cleanups: Array<() => void> = [];
 afterEach(() => { for (const cleanup of cleanups.splice(0).reverse()) cleanup(); });
 
@@ -40,10 +41,8 @@ describe("scoped agent runtime and verification retirement", () => {
       "humanVerificationOperation", "listTestHistory", "testRunSummary", "testMetrics", "compareTestRuns", "compactTestRunStatus",
       "waitForStatusChange", "cancelStatusWaits",
       // D3-8a: storage, capacity, logs and Godot Web; the system operations replace them.
-      "scopedRuntimeLogs", "scopedProjectStorage", "scopedServerCapacity", "scopedDiagnosticActions", "serverCapacity", "setServerCapacity",
+      "scopedRuntimeLogs", "scopedProjectStorage", "scopedServerCapacity", "scopedDiagnosticActions", "scopedRuntimeEnabled", "serverCapacity", "setServerCapacity",
       "runtimeLogs", "configureGodotWeb", "rebuildWebExport", "webExportStatus", "refreshWorktreeStorage", "deleteWorktreeCache",
     ]) expect(name in service, name).toBe(false);
-    // The scoped diagnostics tools are still registered on this flag.
-    expect(service.scopedRuntimeEnabled()).toBe(true);
   });
 });
