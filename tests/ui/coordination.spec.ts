@@ -6,7 +6,7 @@ import {
   CANONICAL_INSTANT, COORDINATION_SECRET, COORDINATION_STORAGE_KEY, createCoordination, secretPlacement, tabState,
   type CoordinationFixture, type CoordinationLifecycleCall, type CoordinationReadCall, type CoordinationSession,
 } from "./coordination-fixture";
-import { dashboardFixture, FIXTURE_INSTALLATION_TOKEN, isConfigurationOperation, mountDashboard, type FixtureConfiguration } from "./dashboard-fixture";
+import { dashboardFixture, FIXTURE_INSTALLATION_TOKEN, isConfigurationOperation, mountDashboard, type FixtureConfiguration, type FixtureTestRuns } from "./dashboard-fixture";
 import { openPreferences } from "./shell-actions";
 
 // Tab coordination bindings of both dashboards (D1c-2), against the static export and the shared
@@ -51,12 +51,16 @@ function outgoing(page: Page): string[] {
 
 const lists = (reads: CoordinationReadCall[]) => reads.filter(read => read.operation === "project.list");
 const presentation = (read: CoordinationReadCall) => [read.session, read.outcome];
+/** The dashboard's reads of a registration's recent runs and of the test queue (D3-7). */
+const TEST_READS = ["test_run.history_list", "test_queue.read"];
 /**
- * The bootstrap's last request, its preset discovery (D3-6), has reached the store: no read of that bootstrap is still
- * on its way to present the binding a test is about to invalidate.
+ * The bootstrap's last requests, its preset discovery (D3-6) and its test reads (D3-7), have reached the store: no read
+ * of that bootstrap is still on its way to present the binding a test is about to invalidate.
  */
-const discovered = (configuration: FixtureConfiguration) =>
-  expect.poll(() => configuration.calls.some(call => call.operation === "test_preset.list")).toBe(true);
+const discovered = async (configuration: FixtureConfiguration, tests: FixtureTestRuns) => {
+  await expect.poll(() => configuration.calls.some(call => call.operation === "test_preset.list")).toBe(true);
+  await expect.poll(() => TEST_READS.every(operation => tests.calls.some(call => call.operation === operation))).toBe(true);
+};
 const opened = (coordination: CoordinationFixture, call: CoordinationLifecycleCall) => coordination.sessions.find(session => session.sessionId === call.sessionId)!;
 
 /** A loopback origin is a secure context for Chromium; every request is still answered by the fixture. */
@@ -124,9 +128,9 @@ test("the browser accepts a fresh open in the controller's grammar, and the stor
 
 test("a token tab opens one binding after the identity probe, presents it on every list and keeps it under its own key alone", async ({ page }) => {
   const sequence = operationSequence(page);
-  const { coordination, operations, errors, configuration } = await mountSecure(page);
+  const { coordination, operations, errors, configuration, tests } = await mountSecure(page);
   await expect(card(page)).toBeVisible();
-  await discovered(configuration);
+  await discovered(configuration, tests);
 
   // The identity probe first, then the binding, then the first list that presents it.
   expect(sequence.slice(0, 3)).toEqual(["session.describe", "coordination.open", "project.list"]);
@@ -135,11 +139,15 @@ test("a token tab opens one binding after the identity probe, presents it on eve
   expectFreshOpen(opens[0]!, BEARER);
   expect(opens[0]).toMatchObject({ cookie: null, status: 200, reason: null });
   const { secret } = opened(coordination, opens[0]!);
-  const registryReads = coordination.reads.filter(read => !isConfigurationOperation(read.operation));
+  const registryReads = coordination.reads.filter(read => !isConfigurationOperation(read.operation) && !TEST_READS.includes(read.operation));
   expect(registryReads.map(read => [read.operation, ...presentation(read)])).toEqual([["session.describe", null, "unbound"], ["project.list", secret, "bound"]]);
   // The registration's configuration reads follow the list under the same binding.
   const configurationReads = coordination.reads.filter(read => isConfigurationOperation(read.operation));
   expect(configurationReads.map(read => [read.operation, ...presentation(read)])).toEqual([["config.read", secret, "bound"], ["test_preset.list", secret, "bound"]]);
+  // So do the reads of its recent runs and of the queue, once each; their order is the network's.
+  const testReads = coordination.reads.filter(read => TEST_READS.includes(read.operation));
+  expect(testReads.map(read => read.operation).sort()).toEqual([...TEST_READS].sort());
+  expect(testReads.map(presentation)).toEqual(Array(2).fill([secret, "bound"]));
 
   // The secret lives in tab storage under the dedicated key, beside the token, and nowhere else.
   await expectKept(page, secret);
@@ -316,9 +324,9 @@ for (const [label, invalidate, reason] of [
   ["unknown", (coordination: CoordinationFixture, id: string) => coordination.forget(id), "invalid_coordination_session"],
 ] as const) {
   test(`an ${label} handle keeps the login, opens one fresh binding and restarts the list from its first page`, async ({ page }) => {
-    const { coordination, errors, configuration } = await mountSecure(page);
+    const { coordination, errors, configuration, tests } = await mountSecure(page);
     await expect(card(page)).toBeVisible();
-    await discovered(configuration);
+    await discovered(configuration, tests);
     const stale = coordination.sessions[0]!;
     await expectKept(page, stale.secret);
     const mark = { reads: coordination.reads.length, calls: coordination.calls.length };
@@ -426,9 +434,9 @@ test("no room for a first binding leaves the unbound project reads working", asy
 
 test("a credential lost while a reopen is pending ends the login, and the late handle is never adopted", async ({ page }) => {
   const accepted = [FIXTURE_INSTALLATION_TOKEN];
-  const { coordination, errors, configuration } = await mountSecure(page, dashboardFixture(), { acceptedTokens: accepted });
+  const { coordination, errors, configuration, tests } = await mountSecure(page, dashboardFixture(), { acceptedTokens: accepted });
   await expect(card(page)).toBeVisible();
-  await discovered(configuration);
+  await discovered(configuration, tests);
   const first = coordination.sessions[0]!;
   await expectKept(page, first.secret);
   // The refresh reads the registry and the aggregate together; the aggregate is held until the token is rotated.

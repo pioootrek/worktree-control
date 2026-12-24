@@ -7,6 +7,10 @@ status: "active"
 
 # Verification history API
 
+On the **authorization integration branch** this interface is retired. Use the
+[test run operations](authentication.md#run-tests-integration-branch) instead.
+The rest of this page describes released versions.
+
 The `ControlService` facade delegates to `VerificationHistoryService`. HTTP and
 MCP use these same validated operations on the controller-owned SQLite
 connection. They perform no Git discovery, start no server, and require no

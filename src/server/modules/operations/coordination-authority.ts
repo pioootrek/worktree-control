@@ -390,6 +390,8 @@ export interface CoordinationSubject {
 /** One presentation's admission for the whole life of its context. @internal */
 export interface CoordinationAdmission {
   readonly kind: CoordinationKind;
+  /** Revalidate the installation and policy alone for an accepted, unclaimed test job. */
+  checkPolicy(): void;
   /**
    * One phase: re-reads the live policy and the stored row and compares them
    * with the mint baseline. Returns the session reference the phase's
@@ -507,13 +509,18 @@ export function beginCoordination(option: CoordinationOption, presentation: Pars
   const session: CoordinationSessionRef | null = kind === "active" && last
     ? Object.freeze({ id: last.id, generation: last.generation, binding })
     : null;
+  const checkPolicy = () => {
+    const policy = readPolicy(store);
+    if (policy.installationId !== baselinePolicy.installationId || policy.policyGeneration !== baselinePolicy.policyGeneration) {
+      throw unauthenticated("coordination_session_changed");
+    }
+    return policy;
+  };
   return Object.freeze({
     kind,
+    checkPolicy,
     phase() {
-      const policy = readPolicy(store);
-      if (policy.installationId !== baselinePolicy.installationId || policy.policyGeneration !== baselinePolicy.policyGeneration) {
-        throw unauthenticated("coordination_session_changed");
-      }
+      const policy = checkPolicy();
       let row: Readonly<CoordinationRow> | null = null;
       if (last) {
         const at = readNow(now);

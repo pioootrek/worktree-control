@@ -2,7 +2,7 @@ import { existsSync } from "node:fs";
 import { resolve, sep } from "node:path";
 
 import type { Page, Request, Route } from "@playwright/test";
-import type { ProjectSnapshot, TestRun } from "../../src/shared/contracts";
+import type { AggregateProjectSnapshot as ProjectSnapshot } from "../../src/shared/contracts";
 import { installationPermissions, projectPermissions } from "../../src/shared/contracts/operations";
 import { claimOperationIds, parseClaimInput, type ClaimOperationId } from "../../src/shared/contracts/claims";
 import { parseRuntimeInput, runtimeMutationIds, type RuntimeMutationId } from "../../src/shared/contracts/runtime-operations";
@@ -14,11 +14,17 @@ import {
   decideConfiguration, isConfigurationMutation, isConfigurationOperation, releasedDashboard,
   type ConfigurationContext, type FixtureDashboard, type FixtureSnapshot,
 } from "./configuration-fixture";
+import { admitTestRun, decideTestRun, isKeyedTestRunWrite, isTestRunOperation, type TestRunContext } from "./test-run-fixture";
+import type { TestRunOperationId } from "../../src/shared/contracts/test-run-operations";
 import {
   COORDINATION_HEADER, createCoordination, installationIdentity, isCoordinationOperation,
   type CoordinationCredential, type CoordinationFixture, type OperationAnswer,
 } from "./coordination-fixture";
 
+export {
+  CONTROLLER_LEAD_MS, entryOf, fixtureCoverage, fixtureRunId, fixtureRunTime, historyPage, metricsFor, statusOf, summaryOf, testRunFixture,
+  type FixtureTestQueue, type FixtureTestRun,
+} from "./test-run-fixture";
 export {
   configurationValueReads, configurationValueWrites, isConfigurationMutation, isConfigurationOperation, releasedDashboard, releasedSnapshot, storedLiterals,
   type FixtureDashboard, type FixtureEnvironment, type FixtureEnvironmentProfile, type FixtureProject, type FixtureSnapshot, type FixtureTestProfile,
@@ -571,7 +577,30 @@ export function dashboardFixture(): FixtureDashboard {
   };
 }
 
-/** Optional extra GET routes, such as verification history; return null for the default 404. */
+/**
+ * What `tests.override` makes of one admitted test-run call, with `MutationOutcome`'s meaning: an answer delivered as
+ * given with no effect, `"abort"` to drop the connection before any effect, or `commit` to apply (and, for a keyed
+ * write, retain) the store's decision and then deliver `deliver` instead of a write's answer (`"abort"`: the effect
+ * happened, the page never hears of it). For a read, `commit` only delays the store's answer.
+ */
+export type TestRunOutcome = OperationAnswer | "abort" | { commit: true; deliver: OperationAnswer | "abort" };
+
+/**
+ * The test-run operations (D3-7) of one mount: every call as it arrived, recorded apart from `operations` like the
+ * configuration family, and the calls that were answered. `override` replaces the store's decision for one admitted
+ * call, or `null` for the store. An enqueue and a cancellation the store decided are retained under their key, in the
+ * runner's one key space: the same key and body replays the retained answer and changes nothing, another body is
+ * `conflict`/`idempotency_conflict`; a refusal retains nothing.
+ */
+export interface FixtureTestRuns {
+  calls: FixtureOperationCall[];
+  answered: FixtureOperationCall[];
+  override: ((call: FixtureOperationCall) => Promise<TestRunOutcome | null> | TestRunOutcome | null) | null;
+  /** Keys of the enqueues and cancellations the store committed and retained, with their operations. */
+  committed: Map<string, TestRunOperationId>;
+}
+
+/** Optional extra GET routes; return null for the default 404. */
 export type FixtureReadApi = (url: URL) => Promise<{ status?: number; json: unknown } | null> | { status?: number; json: unknown } | null;
 
 /**
@@ -630,6 +659,8 @@ export async function mountDashboard(
   const revisions = new Map(Object.entries(options.configurationRevisions ?? {}));
   const inFlight = new Map<string, number>();
   const coordination = options.coordination ?? createCoordination();
+  const tests: FixtureTestRuns = { calls: [], answered: [], override: null, committed: new Map() };
+  const testClock = { runs: 100 };
   // A loopback origin is a secure context, which Web Crypto requires; requests are still intercepted.
   const origin = options.origin ?? "http://switcher.test";
   const webRoot = resolve("out");
@@ -861,6 +892,70 @@ export async function mountDashboard(
     }
   }
 
+  /**
+   * One test-run operation (D3-7), after the credential rules and the tab's coordination admission. Outside the
+   * contract (not JSON, a key where none belongs or none where one does, a keyed write without the tab's handle, an
+   * input the shared parser refuses) it is recorded as an error and refused. Then a test's `operationApi`, the
+   * replay of a retained write, the override and the store, in that order. A write's refusal of the presentation
+   * reports no effect.
+   */
+  async function answerTestRun(route: Route, operation: TestRunOperationId, call: FixtureOperationCall, refused: OperationAnswer | null) {
+    const send = async (answer: OperationAnswer) => {
+      const delivered = await route.fulfill({ status: answer.status, json: answer.json, ...(answer.headers ? { headers: answer.headers } : {}) }).then(() => true, () => false);
+      if (delivered) tests.answered.push(call);
+    };
+    const abort = async () => { await route.abort("connectionreset").catch(() => undefined); };
+    const mutation = operation === "test_run.enqueue" || operation === "test_run.cancel" || operation === "test_run.admin_stop" || operation === "test_queue.set";
+    if (refused) {
+      const error = (refused.json as { error?: object }).error;
+      return send(!mutation || refused.status === 401 || !error ? refused : { status: refused.status, json: { error: { ...error, effect: "not_started" } } });
+    }
+    if (!/^application\/json\b/i.test(call.contentType ?? "")) {
+      errors.push(`Test operation ${operation} request outside the contract (not JSON)`);
+      return send(mutationRefusal("invalid_request", 400, "invalid_input", "none", mutation ? "not_started" : null));
+    }
+    const admitted = admitTestRun(operation, call.body, call.idempotencyKey, call.coordination);
+    if ("refusal" in admitted) {
+      errors.push(admitted.problem);
+      return send(admitted.refusal);
+    }
+    const custom = await options.operationApi?.(route.request(), operation) ?? null;
+    if (custom === "abort") return abort();
+    if (custom) return send(custom);
+    const keyed = isKeyedTestRunWrite(operation);
+    const key = call.idempotencyKey;
+    const fingerprint = JSON.stringify(call.body);
+    if (keyed) {
+      const earlier = retained.get(key!);
+      // The runner answers a completed request again for the same key and input, and refuses another input.
+      if (earlier) return send(earlier.operation === operation && earlier.body === fingerprint ? earlier.answer : mutationRefusal("conflict", 409, "idempotency_conflict"));
+    }
+    const decide = () => {
+      const claims = registry.claims ?? {};
+      const context: TestRunContext = {
+        snapshots: data.projects, queue: data.testQueue, claim: registrationId => claims[registrationId],
+        unlisted: new Set(registry.unlisted ?? []), coordination: call.coordination, idempotencyKey: key, clock: testClock,
+      };
+      const decided = decideTestRun(operation, admitted.input, context);
+      if (decided.problem) errors.push(decided.problem);
+      const answer = { status: decided.status, json: decided.json };
+      if (keyed && decided.status === 200) {
+        // A retained answer is a snapshot: later changes of the store never reach a replay.
+        retained.set(key!, { operation, body: fingerprint, answer: structuredClone(answer) });
+        tests.committed.set(key!, operation);
+      }
+      return answer;
+    };
+    const outcome = (await tests.override?.(call)) ?? null;
+    if (outcome === null) return send(decide());
+    if (outcome === "abort") return abort();
+    if ("commit" in outcome) {
+      const decided = decide();
+      return outcome.deliver === "abort" ? abort() : send(mutation ? outcome.deliver : decided);
+    }
+    return send(outcome);
+  }
+
   await page.route("**/*", async (route) => {
     const url = new URL(route.request().url());
     if (url.origin !== origin) return route.abort();
@@ -897,6 +992,12 @@ export async function mountDashboard(
           configuration.calls.push(call);
           return answerConfiguration(route, operation, call, coordination.admit(request, operation, credential));
         }
+        // Test runs (D3-7) are recorded apart as well, and admitted like every other operation.
+        if (isTestRunOperation(operation)) {
+          const call = callOf(request, operation, body);
+          tests.calls.push(call);
+          return answerTestRun(route, operation, call, coordination.admit(request, operation, credential));
+        }
         operations.push(callOf(request, operation, body));
         const refused = coordination.admit(request, operation, credential);
         if (isProjectMutation(operation)) return answerMutation(route, operation, operations.at(-1)!, refused);
@@ -926,14 +1027,15 @@ export async function mountDashboard(
         if (url.pathname === "/api/dashboard/live") {
           const sections = new Set(url.searchParams.getAll("section"));
           const snapshot = data.projects[0];
+          // Runs and the queue are the `test_run.*` and `test_queue.*` operations' alone (D3-7).
+          if (sections.has("tests")) errors.push("Retired live section tests requested");
           return route.fulfill({ json: {
             projects: [{
               projectId: snapshot.project.id,
               ...(sections.has("runtime") ? { runtime: snapshot.runtime } : {}),
-              ...(sections.has("tests") ? { testRuns: snapshot.testRuns } : {}),
               ...(sections.has("storage") ? { storage: snapshot.storage } : {}),
             }],
-            ...(sections.has("controller") ? { capacity: data.capacity, testQueue: data.testQueue } : {}),
+            ...(sections.has("controller") ? { capacity: data.capacity } : {}),
           } });
         }
         const read = await options.readApi?.(url);
@@ -948,6 +1050,11 @@ export async function mountDashboard(
         errors.push(`Retired project route ${request.method()} ${url.pathname}`);
         return route.fulfill({ status: 404, json: { error: "Not found" } });
       }
+      // The legacy test admission, cancellation and queue limit are retired (D3-7): they are the `test_run.*` and `test_queue.*` operations.
+      if (url.pathname === "/api/settings/test-queue" || /^\/api\/projects\/[^/]+\/tests$/.test(url.pathname) || url.pathname.startsWith("/api/test-runs/")) {
+        errors.push(`Retired test route ${request.method()} ${url.pathname}`);
+        return route.fulfill({ status: 404, json: { error: "Not found" } });
+      }
       const snapshot = data.projects[0];
       switch (url.pathname) {
         case "/api/projects/web/metadata/refresh":
@@ -958,23 +1065,6 @@ export async function mountDashboard(
           snapshot.metadata = { status: "fresh", lastSuccessfulAt: now, lastAttemptAt: now, retryAt: null, error: null };
           break;
         case "/api/settings/capacity": Object.assign(data.capacity, body); break;
-        case "/api/settings/test-queue": Object.assign(data.testQueue, body); break;
-        case "/api/projects/web/tests": {
-          // Legacy test admission (D3-7) cannot prove the holder: any live claim refuses it, the page's own included.
-          if (registry.claims?.web) return route.fulfill({ status: 409, json: { error: "Fixture claim blocks the legacy test route" } });
-          const preset = snapshot.testPresets.find(p => p.worktreePath === body.worktreePath)?.presets.find(p => p.id === body.presetId);
-          const run: TestRun = {
-            id: "run-1", projectId: "web", worktreePath, worktreeHead: "abcdef123456", worktreeBranch: "main", worktreeDirty: false,
-            presetId: preset?.id ?? "node:test", presetName: preset?.name ?? "test", adapter: preset?.adapter ?? "node", actor: "local-user", phase: "queued", queuePosition: 1,
-            executable: preset?.adapter === "godot" ? "bash" : "pnpm", args: preset?.adapter === "godot" ? ["scripts/project.sh", preset.name] : ["run", "test"], cwd: worktreePath, queuedAt: now, startedAt: null, finishedAt: null,
-            exitCode: null, signal: null, error: null, logs: ["fixture test output"], environmentMode: "clean", environmentProfile: "unit",
-            inheritedServerProfile: null, environmentVariableNames: ["NODE_ENV"],
-            source: { version: 1, scope: "git-observations", enqueue: null, preflight: null, finish: null, queueComparison: "unknown", executionComparison: "unknown", attribution: "legacy_unknown", reasonCodes: ["legacy_evidence_unavailable"], processOutcome: null },
-          };
-          snapshot.testRuns = [run];
-          break;
-        }
-        case "/api/test-runs/run-1/cancel": snapshot.testRuns[0].phase = "cancelled"; break;
         case "/api/projects/web/godot-web":
           snapshot.project.launchPreset = body.config ? "godot-web" : "none";
           snapshot.project.godotWeb = body.config;
@@ -992,17 +1082,5 @@ export async function mountDashboard(
   });
   await options.beforeGoto?.();
   await page.goto(options.openWithToken === false ? `${origin}/` : `${origin}/#token=${accessToken}`);
-  return { requests, errors, operations, metricsCalls, coordination, mutations, configuration };
-}
-
-export function testRunFixture(overrides: Partial<TestRun> = {}): TestRun {
-  return {
-    id: "result-1", projectId: "web", worktreePath, worktreeHead: "abcdef123456", worktreeBranch: "main", worktreeDirty: false,
-    presetId: "node:test", presetName: "test", adapter: "node", actor: "local-user", phase: "passed", queuePosition: null,
-    executable: "pnpm", args: ["run", "test"], cwd: worktreePath, queuedAt: now, startedAt: now, finishedAt: "2026-01-01T12:00:10.000Z",
-    exitCode: 0, signal: null, error: null, logs: ["fixture result output"], environmentMode: "clean", environmentProfile: "unit",
-    inheritedServerProfile: null, environmentVariableNames: ["NODE_ENV"],
-    source: { version: 1, scope: "git-observations", enqueue: null, preflight: null, finish: null, queueComparison: "unknown", executionComparison: "unknown", attribution: "uncertain", reasonCodes: ["dirty_source"], processOutcome: "passed" },
-    ...overrides,
-  };
+  return { requests, errors, operations, metricsCalls, coordination, mutations, configuration, tests };
 }

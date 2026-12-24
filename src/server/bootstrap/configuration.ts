@@ -205,9 +205,8 @@ export function configurationPorts(store: SqliteStateStore, options: Options): C
       if (project.repositoryPath !== repositoryPath) throw conflict("resource_changed");
       const slot = canRun && active(release) ? slotFor(registrationId, release) : null;
       return { registrationId, worktrees: worktrees.map(({ worktreePath, presets }) => {
-        // D3-5 admission cannot identify even the holder on a legacy test
-        // request. D3-7 will replace that path with session-aware admission.
-        const allowed = !!slot && !slot.legacyOccupied && !slot.claim;
+        const allowed = !!slot && !slot.legacyOccupied && (!slot.claim
+          || (slot.claim.worktreePath === worktreePath && release.ownsSession(slot.claim.holder)));
         return { worktreePath, presets: presets.map(preset => ({
           id: preset.id, timeoutMs: project.testPresetTimeouts[preset.id] ?? preset.timeoutMs,
           enqueueable: allowed && eligible(project, worktreePath, preset, release.fullAuthority),

@@ -116,11 +116,11 @@ const stored = (database: Database.Database, id: string) => database.prepare("SE
 describe("schema step 60: registration claim slots", () => {
   it("is a supported target, with its name, checksum, structural step and limits", () => {
     expect(CLAIM_SLOT_VERSION).toBe(60);
-    expect(SUPPORTED_SCHEMA_VERSION).toBe(61);
-    expect(schemaTarget(undefined)).toBe(61);
+    expect(SUPPORTED_SCHEMA_VERSION).toBe(62);
+    expect(schemaTarget(undefined)).toBe(62);
     expect(schemaTarget(60)).toBe(60);
-    expect(upgradeTarget()).toBe(61);
-    expect(() => schemaTarget(62)).toThrow("Unsupported schema target.");
+    expect(upgradeTarget()).toBe(62);
+    expect(() => schemaTarget(63)).toThrow("Unsupported schema target.");
     expect(claimSlotMigration.name).toBe("registration-claim-slots");
     expect(claimSlotChecksum).toBe(createHash("sha256").update(`60\0registration-claim-slots\0${claimSlotMigration.sql}`).digest("hex"));
     expect(structuralSteps(59, 60)).toEqual([{ version: 60, name: claimSlotMigration.name, checksum: claimSlotChecksum }]);
@@ -148,8 +148,8 @@ describe("schema step 60: registration claim slots", () => {
 
   it("fences both tables from the start, adds its guards as the step's own and changes no trigger below 60", () => {
     expect(CLAIM_SLOT_SECURITY_TABLES).toEqual(["registration_claim_floor", "registration_claim_slots"]);
-    expect(SECURITY_COVERAGE.at(-2)).toEqual({ version: 60, tables: CLAIM_SLOT_SECURITY_TABLES, triggers: claimSlotFenceTriggers });
-    expect(STEP_TRIGGERS.at(-2)).toEqual({ version: 60, triggers: claimSlotTriggers });
+    expect(SECURITY_COVERAGE.find(step => step.version === 60)).toEqual({ version: 60, tables: CLAIM_SLOT_SECURITY_TABLES, triggers: claimSlotFenceTriggers });
+    expect(STEP_TRIGGERS.find(step => step.version === 60)).toEqual({ version: 60, triggers: claimSlotTriggers });
     expect(claimSlotFenceTriggers.map(trigger => trigger.name)).toEqual([
       "security_registration_claim_floor_insert", "security_registration_claim_floor_update", "security_registration_claim_floor_delete",
       "security_registration_claim_slots_insert", "security_registration_claim_slots_update", "security_registration_claim_slots_delete",

@@ -6,7 +6,7 @@ import { Button } from "@/components/ui/button";
 import { SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { useI18n } from "@/i18n/provider";
 import { cn } from "@/lib/utils";
-import type { TestSummaryEntry } from "@/shared/contracts/verification-history";
+import type { TelemetryEntry as TestSummaryEntry } from "./telemetry-types";
 import {
   dominantPhase, formatBytes, formatCpu, formatDuration, knownResourceReason, knownSourceReason, phaseSegments, resourceStatus, runFacts, runResources, worktreeLabel,
 } from "./telemetry-model";
@@ -67,7 +67,7 @@ export function RunDetail({ entry, selected, selectionFull, onToggleSelection }:
 
       <section aria-labelledby="run-resources" className="space-y-3">
         <div className="flex flex-wrap items-center gap-2"><h3 id="run-resources" className="text-sm font-semibold">{t("analysis.resources")}</h3><ResourceBadge status={status} /></div>
-        {resources ? <>
+        {resources && status !== "legacy_unknown" ? <>
           <dl className="grid grid-cols-[1fr_auto] gap-x-3 gap-y-1.5 text-sm">
             <Row label={t("analysis.peakMemory")} value={<Value text={formatBytes(resources.peakSampledRssBytes)} />} />
             <Row label={t("analysis.peakCpu")} value={<Value text={formatCpu(resources.peakSampledCpuPercent, locale)} />} />

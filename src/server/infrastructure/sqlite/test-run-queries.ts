@@ -1,4 +1,5 @@
-import type { PendingTestRun, TestRunStatusRecord, TestRunRequester, HumanTestRunRequester, VerificationRequester } from "@/server/state-store";
+import { findTestRunIntents, insertTestRunOrigin, readTestRunOrigin } from "./test-run-origin";
+import type { TestRunOrigin, StoredTestIntent, PendingTestRun, TestRunStatusRecord, TestRunRequester, HumanTestRunRequester, VerificationRequester } from "@/server/state-store";
 import type { TestEnvironmentMode, TestRun, TestRunPhase } from "@/shared/contracts";
 import Database from "better-sqlite3";
 import { humanTestRequesterSchema, emptyTelemetry, emptyRunResources, resourceReason, type TestRunAdministrationAuditEntry, type TestRunAdministrationRecord } from "@/server/modules/verification";
@@ -207,11 +208,31 @@ export class TestRunQueries {
     } catch { throw new Error("Human test attribution is unavailable."); }
   }
 
-  saveTestRun(run: TestRun, idempotencyKey?: string, requester?: VerificationRequester): void {
+  testRunRegistrationId(runId: string): string | null {
+    // Two primary-key probes. A surviving summary identifies a registration
+    // but cannot provide process-ownership or cleanup evidence.
+    const rows = this.database.prepare(`SELECT project_id FROM test_runs WHERE id=?
+      UNION SELECT project_id FROM test_run_summaries WHERE run_id=?`).all(runId, runId) as { project_id: string }[];
+    if (rows.length > 1) throw new Error("Inconsistent test run registration.");
+    return rows[0]?.project_id ?? null;
+  }
+
+  getTestRunOrigin(runId: string): TestRunOrigin | null {
+    return readTestRunOrigin(this.database, runId);
+  }
+
+  findTestRunIntents(credentialId: string, generation: number, key: string): StoredTestIntent[] {
+    return findTestRunIntents(this.database, credentialId, generation, key);
+  }
+
+  saveTestRun(run: TestRun, idempotencyKey?: string, requester?: VerificationRequester, origin?: TestRunOrigin): void {
     this.database.transaction(() => {
       // Attribution is insert-only and atomic with the first run write.
-      if (requester && this.hasTestRun(run.id)) throw new Error("Test requester is immutable.");
-      this.saveRunAndSummary(run, idempotencyKey);
+      if ((requester || origin) && this.hasTestRun(run.id)) throw new Error("Test requester is immutable.");
+      if (origin && requester) throw new Error("Conflicting test requester.");
+      // Registry keys never enter the legacy (actor, key) namespace.
+      this.saveRunAndSummary(run, origin ? undefined : idempotencyKey);
+      if (origin) insertTestRunOrigin(this.database, run, origin, idempotencyKey);
       if (requester && "kind" in requester) {
         const parsed = humanTestRequesterSchema.parse(requester);
         if (parsed.projectId !== run.projectId || parsed.sessionOwner !== run.actor) throw new Error("Invalid test requester.");
@@ -274,11 +295,12 @@ export class TestRunQueries {
     return this.database.transaction(() => new TestSummaryQueries(this.database).prune())();
   }
 
-  /** Append-only local-administrator audit in the shared controller audit table. Details are bounded by the caller's validation. */
+  /** Append-only administrator audit in the shared controller audit table. Details are bounded by the caller's validation. */
   recordTestRunAdministration(entry: TestRunAdministrationAuditEntry): void {
     const { event, ...details } = entry;
-    this.database.prepare("INSERT INTO controller_audit_events(event_type, actor, details_json, created_at) VALUES (?, 'local-admin', ?, ?)")
-      .run(event, JSON.stringify(details), new Date().toISOString());
+    const actor = entry.actor?.kind === "account" ? `account:${entry.actor.accountId}` : entry.actor?.kind ?? "local-admin";
+    this.database.prepare("INSERT INTO controller_audit_events(event_type, actor, details_json, created_at) VALUES (?, ?, ?, ?)")
+      .run(event, actor, JSON.stringify(details), new Date().toISOString());
   }
 
   /** Newest administrator events for one exact run ID; bounded by `limit`. */

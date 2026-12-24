@@ -101,10 +101,6 @@ export interface HumanRuntimeAuthority extends ProviderRuntimeSession {
   readonly membershipRevision: number;
   readonly permissions: readonly RuntimeAction[];
 }
-export interface HumanVerificationAuthorizer {
-  captureHumanVerificationAuthority(actor: ProviderSessionActor, projectId: string): { authority: HumanRuntimeAuthority; reference: RetainedProviderSession };
-  validateHumanVerificationAuthority(authority: HumanRuntimeAuthority, reference: RetainedProviderSession, projectId: string): void;
-}
 /** Synchronous current-state checks on the admitted connection; never borrows the provider. */
 export interface ProviderSessionAuthority {
   isCurrentProviderSession(actor: ProviderSessionActor, now: string): boolean;

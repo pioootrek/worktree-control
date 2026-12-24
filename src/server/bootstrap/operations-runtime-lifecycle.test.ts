@@ -130,7 +130,7 @@ describe("joint runtime and claim composition", () => {
     for (const activeMode of ["open", "token", "better-auth"]) {
       const built = buildOperationsRuntime({ ...options, activeMode });
       if (!built.supported) throw new Error("expected supported runtime");
-      expect(built.registry.ids()).toHaveLength(88);
+      expect(built.registry.ids()).toHaveLength(102);
       for (const id of [...shared, ...human]) {
         expect(built.registry.availableOn(id, "api"), id).toBe(true);
         expect(built.registry.availableOn(id, "unix"), id).toBe(true);
@@ -301,7 +301,7 @@ describe("configuration on the registration lifecycle", () => {
     expect(await f.call("claim.acquire", main, holder)).toMatchObject({ ok: true });
     for (const session of [holder, stranger]) {
       expect(await f.call("test_preset.list", registration, session)).toMatchObject({ ok: true, value: { worktrees: [
-        { worktreePath: main.worktreePath, presets: [{ enqueueable: false }] },
+        { worktreePath: main.worktreePath, presets: [{ enqueueable: session === holder }] },
         { worktreePath: other.worktreePath, presets: [{ enqueueable: false }] },
       ] } });
     }

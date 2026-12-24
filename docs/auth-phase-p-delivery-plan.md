@@ -489,6 +489,27 @@ and audit, check holder and other-session writes, revocation and revision
 conflicts, and compare the two dashboards after a refresh. Exercise preset
 discovery separately from test execution.
 
+## D3-7 test runs and the queue
+
+The base is `49a9a139` (PR #215, schema 61). The
+[test run operations](authorization-contract.md#local-test-runs-and-the-queue-d3-7)
+bring the registry from 88 to 102 operations. Schema step 62 stores the
+[origin of each run](architecture.md#test-run-origins-schema-step-62-integration-branch-only),
+which closes the intent lookup deferred from D2 (`6d680061`).
+[Rows 4.2 to 4.11, 6.6, 6.7 and 6.9](authorization-operation-dispositions.md#54-family-4-verification-and-test-runs)
+apply.
+
+| Retired access | Replacement |
+| --- | --- |
+| Test tools and the queue resource on `/mcp`, installation and scoped | `test_run.*` and `test_queue.*` on the operations endpoint |
+| `wait_for_status_change` | `test_run.wait` |
+| Token routes for runs, history, metrics and the queue limit | The same operations under `/api/operations` |
+| Cookie `/api/runtime/tests` and `HumanVerificationService` | The same operations with provider session checks |
+| CLI and socket `test-run inspect` and `test-run stop` | `test_run.admin_inspect` and `test_run.admin_stop` |
+| `testRuns` and `testQueue` in the dashboard aggregate | Per-registration history and the queue read on both dashboards |
+
+Use `node:test:test-runs` for focused checks.
+
 ## Explicit deferrals and exclusions
 
 | Old path / unfinished obligation | Why it remains | Deleting or resolving step |
@@ -496,13 +517,10 @@ discovery separately from test execution.
 | `GET /api/dashboard` in `http-server.ts`, socket `dashboard` in `bootstrap/project-administration.ts` | `project-management.ts` still uses `gateway.dashboard()` for the local `doctor` report | D3-8 removes the aggregate dependency of the local report |
 | `GET /api/dashboard` and `GET /api/dashboard/live` in `http-server.ts` | `reconcile` in `features/dashboard/use-dashboard.ts` still needs the fields listed below | Remove each field with its family. D3-8 deletes the final aggregate endpoints |
 | `GET /api/events` in `http-server.ts` | `connectDashboardEvents` in `dashboard-events.ts` supplies refresh notifications to `useDashboard` | D3-8 replaces the subscription with `events.subscribe`. Events confer no authority |
-| `/api/runtime/tests` in `authentication-http.ts` | Legacy test admission refuses a live claim because it cannot prove the exact holder | D3-7 replaces test operations |
-| `wait_for_status_change` in `mcp-runtime.ts` and `scoped-runtime-tools.ts` | Only test runs still use this tool after D3-3c moves project waits to `project.wait` | D3-7 moves the run target to `test_run.wait` and removes the tool |
-| Capacity and test queue resources on `/mcp` in `mcp-runtime.ts` and `scoped-diagnostics-tools.ts` | Neither resource is a project read | D3-7 replaces the queue, D3-8 capacity. E removes the empty router and F removes legacy mode |
+| Capacity resource on `/mcp` in `mcp-runtime.ts` and `scoped-diagnostics-tools.ts` | It is not a project read | D3-8 replaces capacity. E removes the empty router and F removes legacy mode |
 | Internal `IdentityService.describeIdentity` calls | `dev-vault-service.ts`, `UserSchedules.authorize` in `src/cli/index.ts` and `remote-verification-controller.ts` recheck existing actors | D3-9, D3-10 and D3-12 replace those readers. D3-1a retired owner sessions and preserved historical author IDs |
 | Unmounted owner UI in `src/features/dev-vault/` (`owner-connect-form.tsx`, `use-owner-session.ts`, `owner-session.ts`, `owner-signer.ts`, `project-vault.tsx` and its panels) | The dashboard shows an unavailable notice. `vault-client.ts` refuses owner access locally. Only a test double in `vault-flow.test.ts` still exercises the historical signing flow | D3-9 replaces owner proof and removes the remaining owner components when the secrets role takes over |
 | Sensitive output field allowlists (D5) and source-reading residues (D8) | different application resources and awaited effects | each affected family, with exact DTO and await-site assertions |
-| Intent origin lookup and proof (`6d680061`, deferred D2) | first real cancellation/recovery consumer | D3-7 |
 | Backup handoff adapter (deferred D3) | post-shutdown release differs from ordinary operations | D3-11 |
 | Vault recovery semantics (deferred D4) | encryption and independent grants need dedicated reading | D3-9 |
 
@@ -521,7 +539,7 @@ still supplies the following fields.
   D3-8 removes the remaining snapshot metadata and discovery diagnostics.
 - Claim details come from project reads and resource samples from
   `runtime.metrics`. D3-6 moves configuration and test presets to registration operations.
-- D3-7 owns test runs, history and the queue. D3-8 owns storage, capacity,
+- Test runs, history and the queue come from the D3-7 operations. D3-8 owns storage, capacity,
   Godot web export, MCP status and the listen address of the open-mode banner.
   The listener kind in `session.describe` cannot supply a host and port.
 

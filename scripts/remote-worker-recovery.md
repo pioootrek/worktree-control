@@ -42,10 +42,10 @@ worker installation, so it is not part of every CI integration run.
 1. Commit the intended implementation. Through Worktree Control, obtain the
    registered project, exact checkout from `project_worktrees` (older
    controllers use `list_worktrees`), and available
-   presets from `list_test_presets`. The parent prepares dependencies and runs
+   presets from `test_preset_list` (older controllers: `list_test_presets`). The parent prepares dependencies and runs
    the managed build preset serially before this test. Changing `package.json`
    invalidates the build fingerprint even though production code is unchanged.
-2. Use `run_test` with that checkout and preset
+2. Use `test_run_enqueue` (older controllers: `run_test`) with that checkout and preset
    `node:test:integration:remote-recovery`. The public command is
    `pnpm test:integration:remote-recovery`. Both the script and test check the
    integration build fingerprint. Reuse one idempotency key for transport

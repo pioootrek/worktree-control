@@ -34,12 +34,19 @@ test("the real dashboard configures, queues, cancels, and retains managed test r
 
     await selectDashboardProject(page, "project-b");
     await launch("test:hold");
-    await expect(screen.getByText("Queue position: 1", { exact: true })).toBeVisible();
+    // The list carries no queue position; the run's live status does.
+    await screen.getByRole("button", { name: "Result: test:hold · main", exact: true }).first().click();
+    const status = page.locator("[data-test-run-status]");
+    await expect(status).toContainText("Queue position1");
+    await page.keyboard.press("Escape");
+    await expect(status).toHaveCount(0);
     await page.getByRole("button", { name: "System", exact: true }).click();
     await expect(page.getByRole("menuitem").filter({ hasText: "Open test queue settings" })).toContainText("+1");
     await page.keyboard.press("Escape");
-    await screen.getByRole("button", { name: "Cancel test", exact: true }).click();
-    await expect(screen.getByRole("button", { name: "Cancel test", exact: true })).toHaveCount(0);
+    // The active card and the list may both offer the control for the one queued run.
+    const cancel = screen.getByRole("button", { name: "Cancel run: test:hold · main", exact: true });
+    await cancel.first().click();
+    await expect(cancel).toHaveCount(0);
     await screen.getByRole("tab", { name: "History", exact: true }).click();
     await expect(screen.getByRole("tabpanel").locator("tbody tr").filter({ hasText: "test:hold" })).toContainText("Cancelled");
 
@@ -49,7 +56,8 @@ test("the real dashboard configures, queues, cancels, and retains managed test r
     await expect(hold).toContainText("Passed", { timeout: 15_000 });
     await hold.getByRole("button", { name: "Result: test:hold · main", exact: true }).click();
     const details = page.getByRole("dialog");
-    await expect(details.locator("pre").first()).toContainText("verification project-a:main hold");
+    await details.getByRole("button", { name: "Show output", exact: true }).click();
+    await expect(details.locator("[data-test-output]")).toContainText("verification project-a:main hold");
     await expect(details).toContainText("Source matched at observation points");
     await page.keyboard.press("Escape");
     await page.getByRole("button", { name: "System", exact: true }).click();
@@ -60,7 +68,8 @@ test("the real dashboard configures, queues, cancels, and retains managed test r
     const failed = screen.getByRole("tabpanel").locator("tbody tr").filter({ hasText: "test:fail" });
     await expect(failed).toContainText("Failed");
     await failed.getByRole("button", { name: "Result: test:fail · main", exact: true }).click();
-    await expect(details).toContainText("The test process exited with code 9.");
+    await expect(status).toContainText("Exit code9");
+    await expect(status).toContainText("The run ended with an error; see its output.");
   } finally {
     await page.close();
     await fixture.close();

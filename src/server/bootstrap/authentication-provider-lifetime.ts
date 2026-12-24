@@ -7,7 +7,6 @@ import {
   type AuthenticationProviderRuntime, type AuthenticationProviderStorage, type AuthenticationService,
   type ProviderConfiguration, type ProviderMaintenanceState, type ProviderInvalidation,
 } from "../modules/authentication";
-import { ProviderVerificationApplication, type ProviderVerificationPort } from "../modules/authentication";
 import { AuthenticationHttp } from "../transports/authentication-http";
 import type { ProviderSessionAuthority } from "../modules/identity";
 import type { SqliteStateStore } from "../sqlite-store";
@@ -156,9 +155,8 @@ export interface ControllerOperationSessionAuthority {
   resolveRequest: AuthenticationProviderRuntime["resolveRequest"];
 }
 
-/** Only verification still binds an application to the provider browser adapter. */
 interface BrowserAuthenticationInput {
-  origin: string; verification?: ProviderVerificationPort;
+  origin: string;
   /** Temporary Unix fixtures only. A real listener derives its peer from the socket. */
   trustedFixturePeer?: string;
 }
@@ -444,12 +442,11 @@ export function createControllerAuthentication(d: ControllerAuthenticationOption
         await d.store.admission.run(guard);
         if (value.disposed || !value.issuanceBounded) throw new AuthenticationProviderError("provider_unavailable", "Authentication provider is unavailable.");
         if (browser) {
-          if (browser.binding.origin !== binding.origin || browser.binding.verification !== binding.verification
+          if (browser.binding.origin !== binding.origin
             || browser.binding.trustedFixturePeer !== binding.trustedFixturePeer) throw new ProviderAdminError("configuration_invalid");
           return browser.adapter;
         }
         const adapter = new AuthenticationHttp({ origin: binding.origin, runtime: value, admission: d.store.admission,
-          verification: binding.verification && new ProviderVerificationApplication(binding.verification),
           maintenance, assertAvailable: guard,
           trustedFixturePeer: binding.trustedFixturePeer,
           budget: requestBudget, maxInFlight: CONTROLLER_AUTHENTICATION_POLICY.maxInFlight, limits: CONTROLLER_AUTHENTICATION_POLICY.limits,

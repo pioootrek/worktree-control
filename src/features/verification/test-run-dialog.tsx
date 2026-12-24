@@ -6,29 +6,20 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, Di
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Play } from "lucide-react";
-import type { Mutate } from "@/features/control-client";
 import { useI18n } from "@/i18n/provider";
-import type { TranslationKey } from "@/i18n/messages";
-import type { ReadFailure } from "@/features/projects/project-management-model";
 import { presetsIn, readFailureText, type ConfiguredSnapshot } from "@/features/configuration/configuration-model";
 import type { ConfigurationControls } from "@/features/configuration/use-configuration-session";
-import { TestPanel } from "./test-panel";
+import { TestPanel, type EnqueueControls } from "./test-panel";
+import { discoveryFailureText } from "./test-run-model";
 
-/** What a failed `test_preset.list` says: discovery runs on its own triggers, so the configuration-read text would mislead. */
-const DISCOVERY_KEYS: Readonly<Record<ReadFailure, TranslationKey>> = Object.freeze({
-  access: "tests.discovery.access",
-  busy: "tests.discovery.busy",
-  unavailable: "tests.discovery.unavailable",
-  failed: "tests.discovery.failed",
-});
+export type { EnqueueControls };
 
 /**
  * Queues a test from the installation dashboard. A failed enqueue or preset write is shown inside the dialog by
- * `TestPanel`, never through the dashboard's error line behind the modal; `setError` is accepted for the caller's
- * sake and not used.
+ * `TestPanel`, never through the dashboard's error line behind the modal.
  */
-export function TestRunDialog({ snapshots, configuration, mutate }: {
-  snapshots: ConfiguredSnapshot[]; configuration: ConfigurationControls; mutate: Mutate; setError?: (message: string | null) => void;
+export function TestRunDialog({ snapshots, configuration, enqueue }: {
+  snapshots: ConfiguredSnapshot[]; configuration: ConfigurationControls; enqueue: EnqueueControls;
 }) {
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
@@ -36,13 +27,13 @@ export function TestRunDialog({ snapshots, configuration, mutate }: {
     <DialogTrigger asChild><Button disabled={!snapshots.length}><Play aria-hidden />{t("tests.run")}</Button></DialogTrigger>
     <DialogContent closeLabel={t("common.close")} className="sm:max-w-lg">
       <DialogHeader><DialogTitle>{t("tests.run")}</DialogTitle><DialogDescription>{t("testView.runDescription")}</DialogDescription></DialogHeader>
-      {open ? <RunForm snapshots={snapshots} configuration={configuration} mutate={mutate} onQueued={() => setOpen(false)} /> : null}
+      {open ? <RunForm snapshots={snapshots} configuration={configuration} enqueue={enqueue} onQueued={() => setOpen(false)} /> : null}
     </DialogContent>
   </Dialog>;
 }
 
-function RunForm({ snapshots, configuration, mutate, onQueued }: {
-  snapshots: ConfiguredSnapshot[]; configuration: ConfigurationControls; mutate: Mutate; onQueued: () => void;
+function RunForm({ snapshots, configuration, enqueue, onQueued }: {
+  snapshots: ConfiguredSnapshot[]; configuration: ConfigurationControls; enqueue: EnqueueControls; onQueued: () => void;
 }) {
   const { t } = useI18n();
   const [projectId, setProjectId] = useState(snapshots[0]?.project.id ?? "");
@@ -54,7 +45,7 @@ function RunForm({ snapshots, configuration, mutate, onQueued }: {
   // Presets not discovered yet, refused or failed with nothing kept leave none to offer, and say why. A failure that
   // kept the last discovery leaves its presets usable and marks them as possibly stale. A worktree the discovery
   // does not cover is not yet discovered, not empty. A Git discovery error of the snapshot is always shown.
-  const presetsFailure = snapshot.presetsFailure ? t(DISCOVERY_KEYS[snapshot.presetsFailure]) : null;
+  const presetsFailure = snapshot.presetsFailure ? discoveryFailureText(snapshot.presetsFailure, t) : null;
   const presetsProblem = snapshot.presets === null
     ? presetsFailure ?? t("tests.discoveryPending")
     : selected && presets === null ? t("tests.worktreeNotDiscovered") : null;
@@ -78,6 +69,6 @@ function RunForm({ snapshots, configuration, mutate, onQueued }: {
     <TestPanel key={JSON.stringify([snapshot.project.id, selected?.path])} projectId={snapshot.project.id} worktreePath={selected?.path ?? ""} presets={presets?.presets ?? []}
       discoveryError={discoveryError} discoveryWarning={discoveryWarning}
       configuration={snapshot.configuration} configurationFailure={configurationFailure} session={configuration.session} access={configuration.access} mappingVersion={configuration.mappingVersion(snapshot.project.id)}
-      mutate={mutate} onQueued={onQueued} />
+      enqueue={enqueue} onQueued={onQueued} />
   </div>;
 }

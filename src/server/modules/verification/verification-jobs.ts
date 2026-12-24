@@ -1,4 +1,4 @@
-import type { VerificationRequester } from "@/server/state-store";
+import type { ClaimHolder, TestRunOrigin } from "@/server/state-store";
 import type { ResolvedTestEnvironment } from "@/server/modules/environments";
 import type { TestCommand } from "@/server/test-command";
 import type { TestSourceObserver } from "@/server/test-source-attribution";
@@ -8,7 +8,10 @@ import type { VerificationPreparationContext } from "./preparation-session";
 export interface EnqueueTestInput {
   /** Only trusted application adapters may supply a durable execution identity. */
   runId?: string;
-  requester?: VerificationRequester;
+  /** Local registry jobs persist this snapshot with the first queue write. */
+  origin?: TestRunOrigin;
+  /** Synchronous, admitted, detached from request cancellation. Throws on denial. */
+  reauthorize?(run: Readonly<TestRun>, origin: TestRunOrigin): void;
   preparation?: VerificationPreparation;
   projectId: string;
   worktree: Worktree;
@@ -46,9 +49,10 @@ export interface VerificationPreparation {
 export interface VerificationJobs {
   status(): TestQueueStatus;
   setLimit(limit: number): TestQueueStatus;
-  enqueue(input: EnqueueTestInput): TestRun;
+  enqueue(input: EnqueueTestInput, commit?: () => void): TestRun;
+  /** Registry authorization is a prerequisite. Recheck exact ownership before committing. */
+  cancelIntent?(runId: string, session: ClaimHolder, commit: () => void): TestRun;
   cancel(runId: string, actor: string, revalidate?: () => void): Promise<TestRun>;
-  configureRequesterAuthorizer?(authorize: (run: TestRun, requester: VerificationRequester) => void): void;
   revalidateRequester?(runId: string): void;
   configureSourceObserver?(observer: TestSourceObserver): void;
   /** `presetArgs` are the caller arguments; a retry with different ones is a conflict. */

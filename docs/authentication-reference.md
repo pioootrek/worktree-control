@@ -479,6 +479,9 @@ open; this backend workflow does not mount a public login listener.
 
 ### Human finite verification (P2b2)
 
+This section describes the release candidate. On the integration branch use
+the [test run operations](authentication.md#run-tests-integration-branch).
+
 Protected `runtime-access set` accepts `operator` with exactly `["tests:run"]`,
 or an explicit subset including that action. It adds no default grants and
 implies no project read, claim, runtime control, profile, configuration or ENV

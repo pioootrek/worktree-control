@@ -9,6 +9,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { AdminRequestError, listenAdminSocket, requestAdminSocket } from "./admin-socket";
 import { claimOperationIds } from "../shared/contracts/claims";
 import { runtimeOperationIds } from "../shared/contracts/runtime-operations";
+import { testRunMutationIds, testRunOperationIds } from "../shared/contracts/test-run-operations";
 import type { OperationsHttpRuntime } from "./transports/operations-http";
 import { parseProviderAdminCommand } from "./modules/authentication";
 
@@ -22,10 +23,13 @@ function directory(): string {
 }
 
 describe("admin socket", () => {
-  it("routes the four claim and six runtime commands to the unix operations listener, never the legacy handler", async () => {
+  it("routes the claim, runtime and test-run commands to the unix operations listener, never the legacy handler", async () => {
     const path = join(directory(), "state", "admin.sock");
     const legacy = vi.fn();
-    const ids = [...claimOperationIds, ...runtimeOperationIds];
+    const ids = [...claimOperationIds, ...runtimeOperationIds, ...testRunOperationIds];
+    // The kinds the registry gives them; only the wait is a stream and only the lookup a query.
+    const kind = (id: string) => id === "test_run.wait" ? "stream" : id === "test_run.lookup_intent" ? "query"
+      : id.startsWith("claim.") || (id.startsWith("runtime.") && id !== "runtime.metrics") || testRunMutationIds.some(write => write === id) ? "mutation" : "read";
     const release = (operation: { id: string }, _context: unknown, _input: unknown, options: { commit(value: object): void }) => {
       options.commit({ operation: operation.id });
       return { status: "committed" };
@@ -33,8 +37,8 @@ describe("admin socket", () => {
     const runtime = {
       supported: true, eligible: () => true, runtime: { now: Date.now },
       mint: async (listener: string) => ({ ok: listener === "unix", context: {} }),
-      registry: { idsOn: () => ids, get: (id: string) => ({ id, kind: id === "runtime.metrics" ? "read" : "mutation" }) },
-      runner: { readRelease: vi.fn(release), mutationRelease: vi.fn(release) },
+      registry: { idsOn: () => ids, get: (id: string) => ({ id, kind: kind(id) }) },
+      runner: { readRelease: vi.fn(release), queryRelease: vi.fn(release), mutationRelease: vi.fn(release), waitRelease: vi.fn(release) },
     };
     const admin = await listenAdminSocket(path, legacy, runtime as unknown as OperationsHttpRuntime);
     cleanups.push(() => admin.close());
@@ -42,10 +46,13 @@ describe("admin socket", () => {
       const result = await requestAdminSocket(path, {}, 5_000, 1024, {
         path: `/api/operations/${id}`, decode: (status, body) => ({ status, body }),
       });
-      expect(result).toEqual({ status: 200, body: { operation: id } });
+      expect(result, id).toEqual({ status: 200, body: { operation: id } });
     }
-    expect(runtime.runner.readRelease).toHaveBeenCalledOnce();
-    expect(runtime.runner.mutationRelease).toHaveBeenCalledTimes(9);
+    const released = (method: ReturnType<typeof vi.fn>) => method.mock.calls.map(([operation]) => (operation as { id: string }).id);
+    expect(released(runtime.runner.waitRelease)).toEqual(["test_run.wait"]);
+    expect(released(runtime.runner.queryRelease)).toEqual(["test_run.lookup_intent"]);
+    expect(released(runtime.runner.mutationRelease)).toEqual(ids.filter(id => kind(id) === "mutation"));
+    expect(released(runtime.runner.readRelease)).toEqual(ids.filter(id => kind(id) === "read"));
     expect(legacy).not.toHaveBeenCalled();
   });
 
@@ -137,6 +144,23 @@ describe("admin socket", () => {
     // Positive control: the same listener still dispatches its other commands.
     expect(await requestAdminSocket(path, { command: "status" })).toEqual({ ok: true });
     expect(seen).toEqual([{ command: "status" }]);
+  });
+
+  it("refuses the removed test-run-admin command before any handler, so it can neither inspect nor stop a run (D3-7)", async () => {
+    const path = join(directory(), "state", "admin.sock");
+    const execute = vi.fn(() => ({ ok: true }));
+    const admin = await listenAdminSocket(path, execute);
+    cleanups.push(() => admin.close());
+    const runId = "4f9a8b8e-3c51-4c55-9a0f-1d6d5a3f0b21";
+    for (const body of [
+      { command: "test-run-admin", action: "inspect", runId },
+      { command: "test-run-admin", action: "stop", runId, reason: "stuck run", waitMs: 0, requestId: "request-0001" },
+      { command: "test-run-admin" },
+    ]) {
+      await expect(requestAdminSocket(path, body)).rejects.toEqual(new AdminRequestError(undefined, "Unknown admin operation."));
+    }
+    expect(execute).not.toHaveBeenCalled();
+    expect(await requestAdminSocket(path, { command: "status" })).toEqual({ ok: true });
   });
 
   it("accepts larger bodies only for project commands", async () => {

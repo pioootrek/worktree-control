@@ -1,4 +1,5 @@
 // test-tier: heavy (network listeners, durable SQLite stores)
+import { TEST_RUN_TOOLS } from "@/server/transports/test-run-expectations-fixture";
 import { CONFIG_TOOLS, PROFILE_TOOLS, TEST_CONFIG_TOOLS } from "./configuration-expectations-fixture";
 import { existsSync, readFileSync } from "node:fs";
 import { createServer, request as httpRequest, type IncomingMessage, type Server as HttpServer, type ServerResponse } from "node:http";
@@ -55,7 +56,7 @@ const TOKEN_TOOLS = ["account_token_issue", "account_token_revoke"];
 const ORDINARY_TOOLS = ["claim_acquire", "claim_release", "claim_renew", ...CONFIG_TOOLS, ...EXPECTED_KNOWLEDGE_AGENT_TOOLS, ...PROFILE_TOOLS, "project_archive", "project_create", "project_list",
   "project_restore", "project_status", "project_wait", "project_worktrees", "registration_attach", "registration_detach", "registration_move",
   // D3-5: the five runtime tools; no runtime_force_stop on MCP.
-  "runtime_metrics", "runtime_restart", "runtime_start", "runtime_stop", "runtime_switch", "session_describe", ...TEST_CONFIG_TOOLS];
+  "runtime_metrics", "runtime_restart", "runtime_start", "runtime_stop", "runtime_switch", "session_describe", ...TEST_CONFIG_TOOLS, ...TEST_RUN_TOOLS];
 const TOKEN = /^wts_([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})_[0-9a-f]{64}$/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 /** A valid token ID that carries hexadecimal letters, so its uppercase form is a different, invalid ID. */

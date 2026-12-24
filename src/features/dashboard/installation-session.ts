@@ -1,4 +1,4 @@
-import type { ControllerDashboardResponse, ProjectSnapshot } from "@/shared/contracts";
+import type { AggregateProjectSnapshot as ProjectSnapshot, ControllerDashboardResponse } from "@/shared/contracts";
 import type { ProjectId, ProjectListItem, ProjectReadCredential, ProjectStatusResult, RegistrationSummary, SessionDescription } from "@/features/projects/project-reads-client";
 
 /**
@@ -39,13 +39,13 @@ export function installationCredential(token: string): ProjectReadCredential | n
  * aggregate without an authentication block (an older answer) is accepted; one
  * naming another mode is a race with a mode change or a foreign answer.
  */
-export function aggregateMatchesSession(session: SessionDescription, dashboard: ControllerDashboardResponse): boolean {
+export function aggregateMatchesSession(session: SessionDescription, dashboard: Pick<ControllerDashboardResponse, "authentication">): boolean {
   return dashboard.authentication === undefined || dashboard.authentication.mode === session.mode;
 }
 
-export interface RegistryJoin {
+export interface RegistryJoin<S extends ProjectSnapshot = ProjectSnapshot> {
   /** Aggregate snapshots of listed registrations, in aggregate order, with the registry's summary fields. */
-  projects: ProjectSnapshot[];
+  projects: S[];
   /**
    * Names of what the dashboard cannot show completely: a project whose
    * registrations the registry truncated, and a listed registration that the
@@ -61,7 +61,7 @@ export interface RegistryJoin {
  * registrations contributes nothing; a parentless registration is joined like
  * any other.
  */
-export function joinRegistry(items: readonly ProjectListItem[], snapshots: readonly ProjectSnapshot[]): RegistryJoin {
+export function joinRegistry<S extends ProjectSnapshot>(items: readonly ProjectListItem[], snapshots: readonly S[]): RegistryJoin<S> {
   const listed = new Map<string, RegistrationSummary>();
   const incomplete: string[] = [];
   const note = (name: string) => { if (!incomplete.includes(name)) incomplete.push(name); };
@@ -70,7 +70,7 @@ export function joinRegistry(items: readonly ProjectListItem[], snapshots: reado
     for (const registration of item.registrations) listed.set(registration.registrationId, registration);
   }
   const joined = new Set<string>();
-  const projects: ProjectSnapshot[] = [];
+  const projects: S[] = [];
   for (const snapshot of snapshots) {
     const summary = listed.get(snapshot.project.id);
     if (!summary || joined.has(summary.registrationId)) continue;

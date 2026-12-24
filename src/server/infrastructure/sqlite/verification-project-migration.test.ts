@@ -9,7 +9,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { OwnedSqliteDatabase, SqliteStateStore, inspectSchema } from "./index";
 import { initializeSchema } from "./migrations";
 import { verificationProjectChecksum, verificationProjectMigration } from "./verification-project-migration";
-import { WITHOUT_AUTHENTICATION_PROVIDER_STORAGE, rewindProviderSessionHistory } from "./fixtures/schema-rewind";
+import { WITHOUT_AUTHENTICATION_PROVIDER_STORAGE, rewindClaimSlots, rewindProviderSessionHistory } from "./fixtures/schema-rewind";
 
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
@@ -31,6 +31,8 @@ function fixture() {
   // revert only the new constraints/record. The two populated table shapes remain real v29.
   initializeSchema(db);
   db.pragma("foreign_keys=OFF");
+  // The run-origin triggers (62) name test_runs, so they go before it is rebuilt.
+  rewindClaimSlots(db);
   for (const [table, ...extras] of [["projects", ", 'none'", ", 'godot-web'"], ["test_runs", ", 'godot'"]]) {
     const sql = extras.reduce((current, extra) => current.replace(extra, ""), (db.prepare("SELECT sql FROM sqlite_master WHERE name=?").get(table) as { sql: string }).sql);
     const indexes = db.prepare("SELECT sql FROM sqlite_master WHERE type='index' AND tbl_name=? AND sql IS NOT NULL").all(table) as Array<{ sql: string }>;

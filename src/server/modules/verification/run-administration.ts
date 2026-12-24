@@ -1,11 +1,13 @@
+import type { TestRunPrincipal } from "@/server/state-store";
+import { TestQueueError, type RegistryTestJobs } from "./registry-jobs";
 import { admitWithRetry, type DatabaseAdmission } from "@/server/database-admission";
 import type { TestRun } from "@/shared/contracts";
 import {
-  administrativeStopAction, nextStep, resolveRun, type AdministrableTestJobs, type AdministrativeStopAction, type RunResolutionReason,
+  administrativeStopAction, nextStep, resolveRun, type AdministrativeStopAction, type RunResolutionReason,
   type RunPersistenceState, type RunResolutionState, type TestRunOwnershipEvidence,
 } from "./run-ownership";
 
-/** The local OS account behind the owner-only admin socket, as seen by the controller itself. */
+/** The OS account of an audit row written by the admin socket before D3-7. New rows name an `actor` instead. */
 export interface AdministrativeOperator {
   kind: "local-admin-socket";
   uid: number | null;
@@ -17,7 +19,9 @@ export interface TestRunAdministrationAuditEntry {
   requestId: string;
   runId: string;
   projectId: string | null;
-  operator: AdministrativeOperator;
+  operator: AdministrativeOperator | null;
+  /** Absent only from rows that predate D3-7. */
+  actor?: TestRunPrincipal;
   reason: string;
   action?: StopAction;
   outcome?: RunResolutionState;
@@ -46,6 +50,8 @@ const MAX_WAIT_MS = 120_000;
 const POLL_MS = 100;
 const MAX_POLL_MS = 500;
 const AUDIT_READ_LIMIT = 10;
+/** `claimAuditActor` of an account; runs of the registry store it since D3-7. */
+const ACCOUNT_ACTOR = "account:";
 
 /** `undetermined`: the owner timed out or failed without returning its decision; an effect may have started. */
 export type StopAction = AdministrativeStopAction | "undetermined";
@@ -80,31 +86,25 @@ type RunProjection = ReturnType<typeof runProjection>;
 type OwnershipProjection = ReturnType<typeof ownershipProjection>;
 type DurableProjection = ReturnType<typeof durableProjection>;
 
-export class TestRunAdministrationError extends Error {
-  constructor(readonly code: "project_mismatch" | "maintenance", message: string) {
-    super(message);
-    this.name = "TestRunAdministrationError";
-  }
-}
-
 export interface TestRunAdministrationDependencies {
-  jobs: AdministrableTestJobs;
+  jobs: Pick<RegistryTestJobs, "administrativeEvidence" | "administrativeStopAdmitted">;
   audit: TestRunAdministrationAudit;
   admission: DatabaseAdmission;
-  operator(): AdministrativeOperator;
+  /** The stored kind of an account, read under the caller's admission. Actor strings name an account without its kind. */
+  accountKind?(accountId: string): "human" | "agent" | null;
   log?(event: string, details: Record<string, unknown>): void;
   now?(): number;
   sleep?(ms: number): Promise<void>;
 }
 
-/**
- * Protected local-operator inspection and stop of one exact test run. It is
- * reached only through the owner-only admin socket and never through the public
- * HTTP or MCP transports. It relies on the finite-job owner's live ownership
- * evidence: nothing is adopted, no saved PID is signalled, no record is rewritten
- * or removed, and queue capacity is released only by the owner's own finalization.
- */
-export class TestRunAdministration {
+export interface AuthorizedTestStop {
+  /** Outside admission after the registry commit. Rechecks in the same admission as audit and stop. */
+  stopAuthorized(input: { runId: string; reason: string; waitMs: number; requestId: string },
+    actor: TestRunPrincipal, recheck: () => void): Promise<TestRunStopResult>;
+}
+
+/** Internal projections only. The operation must gate command, error, audit and holder fields at release. */
+export class TestRunAdministration implements AuthorizedTestStop {
   private readonly now: () => number;
   private readonly sleep: (ms: number) => Promise<void>;
 
@@ -113,55 +113,43 @@ export class TestRunAdministration {
     this.sleep = dependencies.sleep ?? (ms => new Promise(resolve => { setTimeout(resolve, ms).unref?.(); }));
   }
 
-  async inspect(input: { runId: string; projectId?: string }): Promise<TestRunInspection> {
-    return this.dependencies.admission.run(() => {
-      const evidence = this.dependencies.jobs.administrativeEvidence(input.runId);
-      this.assertProject(evidence, input.projectId);
-      return this.inspection(input.runId, evidence, this.dependencies.audit.listTestRunAdministration(input.runId, AUDIT_READ_LIMIT));
-    });
+  private requesterKind(actor: string): ReturnType<typeof requesterKind> {
+    if (!actor.startsWith(ACCOUNT_ACTOR)) return requesterKind(actor);
+    return this.dependencies.accountKind?.(actor.slice(ACCOUNT_ACTOR.length)) ?? "other";
   }
 
-  async stop(input: { runId: string; projectId?: string; reason: string; waitMs: number; requestId: string }): Promise<TestRunStopResult> {
+  /** The caller holds admission. A missing record is reported, never treated as quiescence. */
+  inspectAdmitted(runId: string, includeAudit: boolean): TestRunInspection {
+    const evidence = this.dependencies.jobs.administrativeEvidence(runId);
+    const records = includeAudit ? this.dependencies.audit.listTestRunAdministration(runId, AUDIT_READ_LIMIT) : [];
+    return this.inspection(runId, evidence, records);
+  }
+
+  async stopAuthorized(input: Parameters<AuthorizedTestStop["stopAuthorized"]>[0], actor: TestRunPrincipal, recheck: () => void): Promise<TestRunStopResult> {
     const { jobs, audit, admission } = this.dependencies;
     const waitMs = Math.min(Math.max(0, Math.trunc(input.waitMs)), MAX_WAIT_MS);
-    const operator = this.dependencies.operator();
     const started = this.now();
     const deadline = started + waitMs;
-    const base = { requestId: input.requestId, runId: input.runId, operator, reason: input.reason };
-    // The request is durable before any effect. A refused project binding has no effect and no audit.
-    const before = await admission.run(() => {
-      const evidence = jobs.administrativeEvidence(input.runId);
-      this.assertProject(evidence, input.projectId);
-      audit.recordTestRunAdministration({ ...base, event: "test_run.admin_stop_requested", projectId: evidence?.run.projectId ?? null,
-        phaseBefore: evidence?.run.phase ?? null });
-      return evidence;
+    const base = { requestId: input.requestId, runId: input.runId, operator: null, actor, reason: input.reason };
+    // Authorize, audit and apply the owner's decision in one synchronous gate.
+    // Once the effect starts, even a failed checkpoint can mean a stop was sent.
+    const { before, action, failure } = await admission.run(() => {
+      recheck();
+      const before = jobs.administrativeEvidence(input.runId);
+      if (!before) throw new TestQueueError("run_not_found");
+      audit.recordTestRunAdministration({ ...base, event: "test_run.admin_stop_requested", projectId: before.run.projectId,
+        phaseBefore: before.run.phase });
+      try {
+        const action: StopAction = jobs.administrativeStopAdmitted(input.runId).action;
+        return { before, action, failure: null };
+      } catch (error) {
+        return { before, action: "undetermined" as const, failure: error ?? new Error("Stop failed.") };
+      }
     });
-    let action: StopAction = "none";
-    let failure: unknown = null;
-    let latest: TestRunOwnershipEvidence | null = before;
-    if (before) {
-      // The owner decides and applies the effect in one admitted phase. A slow
-      // finalization of a queued run must not hold this request past its budget.
-      const effect = jobs.administrativeStop(input.runId);
-      const settled = await this.within(effect, deadline);
-      if (settled === "timeout") {
-        action = "undetermined";
-        void effect.then(
-          value => this.dependencies.log?.("test_run.admin_stop_effect", { runId: input.runId, requestId: input.requestId, action: value.action }),
-          error => this.dependencies.log?.("test_run.admin_stop_failed", { runId: input.runId, requestId: input.requestId, error: String(error) }),
-        );
-      } else if (settled.ok) {
-        action = settled.value.action;
-      } else {
-        // Rejection may follow a cancellation effect, so it cannot prove `none`.
-        action = "undetermined";
-        failure = settled.error;
-      }
+    let latest = await this.evidence(input.runId);
+    for (let delay = POLL_MS; !failure && resolveRun(latest).state === "pending" && this.now() < deadline; delay = Math.min(delay * 2, MAX_POLL_MS)) {
+      await this.sleep(Math.min(delay, Math.max(1, deadline - this.now())));
       latest = await this.evidence(input.runId);
-      for (let delay = POLL_MS; !failure && resolveRun(latest).state === "pending" && this.now() < deadline; delay = Math.min(delay * 2, MAX_POLL_MS)) {
-        await this.sleep(Math.min(delay, Math.max(1, deadline - this.now())));
-        latest = await this.evidence(input.runId);
-      }
     }
     const resolution = resolveRun(latest);
     const outcome: RunResolutionState = failure ? "unresolved" : resolution.state;
@@ -174,16 +162,16 @@ export class TestRunAdministration {
       outcome,
       reason,
       nextStep: failure
-        ? `The controller refused or failed the stop request (${failureMessage(failure)}). Inspect the run with 'worktree-control test-run inspect ${input.runId}' before retrying.`
+        ? `The controller refused or failed the stop request (${failureMessage(failure)}). Inspect run ${input.runId} with test_run.admin_inspect before retrying.`
         : nextStep(resolution.reason, input.runId),
       waitedMs: Math.max(0, Math.round(this.now() - started)),
-      before: before ? { phase: before.run.phase, cleanup: before.run.telemetry?.cleanup ?? null } : null,
+      before: { phase: before.run.phase, cleanup: before.run.telemetry?.cleanup ?? null },
       run: latest ? runProjection(latest.run) : null,
       durableRecord: latest ? durableProjection(latest) : null,
     };
     await admitWithRetry(admission, () => audit.recordTestRunAdministration({
-      ...base, event: "test_run.admin_stop_result", projectId: latest?.run.projectId ?? before?.run.projectId ?? null,
-      action, outcome, outcomeReason: reason, phaseBefore: before?.run.phase ?? null,
+      ...base, event: "test_run.admin_stop_result", projectId: before.run.projectId,
+      action, outcome, outcomeReason: reason, phaseBefore: before.run.phase,
       phaseAfter: latest?.run.phase ?? null, cleanupAfter: latest?.run.telemetry?.cleanup ?? null,
       durablePhaseAfter: latest?.durable?.phase ?? null, persistenceAfter: latest?.persistence ?? null,
     }), { reserved: true, deadlineMs: 10_000 });
@@ -195,29 +183,13 @@ export class TestRunAdministration {
     return admitWithRetry(this.dependencies.admission, () => this.dependencies.jobs.administrativeEvidence(runId), { reserved: true, deadlineMs: 10_000 });
   }
 
-  private async within<T>(promise: Promise<T>, deadline: number): Promise<{ ok: true; value: T } | { ok: false; error: unknown } | "timeout"> {
-    const settled = promise.then(value => ({ ok: true as const, value }), error => ({ ok: false as const, error }));
-    let timer: NodeJS.Timeout | undefined;
-    // The decision is admitted synchronously or very soon; give it a short floor even with --wait-seconds 0.
-    const remaining = Math.max(1_000, deadline - this.now());
-    const timeout = new Promise<"timeout">(resolve => { timer = setTimeout(() => resolve("timeout"), remaining); timer.unref?.(); });
-    try { return await Promise.race([settled, timeout]); }
-    finally { if (timer) clearTimeout(timer); }
-  }
-
-  private assertProject(evidence: TestRunOwnershipEvidence | null, projectId: string | undefined): void {
-    if (projectId !== undefined && evidence && evidence.run.projectId !== projectId) {
-      throw new TestRunAdministrationError("project_mismatch", "The run does not belong to the specified project.");
-    }
-  }
-
   private inspection(runId: string, evidence: TestRunOwnershipEvidence | null, records: TestRunAdministrationRecord[]): TestRunInspection {
     const resolution = resolveRun(evidence);
     return {
       version: 1,
       runId,
       found: evidence !== null,
-      run: evidence ? runProjection(evidence.run) : null,
+      run: evidence ? { ...runProjection(evidence.run), requesterKind: this.requesterKind(evidence.run.actor) } : null,
       ownership: evidence ? ownershipProjection(evidence) : null,
       durableRecord: evidence ? durableProjection(evidence) : null,
       resolution: {
@@ -239,7 +211,7 @@ function failureMessage(error: unknown): string {
 
 /** Coarse requester class only; raw actors can carry MCP session or principal identifiers. */
 export function requesterKind(actor: string): "installation" | "human" | "agent" | "remote_worker" | "controller" | "other" {
-  if (actor === "local-user") return "installation";
+  if (actor === "installation" || actor === "operator" || actor === "local-user") return "installation";
   if (actor.startsWith("human:")) return "human";
   if (actor.startsWith("agent:")) return "agent";
   if (actor.startsWith("remote-worker:")) return "remote_worker";

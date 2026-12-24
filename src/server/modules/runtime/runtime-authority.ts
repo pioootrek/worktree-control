@@ -1,10 +1,8 @@
 import type { RuntimeAccessEntry, RuntimeAction } from "@/shared/contracts/runtime-access";
-import type { AuthenticatedPrincipal, HumanRuntimeAuthority, HumanVerificationAuthorizer } from "../identity";
+import type { AuthenticatedPrincipal, HumanRuntimeAuthority } from "../identity";
 
 /** Current-authority port; IdentityService re-reads credential, agent, delegation, ceiling and sponsor. */
 export interface RuntimeAuthorizer {
-  captureHumanVerificationAuthority?: HumanVerificationAuthorizer["captureHumanVerificationAuthority"];
-  validateHumanVerificationAuthority?: HumanVerificationAuthorizer["validateHumanVerificationAuthority"];
   authorizeRuntime(actor: AuthenticatedPrincipal, projectId: string, action: RuntimeAction): void;
   runtimeAccessFor(actor: AuthenticatedPrincipal): RuntimeAccessEntry[];
 }

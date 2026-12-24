@@ -1,7 +1,14 @@
-import type { TestProcessOutcome, TestRunResources, TestRunSummary, TestSourceAttribution } from "@/shared/contracts";
-import type {
-  TestDurationKey, TestDurationStatistic, TestHistoryFilter, TestMetricPopulation, TestResourceComparison, TestResourceStatistic, TestRunComparison,
-} from "@/shared/contracts/verification-history";
+import type { TestProcessOutcome, TestSourceAttribution } from "@/shared/contracts";
+import type { TestDurationKey, TestMetricPopulation } from "@/shared/contracts/verification-history";
+import { testWindowEnd } from "@/features/verification/test-activity";
+import type { TelemetryComparison, TelemetryFilter, TelemetryMetrics, TelemetrySummary } from "./telemetry-types";
+
+type TestRunSummary = TelemetrySummary;
+type TestRunResources = TelemetrySummary["telemetry"]["resources"];
+type TestRunComparison = TelemetryComparison;
+type TestDurationStatistic = TelemetryMetrics["populations"][TestMetricPopulation]["durations"][TestDurationKey];
+type TestResourceStatistic = TelemetryMetrics["resources"]["cpu"]["populations"][TestMetricPopulation];
+type TestResourceComparison = TelemetryComparison["resources"]["cpu"];
 
 /** Server bounds: 31-day enqueue window, 1–50 rows per page, 2,048-character cursor. */
 export const HISTORY_PAGE_SIZE = 25;
@@ -29,33 +36,23 @@ export interface TelemetryFilters {
 }
 export const DEFAULT_FILTERS: TelemetryFilters = { period: "7d", presetId: null, worktreePath: null, processOutcome: null, attribution: null };
 
-/** An explicit, anchored window: passive re-renders never move it. */
+/**
+ * An explicit, anchored window of the period's length: passive re-renders never move it. It ends just past the
+ * anchor (`testWindowEnd`), so a run queued at the anchor's second, by the controller's clock, is inside it.
+ */
 export function historyWindow(period: Period, anchorMs: number): { from: string; to: string } {
-  const to = new Date(Math.floor(anchorMs));
+  const to = new Date(testWindowEnd(anchorMs));
   return { from: new Date(to.getTime() - periodMs[period]).toISOString(), to: to.toISOString() };
 }
 
-export function historyFilter(projectId: string, filters: TelemetryFilters, anchorMs: number): TestHistoryFilter {
-  const filter: TestHistoryFilter = { projectId, ...historyWindow(filters.period, anchorMs) };
+/** The registration's anchored window with its exact filters, as the registry's history and metrics take it. */
+export function historyFilter(registrationId: string, filters: TelemetryFilters, anchorMs: number): TelemetryFilter {
+  const filter: TelemetryFilter = { registrationId, ...historyWindow(filters.period, anchorMs) };
   if (filters.presetId) filter.presetId = filters.presetId;
   if (filters.worktreePath) filter.worktreePath = filters.worktreePath;
   if (filters.processOutcome) filter.processOutcome = filters.processOutcome;
   if (filters.attribution) filter.attribution = filters.attribution;
   return filter;
-}
-
-/** Query string for the HTTP routes; projectId travels only in the path. */
-export function filterQuery(filter: TestHistoryFilter, page?: { limit: number; cursor: string | null }): URLSearchParams {
-  const query = new URLSearchParams();
-  for (const [key, value] of Object.entries(filter)) {
-    if (key === "projectId" || value === undefined) continue;
-    query.set(key, typeof value === "boolean" ? String(value) : String(value));
-  }
-  if (page) {
-    query.set("limit", String(Math.min(50, Math.max(1, Math.trunc(page.limit)))));
-    if (page.cursor) query.set("cursor", page.cursor);
-  }
-  return query;
 }
 
 export function activeFilterCount(filters: TelemetryFilters): number {
@@ -217,7 +214,7 @@ export function caveatKey(text: string): CaveatKey | null {
   return caveatPrefixes.find(([, prefix]) => text.startsWith(prefix))?.[0] ?? null;
 }
 
-export const KNOWN_SOURCE_REASONS = ["dirty_source", "source_evidence_incomplete", "source_changed_before_start", "source_changed_during_execution", "legacy_evidence_unavailable", "source_preflight_failed", "source_finish_failed", "run_directory_cleanup_failed"] as const;
+export const KNOWN_SOURCE_REASONS = ["dirty_source", "source_evidence_incomplete", "source_changed_before_start", "source_changed_during_execution", "legacy_evidence_unavailable", "source_preflight_failed", "authorization_refused", "source_finish_failed", "run_directory_cleanup_failed"] as const;
 export type KnownSourceReason = (typeof KNOWN_SOURCE_REASONS)[number];
 export function knownSourceReason(code: string): code is KnownSourceReason {
   return (KNOWN_SOURCE_REASONS as readonly string[]).includes(code);

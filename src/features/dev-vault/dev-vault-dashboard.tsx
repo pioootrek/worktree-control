@@ -2,7 +2,7 @@
 
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { useI18n } from "@/i18n/provider";
-import type { ProjectSnapshot } from "@/shared/contracts";
+import type { AggregateProjectSnapshot as ProjectSnapshot } from "@/shared/contracts";
 import { DEV_VAULT_DISCLAIMER } from "@/shared/contracts/dev-vault";
 import { Ban, KeyRound, ShieldAlert } from "lucide-react";
 

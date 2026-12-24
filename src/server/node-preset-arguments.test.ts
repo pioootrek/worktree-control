@@ -1,25 +1,10 @@
-// test-tier: heavy (child processes, durable SQLite stores)
-import type { AddressInfo } from "node:net";
-import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { afterEach, describe, expect, it, vi } from "vitest";
+// test-tier: heavy (child processes, network listeners, durable SQLite stores)
+import { afterEach, describe, expect, it } from "vitest";
 import { buildOperationsRuntime } from "./bootstrap/operations-runtime";
-import { ControlService } from "./control-service";
-import { DirectoryBrowser } from "./directory-browser";
-import { EventStream } from "./events";
-import { SystemGitWorktreeReader } from "./git-worktrees";
-import { createControllerServer } from "./http-server";
-import { nullLogWriter } from "./log-writer";
-import { createMcpControllerServer } from "./mcp-http-server";
-import { ProcessManager } from "./process-manager";
-import { projectRegistrationFixture } from "./project-registration-fixture";
-import { SqliteStateStore } from "./sqlite-store";
+import { testRunPorts } from "./bootstrap/test-runs";
+import { knowledgeFixture } from "./modules/operations/knowledge-writes-fixture";
 import { ProjectTestCommandResolver } from "./test-command";
-import { TestJobManager } from "./test-job-manager";
+import { released, testRunTransports } from "./transports/test-run-transports-fixture";
 
 const cleanup: Array<() => void | Promise<void>> = [];
 afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await close(); });
@@ -34,127 +19,83 @@ const presetManifest = {
 };
 
 async function fixture(packageManager: "npm" | "pnpm") {
-  const root = mkdtempSync(join(tmpdir(), "wtc-node-preset-args-"));
-  cleanup.push(() => rmSync(root, { recursive: true, force: true }));
-  const repository = join(root, "repo");
-  mkdirSync(join(repository, "scripts"), { recursive: true });
-  execFileSync("git", ["init", "--quiet", repository]);
-  writeFileSync(join(repository, "package.json"), JSON.stringify({ name: "fixture", private: true,
-    scripts: { test: "node -e 0", "qa:shots": "node qa.mjs" } }));
-  // Prints exactly what the script received, so the test sees the real argv.
-  writeFileSync(join(repository, "qa.mjs"), "console.log(`ARGV ${JSON.stringify(process.argv.slice(2))}`);\n");
-  if (packageManager === "pnpm") {
-    writeFileSync(join(repository, "pnpm-lock.yaml"), "");
-    // pnpm 11 otherwise installs before every run, which writes node_modules into the fixture.
-    writeFileSync(join(repository, "pnpm-workspace.yaml"), "verifyDepsBeforeRun: false\n");
-  }
-  writeFileSync(join(repository, "scripts/worktree-control-presets.json"), JSON.stringify(presetManifest));
-  execFileSync("git", ["-C", repository, "add", "."]);
-  execFileSync("git", ["-C", repository, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "commit", "--quiet", "-m", "fixture"]);
-  const store = new SqliteStateStore(join(root, "state.sqlite3")); cleanup.push(() => store.close());
-  const processes = new ProcessManager(); cleanup.push(() => processes.stopAll());
-  const manager = new TestJobManager(store, nullLogWriter); cleanup.push(() => manager.shutdown());
-  const git = new SystemGitWorktreeReader();
-  const service = new ControlService(store, git, processes, undefined, undefined, undefined, undefined, new ProjectTestCommandResolver(), manager);
-  const registrations = projectRegistrationFixture({ build: buildOperationsRuntime, store, service, git });
-  const project = { id: await registrations.register("Node QA", { repositoryPath: repository, port: 3211, launchPreset: "none" }) };
-  return { root, repository, store, service, project };
-}
-
-const argv = (logs: string[]) => logs.find(line => line.startsWith("ARGV "))?.slice("ARGV ".length);
-const TERMINAL = new Set(["passed", "failed", "cancelled", "timed_out", "interrupted"]);
-
-// Waits for any terminal phase, then reports the run's output if it did not pass.
-async function passedRun(service: ControlService, id: string) {
-  await vi.waitFor(() => expect(TERMINAL.has(service.testRun(id).phase)).toBe(true), { timeout: 12_000 });
-  const run = service.testRun(id);
-  expect(run.phase, `${run.error ?? ""}\n${run.logs.join("\n")}`).toBe("passed");
-  return run;
+  const f = await knowledgeFixture("token"); cleanup.push(() => f.cleanup());
+  const w = await testRunTransports(f, {
+    build: buildOperationsRuntime, ports: testRunPorts, defer: close => { cleanup.push(async () => { await close(); }); }, commands: new ProjectTestCommandResolver(),
+    files: {
+      "package.json": JSON.stringify({ name: "fixture", private: true, scripts: { test: "node -e 0", "qa:shots": "node qa.mjs" } }),
+      // Prints exactly what the script received, so the test sees the real argv.
+      "qa.mjs": "console.log(`ARGV ${JSON.stringify(process.argv.slice(2))}`);\n",
+      // pnpm 11 otherwise installs before every run, which writes node_modules into the fixture.
+      ...(packageManager === "pnpm" ? { "pnpm-lock.yaml": "", "pnpm-workspace.yaml": "verifyDepsBeforeRun: false\n" } : {}),
+      "scripts/worktree-control-presets.json": JSON.stringify(presetManifest),
+    },
+  });
+  const caller = await w.open("mcp", f.installationSecret);
+  const enqueue = (args: unknown[] | undefined, key?: string, presetId = "node:qa:shots") =>
+    caller.call("test_run.enqueue", { ...w.input(presetId), ...(args === undefined ? {} : { args }) }, key);
+  /** The arguments the script received, from the run's own output; a run that did not pass fails with it. */
+  const received = async (runId: string) => {
+    const run = await w.finished(runId);
+    const { lines } = released(await caller.call("test_run.logs", { runId }));
+    expect(run.phase, `${run.error ?? ""}\n${lines.join("\n")}`).toBe("passed");
+    return JSON.parse(lines.find(line => line.startsWith("ARGV "))!.slice("ARGV ".length)) as string[];
+  };
+  return { ...w, f, caller, enqueue, received };
 }
 
 describe("Node.js preset arguments through the real queue", () => {
   it.each(["npm", "pnpm"] as const)("delivers validated %s arguments to the script and keeps retries exact", async packageManager => {
-    const f = await fixture(packageManager);
-    const discovered = new ProjectTestCommandResolver().discover(f.repository);
+    const w = await fixture(packageManager);
+    const discovered = new ProjectTestCommandResolver().discover(w.repository);
     expect(discovered.map(preset => preset.id)).toEqual(["node:test", "node:qa:shots"]);
     expect(discovered[1].args?.flags["--viewport"]).toEqual({ kind: "enum", values: ["mobile", "desktop"], repeatable: false });
 
     const args = ["--viewport", "mobile", "--path", "/pl/dashboard", "--diff"];
-    const actor = { owner: "agent:mcp:qa" };
-    const run = await f.service.enqueueTest(f.project.id, f.repository, "node:qa:shots", actor, "qa-1", args);
-    expect(run.args).toEqual(packageManager === "npm" ? ["run", "qa:shots", "--", ...args] : ["run", "qa:shots", ...args]);
-    expect((await f.service.enqueueTest(f.project.id, f.repository, "node:qa:shots", actor, "qa-1", args)).id).toBe(run.id);
-    await expect(f.service.enqueueTest(f.project.id, f.repository, "node:qa:shots", actor, "qa-1", ["--diff"])).rejects.toThrow("Klucz idempotencji");
-    await expect(f.service.enqueueTest(f.project.id, f.repository, "node:qa:shots", actor, "qa-1")).rejects.toThrow("Klucz idempotencji");
-    const finished = await passedRun(f.service, run.id);
-    expect(argv(finished.logs)).toBe(JSON.stringify(args));
-    expect(finished.source).toMatchObject({ attribution: "observed_match", processOutcome: "passed" });
+    const { runId } = released(await w.enqueue(args, "qa-1"));
+    expect((await w.stored(runId))?.args).toEqual(packageManager === "npm" ? ["run", "qa:shots", "--", ...args] : ["run", "qa:shots", ...args]);
+    expect(released(await w.enqueue(args, "qa-1")).runId).toBe(runId);
+    for (const other of [["--diff"], undefined]) {
+      expect(await w.enqueue(other, "qa-1")).toMatchObject({ ok: false, error: { category: "conflict", reason: "idempotency_conflict" } });
+    }
+    expect(await w.received(runId)).toEqual(args);
+    expect(released(await w.caller.call("test_run.read", { runId })).source).toMatchObject({ attribution: "observed_match", processOutcome: "passed" });
+    expect(await w.runs()).toHaveLength(1);
   });
 
   it("runs without arguments as before and gives argument variants distinct command digests", async () => {
-    const f = await fixture("npm");
-    const actor = { owner: "agent:mcp:qa" };
-    const plain = await f.service.enqueueTest(f.project.id, f.repository, "node:qa:shots", actor, "plain");
-    expect(plain.args).toEqual(["run", "qa:shots"]);
-    expect(argv((await passedRun(f.service, plain.id)).logs)).toBe("[]");
-    // Queued only: the command identity used by history comparison includes the arguments.
-    const variant = await f.service.enqueueTest(f.project.id, f.repository, "node:qa:shots", actor, "variant", ["--diff"]);
-    const window = { projectId: f.project.id, from: new Date(Date.now() - 60_000).toISOString(), to: new Date(Date.now() + 60_000).toISOString() };
-    const digests = new Map(f.service.listTestHistory(window).items.map(item => [item.summary.runId, item.summary.commandDigest]));
-    expect(digests.get(plain.id)).toBeDefined();
-    expect(digests.get(variant.id)).toBeDefined();
-    expect(digests.get(variant.id)).not.toBe(digests.get(plain.id));
+    const w = await fixture("npm");
+    const plain = released(await w.enqueue(undefined)).runId;
+    expect((await w.stored(plain))?.args).toEqual(["run", "qa:shots"]);
+    expect(await w.received(plain)).toEqual([]);
+    // The command identity used by history comparison includes the arguments.
+    const variant = released(await w.enqueue(["--diff"])).runId;
+    const history = released(await w.caller.call("test_run.history_list", { registrationId: w.registrationId,
+      from: new Date(Date.now() - 60_000).toISOString(), to: new Date(Date.now() + 60_000).toISOString() }));
+    const digests = new Map(history.items.map(item => [item.summary.runId, item.summary.commandDigest]));
+    expect(digests.get(plain)).toBeDefined();
+    expect(digests.get(variant)).toBeDefined();
+    expect(digests.get(variant)).not.toBe(digests.get(plain));
   });
 
-  it("refuses unknown flags, extra arguments and arguments for presets without an allowlist before queueing", async () => {
-    const f = await fixture("npm");
-    for (const [presetId, args, reason] of [
-      ["node:qa:shots", ["--unknown"], "unknown_flag"],
-      ["node:qa:shots", ["--viewport", "tablet"], "invalid_value"],
-      ["node:qa:shots", ["--path", "../../etc"], "invalid_value"],
-      ["node:qa:shots", ["--path", "/a", "--path", "/b", "--path", "/c", "--path", "/d", "--diff"], "too_many"],
-      ["node:test", ["--diff"], "not_allowed"],
+  it("refuses unknown flags, extra arguments and arguments for presets without an allowlist before queueing, on both transports", async () => {
+    const w = await fixture("npm");
+    const api = await w.open("api", w.f.installationSecret);
+    for (const [presetId, args] of [
+      ["node:qa:shots", ["--unknown"]],
+      ["node:qa:shots", ["--viewport", "tablet"]],
+      ["node:qa:shots", ["--path", "../../etc"]],
+      ["node:qa:shots", ["--path", "/a", "--path", "/b", "--path", "/c", "--path", "/d", "--diff"]],
+      ["node:test", ["--diff"]],
     ] as const) {
-      await expect(f.service.enqueueTest(f.project.id, f.repository, presetId, undefined, undefined, args)).rejects.toThrow(`(${reason})`);
+      for (const refused of [await w.enqueue([...args], undefined, presetId), await api.call("test_run.enqueue", { ...w.input(presetId), args })]) {
+        // One fixed reason: the answer quotes neither the argument nor the allowlist.
+        expect(refused).toMatchObject({ ok: false, error: { category: "invalid_request", reason: "invalid_test_command", effect: "not_started" } });
+        for (const arg of args) expect(refused.text).not.toContain(arg);
+      }
     }
-    expect(f.store.listTestRuns()).toEqual([]);
-  });
-
-  it("accepts arguments through HTTP and MCP and refuses invalid ones with a localized reason", async () => {
-    const f = await fixture("npm");
-    const http = createControllerServer({ service: f.service, directoryBrowser: new DirectoryBrowser(f.root), events: new EventStream(), webRoot: f.root, host: "127.0.0.1", port: 0, accessToken: "fixture-token",
-      mcpStatus: () => ({ phase: "running", endpoint: null, transport: "streamable-http", network: "loopback", authentication: "bearer", activeSessions: 0 }) });
-    const mcp = createMcpControllerServer({ service: f.service, port: 0, accessToken: "fixture-token" });
-    for (const controller of [http, mcp]) {
-      cleanup.push(() => controller.close());
-      await new Promise<void>(resolve => controller.server.listen(0, "127.0.0.1", resolve));
-    }
-    const base = `http://127.0.0.1:${(http.server.address() as AddressInfo).port}`;
-    const post = (body: unknown) => fetch(`${base}/api/projects/${f.project.id}/tests`, { method: "POST",
-      headers: { "Content-Type": "application/json", "X-Worktree-Control-Token": "fixture-token", "Accept-Language": "en" }, body: JSON.stringify(body) });
-    for (const args of [[], [1], "--diff", Array.from({ length: 33 }, () => "--diff")]) {
-      const refused = await post({ worktreePath: f.repository, presetId: "node:qa:shots", args });
-      expect(refused.status).toBe(400);
-    }
-    const unknown = await post({ worktreePath: f.repository, presetId: "node:qa:shots", args: ["--unknown"] });
-    expect(unknown.status).toBe(400);
-    expect(JSON.stringify(await unknown.json())).toContain("(unknown_flag)");
-    const accepted = await post({ worktreePath: f.repository, presetId: "node:qa:shots", args: ["--diff"] });
-    expect(accepted.status).toBe(202);
-    const httpRun = (await accepted.json() as { run: { id: string } }).run;
-    expect(argv((await passedRun(f.service, httpRun.id)).logs)).toBe(JSON.stringify(["--diff"]));
-
-    const client = new Client({ name: "node-preset-args", version: "1" }); cleanup.push(() => client.close());
-    await client.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${(mcp.server.address() as AddressInfo).port}/mcp`), { requestInit: { headers: { Authorization: "Bearer fixture-token" } } }));
-    const presets = await client.callTool({ name: "list_test_presets", arguments: { projectId: f.project.id } });
-    expect(presets.isError).toBe(true);
-    expect(JSON.stringify(presets.content)).toContain("Tool list_test_presets not found");
-    const refused = await client.callTool({ name: "run_test", arguments: { projectId: f.project.id, worktreePath: f.repository, presetId: "node:test", idempotencyKey: "mcp-refused", args: ["--diff"] } });
-    expect(refused.isError).toBe(true);
-    expect(JSON.stringify(refused.content)).toContain("Test preset arguments are not allowed (not_allowed).");
-    const result = await client.callTool({ name: "run_test", arguments: { projectId: f.project.id, worktreePath: f.repository, presetId: "node:qa:shots", idempotencyKey: "mcp-run", args: ["--viewport", "desktop"] } });
-    expect(result.isError).not.toBe(true);
-    const run = JSON.parse((result.content as Array<{ text: string }>)[0].text) as { id: string };
-    expect(argv((await passedRun(f.service, run.id)).logs)).toBe(JSON.stringify(["--viewport", "desktop"]));
+    expect(await w.runs()).toEqual([]);
+    const { runId } = released(await api.call("test_run.enqueue", { ...w.input("node:qa:shots"), args: ["--viewport", "desktop"] }));
+    expect(await w.received(runId)).toEqual(["--viewport", "desktop"]);
   });
 });

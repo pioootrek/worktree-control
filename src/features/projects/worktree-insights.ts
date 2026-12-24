@@ -1,4 +1,4 @@
-import type { ProjectSnapshot, Worktree } from "@/shared/contracts";
+import type { AggregateProjectSnapshot as ProjectSnapshot, Worktree } from "@/shared/contracts";
 
 export type WorktreeFilter = "all" | "running" | "review" | "inactive" | "merged" | "unmerged" | "both";
 export type WorktreeSort = "launched-desc" | "launched-asc" | "size-desc" | "size-asc" | "commit-desc" | "commit-asc" | "name";

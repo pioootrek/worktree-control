@@ -137,7 +137,7 @@ const backups = (paths: AppPaths, calls: string[] = []): UpgradeBackup => async 
 const apply = (paths: AppPaths, expect: string, backup: UpgradeBackup = backups(paths)) => applySqliteUpgrade(paths, { expect }, backup, TARGET);
 /**
  * What an ordinary opening (the store, as the controller start opens it, at the
- * supported 61) answers at a point of the upgrade at the test target 50: a
+ * supported 62) answers at a point of the upgrade at the test target 50: a
  * fence refusal while the witness is pending, otherwise `upgrade_required`
  * (a database at 50 is never current at 60).
  */
@@ -350,7 +350,7 @@ describe("explicit offline upgrade: plan and act mechanism", () => {
     expect(structuralSteps(49, 58).map(step => step.version)).toEqual([50, 51, 52, 53, 54, 55, 56, 57, 58]);
     expect(structuralSteps(49, 59).map(step => step.version)).toEqual([50, 51, 52, 53, 54, 55, 56, 57, 58, 59]);
     expect(structuralSteps(49, 60).map(step => step.version)).toEqual([50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60]);
-    expect(() => structuralSteps(49, 62)).toThrowError(expect.objectContaining({ code: "upgrade_step_mismatch" }));
+    expect(() => structuralSteps(49, 63)).toThrowError(expect.objectContaining({ code: "upgrade_step_mismatch" }));
   });
   it("lets a registered domain propose, validate, execute and describe acts in order, every act, decision and review covered by the hash", () => {
     const executed: string[] = [];

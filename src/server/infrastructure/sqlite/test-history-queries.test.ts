@@ -63,6 +63,26 @@ describe("verification history on the existing SQLite owner", () => {
     for (const secret of ["SECRET_ARG", "SECRET_ERROR", "SECRET_LOG", "SECRET_PROFILE", "SECRET_ENV"]) expect(JSON.stringify(page)).not.toContain(secret);
   });
 
+  it("finds active runs behind any number of newer ones without visiting those", () => {
+    const f = fixture();
+    const active = (phase: "queued" | "running", queuedAt: string, projectId = f.project.id) => f.run({ projectId, phase, queuedAt, finishedAt: null });
+    const running = active("running", f.at(-30_000)), queued = active("queued", f.at(-20_000));
+    for (const run of [running, queued, active("running", f.at(-10_000), f.other.id)]) f.store.saveTestRun(run);
+    // Cancelled before they started: finished, although their source attribution never left `pending`.
+    for (let i = 0; i < 60; i++) f.store.saveTestRun(f.run({ phase: "cancelled", startedAt: null, queuedAt: f.at(i), source: { ...legacySourceEvidence(), attribution: "pending" } }));
+    const page = f.history.list({ ...f.filter, active: true });
+    expect(page.items.map(item => [item.summary.runId, item.summary.phase])).toEqual([[queued.id, "queued"], [running.id, "running"]]);
+    expect(page).toMatchObject({ nextCursor: null, selection: { filter: { active: true }, scanned: 2 } });
+    const first = f.history.list({ ...f.filter, active: true, limit: 1 });
+    expect(f.history.list({ ...f.filter, active: true, limit: 1, cursor: first.nextCursor }).items.map(item => item.summary.runId)).toEqual([running.id]);
+    // The cursor belongs to its filter, and metrics take no such filter.
+    expect(() => f.history.list({ ...f.filter, cursor: first.nextCursor })).toThrow("Invalid verification history cursor.");
+    expect(() => f.history.metrics({ ...f.filter, active: true })).toThrow("Invalid verification history request.");
+    const plan = f.db.prepare(`EXPLAIN QUERY PLAN ${historyScanSql({ ...f.filter, active: true })}`).all(f.project.id, f.filter.from, f.filter.to, "\uffff", 1001) as Array<{ detail: string }>;
+    expect(plan.some(p => p.detail.includes("test_runs_phase_queue") && p.detail.includes("SEARCH r"))).toBe(true);
+    expect(plan.some(p => /SCAN [rs]/.test(p.detail))).toBe(false);
+  });
+
   it("persists versioned resources across detail pruning and maps old JSON to unknown", () => {
     const f = fixture(), run = f.run();
     run.telemetry!.resources = { ...emptyRunResources("sampled", 1000), sampleCount: 2, attemptCount: 2, cpuIntervalCount: 1,
@@ -330,68 +350,42 @@ async function transports() {
     const query = new URLSearchParams(Object.entries(params).map(([k, v]) => [k, String(v)]));
     return fetch(`${base}/api/projects/${projectId}/${operation}?${query}`, { headers });
   };
-  const call = async (name: string, args: Record<string, unknown>) => {
-    const result = await client.callTool({ name, arguments: args });
-    return { result, data: JSON.parse((result.content as Array<{ text: string }>)[0].text) };
-  };
-  return { ...f, service, base, endpoint, client, get, call };
+  return { ...f, endpoint, client, get };
 }
 
-describe("HTTP/MCP verification history parity through real handlers", () => {
-  it("shares validated history, metrics, comparison and pruned-summary semantics", async () => {
-    const f = await transports(), a = f.run(), b = f.run();
+describe("verification history after registry cutover", () => {
+  it("keeps comparison and resource summaries after detail pruning", () => {
+    const f = fixture(), a = f.run(), b = f.run();
     a.telemetry!.resources = { ...emptyRunResources("partial", 1000), sampleCount: 2, peakSampledRssBytes: 1234, missingSampleCount: 1,
       cpuIntervalCount: 1, peakSampledCpuPercent: 20, reasons: ["membership_changed", "process_churn", "group_exited"] };
     b.telemetry!.resources = { ...a.telemetry!.resources, peakSampledRssBytes: 2234, peakSampledCpuPercent: 40, reasons: ["inflight_discarded"] };
     a.queuedAt = f.at(-1); f.store.saveTestRun(a); f.store.saveTestRun(b);
     for (let i = 0; i < 50; i++) f.store.saveTestRun(f.run({ queuedAt: f.at(120_000 + i) }));
-    expect(f.service.testRunSummary({ projectId: f.project.id, runId: a.id }).detailAvailable).toBe(false);
-    expect(() => f.service.testRun(a.id)).toThrow("Nie znaleziono uruchomienia testu.");
-    expect((await f.client.callTool({ name: "get_test_run", arguments: { runId: a.id } })).isError).toBe(true);
+    expect(f.history.summary({ projectId: f.project.id, runId: a.id }).detailAvailable).toBe(false);
+    expect(f.store.getTestRun(a.id)).toBeNull();
+    expect(f.store.testRunRegistrationId(a.id)).toBe(f.project.id);
     expect(f.history.compare({ projectId: f.project.id, leftRunId: a.id, rightRunId: b.id }).resources).toMatchObject({ rss: { delta: 1000 }, cpu: { delta: 20 } });
     expect(f.history.summary({ projectId: f.project.id, runId: a.id }).summary.telemetry.resources).toEqual(a.telemetry!.resources);
-    const { projectId: _projectId, ...query } = f.filter; void _projectId;
-    const pairs = [
-      ["test-runs", "list_test_runs", query], ["test-metrics", "get_test_metrics", query],
-      [`test-runs/${a.id}`, "get_test_run_summary", { runId: a.id }],
-      ["test-run-comparison", "compare_test_runs", { leftRunId: a.id, rightRunId: b.id }],
-    ] as const;
-    for (const [operation, tool, params] of pairs) {
-      const httpParams = { ...params }; if ("runId" in httpParams) delete (httpParams as { runId?: string }).runId;
-      const response = await f.get(operation, httpParams); expect(response.status).toBe(200);
-      expect((await f.call(tool, { projectId: f.project.id, ...params })).data).toEqual(await response.json());
-    }
-    const exact = { ...query, presetId: "node:test", head: "abc", statusDigest: "clean", dirty: false, processOutcome: "passed", attribution: "observed_match" };
-    expect(await (await f.get("test-runs", exact)).json()).toEqual((await f.call("list_test_runs", { projectId: f.project.id, ...exact })).data);
-    const first = await f.call("list_test_runs", { ...f.filter, limit: 1 });
-    const next = await f.get("test-runs", { ...query, cursor: first.data.nextCursor });
-    expect((await next.json()).items).toHaveLength(1); // cursor crosses transports
-    for (const invalid of [{ ...query, limit: 51 }, { ...query, dirty: "no" }, { ...query, unknown: "x" }, { ...query, cursor: "invalid" }]) {
-      expect((await f.get("test-runs", invalid)).status).toBe(400);
-      expect((await f.client.callTool({ name: "list_test_runs", arguments: { projectId: f.project.id, ...invalid } })).isError).toBe(true);
-    }
-    expect((await fetch(`${f.base}/api/projects/${f.project.id}/test-runs?${new URLSearchParams(query)}&limit=1&limit=2`, { headers: { "X-Worktree-Control-Token": "runtime-token" } })).status).toBe(400);
-    const cross = await f.get(`test-runs/${a.id}`, {}, undefined, f.other.id);
-    const missing = await f.get(`test-runs/${randomUUID()}`, {}, undefined, f.other.id);
-    expect(cross.status).toBe(400); expect(await cross.json()).toEqual(await missing.json());
-    const crossTool = await f.client.callTool({ name: "get_test_run_summary", arguments: { projectId: f.other.id, runId: a.id } });
-    const missingTool = await f.client.callTool({ name: "get_test_run_summary", arguments: { projectId: f.other.id, runId: randomUUID() } });
-    expect(crossTool).toEqual(missingTool);
-    expect((await f.get("test-runs", { ...query, cursor: first.data.nextCursor }, undefined, f.other.id)).status).toBe(400);
-    expect((await f.client.callTool({ name: "list_test_runs", arguments: { ...f.filter, projectId: f.other.id, cursor: first.data.nextCursor } })).isError).toBe(true);
   });
 
-  it("keeps scoped Knowledge credentials outside verification, with no guessed project/run/cursor leakage", async () => {
+  it("retires every legacy history route and tool without distinguishing stored and guessed IDs", async () => {
     const f = await transports(), run = f.run(); f.store.saveTestRun(run);
-    const { projectId: _projectId, ...query } = f.filter; void _projectId;
+    const query = { from: f.filter.from, to: f.filter.to };
+    const variants: (Record<string, string> | undefined)[] = [undefined, {}, { Authorization: "Bearer scoped" },
+      { "X-Worktree-Control-Token": "runtime-token", Origin: "https://foreign.invalid" }];
     for (const operation of ["test-runs", "test-metrics", `test-runs/${run.id}`, `test-runs/${randomUUID()}`, "test-run-comparison"]) {
-      expect((await f.get(operation, query, {})).status).toBe(401);
-      expect((await f.get(operation, query, { Authorization: "Bearer scoped" })).status).toBe(401);
-      expect((await f.get(operation, query, { "X-Worktree-Control-Token": "runtime-token", Origin: "https://foreign.invalid" })).status).toBe(403);
+      for (const headers of variants) {
+        const response = await f.get(operation, query, headers);
+        expect(response.status).toBe(404);
+        expect(await response.json()).toEqual({ code: "not_found" });
+      }
     }
     const tools = ["list_test_runs", "get_test_metrics", "get_test_run_summary", "compare_test_runs"];
-    // Positive control: the installation session on the same listener lists every verification history tool.
-    expect((await f.client.listTools()).tools.map(t => t.name)).toEqual(expect.arrayContaining(tools));
+    const advertised = (await f.client.listTools()).tools.map(t => t.name);
+    for (const name of tools) {
+      expect(advertised).not.toContain(name);
+      expect((await f.client.callTool({ name, arguments: f.filter })).isError).toBe(true);
+    }
     const scoped = new Client({ name: "scoped-history", version: "1" });
     await scoped.connect(new StreamableHTTPClientTransport(f.endpoint, { requestInit: { headers: { Authorization: "Bearer scoped" } } })); cleanup.push(() => scoped.close());
     // The scoped session is admitted and live: the refusals below come from it, not from transport authentication.

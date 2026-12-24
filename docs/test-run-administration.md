@@ -7,6 +7,10 @@ status: "active"
 
 # Inspect and stop one orphaned test run
 
+On the **authorization integration branch** this interface is retired. Use the
+[test run operations](authentication.md#run-tests-integration-branch) instead.
+The rest of this page describes released versions.
+
 A test run can lose its client: an agent credential is rotated, the original
 MCP or account session ends, or a workflow crashes after `run_test`. The
 controller keeps supervising the job and its preset timeout, but ordinary

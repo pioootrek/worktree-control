@@ -1368,7 +1368,7 @@ malformed, behind a stamp, or at its maximum) refuses with
 `security_fence_recovery_required` and rolls back everything, schema steps
 included. At target 49 the quarantine runs exactly the statements it ran
 before step 50; target 50 adds only the marker reset. The default target is the
-supported schema 61, so a default resume also runs this mapping quarantine,
+supported schema 62, so a default resume also runs this mapping quarantine,
 deletes every account grant (step 52), invalidates every idempotency record
 (step 53) and releases every active claim slot (step 60). The explicit offline upgrade lists step
 51 among its structural steps, and at target 51 and above its plan carries the
@@ -1943,6 +1943,31 @@ on the owned connection. Repeated polls of an unchanged live or expired
 claim must not publish a new fence epoch. A failed observation cannot
 authorize an effect on the assumption that the slot is empty.
 
+### Test run origins, schema step 62 (integration branch only)
+
+Step 62 adds `test_run_origins`. A run started through the registry stores
+one row with its registration, parent project and mapping version, claim ID,
+principal, coordination session and arguments. A keyed enqueue by a credential
+also stores the [original intent](authorization-contract.md#original-intent)
+and its digest. The row is written with the run and its first summary in one
+transaction.
+
+Triggers accept a row only for a queued run of the same registration and
+refuse every update. A row can be deleted only after both the run record and
+its summary are gone, which happens in the same retention pass. A run ID with
+a retained origin cannot be used again. A unique index allows one run per
+credential, credential generation and key. The table has the
+[transaction epoch](#transaction-epochs-schema-step-54-integration-branch-only)
+triggers of the other protected tables.
+
+The step creates no rows for older runs. They remain readable and have no
+originating session, so only an administrative stop applies to them. The
+session in the row is a historical fact. It does not reference a live session
+and does not keep one open.
+
+The callback that checks authority before a run starts lives only in the
+controller process. An origin without it cannot start work.
+
 ### Agent token replacement (integration branch only)
 
 The [agent token operations](authorization-contract.md#agent-tokens-d3-1c)
@@ -2220,7 +2245,7 @@ the backup's schema ceiling (`createControllerBackup`'s optional
 `schemaCeiling`), so the backup recognises exactly the schemas the run
 recognises; a test run at a lower target cannot back up a newer source.
 Without the option every backup keeps the supported ceiling. Omitted, `target`
-is the supported schema 61. The commands use this default, and a step-61
+is the supported schema 62. The commands use this default, and a step-62
 database whose marker a resume set to `pending` is its ordinary
 source, beside the released 49.
 
@@ -2266,7 +2291,7 @@ The admission check then reads the following in order.
    A fresh, initialising database the fence accepts is admitted.
 2. The schema version must equal the target (the supported 61) and the upgrade
    marker must be `complete`; otherwise `UpgradeError("upgrade_required",
-   "upgrade inspect", false, "upgrade_needed")`. A schema-61 database without a
+   "upgrade inspect", false, "upgrade_needed")`. A schema-62 database without a
    marker row is corrupt and gets `validateDatabase`'s refusal, which ownership
    gave already.
 
@@ -2925,7 +2950,7 @@ NUL-free value, made absolute. Only the fence command calls the composition
 (`schema-entry-points.test.ts`). It shares the one implementation of
 `maintainSqliteSecurityFence`, which keeps its synchronous signature and
 behaviour for inspect and resume. At the supported target a non-fresh source
-reaches schema 61 with the upgrade marker `pending`. Every fence result carries
+reaches schema 62 with the upgrade marker `pending`. Every fence result carries
 `nextStep`. A trusted fence normally leads to `upgrade inspect`. A reserved
 ID collision requires a reviewed migration first, even on a trusted source.
 Establishment follows this order:

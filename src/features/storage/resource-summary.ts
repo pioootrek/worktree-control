@@ -1,9 +1,12 @@
-import type { ProjectSnapshot, WorktreeStorageSnapshot } from "@/shared/contracts";
+import type { AggregateProjectSnapshot, WorktreeStorageSnapshot } from "@/shared/contracts";
+import { NO_TEST_ACTIVITY, testsActiveIn, type TestActivity } from "@/features/verification/test-activity";
+
+type ProjectSnapshot = AggregateProjectSnapshot & { tests?: TestActivity };
 
 export const runtimeActive = (snapshot: ProjectSnapshot) => ["running", "starting", "stopping"].includes(snapshot.runtime.phase);
 export const currentMetrics = (snapshot: ProjectSnapshot) => runtimeActive(snapshot) && snapshot.runtime.resources?.status === "available";
 
-export function storageRows(snapshots: ProjectSnapshot[]) {
+export function storageRows<S extends ProjectSnapshot>(snapshots: S[]) {
   return snapshots.flatMap((snapshot) => snapshot.worktrees.map((worktree) => {
     const storage: WorktreeStorageSnapshot = snapshot.storage.find((entry) => entry.worktreePath === worktree.path) ?? {
       worktreePath: worktree.path, status: "unmeasured", totalBytes: null, nextBytes: null, nextCacheBytes: null,
@@ -32,11 +35,12 @@ export function bytes(value: number | null) {
  * Why the row's worktree cache cannot be deleted now, or null. `claimPin` is the worktree an active claim of the
  * registration pins, from the registry (`RegistrationView.claimWorktreePath`); null when none was released.
  */
-export function cacheBlock(row: StorageRow, claimPin: string | null = null): "active" | "reserved" | "scanning" | "tests" | "missing" | null {
+export function cacheBlock(row: Pick<StorageRow, "snapshot" | "worktree" | "storage">, claimPin: string | null = null): "active" | "reserved" | "scanning" | "tests" | "missing" | null {
   if (row.worktree.prunable) return "missing";
   if (runtimeActive(row.snapshot) && row.snapshot.runtime.worktreePath === row.worktree.path) return "active";
   if (claimPin === row.worktree.path) return "reserved";
   if (["pending", "scanning"].includes(row.storage.status)) return "scanning";
-  if (row.snapshot.testRuns.some((run) => run.worktreePath === row.worktree.path && ["queued", "running"].includes(run.phase))) return "tests";
+  // The registry's recent runs (D3-7); a run it did not release protects nothing the browser can name.
+  if (testsActiveIn(row.snapshot.tests ?? NO_TEST_ACTIVITY, row.worktree.path)) return "tests";
   return null;
 }

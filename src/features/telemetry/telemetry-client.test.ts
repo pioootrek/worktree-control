@@ -1,61 +1,59 @@
 import { describe, expect, it, vi } from "vitest";
+import { TestRunFailure, type TestRunSession } from "@/features/verification/test-run-session";
 import { fetchTestComparison, fetchTestHistory, fetchTestMetrics, isAbort, latestRequestSlot, TelemetryRequestError } from "./telemetry-client";
 import { DEFAULT_FILTERS, historyFilter } from "./telemetry-model";
 
-const projectId = "17493a1a-8027-4c7d-81c4-b307541ac845";
-const filter = historyFilter(projectId, { ...DEFAULT_FILTERS, worktreePath: "/home/x/win path" }, Date.parse("2026-10-19T20:00:00.000Z"));
+const registrationId = "17493a1a-8027-4c7d-81c4-b307541ac845";
+const filter = historyFilter(registrationId, { ...DEFAULT_FILTERS, worktreePath: "/home/x/win path" }, Date.parse("2026-10-19T20:00:00.000Z"));
 
-function recorder(status = 200, body: unknown = {}) {
-  const calls: Array<{ url: string; init: RequestInit }> = [];
-  const fetcher = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
-    calls.push({ url: String(url), init: init ?? {} });
-    return new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
-  }) as unknown as typeof fetch;
-  return { calls, access: { token: "fixture-token", locale: "pl", fetcher } };
+function recorder(answer: (operation: string) => Promise<unknown> = async () => ({})) {
+  const calls: Array<{ operation: string; input: object; signal: AbortSignal | undefined }> = [];
+  const session = {
+    owner: {},
+    read: vi.fn((operation: string, input: object, signal?: AbortSignal) => { calls.push({ operation, input, signal }); return answer(operation); }),
+    write: vi.fn(),
+  } as unknown as TestRunSession;
+  return { calls, session };
 }
 
 describe("telemetry client", () => {
-  it("reads the existing project-scoped GET routes with bounded, encoded queries", async () => {
-    const { calls, access } = recorder();
+  it("reads the registry's history, metrics and comparison of one registration through the session", async () => {
+    const { calls, session } = recorder();
     const signal = new AbortController().signal;
-    await fetchTestMetrics(access, filter, signal);
-    await fetchTestHistory(access, filter, "cursor.sig", signal);
-    await fetchTestComparison(access, projectId, "2e5497e3-3228-47d5-b2a6-8363d6294bd6", "320af0b4-bf21-4857-99f1-4b3a2ef57933", signal);
-    const urls = calls.map((call) => new URL(call.url, "http://controller.test"));
-    expect(urls.map((url) => url.pathname)).toEqual([
-      `/api/projects/${projectId}/test-metrics`, `/api/projects/${projectId}/test-runs`, `/api/projects/${projectId}/test-run-comparison`,
-    ]);
-    expect(urls[0].searchParams.has("limit")).toBe(false);
-    expect(urls[0].searchParams.get("worktreePath")).toBe("/home/x/win path");
-    expect(urls[1].searchParams.get("limit")).toBe("25");
-    expect(urls[1].searchParams.get("cursor")).toBe("cursor.sig");
-    expect([...urls[2].searchParams.keys()]).toEqual(["leftRunId", "rightRunId"]);
-    for (const call of calls) {
-      expect(call.init.signal).toBe(signal);
-      expect(new Headers(call.init.headers).get("X-Worktree-Control-Token")).toBe("fixture-token");
-      expect(new Headers(call.init.headers).get("Accept-Language")).toBe("pl");
-      expect(call.init.cache).toBe("no-store");
-    }
+    await fetchTestMetrics(session, filter, signal);
+    await fetchTestHistory(session, filter, "cursor.sig", signal);
+    await fetchTestHistory(session, filter, null, signal, 500);
+    await fetchTestComparison(session, "2e5497e3-3228-47d5-b2a6-8363d6294bd6", "320af0b4-bf21-4857-99f1-4b3a2ef57933", signal);
+    expect(calls.map((call) => call.operation)).toEqual(["test_run.metrics", "test_run.history_list", "test_run.history_list", "test_run.compare"]);
+    expect(calls[0].input).toEqual(filter);
+    expect(calls[0].input).not.toHaveProperty("limit");
+    expect(calls[1].input).toEqual({ ...filter, limit: 25, cursor: "cursor.sig" });
+    // The page size stays inside the contract's 50, and a first page sends no cursor.
+    expect(calls[2].input).toEqual({ ...filter, limit: 50 });
+    expect(calls[3].input).toEqual({ leftRunId: "2e5497e3-3228-47d5-b2a6-8363d6294bd6", rightRunId: "320af0b4-bf21-4857-99f1-4b3a2ef57933" });
+    for (const call of calls) expect(call.signal).toBe(signal);
+    expect(session.write).not.toHaveBeenCalled();
   });
 
-  it("encodes a project ID that is not URL-safe", async () => {
-    const { calls, access } = recorder();
-    await fetchTestMetrics(access, { ...filter, projectId: "a/b" }, new AbortController().signal);
-    expect(calls[0].url.startsWith("/api/projects/a%2Fb/test-metrics?")).toBe(true);
-  });
-
-  it.each([
-    [401, "unauthorized"], [403, "forbidden"], [400, "invalid"], [404, "not_found"], [503, "failed"],
-  ] as const)("classifies HTTP %i as %s with the server's safe message", async (status, kind) => {
-    const { access } = recorder(status, { error: "Invalid verification history cursor." });
-    const error = await fetchTestMetrics(access, filter, new AbortController().signal).catch((cause: unknown) => cause);
+  it("classifies a refusal of access as forbidden and any other failure as failed, with the session's fixed text", async () => {
+    const denied = recorder(async () => { throw new TestRunFailure("No access.", true, "access", "forbidden"); });
+    await expect(fetchTestMetrics(denied.session, filter, new AbortController().signal)).rejects.toMatchObject({ kind: "forbidden", message: "No access." });
+    const busy = recorder(async () => { throw new TestRunFailure("Try again.", false, "busy"); });
+    const error = await fetchTestHistory(busy.session, filter, null, new AbortController().signal).catch((cause: unknown) => cause);
     expect(error).toBeInstanceOf(TelemetryRequestError);
-    expect(error).toMatchObject({ kind, status, message: "Invalid verification history cursor." });
+    expect(error).toMatchObject({ kind: "failed", message: "Try again." });
   });
 
-  it("tolerates a non-JSON error body", async () => {
-    const fetcher = (async () => new Response("bad gateway", { status: 502 })) as unknown as typeof fetch;
-    await expect(fetchTestMetrics({ token: "t", locale: "en", fetcher }, filter, new AbortController().signal)).rejects.toMatchObject({ kind: "failed", message: "HTTP 502" });
+  it("never passes on a foreign error's text", async () => {
+    const { session } = recorder(async () => { throw new Error("SQLITE_BUSY at /var/lib/secret"); });
+    await expect(fetchTestMetrics(session, filter, new AbortController().signal)).rejects.toMatchObject({ kind: "failed", message: "" });
+  });
+
+  it("reports an aborted read as an abort, whatever the session threw", async () => {
+    const controller = new AbortController();
+    const { session } = recorder(async () => { controller.abort(); throw new TestRunFailure("Try again.", false, "failed"); });
+    const error = await fetchTestComparison(session, "a", "b", controller.signal).catch((cause: unknown) => cause);
+    expect(isAbort(error)).toBe(true);
   });
 });
 

@@ -106,7 +106,7 @@ async function run(number) {
     // get_server_capacity read.
     const reconnected = content(await ipc(ownedClient, 'call', { name: 'get_server_capacity', arguments: {} }));
     assert.equal(typeof reconnected.used, 'number', 'The reconnected session reads server capacity.');
-    // Since D3-3c the original /mcp wait accepts only test runs, so project sampling uses project_wait on /mcp/operations,
+    // The original /mcp has no wait (D3-3c, D3-7), so project sampling uses project_wait on /mcp/operations,
     // in a separate SDK session of the same installation credential. A cursor binds to its session, so the seed and the
     // long wait share one. A cursor never issued answers at once as a change with a fresh cursor and the first compact
     // status page; nothing changes the fixture project afterwards, so the long wait ends by timeout with that cursor.
@@ -121,10 +121,10 @@ async function run(number) {
     const start = performance.now(); let settled = false;
     const long = operations.c.callTool({ name: 'project_wait', arguments: { projectId, cursor: seeded.cursor, timeoutMs: LONG_WAIT_MS } });
     long.then(() => { settled = true; }, () => { settled = true; });
-    // A project wait holds one pool slot and target and no legacy waiter timer; the shared sampler runs while it waits.
+    // A project wait holds one pool slot and one target; the shared sampler runs while it waits.
     await wait(async () => {
       if (settled) throw new Error('The long project wait settled before its waiter was observed.');
-      const { statusWaits } = await diag(); return statusWaits.waiters === 1 && statusWaits.waiterTimers === 0 && statusWaits.targets === 1;
+      const { statusWaits } = await diag(); return statusWaits.waiters === 1 && statusWaits.targets === 1;
     }, 'long project waiter admission');
     await point('long-operation'); const timedOut = structured(await long); const durationMs = performance.now() - start;
     assert(timedOut.changed === false && !('status' in timedOut) && timedOut.projectId === projectId && timedOut.cursor === seeded.cursor
@@ -137,11 +137,11 @@ async function run(number) {
     assert.equal(operations.t.sessionId, undefined, 'The operations session was not terminated.');
     await wait(async () => { const now = await budget(); return now.live === budgetBefore.live && now.pending === budgetBefore.pending && now.draining === budgetBefore.draining; }, 'operations DELETE cleanup');
     await point('operations-session-deleted', { cleanupMs: performance.now() - closedAt });
-    // Legacy test admission cannot present a coordination claim. Let the job reach dispatch before acquiring.
+    // The unclaimed job starts before its session claims the slot: a live claim blocks the dispatch of an unclaimed run.
     const claimSession = keep(await ipc(ownedClient, 'open-operations'));
-    const run = content(await ipc(ownedClient, 'call', { name: 'run_test', arguments: { projectId: registrationId, worktreePath: repo, presetId: 'node:test', idempotencyKey: 'accepted-job' } }));
+    const run = structured(await ipc(ownedClient, 'operation', { name: 'test_run_enqueue', arguments: { registrationId, worktreePath: repo, presetId: 'node:test', idempotencyKey: 'accepted-job' } }));
     await wait(async () => {
-      const job = content(await ipc(ownedClient, 'call', { name: 'get_test_run', arguments: { runId: run.id } }));
+      const job = structured(await ipc(ownedClient, 'operation', { name: 'test_run_read', arguments: { runId: run.runId, compact: true } }));
       return job.phase === 'running' || job.phase === 'passed';
     }, 'fixture test dispatch');
     const claim = structured(await ipc(ownedClient, 'operation', { name: 'claim_acquire', arguments: { registrationId, worktreePath: repo, reason: 'owned resource measurement', idempotencyKey: 'measurement-claim', ttlSeconds: 30 } }));
@@ -166,12 +166,13 @@ async function run(number) {
     assert.equal(await relation(), 'other', 'Closing a session must not release its claim.');
     await wait(async () => { await delay(500); return await relation() === 'none'; }, 'claim expiry after DELETE', 35000);
     const availabilityMs = performance.now() - deletedAt;
+    // The job outlived the session that enqueued it, so another session of the same installation reads its result.
+    const test = structured(await observer.c.callTool({ name: 'test_run_read', arguments: { runId: run.runId } }));
     await observer.t.terminateSession(); await observer.c.close();
     const stateRead = await direct();
     // The server's survival is read from its capacity slot (get_server_capacity), not a removed project-status tool.
     const capacity = content(await stateRead.c.callTool({ name: 'get_server_capacity', arguments: {} }));
     const holder = capacity.holders.find(entry => entry.projectId === registrationId);
-    const test = content(await stateRead.c.callTool({ name: 'get_test_run', arguments: { runId: run.id } }));
     assert.equal(holder?.phase, 'running', 'The fixture server still holds its capacity slot.'); assert.equal(test.phase, 'passed');
     await stateRead.t.terminateSession(); await stateRead.c.close();
     await point('lease-available-server-and-test-preserved', { availabilityMs, runtime: holder.phase, runtimeSource: 'get_server_capacity holder', test: test.phase });

@@ -1,12 +1,12 @@
 "use client";
 
 import { AlertTriangle, LoaderCircle, X } from "lucide-react";
-import { useEffect, useRef } from "react";
+import { useEffect, useId, useRef } from "react";
 import { Button } from "@/components/ui/button";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { useI18n } from "@/i18n/provider";
 import { cn } from "@/lib/utils";
-import type { TestRunComparison, TestSummaryEntry } from "@/shared/contracts/verification-history";
+import type { TelemetryComparison as TestRunComparison, TelemetryEntry as TestSummaryEntry } from "./telemetry-types";
 import type { TelemetryRequestError } from "./telemetry-client";
 import {
   caveatKey, DURATION_KEYS, formatBytes, formatCpu, formatDuration, formatSignedBytes, formatSignedCpu, formatSignedDuration, relativeChange,
@@ -16,12 +16,16 @@ import { CommandBadge, SourceBadge, Value } from "./telemetry-parts";
 
 const identityKeys = ["source", "command", "profile", "preset", "worktree"] as const;
 
-export function RunComparison({ state, onClose, errorMessage }: {
+export function RunComparison({ state, onClose, errorMessage, headingLevel = 3 }: {
   state: { pair: [string, string]; data: TestRunComparison | null; error: TelemetryRequestError | null };
   onClose: () => void;
   errorMessage: (error: TelemetryRequestError) => string;
+  headingLevel?: 3 | 5;
 }) {
   const { t, locale } = useI18n();
+  const headingId = useId();
+  const Heading = `h${headingLevel}` as const;
+  const Subheading = headingLevel === 3 ? "h4" : "h6";
   const heading = useRef<HTMLHeadingElement>(null);
   const pairKey = state.pair.join(":");
   useEffect(() => { heading.current?.focus({ preventScroll: false }); }, [pairKey]);
@@ -29,9 +33,9 @@ export function RunComparison({ state, onClose, errorMessage }: {
   const censored = data ? data.populations.left !== "completed_execution" || data.populations.right !== "completed_execution" : false;
   const percent = (value: number | null) => value === null ? null : `${value > 0 ? "+" : value < 0 ? "−" : ""}${Math.abs(value * 100).toLocaleString(locale, { maximumFractionDigits: 0 })}%`;
 
-  return <section aria-labelledby="analysis-comparison" className="space-y-4 rounded-lg border border-primary/40 p-3 sm:p-4" data-analysis-comparison>
+  return <section aria-labelledby={headingId} className="space-y-4 rounded-lg border border-primary/40 p-3 sm:p-4" data-analysis-comparison>
     <div className="flex items-start justify-between gap-3">
-      <div><h3 id="analysis-comparison" ref={heading} tabIndex={-1} className="font-semibold focus-visible:outline-2 focus-visible:outline-ring">{t("analysis.compare.title")}</h3><p className="text-xs text-muted-foreground">{t("analysis.compare.lead")}</p></div>
+      <div><Heading id={headingId} ref={heading} tabIndex={-1} className="font-semibold focus-visible:outline-2 focus-visible:outline-ring">{t("analysis.compare.title")}</Heading><p className="text-xs text-muted-foreground">{t("analysis.compare.lead")}</p></div>
       <Button variant="ghost" size="icon-sm" aria-label={t("analysis.compare.close")} onClick={onClose}><X aria-hidden /></Button>
     </div>
     {!data && !state.error ? <p className="flex items-center gap-2 text-sm text-muted-foreground" role="status"><LoaderCircle className="size-4 animate-spin motion-reduce:animate-none" aria-hidden />{t("analysis.compare.loading")}</p> : null}
@@ -43,7 +47,7 @@ export function RunComparison({ state, onClose, errorMessage }: {
       </div>
 
       <div className="space-y-1.5">
-        <h4 className="text-xs font-medium text-muted-foreground">{t("analysis.compare.identity")}</h4>
+        <Subheading className="text-xs font-medium text-muted-foreground">{t("analysis.compare.identity")}</Subheading>
         <ul className="flex flex-wrap gap-1.5 text-xs">
           {identityKeys.map((key) => <li key={key} className={cn("rounded-md border px-2 py-0.5", data.differences[key] ? "border-warning-foreground/40 text-warning-foreground" : "text-muted-foreground")}>
             {t(`analysis.compare.identity.${key}`)}: {data.differences[key] ? t("analysis.compare.different") : t("analysis.compare.same")}
@@ -88,7 +92,7 @@ export function RunComparison({ state, onClose, errorMessage }: {
       <p className="text-xs text-muted-foreground">{t("analysis.compare.deltaNote")}</p>
 
       <div className="space-y-1">
-        <h4 className="text-xs font-medium text-muted-foreground">{t("analysis.compare.caveats")}</h4>
+        <Subheading className="text-xs font-medium text-muted-foreground">{t("analysis.compare.caveats")}</Subheading>
         <ul className="list-disc space-y-1 pl-5 text-xs text-muted-foreground">
           {data.caveats.map((caveat) => { const key = caveatKey(caveat); return <li key={caveat}>{key ? t(`analysis.caveat.${key}`) : caveat}</li>; })}
           <li>{t("analysis.caveat.singlePair")}</li>

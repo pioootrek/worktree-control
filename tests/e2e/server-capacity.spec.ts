@@ -28,11 +28,22 @@ test("the real dashboard enforces, reuses, and lowers server capacity", async ({
     await expect(page.getByText("project-b: start completed.", { exact: true })).toBeVisible();
 
     // The dashboard's runtime.start on /api/operations (D3-5): no free slot is busy/capacity_exhausted, nothing begun.
-    const rejected = page.waitForResponse((response) => response.url().endsWith("/api/operations/runtime.start") && (response.request().postData() ?? "").includes(c!.id));
+    // The answer is copied inside the page: Chromium's DevTools buffer can lose a body the page has already read.
+    const rejected = page.evaluate((projectId) => new Promise<{ status: number; body: unknown }>((resolve, reject) => {
+      const send = window.fetch;
+      window.fetch = async (input, init) => {
+        const response = await send(input, init);
+        if (String(input).endsWith("/api/operations/runtime.start") && String(init?.body ?? "").includes(projectId)) {
+          window.fetch = send;
+          response.clone().json().then((body: unknown) => resolve({ status: response.status, body }), reject);
+        }
+        return response;
+      };
+    }), c!.id);
     await startProject("project-c");
     const refusal = await rejected;
-    expect(refusal.status()).toBe(503);
-    expect(await refusal.json()).toMatchObject({ error: { category: "busy", reason: "capacity_exhausted" } });
+    expect(refusal.status).toBe(503);
+    expect(refusal.body).toMatchObject({ error: { category: "busy", reason: "capacity_exhausted" } });
     // The refusal is explained in the dashboard's fixed text for `capacity_exhausted`, not with the controller's own words.
     await expect(page.getByRole("alert").filter({ hasText: "There is no room for another server." })).toBeVisible();
     await endpointUnavailable(c!);

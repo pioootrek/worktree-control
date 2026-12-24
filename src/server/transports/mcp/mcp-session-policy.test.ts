@@ -223,10 +223,10 @@ describe("abandoned session cleanup", () => {
 describe("draining", () => {
   it("keeps the real outcome of a call racing expiry and refuses new work", async () => {
     const finish = deferred();
-    const service = fixtureService({ enqueueTest: vi.fn(async () => { await finish.promise; return { phase: "queued" }; }) });
+    const service = fixtureService({ rebuildWebExport: vi.fn(async () => { await finish.promise; return { phase: "queued" }; }) });
     const { endpoint, clock, snapshot } = await listen(service);
     const { client, transport } = await connect(endpoint);
-    const call = client.callTool({ name: "run_test", arguments: { projectId, worktreePath: "/code/web", presetId: "node:test", idempotencyKey: "restart-1" } });
+    const call = client.callTool({ name: "rebuild_web_export", arguments: { projectId } });
     await poll(async () => (await snapshot()).operations).toBe(1);
 
     clock.advance(60 * MINUTE);
@@ -241,18 +241,18 @@ describe("draining", () => {
 
     finish.resolve();
     const result = await call as { content: Array<{ text: string }> };
-    expect(JSON.parse(result.content[0]!.text)).toMatchObject({ phase: "queued" });
+    expect(JSON.parse(result.content[0]!.text)).toMatchObject({ webExport: { phase: "queued" } });
     await poll(async () => (await snapshot()).admission.admittedSessions).toBe(0);
     expect(await snapshot()).toMatchObject(baseline);
-    expect(service.enqueueTest).toHaveBeenCalledOnce();
+    expect(service.rebuildWebExport).toHaveBeenCalledOnce();
   });
 
   it("reports an unknown outcome after the drain bound and does not retry the write", async () => {
     const finish = deferred();
-    const service = fixtureService({ enqueueTest: vi.fn(async () => { await finish.promise; return { phase: "queued" }; }) });
+    const service = fixtureService({ rebuildWebExport: vi.fn(async () => { await finish.promise; return { phase: "queued" }; }) });
     const { endpoint, clock, snapshot } = await listen(service);
     const { client } = await connect(endpoint);
-    const call = client.callTool({ name: "run_test", arguments: { projectId, worktreePath: "/code/web", presetId: "node:test", idempotencyKey: "start-1" } }).then(
+    const call = client.callTool({ name: "rebuild_web_export", arguments: { projectId } }).then(
       value => ({ value }), (error: unknown) => ({ error: String(error) }),
     );
     await poll(async () => (await snapshot()).operations).toBe(1);
@@ -265,16 +265,16 @@ describe("draining", () => {
     finish.resolve();
     await poll(async () => (await snapshot()).operations).toBe(0);
     expect(await snapshot()).toMatchObject(baseline);
-    expect(service.enqueueTest).toHaveBeenCalledOnce();
+    expect(service.rebuildWebExport).toHaveBeenCalledOnce();
   });
 
-  it("never stops a managed server or cancels an accepted test job when sessions close", async () => {
+  it("never stops a managed server or cancels an accepted web export when sessions close", async () => {
     const service = fixtureService({
-      enqueueTest: vi.fn(async () => ({ id: "f70af07d-d065-41a7-8918-c61ca5a2b833", phase: "queued" })),
+      rebuildWebExport: vi.fn(async () => ({ id: "f70af07d-d065-41a7-8918-c61ca5a2b833", phase: "queued" })),
     });
     const { controller, endpoint, clock, snapshot } = await listen(service);
     const tester = await connect(endpoint);
-    await tester.client.callTool({ name: "run_test", arguments: { projectId, worktreePath: "/code/web", presetId: "node:test", idempotencyKey: "job-1" } });
+    await tester.client.callTool({ name: "rebuild_web_export", arguments: { projectId } });
     await tester.client.close();
     clock.advance(16 * MINUTE);
     await connect(endpoint);
@@ -284,7 +284,7 @@ describe("draining", () => {
     await poll(async () => (await snapshot()).admission.admittedSessions).toBe(0);
     expect(await snapshot()).toMatchObject({ closeReasons: { "abandoned-transport": 1, "idle-expired": 1, "authentication-policy": 1 } });
     for (const method of ["stopProject", "cancelTest"] as const) expect(service[method]).not.toHaveBeenCalled();
-    expect(service.enqueueTest).toHaveBeenCalledOnce();
+    expect(service.rebuildWebExport).toHaveBeenCalledOnce();
   });
 });
 

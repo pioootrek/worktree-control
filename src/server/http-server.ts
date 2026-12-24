@@ -6,7 +6,6 @@ import { handleUserBackupHttp } from "./transports/user-backup-http";
 import { handleBackupHttp } from "./transports/backup-http";
 import { createHttpServerCloser } from "./http-server-lifecycle";
 import { BackupError, type BackupOperations, type RestoreOperations, type UserSchedules } from "./modules/backups";
-import { testPresetArgsSchema } from "@/shared/contracts/scoped-verification";
 import { CONTROLLER_TOKEN_HEADER, LEGACY_CONTROLLER_TOKEN_HEADER } from "@/shared/controller-token";
 import { createOperationsHttp, type OperationsHttpRuntime } from "./transports/operations-http";
 import { timingSafeEqual } from "node:crypto";
@@ -14,7 +13,7 @@ import { createReadStream, existsSync, statSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { extname, join, normalize, resolve, sep } from "node:path";
 
-import type { DashboardLiveResponse, DashboardResponse, DashboardSection, McpStatus, ProjectSnapshot } from "@/shared/contracts";
+import type { DashboardLiveResponse, AggregateDashboardResponse as DashboardResponse, DashboardSection, McpStatus, AggregateProjectSnapshot as ProjectSnapshot } from "@/shared/contracts";
 import { ControlService } from "./control-service";
 import { localeFrom } from "../i18n/messages";
 import { localizeServerMessage } from "../i18n/server-errors";
@@ -59,29 +58,6 @@ function parseCapacitySettings(value: unknown): { enabled: boolean; limit: numbe
     throw new Error("Limit serwerów musi być liczbą całkowitą od 1 do 64.");
   }
   return { enabled: record.enabled, limit: record.limit as number };
-}
-
-function parseTestQueueSettings(value: unknown): { limit: number } {
-  const record = strictRecord(value, ["limit"]);
-  if (!Number.isInteger(record.limit) || (record.limit as number) < 1 || (record.limit as number) > 16) {
-    throw new Error("Limit równoległych testów musi być liczbą całkowitą od 1 do 16.");
-  }
-  return { limit: record.limit as number };
-}
-
-function parseTestRun(value: unknown): { worktreePath: string; presetId: string; args?: string[] } {
-  const record = strictRecord(value, ["worktreePath", "presetId", "args"]);
-  let args: string[] | undefined;
-  if (record.args !== undefined) {
-    const parsed = testPresetArgsSchema.safeParse(record.args);
-    if (!parsed.success) throw new Error("Nieprawidłowe pole args.");
-    args = parsed.data;
-  }
-  return {
-    worktreePath: requiredString(record, "worktreePath", 4096),
-    presetId: requiredString(record, "presetId", 160),
-    ...(args ? { args } : {}),
-  };
 }
 
 function parseStorageRefresh(value: unknown): { worktreePath: string } {
@@ -137,10 +113,6 @@ function localizedProjectSnapshot(snapshot: ProjectSnapshot, locale: "pl" | "en"
         ...snapshot.runtime,
         error: snapshot.runtime.error ? localizeServerMessage(snapshot.runtime.error, locale) : null,
       },
-      testRuns: snapshot.testRuns.map((run) => ({
-        ...run,
-        error: run.error ? localizeServerMessage(run.error, locale) : null,
-      })),
   };
 }
 
@@ -171,10 +143,6 @@ function localizedLive(response: DashboardLiveResponse, locale: "pl" | "en"): Da
         ...project.runtime,
         error: project.runtime.error ? localizeServerMessage(project.runtime.error, locale) : null,
       } : undefined,
-      testRuns: project.testRuns?.map((run) => ({
-        ...run,
-        error: run.error ? localizeServerMessage(run.error, locale) : null,
-      })),
     })),
   };
 }
@@ -192,19 +160,22 @@ function localizedLive(response: DashboardLiveResponse, locale: "pl" | "en"): Da
  * - D3-4/5: claim and runtime handlers, including both project subpaths and runtime metrics.
  * - D3-6: TLS, environments, profiles and preset settings, including the account envelope.
  *
+ * D3-7 retires the run, history, account tests and queue settings routes.
  * The pathname is derived exactly as the legacy router derives it, so every spelling that once
  * reached a handler is refused. The remaining project subpaths and
  * `GET /api/directories` stay on the legacy router.
  */
-const RETIRED_API_PATHS: ReadonlySet<string> = new Set(["/api/identity", "/api/runtime/read", "/api/runtime/mutate", "/api/runtime/configuration", "/api/metrics", "/api/projects", "/api/identity/admin", "/api/knowledge"]);
+const RETIRED_API_PATHS: ReadonlySet<string> = new Set(["/api/runtime/tests", "/api/settings/test-queue", "/api/identity", "/api/runtime/read", "/api/runtime/mutate", "/api/runtime/configuration", "/api/metrics", "/api/projects", "/api/identity/admin", "/api/knowledge"]);
 /** Registration removal (D3-3b) and the claim, runtime and configuration subpaths (D3-4 through D3-6). */
 const RETIRED_PROJECT_PATH = /^\/api\/projects\/[^/]+(?:\/(?:operation|reservation|tls|environment|environment-profiles|environment-profile-selection|test-environment-profiles|test-preset-timeouts|test-preset-profiles))?$/;
+
+const RETIRED_TEST_PATH = /^\/api\/(?:test-runs\/[^/]+(?:\/cancel)?|projects\/[^/]+\/(?:tests|(?:test-runs|test-metrics|test-run-comparison)(?:\/[^/]+)?))$/;
 
 function retiredApiPath(request: IncomingMessage): boolean {
   let pathname: string;
   try { pathname = new URL(request.url ?? "/", "http://retired.invalid").pathname; }
   catch { return false; }
-  return RETIRED_API_PATHS.has(pathname) || RETIRED_PROJECT_PATH.test(pathname);
+  return RETIRED_API_PATHS.has(pathname) || RETIRED_PROJECT_PATH.test(pathname) || RETIRED_TEST_PATH.test(pathname);
 }
 
 export interface ControllerServer {
@@ -492,56 +463,6 @@ export function createControllerServer(options: {
           const capacity = options.service.setServerCapacity(parseCapacitySettings(await readJson(request)));
           options.events.publish({ kinds: ["controller"] });
           json(response, 200, { capacity });
-          return;
-        }
-        if (request.method === "POST" && url.pathname === "/api/settings/test-queue") {
-          const testQueue = options.service.setTestQueueLimit(parseTestQueueSettings(await readJson(request)).limit);
-          options.events.publish({ kinds: ["controller", "tests"] });
-          json(response, 200, { testQueue });
-          return;
-        }
-        const testHistoryMatch = url.pathname.match(/^\/api\/projects\/([^/]+)\/(test-runs|test-metrics|test-run-comparison)(?:\/([^/]+))?$/);
-        if (request.method === "GET" && testHistoryMatch) {
-          const [, encodedProject, operation, encodedRun] = testHistoryMatch;
-          const projectId = decodeURIComponent(encodedProject);
-          if (url.search.length > 8192) throw new Error("Invalid verification history request.");
-          const input: Record<string, unknown> = { projectId };
-          for (const [key, value] of url.searchParams) {
-            if (key === "projectId" || key === "runId" || Object.hasOwn(input, key)) throw new Error("Invalid verification history request.");
-            input[key] = key === "limit" && /^\d{1,2}$/.test(value) ? Number(value)
-              : key === "dirty" && (value === "true" || value === "false") ? value === "true" : value;
-          }
-          let result;
-          if (encodedRun && operation === "test-runs") result = options.service.testRunSummary({ ...input, runId: decodeURIComponent(encodedRun) });
-          else if (encodedRun) throw new Error("Invalid verification history request.");
-          else if (operation === "test-runs") result = options.service.listTestHistory(input);
-          else if (operation === "test-metrics") result = options.service.testMetrics(input);
-          else result = options.service.compareTestRuns(input);
-          json(response, 200, result);
-          return;
-        }
-        const testRunMatch = url.pathname.match(/^\/api\/test-runs\/([^/]+)$/);
-        if (request.method === "GET" && testRunMatch) {
-          const run = options.service.testRun(decodeURIComponent(testRunMatch[1]));
-          json(response, 200, { run: { ...run, error: run.error ? localizeServerMessage(run.error, locale) : null } });
-          return;
-        }
-        const testCancelMatch = url.pathname.match(/^\/api\/test-runs\/([^/]+)\/cancel$/);
-        if (request.method === "POST" && testCancelMatch) {
-          strictRecord(await readJson(request), []);
-          const run = await options.service.cancelTest(decodeURIComponent(testCancelMatch[1]));
-          options.events.publish({ kinds: ["tests"], projectIds: [run.projectId] });
-          json(response, 200, { run });
-          return;
-        }
-        const projectTestsMatch = url.pathname.match(/^\/api\/projects\/([^/]+)\/tests$/);
-        if (request.method === "POST" && projectTestsMatch) {
-          const input = parseTestRun(await readJson(request));
-          const run = await options.service.enqueueTest(
-            decodeURIComponent(projectTestsMatch[1]), input.worktreePath, input.presetId, undefined, undefined, input.args,
-          );
-          options.events.publish({ kinds: ["tests"], projectIds: [run.projectId] });
-          json(response, 202, { run });
           return;
         }
         const godotWebMatch = url.pathname.match(/^\/api\/projects\/([^/]+)\/godot-web(\/rebuild)?$/);

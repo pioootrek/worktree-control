@@ -14,7 +14,6 @@ export type {
   ProviderSessionAuthority,
   ProviderRuntimeSession,
   RetainedProviderSession,
-  HumanVerificationAuthorizer,
   HumanRuntimeAuthority,
   AuthenticatedIdentity,
   AuthenticationMethod,

@@ -337,6 +337,13 @@ export interface RuntimeFailure {
   technicalDetails: string;
 }
 
+/** Legacy aggregate snapshots carry no verification data. The browser composes it separately. */
+export type AggregateProjectSnapshot = Omit<ProjectSnapshot, "testHistoryComplete" | "testRuns">;
+export interface AggregateDashboardResponse {
+  projects: AggregateProjectSnapshot[];
+  capacity: ServerCapacityStatus;
+}
+
 export interface ProjectSnapshot {
   /** Includes the full bounded retained test history, not only the legacy 20-run preview. */
   testHistoryComplete?: boolean;

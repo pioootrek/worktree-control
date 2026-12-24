@@ -190,8 +190,8 @@ Use a project ID for these reads. Use the registration ID on the same
 `claim_acquire` only reserves. Start explicitly with `runtime_start`.
 Use [configuration and preset operations](docs/authentication.md#configure-a-registration-integration-branch)
 on that session too. Discover presets with `test_preset_list`.
-Test runs still use the original `/mcp` connection, where
-`wait_for_status_change` takes a test run ID only.
+[Run tests](docs/authentication.md#run-tests-integration-branch) there with
+`test_run_enqueue` and follow them with `test_run_wait`.
 See [project resources and unpaired registrations](docs/authentication.md#project-resources-on-mcp-integration-branch).
 
 On that branch, use `projects create --name NAME` for a project without

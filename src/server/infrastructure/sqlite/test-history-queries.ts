@@ -3,11 +3,14 @@ import type { TestHistoryCoverage, TestSummaryEntry } from "@/shared/contracts/v
 import { TestSummaryQueries, parseTestSummary } from "./test-summary-queries";
 
 import type { TestHistoryPosition as HistoryPosition, TestHistoryScan as HistoryScan } from "@/server/state-store";
-/** Index range and LIMIT bound visited project rows before any JSON filter is evaluated. */
+/**
+ * Index range and LIMIT bound visited project rows before any JSON filter is evaluated. An active scan starts from the
+ * queue's phase index instead: the controller admits a bounded number of such runs, however long the history is.
+ */
 export function historyScanSql(input: HistoryScan) {
   return `SELECT s.run_id,s.queued_at,s.summary_json,
     EXISTS(SELECT 1 FROM test_runs d WHERE d.id=s.run_id AND d.project_id=s.project_id) detail_available
-    FROM test_run_summaries s WHERE s.project_id=? AND s.queued_at>=?
+    FROM ${input.active ? "test_runs r CROSS JOIN test_run_summaries s ON s.run_id=r.id AND r.phase IN ('queued','running')" : "test_run_summaries s"} WHERE s.project_id=? AND s.queued_at>=?
     AND (s.queued_at,s.run_id)${input.before ? "<" : "<="}(?,?)
     ORDER BY s.queued_at DESC,s.run_id DESC LIMIT ?`;
 }

@@ -57,10 +57,11 @@ export const sourceToneKey: Record<TestSourceAttribution, Tone> = { observed_mat
 export interface DistributionItem { key: string; label: string; count: number; tone: Tone; selected?: boolean; onSelect?: () => void }
 
 /** Counts as one proportional bar plus a labelled legend; the legend carries every value. */
-export function Distribution({ title, items, total, actionLabel }: { title: string; items: DistributionItem[]; total: number; actionLabel?: (label: string) => string }) {
+export function Distribution({ title, items, total, actionLabel, headingLevel = 4 }: { headingLevel?: 4 | 5; title: string; items: DistributionItem[]; total: number; actionLabel?: (label: string) => string }) {
   const visible = items.filter((item) => item.count > 0);
+  const Heading = `h${headingLevel}` as const;
   return <div className="min-w-0 space-y-2">
-    <h4 className="text-xs font-medium text-muted-foreground">{title}</h4>
+    <Heading className="text-xs font-medium text-muted-foreground">{title}</Heading>
     <div className="flex h-2 overflow-hidden rounded-full bg-muted" aria-hidden>
       {total > 0 ? visible.map((item) => <span key={item.key} className={cn("h-full", toneDot[item.tone])} style={{ width: `${(item.count / total) * 100}%` }} />) : null}
     </div>

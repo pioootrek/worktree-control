@@ -5,7 +5,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import type { Mutate } from "@/features/control-client";
 import { useI18n } from "@/i18n/provider";
-import type { ProjectSnapshot } from "@/shared/contracts";
+import type { AggregateProjectSnapshot as ProjectSnapshot } from "@/shared/contracts";
 import type { WebExportStatus } from "@/shared/contracts/godot-web";
 import { AlertTriangle, CheckCircle2, CircleDashed, ExternalLink, Eye, EyeOff, LoaderCircle, RefreshCw, XCircle } from "lucide-react";
 import { useState } from "react";

@@ -12,10 +12,9 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import type { RuntimeSnapshot, TestPreset, TestRun, Worktree } from "@/shared/contracts";
+import type { RuntimeSnapshot, Worktree } from "@/shared/contracts";
 import type { RuntimeAction } from "@/shared/contracts/runtime-access";
 import { IDENTITY_REMOVED, removedCommandRefusal } from "../cli/help";
-import { nullLogWriter } from "./log-writer";
 import { ControlService } from "./control-service";
 import type { DirectoryBrowser } from "./directory-browser";
 import { EventStream } from "./events";
@@ -27,13 +26,10 @@ import { IdentityService } from "./modules/identity";
 import { legacyAgentTokens } from "./legacy-agent-token-fixture";
 import { ManualMcpClock } from "./modules/mcp-sessions/manual-clock";
 import { RuntimeAccessDenied, ScopedRuntimeError } from "./modules/runtime";
-import type { EnqueueTestInput, VerificationJobs } from "./modules/verification";
 import { resolveAppPaths } from "./paths";
 import type { ProcessManager } from "./process-manager";
 import { syntheticRuntimeAuthority } from "./scoped-runtime-authority-fixture";
 import { SqliteStateStore } from "./sqlite-store";
-import type { ProjectTestCommandResolver } from "./test-command";
-import { TestJobManager } from "./test-job-manager";
 
 const all: RuntimeAction[] = ["projects:read", "claims:manage", "runtime:control"];
 const configurationActions: RuntimeAction[] = [...all, "profiles:select", "config:write"];
@@ -46,8 +42,9 @@ const RETIRED_TOOLS = ["get_identity", "list_projects", "get_project_status", "g
  */
 const RETIRED_CLAIM_RUNTIME_TOOLS = ["claim_project", "start_project", "restart_project", "stop_project", "renew_project_claim", "release_project_claim"] as const;
 const METHOD_NOT_FOUND = -32601;
-/** The strict run-only schema of `wait_for_status_change` (D3-3c): a project target never reaches a service. */
-const WAIT_VALIDATION = /^MCP error -32602: Input validation error: Invalid arguments for tool wait_for_status_change: /;
+/** The scoped test tools and the shared wait, retired with no alias (D3-7): `test_run_*` and `test_queue_*` on /mcp/operations replace them. */
+const RETIRED_TEST_TOOLS = ["run_test", "get_test_run", "get_test_run_status", "get_test_run_summary", "cancel_test_run", "list_test_runs",
+  "get_test_metrics", "compare_test_runs", "get_test_queue", "wait_for_status_change"] as const;
 const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => {
   try { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); }
@@ -70,7 +67,7 @@ afterEach(async () => {
 // a GET that `connect` does not await, and that GET authenticates the bearer
 // and records credential usage at an unspecified later moment. A test that
 // counts bearer checks or usage passes false and connects its clients itself.
-async function fixture(clock?: ManualMcpClock, verificationOnly = false, realTests = false, eagerClients = true) {
+async function fixture(clock?: ManualMcpClock, eagerClients = true) {
   const directory = mkdtempSync(join(tmpdir(), "scoped-runtime-transports-"));
   cleanups.push(() => rmSync(directory, { recursive: true, force: true }));
   const paths = resolveAppPaths(join(directory, "data"), join(directory, "state"));
@@ -85,7 +82,7 @@ async function fixture(clock?: ManualMcpClock, verificationOnly = false, realTes
   const authority = syntheticRuntimeAuthority(store, undefined, identity);
   const agentTokens = legacyAgentTokens(store, identity, installation);
   const projects = ["Alpha", "Beta"].map((name, index) => store.addProject({ name, repositoryPath: `/code/${name}`, port: 3620 + index,
-    ...(verificationOnly && index === 0 ? { launchPreset: "none" as const, executable: "", args: [] } : { executable: "pnpm", args: ["run", "dev"] }),
+    executable: "pnpm", args: ["run", "dev"],
   }));
   for (const project of projects) {
     const config = configurationFixture(store, project.id);
@@ -110,24 +107,9 @@ async function fixture(clock?: ManualMcpClock, verificationOnly = false, realTes
     }),
     stop: vi.fn(async (id: string) => { Object.assign(runtimes.get(id)!, { phase: "stopped", pid: null, worktreePath: null, startedAt: null }); }),
   };
-  const presets: TestPreset[] = [{ id: "node:test", name: "test", adapter: "node", timeoutMs: 900_000 }];
-  // Capture the external queue admission boundary without spawning finite jobs.
-  const enqueue = vi.fn((input: EnqueueTestInput) => ({ id: randomUUID(), ...input }) as unknown as TestRun);
-  const queueStatus = () => ({ limit: 1, running: 0, queued: 0 });
-  const jobs: VerificationJobs = realTests ? new TestJobManager(store, nullLogWriter) : { enqueue, status: queueStatus, setLimit: queueStatus, cancel: vi.fn() };
-  if (jobs instanceof TestJobManager) cleanups.push(() => jobs.shutdown());
   const service = new ControlService(store, git as unknown as GitWorktreeReader, processes as unknown as ProcessManager, undefined,
     { resolve: () => ({ preset: "node", executable: "pnpm", args: ["run", "dev"], portMethod: "environment", tls: { mode: "off", keyPath: null, certPath: null, caPath: null } }) },
-    undefined, undefined, {
-      discover: () => presets,
-      resolve: (path: string, presetId: string) => {
-        const preset = presets.find(entry => entry.id === presetId);
-        if (!preset) throw new Error(SENTINEL);
-        return realTests ? { preset, executable: process.execPath, args: ["-e", `console.log('${SENTINEL}');setTimeout(()=>{},200)`], cwd: directory }
-          : { preset, executable: "pnpm", args: ["run", "test"], cwd: path };
-      },
-    } as unknown as ProjectTestCommandResolver,
-    jobs as unknown as TestJobManager, undefined, undefined, undefined, identity);
+    undefined, undefined, undefined, undefined, undefined, undefined, undefined, identity);
   const agents = projects.map(() => authority.agent());
   const grant = (index: number, actions = all, expiresAt?: string, expectedRevision = 0) => authority.delegate({ principalId: agents[index].id, projectId: projects[index].id, actions, expiresAt, expectedRevision });
   for (const index of [0, 1]) grant(index);
@@ -172,7 +154,7 @@ async function fixture(clock?: ManualMcpClock, verificationOnly = false, realTes
   // probes the current authority every remaining scoped tool of this listener checks, for this client's credential,
   // authenticated as the /mcp bearer check does: current delegation, credential ceiling, expiry and sponsor decide it.
   // It answers the project and its current actions, or the fixed scoped refusal, the same for a foreign and a missing
-  // project. An inactive credential throws in authentication: `runWait` proves the transport's 401.
+  // project. An inactive credential throws in authentication: `authenticated` proves the transport's 401.
   const status = async (client: Client, projectId: string) => {
     const { token } = sessions.get(client)!;
     const actor = identity.authenticateBearer(token);
@@ -187,31 +169,25 @@ async function fixture(clock?: ManualMcpClock, verificationOnly = false, realTes
       return { error: true, output: "project_access_denied: The project is not accessible.", value: undefined };
     }
   };
-  /** The retained run target for a run no credential queued: authenticated sessions get the scoped refusal, inactive bearers a 401. */
-  const runWait = (client: Client) => call(client, "wait_for_status_change", { runId: randomUUID(), cursor: "unobserved", timeoutMs: 1 });
-  /**
-   * The retired project target (D3-3c): input validation refuses it with one answer for own, foreign and
-   * missing projects, which names none of them, before any authorization, waiter or discovery. Returns it.
-   */
-  const expectProjectWaitRetired = async (client: Client, projectIds: string[]) => {
-    const outputs = new Set<string>();
-    for (const projectId of projectIds) for (const timeoutMs of [1, 3000]) {
-      const result = await call(client, "wait_for_status_change", { projectId, cursor: "unobserved", timeoutMs });
-      expect(result.error).toBe(true);
-      expect(result.output).toMatch(WAIT_VALIDATION);
-      for (const id of projectIds) expect(result.output).not.toContain(id);
-      outputs.add(result.output);
-    }
-    expect(outputs.size).toBe(1);
-    expect(service.statusWaitDiagnostics().waiters).toBe(0);
-    return [...outputs][0];
+  /** One request with the session's own bearer, which the transport checks each time: an inactive one is a 401. */
+  const authenticated = (client: Client) => client.ping();
+  /** An unknown tool: of a session with other tools by name, of a session without any as an unknown method. */
+  const expectUnknownTool = async (client: Client, name: string, input: Record<string, unknown>) => {
+    const result = await client.callTool({ name, arguments: input }).then(value => ({ value }), error => ({ error }));
+    if ("error" in result) expect(result.error, name).toMatchObject({ code: METHOD_NOT_FOUND });
+    else expect(result.value, name).toMatchObject({ isError: true, content: [{ type: "text", text: `MCP error -32602: Tool ${name} not found` }] });
   };
+  /** A session without a tool-bearing right has no tools/list either. */
+  const toolNames = (client: Client) => client.listTools().then(({ tools }) => tools.map(tool => tool.name), (error: unknown) => {
+    expect(error).toMatchObject({ code: METHOD_NOT_FOUND });
+    return [] as string[];
+  });
   /** Each retired read is an unknown tool; without a resource-bearing action the resource methods do not exist. */
   const expectRetiredReadsAbsent = async (client: Client, projectIds: string[]) => {
-    const names = (await client.listTools()).tools.map(tool => tool.name);
+    const names = await toolNames(client);
     for (const name of RETIRED_TOOLS) {
       expect(names).not.toContain(name);
-      expect(await call(client, name, { projectId: projectIds[0] })).toEqual({ error: true, output: `MCP error -32602: Tool ${name} not found`, value: undefined });
+      await expectUnknownTool(client, name, { projectId: projectIds[0] });
     }
     const uris = ["worktree-switcher://projects", ...projectIds.flatMap(id => [`worktree-switcher://projects/${id}/status`, `worktree-switcher://projects/${id}/worktrees`])];
     await expect(client.listResources()).rejects.toMatchObject({ code: METHOD_NOT_FOUND });
@@ -219,20 +195,20 @@ async function fixture(clock?: ManualMcpClock, verificationOnly = false, realTes
     for (const uri of uris) await expect(client.readResource({ uri })).rejects.toMatchObject({ code: METHOD_NOT_FOUND });
   };
   /**
-   * Each retired claim and runtime tool, with the arguments it once accepted, is an unknown tool for this client: one
+   * Each retired claim, runtime and test tool, with arguments it once accepted, is an unknown tool for this client: one
    * answer for own, foreign and missing projects, which reaches no discovery, process or store.
    */
-  const expectClaimToolsRetired = async (client: Client, projectIds: string[]) => {
-    const names = (await client.listTools().catch(() => ({ tools: [] as Array<{ name: string }> }))).tools.map(tool => tool.name);
-    for (const name of RETIRED_CLAIM_RUNTIME_TOOLS) {
+  const expectScopedToolsRetired = async (client: Client, projectIds: string[]) => {
+    const names = await toolNames(client);
+    for (const name of [...RETIRED_CLAIM_RUNTIME_TOOLS, ...RETIRED_TEST_TOOLS]) {
       expect(names).not.toContain(name);
       for (const projectId of projectIds) {
-        const input = { projectId, worktreePath: projects[0].repositoryPath, reservationId: randomUUID(), reason: "transport verification", idempotencyKey: randomUUID(), ttlSeconds: 120, start: true };
-        const result = await client.callTool({ name, arguments: input }).then(value => ({ value }), error => ({ error }));
-        if ("error" in result) expect(result.error, name).toMatchObject({ code: METHOD_NOT_FOUND });
-        else expect(result.value, name).toMatchObject({ isError: true, content: [{ type: "text", text: `MCP error -32602: Tool ${name} not found` }] });
+        await expectUnknownTool(client, name, { projectId, worktreePath: projects[0].repositoryPath, presetId: "node:test", runId: randomUUID(), cursor: "unobserved",
+          reservationId: randomUUID(), reason: "transport verification", idempotencyKey: randomUUID(), ttlSeconds: 120, start: true });
       }
     }
+    expect(service.statusWaitDiagnostics().waiters).toBe(0);
+    expect(store.listTestRuns()).toEqual([]);
   };
   /**
    * A live coordination-session claim on project `index` through the store's claim slot writer: the only claim issuer at
@@ -246,84 +222,47 @@ async function fixture(clock?: ManualMcpClock, verificationOnly = false, realTes
     return claimed.claim;
   };
   const liveClaim = (index = 0) => store.claimSlots().readSlot(projects[index].id, Date.now())?.claim ?? null;
-  return { paths, store, service, identity, authority, agentTokens, installation, installationToken, projects, agents, issued, clients, processes, runtimes, git, issue, grant, connect, admin, call, status, runWait, expectProjectWaitRetired, expectRetiredReadsAbsent, expectClaimToolsRetired, sessionClaim, liveClaim, base };
+  return { paths, store, service, identity, authority, agentTokens, installation, installationToken, projects, agents, issued, clients, processes, runtimes, git, issue, grant, connect, admin, call, status, authenticated, toolNames, expectRetiredReadsAbsent, expectScopedToolsRetired, sessionClaim, liveClaim, base };
 }
 
 describe("scoped runtime HTTP/MCP/CLI boundaries", () => {
-  it("executes tests:run through actual MCP with safe own-run results, strict fields, reconnect and HTTP denials", async () => {
-    const f = await fixture(undefined, true, true);
+  // The run lifecycle those tools carried is `test_run.*` on the operations surfaces: transports/test-runs-transports.test.ts.
+  it("retires the scoped test tools and every test route even for a tests:run credential (D3-7)", async () => {
+    const f = await fixture();
     for (const index of [0, 1]) f.grant(index, ["tests:run"], undefined, 1);
     const first = f.issue(0, ["tests:run"]);
     const client = await f.connect(first.token);
-    const foreign = await f.connect(f.issue(1, ["tests:run"]).token);
-    const replacement = await f.connect(f.issue(0, ["tests:run"]).token);
-    const projectId = f.projects[0].id;
-    const input = { projectId, worktreePath: f.projects[0].repositoryPath, presetId: "node:test", idempotencyKey: "mcp-test" };
-    for (const field of ["actor", "requester", "principalId", "credentialId", "command", "args", "environment", "profile", "leaseToken"]) {
-      expect((await f.call(client, "run_test", { ...input, [field]: "injected" })).error).toBe(true);
-    }
-    expect(f.store.listTestRuns()).toHaveLength(0);
-    const run = await f.call(client, "run_test", input);
-    expect(run.error).toBe(false);
-    const runId = run.value.status.runId;
-    expect((await f.call(client, "run_test", input)).value.status.runId).toBe(runId);
-    expect((await f.call(client, "run_test", { ...input, worktreePath: "/foreign" })).error).toBe(true);
-    // The run target of the wait stays (D3-3c) and refuses other credentials as the run read does.
-    const denied: string[] = [];
-    for (const other of [foreign, replacement]) for (const id of [runId, randomUUID()]) {
-      for (const [name, args] of [["get_test_run", { runId: id }], ["wait_for_status_change", { runId: id, cursor: run.value.cursor, timeoutMs: 10 }]] as const) {
-        const result = await f.call(other, name, args);
-        expect(result.error).toBe(true); denied.push(result.output);
+    const projectId = f.projects[0].id, runId = randomUUID();
+    // The right alone registers no tool on this listener any more.
+    expect(await f.toolNames(client)).toEqual([]);
+    await f.expectScopedToolsRetired(client, [projectId, f.projects[1].id, randomUUID()]);
+    // A terminal 404 before authentication: the same for the scoped agent, the installation and no credential.
+    for (const token of [first.token, f.installationToken, null]) {
+      const headers = { ...(token ? { Authorization: `Bearer ${token}` } : {}), "Content-Type": "application/json", Origin: f.base };
+      for (const [method, path] of [["GET", `/api/projects/${projectId}`], ["GET", `/api/test-runs/${runId}`], ["GET", `/api/projects/${projectId}/test-runs`],
+        ["GET", `/api/projects/${projectId}/test-metrics`], ["POST", `/api/projects/${projectId}/tests`], ["POST", `/api/test-runs/${runId}/cancel`],
+        ["POST", "/api/runtime/tests"], ["POST", "/api/settings/test-queue"]] as const) {
+        const response = await fetch(`${f.base}${path}`, { method, headers, ...(method === "POST" ? { body: "{}" } : {}) });
+        expect(response.status, path).toBe(404);
+        expect(await response.json(), path).toEqual({ code: "not_found" });
       }
-    }
-    expect(new Set(denied).size).toBe(1);
-    expect(denied[0]).toMatch(/^project_access_denied:/);
-    // The project target left the wait for project.wait (D3-3c): beside the own run it fails input validation too.
-    const retired = await f.expectProjectWaitRetired(client, [projectId, f.projects[1].id, randomUUID()]);
-    for (const target of [projectId, f.projects[1].id]) {
-      const combined = await f.call(client, "wait_for_status_change", { projectId: target, runId, cursor: run.value.cursor, timeoutMs: 3000 });
-      expect(combined.output).toMatch(WAIT_VALIDATION);
-      expect(combined.output).not.toContain(runId);
-    }
-    expect(retired).not.toMatch(/project_access_denied/);
-    const reconnect = await f.connect(first.token);
-    expect((await f.call(reconnect, "get_test_run_status", { runId })).error).toBe(false);
-    expect((await f.call(reconnect, "cancel_test_run", { runId })).error).toBe(true);
-    const ownWait = await f.call(client, "wait_for_status_change", { runId, cursor: run.value.cursor, timeoutMs: 10 });
-    expect(ownWait.error).toBe(false);
-    for (const result of [run, await f.call(client, "get_test_run", { runId }), ownWait,
-      await f.call(client, "cancel_test_run", { runId })]) {
-      expect(result.output).not.toMatch(/queuePosition|variableNames|environment|logs|executable|args|credentialId|principalId|capacity|profile/);
-    }
-    for (const path of [`/api/projects/${projectId}/test-presets`, `/api/test-runs/${runId}`, "/api/tests/queue"]) {
-      expect([401, 403]).toContain((await fetch(`${f.base}${path}`, { headers: { Authorization: `Bearer ${first.token}` } })).status);
-    }
-    // The one-segment project path was retired with project removal (D3-3b): the same terminal 404 for any method.
-    const retiredProject = await fetch(`${f.base}/api/projects/${projectId}`, { headers: { Authorization: `Bearer ${first.token}` } });
-    expect(retiredProject.status).toBe(404);
-    expect(await retiredProject.json()).toEqual({ code: "not_found" });
-    for (const [path, body] of [[`/api/projects/${projectId}/tests`, input], [`/api/test-runs/${runId}/cancel`, {}]] as const) {
-      expect([401, 403]).toContain((await fetch(`${f.base}${path}`, { method: "POST", headers: {
-        Authorization: `Bearer ${first.token}`, "Content-Type": "application/json", Origin: f.base,
-      }, body: JSON.stringify(body) })).status);
     }
     // The removed HTTP revoke-token (D3-1c, row 11.10) left with the whole route (D3-3b) and revokes nothing.
     expect((await f.admin({ action: "revoke-token", credentialId: first.credential.id })).status).toBe(404);
-    expect((await f.call(client, "get_test_run_status", { runId })).error).toBe(false);
+    expect(await f.authenticated(client)).toEqual({});
     f.agentTokens.revoke(first.credential.id);
-    await expect(f.call(client, "run_test", input)).rejects.toThrow();
-    await expect(f.call(client, "wait_for_status_change", { runId, cursor: run.value.cursor, timeoutMs: 10 })).rejects.toMatchObject({ code: 401 });
-    expect(f.store.listTestRuns()).toHaveLength(1);
+    await expect(f.authenticated(client)).rejects.toMatchObject({ code: 401 });
+    expect(f.git.list).not.toHaveBeenCalled();
     expect(f.processes.start).not.toHaveBeenCalled(); expect(f.processes.stop).not.toHaveBeenCalled();
   });
 
   it("removes the configuration tools even from a credential with all their former permissions", async () => {
     const f = await fixture();
-    const actions: RuntimeAction[] = [...configurationActions, "tests:run"];
+    const actions: RuntimeAction[] = [...configurationActions, "tests:run", "capacity:read"];
     f.grant(0, actions, undefined, 1);
     const client = await f.connect(f.issue(0, actions).token);
     const names = (await client.listTools()).tools.map(tool => tool.name);
-    expect(names).toContain("run_test");
+    expect(names).toEqual(["get_server_capacity"]);
     const projectId = f.projects[0].id;
     const before = f.store.getProject(projectId);
     f.git.list.mockClear();
@@ -352,15 +291,12 @@ describe("scoped runtime HTTP/MCP/CLI boundaries", () => {
       const denied = await f.status(client, foreign.id), missing = await f.status(client, randomUUID());
       expect(denied).toEqual(missing);
       expect(denied.output).toMatch(/^project_access_denied:/);
-      // The retired project wait (D3-3c) is no oracle either: one validation refusal for own, foreign and missing.
-      await f.expectProjectWaitRetired(client, [project.id, foreign.id, randomUUID()]);
-      // The claim and runtime tools are gone (D3-4/D3-5): own, foreign and missing projects get one unknown-tool answer
+      // The claim, runtime and test tools are gone (D3-4/D3-5, D3-7): own, foreign and missing projects get one unknown-tool answer
       // that reaches no discovery, no process and no store.
-      await f.expectClaimToolsRetired(client, [project.id, foreign.id, randomUUID()]);
+      await f.expectScopedToolsRetired(client, [project.id, foreign.id, randomUUID()]);
       expect(f.git.list).not.toHaveBeenCalled();
-      const names = (await client.listTools()).tools.map(tool => tool.name);
-      expect(names).toEqual(expect.arrayContaining(["wait_for_status_change"]));
-      for (const name of ["get_runtime_logs", "get_server_capacity", "set_project_environment", "save_environment_profile", "issue_runtime_credential", "set_runtime_delegation"]) expect(names).not.toContain(name);
+      // Without a diagnostics right this listener registers no tool for a scoped session.
+      expect(await f.toolNames(client)).toEqual([]);
       await f.expectRetiredReadsAbsent(client, [project.id, foreign.id, randomUUID()]);
       for (const uri of ["worktree-switcher://capacity", "worktree-switcher://tests/queue"]) await expect(client.readResource({ uri })).rejects.toMatchObject({ code: METHOD_NOT_FOUND });
       for (const path of [`/api/projects/${project.id}/worktrees`, `/api/projects/${project.id}/start`]) {
@@ -375,12 +311,12 @@ describe("scoped runtime HTTP/MCP/CLI boundaries", () => {
       // After every refusal the stored scope still authorizes exactly as before.
       expect((await f.status(client, project.id)).value.actions).toEqual(all);
     }
-    // capacity:read keeps the two aggregate resources: the retired project URIs are unknown resources there, with no template.
+    // capacity:read keeps the one aggregate resource: the test queue and the retired project URIs are unknown resources there, with no template.
     f.grant(0, [...all, "capacity:read"], undefined, 1);
     const aggregate = await f.connect(f.issue(0, [...all, "capacity:read"]).token);
-    expect((await aggregate.listResources()).resources.map(resource => resource.uri).sort()).toEqual(["worktree-switcher://capacity", "worktree-switcher://tests/queue"]);
+    expect((await aggregate.listResources()).resources.map(resource => resource.uri)).toEqual(["worktree-switcher://capacity"]);
     expect((await aggregate.listResourceTemplates()).resourceTemplates).toEqual([]);
-    for (const uri of ["worktree-switcher://projects", `worktree-switcher://projects/${f.projects[0].id}/status`, `worktree-switcher://projects/${f.projects[0].id}/worktrees`]) {
+    for (const uri of ["worktree-switcher://tests/queue", "worktree-switcher://projects", `worktree-switcher://projects/${f.projects[0].id}/status`, `worktree-switcher://projects/${f.projects[0].id}/worktrees`]) {
       await expect(aggregate.readResource({ uri })).rejects.toMatchObject({ code: -32602, message: expect.stringContaining(`Resource ${uri} not found`) });
     }
     for (const name of RETIRED_TOOLS) expect((await f.call(aggregate, name, { projectId: f.projects[0].id })).output).toBe(`MCP error -32602: Tool ${name} not found`);
@@ -391,38 +327,21 @@ describe("scoped runtime HTTP/MCP/CLI boundaries", () => {
     expect(f.liveClaim(1)).toBeNull();
   });
 
-  it("refuses the retired project target of the MCP wait in validation, combined targets included, while current authority decides the scoped view and the run target (D3-3c)", async () => {
+  it("lets current authority decide the scoped view while a session outlives a revoked delegation", async () => {
     const f = await fixture();
     const client = f.clients[0], projectId = f.projects[0].id, foreignId = f.projects[1].id;
     expect((await f.status(client, projectId)).value).toEqual({ id: projectId, actions: all });
-    // projectId alone, any timeout, for own, foreign and missing projects: one answer, no waiter, no discovery.
-    const retired = await f.expectProjectWaitRetired(client, [projectId, foreignId, randomUUID()]);
-    expect(retired).not.toMatch(/project_access_denied/);
-    // Beside a run target projectId still fails validation, for own and foreign projects alike.
-    const combined = new Set<string>();
-    for (const target of [projectId, foreignId]) {
-      const result = await f.call(client, "wait_for_status_change", { projectId: target, runId: randomUUID(), cursor: "unobserved", timeoutMs: 3000 });
-      expect(result.output).toMatch(WAIT_VALIDATION);
-      combined.add(result.output);
-    }
-    expect(combined.size).toBe(1);
-    expect(f.service.statusWaitDiagnostics().waiters).toBe(0);
-    // The run target remains and refuses a run this credential never queued with the scoped refusal.
-    const unknownRun = await f.runWait(client);
-    expect(unknownRun.output).toMatch(/^project_access_denied:/);
     // A runtime change alters no authority; project.wait on /mcp/operations now delivers it.
     f.runtimes.get(projectId)!.phase = "running";
     expect((await f.status(client, projectId)).value).toEqual({ id: projectId, actions: all });
     f.authority.revokeDelegation({ principalId: f.agents[0].id, projectId, expectedRevision: 1 });
     // A fresh read after the revocation is refused at once; no resource view exists to discover instead.
     expect((await f.status(client, projectId)).output).toMatch(/^project_access_denied:/);
-    // The revocation changes neither retired answer, and the session still authenticates for the run target.
-    expect(await f.expectProjectWaitRetired(client, [projectId, randomUUID()])).toBe(retired);
-    expect((await f.call(client, "wait_for_status_change", { projectId, runId: randomUUID(), cursor: "unobserved", timeoutMs: 1 })).output).toBe([...combined][0]);
-    expect(await f.runWait(client)).toEqual(unknownRun);
+    // The revocation changes no retired answer, and the session still authenticates.
+    await f.expectScopedToolsRetired(client, [projectId, foreignId, randomUUID()]);
+    expect(await f.authenticated(client)).toEqual({});
     await f.expectRetiredReadsAbsent(client, [projectId]);
     expect(f.git.list).not.toHaveBeenCalled();
-    expect(f.service.statusWaitDiagnostics().waiters).toBe(0);
     // The other credential keeps its own project.
     expect((await f.status(f.clients[1], foreignId)).value).toMatchObject({ id: foreignId, actions: all });
   });
@@ -430,7 +349,7 @@ describe("scoped runtime HTTP/MCP/CLI boundaries", () => {
   it("answers the retired identity administration route with a terminal 404 for every action and caller, before authentication, recording no credential usage (D3-3b)", async () => {
     // No eager MCP client: their unawaited SSE GETs would authenticate while the spies below observe.
     // No MCP session exists until the spies are restored, so every observed call would come from the route.
-    const f = await fixture(undefined, false, false, false);
+    const f = await fixture(undefined, false);
     expect(f.clients).toHaveLength(0);
     const target = { principalId: f.agents[0].id, projectId: f.projects[0].id };
     const worker = f.identity.createWorker(f.installation);
@@ -533,25 +452,23 @@ describe("scoped runtime HTTP/MCP/CLI boundaries", () => {
     } finally { db.close(); }
   });
 
-  it("retires the scoped claim and runtime tools for every right and lets no session or credential act as a session claim's holder", async () => {
+  it("retires the scoped claim, runtime and test tools for every right and lets no session or credential act as a session claim's holder", async () => {
     const f = await fixture();
     // Every right set, read only, claim only and full: the tools are unknown, and neither a claim nor a process appears.
     for (const actions of [["projects:read"], ["claims:manage"], ["projects:read", "claims:manage"], all] as RuntimeAction[][]) {
       const client = await f.connect(f.issue(0, actions).token);
-      await f.expectClaimToolsRetired(client, [f.projects[0].id, f.projects[1].id]);
+      await f.expectScopedToolsRetired(client, [f.projects[0].id, f.projects[1].id]);
     }
-    await f.expectClaimToolsRetired(f.clients[0], [f.projects[0].id]);
+    await f.expectScopedToolsRetired(f.clients[0], [f.projects[0].id]);
     expect(f.liveClaim(0)).toBeNull();
     expect(f.git.list).not.toHaveBeenCalled();
     expect(f.processes.start).not.toHaveBeenCalled(); expect(f.processes.stop).not.toHaveBeenCalled();
     // A live session claim gives no /mcp session, its holder principal's credential included, a way to act on it: the
-    // tools stay unknown, no answer names its ID or holder, and the claim and process stay as they were.
+    // tools stay unknown, and the claim and process stay as they were.
     const claim = f.sessionClaim();
     const sameCredential = await f.connect(f.issued[0].token);
     for (const client of [f.clients[0], sameCredential]) {
-      await f.expectClaimToolsRetired(client, [f.projects[0].id]);
-      const run = await f.runWait(client);
-      for (const secret of [claim.claimId, claim.holder.id, SENTINEL]) expect(run.output).not.toContain(secret);
+      await f.expectScopedToolsRetired(client, [f.projects[0].id]);
     }
     expect(f.liveClaim(0)?.claimId).toBe(claim.claimId);
     expect(f.liveClaim(1)).toBeNull();
@@ -562,17 +479,17 @@ describe("scoped runtime HTTP/MCP/CLI boundaries", () => {
     const f = await fixture(), client = f.clients[0], projectId = f.projects[0].id;
     const held = f.sessionClaim();
     const rotated = f.authority.rotate({ credentialId: f.issued[0].credential.id, projects: [{ projectId, actions: ["projects:read", "claims:manage"] }] });
-    await expect(f.runWait(client)).rejects.toMatchObject({ code: 401 });
+    await expect(f.authenticated(client)).rejects.toMatchObject({ code: 401 });
     const replacement = await f.connect(rotated.token);
     expect((await f.status(replacement, projectId)).value).toEqual({ id: projectId, actions: ["projects:read", "claims:manage"] });
-    await f.expectClaimToolsRetired(replacement, [projectId]);
+    await f.expectScopedToolsRetired(replacement, [projectId]);
     expect(f.liveClaim()?.claimId).toBe(held.claimId);
     // The removed HTTP revoke-token (D3-1c, row 11.10) left with the whole route (D3-3b): the replacement session keeps working.
     expect((await f.admin({ action: "revoke-token", credentialId: rotated.credential.id })).status).toBe(404);
     expect((await f.status(replacement, projectId)).error).toBe(false);
-    expect((await f.runWait(replacement)).output).toMatch(/^project_access_denied:/);
+    expect(await f.authenticated(replacement)).toEqual({});
     f.agentTokens.revoke(rotated.credential.id);
-    await expect(f.runWait(replacement)).rejects.toMatchObject({ code: 401 });
+    await expect(f.authenticated(replacement)).rejects.toMatchObject({ code: 401 });
     await expect(f.status(replacement, projectId)).rejects.toThrow();
   });
 
@@ -583,7 +500,7 @@ describe("scoped runtime HTTP/MCP/CLI boundaries", () => {
     const expiring = await f.connect(f.issue(0, all, new Date(Date.now() + 60_000).toISOString()).token);
     f.grant(0, all, new Date(Date.now() + 60_000).toISOString(), 1);
     clock.advance(61_000);
-    await expect(f.runWait(expiring)).rejects.toMatchObject({ code: 401 });
+    await expect(f.authenticated(expiring)).rejects.toMatchObject({ code: 401 });
     expect((await f.status(f.clients[0], f.projects[0].id)).output).toMatch(/^project_access_denied:/);
     // The second delegation has no expiry and the agent credential is durable.
     clock.advance(240_000);

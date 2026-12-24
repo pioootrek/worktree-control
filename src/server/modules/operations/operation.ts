@@ -200,6 +200,11 @@ export interface ReadOperation<Input, InternalResult, PublicResult extends objec
  */
 export interface AdmittedCommitScope extends EffectScope {
   commit(): void;
+  /** Only on test_run.enqueue. The job owner calls recheck inside its own synchronous admission, even after delivery. */
+  readonly testDispatch?: {
+    readonly idempotencyKey: string | undefined;
+    readonly recheck: () => { readonly now: number };
+  };
   /**
    * D3-2c: present only for the mutation `knowledge.create_attachment` (whose
    * effect must be admitted with a declared commit point, otherwise
@@ -236,7 +241,11 @@ export interface AdmittedCommitScope extends EffectScope {
  * resolution unchanged, not aborted) before it marks the point; it rejects
  * with that denial otherwise. It is the only way to cross the point.
  */
-export interface IdleCommitScope extends IdleEffectScope { commit(): Promise<void> }
+export interface IdleCommitScope extends IdleEffectScope {
+  commit(): Promise<void>;
+  /** Only on test_run.admin_stop. The audit ID is the runner's key or a fresh ID for an unkeyed stop. */
+  readonly adminRequestId?: string;
+}
 
 /**
  * Scope of a provider effect (D3-1d): an asynchronous handler, run outside

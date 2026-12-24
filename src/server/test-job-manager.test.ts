@@ -1,10 +1,12 @@
 // test-tier: heavy (child processes, real clocks)
-import { mkdtempSync, rmSync, readFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { existsSync, mkdtempSync, rmSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import type { ClaimHolder, TestRunOrigin } from "./state-store";
 import type { TestCommand } from "./test-command";
 import type { TestRun, TestSourceObservation, Worktree } from "@/shared/contracts";
 import { OwnedProcessGroup } from "./owned-process-group";
@@ -150,7 +152,8 @@ describe("TestJobManager", () => {
     const run = manager.enqueue({ projectId: project.id, worktree: worktree("/tmp/a"), command: command(10), environment: resolved(), actor: "local-user", sourceObservation: cleanSource() });
 
     await vi.waitFor(() => expect(store.getTestRun(run.id)?.phase).toBe("failed"));
-    expect(store.getTestRun(run.id)).toMatchObject({ startedAt: null, source: { attribution: "uncertain", processOutcome: null, reasonCodes: expect.arrayContaining(["source_preflight_failed"]) } });
+    expect(store.getTestRun(run.id)).toMatchObject({ startedAt: null, source: { attribution: "uncertain", processOutcome: null, reasonCodes: ["source_preflight_failed", "preparation_failed"] } });
+    expect(store.getTestRun(run.id)?.error).toContain("command drift");
   });
 
   it("reports preparing capacity without double-counting it as queued", async () => {
@@ -430,13 +433,34 @@ describe("TestJobManager", () => {
     managers.splice(managers.indexOf(manager), 1);
   });
 
+  it("names every failed finalization when it shuts down, so none hides another", async () => {
+    const { store, manager } = fixture();
+    const finalizations = (manager as unknown as { finalizations: Map<string, Promise<void>> }).finalizations;
+    const errors = [new Error("log not closed"), new Error("result not stored")];
+    errors.forEach((error, index) => {
+      const failed = Promise.reject(error);
+      failed.catch(() => undefined);
+      finalizations.set(`run-${index}`, failed);
+    });
+    await expect(manager.shutdown()).rejects.toMatchObject({ errors });
+    finalizations.delete("run-1");
+    await expect(manager.shutdown()).rejects.toBe(errors[0]);
+    finalizations.clear();
+    await manager.shutdown();
+    store.close();
+    managers.splice(managers.indexOf(manager), 1);
+  });
+
   it("deduplicates agent retries by actor and idempotency key", async () => {
     const { store, project, manager, worktree, command } = fixture();
     const input = { projectId: project.id, worktree: worktree("/tmp/a"), command: command(20), environment: resolved(), actor: "agent:mcp:one", idempotencyKey: "attempt-1" };
     const first = manager.enqueue(input);
     expect(manager.enqueue(input).id).toBe(first.id);
     expect(() => manager.enqueue({ ...input, command: { ...input.command, preset: { ...input.command.preset, id: "node:build" } } })).toThrow("idempotencji");
-    await manager.cancel(first.id, "local-user");
+    // A controller-owned retry stays in the (actor, key) namespace and never gains a registry origin.
+    expect(store.getTestRunOrigin(first.id)).toBeNull();
+    await expect(manager.cancel(first.id, "local-user")).rejects.toThrow("autor");
+    await manager.cancel(first.id, "agent:mcp:one");
     await manager.shutdown();
     store.close();
     managers.splice(managers.indexOf(manager), 1);
@@ -596,7 +620,8 @@ describe("TestJobManager installation fence", () => {
     expect(() => manager.replay("installation", "fence-1", project.id, "/tmp/fenced", "node:test")).toThrow("claim_conflict");
     await manager.cancel(blocking.id, "local-user");
     await vi.waitFor(() => expect(store.getTestRun(queued.id)?.phase).toBe("failed"));
-    expect(store.getTestRun(queued.id)).toMatchObject({ startedAt: null, exitCode: null });
+    expect(store.getTestRun(queued.id)).toMatchObject({ startedAt: null, exitCode: null, source: { reasonCodes: expect.arrayContaining(["authorization_refused"]) } });
+    expect(JSON.stringify(store.getTestRun(queued.id))).not.toContain("claim_conflict");
     expect(fence).toHaveBeenCalledWith(expect.objectContaining({ id: queued.id }));
   });
 
@@ -610,5 +635,269 @@ describe("TestJobManager installation fence", () => {
     await vi.waitFor(() => expect(store.getTestRun(run.id)?.phase).toBe("passed"));
     expect(replaced).not.toHaveBeenCalled();
     expect(current).toHaveBeenCalledWith(expect.objectContaining({ id: run.id }));
+  });
+});
+
+/**
+ * Runs admitted by the operation registry (D3-7). The manager persists the
+ * origin with the first write, asks the detached recheck at dispatch, and
+ * cancels only for the originating session.
+ */
+describe("TestJobManager registry jobs", () => {
+  const session = (overrides: Partial<ClaimHolder> = {}): ClaimHolder => ({
+    id: randomUUID(), generation: 1,
+    binding: { kind: "credential", credentialId: "installation-credential", generation: 1, path: "installation_token" }, ...overrides,
+  });
+
+  function registry() {
+    const f = fixture();
+    const marker = (name: string) => join(f.project.repositoryPath, name);
+    /** A command that leaves a file, so "no process" is observed rather than inferred. */
+    const writes = (name: string, script = ""): TestCommand => {
+      const command = f.command(10);
+      command.preset.timeoutMs = 30_000;
+      command.args = ["-e", `require("node:fs").writeFileSync(${JSON.stringify(marker(name))}, ""); ${script}`];
+      return command;
+    };
+    const input = (name: string, options: { key?: string; holder?: ClaimHolder; reservationId?: string; script?: string } = {}) => {
+      const holder = options.holder ?? session(), path = `/tmp/registry-${name}`, principal = { kind: "installation" } as const;
+      const binding = holder.binding;
+      const origin: TestRunOrigin = {
+        registrationId: f.project.id, projectId: null, mappingVersion: 1, reservationId: options.reservationId ?? null, session: holder, principal, args: [],
+        intent: options.key !== undefined && binding.kind === "credential" ? {
+          principal, credentialId: binding.credentialId, credentialGeneration: binding.generation, projectId: null,
+          worktree: path, preset: "node:test", key: options.key, digest: "a".repeat(64), digestVersion: 1,
+        } : null,
+      };
+      return { projectId: f.project.id, worktree: f.worktree(path), command: writes(name, options.script), environment: resolved(), actor: "installation",
+        origin, reauthorize: vi.fn<(run: Readonly<TestRun>, stored: TestRunOrigin) => void>(), idempotencyKey: options.key };
+    };
+    const settled = (id: string) => vi.waitFor(() => expect(f.store.getTestRun(id)?.telemetry?.finalizedAt).toEqual(expect.any(String)), { timeout: 5_000 });
+    /** Occupies the only slot until the returned function stops it. */
+    const occupy = async () => {
+      f.manager.setLimit(1);
+      const blocker = f.manager.enqueue({ projectId: f.project.id, worktree: f.worktree("/tmp/registry-blocker"), command: f.command(60_000), environment: resolved(), actor: "local-user" });
+      await vi.waitFor(() => expect(f.store.getTestRun(blocker.id)?.phase).toBe("running"), { timeout: 5_000 });
+      return () => f.manager.cancel(blocker.id, "local-user");
+    };
+    return { ...f, marker, input, settled, occupy };
+  }
+
+  it("keeps one run and one origin for a retried key, and accepts the key again only for another credential generation", async () => {
+    const { store, manager, input, settled } = registry();
+    const first = input("keyed", { key: "attempt-1" }), commit = vi.fn();
+    const run = manager.enqueue(first, commit);
+    expect(commit).toHaveBeenCalledOnce();
+    // While the run is queued or running, and after it has finished.
+    for (const wait of [async () => undefined, () => settled(run.id)]) {
+      await wait();
+      expect(() => manager.enqueue(input("keyed", { key: "attempt-1" }), commit)).toThrow(expect.objectContaining({ code: "intent_conflict" }));
+    }
+    expect(commit).toHaveBeenCalledOnce();
+    expect(store.listTestRuns()).toHaveLength(1);
+    expect(store.findTestRunIntents("installation-credential", 1, "attempt-1")).toEqual([{ ...first.origin, runId: run.id }]);
+
+    const rotated = session({ binding: { kind: "credential", credentialId: "installation-credential", generation: 2, path: "installation_token" } });
+    expect(manager.enqueue(input("rotated", { key: "attempt-1", holder: rotated }), commit).id).not.toBe(run.id);
+  });
+
+  it("commits after every refusal and before the first write", async () => {
+    const { store, manager, input, worktree } = registry();
+    const commit = vi.fn(() => { expect(store.listTestRuns()).toEqual([]); });
+    const refused = (change: object, code: string | RegExp) => {
+      const attempt = () => manager.enqueue({ ...input("refused"), ...change }, commit);
+      expect(attempt).toThrow(typeof code === "string" ? expect.objectContaining({ code }) : code);
+    };
+    refused({ origin: undefined }, "authorization_unavailable");
+    refused({ reauthorize: undefined }, "authorization_unavailable");
+    refused({ preparation: { prepare: vi.fn(), observe: vi.fn(), dispose: vi.fn() } }, "authorization_unavailable");
+    const queued = vi.spyOn(store, "countTestRuns").mockReturnValue(100);
+    refused({}, "queue_full");
+    queued.mockRestore();
+    manager.configurePathAdmission(paths => { if (paths.includes("/tmp/excluded")) throw new Error("path excluded"); });
+    refused({ worktree: worktree("/tmp/excluded") }, "path_unavailable");
+    expect(commit).not.toHaveBeenCalled();
+    expect(store.listTestRuns()).toEqual([]);
+
+    // Neither an origin nor a recheck can be left out by dropping the commit.
+    expect(() => manager.enqueue({ ...input("bare"), reauthorize: undefined })).toThrow(expect.objectContaining({ code: "authorization_unavailable" }));
+
+    const run = manager.enqueue(input("committed"), commit);
+    expect(commit).toHaveBeenCalledOnce();
+    expect(store.getTestRunOrigin(run.id)).not.toBeNull();
+
+    expect(manager.acceptsRuns()).toBe(true);
+    manager.blockAdmission("remote_execution_cleanup_unconfirmed");
+    expect(manager.acceptsRuns()).toBe(false);
+    refused({}, "queue_unavailable");
+    refused({ origin: undefined }, "queue_unavailable");
+    expect(commit).toHaveBeenCalledOnce();
+  });
+
+  it("stores and starts nothing when the commit or the first write fails", async () => {
+    const { store, manager, input, marker } = registry();
+    expect(() => manager.enqueue(input("uncommitted", { key: "k" }), () => { throw new Error("commit refused"); })).toThrow("commit refused");
+    const save = vi.spyOn(store, "saveTestRun").mockImplementationOnce(() => { throw new Error("disk full"); });
+    const failing = input("unsaved", { key: "k" });
+    expect(() => manager.enqueue(failing, vi.fn())).toThrow("disk full");
+    save.mockRestore();
+    expect(store.listTestRuns()).toEqual([]);
+    expect(store.findTestRunIntents("installation-credential", 1, "k")).toEqual([]);
+    // The queue stays open, and the key was never used.
+    const next = manager.enqueue(input("saved", { key: "k" }), vi.fn());
+    await vi.waitFor(() => expect(store.getTestRun(next.id)?.phase).toBe("passed"), { timeout: 5_000 });
+    expect([existsSync(marker("uncommitted")), existsSync(marker("unsaved")), existsSync(marker("saved"))]).toEqual([false, false, true]);
+    expect(failing.reauthorize).not.toHaveBeenCalled();
+  });
+
+  it("rechecks the stored origin before the preparation and again immediately before the spawn", async () => {
+    const { store, manager, input, marker } = registry();
+    const job = input("rechecked", { key: "k", reservationId: randomUUID() });
+    job.reauthorize.mockImplementation((current, stored) => {
+      expect(stored).toEqual(job.origin);
+      expect(current).toMatchObject({ projectId: job.projectId, worktreePath: job.worktree.path, presetId: "node:test", phase: "queued" });
+      expect(existsSync(marker("rechecked"))).toBe(false);
+    });
+    const fence = vi.fn();
+    manager.configureInstallationFence(fence);
+    const run = manager.enqueue(job, vi.fn());
+    expect(job.reauthorize).not.toHaveBeenCalled();
+    await vi.waitFor(() => expect(store.getTestRun(run.id)?.phase).toBe("passed"), { timeout: 5_000 });
+    expect(job.reauthorize).toHaveBeenCalledTimes(2);
+    // The registry's decision replaces the fence for runs without an origin.
+    expect(fence).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["at the start of the preparation", 1, false], ["immediately before the spawn", 2, false],
+    ["while its source is observed", 2, true], ["immediately before the spawn after the observation", 3, true],
+  ])("finalizes a run refused %s without a process, records why and releases its slot", async (_label, refusedCall, observed) => {
+    const { store, project, manager, input, marker, settled, worktree, command, logs } = registry();
+    const logged = [vi.spyOn(logs, "controller"), vi.spyOn(logs, "test")];
+    manager.setLimit(1);
+    const job = input("denied", { key: "k", reservationId: randomUUID() });
+    let calls = 0;
+    job.reauthorize.mockImplementation(() => { if (++calls === refusedCall) throw new Error("claim holder is gone"); });
+    const run: TestRun = manager.enqueue({ ...job, ...(observed ? { sourceObservation: cleanSource(), observe: async () => {
+      manager.revalidateRequester(run.id);
+      return cleanSource();
+    } } : {}) }, vi.fn());
+    const next = manager.enqueue({ projectId: project.id, worktree: worktree("/tmp/registry-next"), command: command(5), environment: resolved(), actor: "local-user" });
+    await settled(run.id);
+    expect(store.getTestRun(run.id)).toMatchObject({ phase: "failed", startedAt: null, exitCode: null,
+      telemetry: { termination: "rejected", cleanup: "not_required", spawnedAt: null } });
+    expect(calls).toBe(refusedCall);
+    const reasons = store.getTestRun(run.id)!.source.reasonCodes;
+    expect(reasons).toContain("authorization_refused");
+    for (const other of ["source_preflight_failed", "preparation_failed"]) expect(reasons).not.toContain(other);
+    expect(store.getTestSummary(project.id, run.id)?.summary.sourceReasonCodes).toEqual(reasons);
+    // The denial's own text stays out of the record and the logs.
+    expect(store.getTestRun(run.id)?.error).toBe("Uprawnienia lub rezerwacja zmieniły się przed startem testu.");
+    expect(JSON.stringify([store.getTestRun(run.id), logged.map(spy => spy.mock.calls)])).not.toContain("claim holder is gone");
+    await vi.waitFor(() => expect(store.getTestRun(next.id)?.phase).toBe("passed"), { timeout: 5_000 });
+    expect(existsSync(marker("denied"))).toBe(false);
+    // The refused run still answers for its key.
+    expect(store.findTestRunIntents("installation-credential", 1, "k")).toMatchObject([{ runId: run.id }]);
+  });
+
+  it("refuses an asynchronous recheck and a stored origin whose recheck is missing, never as controller work", async () => {
+    const { store, manager, input, marker, settled } = registry();
+    const fence = vi.fn();
+    manager.configureInstallationFence(fence);
+    const asynchronous = manager.enqueue({ ...input("asynchronous"), reauthorize: (async () => { throw new Error("late"); }) as () => void }, vi.fn());
+    await settled(asynchronous.id);
+    // A queued row with an origin that this manager did not admit, such as one from another owner.
+    const release = await registryRow();
+    manager.setLimit(2);
+    await settled(release);
+    for (const id of [asynchronous.id, release]) expect(store.getTestRun(id)).toMatchObject({ phase: "failed", startedAt: null, telemetry: { spawnedAt: null } });
+    expect([existsSync(marker("asynchronous")), existsSync(marker("orphan"))]).toEqual([false, false]);
+    expect(fence).not.toHaveBeenCalled();
+
+    async function registryRow(): Promise<string> {
+      const { origin, command, worktree } = input("orphan"), id = randomUUID();
+      store.saveTestRun({ ...store.getTestRun(asynchronous.id)!, id, phase: "queued", finishedAt: null, error: null, worktreePath: worktree.path,
+        args: command.args, telemetry: undefined }, undefined, undefined, origin);
+      return id;
+    }
+  });
+
+  it("runs unclaimed work after its requester's transport and session are gone", async () => {
+    const { store, manager, input, marker, occupy } = registry();
+    const release = await occupy();
+    const transport = new AbortController(), job = input("detached", { key: "k" });
+    // The detached recheck sees the durable grant only; nothing it reads belongs to the transport.
+    const grants = { live: true };
+    job.reauthorize.mockImplementation(() => { if (!grants.live) throw new Error("revoked"); });
+    const run = manager.enqueue(job, () => { if (transport.signal.aborted) throw new Error("request_cancelled"); });
+    transport.abort();
+    expect(store.getTestRun(run.id)?.phase).toBe("queued");
+    await release();
+    await vi.waitFor(() => expect(store.getTestRun(run.id)?.phase).toBe("passed"), { timeout: 5_000 });
+    expect(existsSync(marker("detached"))).toBe(true);
+    expect(store.getTestRun(run.id)?.telemetry).toMatchObject({ termination: "exit", cleanup: "confirmed" });
+  });
+
+  it("cancels a queued run only for its originating session and refuses the ended run before committing", async () => {
+    const { store, manager, input, marker, occupy, settled } = registry();
+    const release = await occupy();
+    const holder = session(), run = manager.enqueue(input("cancelled", { key: "k", holder }), vi.fn());
+    const commit = vi.fn(() => { expect(store.getTestRun(run.id)?.phase).toBe("queued"); });
+    for (const other of [
+      session(), // a new session on the same credential
+      { ...holder, generation: 2 },
+      { ...holder, binding: { ...holder.binding, generation: 2 } as ClaimHolder["binding"] }, // a rotated credential
+    ]) expect(() => manager.cancelIntent(run.id, other, commit)).toThrow(expect.objectContaining({ code: "not_originating_session" }));
+    // The printable actor of a registry run authorizes nothing on the controller's own path.
+    await expect(manager.cancel(run.id, "installation")).rejects.toThrow("autor");
+    await expect(manager.cancel(run.id, "local-user")).rejects.toThrow("autor");
+    expect(() => manager.cancelIntent(randomUUID(), holder, commit)).toThrow(expect.objectContaining({ code: "not_originating_session" }));
+    expect(commit).not.toHaveBeenCalled();
+    expect(store.getTestRun(run.id)?.phase).toBe("queued");
+
+    expect(manager.cancelIntent(run.id, structuredClone(holder), commit)).toMatchObject({ phase: "cancelled", startedAt: null });
+    expect(commit).toHaveBeenCalledOnce();
+    // Refused both while its finalization runs and after it.
+    expect(() => manager.cancelIntent(run.id, holder, commit)).toThrow(expect.objectContaining({ code: "run_terminal" }));
+    await settled(run.id);
+    expect(() => manager.cancelIntent(run.id, holder, commit)).toThrow(expect.objectContaining({ code: "run_terminal" }));
+    expect(commit).toHaveBeenCalledOnce();
+    await release();
+    await vi.waitFor(() => expect(manager.status()).toMatchObject({ running: 0, queued: 0 }), { timeout: 5_000 });
+    expect(existsSync(marker("cancelled"))).toBe(false);
+  });
+
+  it("does not wait for a cancelled run's log, and changes nothing when the cancellation is not committed", async () => {
+    const { store, manager, input, occupy, settled, logs } = registry();
+    await occupy();
+    const holder = session(), run = manager.enqueue(input("uncommitted-cancel", { holder }), vi.fn());
+    expect(() => manager.cancelIntent(run.id, holder, () => { throw new Error("commit refused"); })).toThrow("commit refused");
+    expect(store.getTestRun(run.id)).toMatchObject({ phase: "queued", telemetry: { stopRequestedAt: null } });
+    let close!: () => void;
+    const closing = new Promise<void>(resolve => { close = resolve; });
+    const finish = vi.spyOn(logs, "finishTest").mockImplementation(() => closing);
+    try {
+      expect(manager.cancelIntent(run.id, holder, vi.fn()).phase).toBe("cancelled");
+      await vi.waitFor(() => expect(finish).toHaveBeenCalled(), { timeout: 5_000 });
+      // The decision is durable; release of the run is not reported before its finalization.
+      expect(store.getTestRun(run.id)).toMatchObject({ phase: "cancelled", telemetry: { finalizedAt: null } });
+      expect(manager.administrativeEvidence(run.id)).toMatchObject({ finalizing: true });
+    } finally { close(); }
+    await settled(run.id);
+  });
+
+  it("records only the intent for a running process and reports the outcome after its cleanup", async () => {
+    const { store, manager, input, marker, settled } = registry();
+    const holder = session();
+    const run = manager.enqueue(input("running", { holder, script: "process.on('SIGTERM', () => setTimeout(() => process.exit(0), 100)); console.log('ready'); setInterval(() => {}, 1000);" }), vi.fn());
+    await vi.waitFor(() => expect(store.getTestRun(run.id)?.logs).toContain("ready"), { timeout: 5_000 });
+    const commit = vi.fn();
+    expect(() => manager.cancelIntent(run.id, session(), commit)).toThrow(expect.objectContaining({ code: "not_originating_session" }));
+    expect(manager.cancelIntent(run.id, holder, commit)).toMatchObject({ phase: "running", finishedAt: null });
+    expect(commit).toHaveBeenCalledOnce();
+    await settled(run.id);
+    expect(store.getTestRun(run.id)).toMatchObject({ phase: "cancelled", telemetry: { termination: "cancel", cleanup: "confirmed" } });
+    expect(existsSync(marker("running"))).toBe(true);
+    expect(() => manager.cancelIntent(run.id, holder, commit)).toThrow(expect.objectContaining({ code: "run_terminal" }));
   });
 });

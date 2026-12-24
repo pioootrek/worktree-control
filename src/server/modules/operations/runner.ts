@@ -3,11 +3,11 @@ import { idleWithCompletion, type DatabaseAdmission } from "@/server/database-ad
 import { configurationMutationIds } from "@/shared/contracts/configuration-operations";
 import type { EffectState, ListenerKind, ProjectId, PublicOperationError } from "@/shared/contracts/operations";
 import {
-  currentAuthorityWithCredential, isListenerClosure, matchesCoordinationPurpose, mintedListener,
+  currentAuthorityWithCredential, isListenerClosure, matchesCoordinationPurpose, mintedListener, unclaimedTestRequester,
   type AuthenticationContext, type CoordinationPurpose, type CredentialRef, type CurrentAuthority,
 } from "./authentication-context";
 import { copySession } from "./coordination-binding";
-import { decideWith } from "./decide";
+import { decideWith, durablePrincipal } from "./decide";
 import { admissionFailureOf, classify, classifyBeforeCommit, OperationError, publicError } from "./errors";
 import { effectivePermissions, type EffectivePermissions, type GrantsSnapshot } from "./grants";
 import {
@@ -292,8 +292,8 @@ interface MutationPlan<I> {
   decision: ProviderDecision | null;
   /** `knowledge.create_attachment` (D3-2c): its declared admitted effect gets `recheckAttachment` and must use it. */
   attachment: boolean;
-  /** D3-6: recheck the registration and claim at the declared commit point. */
-  configuration: boolean;
+  /** Recheck the registration, claim or run ownership after synchronous adapter validation. */
+  recheckAtCommit: boolean;
   /**
    * D3-3a, `mutationRelease` only: the definition's `acquire`, read once before
    * the first admission and bound to the definition; `null` for every other
@@ -534,13 +534,13 @@ const ATTACHMENT_BATCH = "knowledge.check_attachment_batch";
  * mutations (D3-3a: Git discovery, port selection) and `claim.acquire`
  * (D3-4 decision L4: the requested worktree checked against the
  * registration's discovered worktrees), and the configuration mutations
- * (D3-6: the same hold, discovery and TLS validation). Only these may bring `acquire` to
+ * (D3-6: the same hold, discovery and TLS validation) and test enqueue (D3-7). Only these may bring `acquire` to
  * `mutationRelease`; any other `acquire` there, and `acquire` with any other
  * effect shape, stays `internal`/`invalid_operation` before any reservation.
  */
 const CONFIGURATION_MUTATIONS: ReadonlySet<string> = new Set(configurationMutationIds);
 const ACQUIRING_MUTATIONS: ReadonlySet<string> = new Set([
-  "project.create", "registration.attach", "registration.move", "registration.detach", "claim.acquire", "claim.renew", ...CONFIGURATION_MUTATIONS,
+  "project.create", "registration.attach", "registration.move", "registration.detach", "claim.acquire", "claim.renew", "test_run.enqueue", ...CONFIGURATION_MUTATIONS,
 ]);
 /**
  * D3-5: the claim releases, whose admitted effect commits at entry and which
@@ -554,7 +554,7 @@ const ENTRY_ACQUIRING_MUTATIONS: ReadonlySet<string> = new Set(["claim.release",
  * D3-5: the runtime lifecycle mutations. Their effect is idle (process
  * stops, spawns and readiness waits outside admission) under the
  * registration's lifecycle coordination, held as the lease of `acquire`.
- * Only these bring an idle effect, and `acquire` with it, to
+ * Only these bring an idle effect together with `acquire` to
  * `mutationRelease`, and every one declares its commit point (the stops too,
  * so that their refusals before the signal are `not_started`).
  */
@@ -975,7 +975,9 @@ export class OperationRunner {
   /** Resolution after everything resource-independent, then only `decideWith` (decision Y). */
   private decideOn(prepared: Prepared, gate: Gate, refs: Readonly<Record<string, ResourceRef>>): Phase {
     // D3-5: resolved at this phase's own time, the sample its decision, handler and store share.
-    const resources = resolveAll(this.runtime.resolver, refs, { now: prepared.now });
+    const { now, authority, credential } = prepared;
+    const intentCaller = credential ? Object.freeze({ principal: durablePrincipal(authority), credential }) : undefined;
+    const resources = resolveAll(this.runtime.resolver, refs, { now, intentCaller });
     return this.decided(prepared, gate.requirement, resources);
   }
 
@@ -991,6 +993,41 @@ export class OperationRunner {
     if (!sameResolution(expected, phase.resources)) throw new OperationError("conflict", "resource_changed");
     if (signal?.aborted) throw cancelled();
     return phase;
+  }
+
+  /**
+   * Capture only immutable server facts. No request, signal, delivery policy,
+   * admission lease or effect scope survives in the job's callback. Every
+   * call revalidates the original context and the exact registration and
+   * claim slot inside the job owner's admission.
+   */
+  private testDispatch(context: AuthenticationContext, gate: Gate, resources: ResolvedResources, idempotencyKey: string | undefined) {
+    const refs = Object.freeze({ registration: resources.registration.ref, slot: resources.slot.ref });
+    const original = resources.slot.relation;
+    if (original?.kind !== "claim") throw new OperationError("internal", "invalid_claim_slot");
+    const requirement = frozenOperationRequirement(gate.requirement);
+    const recheck = () => {
+      if (original.holder) {
+        const { now } = this.recheck(context, gate, refs, resources, undefined);
+        return Object.freeze({ now });
+      }
+      // Session closure alone cannot cancel accepted unclaimed work. This
+      // authority carries no session, so any live claim blocks dispatch, the
+      // requester's own later claim included. The slot must be empty now; a
+      // claim that came and went while the run was queued does not matter, so
+      // only the registration's mapping is compared, never the slot version.
+      const authority = unclaimedTestRequester(context);
+      const now = synchronous(this.runtime.now(), "runtime_not_synchronous");
+      const grants = synchronous(this.runtime.grants(), "runtime_not_synchronous");
+      const permissions = effectivePermissions(authority.actor, grants);
+      const current = resolveAll(this.runtime.resolver, refs, { now });
+      this.decided({ authority, now, grants, permissions, credential: null, projects: undefined }, requirement, current);
+      if (!sameResolution({ registration: resources.registration }, { registration: current.registration })) {
+        throw new OperationError("conflict", "resource_changed");
+      }
+      return Object.freeze({ now });
+    };
+    return Object.freeze({ idempotencyKey, recheck });
   }
 
   private scope(phase: Phase, signal: AbortSignal | undefined, live: Liveness): PhaseScope {
@@ -1692,16 +1729,21 @@ export class OperationRunner {
     const method: unknown = operation.acquire;
     const id: unknown = operation.id;
     if (plan.mode === "provider" && method !== undefined) throw new OperationError("internal", "invalid_operation");
-    const configuration = typeof id === "string" && CONFIGURATION_MUTATIONS.has(id);
-    if (configuration && (plan.mode !== "admitted" || plan.commitPoint !== "declared" || typeof method !== "function")) {
+    const acquiringWrite = typeof id === "string" && (CONFIGURATION_MUTATIONS.has(id) || id === "test_run.enqueue");
+    const recheckAtCommit = acquiringWrite || id === "test_run.cancel";
+    if (recheckAtCommit && (plan.mode !== "admitted" || plan.commitPoint !== "declared" || (acquiringWrite ? typeof method !== "function" : method !== undefined))) {
       throw new OperationError("internal", "invalid_operation");
+    }
+    const adminStop = id === "test_run.admin_stop";
+    if (adminStop) {
+      if (plan.mode !== "idle" || plan.commitPoint !== "declared" || method !== undefined) throw new OperationError("internal", "invalid_operation");
     }
     // D3-2c: the upload checks its authority around its commit point inside one admitted phase, so any other shape fails closed.
     const attachment = id === ATTACHMENT_UPLOAD;
     if (attachment && (plan.mode !== "admitted" || plan.commitPoint !== "declared")) throw new OperationError("internal", "invalid_operation");
-    // D3-5: an idle effect reaches a delivery only as a lifecycle mutation of exactly its admitted shape, with its `acquire`.
+    // The administrative stop joins the job owner's own serialization. Only lifecycle mutations take an idle lease.
     const lifecycle = lifecycleShape(id, plan);
-    if (admittedOnly && plan.mode === "idle" && (!lifecycle || typeof method !== "function")) throw new OperationError("internal", "invalid_operation");
+    if (admittedOnly && plan.mode === "idle" && !adminStop && (!lifecycle || typeof method !== "function")) throw new OperationError("internal", "invalid_operation");
     let acquire: MutationPlan<I>["acquire"] = null;
     if (admittedOnly && method !== undefined) {
       // D3-3a, D3-4: a wait before a synchronous admitted declared effect of the acquiring mutations; D3-5: before the
@@ -1738,7 +1780,7 @@ export class OperationRunner {
     const transitions = transitionSlots(operation.transitions, refs);
     // A trusted coordination definition is an admitted effect without a wait or transitions (checked when it was made).
     if (gate.coordination && (plan.mode !== "admitted" || method !== undefined || transitions)) throw new OperationError("internal", "invalid_operation");
-    return { plan, gate, store, print, secret, input, refs, transitions, decision, attachment, configuration, acquire };
+    return { plan, gate, store, print, secret, input, refs, transitions, decision, attachment, recheckAtCommit, acquire };
   }
 
   /**
@@ -1864,7 +1906,7 @@ export class OperationRunner {
       release.outcome = this.refuseIn(release, guard, error, "not_started");
     };
     try {
-      const { plan, gate, store, print, secret, input, refs, transitions, decision, attachment, configuration } = planned;
+      const { plan, gate, store, print, secret, input, refs, transitions, decision, attachment, recheckAtCommit } = planned;
 
       type First = { kind: "replay"; value: P; record: IdempotencyRecord } | { kind: "fresh"; phase: Phase };
       /** Phase 1 after `prepare`: the reservation, or an answer from an existing record. Must run inside an admitted phase. */
@@ -2085,7 +2127,7 @@ export class OperationRunner {
           return;
         }
         // Preserve the latched refusal by identity, so a refusal of a delivery's release policy stays the policy's.
-        if ((attachment || configuration) && crossing.refusal) throw crossing.refusal;
+        if ((attachment || recheckAtCommit) && crossing.refusal) throw crossing.refusal;
         throw classifyBeforeCommit(crossing.refusal ?? error);
       };
       const closed = () => new OperationError("internal", "effect_scope_closed");
@@ -2117,7 +2159,9 @@ export class OperationRunner {
           return Object.freeze({ now, resources: current });
         }
         const guard = delivery && !crossing.crossed ? this.guard(delivery) : undefined;
-        const phase = this.recheck(context, gate, refs, expected, signal, guard?.check);
+        // A committed administrative stop must finish independently of delivery.
+        const cancellation = crossing.crossed && operation.id === "test_run.admin_stop" ? undefined : signal;
+        const phase = this.recheck(context, gate, refs, expected, cancellation, guard?.check);
         return Object.freeze({ now: phase.now, resources: phase.resources });
       };
       /** A refusal of `recheck()` or `decideNow()`, recognized by identity when a handler rethrows it. */
@@ -2233,7 +2277,7 @@ export class OperationRunner {
                 }
                 // D3-6. The store calls commit after validation, still outside
                 // its transaction. Sample the live claim and grants again here.
-                if (configuration) recheckAdmitted();
+                if (recheckAtCommit) recheckAdmitted();
                 cross(phase.resources);
               };
               /**
@@ -2268,8 +2312,10 @@ export class OperationRunner {
                 }
                 crossing.rechecked = true;
               };
+              const dispatch = operation.id === "test_run.enqueue" ? this.testDispatch(context, gate, phase.resources, idempotencyKey) : undefined;
               const scope = plan.commitPoint === "declared"
-                ? Object.freeze({ ...base, commit: admittedCommit, ...(attachment ? { recheckAttachment: recheckAdmitted } : {}) })
+                ? Object.freeze({ ...base, commit: admittedCommit, ...(attachment ? { recheckAttachment: recheckAdmitted } : {}),
+                  ...(dispatch ? { testDispatch: dispatch } : {}) })
                 : Object.freeze(base);
               let value: unknown;
               try { value = plan.run(input, scope); } catch (error) { live.open = false; fail(error); return; }
@@ -2342,7 +2388,8 @@ export class OperationRunner {
             const base: IdleEffectScope = {
               ...this.scope(phase, signal, { open: false }), transition, recheck: recheck as IdleEffectScope["recheck"], decideNow,
             };
-            const scope = plan.commitPoint === "declared" ? Object.freeze({ ...base, commit }) : Object.freeze(base);
+            const audit = operation.id === "test_run.admin_stop" ? { adminRequestId: idempotencyKey ?? randomUUID() } : {};
+            const scope = plan.commitPoint === "declared" ? Object.freeze({ ...base, commit, ...audit }) : Object.freeze(base);
             if (!delivery) {
               await idleWithCompletion(admission, async () => {
                 let value: R;

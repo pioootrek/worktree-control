@@ -3,9 +3,8 @@ import { AuthenticationRequestBudget, type AuthenticationRequestSlot } from "../
 import { isIP } from "node:net";
 import { containsProviderCookie, browserChangePasswordSchema, browserFactorSchemas, browserSignInSchema, browserSignOutSchema, browserTotpEnableSchema, browserTotpVerifySchema, type BrowserAuthenticationStatus } from "@/shared/contracts/authentication";
 import { IdentityError, type ProviderSessionActor } from "@/server/modules/identity";
-import { RuntimeAccessDenied, ScopedRuntimeError } from "@/server/modules/runtime";
 import { admitWithRetry, databaseAdmissionFailure, type DatabaseAdmission } from "@/server/database-admission";
-import { AuthenticationProviderError, BROWSER_OPERATIONS, browserOperationRequires, type AuthenticationProviderRuntime, type BrowserOperation, type BrowserRelease, type ProviderVerificationApplication } from "@/server/modules/authentication";
+import { AuthenticationProviderError, BROWSER_OPERATIONS, browserOperationRequires, type AuthenticationProviderRuntime, type BrowserOperation, type BrowserRelease } from "@/server/modules/authentication";
 import {
   approvedAuthenticationCookies, BoundaryError, CHALLENGE_COOKIE, COOKIE_POLICY, deletionCookie, fail, parseStrictJson, PASSKEY_COOKIE, readBoundedBody, requestCookies, SESSION_COOKIE,
   validateTransportLimits, type AuthenticationTransportLimits,
@@ -13,11 +12,6 @@ import {
 
 export { approvedAuthenticationCookies, type AuthenticationTransportLimits } from "./authentication-http-boundary";
 
-/**
- * Only verification still claims a runtime route without a provider cookie.
- * A provider cookie on a retired route gets the generic terminal 401.
- */
-const VERIFICATION_ROUTE = "/api/runtime/tests";
 const ROUTES = new Map(Object.entries(BROWSER_OPERATIONS).map(([operation, definition]) => [`/api/auth${definition.path}`, operation as BrowserOperation]));
 /** The headers whose repetition could otherwise change what a single value means. */
 const SINGLE_HEADERS = ["host", "origin", "sec-fetch-site", "sec-fetch-mode", "sec-fetch-dest", "content-type", "content-length", "content-encoding", "transfer-encoding"] as const;
@@ -67,7 +61,6 @@ export class AuthenticationHttp {
     origin: string;
     runtime: AuthenticationProviderRuntime;
     admission: DatabaseAdmission;
-    verification?: ProviderVerificationApplication;
     status(): BrowserAuthenticationStatus;
     maintenance?(): boolean;
     /** Controller composition guard, invoked only inside fresh core admission. */
@@ -113,14 +106,13 @@ export class AuthenticationHttp {
   async handle(request: IncomingMessage, response: ServerResponse): Promise<boolean> {
     const path = request.url ?? "";
     const cookie = hasProviderCookie(request);
-    if (!path.includes("auth") && path !== VERIFICATION_ROUTE && !cookie) return false;
+    if (!path.includes("auth") && !cookie) return false;
     // The slot is held until the response closed AND real provider work ended.
     let slot: AuthenticationRequestSlot | null = null;
     let responseFinished = response.writableFinished || response.destroyed;
     const lifetime = new RequestLifetime(request, response, () => { responseFinished = true; slot?.responseFinished(); });
     const started: Array<Promise<void>> = [];
-    // The legacy verification route authenticates a provider session before handing off to the queue.
-    let unreleased: BrowserRelease | null = null, application = false;
+    let unreleased: BrowserRelease | null = null;
     try {
       this.boundary(request);
       if (this.deps.maintenance?.()) fail(503, "database_unavailable");
@@ -128,18 +120,17 @@ export class AuthenticationHttp {
       if (path === "/api/auth/status" && request.method === "GET") {
         authenticationJson(response, 200, this.deps.status()); return true;
       }
-      application = path === VERIFICATION_ROUTE && cookie && !!this.deps.verification;
       const routed = ROUTES.get(path);
       // A closed factor route is the same generic denial as an unknown one.
       const operation = routed && (!browserOperationRequires(routed, "factor") || this.deps.runtime.factorsEnabled) ? routed : undefined;
       // Every other path, a retired one included, ends here: no fallthrough to another router.
-      if (!operation && !application) fail(401, "invalid_credential");
-      if (request.method !== (application ? "POST" : BROWSER_OPERATIONS[operation!].method)) fail(405, "method_not_allowed");
-      slot = this.#budget.acquire(operation && browserOperationRequires(operation, "initiating") ? "initiating" : "completion");
+      if (!operation) fail(401, "invalid_credential");
+      if (request.method !== BROWSER_OPERATIONS[operation].method) fail(405, "method_not_allowed");
+      slot = this.#budget.acquire(browserOperationRequires(operation, "initiating") ? "initiating" : "completion");
       if (!slot) fail(503, "database_busy");
       if (responseFinished) slot.responseFinished();
       const cookies = requestCookies(request.headers.cookie);
-      if (request.method === "POST" || (operation && browserOperationRequires(operation, "factor"))) {
+      if (request.method === "POST" || browserOperationRequires(operation, "factor")) {
         // Same-origin browser GETs omit Origin. Only browser Fetch Metadata may
         // substitute for it; boundary() still rejects conflicting/duplicate headers.
         authenticationRequestOrigin(request, this.#origin);
@@ -148,27 +139,13 @@ export class AuthenticationHttp {
       let input: unknown;
       if (request.method === "POST") {
         authenticationJsonContentType(request);
-        const limit = application ? Math.min(4096, this.#limits.passwordBodyBytes) : operation!.startsWith("passkey-") ? this.#limits.webAuthnBodyBytes : this.#limits.passwordBodyBytes;
+        const limit = operation.startsWith("passkey-") ? this.#limits.webAuthnBodyBytes : this.#limits.passwordBodyBytes;
         const text = await readBoundedBody(request, { limit, timeoutMs: this.#limits.bodyTimeoutMs, signal: lifetime.signal });
         input = parseStrictJson(text, this.#limits.json);
       }
       lifetime.detachRequest();
       if (this.deps.maintenance?.()) fail(503, "database_unavailable");
-      if (application) {
-        const cookieHeader = cookies.get(SESSION_COOKIE);
-        if (cookieHeader !== undefined) nativeHeaders.set("cookie", `${SESSION_COOKIE}=${cookieHeader}`);
-        const authenticated = this.deps.runtime.authenticateRequest(nativeHeaders, { signal: lifetime.signal });
-        started.push(authenticated.settled);
-        const actor = await authenticated.result;
-        if (!actor) fail(401, "invalid_credential");
-        await this.deps.verification!.execute(input, actor, { signal: lifetime.signal }, result => {
-          if (this.deps.maintenance?.()) fail(503, "database_unavailable");
-          this.deps.assertAvailable?.();
-          if (lifetime.open) authenticationJson(response, 200, result);
-        });
-        return true;
-      }
-      const browser = operation!;
+      const browser = operation;
       const policy = COOKIE_POLICY[browser];
       if (policy.require.some(name => !cookies.has(name))) fail(401, "authentication_failed");
       if (browser === "totp-verify") {
@@ -206,7 +183,7 @@ export class AuthenticationHttp {
         unreleased = null;
       }, { signal: lifetime.signal, reserved: true });
     } catch (error) {
-      await this.failed(error, unreleased, application, response, lifetime, started);
+      await this.failed(error, unreleased, response, lifetime, started);
     } finally {
       lifetime.detachRequest();
       // No Promise.race: a timed-out borrow's execution keeps this slot until it really ends.
@@ -231,7 +208,7 @@ export class AuthenticationHttp {
     return [...lines, ...stale.filter(name => !named(name)).map(deletionCookie)];
   }
 
-  private async failed(error: unknown, unreleased: BrowserRelease | null, application: boolean, response: ServerResponse, lifetime: RequestLifetime, started: Array<Promise<void>>): Promise<void> {
+  private async failed(error: unknown, unreleased: BrowserRelease | null, response: ServerResponse, lifetime: RequestLifetime, started: Array<Promise<void>>): Promise<void> {
     const committed = unreleased !== null && this.deps.runtime.browserReleaseCommitted(unreleased);
     if (unreleased) {
       // The answer waits for the public result. The slot waits for the cleanup callback itself.
@@ -248,8 +225,8 @@ export class AuthenticationHttp {
     // Never carry that credential into the replacement error response.
     response.removeHeader("Set-Cookie");
     const known = committed ? new AuthenticationProviderError("outcome_committed", "The change committed.", true) : error;
-    const { status, code, committed: proven, retryAfter } = failure(known, application);
-    if (retryAfter !== false && (status === 429 || status === 503)) response.setHeader("Retry-After", status === 429 ? "60" : "1");
+    const { status, code, committed: proven } = failure(known);
+    if (status === 429 || status === 503) response.setHeader("Retry-After", status === 429 ? "60" : "1");
     response.setHeader("Connection", "close");
     authenticationJson(response, status, { code, ...(proven ? { committed: true } : {}) });
   }
@@ -265,17 +242,7 @@ export class AuthenticationHttp {
 }
 
 /** One fixed public failure. No branch distinguishes account, mapping, generation or SQL detail. */
-function failure(error: unknown, application: boolean): { status: number; code: string; committed?: boolean; retryAfter?: false } {
-  if (error instanceof RuntimeAccessDenied || (error instanceof IdentityError && error.code === "runtime_forbidden")) return { status: 403, code: "project_access_denied" };
-  if (error instanceof ScopedRuntimeError) {
-    if (error.code === "invalid_request") return { status: 400, code: "invalid_request" };
-    if (error.code === "test_environment_denied") return { status: 403, code: error.code };
-    // Dispatch is absent from this composition; a timed retry cannot enable it.
-    if (error.code === "test_queue_unavailable") return { status: 503, code: error.code, retryAfter: false };
-    if (["idempotency_conflict", "claim_conflict", "claim_stale", "claim_worktree_mismatch"].includes(error.code)) return { status: 409, code: error.code };
-    if (error.code === "outcome_unknown") return { status: 409, code: "outcome_unknown" };
-    return { status: 503, code: "runtime_read_unavailable" };
-  }
+function failure(error: unknown): { status: number; code: string; committed?: boolean } {
   if (error instanceof BoundaryError) return { status: error.status, code: error.code };
   const admission = databaseAdmissionFailure(error);
   if (admission) return { status: admission.status, code: admission.code };
@@ -284,7 +251,7 @@ function failure(error: unknown, application: boolean): { status: number; code: 
     if (error.committed) return { status: 500, code: "committed_notification_failed", committed: true };
     switch (error.code) {
       case "outcome_unconfirmed": return { status: 503, code: "completion_unconfirmed" };
-      case "invalid_session": return { status: 401, code: application ? "invalid_credential" : "authentication_failed" };
+      case "invalid_session": return { status: 401, code: "authentication_failed" };
       case "authentication_failed": return { status: 401, code: "authentication_failed" };
       case "rate_limited": return { status: 429, code: "rate_limited" };
       case "capacity": return { status: 503, code: "database_busy" };

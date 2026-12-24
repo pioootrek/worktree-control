@@ -1,20 +1,26 @@
 "use client";
 
-import { useState } from "react";
+import { useId, useState } from "react";
 import { AlertTriangle, Info } from "lucide-react";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { useI18n } from "@/i18n/provider";
 import { cn } from "@/lib/utils";
-import type { TestDurationStatistic, TestMetricPopulation, TestMetrics, TestResourceStatistic } from "@/shared/contracts/verification-history";
+import type { TestDurationKey, TestMetricPopulation } from "@/shared/contracts/verification-history";
+import type { TelemetryMetrics as TestMetrics } from "./telemetry-types";
+
+type TestDurationStatistic = TestMetrics["populations"][TestMetricPopulation]["durations"][TestDurationKey];
+type TestResourceStatistic = TestMetrics["resources"]["cpu"]["populations"][TestMetricPopulation];
 import {
   ATTRIBUTIONS, formatBytes, formatCpu, formatDuration, PHASE_KEYS, POPULATIONS, PROCESS_OUTCOMES, resourceStatusCounts, sampleSize, type TelemetryFilters,
 } from "./telemetry-model";
 import { commandToneKey, Distribution, sourceToneKey, Value } from "./telemetry-parts";
 
-export function TelemetrySummary({ metrics, filters, setFilters }: {
-  metrics: TestMetrics; filters: TelemetryFilters; setFilters: (next: Partial<TelemetryFilters>) => void;
+export function TelemetrySummary({ metrics, filters, setFilters, headingLevel = 3 }: {
+  metrics: TestMetrics; filters: TelemetryFilters; setFilters: (next: Partial<TelemetryFilters>) => void; headingLevel?: 3 | 5;
 }) {
   const { t, locale } = useI18n();
+  const phasesId = useId();
+  const Heading = `h${headingLevel}` as const;
   const [chosen, setChosen] = useState<TestMetricPopulation>("completed_execution");
   const population = metrics.populations[chosen].count > 0 || chosen === "completed_execution" ? chosen : "completed_execution";
   const completed = metrics.populations.completed_execution;
@@ -33,20 +39,20 @@ export function TelemetrySummary({ metrics, filters, setFilters }: {
     </div>
 
     <div className="grid gap-4 rounded-lg border p-3 md:grid-cols-2">
-      <Distribution title={t("analysis.commandResult")} total={matched} actionLabel={(label) => t("analysis.filterBy", { label })}
+      <Distribution headingLevel={headingLevel === 5 ? 5 : 4} title={t("analysis.commandResult")} total={matched} actionLabel={(label) => t("analysis.filterBy", { label })}
         items={PROCESS_OUTCOMES.map((outcome) => ({ key: outcome, count: metrics.processOutcomes[outcome], tone: commandToneKey[outcome],
           label: outcome === "unknown" ? t("analysis.command.unknown") : t(`testPhase.${outcome}`), selected: filters.processOutcome === outcome,
           onSelect: () => setFilters({ processOutcome: filters.processOutcome === outcome ? null : outcome }) }))} />
-      <Distribution title={t("analysis.sourceCheck")} total={matched} actionLabel={(label) => t("analysis.filterBy", { label })}
+      <Distribution headingLevel={headingLevel === 5 ? 5 : 4} title={t("analysis.sourceCheck")} total={matched} actionLabel={(label) => t("analysis.filterBy", { label })}
         items={ATTRIBUTIONS.map((source) => ({ key: source, count: metrics.sourceAttributions[source], tone: sourceToneKey[source],
           label: t(`analysis.source.${source}`), selected: filters.attribution === source,
           onSelect: () => setFilters({ attribution: filters.attribution === source ? null : source }) }))} />
       <p className="text-xs text-muted-foreground md:col-span-2">{t("analysis.axesNote")}</p>
     </div>
 
-    <section aria-labelledby="analysis-phases" className="space-y-3">
+    <section aria-labelledby={phasesId} className="space-y-3">
       <div className="flex flex-wrap items-baseline justify-between gap-2">
-        <h3 id="analysis-phases" className="font-semibold">{t("analysis.whereTime")}</h3>
+        <Heading id={phasesId} className="font-semibold">{t("analysis.whereTime")}</Heading>
         <p className="text-xs text-muted-foreground">{t("analysis.method")}</p>
       </div>
       <div role="group" aria-label={t("analysis.population.label")} className="flex flex-wrap gap-1.5">

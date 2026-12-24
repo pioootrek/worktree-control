@@ -1,4 +1,4 @@
-import type { DashboardChangeKind, DashboardResponse, ProjectSnapshot, ProjectView, RuntimeSnapshot } from "@/shared/contracts";
+import type { DashboardChangeKind, AggregateDashboardResponse as DashboardResponse, AggregateProjectSnapshot as ProjectSnapshot, ProjectView, RuntimeSnapshot } from "@/shared/contracts";
 import type { WebExportStatus } from "@/shared/contracts/godot-web";
 import { redactProject } from "../modules/environments";
 import type { DatabaseAdmission } from "../database-admission";

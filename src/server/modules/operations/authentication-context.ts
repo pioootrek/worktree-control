@@ -77,7 +77,8 @@ export function isListenerClosure(error: unknown): boolean {
 }
 
 /** Module-private registry of minted contexts and their revalidation closures. Never exported. */
-const minted = new WeakMap<object, () => CurrentAuthority>();
+type Revalidate = (purpose?: "unclaimed_test_dispatch") => CurrentAuthority;
+const minted = new WeakMap<object, Revalidate>();
 /**
  * Module-private baseline credential of each minted context (`null` for the
  * operator, which presents none). Fixed at mint: revalidation fails unless the
@@ -159,6 +160,18 @@ export function currentAuthority(context: unknown): CurrentAuthority {
   return revalidated(context, undefined);
 }
 
+/**
+ * An already accepted job with no claim does not depend on continued
+ * coordination activity. Re-read the same credential, listener and policy,
+ * without authority to exercise any session predicate. Never mint a context.
+ * @internal
+ */
+export function unclaimedTestRequester(context: AuthenticationContext): CurrentAuthority {
+  const current = minted.get(context);
+  if (!current || !fitsPurpose(presentations.get(context), undefined)) throw unauthenticated("unrecognized_context");
+  return current("unclaimed_test_dispatch");
+}
+
 function revalidated(context: unknown, purpose: unknown): CurrentAuthority {
   const current = typeof context === "object" && context !== null ? minted.get(context) : undefined;
   if (!current) throw unauthenticated("unrecognized_context");
@@ -183,7 +196,7 @@ class MintedAuthenticationContext {
 }
 Object.freeze(MintedAuthenticationContext.prototype);
 
-function mint(mode: AuthenticationMode, listener: ListenerKind, current: () => CurrentAuthority, credential: CredentialRef | null = null,
+function mint(mode: AuthenticationMode, listener: ListenerKind, current: Revalidate, credential: CredentialRef | null = null,
   presentation?: CoordinationKind): AuthenticationContext {
   const context = Object.freeze(new MintedAuthenticationContext(mode, listener));
   minted.set(context, current);
@@ -350,8 +363,12 @@ export function createListenerBoundary(options: {
     if (path === "operator_unix") {
       const actor: Actor = { kind: "operator", via: "unix" };
       const admission = beginCoordination(coordination, parsed, { mode, listener, actor, identity: null });
-      const current = (): CurrentAuthority => {
+      const current: Revalidate = purpose => {
         if (!holds(open())) throw listenerClosed();
+        if (purpose === "unclaimed_test_dispatch") {
+          admission.checkPolicy();
+          return authority(actor, mode, listener, null, null);
+        }
         const { session, facts } = admission.phase();
         const result = authority(actor, mode, listener, null, session);
         issueCoordinationFacts(result, facts);
@@ -365,13 +382,17 @@ export function createListenerBoundary(options: {
     if (!baseline) throw unauthenticated("invalid_credential");
     if (baseline.session !== null) throw unauthenticated("coordination_session_conflict");
     const admission = beginCoordination(coordination, parsed, { mode, listener, actor: baseline.actor, identity: baseline.identity });
-    const current = (): CurrentAuthority => {
+    const current: Revalidate = purpose => {
       if (!holds(open())) throw listenerClosed();
       const now = ask(path, () => verifier.current({ ...baseline.identity }));
       if (!now || !sameIdentity(baseline.identity, now.identity) || !sameActor(baseline.actor, now.actor)) {
         throw unauthenticated("credential_no_longer_valid");
       }
       if (now.session !== null) throw unauthenticated("coordination_session_changed");
+      if (purpose === "unclaimed_test_dispatch") {
+        admission.checkPolicy();
+        return authority(baseline.actor, mode, listener, now.evidence, null);
+      }
       const { session, facts } = admission.phase();
       const result = authority(baseline.actor, mode, listener, now.evidence, session);
       issueCoordinationFacts(result, facts);
@@ -399,13 +420,14 @@ export function createListenerBoundary(options: {
       // The baseline is a deep, frozen copy taken once at mint.
       const baseline = verifyPresented(verifier, path, presented);
       if (!baseline) throw unauthenticated("invalid_credential");
-      const current = (): CurrentAuthority => {
+      const current: Revalidate = purpose => {
         if (!holds(open())) throw listenerClosed();
         // The verifier receives its own copy of the identity, never the baseline object.
         const now = ask(path, () => verifier.current({ ...baseline.identity }));
         if (!now || !sameIdentity(baseline.identity, now.identity) || !sameActor(baseline.actor, now.actor)) {
           throw unauthenticated("credential_no_longer_valid");
         }
+        if (purpose === "unclaimed_test_dispatch") return authority(baseline.actor, mode, listener, now.evidence, null);
         if (!sameSession(baseline.session, now.session)) throw unauthenticated("coordination_session_changed");
         return authority(baseline.actor, mode, listener, now.evidence, now.session);
       };

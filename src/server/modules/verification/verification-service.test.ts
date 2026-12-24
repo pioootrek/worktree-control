@@ -43,7 +43,7 @@ function fixture() {
     { getTestQueueSettings: () => ({ limit: 1 }), countTestRuns: () => 0, getTestRun: () => null },
     { list: async () => [worktree] },
     { controller: log },
-    { resolve, discover: () => [resolve().preset] },
+    { resolve },
     lifecycle,
     { enqueue, cancel: vi.fn(), status: () => ({ limit: 1, running: 0, queued: 0 }), setLimit: vi.fn() },
   );
@@ -85,7 +85,7 @@ describe("caller arguments for presets", () => {
       { getTestQueueSettings: () => ({ limit: 1 }), countTestRuns: () => 0, getTestRun: () => null },
       { list: async () => [base.worktree], observe: async () => ({ observedAt: "now", head: base.worktree.head, branch: "main", dirty: false, statusDigest: "d", statusEntries: 0, complete: true, errorCode: null }) },
       { controller: vi.fn() },
-      { resolve, discover: () => [resolve("", "").preset] },
+      { resolve },
       base.lifecycle,
       { enqueue: enqueue as never, cancel: vi.fn(), status: () => ({ limit: 1, running: 0, queued: 0 }), setLimit: vi.fn(), replay,
         configureSourceObserver: (value: typeof observer) => { observer = value; } } as never,
@@ -95,7 +95,7 @@ describe("caller arguments for presets", () => {
 
   it("resolves, replays and re-validates the same caller arguments at preflight", async () => {
     const f = observed();
-    const run = await f.service.enqueueTest(f.project.id, f.worktree.path, "node:qa", { owner: "agent:test" }, "key", undefined, undefined, ["--viewport", "mobile"]);
+    const run = await f.service.enqueueTest(f.project.id, f.worktree.path, "node:qa", { owner: "agent:test" }, "key", ["--viewport", "mobile"]);
     expect(f.replay).toHaveBeenCalledWith("agent:test", "key", f.project.id, f.worktree.path, "node:qa", ["--viewport", "mobile"]);
     expect(f.resolve).toHaveBeenLastCalledWith(f.worktree.path, "node:qa", ["--viewport", "mobile"]);
     expect(run.args).toEqual(["run", "qa", "--viewport", "mobile"]);
@@ -106,7 +106,7 @@ describe("caller arguments for presets", () => {
 
   it("fails preflight when the allowlist no longer accepts the stored arguments", async () => {
     const f = observed();
-    const run = await f.service.enqueueTest(f.project.id, f.worktree.path, "node:qa", undefined, undefined, undefined, undefined, ["--diff"]);
+    const run = await f.service.enqueueTest(f.project.id, f.worktree.path, "node:qa", undefined, undefined, ["--diff"]);
     f.resolve.mockImplementationOnce(() => { throw new Error("Argumenty presetu testowego są niedozwolone (unknown_flag)."); });
     await expect(f.preflight(run)).rejects.toThrow("(unknown_flag)");
     // A definition that now encodes the same arguments differently has changed.

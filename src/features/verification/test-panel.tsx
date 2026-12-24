@@ -9,14 +9,28 @@ import { PresetSettings } from "@/features/configuration/preset-settings";
 import type { ConfigurationSession } from "@/features/configuration/use-configuration-session";
 import { useI18n } from "@/i18n/provider";
 import { AlertTriangle, LoaderCircle, Play } from "lucide-react";
-import { useState } from "react";
+import { useRef, useState } from "react";
 
-import type { Mutate } from "@/features/control-client";
+import { testRunFailureMessage, type TestRunSession } from "./test-run-session";
+
+/**
+ * What a dashboard hands its enqueue controls (D3-7): the session that sends `test_run.enqueue` (bound to the tab's
+ * coordination session, which becomes the run's originating session) and the exact own claim to present. A claim is
+ * never acquired for a test: `reservation` resolves the ID of this session's own claim when it pins the same
+ * worktree, and null otherwise; the controller still decides, and refuses a worktree another session reserved.
+ */
+export interface EnqueueControls {
+  session: TestRunSession | null;
+  reservation: (registrationId: string, worktreePath: string) => Promise<string | null>;
+  /** Runs changed: the dashboard reads them again. */
+  onQueued?: () => void;
+}
 
 /**
  * Queues one discovered preset in one worktree. Presets come from `test_preset.list`; its `enqueueable` flag is
  * advisory, so it explains and never blocks: the controller decides admission. The preset's settings belong to
- * `PresetSettings`; queueing and a settings write never run at once. Queueing itself is still the test route of D3-7.
+ * `PresetSettings`; queueing and a settings write never run at once. Queueing is `test_run.enqueue` (D3-7) with the
+ * registration's mapping version and, when this session's own claim pins the worktree, that claim's ID.
  *
  * A failed enqueue or settings write is shown here, beside the control that sent it, and announced: the panel lives
  * in a modal dialog, so the dashboard's own error line behind it would be neither seen nor read. The panel is keyed
@@ -38,7 +52,7 @@ export function TestPanel({
   access,
   mappingVersion,
   onQueued,
-  mutate,
+  enqueue,
 }: {
   projectId: string;
   worktreePath: string;
@@ -51,12 +65,14 @@ export function TestPanel({
   access: ConfigurationAccess;
   mappingVersion: number | null;
   onQueued: () => void;
-  mutate: Mutate;
+  enqueue: EnqueueControls;
 }) {
   const { t } = useI18n();
   const [presetId, setPresetId] = useState(presets[0]?.id ?? "");
   const effectivePresetId = presets.some((preset) => preset.id === presetId) ? presetId : presets[0]?.id ?? "";
   const [pending, setPending] = useState(false);
+  /** Set before the first await: a second click before the re-render sends nothing. */
+  const sending = useRef(false);
   /** A preset setting is being written: queueing waits, so a run never starts on the configuration it replaces. */
   const [settingsPending, setSettingsPending] = useState(false);
   const selectedPreset = presets.find((preset) => preset.id === effectivePresetId) ?? null;
@@ -64,15 +80,29 @@ export function TestPanel({
   const [error, setError] = useState<string | null>(null);
 
   const run = async () => {
-    if (pending || settingsPending) return;
+    const testSession = enqueue.session;
+    if (sending.current || pending || settingsPending || !testSession) return;
+    sending.current = true;
     setPending(true);
     setError(null);
     try {
-      await mutate(`/api/projects/${projectId}/tests`, { worktreePath, presetId: effectivePresetId }, t("tests.queuedNotice"));
+      // The exact own claim, read now: a claim that cannot be read is never guessed, and nothing is sent.
+      let reservationId: string | null;
+      try { reservationId = await enqueue.reservation(projectId, worktreePath); } catch {
+        setError(t("tests.reservationUnknown"));
+        return;
+      }
+      await testSession.write("test_run.enqueue", {
+        registrationId: projectId, worktreePath, presetId: effectivePresetId,
+        ...(mappingVersion === null ? {} : { expectedMappingVersion: mappingVersion }),
+        ...(reservationId === null ? {} : { reservationId }),
+      }, t("tests.queuedNotice"));
+      enqueue.onQueued?.();
       onQueued();
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause));
+      setError(testRunFailureMessage(cause, t("projectManage.failure.failed")));
     } finally {
+      sending.current = false;
       setPending(false);
     }
   };
@@ -85,14 +115,14 @@ export function TestPanel({
         <div className="space-y-2">
           <Label htmlFor={`test-preset-${projectId}`}>{t("tests.preset")}</Label>
           <Select value={effectivePresetId} onValueChange={setPresetId} disabled={pending || settingsPending || presets.length === 0}>
-            <SelectTrigger id={`test-preset-${projectId}`} className="w-full"><SelectValue placeholder={t("tests.noPresets")} /></SelectTrigger>
-            <SelectContent>{presets.map((preset) => {
+            <SelectTrigger id={`test-preset-${projectId}`} className="w-full min-w-0 *:data-[slot=select-value]:min-w-0"><SelectValue placeholder={t("tests.noPresets")} /></SelectTrigger>
+            <SelectContent position="popper" className="max-w-[calc(100vw-2rem)]">{presets.map((preset) => {
               const { name, adapter } = presetParts(preset.id);
-              return <SelectItem key={preset.id} value={preset.id}>{name} · {adapter}</SelectItem>;
+              return <SelectItem key={preset.id} value={preset.id}><span className="truncate" title={preset.id}>{name} · {adapter}</span></SelectItem>;
             })}</SelectContent>
           </Select>
         </div>
-        <Button onClick={() => void run()} disabled={pending || settingsPending || !effectivePresetId || !worktreePath}>
+        <Button onClick={() => void run()} disabled={pending || settingsPending || !effectivePresetId || !worktreePath || !enqueue.session}>
           {pending ? <LoaderCircle className="animate-spin" aria-hidden /> : <Play aria-hidden />}{t("tests.run")}
         </Button>
       </div>
@@ -105,7 +135,7 @@ export function TestPanel({
         </details>
       ) : null}
       {presets.length === 0 && !discoveryError ? <p className="text-sm text-muted-foreground">{t("tests.noPresets")}</p> : null}
-      {error ? <Alert variant="destructive" data-test-panel-error><AlertTriangle aria-hidden /><AlertDescription className="break-words">{error}</AlertDescription></Alert> : null}
+      {error ? <Alert variant="destructive" role="alert" data-test-panel-error><AlertTriangle aria-hidden /><AlertDescription className="break-words">{error}</AlertDescription></Alert> : null}
     </section>
   );
 }

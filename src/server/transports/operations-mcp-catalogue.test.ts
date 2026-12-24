@@ -15,7 +15,7 @@ import { PROJECT_MUTATION_MCP_TOOLS } from "./project-mcp-tools";
  * are listed as built, the same frozen objects: the reserved key on writes
  * only and the one `M†` tool are theirs. D3-3b adds the six project and
  * registration mutations of `project-mcp-tools.ts`, none of them `M†`.
- * D3-3c adds `project_wait`, the one bounded wait, after `project_status`:
+ * D3-3c adds `project_wait`, the bounded project wait, after `project_status`:
  * not `M†`, without the reserved key and without a resource view.
  *
  * The expected operation IDs, writes, tool names and the wait's input schema
@@ -268,10 +268,10 @@ describe("operations MCP catalogue with the Knowledge content and attachment too
     expect(unfrozen).toEqual([]);
   });
 
-  it("lists 83 tools for full authority and 69 otherwise", () => {
-    expect(OPERATIONS_MCP_TOOLS).toHaveLength(83);
-    expect(operationsMcpCatalogue(true)).toHaveLength(83);
-    expect(operationsMcpCatalogue(false)).toHaveLength(69);
+  it("lists 97 tools for full authority and 83 otherwise", () => {
+    expect(OPERATIONS_MCP_TOOLS).toHaveLength(97);
+    expect(operationsMcpCatalogue(true)).toHaveLength(97);
+    expect(operationsMcpCatalogue(false)).toHaveLength(83);
     // Every other caller sees exactly the catalogue without the 14 handwritten M† operations, in the same order.
     expect(ALL_FULL_AUTHORITY_ONLY).toHaveLength(14);
     expect(OPERATIONS_MCP_TOOLS.filter(isFullAuthorityTool).map(tool => tool.operation)).toEqual([...ALL_FULL_AUTHORITY_ONLY]);
@@ -349,12 +349,12 @@ describe("operations MCP catalogue with the project and registration mutations (
     expect(OPERATIONS_MCP_TOOLS.filter(tool => tool.operation.startsWith("registration.")).map(tool => tool.name))
       .toEqual(PROJECT_MUTATION_TOOL_NAMES.filter(name => name.startsWith("registration_")));
     // The project family on MCP: the three reads and the one wait (D3-3c) beside the three project mutations; no legacy link,
-    // legacy archive or restore, and no wait but project_wait (no wait_for_status_change).
+    // legacy archive or restore, and no wait_for_status_change.
     expect(OPERATIONS_MCP_TOOLS.filter(tool => tool.operation.startsWith("project.")).map(tool => tool.operation))
       .toEqual(["project.archive", "project.create", "project.list", "project.restore", "project.status", "project.wait", "project.worktrees"]);
     expect(OPERATIONS_MCP_TOOLS.filter(tool => /link_runtime|archive_project|restore_project/.test(tool.name))).toEqual([]);
     expect(OPERATIONS_MCP_TOOLS.filter(tool => /wait/.test(tool.name) || /wait/.test(tool.operation)).map(tool => [tool.name, tool.operation]))
-      .toEqual([["project_wait", "project.wait"]]);
+      .toEqual([["project_wait", "project.wait"], ["test_run_wait", "test_run.wait"]]);
     for (const tool of PROJECT_MUTATION_MCP_TOOLS) expect(toolOf(tool.operation), tool.name).toBe(tool);
     const unfrozen: string[] = [];
     const visit = (value: unknown, path: string) => {

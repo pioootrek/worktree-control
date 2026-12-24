@@ -1,3 +1,4 @@
+// test-tier: heavy (child processes, network listeners, durable SQLite stores)
 import type { AddressInfo } from "node:net";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
@@ -12,27 +13,33 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { buildOperationsRuntime } from "./bootstrap/operations-runtime";
+import { testRunPorts } from "./bootstrap/test-runs";
 import { ControlService } from "./control-service";
 import { SystemGitWorktreeReader } from "./git-worktrees";
 import { nullLogWriter } from "./log-writer";
+import { knowledgeFixture } from "./modules/operations/knowledge-writes-fixture";
 import type { RuntimeClaimPin, RuntimeEffectGate } from "./modules/runtime";
 import { ProcessManager } from "./process-manager";
 import { projectRegistrationFixture } from "./project-registration-fixture";
 import { SqliteStateStore } from "./sqlite-store";
 import { TestJobManager } from "./test-job-manager";
 import { ProjectTestCommandResolver } from "./test-command";
+import { released, testRunTransports } from "./transports/test-run-transports-fixture";
 
 const cleanup: Array<() => void | Promise<void>> = [];
 afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await close(); });
+const godotFiles = {
+  "project.godot": "config_version=5\n",
+  "scripts/project.sh": 'test "$1" = check || test "$1" = export-macos || exit 2\ntest -z "$WORKTREE_CONTROL_SERVER_URL" || exit 3\necho "verified $1"\n',
+};
 function fixture(godot = true) {
   const root = mkdtempSync(join(tmpdir(), "wtc-verification-only-"));
   cleanup.push(() => rmSync(root, { recursive: true, force: true }));
   const repository = join(root, "repo"); mkdirSync(repository);
   execFileSync("git", ["init", "--quiet", repository]);
   if (godot) {
-    writeFileSync(join(repository, "project.godot"), "config_version=5\n");
     mkdirSync(join(repository, "scripts"));
-    writeFileSync(join(repository, "scripts/project.sh"), 'test "$1" = check || test "$1" = export-macos || exit 2\ntest -z "$WORKTREE_CONTROL_SERVER_URL" || exit 3\necho "verified $1"\n');
+    for (const [name, content] of Object.entries(godotFiles)) writeFileSync(join(repository, name), content);
   } else writeFileSync(join(repository, "README"), "verification-only repository\n");
   execFileSync("git", ["-C", repository, "add", "."]);
   execFileSync("git", ["-C", repository, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "commit", "--quiet", "-m", "fixture"]);
@@ -119,36 +126,38 @@ describe("verification-only application workflow", () => {
     expect(f.stop).not.toHaveBeenCalled();
   });
 
-  it("runs both Godot presets without a runtime claim and retains terminal source, history and metrics", async () => {
-    const f = fixture();
-    const project = { id: await f.registrations.register("Godot", { repositoryPath: f.repository, port: 3210 }) };
-    const snapshot = await f.service.projectSnapshot(project.id);
-    expect(snapshot).not.toHaveProperty("testPresets");
-    const actor = { owner: "agent:mcp:verify" };
-    for (const preset of ["godot:check", "godot:export-macos"]) {
-      const run = await f.service.enqueueTest(project.id, f.repository, preset, actor, preset);
-      expect((await f.service.enqueueTest(project.id, f.repository, preset, actor, preset)).id).toBe(run.id);
-      await vi.waitFor(() => expect(f.service.testRun(run.id).phase).toBe("passed"));
-      expect(f.service.testRun(run.id)).toMatchObject({ adapter: "godot", executable: "bash", source: { attribution: "observed_match", processOutcome: "passed" }, environmentProfile: "tooling", telemetry: { cleanup: "confirmed" } });
+  it("runs both Godot presets through test_run.enqueue without a runtime claim and retains terminal source, history and metrics", async () => {
+    const f = await knowledgeFixture("token"); cleanup.push(() => f.cleanup());
+    const w = await testRunTransports(f, { build: buildOperationsRuntime, ports: testRunPorts, defer: close => { cleanup.push(async () => { await close(); }); },
+      files: godotFiles, commands: new ProjectTestCommandResolver() });
+    const start = vi.spyOn(w.processes, "start"), stop = vi.spyOn(w.processes, "stop");
+    const caller = await w.open("mcp", f.installationSecret);
+    for (const presetId of ["godot:check", "godot:export-macos"]) {
+      const queued = released(await caller.call("test_run.enqueue", w.input(presetId), presetId));
+      expect(released(await caller.call("test_run.enqueue", w.input(presetId), presetId)).runId).toBe(queued.runId);
+      expect(await w.finished(queued.runId)).toMatchObject({ phase: "passed", adapter: "godot", executable: "bash", environmentProfile: "tooling", telemetry: { cleanup: "confirmed" } });
+      expect(released(await caller.call("test_run.read", { runId: queued.runId }))).toMatchObject({
+        presetId, phase: "passed", exitCode: 0, releaseSafe: true, source: { attribution: "observed_match", processOutcome: "passed" } });
+      expect(released(await caller.call("test_run.logs", { runId: queued.runId })).lines).toContain(`verified ${presetId.slice("godot:".length)}`);
     }
-    const filter = { projectId: project.id, from: new Date(Date.now() - 60_000).toISOString(), to: new Date(Date.now() + 60_000).toISOString() };
-    const history = f.service.listTestHistory(filter);
-    expect(history.items).toHaveLength(2);
-    expect(history.items.every(item => item.summary.presetId.startsWith("godot:"))).toBe(true);
-    expect(f.service.testMetrics(filter).selection.matched).toBe(2);
-    expect(f.store.getActiveReservation(project.id)).toBeNull();
-    expect(f.service.serverCapacity().used).toBe(0);
-    expect(f.start).not.toHaveBeenCalled(); expect(f.stop).not.toHaveBeenCalled();
-    // A session claim still protects worktree isolation even when there is no runtime: no legacy requester bridges to it (D3-5).
-    sessionClaim(f, project.id);
-    await expect(f.service.enqueueTest(project.id, f.repository, "godot:check", actor, "claimed")).rejects.toThrow();
-    expect(f.service.listTestHistory(filter).items).toHaveLength(2);
+    const filter = { registrationId: w.registrationId, from: new Date(Date.now() - 60_000).toISOString(), to: new Date(Date.now() + 60_000).toISOString() };
+    const history = released(await caller.call("test_run.history_list", filter));
+    expect(history.items.map(item => item.summary.presetId).sort()).toEqual(["godot:check", "godot:export-macos"]);
+    expect(released(await caller.call("test_run.metrics", filter)).selection.matched).toBe(2);
+    expect(await f.admitted(() => f.store.claimSlots().readSlot(w.registrationId, f.clock.now)?.claim ?? null)).toBeNull();
+    expect(await f.admitted(() => w.service.serverCapacity().used)).toBe(0);
+    // Another session's claim still protects worktree isolation even when there is no runtime.
+    const other = await w.open("mcp", f.installationSecret);
+    released(await other.invoke("claim.acquire", { registrationId: w.registrationId, worktreePath: w.repository }));
+    expect(await caller.call("test_run.enqueue", w.input("godot:check"), "claimed")).toMatchObject({ ok: false, error: { category: "claim_held", reason: "claim_held_by_another_session" } });
+    expect(await w.runs()).toHaveLength(2);
+    expect(start).not.toHaveBeenCalled(); expect(stop).not.toHaveBeenCalled();
   });
 });
 
 
 describe("verification-only HTTP/MCP handlers", () => {
-  it("keeps the retired claim and runtime routes and tools closed while queueing Godot through the real MCP handlers", async () => {
+  it("keeps the retired claim, runtime and test routes and tools closed", async () => {
     const f = fixture();
     const http = createControllerServer({ service: f.service, directoryBrowser: new DirectoryBrowser(f.root), events: new EventStream(), webRoot: f.root, host: "127.0.0.1", port: 0, accessToken: "fixture-token",
       mcpStatus: () => ({ phase: "running", endpoint: null, transport: "streamable-http", network: "loopback", authentication: "bearer", activeSessions: 0 }) });
@@ -164,6 +173,7 @@ describe("verification-only HTTP/MCP handlers", () => {
     // The legacy claim and runtime routes were retired with the joint cutover (D3-4/D3-5): a terminal 404 before any handler.
     for (const [path, body] of [[`/api/projects/${project.id}/operation`, { operation: "start", worktreePath: f.repository }],
       [`/api/projects/${project.id}/reservation`, { action: "acquire", worktreePath: f.repository }],
+      [`/api/projects/${project.id}/tests`, { worktreePath: f.repository, presetId: "godot:check" }], ["/api/runtime/tests", { operation: "enqueue" }],
       ["/api/runtime/mutate", { operation: "claim", projectId: project.id, worktreePath: f.repository }]] as const) {
       const retired = await post(path, body);
       expect(retired.status, path).toBe(404); expect(await retired.json(), path).toEqual({ code: "not_found" });
@@ -173,18 +183,13 @@ describe("verification-only HTTP/MCP handlers", () => {
     const client = new Client({ name: "godot-fixture", version: "1" }); cleanup.push(() => client.close());
     await client.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${(mcp.server.address() as AddressInfo).port}/mcp`), { requestInit: { headers: { Authorization: "Bearer fixture-token" } } }));
     const names = (await client.listTools()).tools.map(tool => tool.name);
-    for (const name of ["list_test_presets", "claim_project", "renew_project_claim", "release_project_claim", "start_project", "restart_project", "stop_project"]) {
+    for (const name of ["list_test_presets", "run_test", "get_test_run", "cancel_test_run", "wait_for_status_change", "claim_project", "renew_project_claim", "release_project_claim", "start_project", "restart_project", "stop_project"]) {
       expect(names).not.toContain(name);
       const retired = await client.callTool({ name, arguments: { projectId: project.id, worktreePath: f.repository, reason: "fixture", idempotencyKey: "no-server-claim" } });
       expect(retired).toMatchObject({ isError: true, content: [{ type: "text", text: `MCP error -32602: Tool ${name} not found` }] });
     }
     expect(f.store.claimSlots().readSlot(project.id, Date.now())?.claim ?? null).toBeNull();
-    const result = await client.callTool({ name: "run_test", arguments: { projectId: project.id, worktreePath: f.repository, presetId: "godot:check", idempotencyKey: "godot-run" } });
-    expect(result.isError).not.toBe(true);
-    const run = JSON.parse((result.content as Array<{ text: string }>)[0].text);
-    await vi.waitFor(() => expect(f.service.testRun(run.id).phase).toBe("passed"));
-    const terminal = await client.callTool({ name: "get_test_run", arguments: { runId: run.id } });
-    expect(JSON.parse((terminal.content as Array<{ text: string }>)[0].text)).toMatchObject({ adapter: "godot", phase: "passed", source: { attribution: "observed_match", processOutcome: "passed" } });
+    expect(f.store.listTestRuns()).toEqual([]);
     expect(f.service.serverCapacity().used).toBe(0);
     expect(f.start).not.toHaveBeenCalled(); expect(f.stop).not.toHaveBeenCalled();
   });

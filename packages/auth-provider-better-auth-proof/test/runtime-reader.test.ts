@@ -117,19 +117,15 @@ describe("real shared provider human runtime reader", () => {
       }
       // D3-3c retired the compact project accessor and the project target of the scoped legacy wait (project.wait replaces
       // them on the operation surfaces), and D3-4/D3-5 the scoped reads, claims and human runtime mutations with their
-      // services (the claim.* and runtime.* operations replace them). A spoofed agent owner still gains nothing: the
-      // remaining run-only wait refuses the provider actor before any waiter, and a project target is invalid before any read.
+      // services (the claim.* and runtime.* operations replace them). D3-7 retired the scoped run wait and the human test
+      // facade with their captured authority (the test_run.* operations replace them, runtime-verification.test.ts).
       for (const name of ["scopedCompactProjectStatus", "waitForScopedStatusChange", "scopedProjects", "scopedProjectStatus", "scopedWorktrees",
         "claimScopedProject", "mutateHumanRuntime", "operate", "operateClaimedRuntime", "reserve", "claimProject", "runtimeMetrics",
-        "humanConfigurationOperation", "scopedProjectConfiguration", "setScopedTestPresetTimeout"]) {
+        "humanConfigurationOperation", "scopedProjectConfiguration", "setScopedTestPresetTimeout",
+        "waitForScopedTestChange", "humanVerificationOperation"]) {
         expect(name in f.service, name).toBe(false);
       }
-      const spoof = { owner: "agent:mcp:spoof" };
-      await expect(f.core(() => f.service.waitForScopedTestChange(actor, spoof, { runId: "00000000-0000-4000-8000-00000000dead", cursor: "spoof", timeoutMs: 50 })))
-        .rejects.toMatchObject({ code: "project_access_denied" });
-      await expect(f.core(() => f.service.waitForScopedTestChange(actor, spoof, { projectId: f.a.id, cursor: "spoof", timeoutMs: 50 })))
-        .rejects.toMatchObject({ code: "invalid_request" });
-      expect(f.service.statusWaitDiagnostics()).toMatchObject({ waiters: 0, waiterTimers: 0 });
+      expect("captureHumanVerificationAuthority" in f.composition.identity).toBe(false);
       await expect(f.core(() => f.composition.identity.requireOwnerSession(actor))).rejects.toMatchObject({ code: "owner_authentication_required" });
       // Positive control: the live actor itself is current and keeps its read scope, and only that.
       expect(await f.core(() => f.composition.identity.runtimeAccessFor(actor))).toMatchObject([{ projectId: f.a.id }]);
@@ -148,7 +144,7 @@ describe("real shared provider human runtime reader", () => {
       const identityWithoutAuthority = new IdentityService(f.store, undefined, undefined, undefined, undefined, f.store, undefined, f.store.runtimeMemberships());
       await expect(f.core(() => identityWithoutAuthority.describeIdentity(actor))).rejects.toMatchObject({ code: "invalid_credential" });
       await expect(f.core(() => f.composition.identity.authorizeRuntime(f.legacyBearer, f.a.id, "projects:read"))).rejects.toMatchObject({ code: "runtime_forbidden" });
-      for (const path of ["/api/projects", "/api/dashboard", "/api/capacity", "/api/logs", "/api/auth/provider", "/api/runtime/claim", "/api/runtime/read", "/api/runtime/read/unknown"]) {
+      for (const path of ["/api/projects", "/api/dashboard", "/api/capacity", "/api/logs", "/api/auth/provider", "/api/runtime/claim", "/api/runtime/read", "/api/runtime/read/unknown", "/api/runtime/tests", "/api/test-runs"]) {
         expect((await http.human.call(path, { body: {}, headers: { authorization: `Bearer ${f.installationToken}` } })).status, path).toBe(401);
       }
       // The retired cookie read route: the same closed denial with a valid session alone, for every former operation.

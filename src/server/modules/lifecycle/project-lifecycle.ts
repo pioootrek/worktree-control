@@ -158,7 +158,7 @@ export class ProjectLifecycle {
     this.pendingStarts.add(project.id);
   }
 
-  capacityStatus(snapshots?: ProjectSnapshot[]): ServerCapacityStatus {
+  capacityStatus(snapshots?: Pick<ProjectSnapshot, "project" | "runtime">[]): ServerCapacityStatus {
     const settings = this.store.getServerCapacitySettings();
     const projects: Array<{ project: Pick<Project, "id" | "name">; runtime: ProjectSnapshot["runtime"] }> = snapshots
       ?? this.store.listProjects().map((project) => ({
