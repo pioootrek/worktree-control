@@ -79,6 +79,23 @@ const pl = {
   "shortcuts.openPalette": "Otwórz polecenia",
   "shortcuts.focusSearch": "Szukaj w tym widoku",
   "shortcuts.then": "potem",
+
+  "dashboard.navConfiguration": "Konfiguracja",
+  "shell.viewDenied": "Widok „{view}” wymaga uprawnienia {permission}, którego ta sesja nie ma.",
+  "shell.viewAbsent": "Widok „{view}” nie jest dostępny w tej sesji.",
+  "shell.noProjects": "Ta sesja nie widzi żadnego projektu.",
+  "shell.chooseProject": "Wybierz jeden projekt",
+  "shell.chooseProjectHint": "Konfiguracja dotyczy jednej rejestracji. Wybierz ją na liście u góry.",
+  "shell.disconnected": "Brak połączenia",
+  "shell.outOfDate": "Nieaktualne dane",
+  "shell.openMode": "Tryb otwarty",
+  "shell.session.installation": "Token instalacji",
+  "shell.session.open": "Bez logowania",
+  "shell.session.account": "Konto",
+  "shell.command.project": "Wybierz projekt…",
+  "shell.command.worktree": "Wybierz worktree…",
+  "shell.command.notNow": "trwa inna operacja albo stan na to nie pozwala.",
+  "shell.copyByHand": "Kopiowanie jest niedostępne. Skopiuj tekst: {value}",
 } as const;
 
 const en: Record<keyof typeof pl, string> = {
@@ -162,6 +179,23 @@ const en: Record<keyof typeof pl, string> = {
   "shortcuts.openPalette": "Open commands",
   "shortcuts.focusSearch": "Search in this view",
   "shortcuts.then": "then",
+
+  "dashboard.navConfiguration": "Configuration",
+  "shell.viewDenied": "{view} needs the permission {permission}, which this session does not have.",
+  "shell.viewAbsent": "{view} is not available in this session.",
+  "shell.noProjects": "This session sees no projects.",
+  "shell.chooseProject": "Choose one project",
+  "shell.chooseProjectHint": "Configuration belongs to one registration. Choose it in the list above.",
+  "shell.disconnected": "Disconnected",
+  "shell.outOfDate": "Out of date",
+  "shell.openMode": "Open mode",
+  "shell.session.installation": "Installation token",
+  "shell.session.open": "No sign-in",
+  "shell.session.account": "Account",
+  "shell.command.project": "Choose project…",
+  "shell.command.worktree": "Choose worktree…",
+  "shell.command.notNow": "another operation is running, or the current state does not allow it.",
+  "shell.copyByHand": "Copying is unavailable. Copy this text: {value}",
 };
 
 export const shell = { pl, en };

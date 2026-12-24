@@ -1,0 +1,117 @@
+"use client";
+
+import { Clock, ExternalLink, LockKeyhole, LockKeyholeOpen, Play, RotateCcw, ScrollText, Square, UnlockKeyhole, type LucideIcon } from "lucide-react";
+import { type FocusEvent as ReactFocusEvent, useEffect, useRef } from "react";
+
+import { CopyButton } from "@/components/copy-button";
+import { Button } from "@/components/ui/button";
+import { Value } from "@/components/value";
+import { withoutServer, type ConfiguredSnapshot } from "@/features/configuration/configuration-model";
+import { FailureAlert } from "@/features/runtime/failure-alert";
+import { RuntimeBadge } from "@/features/runtime/runtime-badge";
+import { useI18n } from "@/i18n/provider";
+import type { RegistrationControls } from "./use-registration-actions";
+import { serverUrl, useWorktreeActionHost, worktreeName } from "./worktree-action-host";
+import type { WorktreeActionId } from "./worktree-actions";
+
+const SERVER_ACTIONS: Partial<Record<WorktreeActionId, LucideIcon>> = { open: ExternalLink, start: Play, restart: RotateCcw, stop: Square, "force-stop": Square };
+const CLAIM_ACTIONS: Partial<Record<WorktreeActionId, LucideIcon>> = { renew: Clock, release: UnlockKeyhole, "force-release": UnlockKeyhole };
+const FREE_ACTIONS: Partial<Record<WorktreeActionId, LucideIcon>> = { acquire: LockKeyhole };
+
+/** The server and the claim of one registration, without a scan of its worktrees. */
+export function RegistrationStrip({ snapshot, controls, onOpenLogs }: {
+  snapshot: ConfiguredSnapshot;
+  controls: RegistrationControls;
+  /** Left out where the session may not read logs. */
+  onOpenLogs?: () => void;
+}) {
+  const { locale, t } = useI18n();
+  const { project, runtime, configuration } = snapshot;
+  const { view } = controls;
+  const { stripRef, onFocus, onBlur } = useFocusKept();
+  const pin = view.relation === "none" ? null : view.claimWorktreePath;
+  /** The tree the server uses, or the one a start would use. */
+  const serverPath = runtime.worktreePath ?? pin ?? project.selectedWorktreePath;
+  /** The list names a claim without its holder or tree when its detail was not read. */
+  const unread = view.relation !== "none" && (view.holderKind === null || pin === null || (view.relation === "own" && view.own === null));
+  const noServer = withoutServer(snapshot);
+  const url = runtime.phase === "running" && !noServer ? serverUrl(snapshot) : null;
+
+  return (
+    <section ref={stripRef} onFocus={onFocus} onBlur={onBlur} tabIndex={-1} aria-label={t("strip.label", { name: project.name })} data-registration-strip={project.id}
+      className="min-w-0 divide-y rounded-lg border text-sm outline-none focus-visible:border-ring">
+      <div className="flex min-h-11 min-w-0 flex-wrap items-center gap-x-3 gap-y-1.5 px-3 py-1.5" data-strip-server>
+        <RuntimeBadge phase={runtime.phase} noServer={noServer} />
+        {!noServer && (serverPath ? <TreeValue snapshot={snapshot} path={serverPath} /> : <span className="text-muted-foreground">{t("strip.noTarget")}</span>)}
+        {url
+          ? <span className="flex min-w-0 items-center gap-1 font-mono text-xs"><span className="min-w-0 truncate">{url}</span><CopyButton value={url} label={t("copy.url")} /></span>
+          : !noServer && <span className="text-xs text-muted-foreground tabular-nums">{t("projectManage.portValue", { port: project.port })}</span>}
+        <StripActions snapshot={snapshot} path={serverPath} icons={SERVER_ACTIONS} />
+      </div>
+      <div className="flex min-h-11 min-w-0 flex-wrap items-center gap-x-3 gap-y-1.5 px-3 py-1.5" data-claim={view.relation === "none" ? undefined : view.relation}>
+        {view.relation === "none" ? (
+          <span className="flex items-center gap-1.5 text-muted-foreground"><LockKeyholeOpen className="size-3.5" aria-hidden />{t("strip.unclaimed")}</span>
+        ) : <>
+          <span className="flex items-center gap-1.5"><LockKeyhole className="size-3.5" aria-hidden />{t(view.relation === "own" ? "strip.claimOwn" : "strip.claimOther")}</span>
+          {pin ? <TreeValue snapshot={snapshot} path={pin} /> : <span className="text-xs text-muted-foreground">{t("registration.pinUnknown")}</span>}
+          {view.holderKind && <span className="text-xs text-muted-foreground">{t("registration.heldBy", { holder: t(`registration.holder.${view.holderKind}`) })}</span>}
+          {view.own && <span className="text-xs text-muted-foreground tabular-nums">{t("project.expires", { time: new Date(view.own.expiresAt).toLocaleTimeString(locale === "pl" ? "pl-PL" : "en-US") })}</span>}
+          {unread && <Button variant="ghost" size="xs" onClick={() => void controls.load()}>{t("strip.readClaim")}</Button>}
+        </>}
+        <StripActions snapshot={snapshot} path={pin ?? serverPath} icons={view.relation === "none" ? FREE_ACTIONS : CLAIM_ACTIONS} />
+      </div>
+      {runtime.failure && (
+        <div className="grid gap-2 p-3">
+          <FailureAlert port={project.port} executable={configuration?.executable ?? null} failure={runtime.failure} />
+          {onOpenLogs && <Button variant="outline" size="sm" className="w-fit" onClick={onOpenLogs}><ScrollText aria-hidden />{t("strip.logs")}</Button>}
+        </div>
+      )}
+    </section>
+  );
+}
+
+function TreeValue({ snapshot, path }: { snapshot: ConfiguredSnapshot; path: string }) {
+  const branch = snapshot.worktrees.find(worktree => worktree.path === path)?.branch;
+  return <Value kind={branch ? "branch" : "path"} value={branch ?? path} hideLabel />;
+}
+
+function StripActions({ snapshot, path, icons }: { snapshot: ConfiguredSnapshot; path: string | null; icons: Partial<Record<WorktreeActionId, LucideIcon>> }) {
+  const { t } = useI18n();
+  const host = useWorktreeActionHost();
+  if (path === null) return null;
+  const target = { registrationId: snapshot.project.id, path };
+  const actions = host.actionsOf(target);
+  const reason = actions.find(action => icons[action.id] && action.reason)?.reason;
+  return (
+    <div className="ml-auto flex flex-wrap items-center justify-end gap-1.5">
+      {reason && <span className="text-xs text-muted-foreground">{t(reason)}</span>}
+      {actions.map(({ id, title, disabled }) => {
+        const Icon = icons[id];
+        return Icon && (
+          <Button key={id} variant="outline" size="sm" disabled={disabled} aria-label={t("strip.actionFor", { action: t(title), branch: worktreeName(snapshot, path) })}
+            onClick={event => host.run(id, target, event.currentTarget)}>
+            <Icon aria-hidden />{t(title)}
+          </Button>
+        );
+      })}
+    </div>
+  );
+}
+
+/** Keeps focus in the strip when the button that had it is disabled or replaced by what its own action changed. */
+function useFocusKept() {
+  const stripRef = useRef<HTMLElement>(null);
+  const last = useRef<Element | null>(null);
+  useEffect(() => {
+    const button = last.current;
+    if (!button || (button.isConnected && !button.matches(":disabled"))) return;
+    const focused = document.activeElement;
+    last.current = null;
+    if (!focused || focused === document.body || focused === button) stripRef.current?.focus({ preventScroll: true });
+  });
+  return {
+    stripRef,
+    onFocus: (event: ReactFocusEvent) => { last.current = event.target; },
+    onBlur: (event: ReactFocusEvent) => { if (event.target.isConnected && !event.target.matches(":disabled")) last.current = null; },
+  };
+}

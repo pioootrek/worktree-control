@@ -208,6 +208,15 @@ const pl = {
   "add.commandHint": "Node.js jest wykrywany z package.json, a Django z manage.py. Django użyje lokalnego .venv lub venv, a następnie python3. Godot (project.godot) bez wyboru presetu służy wyłącznie do weryfikacji; preset Godot Web trzeba wybrać jawnie.",
   "add.submit": "Dodaj",
   "add.success": "Projekt został dodany.",
+
+  "strip.label": "Serwer i rezerwacja: {name}",
+  "strip.noTarget": "Wybierz worktree z listy poniżej.",
+  "strip.unclaimed": "Bez rezerwacji",
+  "strip.claimOwn": "Zarezerwowane przez tę kartę",
+  "strip.claimOther": "Zarezerwowane przez inną sesję",
+  "strip.readClaim": "Pokaż szczegóły rezerwacji",
+  "strip.actionFor": "{action}: {branch}",
+  "strip.logs": "Pokaż logi",
 } as const;
 
 const en: Record<keyof typeof pl, string> = {
@@ -420,6 +429,15 @@ const en: Record<keyof typeof pl, string> = {
   "add.commandHint": "Node.js is detected from package.json and Django from manage.py. Django uses a local .venv or venv, then python3. Godot (project.godot) without an explicit preset is verification only; choose Godot Web explicitly for a served preview.",
   "add.submit": "Add",
   "add.success": "Project added.",
+
+  "strip.label": "Server and claim: {name}",
+  "strip.noTarget": "Choose a worktree from the list below.",
+  "strip.unclaimed": "Not claimed",
+  "strip.claimOwn": "Claimed by this tab",
+  "strip.claimOther": "Claimed by another session",
+  "strip.readClaim": "Show claim details",
+  "strip.actionFor": "{action}: {branch}",
+  "strip.logs": "Show logs",
 };
 
 export const projects = { pl, en };
