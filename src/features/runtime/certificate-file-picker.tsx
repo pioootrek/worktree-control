@@ -65,10 +65,13 @@ export function CertificateFilePicker({
           onChange={(event) => onChange(event.target.value)}
           placeholder={placeholder}
           required={required}
+          className="font-mono"
+          spellCheck={false}
         />
         <Button
           type="button"
           variant="outline"
+          aria-expanded={open}
           onClick={() => { setOpen(true); void load(containingDirectory(value)); }}
         >
           <FolderOpen aria-hidden />{t("common.browse")}
@@ -76,7 +79,7 @@ export function CertificateFilePicker({
       </div>
 
       {open && (
-        <div className="rounded-lg border bg-muted/20 p-3">
+        <div className="rounded-lg border p-3">
           <div className="mb-3 flex items-center gap-2">
             <Button
               type="button"
@@ -96,7 +99,7 @@ export function CertificateFilePicker({
             </Button>
           </div>
 
-          <ScrollArea className="h-52 rounded-md border bg-background/60">
+          <ScrollArea className="h-52 rounded-md border">
             {loading ? (
               <div className="flex h-40 flex-col items-center justify-center gap-2 text-sm text-muted-foreground">
                 <LoaderCircle className="size-5 animate-spin motion-reduce:animate-none" aria-hidden />
@@ -112,7 +115,7 @@ export function CertificateFilePicker({
                     className="h-9 w-full justify-start px-2 font-normal"
                     onClick={() => void load(directory.path)}
                   >
-                    <Folder className="text-indigo-300" aria-hidden />
+                    <Folder className="text-muted-foreground" aria-hidden />
                     <span className="truncate">{directory.name}</span>
                   </Button>
                 ))}
@@ -124,7 +127,7 @@ export function CertificateFilePicker({
                     className="h-9 w-full justify-start px-2 font-normal"
                     onClick={() => { onChange(file.path); close(); }}
                   >
-                    <FileKey className="text-success-foreground" aria-hidden />
+                    <FileKey className="text-foreground" aria-hidden />
                     <span className="truncate">{file.name}</span>
                   </Button>
                 ))}

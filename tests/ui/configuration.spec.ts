@@ -178,7 +178,6 @@ test("values are read only on request, only changed names are written, and no li
 test("names, activation and deletion are structure writes that keep values and protect the default and active profiles", async ({ page }) => {
   const data = profilesFixture();
   const snapshot = data.projects[0]!;
-  page.on("dialog", dialog => void dialog.accept());
   const { configuration, operations, errors } = await mountDashboard(page, data);
   await expect(card(page)).toBeVisible();
   await openSettings(page, "environment.settings");
@@ -219,9 +218,18 @@ test("names, activation and deletion are structure writes that keep values and p
   await button("environment.saveNames").click();
   await expect.poll(() => writeBodies(configuration).at(-1)).toEqual(["profile.structure_save", { registrationId: "web", expectedMappingVersion: 1, name: "qa", variableNames: ["QA_ONLY"], expectedRevision: 3 }]);
   await chooseProfile(page, dialog, "qa");
+  const confirmation = page.getByRole("alertdialog", { name: en("environment.deleteConfirm", { profile: "qa" }), exact: true });
   await button("environment.delete").click();
+  await confirmation.getByRole("button", { name: en("common.cancel"), exact: true }).click();
+  await expect(confirmation).toBeHidden();
+  await expect(button("environment.delete")).toBeFocused();
+  expect(calls(configuration, "profile.delete")).toEqual([]);
+  await button("environment.delete").click();
+  await confirmation.getByRole("button", { name: en("environment.delete"), exact: true }).click();
   await expect.poll(() => writeBodies(configuration).at(-1)).toEqual(["profile.delete", { registrationId: "web", expectedMappingVersion: 1, name: "qa" }]);
   await expect.poll(() => snapshot.project.environmentProfiles.map(profile => profile.name)).toEqual(["default", "staging"]);
+  // The deleted profile's button is gone; the focus moves to the profile shown instead.
+  await expect(dialog.getByRole("combobox", { name: en("environment.profile"), exact: true })).toBeFocused();
 
   // No write carried a literal and none read one; each write had its own key; nothing restarted or started.
   expect(calls(configuration, "profile.values_read")).toEqual([]);
@@ -321,7 +329,8 @@ test("an activation decided on an outdated configuration is refused, and a reloa
   await expect(changed).toContainText(en("environment.changedElsewhere"));
   await changed.getByRole("button", { name: en("environment.reload"), exact: true }).click();
   await expect(changed).toHaveCount(0);
-  await chooseProfile(page, dialog, "staging");
+  // The profile the user was deciding on stays chosen.
+  await expect(dialog.getByRole("combobox", { name: en("environment.profile"), exact: true })).toHaveText("staging");
   await dialog.getByRole("button", { name: en("environment.activate"), exact: true }).click();
   await expect.poll(() => writeBodies(configuration).at(-1)).toEqual(["profile.select", { registrationId: "web", expectedMappingVersion: 1, name: "staging", expectedRevision: 2 }]);
   await expect.poll(() => data.projects[0]!.project.selectedEnvironmentProfile).toBe("staging");
@@ -400,6 +409,8 @@ test("a names save carries the revision shown, so an unseen change elsewhere is 
   structureAnswer = "store";
   await reload.click();
   await expect(changed).toHaveCount(0);
+  await expect(names).toHaveValue("STAGING_ONLY");
+  await chooseProfile(page, dialog, "default");
   await expect(names).toHaveValue("ADDED_ELSEWHERE\nAPI_URL\nEMPTY_ONE\nFEATURE_FLAG\nUNSET_ONE");
   await names.fill("ADDED_ELSEWHERE\nAPI_URL\nNEW_NAME");
   await button("environment.saveNames").click();
@@ -411,6 +422,123 @@ test("a names save carries the revision shown, so an unseen change elsewhere is 
   expect(new Set(writes(configuration).map(call => call.idempotencyKey)).size).toBe(2);
   expect(calls(configuration, "profile.values_read")).toEqual([]);
   expect(await exposed(page, storedLiterals(snapshot))).toEqual([]);
+  expect(lifecycleCalls(operations)).toEqual([]);
+  expectTransport(configuration);
+  expect(errors).toEqual([]);
+});
+
+test("a reload sets an unsaved draft aside, shows it against the current names and gives it back", async ({ page }) => {
+  const data = profilesFixture();
+  const snapshot = data.projects[0]!;
+  const { configuration, errors } = await mountDashboard(page, data);
+  await expect(card(page)).toBeVisible();
+  await expect.poll(() => calls(configuration, "test_preset.list").length).toBe(2);
+  await openSettings(page, "environment.settings");
+  const dialog = environmentDialog(page);
+  const names = dialog.getByLabel(en("environment.variables"), { exact: true });
+  const changed = dialog.locator("[data-configuration-changed]");
+  const kept = dialog.locator("[data-kept-draft]");
+  snapshot.project.environmentProfiles[0]!.environment.ADDED_ELSEWHERE = null;
+  configuration.touch("web");
+  await names.fill("API_URL\nNEW_NAME");
+  await dialog.getByRole("button", { name: en("environment.saveNames"), exact: true }).click();
+  // Once the refresh after the refusal has the current names, they stand against the user's.
+  const difference = changed.getByRole("group", { name: en("configuration.conflictLabel"), exact: true });
+  await expect(difference).toContainText("ADDED_ELSEWHERE");
+  await expect(difference).toContainText("NEW_NAME");
+
+  await changed.getByRole("button", { name: en("environment.reload"), exact: true }).click();
+  await expect(changed).toHaveCount(0);
+  await expect(names).toHaveValue("ADDED_ELSEWHERE\nAPI_URL\nEMPTY_ONE\nFEATURE_FLAG\nUNSET_ONE");
+  await expect(kept).toContainText("NEW_NAME");
+  await kept.getByRole("button", { name: en("environment.restoreKept"), exact: true }).click();
+  await expect(kept).toHaveCount(0);
+  await expect(names).toHaveValue("API_URL\nNEW_NAME");
+  await names.fill("ADDED_ELSEWHERE\nAPI_URL\nNEW_NAME");
+  await dialog.getByRole("button", { name: en("environment.saveNames"), exact: true }).click();
+  await expect.poll(() => writeBodies(configuration).at(-1)).toEqual([
+    "profile.structure_save", { registrationId: "web", expectedMappingVersion: 1, name: "default", variableNames: ["ADDED_ELSEWHERE", "API_URL", "NEW_NAME"], expectedRevision: 2 },
+  ]);
+  expect(errors).toEqual([]);
+});
+
+test("the variable list takes a pasted .env, marks every change, shows one literal at a time and saves names before values", async ({ page }) => {
+  const data = profilesFixture();
+  const snapshot = data.projects[0]!;
+  const { configuration, operations, errors } = await mountDashboard(page, data);
+  await expect(card(page)).toBeVisible();
+  await openSettings(page, "environment.settings");
+  const dialog = environmentDialog(page);
+  await dialog.getByRole("tab", { name: en("environment.view.list"), exact: true }).click();
+  const rows = dialog.locator("[data-environment-value]");
+  const row = (name: string) => dialog.locator(`[data-environment-value="${name}"]`);
+  const button = (key: TranslationKey, variable: string) => dialog.getByRole("button", { name: en(key, { variable }), exact: true });
+  await expect(rows).toHaveCount(4);
+  const search = dialog.getByRole("searchbox", { name: en("environment.search"), exact: true });
+  await expect(search).toHaveCount(0);
+
+  const pastedUrl = "https://synthetic.invalid/pasted-77d0";
+  const pastedKey = "fixture-pasted-key-9e12";
+  const newVariable = dialog.getByRole("textbox", { name: en("environment.newVariable"), exact: true });
+  await newVariable.evaluate((field, text) => {
+    const clipboardData = new DataTransfer();
+    clipboardData.setData("text/plain", text);
+    field.dispatchEvent(new ClipboardEvent("paste", { clipboardData, bubbles: true, cancelable: true }));
+  }, `# pasted\nAPI_URL=${pastedUrl}\nexport NEW_KEY="${pastedKey}"\nNEW_EMPTY=\nEXTRA_1=1\nEXTRA_2=2\nEXTRA_3=3\nPORT=3000\n`);
+  await expect(dialog.getByText(en("environment.pasted", { added: 5, set: 6 }), { exact: true })).toBeVisible();
+  await expect(dialog.locator("[data-paste-skipped]")).toContainText("PORT");
+  await expect(newVariable).toHaveValue("");
+  await expect(rows).toHaveCount(9);
+  await expect(row("API_URL")).toHaveAttribute("data-variable-mark", "changed");
+  await expect(row("NEW_KEY")).toHaveAttribute("data-variable-mark", "added");
+  await expect(row("EMPTY_ONE")).not.toHaveAttribute("data-variable-mark");
+
+  // Literals are masked, and showing one hides the one shown before.
+  await expect(valueField(dialog, "NEW_KEY")).toHaveAttribute("type", "password");
+  await button("environment.showValue", "NEW_KEY").click();
+  await expect(valueField(dialog, "NEW_KEY")).toHaveAttribute("type", "text");
+  await button("environment.showValue", "API_URL").click();
+  await expect(valueField(dialog, "API_URL")).toHaveAttribute("type", "text");
+  await expect(valueField(dialog, "NEW_KEY")).toHaveAttribute("type", "password");
+  const preview = dialog.locator("[data-change-preview]");
+  await expect(preview).toContainText("NEW_KEY");
+  await expect(preview).toContainText(en("diff.masked.added"));
+  expect(await preview.evaluate(element => element.outerHTML)).not.toMatch(/pasted-/);
+
+  // A long list can be searched; the search changes nothing in the draft.
+  await search.fill("new_");
+  await expect(rows).toHaveCount(2);
+  await search.fill("nothing-like-it");
+  await expect(dialog.getByText(en("environment.noMatch", { query: "nothing-like-it" }), { exact: true })).toBeVisible();
+  await search.fill("");
+  await expect(rows).toHaveCount(9);
+
+  // A removed variable stays in the list until the save, so it can be restored.
+  await button("environment.removeVariable", "EMPTY_ONE").click();
+  await expect(row("EMPTY_ONE")).toHaveAttribute("data-variable-mark", "removed");
+  await button("environment.restoreVariable", "EMPTY_ONE").click();
+  await expect(row("EMPTY_ONE")).not.toHaveAttribute("data-variable-mark");
+  await button("environment.removeVariable", "FEATURE_FLAG").click();
+
+  await dialog.getByRole("button", { name: en("environment.saveAll"), exact: true }).click();
+  await expect.poll(() => writeBodies(configuration)).toEqual([
+    ["profile.structure_save", {
+      registrationId: "web", expectedMappingVersion: 1, name: "default", expectedRevision: 1,
+      variableNames: ["API_URL", "EMPTY_ONE", "UNSET_ONE", "NEW_KEY", "NEW_EMPTY", "EXTRA_1", "EXTRA_2", "EXTRA_3"],
+    }],
+    ["profile.values_set", {
+      registrationId: "web", expectedMappingVersion: 1, name: "default",
+      values: { API_URL: pastedUrl, NEW_KEY: pastedKey, NEW_EMPTY: "", EXTRA_1: "1", EXTRA_2: "2", EXTRA_3: "3" },
+    }],
+  ]);
+  await expect.poll(() => snapshot.project.environmentProfiles.find(profile => profile.name === "default")!.environment).toEqual({
+    API_URL: pastedUrl, EMPTY_ONE: "", UNSET_ONE: null, NEW_KEY: pastedKey, NEW_EMPTY: "", EXTRA_1: "1", EXTRA_2: "2", EXTRA_3: "3",
+  });
+  // Saved: no change is left and the literals are off the page.
+  await expect(preview).toHaveCount(0);
+  await expect(dialog.locator("[data-variable-mark]")).toHaveCount(0);
+  expect(await exposed(page, [pastedUrl, pastedKey])).toEqual([]);
+  expect(calls(configuration, "profile.values_read")).toEqual([]);
   expect(lifecycleCalls(operations)).toEqual([]);
   expectTransport(configuration);
   expect(errors).toEqual([]);
@@ -480,11 +608,12 @@ test("a values read that reveals a newer revision blocks names and deletion unti
   await expect(names).toHaveValue("STAGING_ONLY");
   await expect(button("environment.delete")).toBeDisabled();
 
-  // A fresh read of the current revision starts over: the active profile again, with the name added elsewhere.
+  // A fresh read of the current revision starts over: the active profile has the name added elsewhere.
   structureAnswer = "store";
   await reload.click();
   await expect(changed).toHaveCount(0);
   await expect(failure).toHaveCount(0);
+  await chooseProfile(page, dialog, "default");
   await expect(names).toHaveValue("ADDED_ELSEWHERE\nAPI_URL\nEMPTY_ONE\nFEATURE_FLAG\nUNSET_ONE");
   await expect(dialog.locator("[data-environment-value]")).toHaveCount(0);
   await names.fill("ADDED_ELSEWHERE\nAPI_URL\nNEW_NAME");
@@ -580,10 +709,16 @@ test("HTTPS settings send typed paths only in custom mode and never restart the 
     .then(() => page.getByRole("option", { name: en(key), exact: true }).click());
 
   await openSettings(page, "tls.settings");
+  await expect(dialog.getByRole("button", { name: en("common.save"), exact: true })).toBeDisabled();
   await mode("tls.custom");
   await dialog.getByLabel(en("tls.privateKey"), { exact: true }).fill("/fixture/certs/dev-key.pem");
   await dialog.getByLabel(en("tls.certificate"), { exact: true }).fill("/fixture/certs/dev-cert.pem");
   await dialog.getByLabel(en("tls.optionalCa"), { exact: true }).fill("/fixture/certs/root-ca.pem");
+  // What the save changes, before it is sent.
+  const preview = dialog.locator("[data-change-preview]");
+  await expect(preview).toContainText(en("tls.custom"));
+  await expect(preview).toContainText("/fixture/certs/dev-key.pem");
+  await expect(preview).toContainText(en("configuration.nextStart"));
   await dialog.getByRole("button", { name: en("common.save"), exact: true }).click();
   await expect(dialog).toBeHidden();
   expect(writeBodies(configuration)).toEqual([["config.tls_set", {
@@ -609,6 +744,38 @@ test("HTTPS settings send typed paths only in custom mode and never restart the 
   expect(requests).toEqual([]);
   expect(lifecycleCalls(operations)).toEqual([]);
   expectTransport(configuration);
+  expect(errors).toEqual([]);
+});
+
+test("HTTPS settings changed elsewhere under a draft wait for the user's choice between the two", async ({ page }) => {
+  const data = dashboardFixture();
+  const project = data.projects[0]!.project;
+  const { configuration, errors } = await mountDashboard(page, data);
+  await expect(card(page)).toBeVisible();
+  const dialog = tlsDialog(page);
+  await openSettings(page, "tls.settings");
+  await dialog.getByRole("combobox", { name: en("tls.mode"), exact: true }).click();
+  await page.getByRole("option", { name: en("tls.custom"), exact: true }).click();
+  await dialog.getByLabel(en("tls.privateKey"), { exact: true }).fill("/fixture/certs/dev-key.pem");
+  await dialog.getByLabel(en("tls.certificate"), { exact: true }).fill("/fixture/certs/dev-cert.pem");
+
+  project.tlsMode = "generated";
+  configuration.touch("web");
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  const conflict = dialog.locator("[data-draft-conflict]");
+  await expect(conflict).toContainText(en("configuration.conflict"));
+  await expect(conflict).toContainText(en("tls.generated"));
+  await expect(conflict).toContainText("/fixture/certs/dev-key.pem");
+  const save = dialog.getByRole("button", { name: en("common.save"), exact: true });
+  await expect(save).toBeDisabled();
+  expect(writes(configuration)).toEqual([]);
+
+  await conflict.getByRole("button", { name: en("configuration.keepMine"), exact: true }).click();
+  await expect(conflict).toHaveCount(0);
+  await save.click();
+  await expect.poll(() => writeBodies(configuration)).toEqual([["config.tls_set", {
+    registrationId: "web", expectedMappingVersion: 1, mode: "custom", keyPath: "/fixture/certs/dev-key.pem", certPath: "/fixture/certs/dev-cert.pem", caPath: null,
+  }]]);
   expect(errors).toEqual([]);
 });
 
