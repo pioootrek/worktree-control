@@ -1356,7 +1356,7 @@ describe("account GUI against the real controller over HTTPS", () => {
 
       // Reading confers nothing else: the views are a reader's, and no claim, control or test right is inferred.
       await pwExpect(mainNavigation(page).getByRole("button")).toHaveText(READER_VIEWS.map(view => en(view)));
-      await pwExpect(strip(page).getByRole("button", { name: /^(Lock|Extend|Release|Force release|Start|Restart|Stop|Force stop): / })).toHaveCount(0);
+      await pwExpect(strip(page).getByRole("button", { name: /^(Claim|Extend|Release|Force release|Start|Restart|Stop|Force stop): / })).toHaveCount(0);
       await row(main).getByRole("button").click();
       await pwExpect(page.getByRole("menuitem")).toHaveText([en("row.details"), en("copy.branch"), en("copy.path")].map(name => new RegExp(`^${name}`)));
       await page.keyboard.press("Escape");
@@ -1687,7 +1687,7 @@ describe("account GUI against the real controller over HTTPS", () => {
       // The claim: one keyed acquisition of the worktree a start would use, under the tab's binding.
       mayHold = true;
       await action(LOCK).click();
-      await pwExpect(notice).toContainText(`${registrationName}: lock acquired.`, { timeout: 15_000 });
+      await pwExpect(notice).toContainText(`${registrationName}: claimed.`, { timeout: 15_000 });
       await pwExpect(action(RELEASE)).toBeVisible({ timeout: 15_000 });
       // The holder's actions: extend and release; a start is still the holder's own choice, and nothing is forced.
       await pwExpect(action(EXTEND)).toBeEnabled();

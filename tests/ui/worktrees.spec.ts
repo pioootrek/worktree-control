@@ -182,7 +182,7 @@ test("a row locks, extends and releases a claim as the shared operations, and a 
   const row = page.locator("tbody tr");
   const menu = row.getByRole("button", { name: "Actions for main in Fixture Web", exact: true });
   await menu.click();
-  await page.getByRole("menuitem", { name: "Lock", exact: true }).click();
+  await page.getByRole("menuitem", { name: "Claim", exact: true }).click();
   await expect.poll(() => lifecycleCalls(operations)).toEqual([["claim.acquire", { registrationId: "web", worktreePath: "/fixture/web", expectedMappingVersion: 1 }]]);
   // One key for the intent, the tab's binding, the installation bearer alone; the server stays stopped.
   const acquire = operations.find(call => call.operation === "claim.acquire")!;
@@ -201,7 +201,7 @@ test("a row locks, extends and releases a claim as the shared operations, and a 
   await page.getByRole("menuitem", { name: "Release", exact: true }).click();
   await expect.poll(() => lifecycleCalls(operations).at(-1)).toEqual(["claim.release", { registrationId: "web", claimId: fixtureClaimId(101) }]);
   await menu.click();
-  await expect(page.getByRole("menuitem", { name: "Lock", exact: true })).toBeEnabled();
+  await expect(page.getByRole("menuitem", { name: "Claim", exact: true })).toBeEnabled();
   expect(requests).toEqual([]);
   expect(errors).toEqual([]);
 });
@@ -319,7 +319,7 @@ test("an archived project's claim can be released but never locked or extended",
   const menu = page.locator("tbody tr").getByRole("button", { name: "Actions for main in Fixture Web", exact: true });
   await menu.click();
   await expect(page.getByRole("menuitem", { name: "Extend", exact: true })).toHaveCount(0);
-  await expect(page.getByRole("menuitem", { name: "Lock", exact: true })).toHaveCount(0);
+  await expect(page.getByRole("menuitem", { name: "Claim", exact: true })).toHaveCount(0);
   await page.getByRole("menuitem", { name: "Release", exact: true }).click();
   await expect.poll(() => lifecycleCalls(operations)).toEqual([["claim.release", { registrationId: "web", claimId: fixtureClaimId(5) }]]);
   expect(errors).toEqual([]);

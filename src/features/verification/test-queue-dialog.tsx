@@ -87,6 +87,6 @@ function TestQueueForm({ queue, session, close }: Pick<TestQueueDialogProps, "qu
     {status && !status.admissionAvailable ? <Alert variant="warning" role="status" data-test-queue-blocked><AlertTriangle aria-hidden /><AlertDescription>{t("tests.queueBlocked")}</AlertDescription></Alert> : null}
     {queue.failure ? <Alert variant="warning" role="status"><AlertTriangle aria-hidden /><AlertDescription>{queue.failure === "access" ? t("tests.queueAccess") : testReadFailureText(queue.failure, t)}</AlertDescription></Alert> : null}
     {error ? <Alert variant="destructive" role="alert" data-test-queue-error><AlertTriangle aria-hidden /><AlertDescription className="break-words">{error}</AlertDescription></Alert> : null}
-    <div className="flex justify-end gap-2"><Button type="button" variant="ghost" onClick={close}>{t("common.cancel")}</Button><Button type="submit" disabled={pending || !session}>{pending && <LoaderCircle className="animate-spin" aria-hidden />}{t("common.save")}</Button></div>
+    <div className="flex justify-end gap-2"><Button type="button" variant="ghost" onClick={close}>{t("common.cancel")}</Button><Button type="submit" disabled={pending || !session}>{pending && <LoaderCircle className="animate-spin motion-reduce:animate-none" aria-hidden />}{t("common.save")}</Button></div>
   </form>;
 }
