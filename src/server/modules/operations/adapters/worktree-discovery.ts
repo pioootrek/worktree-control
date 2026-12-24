@@ -1,8 +1,10 @@
-import { GitCommandCapacityError } from "@/server/git-worktrees";
+import { GitCommandCapacityError, type GitCommandPriority } from "@/server/git-worktrees";
 import { OperationError } from "../errors";
 import {
   PROJECT_WORKTREES_TIMEOUT_MS, type RepositoryDiscovery, type WorktreeDiscoveryOptions, type WorktreeDiscoveryPort, type WorktreeFact,
 } from "../project-reads";
+
+interface WorktreeGitOptions { signal: AbortSignal; priority?: GitCommandPriority }
 
 /**
  * The reads of the controller's Git reader (`SystemGitWorktreeReader`)
@@ -11,11 +13,11 @@ import {
  */
 export interface WorktreeGit {
   /** `git worktree list`, parsed: no status read per tree. */
-  listTrees(repositoryPath: string, options: { signal: AbortSignal }): Promise<ReadonlyArray<unknown>>;
+  listTrees(repositoryPath: string, options: WorktreeGitOptions): Promise<ReadonlyArray<unknown>>;
   /** `git status` of one worktree; rejects when Git cannot answer. */
-  worktreeDirty(worktreePath: string, options: { signal: AbortSignal }): Promise<boolean>;
+  worktreeDirty(worktreePath: string, options: WorktreeGitOptions): Promise<boolean>;
   /** The facts of every local branch by name, from one bounded read of the repository. A reader without it knows none. */
-  branchFacts?(repositoryPath: string, options: { signal: AbortSignal }): Promise<ReadonlyMap<string, unknown>>;
+  branchFacts?(repositoryPath: string, options: WorktreeGitOptions): Promise<ReadonlyMap<string, unknown>>;
 }
 
 export interface WorktreeDiscoveryLimits {
@@ -87,6 +89,9 @@ const settle = <T>(promise: Promise<T>) => promise.then(value => ({ ok: true as 
  * with `dirty: null` and makes its repository `partial`; a
  * repository whose listing failed is `unavailable`. Shared results are frozen
  * copies, so one caller cannot change what another receives.
+ *
+ * Every read runs behind the operational Git commands: the browser asks for all
+ * registrations at once, and a server start must not wait for them.
  */
 export class CoalescingWorktreeDiscovery implements WorktreeDiscoveryPort {
   readonly #listings = new Map<string, Shared<readonly WorktreeFact[]>>();
@@ -117,9 +122,9 @@ export class CoalescingWorktreeDiscovery implements WorktreeDiscoveryPort {
     const deadline = withDeadline(signal, statusBudgetMs);
     try {
       const facts = insights ? repositories.map(async path => [path, await settle(joinDiscovery(this.#branches, path,
-        async shared => await this.git.branchFacts?.(path, { signal: shared }) ?? new Map<string, unknown>(), deadline.signal))] as const) : [];
+        async shared => await this.git.branchFacts?.(path, { signal: shared, priority: "background" }) ?? new Map<string, unknown>(), deadline.signal))] as const) : [];
       const listed = new Map(await Promise.all(repositories.map(async path => [path, await settle(joinDiscovery(this.#listings, path, async shared => {
-        const found = await this.git.listTrees(path, { signal: shared });
+        const found = await this.git.listTrees(path, { signal: shared, priority: "background" });
         if (!Array.isArray(found)) throw new Error("Malformed worktree listing.");
         return Object.freeze(found.map(tree => {
           if (typeof tree !== "object" || tree === null || typeof (tree as { path?: unknown }).path !== "string") throw new Error("Malformed worktree.");
@@ -142,7 +147,7 @@ export class CoalescingWorktreeDiscovery implements WorktreeDiscoveryPort {
       const paths = [...new Set(assigned.flatMap(entry => entry ? entry.trees.map(tree => tree.path as string) : []))];
       if (distinct(this.#statuses, paths) > maxStatuses) throw capacity();
       const statuses = new Map(await Promise.all(paths.map(async path =>
-        [path, await settle(joinDiscovery(this.#statuses, path, shared => this.git.worktreeDirty(path, { signal: shared }), deadline.signal))] as const)));
+        [path, await settle(joinDiscovery(this.#statuses, path, shared => this.git.worktreeDirty(path, { signal: shared, priority: "background" }), deadline.signal))] as const)));
       const branches = new Map(await Promise.all(facts));
       this.#refuse(signal, [...statuses.values()]);
 

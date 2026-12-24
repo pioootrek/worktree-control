@@ -337,12 +337,8 @@ export interface RuntimeFailure {
   technicalDetails: string;
 }
 
-/** Legacy aggregate snapshots carry no verification data. The browser composes it separately. */
+/** What the browser composes for one registration without its verification data, which it reads separately. */
 export type AggregateProjectSnapshot = Omit<ProjectSnapshot, "testHistoryComplete" | "testRuns">;
-export interface AggregateDashboardResponse {
-  projects: AggregateProjectSnapshot[];
-  capacity: ServerCapacityStatus;
-}
 
 export interface ProjectSnapshot {
   /** Includes the full bounded retained test history, not only the legacy 20-run preview. */
@@ -359,9 +355,7 @@ export interface ProjectSnapshot {
   webExport?: WebExportStatus | null;
 }
 
-export type DashboardSection = "runtime" | "tests" | "storage" | "controller";
-/** A reservation event invalidates the registry projection and has no aggregate live section. */
-export type DashboardChangeKind = DashboardSection | "reservation" | "topology" | "metadata";
+export type DashboardChangeKind = "runtime" | "tests" | "storage" | "controller" | "reservation" | "topology" | "metadata";
 
 export interface DashboardChangeEvent {
   epoch: string;
@@ -370,28 +364,6 @@ export interface DashboardChangeEvent {
   projectIds: string[];
   allProjects: boolean;
   at: string;
-}
-
-export interface ProjectLiveSnapshot {
-  testHistoryComplete?: boolean;
-  lastLaunchedAt?: Record<string, string>;
-  projectId: string;
-  runtime?: RuntimeSnapshot;
-  testRuns?: TestRun[];
-  storage?: WorktreeStorageSnapshot[];
-  webExport?: WebExportStatus | null;
-}
-
-export interface DashboardLiveResponse {
-  projects: ProjectLiveSnapshot[];
-  capacity?: ServerCapacityStatus;
-  testQueue?: TestQueueStatus;
-  version?: Pick<DashboardChangeEvent, "epoch" | "revision">;
-}
-
-export interface ProjectSummary {
-  project: ProjectView;
-  runtime: RuntimeSnapshot;
 }
 
 export interface WorktreeStorageHistoryPoint {

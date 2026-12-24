@@ -1,4 +1,3 @@
-import { DashboardQueryService } from "./modules/dashboard";
 import type { AuthenticatedPrincipal } from "./modules/identity";
 import { type OperationActor, ProjectLifecycle } from "./modules/lifecycle";
 import { RuntimeEffects, type RuntimeEffectsPorts } from "./modules/runtime";
@@ -7,15 +6,7 @@ import { VerificationService } from "./modules/verification";
 import type { RemoteVerificationController } from "./modules/remote-verification";
 import { GODOT_WEB_ACTOR, type GodotWebService } from "./modules/godot-web";
 
-import type {
-  DashboardLiveResponse,
-  AggregateDashboardResponse as DashboardResponse,
-  DashboardSection,
-  AggregateProjectSnapshot as ProjectSnapshot,
-  ProjectSummary,
-  TestQueueStatus,
-  TestRun,
-} from "@/shared/contracts";
+import type { TestQueueStatus, TestRun } from "@/shared/contracts";
 import type { GitWorktreeReader } from "./git-worktrees";
 import { type LaunchCommandResolver, ProjectLaunchCommandResolver } from "./launch-command";
 import { type LogWriter, nullLogWriter } from "./log-writer";
@@ -43,7 +34,7 @@ function settledBy(service: RegistrationSettlement | null | undefined, id: strin
 }
 
 /** Fixed step names of a detached registration's cleanup; the only detail its log carries. */
-type RegistrationCleanupStep = "dashboard_cache" | "godot_web" | "test_logs";
+type RegistrationCleanupStep = "godot_web" | "test_logs";
 
 export class ControlService {
   private readonly lifecycle: ProjectLifecycle;
@@ -52,7 +43,6 @@ export class ControlService {
   /** Set once shutdown has drained the cleanups; later detaches are logged and skipped. */
   private registrationCleanupClosed = false;
   private readonly verification: VerificationService;
-  private readonly dashboardQueries: DashboardQueryService;
   private readonly statusQueries: StatusService;
 
   constructor(
@@ -85,14 +75,6 @@ export class ControlService {
     // Cutover (D3-5): a live session claim refuses a legacy test run without a requester at dispatch too, as at enqueue.
     // Godot Web's own export follows the managed server (which a claim holder controls) and is not a legacy request.
     tests?.configureInstallationFence?.(run => { if (run.actor !== GODOT_WEB_ACTOR) this.lifecycle.assertNoSessionClaim(run.projectId); });
-    this.dashboardQueries = new DashboardQueryService({
-      store,
-      git,
-      processes,
-      storage,
-      capacity: (projects) => this.lifecycle.capacityStatus(projects),
-      webExport: (projectId) => this.godotWeb?.status(projectId) ?? null,
-    });
     this.statusQueries = new StatusService();
   }
 
@@ -106,18 +88,6 @@ export class ControlService {
   private requireRemoteVerification(): RemoteVerificationController {
     if (!this.remoteVerification) throw new Error("Remote verification is not enabled.");
     return this.remoteVerification;
-  }
-
-  async dashboard(): Promise<DashboardResponse> {
-    return this.dashboardQueries.dashboard();
-  }
-
-  dashboardLive(projectIds: string[], sections: DashboardSection[]): DashboardLiveResponse {
-    return this.dashboardQueries.live(projectIds, sections);
-  }
-
-  projectSummaries(): ProjectSummary[] {
-    return this.dashboardQueries.projectSummaries();
   }
 
   testQueueStatus(): TestQueueStatus {
@@ -198,10 +168,9 @@ export class ControlService {
 
   /**
    * After a committed detach: schedules the registration's controller-side
-   * cleanup and returns at once. The cleanup evicts the repository's dashboard
-   * cache entry, forgets the generations Godot Web owns for the ID, prunes
-   * test logs left without a run and logs only the ID and the names of failed
-   * or skipped steps.
+   * cleanup and returns at once. The cleanup forgets the generations Godot Web
+   * owns for the ID, prunes test logs left without a run and logs only the ID
+   * and the names of failed or skipped steps.
    *
    * It starts detached from the caller's admission (`outside`, so the
    * lifecycle's own `idle` never suspends the writer's phase) on the ID's
@@ -214,9 +183,8 @@ export class ControlService {
    * its presence cannot be read. Shutdown drains it before closing the
    * services it uses. Nothing reaches the caller.
    */
-  registrationDetached(id: string, repositoryPath: string): void {
+  registrationDetached(id: string): void {
     if (typeof id !== "string" || id.length === 0) return;
-    const path = typeof repositoryPath === "string" && repositoryPath.length > 0 ? repositoryPath : null;
     if (this.registrationCleanupClosed) {
       this.logRegistration("registration.cleanup_skipped", { registrationId: id });
       return;
@@ -224,7 +192,7 @@ export class ControlService {
     let started = false;
     const onChain = (): Promise<void> => {
       started = true;
-      return this.admission.idle(() => this.cleanUpDetachedRegistration(id, path, true), { reserved: true });
+      return this.admission.idle(() => this.cleanUpDetachedRegistration(id, true), { reserved: true });
     };
     let queued: Promise<void>;
     try {
@@ -234,20 +202,19 @@ export class ControlService {
       queued = Promise.reject(error);
     }
     const tracked: Promise<void> = queued
-      .then(() => undefined, () => started ? undefined : this.admission.outside(() => this.cleanUpDetachedRegistration(id, path, false)))
+      .then(() => undefined, () => started ? undefined : this.admission.outside(() => this.cleanUpDetachedRegistration(id, false)))
       .catch(() => undefined)
       .finally(() => { this.registrationCleanups.delete(tracked); });
     this.registrationCleanups.add(tracked);
   }
 
   /** Every step is attempted once; a failure is recorded by step name only and never rejects. */
-  private async cleanUpDetachedRegistration(id: string, repositoryPath: string | null, onChain: boolean): Promise<void> {
+  private async cleanUpDetachedRegistration(id: string, onChain: boolean): Promise<void> {
     const failedSteps: RegistrationCleanupStep[] = [];
     const skippedSteps: RegistrationCleanupStep[] = [];
     const attempt = async (step: RegistrationCleanupStep, effect: () => unknown): Promise<void> => {
       try { await effect(); } catch { failedSteps.push(step); }
     };
-    if (repositoryPath !== null) await attempt("dashboard_cache", () => this.dashboardQueries.remove(repositoryPath));
     const godotWeb = this.godotWeb;
     if (godotWeb) {
       // Off the chain, a registration recreated under this ID may own the generations by now.
@@ -283,14 +250,6 @@ export class ControlService {
     this.registrationCleanupClosed = true;
   }
 
-  async projectSnapshot(projectId: string): Promise<ProjectSnapshot> {
-    return this.dashboardQueries.projectSnapshot(this.lifecycle.requireProject(projectId));
-  }
-
-  async refreshProjectMetadata(projectId: string): Promise<ProjectSnapshot> {
-    return this.dashboardQueries.refresh(this.lifecycle.requireProject(projectId));
-  }
-
   closeAdmission(): void {
     this.lifecycle.closeAdmission();
     this.processes.closeAdmission?.();
@@ -299,7 +258,7 @@ export class ControlService {
   async shutdown(): Promise<void> {
     this.closeAdmission();
     const failures: unknown[] = [];
-    // Detach cleanups use Godot Web, the test queue and the dashboard cache: settle them before any of those closes.
+    // Detach cleanups use Godot Web and the test queue: settle them before either closes.
     await this.drainRegistrationCleanups();
     // Ending preview sessions first suppresses late publication; the queue then cancels their exports.
     const previews = this.godotWeb?.close();
@@ -311,7 +270,6 @@ export class ControlService {
       failures.push(error);
     }
     this.statusQueries.close();
-    this.dashboardQueries.close();
     this.git.close?.();
     // Unconfirmed process/job/storage cleanup may still need the owned database.
     if (!failures.length) try {
@@ -329,9 +287,4 @@ export class ControlService {
     }
     if (failures.length) throw new AggregateError(failures, "Nie zakończono poprawnie wszystkich zasobów kontrolera.");
   }
-
-  invalidateDashboardMetadata(projectId: string): void {
-    this.dashboardQueries.invalidate(this.lifecycle.requireProject(projectId).repositoryPath);
-  }
-
 }

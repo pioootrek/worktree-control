@@ -114,7 +114,7 @@ export interface BranchFacts {
 
 export interface GitWorktreeReader {
   canonicalRepositoryPath(path: string): Promise<string>;
-  list(repositoryPath: string, options?: { priority?: GitCommandPriority }): Promise<Worktree[]>;
+  list(repositoryPath: string): Promise<Worktree[]>;
   observe(worktreePath: string, options?: GitObservationOptions): Promise<TestSourceObservation>;
   /** Tests current Git rules, including paths that do not exist yet. Batches are bounded. */
   checkIgnoredPaths?(worktreePath: string, paths: string[], signal?: AbortSignal): Promise<string[]>;
@@ -168,20 +168,12 @@ export class SystemGitWorktreeReader implements GitWorktreeReader {
     }
   }
 
-  async list(repositoryPath: string, options: { priority?: GitCommandPriority } = {}): Promise<Worktree[]> {
-    const priority = options.priority ?? "operational";
-    const worktrees = await this.listTrees(repositoryPath, { priority });
-    return Promise.all(worktrees.map(async (worktree) => {
-      let dirty = false;
-      let statusError: string | undefined;
-      try {
-        dirty = await this.worktreeDirty(worktree.path, { priority });
-      } catch {
-        dirty = true;
-        statusError = "Nie udało się odczytać stanu worktree.";
-      }
-      return { ...worktree, dirty, ...(statusError ? { statusError } : {}) };
-    }));
+  /** The worktrees with their status; one whose status Git cannot read counts as changed. */
+  async list(repositoryPath: string): Promise<Worktree[]> {
+    const worktrees = await this.listTrees(repositoryPath);
+    return Promise.all(worktrees.map(async (worktree) => ({
+      ...worktree, dirty: await this.worktreeDirty(worktree.path).catch(() => true),
+    })));
   }
 
   /**
@@ -213,8 +205,8 @@ export class SystemGitWorktreeReader implements GitWorktreeReader {
    * listed. When the default branch or the merged set cannot be read, those facts
    * stay null.
    */
-  async branchFacts(repositoryPath: string, options: { signal?: AbortSignal } = {}): Promise<ReadonlyMap<string, BranchFacts>> {
-    const read = async (args: string[]) => (await this.admission.run("operational", (signal) => execute(
+  async branchFacts(repositoryPath: string, options: { priority?: GitCommandPriority; signal?: AbortSignal } = {}): Promise<ReadonlyMap<string, BranchFacts>> {
+    const read = async (args: string[]) => (await this.admission.run(options.priority ?? "operational", (signal) => execute(
       "git", ["-C", repositoryPath, ...args], { encoding: "utf8", timeout: 5000, maxBuffer: 2 * 1024 * 1024, signal },
     ), { signal: options.signal })).stdout.trim();
     const facts = new Map<string, BranchFacts>();

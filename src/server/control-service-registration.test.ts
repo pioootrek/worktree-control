@@ -3,7 +3,6 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { ControlService } from "./control-service";
 import type { DatabaseAdmissionOptions } from "./database-admission";
 import { nullLogWriter } from "./log-writer";
-import { DashboardQueryService } from "./modules/dashboard";
 
 type Phase = "stopped" | "starting" | "running" | "stopping" | "failed";
 
@@ -143,22 +142,18 @@ describe("ControlService.registrationSettled", () => {
 
 describe("ControlService.registrationDetached", () => {
   it("waits behind the writer's hold, then cleans up with a minimal log", async () => {
-    const remove = vi.spyOn(DashboardQueryService.prototype, "remove");
-    const { service, tests, godotWeb, controller, detached } = fixture();
+    const { service, tests, godotWeb, detached } = fixture();
     const lease = service.tryAcquireRegistration("web")!;
 
-    expect(service.registrationDetached("web", "/code/web")).toBeUndefined();
+    expect(service.registrationDetached("web")).toBeUndefined();
     await settle();
     expect(godotWeb!.forget).not.toHaveBeenCalled();
     expect(tests!.pruneLogs).not.toHaveBeenCalled();
-    expect(remove).not.toHaveBeenCalled();
 
     lease.release();
     await vi.waitFor(() => expect(detached()).toEqual([{ registrationId: "web", cleanup: "completed" }]));
-    expect(remove).toHaveBeenCalledWith("/code/web");
     expect(godotWeb!.forget).toHaveBeenCalledExactlyOnceWith("web");
     expect(tests!.pruneLogs).toHaveBeenCalledOnce();
-    expect(JSON.stringify(controller.mock.calls)).not.toContain("/code/web");
     await settle();
     // The cleanup has left the ID's chain.
     expect(service.tryAcquireRegistration("web")).not.toBeNull();
@@ -168,7 +163,7 @@ describe("ControlService.registrationDetached", () => {
     const forgetting = gate();
     const forget = vi.fn(async () => { await forgetting.promise; });
     const { service, detached } = fixture({ godotWeb: { registrationSettled: () => true, forget, close: vi.fn(async () => undefined), status: () => null } });
-    service.registrationDetached("web", "/code/web");
+    service.registrationDetached("web");
     await vi.waitFor(() => expect(forget).toHaveBeenCalledOnce());
     expect(service.tryAcquireRegistration("web")).toBeNull();
     expect(service.tryAcquireRegistration("api")).not.toBeNull();
@@ -180,16 +175,15 @@ describe("ControlService.registrationDetached", () => {
   });
 
   it("attempts every step once and logs failures by step name only, without rejecting", async () => {
-    vi.spyOn(DashboardQueryService.prototype, "remove").mockImplementation(() => { throw new Error("/secret/cache"); });
     const forget = vi.fn(async () => { throw new Error("/secret/generations"); });
     const pruneLogs = vi.fn(() => { throw new Error("/secret/logs"); });
     const { service, controller, detached } = fixture({
       tests: { registrationSettled: () => true, pruneLogs, shutdown: vi.fn(async () => undefined) },
       godotWeb: { registrationSettled: () => true, forget, close: vi.fn(async () => undefined), status: () => null },
     });
-    service.registrationDetached("web", "/code/web");
+    service.registrationDetached("web");
     await vi.waitFor(() => expect(detached()).toHaveLength(1));
-    expect(detached()[0]).toEqual({ registrationId: "web", cleanup: "incomplete", failedSteps: ["dashboard_cache", "godot_web", "test_logs"] });
+    expect(detached()[0]).toEqual({ registrationId: "web", cleanup: "incomplete", failedSteps: ["godot_web", "test_logs"] });
     expect(forget).toHaveBeenCalledOnce();
     expect(pruneLogs).toHaveBeenCalledOnce();
     expect(JSON.stringify(controller.mock.calls)).not.toContain("secret");
@@ -198,24 +192,22 @@ describe("ControlService.registrationDetached", () => {
   it("survives a throwing log writer", async () => {
     const { service, controller, godotWeb } = fixture();
     controller.mockImplementation(() => { throw new Error("log closed"); });
-    service.registrationDetached("web", "/code/web");
+    service.registrationDetached("web");
     await vi.waitFor(() => expect(controller).toHaveBeenCalled());
     expect(godotWeb!.forget).toHaveBeenCalledOnce();
     await expect(service.shutdown()).resolves.toBeUndefined();
   });
 
-  it("skips the absent services and an empty repository path", async () => {
-    const remove = vi.spyOn(DashboardQueryService.prototype, "remove");
+  it("skips the absent services", async () => {
     const { service, detached } = fixture({ tests: null, godotWeb: null });
-    service.registrationDetached("web", "");
+    service.registrationDetached("web");
     await vi.waitFor(() => expect(detached()).toEqual([{ registrationId: "web", cleanup: "completed" }]));
-    expect(remove).not.toHaveBeenCalled();
   });
 
   it("ignores an empty or non-string ID", async () => {
     const { service, controller, godotWeb, tests } = fixture();
-    service.registrationDetached("", "/code/web");
-    service.registrationDetached(null as never, "/code/web");
+    service.registrationDetached("");
+    service.registrationDetached(null as never);
     await settle();
     expect(controller).not.toHaveBeenCalled();
     expect(godotWeb!.forget).not.toHaveBeenCalled();
@@ -242,7 +234,7 @@ describe("ControlService.registrationDetached", () => {
       admission,
       godotWeb: { registrationSettled: () => true, forget: vi.fn(async () => { observed.push(depth); }), close: vi.fn(async () => undefined), status: () => null },
     });
-    service.registrationDetached("web", "/code/web");
+    service.registrationDetached("web");
     expect(calls[0]).toBe("outside");
     await vi.waitFor(() => expect(detached()).toHaveLength(1));
     // The lifecycle admits its chain entry; the cleanup releases it through a reserved idle.
@@ -255,7 +247,7 @@ describe("ControlService.registrationDetached", () => {
     it("cleans up off the chain when no registration has the ID", async () => {
       const { service, store, godotWeb, tests, detached } = fixture();
       service.closeAdmission();
-      service.registrationDetached("web", "/code/web");
+      service.registrationDetached("web");
       await vi.waitFor(() => expect(detached()).toEqual([{ registrationId: "web", cleanup: "completed" }]));
       expect(store.getProject).toHaveBeenCalledWith("web");
       expect(godotWeb!.forget).toHaveBeenCalledExactlyOnceWith("web");
@@ -268,7 +260,7 @@ describe("ControlService.registrationDetached", () => {
     ])("keeps the Godot Web generations when %s", async (_name, getProject) => {
       const { service, godotWeb, tests, detached } = fixture({ getProject });
       service.closeAdmission();
-      service.registrationDetached("web", "/code/web");
+      service.registrationDetached("web");
       await vi.waitFor(() => expect(detached()).toEqual([{ registrationId: "web", cleanup: "incomplete", skippedSteps: ["godot_web"] }]));
       expect(godotWeb!.forget).not.toHaveBeenCalled();
       expect(tests!.pruneLogs).toHaveBeenCalledOnce();
@@ -280,7 +272,7 @@ describe("ControlService.shutdown with detach cleanups", () => {
   it("drains a pending cleanup before closing Godot Web, the test queue and the store", async () => {
     const { service, events } = fixture();
     const lease = service.tryAcquireRegistration("web")!;
-    service.registrationDetached("web", "/code/web");
+    service.registrationDetached("web");
     const done = service.shutdown();
     await settle();
     expect(events).not.toContain("godot.close");
@@ -301,10 +293,10 @@ describe("ControlService.shutdown with detach cleanups", () => {
     const forget = vi.fn(async (id: string) => { ids.push(id); if (id === "web") await forgetting.promise; });
     const close = vi.fn(async () => { ids.push("close"); });
     const { service } = fixture({ godotWeb: { registrationSettled: () => true, forget, close, status: () => null } });
-    service.registrationDetached("web", "/code/web");
+    service.registrationDetached("web");
     await vi.waitFor(() => expect(forget).toHaveBeenCalledOnce());
     const done = service.shutdown();
-    service.registrationDetached("api", "/code/api");
+    service.registrationDetached("api");
     await settle();
     forgetting.open();
     await done;
@@ -314,7 +306,7 @@ describe("ControlService.shutdown with detach cleanups", () => {
   it("skips and logs a detach reported after shutdown", async () => {
     const { service, controller, godotWeb, tests } = fixture();
     await service.shutdown();
-    service.registrationDetached("web", "/code/web");
+    service.registrationDetached("web");
     await settle();
     expect(controller).toHaveBeenCalledWith("registration.cleanup_skipped", { registrationId: "web" });
     expect(godotWeb!.forget).not.toHaveBeenCalled();

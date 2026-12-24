@@ -1,11 +1,11 @@
-import { resolveAppPaths } from "../server/paths";
+import { resolveAppPaths, type AppPaths } from "../server/paths";
 import { OPERATIONS_HTTP_LIMITS, operationsBodyLimit } from "../server/transports/operations-http";
 import {
   isSystemOperationId, parseSystemInput, SYSTEM_INVALID_INPUT, systemMutationIds, type SystemMutationId, type SystemRequest,
 } from "../shared/contracts/system-operations";
-import { decodeSystemResult } from "../shared/contracts/system-results";
+import { decodeSystemResult, type SystemResult } from "../shared/contracts/system-results";
 import { operationStdin, type OperationStdin } from "./operation-stdin";
-import { knowledgeInputRefusal, runLifecycleMutation, runOnlineRead, type ThreadsCreateOutput } from "./session-describe";
+import { knowledgeInputRefusal, runLifecycleMutation, requestLockOwner, runOnlineRead, type ThreadsCreateOutput } from "./session-describe";
 
 const KEY_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
 
@@ -74,4 +74,15 @@ export async function runSystemCommand(args: readonly string[], output: ThreadsC
   const paths = resolveAppPaths(dataDir, stateDir);
   if (systemWrite(operation)) return runLifecycleMutation({ operation, input, success, key }, paths, output);
   return runOnlineRead({ path: `/api/operations/${operation}`, input, success }, paths, output.write);
+}
+
+/**
+ * The server slots of a running controller for `service status`, through its
+ * owner-only socket, so they need no token in any mode. The detail read
+ * carries everything `capacity.read` does, for every registration.
+ */
+export async function readServerCapacity(paths: AppPaths): Promise<SystemResult<"capacity.detail_read">> {
+  const request = { operation: "capacity.detail_read", input: {} } as const;
+  const result = await requestLockOwner({ path: `/api/operations/${request.operation}`, input: {}, success: value => answers(request, value) }, paths, 1_000);
+  return decodeSystemResult(request.operation, result);
 }

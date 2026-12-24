@@ -198,8 +198,7 @@ describe("godot-web application workflow", () => {
     expect(f.store.listTestRuns(projectId)[0]).toMatchObject({ phase: "failed", source: { processOutcome: "passed", attribution: "uncertain" } });
 
     expect(["requested", "coalesced"]).toContain(f.rebuild(projectId));
-    const snapshot = await f.service.projectSnapshot(projectId);
-    expect(snapshot.webExport).toMatchObject({ worktreePath: f.repository, watcher: "watching" });
+    expect(f.godotWeb.status(projectId)).toMatchObject({ worktreePath: f.repository, watcher: "watching" });
 
     await f.runtime(projectId, "stop");
     await vi.waitFor(() => expect(f.store.countTestRuns(["queued", "running"], projectId)).toBe(0), { timeout: 20_000 });

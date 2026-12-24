@@ -8,10 +8,9 @@ import { initializeOperationRetention, type OperationRetention } from "../server
 import { activateCoordinationSessions } from "../server/bootstrap/coordination-activation";
 import { createControllerRestoreFailure, createControllerShutdown } from "../server/bootstrap/controller-shutdown";
 import { EventHub, projectMutationChange } from "../server/bootstrap/event-hub";
-import { projectAdminHandler } from "../server/bootstrap/project-administration";
 import { testRunWrite, runTestRunCommand } from "./test-run-commands";
 import { testRunPorts } from "../server/bootstrap/test-runs";
-import { runSystemCommand, systemWrite } from "./system-commands";
+import { readServerCapacity, runSystemCommand, systemWrite } from "./system-commands";
 import { systemPorts } from "../server/bootstrap/system";
 import { createDevVault } from "../server/bootstrap/dev-vault";
 import { runDevVaultCommand } from "./dev-vault";
@@ -37,9 +36,8 @@ import { extname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import packageJson from "../../package.json";
-import type { ControllerDashboardResponse, McpStatus } from "../shared/contracts";
+import type { McpStatus } from "../shared/contracts";
 import { systemLocale, translate } from "../i18n/messages";
-import { localizeServerMessage } from "../i18n/server-errors";
 import { openBrowser } from "./browser";
 import {
   directControllerOrigin,
@@ -58,9 +56,9 @@ import { parseSandboxArgs, runSandboxCommand } from "./sandbox";
 import { runBackupCommand } from "./backup-management";
 import { runBackupMonitor } from "./backup-monitor";
 import { pairingUrl } from "./pairing-url";
-import { openProjectGateway, runDoctorCommand } from "./project-management";
+import { runDoctorCommand } from "./project-management";
 import { isProjectsMutation, runProjectsMutationCommand } from "./project-mutations";
-import { controllerAccessToken, localDashboardEndpoint, publicDashboardEndpoint, readServiceAccess, removeServiceAccess, writeServiceAccess } from "./service-access";
+import { localDashboardEndpoint, publicDashboardEndpoint, readServiceAccess, removeServiceAccess, writeServiceAccess } from "./service-access";
 import { mcpConfigToken } from "./mcp-config";
 import { AdminRequestError, AdminSocketStartupError, listenAdminSocket, type AdminSocketServer } from "../server/admin-socket";
 import { buildServiceStartArguments } from "./service-install";
@@ -293,15 +291,7 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
     return;
   }
   if (command === "doctor") {
-    const gateway = await openProjectGateway(paths, locale);
-    try {
-      if (!await runDoctorCommand(gateway, locale, writeCliLine)) process.exitCode = 1;
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      throw new Error(localizeServerMessage(message, locale));
-    } finally {
-      await gateway.close();
-    }
+    if (!await runDoctorCommand(paths, locale, writeCliLine)) process.exitCode = 1;
     return;
   }
   const mcpPort = Number(option("--mcp-port") ?? 47832);
@@ -545,7 +535,6 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
     configuration: {
       vaultEntries: registrationId => devVault.configurationEntries(registrationId),
       changed(registrationId) {
-        service.invalidateDashboardMetadata(registrationId);
         events.publish({ kinds: ["metadata"], registrationIds: [registrationId] });
       },
     },
@@ -561,7 +550,7 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
       // the receipts as they are in the writer's admitted phase: a terminal local run does not settle it.
       registrationSettled: id => service.registrationSettled(id)
         && remoteExecutionSettled(id, store.remoteConnection.receipts(), runId => store.getTestRun(runId), reconciledReceipts),
-      registrationDetached: (id, repositoryPath) => service.registrationDetached(id, repositoryPath),
+      registrationDetached: id => service.registrationDetached(id),
       // Called once per affected parent (both on a move). Each notification reaches only readers authorized for it.
       changed: (projectId, registrationId, operationId) => {
         events.publish(projectMutationChange(projectId, registrationId, operationId));
@@ -641,13 +630,7 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
       },
     });
     const backupHandler = backupAdminHandler(backups, restores, userSchedules);
-    const projectHandler = projectAdminHandler({
-      service,
-      admission: store.admission,
-      maintenance: () => maintenance,
-    });
     adminSocket = await listenAdminSocket(paths.adminSocketPath, body => {
-      if (body && typeof body === "object" && "command" in body && body.command === "project") return projectHandler(body);
       if (body && typeof body === "object" && "command" in body && body.command === "auth-provider") return providerAdministration.execute(body);
       if (body && typeof body === "object" && "command" in body && (body.command === "backup" || body.command === "backup-remote" || body.command === "backup-monitor" || body.command === "user-export-recovery")) return backupHandler(body);
       if (maintenance) throw new Error("Controller is in maintenance.");
@@ -848,20 +831,10 @@ async function printServiceStatus(manager: UserServiceManager, paths: ReturnType
     writeCliLine(`Logs: ${currentAccess.logDirectory}`);
     writeCliLine("Access URL: worktree-control service url");
     try {
-      const token = controllerAccessToken(currentAccess);
-      if (token || currentAccess.authenticationMode === "open") {
-        const response = await fetch(`${localDashboardEndpoint(currentAccess)}/api/dashboard`, {
-          headers: token ? { "X-Worktree-Control-Token": token } : {},
-          signal: AbortSignal.timeout(1_000),
-        });
-        if (response.ok) {
-          const dashboard = await response.json() as ControllerDashboardResponse;
-          const capacity = dashboard.capacity;
-          if (capacity) {
-            writeCliLine(`Server capacity: ${capacity.used}/${capacity.enabled ? capacity.limit : "unlimited"}`);
-            if (capacity.holders.length) writeCliLine(`Capacity holders: ${capacity.holders.map(({ projectName }) => projectName).join(", ")}`);
-          }
-        }
+      const capacity = await readServerCapacity(paths);
+      writeCliLine(`Server capacity: ${capacity.used}/${capacity.enabled ? capacity.limit : "unlimited"}`);
+      if (capacity.holders.length) {
+        writeCliLine(`Capacity holders: ${capacity.holders.map(({ registrationName }) => registrationName).join(", ")}${capacity.holdersTruncated ? ", …" : ""}`);
       }
     } catch {
       writeCliLine("Server capacity: unavailable");
