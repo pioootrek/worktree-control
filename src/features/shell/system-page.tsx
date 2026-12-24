@@ -2,14 +2,13 @@
 
 import { type ReactNode, useId } from "react";
 
-import { BackupsSection } from "@/features/backups/backups-section";
-import { UserSchedulesSection } from "@/features/backups/user-schedules-section";
 import { offered } from "@/features/configuration/configuration-model";
 import { refreshFailureHidesProjects } from "@/features/dashboard/use-dashboard";
 import { SystemView } from "@/features/system/system-view";
 import type { TestQueueView } from "@/features/verification/test-activity";
 import { TestQueueDialog } from "@/features/verification/test-queue-dialog";
 import { useI18n } from "@/i18n/provider";
+import { BackupsSection, UserSchedulesSection } from "./lazy-parts";
 import { REFRESH_FAILURE_TEXT } from "./refresh-failure";
 import type { ViewProps } from "./view-props";
 

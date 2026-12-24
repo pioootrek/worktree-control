@@ -5,10 +5,10 @@ import { useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { ViewLoading } from "@/components/view-state";
-import { UserSchedulesDialog } from "@/features/backups/user-schedules-dialog";
 import { AccessTokenForm } from "@/features/dashboard/access-token-form";
 import { useTheme } from "@/features/dashboard/theme-toggle";
 import { useI18n } from "@/i18n/provider";
+import { UserSchedulesDialog } from "./lazy-parts";
 
 /** The page without a session: `required` is null until the first probe of the installation decided. */
 export function SignInScreen({ required, onSubmit, userBackupsSession }: {

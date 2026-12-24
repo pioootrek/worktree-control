@@ -1,11 +1,9 @@
 "use client";
 
-import { AccountSecurity } from "@/features/account/account-security";
-import { AccountAdministration } from "@/features/account-admin/account-administration";
 import { InstallationAccountsSection } from "@/features/account-admin/installation-accounts-section";
-import { ProjectRolesView } from "@/features/account-admin/project-roles";
 import { offered } from "@/features/configuration/configuration-model";
 import { OPEN_ACCESS } from "@/features/dashboard/installation-session";
+import { AccountAdministration, AccountSecurity, ProjectRolesView } from "./lazy-parts";
 import type { ViewProps } from "./view-props";
 
 /** The installation reads the accounts; a signed-in administrator also changes them. */

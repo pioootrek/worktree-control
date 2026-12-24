@@ -1,14 +1,13 @@
 "use client";
 
 import { offered, type ConfiguredSnapshot } from "@/features/configuration/configuration-model";
-import { DevVaultDashboard } from "@/features/dev-vault/dev-vault-dashboard";
 import { KnowledgeDashboard } from "@/features/knowledge/knowledge-dashboard";
 import { LogsDashboard } from "@/features/logs/logs-dashboard";
 import { AllProjectsWorktrees } from "@/features/projects/all-projects-worktrees";
 import { ProjectCard } from "@/features/projects/project-card";
 import { ResourcesDashboard } from "@/features/storage/resources-dashboard";
-import { TelemetryDashboard } from "@/features/telemetry/telemetry-dashboard";
 import { TestsDashboard } from "@/features/verification/tests-dashboard";
+import { DevVaultDashboard, TelemetryDashboard } from "./lazy-parts";
 import type { ViewProps } from "./view-props";
 
 export function WorktreesPage({ workspace, actions, all, selected, shown, openLogs }: ViewProps) {
