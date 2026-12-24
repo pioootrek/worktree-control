@@ -1,4 +1,5 @@
-import type { DashboardChangeKind, McpStatus } from "@/shared/contracts";
+import type { McpStatus } from "@/shared/contracts";
+import type { EventKind } from "@/shared/contracts/event-operations";
 import { isClaimWorktreePath } from "@/shared/contracts/claims";
 import type { McpDiagnosticsResponse } from "@/shared/contracts/mcp-diagnostics";
 import { projectId } from "@/shared/contracts/operations";
@@ -35,8 +36,8 @@ export interface SystemOptions {
     listen: string;
   };
   logs: Pick<LogWriter, "controller">;
-  /** The controller's change events (`EventStream.publish`). */
-  changed(change: { kinds: DashboardChangeKind[]; projectIds?: string[] }): void;
+  /** Tells the event stream what changed (`EventHub.publish`). */
+  changed(change: { kinds: EventKind[]; registrationIds?: string[] }): void;
   cacheCleaner?: WorktreeCacheCleaner;
   now?(): number;
 }
@@ -296,7 +297,7 @@ export function systemPorts(store: SqliteStateStore, options: SystemOptions): Sy
             logs.controller("project.godot_web_configured", {
               registrationId, launchPreset: update.launchPreset, exporter: config?.exporter.kind ?? null, actor,
             });
-            options.changed({ kinds: ["topology", "metadata"], projectIds: [registrationId] });
+            options.changed({ kinds: ["topology", "metadata"], registrationIds: [registrationId] });
             return decodeSystemResult("godot_web.configure", { registrationId, configured: config !== null });
           },
         };

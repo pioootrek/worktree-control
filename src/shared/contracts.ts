@@ -235,10 +235,6 @@ export interface Project {
   updatedAt: string;
 }
 
-/** A project safe to return through REST/MCP snapshots. */
-export type ProjectView = Pick<Project, "id" | "name" | "repositoryPath" | "port" | "godotWeb"
-  | "selectedWorktreePath" | "createdAt" | "updatedAt">;
-
 export interface Worktree {
   path: string;
   head: string;
@@ -253,14 +249,6 @@ export interface Worktree {
   mergedInto?: string | null;
   merged?: boolean | null;
   isDefaultBranch?: boolean;
-}
-
-export interface WorktreeMetadataStatus {
-  status: "fresh" | "stale" | "refreshing" | "unavailable";
-  lastSuccessfulAt: string | null;
-  lastAttemptAt: string | null;
-  retryAt: string | null;
-  error: string | null;
 }
 
 export interface Reservation {
@@ -286,26 +274,6 @@ export interface RuntimeSnapshot {
   resources: RuntimeResourceMetrics;
 }
 
-export type ClaimedRuntimeAction = "start" | "restart" | "stop";
-
-export interface ClaimedRuntimeReceipt {
-  schemaVersion: 1;
-  operationId: string;
-  action: ClaimedRuntimeAction;
-  projectId: string;
-  reservationId: string;
-  outcome: "completed" | "noop" | "failed";
-  replayed: boolean;
-  observedAt: string;
-  port: number;
-  claimedWorktreePath: string;
-  runtime: Pick<RuntimeSnapshot, "phase" | "worktreePath" | "startedAt">;
-  error: { code: string; message: string } | null;
-  leaseHeld: boolean;
-  occupiesCapacity: boolean;
-  capacity: Pick<ServerCapacityStatus, "enabled" | "limit" | "used" | "available">;
-}
-
 export type ResourceMetricsStatus = "idle" | "available" | "stale" | "unavailable" | "unsupported";
 
 export interface ResourceHistoryPoint {
@@ -325,45 +293,12 @@ export interface RuntimeResourceMetrics {
   history: ResourceHistoryPoint[];
 }
 
-export interface RuntimeMetricsResponse {
-  projects: Array<{ projectId: string; resources: RuntimeResourceMetrics }>;
-}
-
 export interface RuntimeFailure {
   code: "port_in_use" | "missing_dev_script" | "missing_dependency" | "invalid_arguments" | "missing_executable" | "resource_limit" | "startup_timeout" | "process_exit";
   title: string;
   message: string;
   suggestion: string;
   technicalDetails: string;
-}
-
-/** What the browser composes for one registration without its verification data, which it reads separately. */
-export type AggregateProjectSnapshot = Omit<ProjectSnapshot, "testHistoryComplete" | "testRuns">;
-
-export interface ProjectSnapshot {
-  /** Includes the full bounded retained test history, not only the legacy 20-run preview. */
-  testHistoryComplete?: boolean;
-  lastLaunchedAt?: Record<string, string>;
-  project: ProjectView;
-  runtime: RuntimeSnapshot;
-  worktrees: Worktree[];
-  storage: WorktreeStorageSnapshot[];
-  testRuns: TestRun[];
-  metadata?: WorktreeMetadataStatus;
-  discoveryError?: string;
-  /** Managed Godot Web export state; absent for other presets. */
-  webExport?: WebExportStatus | null;
-}
-
-export type DashboardChangeKind = "runtime" | "tests" | "storage" | "controller" | "reservation" | "topology" | "metadata";
-
-export interface DashboardChangeEvent {
-  epoch: string;
-  revision: number;
-  kinds: DashboardChangeKind[];
-  projectIds: string[];
-  allProjects: boolean;
-  at: string;
 }
 
 export interface WorktreeStorageHistoryPoint {
@@ -395,12 +330,6 @@ export interface WorktreeStorageSnapshot {
 
 export type SafeCacheKind = "next";
 
-export interface DashboardResponse {
-  projects: ProjectSnapshot[];
-  capacity: ServerCapacityStatus;
-  testQueue: TestQueueStatus;
-}
-
 export interface ServerCapacitySettings {
   enabled: boolean;
   limit: number;
@@ -425,18 +354,6 @@ export interface McpStatus {
   network: "loopback";
   authentication: "bearer" | "none";
   activeSessions: number;
-}
-
-/** Installation-wide authentication shown to every signed-in client; never includes secrets. */
-export interface ControllerAuthenticationStatus {
-  mode: "legacy" | "open" | "token" | "better-auth";
-  /** Address the controller listens on, so open mode shows what it exposes. */
-  listen: string;
-}
-
-export interface ControllerDashboardResponse extends DashboardResponse {
-  mcp: McpStatus;
-  authentication?: ControllerAuthenticationStatus;
 }
 
 export interface DirectoryListing {
