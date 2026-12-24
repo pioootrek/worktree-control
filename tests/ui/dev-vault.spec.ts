@@ -21,6 +21,8 @@ const LOCAL = {
 };
 const CI = { API_TOKEN: "FAKE_token_ci", CI_ONLY: "FAKE_ci_only", SESSION_SECRET: "FAKE_shared_secret" };
 const SECRETS = [...new Set([...Object.values(LOCAL), ...Object.values(CI)])].filter(value => value !== "");
+/** A secure context, where the browser has every storage a value could reach. */
+const ORIGIN = "http://127.0.0.1:3410";
 const seeded = (): FixtureVaultEntry[] => [vaultEntry("entry-local", "local", { ...LOCAL }, { revision: 3 }), vaultEntry("entry-ci", "ci", { ...CI })];
 
 async function openVault(page: Page, { locale = "en", vault = {}, entries = seeded(), clock = false, status = "active" }: {
@@ -33,6 +35,7 @@ async function openVault(page: Page, { locale = "en", vault = {}, entries = seed
     Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: (text: string) => { record.copied.push(text); return Promise.resolve(); } } });
   });
   const shell = await mountDashboard(page, dashboardFixture(), {
+    origin: ORIGIN,
     vault: { entries: { web: entries }, ...vault },
     registry: { projects: [{ projectId: "project-web", name: "Fixture Web", status, registrationIds: ["web"] }] },
     beforeGoto: async () => { if (clock) await page.clock.install(); },
