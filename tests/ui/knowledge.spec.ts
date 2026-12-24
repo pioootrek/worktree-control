@@ -41,6 +41,12 @@ const derivedRelation = (task: FixtureRecord, threadId: string) => ({
   revision: 1, createdBy: task.createdBy, createdAt: task.createdAt ?? FIXTURE_AT,
 });
 
+/** Picks an option of the shadcn select named `label`. */
+async function choose(page: Page, label: string, option: string) {
+  await page.getByLabel(label, { exact: true }).click();
+  await page.getByRole("option", { name: option, exact: true }).click();
+}
+
 async function mountKnowledge(page: Page, { withRuntimeProject = false, acceptedTokens }: KnowledgeMountOptions = {}) {
   const data = dashboardFixture();
   if (!withRuntimeProject) data.projects = [];
@@ -110,7 +116,7 @@ async function mountKnowledge(page: Page, { withRuntimeProject = false, accepted
   const knowledgeNavigation = page.getByRole("button", { name: "Knowledge", exact: true });
   if (!await knowledgeNavigation.isVisible()) await page.getByRole("button", { name: "Toggle navigation" }).click();
   await knowledgeNavigation.click();
-  await expect(page.getByLabel("Knowledge project", { exact: true })).toHaveValue(project.projectId);
+  await expect(page.getByLabel("Knowledge project", { exact: true })).toHaveText(project.name);
   return { ...fixture, project, records, replies, calls: knowledge.calls, taskStates, setFailure: (value: boolean) => { failSave = value; }, loseNextResponse: () => knowledge.loseNextWrite() };
 }
 
@@ -481,7 +487,7 @@ for (const tab of ["Backlog", "Discussions"] as const) {
     await reader.getByRole("button", { name: "Expand reader" }).click();
     await page.setViewportSize({ width: 800, height: 720 });
     await expect(reader.getByRole("button", { name: "Back to list" })).toBeVisible();
-    const lastDetail = reader.locator("article details").last();
+    const lastDetail = reader.locator("article > *").last();
     await lastDetail.scrollIntoViewIfNeeded();
     await expect(lastDetail).toBeInViewport();
     await page.setViewportSize({ width: 1440, height: 720 });
@@ -562,10 +568,10 @@ test("changing Knowledge tabs or projects does not return focus to an old mobile
   await page.getByRole("button", { name: "Refresh", exact: true }).click();
   await page.getByRole("link", { name: "Old task", exact: true }).click();
   const projectSelect = page.getByLabel("Knowledge project", { exact: true });
-  await projectSelect.selectOption(otherProject.projectId);
-  await projectSelect.focus();
+  await choose(page, "Knowledge project", "Other knowledge");
+  await expect(projectSelect).toHaveText("Other knowledge");
   await expect(projectSelect).toBeFocused();
-  await projectSelect.selectOption("knowledge-only");
+  await choose(page, "Knowledge project", "Knowledge without server");
   await expect(page.getByRole("link", { name: "Old task", exact: true })).toBeVisible();
   await expect(projectSelect).toBeFocused();
   // The other project's header came from its detailed status, never from a Knowledge route.
@@ -584,7 +590,7 @@ test("a failed selected-record read reports failure and can be retried", async (
   await expect(reader.getByRole("alert")).toContainText("Could not read knowledge.");
   await expect(reader.getByText("Loading knowledge…")).toHaveCount(0);
   failRead = false;
-  await reader.getByRole("button", { name: "Refresh", exact: true }).click();
+  await reader.getByRole("button", { name: "Try again", exact: true }).click();
   await expect(reader.getByText("Recovered body", { exact: true })).toBeVisible();
   expect(f.errors).toEqual([]);
 });
@@ -595,7 +601,7 @@ test("an archived project stays readable and keeps mutation controls disabled", 
   f.records.push({ id: "shared-task", projectId: "knowledge-only", title: "Shared task", description: "Readable evidence", status: "open", priority: "next", revision: 1, createdBy: "owner" });
   f.project.status = "archived";
   await page.getByRole("button", { name: "Refresh", exact: true }).click();
-  await expect(page.getByLabel("Knowledge project", { exact: true }).locator("option:checked")).toHaveText("Knowledge without server · Archived");
+  await expect(page.getByLabel("Knowledge project", { exact: true })).toHaveText("Knowledge without server · Archived");
   await page.getByRole("link", { name: "Shared task", exact: true }).click();
   await expect(page.getByText("Readable evidence", { exact: true })).toBeVisible();
   await expect(page.getByRole("button", { name: "Add task", exact: true })).toBeDisabled();
@@ -864,7 +870,7 @@ test("a transient project discovery failure preserves the session and draft and 
   await expect(page.getByLabel("Knowledge credential", { exact: true })).toHaveCount(0);
   await expect(page.getByRole("heading", { name: "Sign in to Worktree Control" })).toHaveCount(0);
   await page.reload();
-  await expect(page.getByLabel("Knowledge project", { exact: true })).toHaveValue("knowledge-only");
+  await expect(page.getByLabel("Knowledge project", { exact: true })).toHaveText("Knowledge without server");
   await expect(page.getByLabel("Title", { exact: true })).toHaveValue("Unsaved draft");
   await expect(page.getByText("Could not read knowledge.", { exact: false })).toHaveCount(0);
   await expect(page.getByLabel("Knowledge credential", { exact: true })).toHaveCount(0);
@@ -894,7 +900,7 @@ for (const status of [401, 403] as const) {
     await expect(page.getByRole("heading", { name: "Sign in to Worktree Control" })).toHaveCount(0);
     expect(await page.evaluate(() => sessionStorage.getItem("worktree-control-token"))).toBe(FIXTURE_INSTALLATION_TOKEN);
     await page.getByRole("button", { name: "Refresh", exact: true }).click();
-    await expect(page.getByLabel("Knowledge project", { exact: true })).toHaveValue("knowledge-only");
+    await expect(page.getByLabel("Knowledge project", { exact: true })).toHaveText("Knowledge without server");
     await expect(page.getByText("Visible content", { exact: true })).toBeVisible();
     expect(f.errors).toEqual([]);
   });
@@ -941,7 +947,7 @@ test("Knowledge shares the installation session's one stream; sign-out closes it
   await page.getByRole("button", { name: "Worktrees", exact: true }).click();
   await expect(page.getByText("Fixture Web").first()).toBeVisible();
   await page.getByRole("button", { name: "Knowledge", exact: true }).click();
-  await expect(page.getByLabel("Knowledge project", { exact: true })).toHaveValue("knowledge-only");
+  await expect(page.getByLabel("Knowledge project", { exact: true })).toHaveText("Knowledge without server");
   // Switching sections reuses the subscription and the runtime snapshot.
   await expect.poll(streams).toEqual([1, 1]);
   await expect.poll(statusReads).toBe(2);
@@ -949,7 +955,7 @@ test("Knowledge shares the installation session's one stream; sign-out closes it
   await expect.poll(streams).toEqual([0, 1]);
   expect(await page.evaluate(() => [sessionStorage.getItem("worktree-control-token"), sessionStorage.getItem("worktree-control-knowledge-token")])).toEqual([null, null]);
   await signIn(page);
-  await expect(page.getByLabel("Knowledge project", { exact: true })).toHaveValue("knowledge-only");
+  await expect(page.getByLabel("Knowledge project", { exact: true })).toHaveText("Knowledge without server");
   await expect.poll(streams).toEqual([1, 2]);
   await expect.poll(statusReads).toBe(4);
   // Each subscription carries the session's own bearer alone: no product token, no cookie, no coordination handle.
@@ -1071,11 +1077,11 @@ async function mountMemory(page: Page) {
   return { ...fixture, memories, loseResponse: () => fixture.knowledge.loseNextWrite() };
 }
 
-async function addMemory(page: Page, title: string, category = "decision") {
+async function addMemory(page: Page, title: string, category = "Decision") {
   await page.getByRole("button", { name: "Add memory", exact: true }).click();
   await page.getByLabel("Title", { exact: true }).fill(title);
   await page.getByLabel("Body", { exact: true }).fill("Use one SQLite owner");
-  await page.getByLabel("Memory category", { exact: true }).selectOption(category);
+  await choose(page, "Memory category", category);
   await page.getByLabel("Source record ID", { exact: true }).fill("k0");
   await page.getByRole("button", { name: "Save", exact: true }).click();
   await expect(page.getByRole("heading", { name: title, exact: true })).toBeVisible();
@@ -1158,11 +1164,12 @@ test("memory stays readable when history fails and history can retry", async ({ 
   await history.locator("summary").click();
   await expect(history.getByRole("alert")).toContainText("Could not load history.");
   failHistory = false;
-  await history.getByRole("button", { name: "Refresh", exact: true }).click();
+  await history.getByRole("button", { name: "Try again", exact: true }).click();
   await expect(history.getByText("Created", { exact: true })).toBeVisible();
   await expect(history.locator("summary").first()).toBeFocused();
   await history.getByText("Show changes").click();
-  await expect(history.getByText("Use one SQLite owner", { exact: true })).toBeVisible();
+  await expect(history.getByRole("group", { name: "Changed fields, revision 1" })).toContainText("History-safe memory");
+  await expect(history.getByRole("group", { name: "Changed body, revision 1" })).toContainText("Use one SQLite owner");
   expect(f.calls.filter(call => call.name === "history").every(call => call.input.includeComparison === true && call.input.recordId === "memory-0")).toBe(true);
   expect(f.errors).toEqual([]);
 });
@@ -1235,7 +1242,7 @@ test("a failed memory read shows a retry instead of a permanent loading state", 
   await expect(reader.getByRole("alert")).toContainText("Could not read knowledge.");
   await expect(reader.getByText("Loading knowledge…")).toHaveCount(0);
   failRead = false;
-  await reader.getByRole("button", { name: "Refresh", exact: true }).click();
+  await reader.getByRole("button", { name: "Try again", exact: true }).click();
   await expect(reader.getByText("Use one SQLite owner", { exact: true })).toBeVisible();
   expect(f.errors).toEqual([]);
 });
@@ -1254,7 +1261,7 @@ test("memory approval, edit invalidation, archive, supersession and context expo
   await page.getByRole("button", { name: "Restore memory", exact: true }).click();
   await page.getByRole("button", { name: "Approve this revision", exact: true }).click();
   await expect(page.getByText("Approved by installation, revision 6", { exact: true })).toBeVisible();
-  await addMemory(page, "Retention question", "question");
+  await addMemory(page, "Retention question", "Open question");
   await page.getByRole("tab", { name: "Backlog", exact: true }).click();
   await page.getByRole("link", { name: "K4 task", exact: true }).click();
   await page.getByRole("button", { name: "Next session context", exact: true }).click();
@@ -1334,7 +1341,7 @@ test("context pagination returns to the actual preceding page after a byte-limit
   await section.getByRole("button", { name: "Previous page", exact: true }).click();
   await expect(section.getByText("Context page 7", { exact: true })).toBeVisible();
   expect(offsets).toEqual([0, 7, 14, 7]);
-  await section.getByLabel("Entries per context page", { exact: true }).selectOption("1");
+  await choose(page, "Entries per context page", "1");
   await expect(section.getByText("Context page 0", { exact: true })).toBeVisible();
   expect(f.errors).toEqual([]);
 });
@@ -1391,7 +1398,7 @@ test("memory selection and browser Back preserve filters and a later results pag
   await page.getByRole("button", { name: "More filters" }).click();
   await page.getByLabel("Tag", { exact: true }).fill("scope");
   await page.getByLabel("Legacy ID", { exact: true }).fill("OLD-1");
-  await page.getByLabel("Status", { exact: true }).selectOption("archived");
+  await choose(page, "Status", "Archived");
   await page.getByLabel("Include archived and superseded", { exact: true }).check();
   await page.getByRole("button", { name: "Filter", exact: true }).click();
   await page.getByRole("button", { name: "Next page", exact: true }).first().click();
@@ -1408,7 +1415,7 @@ test("memory selection and browser Back preserve filters and a later results pag
   expect(searches.at(-1)).toMatchObject({ query: "Private", tag: "scope", legacyId: "OLD-1", kind: "memory", status: "archived", includeInactive: true, offset: 25 });
   await expect(page.getByLabel("Search titles, content and memory", { exact: true })).toHaveValue("Private");
   await expect(page.getByLabel("Tag", { exact: true })).toHaveValue("scope");
-  await expect(page.getByLabel("Status", { exact: true })).toHaveValue("archived");
+  await expect(page.getByLabel("Status", { exact: true })).toHaveText("Status: Archived");
   await expect(page.locator("[data-memory-list]").getByRole("button", { name: "Next page", exact: true })).toBeDisabled();
   await page.getByRole("button", { name: "Edit memory", exact: true }).click();
   await expect(page.getByLabel("Title", { exact: true })).toHaveValue("Private A");
@@ -1586,7 +1593,7 @@ for (const mode of ["edit", "reply", "from_thread"] as const) {
     await expect(page.getByRole("dialog")).toHaveCount(0);
     await expect(page.getByLabel("Knowledge credential", { exact: true })).toHaveCount(0);
     fail = false;
-    await page.locator("[data-knowledge-detail]").getByRole("button", { name: "Refresh", exact: true }).click();
+    await page.locator("[data-knowledge-detail]").getByRole("button", { name: "Try again", exact: true }).click();
     await expect(page.getByRole("dialog")).toBeVisible();
     await expect(page.getByLabel("Body", { exact: true })).toHaveValue("Unsaved record draft");
     await expect(page.getByRole("alert").filter({ hasText: "Could not read knowledge." })).toHaveCount(0);
@@ -1598,6 +1605,196 @@ for (const mode of ["edit", "reply", "from_thread"] as const) {
     expect(f.errors).toEqual([]);
   });
 }
+
+const threeTasks = () => [
+  { id: "a", projectId: "knowledge-only", title: "Task A", description: "Body A", status: "open", priority: "now", revision: 1, createdBy: "owner", createdAt: FIXTURE_AT, updatedAt: FIXTURE_AT },
+  { id: "b", projectId: "knowledge-only", title: "Task B", description: "Body B", status: "blocked", priority: "later", revision: 1, createdBy: "owner", createdAt: FIXTURE_AT, updatedAt: FIXTURE_AT },
+  { id: "c", projectId: "knowledge-only", title: "Task C", description: "Body C", status: "open", priority: "next", revision: 1, createdBy: "owner", createdAt: FIXTURE_AT, updatedAt: FIXTURE_AT },
+];
+
+test("the backlog is read with the keyboard: arrows, Enter, and Escape back to the row", async ({ page }) => {
+  const f = await mountKnowledge(page);
+  f.records.push(...threeTasks());
+  await page.getByRole("button", { name: "Refresh", exact: true }).click();
+  const row = (title: string) => page.getByRole("link", { name: title, exact: true });
+  const heading = page.getByRole("heading", { name: "Task B", exact: true });
+  await row("Task A").focus();
+  await page.keyboard.press("End"); await expect(row("Task C")).toBeFocused();
+  await page.keyboard.press("ArrowDown"); await expect(row("Task C")).toBeFocused();
+  await page.keyboard.press("Home"); await expect(row("Task A")).toBeFocused();
+  await page.keyboard.press("ArrowDown"); await expect(row("Task B")).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(heading).toBeVisible();
+  await expect(row("Task B")).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(heading).toHaveCount(0);
+  await expect(row("Task B")).toBeFocused();
+  expect(new URL(page.url()).searchParams.get("record")).toBeNull();
+
+  // The reader closes from its own text too, but Escape in a field or in the editor stays there.
+  await page.keyboard.press("Enter");
+  await expect(heading).toBeVisible();
+  await page.getByLabel("Search titles", { exact: true }).focus();
+  await page.keyboard.press("Escape");
+  await expect(heading).toBeVisible();
+  await page.getByRole("button", { name: "Edit task", exact: true }).click();
+  await expect(page.getByLabel("Title", { exact: true })).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await expect(heading).toBeVisible();
+  await page.getByRole("region", { name: "Record reader", exact: true }).focus();
+  await page.keyboard.press("Escape");
+  await expect(heading).toHaveCount(0);
+  await expect(row("Task B")).toBeFocused();
+  expect(f.errors).toEqual([]);
+});
+
+test("Memory keeps the focus on its row while records open, and closing the reader returns to it", async ({ page }) => {
+  const f = await mountMemory(page);
+  await addMemory(page, "First memory");
+  await addMemory(page, "Second memory");
+  const row = (title: string) => page.getByRole("link", { name: title, exact: true });
+  await page.getByRole("button", { name: "Close reader", exact: true }).click();
+  await expect(row("Second memory")).toBeFocused();
+  await page.keyboard.press("ArrowUp"); await expect(row("First memory")).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(page.getByRole("heading", { name: "First memory", exact: true })).toBeVisible();
+  await expect(row("First memory")).toBeFocused();
+  // Reading on does not leave the list: the next row opens from here.
+  await page.keyboard.press("ArrowDown"); await page.keyboard.press("Enter");
+  await expect(page.getByRole("heading", { name: "Second memory", exact: true })).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(page.locator("[data-memory-detail]")).toHaveCount(0);
+  await expect(row("Second memory")).toBeFocused();
+  expect(f.errors).toEqual([]);
+});
+
+test("a discussion and each of its replies give away their ID and a link that opens them", async ({ page }) => {
+  await page.addInitScript(() => {
+    const record = window as unknown as { __copied: string[] };
+    record.__copied = [];
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: async (text: string) => { record.__copied.push(text); } } });
+  });
+  const f = await mountKnowledge(page);
+  f.records.push({ id: "copy-thread", projectId: "knowledge-only", title: "Copy me", body: "Context", revision: 1, createdBy: "owner" });
+  f.replies.push({ id: "copy-reply", threadId: "copy-thread", body: "The cited answer", revision: 1, createdBy: "owner" });
+  await page.getByRole("tab", { name: "Discussions", exact: true }).click();
+  await page.getByRole("button", { name: "Refresh", exact: true }).click();
+  await page.getByRole("link", { name: "Copy me", exact: true }).click();
+  const reader = page.getByRole("region", { name: "Record reader", exact: true });
+  const reply = reader.locator("[data-reply-id='copy-reply']");
+  const copied = () => page.evaluate(() => (window as unknown as { __copied: string[] }).__copied);
+  const threadLink = "http://switcher.test/?view=knowledge&knowledgeProject=knowledge-only&knowledgeTab=discussions&record=copy-thread";
+  await reader.getByRole("button", { name: "Copy ID", exact: true }).first().click();
+  await reader.getByRole("button", { name: "Copy link", exact: true }).first().click();
+  await reply.getByRole("button", { name: "Copy ID", exact: true }).click();
+  await reply.getByRole("button", { name: "Copy link", exact: true }).click();
+  await page.getByRole("button", { name: "Copy project ID", exact: true }).click();
+  await expect.poll(copied).toEqual(["copy-thread", threadLink, "copy-reply", `${threadLink}&reply=copy-reply`, "knowledge-only"]);
+  await page.goto(`${threadLink}&reply=copy-reply`);
+  await expect(reply).toBeFocused();
+  expect(f.errors).toEqual([]);
+});
+
+test("a task conflict shows what differs before the draft is discarded", async ({ page }) => {
+  const f = await mountKnowledge(page);
+  f.records.push(...threeTasks());
+  await page.getByRole("button", { name: "Refresh", exact: true }).click();
+  await page.getByRole("link", { name: "Task A", exact: true }).click();
+  await page.getByRole("button", { name: "Edit task", exact: true }).click();
+  await page.getByLabel("Body", { exact: true }).fill("My body");
+  Object.assign(f.records[0], { title: "Renamed elsewhere", description: "Their body", revision: 2 });
+  await page.getByRole("button", { name: "Save", exact: true }).click();
+  const dialog = page.getByRole("dialog");
+  const body = dialog.getByRole("group", { name: "Differences in the body", exact: true });
+  await expect(body).toContainText("Saved version · revision 2");
+  await expect(body).toContainText("Your draft");
+  await expect(body).toContainText("Their body");
+  await expect(body).toContainText("My body");
+  const fields = dialog.getByRole("group", { name: "Differences in the fields", exact: true });
+  await expect(fields).toContainText("Renamed elsewhere");
+  await expect(fields).toContainText("Task A");
+  // Nothing is sent until one of the two versions is chosen.
+  await expect(dialog.getByRole("button", { name: "Save", exact: true })).toBeDisabled();
+  await dialog.getByRole("button", { name: "Discard local draft", exact: true }).click();
+  await expect(dialog).toHaveCount(0);
+  await expect(page.getByRole("heading", { name: "Renamed elsewhere", exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "Edit task", exact: true }).click();
+  await expect(page.getByLabel("Body", { exact: true })).toHaveValue("Their body");
+  expect(f.calls.filter(call => call.name === "update_task")).toHaveLength(1);
+  expect(f.errors).toEqual([]);
+});
+
+test("a memory conflict keeps the draft on the current revision, and the history shows both versions", async ({ page }) => {
+  const f = await mountMemory(page);
+  await addMemory(page, "Contested note");
+  await page.getByRole("button", { name: "Edit memory", exact: true }).click();
+  await page.getByLabel("Body", { exact: true }).fill("My memory body");
+  Object.assign(f.memories[0], { body: "Their memory body", revision: 2 });
+  await page.getByRole("button", { name: "Save", exact: true }).click();
+  const dialog = page.getByRole("dialog");
+  const body = dialog.getByRole("group", { name: "Differences in the body", exact: true });
+  await expect(body).toContainText("Their memory body");
+  await expect(body).toContainText("My memory body");
+  await dialog.getByRole("button", { name: "Keep draft and use current revision", exact: true }).click();
+  await expect(page.getByLabel("Body", { exact: true })).toHaveValue("My memory body");
+  await page.getByRole("button", { name: "Save", exact: true }).click();
+  await expect(dialog).toHaveCount(0);
+  expect(f.calls.filter(call => call.name === "update_memory").map(call => call.input.expectedRevision)).toEqual([1, 2]);
+  const reader = page.locator("[data-memory-detail]");
+  await reader.getByText("Revision history", { exact: true }).click();
+  await reader.locator("[data-history-entry]").filter({ hasText: "r3" }).getByText("Show changes", { exact: true }).click();
+  const change = reader.getByRole("group", { name: "Changed body, revision 3", exact: true });
+  await expect(change).toContainText("Their memory body");
+  await expect(change).toContainText("My memory body");
+  expect(f.errors).toEqual([]);
+});
+
+test("status and priority narrow the backlog at once, take the typed text along and are cleared together", async ({ page }) => {
+  const f = await mountKnowledge(page);
+  f.records.push(...threeTasks());
+  await page.getByRole("button", { name: "Refresh", exact: true }).click();
+  const list = page.locator("[data-knowledge-list]");
+  const search = page.getByLabel("Search titles", { exact: true });
+  const asked = () => f.calls.filter(call => call.name === "tasks").at(-1)!.input;
+  await expect(list.getByRole("link")).toHaveCount(3);
+  await search.fill("Task");
+  await choose(page, "Priority", "Later");
+  await expect(list.getByRole("link")).toHaveCount(1);
+  await expect(list.getByRole("link", { name: "Task B", exact: true })).toBeVisible();
+  expect(asked()).toEqual({ projectId: "knowledge-only", offset: 0, query: "Task", activeOnly: true, priority: "later" });
+  await expect(search).toHaveValue("Task");
+  await choose(page, "Status", "Done");
+  await expect(list.getByText("No entries match these filters.", { exact: true })).toBeVisible();
+  // Closed tasks are asked for only with a status that names them.
+  expect(asked()).toEqual({ projectId: "knowledge-only", offset: 0, query: "Task", activeOnly: false, status: "done", priority: "later" });
+  await list.getByRole("button", { name: "Clear filters", exact: true }).click();
+  await expect(list.getByRole("link")).toHaveCount(3);
+  await expect(search).toHaveValue("");
+  await expect(search).toBeFocused();
+  await expect(page.getByLabel("Status", { exact: true })).toHaveText("Status: All");
+  await expect(page.getByRole("button", { name: "Clear filters", exact: true })).toHaveCount(0);
+  expect(f.errors).toEqual([]);
+});
+
+test("empty collections say what belongs there, and a failed first read offers one retry", async ({ page }) => {
+  const f = await mountKnowledge(page);
+  let failed = true;
+  f.knowledge.handle(({ name }) => name === "search" ? { result: { items: [], nextOffset: null } } : name === "threads" && failed ? knowledgeRefusal.unavailable() : undefined);
+  await expect(page.getByText("No tasks yet", { exact: true })).toBeVisible();
+  await page.getByRole("tab", { name: "Memory", exact: true }).click();
+  await expect(page.getByText("Memory is empty", { exact: true })).toBeVisible();
+  await page.getByRole("tab", { name: "Discussions", exact: true }).click();
+  const workspace = page.locator("[data-knowledge-workspace]");
+  await expect(workspace.getByRole("alert")).toHaveCount(1);
+  await expect(workspace.getByRole("alert")).toContainText("Could not read knowledge.");
+  await expect(page.getByText("No discussions yet", { exact: true })).toHaveCount(0);
+  failed = false;
+  await workspace.getByRole("button", { name: "Try again", exact: true }).click();
+  await expect(page.getByText("No discussions yet", { exact: true })).toBeVisible();
+  await expect(workspace.getByRole("alert")).toHaveCount(0);
+  expect(f.errors).toEqual([]);
+});
 
 // Installation drafts end with their dashboard session (#59). Every installation view describes the
 // same principal, `installation`, so neither a sign-out and sign-in with the same token nor a switch
@@ -1674,7 +1871,7 @@ async function prepareBoundary(page: Page, boundary: typeof BOUNDARIES[number], 
     await expect(page).not.toHaveURL(/knowledgeEditor=/);
     await signOut(page);
     await signIn(page);
-    await expect(page.getByLabel("Knowledge project", { exact: true })).toHaveValue("knowledge-only");
+    await expect(page.getByLabel("Knowledge project", { exact: true })).toHaveText("Knowledge without server");
     expect(await page.evaluate(() => sessionStorage.getItem("worktree-control-token"))).toBe(FIXTURE_INSTALLATION_TOKEN);
   };
   return async () => {
@@ -1682,7 +1879,7 @@ async function prepareBoundary(page: Page, boundary: typeof BOUNDARIES[number], 
     // A topology change makes the token session read its registry again.
     await emitChange(page, ["topology"]);
     await expect(page.getByText(OPEN_BANNER)).toBeVisible();
-    await expect(page.getByLabel("Knowledge project", { exact: true })).toHaveValue("knowledge-only");
+    await expect(page.getByLabel("Knowledge project", { exact: true })).toHaveText("Knowledge without server");
     expect(await page.evaluate(() => sessionStorage.getItem("worktree-control-token"))).toBeNull();
     // The open session never presented the token session's handle: each of its reads was admitted.
     expect(f.coordination.reads.filter(read => read.identity === "open" && read.outcome !== "bound" && read.outcome !== "unbound")).toEqual([]);

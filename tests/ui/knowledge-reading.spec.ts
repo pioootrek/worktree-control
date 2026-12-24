@@ -39,7 +39,7 @@ async function mountReading(page: Page) {
   if (!await navigation.isVisible()) await page.getByRole("button", { name: "Toggle navigation" }).click();
   await navigation.click();
   await page.getByRole("tab", { name: "Memory", exact: true }).click();
-  await expect(page.getByLabel("Knowledge project", { exact: true })).toHaveValue(project.id);
+  await expect(page.getByLabel("Knowledge project", { exact: true })).toHaveText(project.name);
   return fixture;
 }
 

@@ -56,7 +56,7 @@ async function mountAttachments(page: Page) {
   const navigation = page.getByRole("button", { name: "Knowledge", exact: true });
   if (!await navigation.isVisible()) await page.getByRole("button", { name: "Toggle navigation" }).click();
   await navigation.click();
-  await expect(page.getByLabel("Knowledge project", { exact: true })).toHaveValue(projectId);
+  await expect(page.getByLabel("Knowledge project", { exact: true })).toHaveText("Knowledge without server");
   const downloads: string[] = [];
   page.on("download", download => { void download.path().then(path => path && readFile(path, "utf8")).then(text => { downloads.push(`${download.suggestedFilename()}:${text ?? ""}`); }); });
   return {
