@@ -12,7 +12,7 @@ export interface WorktreeAction {
   id: WorktreeActionId;
   title: TranslationKey;
   disabled: boolean;
-  /** Why it is disabled, when there is more to say than that something is under way. */
+  /** Why it is disabled; null while it is not. */
   reason: TranslationKey | null;
   /** Asked for once more before it is sent: other people or a running server feel it. */
   confirm: boolean;
@@ -48,24 +48,26 @@ export function worktreeActions({ snapshot, worktree, view, access, busy, ready 
   const running = runtime.phase === "running";
   const unavailable = busy || !ready;
   const blocked = unavailable || heldByOther || worktree.prunable;
-  const reserved: TranslationKey | null = heldByOther ? "row.reserved" : null;
+  // What lasts longest is named first: a claim or a missing folder outlives an action under way.
+  const waiting: TranslationKey | null = !ready ? "row.reasonNotReady" : busy ? "row.reasonBusy" : null;
+  const blocker: TranslationKey | null = heldByOther ? "row.reserved" : worktree.prunable ? "row.reasonPrunable" : waiting;
 
   const actions: WorktreeAction[] = [];
-  const offer = (id: WorktreeActionId, disabled: boolean, reason: TranslationKey | null = null) => {
-    actions.push({ id, title: TITLES[id], disabled, reason, confirm: CONFIRMED.has(id) });
+  const offer = (id: WorktreeActionId, disabled: boolean, reason: TranslationKey | null = waiting) => {
+    actions.push({ id, title: TITLES[id], disabled, reason: disabled ? reason : null, confirm: CONFIRMED.has(id) });
   };
 
   // While the configuration is unknown the server actions stay and the controller decides.
   if (!withoutServer(snapshot)) {
     if (running && located) {
       // Opening needs the server's protocol, which only the configuration tells: while it is unknown nothing is guessed.
-      offer("open", busy || configuration === null, configuration === null ? "row.openProtocolUnknown" : null);
+      offer("open", busy || configuration === null, configuration === null ? "row.openProtocolUnknown" : "row.reasonBusy");
       if (controls) {
-        offer("restart", blocked, reserved);
-        offer("stop", blocked, reserved);
+        offer("restart", blocked, blocker);
+        offer("stop", blocked, blocker);
       }
     } else if (controls) {
-      offer(running ? "switch" : "start", blocked, reserved);
+      offer(running ? "switch" : "start", blocked, blocker);
     }
     // A human may stop the server another session's claim protects, which leaves the claim held.
     if (administers && heldByOther && located && (running || runtime.phase === "starting" || runtime.phase === "stopping")) offer("force-stop", unavailable);
@@ -79,7 +81,8 @@ export function worktreeActions({ snapshot, worktree, view, access, busy, ready 
   } else if (pinned && heldByOther && administers) {
     offer("force-release", unavailable);
   } else if (claims) {
-    offer("acquire", blocked || view.relation !== "none" || view.archived, reserved);
+    offer("acquire", blocked || view.relation !== "none" || view.archived,
+      heldByOther ? "row.reserved" : view.archived ? "row.reasonArchived" : view.relation === "own" ? "row.reasonClaimElsewhere" : blocker);
   }
   return actions;
 }

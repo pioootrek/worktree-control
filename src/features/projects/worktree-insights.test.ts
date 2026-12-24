@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import { browserSnapshot, dashboardFixture, type FixtureSnapshot } from "../../../tests/ui/dashboard-fixture";
 import type { RegistrationSnapshot } from "./registration-snapshot";
-import { filterWorktrees, worktreeInsights, type ClaimPin, type WorktreeFilter, type WorktreeSort } from "./worktree-insights";
+import { filterWorktrees, groupByProject, worktreeInsights, type ClaimPin, type WorktreeFilter, type WorktreeSort } from "./worktree-insights";
 
 const NOW = Date.parse("2026-01-01");
 const LONG_AGO = "2025-01-01T00:00:00Z";
@@ -75,5 +75,32 @@ describe("worktree insights", () => {
     expect(names("", "unmerged", "name")).toEqual(["active"]);
     expect(names("", "all", "launched-desc")).toEqual(["active", "merged", "unknown"]);
     expect(names("", "all", "launched-asc")).toEqual(["merged", "active", "unknown"]);
+  });
+
+  it("puts the running tree first in every order, then a failed one", () => {
+    const branches = (phase: RegistrationSnapshot["runtime"]["phase"], sort: WorktreeSort) => {
+      const snapshot = snapshotOf({ a: {}, b: {}, z: {} }, { "/a": "2025-12-31T00:00:00Z" });
+      Object.assign(snapshot.runtime, { phase, worktreePath: "/z" });
+      return filterWorktrees(worktreeInsights(snapshot, NOW, UNCLAIMED), "", "all", sort).map(row => row.worktree.branch);
+    };
+    for (const phase of ["starting", "running", "stopping", "failed"] as const) {
+      for (const sort of ["name", "launched-desc", "size-desc"] as const) expect(branches(phase, sort)).toEqual(["z", "a", "b"]);
+    }
+    expect(branches("stopped", "name")).toEqual(["a", "b", "z"]);
+  });
+
+  it("groups the rows by project in the order of the rows", () => {
+    const project = (id: string, launched: Record<string, string>) => {
+      const snapshot = snapshotOf(Object.fromEntries(Object.keys(launched).map(path => [path.slice(1), {}])), launched);
+      snapshot.project.id = id;
+      return worktreeInsights(snapshot, NOW, UNCLAIMED);
+    };
+    const rows = [
+      ...project("web", { "/old": "2025-02-01T00:00:00Z", "/older": "2025-01-01T00:00:00Z" }),
+      ...project("api", { "/new": "2025-12-01T00:00:00Z", "/oldest": "2024-01-01T00:00:00Z" }),
+    ];
+    const groups = groupByProject(filterWorktrees(rows, "", "all", "launched-desc"));
+    expect(groups.map(group => group.map(row => `${row.snapshot.project.id}:${row.worktree.branch}`))).toEqual([["api:new", "api:oldest"], ["web:old", "web:older"]]);
+    expect(groupByProject([])).toEqual([]);
   });
 });
