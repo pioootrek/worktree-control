@@ -442,7 +442,8 @@ test("Account: an event reads exactly the shown data it names, never a Git scan,
   await page.locator("[data-account-controls-toggle]").click();
   await accountRegistration(page).locator("[data-tests-toggle]").click();
   await expect(page.locator('[data-tests-section="web"]')).toBeVisible();
-  await reads.expect(["test_run.history_list web"]);
+  // The controls ask what the account may do when they open.
+  await reads.expect(["session.describe", "test_run.history_list web"]);
   await emitChange(page, ["tests"], ["api"]);
   await reads.expect([]);
   await emitChange(page, ["tests"], ["web"]);
@@ -458,7 +459,9 @@ test("Account: an event reads exactly the shown data it names, never a Git scan,
 test("Account: a Knowledge change rereads its own project, also when another project's change follows at once", async ({ page }) => {
   const { fixture, reads } = await mountTwoProjects(page);
   await accountTab(page, "knowledge.title").click();
-  await expect(page.getByLabel(en("knowledge.project"), { exact: true })).toHaveValue(FIXTURE_PROJECT_ID);
+  const project = page.getByLabel(en("knowledge.project"), { exact: true });
+  await project.selectOption(FIXTURE_PROJECT_ID);
+  await expect(project).toHaveValue(FIXTURE_PROJECT_ID);
   await quiet(page);
   reads.forget();
   const backlog = () => reads.sent().filter(read => read === `knowledge.tasks ${FIXTURE_PROJECT_ID}`).length;

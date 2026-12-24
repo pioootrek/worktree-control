@@ -164,6 +164,7 @@ test("Installation: Godot Web settings wait for the saved configuration", async 
   const card = page.locator('[data-project-id="web"]');
   await expect(card.locator("[data-godot-web-failure]")).toBeVisible();
   await expect(card.locator("[data-web-export]")).toHaveCount(0);
+  await card.getByText(en("worktreeLayout.projectSettings"), { exact: true }).click();
   await expect(page.getByRole("button", { name: en("godotWeb.settings"), exact: true })).toHaveCount(0);
   readable = true;
   await emitChange(page, ["runtime"], ["web"]);
