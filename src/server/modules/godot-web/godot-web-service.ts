@@ -14,7 +14,7 @@ import { projectTestPreset, type VerificationJobs } from "../verification";
 import { GodotWebConfigurationError, resolveWebExport, type ResolvedWebExport } from "./export-command";
 import { GenerationOutputError, GenerationStore, GenerationSupersededError, type GenerationLimits } from "./generation-store";
 import { SourceWatcher, type WatchFactory } from "./source-watcher";
-import { WebExportSession, type ExportWork, type ManualRebuild } from "./web-export-session";
+import { WebExportSession, type ManualRebuild } from "./web-export-session";
 
 /** Owner recorded on automatic export runs; local-user may still cancel them. */
 export const GODOT_WEB_ACTOR = "worktree-control:godot-web";
@@ -315,25 +315,26 @@ export class GodotWebService {
     void this.admission.outside(() => this.enqueue(session));
   }
 
-  /** Whether the work may start now. Drops the manual requests whose requesters lost their authority. Synchronous, admitted. */
-  private authorized(work: ExportWork): ExportWork | null {
-    const manual = work.manual.filter((request) => {
-      try { request.recheck(); return true; } catch { request.dropped(); return false; }
-    });
-    return work.automatic || manual.length > 0 ? { automatic: work.automatic, manual } : null;
+  /** Whether the work may start now. Drops from `waiting` the requests whose requesters lost their authority. Synchronous, admitted. */
+  private authorized(automatic: boolean, waiting: Set<ManualRebuild>): boolean {
+    for (const request of waiting) {
+      try { request.recheck(); } catch { waiting.delete(request); request.dropped(); }
+    }
+    return automatic || waiting.size > 0;
   }
 
   private async enqueue(session: WebExportSession): Promise<void> {
     session.enqueueing = true;
-    const requested = session.takeWork();
+    const { automatic, manual } = session.takeWork();
+    // Until the run is queued these requests belong to this flow, which reports each one that no run takes.
+    const waiting = new Set(manual);
     const { projectId } = session;
     const store = this.generationStore(projectId);
     try {
       await this.options.lifecycle.serialized(projectId, async () => {
         if (session.disposed) return;
         // Before any preparation touches the export store, and again immediately before the run is queued.
-        const work = this.authorized(requested);
-        if (!work) return;
+        if (!this.authorized(automatic, waiting)) return;
         const project = this.options.lifecycle.requireProject(projectId);
         const runtime = this.options.processes.statusSummary(projectId);
         if (project.launchPreset !== "godot-web" || !project.godotWeb || runtime.phase !== "running" || runtime.worktreePath !== session.worktreePath) return;
@@ -352,9 +353,8 @@ export class GodotWebService {
         const environment = resolveTestEnvironment({ project, worktree, profile: testProfileFor(project, preset) });
         const sourceObservation = await this.options.git.observe(worktree.path);
         if (session.disposed) return;
-        const authorized = this.authorized(work);
-        if (!authorized) return;
-        if (authorized.manual.length > 0) session.resume();
+        if (!this.authorized(automatic, waiting)) return;
+        if (waiting.size > 0) session.resume();
         const run = this.options.jobs.enqueue({
           projectId, worktree, environment, actor: GODOT_WEB_ACTOR, sourceObservation,
           command: { preset, executable: resolved.executable, args: resolved.args, cwd: resolved.cwd },
@@ -369,6 +369,7 @@ export class GodotWebService {
             }
           },
         });
+        waiting.clear();
         session.activeRunId = run.id;
         session.lastRunId = run.id;
         await store.writeState({ build: "building", failureCode: null });
@@ -381,6 +382,7 @@ export class GodotWebService {
         await store.writeState({ build: "failed", failureCode: "queue_rejected" }).catch(() => undefined);
       }
     } finally {
+      for (const request of waiting) request.dropped();
       session.enqueueing = false;
       this.options.notify(projectId);
       // A request coalesced while enqueueing still needs its single follow-up.

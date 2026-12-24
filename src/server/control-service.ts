@@ -172,6 +172,11 @@ export class ControlService {
     return this.lifecycle.holdRegistration(id, signal);
   }
 
+  /** Whether some registration's cache deletion holds the worktree now. */
+  worktreeUnderMaintenance(worktreePath: string): boolean {
+    return this.lifecycle.underMaintenance(worktreePath);
+  }
+
   /**
    * The runtime effects of the operations runtime (D3-5) over this facade's
    * store, launch resolver and lifecycle coordination (its capacity

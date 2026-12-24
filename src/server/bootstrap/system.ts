@@ -202,7 +202,8 @@ export function systemPorts(store: SqliteStateStore, options: SystemOptions): Sy
         let measure = false;
         /**
          * Admitted, in the phase of the commit. The hold keeps every answer about this registration true until the removal
-         * ends. Another registration can list the same worktree; its hold is its own, so its use is refused as found here.
+         * ends. Another registration can list the same worktree. What it uses already is refused here; the permit excludes its
+         * scans, its own deletion, and its later server starts and test runs until the removal ends.
          */
         const guard = () => {
           assertRepository(registrationId, repositoryPath);

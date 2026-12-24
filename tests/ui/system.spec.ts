@@ -34,7 +34,7 @@ const emitChange = (page: Page, kinds: string[], revision: number) => page.evalu
 }, { kinds, revision });
 
 /** The deletion confirmation: a refusal, a lost answer and the same decision again, whichever dashboard shows it. */
-async function refusedThenUncertainDeletion(page: Page, system: FixtureSystem) {
+async function refusedThenUncertainDeletion(page: Page, system: FixtureSystem, meanwhile: () => Promise<void> = async () => undefined) {
   const open = page.locator("[data-storage-panel]").getByRole("button", { name: en("storage.deleteNext"), exact: true });
   const confirm = page.getByRole("alertdialog");
   const accept = confirm.getByRole("button", { name: en("storage.confirmDelete"), exact: true });
@@ -62,7 +62,8 @@ async function refusedThenUncertainDeletion(page: Page, system: FixtureSystem) {
   await settle();
   expect(sent(system, "storage.cache_delete")).toHaveLength(2);
 
-  // The same decision again carries the same key, and the retained answer ends it.
+  // The same decision again carries the same request and key, whatever changed meanwhile, and the retained answer ends it.
+  await meanwhile();
   system.override = null;
   await accept.click();
   await expect(confirm).toHaveCount(0);
@@ -212,9 +213,16 @@ test("Account: a requested scan is followed until it ends, then nothing polls", 
 });
 
 test("Account: a cache deletion shows its refusal, and an uncertain one repeats with the same key", async ({ page }) => {
-  const fixture = await mountRegistration(page, { system: { storage: [storageMeasurement(WORKTREE, 5 * MIB)] } });
+  const fixture = await mountRegistration(page, { account: { clock: true }, system: { storage: [storageMeasurement(WORKTREE, 5 * MIB)] } });
   await toggle(page, "storage").click();
-  await refusedThenUncertainDeletion(page, fixture.system);
+  // The registration is remapped and the page has read that before the decision is repeated.
+  await refusedThenUncertainDeletion(page, fixture.system, async () => {
+    fixture.projects[0]!.registrations[0]!.mappingVersion = 2;
+    const read = page.waitForResponse(response => new URL(response.url()).pathname === "/api/operations/project.status");
+    await page.clock.runFor(10_000);
+    await read;
+    await settle();
+  });
   expectAccountTransport(fixture);
 });
 

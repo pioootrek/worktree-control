@@ -337,6 +337,17 @@ describe("cache deletion", () => {
     await f.free();
   });
 
+  it("excludes every other use of the worktree until the removal ends, whichever registration asks", async () => {
+    const f = await fixture(), neighbour = "22222222-2222-4222-8222-222222222222";
+    const seen: unknown[] = [];
+    f.hooks.removing = () => {
+      seen.push(f.lifecycle.underMaintenance(f.main), f.lifecycle.acquireScan(neighbour, f.main), f.lifecycle.acquireMaintenance(neighbour, f.main));
+    };
+    expect(await deleteCache(f)).toMatchObject({ removed: true });
+    expect(seen).toEqual([true, null, null]);
+    expect(f.lifecycle.underMaintenance(f.main)).toBe(false);
+  });
+
   it("does not mind a server or a claim of another worktree", async () => {
     const f = await fixture();
     f.runs("running", f.other);

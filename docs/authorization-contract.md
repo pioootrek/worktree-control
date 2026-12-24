@@ -3275,8 +3275,10 @@ permit for that worktree. It refuses while a server of that registration is star
 running or stopping there, while a claim or reservation pins the worktree, the
 caller's own included, while a measurement is pending, and while tests are
 queued or running there. Another registration that lists the same worktree and
-uses it at that moment refuses the deletion as `worktree_busy`; what that
-registration starts later is not excluded. After these checks the commit point
+uses it at that moment refuses the deletion as `worktree_busy`. While the
+deletion runs, a start, restart or switch of a server to that worktree, a new
+test run, a measurement and a second deletion are refused with the same
+reason, whichever registration asks. After these checks the commit point
 takes a fresh decision. The directory is examined again and must be the inspected one, and
 only then is it removed. A failure after the commit point is
 `outcome_unknown`. The audit record names the caller.

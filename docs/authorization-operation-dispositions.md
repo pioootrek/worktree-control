@@ -828,7 +828,7 @@ DTO to fill it.
 | `test_run.read`, `history_list`, `summary`, `metrics`, `compare` | ids, preset id, phase, outcome, timestamps, bounded counts and durations | raw command, output, environment, holder identity |
 | `test_run.logs` | redacted bounded lines | application output may still hold secrets |
 | `test_run.admin_inspect` | bounded ownership, persistence and resolution evidence | see [section 4.7](#47-administrative-stop-and-inspect) |
-| `godot_web.status` | export state and counts | error text: `logs:read`; paths and commands: `config:read` |
+| `godot_web.status` | export state and counts, the previewed worktree (as in `project.status`) | error text: `logs:read`; configured paths and commands: `config:read` |
 | `remote_verification.get`, `get_logs` | request, attempt, flags, bounded latest report; last uploaded output | authentication material and assignment secrets: never |
 | `diagnostics.mcp` | counts and states | tokens, session secrets, grants: never |
 | `user_export.recovery_list`, `recovery_preview` | recovery item ids, sizes, ages | paths and contents |
