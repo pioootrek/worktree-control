@@ -72,9 +72,9 @@ export class ScopedDiagnostics {
   }
   queue(actor: AuthenticatedPrincipal) {
     this.aggregate(actor);
-    const { limit, running, queued, admissionBlockReason } = this.sources.queue();
+    const { limit, running, shortRunning = 0, queued, admissionBlockReason } = this.sources.queue();
     this.aggregate(actor);
-    return { limit, running, queued, available: Math.max(0, limit - running), admissionAvailable: !admissionBlockReason };
+    return { limit, running, queued, available: Math.max(0, limit - (running - shortRunning)), admissionAvailable: !admissionBlockReason };
   }
   private aggregate(actor: AuthenticatedPrincipal) {
     if (actor.principalKind !== "agent" || actor.authenticationMethod !== "agent_token") throw new RuntimeAccessDenied();

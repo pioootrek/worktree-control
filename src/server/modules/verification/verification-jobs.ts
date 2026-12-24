@@ -45,7 +45,7 @@ export interface VerificationPreparation {
 }
 export interface VerificationJobs {
   status(): TestQueueStatus;
-  setLimit(limit: number): TestQueueStatus;
+  setLimit(limit: number, shortRunSlot?: boolean): TestQueueStatus;
   enqueue(input: EnqueueTestInput): TestRun;
   cancel(runId: string, actor: string, revalidate?: () => void): Promise<TestRun>;
   configureRequesterAuthorizer?(authorize: (run: TestRun, requester: VerificationRequester) => void): void;

@@ -494,7 +494,8 @@ replays. Timing starts when the controller launches the process, so waiting
 inside a project runner counts against it; residence in the controller queue
 does not. Controller restarts interrupt jobs rather than resume their timers.
 Timeout overrides do not change resource limits, environment profiles, host
-runner policies, queue parallelism, or per-worktree serialization.
+runner policies, the queue limit, or per-worktree serialization. A short timeout
+does make a run eligible for the [short-run slot](#short-run-slot).
 
 Test environments are separate from development-server profiles. A test
 process starts from a fixed allowlist of system variables and receives only
@@ -520,6 +521,25 @@ gone. Each removal attempt is bounded in time. Remote-worker
 attempts keep their existing per-attempt directories. See
 [architecture](architecture.md#process-ownership-and-shutdown) for ownership
 and deletion safety.
+
+#### Short-run slot
+
+A queue limit of 1 makes a two-second lint wait for every long suite ahead of
+it. The test-queue dialog, or `POST /api/settings/test-queue` with
+`{ "limit": 1, "shortRunSlot": true }`, turns on one extra slot. It is off by
+default, and omitting `shortRunSlot` keeps the current value.
+
+While every regular slot is taken, the extra slot starts the oldest queued run
+whose effective timeout is 2 minutes or less and whose worktree is free. The
+timeout stops the run, so a heavy preset cannot hold the slot for longer. Presets
+default to 15 minutes, so none qualifies until its project gives it a shorter
+timeout, for example `node:lint` with `timeoutMs: 60000`. Do this only for
+presets that stay small in memory: the slot runs beside a heavy job.
+
+Runs prepared for a remote worker or a Web export never use the slot. A short
+run can start before older queued runs, so `queuePosition` is queue order, not
+start order. `get_test_queue` counts the short run in `running` and reports it as
+`shortRunning`.
 
 ## Session liveness, cleanup and admission
 

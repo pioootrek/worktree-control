@@ -490,7 +490,15 @@ describe("controller access boundary", () => {
     expect((await fetch(`${base}/api/settings/test-queue`, {
       method: "POST", headers, body: JSON.stringify({ limit: 3 }),
     })).status).toBe(200);
-    expect(setTestQueueLimit).toHaveBeenCalledWith(3);
+    expect(setTestQueueLimit).toHaveBeenCalledWith(3, undefined);
+    expect((await fetch(`${base}/api/settings/test-queue`, {
+      method: "POST", headers, body: JSON.stringify({ limit: 1, shortRunSlot: true }),
+    })).status).toBe(200);
+    expect(setTestQueueLimit).toHaveBeenLastCalledWith(1, true);
+    expect((await fetch(`${base}/api/settings/test-queue`, {
+      method: "POST", headers, body: JSON.stringify({ limit: 1, shortRunSlot: "yes" }),
+    })).ok).toBe(false);
+    expect(setTestQueueLimit).toHaveBeenCalledTimes(2);
 
     const queued = await fetch(`${base}/api/projects/project-1/tests`, {
       method: "POST", headers, body: JSON.stringify({ worktreePath: "/code/web", presetId: "node:test" }),

@@ -195,11 +195,16 @@ export interface TestRun {
 
 export interface TestQueueSettings {
   limit: number;
+  /** One extra slot, used only by short runs while every regular slot is taken. Absent means off. */
+  shortRunSlot?: boolean;
 }
 
 export interface TestQueueStatus extends TestQueueSettings {
   admissionBlockReason?: string;
+  /** Every occupied slot, including the short-run slot. */
   running: number;
+  /** Runs in the short-run slot; present only while there is one. */
+  shortRunning?: number;
   queued: number;
 }
 
