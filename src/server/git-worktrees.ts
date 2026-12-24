@@ -103,9 +103,18 @@ function execute(
   });
 }
 
+/** What Git knows about one local branch. Null means Git did not answer, never "no". */
+export interface BranchFacts {
+  lastCommitAt: string | null;
+  /** Whether the branch is merged into `mergedInto`; false for the default branch itself. */
+  merged: boolean | null;
+  mergedInto: string | null;
+  isDefaultBranch: boolean | null;
+}
+
 export interface GitWorktreeReader {
   canonicalRepositoryPath(path: string): Promise<string>;
-  list(repositoryPath: string, options?: { priority?: GitCommandPriority; includeInsights?: boolean }): Promise<Worktree[]>;
+  list(repositoryPath: string, options?: { priority?: GitCommandPriority }): Promise<Worktree[]>;
   observe(worktreePath: string, options?: GitObservationOptions): Promise<TestSourceObservation>;
   /** Tests current Git rules, including paths that do not exist yet. Batches are bounded. */
   checkIgnoredPaths?(worktreePath: string, paths: string[], signal?: AbortSignal): Promise<string[]>;
@@ -159,10 +168,9 @@ export class SystemGitWorktreeReader implements GitWorktreeReader {
     }
   }
 
-  async list(repositoryPath: string, options: { priority?: GitCommandPriority; includeInsights?: boolean } = {}): Promise<Worktree[]> {
+  async list(repositoryPath: string, options: { priority?: GitCommandPriority } = {}): Promise<Worktree[]> {
     const priority = options.priority ?? "operational";
     const worktrees = await this.listTrees(repositoryPath, { priority });
-    const insights = options.includeInsights ? await this.branchInsights(repositoryPath, priority) : new Map<string, Partial<Worktree>>();
     return Promise.all(worktrees.map(async (worktree) => {
       let dirty = false;
       let statusError: string | undefined;
@@ -172,7 +180,7 @@ export class SystemGitWorktreeReader implements GitWorktreeReader {
         dirty = true;
         statusError = "Nie udało się odczytać stanu worktree.";
       }
-      return { ...worktree, ...insights.get(worktree.branch ?? ""), dirty, ...(statusError ? { statusError } : {}) };
+      return { ...worktree, dirty, ...(statusError ? { statusError } : {}) };
     }));
   }
 
@@ -199,26 +207,39 @@ export class SystemGitWorktreeReader implements GitWorktreeReader {
     return stdout.length > 0;
   }
 
-  private async branchInsights(repositoryPath: string, priority: GitCommandPriority): Promise<Map<string, Partial<Worktree>>> {
-    const read = async (args: string[]) => (await this.admission.run(priority, (signal) => execute(
+  /**
+   * The facts of every local branch, by branch name, from at most three bounded
+   * `git` reads of the whole repository. Rejects when the branches cannot be
+   * listed. When the default branch or the merged set cannot be read, those facts
+   * stay null.
+   */
+  async branchFacts(repositoryPath: string, options: { signal?: AbortSignal } = {}): Promise<ReadonlyMap<string, BranchFacts>> {
+    const read = async (args: string[]) => (await this.admission.run("operational", (signal) => execute(
       "git", ["-C", repositoryPath, ...args], { encoding: "utf8", timeout: 5000, maxBuffer: 2 * 1024 * 1024, signal },
-    ))).stdout.trim();
-    const result = new Map<string, Partial<Worktree>>();
+    ), { signal: options.signal })).stdout.trim();
+    const facts = new Map<string, BranchFacts>();
+    const refs = await read(["for-each-ref", "--format=%(refname:lstrip=2)%09%(committerdate:iso-strict)", "refs/heads/"]);
+    for (const row of refs.split("\n").filter(Boolean)) {
+      const [branch, date] = row.split("\t");
+      facts.set(branch, { lastCommitAt: date || null, merged: null, mergedInto: null, isDefaultBranch: null });
+    }
     try {
-      const refs = await read(["for-each-ref", "--format=%(refname:short)%09%(committerdate:iso-strict)", "refs/heads/"]);
-      for (const row of refs.split("\n").filter(Boolean)) {
-        const [branch, date] = row.split("\t");
-        result.set(branch, { lastCommitAt: date || null, merged: null, mergedInto: null });
+      const target = await read(["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"]).then(
+        (ref) => ref.replace(/^refs\/remotes\/origin\//, ""),
+        (error: { code?: unknown }) => {
+          // Exit code 1 says that no remote names a default branch. Any other failure leaves it unknown.
+          if (error.code !== 1) throw error;
+          return ["main", "master"].find((branch) => facts.has(branch));
+        });
+      if (!target) return facts;
+      const targetRef = facts.has(target) ? `refs/heads/${target}` : `refs/remotes/origin/${target}`;
+      const merged = new Set((await read(["for-each-ref", `--merged=${targetRef}`, "--format=%(refname:lstrip=2)", "refs/heads/"])).split("\n"));
+      for (const [branch, fact] of facts) {
+        const isDefaultBranch = branch === target;
+        facts.set(branch, { ...fact, mergedInto: target, merged: !isDefaultBranch && merged.has(branch), isDefaultBranch });
       }
-      let target: string | null = null;
-      try { target = (await read(["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"])).replace(/^origin\//, ""); } catch { /* local-only repository */ }
-      if (!target) target = result.has("main") ? "main" : result.has("master") ? "master" : null;
-      if (!target) return result;
-      const targetRef = result.has(target) ? `refs/heads/${target}` : `refs/remotes/origin/${target}`;
-      const merged = new Set((await read(["for-each-ref", `--merged=${targetRef}`, "--format=%(refname:short)", "refs/heads/"])).split("\n"));
-      for (const [branch, info] of result) result.set(branch, { ...info, mergedInto: target, merged: branch === target ? false : merged.has(branch), isDefaultBranch: branch === target });
-    } catch { /* Missing evidence stays unknown; ordinary worktree discovery still works. */ }
-    return result;
+    } catch { /* The default branch and the merge state stay unknown. */ }
+    return facts;
   }
 
   async observe(worktreePath: string, options: GitObservationOptions = {}): Promise<TestSourceObservation> {

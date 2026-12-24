@@ -72,6 +72,7 @@ async function fixture(mode: "open" | "token" | "better-auth" | "legacy",
     listTrees: vi.fn((path: string, options: { signal: AbortSignal }): Promise<readonly unknown[]> =>
       setup.git ? setup.git.listTrees(path, options) : gates.get(path)?.promise ?? Promise.resolve([tree(path)])),
     worktreeDirty: vi.fn(async (path: string, options: { signal: AbortSignal }) => setup.git ? setup.git.worktreeDirty(path, options) : false),
+    branchFacts: vi.fn(async (path: string, options: { signal: AbortSignal }) => await setup.git?.branchFacts?.(path, options) ?? new Map<string, unknown>()),
   };
   // Called inside every admitted read phase of project.list and project.status; a test may write the store there.
   const placement = { hook: undefined as (() => void) | undefined, statusSummary: vi.fn(() => { placement.hook?.(); return { phase: "stopped", worktreePath: null, startedAt: null }; }) };
