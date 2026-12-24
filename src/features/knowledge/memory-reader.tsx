@@ -6,6 +6,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { Value } from "@/components/value";
 import { ViewFailed, ViewLoading } from "@/components/view-state";
 import { useI18n } from "@/i18n/provider";
 import { knowledgeSourceHref } from "@/shared/contracts/knowledge-links";
@@ -134,7 +135,7 @@ function MemoryDetails({ memory, projectId }: { memory: KnowledgeMemory; project
   return <>
     <details className="border-t pt-4 text-sm"><summary className="w-fit cursor-pointer font-medium">{t("knowledgeLayout.moreDetails")}</summary>
       <div className="space-y-3 pt-3">
-        {memory.legacyId && <p className="break-words">{t("knowledge.legacyId")}: <span className="font-mono text-xs">{memory.legacyId}</span></p>}
+        {memory.legacyId && <Value kind="id" label={t("knowledge.legacyId")} value={memory.legacyId} />}
         {memory.supersededBy && <a className={`block break-all ${linkClass}`} href={knowledgeSourceHref(projectId, { kind: "memory", ...memory.supersededBy })}>{t("knowledge.replacement")}: {memory.supersededBy.id} · r{memory.supersededBy.revision}</a>}
         <div className="space-y-1.5"><h4 className="font-medium">{t("knowledge.sources")}</h4>
           <ul className="space-y-1">{memory.sources.map((source, index) => <li className="break-all" key={index}>{source.kind === "repository" || source.kind === "reply" ? sourceText(source, t)

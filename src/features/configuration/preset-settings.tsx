@@ -168,7 +168,7 @@ export function PresetSettings({
             aria-describedby={id("timeout-hint")} />
           {writable && <>
             <Button type="submit" size="sm" variant="secondary" disabled={locked || parsedMs === null || parsedMs === override}>
-              {pending === "timeout" && <LoaderCircle className="animate-spin" aria-hidden />}{t("common.save")}
+              {pending === "timeout" && <LoaderCircle className="animate-spin motion-reduce:animate-none" aria-hidden />}{t("common.save")}
             </Button>
             <Button type="button" size="sm" variant="ghost" disabled={locked || override === null} onClick={() => saveTimeout(null)}>
               {t("presetTimeout.useDefault")}

@@ -115,7 +115,7 @@ function PhaseTable({ statistics }: { statistics: TestMetrics["populations"][Tes
         {[...PHASE_KEYS, "totalMs" as const].map((key) => {
           const statistic = statistics[key];
           return <TableRow key={key} className={key === "totalMs" ? "border-t-2 font-medium" : undefined}>
-            <TableCell className="min-w-36 whitespace-normal">
+            <TableCell className="min-w-28 whitespace-normal">
               <p>{t(`analysis.duration.${key}`)}</p>
               {key !== "totalMs" ? <div className="relative mt-1 h-1.5 w-full max-w-64 overflow-hidden rounded-full bg-muted" aria-hidden>
                 <span className="absolute inset-y-0 left-0 bg-primary/30" style={{ width: width(statistic.p95Ms) }} />

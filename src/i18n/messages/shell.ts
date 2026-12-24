@@ -35,7 +35,6 @@ const pl = {
   "layout.system": "System",
   "layout.preferences": "Preferencje",
   "layout.filters": "Filtry",
-  "layout.mcpUnavailable": "MCP: {state}",
 
   "aggregate.projectCount": "Projekty: {count}",
   "aggregate.servers": "Serwery",
@@ -137,7 +136,6 @@ const en: Record<keyof typeof pl, string> = {
   "layout.system": "System",
   "layout.preferences": "Preferences",
   "layout.filters": "Filters",
-  "layout.mcpUnavailable": "MCP: {state}",
 
   "aggregate.projectCount": "Projects: {count}",
   "aggregate.servers": "Servers",

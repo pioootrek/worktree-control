@@ -17,7 +17,7 @@ export function ShellBanners({ open, workspace: { data } }: { open: boolean; wor
   const phase = data.mcp?.phase;
   return <>
     {open && <p className={className}>{t("access.openMode", { listen: data.listen ?? "—" })}</p>}
-    {(phase === "stopped" || phase === "unknown") && <p className={className}>{t("layout.mcpUnavailable", { state: t(`mcp.phase.${phase}`) })}</p>}
+    {(phase === "stopped" || phase === "unknown") && <p className={className}>{t(`mcp.phase.${phase}`)}</p>}
   </>;
 }
 

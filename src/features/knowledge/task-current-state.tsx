@@ -2,6 +2,7 @@
 
 import { useEffect, useState, type ReactNode } from "react";
 import { AlertTriangle, CheckCircle2, CircleDashed, CircleHelp, CircleMinus, Clock, ExternalLink, RefreshCw, XCircle } from "lucide-react";
+import { CopyButton } from "@/components/copy-button";
 import { Button } from "@/components/ui/button";
 import { useI18n } from "@/i18n/provider";
 import type { TranslationKey } from "@/i18n/messages";
@@ -141,7 +142,7 @@ export function TaskCurrentState({ token, projectId, taskId, changeVersion, onSh
             <dt className="text-muted-foreground">{t(key(`taskState.stage.${stage}`))}</dt>
             <dd><DeliveryValue state={state} stage={stage} /></dd>
             <dd className="break-words text-xs text-muted-foreground sm:text-sm">{applied && <>
-              {applied.commit && <span className="font-mono">{short(applied.commit)}</span>}{applied.resultCommit && <> → <span className="font-mono">{short(applied.resultCommit)}</span></>}
+              {applied.commit && <Commit value={applied.commit} />}{applied.resultCommit && <> → <Commit value={applied.resultCommit} /></>}
               {applied.target && <> · {applied.target}</>} {t("taskState.checked", { time: formatTime(applied.observedAt, locale) })}{sources(applied.sources)}</>}</dd>
           </div>;
         })}
@@ -187,6 +188,11 @@ function DeliveryValue({ state, stage }: { state: TaskCurrentState; stage: TaskD
     ? t("taskState.reviewFindingsCountUnknown")
     : t(key(`taskState.state.${stage}.${fact.state}`), { count: fact.openFindings ?? 0, who: state.declaredBy ?? state.writtenBy.principalId });
   return <span className={`inline-flex items-center gap-1.5 ${toneClass[tone]}`}><Icon aria-hidden className="size-4 shrink-0" />{label}</span>;
+}
+
+function Commit({ value }: { value: string }) {
+  const { t } = useI18n();
+  return <span className="inline-flex items-center gap-1 font-mono">{short(value)}<CopyButton value={value} label={t("copy.commit")} showValue /></span>;
 }
 
 function SourceLink({ projectId, source, replyThreadId }: { projectId: string; source: TaskStateSource; replyThreadId?: string }) {

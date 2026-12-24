@@ -1,7 +1,7 @@
 "use client";
 
 import { AlertTriangle, ArrowLeft, Archive, ArchiveRestore, FolderPlus, LoaderCircle, MoveRight, Plus, Unlink } from "lucide-react";
-import type { ReactNode, RefObject } from "react";
+import { type ReactNode, type RefObject, useId } from "react";
 
 import { CopyButton } from "@/components/copy-button";
 import { PortValue } from "@/components/port-value";
@@ -27,8 +27,13 @@ import { useI18n } from "@/i18n/provider";
 type Heading = RefObject<HTMLHeadingElement | null>;
 type Translate = ReturnType<typeof useI18n>["t"];
 
-function Id({ children }: { children: ReactNode }) {
+function Id({ children }: { children: string }) {
   return <span className="font-mono text-xs break-all text-muted-foreground">{children}</span>;
+}
+
+function CopyableId({ value }: { value: string }) {
+  const { t } = useI18n();
+  return <span className="inline-flex min-w-0 items-center gap-1"><Id>{value}</Id><CopyButton value={value} label={t("copy.id")} /></span>;
 }
 
 function ArchivedBadge() {
@@ -119,24 +124,25 @@ function RegistrationRow({ registration, pending, hint, moveLabel, noDestination
   onDetach: (registrationId: RegistrationId) => void;
 }) {
   const { t } = useI18n();
+  const nameId = useId();
   const unstamped = registration.mappingVersion === null;
   const blocked = pending || unstamped || hint === "denied";
   return (
     <li className="grid min-w-0 gap-2 px-3 py-2.5">
       <div className="grid min-w-0 gap-0.5">
-        <span className="font-medium break-words">{registration.name}</span>
+        <span id={nameId} className="font-medium break-words">{registration.name}</span>
         <span className="flex min-w-0 flex-wrap gap-x-3 gap-y-0.5 text-xs text-muted-foreground">
           <PortValue port={registration.port} />
           <span>{t(`projectManage.phase.${registration.phase}`)}</span>
           <span>{unstamped ? t("projectManage.unstamped") : t("projectManage.mappingVersion", { version: registration.mappingVersion ?? 0 })}</span>
-          <Id>{registration.registrationId}</Id>
+          <CopyableId value={registration.registrationId} />
         </span>
       </div>
       <div className="flex flex-wrap gap-2">
-        <Button size="sm" variant="outline" disabled={blocked || noDestination} onClick={() => onMove(registration.registrationId)}>
+        <Button size="sm" variant="outline" aria-describedby={nameId} disabled={blocked || noDestination} onClick={() => onMove(registration.registrationId)}>
           <MoveRight aria-hidden />{moveLabel}
         </Button>
-        <Button size="sm" variant="outline" disabled={blocked} onClick={() => onDetach(registration.registrationId)}>
+        <Button size="sm" variant="outline" aria-describedby={nameId} disabled={blocked} onClick={() => onDetach(registration.registrationId)}>
           <Unlink aria-hidden />{t("project.detach")}
         </Button>
       </div>
@@ -198,7 +204,7 @@ export function ProjectDetailView({
           {archived && <ArchivedBadge />}
         </div>
         <span className="flex min-w-0 flex-wrap gap-x-3 text-xs text-muted-foreground">
-          <Id>{projectId}</Id>
+          <CopyableId value={projectId} />
           {detail && <span>{t("projectManage.revision", { revision: detail.revision })}</span>}
         </span>
       </div>
@@ -282,7 +288,7 @@ function RegistrationFacts({ registration }: { registration: ObservedRegistratio
   const { t } = useI18n();
   return (
     <dl className="grid gap-2 rounded-lg border p-3 text-sm">
-      <Fact label={t("projectManage.fact.registration")}>{registration.name} <Id>{registration.registrationId}</Id></Fact>
+      <Fact label={t("projectManage.fact.registration")}>{registration.name} <CopyableId value={registration.registrationId} /></Fact>
       <Fact label={t("projectManage.fact.parent")}>
         {registration.projectId === null ? t("projectManage.noParent") : <>{registration.projectName} <Id>{registration.projectId}</Id></>}
       </Fact>

@@ -177,6 +177,7 @@ test("task reader shows the current state before the description and keeps histo
   await expect(panel.getByText("Pending — separate stage", { exact: true })).toHaveCount(0);
   await expect(panel.getByText("Failed", { exact: true })).toBeVisible();
   await expect(panel.getByText("Current", { exact: true })).toBeVisible();
+  await expect(panel.getByRole("button", { name: "Copy commit", exact: true }).first()).toBeVisible();
   const description = page.getByText("2026-10-24 blocked", { exact: false });
   const panelBox = await panel.boundingBox(), descriptionBox = await description.boundingBox();
   expect(panelBox!.y).toBeLessThan(descriptionBox!.y);
