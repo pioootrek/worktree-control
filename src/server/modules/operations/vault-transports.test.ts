@@ -203,8 +203,9 @@ describe("Vault operations on the mounted transports (D3-9)", () => {
     const w = await world("better-auth"); await w.boot();
     const agent = await w.agent("vera", "secrets");
     expect((await tools(w, agent)).map(tool => tool.name).filter(name => name.startsWith("vault"))).toEqual(TOOLS.filter(name => name !== "vault_recover_key"));
-    expect(await w.call("mcp", "vault.recover_key", {}, agent)).toEqual(await w.rpc("tools/call", { name: "vault_no_such_tool", arguments: {} }, agent)
-      .then(({ body }) => { const { error } = body as { error: { data: PublicOperationError } }; return { status: error.data.status, body: { error: error.data } }; }));
+    const direct = (name: string) => w.rpc("tools/call", { name, arguments: {} }, agent), unknown = await direct("vault_no_such_tool");
+    expect(JSON.stringify(unknown.body)).toContain("operation_not_found");
+    expect(await direct("vault_recover_key")).toEqual(unknown);
     expect(await w.call("api", "vault.recover_key", {}, agent)).toEqual(refusal("forbidden", 403, "human_only", "not_started"));
   });
 
