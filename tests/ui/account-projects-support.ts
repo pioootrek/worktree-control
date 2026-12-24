@@ -10,7 +10,23 @@ export const en = (key: TranslationKey, values?: Record<string, string | number>
 /** The dialog's idempotency key: 24 random bytes in hex. */
 export const KEY = /^[0-9a-f]{48}$/;
 
-export const tabRegistration = (page: Page, id: string) => page.locator(`[data-project-detail] [data-project-registration="${id}"]`);
+/** One registration in the Worktrees view, its server and claim in the strip, and one worktree of the list. */
+export const card = (page: Page, id = "web") => page.locator(`section[data-project-id="${id}"]`);
+export const strip = (page: Page, id = "web") => page.locator(`[data-registration-strip="${id}"]`);
+export const tree = (page: Page, path: string, id = "web") => page.locator(`[data-worktree-row=${JSON.stringify(JSON.stringify([id, path]))}]`);
+/** An action of the strip; it names the branch once the worktrees were read. */
+export const stripAction = (page: Page, action: TranslationKey, branch = "main", id = "web") =>
+  strip(page, id).getByRole("button", { name: en("strip.actionFor", { action: en(action), branch }), exact: true });
+/** Chooses a registration, or all of them, in the project list. */
+export async function chooseRegistration(page: Page, name: string): Promise<void> {
+  await page.getByRole("combobox", { name: en("projectSwitcher.label") }).click();
+  await page.getByRole("option", { name: new RegExp(`^${name}`) }).click();
+}
+/** Asks for the current list from the project list. */
+export async function refreshList(page: Page): Promise<void> {
+  await page.getByRole("combobox", { name: en("projectSwitcher.label") }).click();
+  await page.getByRole("button", { name: en("shell.refreshList"), exact: true }).click();
+}
 
 /** Real time for whatever the page would still send. */
 export const settle = (ms = 400) => new Promise(resolve => setTimeout(resolve, ms));
@@ -18,11 +34,6 @@ export const settle = (ms = 400) => new Promise(resolve => setTimeout(resolve, m
 export const project = (projectId: string, name: string, registrations: FixtureProject["registrations"], extra: Partial<FixtureProject> = {}): FixtureProject =>
   ({ projectId, name, status: "active", registrations, ...extra });
 
-export const showControls = async (page: Page) => {
-  await page.locator("[data-account-controls-toggle]").click();
-  await expect(tabRegistration(page, "web").locator('[data-registration-controls="web"]')).toBeVisible();
-};
-export const controlsOf = (page: Page) => tabRegistration(page, "web").locator('[data-registration-controls="web"]');
 export const lifecycle = (fixture: AccountFixture) => fixture.lifecycleCalls.map(call => [call.operation, call.body]);
 
 /** Literals the store holds; none of them may reach the page unless a values read asked for it. */

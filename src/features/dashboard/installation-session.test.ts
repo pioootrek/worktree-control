@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest";
 
-import type { ProjectListItem, ProjectStatusResult, RegistrationSummary } from "@/features/projects/project-reads-client";
+import type { ProjectListItem, ProjectStatusResult, RegistrationSummary, SessionDescription } from "@/features/projects/project-reads-client";
 import type { Outcome } from "@/features/projects/read-outcome";
-import { completeListing, installationCredential, listedEntries, listedProjects, MAX_LISTED_REGISTRATIONS, needsList, OPEN_ACCESS, projectsToRead, registrationParents, relist } from "./installation-session";
+import { completeListing, installationCredential, listedEntries, listedProjects, MAX_LISTED_REGISTRATIONS, needsList, OPEN_ACCESS, projectsToRead, registrationParents, relist, withSameRights } from "./installation-session";
 
 const TOKEN = `wsi_11111111-1111-4111-8111-111111111111_${"a".repeat(64)}`;
 
@@ -91,6 +91,27 @@ describe("relist", () => {
   it("takes a parentless entry's detail from the list itself", () => {
     const previous = [item(null, "Solo", [detail("solo", { startedAt: "2026-01-01T00:00:00Z" })])];
     expect(relist([item(null, "Solo", [detail("solo")])], previous)[0].registrations[0]).toMatchObject({ startedAt: null });
+  });
+});
+
+describe("withSameRights", () => {
+  const described = (rights: Record<string, string[]>, fullAuthority = false) =>
+    ({ fullAuthority, projects: Object.entries(rights).map(([projectId, permissions]) => ({ projectId, permissions })) }) as unknown as SessionDescription;
+  const previous = [item("k", "K", [detail("kept")]), item("m", "M", [detail("changed")])];
+  const before = described({ k: ["project:read", "config:read"], m: ["project:read", "config:read"] });
+
+  it("drops the detail of a project whose rights changed, in either direction, so that its status is read again", () => {
+    const now = described({ k: ["config:read", "project:read"], m: ["project:read"] });
+    expect(withSameRights(previous, before, now)).toEqual([previous[0]]);
+    expect(withSameRights(previous, now, before)).toEqual([previous[0]]);
+    const listed = relist([item("k", "K", [registration("kept")]), item("m", "M", [registration("changed")])], withSameRights(previous, before, now));
+    expect(projectsToRead(listed, new Set())).toEqual(["m"]);
+  });
+
+  it("keeps everything of a session whose rights are the same", () => {
+    expect(withSameRights(previous, before, before)).toEqual(previous);
+    expect(withSameRights(previous, null, before)).toEqual(previous);
+    expect(withSameRights(previous, described({}, true), described({ k: ["project:read"] }, true))).toEqual(previous);
   });
 });
 

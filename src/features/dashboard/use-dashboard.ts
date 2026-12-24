@@ -22,7 +22,9 @@ import type { SystemMutationId } from "@/shared/contracts/system-operations";
 import type { McpDiagnosticsDto } from "@/shared/contracts/system-results";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { UNKNOWN_MCP_STATUS } from "./defaults";
-import { completeListing, listedEntries, listedProjects, needsList, projectsToRead, registrationParents, relist, type ListedProject } from "./installation-session";
+import {
+  completeListing, listedEntries, listedProjects, needsList, projectsToRead, registrationParents, relist, withSameRights, type ListedProject,
+} from "./installation-session";
 import {
   afterGap, EVERYTHING, isIdle, mergePlan, nextReads, NOTHING, NOTHING_UNREAD, ON_FOCUS, passing, permittedFlags, planAfter, planFor, RETRY_FIRST_MS, RETRY_MAX_MS,
   SCAN_INTERVAL_MS, scannedIn, scopeSize, type Demand, type ListedPlan, type RefreshPlan,
@@ -129,6 +131,8 @@ export function useWorkspace(session: WorkspaceSession | null, view: Demand & {
   const [describedAs, setDescribedAs] = useState<SessionDescription | null>(null);
   /** The registry as last read, with the detail entries of its projects. */
   const registry = useRef<readonly ProjectListItem[]>([]);
+  /** The description its last listing was read under. */
+  const registryRights = useRef<SessionDescription | null>(null);
   /** The registry refused the session or answered untrustworthily: nothing is known about projects, which is not "no projects". */
   const [projectsUnavailable, setProjectsUnavailable] = useState(false);
   /** Projects or registrations the joined view cannot show completely. */
@@ -236,6 +240,7 @@ export function useWorkspace(session: WorkspaceSession | null, view: Demand & {
     description.current = null;
     binding.current = null;
     registry.current = [];
+    registryRights.current = null;
     store.current = EMPTY_DATA;
   }, []);
 
@@ -399,7 +404,7 @@ export function useWorkspace(session: WorkspaceSession | null, view: Demand & {
       const items = await listAllProjects(credential, signal, tab);
       if (!current()) return null;
       setProjectsListed(true);
-      return { options: { credential, tab, signal, fatal }, items: relist(items, registry.current) };
+      return { options: { credential, tab, signal, fatal }, items: relist(items, withSameRights(registry.current, registryRights.current, answer)) };
     };
 
     /** What the session's reads use once a listing proved the credential; null before. */
@@ -474,6 +479,7 @@ export function useWorkspace(session: WorkspaceSession | null, view: Demand & {
       const structure = await readConfigurations(next.read.configuration, { ...options, structure: true, discover: () => false });
       if (!current()) return;
       registry.current = completed.items;
+      if (listed) registryRights.current = description.current;
       miss({
         details: new Set([...completed.failures].filter(([, failure]) => passing({ ok: false, failure })).map(([id]) => id)),
         configuration: new Set([...structure].filter(([, read]) => passing(read.configuration)).map(([id]) => id)),

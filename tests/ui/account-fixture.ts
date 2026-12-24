@@ -32,8 +32,10 @@ import { accountOperationsFixture, answerAccountOperation, publicError, type Acc
 import { createCoordination, isCoordinationOperation, type CoordinationCredential, type CoordinationFixture } from "./coordination-fixture";
 import { answerSubscription, installEventStreams, isEventSubscription, quiet, type FixtureEventSubscriptions } from "./event-fixture";
 import { answerSystem, createSystem, isSystemOperation, type FixtureSystem, type RetainedAnswers, type SystemCall, type SystemRegistration, type SystemStore } from "./system-fixture";
-import { admitTestRun, decideTestRun, isKeyedTestRunWrite, isTestRunMutation, isTestRunOperation, type FixtureTestRun } from "./test-run-fixture";
-import type { ServerCapacityStatus } from "../../src/shared/contracts";
+import {
+  admitTestRun, decideTestRun, isKeyedTestRunWrite, isTestRunMutation, isTestRunOperation, type FixtureTestQueue, type FixtureTestRun,
+} from "./test-run-fixture";
+import type { RuntimeResourceMetrics, ServerCapacityStatus } from "../../src/shared/contracts";
 import type { GodotWebConfig } from "../../src/shared/contracts/godot-web";
 
 /**
@@ -190,7 +192,7 @@ export interface AccountFixtureOptions {
   knowledge?: (call: KnowledgeCall) => KnowledgeAnswer;
   /** The session's fresh-login state as `session.describe` reports it; stale when omitted. */
   freshLogin?: SessionDescription["freshLogin"];
-  /** The account's installation permissions, as `session.describe` lists them; none when omitted. */
+  /** The account's installation permissions, as `session.describe` lists them; when omitted all of them with `accountOperations`, whose view needs them, and otherwise none. */
   installationPermissions?: readonly InstallationPermission[];
   /** State of `/api/operations/account.*`; a fresh default store when omitted. */
   accountOperations?: AccountOperationsFixture;
@@ -263,6 +265,10 @@ export interface AccountFixture {
   events: FixtureEventSubscriptions;
   /** The installation's server limit and occupied slots. */
   serverCapacity: ServerCapacityStatus;
+  /** The test queue's limit and what runs in it beside the runs of `projects`. */
+  testQueue: FixtureTestQueue;
+  /** The polls of the running servers' samples, each with its coordination presentation. */
+  metricsCalls: Array<string | null>;
   /** Answer (or, without an answer, abort) every held request for a path, or for all paths. Settles once delivered. */
   releaseHeld(path?: string, answer?: { status: number; json: unknown }): Promise<void>;
   establish(): void;
@@ -379,6 +385,8 @@ export interface FixtureRegistration extends Omit<RegistrationStatus, "registrat
   configuration?: FixtureConfiguration;
   /** Its test runs (D3-7), newest first; none when omitted. Never released by a project read. */
   testRuns?: FixtureTestRun[];
+  /** The sample of its running server, as `runtime.metrics` releases it; idle when omitted. */
+  resources?: RuntimeResourceMetrics;
   /** What the system operations (D3-8a) release for it; nothing measured, no log line and no Godot Web when omitted. */
   system?: FixtureRegistrationSystem;
 }
@@ -441,6 +449,9 @@ export function defaultProjects(): FixtureProject[] {
 /** The controller's bounds for these reads (contract: project reads). */
 const MAX_REGISTRATIONS = 16;
 const MAX_WORKTREES = 64;
+const NO_RESOURCES: RuntimeResourceMetrics = {
+  status: "idle", currentRssBytes: null, peakRssBytes: null, cpuPercent: null, processCount: null, sampledAt: null, sampleAgeSeconds: null, warningThresholdBytes: null, history: [],
+};
 const ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$/;
 
 const asProject = (value: string) => value as ProjectId;
@@ -477,6 +488,47 @@ function detail(registration: FixtureRegistration, held: readonly ProjectPermiss
     ...(claim === "own" && ownClaim && manages ? { ownClaim } : {}),
     ...(claim === "other" && forceReleaseClaimId !== undefined && held.includes("runtime:administer") ? { forceReleaseClaimId } : {}),
   };
+}
+
+/** What discovery reads of a tree beside its status; a test names what it needs on the tree itself. */
+const insightsOf = (tree: DiscoveredWorktree) =>
+  tree.insights ?? { lastCommitAt: null, merged: false, mergedInto: "main", isDefaultBranch: tree.branch === "main", lastLaunchedAt: null };
+
+/** One registration's trees with their insights, 64 at a time in the fixture's order; a page after a tree that is gone is `resource_changed`. */
+function registrationTrees(visible: readonly FixtureProject[], body: Record<string, unknown>): { status: number; json: unknown } {
+  const { registrationId, insights, afterWorktreePath: after } = body;
+  if (!exactKeys(body, ["registrationId", "insights"], ["afterWorktreePath"]) || typeof registrationId !== "string" || insights !== true) return invalid();
+  const project = visible.find(entry => entry.registrations.some(registration => registration.registrationId === registrationId));
+  if (!project) return notFound();
+  const found = project.registrations.find(registration => registration.registrationId === registrationId)!.discovered
+    ?? { discovery: "complete" as const, worktrees: [], worktreesTruncated: false };
+  const start = after === undefined ? 0 : found.worktrees.findIndex(tree => tree.path === after) + 1;
+  if (after !== undefined && start === 0) return publicError("conflict", 409, "resource_changed", "none", null);
+  const worktrees = found.worktrees.slice(start, start + MAX_WORKTREES).map(tree => ({ ...tree, insights: insightsOf(tree) }));
+  const json: ProjectWorktreesResult = {
+    projectId: asProject(project.projectId),
+    registrations: [{
+      registrationId: asRegistration(registrationId), discovery: found.discovery, worktrees,
+      worktreesTruncated: start + MAX_WORKTREES < found.worktrees.length || found.worktreesTruncated,
+    }],
+    registrationsTruncated: false,
+  };
+  return { status: 200, json };
+}
+
+/** The resource samples of the registrations the account may read, in ID order. */
+function answerMetrics(projects: readonly FixtureProject[], body: unknown): { status: number; json: unknown } {
+  let input: { limit: number; cursor: string | null };
+  try { input = parseRuntimeInput("runtime.metrics", body); } catch { return invalid(); }
+  const readable = projects.filter(project => permissionsOf(project).includes("project:read"));
+  if (readable.length === 0) return publicError("forbidden", 403, "permission_denied", "none", null);
+  const rest = readable.flatMap(project => project.registrations).filter(({ registrationId }) => input.cursor === null || registrationId > input.cursor)
+    .sort((left, right) => (left.registrationId < right.registrationId ? -1 : 1));
+  const page = rest.slice(0, input.limit);
+  return { status: 200, json: {
+    items: page.map(registration => ({ registrationId: registration.registrationId, resources: registration.resources ?? NO_RESOURCES })),
+    nextCursor: rest.length > page.length ? page[page.length - 1]!.registrationId : null,
+  } };
 }
 
 /**
@@ -536,6 +588,7 @@ export function answerProjectRead(projects: FixtureProject[], accountId: string,
       return { status: 200, json };
     }
     case "project.worktrees": {
+      if ("registrationId" in body) return registrationTrees(visible, body);
       if (!exactKeys(body, ["projectId"])) return invalid();
       const project = find(body.projectId);
       if (!project) return notFound();
@@ -1156,13 +1209,19 @@ const testRunPermissions = (operation: TestRunOperationId): readonly ProjectPerm
     : isTestRunMutation(operation) ? ["tests:run"] : ["tests:read"];
 
 /** Decides one admitted test-run operation: visibility and permission on the run's project, then the shared store. */
-function decideAccountTestRun(projects: FixtureProject[], call: TestRunCall, input: Parameters<typeof decideTestRun>[1], clock: { runs: number }): ReturnType<typeof decideTestRun> {
+function decideAccountTestRun(fixture: Pick<AccountFixture, "projects" | "installationPermissions" | "testQueue">, call: TestRunCall,
+  input: Parameters<typeof decideTestRun>[1], clock: { runs: number }): ReturnType<typeof decideTestRun> {
+  const { projects } = fixture;
   const effect = isTestRunMutation(call.operation) ? "not_started" : null;
   const registrations = projects.flatMap(project => project.registrations.map(registration => ({ project, registration })));
   const { registrationId, runId, leftRunId, rightRunId } = call.body;
   const holding = (id: unknown) => registrations.find(({ registration }) => registration.testRuns?.some(run => run.runId === id));
   // A comparison addresses two runs, each decided on its own project; every other operation one registration or run.
-  const targets = call.operation === "test_run.compare" ? [holding(leftRunId), holding(rightRunId)]
+  // The queue belongs to no project: any readable project shows it, and only the installation's settings change it.
+  const ofQueue = call.operation === "test_queue.read" || call.operation === "test_queue.set";
+  if (ofQueue && !(call.operation === "test_queue.set" ? fixture.installationPermissions.includes("settings:write")
+    : projects.some(project => permissionsOf(project).includes("project:read")))) return publicError("forbidden", 403, "permission_denied", "none", effect);
+  const targets = ofQueue ? [] : call.operation === "test_run.compare" ? [holding(leftRunId), holding(rightRunId)]
     : [registrations.find(({ registration }) => registration.registrationId === registrationId) ?? holding(runId)];
   if (targets.some(target => target === undefined)) return publicError("not_found", 404, "resource_not_found", "none", effect);
   for (const target of targets) {
@@ -1178,7 +1237,7 @@ function decideAccountTestRun(projects: FixtureProject[], call: TestRunCall, inp
         worktrees: Object.keys(presets).map(path => ({ path, head: "abcdef123456", dirty: false })),
       };
     }),
-    queue: { limit: 1, running: 0, queued: 0 },
+    queue: fixture.testQueue,
     claim: id => {
       const found = registrations.find(({ registration }) => registration.registrationId === id)?.registration;
       if (found?.ownClaim) return { relation: "own", claimId: found.ownClaim.claimId, worktreePath: found.ownClaim.worktreePath };
@@ -1239,7 +1298,7 @@ export async function mountAccount(page: Page, options: AccountFixtureOptions = 
     projectReadOverride: null,
     freshLogin: options.freshLogin ?? STALE_LOGIN,
     knowledgeCalls: [],
-    installationPermissions: [...(options.installationPermissions ?? [])],
+    installationPermissions: [...(options.installationPermissions ?? (options.accountOperations ? ADMIN_INSTALLATION_PERMISSIONS : []))],
     mutationCalls: [],
     mutationOverride: null,
     committedMutations: new Map(),
@@ -1253,6 +1312,8 @@ export async function mountAccount(page: Page, options: AccountFixtureOptions = 
     system: createSystem(),
     events: { calls: [], refusal: null },
     serverCapacity: { enabled: false, limit: 2, used: 0, available: null, holders: [] },
+    testQueue: { limit: 1, running: 0, queued: 0 },
+    metricsCalls: [],
     async releaseHeld(path, answer) {
       const matching = held.filter(entry => path === undefined || entry.path === path);
       for (const entry of matching) held.splice(held.indexOf(entry), 1);
@@ -1470,6 +1531,15 @@ export async function mountAccount(page: Page, options: AccountFixtureOptions = 
             if (refused) return reply(refused);
             return reply((options.knowledge ?? defaultKnowledge)(knowledgeCall));
           }
+          if (operation === "runtime.metrics") {
+            const reply = (answer: { status: number; json: unknown }) => route.fulfill({ status: answer.status, json: answer.json, headers: { "Cache-Control": "no-store" } });
+            fixture.metricsCalls.push(headers["coordination-session"] ?? null);
+            if (headers.authorization !== undefined || headers["x-worktree-control-token"] !== undefined) {
+              fixture.errors.push("Resource samples read with a credential header");
+              return reply(publicError("unauthenticated", 401, "invalid_credential", "reauthenticate", null));
+            }
+            return reply(fixture.coordination.admit(request, operation, cookieCredential()) ?? answerMetrics(fixture.projects, body));
+          }
           if (operation !== null) {
             if (projectCall) {
               const reply = (answer: { status: number; json: unknown }) => route.fulfill({ status: answer.status, json: answer.json, headers: { "Cache-Control": "no-store" } });
@@ -1566,7 +1636,7 @@ export async function mountAccount(page: Page, options: AccountFixtureOptions = 
                 if (earlier) return reply(earlier.operation === name && earlier.body === fingerprint ? earlier.answer : mutationRefusal("conflict", 409, "idempotency_conflict"));
               }
               const decide = () => {
-                const { problem, ...answer } = decideAccountTestRun(fixture.projects, testRunCall, admitted.input, testRunClock);
+                const { problem, ...answer } = decideAccountTestRun(fixture, testRunCall, admitted.input, testRunClock);
                 if (problem) fixture.errors.push(problem);
                 if (keyed && answer.status === 200) {
                   // A retained answer is a snapshot: later changes of the store never reach a replay.
