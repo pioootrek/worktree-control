@@ -60,10 +60,10 @@ select **Read the worktrees again**. See [when the dashboard reads Git](#when-th
 
 Select **Find a command**, or press `Ctrl+K` (`⌘K` on a Mac). Type part of a
 command, a project or a path. You can open a view, choose a project or
-worktree, and act on the current worktree. The current worktree is the worktree you last
-focused in the list or chose in the palette. If there is none, it is the one
-with the running server, then the one you claimed. A command you cannot use
-now stays in the list with the reason.
+worktree, and act on the current worktree: the one you last focused in the
+list or chose in the palette. If there is none, it is the one with the running
+server, then the one you claimed. A command you cannot use now stays in the
+list with the reason.
 
 Some commands depend on the view:
 
@@ -104,9 +104,9 @@ browser or screen reader, open **Keyboard shortcuts** and turn off
 ## Copy and compare
 
 Paths, branches, commits, addresses, ports and IDs have a copy button. The ID
-of your own claim is in the details of its worktree. With a mouse
-it appears when you point at the value. If the browser does not allow
-copying, the dashboard selects the text so you can copy it yourself.
+of your own claim is in the details of its worktree. With a mouse, the button
+appears when you point at the value. If the browser does not allow copying,
+the dashboard selects the text so you can copy it yourself.
 
 The dashboard shows differences in the same way in these places:
 
