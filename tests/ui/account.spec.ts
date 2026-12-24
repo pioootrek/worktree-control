@@ -47,10 +47,13 @@ test("rejects a wrong password and signs in with the right one without storing a
 
 test("completes the TOTP challenge after a password sign-in", async ({ page }) => {
   await mountAccount(page, { totpCode: "123456" });
+  // Each step starts in its first field.
+  await expect(page.getByLabel("Email address")).toBeFocused();
   await page.getByLabel("Email address").fill("user@example.com");
   await page.getByLabel("Password", { exact: true }).fill("fixture-password");
   await page.getByRole("button", { name: "Sign in", exact: true }).click();
   await expect(page.getByRole("heading", { name: "Verification code" })).toBeVisible();
+  await expect(page.getByLabel("TOTP code")).toBeFocused();
 
   await page.getByLabel("TOTP code").fill("123456");
   await page.getByRole("button", { name: "Verify" }).click();
@@ -186,13 +189,21 @@ test("sign-out ends the session and leaves no stale project data", async ({ page
 });
 
 test("enrolling TOTP ends the session and returns to sign-in with a notice", async ({ page }) => {
+  const clipboard = await recordClipboard(page);
   await mountAccount(page, { preAuthenticated: true, totpCode: "123456" });
   await expect(page.getByRole("heading", { name: "Fixture Web" })).toBeVisible();
 
   await page.getByRole("tab", { name: "Security" }).click();
   await page.getByLabel("Confirm with password").fill("fixture-password");
   await page.getByRole("button", { name: "Enable TOTP" }).click();
-  await expect(page.getByLabel("Authenticator app URI")).toHaveValue(/otpauth:\/\/totp\//);
+  const uri = page.getByLabel("Authenticator app URI");
+  await expect(uri).toHaveValue(/otpauth:\/\/totp\//);
+  // The second step has the focus on what the app needs; it is copied only on request.
+  await expect(uri).toBeFocused();
+  await expect(page.locator('[aria-current="step"]').filter({ hasText: en("account.totpStep.add") })).toHaveCount(1);
+  expect(await clipboard()).toEqual([]);
+  await page.getByRole("button", { name: en("account.totpUriCopy"), exact: true }).click();
+  await expect.poll(clipboard).toEqual([await uri.inputValue()]);
   await page.getByLabel("TOTP code").fill("123456");
   await page.getByRole("button", { name: "Verify" }).click();
 
@@ -208,6 +219,7 @@ test("registers a passkey in two steps and returns to sign-in", async ({ page })
 
   await page.getByRole("button", { name: "Register a passkey" }).click();
   await expect(page.getByText("Passkey created. Confirm it to finish registration.")).toBeVisible();
+  await expect(page.locator('[aria-current="step"]').filter({ hasText: en("account.passkeyStep.confirm") })).toHaveCount(1);
   await page.getByRole("button", { name: "Confirm passkey" }).click();
   await expect(page.getByRole("heading", { name: "Account sign-in" })).toBeVisible();
   await expect(page.getByText("The passkey was registered. Sign in again.")).toBeVisible();
