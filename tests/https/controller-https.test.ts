@@ -201,7 +201,11 @@ async function openEventStream(options: { port: number; ca: Buffer; token: strin
       },
     }, (response) => {
       let text = "";
-      const answer = () => resolveStream({ status: response.statusCode ?? 0, text, open: !response.complete, close: () => request.destroy() });
+      const answer = () => {
+        // A held stream must stay open until its client closes it.
+        request.setTimeout(0);
+        resolveStream({ status: response.statusCode ?? 0, text, open: !response.complete, close: () => request.destroy() });
+      };
       response.setEncoding("utf8");
       response.on("data", (chunk) => {
         text += chunk;
