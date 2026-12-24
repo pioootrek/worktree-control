@@ -11,6 +11,9 @@ pre-1.0: the CLI, configuration and data model may change between minor versions
   are finalized and exits 0 only when all of them passed. One background
   command replaces repeated 20-second status waits. See
   [test run administration](docs/test-run-administration.md).
+- **`list_test_presets` for one worktree.** Compatibility MCP sessions can pass
+  an exact `worktreePath`. Without it, a project with many worktrees returns
+  every preset of each, which can exceed the size a client accepts.
 - **Node.js presets from the repository manifest, with allowlisted arguments.**
   `scripts/worktree-control-presets.json` accepts an optional `node` section
   that adds `package.json` scripts outside the default names (for example
