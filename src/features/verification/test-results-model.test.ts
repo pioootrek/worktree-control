@@ -1,11 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { dashboardFixture } from "../../../tests/ui/dashboard-fixture";
+import { browserSnapshot, dashboardFixture } from "../../../tests/ui/dashboard-fixture";
 import { fixtureRunId, fixtureRunTime, summaryOf, testRunFixture, type FixtureTestRun } from "../../../tests/ui/test-run-fixture";
+import { NO_DISCOVERY } from "@/features/projects/registration-snapshot";
 import { executionResult, latestTestResults, runsAvailability, testResults } from "./test-results-model";
 
 /** The fixture's `web` snapshot with `runs` as the registry's history released them. */
 function snapshotWith(runs: FixtureTestRun[], id = "web") {
-  const snapshot = structuredClone(dashboardFixture().projects[0]);
+  const snapshot = browserSnapshot(dashboardFixture().projects[0]);
   snapshot.project.id = id;
   return { ...snapshot, tests: { runs: runs.map(run => summaryOf({ ...run, registrationId: id })), failure: null, truncated: false } };
 }
@@ -30,7 +31,7 @@ describe("test result presentation", () => {
     expect(latest.filter((r) => r.failed)).toHaveLength(1);
   });
 
-  it("only calls source current with a clean matching identity and fresh metadata", () => {
+  it("only calls source current with a clean matching identity and a current discovery", () => {
     const snapshot = snapshotWith([]);
     const head = snapshot.worktrees[0].head;
     snapshot.tests = { ...snapshot.tests, runs: [summaryOf(matched(head))] };
@@ -39,11 +40,16 @@ describe("test result presentation", () => {
     expect(testResults([snapshot])[0]).toMatchObject({ freshness: "unknown", reasons: ["current_dirty"] });
     snapshot.worktrees[0].dirty = false; snapshot.worktrees[0].head = "new-head";
     expect(testResults([snapshot])[0]).toMatchObject({ freshness: "older", reasons: ["head_changed"] });
-    snapshot.worktrees[0].head = head; snapshot.metadata!.status = "stale";
-    expect(testResults([snapshot])[0]).toMatchObject({ freshness: "unknown", reasons: ["metadata_stale"], sourceAtRun: "observed_match" });
-    snapshot.metadata!.status = "fresh"; snapshot.worktrees[0].statusError = "git timeout";
+    snapshot.worktrees[0].head = head; snapshot.discovery.result = "unavailable";
+    expect(testResults([snapshot])[0]).toMatchObject({ freshness: "unknown", reasons: ["discovery_unavailable"], sourceAtRun: "observed_match" });
+    snapshot.discovery = { ...snapshot.discovery, result: "complete", loading: true };
+    expect(testResults([snapshot])[0]).toMatchObject({ freshness: "unknown", reasons: ["discovery_loading"] });
+    // Another tree's unread status says nothing of this one; this one's own does.
+    snapshot.discovery = { ...snapshot.discovery, result: "partial", loading: false };
+    expect(testResults([snapshot])[0].freshness).toBe("current");
+    snapshot.worktrees[0].dirty = null;
     expect(testResults([snapshot])[0]).toMatchObject({ freshness: "unknown", reasons: ["status_error"] });
-    delete snapshot.worktrees[0].statusError;
+    snapshot.worktrees[0].dirty = false;
     // A run that observed local changes never certifies the source, even at the same HEAD.
     snapshot.tests = { ...snapshot.tests, runs: [summaryOf(matched(head, { sourceIdentity: { head, statusDigest: "dirty", dirty: true } }))] };
     expect(testResults([snapshot])[0]).toMatchObject({ freshness: "unknown", reasons: ["observed_dirty"] });
@@ -72,14 +78,17 @@ describe("test result presentation", () => {
     expect(latestTestResults(testResults([snapshot]))).toEqual([]);
   });
 
-  it("shows both known local changes and missing current metadata without certifying freshness", () => {
+  it("shows both known local changes and a failed discovery without certifying freshness", () => {
     const snapshot = snapshotWith([]);
     snapshot.tests = { ...snapshot.tests, runs: [summaryOf(matched(snapshot.worktrees[0].head))] };
     snapshot.worktrees[0].dirty = true;
-    delete snapshot.metadata;
-    expect(testResults([snapshot])[0]).toMatchObject({ freshness: "unknown", reasons: ["current_dirty", "metadata_missing"] });
+    snapshot.discovery.result = "unavailable";
+    expect(testResults([snapshot])[0]).toMatchObject({ freshness: "unknown", reasons: ["current_dirty", "discovery_unavailable"] });
     snapshot.worktrees = [];
     expect(testResults([snapshot])[0].reasons).toContain("missing_worktree");
+    // Before the first discovery nothing is known to be missing.
+    snapshot.discovery = NO_DISCOVERY;
+    expect(testResults([snapshot])[0].reasons).toEqual(["discovery_missing"]);
   });
 
   it("offers counts only once a registration's runs were read", () => {

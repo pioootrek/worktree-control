@@ -2,7 +2,6 @@ import { existsSync } from "node:fs";
 import { resolve, sep } from "node:path";
 
 import type { Page, Request, Route } from "@playwright/test";
-import type { AggregateProjectSnapshot as ProjectSnapshot } from "../../src/shared/contracts";
 import { installationPermissions, projectPermissions } from "../../src/shared/contracts/operations";
 import { claimOperationIds, parseClaimInput, type ClaimOperationId } from "../../src/shared/contracts/claims";
 import { parseRuntimeInput, runtimeMutationIds, type RuntimeMutationId } from "../../src/shared/contracts/runtime-operations";
@@ -11,12 +10,13 @@ import {
 } from "../../src/shared/contracts/project-mutations";
 import { parseConfigurationInput, type ConfigurationMutationId, type ConfigurationOperationId } from "../../src/shared/contracts/configuration-operations";
 import {
-  decideConfiguration, isConfigurationMutation, isConfigurationOperation, releasedDashboard,
+  decideConfiguration, discoveredWorktrees, isConfigurationMutation, isConfigurationOperation,
   type ConfigurationContext, type FixtureDashboard, type FixtureSnapshot,
 } from "./configuration-fixture";
 import { admitTestRun, decideTestRun, isKeyedTestRunWrite, isTestRunOperation, type TestRunContext } from "./test-run-fixture";
 import type { TestRunOperationId } from "../../src/shared/contracts/test-run-operations";
-import { answerSystem, createSystem, isSystemOperation, type SystemStore } from "./system-fixture";
+import { answerSubscription, installEventStreams, isEventSubscription, type FixtureEventSubscriptions } from "./event-fixture";
+import { answerSystem, createSystem, disabledDiagnostics, isSystemOperation, type SystemStore } from "./system-fixture";
 import {
   COORDINATION_HEADER, createCoordination, installationIdentity, isCoordinationOperation,
   type CoordinationCredential, type CoordinationFixture, type OperationAnswer,
@@ -27,9 +27,10 @@ export {
   type FixtureTestQueue, type FixtureTestRun,
 } from "./test-run-fixture";
 export {
-  configurationValueReads, configurationValueWrites, isConfigurationMutation, isConfigurationOperation, releasedDashboard, releasedSnapshot, storedLiterals,
+  browserSnapshot, configurationValueReads, configurationValueWrites, isConfigurationMutation, isConfigurationOperation, storedLiterals,
   type FixtureDashboard, type FixtureEnvironment, type FixtureEnvironmentProfile, type FixtureProject, type FixtureSnapshot, type FixtureTestProfile,
 } from "./configuration-fixture";
+export { emitChange, emitEvent, emitKnowledgeChange, endStreams, openedStreams, openStreams } from "./event-fixture";
 
 const worktreePath = "/fixture/web";
 const now = "2026-01-01T12:00:00.000Z";
@@ -50,7 +51,7 @@ export interface FixtureRegistryProject {
 
 /**
  * An active claim of the fixture registry (D3-4): `own` is held by the page's coordination session, `other` by
- * another session. Claims live here, never on a snapshot: the aggregate carries none.
+ * another session. Claims live here, never on a snapshot.
  */
 export interface FixtureClaim {
   relation: "own" | "other";
@@ -65,7 +66,7 @@ export interface FixtureClaim {
 /** A claim ID of the fixture, numbered. */
 export const fixtureClaimId = (n: number) => `0a1b2c3d-0000-4000-8000-${String(n).padStart(12, "0")}`;
 
-/** How the fixture registry (`project.list`, `project.status`) relates to the aggregate snapshots. */
+/** What the fixture registry (`project.list`, `project.status`) says of the stored snapshots. */
 export interface FixtureRegistry {
   /** Active claims by registration ID. Claim operations change it; a fixture may start with some. */
   claims?: Record<string, FixtureClaim>;
@@ -74,10 +75,8 @@ export interface FixtureRegistry {
   names?: Record<string, string>;
   /** Registration ports the registry releases instead of the snapshot's port. */
   ports?: Record<string, number>;
-  /** Snapshots the registry does not list (the aggregate still returns them). */
+  /** Snapshots the registry does not list: every operation on them is refused as absent. */
   unlisted?: string[];
-  /** Listed registrations the aggregate does not return. */
-  withoutSnapshot?: string[];
   /** A `project.list` page larger than this is refused as `payload_too_large` / `response_too_large`. */
   maxPageItems?: number;
   /** Mapping versions by registration ID: 1 when omitted, null for a row not stamped yet. Mutations keep them. */
@@ -109,10 +108,13 @@ export type FixtureOperationApi = (request: Request, operation: string) =>
   Promise<OperationAnswer | "abort" | null> | OperationAnswer | "abort" | null;
 
 const MAX_PROJECT_REGISTRATIONS = 16;
+const MAX_PROJECT_WORKTREES = 64;
 /** The registration configuration suffixes retired by D3-6. */
 const RETIRED_CONFIGURATION_ROUTE = /^\/api\/projects\/[^/]+\/(tls|environment|environment-profiles|environment-profile-selection|test-environment-profiles|test-preset-profiles|test-preset-timeouts)(\/|$)/;
 /** The routes retired by D3-8a: storage, server limit, MCP diagnostics, directories and Godot Web are system operations. */
 const RETIRED_SYSTEM_ROUTE = /^\/api\/(mcp\/diagnostics|directories|settings\/capacity|projects\/[^/]+\/(godot-web|godot-web\/rebuild|storage\/refresh|storage\/cache))$/;
+/** The routes retired by D3-8b: the dashboard snapshot, its live sections, the event feed and the metadata refresh. */
+const RETIRED_DASHBOARD_ROUTE = /^\/api\/(dashboard(\/live)?|events|projects\/[^/]+\/metadata\/refresh)$/;
 /** The contract's project and registration ID grammar. */
 const ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$/;
 const operationError = (category: string, status: number, reason: string, retry: string) => ({ status, json: { error: { category, status, reason, retry, effect: null } } });
@@ -127,7 +129,7 @@ function mappingVersionOf(id: string, registry: FixtureRegistry): number | null 
   return versions && Object.hasOwn(versions, id) ? versions[id]! : 1;
 }
 
-function registrationSummary(snapshot: ProjectSnapshot, registry: FixtureRegistry) {
+function registrationSummary(snapshot: FixtureSnapshot, registry: FixtureRegistry) {
   const id = snapshot.project.id;
   const live = ["starting", "running", "stopping"].includes(snapshot.runtime.phase);
   const claim = registry.claims?.[id];
@@ -138,6 +140,12 @@ function registrationSummary(snapshot: ProjectSnapshot, registry: FixtureRegistr
     ...(claim ? { claimWorktreePath: claim.worktreePath } : {}),
   };
 }
+
+/** Where and since when a registration runs, and why it failed, as a detail entry and a parentless list entry carry it. */
+const placement = ({ project, runtime }: FixtureSnapshot) => ({
+  selectedWorktreePath: project.selectedWorktreePath, startedAt: runtime.startedAt, managedServer: project.launchPreset !== "none",
+  failure: runtime.phase === "failed" ? runtime.failure ?? { code: "unknown" } : null, repositoryPath: project.repositoryPath,
+});
 
 /** The claim fields of a detail entry and of a parentless list entry: the own claim or the force target, by relation. */
 function claimFields(claim: FixtureClaim | undefined) {
@@ -172,8 +180,8 @@ function registryItems(data: FixtureDashboard, registry: FixtureRegistry) {
       } };
     }),
     ...snapshots.filter(snapshot => !parented.has(snapshot.project.id)).map(snapshot => {
-      // A parentless registration has no status to carry its claim fields, so its list entry does.
-      const registration = { ...registrationSummary(snapshot, registry), ...claimFields(registry.claims?.[snapshot.project.id]) };
+      // A parentless registration has no status, so its list entry carries the detail.
+      const registration = { ...registrationSummary(snapshot, registry), ...placement(snapshot), ...claimFields(registry.claims?.[snapshot.project.id]) };
       return { key: `r:${registration.registrationId}`, project: null, all: [registration], item: { projectId: null, name: registration.name, status: null, registrations: [registration], registrationsTruncated: false } };
     }),
   ];
@@ -211,13 +219,16 @@ function installationCredential(request: Request, openMode: boolean, accepted: r
 }
 
 /**
- * The installation answer of `/api/operations/{session.describe,project.list,project.status}`
+ * The installation answer of `/api/operations/{session.describe,project.list,project.status,project.worktrees}`
  * once `installationCredential` accepted the request. Exported for a test that answers a mode the
  * mounted fixture does not serve, such as a switch to open mode under an open page.
  *
  * `project.status` pages a project's registrations 16 at a time in ID order, strictly after the
  * optional `afterRegistrationId` (an exclusive keyset: the anchor need not exist), in detail or
  * `compact` summary form, with the project's own `revision`.
+ *
+ * `project.worktrees` answers one registration with its insights, 64 trees at a time in the fixture's order; a page
+ * after a tree that is gone is `resource_changed`.
  */
 export function fixtureRegistryAnswer(request: Request, operation: string, data: FixtureDashboard, registry: FixtureRegistry, openMode: boolean): OperationAnswer {
   const headers = request.headers();
@@ -269,8 +280,7 @@ export function fixtureRegistryAnswer(request: Request, operation: string, data:
     const registrations = input.compact ? page : page.map(registration => {
       const snapshot = data.projects.find(candidate => candidate.project.id === registration.registrationId)!;
       return {
-        ...registration, selectedWorktreePath: snapshot.project.selectedWorktreePath, startedAt: snapshot.runtime.startedAt,
-        managedServer: snapshot.project.launchPreset !== "none", launch: { executable: snapshot.project.executable, args: [...snapshot.project.args] },
+        ...registration, ...placement(snapshot), launch: { executable: snapshot.project.executable, args: [...snapshot.project.args] },
         ...claimDetail(registry, registration.registrationId),
       };
     });
@@ -278,6 +288,24 @@ export function fixtureRegistryAnswer(request: Request, operation: string, data:
       projectId: entry.project.projectId, name: entry.project.name, status: entry.project.status ?? "active", revision: entry.project.revision ?? 1, writable: true,
       compact: input.compact, registrations, registrationsTruncated: rest.length > MAX_PROJECT_REGISTRATIONS,
     } };
+  }
+  if (operation === "project.worktrees") {
+    const input = body as { registrationId?: unknown; insights?: unknown; afterWorktreePath?: unknown };
+    if (!(exactKeys(body, ["registrationId", "insights"]) || exactKeys(body, ["registrationId", "insights", "afterWorktreePath"]))
+      || typeof input.registrationId !== "string" || input.insights !== true) return invalidRequest();
+    const { registrationId, afterWorktreePath: after } = input;
+    const entry = items.find(candidate => candidate.all.some(registration => registration.registrationId === registrationId));
+    if (!entry) return operationError("not_found", 404, "resource_not_found", "none");
+    const snapshot = data.projects.find(candidate => candidate.project.id === registrationId)!;
+    const answer = (discovery: string, worktrees: object[], worktreesTruncated: boolean) => ({ status: 200, json: {
+      projectId: entry.project?.projectId ?? null, registrations: [{ registrationId, discovery, worktrees, worktreesTruncated }], registrationsTruncated: false,
+    } });
+    if (snapshot.discoveryFails) return answer("unavailable", [], false);
+    const trees = discoveredWorktrees(snapshot);
+    const start = after === undefined ? 0 : trees.findIndex(tree => tree.path === after) + 1;
+    if (after !== undefined && start === 0) return operationError("conflict", 409, "resource_changed", "none");
+    const page = trees.slice(start, start + MAX_PROJECT_WORKTREES);
+    return answer(page.some(tree => tree.dirty === null) ? "partial" : "complete", page, start + MAX_PROJECT_WORKTREES < trees.length);
   }
   return operationError("not_found", 404, "unknown_operation", "none");
 }
@@ -429,9 +457,9 @@ function registrationSnapshot(id: string, name: string, repositoryPath: string, 
  * The store's decision on one parsed mutation, as the controller makes it for full installation authority
  * once the request was admitted: visibility (a registration the registry does not list is `not_found`), then
  * the declared preconditions (revision, mapping version, archived project, repository and port, claim and
- * running server), then the change. A success changes `data` (the aggregate's snapshots, keyed by
+ * running server), then the change. A success changes `data` (the snapshots, keyed by
  * registration ID) and `registry` (projects, membership, revisions and mapping versions) in place, so both
- * the next bootstrap and the dialog's own reads show it. A created, attached or moved registration is stamped
+ * the dashboard's next reads and the dialog's own show it. A created, attached or moved registration is stamped
  * with a mapping version above every earlier one; a detach removes only the machine registration.
  */
 function decideMutation(data: FixtureDashboard, registry: FixtureRegistry, clock: { stamp: number; created: number },
@@ -467,7 +495,7 @@ function decideMutation(data: FixtureDashboard, registry: FixtureRegistry, clock
     return { registrationId, projectId: project.projectId, name, port, mappingVersion };
   };
   /** A registration's settlement: a held claim, then a server that has not stopped. */
-  const unsettled = (snapshot: ProjectSnapshot) => registry.claims?.[snapshot.project.id] ? conflict("registration_claimed")
+  const unsettled = (snapshot: FixtureSnapshot) => registry.claims?.[snapshot.project.id] ? conflict("registration_claimed")
     : snapshot.runtime.phase === "stopped" || snapshot.runtime.phase === "failed" ? null : conflict("registration_busy");
   /** The registration's mapping checks: present, stamped and at the expected version. */
   const mapped = (input: { registrationId: string; expectedMappingVersion: number }) => {
@@ -550,13 +578,14 @@ function decideMutation(data: FixtureDashboard, registry: FixtureRegistry, clock
 /**
  * The default fixture: one parentless, stopped `web` registration with one worktree. Its stored configuration (launch
  * preset, TLS, profiles with their literals, test profiles, assignments and timeouts) and its discovered presets live
- * on the fixture's own snapshot type; the aggregate releases none of them (`releasedDashboard`).
+ * on the fixture's own snapshot type; each operation releases its own part.
  */
 export function dashboardFixture(): FixtureDashboard {
   return {
     capacity: { enabled: false, limit: 2, used: 0, available: null, holders: [] },
     testQueue: { limit: 1, running: 0, queued: 0 },
     mcp: { phase: "disabled", endpoint: null, transport: "streamable-http", network: "loopback", authentication: "bearer", activeSessions: 0 },
+    listen: "127.0.0.1:47831",
     projects: [{
       project: {
         id: "web", name: "Fixture Web", repositoryPath: worktreePath, port: 3000,
@@ -568,14 +597,13 @@ export function dashboardFixture(): FixtureDashboard {
         selectedWorktreePath: worktreePath, createdAt: now, updatedAt: now,
       },
       runtime: {
-        phase: "stopped", pid: null, worktreePath: null, startedAt: null, error: null, failure: null, logs: ["fixture ready"],
+        phase: "stopped", worktreePath: null, startedAt: null, failure: null, logs: ["fixture ready"],
         resources: { status: "idle", currentRssBytes: null, peakRssBytes: null, cpuPercent: null, processCount: null, sampledAt: null, sampleAgeSeconds: null, warningThresholdBytes: null, history: [] },
       },
       worktrees: [{ path: worktreePath, head: "abcdef123456", shortHead: "abcdef1", branch: "main", detached: false, locked: false, prunable: false, dirty: false }],
       storage: [],
       testPresets: [{ worktreePath, presets: [{ id: "node:test", name: "test", adapter: "node", profile: "unit", timeoutMs: 30_000 }], error: null }],
       testRuns: [],
-      metadata: { status: "fresh", lastSuccessfulAt: now, lastAttemptAt: now, retryAt: null, error: null },
     }],
   };
 }
@@ -617,15 +645,14 @@ export type FixtureReadApi = (url: URL) => Promise<{ status?: number; json: unkn
  * then the store. A success is retained under its key: the same key and body replays the retained
  * answer, another body is `conflict`/`idempotency_conflict`; a refusal retains nothing.
  * `mutations.override` replaces the decision for one call. The system operations (D3-8a) are recorded in
- * `system.calls`, apart from `operations`, and decided by `system-fixture`. The retired `POST /api/projects` and
- * `DELETE /api/projects/<id>` answer 404 and are reported in `errors`.
+ * `system.calls`, apart from `operations`, and decided by `system-fixture`; `project.worktrees`, a Git scan, in
+ * `scans`; event subscriptions in `events.calls`. A retired route answers 404 and is reported in `errors`.
  */
 export async function mountDashboard(
   page: Page,
   data = dashboardFixture(),
   options: {
-    /** `/api/dashboard` answers 503 once the default `web` registration was detached. */
-    failDashboardRefreshAfterDetach?: boolean; metadataRefreshFailures?: number; accessToken?: string; openWithToken?: boolean; openMode?: boolean;
+    accessToken?: string; openWithToken?: boolean; openMode?: boolean;
     readApi?: FixtureReadApi; origin?: string;
     /** Installation bearers the fixture accepts in token mode; the access token alone by default. */
     acceptedTokens?: string[];
@@ -656,6 +683,9 @@ export async function mountDashboard(
   const operations: FixtureOperationCall[] = [];
   /** The `runtime.metrics` polls, which `operations` leaves out. */
   const metricsCalls: FixtureOperationCall[] = [];
+  /** The Git scans (`project.worktrees`), so `operations` keeps the registry reads' exact sequence. */
+  const scans: FixtureOperationCall[] = [];
+  const events: FixtureEventSubscriptions = { calls: [], refusal: null };
   const mutations: FixtureMutations = { override: null, committed: new Map() };
   const mutationClock = { stamp: 0, created: 0 };
   /** Committed mutations by key (the runner's one key space): the operation, the body as sent and the retained answer, a snapshot. */
@@ -666,6 +696,7 @@ export async function mountDashboard(
   const tests: FixtureTestRuns = { calls: [], answered: [], override: null, committed: new Map() };
   const testClock = { runs: 100 };
   const system = createSystem();
+  system.diagnostics = () => ({ ...disabledDiagnostics(), server: data.mcp, listen: data.listen });
   const systemStore = (): SystemStore => ({
     capacity: data.capacity, installationPermissions: new Set(installationPermissions),
     registrations: data.projects.filter(({ project }) => !registry.unlisted?.includes(project.id)).map(snapshot => {
@@ -690,69 +721,9 @@ export async function mountDashboard(
   const webRoot = resolve("out");
   if (!existsSync(resolve(webRoot, "index.html"))) throw new Error("Run pnpm build before pnpm test:ui.");
   const requests: Array<{ path: string; method: string; body: unknown }> = [];
-  let metadataRefreshFailures = options.metadataRefreshFailures ?? 0;
   const errors: string[] = [];
   page.on("pageerror", (error) => errors.push(error.message));
-  await page.addInitScript(({ acceptedTokens, openMode }) => {
-    // The fixture owns event delivery; count subscriptions to catch accidental duplication.
-    const nativeFetch = window.fetch.bind(window);
-    const encoder = new TextEncoder();
-    const streams = new Set<{ send(frame: string): void; disconnect(): void }>();
-    const events = {
-      active: 0,
-      opened: 0,
-      lastKnowledgeToken: "",
-      version: { epoch: "fixture", revision: 0 },
-      lastUrl: "",
-      lastToken: "",
-      emit(type: string, data: unknown = {}) {
-        const frame = `event: ${type}\ndata: ${JSON.stringify(data)}\n\n`;
-        for (const stream of streams) stream.send(frame);
-      },
-      disconnect() { for (const stream of [...streams]) stream.disconnect(); },
-    };
-    Object.assign(window, { fixtureEvents: events });
-    window.fetch = (async (input, init) => {
-      const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url, window.location.href);
-      if (url.pathname !== "/api/events") return nativeFetch(input, init);
-      events.lastUrl = `${url.pathname}${url.search}`;
-      events.lastToken = new Headers(init?.headers).get("X-Worktree-Control-Token") ?? "";
-      events.lastKnowledgeToken = new Headers(init?.headers).get("Authorization") ?? "";
-      if (!openMode && !acceptedTokens.includes(events.lastToken)) return new Response("Unauthorized", { status: 401 });
-      let streamController: ReadableStreamDefaultController<Uint8Array>;
-      let connected = true;
-      const cleanup = () => {
-        if (!connected) return;
-        connected = false;
-        streams.delete(connection);
-        events.active -= 1;
-      };
-      const connection = {
-        send(frame: string) { if (connected) streamController.enqueue(encoder.encode(frame)); },
-        disconnect() {
-          if (!connected) return;
-          streamController.close();
-          cleanup();
-        },
-      };
-      const body = new ReadableStream<Uint8Array>({
-        start(controller) {
-          streamController = controller;
-          streams.add(connection);
-          events.active += 1;
-          events.opened += 1;
-          queueMicrotask(() => connection.send(`event: ready\ndata: ${JSON.stringify(events.version)}\n\n`));
-        },
-        cancel: cleanup,
-      });
-      init?.signal?.addEventListener("abort", () => {
-        if (!connected) return;
-        streamController.error(init.signal?.reason);
-        cleanup();
-      }, { once: true });
-      return new Response(body, { headers: { "Content-Type": "text/event-stream" } });
-    }) as typeof fetch;
-  }, { acceptedTokens, openMode });
+  await installEventStreams(page);
   const lifecycleClock: LifecycleClock = { claims: Object.keys(registry.claims ?? {}).length + 100 };
   /**
    * One claim or runtime mutation. Outside the contract (no key where one is required, a session-bound claim
@@ -1011,6 +982,10 @@ export async function mountDashboard(
           return route.fulfill({ status: answer.status, json: answer.json, ...(answer.headers ? { headers: answer.headers } : {}) }).catch(() => undefined);
         }
         // Configuration (D3-6) is recorded apart as well, and admitted like every other operation.
+        if (isEventSubscription(operation)) {
+          const answer = answerSubscription(events, callOf(request, operation, body), "refusal" in credential ? credential.refusal : null, errors);
+          return route.fulfill({ status: answer.status, json: answer.json }).catch(() => undefined);
+        }
         if (isConfigurationOperation(operation)) {
           const call = callOf(request, operation, body);
           configuration.calls.push(call);
@@ -1030,7 +1005,7 @@ export async function mountDashboard(
           // The page may have given up on the request meanwhile.
           return (answer === "abort" ? route.abort("connectionreset") : route.fulfill({ status: answer.status, json: answer.json })).catch(() => undefined);
         }
-        operations.push(callOf(request, operation, body));
+        (operation === "project.worktrees" ? scans : operations).push(callOf(request, operation, body));
         const refused = coordination.admit(request, operation, credential);
         if (isProjectMutation(operation)) return answerMutation(route, operation, operations.at(-1)!, refused);
         if (isClaimOperation(operation) || isRuntimeMutation(operation)) return answerLifecycle(route, operation, operations.at(-1)!, refused);
@@ -1049,32 +1024,14 @@ export async function mountDashboard(
         errors.push(`Retired system route ${request.method()} ${url.pathname}`);
         return route.fulfill({ status: 404, json: { error: "Not found" } });
       }
+      if (RETIRED_DASHBOARD_ROUTE.test(url.pathname)) {
+        errors.push(`Retired dashboard route ${request.method()} ${url.pathname}`);
+        return route.fulfill({ status: 404, json: { error: "Not found" } });
+      }
       if (!openMode && !acceptedTokens.includes(request.headers()["x-worktree-control-token"] ?? "")) {
         return route.fulfill({ status: 401, json: { error: "Missing fixture session" } });
       }
       if (request.method() === "GET") {
-        if (url.pathname === "/api/dashboard") {
-          if (options.failDashboardRefreshAfterDetach && !data.projects.some(({ project }) => project.id === "web")) {
-            return route.fulfill({ status: 503, json: { error: "Fixture dashboard refresh failed" } });
-          }
-          const withoutSnapshot = new Set(registry.withoutSnapshot ?? []);
-          return route.fulfill({ json: releasedDashboard({ ...data, projects: data.projects.filter(({ project }) => !withoutSnapshot.has(project.id)) }) });
-        }
-        if (url.pathname === "/api/dashboard/live") {
-          const sections = new Set(url.searchParams.getAll("section"));
-          const wanted = url.searchParams.getAll("project");
-          const live = wanted.length ? data.projects.filter(({ project }) => wanted.includes(project.id)) : data.projects.slice(0, 1);
-          // Runs and the queue are the `test_run.*` and `test_queue.*` operations' alone (D3-7).
-          if (sections.has("tests")) errors.push("Retired live section tests requested");
-          return route.fulfill({ json: {
-            projects: live.map(snapshot => ({
-              projectId: snapshot.project.id,
-              ...(sections.has("runtime") ? { runtime: snapshot.runtime, webExport: snapshot.webExport ?? null } : {}),
-              ...(sections.has("storage") ? { storage: snapshot.storage } : {}),
-            })),
-            ...(sections.has("controller") ? { capacity: data.capacity } : {}),
-          } });
-        }
         const read = await options.readApi?.(url);
         // The browser may abort a superseded read before a delayed fixture answers.
         if (read) return route.fulfill({ status: read.status ?? 200, json: read.json }).catch(() => undefined);
@@ -1092,18 +1049,7 @@ export async function mountDashboard(
         errors.push(`Retired test route ${request.method()} ${url.pathname}`);
         return route.fulfill({ status: 404, json: { error: "Not found" } });
       }
-      const snapshot = data.projects[0];
-      switch (url.pathname) {
-        case "/api/projects/web/metadata/refresh":
-          if (metadataRefreshFailures > 0) {
-            metadataRefreshFailures -= 1;
-            return route.fulfill({ status: 503, json: { error: "Fixture Git refresh failed" } });
-          }
-          snapshot.metadata = { status: "fresh", lastSuccessfulAt: now, lastAttemptAt: now, retryAt: null, error: null };
-          break;
-        default: return route.fulfill({ status: 400, json: { error: "Unconfigured fixture mutation" } });
-      }
-      return route.fulfill({ json: {} });
+      return route.fulfill({ status: 400, json: { error: "Unconfigured fixture mutation" } });
     }
     const file = resolve(webRoot, "." + (url.pathname === "/" ? "/index.html" : decodeURIComponent(url.pathname)));
     if (!file.startsWith(webRoot + sep) || !existsSync(file)) return route.fulfill({ status: 404, body: "Missing static asset" });
@@ -1111,5 +1057,5 @@ export async function mountDashboard(
   });
   await options.beforeGoto?.();
   await page.goto(options.openWithToken === false ? `${origin}/` : `${origin}/#token=${accessToken}`);
-  return { requests, errors, operations, metricsCalls, coordination, mutations, configuration, tests, system };
+  return { requests, errors, operations, scans, metricsCalls, coordination, mutations, configuration, tests, system, events };
 }

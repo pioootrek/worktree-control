@@ -268,6 +268,8 @@ export function useDashboard(sessionsActive = false) {
     if (refused) {
       projectsLoaded.current = false;
       registry.current = [];
+      // The holders' names come back with the projects.
+      owed.current = mergePlan(owed.current, { capacity: true });
       setListedSession(null);
       update(current => ({ ...current, projects: [], capacity: { ...current.capacity, holders: [] } }));
       setIncompleteProjects([]);
@@ -372,6 +374,12 @@ export function useDashboard(sessionsActive = false) {
       return { options: { credential, tab: coordination, signal, fatal }, items: relist(listed, registry.current) };
     };
 
+    /** What the session's reads use once a listing proved the credential; null before. */
+    const boundOptions = (): RefreshReadOptions | null => {
+      const binding = sessionBinding.current;
+      return binding?.generation === owner ? { credential: binding.credential, tab: binding.coordination, signal, fatal } : null;
+    };
+
     /** The server limit, the queue and the MCP listener. A failed one keeps the last value and marks the view stale. */
     const readInstallation = async (plan: RefreshPlan, options: RefreshReadOptions, listed: boolean): Promise<boolean> => {
       const { tab } = options;
@@ -458,10 +466,14 @@ export function useDashboard(sessionsActive = false) {
         pending.current = NOTHING;
         owed.current = NOTHING;
         try {
-          const binding = sessionBinding.current?.generation === owner ? sessionBinding.current : null;
-          const listed = plan.list || binding === null || (scopeSize(plan.details) > 0 && needsList(registry.current, plan.details));
-          const read = listed ? await readList()
-            : { options: { credential: binding.credential, tab: binding.coordination, signal, fatal }, items: registry.current };
+          const bound = boundOptions();
+          const listed = plan.list || bound === null || (scopeSize(plan.details) > 0 && needsList(registry.current, plan.details));
+          const read = listed ? await readList().catch(async cause => {
+            // The installation's own reads do not depend on the registry: they answer although it does not.
+            const options = boundOptions();
+            if (options && !fatal(cause)) await readInstallation(plan, options, false);
+            throw cause;
+          }) : { options: bound, items: registry.current };
           if (read === null) return;
           const [current] = await Promise.all([readInstallation(plan, read.options, listed), readRegistrations(plan, read.options, read.items, listed)]);
           if (!live()) return;

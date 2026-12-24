@@ -1,12 +1,14 @@
 import { describe, expect, it } from "vitest";
-import { dashboardFixture } from "../../../tests/ui/dashboard-fixture";
+import { browserSnapshot, dashboardFixture } from "../../../tests/ui/dashboard-fixture";
 import { summaryOf, testRunFixture } from "../../../tests/ui/test-run-fixture";
-import { NO_TEST_ACTIVITY, type TestActivity } from "@/features/verification/test-activity";
+import { NO_TEST_ACTIVITY } from "@/features/verification/test-activity";
 import { cacheBlock, currentMetrics, storageRows, sumKnown } from "./resource-summary";
+
+const webSnapshot = () => browserSnapshot(dashboardFixture().projects[0]);
 
 describe("resource summary", () => {
   it("distinguishes missing measurements from a measured zero and keeps project-qualified rows", () => {
-    const snapshot = dashboardFixture().projects[0];
+    const snapshot = webSnapshot();
     const other = structuredClone(snapshot); other.project.id = "other";
     const rows = storageRows([snapshot, other]);
     expect(rows[0].key).not.toBe(rows[1].key);
@@ -16,7 +18,7 @@ describe("resource summary", () => {
     expect(sumKnown([1024, null, 2048])).toBe(3072);
   });
   it("excludes stopped or stale server samples from current consumption", () => {
-    const snapshot = dashboardFixture().projects[0];
+    const snapshot = webSnapshot();
     snapshot.runtime.resources.status = "available";
     expect(currentMetrics(snapshot)).toBe(false);
     snapshot.runtime.phase = "running";
@@ -25,7 +27,7 @@ describe("resource summary", () => {
     expect(currentMetrics(snapshot)).toBe(false);
   });
   it("blocks cleanup of active, reserved, measuring, testing or missing worktrees", () => {
-    const snapshot: ReturnType<typeof dashboardFixture>["projects"][number] & { tests: TestActivity } = { ...dashboardFixture().projects[0], tests: NO_TEST_ACTIVITY };
+    const snapshot = webSnapshot();
     const row = storageRows([snapshot])[0];
     expect(cacheBlock(row)).toBeNull();
     snapshot.runtime.phase = "running"; snapshot.runtime.worktreePath = row.worktree.path;

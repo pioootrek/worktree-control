@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { TabCoordination } from "@/features/coordination/tab-coordination";
 import { ProjectReadError } from "@/features/projects/project-reads-client";
-import type { AggregateProjectSnapshot as ProjectSnapshot } from "@/shared/contracts";
+import type { RegistrationSnapshot } from "@/features/projects/registration-snapshot";
 import { NO_TEST_ACTIVITY } from "@/features/verification/test-activity";
 import { configure, readConfigurations } from "./configuration-reads";
 
@@ -27,7 +27,7 @@ const options = (extra: Partial<Parameters<typeof readConfigurations>[1]> = {}) 
   structure: true, discover: () => false, fatal: () => false, ...extra,
 });
 const read = (registrationId: string) => ({ registrationId, revision: 1 });
-const snapshot = (id: string) => ({ project: { id }, runtime: {}, worktrees: [], storage: [] }) as unknown as ProjectSnapshot;
+const snapshot = (id: string) => ({ project: { id }, runtime: {}, worktrees: [], storage: [] }) as unknown as RegistrationSnapshot;
 
 beforeEach(() => {
   calls.length = 0;
@@ -84,7 +84,7 @@ describe("configure", () => {
     expect(next.configuration).toBe(configuration);
     expect(next.presets).toBe(presets);
     expect(configure(snapshot("a"), previous, undefined).presets).toBe(presets);
-    // The runs come from their own reads: an aggregate refresh keeps them, and a first snapshot starts with none.
+    // The runs come from their own reads: a refresh of the card keeps them, and a first snapshot starts with none.
     expect(next.tests).toBe(tests);
     expect(configure(snapshot("a"), undefined, undefined).tests).toBe(NO_TEST_ACTIVITY);
   });
