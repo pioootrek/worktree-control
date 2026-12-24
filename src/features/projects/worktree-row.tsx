@@ -67,7 +67,8 @@ export function WorktreeRow({ insight, view, aggregate, now, tabbable, lettersFr
   onFocus: () => void;
   /** Opens the details; the focus returns to `origin`. */
   onDetails: (origin: HTMLElement | null) => void;
-  onOpenLogs: () => void;
+  /** Left out where the session may not read the logs. */
+  onOpenLogs?: () => void;
 }) {
   const { t } = useI18n();
   const { snapshot, worktree, running, failed } = insight;

@@ -36,7 +36,8 @@ export function WorktreeDetails({ insight, view, now, onOpenLogs }: {
   insight: WorktreeRowInsight;
   view: RegistrationView;
   now: number;
-  onOpenLogs: () => void;
+  /** Left out where the session may not read the logs. */
+  onOpenLogs?: () => void;
 }) {
   const { t, locale } = useI18n();
   const { snapshot, worktree, failed } = insight;
@@ -64,7 +65,7 @@ export function WorktreeDetails({ insight, view, now, onOpenLogs }: {
       </SheetHeader>
       <div className="grid gap-4 px-4 pb-6">
         {failed && runtime.failure && <FailureAlert port={project.port} executable={configuration?.executable ?? null} failure={runtime.failure} />}
-        {failed && <Button size="sm" variant="outline" className="justify-self-start" onClick={onOpenLogs}><ScrollText aria-hidden />{t("worktreeLayout.serverFailureLogs")}</Button>}
+        {failed && onOpenLogs && <Button size="sm" variant="outline" className="justify-self-start" onClick={onOpenLogs}><ScrollText aria-hidden />{t("worktreeLayout.serverFailureLogs")}</Button>}
         <div className="grid min-w-0 gap-2">
           {worktree.branch !== null && <Value kind="branch" value={worktree.branch} />}
           <Value kind="path" value={worktree.path} />

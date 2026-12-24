@@ -48,11 +48,13 @@ function useNow() {
 }
 
 /** The worktrees of one project, or of all of them by project: what runs, what is reserved, what changed, how old and how big. */
-export function WorktreeOverview({ snapshots, aggregate = false, viewOf, busy, refreshing, onRefresh, onOpenLogs }: {
+export function WorktreeOverview({ snapshots, aggregate = false, viewOf, busy, refreshing, onRefresh, logsOf }: {
   snapshots: ConfiguredSnapshot[]; aggregate?: boolean;
   /** The registry's view of a registration's claim. */
   viewOf: (snapshot: ConfiguredSnapshot) => RegistrationView;
-  busy: boolean; refreshing: boolean; onRefresh: () => void; onOpenLogs: (projectId: string) => void;
+  busy: boolean; refreshing: boolean; onRefresh: () => void;
+  /** Opens the logs of a registration; undefined where the session may not read them. */
+  logsOf: (projectId: string) => (() => void) | undefined;
 }) {
   const { t, locale } = useI18n();
   const now = useNow();
@@ -76,6 +78,7 @@ export function WorktreeOverview({ snapshots, aggregate = false, viewOf, busy, r
   const visible = results.slice(first, first + PAGE_SIZE);
   const tabStop = visible.some(row => rowKey(row) === activeKey) ? activeKey : visible.length > 0 ? rowKey(visible[0]) : null;
   const opened = openKey === null ? undefined : rows.find(row => rowKey(row) === openKey);
+  const openedLogs = opened && logsOf(opened.snapshot.project.id);
 
   const changeSort = (value: WorktreeSort) => {
     try { window.localStorage.setItem(SORT_KEY, value); window.dispatchEvent(new Event(SORT_KEY)); } catch { /* Storage unavailable. */ }
@@ -168,7 +171,7 @@ export function WorktreeOverview({ snapshots, aggregate = false, viewOf, busy, r
         {group.map(row => {
           const key = rowKey(row);
           return <WorktreeRow key={key} insight={row} view={viewOf(row.snapshot)} aggregate={aggregate} now={now} tabbable={key === tabStop} lettersFree={lettersFree}
-            onFocus={() => setActiveKey(key)} onDetails={origin => openDetails(row, origin)} onOpenLogs={() => onOpenLogs(row.snapshot.project.id)} />;
+            onFocus={() => setActiveKey(key)} onDetails={origin => openDetails(row, origin)} onOpenLogs={logsOf(row.snapshot.project.id)} />;
         })}
       </TableBody>
     </table>
@@ -232,7 +235,7 @@ export function WorktreeOverview({ snapshots, aggregate = false, viewOf, busy, r
             const row = [...list.current?.querySelectorAll<HTMLElement>(ROWS) ?? []].find(item => item.dataset.worktreeRow === origin?.key);
             (origin?.element?.isConnected ? origin.element : row ?? search.current)?.focus();
           }}>
-          {opened && <WorktreeDetails insight={opened} view={viewOf(opened.snapshot)} now={now} onOpenLogs={() => { setOpenKey(null); onOpenLogs(opened.snapshot.project.id); }} />}
+          {opened && <WorktreeDetails insight={opened} view={viewOf(opened.snapshot)} now={now} onOpenLogs={openedLogs && (() => { setOpenKey(null); openedLogs(); })} />}
         </SheetContent>
       </Sheet>
     </div>

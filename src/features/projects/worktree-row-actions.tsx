@@ -32,7 +32,8 @@ export function WorktreeRowActions({ project, branch, actions, progress, failed,
   menuTriggerRef: Ref<HTMLButtonElement>;
   /** `origin` is null for the menu, whose items are gone once chosen. */
   onRun: (action: WorktreeAction, origin: HTMLElement | null) => void;
-  onOpenLogs: () => void;
+  /** Left out where the session may not read the logs. */
+  onOpenLogs?: () => void;
   onDetails: () => void;
   onCopy: (what: "branch" | "path") => void;
 }) {
@@ -63,7 +64,7 @@ export function WorktreeRowActions({ project, branch, actions, progress, failed,
         </span>
       )}
       <span id={`${id}-target`} className="sr-only">{t("worktreeLayout.actionTarget", { project, branch })}{reason ? `. ${reason}` : null}</span>
-      {failed && <Button size="icon-sm" variant="ghost" aria-label={failureLogs} title={failureLogs} onClick={onOpenLogs}><ScrollText aria-hidden /></Button>}
+      {failed && onOpenLogs && <Button size="icon-sm" variant="ghost" aria-label={failureLogs} title={failureLogs} onClick={onOpenLogs}><ScrollText aria-hidden /></Button>}
       <DropdownMenu>
         <DropdownMenuTrigger asChild>
           <Button ref={menuTriggerRef} variant="ghost" size="icon-sm" aria-label={t("worktreeLayout.moreForProject", { branch, project })}><MoreHorizontal aria-hidden /></Button>

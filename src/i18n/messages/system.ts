@@ -71,7 +71,6 @@ const pl = {
   "mcp.securityHint": "Polecenie wyświetla sekret MCP. Nie udostępniaj jego wyniku i nie zapisuj go w repozytorium.",
   "mcp.copyCommand": "Kopiuj polecenie",
 
-  "mcpSessions.tab": "Sesje",
   "mcpSessions.title": "Sesje MCP",
   "mcpSessions.scope": "Stan całego kontrolera. Etykiety są lokalnymi numerami; nazwy klientów, poświadczenia i projekty claimów nie są dostępne.",
   "mcpSessions.refresh": "Odśwież sesje",
@@ -269,7 +268,6 @@ const en: Record<keyof typeof pl, string> = {
   "mcp.securityHint": "This command prints the MCP secret. Do not share its output or commit it to a repository.",
   "mcp.copyCommand": "Copy command",
 
-  "mcpSessions.tab": "Sessions",
   "mcpSessions.title": "MCP sessions",
   "mcpSessions.scope": "Controller-wide observations. Labels are local sequence numbers; client names, credentials and claim projects are unavailable.",
   "mcpSessions.refresh": "Refresh sessions",

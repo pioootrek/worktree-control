@@ -56,14 +56,29 @@ export function ConfigurationView(props: ConfigurationViewProps) {
   return <RegistrationPage key={props.registration.registrationId} {...props} />;
 }
 
+/** By session: a view opened again still knows that the structure it is given is older than its own last write. */
+const seenRevisions = new WeakMap<object, Map<string, number>>();
+function seenOf(session: ConfigurationSession | null): Map<string, number> | null {
+  const owner = session?.owner;
+  if (typeof owner !== "object" || owner === null) return null;
+  const known = seenRevisions.get(owner) ?? new Map<string, number>();
+  seenRevisions.set(owner, known);
+  return known;
+}
+
 function RegistrationPage({
   registration, mappingVersion, access, session, configuration, configurationFailure, loading, onRefresh, presets, godotWeb, system, browse, onDetach,
 }: ConfigurationViewProps) {
   const { t } = useI18n();
   const id = useId();
-  /** The newest configuration revision seen on this page. */
-  const [seen, setSeen] = useState(0);
   const { registrationId, name, phase } = registration;
+  /** The newest configuration revision this session has seen here. */
+  const [seen, setSeen] = useState(() => seenOf(session)?.get(registrationId) ?? 0);
+  const onSeen = (revision: number) => {
+    const known = seenOf(session);
+    known?.set(registrationId, Math.max(known.get(registrationId) ?? 0, revision));
+    setSeen(current => Math.max(current, revision));
+  };
   const structure = offered(access.read);
   const shared = { name, registrationId, mappingVersion, phase };
 
@@ -81,8 +96,7 @@ function RegistrationPage({
       { key: "overview", title: "configuration.section.overview", content: <Overview configuration={configuration} repositoryPath={registration.repositoryPath} /> },
       {
         key: "profiles", title: "configuration.section.profiles",
-        content: <ProfilesSection {...shared} configuration={configuration} session={session} access={access} seen={seen}
-          onSeen={revision => setSeen(known => Math.max(known, revision))} />,
+        content: <ProfilesSection {...shared} configuration={configuration} session={session} access={access} seen={seen} onSeen={onSeen} />,
       },
     );
     if (tlsApplies(launchPreset)) {

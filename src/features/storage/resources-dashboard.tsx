@@ -16,8 +16,6 @@ import { offered, type ConfiguredSnapshot } from "@/features/configuration/confi
 import type { SessionAccess } from "@/features/dashboard/session-access";
 import { restoreDetailFocus, type DetailReturnTarget } from "@/features/detail-return-focus";
 import { useChangeRevision } from "@/features/events/live-changes";
-import { McpSessionsPanel } from "@/features/mcp/mcp-sessions-panel";
-import type { McpDiagnosticsRead } from "@/features/mcp/session-summary";
 import { FindWorktrees } from "@/features/projects/find-worktrees";
 import { READ_FAILURE_KEYS } from "@/features/projects/project-management-model";
 import { viewOf, type RegistrationViews } from "@/features/projects/registry-claims";
@@ -38,10 +36,8 @@ const BLOCK_TEXTS = {
   tests: "resourceView.testsBlock", missing: "resourceView.missingBlock",
 } as const;
 
-export function ResourcesDashboard({ snapshots, access, aggregate, session, view, setView, diagnostics, refreshDiagnostics, onDiscover, views }: {
+export function ResourcesDashboard({ snapshots, access, aggregate, session, view, setView, onDiscover, views }: {
   view: string; setView: (value: string) => void;
-  /** With both, the MCP sessions keep their tab here; the System view shows them otherwise. */
-  diagnostics?: McpDiagnosticsRead; refreshDiagnostics?: () => void;
   snapshots: ConfiguredSnapshot[]; access: SessionAccess; aggregate: boolean; session: SystemSession | null;
   onDiscover: (registrationIds: readonly string[]) => void;
   /** The registry's view of each registration's claim: the worktree it pins blocks the cache's deletion. */
@@ -57,8 +53,7 @@ export function ResourcesDashboard({ snapshots, access, aggregate, session, view
   const sectionRef = useRef<HTMLElement | null>(null);
   const focusReturn = useRef<DetailReturnTarget | null>(null);
 
-  const sessions = diagnostics && refreshDiagnostics && offered(access.installation("diagnostics:read")) ? { read: diagnostics, refresh: refreshDiagnostics } : null;
-  const tab = view === "servers" || view === "sessions" && sessions ? view : "storage";
+  const tab = view === "servers" ? view : "storage";
   const order = tab === "servers" ? sort === "cpu" || sort === "name" ? sort : "ram" : ["next", "modules", "name"].includes(sort) ? sort : "total";
   const readable = snapshots.filter(({ project: { id } }) => offered(access.project(id, "storage:read")));
   const rows = storageRows(readable);
@@ -139,9 +134,8 @@ export function ResourcesDashboard({ snapshots, access, aggregate, session, view
       <TabsList>
         <TabsTrigger value="storage">{t("storage.tab")} ({rows.length})</TabsTrigger>
         <TabsTrigger value="servers">{t("resourceView.servers")} ({snapshots.length})</TabsTrigger>
-        {sessions && <TabsTrigger value="sessions">{t("mcpSessions.tab")}</TabsTrigger>}
       </TabsList>
-      {tab !== "sessions" && <div className="my-3 flex flex-wrap items-center gap-2">
+      <div className="my-3 flex flex-wrap items-center gap-2">
         <Input type="search" data-view-search aria-label={t("resourceView.search")} placeholder={t("resourceView.searchHint")} className="min-w-0 flex-1 basis-60" value={query} onChange={(event) => { setQuery(event.target.value); setPage(0); }} />
         {aggregate && <FilterSelect label={t("aggregate.project")} value={project} onChange={(value) => { setProject(value); setPage(0); }} options={[[ALL, t("testView.all")], ...snapshots.map((s) => [s.project.id, s.project.name] as const)]} />}
         <FilterSelect label={t("overview.filter")} value={status} onChange={(value) => { setStatus(value); setPage(0); }} options={[[ALL, t("testView.all")], ...(tab === "storage"
@@ -150,8 +144,7 @@ export function ResourcesDashboard({ snapshots, access, aggregate, session, view
         <FilterSelect label={t("overview.sort")} value={order} onChange={(value) => { setSort(value); setPage(0); }} options={tab === "storage"
           ? [["total", t("resourceView.largest")], ["next", t("resourceView.largestNext")], ["modules", t("resourceView.largestModules")], ["name", t("resourceView.name")]]
           : [["ram", t("resourceView.mostRam")], ["cpu", t("resourceView.mostCpu")], ["name", t("resourceView.name")]]} />
-      </div>}
-      {sessions && <TabsContent value="sessions" className="mt-4"><McpSessionsPanel {...sessions} /></TabsContent>}
+      </div>
       <TabsContent value="storage">
         {count > 0 && <div className="mb-3 empty:hidden"><FindWorktrees snapshots={readable} onDiscover={onDiscover} /></div>}
         {count ? <StorageTable rows={diskRows.slice(first, first + PAGE_SIZE)} largest={Math.max(1, ...diskRows.map((row) => row.storage.totalBytes ?? 0))} aggregate={aggregate} onOpen={open} /> : nothing}
@@ -163,14 +156,14 @@ export function ResourcesDashboard({ snapshots, access, aggregate, session, view
         }} /> : nothing}
         <p className="mt-2 text-xs text-muted-foreground">{t("resourceView.serverHint")}</p>
       </TabsContent>
-      {tab !== "sessions" && <div className="mt-3 flex flex-wrap items-center justify-between gap-3">
+      <div className="mt-3 flex flex-wrap items-center justify-between gap-3">
         <p className="text-xs text-muted-foreground" aria-live="polite">{count > 0 && t("testView.results", { from: first + 1, to: Math.min(count, first + PAGE_SIZE), count })}</p>
         {pages > 1 && <nav aria-label={t("resourceView.pages")} className="flex items-center gap-2">
           <Button size="sm" variant="outline" disabled={!currentPage} onClick={() => setPage(currentPage - 1)}>{t("project.previousPage")}</Button>
           <span className="text-xs tabular-nums">{currentPage + 1} / {pages}</span>
           <Button size="sm" variant="outline" disabled={currentPage + 1 >= pages} onClick={() => setPage(currentPage + 1)}>{t("project.nextPage")}</Button>
         </nav>}
-      </div>}
+      </div>
     </Tabs>
     <Sheet open={!!selectedSnapshot} onOpenChange={(next) => { if (!next) setSelection(null); }}><SheetContent closeLabel={t("common.close")} className="overflow-y-auto outline-none data-[side=right]:w-full data-[side=right]:sm:max-w-xl"
       // The first control is a copy button; its tooltip would open with the sheet and take the first Escape.

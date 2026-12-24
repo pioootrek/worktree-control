@@ -12,8 +12,8 @@ import { TestsDashboard } from "@/features/verification/tests-dashboard";
 import type { ViewProps } from "./view-props";
 
 export function WorktreesPage({ workspace, actions, all, selected, shown, openLogs }: ViewProps) {
-  const { access, refreshWorktrees, setError } = workspace;
-  if (all) return <AllProjectsWorktrees snapshots={shown} access={access} controlsFor={actions.controlsFor} onDiscover={refreshWorktrees} setError={setError} onOpenLogs={openLogs} />;
+  const { access, refreshWorktrees } = workspace;
+  if (all) return <AllProjectsWorktrees snapshots={shown} access={access} controlsFor={actions.controlsFor} onDiscover={refreshWorktrees} onOpenLogs={openLogs} />;
   if (!selected) return null;
   const { id, name } = selected.project;
   return <ProjectCard key={id} snapshot={selected} access={access} controls={actions.controlsFor(id, name)} system={actions.systemSession} onDiscover={() => refreshWorktrees([id])} onOpenLogs={openLogs} />;
