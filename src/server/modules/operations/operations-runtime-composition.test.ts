@@ -31,14 +31,9 @@ import {
   checkKnowledgeExpectations, EXPECTED_KNOWLEDGE_ATTACHMENT_IDS, EXPECTED_KNOWLEDGE_CONTENT_IDS, EXPECTED_KNOWLEDGE_IDS, EXPECTED_KNOWLEDGE_WRITES,
 } from "./knowledge-expectations-fixture";
 import { EXPECTED_CONFIGURATION_IDS } from "./configuration-expectations-fixture";
+import { EXPECTED_SYSTEM_IDS } from "@/server/transports/system-expectations-fixture";
 import { EXPECTED_TEST_RUN_IDS } from "@/server/transports/test-run-expectations-fixture";
 import { createProviderWorld } from "./adapters/provider-session-fixture";
-
-/** Independent D3-8a catalogue expectations in operation ID order. */
-const EXPECTED_SYSTEM_IDS = [
-  "capacity.detail_read", "capacity.read", "capacity.set", "diagnostics.mcp", "directory.browse", "godot_web.configure", "godot_web.rebuild",
-  "godot_web.status", "runtime_logs.read", "storage.cache_delete", "storage.read", "storage.refresh",
-];
 
 const roots: string[] = [], stores: SqliteStateStore[] = [];
 afterEach(() => {

@@ -318,6 +318,12 @@ const APPROVED_IMPORTERS: Readonly<Record<string, string>> = Object.freeze({
   "src/server/verification-only.test.ts": "D3-7 verification-only test enqueues through the mounted operations over the module's store fixture; not a production importer",
   [SYSTEM_PORTS]: "D3-8a ports of the system operations over the storage manager, the process manager, Godot Web and the lifecycle hold, passed to the composition by controller start and never constructing the operations: the module's public index and the shared contract's projectId brand only",
   "src/server/directory-browser.ts": "D3-8a directory browser raises its refusals through the module's public OperationError only",
+  "src/server/bootstrap/system.test.ts": "D3-8a system ports test checks refusals with the module's public OperationError and builds release contexts with the shared contract's ID brands; not a production importer",
+  "src/cli/system-commands.test.ts": "D3-8a CLI system command test builds its runtime's refusals with the module's public OperationError and publicError; not a production importer",
+  "src/features/account/account-registration-system.tsx": "D3-8a browser registration system panel types its permissions by the shared contract's ProjectPermission only; never the module or a server path",
+  "src/features/account/account-system.tsx": "D3-8a browser account system view types its permissions by the shared contract's InstallationPermission only; never the module or a server path",
+  "tests/ui/system-fixture.ts": "D3-8a UI fixture of the system operations types its session description by the shared contract only; test support, not a production importer",
+  "tests/ui/system.spec.ts": "D3-8a system section browser tests type their permission combinations by the shared contract only",
 });
 /**
  * The D3-1a to D3-1e entries of {@link APPROVED_IMPORTERS}, and the cookie
@@ -376,8 +382,9 @@ const APPROVED_IMPORTERS: Readonly<Record<string, string>> = Object.freeze({
  *
  * D3-8a adds the system ports, which reach the public index and the shared
  * contract's project ID brand, never the operation definitions or the runner
- * behind the index, and the directory browser, which reaches the public index
- * alone.
+ * behind the index; the directory browser, which reaches the public index
+ * alone; the browser system views, which reach the shared contract alone; and
+ * the tests and the UI fixture of the system operations.
  */
 const NARROW_IMPORTERS: Readonly<Record<string, readonly string[]>> = Object.freeze({
   "packages/auth-provider-better-auth-proof/test/account-lifecycle.test.ts": ["src/server/modules/operations/http-boundary-driver.ts", "src/shared/contracts/operations.ts"],
@@ -446,6 +453,12 @@ const NARROW_IMPORTERS: Readonly<Record<string, readonly string[]>> = Object.fre
   "src/server/verification-only.test.ts": ["src/server/modules/operations/knowledge-writes-fixture.ts"],
   [SYSTEM_PORTS]: ["src/server/modules/operations/index.ts", "src/shared/contracts/operations.ts"],
   "src/server/directory-browser.ts": ["src/server/modules/operations/index.ts"],
+  "src/server/bootstrap/system.test.ts": ["src/server/modules/operations/index.ts", "src/shared/contracts/operations.ts"],
+  "src/cli/system-commands.test.ts": ["src/server/modules/operations/index.ts"],
+  "src/features/account/account-registration-system.tsx": ["src/shared/contracts/operations.ts"],
+  "src/features/account/account-system.tsx": ["src/shared/contracts/operations.ts"],
+  "tests/ui/system-fixture.ts": ["src/shared/contracts/operations.ts"],
+  "tests/ui/system.spec.ts": ["src/shared/contracts/operations.ts"],
 });
 /** D1c-2 browser coordination helper: it imports nothing, so neither the module, the contract nor any server path. */
 const TAB_COORDINATION = "src/features/coordination/tab-coordination.ts";
