@@ -206,6 +206,8 @@ const pl = {
   "analysis.compare.slower": "Późniejsze uruchomienie było dłuższe o {time}.",
   "analysis.compare.sameTime": "Oba uruchomienia trwały tyle samo.",
   "analysis.compare.noTime": "Czasu tych uruchomień nie da się porównać.",
+  "analysis.palette.compare": "Porównaj zaznaczone uruchomienia",
+  "analysis.palette.selectTwo": "zaznacz dwa uruchomienia na liście.",
 } as const;
 
 const en: Record<keyof typeof pl, string> = {
@@ -416,6 +418,8 @@ const en: Record<keyof typeof pl, string> = {
   "analysis.compare.slower": "The later run was {time} longer.",
   "analysis.compare.sameTime": "Both runs took the same time.",
   "analysis.compare.noTime": "The times of these runs cannot be compared.",
+  "analysis.palette.compare": "Compare the selected runs",
+  "analysis.palette.selectTwo": "select two runs in the list.",
 };
 
 export const analysis = { pl, en };

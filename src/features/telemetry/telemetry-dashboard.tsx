@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { AlertTriangle, GitCompareArrows, ListFilter, RefreshCw, X } from "lucide-react";
 import { FilterSelect } from "@/components/filter-select";
 import { Button } from "@/components/ui/button";
@@ -8,6 +8,7 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Sheet, SheetContent } from "@/components/ui/sheet";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { ViewEmpty, ViewFailed, ViewLoading } from "@/components/view-state";
+import { type Command, useCommands } from "@/features/commands";
 import { offered, presetParts, type ConfiguredSnapshot } from "@/features/configuration/configuration-model";
 import { restoreDetailFocus, type DetailReturnTarget } from "@/features/detail-return-focus";
 import type { Hint } from "@/features/projects/project-management-model";
@@ -110,6 +111,7 @@ export function TelemetryView({ registrationId, presets, worktrees, session, hea
   const dateTime = (value: string) => new Date(value).toLocaleString(locale === "pl" ? "pl-PL" : "en-GB", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
   const selectedIds = new Set(state.selected.map((entry) => entry.summary.runId));
   const selectionFull = state.selected.length >= 2;
+  useAnalysisCommands({ comparable: state.selected.length === 2, filtered: activeFilters > 0, compare: state.compare, clearFilters: state.clearFilters });
 
   const openDetail = (entry: TestSummaryEntry, button: HTMLButtonElement) => {
     returnFocus.current = { button, identity: button.dataset.detailIdentity! };
@@ -195,6 +197,22 @@ export function TelemetryView({ registrationId, presets, worktrees, session, hea
       </SheetContent>
     </Sheet>
   </section>;
+}
+
+/** What the palette offers in the Analysis view, with the functions of its buttons. */
+function useAnalysisCommands({ comparable, filtered, compare, clearFilters }: {
+  /** Two runs are selected. */
+  comparable: boolean; filtered: boolean; compare: () => Promise<void>; clearFilters: () => void;
+}) {
+  const { t } = useI18n();
+  useCommands("view", useMemo(() => {
+    const commands: Command[] = [{
+      id: "analysis.compare", title: t("analysis.palette.compare"), icon: GitCompareArrows, run: () => void compare(),
+      ...(comparable ? {} : { disabled: t("analysis.palette.selectTwo") }),
+    }];
+    if (filtered) commands.push({ id: "analysis.clearFilters", title: t("analysis.clearFilters"), icon: X, run: clearFilters });
+    return commands;
+  }, [clearFilters, comparable, compare, filtered, t]));
 }
 
 /** Below this width a run is a wrapped line: its name and choice first, the other cells after them, each with its label. */

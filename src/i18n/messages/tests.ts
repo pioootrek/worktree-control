@@ -181,6 +181,7 @@ const pl = {
   "testView.verdict.outdated": "{scope}: {presets} – zaliczone, ale dla innej wersji kodu niż obecna.",
   "testView.verdict.unknown": "{scope}: nie wiadomo, czy ostatnie wyniki dotyczą obecnego kodu.",
   "testView.verdict.passed": "{scope}: obecny kod przeszedł ostatnie testy.",
+  "tests.command.open": "Otwórz wynik testu…",
 } as const;
 
 const en: Record<keyof typeof pl, string> = {
@@ -366,6 +367,7 @@ const en: Record<keyof typeof pl, string> = {
   "testView.verdict.outdated": "{scope}: {presets} passed, but on other code than the current one.",
   "testView.verdict.unknown": "{scope}: it is not known whether the last results are for the current code.",
   "testView.verdict.passed": "{scope}: the current code passed its last tests.",
+  "tests.command.open": "Open a test result…",
 };
 
 export const tests = { pl, en };

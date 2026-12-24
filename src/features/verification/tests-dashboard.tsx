@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState, type MouseEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
 import { AlertTriangle, ListFilter, RefreshCw, Square, X } from "lucide-react";
 import { FilterSelect } from "@/components/filter-select";
 import { Alert, AlertDescription } from "@/components/ui/alert";
@@ -27,6 +27,7 @@ import { TestRunDialog } from "./test-run-dialog";
 import { testReadFailureText } from "./test-run-model";
 import { testRunFailureMessage, type TestRunSession } from "./test-run-session";
 import { latestTestResults, runPlace, runsAvailability, testResults, testsState, type TestsState } from "./test-results-model";
+import { useTestsCommands } from "./tests-commands";
 
 const ALL = "__all__";
 const NO_FILTERS = { project: ALL, worktree: ALL, preset: ALL, result: ALL, source: ALL, period: ALL };
@@ -66,13 +67,14 @@ export function TestsDashboard({ snapshots: shown, access, aggregate, configurat
   queue?: TestQueueView;
 }) {
   const { t } = useI18n();
-  const snapshots = shown.filter(({ project: { id } }) => offered(access.project(id, "tests:read")));
-  const runnable = snapshots.filter(({ project: { id } }) => offered(access.project(id, "tests:run")));
+  const snapshots = useMemo(() => shown.filter(({ project: { id } }) => offered(access.project(id, "tests:read"))), [access, shown]);
+  const runnable = useMemo(() => snapshots.filter(({ project: { id } }) => offered(access.project(id, "tests:run"))), [access, snapshots]);
   const [view, setView] = useState("latest");
   const [query, setQuery] = useState("");
   const [filters, setFilters] = useState(NO_FILTERS);
   const [page, setPage] = useState(0);
   const [filtersOpen, setFiltersOpen] = useState(false);
+  const [formOpen, setFormOpen] = useState(false);
   /** The run whose detail is open, as last listed. */
   const [selection, setSelection] = useState<TestRow | null>(null);
   const [cancelling, setCancelling] = useState<string | null>(null);
@@ -81,7 +83,8 @@ export function TestsDashboard({ snapshots: shown, access, aggregate, configurat
   const sectionRef = useRef<HTMLElement | null>(null);
   const sheetRef = useRef<HTMLDivElement | null>(null);
   const returnFocus = useRef<DetailReturnTarget | null>(null);
-  const rows = testResults(snapshots);
+  const rows = useMemo(() => testResults(snapshots), [snapshots]);
+  useTestsCommands({ runnable, rows, aggregate, enqueue, configurationFor, setError, onRun: useCallback(() => setFormOpen(true), []), onOpen: setSelection });
   const latest = latestTestResults(rows);
   const active = rows.filter((row) => row.active).sort((a, b) => Number(b.result === "running") - Number(a.result === "running") || Date.parse(a.run.queuedAt) - Date.parse(b.run.queuedAt));
   const now = useNow(observedAt, active.length > 0);
@@ -153,7 +156,7 @@ export function TestsDashboard({ snapshots: shown, access, aggregate, configurat
   const options = (values: readonly (readonly [string, string])[]) => [[ALL, t("testView.all")] as const, ...values];
 
   if (shown.length > 0 && snapshots.length === 0) return <p data-tests-denied className="rounded-lg border p-4 text-sm text-muted-foreground">{t("accountTests.denied")}</p>;
-  const runTest = runnable.length ? <TestRunDialog snapshots={runnable} configurationFor={configurationFor} enqueue={enqueue} onShow={onShowForm} onDiscover={onDiscover} /> : null;
+  const runTest = runnable.length ? <TestRunDialog open={formOpen} onOpenChange={setFormOpen} snapshots={runnable} configurationFor={configurationFor} enqueue={enqueue} onShow={onShowForm} onDiscover={onDiscover} /> : null;
   return <section ref={sectionRef} data-tests-dashboard className="min-w-0 space-y-5" aria-label={t("tests.tab")}>
     {availability === "ready"
       ? <div data-tests-verdict={state}><Verdict tone={TONES[state]} action={runTest} text={<>
