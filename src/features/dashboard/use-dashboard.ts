@@ -30,7 +30,7 @@ import {
   SCAN_INTERVAL_MS, scannedIn, scopeSize, type Demand, type ListedPlan, type RefreshPlan,
 } from "./refresh-plan";
 import { keepPermitted, readDetails, readStorage, readWorktrees } from "./registration-reads";
-import { sessionAccess } from "./session-access";
+import { holderRights, sessionAccess } from "./session-access";
 import type { WorkspaceSession } from "./workspace-session";
 
 /** No registry read on screen: no registration has a known parent. */
@@ -133,6 +133,8 @@ export function useWorkspace(session: WorkspaceSession | null, view: Demand & {
   const registry = useRef<readonly ProjectListItem[]>([]);
   /** The description its last listing was read under. */
   const registryRights = useRef<SessionDescription | null>(null);
+  /** The `holderRights` under which the shown holders of the server limit were read. */
+  const capacityRights = useRef<string | null>(null);
   /** The registry refused the session or answered untrustworthily: nothing is known about projects, which is not "no projects". */
   const [projectsUnavailable, setProjectsUnavailable] = useState(false);
   /** Projects or registrations the joined view cannot show completely. */
@@ -239,6 +241,7 @@ export function useWorkspace(session: WorkspaceSession | null, view: Demand & {
     described.current = null;
     description.current = null;
     binding.current = null;
+    capacityRights.current = null;
     registry.current = [];
     registryRights.current = null;
     store.current = EMPTY_DATA;
@@ -421,7 +424,10 @@ export function useWorkspace(session: WorkspaceSession | null, view: Demand & {
     const readInstallation = async (plan: RefreshPlan, options: RefreshReadOptions, listed: boolean): Promise<boolean> => {
       const { tab } = options;
       const access = sessionAccess(description.current, NO_PARENTS);
-      const flags = permittedFlags(mergePlan(plan, unread.current), access);
+      const rights = holderRights(description.current);
+      // Holders named under other rights are not shown any longer, so who may be named now is read at once.
+      const regranted = rights !== capacityRights.current;
+      const flags = permittedFlags(mergePlan(mergePlan(plan, unread.current), { capacity: regranted }), access);
       const [capacity, mcp, queue] = await Promise.all([
         flags.capacity ? readOutcome<CapacityView>(() => (access.installation("capacity:read") === "denied"
           ? systemOperation(credential, "capacity.read", {}, { signal, tab })
@@ -430,14 +436,14 @@ export function useWorkspace(session: WorkspaceSession | null, view: Demand & {
         flags.queue ? readTestQueue(options) : undefined,
       ]);
       if (!current()) return true;
+      capacityRights.current = rights;
       miss({ capacity: passing(capacity), mcp: passing(mcp), queue: passing(queue) });
       const allowed = permittedFlags({ queue: true, capacity: true, mcp: true }, access);
       const shownCapacity = (previous: CapacityView | null): CapacityView | null => {
         if (!allowed.capacity || (capacity && !capacity.ok && capacity.failure === "access")) return null;
         // The counts stay useful while the registry is unavailable; the holders' names go with the projects.
         if (capacity?.ok) return listed || projectsLoaded.current ? capacity.value : { ...capacity.value, holders: [] };
-        // Without the installation's right the names shown before may be of projects the session no longer reads.
-        return previous && access.installation("capacity:read") === "denied" ? { ...previous, holders: [] } : previous;
+        return previous && regranted ? { ...previous, holders: [] } : previous;
       };
       update(current => ({
         ...current,

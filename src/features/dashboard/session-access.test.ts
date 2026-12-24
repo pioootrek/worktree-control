@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import { FULL_ACCESS, UNKNOWN_ACCESS } from "@/features/configuration/configuration-model";
 import type { ProjectId, SessionDescription } from "@/features/projects/project-reads-client";
-import { sessionAccess, type InstallationPermission, type ProjectPermission } from "./session-access";
+import { holderRights, sessionAccess, type InstallationPermission, type ProjectPermission } from "./session-access";
 
 const PARENTS = new Map([["web", "p-web"], ["api", "p-api"], ["solo", null]] as Array<[string, ProjectId | null]>);
 
@@ -66,5 +66,18 @@ describe("sessionAccess", () => {
     expect(access.configuration("api")).toBe(UNKNOWN_ACCESS);
     const complete = sessionAccess(described({ "p-web": READER }), PARENTS);
     expect([complete.project("gone", "tests:read"), complete.configuration("gone")]).toEqual(["unknown", UNKNOWN_ACCESS]);
+  });
+});
+
+describe("holderRights", () => {
+  it("changes only with what names a holder", () => {
+    const operator = holderRights(described({ "p-web": OPERATOR, "p-api": READER }));
+    expect(holderRights(described({ "p-api": READER, "p-web": MAINTAINER }))).toBe(operator);
+    expect(holderRights(described({ "p-web": OPERATOR, "p-api": OPERATOR }))).not.toBe(operator);
+    expect(holderRights(described({ "p-web": READER, "p-api": READER }))).not.toBe(operator);
+    const installation = holderRights(described({}, { installationPermissions: ["capacity:read"] }));
+    expect(installation).not.toBe(holderRights(described({})));
+    expect(holderRights(described({ "p-web": OPERATOR }, { fullAuthority: true }))).toBe(installation);
+    expect(holderRights(null)).not.toBe(holderRights(described({})));
   });
 });

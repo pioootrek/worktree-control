@@ -23,6 +23,17 @@ const UNKNOWN: SessionAccess = {
   installation: () => "unknown", project: () => "unknown", any: () => "unknown", configuration: () => UNKNOWN_ACCESS,
 };
 
+/**
+ * What decides which holders of the server limit a capacity read names (`capacity.detail_read`, or `capacity.read` with
+ * `claims:manage` per project). Names read under the same key may stay; under another one they may be of projects the
+ * session no longer may name.
+ */
+export function holderRights(description: SessionDescription | null): string {
+  if (description === null) return "unknown";
+  if (description.fullAuthority || description.installationPermissions.includes("capacity:read")) return "installation";
+  return description.projects.filter(({ permissions }) => permissions.includes("claims:manage")).map(({ projectId }) => projectId).sort().join(" ");
+}
+
 /** `parents`: each listed registration's project, null for one of no project. */
 export function sessionAccess(description: SessionDescription | null, parents: ReadonlyMap<string, ProjectId | null>): SessionAccess {
   if (description === null) return UNKNOWN;

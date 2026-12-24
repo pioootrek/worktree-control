@@ -29,7 +29,8 @@ export function SystemPage({ installation, workspace, actions }: ViewProps) {
       } : null}
       diagnostics={offered(access.installation("diagnostics:read")) ? { read: mcpDiagnostics, refresh: refreshMcpDiagnostics } : null}
       backups={<>
-        {readsProjects && <Part title={t("tests.queueTitle")} description={t("tests.queueDescription")}>
+        {/* The counts need a project the session reads; the limit is a setting of the installation. */}
+        {(readsProjects || offered(access.installation("settings:write"))) && <Part title={t("tests.queueTitle")} description={t("tests.queueDescription")}>
           {offered(access.installation("settings:write")) ? <TestQueueDialog queue={data.testQueue} session={actions.testRunSession} /> : <QueueUsage queue={data.testQueue} />}
         </Part>}
         {installation?.token.startsWith("wsi_") && <Part title={t("backups.title")} description={t("backups.description")}><BackupsSection token={installation.token} /></Part>}

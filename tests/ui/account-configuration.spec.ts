@@ -428,6 +428,29 @@ test("Configuration: with secrets but no config:read the view offers the values 
   expect(fixture.errors).toEqual([]);
 });
 
+test("Configuration: values go with the right to read them, and a right that returns shows none without a new read", async ({ page }) => {
+  const fixture = await mountAccount(page, {
+    preAuthenticated: true, clock: true,
+    projects: configuredProjects({ environmentProfiles: [developmentProfile("default", { API_TOKEN: LITERAL })] }, {}, ["project:read", "secrets:read", "secrets:write"]),
+  });
+  await openConfiguration(page);
+  const values = part(page, "values").locator('[data-account-profile-values="web"]');
+  await values.locator("[data-read-values]").click();
+  await expect(values.locator('[data-environment-value="API_TOKEN"] input')).toHaveValue(LITERAL);
+
+  fixture.projects[0]!.permissions = ["project:read", "secrets:write"];
+  await page.clock.fastForward(60_000);
+  await expect(values.locator("[data-read-values]")).toHaveCount(0);
+  await expect.poll(() => literalShown(page, LITERAL)).toBe(false);
+
+  fixture.projects[0]!.permissions = ["project:read", "secrets:read", "secrets:write"];
+  await page.clock.fastForward(60_000);
+  await expect(values.locator("[data-read-values]")).toBeVisible();
+  expect(await literalShown(page, LITERAL)).toBe(false);
+  expect(configurationReads(fixture, "config.environment_values_read")).toHaveLength(1);
+  expect(fixture.errors).toEqual([]);
+});
+
 test("Configuration: an account with secrets alone lists no project and edits values by a typed registration ID, with nothing else read", async ({ page }) => {
   const fixture = await mountAccount(page, {
     preAuthenticated: true,
@@ -605,6 +628,8 @@ test("Configuration: its refresh shows another session's change, leaving the vie
   storedConfiguration(fixture).args = ["dev", "--turbo"];
   await view(page).locator("[data-configuration-refresh]").click();
   await expect(fact(page, "accountConfiguration.command")).toHaveText("pnpm dev --turbo");
+  // The user asked for what is on screen, so the shown presets are discovered again as well.
+  await expect.poll(() => configurationReads(fixture, "test_preset.list").length).toBe(2);
 
   // Opened again, the view asks before it discovers.
   await openView(page, "dashboard.navWorktrees");

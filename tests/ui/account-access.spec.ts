@@ -395,6 +395,51 @@ test("lost rights clear the queue, the server limit and the holders' names, and 
   expect(fixture.errors).toEqual([]);
 });
 
+test("holders named by a project's own right stay between reads, and go with that right", async ({ page }) => {
+  const HOLDER = "Fixture holder";
+  const fixture = await mountAccount(page, { preAuthenticated: true, clock: true, installationPermissions: [] });
+  fixture.projects[0]!.permissions = rolePermissions("operator");
+  fixture.serverCapacity = { enabled: true, limit: 3, used: 1, available: 2, holders: [{ projectId: "web", projectName: HOLDER, phase: "running" }] };
+  await openView(page, "layout.system");
+  await page.evaluate(() => { window.dispatchEvent(new Event("focus")); });
+  const usage = page.locator("[data-system-capacity] [data-capacity-usage]");
+  await expect(usage).toContainText(HOLDER);
+  await quiet(page);
+  const reads = () => fixture.system.calls.filter(call => call.operation.startsWith("capacity.")).length;
+
+  // The minute's list reads no capacity, and what was named under the same rights stays.
+  const before = reads();
+  const lists = fixture.projectCalls.length;
+  await page.clock.fastForward(60_000);
+  await expect.poll(() => fixture.projectCalls.length).toBeGreaterThan(lists);
+  await quiet(page);
+  expect(reads()).toBe(before);
+  await expect(usage).toContainText(HOLDER);
+
+  // A reader may not name it: the counts are read again under the new rights.
+  fixture.projects[0]!.permissions = rolePermissions("reader");
+  await page.clock.fastForward(60_000);
+  await expect(page.getByText(HOLDER)).toHaveCount(0);
+  await expect(usage).toContainText(en("capacity.usage", { used: 1, limit: 3 }));
+  await quiet(page);
+  expect(reads()).toBe(before + 1);
+  expect(fixture.errors).toEqual([]);
+});
+
+test("an administrator sets the test queue limit before any project exists", async ({ page }) => {
+  const fixture = await mountAccount(page, { preAuthenticated: true, projects: [], installationPermissions: ADMIN_INSTALLATION_PERMISSIONS });
+  await openView(page, "layout.system");
+  await page.getByRole("button", { name: en("tests.openSettings"), exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: en("tests.queueTitle"), exact: true });
+  await expect(dialog.locator("[data-test-queue-usage]")).toHaveText(en("tests.queueUnknown"));
+  await dialog.getByLabel(en("tests.limit"), { exact: true }).fill("3");
+  await dialog.getByRole("button", { name: en("common.save"), exact: true }).click();
+  await expect(dialog).toHaveCount(0);
+  // The counts need a readable project, so they are not asked for.
+  expect(fixture.testRunCalls.map(call => [call.operation, call.body])).toEqual([["test_queue.set", { limit: 3 }]]);
+  expect(fixture.errors).toEqual([]);
+});
+
 test("refused MCP diagnostics are read again, without a click, once the session was described without the right and has it back", async ({ page }) => {
   const fixture = await mountAccount(page, { preAuthenticated: true, clock: true, installationPermissions: ["diagnostics:read"] });
   fixture.system.diagnostics = mcpDiagnosticsFixture;

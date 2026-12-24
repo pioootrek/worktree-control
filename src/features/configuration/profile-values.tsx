@@ -72,6 +72,11 @@ export function ProfileValues({ registrationId, mappingVersion, phase, session, 
   const readable = offered(access.valuesRead);
   const writable = offered(access.valuesWrite);
   const target = profileName.trim() === "" ? null : profileName.trim();
+  // Values that were read go with the right to read them: when it returns, only a new read shows them.
+  if (values?.read && !readable) {
+    setValues(null);
+    setRevealed(null);
+  }
   // Values show only for the session that read them and while the hint allows reading them.
   const shown = values !== null && values.owner === session?.owner && values.profile === target && (values.read === null || readable) ? values : null;
   const names = shown ? [...(shown.read ? Object.keys(shown.read) : []), ...shown.added] : [];

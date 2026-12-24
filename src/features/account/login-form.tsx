@@ -33,6 +33,7 @@ const NOTICE_TONES = {
 
 const focusNode = (node: HTMLElement | null) => { node?.focus(); };
 
+const NOTICE_ID = "account-sign-in-notice";
 const noticeTone = (key: string): NoticeTone => Object.hasOwn(NOTICE_TONES, key) ? NOTICE_TONES[key as SessionLostNotice] : "neutral";
 const NOTICE_PRESENTATION = {
   success: { variant: "success", Icon: CheckCircle2 },
@@ -150,7 +151,7 @@ export function LoginForm({ onAuthenticated, notice }: { onAuthenticated: () => 
         <form className="grid gap-4" onSubmit={submitPassword}>
           <div className="grid gap-1.5">
             <Label htmlFor="account-email">{t("account.email")}</Label>
-            <Input ref={focusNode} id="account-email" type="email" autoComplete="username" required maxLength={254} value={email} onChange={event => setEmail(event.target.value)} />
+            <Input ref={focusNode} id="account-email" aria-describedby={notice ? NOTICE_ID : undefined} type="email" autoComplete="username" required maxLength={254} value={email} onChange={event => setEmail(event.target.value)} />
           </div>
           <div className="grid gap-1.5">
             <Label htmlFor="account-password">{t("account.password")}</Label>
@@ -187,9 +188,13 @@ export function LoginForm({ onAuthenticated, notice }: { onAuthenticated: () => 
   );
 }
 
-/** The reason the session ended. It stays an alert because it replaces the work area the user was in. */
+/**
+ * The reason the session ended. It stays an alert because it replaces the work area the user was in. The e-mail field,
+ * which takes the focus in the same render, names it as its description, so moving the focus never hides it from a
+ * screen reader.
+ */
 function SignInNotice({ notice, text }: { notice: string; text: string }) {
   const tone = noticeTone(notice);
   const { variant, Icon } = NOTICE_PRESENTATION[tone];
-  return <Alert variant={variant} data-sign-in-notice={tone}><Icon aria-hidden /><AlertDescription>{text}</AlertDescription></Alert>;
+  return <Alert id={NOTICE_ID} variant={variant} data-sign-in-notice={tone}><Icon aria-hidden /><AlertDescription>{text}</AlertDescription></Alert>;
 }
