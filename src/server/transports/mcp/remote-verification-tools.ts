@@ -4,8 +4,9 @@ import type { ControlService } from "@/server/control-service";
 import type { AuthenticatedPrincipal } from "@/server/modules/identity";
 import { remoteSubmissionSchema } from "@/shared/contracts/remote-verification";
 
-export function registerRemoteVerificationTools(server: McpServer, service: ControlService, actor: AuthenticatedPrincipal): void {
-  if (!service.remoteVerificationEnabled() || actor.principalKind === "worker") return;
+/** Whether the tools were registered for this session. */
+export function registerRemoteVerificationTools(server: McpServer, service: ControlService, actor: AuthenticatedPrincipal): boolean {
+  if (!service.remoteVerificationEnabled() || actor.principalKind === "worker") return false;
   const content = (value: unknown) => ({ content: [{ type: "text" as const, text: JSON.stringify(value) }] });
   const requestId = z.string().min(1).max(128);
   server.registerTool("submit_remote_verification", {
@@ -27,4 +28,5 @@ export function registerRemoteVerificationTools(server: McpServer, service: Cont
     description: "Persist cancellation intent for your remote request, including while the worker is offline. Intent is separate from confirmed process-tree termination.",
     inputSchema: { requestId }, annotations: { idempotentHint: true },
   }, async input => content(service.cancelRemoteVerification(input.requestId, actor)));
+  return true;
 }

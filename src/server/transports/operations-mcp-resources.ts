@@ -1,7 +1,7 @@
 /**
- * The project and queue resources of `/mcp/operations` (dispositions row 1.R): read
- * views of `project.list`, `project.status`, `project.worktrees` and `test_queue.read`, with no
- * operation or permission of their own. Their URIs keep the
+ * The project, queue and capacity resources of `/mcp/operations` (dispositions row 1.R): read
+ * views of `project.list`, `project.status`, `project.worktrees`, `test_queue.read` and
+ * `capacity.read`, with no operation or permission of their own. Their URIs keep the
  * `worktree-switcher://` scheme from before the product rename, as stable a
  * client contract as tool names.
  *
@@ -12,6 +12,7 @@
 /** The root: a read of the first `project.list` page with its default limit. */
 export const PROJECTS_RESOURCE_URI = "worktree-switcher://projects";
 export const TEST_QUEUE_RESOURCE_URI = "worktree-switcher://tests/queue";
+export const CAPACITY_RESOURCE_URI = "worktree-switcher://capacity";
 const PROJECT_RESOURCE_PREFIX = `${PROJECTS_RESOURCE_URI}/`;
 /** The one `project.list` page size of a `resources/list` request. */
 export const PROJECT_RESOURCE_LIST_LIMIT = 50;
@@ -31,7 +32,7 @@ export const OPERATIONS_MCP_RESOURCE_TEMPLATES = Object.freeze([
 
 /** The operation an exact resource URI reads, and its raw input. */
 export type ProjectResourceTarget = Readonly<
-  | { operation: "project.list" | "test_queue.read"; input: Readonly<Record<string, never>> }
+  | { operation: "project.list" | "test_queue.read" | "capacity.read"; input: Readonly<Record<string, never>> }
   | { operation: "project.status" | "project.worktrees"; input: Readonly<{ projectId: string }> }
 >;
 
@@ -45,6 +46,7 @@ export type ProjectResourceTarget = Readonly<
  */
 export function projectResourceTarget(uri: string): ProjectResourceTarget | null {
   if (uri === TEST_QUEUE_RESOURCE_URI) return Object.freeze({ operation: "test_queue.read" as const, input: Object.freeze({}) });
+  if (uri === CAPACITY_RESOURCE_URI) return Object.freeze({ operation: "capacity.read" as const, input: Object.freeze({}) });
   if (uri === PROJECTS_RESOURCE_URI) return Object.freeze({ operation: "project.list" as const, input: Object.freeze({}) });
   if (!uri.startsWith(PROJECT_RESOURCE_PREFIX)) return null;
   const rest = uri.slice(PROJECT_RESOURCE_PREFIX.length), slash = rest.indexOf("/");
@@ -63,8 +65,8 @@ export function projectResourceListInput(cursor: string | undefined): Readonly<{
 export interface ProjectResourceEntry { uri: string; name: string; mimeType: string; description?: string }
 
 /**
- * A `resources/list` result from one released `project.list` page. The root
- * and queue entries lead the first page only. Reads authorize independently.
+ * A `resources/list` result from one released `project.list` page. The root,
+ * queue and capacity entries lead the first page only. Reads authorize independently.
  * Each visible item with a
  * project ID, archived ones included, gives its status URI then its worktrees
  * URI; a parentless registration (`projectId: null`) gives none. `nextCursor`
@@ -78,7 +80,9 @@ export function projectResourceListing(page: unknown, first: boolean): { resourc
     ? [{ uri: PROJECTS_RESOURCE_URI, name: "projects", mimeType: PROJECT_RESOURCE_MIME_TYPE,
       description: "The first page of the projects you can read, as project_list with its default limit." },
       { uri: TEST_QUEUE_RESOURCE_URI, name: "test-queue", mimeType: PROJECT_RESOURCE_MIME_TYPE,
-        description: "Parallel test limit and usage, as test_queue_read." }]
+        description: "Parallel test limit and usage, as test_queue_read." },
+      { uri: CAPACITY_RESOURCE_URI, name: "server-capacity", mimeType: PROJECT_RESOURCE_MIME_TYPE,
+        description: "Global managed-server limit and usage, as capacity_read." }]
     : [];
   for (const item of items as unknown[]) {
     const { projectId, name } = (typeof item === "object" && item !== null ? item : {}) as { projectId?: unknown; name?: unknown };
