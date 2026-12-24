@@ -35,6 +35,8 @@ const PERIOD_DAYS: Readonly<Record<string, number>> = { "24h": 1, "7d": 7, "30d"
 const PAGE = 10;
 /** How many failed results show the end of their output: each costs one read. */
 const EXCERPTS = 3;
+/** How many failing runs the verdict names and opens; it counts the rest. */
+const PLACES = 3;
 const TONES: Record<TestsState, VerdictTone> = { none: "unknown", failing: "problem", failed: "problem", outdated: "attention", unknown: "unknown", passed: "good" };
 
 /** The time for ages and durations: every second while a run is active. */
@@ -145,7 +147,9 @@ export function TestsDashboard({ snapshots: shown, access, aggregate, configurat
     : snapshots[0].worktrees.find((tree) => tree.path === focus.selectedWorktreePath)?.branch ?? focus.selectedWorktreePath?.split("/").filter(Boolean).at(-1) ?? focus.name;
   const { state, rows: deciding } = testsState(scoped, !unread.length && !stale.length);
   const names = [...new Set(deciding.map((row) => row.presetName))];
-  const cause = state !== "unknown" ? null : deciding[0]?.reasons[0] ? t(`testView.reason.${deciding[0].reasons[0]}`) : t("tests.stale");
+  // Where the scope is not a worktree already, a failure says which one, and opens there.
+  const places = (state === "failing" || state === "failed") && !focus?.selectedWorktreePath ? deciding : [];
+  const cause = places.length && state === "failed" ? t("testView.verdict.failedUnknown") : state !== "unknown" ? null : deciding[0]?.reasons[0] ? t(`testView.reason.${deciding[0].reasons[0]}`) : t("tests.stale");
 
   const counts = [
     { label: t("testView.running"), count: active.filter((r) => r.result === "running").length, pressed: view === "history" && result === "running", action: () => show("history", { result: "running" }) },
@@ -160,7 +164,18 @@ export function TestsDashboard({ snapshots: shown, access, aggregate, configurat
   return <section ref={sectionRef} data-tests-dashboard className="min-w-0 space-y-5" aria-label={t("tests.tab")}>
     {availability === "ready"
       ? <div data-tests-verdict={state}><Verdict tone={TONES[state]} action={runTest} text={<>
-          {t(`testView.verdict.${state}`, { scope, presets: names.length > 3 ? `${names.slice(0, 3).join(", ")} +${names.length - 3}` : names.join(", ") })}
+          {places.length ? t(state === "failing" ? "testView.verdict.failingIn" : "testView.verdict.failedIn", { scope })
+            : t(`testView.verdict.${state}`, { scope, presets: names.length > 3 ? `${names.slice(0, 3).join(", ")} +${names.length - 3}` : names.join(", ") })}
+          {places.length ? <span data-tests-places className="mt-0.5 flex flex-wrap gap-x-5 text-sm font-normal">
+            {places.slice(0, PLACES).map((row) => (
+              <button key={row.run.runId} type="button" data-detail-identity={JSON.stringify(["verdict", row.snapshot.project.id, row.run.runId])} onClick={(event) => open(row, event)}
+                className="group min-h-6 max-w-full rounded-sm text-left break-words outline-none focus-visible:ring-2 focus-visible:ring-ring">
+                <span className="font-medium underline decoration-muted-foreground/50 underline-offset-4 group-hover:decoration-current">{row.presetName}</span>{" "}
+                <span className="text-muted-foreground">{aggregate ? `${row.snapshot.project.name} · ` : ""}{runPlace(row)}</span>
+              </button>
+            ))}
+            {places.length > PLACES ? <span className="inline-flex min-h-6 items-center text-muted-foreground">{t("testView.verdict.more", { count: places.length - PLACES })}</span> : null}
+          </span> : null}
           {cause && <span className="block text-sm font-normal text-muted-foreground">{cause}</span>}
         </>} /></div>
       : <div className="flex justify-end">{runTest}</div>}
