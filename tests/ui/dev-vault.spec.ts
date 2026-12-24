@@ -547,6 +547,8 @@ test("without a key the view says how to make one, and opens once there is one",
   await expect(page.locator("[data-vault-new]")).toHaveCount(0);
   await button(setup, en("vault.setup.copyCommand")).click();
   expect((await copied(page))[0]).toContain("set -C");
+  await page.setViewportSize({ width: 320, height: 720 });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(320);
   vault.key = "current";
   await button(setup, en("viewState.retry")).click();
   await expect(page.locator("[data-vault-open]")).toHaveCount(2);
@@ -659,6 +661,10 @@ for (const locale of ["en", "pl"] as const) {
     await button(page, t("vault.back")).click();
     await expect(page.locator('[data-vault-open="entry-local"]')).toBeFocused();
     await button(page, t("vault.new")).click();
+    await sound();
+    await button(page, t("common.cancel")).click();
+    await button(page, t("vault.recovery.title")).click();
+    await expect(button(page, t("vault.recovery.run"))).toBeVisible();
     await sound();
   });
 }

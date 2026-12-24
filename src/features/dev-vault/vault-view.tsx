@@ -236,7 +236,7 @@ function Unopened({ failure, mayRecover, onRetry }: { failure: VaultFailure; may
   return (
     <div className="grid gap-4" data-vault-setup>
       <ViewFailed title={t("vault.setup.title")} detail={t("vault.setup.explain")} onRetry={onRetry} />
-      <ol className="grid max-w-prose list-decimal gap-3 pl-5 text-sm">
+      <ol className="grid min-w-0 max-w-prose list-decimal grid-cols-1 gap-3 pl-5 text-sm">
         <li>{t("vault.setup.file")}
           <span className="mt-1 flex min-w-0 items-start gap-1 rounded-md bg-muted px-2 py-1.5"><code className="min-w-0 text-xs break-all">{MAKE_KEY}</code><CopyButton value={MAKE_KEY} label={t("vault.setup.copyCommand")} /></span>
         </li>

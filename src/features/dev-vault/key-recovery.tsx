@@ -52,7 +52,7 @@ export function KeyRecovery({ session, needed, onReauthenticate, onRecovered }: 
   return (
     <Disclosure key={String(open)} defaultOpen={open} title={t("vault.recovery.title")} data-vault-recovery className="border-b">
       <p className="max-w-prose text-sm text-muted-foreground">{t("vault.recovery.explain")}</p>
-      <ol className="grid max-w-prose list-decimal gap-3 pl-5 text-sm">
+      <ol className="grid min-w-0 max-w-prose list-decimal grid-cols-1 gap-3 pl-5 text-sm">
         <li>{t("vault.recovery.newKey")}<Value kind="id" hideLabel label={t("vault.variable")} value="WORKTREE_CONTROL_DEV_VAULT_KEY_FILE" className="mt-1" /></li>
         <li>{t("vault.recovery.oldKey")}<Value kind="id" hideLabel label={t("vault.variable")} value="WORKTREE_CONTROL_DEV_VAULT_RECOVERY_KEY_FILE" className="mt-1" /></li>
         <li>{t("vault.recovery.restart")}</li>
