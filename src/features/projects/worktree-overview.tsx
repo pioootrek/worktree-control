@@ -1,6 +1,6 @@
 "use client";
 
-import { FolderSearch, RefreshCw } from "lucide-react";
+import { ArrowUpDown, FolderSearch, ListFilter, RefreshCw } from "lucide-react";
 import { type KeyboardEvent, useEffect, useId, useRef, useState, useSyncExternalStore } from "react";
 
 import { FilterSelect } from "@/components/filter-select";
@@ -187,8 +187,10 @@ export function WorktreeOverview({ snapshots, aggregate = false, viewOf, busy, r
         <ViewSearch ref={search} aria-label={t("project.searchWorktrees")} placeholder={t("project.searchWorktreesHint")} className="min-w-0 flex-1 basis-56"
           value={query} onChange={event => { setQuery(event.target.value); setPage(0); }}
           onKeyDown={event => { if (event.key === "ArrowDown" && !hasModifier(event) && visible.length > 0) { event.preventDefault(); focusRow(0); } }} />
-        <FilterSelect className="@max-3xl:order-1" label={t("overview.filter")} value={filter} onChange={value => changeFilter(value as WorktreeFilter)} options={FILTERS.map(value => [value, t(`overview.filter.${value}`)] as const)} />
-        <FilterSelect className="@max-3xl:order-1" label={t("overview.sort")} value={sort} onChange={value => changeSort(value as WorktreeSort)} options={worktreeSorts.map(value => [value, t(`overview.sort.${value}`)] as const)} />
+        <div className="flex max-w-full min-w-0 gap-2 @max-3xl:order-1">
+          <FilterSelect icon={ListFilter} label={t("overview.filter")} value={filter} onChange={value => changeFilter(value as WorktreeFilter)} options={FILTERS.map(value => [value, t(`overview.filter.${value}`)] as const)} />
+          <FilterSelect icon={ArrowUpDown} className="shrink-0 @max-md:shrink" label={t("overview.sort")} value={sort} onChange={value => changeSort(value as WorktreeSort)} options={worktreeSorts.map(value => [value, t(`overview.sort.${value}`)] as const)} />
+        </div>
         <Button variant="outline" size="icon" onClick={onRefresh} disabled={busy || refreshing} aria-label={t("discovery.refresh")} title={t("discovery.refresh")}>
           <RefreshCw className={refreshing ? "animate-spin motion-reduce:animate-none" : undefined} aria-hidden />
         </Button>

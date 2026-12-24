@@ -30,7 +30,7 @@ export function Verdict({ tone, text, action, figures = [], className }: {
         {action}
       </div>
       {figures.length > 0 && (
-        <dl className="flex flex-wrap gap-x-8 gap-y-3">
+        <dl className="grid grid-cols-2 gap-x-4 gap-y-3 sm:flex sm:flex-wrap sm:gap-x-8">
           {figures.map(({ label, value, hint }) => (
             <div key={label} className="min-w-0">
               <dt className="text-xs text-muted-foreground">{label}</dt>

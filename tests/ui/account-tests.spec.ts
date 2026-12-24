@@ -233,7 +233,7 @@ test("Tests: an output that answers after logs:read is gone is not shown, and is
   const reads = () => ofRuns(fixture).filter(call => call.operation === "test_run.logs" && (call.body as { limit: number }).limit === 200).length;
   await openTests(page);
   // The list's own excerpt first, so that only the sheet's read is held.
-  await expect(run(page, failed.runId)).toContainText(OUTPUT);
+  await expect(screen(page)).toContainText(OUTPUT);
   fixture.holds.add(LOGS);
   await run(page, failed.runId).getByRole("button", details).click();
   const detail = page.getByRole("dialog");

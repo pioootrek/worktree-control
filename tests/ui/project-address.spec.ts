@@ -4,6 +4,7 @@ import { FIXTURE_PROJECT_ID, fixtureRegistration, mountAccount } from "./account
 import { chooseRegistration, en, project, refreshList } from "./account-projects-support";
 import { signOut } from "./account-support";
 import { dashboardFixture, mountDashboard } from "./dashboard-fixture";
+import { quiet } from "./event-fixture";
 import { mainNavigation, openView } from "./shell-actions";
 
 const switcher = (page: Page) => page.getByRole("combobox", { name: en("projectSwitcher.label") });
@@ -105,6 +106,8 @@ for (const [name, leave] of [
     await page.reload();
     await expect(switcher(page)).toContainText("Fixture Worker");
 
+    // Every read of the reload is answered, so that the lost session is found by the list the user asks for.
+    await quiet(page);
     await leave(page, () => { fixture.session = null; });
     await expect(page.getByRole("heading", { name: SIGN_IN })).toBeVisible();
     expect(await stored(page)).toEqual([0, 0]);

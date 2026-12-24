@@ -100,7 +100,7 @@ function StripActions({ snapshot, path, icons }: { snapshot: ConfiguredSnapshot;
         return Icon && (
           <Button key={id} variant="outline" size="sm" className="@max-3xl:px-2" disabled={disabled} aria-label={t("strip.actionFor", { action: t(title), branch: worktreeName(snapshot, path) })}
             onClick={event => host.run(id, target, event.currentTarget)}>
-            <Icon aria-hidden />{t(title)}
+            <Icon aria-hidden className="@max-xs:hidden" />{t(title)}
           </Button>
         );
       })}
