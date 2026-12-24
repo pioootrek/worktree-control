@@ -379,7 +379,7 @@ describe("Vault operations on the mounted transports (D3-9)", () => {
       profiles: [{ id: entryId, revision: 3, payload: cipher.seal({ [NAME]: VALUE }, ALPHA, entryId, 3), createdAt: at, updatedAt: at }],
       requests: [{ id: "request", agentId: "olaf", credentialId: "credential", profileId: entryId, revision: 3, permission: "read", status: "approved", createdAt: at, expiresAt: at }],
       grants: [{ id: "grant", requestId: "request", lifetime: "until-revoked", createdAt: at, expiresAt: null, revokedAt: null, consumedBy: null }],
-      receipts: [], audit: [{ operation: "import", actorId: "33333333-3333-4333-8333-333333333333", at, profileId: entryId }],
+      receipts: [], audit: [{ operation: "import", actorId: "33333333-3333-4333-8333-333333333333", at, profileId: entryId }, { operation: "read", actorId: "operator", at, profileId: entryId }],
     };
     await w.f.admitted(() => { expect(w.f.store.devVault.commit(ALPHA, 0, cipher.seal(old, ALPHA, "state", 1))).toBe(true); });
     await w.boot(current.path);
@@ -392,7 +392,8 @@ describe("Vault operations on the mounted transports (D3-9)", () => {
     expect(await w.call("api", "vault.read", entry, granted)).toEqual(refusal("forbidden", 403, "permission_denied", null));
     expect(await w.ok("api", "vault.read", entry, writer)).toMatchObject({ name: entryId, revision: 3, values: { [NAME]: VALUE } });
     expect(await w.ok("api", "vault.audit", { registrationId: ALPHA }, admin)).toEqual({ registrationId: ALPHA,
-      events: [{ at, operation: "import", actor: { kind: "account", accountId: old.audit[0].actorId }, entryId }] });
+      // Any bare ID is an account's, also one that reads like the local operator.
+      events: [{ at, operation: "read", actor: { kind: "account", accountId: "operator" }, entryId }, { at, operation: "import", actor: { kind: "account", accountId: old.audit[0].actorId }, entryId }] });
     await w.nothingLeaked();
   });
 

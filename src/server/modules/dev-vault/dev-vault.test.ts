@@ -204,6 +204,16 @@ describe("key recovery", () => {
     expect(f.rows.get(OTHER)).toEqual(lost);
   });
 
+  it("fails on a store fault instead of counting it as an unreadable vault", () => {
+    const f = fixture(); f.add();
+    const before = f.rows.get(REG), commits = f.commits.length;
+    f.keys(randomBytes(32), f.key);
+    f.store.load = () => { throw new Error("store fault"); };
+    expect(() => f.service.recoverKey(f.writer())).toThrow("store fault");
+    expect(f.rows.get(REG)).toEqual(before);
+    expect(f.commits).toHaveLength(commits);
+  });
+
   it("needs both keys, and different ones, before it begins", () => {
     const f = fixture(); f.add();
     const key = f.key, before = f.rows.get(REG), commits = f.commits.length;

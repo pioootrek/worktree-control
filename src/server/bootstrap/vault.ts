@@ -50,7 +50,7 @@ export function vaultPorts(store: Pick<SqliteStateStore, "projectDirectoryReader
       switch (operation) {
         case "vault.list": return { registrationId, entries: vault.list(registrationId) };
         case "vault.read": return { registrationId, ...vault.read(registrationId, input.entryId) };
-        case "vault.audit": return { registrationId, events: vault.audit(registrationId).map(({ actorId, ...event }) => ({ ...event, actor: auditActor(actorId) })) };
+        case "vault.audit": return { registrationId, events: vault.audit(registrationId).map(({ actorId, ...event }) => ({ ...event, actor: auditActor(event.operation, actorId) })) };
       }
     }),
     write({ operation, input }, by, release, commit) {
@@ -70,8 +70,9 @@ export function vaultPorts(store: Pick<SqliteStateStore, "projectDirectoryReader
   };
 }
 
-/** An event from before D3-9 holds the principal's bare ID, which is an account's since the upgrade. */
-function auditActor(actorId: string) {
+/** An event from before D3-9 holds the principal's bare ID, whatever it looks like: an account's since the upgrade. */
+function auditActor(operation: string, actorId: string) {
+  if (!operation.startsWith("vault.")) return { kind: "account", accountId: actorId };
   if (actorId === "installation" || actorId === "operator") return { kind: actorId };
-  return { kind: "account", accountId: actorId.startsWith("account:") ? actorId.slice("account:".length) : actorId };
+  return { kind: "account", accountId: actorId.slice("account:".length) };
 }

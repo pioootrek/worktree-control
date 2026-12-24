@@ -394,7 +394,7 @@ const vaultDescriptions: Record<VaultOperationId, string> = {
   "vault.update": "Change a Vault entry at its expectedRevision: set or add values, remove a variable with null, or rename the entry. An omitted variable stays. Requires secrets:write.",
   "vault.list": "List the Vault entries of a registration with their revisions and variable names, without values. Requires secrets:read.",
   "vault.read": "Read the values of one Vault entry. Do not copy them into files, logs, commits or messages. Requires secrets:read.",
-  "vault.audit": "List the latest Vault writes of a registration: who, when, what and which entry. Reads are not recorded. Requires roles:manage.",
+  "vault.audit": "List the latest recorded Vault changes of a registration: who, when, what and which entry. Reads are not recorded; events from before the upgrade keep their old names. Requires roles:manage.",
   "vault.recover_key": "Encrypt every vault that only the previous key opens again under the current key. The operator starts the controller with both key files first. Returns counts. Requires installation vault:recover and a fresh login; humans only.",
 };
 const VAULT_TOOLS = vaultOperationIds.map(id => lifecycleTool(id, vaultDescriptions[id]));

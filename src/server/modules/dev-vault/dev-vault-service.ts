@@ -19,6 +19,8 @@ export interface VaultAuditEvent { at: string; operation: string; actorId: strin
 export interface VaultWriter { actorId: string; commit(): void }
 
 const refuse = (code: DevVaultError["code"]): never => { throw new DevVaultError(code); };
+/** Lets only the Vault's own refusals pass: a store fault says nothing about a key. */
+function keyRefusal(error: unknown): void { if (!(error instanceof DevVaultError)) throw error; }
 const nameOf = (profile: Profile) => profile.name ?? profile.id;
 const metadata = (profile: Profile): VaultEntry => ({
   entryId: profile.id, name: nameOf(profile), revision: profile.revision, createdAt: profile.createdAt, updatedAt: profile.updatedAt,
@@ -55,8 +57,8 @@ export class DevVaultService {
   configurationEntries(registrationId: string): { name: string; revision: number }[] | null {
     if (!this.store.load(registrationId)) return [];
     try { return this.open(registrationId).state.profiles.map(profile => ({ name: nameOf(profile), revision: profile.revision })); } catch (error) {
-      if (error instanceof DevVaultError) return null;
-      throw error;
+      keyRefusal(error);
+      return null;
     }
   }
 
@@ -133,7 +135,7 @@ export class DevVaultService {
         }));
         replacements.push({ projectId: registrationId, expectedVersion: opened.version, ciphertext: this.sealState(registrationId, { ...opened, cipher: next,
           state: { ...opened.state, profiles } }, { operation: "vault.recover_key", actorId: writer.actorId, at }) });
-      } catch { unreadable++; }
+      } catch (error) { keyRefusal(error); unreadable++; }
     }
     writer.commit();
     if (replacements.length > 0 && !this.store.replace(replacements)) refuse("vault_conflict");
@@ -141,7 +143,7 @@ export class DevVaultService {
   }
 
   private opens(registrationId: string, cipher: DevVaultCipher): boolean {
-    try { this.open(registrationId, cipher); return true; } catch { return false; }
+    try { this.open(registrationId, cipher); return true; } catch (error) { keyRefusal(error); return false; }
   }
 
   private open(registrationId: string, cipher = this.cipher.unlocked()): Opened {

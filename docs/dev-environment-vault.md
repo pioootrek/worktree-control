@@ -174,7 +174,6 @@ request errors are the same as for every other operation.
 | `vault_revision_conflict` | The entry changed since you read it |
 | `vault_name_taken` | Another entry has this name |
 | `vault_limit` | Too many entries, variables or bytes |
-| `vault_conflict` | Another write came first. Try again |
 | `mapping_version_conflict` | The registration moved to another project |
 | `project_archived` | The project is archived. Restore it before writing |
 | `invalid_vault_input`, `invalid_vault_dotenv` | The request or its dotenv text is not valid |
