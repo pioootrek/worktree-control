@@ -315,7 +315,7 @@ const pl = {
   "accountRoles.project.help": "Trwałe ID projektu, dokładnie w zapisanej postaci. Projekty otwarte w tym widoku są podpowiadane.",
   "accountRoles.project.open": "Otwórz",
   "accountRoles.project.invalid": "To nie jest poprawne ID projektu.",
-  "accountRoles.project.choose": "Podaj ID projektu, aby zobaczyć, kto ma w nim role.",
+  "accountRoles.project.choose": "Wybierz projekt, aby zobaczyć, kto ma w nim role.",
   "accountRoles.project.heading": "Projekt {id}",
   "accountRoles.listHeading": "Konta z rolami",
   "accountRoles.loading": "Wczytywanie ról…",
@@ -417,6 +417,7 @@ const pl = {
   "accountRoles.permission.secrets:write": "Zapis sekretów",
   "accountRoles.permission.roles:manage": "Zarządzanie rolami w projekcie",
   "accountRoles.permission.worker:execute": "Wykonywanie pracy jako zdalny wykonawca",
+  "accountRoles.project.pick": "Wybierz z listy",
 } as const;
 
 const en: Record<keyof typeof pl, string> = {
@@ -736,7 +737,7 @@ const en: Record<keyof typeof pl, string> = {
   "accountRoles.project.help": "The durable project ID, exactly as stored. Projects opened in this view are suggested.",
   "accountRoles.project.open": "Open",
   "accountRoles.project.invalid": "This is not a valid project ID.",
-  "accountRoles.project.choose": "Enter a project ID to see who holds roles on it.",
+  "accountRoles.project.choose": "Choose a project to see who holds roles on it.",
   "accountRoles.project.heading": "Project {id}",
   "accountRoles.listHeading": "Accounts with roles",
   "accountRoles.loading": "Loading roles…",
@@ -838,6 +839,7 @@ const en: Record<keyof typeof pl, string> = {
   "accountRoles.permission.secrets:write": "Write secrets",
   "accountRoles.permission.roles:manage": "Manage the project's roles",
   "accountRoles.permission.worker:execute": "Execute work as a remote worker",
+  "accountRoles.project.pick": "Choose from the list",
 };
 
 export const accounts = { pl, en };

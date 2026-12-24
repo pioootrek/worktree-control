@@ -5,7 +5,7 @@ import {
   knowledgeAttachmentFile, knowledgeAttachmentPolicy, knowledgeRefusal, knowledgeRegistryProject, mountKnowledgeDashboard, type KnowledgeOutcome,
 } from "./knowledge-operations-fixture";
 import type { TaskStateInput, TaskStateSource } from "@/shared/contracts/knowledge-task-state";
-import { openPreferences, selectLanguage } from "./shell-actions";
+import { knowledgeProject, openPreferences, selectLanguage } from "./shell-actions";
 
 /** The installation token is the one shared session: Knowledge has no sign-in or disconnect of its own, only the global sign-out. */
 async function signOut(page: Page) {
@@ -117,7 +117,7 @@ async function mountKnowledge(page: Page, { withRuntimeProject = false, accepted
   await expect(page.getByRole("button", { name: "Toggle navigation" })).toBeVisible();
   if (!await knowledgeNavigation.isVisible()) await page.getByRole("button", { name: "Toggle navigation" }).click();
   await knowledgeNavigation.click();
-  await expect(page.getByLabel("Knowledge project", { exact: true })).toHaveText(project.name);
+  await expect(knowledgeProject(page)).toHaveText(project.name);
   return { ...fixture, project, records, replies, calls: knowledge.calls, taskStates, setFailure: (value: boolean) => { failSave = value; }, loseNextResponse: () => knowledge.loseNextWrite() };
 }
 
@@ -570,7 +570,7 @@ test("changing Knowledge tabs or projects does not return focus to an old mobile
   await page.getByRole("link", { name: "Old task", exact: true }).click();
   const projectSelect = page.getByLabel("Knowledge project", { exact: true });
   await choose(page, "Knowledge project", "Other knowledge");
-  await expect(projectSelect).toHaveText("Other knowledge");
+  await expect(knowledgeProject(page)).toHaveText("Other knowledge");
   await expect(projectSelect).toBeFocused();
   await choose(page, "Knowledge project", "Knowledge without server");
   await expect(page.getByRole("link", { name: "Old task", exact: true })).toBeVisible();
@@ -602,7 +602,7 @@ test("an archived project stays readable and keeps mutation controls disabled", 
   f.records.push({ id: "shared-task", projectId: "knowledge-only", title: "Shared task", description: "Readable evidence", status: "open", priority: "next", revision: 1, createdBy: "owner" });
   f.project.status = "archived";
   await page.getByRole("button", { name: "Refresh", exact: true }).click();
-  await expect(page.getByLabel("Knowledge project", { exact: true })).toHaveText("Knowledge without server · Archived");
+  await expect(knowledgeProject(page)).toHaveText("Knowledge without server · Archived");
   await page.getByRole("link", { name: "Shared task", exact: true }).click();
   await expect(page.getByText("Readable evidence", { exact: true })).toBeVisible();
   await expect(page.getByRole("button", { name: "Add task", exact: true })).toBeDisabled();
@@ -871,7 +871,7 @@ test("a transient project discovery failure preserves the session and draft and 
   await expect(page.getByLabel("Knowledge credential", { exact: true })).toHaveCount(0);
   await expect(page.getByRole("heading", { name: "Sign in to Worktree Control" })).toHaveCount(0);
   await page.reload();
-  await expect(page.getByLabel("Knowledge project", { exact: true })).toHaveText("Knowledge without server");
+  await expect(knowledgeProject(page)).toHaveText("Knowledge without server");
   await expect(page.getByLabel("Title", { exact: true })).toHaveValue("Unsaved draft");
   await expect(page.getByText("Could not read knowledge.", { exact: false })).toHaveCount(0);
   await expect(page.getByLabel("Knowledge credential", { exact: true })).toHaveCount(0);
@@ -901,7 +901,7 @@ for (const status of [401, 403] as const) {
     await expect(page.getByRole("heading", { name: "Sign in to Worktree Control" })).toHaveCount(0);
     expect(await page.evaluate(() => sessionStorage.getItem("worktree-control-token"))).toBe(FIXTURE_INSTALLATION_TOKEN);
     await page.getByRole("button", { name: "Refresh", exact: true }).click();
-    await expect(page.getByLabel("Knowledge project", { exact: true })).toHaveText("Knowledge without server");
+    await expect(knowledgeProject(page)).toHaveText("Knowledge without server");
     await expect(page.getByText("Visible content", { exact: true })).toBeVisible();
     expect(f.errors).toEqual([]);
   });
@@ -948,7 +948,7 @@ test("Knowledge shares the installation session's one stream; sign-out closes it
   await page.getByRole("button", { name: "Worktrees", exact: true }).click();
   await expect(page.getByText("Fixture Web").first()).toBeVisible();
   await page.getByRole("button", { name: "Knowledge", exact: true }).click();
-  await expect(page.getByLabel("Knowledge project", { exact: true })).toHaveText("Knowledge without server");
+  await expect(knowledgeProject(page)).toHaveText("Knowledge without server");
   // Switching sections reuses the subscription and the runtime snapshot.
   await expect.poll(streams).toEqual([1, 1]);
   await expect.poll(statusReads).toBe(2);
@@ -956,7 +956,7 @@ test("Knowledge shares the installation session's one stream; sign-out closes it
   await expect.poll(streams).toEqual([0, 1]);
   expect(await page.evaluate(() => [sessionStorage.getItem("worktree-control-token"), sessionStorage.getItem("worktree-control-knowledge-token")])).toEqual([null, null]);
   await signIn(page);
-  await expect(page.getByLabel("Knowledge project", { exact: true })).toHaveText("Knowledge without server");
+  await expect(knowledgeProject(page)).toHaveText("Knowledge without server");
   await expect.poll(streams).toEqual([1, 2]);
   await expect.poll(statusReads).toBe(4);
   // Each subscription carries the session's own bearer alone: no product token, no cookie, no coordination handle.
@@ -1916,7 +1916,7 @@ async function prepareBoundary(page: Page, boundary: typeof BOUNDARIES[number], 
     await expect(page).not.toHaveURL(/knowledgeEditor=/);
     await signOut(page);
     await signIn(page);
-    await expect(page.getByLabel("Knowledge project", { exact: true })).toHaveText("Knowledge without server");
+    await expect(knowledgeProject(page)).toHaveText("Knowledge without server");
     expect(await page.evaluate(() => sessionStorage.getItem("worktree-control-token"))).toBe(FIXTURE_INSTALLATION_TOKEN);
   };
   return async () => {
@@ -1924,7 +1924,7 @@ async function prepareBoundary(page: Page, boundary: typeof BOUNDARIES[number], 
     // A topology change makes the token session read its registry again.
     await emitChange(page, ["topology"]);
     await expect(page.getByText(OPEN_BANNER)).toBeVisible();
-    await expect(page.getByLabel("Knowledge project", { exact: true })).toHaveText("Knowledge without server");
+    await expect(knowledgeProject(page)).toHaveText("Knowledge without server");
     expect(await page.evaluate(() => sessionStorage.getItem("worktree-control-token"))).toBeNull();
     // The open session never presented the token session's handle: each of its reads was admitted.
     expect(f.coordination.reads.filter(read => read.identity === "open" && read.outcome !== "bound" && read.outcome !== "unbound")).toEqual([]);

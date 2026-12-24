@@ -5,7 +5,7 @@ import {
   dashboardFixture, emitChange, FIXTURE_INSTALLATION_TOKEN as INSTALLATION_TOKEN, mountDashboard, openStreams, quiet, type FixtureDashboard,
 } from "./dashboard-fixture";
 import { answerOnce, createKnowledgeOperations, knowledgeRefusal, knowledgeRegistryProject, mountKnowledgeDashboard, type KnowledgeOperationsFixture } from "./knowledge-operations-fixture";
-import { openAddProject, openPreferences } from "./shell-actions";
+import { knowledgeProject, openAddProject, openPreferences } from "./shell-actions";
 import { translate, type TranslationKey } from "../../src/i18n/messages";
 
 // Knowledge runs on the dashboard session (D3-2b): it describes the session as the shell does, discovers its projects
@@ -40,7 +40,7 @@ test("signs in with the installation token once for the dashboard and knowledge"
   const shellDescribes = f.operations.slice(signedIn).filter(call => call.operation === "session.describe").length;
 
   await page.getByRole("button", { name: "Knowledge", exact: true }).click();
-  await expect(page.getByLabel("Knowledge project", { exact: true })).toHaveText("Shared knowledge");
+  await expect(knowledgeProject(page)).toHaveText("Shared knowledge");
   await expect(page.getByRole("button", { name: "Sign in to knowledge", exact: true })).toHaveCount(0);
   await expect(page.getByLabel("Knowledge credential", { exact: true })).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Sign out of knowledge" })).toHaveCount(0);
@@ -75,7 +75,7 @@ test("open mode needs no sign-in and shows that authentication is off", async ({
   await expect(page.getByRole("menuitem", { name: "Disconnect Knowledge access" })).toHaveCount(0);
   await page.keyboard.press("Escape");
   await page.getByRole("button", { name: "Knowledge", exact: true }).click();
-  await expect(page.getByLabel("Knowledge project", { exact: true })).toHaveText("Shared knowledge");
+  await expect(knowledgeProject(page)).toHaveText("Shared knowledge");
   // In open mode every description, the shell's and Knowledge's, is read with no credential at all.
   const describes = f.operations.filter(call => call.operation === "session.describe");
   expect(describes.length).toBeGreaterThanOrEqual(2);
@@ -92,7 +92,7 @@ test("open mode needs no sign-in and shows that authentication is off", async ({
   await expect(page.getByText("Open mode — no authentication (0.0.0.0:47831)")).toBeVisible();
   await expect(page.getByLabel("Knowledge credential", { exact: true })).toHaveCount(0);
   await page.getByRole("button", { name: "Refresh", exact: true }).click();
-  await expect(page.getByLabel("Knowledge project", { exact: true })).toHaveText("Shared knowledge");
+  await expect(knowledgeProject(page)).toHaveText("Shared knowledge");
   expect(await page.evaluate(() => sessionStorage.getItem("worktree-control-token"))).toBeNull();
   expect(f.errors).toEqual([]);
 });
@@ -115,7 +115,7 @@ test("rejected shared Knowledge access keeps the Worktree Control session and of
   await expect(page.getByRole("menuitem", { name: "Disconnect Knowledge access" })).toHaveCount(0);
   await page.keyboard.press("Escape");
   await page.getByRole("button", { name: "Refresh", exact: true }).click();
-  await expect(page.getByLabel("Knowledge project", { exact: true })).toHaveText("Shared knowledge");
+  await expect(knowledgeProject(page)).toHaveText("Shared knowledge");
   expect(f.errors).toEqual([]);
 });
 

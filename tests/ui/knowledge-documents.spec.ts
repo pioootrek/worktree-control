@@ -6,7 +6,7 @@ import {
   attachmentTransportProblems, createKnowledgeOperations, KNOWLEDGE_ATTACHMENT_NAMES, KNOWLEDGE_OPERATION_NAMES, knowledgeAttachmentDownload, knowledgeAttachmentFile,
   knowledgeRefusal, knowledgeRegistryProject, mountKnowledgeDashboard, sha256Hex, type KnowledgeAttachmentFields,
 } from "./knowledge-operations-fixture";
-import { openPreferences } from "./shell-actions";
+import { knowledgeProject, openPreferences } from "./shell-actions";
 
 const project = { id: "knowledge-only", name: "Knowledge" };
 const note = { id: "memory-1", projectId: project.id, title: "Storage decision", body: "Read the plan attached to this note.", category: "decision", tags: [], legacyId: null, sources: [], status: "active", supersededBy: null, approval: null, revision: 1, createdBy: "owner", createdAt: "2026-01-01", updatedAt: "2026-01-01" };
@@ -81,7 +81,7 @@ async function mountDocuments(page: Page) {
   await expect(page.getByRole("button", { name: "Toggle navigation" })).toBeVisible();
   if (!await navigation.isVisible()) await page.getByRole("button", { name: "Toggle navigation" }).click();
   await navigation.click();
-  await expect(page.getByLabel("Knowledge project", { exact: true })).toHaveText(project.name);
+  await expect(knowledgeProject(page)).toHaveText(project.name);
   await page.getByRole("tab", { name: "Memory", exact: true }).click();
   await page.getByRole("link", { name: note.title, exact: true }).click();
   await expect(page.getByRole("heading", { name: "Documents" })).toBeVisible();

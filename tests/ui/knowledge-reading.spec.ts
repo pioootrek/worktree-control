@@ -1,7 +1,7 @@
 import { expect, test, type Page } from "@playwright/test";
 import { dashboardFixture, FIXTURE_INSTALLATION_TOKEN } from "./dashboard-fixture";
 import { createKnowledgeOperations, KNOWLEDGE_OPERATION_NAMES, knowledgeRefusal, knowledgeRegistryProject, mountKnowledgeDashboard } from "./knowledge-operations-fixture";
-import { selectLanguage } from "./shell-actions";
+import { knowledgeProject, selectLanguage } from "./shell-actions";
 
 const importedBody = '{"documents":["implementation-plan.md"],"internalId":"manifest-only"}';
 const nativeBody = '{"this":"is an ordinary native note"}';
@@ -40,7 +40,7 @@ async function mountReading(page: Page) {
   if (!await navigation.isVisible()) await page.getByRole("button", { name: "Toggle navigation" }).click();
   await navigation.click();
   await page.getByRole("tab", { name: "Memory", exact: true }).click();
-  await expect(page.getByLabel("Knowledge project", { exact: true })).toHaveText(project.name);
+  await expect(knowledgeProject(page)).toHaveText(project.name);
   return fixture;
 }
 

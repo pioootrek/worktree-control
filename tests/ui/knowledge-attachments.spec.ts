@@ -5,6 +5,7 @@ import {
   attachmentTransportProblems, createKnowledgeOperations, KNOWLEDGE_ATTACHMENT_NAMES, KNOWLEDGE_OPERATION_NAMES, knowledgeAttachmentDownload,
   knowledgeAttachmentFile, knowledgeAttachmentPolicy, knowledgeRefusal, knowledgeRegistryProject, mountKnowledgeDashboard, type KnowledgeOutcome,
 } from "./knowledge-operations-fixture";
+import { knowledgeProject } from "./shell-actions";
 
 // The attachment family on the operations surface (D3-2c), seen from a task's attachment disclosure and the project's
 // capacity panel of the installation dashboard. Every answer the fixture gives through `{ result }` is checked against
@@ -57,7 +58,7 @@ async function mountAttachments(page: Page) {
   await expect(page.getByRole("button", { name: "Toggle navigation" })).toBeVisible();
   if (!await navigation.isVisible()) await page.getByRole("button", { name: "Toggle navigation" }).click();
   await navigation.click();
-  await expect(page.getByLabel("Knowledge project", { exact: true })).toHaveText("Knowledge without server");
+  await expect(knowledgeProject(page)).toHaveText("Knowledge without server");
   const downloads: string[] = [];
   page.on("download", download => { void download.path().then(path => path && readFile(path, "utf8")).then(text => { downloads.push(`${download.suggestedFilename()}:${text ?? ""}`); }); });
   return {

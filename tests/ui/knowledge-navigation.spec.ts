@@ -1,7 +1,7 @@
 import { expect, test, type Page } from "@playwright/test";
 import { dashboardFixture, FIXTURE_INSTALLATION_TOKEN, quiet } from "./dashboard-fixture";
 import { attachmentTransportProblems, createKnowledgeOperations, KNOWLEDGE_OPERATION_NAMES, knowledgeRefusal, knowledgeRegistryProject, mountKnowledgeDashboard } from "./knowledge-operations-fixture";
-import { selectLanguage } from "./shell-actions";
+import { knowledgeProject, selectLanguage } from "./shell-actions";
 
 const projectId = "navigation-project";
 const threadId = "thread-navigation";
@@ -80,7 +80,7 @@ async function mountNavigation(page: Page) {
   await expect(page.getByRole("button", { name: "Toggle navigation" })).toBeVisible();
   if (!await navigation.isVisible()) await page.getByRole("button", { name: "Toggle navigation" }).click();
   await navigation.click();
-  await expect(page.getByLabel("Knowledge project", { exact: true })).toHaveText("Navigation project");
+  await expect(knowledgeProject(page)).toHaveText("Navigation project");
   return { ...fixture, calls: knowledge.calls };
 }
 
