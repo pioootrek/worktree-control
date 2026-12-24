@@ -5,7 +5,7 @@ import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { Worktree } from "@/shared/contracts";
-import { listenAdminSocket, requestAdminSocket } from "../server/admin-socket";
+import { AdminRequestError, listenAdminSocket, requestAdminSocket } from "../server/admin-socket";
 import { parseTestRunAdminRequest, testRunAdminHandler } from "../server/bootstrap/test-run-administration";
 import { admissionOf } from "../server/database-admission";
 import { nullLogWriter } from "../server/log-writer";
@@ -126,7 +126,66 @@ describe("test-run CLI", () => {
     expect(alive(maintenance.pid)).toBe(true);
   });
 
+  it("waits for several runs through the owner socket without changing them", async () => {
+    const { socketPath, run, pid, project, manager, store, root } = await controller();
+    const output = capture();
+    let polls = 0;
+    const waiting = runTestRunCommand(["wait", run.id, run.id], socketPath, { ...output, sleep: async () => {
+      polls += 1;
+      if (polls === 1) { expect(alive(pid)).toBe(true); expect(output.lines).toEqual([]); process.kill(pid, "SIGTERM"); }
+      await new Promise(resolve => { setTimeout(resolve, 20); });
+    } });
+    expect(await waiting).toBe(4);
+    expect(output.lines).toHaveLength(1);
+    expect(output.json()).toMatchObject({ runId: run.id, presetId: "node:test", phase: "failed", resolution: "confirmed" });
+    expect(output.lines[0]).not.toContain("do-not-print");
+    expect(store.listTestRunAdministration(run.id, 10)).toEqual([]);
+
+    const passing = manager.enqueue({ projectId: project.id, actor: "agent:mcp:other",
+      worktree: { path: join(root, "wt"), head: "abcdef1", shortHead: "abcdef1", branch: "main", detached: false, locked: false, prunable: false, dirty: false },
+      environment: { environment: {}, mode: "clean", profile: "unit", inheritedServerProfile: null, variableNames: [] },
+      command: { preset: { id: "node:lint", name: "lint", adapter: "node", timeoutMs: 60_000 }, executable: process.execPath, args: ["-e", ""], cwd: root } });
+    const passed = capture();
+    const sleep = () => new Promise<void>(resolve => { setTimeout(resolve, 20); });
+    expect(await runTestRunCommand(["wait", passing.id], socketPath, { ...passed, sleep })).toBe(0);
+    expect(passed.json()).toMatchObject({ runId: passing.id, phase: "passed", exitCode: 0 });
+    expect(await runTestRunCommand(["wait", passing.id, run.id], socketPath, { ...capture(), sleep })).toBe(4);
+    expect(await runTestRunCommand(["wait", passing.id, "00000000-0000-4000-8000-000000000000"], socketPath, { ...capture(), sleep })).toBe(3);
+  });
+
+  it("bounds a wait by its deadline and by a one-minute controller outage", async () => {
+    let clock = 0;
+    const timing = { now: () => clock, sleep: async (ms: number) => { clock += ms; } };
+    const pending = { found: true, run: { phase: "running" }, resolution: { state: "pending", reason: "running" } };
+    const output = capture();
+    expect(await runTestRunCommand(["wait", "run-1", "--timeout-seconds", "10"], "/unused", { ...output, ...timing, request: async () => pending })).toBe(2);
+    expect(clock).toBe(10_000);
+    expect(output.json()).toMatchObject({ runId: "run-1", phase: "running", resolution: "pending" });
+
+    const down = Object.assign(new Error("connect"), { code: "ECONNREFUSED" });
+    let failures = 5;
+    const restarted = async () => {
+      if (failures-- > 0) throw down;
+      return { found: true, run: { phase: "passed" }, resolution: { state: "confirmed", reason: "finalized" } };
+    };
+    expect(await runTestRunCommand(["wait", "run-1"], "/unused", { ...capture(), ...timing, request: restarted })).toBe(0);
+    const closing = new AdminRequestError("admin_unavailable", "Admin operation unavailable.");
+    const answers: Array<() => unknown> = [() => { throw closing; }, () => { throw down; }, () => ({ found: true, run: { phase: "passed" }, resolution: { state: "confirmed", reason: "finalized" } })];
+    expect(await runTestRunCommand(["wait", "run-1"], "/unused", { ...capture(), ...timing, request: async () => answers.shift()!() })).toBe(0);
+    expect(answers).toEqual([]);
+    clock = 0;
+    await expect(runTestRunCommand(["wait", "run-1"], "/unused", { ...capture(), ...timing, request: async () => { throw down; } }))
+      .rejects.toMatchObject({ code: "controller_unavailable" });
+    expect(clock).toBe(60_000);
+    await expect(runTestRunCommand(["wait", "run-1"], "/unused", { ...capture(), ...timing,
+      request: async () => { throw Object.assign(new Error("denied"), { code: "EACCES" }); } })).rejects.toMatchObject({ code: "admin_socket_denied" });
+  });
+
   it("parses a narrow argument set", () => {
+    expect(parseTestRunArgs(["wait", "run-1", "run-2", "run-1"])).toEqual({ action: "wait", runIds: ["run-1", "run-2"], timeoutSeconds: 3_600 });
+    for (const args of [["wait"], ["wait", "--timeout-seconds", "5"], ["wait", "run-1", "--reason", "x"], ["wait", "run-1", "--timeout-seconds"],
+      ["wait", ...Array.from({ length: 17 }, (_, index) => `run-${index}`)]]) expect(() => parseTestRunArgs(args)).toThrow("Usage");
+    for (const seconds of ["0", "14401", "1.5"]) expect(() => parseTestRunArgs(["wait", "run-1", "--timeout-seconds", seconds])).toThrow("--timeout-seconds");
     expect(parseTestRunArgs(["stop", "run-1", "--reason", "orphan", "--wait-seconds", "5"])).toEqual({ action: "stop", runId: "run-1", reason: "orphan", waitSeconds: 5 });
     expect(() => parseTestRunArgs(["stop", "run-1"])).toThrow("--reason");
     expect(() => parseTestRunArgs(["stop", "run-1", "--reason", "x", "--wait-seconds", "121"])).toThrow("--wait-seconds");

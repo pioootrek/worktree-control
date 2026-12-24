@@ -1,6 +1,6 @@
 ---
 audience: "local operators of a running controller and contributors changing finite-job lifecycle"
-last_reviewed: "2026-11-12"
+last_reviewed: "2026-12-24"
 source_of_truth: "protected single-run inspection and stop over the owner-only admin socket"
 status: "active"
 ---
@@ -16,19 +16,35 @@ and without reusing the original session.
 
 ```bash
 worktree-control test-run inspect <run-id> [--project <project-id>]
+worktree-control test-run wait <run-id>... [--timeout-seconds <1-14400>]
 worktree-control test-run stop <run-id> --reason "<why>" [--project <project-id>] \
   [--wait-seconds <0-120>] [--request-id <key>]
 ```
 
-Add `--data-dir PATH --state-dir PATH` for an isolated instance. The CLI prints
-one JSON object.
+Add `--data-dir PATH --state-dir PATH` for an isolated instance. `inspect` and
+`stop` print one JSON object; `wait` prints one JSON line per run.
 
 | Exit code | Meaning |
 | --- | --- |
-| 0 | `stop`: cleanup confirmed and finalization durable. `inspect`: record found. |
-| 2 | `stop`: still pending after the bounded wait. Inspect or repeat later. |
+| 0 | `stop`: cleanup confirmed and finalization durable. `inspect`: record found. `wait`: every run passed. |
+| 2 | `stop` or `wait`: still pending after the bounded wait. Inspect or repeat later. |
 | 3 | Unresolved: no proof of quiescence (including an unknown run ID). Follow `nextStep`. |
+| 4 | `wait`: every run finished and at least one did not pass. |
 | 1 | Refused or failed: invalid input, project mismatch, maintenance or no controller. |
+
+## Wait for runs in one command
+
+`wait` blocks until each of 1 to 16 runs is finalized, by default for at most
+one hour. It repeats the read-only inspection every three seconds, writes no
+audit record and never changes a run, so stopping the command leaves the runs
+queued or running. Each line has the phase, exit code, process outcome and
+source attribution, and appears as soon as its run settles. When several exit
+codes apply, 3 takes precedence over 2, and 2 over 4. A controller restart,
+including its shutdown phase, is tolerated for up to one minute.
+
+An agent on the controller's host can start it as a background command and be
+woken once, instead of repeating the 20-second MCP `wait_for_status_change`.
+Then read `get_test_run` through MCP for the output of a run that failed.
 
 ## Authorization boundary
 
