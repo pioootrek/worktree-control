@@ -206,6 +206,19 @@ test("the verdict names the age of the last good backup, never an unverified or 
   await expect(row(page, good.id)).toHaveCount(0);
   await expect(dialog.getByText(translate("en", "backups.verdict.good", { age: "5 hours ago" }))).toBeVisible();
 });
+test("clearing a filter that shows nothing brings the copies back and puts the focus on the filter", async ({ page }) => {
+  const second = { ...overview().copies[0]!, id: "backup-00000000-0000-4000-8000-000000000005" };
+  await mount(page, [overview().copies[0]!, second]);
+  await openSystemDialog(page, "backups.title");
+  const dialog = page.getByRole("dialog");
+  const filter = dialog.getByRole("combobox", { name: translate("en", "backups.filter"), exact: true });
+  await filter.click();
+  await page.getByRole("option", { name: translate("en", "backups.filter.problem"), exact: true }).click();
+  await expect(dialog.getByText(translate("en", "backups.filter.none"))).toBeVisible();
+  await dialog.getByRole("button", { name: translate("en", "backups.filter.clear"), exact: true }).click();
+  await expect(dialog.locator("[data-backup-row]")).toHaveCount(2);
+  await expect(filter).toBeFocused();
+});
 test("without a verified copy the verdict is a problem, and an empty list says what a backup holds", async ({ page }) => {
   await mount(page, []);
   await openSystemDialog(page, "backups.title");

@@ -577,7 +577,7 @@ test("Accounts view: paged list, explicit detail with roles and token metadata, 
   await expect(rows(page)).toHaveCount(20);
   await expect(row(page, SELF_ID)).toContainText(en("accountAdmin.kind.human"));
   await expect(row(page, "agent-old")).toContainText(en("accountAdmin.status.disabled"));
-  await expect(row(page, "agent-ci")).toContainText(en("accountAdmin.rowTokensTruncated", { count: 8 }));
+  await expect(row(page, "agent-ci")).toContainText(en("accountAdmin.rowTokens", { count: 7 }));
   // Nothing beyond the first page is read before an explicit selection; the cookie is the only credential.
   expect(fixture.accountOperations.calls.map(call => [call.operation, call.body])).toEqual([["account.list", {}]]);
 
@@ -598,8 +598,8 @@ test("Accounts view: paged list, explicit detail with roles and token metadata, 
   await expect(detail.locator("[data-account-tokens] li")).toHaveCount(8);
   await expect(detail).toContainText(en("accountAdmin.tokens.truncated", { limit: 8 }));
   await expect(detail).toContainText(en("accountAdmin.token.status.revoked"));
-  await expect(detail.locator("[data-account-project-roles]")).toContainText("operator");
-  await expect(detail.locator("[data-account-project-roles]")).toContainText("executor");
+  await expect(detail.locator("[data-account-project-roles]")).toContainText(en("accountRoles.role.operator"));
+  await expect(detail.locator("[data-account-project-roles]")).toContainText(en("accountRoles.role.executor"));
   await expect(detail).toContainText(en("accountAdmin.enrollment.agent"));
   expect(fixture.accountOperations.calls.at(-1)).toMatchObject({ operation: "account.get", body: { accountId: "agent-ci" } });
 
@@ -626,6 +626,73 @@ test("Accounts view: paged list, explicit detail with roles and token metadata, 
   await page.getByRole("button", { name: en("language.label") }).click();
   await expect(page.getByRole("tab", { name: translate("pl", "account.tab.accounts"), exact: true })).toHaveAttribute("aria-selected", "true");
   await expect(page.getByRole("heading", { name: translate("pl", "accountAdmin.listHeading") })).toBeVisible();
+  expect(fixture.errors).toEqual([]);
+});
+
+test("Accounts view: the search and filters narrow the loaded page, a full ID opens an account from another page, and IDs are copied on request", async ({ page }) => {
+  const clipboard = await recordClipboard(page);
+  const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts" });
+  const ops = fixture.accountOperations;
+  await expect(rows(page)).toHaveCount(20);
+  const search = page.getByRole("searchbox", { name: en("accountAdmin.search"), exact: true });
+  await expect(search).toHaveAttribute("data-view-search");
+  const choose = async (filter: TranslationKey, option: TranslationKey) => {
+    await page.getByRole("combobox", { name: en(filter), exact: true }).click();
+    await page.getByRole("option", { name: en(option), exact: true }).click();
+  };
+
+  // A part of an ID, whatever its case, or a token finds the account.
+  await search.fill("HUMAN");
+  await expect(rows(page)).toHaveCount(1);
+  await expect(row(page, "human-reader")).toBeVisible();
+  await search.fill(tokenIdOf(9));
+  await expect(rows(page)).toHaveCount(1);
+  await expect(row(page, "agent-old")).toBeVisible();
+  await search.fill("");
+  await choose("accountAdmin.detail.kind", "accountAdmin.kind.agent");
+  await expect(rows(page)).toHaveCount(2);
+  await choose("accountAdmin.detail.status", "accountAdmin.status.disabled");
+  await expect(rows(page)).toHaveCount(1);
+  await expect(row(page, "agent-old")).toBeVisible();
+
+  // An account of another page is not found here; its full ID opens it. Nothing was read for the search itself.
+  await search.fill("user-19");
+  await expect(page.getByText(en("accountAdmin.noMatchPage"), { exact: true })).toBeVisible();
+  expect(ops.calls.map(call => call.operation)).toEqual(["account.list"]);
+  await page.getByRole("button", { name: en("accountAdmin.openExact"), exact: true }).click();
+  await expect(detailHeading(page, "user-19")).toBeFocused();
+  expect(ops.calls.map(call => [call.operation, call.body])).toEqual([["account.list", {}], ["account.get", { accountId: "user-19" }]]);
+  await page.getByRole("button", { name: en("accountAdmin.clearFilters"), exact: true }).click();
+  await expect(rows(page)).toHaveCount(20);
+  await expect(search).toBeFocused();
+
+  // The account ID and a token ID are copied whole, each only on request.
+  expect(await clipboard()).toEqual([]);
+  await page.getByRole("button", { name: en("accountAdmin.copyId"), exact: true }).click();
+  await expect.poll(clipboard).toEqual(["user-19"]);
+  await openAgent(page, "agent-ci");
+  await page.getByRole("button", { name: en("accountAdmin.token.copyId", { id: tokenIdOf(2) }), exact: true }).click();
+  await expect.poll(clipboard).toEqual(["user-19", tokenIdOf(2)]);
+  expect(fixture.errors).toEqual([]);
+});
+
+test("Accounts view: a token whose expiry passed is not shown or counted as working, and can still be revoked", async ({ page }) => {
+  const ops = accountOperationsFixture();
+  const agent = ops.accounts.get("agent-ci")!;
+  const [first, second] = agent.tokens;
+  ops.accounts.set("agent-ci", {
+    ...agent, tokensTruncated: false,
+    tokens: [{ ...first!, createdAt: "2019-01-01T00:00:00.000Z", expiresAt: "2020-01-01T00:00:00.000Z" }, second!],
+  });
+  const fixture = await mountAccount(page, { preAuthenticated: true, accountOperations: ops, search: "?view=accounts" });
+  await expect(row(page, "agent-ci")).toContainText(en("accountAdmin.rowTokens", { count: 1 }));
+  await openAgent(page, "agent-ci");
+  const tokens = page.locator('[data-account-detail="agent-ci"] [data-account-tokens] li');
+  await expect(tokens).toHaveCount(2);
+  await expect(tokens.first().getByText(en("accountAdmin.token.status.expired"), { exact: true })).toBeVisible();
+  await expect(tokens.first().getByText(en("accountAdmin.token.status.active"), { exact: true })).toHaveCount(0);
+  await expect(tokens.nth(1).getByText(en("accountAdmin.token.status.active"), { exact: true })).toBeVisible();
+  await expect(page.locator(`[data-token-revoke="${first!.tokenId}"]`)).toBeEnabled();
   expect(fixture.errors).toEqual([]);
 });
 
@@ -1316,6 +1383,10 @@ test("installation dashboard: a released list is read-only, keyboard detail retu
   const dialog = page.getByRole("dialog");
   await expect(dialog.locator("[data-account-row]")).toHaveCount(20);
   await expect(dialog).toContainText(en("accountAdmin.installation.readOnly"));
+  // The search works here too, and Back from the detail finds it as it was.
+  const search = dialog.getByRole("searchbox", { name: en("accountAdmin.search"), exact: true });
+  await search.fill("reader");
+  await expect(dialog.locator("[data-account-row]")).toHaveCount(1);
   await row(page, "human-reader").focus();
   await page.keyboard.press("Enter");
   await expect(detailHeading(page, "human-reader")).toBeFocused();
@@ -1330,6 +1401,8 @@ test("installation dashboard: a released list is read-only, keyboard detail retu
   await expect(dialog.getByRole("button", { name: en("accountAdmin.provider.enroll") })).toHaveCount(0);
   await dialog.getByRole("button", { name: en("accountAdmin.back"), exact: true }).click();
   await expect(row(page, "human-reader")).toBeFocused();
+  await expect(search).toHaveValue("reader");
+  await search.fill("");
   // Token metadata is shown read-only: no issue, replacement or revocation here.
   await row(page, "agent-ci").click();
   await expect(detailHeading(page, "agent-ci")).toBeFocused();

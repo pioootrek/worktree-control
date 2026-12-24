@@ -38,6 +38,7 @@ export function BackupsSection({ token }: { token: string }) {
   const [filter, setFilter] = useState<CopyFilter>("all");
   /** The copy whose preview was open last: its button takes the focus back. */
   const [previewed, setPreviewed] = useState<string | null>(null);
+  const filterPlace = useRef<HTMLDivElement>(null);
   const busy = useRef(false);
   const generation = useRef(0);
   const saved = useRef<BackupCommand | null>(null);
@@ -138,15 +139,17 @@ export function BackupsSection({ token }: { token: string }) {
             )}
             <Button type="button" variant="outline" disabled={pending} onClick={() => void refresh()}><RefreshCw aria-hidden />{t("backups.refresh")}</Button>
             {overview && (overview.copies.length > 1 || filter !== "all") && (
-              <FilterSelect className="ml-auto" label={t("backups.filter")} value={filter} onChange={value => setFilter(value as CopyFilter)}
-                options={[["all", t("backups.filter.all")], ["restorable", t("backups.filter.restorable")], ["problem", t("backups.filter.problem")]]} />
+              <div ref={filterPlace} className="ml-auto min-w-0">
+                <FilterSelect label={t("backups.filter")} value={filter} onChange={value => setFilter(value as CopyFilter)}
+                  options={[["all", t("backups.filter.all")], ["restorable", t("backups.filter.restorable")], ["problem", t("backups.filter.problem")]]} />
+              </div>
             )}
           </div>
           {overview?.maintenance && <p className="text-muted-foreground">{t("backups.busy")}</p>}
           {!overview && !error && <ViewLoading shape="table" />}
           {overview && (overview.copies.length === 0 ? <ViewEmpty title={t("backups.empty")} description={t("backups.emptyHelp")} /> : (
             <CopyList copies={filterCopies(overview.copies, filter)} previewed={previewed} onReturn={takeFocusBack} date={date} age={age}
-              onClearFilter={() => setFilter("all")}
+              onClearFilter={() => { setFilter("all"); filterPlace.current?.querySelector("button")?.focus(); }}
               onRestore={overview.policy.uiActions.includes("restore") ? id => void submit({ action: "preview", backupId: id }) : undefined}
               restoreDisabled={pending || overview.maintenance} />
           ))}

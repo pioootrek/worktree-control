@@ -10,6 +10,7 @@ import { Button } from "@/components/ui/button";
 import { Dialog, DialogClose, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { ViewEmpty } from "@/components/view-state";
 import { useI18n } from "@/i18n/provider";
 import { AlertTriangle, Ban, Copy, KeyRound, LoaderCircle, Plus, RefreshCw, ShieldCheck, ShieldMinus } from "lucide-react";
 import {
@@ -327,14 +328,14 @@ export function AccountAdministration({ currentAccountId, onSessionLost, onReaut
               backClassName="lg:hidden"
               onManageProject={onManageProject}
               onRevokeToken={detail.account?.kind === "agent" ? (token, trigger) => openToken({ action: "revoke", accountId: detail.accountId, token }, trigger) : undefined}
+              tokenActions={detail.account?.kind === "agent" ? (
+                <AgentTokenActions account={detail.account}
+                  onIssue={(replacing, trigger) => openToken({ action: "issue", accountId: detail.accountId, replacing }, trigger)} />
+              ) : null}
               actions={detail.account ? (
                 <>
                   <ProviderCredentialActions account={detail.account} isSelf={detail.account.accountId === currentAccountId}
                     onOpen={(action, trigger) => openProvider(action, detail.accountId, trigger)} />
-                  {detail.account.kind === "agent" && (
-                    <AgentTokenActions account={detail.account}
-                      onIssue={(replacing, trigger) => openToken({ action: "issue", accountId: detail.accountId, replacing }, trigger)} />
-                  )}
                   <AdminRoleControl
                     key={`admin:${detail.account.accountId}`}
                     account={detail.account}
@@ -364,7 +365,7 @@ export function AccountAdministration({ currentAccountId, onSessionLost, onReaut
               ) : null}
             />
           ) : (
-            <p className="hidden text-sm text-muted-foreground lg:block">{t("accountAdmin.detail.choose")}</p>
+            <div className="hidden lg:block"><ViewEmpty title={t("accountAdmin.detail.choose")} /></div>
           )}
         </div>
       )}
@@ -748,7 +749,7 @@ function AdminRoleControl({ account, isSelf, admin, returnFocus, onChanged, onSa
   );
 }
 
-/** The token section of an agent's detail: the issue (or replacement) trigger, or why an account cannot be given one. */
+/** Above the tokens of an agent: the issue (or replacement) trigger, or why an account cannot be given one. */
 function AgentTokenActions({ account, onIssue }: {
   account: AccountDetail;
   /** `replacing` when the detail shows an active token; the dialog says either way that any active token is replaced. */
@@ -757,13 +758,14 @@ function AgentTokenActions({ account, onIssue }: {
   const { t } = useI18n();
   const replacing = account.tokens.some(token => token.status === "active");
   return (
-    <div className="grid gap-2 border-t border-border pt-4" data-token-issue>
-      <h4 className="text-sm font-semibold">{t("accountAdmin.tokenIssue.heading")}</h4>
-      <p className="max-w-prose text-xs text-muted-foreground">{t("accountAdmin.tokenIssue.help")}</p>
+    <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5" data-token-issue>
       {account.status === "active" ? (
-        <Button type="button" variant="secondary" className="w-fit" onClick={event => onIssue(replacing, event.currentTarget)}>
-          <KeyRound aria-hidden />{t(replacing ? "accountAdmin.tokenIssue.replace" : "accountAdmin.tokenIssue.open")}
-        </Button>
+        <>
+          <Button type="button" variant="secondary" onClick={event => onIssue(replacing, event.currentTarget)}>
+            <KeyRound aria-hidden />{t(replacing ? "accountAdmin.tokenIssue.replace" : "accountAdmin.tokenIssue.open")}
+          </Button>
+          <p className="min-w-0 max-w-prose grow basis-56 text-xs text-muted-foreground">{t("accountAdmin.tokenIssue.help")}</p>
+        </>
       ) : (
         <p className="max-w-prose text-xs text-muted-foreground" data-token-issue-note>{t("accountAdmin.tokenIssue.disabled")}</p>
       )}
@@ -996,13 +998,13 @@ function IssueTokenDialog({ accountId, replacing, admin, onClose, returnFocus, o
                 autoComplete="off" autoCorrect="off" autoCapitalize="off" spellCheck={false}
                 className="w-full min-w-0 resize-none break-all rounded-lg border border-input bg-muted px-2.5 py-1.5 font-mono text-xs outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50" />
             </div>
-            {metadata(outcome.receipt)}
+            <Button type="button" size="lg" className="w-full" onClick={() => { void copyToken(); }}><Copy aria-hidden />{t("accountAdmin.tokenIssue.copy")}</Button>
             <p role="status" aria-live="polite" className="text-xs empty:hidden" data-token-copy={copy ?? undefined}>
               {copy && t(copy === "copied" ? "accountAdmin.tokenIssue.copied" : "accountAdmin.tokenIssue.copyFailed")}
             </p>
+            {metadata(outcome.receipt)}
             <DialogFooter>
-              <Button type="button" variant="outline" onClick={() => { void copyToken(); }}><Copy aria-hidden />{t("accountAdmin.tokenIssue.copy")}</Button>
-              <Button type="button" onClick={close}>{t("accountAdmin.tokenIssue.finish")}</Button>
+              <Button type="button" variant="outline" onClick={close}>{t("accountAdmin.tokenIssue.finish")}</Button>
             </DialogFooter>
           </div>
         ) : outcome ? (
