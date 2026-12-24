@@ -427,11 +427,15 @@ describe("CLI help and version", () => {
     directories.push(root);
     const state = join(root, "state"), runId = "4f9a8b8e-3c51-4c55-9a0f-1d6d5a3f0b21", at = "2026-12-20T10:00:00.000Z";
     mkdirSync(state, { mode: 0o700 });
-    const status = { view: "compact", runId, registrationId: "reg", worktreePath: "/tree", presetId: "node:test", phase: "failed", queuePosition: null,
-      queuedAt: at, startedAt: at, finishedAt: at, exitCode: 1, errorCode: null, releaseSafe: true, cursor: "t1.last",
-      source: { attribution: "observed_match", processOutcome: "failed" } };
+    const inspection = { runId, registrationId: "reg", found: true,
+      run: { runId, worktreePath: "/tree", worktreeHead: null, presetId: "node:test", presetName: "test", phase: "failed", queuedAt: at, startedAt: at,
+        finishedAt: at, exitCode: 1, signal: null, telemetry: null, source: { attribution: "observed_match", processOutcome: "failed", reasonCodes: [] } },
+      ownership: { processGroup: "not_owned", stopping: false, preparing: false, preparationActive: false, preparationCleanupUnconfirmed: false,
+        finalizing: false, queueClosed: false, admissionBlockReason: null },
+      durableRecord: { write: "committed", phase: "failed", cleanup: "confirmed", finalizedAt: at },
+      resolution: { state: "confirmed", reason: "finalized", nextStep: "None.", stopEffect: "none" } };
     const server = createServer((request, response) => {
-      request.resume().on("end", () => { response.writeHead(200, { "Content-Type": "application/json" }); response.end(JSON.stringify(status)); });
+      request.resume().on("end", () => { response.writeHead(200, { "Content-Type": "application/json" }); response.end(JSON.stringify(inspection)); });
     });
     await new Promise<void>(done => { server.listen(join(state, "admin.sock"), done); });
     const run = (...args: string[]) => exec(process.execPath, ["--import", "tsx", join(repositoryRoot, "src/cli/index.ts"), "test-run", "wait", ...args,

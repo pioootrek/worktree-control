@@ -328,11 +328,23 @@ it("names exactly the four writes", () => {
 });
 
 describe("test-run wait", () => {
-  const running = { ...compact, phase: "running", queuePosition: null, startedAt: QUEUED };
-  const passed = { ...running, phase: "passed", finishedAt: TO, exitCode: 0, releaseSafe: true, cursor: "t1.third",
-    source: { attribution: "observed_match", processOutcome: "passed" } };
-  const failed = { ...passed, phase: "failed", exitCode: 1, errorCode: "test_error", source: { attribution: "observed_match", processOutcome: "failed" } };
-  const uncleaned = { ...failed, phase: "interrupted", exitCode: null, releaseSafe: false, source: { attribution: "uncertain", processOutcome: "interrupted" } };
+  /** An inspection of a found run; the fake controller fills in the run ID. */
+  const inspected = (phase: string, state: string, reason: string, run: object = {}) => ({
+    registrationId: "reg", found: true, resolution: { state, reason, nextStep: "None.", stopEffect: "none" },
+    run: { worktreePath: "/tree", worktreeHead: "abcdef1", presetId: "node:test", presetName: "test", phase, queuedAt: QUEUED, startedAt: null,
+      finishedAt: null, exitCode: null, signal: null, telemetry: null, source: { attribution: "pending", processOutcome: null, reasonCodes: [] }, ...run },
+    ownership: { processGroup: "not_owned", stopping: false, preparing: false, preparationActive: false, preparationCleanupUnconfirmed: false,
+      finalizing: false, queueClosed: false, admissionBlockReason: null },
+    durableRecord: { write: "committed", phase, cleanup: null, finalizedAt: null },
+  });
+  type Inspected = ReturnType<typeof inspected>;
+  const of = (inspection: Inspected, runId: string) => ({ ...inspection, runId, run: { ...inspection.run, runId } });
+  const ended = (processOutcome: string) => ({ startedAt: QUEUED, finishedAt: TO, exitCode: processOutcome === "passed" ? 0 : 1, error: null,
+    source: { attribution: "observed_match", processOutcome, reasonCodes: [] } });
+  const queued = inspected("queued", "pending", "queued"), running = inspected("running", "pending", "running", { startedAt: QUEUED });
+  const passed = inspected("passed", "confirmed", "finalized", ended("passed"));
+  const failed = inspected("failed", "confirmed", "finalized", { ...ended("failed"), error: "exit code 1" });
+  const finalizing = inspected("failed", "pending", "finalizing", ended("failed"));
   const refused = (...args: ConstructorParameters<typeof OperationError>) => {
     const error = publicError(new OperationError(...args));
     return { status: error.status, body: { error } };
@@ -347,11 +359,11 @@ describe("test-run wait", () => {
       { now: () => clock.ms, sleep: async ms => { onSleep(clock.ms); clock.ms += ms; } });
     return { clock, wait };
   }
-  /** Answers each run with its next status; the last one repeats. */
-  const statuses = (f: Fixture, runs: Record<string, object[]>) => controller(f, ({ body }) => {
+  /** Answers each run with its next inspection; the last one repeats. */
+  const inspections = (f: Fixture, runs: Record<string, Inspected[]>) => controller(f, ({ body }) => {
     const { runId } = body as { runId: string }, answers = runs[runId];
     if (!answers) return unknown;
-    return { body: { ...(answers.length > 1 ? answers.shift()! : answers[0]!), runId } };
+    return { body: of(answers.length > 1 ? answers.shift()! : answers[0]!, runId) };
   });
 
   it("takes 1 to 16 distinct run IDs and its three options, and refuses any other form with the usage before a store, lock or socket", async () => {
@@ -371,40 +383,49 @@ describe("test-run wait", () => {
     expect(existsSync(f.paths.dataDirectory)).toBe(false); expect(existsSync(f.paths.stateDirectory)).toBe(false);
   });
 
-  it("prints one compact line per run as soon as it is finalized, over unbound compact reads only", async () => {
+  it("prints one compact line per run as soon as it is finalized, over unbound inspections only", async () => {
     const f = fixture(), printed: number[] = [];
     saveOperatorSession(f.paths.stateDirectory, SESSION);
-    const seen = await statuses(f, { [RUN]: [compact, running, running, passed], [OTHER_RUN]: [running, passed] });
+    const seen = await inspections(f, { [RUN]: [queued, running, finalizing, passed], [OTHER_RUN]: [running, passed] });
     const { clock, wait } = waiter(f, () => { printed.push(f.lines.length); });
     expect(await wait(RUN, OTHER_RUN)).toBe(0);
     expect(printed).toEqual([0, 1, 1]); expect(clock.ms).toBe(9_000);
     const line = { presetId: "node:test", worktreePath: "/tree", phase: "passed", exitCode: 0, processOutcome: "passed", attribution: "observed_match",
-      startedAt: QUEUED, finishedAt: TO, errorCode: null, resolution: "confirmed" };
+      startedAt: QUEUED, finishedAt: TO, error: null, resolution: "confirmed", reason: "finalized" };
     expect(f.lines).toEqual([JSON.stringify({ runId: OTHER_RUN, ...line }), JSON.stringify({ runId: RUN, ...line })]);
     expect(seen).toHaveLength(6);
     for (const { path, body, headers } of seen) {
-      expect(path).toBe("/api/operations/test_run.read"); expect(body).toMatchObject({ compact: true });
+      expect(path).toBe("/api/operations/test_run.admin_inspect"); expect(Object.keys(body as object)).toEqual(["runId"]);
       for (const name of ["coordination-session", "coordination-operator", "idempotency-key"]) expect(headers[name]).toBeUndefined();
     }
   });
 
-  it.each<[string, number, Record<string, object[]>, number, object[]]>([
+  it.each<[string, number, Record<string, Inspected[]>, number, object[]]>([
     ["every run passed", 0, { [RUN]: [passed], [OTHER_RUN]: [passed] }, 0, [{ runId: RUN, resolution: "confirmed" }, { runId: OTHER_RUN, resolution: "confirmed" }]],
-    ["a run finished without passing", 4, { [RUN]: [failed], [OTHER_RUN]: [passed] }, 0, [{ runId: RUN, phase: "failed", exitCode: 1, errorCode: "test_error" }, { runId: OTHER_RUN }]],
+    ["a run finished without passing", 4, { [RUN]: [failed], [OTHER_RUN]: [passed] }, 0, [{ runId: RUN, phase: "failed", exitCode: 1, error: "exit code 1", resolution: "confirmed" }, { runId: OTHER_RUN }]],
     ["a run was still pending at the timeout, before one that failed", 2, { [RUN]: [running], [OTHER_RUN]: [failed] }, 100_000,
-      [{ runId: OTHER_RUN, phase: "failed" }, { runId: RUN, phase: "running", resolution: "pending" }]],
+      [{ runId: OTHER_RUN, phase: "failed" }, { runId: RUN, phase: "running", resolution: "pending", reason: "running" }]],
     ["a run is unknown, before one that is pending", 3, { [RUN]: [running] }, 100_000,
-      [{ runId: OTHER_RUN, phase: null, presetId: null, resolution: "unresolved" }, { runId: RUN, resolution: "pending" }]],
-    ["the cleanup of an ended run is not confirmed within a minute", 3, { [RUN]: [running, uncleaned], [OTHER_RUN]: [passed] }, 63_000,
-      [{ runId: OTHER_RUN }, { runId: RUN, phase: "interrupted", resolution: "unresolved" }]],
-    ["the cleanup of an ended run is confirmed later", 4, { [RUN]: [uncleaned, uncleaned, { ...uncleaned, releaseSafe: true }], [OTHER_RUN]: [passed] }, 6_000,
-      [{ runId: OTHER_RUN }, { runId: RUN, phase: "interrupted", resolution: "confirmed" }]],
+      [{ runId: OTHER_RUN, phase: null, presetId: null, resolution: "unresolved", reason: "run_not_found" }, { runId: RUN, resolution: "pending" }]],
+    ["the owner of an interrupted run was lost", 3, { [RUN]: [inspected("interrupted", "unresolved", "ownership_lost_after_restart")], [OTHER_RUN]: [passed] }, 0,
+      [{ runId: RUN, phase: "interrupted", resolution: "unresolved", reason: "ownership_lost_after_restart" }, { runId: OTHER_RUN }]],
+    ["the cleanup of a run that still says running failed", 3, { [RUN]: [running, inspected("running", "unresolved", "process_cleanup_unconfirmed")], [OTHER_RUN]: [passed] }, 3_000,
+      [{ runId: OTHER_RUN }, { runId: RUN, phase: "running", resolution: "unresolved", reason: "process_cleanup_unconfirmed" }]],
   ])("answers when %s with exit code %i", async (_name, code, runs, elapsed, lines) => {
-    const f = fixture(); await statuses(f, runs);
+    const f = fixture(); await inspections(f, runs);
     const { clock, wait } = waiter(f);
     expect(await wait(RUN, OTHER_RUN, "--timeout-seconds", "100")).toBe(code);
     expect(clock.ms).toBe(elapsed);
     expect(f.lines.map(line => JSON.parse(line))).toEqual(lines.map(line => expect.objectContaining(line)));
+  });
+
+  it("reports a run whose record is gone, and an error text the controller withholds", async () => {
+    const f = fixture(), withheld = of(failed, OTHER_RUN);
+    await controller(f, ({ body }) => ({ body: (body as { runId: string }).runId === RUN ? inspect() : { ...withheld, run: { ...withheld.run, error: undefined } } }));
+    expect(await waiter(f).wait(RUN, OTHER_RUN)).toBe(3);
+    expect(f.lines.map(line => JSON.parse(line))).toEqual([
+      expect.objectContaining({ runId: RUN, phase: null, resolution: "unresolved", reason: "run_not_found" }),
+      expect.objectContaining({ runId: OTHER_RUN, phase: "failed", error: null, resolution: "confirmed" })]);
   });
 
   it("survives a controller that shuts down, is away and starts again within a minute", async () => {
@@ -412,7 +433,7 @@ describe("test-run wait", () => {
     for (const code of ["ECONNRESET", "EPIPE", "ENOENT", "ECONNREFUSED", "admin_timeout"]) request.mockRejectedValueOnce(systemError(code));
     const closing = [refused("busy", "listener_capacity"), refused("unavailable", "release_not_eligible"), refused("unauthenticated", "listener_closed"),
       refused("unavailable", "request_cancelled", { retry: "retry" }), refused("unavailable", "database_unavailable")];
-    await controller(f, () => closing.shift() ?? { body: passed });
+    await controller(f, () => closing.shift() ?? { body: of(passed, RUN) });
     const { clock, wait } = waiter(f);
     expect(await wait(RUN)).toBe(0);
     expect(clock.ms).toBe(30_000); expect(closing).toEqual([]);
@@ -420,7 +441,7 @@ describe("test-run wait", () => {
 
   it("counts each outage on its own and gives up on one that lasts a minute", async () => {
     const f = fixture(), request = vi.spyOn(adminSocket, "requestAdminSocket");
-    await controller(f, () => ({ body: running }));
+    await controller(f, () => ({ body: of(running, RUN) }));
     for (let index = 0; index < 15; index++) request.mockRejectedValueOnce(systemError("ECONNREFUSED"));
     const { clock, wait } = waiter(f, at => { if (at === 45_000) request.mockRejectedValue(systemError("ECONNREFUSED")); });
     expect(await refusal(wait(RUN))).toMatchObject({ category: "unavailable", reason: "controller_unavailable" });
@@ -436,7 +457,7 @@ describe("test-run wait", () => {
 
   it("fails at once on another account's socket, a refusal and a foreign answer", async () => {
     const f = fixture(), request = vi.spyOn(adminSocket, "requestAdminSocket");
-    const forbidden = refused("forbidden", "permission_denied"), answers = [forbidden, { body: { ...passed, runId: OTHER_RUN } }, { body: full }];
+    const forbidden = refused("forbidden", "permission_denied"), answers = [forbidden, { body: of(passed, OTHER_RUN) }, { body: full }];
     await controller(f, () => answers.shift()!);
     const { clock, wait } = waiter(f);
     request.mockRejectedValueOnce(systemError("EACCES"));

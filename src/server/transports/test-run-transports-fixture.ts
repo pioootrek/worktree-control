@@ -281,7 +281,7 @@ export async function testRunTransports(f: TestRunStoreFixture, options: TestRun
   const runs = () => f.admitted(() => store.listTestRuns());
 
   return {
-    repository, registrationId, projectId, service, jobs, processes, registrations,
+    repository, registrationId, projectId, service, jobs, processes, registrations, runtime,
     open, unbound, post, rpc, input, stored, finished, running, runs, spawned,
     /** Lets every held run exit with 0. */
     releaseHeld: () => { writeFileSync(gate, ""); },
