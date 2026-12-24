@@ -404,7 +404,11 @@ export function useWorkspace(session: WorkspaceSession | null, view: Demand & {
       const items = await listAllProjects(credential, signal, tab);
       if (!current()) return null;
       setProjectsListed(true);
-      return { options: { credential, tab, signal, fatal }, items: relist(items, withSameRights(registry.current, registryRights.current, answer)) };
+      const same = withSameRights(registry.current, registryRights.current, answer);
+      // A Godot Web status carries fields of other permissions, as the detail does.
+      const changed = listedEntries(registry.current.filter(item => !same.includes(item))).map(({ registrationId }) => registrationId as string);
+      if (changed.length > 0) unread.current = { ...unread.current, godotWeb: new Set([...unread.current.godotWeb, ...changed]) };
+      return { options: { credential, tab, signal, fatal }, items: relist(items, same) };
     };
 
     /** What the session's reads use once a listing proved the credential; null before. */
