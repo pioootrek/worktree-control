@@ -28,7 +28,7 @@ const VIEWS: readonly { name: string; search: string; title: TranslationKey; onl
   { name: "tasks", search: `?view=knowledge&knowledgeProject=${STOREFRONT}&knowledgeTab=backlog`, title: "knowledge.title" },
   { name: "discussions", search: `?view=knowledge&knowledgeProject=${STOREFRONT}&knowledgeTab=discussions`, title: "knowledge.title" },
   { name: "memory", search: `?view=knowledge&knowledgeProject=${STOREFRONT}&knowledgeTab=memory`, title: "knowledge.title" },
-  { name: "vault", search: `?view=vault&project=${WEB}`, title: "dashboard.navVault", only: "installation" },
+  { name: "vault", search: `?view=vault&project=${WEB}`, title: "dashboard.navVault" },
   { name: "system", search: "?view=system", title: "layout.system" },
   { name: "roles", search: `?view=roles&rolesProject=${STOREFRONT}`, title: "account.tab.roles", only: "maintainer" },
   { name: "security", search: "?view=security", title: "account.tab.security", only: "maintainer" },
@@ -99,6 +99,47 @@ for (const session of SESSIONS) for (const { width, theme, locale } of PASSES) {
         await settled(page);
         await shoot("run-test");
         await close();
+      }
+      if (name === "vault") {
+        const button = (key: TranslationKey) => page.getByRole("button", { name: t(key), exact: true });
+        await page.locator('[data-vault-open="vault-local"]').click();
+        await settled(page);
+        await shoot("vault-entry", true);
+        await button("vault.showAll").click();
+        await expect(page.locator("[data-secret-value]").first()).toBeVisible();
+        await shoot("vault-values", true);
+        await button("vault.edit").click();
+        await page.locator('[data-vault-draft-row="DATABASE_URL"]').getByRole("button", { name: translate(locale, "vault.openValue", { variable: "DATABASE_URL" }), exact: true }).click();
+        await page.keyboard.type("FAKE_postgres://localhost:5432/storefront_next");
+        await page.locator('[data-vault-draft-row="SMTP_URL"]').getByRole("button", { name: translate(locale, "vault.removeVariable", { variable: "SMTP_URL" }), exact: true }).click();
+        await button("vault.addVariable").click();
+        await page.keyboard.type("1INVALID");
+        await shoot("vault-edit", true);
+        await page.locator('[data-vault-draft-row="1INVALID"]').getByRole("textbox").first().fill("FEATURE_FLAGS");
+        await page.locator('[data-vault-draft-row="FEATURE_FLAGS"]').getByRole("textbox").last().fill("FAKE_checkout");
+        await button("vault.review.open").click();
+        await shoot("vault-review", true);
+        await button("vault.review.back").click();
+        await button("common.cancel").click();
+        await button("shell.unsaved.discard").click();
+        await page.getByRole("button", { name: translate(locale, "vault.more", { entry: "local" }), exact: true }).click();
+        await page.getByRole("menuitem", { name: t("vault.compare"), exact: true }).click();
+        await page.getByRole("combobox", { name: new RegExp(t("vault.compare.with")) }).click();
+        await page.getByRole("option", { name: /^ci/ }).click();
+        await settled(page);
+        await shoot("vault-compare", true);
+        await page.getByRole("button", { name: translate(locale, "vault.compare.back", { entry: "local" }), exact: true }).click();
+        await button("vault.back").click();
+        await button("vault.new").click();
+        await page.getByLabel(t("vault.dotenv.label"), { exact: true }).fill("API_URL=http://localhost:4000\nTOKEN=FAKE_a$b\nTOKEN FAKE\nPORT=3000");
+        await button("vault.dotenv.read").click();
+        await shoot("vault-new", true);
+        await button("common.cancel").click();
+        if (session === "maintainer") {
+          await page.getByRole("tab", { name: t("vault.history.title"), exact: true }).click();
+          await settled(page);
+          await shoot("vault-history", true);
+        }
       }
       if (name === "analysis") {
         const details = page.getByRole("button", { name: t("analysis.details"), exact: true });

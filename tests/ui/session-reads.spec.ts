@@ -22,7 +22,8 @@ import { openView } from "./shell-actions";
  * | Tests     | `project.worktrees` of the selected registration, `test_run.history_list`; with the test form also `config.read` and `test_preset.list` |
  * | Resources | `config.read`, `project.worktrees` of the selected registration, `storage.read` of known trees, `test_run.history_list`; while a server runs `runtime.metrics` each 5 s; Sessions `diagnostics.mcp` each 5 s |
  * | Logs      | `config.read`; the lines are the view's own read           |
- * | Analysis, DEV vault, Knowledge | none; what they show they read themselves |
+ * | DEV vault | none; the view reads `vault.list` of the selected registration, and values only when asked |
+ * | Analysis, Knowledge | none; what they show they read themselves |
  *
  * | Occasion        | Read again                                                                                      |
  * | --------------- | ----------------------------------------------------------------------------------------------- |
@@ -83,17 +84,20 @@ async function choose(page: Page, name: string) {
 }
 const open = (page: Page, section: TranslationKey) => page.getByRole("navigation").getByRole("button", { name: en(section), exact: true }).click();
 
-/** `scan`: what the view's own scan sends, once; `left`: what Worktrees still reads when it opens after it. */
-const OTHER_STARTS: Array<[view: string, own: string[], scan: string[], left: string[]]> = [
+/**
+ * `scan`: what the view's own scan sends, once; `left`: what Worktrees still reads when it opens after it; `mounted`:
+ * what the view reads itself, once.
+ */
+const OTHER_STARTS: Array<[view: string, own: string[], scan: string[], left: string[], mounted?: string[]]> = [
   ["tests", ["test_run.history_list api"], ["project.worktrees api"], ["config.read api", "storage.read api"]],
   ["resources", ["config.read api", "test_run.history_list api"], scanOf("api"), []],
   ["logs", ["config.read api"], [], scanOf("api")],
-  ["vault", [], [], ["config.read api", ...scanOf("api")]],
+  ["vault", [], [], ["config.read api", ...scanOf("api")], ["vault.list api"]],
 ];
-for (const [view, own, scan, left] of OTHER_STARTS) {
+for (const [view, own, scan, left, mounted = []] of OTHER_STARTS) {
   test(`a session that starts in ${view} reads only what this view shows`, async ({ page }) => {
     const { reads, errors } = await mountThree(page, { view });
-    await reads.expect([...COMMON, ...own, ...scan, ...COMMON, ...own]);
+    await reads.expect([...COMMON, ...own, ...scan, ...COMMON, ...own, ...mounted]);
     await open(page, "dashboard.navWorktrees");
     await reads.expect(left);
     expect(errors).toEqual([]);

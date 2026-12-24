@@ -10,6 +10,7 @@ import { accountOperationsFixture, publicError, SELF_ID, setProjectRoles } from 
 import { dashboardFixture, fixtureClaimId, fixtureRunId, mountDashboard, testRunFixture, type FixtureClaim, type FixtureSnapshot, type FixtureTestRun } from "./dashboard-fixture";
 import { createKnowledgeOperations } from "./knowledge-operations-fixture";
 import { mcpDiagnosticsFixture } from "./mcp-sessions-fixture";
+import { vaultEntry, type FixtureVault } from "./vault-fixture";
 
 /**
  * One invented installation for the screenshots, mounted for the installation and for a maintainer's account alike:
@@ -266,6 +267,28 @@ function snapshotOf(place: Place): FixtureSnapshot {
   };
 }
 
+/** The Vault of the storefront: every value is invented. */
+const vaultWorld = (): Pick<FixtureVault, "entries" | "events"> => ({
+  entries: { [WEB]: [
+    vaultEntry("vault-local", "local", {
+      ANALYTICS_WRITE_KEY: "FAKE_analytics_2f61", DATABASE_URL: "FAKE_postgres://localhost:5432/storefront", OAUTH_CLIENT_ID: "FAKE_client_storefront",
+      OAUTH_CLIENT_SECRET: "FAKE_client_secret_with_a_length_that_wraps_on_a_narrow_screen_0123456789abcdef", REDIS_URL: "FAKE_redis://localhost:6379/0",
+      SESSION_SECRET: "FAKE_session_9b1c", SMTP_URL: "FAKE_smtp://localhost:1025",
+    }, { revision: 7, createdAt: ago(40 * DAY), updatedAt: ago(3 * HOUR) }),
+    vaultEntry("vault-ci", "ci", {
+      DATABASE_URL: "FAKE_postgres://localhost:5433/storefront_ci", OAUTH_CLIENT_ID: "FAKE_client_storefront", PLAYWRIGHT_TOKEN: "FAKE_playwright", SESSION_SECRET: "FAKE_session_ci",
+    }, { revision: 2, createdAt: ago(30 * DAY), updatedAt: ago(26 * HOUR) }),
+    vaultEntry("vault-payments", "payments-sandbox", { PAYMENTS_API_KEY: "FAKE_payments", PAYMENTS_WEBHOOK_SECRET: "FAKE_webhook" }, { createdAt: ago(9 * DAY), updatedAt: ago(9 * DAY) }),
+  ] },
+  events: { [WEB]: [
+    { at: ago(3 * HOUR), operation: "vault.update", actor: { kind: "account", accountId: SELF_ID }, entryId: "vault-local" },
+    { at: ago(26 * HOUR), operation: "vault.update", actor: { kind: "account", accountId: "agent-ci" }, entryId: "vault-ci" },
+    { at: ago(5 * DAY), operation: "vault.recover_key", actor: { kind: "operator" }, entryId: null },
+    { at: ago(9 * DAY), operation: "vault.import", actor: { kind: "account", accountId: SELF_ID }, entryId: "vault-payments" },
+    { at: ago(40 * DAY), operation: "import", actor: { kind: "installation" }, entryId: "vault-local" },
+  ] },
+});
+
 async function mountInstallation(page: Page): Promise<string[]> {
   const all = places();
   const operations = createKnowledgeOperations();
@@ -284,6 +307,7 @@ async function mountInstallation(page: Page): Promise<string[]> {
     readApi: url => (url.pathname === "/api/backups" ? { json: BACKUPS() } : null),
   });
   fixture.system.diagnostics = mcpDiagnosticsFixture;
+  Object.assign(fixture.vault, vaultWorld());
   operations.report(fixture.errors);
   return fixture.errors;
 }
@@ -324,6 +348,7 @@ async function mountMaintainer(page: Page): Promise<string[]> {
   });
   fixture.serverCapacity = CAPACITY;
   fixture.system.diagnostics = mcpDiagnosticsFixture;
+  Object.assign(fixture.vault, vaultWorld());
   return fixture.errors;
 }
 

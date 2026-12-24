@@ -15,6 +15,7 @@ import { mcpDiagnosticsFixture } from "./mcp-sessions-fixture";
 import { mainNavigation, openPreferences, openProjectManagement, openView, selectLanguage } from "./shell-actions";
 import { systemRefusal } from "./system-fixture";
 import { fixtureRunId, testRunFixture } from "./test-run-fixture";
+import { vaultEntry } from "./vault-fixture";
 
 // ---------------------------------------------------------------------------
 // What each kind of session reaches in the one workspace, and what is left out where a role lacks the permission: the
@@ -57,6 +58,7 @@ const FINISHED_RUN = testRunFixture({ runId: fixtureRunId(1) });
 const RUNNING_RUN = testRunFixture({
   runId: fixtureRunId(2), phase: "running", processOutcome: null, finishedAt: null, exitCode: null, attribution: "pending", sourceReasonCodes: [],
 });
+const VAULT = [vaultEntry("web-local", "local", { API_TOKEN: "FAKE_TOKEN" })];
 const PROFILES = [{ name: "default", environment: { API_TOKEN: "fixture-literal" } }];
 
 async function mountSession(page: Page, { kind, project, installation }: Session): Promise<{ errors: () => string[] }> {
@@ -78,6 +80,7 @@ async function mountSession(page: Page, { kind, project, installation }: Session
       ],
     }];
     const fixture = await mountAccount(page, { preAuthenticated: true, installationPermissions: installation, projects });
+    fixture.vault.entries.web = VAULT;
     return { errors: () => fixture.errors };
   }
   const data = dashboardFixture();
@@ -94,6 +97,7 @@ async function mountSession(page: Page, { kind, project, installation }: Session
   web.testRuns = [RUNNING_RUN, FINISHED_RUN];
   data.projects = [web, registration("held", 3001, true), registration("mine", 3002, false)];
   await mountDashboard(page, data, {
+    vault: { entries: { web: VAULT } },
     registry: {
       projects: [{ projectId: FIXTURE_PROJECT_ID, name: "Fixture Web", registrationIds: ["web", "held", "mine"] }],
       claims: {
@@ -107,6 +111,7 @@ async function mountSession(page: Page, { kind, project, installation }: Session
 }
 
 const readsAnything: Allowed = ({ may, mayAll }) => may("project:read") || mayAll("capacity:read") || mayAll("diagnostics:read");
+const usesVault: Allowed = ({ may, mayAll }) => may("secrets:read") || may("secrets:write") || may("roles:manage") || mayAll("vault:recover");
 /** The views in the order of the sidebar; `denied` is the permission a link to a view left out names. */
 const VIEWS: ReadonlyArray<{ id: string; label: TranslationKey; allowed: Allowed; denied?: string }> = [
   { id: "worktrees", label: "dashboard.navWorktrees", allowed: ({ may, mayAll }) => may("project:read") || mayAll("projects:create"), denied: "project:read" },
@@ -116,7 +121,7 @@ const VIEWS: ReadonlyArray<{ id: string; label: TranslationKey; allowed: Allowed
   { id: "logs", label: "project.logs", allowed: needs("logs:read"), denied: "logs:read" },
   { id: "configuration", label: "dashboard.navConfiguration", allowed: always },
   { id: "knowledge", label: "knowledge.title", allowed: needs("knowledge:read"), denied: "knowledge:read" },
-  { id: "vault", label: "dashboard.navVault", allowed: forKind("installation") },
+  { id: "vault", label: "dashboard.navVault", allowed: usesVault, denied: "secrets:read" },
   { id: "system", label: "layout.system", allowed: readsAnything, denied: "project:read" },
   { id: "accounts", label: "accountAdmin.title", allowed: needsAll("accounts:manage"), denied: "accounts:manage" },
   { id: "roles", label: "account.tab.roles", allowed: both(forKind("account"), needs("roles:manage")), denied: "roles:manage" },
@@ -217,6 +222,23 @@ const CONTROLS: readonly ControlGroup[] = [
     rows: [["add a task", needs("knowledge:write"), page => page.getByRole("button", { name: en("knowledge.addTask"), exact: true, disabled: false })]],
   },
   {
+    view: "vault", only: needs("project:read"), anchor: page => page.locator("[data-vault-view]"),
+    rows: [
+      ["the entries", needs("secrets:read"), page => page.locator('[data-vault-open="web-local"]')],
+      ["add an entry", needs("secrets:write"), page => button(page, "vault.new")],
+      ["the history", needs("roles:manage"), page => page.getByRole("tab", { name: en("vault.history.title"), exact: true })],
+      ["the recovery of the key", needsAll("vault:recover"), page => button(page, "vault.recovery.title")],
+      ["the vault by registration ID", () => false, page => page.locator("[data-vault-by-id]")],
+    ],
+  },
+  {
+    view: "vault", only: not(needs("project:read")), anchor: page => page.locator("[data-vault-by-id]"),
+    rows: [
+      ["the vault by registration ID", needs("secrets:read"), page => page.locator("[data-registration-values-form]")],
+      ["an entry", needs("project:read"), page => page.locator("[data-vault-open]")],
+    ],
+  },
+  {
     view: "system", anchor: page => page.locator("[data-system-view]"),
     rows: [
       ["the server count", readsAnything, page => page.locator("[data-system-capacity] [data-capacity-usage]")],
@@ -257,7 +279,7 @@ for (const session of SESSIONS) {
       await test.step(id, async () => {
         await follow(page, id);
         // What this kind of session never has is absent, not denied.
-        const absent = id === "vault" || (id === "roles" && session.kind === "installation");
+        const absent = id === "roles" && session.kind === "installation";
         await expect(page.getByText(absent ? en("shell.viewAbsent", { view: en(label) }) : en("shell.viewDenied", { view: en(label), permission: denied! }), { exact: true })).toBeVisible();
       });
     }
@@ -314,7 +336,7 @@ for (const [locale, width] of [["en", 320], ["pl", 320], ["en", 390], ["pl", 390
     const fixture = await mountAccount(page, administrator);
     if (locale === "pl") await selectLanguage(page);
     await page.setViewportSize({ width, height: 800 });
-    const labels = VIEWS.filter(({ id }) => id !== "vault").map(({ label }) => translate(locale, label));
+    const labels = VIEWS.map(({ label }) => translate(locale, label));
     if (width < 768) await page.getByRole("button", { name: translate(locale, "dashboard.toggleNavigation"), exact: true }).click();
     const entries = mainNavigation(page, locale).getByRole("button");
     await expect(entries).toHaveText(labels);
