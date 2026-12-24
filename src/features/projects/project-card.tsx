@@ -33,10 +33,7 @@ export function ProjectCard({ snapshot, access, controls, system, onDiscover, on
   const host = useWorktreeActionHost();
   const { project, runtime, configuration, godotWeb, godotWebFailure, detailFailure, configurationFailure } = snapshot;
   const { view } = controls;
-  const pending = host.pendingOf(project.id);
-  const busy = pending !== null || runtime.phase === "starting" || runtime.phase === "stopping";
-  const reserving = pending !== null && ["acquire", "renew", "release", "force-release"].includes(pending.id);
-  const target = (path: string) => ({ registrationId: project.id, path });
+  const busy = host.pendingOf(project.id) !== null || runtime.phase === "starting" || runtime.phase === "stopping";
 
   return (
     <section data-project-id={project.id} aria-labelledby={`project-${project.id}`} className="grid min-w-0 gap-4">
@@ -66,13 +63,7 @@ export function ProjectCard({ snapshot, access, controls, system, onDiscover, on
             status={godotWeb.export ?? null} session={system} rebuildable={offered(access.project(project.id, "runtime:control"))} />
         : !godotWebFailure && <p role="status" className="text-sm text-muted-foreground" data-godot-web-unread>{t("accountSystem.loading")}</p>)}
       {godotWebFailure && <p className="text-sm text-muted-foreground" data-godot-web-failure={godotWebFailure}>{t("webExport.readFailed")} {t(READ_FAILURE_KEYS[godotWebFailure])}</p>}
-      <WorktreeOverview snapshots={[snapshot]} busy={busy} refreshing={snapshot.discovery.loading} onRefresh={onDiscover} onOpenLogs={onOpenLogs}
-        rowActions={() => ({
-          view: { ...view, access }, ready: controls.ready, owner: controls.owner, busy, pendingPath: pending && !reserving ? pending.path : null,
-          onOperate: (operation, path) => void host.send(operation, target(path)),
-          onReserve: (action, path, force) => void host.send(action, target(path), force),
-          onLoadClaim: () => void controls.load(), prepareForce: controls.prepareForce,
-        })} />
+      <WorktreeOverview snapshots={[snapshot]} busy={busy} refreshing={snapshot.discovery.loading} onRefresh={onDiscover} onOpenLogs={onOpenLogs} viewOf={() => view} />
     </section>
   );
 }

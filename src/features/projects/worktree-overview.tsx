@@ -15,10 +15,11 @@ import { bytes } from "@/features/storage/resource-summary";
 import { useI18n } from "@/i18n/provider";
 import { cn } from "@/lib/utils";
 import { livePhase } from "./registration-snapshot";
+import type { RegistrationView } from "./registry-claims";
 import { WorktreeDetails } from "./worktree-details";
 import { type WorktreeFigure, WorktreeFigures } from "./worktree-figures";
 import { filterWorktrees, groupByProject, worktreeInsights, worktreeSorts, type WorktreeFilter, type WorktreeSort } from "./worktree-insights";
-import { rowKey, WorktreeRow, type WorktreeControls, type WorktreeRowInsight } from "./worktree-row";
+import { rowKey, WorktreeRow, type WorktreeRowInsight } from "./worktree-row";
 import { hasModifier, rowStep, useListLetters } from "./worktree-row-keys";
 
 const SORT_KEY = "worktree-list-sort-v1";
@@ -47,9 +48,10 @@ function useNow() {
 }
 
 /** The worktrees of one project, or of all of them by project: what runs, what is reserved, what changed, how old and how big. */
-export function WorktreeOverview({ snapshots, aggregate = false, rowActions, busy, refreshing, onRefresh, onOpenLogs }: {
+export function WorktreeOverview({ snapshots, aggregate = false, viewOf, busy, refreshing, onRefresh, onOpenLogs }: {
   snapshots: ConfiguredSnapshot[]; aggregate?: boolean;
-  rowActions: (snapshot: ConfiguredSnapshot) => WorktreeControls;
+  /** The registry's view of a registration's claim. */
+  viewOf: (snapshot: ConfiguredSnapshot) => RegistrationView;
   busy: boolean; refreshing: boolean; onRefresh: () => void; onOpenLogs: (projectId: string) => void;
 }) {
   const { t, locale } = useI18n();
@@ -66,7 +68,7 @@ export function WorktreeOverview({ snapshots, aggregate = false, rowActions, bus
   const detailOrigin = useRef<{ element: HTMLElement | null; key: string } | null>(null);
   const sort = useSyncExternalStore(subscribe, readSort, () => DEFAULT_SORT);
 
-  const rows: WorktreeRowInsight[] = snapshots.flatMap(entry => worktreeInsights(entry, now, rowActions(entry).view));
+  const rows: WorktreeRowInsight[] = snapshots.flatMap(entry => worktreeInsights(entry, now, viewOf(entry)));
   const results = groupByProject(filterWorktrees(rows, query, filter, sort)).flat();
   const pages = Math.max(1, Math.ceil(results.length / PAGE_SIZE));
   const currentPage = Math.min(page, pages - 1);
@@ -166,7 +168,7 @@ export function WorktreeOverview({ snapshots, aggregate = false, rowActions, bus
       <TableBody className="@max-3xl:block">
         {group.map(row => {
           const key = rowKey(row);
-          return <WorktreeRow key={key} insight={row} controls={rowActions(row.snapshot)} aggregate={aggregate} now={now} tabbable={key === tabStop} lettersFree={lettersFree}
+          return <WorktreeRow key={key} insight={row} view={viewOf(row.snapshot)} aggregate={aggregate} now={now} tabbable={key === tabStop} lettersFree={lettersFree}
             onFocus={() => setActiveKey(key)} onDetails={origin => openDetails(row, origin)} onOpenLogs={() => onOpenLogs(row.snapshot.project.id)} />;
         })}
       </TableBody>
@@ -191,14 +193,14 @@ export function WorktreeOverview({ snapshots, aggregate = false, rowActions, bus
           <div className="grid gap-4">
             {groupByProject(visible).map((group, index) => {
               const { project } = group[0].snapshot;
-              const { view } = rowActions(group[0].snapshot);
+              const { relation } = viewOf(group[0].snapshot);
               return (
                 <section key={project.id} data-worktree-group={project.id} aria-labelledby={`${headingId}-${index}`} className="min-w-0 border-b">
                   {/* Below the page's own sticky header. */}
                   <div className="sticky top-[4.25rem] z-10 flex min-h-9 min-w-0 flex-wrap items-center gap-x-2 gap-y-1 border-b bg-background px-2 py-1 @max-3xl:px-3 sm:top-14">
                     <h2 id={`${headingId}-${index}`} className="min-w-0 text-sm font-semibold wrap-anywhere">{project.name}</h2>
                     <span className="font-mono text-xs text-muted-foreground tabular-nums">{results.filter(row => row.snapshot.project.id === project.id).length}</span>
-                    {view.relation === "other" && <Badge variant="outline">{t("registration.claimOtherNoServer")}</Badge>}
+                    {relation === "other" && <Badge variant="outline">{t("registration.claimOtherNoServer")}</Badge>}
                   </div>
                   {table(group, index)}
                 </section>
@@ -231,7 +233,7 @@ export function WorktreeOverview({ snapshots, aggregate = false, rowActions, bus
             const row = [...list.current?.querySelectorAll<HTMLElement>(ROWS) ?? []].find(item => item.dataset.worktreeRow === origin?.key);
             (origin?.element?.isConnected ? origin.element : row ?? search.current)?.focus();
           }}>
-          {opened && <WorktreeDetails insight={opened} view={rowActions(opened.snapshot).view} now={now} onOpenLogs={() => { setOpenKey(null); onOpenLogs(opened.snapshot.project.id); }} />}
+          {opened && <WorktreeDetails insight={opened} view={viewOf(opened.snapshot)} now={now} onOpenLogs={() => { setOpenKey(null); onOpenLogs(opened.snapshot.project.id); }} />}
         </SheetContent>
       </Sheet>
     </div>

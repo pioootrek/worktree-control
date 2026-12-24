@@ -37,7 +37,8 @@ export interface WorktreeActionHost {
 }
 
 const RESERVE_ACTIONS: ReadonlySet<string> = new Set<ReserveAction>(["acquire", "renew", "release", "force-release"]);
-const isReserve = (id: SentAction): id is ReserveAction => RESERVE_ACTIONS.has(id);
+/** An action on the claim, which leaves the server as it is. */
+export const isReserve = (id: SentAction): id is ReserveAction => RESERVE_ACTIONS.has(id);
 const NOTHING_PENDING: ReadonlyMap<string, PendingAction> = new Map();
 
 const HostContext = createContext<WorktreeActionHost | null>(null);
@@ -76,7 +77,11 @@ interface Confirmation {
   target: WorktreeTarget;
   origin: HTMLElement | null;
   place: Element | null;
+  /** The tree was discovered when the question was asked. */
+  listed: boolean;
 }
+
+const lists = ({ worktrees }: ConfiguredSnapshot, path: string) => worktrees.some(worktree => worktree.path === path);
 
 export function WorktreeActionProvider({ snapshots, controlsFor, access, aggregate, setError, children }: {
   /** Every listed registration, also those the open view does not show. */
@@ -137,7 +142,7 @@ export function WorktreeActionProvider({ snapshots, controlsFor, access, aggrega
         void found.controls.load();
         break;
     }
-    setConfirmation(current => ({ sequence: (current?.sequence ?? 0) + 1, open: true, id, target, origin, place: origin?.closest(PLACES) ?? null }));
+    setConfirmation(current => ({ sequence: (current?.sequence ?? 0) + 1, open: true, id, target, origin, place: origin?.closest(PLACES) ?? null, listed: lists(found.snapshot, target.path) }));
   }, [send]);
 
   const host = useMemo<WorktreeActionHost>(() => ({
@@ -156,8 +161,9 @@ export function WorktreeActionProvider({ snapshots, controlsFor, access, aggrega
           confirmation={confirmation}
           snapshot={asked.snapshot}
           controls={asked.controls}
-          // The worktree may have changed under the open confirmation.
-          available={asked.actions.find(action => action.id === confirmation.id)?.disabled === false}
+          // The worktree may have changed, or left the list, under the open confirmation.
+          available={asked.actions.find(action => action.id === confirmation.id)?.disabled === false
+            && (!confirmation.listed || lists(asked.snapshot, confirmation.target.path))}
           onClose={() => setConfirmation(current => (current?.sequence === confirmation.sequence ? { ...current, open: false } : current))}
           onConfirm={force => void send(confirmation.id, confirmation.target, force)}
         />
@@ -195,15 +201,16 @@ function ActionConfirmation({ confirmation, snapshot, controls, available, onClo
   }
   if (id === "force-stop") return <ForceStopDialog {...shared} holderKind={controls.view.holderKind} onConfirm={() => onConfirm()} />;
 
-  const from = runtime.worktreePath === null ? "—" : worktreeName(snapshot, runtime.worktreePath);
+  // A detached tree is told apart by its path.
+  const from = snapshot.worktrees.find(({ path }) => path === runtime.worktreePath)?.branch ?? runtime.worktreePath ?? "—";
   return (
     <AlertDialog open={open} onOpenChange={shared.onOpenChange}>
       {/* Enter confirms a restart; a stop and a switch start on Cancel, so they need a deliberate second step. */}
       <AlertDialogContent onCloseAutoFocus={shared.onCloseAutoFocus}
         onOpenAutoFocus={id === "restart" ? event => { event.preventDefault(); confirmButton.current?.focus(); } : undefined}>
         <AlertDialogHeader>
-          <AlertDialogTitle className="break-words">{id === "switch" ? t("row.switchTitle", { branch }) : t(`row.${id}`)}</AlertDialogTitle>
-          <AlertDialogDescription className="break-words">
+          <AlertDialogTitle className="wrap-anywhere">{id === "switch" ? t("row.switchTitle", { branch }) : t(`row.${id}`)}</AlertDialogTitle>
+          <AlertDialogDescription className="wrap-anywhere">
             {id === "switch" ? t("row.switchDescription", { from, to: branch, port: project.port }) : t(`accountControls.confirm.${id}`, { name })}
           </AlertDialogDescription>
         </AlertDialogHeader>

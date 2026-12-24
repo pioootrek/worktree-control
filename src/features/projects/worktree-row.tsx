@@ -7,42 +7,16 @@ import { Badge } from "@/components/ui/badge";
 import { TableCell, TableRow } from "@/components/ui/table";
 import { formatAge } from "@/components/view-state";
 import { withoutServer, type ConfiguredSnapshot } from "@/features/configuration/configuration-model";
-import type { SessionAccess } from "@/features/dashboard/session-access";
 import { RuntimeBadge } from "@/features/runtime/runtime-badge";
 import { bytes } from "@/features/storage/resource-summary";
 import { useI18n } from "@/i18n/provider";
 import { writeClipboard } from "@/lib/clipboard";
 import { cn } from "@/lib/utils";
-import type { ReserveAction, RuntimeAction } from "./registration-actions";
-import { claimPins, type ForceTarget, type RegistrationView } from "./registry-claims";
-import { useForceTarget } from "./use-force-target";
-import { worktreeActions, type WorktreeAction } from "./worktree-actions";
-import { type ConfirmedAction, WorktreeConfirmations } from "./worktree-confirmations";
+import { claimPins, type RegistrationView } from "./registry-claims";
+import { isReserve, useWorktreeActionHost } from "./worktree-action-host";
 import type { WorktreeInsight } from "./worktree-insights";
 import { WorktreeRowActions } from "./worktree-row-actions";
 import { ACTION_KEYS, COPY_KEYS, hasModifier } from "./worktree-row-keys";
-import { serverAddress } from "./worktree-server";
-
-/** The registry's view of the registration's claim, with what the session may do to the registration. */
-export type WorktreeRowView = RegistrationView & { access: Pick<SessionAccess, "project"> };
-
-/** What a list needs to act on the worktrees of one registration. */
-export interface WorktreeControls {
-  busy: boolean;
-  pendingPath: string | null;
-  /** Nothing of a claim comes from the snapshot. */
-  view: WorktreeRowView;
-  /** The session can send claim and runtime operations. */
-  ready: boolean;
-  onOperate: (operation: RuntimeAction, path: string) => void;
-  /** `target` is the exact claim a forced release confirmed. */
-  onReserve: (action: ReserveAction, path: string, target?: ForceTarget) => void;
-  /** Reads the claim's detail (holder) before a confirmation shows it. */
-  onLoadClaim: () => void;
-  /** Reads, once, the exact claim a forced release would break; the session it was read under. */
-  prepareForce: () => Promise<ForceTarget>;
-  owner: unknown;
-}
 
 export type WorktreeRowInsight = WorktreeInsight<ConfiguredSnapshot>;
 
@@ -80,9 +54,10 @@ const GIT_STATE = {
 
 export const gitState = (dirty: boolean | null) => GIT_STATE[dirty === null ? "unknown" : dirty ? "dirty" : "clean"];
 
-export function WorktreeRow({ insight, controls, aggregate, now, tabbable, lettersFree, onFocus, onDetails, onOpenLogs }: {
+export function WorktreeRow({ insight, view, aggregate, now, tabbable, lettersFree, onFocus, onDetails, onOpenLogs }: {
   insight: WorktreeRowInsight;
-  controls: WorktreeControls;
+  /** The registry's view of the registration's claim: nothing of a claim comes from the snapshot. */
+  view: RegistrationView;
   aggregate: boolean;
   now: number;
   /** One row of the list is a tab stop; the arrows reach the others. */
@@ -97,12 +72,9 @@ export function WorktreeRow({ insight, controls, aggregate, now, tabbable, lette
   const { t } = useI18n();
   const { snapshot, worktree, running, failed } = insight;
   const { project, runtime } = snapshot;
-  const { busy, pendingPath, view, ready, onOperate, onReserve, onLoadClaim, prepareForce, owner } = controls;
-  const [asked, setAsked] = useState<ConfirmedAction | null>(null);
+  const host = useWorktreeActionHost();
   const [copied, setCopied] = useState(0);
   const menuTrigger = useRef<HTMLButtonElement>(null);
-  const origin = useRef<HTMLElement | null>(null);
-  const force = useForceTarget({ view, owner, prepareForce });
 
   useEffect(() => {
     if (copied === 0) return;
@@ -113,49 +85,22 @@ export function WorktreeRow({ insight, controls, aggregate, now, tabbable, lette
   const branch = branchName(worktree);
   const located = runtime.worktreePath === worktree.path;
   const transitioning = runtime.phase === "starting" || runtime.phase === "stopping";
-  const progress = transitioning ? located : busy && pendingPath === worktree.path;
-  const actions = worktreeActions({ snapshot, worktree, view, access: view.access, busy, ready });
+  const target = { registrationId: project.id, path: worktree.path };
+  const pending = host.pendingOf(project.id);
+  const progress = transitioning ? located : pending !== null && pending.path === worktree.path && !isReserve(pending.id);
+  const actions = host.actionsOf(target);
   const pinned = claimPins(view, worktree.path);
   const protocolUnknown = actions.some(({ id, reason }) => id === "open" && reason === "row.openProtocolUnknown");
-  const from = snapshot.worktrees.find(({ path }) => path === runtime.worktreePath)?.branch ?? runtime.worktreePath ?? "—";
   const git = gitState(worktree.dirty);
   const GitIcon = git.icon;
 
-  const send = (id: WorktreeAction["id"]) => {
-    switch (id) {
-      case "open": {
-        const address = serverAddress(snapshot, window.location.origin);
-        if (address) window.open(address, "_blank", "noopener,noreferrer");
-        break;
-      }
-      case "start": case "switch": case "restart": case "stop": case "force-stop": onOperate(id, worktree.path); break;
-      case "acquire": case "renew": case "release": onReserve(id, worktree.path); break;
-      case "force-release": if (force.target) onReserve(id, worktree.path, force.target); break;
-    }
-  };
-  const run = ({ id, disabled }: WorktreeAction, pressed: HTMLElement | null) => {
-    if (disabled) return;
-    origin.current = pressed ?? menuTrigger.current;
-    switch (id) {
-      case "switch": case "restart": case "stop": setAsked(id); break;
-      case "force-stop": onLoadClaim(); setAsked(id); break;
-      case "force-release": force.prepare(); setAsked(id); break;
-      default: send(id);
-    }
-  };
   const copy = async (what: "branch" | "path", pressed: HTMLElement | null) => {
     if (await writeClipboard(what === "branch" ? branch : worktree.path)) setCopied(count => count + 1);
     // Without a usable clipboard the details offer the text to copy by hand.
     else onDetails(pressed);
   };
-  const returnFocus = (event: Event) => {
-    event.preventDefault();
-    const usable = (element: HTMLElement | null) => element?.isConnected && !element.matches(":disabled") ? element : null;
-    (usable(origin.current) ?? usable(menuTrigger.current)
-      ?? document.querySelector<HTMLElement>('[data-worktree-overview] input[type="search"]'))?.focus();
-  };
 
-  // Menus and dialogs of the row live elsewhere in the document, but their events arrive here as well.
+  // The row's menu lives elsewhere in the document, but its events arrive here as well.
   const own = (event: KeyboardEvent<HTMLElement> | MouseEvent<HTMLElement>) => event.target instanceof Element && event.currentTarget.contains(event.target);
   const onKeyDown = (event: KeyboardEvent<HTMLTableRowElement>) => {
     if (event.defaultPrevented || event.repeat || hasModifier(event) || !own(event)) return;
@@ -174,7 +119,7 @@ export function WorktreeRow({ insight, controls, aggregate, now, tabbable, lette
     if (what === null && !action) return;
     event.preventDefault();
     if (what) void copy(what, row);
-    else if (action) run(action, row);
+    else if (action) host.run(action.id, target, row);
   };
   const onClick = (event: MouseEvent<HTMLTableRowElement>) => {
     if (!own(event) || (event.target as Element).closest("[data-row-actions]") || window.getSelection()?.isCollapsed === false) return;
@@ -224,10 +169,8 @@ export function WorktreeRow({ insight, controls, aggregate, now, tabbable, lette
       </TableCell>
       <TableCell className="py-1.5 @max-3xl:order-1 @max-3xl:p-0">
         <WorktreeRowActions project={project.name} branch={branch} actions={actions} progress={progress} failed={failed} copyBranch={worktree.branch !== null}
-          menuTriggerRef={menuTrigger} onRun={run} onOpenLogs={onOpenLogs} onDetails={() => onDetails(menuTrigger.current)} onCopy={what => void copy(what, menuTrigger.current)} />
-        <WorktreeConfirmations asked={asked} name={`${project.name} · ${branch}`} branch={branch} from={from} port={project.port} holderKind={view.holderKind} force={force}
-          sendable={id => actions.some(action => action.id === id && !action.disabled)} onConfirm={send} onCloseAutoFocus={returnFocus}
-          onClose={() => { if (asked === "force-release") force.reset(); setAsked(null); }} />
+          menuTriggerRef={menuTrigger} onRun={({ id }, origin) => host.run(id, target, origin ?? menuTrigger.current)}
+          onOpenLogs={onOpenLogs} onDetails={() => onDetails(menuTrigger.current)} onCopy={what => void copy(what, menuTrigger.current)} />
       </TableCell>
     </TableRow>
   );
