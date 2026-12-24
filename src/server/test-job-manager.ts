@@ -90,7 +90,8 @@ export class TestJobManager implements RegistryTestJobs {
   constructor(
     private readonly store: StateStore,
     private readonly logs: LogWriter,
-    private readonly onChange: (projectId?: string) => void = () => undefined,
+    /** `output`: a run only wrote more; its phase, the queue and the counts are as before. */
+    private readonly onChange: (projectId?: string, change?: "output") => void = () => undefined,
     private readonly clock: VerificationClock = verificationClock,
     private readonly resourceOptions: RunResourceOptions = {},
   ) {
@@ -1180,8 +1181,8 @@ export class TestJobManager implements RegistryTestJobs {
     this.outputNotification = setTimeout(() => {
       this.outputNotification = null;
       if (!this.closed) {
-        if (this.outputProjects.size >= 128) this.onChange();
-        else for (const id of this.outputProjects) this.onChange(id);
+        if (this.outputProjects.size >= 128) this.onChange(undefined, "output");
+        else for (const id of this.outputProjects) this.onChange(id, "output");
       }
       this.outputProjects.clear();
     }, 500);

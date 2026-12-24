@@ -9,6 +9,8 @@ const REFUSED_RETRY_DELAY_MS = 15_000;
 const MAX_REFUSED_RETRY_DELAY_MS = 60_000;
 /** A tab hidden this long gives its stream back; an account may hold only a few. */
 export const HIDDEN_STREAM_LIMIT_MS = 60_000;
+/** The controller sends a heartbeat every 20 s. A stream silent for longer than three of them is gone without a word. */
+export const SILENT_STREAM_LIMIT_MS = 65_000;
 
 type EventHandler = (type: string, data: string) => void;
 type Visibility = Pick<Document, "hidden" | "addEventListener" | "removeEventListener">;
@@ -113,7 +115,7 @@ export interface EventSubscription {
    * left; the subscription goes on. Reported once until the stream opens again.
    */
   onDenied: () => void;
-  /** The connection broke or could not be made; another attempt follows. */
+  /** There is no live stream: it broke, fell silent, could not be made or was refused for load. Another attempt follows. */
   onLost: () => void;
   /**
    * A rejected credential cannot recover by retrying; the subscription stops and reports it once.
@@ -126,8 +128,8 @@ export interface EventSubscription {
 
 /**
  * The one event stream of a tab's session (`events.subscribe`). It holds one connection at a time and opens the next
- * after a bounded delay. A stream the controller ends in order is only opened again; a broken or failed one is also
- * reported. A refusal for load, for too many streams or for missing authority is retried slowly. A tab hidden for
+ * after a bounded delay. A stream the controller ends in order is only opened again; a broken, silent or failed one is
+ * also reported. A refusal for load, for too many streams or for missing authority is reported and retried slowly. A tab hidden for
  * `HIDDEN_STREAM_LIMIT_MS` closes its connection and opens another when it is shown.
  */
 export function subscribeEvents({
@@ -175,6 +177,15 @@ export function subscribeEvents({
       const { signal } = connection;
       let openedAt: number | null = null;
       let refused = false;
+      let silent = false;
+      let silence: ReturnType<typeof setTimeout> | undefined;
+      const heard = () => {
+        clearTimeout(silence);
+        silence = setTimeout(() => {
+          silent = true;
+          connection.abort();
+        }, SILENT_STREAM_LIMIT_MS);
+      };
       try {
         const response = await openEventStream(credential, signal);
         // A request may still answer although it was aborted.
@@ -192,7 +203,8 @@ export function subscribeEvents({
         refused = response.status === 403 || response.status === 429 || response.status === 503;
         if (refused) {
           releaseBody(response);
-          if (response.status === 403 && !denied) {
+          if (response.status !== 403) onLost();
+          else if (!denied) {
             denied = true;
             onDenied();
           }
@@ -202,8 +214,10 @@ export function subscribeEvents({
             throw new Error("The controller did not open an event stream.");
           }
           openedAt = Date.now();
+          heard();
           await consumeEventStream(response.body, (type, data) => {
             const frame = decodeEventFrame(type, data);
+            heard();
             if (frame.type === "ready") {
               denied = false;
               refusedDelay = REFUSED_RETRY_DELAY_MS;
@@ -216,6 +230,8 @@ export function subscribeEvents({
       } catch {
         if (!signal.aborted) onLost();
       }
+      clearTimeout(silence);
+      if (silent && !closed && !paused) onLost();
       if (signal.aborted) continue;
       if (refused) {
         await waitForRetry(refusedDelay, signal);

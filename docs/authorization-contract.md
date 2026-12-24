@@ -1978,7 +1978,8 @@ registrations add `selectedWorktreePath`, `startedAt`, `managedServer` and
 the server is not running; a failure the runtime did not classify is `unknown`.
 Gated fields are absent, never null, when not released:
 
-- `failure.details`: the output of the failed start, redacted and bounded like
+- `failure.details`: the short technical detail of the failed start (an exit
+  code, a port or the spawn error), redacted and bounded like
   `runtime_logs.read`, only with `logs:read` on the project.
 - `repositoryPath`: only with `config:read` on the project.
 - `launch` (`executable`, `args`): only with `config:read` on the project.
@@ -3344,10 +3345,15 @@ Knowledge changes. A change with nothing for the caller sends no frame.
 
 **Names.** A publisher names the registrations that changed. Output of a
 server is the kind `logs` alone, so a client that shows no log reads nothing
-for it. A detached
+for it, and output of a test run is `tests` alone. A detached
 registration no longer resolves, so its former project is named instead. A
 move names both projects as well, so the side that lost the registration
-reads again without seeing its ID.
+reads again without seeing its ID. A named project becomes a frame with `all`
+and the kind `topology`: the list of registrations changed, and nothing about
+the worktrees of those that stay. Named registrations and changes without a
+name of one window are separate frames, so an unnamed change never widens a
+named one. A registration the resolver cannot carry, such as an unstamped row,
+is withheld from everybody and ends no stream.
 
 **Accepted timing signals.** Two kinds of change reach every subscriber,
 without a name:
@@ -3356,8 +3362,8 @@ without a name:
   the start or end of a diagnosed MCP session, and the detachment of a
   registration that had no project;
 - more than 128 changed registrations, or more than 128 changed projects,
-  within one window of 250 ms. They become one frame with `all` and every
-  pending kind.
+  within one window of 250 ms. They become one frame with `all`: every
+  pending kind of the registrations, or `topology` for the projects.
 
 Such a frame can tell a reader that something changed, and of which kind, in a
 project it cannot read. It never tells which project or registration. Knowledge changes have no `all`:
@@ -3370,10 +3376,12 @@ decision is refused by the queue, for example after 5 seconds behind provider
 work, ends. The client connects again and reads after `ready`. The first
 decision, which opens a stream, is admitted like any other request.
 
-**Limits.** At most 32 streams are open: 4 for one account and 16 for the
-installation. A stream above the limit is refused as `busy` /
+**Limits.** At most 32 streams are open: 4 for one account, 24 for all accounts
+together and 16 for the installation. An agent token shares the four of its
+account. A stream above the limit is refused as `busy` /
 `too_many_streams`. A stream ends normally after 30 minutes. A client that
-does not take a frame at once is disconnected. An open stream holds no request
+does not take a frame at once is disconnected. A client that hears nothing for
+more than three heartbeats of 20 seconds opens another stream. An open stream holds no request
 slot, no browser slot and no request deadline. Shutdown ends every stream and
 waits until each has released its source.
 

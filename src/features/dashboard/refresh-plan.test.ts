@@ -35,6 +35,8 @@ describe("planFor", () => {
       const scanned = kind === "topology" || kind === "metadata" ? ["web"] : undefined;
       expect([kind, worktrees, presets]).toEqual([kind, scanned, scanned]);
     }
+    // A change of the registry names no registration: the list tells which ones came or went.
+    expect(change(["topology"])).toEqual({ list: true, details: "all" });
     expect(asked(ON_FOCUS)).not.toHaveProperty("worktrees");
     expect(asked(ON_FOCUS)).not.toHaveProperty("presets");
   });

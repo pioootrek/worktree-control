@@ -81,6 +81,9 @@ export function planFor({ kinds, registrationIds }: LiveChange): Partial<Refresh
       case "controller": plan = mergePlan(plan, { queue: true, capacity: true, mcp: true }); break;
       case "reservation": plan = mergePlan(plan, { list: true, details: scope }); break;
       case "topology": case "metadata":
+        // Without a name the registry itself changed: a project came, went or lost a registration. The list says it, and a
+        // registration not shown before is read in full; nothing about the worktrees of the others changed.
+        if (kind === "topology" && scope === "all") { plan = mergePlan(plan, { list: true, details: "all" }); break; }
         plan = mergePlan(plan, { list: true, details: scope, configuration: scope, worktrees: scope, presets: scope, godotWeb: scope });
         break;
     }

@@ -5,8 +5,11 @@ import type { EventSource, EventSourceItem, StoredPrincipal } from "../modules/o
 type Limits = { readonly [K in keyof typeof EVENT_HUB_LIMITS]: number };
 
 export const EVENT_HUB_LIMITS = Object.freeze({
-  /** Open streams, in total and per principal; the installation is one principal. */
-  streams: 32, streamsPerAccount: 4, streamsPerInstallation: 16,
+  /**
+   * Open streams, in total and per principal; the installation is one principal. All accounts together leave a share
+   * for the installation, whose dashboard reads nothing again without its stream.
+   */
+  streams: 32, streamsOfAccounts: 24, streamsPerAccount: 4, streamsPerInstallation: 16,
   /** Changes within one window reach a subscriber as one item. */
   windowMs: 250,
   heartbeatMs: 20_000,
@@ -15,10 +18,11 @@ export const EVENT_HUB_LIMITS = Object.freeze({
 });
 
 /**
- * Something changed: the named registrations, the named projects (a project
- * itself, or a registration that was detached from it and resolves no more),
- * or, without any name, the controller. An unnamed change reaches every
- * subscriber, so a publisher names what it knows.
+ * Something changed: the named registrations in the ways of `kinds`, the
+ * named projects (a project itself, or a registration that was detached from
+ * it and resolves no more; always `topology`), or, without any name, the
+ * controller. An unnamed change reaches every subscriber, so a publisher names
+ * what it knows.
  */
 export interface EventChange {
   kinds: readonly EventKind[];
@@ -34,9 +38,10 @@ export interface EventChange {
 export function projectMutationChange(projectId: string | null, registrationId: string | null, operationId: string): EventChange {
   const detached = operationId === "registration.detach";
   const nameProject = registrationId === null || detached || operationId === "registration.move";
+  const named = registrationId !== null && !detached;
   return {
-    kinds: ["topology", "metadata"],
-    registrationIds: registrationId === null || detached ? [] : [registrationId],
+    kinds: named ? ["topology", "metadata"] : ["topology"],
+    registrationIds: named ? [registrationId] : [],
     projectIds: nameProject && projectId !== null ? [projectId] : [],
   };
 }
@@ -61,11 +66,12 @@ export class EventHub implements EventSource {
 
   subscribe(principal: StoredPrincipal): AsyncIterableIterator<EventSourceItem> | "busy" | "closed" {
     if (this.#closed) return "closed";
-    const { streams, streamsPerAccount, streamsPerInstallation } = this.#limits;
+    const { streams, streamsOfAccounts, streamsPerAccount, streamsPerInstallation } = this.#limits;
     const account = principal.kind === "account";
     const key = account ? `account:${principal.accountId}` : principal.kind;
     const held = this.#principals.get(key) ?? 0;
     if (this.#subscriptions.size >= streams || held >= (account ? streamsPerAccount : streamsPerInstallation)) return "busy";
+    if (account && this.#subscriptions.size - (this.#principals.get("installation") ?? 0) >= streamsOfAccounts) return "busy";
     this.#principals.set(key, held + 1);
     const subscription = new Subscription(this.#epoch, this.#limits, () => {
       this.#subscriptions.delete(subscription);
@@ -95,7 +101,7 @@ type Changes = Map<string, Set<EventKind>>;
 /** One subscriber: its pending changes, timers and budget slot, all released by the first `end()`. */
 class Subscription implements AsyncIterableIterator<EventSourceItem> {
   #registrations: Changes = new Map();
-  #projects: Changes = new Map();
+  #projects = new Set<string>();
   #kinds = new Set<EventKind>();
   #knowledge = new Set<string>();
   #ready = true;
@@ -119,15 +125,14 @@ class Subscription implements AsyncIterableIterator<EventSourceItem> {
   changed({ kinds, registrationIds = [], projectIds = [] }: EventChange): void {
     if (this.#ended) return;
     if (registrationIds.length === 0 && projectIds.length === 0) for (const kind of kinds) this.#kinds.add(kind);
-    const fits = registrationIds.every(id => mark(this.#registrations, id, kinds)) && projectIds.every(id => mark(this.#projects, id, kinds));
-    if (!fits) {
+    for (const id of projectIds) this.#projects.add(id);
+    if (!registrationIds.every(id => mark(this.#registrations, id, kinds))) {
       // Too many names to keep: one change of everything, with every pending kind.
-      for (const changes of [this.#registrations, this.#projects]) {
-        for (const pending of changes.values()) for (const kind of pending) this.#kinds.add(kind);
-        changes.clear();
-      }
+      for (const pending of this.#registrations.values()) for (const kind of pending) this.#kinds.add(kind);
+      this.#registrations.clear();
       for (const kind of kinds) this.#kinds.add(kind);
     }
+    if (this.#projects.size > EVENT_MAX_IDS) { this.#projects.clear(); this.#kinds.add("topology"); }
     this.#arm();
   }
 
@@ -187,23 +192,33 @@ class Subscription implements AsyncIterableIterator<EventSourceItem> {
   #item(): EventSourceItem | null {
     if (this.#ready) { this.#ready = false; return { type: "ready", epoch: this.epoch }; }
     if (this.#due) {
-      if (this.#registrations.size > 0 || this.#projects.size > 0 || this.#kinds.size > 0) {
-        const item: EventSourceItem = { type: "changed", registrations: this.#registrations, projects: this.#projects, kinds: this.#kinds };
-        this.#registrations = new Map(); this.#projects = new Map(); this.#kinds = new Set();
-        this.#due = this.#knowledge.size > 0;
-        return item;
-      }
-      const projectIds = [...this.#knowledge];
-      this.#knowledge.clear();
-      this.#due = false;
-      return { type: "knowledge-changed", projectIds };
+      const item = this.#pending();
+      this.#due = this.#registrations.size > 0 || this.#projects.size > 0 || this.#kinds.size > 0 || this.#knowledge.size > 0;
+      return item;
     }
     if (this.#heartbeat) { this.#heartbeat = false; return { type: "heartbeat" }; }
     return null;
   }
+
+  /** One item of an elapsed window: named registrations, then what no registration names, then Knowledge. */
+  #pending(): EventSourceItem {
+    if (this.#registrations.size > 0) {
+      const registrations = this.#registrations;
+      this.#registrations = new Map();
+      return { type: "registrations-changed", registrations };
+    }
+    if (this.#projects.size > 0 || this.#kinds.size > 0) {
+      const item: EventSourceItem = { type: "changed", projects: this.#projects, kinds: this.#kinds };
+      this.#projects = new Set(); this.#kinds = new Set();
+      return item;
+    }
+    const projectIds = [...this.#knowledge];
+    this.#knowledge.clear();
+    return { type: "knowledge-changed", projectIds };
+  }
 }
 
-/** Marks `id` as changed; `false` when the set is full. */
+/** Marks `id` as changed; `false` when the map is full. */
 function mark(changes: Changes, id: string, kinds: readonly EventKind[]): boolean {
   let pending = changes.get(id);
   if (!pending) {
