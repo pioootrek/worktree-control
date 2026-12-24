@@ -1,7 +1,9 @@
 "use client";
 
+import { FolderCog } from "lucide-react";
 import { type CSSProperties, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
+import { Button } from "@/components/ui/button";
 import { SidebarProvider } from "@/components/ui/sidebar";
 import { ViewEmpty, ViewLoading } from "@/components/view-state";
 import { offered } from "@/features/configuration/configuration-model";
@@ -87,11 +89,11 @@ export function WorkspaceShell({ session, installation, account, who, onSignOut 
   }
 
   const projectTrigger = useRef<HTMLButtonElement>(null);
-  const emptyAddTrigger = useRef<HTMLButtonElement>(null);
+  const emptyTrigger = useRef<HTMLButtonElement>(null);
   const heading = useRef<HTMLHeadingElement>(null);
   const manageable = knowledge !== null && projectsListed;
   const { dialog, open: openProjectDialog, forgetFocus } = useProjectDialog({
-    knowledge, offered: manageable, projects, onChanged: workspace.refreshProjects, fallbacks: [projectTrigger, emptyAddTrigger, heading],
+    knowledge, offered: manageable, projects, onChanged: workspace.refreshProjects, fallbacks: [projectTrigger, emptyTrigger, heading],
   });
   /** Adding a project is offered apart from managing the listed ones. */
   const creatable = manageable && offered(access.installation("projects:create"));
@@ -127,17 +129,22 @@ export function WorkspaceShell({ session, installation, account, who, onSignOut 
     return () => cancelAnimationFrame(frame);
   }, [view, selectedProjectId, loading, projects]);
 
+  /** Where an account that lists no registration names one by its ID. */
+  const valuesById = account !== null && view === "configuration" && (offered(access.any("secrets:read")) || offered(access.any("secrets:write")));
   let content: ReactNode;
   if (loading) {
     content = <ViewLoading shape="table" label={t("dashboard.connecting")} />;
   } else if (!views.includes(current)) {
     const name = t(current.label);
     content = <ViewEmpty title={current.permission && existsFor(current, session.kind) ? t("shell.viewDenied", { view: name, permission: current.permission }) : t("shell.viewAbsent", { view: name })} />;
-  } else if (current.ofProjects && projects.length === 0 && !(account && view === "configuration")) {
+  } else if (current.ofProjects && projects.length === 0 && !valuesById) {
     // An empty registry answer offers registration; a refused or incomplete one is not an empty installation.
     content = projectsUnavailable || incompleteProjects.length > 0 ? null
-      : creatable ? <EmptyState buttonRef={emptyAddTrigger} onAdd={trigger => openProjectDialog("create", { trigger })} onManage={trigger => openProjectDialog("manage", { trigger })} />
-        : registryProjects.length > 0 ? <ViewEmpty title={t("shell.noRegistrations")} description={registryProjects.map(({ name }) => name).join(", ")} />
+      : creatable ? <EmptyState buttonRef={emptyTrigger} onAdd={trigger => openProjectDialog("create", { trigger })} onManage={trigger => openProjectDialog("manage", { trigger })} />
+        : registryProjects.length > 0 ? (
+          <ViewEmpty title={t("shell.noRegistrations")} description={registryProjects.map(({ name }) => name).join(", ")}
+            action={manageable && <Button ref={emptyTrigger} variant="outline" onClick={event => openProjectDialog("manage", { trigger: event.currentTarget })}><FolderCog aria-hidden />{t("project.manage")}</Button>} />
+        )
           : <ViewEmpty title={t("shell.noProjects")} />;
   } else {
     content = (
