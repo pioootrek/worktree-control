@@ -13,7 +13,6 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
-import { requestAdminSocket } from '../src/server/admin-socket.ts';
 import { McpDiagnostics } from '../src/server/mcp-diagnostics.ts';
 import { cleanupResourceFixture } from './mcp-resource-cleanup.mjs';
 const exec = promisify(execFile), root = resolve(import.meta.dirname, '..');
@@ -34,7 +33,7 @@ const pageSize = Number((await exec('getconf', ['PAGESIZE'])).stdout.trim());
 const LONG_WAIT_MS = 20000, SEED_WAIT_MS = 1000;
 /** Private values of the current run: they may reach no snapshot and no report. */
 const secrets = new Set();
-const report = { schemaVersion: 3, probes: { reconnect: 'get_server_capacity', waitSession: 'separate SDK session on /mcp/operations, closed by DELETE', waitCursor: 'project_wait seed with an unissued cursor', longWait: `project_wait ${LONG_WAIT_MS} ms timeout on the seed cursor, same session`, runtimeAfterCallerLoss: 'get_server_capacity holder phase' }, startedAt: new Date().toISOString(), sourceCommit: (await exec('git', ['rev-parse', 'HEAD'], { cwd: root })).stdout.trim(),
+const report = { schemaVersion: 4, probes: { reconnect: 'tools/list on /mcp', waitSession: 'separate SDK session on /mcp/operations, closed by DELETE', waitCursor: 'project_wait seed with an unissued cursor', longWait: `project_wait ${LONG_WAIT_MS} ms timeout on the seed cursor, same session`, runtimeAfterCallerLoss: 'capacity_detail_read holder phase', diagnostics: 'POST /api/operations/diagnostics.mcp' }, startedAt: new Date().toISOString(), sourceCommit: (await exec('git', ['rev-parse', 'HEAD'], { cwd: root })).stdout.trim(),
   node: process.version, kernel: release(), cpuModel: cpus()[0]?.model, cpuCount: cpus().length, proxyVersion: proxyPackage.version, proxyEntrySha256, buildFingerprint: (await readFile(join(root, 'dist/build-source.sha256'), 'utf8')).trim(), cliSha256: createHash('sha256').update(await readFile(cli)).digest('hex'), benchmarkSha256: createHash('sha256').update(await readFile(import.meta.filename)).digest('hex'), hz, pageSize, runs: [], cleanup: 'pending' };
 async function port() { const s = createServer(); await new Promise(r => s.listen(0, '127.0.0.1', r)); const p = s.address().port; await new Promise(r => s.close(r)); return p; }
 async function wait(read, label, ms = 15000) { const until = Date.now() + ms; while (Date.now() < until) { const r = await read(); if (r) return r; await delay(50); } throw new Error(`Timed out: ${label}`); }
@@ -54,7 +53,6 @@ async function stop(child, signal = 'SIGTERM') { if (child.exitCode !== null || 
 let sequence = 0;
 function loopSample(child) { const id = ++sequence; return new Promise((accept, reject) => { const timer = setTimeout(() => { child.off('message', listener); reject(new Error('Event loop probe timeout')); }, 3000); const listener = msg => { if (msg.id === id) { clearTimeout(timer); child.off('message', listener); accept(msg.eventLoop); } }; child.on('message', listener); child.send({ id, kind: 'mcp-resource-sample' }); }); }
 function ipc(child, command, args) { const id = ++sequence; return new Promise((accept, reject) => { const timer = setTimeout(() => end(new Error('Fixture IPC timeout.')), 25000); const onmessage = msg => { if (msg.id === id) end(msg.error ? new Error(msg.error) : null, msg.result); }; const end = (error, value) => { clearTimeout(timer); child.off('message', onmessage); if (error) reject(error); else accept(value); }; child.on('message', onmessage); child.send({ id, command, args }); }); }
-const content = result => { assert(!result.isError, 'Tool returned an error.'); return JSON.parse(result.content.find(p => p.type === 'text').text); };
 const structured = result => { assert(!result.isError && result.structuredContent && typeof result.structuredContent === 'object', 'Operation returned an error.'); return result.structuredContent; };
 const keep = secret => { assert(typeof secret === 'string' && secret.length > 0, 'Missing private value.'); secrets.add(secret); return secret; };
 async function run(number) {
@@ -69,7 +67,12 @@ async function run(number) {
   let token, p, m, app, endpoint, operationsEndpoint;
   const result = { number, scenarios: [], cleanup: 'pending' }; report.runs.push(result);
   let controller, ownedClient, proxy, proxyClient; const directClients = [];
-  const diag = () => requestAdminSocket(join(state, 'admin.sock'), { command: 'mcp-diagnostics' }, 5000, 64 * 1024);
+  async function diag() {
+    const response = await fetch(`http://127.0.0.1:${p}/api/operations/diagnostics.mcp`, { method: 'POST', body: '{}',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(5000) });
+    assert.equal(response.status, 200, 'The diagnostic read failed.');
+    return response.json();
+  }
 
   async function direct(url = endpoint, name = 'measurement') { const t = new StreamableHTTPClientTransport(url, { requestInit: { headers: { Authorization: `Bearer ${token}` } } }); const c = new Client({ name, version: '1' }); await c.connect(t); directClients.push({ c, t }); return { c, t }; }
   /** The shared logical MCP budget (legacy leases and /mcp/operations rows), as the diagnostic read reports it. */
@@ -102,10 +105,9 @@ async function run(number) {
     await point('owned-client-connected', { client: clientResource });
     await ipc(ownedClient, 'disconnect'); await wait(async () => (await diag()).mcp.openResponses === 0, 'transport disconnect');
     await point('transport-disconnected'); await delay(1000); await ipc(ownedClient, 'reconnect'); await point('transport-reconnected');
-    // D3-1e removed get_project_status_compact from /mcp. The reconnected session is probed with the cheap supported
-    // get_server_capacity read.
-    const reconnected = content(await ipc(ownedClient, 'call', { name: 'get_server_capacity', arguments: {} }));
-    assert.equal(typeof reconnected.used, 'number', 'The reconnected session reads server capacity.');
+    // D3-8a removed the last ordinary tool of /mcp, so the reconnected session is probed with its empty tool list.
+    const reconnected = await ipc(ownedClient, 'list');
+    assert.deepEqual(reconnected.tools, [], 'The reconnected session lists its tools.');
     // The original /mcp has no wait (D3-3c, D3-7), so project sampling uses project_wait on /mcp/operations,
     // in a separate SDK session of the same installation credential. A cursor binds to its session, so the seed and the
     // long wait share one. A cursor never issued answers at once as a change with a fresh cursor and the first compact
@@ -169,13 +171,13 @@ async function run(number) {
     // The job outlived the session that enqueued it, so another session of the same installation reads its result.
     const test = structured(await observer.c.callTool({ name: 'test_run_read', arguments: { runId: run.runId } }));
     await observer.t.terminateSession(); await observer.c.close();
-    const stateRead = await direct();
-    // The server's survival is read from its capacity slot (get_server_capacity), not a removed project-status tool.
-    const capacity = content(await stateRead.c.callTool({ name: 'get_server_capacity', arguments: {} }));
-    const holder = capacity.holders.find(entry => entry.projectId === registrationId);
+    const stateRead = await direct(operationsEndpoint, 'measurement-capacity'); keep(stateRead.t.sessionId);
+    // The server's survival is read from its capacity slot (capacity_detail_read), which its caller's loss leaves alone.
+    const capacity = structured(await stateRead.c.callTool({ name: 'capacity_detail_read', arguments: {} }));
+    const holder = capacity.holders.find(entry => entry.registrationId === registrationId);
     assert.equal(holder?.phase, 'running', 'The fixture server still holds its capacity slot.'); assert.equal(test.phase, 'passed');
     await stateRead.t.terminateSession(); await stateRead.c.close();
-    await point('lease-available-server-and-test-preserved', { availabilityMs, runtime: holder.phase, runtimeSource: 'get_server_capacity holder', test: test.phase });
+    await point('lease-available-server-and-test-preserved', { availabilityMs, runtime: holder.phase, runtimeSource: 'capacity_detail_read holder', test: test.phase });
     proxy = new StdioClientTransport({ command: process.execPath, args: [proxyEntry, endpoint.href, '--allow-http', '--transport', 'http-only', '--header', 'Authorization:${MCP_RESOURCE_HEADER}'], env: { ...env, MCP_RESOURCE_HEADER: `Bearer ${token}`, MCP_REMOTE_CONFIG_DIR: join(base, 'proxy-auth') }, stderr: 'pipe' });
     proxy.stderr?.resume(); proxyClient = new Client({ name: 'owned-proxy-client', version: '1' }); await proxyClient.connect(proxy); await proxyClient.listTools();
     await point('proxy-connected', { proxy: await measure(proxy.pid) });

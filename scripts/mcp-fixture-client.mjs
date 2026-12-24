@@ -25,7 +25,7 @@ process.on('message', message => { void (async () => {
     result = connection.sessionId;
   }
   else if (message.command === 'operation') result = await operations.callTool(message.args);
-  else if (message.command === 'call') result = await client.callTool(message.args);
+  else if (message.command === 'list') result = await client.listTools();
   else return;
   process.send?.({ id: message.id, result });
 })().catch(() => process.send?.({ id: message.id, error: 'Fixture operation failed.' })); });

@@ -387,7 +387,7 @@ const report = {
   schemaVersion: 2, trial: 'd1c-3-coordination-proxy', startedAt: new Date().toISOString(), result: 'pending',
   node: process.version, platform: process.platform, kernel: release(), firstUseMs: FIRST_USE_MS, idleMarginMs: IDLE_MARGIN_MS,
   proxyFlags: PROXY_FLAGS, limits: EXPECTED, scenarios: {},
-  diagnostics: { source: 'GET /api/mcp/diagnostics mcp.coordination', checkpoints: [] },
+  diagnostics: { source: 'POST /api/operations/diagnostics.mcp mcp.coordination', checkpoints: [] },
   memory: { metric: { rssKiB: '/proc/PID/status VmRSS', pssKiB: '/proc/PID/smaps_rollup Pss, null when unreadable' }, checkpoints: [] },
   cleanup: {},
 };
@@ -431,7 +431,8 @@ function ledger(at) {
 /** One owner read of the diagnostics. The body is scanned for secrets and never kept; only `mcp.coordination` is returned. */
 async function readCoordination(apiPort, token) {
   const wallBefore = Date.now(), started = now();
-  const response = await within(fetch(`http://127.0.0.1:${apiPort}/api/mcp/diagnostics`, { method: 'GET', headers: { Authorization: `Bearer ${token}` },
+  const response = await within(fetch(`http://127.0.0.1:${apiPort}/api/operations/diagnostics.mcp`, { method: 'POST', body: '{}',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
     signal: AbortSignal.timeout(10_000) }), 12_000, 'The diagnostics read timed out.');
   const text = await within(response.text(), 5_000, 'The diagnostics body timed out.');
   const ended = now(), wallAfter = Date.now();
