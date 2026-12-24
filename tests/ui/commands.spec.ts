@@ -1,7 +1,7 @@
 import { expect, test, type Page } from "@playwright/test";
 
 import { translate, type TranslationKey } from "../../src/i18n/messages";
-import { dashboardFixture, fixtureRunId, mountDashboard, testRunFixture } from "./dashboard-fixture";
+import { dashboardFixture, fixtureClaimId, fixtureRunId, mountDashboard, testRunFixture } from "./dashboard-fixture";
 import { openView } from "./shell-actions";
 
 const t = (key: TranslationKey) => translate("en", key);
@@ -109,6 +109,57 @@ test("the palette fits a 320 px screen and says when nothing matches", async ({ 
   expect(box).not.toBeNull();
   expect(box!.x).toBeGreaterThanOrEqual(0);
   expect(box!.x + box!.width).toBeLessThanOrEqual(320);
+});
+
+/** A running server on a long branch, claimed by this tab, and a second tree. */
+function busyProject() {
+  const data = dashboardFixture();
+  const [snapshot] = data.projects;
+  const branch = "feature/checkout-redesign-with-saved-payment-methods";
+  snapshot.worktrees[0].branch = branch;
+  snapshot.worktrees.push({ ...snapshot.worktrees[0], path: "/fixture/alternate", branch: "feature/alternate" });
+  Object.assign(snapshot.runtime, { phase: "running", worktreePath: "/fixture/web", startedAt: "2026-01-01T11:00:00.000Z" });
+  const claims = { web: { relation: "own" as const, claimId: fixtureClaimId(5), worktreePath: "/fixture/web", expiresAt: "2099-01-01T12:15:00.000Z" } };
+  return { data, branch, registry: { claims } };
+}
+const worktreeGroup = (page: Page, branch: string) =>
+  palette(page).getByRole("group", { name: translate("en", "commands.groupTarget", { group: t("commands.group.worktree"), target: `Fixture Web · ${branch}` }), exact: true });
+
+test("the palette names the current worktree once, and its copy commands need no scrolling at 320 px", async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 720 });
+  const { data, branch, registry } = busyProject();
+  const { errors } = await mountDashboard(page, data, { registry });
+  await expect(page.locator('[data-registration-strip="web"] [data-claim="own"]')).toBeVisible();
+  await page.keyboard.press("Control+k");
+  const group = worktreeGroup(page, branch);
+  const options = group.getByRole("option");
+  const order = ["row.open", "row.restart", "row.stop", "copy.path", "copy.branch", "copy.url", "registration.renew", "project.release"] as const;
+  await expect(options).toHaveCount(order.length);
+  for (const [index, title] of order.entries()) await expect(options.nth(index)).toContainText(t(title));
+  await expect(palette(page).getByText(branch)).toHaveCount(1);
+  const list = (await palette(page).getByRole("listbox").boundingBox())!;
+  const last = (await group.getByRole("option", { name: new RegExp(`^${t("copy.url")}`) }).boundingBox())!;
+  expect(last.y + last.height).toBeLessThanOrEqual(list.y + list.height);
+  // The branch still finds the commands that act on it.
+  await input(page).fill("checkout-redesign restart");
+  await expect(options).toHaveCount(1);
+  await expect(options).toContainText(t("row.restart"));
+  expect(errors).toEqual([]);
+});
+
+test("a command says where the server or the claim is when that is another worktree, and a recent one what it acts on", async ({ page }) => {
+  const { data, branch, registry } = busyProject();
+  await mountDashboard(page, data, { registry });
+  await page.locator("[data-worktree-row]").filter({ hasText: "feature/alternate" }).focus();
+  await page.keyboard.press("Control+k");
+  const group = worktreeGroup(page, "feature/alternate");
+  await expect(group.getByRole("option", { name: new RegExp(`^${t("row.switch")}`) })).toContainText(translate("en", "shell.command.serverOn", { branch }));
+  await expect(group.getByRole("option", { name: new RegExp(`^${t("project.reserve")}`) })).toContainText(translate("en", "shell.command.claimOn", { branch }));
+  await group.getByRole("option", { name: new RegExp(`^${t("copy.path")}`) }).click();
+  await expect(palette(page)).toBeHidden();
+  await page.keyboard.press("Control+k");
+  const recent = palette(page).getByRole("group", { name: t("commands.group.recent"), exact: true }).getByRole("option", { name: new RegExp(`^${t("copy.path")}`) });
+  await expect(recent).toContainText("Fixture Web · feature/alternate");
 });
 
 test("in Tests the palette opens the form and a result, and runs the last choice again", async ({ page }) => {

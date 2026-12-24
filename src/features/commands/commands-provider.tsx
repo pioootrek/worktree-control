@@ -159,12 +159,12 @@ function OwnCommands() {
 
 /**
  * Offers `commands` in the palette and by shortcut while the calling component is mounted. Pass a memoized array:
- * every new one is published to the palette.
+ * every new one is published to the palette. `target` names what all of them act on, where the group alone does not.
  */
-export function useCommands(group: CommandGroup, commands: readonly Command[]) {
+export function useCommands(group: CommandGroup, commands: readonly Command[], target?: string) {
   const { registry } = useCommandsContext();
   const [order] = useState(registry.nextOrder);
-  useEffect(() => { registry.set(order, group, commands); }, [commands, group, order, registry]);
+  useEffect(() => { registry.set(order, group, commands, target); }, [commands, group, order, registry, target]);
   useEffect(() => () => registry.remove(order), [order, registry]);
 }
 

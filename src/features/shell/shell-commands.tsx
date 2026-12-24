@@ -9,8 +9,9 @@ import { useMemo } from "react";
 import { type Command, useCommands } from "@/features/commands";
 import type { ConfiguredSnapshot } from "@/features/configuration/configuration-model";
 import { ALL_PROJECTS } from "@/features/dashboard/project-navigation";
-import { useWorktreeActionHost, worktreeName, type WorktreeTarget } from "@/features/projects/worktree-action-host";
-import type { WorktreeActionId } from "@/features/projects/worktree-actions";
+import { viewOf } from "@/features/projects/registry-claims";
+import { isReserve, useWorktreeActionHost, worktreeName, type WorktreeTarget } from "@/features/projects/worktree-action-host";
+import type { WorktreeAction, WorktreeActionId } from "@/features/projects/worktree-actions";
 import { serverAddress } from "@/features/projects/worktree-server";
 import { useI18n } from "@/i18n/provider";
 import { writeClipboard } from "@/lib/clipboard";
@@ -50,22 +51,31 @@ export function ShellCommands({ workspace, views, onOpenView, onSearchKnowledge,
   const host = useWorktreeActionHost();
   const { data: { projects }, registryProjects, registryViews, refreshList, notify } = workspace;
 
+  const snapshot = current ? projects.find(({ project }) => project.id === current.registrationId) : undefined;
   useCommands("worktree", useMemo(() => {
-    const snapshot = current && projects.find(({ project }) => project.id === current.registrationId);
     if (!current || !snapshot) return [];
     const copy = (value: string) => () => void writeClipboard(value).then(copied => notify(copied ? t("copy.done") : t("shell.copyByHand", { value })));
-    const hint = `${snapshot.project.name} · ${worktreeName(snapshot, current.path)}`;
     const branch = snapshot.worktrees.find(({ path }) => path === current.path)?.branch;
     const url = snapshot.runtime.phase === "running" && snapshot.runtime.worktreePath === current.path ? serverAddress(snapshot, window.location.origin) : null;
-    const commands: Command[] = host.actionsOf(current).map(({ id, title, disabled, reason }) => ({
-      id: `worktree.${id}`, title: t(title), icon: ACTION_ICONS[id], hint, run: () => host.run(id, current, focused()),
+    // The heading names this worktree. The server or the claim may be on another one, and then the command says so.
+    const serverPath = snapshot.runtime.worktreePath;
+    const claimPath = viewOf(registryViews, current.registrationId).claimWorktreePath;
+    const elsewhere = (id: WorktreeActionId) =>
+      id === "switch" && serverPath !== null ? t("shell.command.serverOn", { branch: worktreeName(snapshot, serverPath) })
+        : id === "acquire" && claimPath !== null && claimPath !== current.path ? t("shell.command.claimOn", { branch: worktreeName(snapshot, claimPath) }) : undefined;
+    const command = ({ id, title, disabled, reason }: WorktreeAction): Command => ({
+      id: `worktree.${id}`, title: t(title), icon: ACTION_ICONS[id], hint: elsewhere(id), run: () => host.run(id, current, focused()),
       ...(disabled ? { disabled: t(reason ?? "shell.command.notNow") } : {}),
-    }));
+    });
+    const actions = host.actionsOf(current);
+    const onClaim = ({ id }: WorktreeAction) => id !== "open" && isReserve(id);
+    // By how often each is wanted: the server, what is copied, then the claim.
+    const commands = actions.filter(action => !onClaim(action)).map(command);
     commands.push({ id: "worktree.copy.path", title: t("copy.path"), icon: Copy, hint: current.path, run: copy(current.path) });
-    if (branch) commands.push({ id: "worktree.copy.branch", title: t("copy.branch"), icon: Copy, hint: branch, run: copy(branch) });
+    if (branch) commands.push({ id: "worktree.copy.branch", title: t("copy.branch"), icon: Copy, run: copy(branch) });
     if (url) commands.push({ id: "worktree.copy.url", title: t("copy.url"), icon: Copy, hint: url, run: copy(url) });
-    return commands;
-  }, [current, host, notify, projects, t]));
+    return [...commands, ...actions.filter(onClaim).map(command)];
+  }, [current, host, notify, registryViews, snapshot, t]), current && snapshot ? `${snapshot.project.name} · ${worktreeName(snapshot, current.path)}` : undefined);
 
   useCommands("navigation", useMemo(() => views.map<Command>(({ id, label, icon, key }) => (
     { id: `view.${id}`, title: t(label), icon, shortcut: `g ${key}`, run: () => onOpenView(id) }

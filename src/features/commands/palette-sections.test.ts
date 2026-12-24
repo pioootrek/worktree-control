@@ -5,7 +5,7 @@ import { searchScore } from "@/components/ui/command";
 import { matchCommands, paletteSections, rememberCommand } from "./palette-sections";
 import type { CommandGroup, RegisteredCommand } from "./registry";
 
-const command = (group: CommandGroup, id: string, title: string, more: { keywords?: string[]; hint?: string } = {}): RegisteredCommand =>
+const command = (group: CommandGroup, id: string, title: string, more: { keywords?: string[]; hint?: string; target?: string } = {}): RegisteredCommand =>
   ({ id, title, group, run: () => {}, ...more });
 
 const commands = [
@@ -52,6 +52,15 @@ describe("palette sections", () => {
     expect(ids("halt")).toEqual([["worktree", "stop"]]);
     expect(ids("/srv/web")).toEqual([["projects", "project.web"]]);
     expect(ids("zzz")).toEqual([]);
+  });
+
+  it("names what a group acts on once, finds its commands by it, and names nothing where they differ", () => {
+    const own = [command("worktree", "stop", "Stop", { target: "web · main" }), command("worktree", "copy", "Copy path", { target: "web · main" })];
+    const targets = (list: RegisteredCommand[], query = "", recent: string[] = []) => paletteSections(list, query, recent).map(({ group, target }) => [group, target]);
+    expect(targets(own)).toEqual([["worktree", "web · main"]]);
+    expect(paletteSections(own, "main stop", []).map((section) => section.commands.map(({ id }) => id))).toEqual([["stop"]]);
+    expect(targets(own, "", ["stop"])).toEqual([["recent", undefined], ["worktree", "web · main"]]);
+    expect(targets([...own, command("worktree", "other", "Other")])).toEqual([["worktree", undefined]]);
   });
 
   it("remembers the last five commands, newest first", () => {
