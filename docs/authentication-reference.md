@@ -24,6 +24,12 @@ status: "reference"
 
 ## Account dashboard implementation
 
+> **Replaced on the integration branch.** D3-8 removed the separate account
+> dashboard, its tabs, its polling and the cookie contracts named below.
+> Accounts use the [shared dashboard](dashboard.md) over
+> `/api/operations/*`, with one event stream. The mode probe, the sign-in
+> steps and the sign-out protocol still work as described here.
+
 The static dashboard now probes the public `GET /api/auth/status` on load.
 Only a definitive, well-formed answer selects a surface: `legacy`, `open` or
 `token` with `loginAvailable:false` renders the legacy dashboard unchanged, and
@@ -76,7 +82,7 @@ broad dashboard DTOs remain unsupported and are presented as unavailable, never
 silently retried. The GUI creates no owner and offers no signup or recovery;
 those stay with the protected CLI.
 
-Browser proof runs in `tests/ui/account.spec.ts` against a closure fixture and
+Browser proof runs in the `tests/ui/account*.spec.ts` files against a fixture and
 in `tests/https/account-browser.test.ts` against the real controller, provider
 and cookies behind the pinned Caddy 2.11.3 fixture on an isolated secure
 origin. `scripts/test-https.mjs` resolves the fixture through
