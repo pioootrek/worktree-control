@@ -52,7 +52,7 @@ for (const locale of ["en", "pl"] as const) {
     await expect(dialog.getByRole("button", { name: locale === "pl" ? "Wyłącz" : "Disable", exact: true })).toBeVisible();
     await dialog.getByRole("button", { name: locale === "pl" ? "Edytuj harmonogram" : "Edit schedule" }).click();
     await interval.fill("120"); await dialog.getByRole("button", { name: save }).click();
-    await expect(dialog.getByText(locale === "pl" ? "Co 120 s" : "Every 120 s", { exact: false })).toBeVisible();
+    await expect(dialog.getByText(locale === "pl" ? /Co 2\smin/ : /Every 2\smin/)).toBeVisible();
     const writes = f.requests.filter(value => value.action === "save"); expect(writes.map(value => value.version)).toEqual([0, 1, 2]);
     for (const write of writes) expect(parseUserScheduleMutationKey(String(write.idempotencyKey))).toEqual({ generation: "a".repeat(32), id: write.id, version: write.version });
     expect(writes.every(value => !Object.hasOwn(value, "ownerId") && !Object.hasOwn(value, "directory"))).toBe(true);
@@ -168,5 +168,32 @@ test("sign-out forgets the schedule credential; the next session connects its ow
   await expect(add).toBeVisible(); await expect(add).toBeEnabled();
   await expect.poll(() => authorization).toEqual([`Bearer ${token}`, `Bearer ${next}`, `Bearer ${next}`]);
   expect(await storedCredential()).toEqual([next, null]);
+  expect(f.errors).toEqual([]);
+});
+test("the schedules panel explains an empty list, returns the focus from the form, and offers finished exports with their ID", async ({ page }) => {
+  const f = await mountDashboard(page);
+  const executionId = "00000000-0000-4000-8000-000000000009";
+  await page.route("**/api/user-backups", route => route.fulfill({ json: {
+    mutationGeneration: "a".repeat(32), policy: { enabled: true, minIntervalSeconds: 60, maxSchedules: 4, maxBytes: 1024 ** 2, timeoutSeconds: 30, queueLimit: 2, retainCount: 10, retainDays: 30 },
+    projects: [{ id: "project", name: "Discussion project" }], targets: ["local"], schedules: [], maintenance: false,
+    artifacts: [{ executionId, scheduleId: "00000000-0000-4000-8000-000000000008", version: 1, dueAt: "2026-10-02T19:00:00Z", state: "succeeded", reason: null, finishedAt: "2026-10-02T19:01:00Z", artifactAvailable: true }],
+  } satisfies UserScheduleOverview }));
+  await openSchedules(page, "en");
+  const dialog = page.getByRole("dialog");
+  await expect(dialog.getByText(translate("en", "userBackups.empty"))).toBeVisible();
+  await dialog.getByRole("button", { name: "Add schedule", exact: true }).click();
+  // The form takes the focus and stands in the place of the empty state.
+  await expect(dialog.getByRole("combobox", { name: translate("en", "userBackups.project"), exact: true })).toBeFocused();
+  await expect(dialog.getByText(translate("en", "userBackups.empty"))).toHaveCount(0);
+  await dialog.getByRole("button", { name: translate("en", "common.cancel"), exact: true }).click();
+  await expect(dialog.getByRole("combobox")).toHaveCount(0);
+  // The focus stays in the dialog, so the keyboard still works there.
+  expect(await dialog.evaluate(element => element.contains(document.activeElement))).toBe(true);
+  const exports = dialog.getByRole("list", { name: translate("en", "userBackups.exports") });
+  await expect(exports.getByText(executionId, { exact: true })).toBeVisible();
+  await expect(exports.getByRole("button", { name: translate("en", "copy.id"), exact: true })).toHaveCount(1);
+  await expect(exports.getByRole("button", { name: translate("en", "userBackups.download"), exact: true })).toBeEnabled();
+  await page.keyboard.press("Escape");
+  await expect(dialog).toHaveCount(0);
   expect(f.errors).toEqual([]);
 });

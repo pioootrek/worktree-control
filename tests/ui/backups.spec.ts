@@ -185,3 +185,53 @@ test("backup dialogs remain usable across widths, short screens and both themes"
     await page.keyboard.press("Escape");
   }
 });
+const row = (page: Page, copyId: string) => page.locator(`[data-backup-row="${copyId}"]`);
+test("the verdict names the age of the last good backup, never an unverified or damaged copy", async ({ page }) => {
+  const hoursAgo = (hours: number) => new Date(Date.now() - hours * 3_600_000).toISOString();
+  const good = { ...overview().copies[0]!, createdAt: hoursAgo(5) };
+  const unverified = { ...good, id: "pre-migration-v1-00000000-0000-4000-8000-000000000003", createdAt: hoursAgo(1), verification: "unverified" as const };
+  const damaged = { ...good, id: "backup-00000000-0000-4000-8000-000000000004", createdAt: hoursAgo(2), compatibility: "unsupported" as const };
+  await mount(page, [unverified, damaged, good]);
+  await openSystemDialog(page, "backups.title");
+  const dialog = page.getByRole("dialog");
+  await expect(dialog.getByText(translate("en", "backups.verdict.good", { age: "5 hours ago" }))).toBeVisible();
+  // The unsupported copy says why it cannot be restored.
+  await expect(row(page, damaged.id)).toContainText(translate("en", "backups.compatibility.unsupported"));
+  await expect(row(page, damaged.id).getByRole("button", { name: `Restore ${damaged.id}`, exact: true })).toBeDisabled();
+
+  // The filter narrows the list and names itself; the verdict stays about all copies.
+  await dialog.getByRole("combobox", { name: translate("en", "backups.filter"), exact: true }).click();
+  await page.getByRole("option", { name: translate("en", "backups.filter.problem"), exact: true }).click();
+  await expect(dialog.locator("[data-backup-row]")).toHaveCount(2);
+  await expect(row(page, good.id)).toHaveCount(0);
+  await expect(dialog.getByText(translate("en", "backups.verdict.good", { age: "5 hours ago" }))).toBeVisible();
+});
+test("without a verified copy the verdict is a problem, and an empty list says what a backup holds", async ({ page }) => {
+  await mount(page, []);
+  await openSystemDialog(page, "backups.title");
+  const dialog = page.getByRole("dialog");
+  await expect(dialog.getByText(translate("en", "backups.verdict.none"))).toBeVisible();
+  await expect(dialog.getByText(translate("en", "backups.emptyHelp"))).toBeVisible();
+  await expect(dialog.getByRole("button", { name: "Create now", exact: true })).toBeEnabled();
+});
+test("a backup ID is copied whole, and Cancel in the preview returns the focus to its Restore button", async ({ page }) => {
+  await page.addInitScript(() => {
+    const record = window as unknown as { __clipboardWrites: string[] };
+    record.__clipboardWrites = [];
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: (text: string) => { record.__clipboardWrites.push(text); return Promise.resolve(); } } });
+  });
+  const f = await mount(page);
+  await openSystemDialog(page, "backups.title");
+  const dialog = page.getByRole("dialog");
+  await row(page, id).getByRole("button", { name: translate("en", "copy.id"), exact: true }).click();
+  await expect.poll(() => page.evaluate(() => (window as unknown as { __clipboardWrites: string[] }).__clipboardWrites)).toEqual([id]);
+  const restore = dialog.getByRole("button", { name: `Restore ${id}`, exact: true });
+  await restore.click();
+  const preview = dialog.getByRole("region", { name: translate("en", "backups.preview"), exact: true });
+  await expect(preview).toBeFocused();
+  for (const effect of ["replaces", "stops", "revokes", "keeps"] as const) await expect(preview).toContainText(translate("en", `backups.restoreEffect.${effect}.what`));
+  await preview.getByRole("button", { name: translate("en", "common.cancel"), exact: true }).click();
+  await expect(restore).toBeFocused();
+  expect(f.requests.filter(request => request.action === "restore")).toEqual([]);
+  expect(f.errors).toEqual([]);
+});
