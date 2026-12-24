@@ -210,6 +210,28 @@ export interface RegistrationSummary {
   mappingVersion: number | null;
 }
 
+/**
+ * Why the managed server of a `failed` registration is not running. The browser
+ * localizes the code; `unknown` is a failure the runtime did not classify.
+ */
+export interface RegistrationFailure {
+  code: "port_in_use" | "missing_dev_script" | "missing_dependency" | "invalid_arguments" | "missing_executable" | "resource_limit" | "startup_timeout" | "process_exit" | "unknown";
+  /** Redacted, bounded output of the failed start. Only with `logs:read` on the project. */
+  details?: string;
+}
+/** Placement detail of one registration. Detail only, except on a parentless list item which has no detail page. */
+export interface RegistrationPlacementDetail {
+  /** Null unless the phase is `failed`. */
+  failure: RegistrationFailure | null;
+  /** Only with `config:read` on the project. */
+  repositoryPath?: string;
+}
+/** Detail only, except on a parentless list item which has no detail page. */
+export interface RegistrationPlacementFacts {
+  selectedWorktreePath: string | null;
+  startedAt: string | null;
+  managedServer: boolean;
+}
 /** Detail only, except on a parentless list item which has no detail page. */
 export interface RegistrationClaimActions {
   /** Only the exact owning session with claims:manage. Expiry is an ISO instant. */
@@ -226,7 +248,7 @@ export interface ProjectListItem {
   /** Knowledge status of the project; null for a parentless item. */
   status: "active" | "archived" | null;
   /** Sorted by registration ID, at most `MAX_PROJECT_REGISTRATIONS`. */
-  registrations: Array<RegistrationSummary & RegistrationClaimActions>;
+  registrations: Array<RegistrationSummary & RegistrationClaimActions & Partial<RegistrationPlacementDetail & RegistrationPlacementFacts>>;
   registrationsTruncated: boolean;
 }
 export interface ProjectListResult { items: ProjectListItem[]; nextCursor: string | null }
@@ -242,10 +264,7 @@ export interface ClaimHolder {
   accountId: AccountId | null;
 }
 /** `project.status` detail of one registration. Gated fields are absent, never null, when not released. */
-export interface RegistrationStatus extends RegistrationSummary, RegistrationClaimActions {
-  selectedWorktreePath: string | null;
-  startedAt: string | null;
-  managedServer: boolean;
+export interface RegistrationStatus extends RegistrationSummary, RegistrationClaimActions, RegistrationPlacementDetail, RegistrationPlacementFacts {
   /** Only with `config:read` on the project. */
   launch?: { executable: string; args: string[] };
   /** Only with `claims:manage` on the project, and only when a claim exists. */
@@ -271,6 +290,28 @@ export interface ProjectStatusResult {
   registrationsTruncated: boolean;
 }
 
+/**
+ * Input of `project.worktrees`: a project, for all its registrations, or one
+ * registration, which also reaches a parentless one (full authority only).
+ * `afterWorktreePath` continues one registration's listing after that tree, in
+ * Git's order; a tree Git no longer lists is `conflict`/`resource_changed`.
+ */
+export type ProjectWorktreesInput =
+  | { projectId: ProjectId; insights?: boolean }
+  | { registrationId: RegistrationId; insights?: boolean; afterWorktreePath?: string };
+/**
+ * What decides whether a tree may be cleaned up, released only on `insights: true`.
+ * Null means Git could not answer: a caller treats the tree as in use.
+ */
+export interface WorktreeInsights {
+  lastCommitAt: string | null;
+  /** Whether the branch is merged into `mergedInto`; false for the default branch itself. */
+  merged: boolean | null;
+  mergedInto: string | null;
+  isDefaultBranch: boolean | null;
+  /** The controller's last recorded launch of this registration from the tree. */
+  lastLaunchedAt: string | null;
+}
 /** Field allowlist of one discovered worktree (dispositions, row `project.worktrees`). */
 export interface DiscoveredWorktree {
   path: string;
@@ -282,6 +323,7 @@ export interface DiscoveredWorktree {
   prunable: boolean;
   /** Null when Git could not read the tree's status (its registration is then `partial`). */
   dirty: boolean | null;
+  insights?: WorktreeInsights;
 }
 export interface RegistrationWorktrees {
   registrationId: RegistrationId;
@@ -295,7 +337,8 @@ export interface RegistrationWorktrees {
   worktreesTruncated: boolean;
 }
 export interface ProjectWorktreesResult {
-  projectId: ProjectId;
+  /** The registration's project for a registration-addressed read; null for a parentless registration. */
+  projectId: ProjectId | null;
   registrations: RegistrationWorktrees[];
   registrationsTruncated: boolean;
 }
