@@ -89,6 +89,28 @@ test("Installation: a server limit that was never read is not offered for saving
   expect(errors).toEqual([]);
 });
 
+test("Installation: the server limit says who holds the slots and follows the controller until the user changes it", async ({ page }) => {
+  const data = dashboardFixture();
+  data.capacity = { enabled: true, limit: 3, used: 2, available: 1, holders: [{ projectId: "web", projectName: "Fixture Web", phase: "running" }] };
+  const { system, errors } = await mountDashboard(page, data);
+  await page.getByRole("button", { name: en("layout.system"), exact: true }).click();
+  await page.getByRole("menuitem").filter({ hasText: en("capacity.openSettings") }).click();
+  const dialog = page.getByRole("dialog", { name: en("capacity.title") });
+  const limit = dialog.getByLabel(en("capacity.limit"), { exact: true });
+  await expect(dialog.locator("[data-capacity-usage]")).toContainText("Fixture Web");
+  await expect(dialog.locator("[data-capacity-usage]")).toContainText(en("capacity.unnamedHolders", { count: 1 }));
+  Object.assign(data.capacity, { limit: 5, available: 3 });
+  await emitChange(page, ["controller"]);
+  await expect(limit).toHaveValue("5");
+  await limit.fill("7");
+  Object.assign(data.capacity, { limit: 6, available: 4 });
+  await emitChange(page, ["controller"]);
+  await expect(dialog.locator("[data-capacity-usage]")).toContainText(en("capacity.usage", { used: 2, limit: 6 }));
+  await expect(limit).toHaveValue("7");
+  expect(writes(system)).toEqual([]);
+  expect(errors).toEqual([]);
+});
+
 test("Installation: Godot Web settings wait for the saved configuration", async ({ page }) => {
   const data = dashboardFixture();
   Object.assign(data.projects[0]!.project, { launchPreset: "godot-web", godotWeb: DEFAULT_GODOT_WEB_CONFIG });

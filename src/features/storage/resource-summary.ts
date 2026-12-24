@@ -1,3 +1,5 @@
+import type { VerdictTone } from "@/components/verdict";
+import type { TranslationKey, TranslationValues } from "@/i18n/messages";
 import { livePhase, type RegistrationSnapshot } from "@/features/projects/registration-snapshot";
 import type { StorageDetailDto, StorageSnapshotDto } from "@/shared/contracts/system-results";
 import { NO_TEST_ACTIVITY, testsActiveIn, type TestActivity } from "@/features/verification/test-activity";
@@ -34,6 +36,48 @@ export function bytes(value: number | null) {
   let unit = 0;
   while (value >= 1024 && unit < units.length - 1) { value /= 1024; unit++; }
   return `${value.toFixed(value >= 100 || unit === 0 ? 0 : 1)} ${units[unit]}`;
+}
+
+/** What a measured worktree consists of; `.next` holds its cache and is the part the page can delete. */
+export function storageParts({ nextBytes, nodeModulesBytes, otherBytes }: Pick<StoredSizes, "nextBytes" | "nodeModulesBytes" | "otherBytes">) {
+  return [
+    { id: "next", bytes: nextBytes ?? 0, className: "bg-primary" },
+    { id: "modules", bytes: nodeModulesBytes ?? 0, className: "bg-chart-2" },
+    { id: "other", bytes: otherBytes ?? 0, className: "bg-muted-foreground/40" },
+  ] as const;
+}
+
+export const overThreshold = (snapshot: ProjectSnapshot): boolean => {
+  const { currentRssBytes, warningThresholdBytes } = snapshot.runtime.resources;
+  return currentMetrics(snapshot) && currentRssBytes !== null && warningThresholdBytes !== null && currentRssBytes >= warningThresholdBytes;
+};
+
+/** No discovery of this tab has listed the registration's worktrees, so nothing is known of their number or size. */
+export const treesUnread = ({ discovery }: ProjectSnapshot): boolean => discovery.receivedAt === null;
+
+export interface Sentence { key: TranslationKey; values?: TranslationValues }
+
+/** The state of servers and disk in a few sentences, what needs attention first. A figure that is missing never gives a good state. */
+export function resourceVerdict(snapshots: ProjectSnapshot[]): { tone: VerdictTone; sentences: Sentence[] } {
+  const rows = storageRows(snapshots);
+  const active = snapshots.filter(runtimeActive);
+  const over = active.filter(overThreshold);
+  const unmeasured = active.filter((snapshot) => !currentMetrics(snapshot)).length;
+  const undiscovered = snapshots.filter(treesUnread).length;
+  const unread = snapshots.some((snapshot) => snapshot.storageFailure !== null);
+  const total = sumKnown(rows.map((row) => row.storage.totalBytes));
+  const next = sumKnown(rows.map((row) => row.storage.nextBytes));
+  return {
+    tone: over.length ? "attention" : unmeasured || undiscovered || unread || (rows.length > 0 && total === null) ? "unknown" : "good",
+    sentences: [
+      ...over.map(({ project, runtime }): Sentence => ({ key: "resourceView.overThreshold", values: { name: project.name, value: bytes(runtime.resources.currentRssBytes), threshold: bytes(runtime.resources.warningThresholdBytes) } })),
+      active.length ? { key: "resourceView.activeServers", values: { count: active.length } } : { key: "resourceView.noServers" },
+      ...(unmeasured ? [{ key: "resourceView.notMeasuredYet", values: { count: unmeasured } } satisfies Sentence] : []),
+      ...(rows.length === 0 ? [] : [total === null ? { key: "resourceView.noSizes" } satisfies Sentence
+        : { key: next ? "resourceView.diskWithNext" : "resourceView.diskTotal", values: { total: bytes(total), next: bytes(next) } } satisfies Sentence]),
+      ...(undiscovered ? [{ key: "resourceView.treesUnreadIn", values: { count: undiscovered } } satisfies Sentence] : []),
+    ],
+  };
 }
 
 /**
