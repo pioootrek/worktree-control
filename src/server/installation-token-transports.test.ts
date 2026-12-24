@@ -241,7 +241,7 @@ describe("installation token mode across transports", () => {
     const f = await setup();
     const client = await f.mcpClient(f.installationToken);
     const describeIdentity = vi.spyOn(f.identity, "describeIdentity");
-    // D3-8a: without a vault or remote verification the installation session has no tool; its list is empty, not unknown.
+    // D3-8a and D3-9: without remote verification the installation session has no tool; its list is empty, not unknown.
     expect((await client.listTools()).tools).toEqual([]);
     // Every Knowledge tool left this listener, the lifecycle writes last (D3-2b, D3-2c, D3-3b): an unknown tool, never a dispatch.
     const lifecycle = { ...f.lifecycle(), runtimeProjectId: null };

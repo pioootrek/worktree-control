@@ -13,6 +13,7 @@ import { OperationError, publicError } from "../server/modules/operations";
 import { projectRoles } from "../shared/contracts/operations";
 import { systemOperationIds } from "../shared/contracts/system-operations";
 import { testRunOperationIds } from "../shared/contracts/test-run-operations";
+import { vaultOperationIds } from "../shared/contracts/vault-operations";
 import { parseProviderArguments } from "./auth-provider-input";
 import { CLI_HELP, cliInformation, IDENTITY_REMOVED, MCP_DIAGNOSTICS_REMOVED, PROJECT_REMOVED, REMOVED_PROJECT_ACTIONS, removedCommandRefusal } from "./help";
 import { isProjectsMutation, parseProjectsMutationCommand } from "./project-mutations";
@@ -75,16 +76,11 @@ describe("CLI help and version", () => {
     // The identity command is gone with its last action; help names it only as removed.
     expect(CLI_HELP).not.toMatch(/^ {2}identity /m);
     expect(CLI_HELP).toContain("The identity command is removed with its last action, create-knowledge-project; use projects create.");
-    expect(CLI_HELP).toContain("every owner operation (imports, updates, approvals, listing, audit, signed reads) is refused: no owner session exists");
     expect(CLI_HELP).toContain("worker recovery inspect/reconcile is unavailable without an owner session");
     // Open mode resolves every offline caller to anonymous installation authority; only token mode needs the installation token.
     expect(CLI_HELP).not.toContain("with the installation token (token or open mode)");
     expect(CLI_HELP).toContain("Offline provisioning as installation authority: anonymous in open mode, the installation token in token mode,");
     expect(CLI_HELP).toContain("refused in better-auth: provision --file FILE");
-    // A vault grant authorizes reads and writes only; an agent submits and lists its own requests without one.
-    expect(CLI_HELP).not.toContain("agent requests with an exact agent token and an existing vault grant");
-    expect(CLI_HELP).toContain("submitting a request and listing your own");
-    expect(CLI_HELP).toContain("requests need no grant; reading or writing a profile needs an existing vault grant for that request");
     expect(CLI_HELP).toContain("Runtime sponsorship is unavailable");
     expect(CLI_HELP).toContain("Owner sessions are retired: nothing issues, renews or accepts one.");
     expect(CLI_HELP).toContain("See docs/authentication.md, \"Retire owner sessions\".");
@@ -111,6 +107,17 @@ describe("CLI help and version", () => {
     const listed = section.slice(0, section.indexOf("--idempotency-key"));
     expect([...listed.matchAll(/\b(?:storage|capacity|runtime_logs|diagnostics|directory|godot_web)\.[a-z_]+/g)].map(([id]) => id).sort()).toEqual([...systemOperationIds].sort());
     expect(section).toContain("--idempotency-key KEY for storage.refresh, storage.cache_delete, godot_web.configure or godot_web.rebuild");
+  });
+
+  it("lists the six Vault operations with their input and key rules, and nothing of the retired requests, grants and endpoint (D3-9)", () => {
+    const lines = CLI_HELP.split("\n"), start = lines.findIndex(line => line.startsWith("  vault "));
+    const end = lines.findIndex((line, index) => index > start && /^ {2}\S/.test(line));
+    const section = lines.slice(start, end).join("\n");
+    expect(lines[start]).toContain("OPERATION --input-stdin [--data-dir PATH] [--state-dir PATH]");
+    expect([...new Set(section.match(/\bvault\.[a-z_]+/g))].sort()).toEqual([...vaultOperationIds].sort());
+    expect(section).toContain("--idempotency-key KEY for the writes");
+    expect(section).toContain("vault.read prints secret values on standard output");
+    expect(section).not.toMatch(/--endpoint|grant|approv|owner|proof/i);
   });
 
   it("lists as removed only identity commands the CLI really refuses, before any path or lock", () => {

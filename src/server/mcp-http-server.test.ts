@@ -4,13 +4,25 @@ import type { AddressInfo } from "node:net";
 
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { McpCoordinationDiagnostics } from "@/shared/contracts/mcp-diagnostics";
 import type { ControlService } from "./control-service";
 import { createMcpControllerServer, type McpControllerServer } from "./mcp-http-server";
-import type { DevVaultOperations } from "./modules/dev-vault";
 import type { OperationsHttpRuntime } from "./transports/operations-http";
+
+// The real tools of this listener answer at once. A service with `execute` gets one stub tool that can hold a call open.
+vi.mock("./transports/mcp/remote-verification-tools", async importOriginal => {
+  const real = await importOriginal<typeof import("./transports/mcp/remote-verification-tools")>();
+  return {
+    registerRemoteVerificationTools: (server: McpServer, service: ControlService & { execute?(): Promise<unknown> }, actor: Parameters<typeof real.registerRemoteVerificationTools>[2]) => {
+      if (!("execute" in service)) return real.registerRemoteVerificationTools(server, service, actor);
+      server.registerTool("held_call", {}, async () => ({ content: [{ type: "text" as const, text: JSON.stringify(await service.execute!()) }] }));
+      return true;
+    },
+  };
+});
 
 const controllers: McpControllerServer[] = [];
 /** Legacy project, identity, configuration, test and system handlers have no aliases. */
@@ -21,7 +33,7 @@ const RETIRED_TOOLS = [
   "list_test_presets", "get_project_configuration", "set_project_environment", "list_environment_profiles",
   "save_environment_profile", "select_environment_profile", "delete_environment_profile", "list_test_environment_profiles",
   "save_test_environment_profile", "delete_test_environment_profile", "set_test_preset_timeout", "assign_test_preset_profile",
-  "get_runtime_logs", "get_project_storage", "get_server_capacity", "configure_godot_web", "get_web_export_status", "rebuild_web_export",
+  "get_runtime_logs", "get_project_storage", "get_server_capacity", "configure_godot_web", "get_web_export_status", "rebuild_web_export", "dev_vault",
 ] as const;
 const notFound = (name: string) => ({ isError: true, content: [{ type: "text", text: `MCP error -32602: Tool ${name} not found` }] });
 /**
@@ -91,7 +103,7 @@ describe("MCP loopback server", () => {
     await client.connect(transport);
 
     // Every Knowledge operation left this listener: the content, thread and project reads (D3-2b), the attachment
-    // family (D3-2c) and the project lifecycle writes (D3-3b). A scoped session without Vault or remote
+    // family (D3-2c) and the project lifecycle writes (D3-3b). A scoped session without remote
     // verification registers no tool at all, so the tool methods themselves are unknown: never a dispatch.
     await expect(client.listTools()).rejects.toMatchObject({ code: -32601 });
     const removedKnowledgeTools = [...Object.keys(knowledgeSchemas).map(operation => `knowledge_${operation}`), ...RETIRED_LIFECYCLE_TOOLS];
@@ -253,15 +265,14 @@ describe("bounded MCP diagnostics", () => {
     let finish!: () => void;
     const pending = new Promise<void>(resolve => { finish = resolve; });
     const installation = { principalId: "installation", principalKind: "installation" as const, credentialId: "installation-token", authenticationMethod: "installation_token" as const };
-    const controller = createMcpControllerServer({ service: { remoteVerificationEnabled: () => false } as ControlService, port: 0, accessToken: "unused",
-      authentication: { mode: () => "token", authenticateInstallation: () => installation, anonymousInstallation: () => null },
-      devVault: { execute: async () => { await pending; return {}; } } as unknown as DevVaultOperations });
+    const controller = createMcpControllerServer({ service: { execute: async () => { await pending; return {}; } } as unknown as ControlService, port: 0, accessToken: "unused",
+      authentication: { mode: () => "token", authenticateInstallation: () => installation, anonymousInstallation: () => null } });
     controllers.push(controller);
     await new Promise<void>(resolve => controller.server.listen(0, "127.0.0.1", resolve));
     const client = new Client({ name: "owned-fixture", version: "1" });
     await client.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${(controller.server.address() as AddressInfo).port}/mcp`),
       { requestInit: { headers: { Authorization: "Bearer wsi_diagnostics-fixture" } } }));
-    const call = client.callTool({ name: "dev_vault", arguments: { command: {} } }).catch(() => undefined);
+    const call = client.callTool({ name: "held_call", arguments: {} }).catch(() => undefined);
     await expect.poll(async () => (await controller.diagnosticsSnapshot() as { operations: number }).operations).toBe(1);
     await controller.closeSessions();
     expect(await controller.diagnosticsSnapshot()).toMatchObject({ logicalSessions: 0, operations: 1, drainingSessions: 1, closeReasons: { "authentication-policy": 1 } });
@@ -308,6 +319,19 @@ describe("bounded MCP diagnostics", () => {
     await controller.closeSessions();
     await controller.close();
     expect(await controller.diagnosticsSnapshot()).toMatchObject({ closeReasons: { "initialization-failed": 1, "controller-shutdown": 0, "authentication-policy": 0 }, lifetimeTimers: 0 });
+  });
+  it("never records or answers a fragment of malformed JSON", async () => {
+    const recorded: unknown[] = [];
+    const controller = createMcpControllerServer({ service: {} as ControlService, port: 0, accessToken: "diagnostics-test-secret",
+      onDiagnostic: (message, details) => { recorded.push({ message, details }); } });
+    controllers.push(controller);
+    await new Promise<void>(resolve => controller.server.listen(0, "127.0.0.1", resolve));
+    const response = await fetch(`http://127.0.0.1:${(controller.server.address() as AddressInfo).port}/mcp`, {
+      method: "POST", headers: { Authorization: "Bearer diagnostics-test-secret", "Content-Type": "application/json" }, body: "FAKE_MALFORMED_PAYLOAD" });
+    expect(response.status).toBe(500);
+    expect(await response.text()).not.toContain("FAKE_MALFORMED_PAYLOAD");
+    expect(JSON.stringify(recorded)).not.toContain("FAKE_MALFORMED_PAYLOAD");
+    expect(JSON.stringify(recorded)).toContain("MCP request JSON is invalid.");
   });
   it("adds the shared budget's reading of the configured runtime, and null for an unavailable, failed or malformed one", async () => {
     const reading: McpCoordinationDiagnostics = {

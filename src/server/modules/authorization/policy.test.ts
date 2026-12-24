@@ -12,7 +12,7 @@ describe("shared authorization policy", () => {
       permissions: ["projects:read"] as ["projects:read"], revision: 1, updatedAt: "now", revokedAt: null };
     const humanRuntime: HumanRuntimeAuthority = { providerSession: true, project: { id: "p" }, membership };
     expect(effectiveHumanRuntimeActions(subject, "p", humanRuntime)).toEqual(["projects:read"]);
-    for (const action of ["claims:manage", "runtime:control", "profiles:select", "config:write", "tests:run", "knowledge:read", "env:read"] as const) {
+    for (const action of ["claims:manage", "runtime:control", "profiles:select", "config:write", "tests:run", "knowledge:read"] as const) {
       expect(isAuthorized(subject, action, { kind: "runtime-project", id: "p" }, { ...context, humanRuntime })).toBe(false);
     }
     for (const mutation of [{ role: "manager" }, { permissions: [] }, { permissions: null }, { permissions: ["tests:run"] },

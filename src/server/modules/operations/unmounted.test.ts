@@ -41,6 +41,8 @@ const TEST_RUN_PORTS = "src/server/bootstrap/test-runs.ts";
 const TEST_RUN_TRANSPORTS_FIXTURE = "src/server/transports/test-run-transports-fixture.ts";
 /** D3-8a ports of the twelve system operations. The composition receives them from controller start and never imports them. */
 const SYSTEM_PORTS = "src/server/bootstrap/system.ts";
+/** D3-9 ports of the six Vault operations. The composition receives them from controller start and never imports them. */
+const VAULT_PORTS = "src/server/bootstrap/vault.ts";
 /** Untracked build and dependency trees; never scanned, so the inventory does not depend on local builds. */
 const SKIPPED_DIRECTORIES = new Set(["node_modules", ".git", ".next", "dist", "out", "build", "coverage", ".turbo", "test-results", "playwright-report"]);
 const SOURCE_EXTENSIONS = new Set([".ts", ".tsx", ".js", ".mjs", ".cjs", ".mts", ".cts", ".jsx"]);
@@ -154,6 +156,9 @@ const CLAIM_ADAPTER_OPTIONAL_IMPORTERS: Readonly<Record<string, { readonly reaso
   }),
   [SYSTEM_PORTS]: Object.freeze({
     reason: "D3-8a system ports name the actor of a system write as the claim adapter does", values: Object.freeze(["claimAuditActor"]),
+  }),
+  [VAULT_PORTS]: Object.freeze({
+    reason: "D3-9 Vault ports record the actor of a Vault write as the claim adapter does", values: Object.freeze(["claimAuditActor"]),
   }),
 });
 /**
@@ -313,6 +318,7 @@ const APPROVED_IMPORTERS: Readonly<Record<string, string>> = Object.freeze({
   "src/server/node-preset-arguments.test.ts": "D3-7 preset argument test enqueues through the mounted operations over the module's store fixture; not a production importer",
   "src/server/verification-only.test.ts": "D3-7 verification-only test enqueues through the mounted operations over the module's store fixture; not a production importer",
   [SYSTEM_PORTS]: "D3-8a ports of the system operations over the storage manager, the process manager, Godot Web and the lifecycle hold, passed to the composition by controller start and never constructing the operations: the module's public index and the shared contract's projectId brand only",
+  [VAULT_PORTS]: "D3-9 ports of the Vault operations over the encrypted Vault and its key files, passed to the composition by controller start and never constructing the operations: the module's public index only",
   "src/server/directory-browser.ts": "D3-8a directory browser raises its refusals through the module's public OperationError only",
   "src/server/bootstrap/system.test.ts": "D3-8a system ports test checks refusals with the module's public OperationError and builds release contexts with the shared contract's ID brands; not a production importer",
   "tests/ui/system-fixture.ts": "D3-8a UI fixture of the system operations types its session description by the shared contract only; test support, not a production importer",
@@ -401,6 +407,7 @@ const APPROVED_IMPORTERS: Readonly<Record<string, string>> = Object.freeze({
  * the tests and the UI fixture of the system operations.
  * D3-8b adds the event hub and the SSE adapter, which reach the public index
  * and, for the adapter, the contract, and their tests.
+ * D3-9 adds the Vault ports, which reach the public index alone.
  */
 const NARROW_IMPORTERS: Readonly<Record<string, readonly string[]>> = Object.freeze({
   "packages/auth-provider-better-auth-proof/test/account-lifecycle.test.ts": ["src/server/modules/operations/http-boundary-driver.ts", "src/shared/contracts/operations.ts"],
@@ -464,6 +471,7 @@ const NARROW_IMPORTERS: Readonly<Record<string, readonly string[]>> = Object.fre
   "src/server/node-preset-arguments.test.ts": ["src/server/modules/operations/knowledge-writes-fixture.ts"],
   "src/server/verification-only.test.ts": ["src/server/modules/operations/knowledge-writes-fixture.ts"],
   [SYSTEM_PORTS]: ["src/server/modules/operations/index.ts", "src/shared/contracts/operations.ts"],
+  [VAULT_PORTS]: ["src/server/modules/operations/index.ts"],
   "src/server/directory-browser.ts": ["src/server/modules/operations/index.ts"],
   "src/server/bootstrap/system.test.ts": ["src/server/modules/operations/index.ts", "src/shared/contracts/operations.ts"],
   "tests/ui/system-fixture.ts": ["src/shared/contracts/operations.ts"],
@@ -1266,6 +1274,26 @@ describe("authorization contract stays unmounted", () => {
     for (const line of textScan) {
       const name = line.slice(0, line.indexOf(":"));
       expect(readFileSync(join(repository, name), "utf8").includes("bootstrap/system"), name).toBe(false);
+    }
+    expect(guard.invalidImporters(importers)).toEqual([]);
+  }, 30_000);
+
+  it("mounts the Vault factory only once in the operations composition, over ports that only controller start builds", () => {
+    expect(factoryMentions(repository, {
+      factory: "createVaultOperations", definition: "src/server/modules/operations/vault.ts", from: "./vault", composed: true,
+    })).toEqual([]);
+    const importers = {
+      "src/cli/index.ts": "controller start opens the Vault over the one store and its key files and passes its ports to the composition",
+      [RUNTIME_OPERATIONS_FIXTURE]: "D3-9 provider fixture opens the Vault over its isolated store and a synthetic key file; test support, not a production importer",
+    };
+    const guard = createGuard(repository, false, VAULT_PORTS);
+    // The allowlist scan is textual and matches the word "vault" in files that never name the ports' path.
+    const found = guard.violations(ALLOWLIST, importers);
+    const textScan = found.filter(line => line.endsWith(": target name in allowlisted text scan"));
+    expect(found.filter(line => !textScan.includes(line))).toEqual([]);
+    for (const line of textScan) {
+      const name = line.slice(0, line.indexOf(":"));
+      expect(readFileSync(join(repository, name), "utf8").includes("bootstrap/vault"), name).toBe(false);
     }
     expect(guard.invalidImporters(importers)).toEqual([]);
   }, 30_000);
