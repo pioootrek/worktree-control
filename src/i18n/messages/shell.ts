@@ -1,13 +1,9 @@
 const pl = {
-  "dashboard.tagline": "Lokalny panel sterowania",
-  "dashboard.projects": "Zarejestrowane projekty",
-  "dashboard.projectLead": "Kontroluj aktywne serwery, wybieraj worktree i uruchamiaj weryfikacje z jednego miejsca.",
   "dashboard.navigation": "Główna nawigacja",
   "dashboard.navWorktrees": "Worktrees",
   "dashboard.toggleNavigation": "Przełącz nawigację",
   "dashboard.navTests": "Testy",
   "dashboard.navResources": "Zasoby",
-  "dashboard.navSettings": "Ustawienia",
   "dashboard.operationError": "Nie udało się wykonać operacji",
   "dashboard.connecting": "Łączenie z kontrolerem…",
   "dashboard.connectionLost": "Utracono połączenie z kontrolerem. Widoczne projekty mogą być nieaktualne. Trwa ponawianie…",
@@ -34,11 +30,7 @@ const pl = {
 
   "projectSwitcher.all": "Wszystkie projekty",
   "projectSwitcher.label": "Wybierz projekt",
-  "projectSwitcher.current": "Bieżący projekt",
   "projectSwitcher.none": "Brak projektu",
-  "projectSwitcher.search": "Filtruj projekty…",
-  "projectSwitcher.projects": "Projekty",
-  "projectSwitcher.noResults": "Nie znaleziono projektów.",
 
   "layout.system": "System",
   "layout.preferences": "Preferencje",
@@ -91,7 +83,6 @@ const pl = {
   "shell.openMode": "Tryb otwarty",
   "shell.session.installation": "Token instalacji",
   "shell.session.open": "Bez logowania",
-  "shell.session.account": "Konto",
   "shell.command.project": "Wybierz projekt…",
   "shell.command.worktree": "Wybierz worktree…",
   "shell.command.notNow": "trwa inna operacja albo stan na to nie pozwala.",
@@ -99,15 +90,11 @@ const pl = {
 } as const;
 
 const en: Record<keyof typeof pl, string> = {
-  "dashboard.tagline": "Local control plane",
-  "dashboard.projects": "Registered projects",
-  "dashboard.projectLead": "Control active servers, choose worktrees, and run verification from one place.",
   "dashboard.navigation": "Main navigation",
   "dashboard.navWorktrees": "Worktrees",
   "dashboard.toggleNavigation": "Toggle navigation",
   "dashboard.navTests": "Tests",
   "dashboard.navResources": "Resources",
-  "dashboard.navSettings": "Settings",
   "dashboard.operationError": "The operation failed",
   "dashboard.connecting": "Connecting to the controller…",
   "dashboard.connectionLost": "Connection to the controller was lost. The projects shown may be out of date. Retrying…",
@@ -134,11 +121,7 @@ const en: Record<keyof typeof pl, string> = {
 
   "projectSwitcher.all": "All projects",
   "projectSwitcher.label": "Choose project",
-  "projectSwitcher.current": "Current project",
   "projectSwitcher.none": "No project",
-  "projectSwitcher.search": "Filter projects…",
-  "projectSwitcher.projects": "Projects",
-  "projectSwitcher.noResults": "No projects found.",
 
   "layout.system": "System",
   "layout.preferences": "Preferences",
@@ -191,7 +174,6 @@ const en: Record<keyof typeof pl, string> = {
   "shell.openMode": "Open mode",
   "shell.session.installation": "Installation token",
   "shell.session.open": "No sign-in",
-  "shell.session.account": "Account",
   "shell.command.project": "Choose project…",
   "shell.command.worktree": "Choose worktree…",
   "shell.command.notNow": "another operation is running, or the current state does not allow it.",
