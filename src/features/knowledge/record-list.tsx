@@ -1,6 +1,6 @@
 "use client";
 
-import type { ReactNode } from "react";
+import { type ReactNode, useMemo } from "react";
 import { Button } from "@/components/ui/button";
 import { ViewEmpty, ViewFailed, ViewLoading } from "@/components/view-state";
 import { useI18n } from "@/i18n/provider";
@@ -8,6 +8,7 @@ import { cn } from "@/lib/utils";
 import { knowledgeSourceHref } from "@/shared/contracts/knowledge-links";
 import type { KnowledgeTaskSummary, KnowledgeThreadSummary } from "@/shared/contracts/knowledge";
 import { moveInList } from "./list-keyboard";
+import { useRecordCommands } from "./record-commands";
 import { recordDate } from "./record-date";
 import { TaskStatus } from "./task-status";
 import type { useKnowledge } from "./use-knowledge";
@@ -27,6 +28,9 @@ export function RecordList({ model, failed, emptyAction, onOpen }: {
   const tasks = selection.tab === "backlog";
   // The project arrives with the first page of its records.
   const reading = loading || project?.id !== selection.projectId;
+  useRecordCommands(useMemo(() => rows.items.map(row => ({
+    key: row.id, value: row.id, title: recordTitle(row), ...("status" in row ? { hint: t(`knowledge.${row.status}`) } : {}),
+  })), [rows, t]), onOpen);
   return <>
     <div className="@container min-h-0 flex-1 overflow-y-auto overscroll-contain outline-offset-[-2px]" tabIndex={0} role="region" aria-label={t("knowledge.results")} aria-busy={loading} data-knowledge-list-scroll>
       {rows.items.length > 0 && <ul className="divide-y" aria-label={t(tasks ? "knowledge.backlog" : "knowledge.discussions")} onKeyDown={event => moveInList(event, "a[data-record-id]")}>
@@ -50,10 +54,12 @@ export function RecordList({ model, failed, emptyAction, onOpen }: {
   </>;
 }
 
+const recordTitle = (row: KnowledgeTaskSummary | KnowledgeThreadSummary) => ("presentation" in row ? row.presentation?.displayTitle : undefined) ?? row.title;
+
 function RecordRow({ row, open, href, onOpen }: { row: KnowledgeTaskSummary | KnowledgeThreadSummary; open: boolean; href: string; onOpen: () => void }) {
   const { t, locale } = useI18n();
   const presentation = "presentation" in row ? row.presentation : undefined;
-  const title = presentation?.displayTitle ?? row.title;
+  const title = recordTitle(row);
   const updated = recordDate(row.updatedAt, locale);
   return <a data-record-id={row.id} aria-label={title} aria-current={open ? "true" : undefined} href={href}
     className={cn("grid gap-x-4 gap-y-1.5 border-l-2 border-l-transparent px-3 py-2.5 outline-offset-[-2px] hover:bg-muted/60 focus-visible:outline-2 focus-visible:outline-ring @2xl:grid-cols-[minmax(0,1fr)_auto] @2xl:items-center",

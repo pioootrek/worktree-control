@@ -20,6 +20,7 @@ describe("the address of a view", () => {
     const record = "http://localhost:4000/?view=knowledge&knowledgeProject=p&knowledgeTab=tasks&record=r&knowledgeEditor=new&other=1";
     expect(addressOf("knowledge", record)).toBe(record);
     expect(addressOf("tests", record)).toBe("http://localhost:4000/?view=tests&other=1");
+    expect(addressOf("knowledge", "http://localhost:4000/", { knowledgeTab: "memory" })).toBe("http://localhost:4000/?view=knowledge&knowledgeTab=memory");
   });
 
   it("carries the project of the Roles view, and drops it with the view", () => {

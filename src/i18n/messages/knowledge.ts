@@ -341,6 +341,7 @@ const pl = {
   "attachmentCapacity.exceeded": "Przekroczono limit. Nowe zapisy wymagają sprawdzenia pojemności.",
   "attachmentCapacity.within": "W granicach limitu projektu. Zapis ponownie sprawdza pojemność.",
   "attachmentCapacity.denied": "Brak uprawnienia do odczytu wykorzystania załączników.",
+  "knowledge.command.open": "Otwórz pozycję z listy…",
 } as const;
 
 const en: Record<keyof typeof pl, string> = {
@@ -686,6 +687,7 @@ const en: Record<keyof typeof pl, string> = {
   "attachmentCapacity.exceeded": "Quota exceeded. New writes require a capacity check.",
   "attachmentCapacity.within": "Within project quota. Writes recheck capacity.",
   "attachmentCapacity.denied": "Attachment usage read permission is required.",
+  "knowledge.command.open": "Open a listed record…",
 };
 
 export const knowledge = { pl, en };

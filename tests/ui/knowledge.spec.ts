@@ -1088,6 +1088,43 @@ async function addMemory(page: Page, title: string, category = "Decision") {
   await expect(page.getByRole("heading", { name: title, exact: true })).toBeVisible();
 }
 
+test("the palette opens a listed record, and from another view opens Knowledge with the focus in its search", async ({ page }) => {
+  const f = await mountMemory(page);
+  await addMemory(page, "Palette note");
+  const palette = page.getByRole("dialog", { name: "Commands", exact: true });
+  const find = async (query: string) => { await page.keyboard.press("Control+k"); await palette.getByRole("combobox").fill(query); };
+
+  await page.getByRole("tab", { name: "Backlog", exact: true }).click();
+  await expect(page.getByRole("link", { name: "K4 task", exact: true })).toBeVisible();
+  // Knowledge has its own search on screen; the palette offers what the list has read, and asks for nothing.
+  await find("Search Knowledge");
+  await expect(palette.getByRole("option", { name: "Search Knowledge", exact: true })).toHaveCount(0);
+  const asked = f.calls.length;
+  await palette.getByRole("combobox").fill("listed record");
+  await page.keyboard.press("Enter");
+  await palette.getByRole("combobox").pressSequentially("k4");
+  await expect(palette.getByRole("option")).toHaveCount(1);
+  expect(f.calls).toHaveLength(asked);
+  await page.keyboard.press("Enter");
+  await expect(page.getByRole("heading", { name: "K4 task", exact: true })).toBeVisible();
+
+  await page.getByRole("button", { name: "System", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "System", level: 1 })).toBeVisible();
+  await find("Search Knowledge");
+  await page.keyboard.press("Enter");
+  const search = page.getByLabel("Search titles, content and memory", { exact: true });
+  await expect(search).toBeFocused();
+  await expect(page.getByRole("link", { name: "Palette note", exact: true })).toBeVisible();
+  // Opening the view from the sidebar moves the focus nowhere.
+  await page.getByRole("button", { name: "System", exact: true }).click();
+  await page.getByRole("button", { name: "Knowledge", exact: true }).click();
+  await expect(page.getByRole("link", { name: "K4 task", exact: true })).toBeVisible();
+  await page.getByRole("tab", { name: "Memory", exact: true }).click();
+  await expect(search).toBeVisible();
+  await expect(search).not.toBeFocused();
+  expect(f.errors).toEqual([]);
+});
+
 test("memory list fills the workspace and mobile detail returns to its entry", async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
   const f = await mountMemory(page);

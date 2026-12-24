@@ -106,14 +106,17 @@ export function WorkspaceShell({ session, installation, account, who, onSignOut 
 
   const [pointed, point] = usePointedWorktree();
   const paletteWorktree = useMemo(() => currentWorktree(pointed, shown, id => viewOf(registryViews, id)), [pointed, registryViews, shown]);
-  const open = useCallback((next: ViewId, project: string | null, rolesProject: string | null = null) => {
+  /** Knowledge was opened to search, and its search field has not taken the focus yet. */
+  const awaitedSearch = useRef(false);
+  const open = useCallback((next: ViewId, project: string | null, details: Parameters<OpenView>[1] = {}) => {
     forgetFocus();
-    openAddress({ view: next, project: VIEWS.some(({ id, ofProjects }) => id === next && ofProjects) ? project : null, rolesProject }, current.ofProjects ? onScreen : null);
+    awaitedSearch.current = false;
+    openAddress(next, { ...details, project: VIEWS.some(({ id, ofProjects }) => id === next && ofProjects) ? project : null }, current.ofProjects ? onScreen : null);
   }, [current, forgetFocus, onScreen, openAddress]);
   /** Opens a view about the project on screen. Before the list is read, what the address names stays in it. */
-  const openView = useCallback<OpenView>((next, { rolesProject } = {}) => {
+  const openView = useCallback<OpenView>((next, details) => {
     if (onScreen !== null) keep(onScreen);
-    open(next, onScreen ?? linked, rolesProject);
+    open(next, onScreen ?? linked, details);
   }, [keep, linked, onScreen, open]);
   const openProject = useCallback((next: ViewId, project: string) => {
     setRemoved(null);
@@ -126,6 +129,16 @@ export function WorkspaceShell({ session, installation, account, who, onSignOut 
     else openProject("worktrees", target.registrationId);
     point(target);
   }, [all, openProject, openView, point]);
+
+  const searchKnowledge = useCallback(() => {
+    openView("knowledge", { knowledgeTab: "memory" });
+    awaitedSearch.current = true;
+  }, [openView]);
+  const takeSearchFocus = useCallback(() => {
+    const awaited = awaitedSearch.current;
+    awaitedSearch.current = false;
+    return awaited;
+  }, []);
 
   /** The registration whose log console takes focus once it is on the page. */
   const awaitedLogs = useRef<string | null>(null);
@@ -163,7 +176,7 @@ export function WorkspaceShell({ session, installation, account, who, onSignOut 
     content = (
       <current.Page session={session} installation={installation} account={account} workspace={workspace} actions={actions} all={all} selected={selected} shown={shown}
         selectionKey={all ? ALL_PROJECTS : selected?.project.id} testForm={testForm} setTestForm={setTestForm} resources={{ view: resourceView, setView: setResourceView }}
-        openLogs={openLogs} openView={openView} rolesProject={address.rolesProject} openProjectDialog={manageable ? openProjectDialog : null} />
+        openLogs={openLogs} openView={openView} takeSearchFocus={takeSearchFocus} rolesProject={address.rolesProject} openProjectDialog={manageable ? openProjectDialog : null} />
     );
   }
 
@@ -171,7 +184,7 @@ export function WorkspaceShell({ session, installation, account, who, onSignOut 
     <LiveChanges value={workspace.changes}>
       <WorktreeActionProvider snapshots={projects} controlsFor={actions.controlsFor} access={access} aggregate={all} setError={workspace.setError}>
         <SidebarProvider open={sidebarOpen} onOpenChange={changeSidebar} style={{ "--sidebar-width": "13rem" } as CSSProperties}>
-          <ShellCommands workspace={workspace} views={views} onOpenView={openView} onChooseProject={chooseProject} onChooseWorktree={chooseWorktree}
+          <ShellCommands workspace={workspace} views={views} onOpenView={openView} onSearchKnowledge={view !== "knowledge" && views.some(({ id }) => id === "knowledge") ? searchKnowledge : null} onChooseProject={chooseProject} onChooseWorktree={chooseWorktree}
             current={paletteWorktree} openProjectDialog={manageable ? openProjectDialog : null} mayCreateProject={creatable} theme={theme} onSignOut={onSignOut} />
           <AppSidebar views={sidebarViews} view={view} onOpen={openView}
             scope={!current.ofProjects ? t(current.label) : all ? t("projectSwitcher.all") : selected?.project.name ?? t("projectSwitcher.none")} />

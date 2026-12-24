@@ -1,7 +1,7 @@
 "use client";
 
 import {
-  Clock, Copy, ExternalLink, FolderCog, FolderGit2, FolderPlus, GitBranch, Languages, Layers, LockKeyhole, LogOut, Moon, Play, RefreshCw, RotateCcw, Square, Sun, UnlockKeyhole,
+  Clock, Copy, ExternalLink, FolderCog, FolderGit2, FolderPlus, GitBranch, Languages, Layers, LockKeyhole, LogOut, Moon, Play, RefreshCw, RotateCcw, Search, Square, Sun, UnlockKeyhole,
   type LucideIcon,
 } from "lucide-react";
 import { useMemo } from "react";
@@ -31,6 +31,8 @@ interface ShellCommandsProps {
   workspace: Workspace;
   views: readonly ViewDef[];
   onOpenView: (view: ViewId) => void;
+  /** Null in Knowledge itself, which has its own search on screen. */
+  onSearchKnowledge: (() => void) | null;
   onChooseProject: (value: string) => void;
   onChooseWorktree: (target: WorktreeTarget) => void;
   /** The worktree the commands of "This worktree" act on. */
@@ -43,7 +45,7 @@ interface ShellCommandsProps {
 }
 
 /** What the palette offers in every view, from what the workspace has already read: it never reads or scans. */
-export function ShellCommands({ workspace, views, onOpenView, onChooseProject, onChooseWorktree, current, openProjectDialog, mayCreateProject, theme, onSignOut }: ShellCommandsProps) {
+export function ShellCommands({ workspace, views, onOpenView, onSearchKnowledge, onChooseProject, onChooseWorktree, current, openProjectDialog, mayCreateProject, theme, onSignOut }: ShellCommandsProps) {
   const { t, locale, setLocale } = useI18n();
   const host = useWorktreeActionHost();
   const { data: { projects }, registryProjects, registryViews, refreshList, notify } = workspace;
@@ -99,6 +101,10 @@ export function ShellCommands({ workspace, views, onOpenView, onChooseProject, o
     })));
     return choices.length > 0 ? [{ id: "worktree.choose", title: t("shell.command.worktree"), icon: GitBranch, choices }] : [];
   }, [onChooseWorktree, projects, t]));
+
+  useCommands("knowledge", useMemo(() => (
+    onSearchKnowledge ? [{ id: "knowledge.search", title: t("shell.command.searchKnowledge"), icon: Search, run: onSearchKnowledge }] : []
+  ), [onSearchKnowledge, t]));
 
   const { dark, toggle } = theme;
   useCommands("preferences", useMemo(() => {

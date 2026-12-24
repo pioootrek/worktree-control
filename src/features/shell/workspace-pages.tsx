@@ -44,8 +44,8 @@ export function LogsPage({ workspace, actions, all, shown, selectionKey }: ViewP
 }
 
 /** Mounted with the session's own credential and coordination handle; a refresh of the session changes no prop. */
-export function KnowledgePage({ workspace: { knowledge, knowledgeChange } }: ViewProps) {
-  return knowledge && <KnowledgeDashboard credential={knowledge.credential} coordination={knowledge.coordination} access={knowledge.access} change={knowledgeChange} onSessionLost={knowledge.onSessionLost} />;
+export function KnowledgePage({ workspace: { knowledge, knowledgeChange }, takeSearchFocus }: ViewProps) {
+  return knowledge && <KnowledgeDashboard credential={knowledge.credential} coordination={knowledge.coordination} access={knowledge.access} change={knowledgeChange} onSessionLost={knowledge.onSessionLost} takeSearchFocus={takeSearchFocus} />;
 }
 
 export function VaultPage({ all, selected }: ViewProps) {

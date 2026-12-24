@@ -1,8 +1,9 @@
 "use client";
 
-import type { ReactNode, RefObject } from "react";
+import { type ReactNode, type RefObject, useMemo } from "react";
 import { Button } from "@/components/ui/button";
 import { ViewEmpty, ViewFailed, ViewLoading } from "@/components/view-state";
+import type { Translate } from "@/i18n/messages";
 import { useI18n } from "@/i18n/provider";
 import { cn } from "@/lib/utils";
 import type { KnowledgePage } from "@/shared/contracts/knowledge";
@@ -10,6 +11,7 @@ import { knowledgeSourceHref } from "@/shared/contracts/knowledge-links";
 import type { KnowledgeSearchHit } from "@/shared/contracts/knowledge-memory";
 import { moveInList } from "./list-keyboard";
 import { memoryResultHref, memoryResultKey, type MemorySearchState } from "./memory-navigation";
+import { useRecordCommands } from "./record-commands";
 import { recordDate } from "./record-date";
 
 const PAGE_SIZE = 25;
@@ -26,6 +28,9 @@ export function MemoryList({ page, state, search, principalId, projectId, record
 }) {
   const { t } = useI18n();
   const { offset } = search;
+  useRecordCommands(useMemo(() => page.items.map(row => (
+    { key: memoryResultKey(row.kind, row.id), value: row, title: resultTitle(row, t), hint: t(`knowledge.source.${row.kind}`) }
+  )), [page, t]), onOpen);
   return <>
     <div ref={listRef} className="min-h-0 flex-1 overflow-y-auto overscroll-contain outline-offset-[-2px]" tabIndex={0} role="region" aria-label={t("knowledge.results")} aria-busy={state === "loading"}>
       {page.items.length > 0 && <ul className="divide-y" onKeyDown={event => moveInList(event, "a[data-result-key]")}>{page.items.map(row => {
@@ -46,9 +51,11 @@ export function MemoryList({ page, state, search, principalId, projectId, record
   </>;
 }
 
+const resultTitle = (row: KnowledgeSearchHit, t: Translate) => (row.kind === "reply" ? t("knowledge.replyInThread", { title: row.title }) : row.title);
+
 function MemoryRow({ row, open, searched, href, onOpen }: { row: KnowledgeSearchHit; open: boolean; searched: boolean; href: string; onOpen: () => void }) {
   const { t, locale } = useI18n();
-  const title = row.kind === "reply" ? t("knowledge.replyInThread", { title: row.title }) : row.title;
+  const title = resultTitle(row, t);
   const imported = row.kind === "memory" && row.reading?.kind === "imported-note";
   const summary = !searched && imported && row.reading?.bodyFormat !== "text" ? row.reading?.summary || t("knowledge.importedSummaryFallback") : row.excerpt;
   const status = ROW_STATUSES.find(value => value === row.status);

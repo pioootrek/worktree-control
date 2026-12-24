@@ -9,7 +9,8 @@ export type ViewId = (typeof VIEW_IDS)[number];
 /** The view whose address carries no name. */
 const UNNAMED_VIEW: ViewId = "worktrees";
 /** What only the Knowledge view keeps in the address. */
-const KNOWLEDGE_PARAMETERS = ["knowledgeProject", "knowledgeTab", "record", "knowledgeEditor"];
+const KNOWLEDGE_TAB = "knowledgeTab";
+const KNOWLEDGE_PARAMETERS = ["knowledgeProject", KNOWLEDGE_TAB, "record", "knowledgeEditor"];
 const ROLES_PROJECT = "rolesProject";
 const PROJECT = "project";
 /** "All projects" in the address; no registration ID has this form. */
@@ -40,13 +41,22 @@ function setProject(url: URL, project: string | null): void {
   else url.searchParams.set(PROJECT, project === ALL_PROJECTS ? EVERY_PROJECT : project);
 }
 
-/** The address of `view`, from the address on screen. `project` is left out for a view that is not about one. */
-export function addressOf(view: ViewId, href: string, { project = null, rolesProject = null }: Partial<Omit<ViewAddress, "view">> = {}): string {
+/** What an address says beside its view. `project` is left out for a view that is not about one. */
+export interface AddressDetails {
+  project?: string | null;
+  rolesProject?: string | null;
+  /** The part of Knowledge to open; without it the view keeps its own. */
+  knowledgeTab?: "memory";
+}
+
+/** The address of `view`, from the address on screen. */
+export function addressOf(view: ViewId, href: string, { project = null, rolesProject = null, knowledgeTab }: AddressDetails = {}): string {
   const url = new URL(href);
   if (view === UNNAMED_VIEW) url.searchParams.delete("view");
   else url.searchParams.set("view", view);
   setProject(url, project);
   if (view !== "knowledge") for (const key of KNOWLEDGE_PARAMETERS) url.searchParams.delete(key);
+  else if (knowledgeTab) url.searchParams.set(KNOWLEDGE_TAB, knowledgeTab);
   if (view === "roles" && rolesProject !== null) url.searchParams.set(ROLES_PROJECT, rolesProject);
   else url.searchParams.delete(ROLES_PROJECT);
   return url.href;

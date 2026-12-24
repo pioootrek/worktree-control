@@ -45,6 +45,8 @@ export interface ViewProps {
   /** Shows the logs of one registration and focuses them. */
   openLogs: (registrationId: string) => void;
   openView: OpenView;
+  /** True once after Knowledge was opened to search. */
+  takeSearchFocus: () => boolean;
   /** The project of the Roles view as typed in the address. */
   rolesProject: string | null;
   /** Null while project management cannot be opened. */
