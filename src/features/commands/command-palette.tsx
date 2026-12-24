@@ -98,7 +98,7 @@ function PaletteLevel({ commands, recent, parent, onBack, onSelect }: {
       />
       <CommandList label={parent?.title ?? t("commands.title")}>
         {sections.map((section) => section.commands.length > 0 && (
-          <CommandGroup key={section.key} heading={section.heading} className="**:[[cmdk-group-heading]]:truncate">
+          <CommandGroup key={section.key} heading={section.heading} className="**:[[cmdk-group-heading]]:wrap-anywhere">
             {section.commands.map((command) => <PaletteItem key={command.id} command={command} target={command.target === section.target ? undefined : command.target} showShortcut={singleKeys} onSelect={() => onSelect(command)} />)}
           </CommandGroup>
         ))}
@@ -120,7 +120,7 @@ function PaletteItem({ command, target, showShortcut, onSelect }: { command: Pal
       {Icon && <Icon className="text-muted-foreground" aria-hidden />}
       <span className="min-w-0 flex-1">
         <span className={cn("block wrap-anywhere", command.disabled && "text-muted-foreground")}>{command.title}</span>
-        {target && <CommandItemDetail className="truncate font-mono" title={target}>{target}</CommandItemDetail>}
+        {target && <CommandItemDetail className="font-mono">{target}</CommandItemDetail>}
         {command.hint && <CommandItemDetail className="font-mono">{command.hint}</CommandItemDetail>}
         {command.disabled && <CommandItemDetail>{t("commands.unavailable", { reason: command.disabled })}</CommandItemDetail>}
       </span>

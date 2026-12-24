@@ -94,6 +94,8 @@ export function TestsDashboard({ snapshots: shown, access, aggregate, configurat
   if (listed && selection && listed.run !== selection.run) setSelection(listed);
   // An old active run leaves the list when it ends, behind 50 newer ones: its detail stays. A refused registration's does not.
   const selected = listed ?? (selection && snapshots.some((snapshot) => snapshot.project.id === selection.snapshot.project.id && snapshot.tests.runs !== null) ? selection : undefined);
+  // A detail the data closed stays closed: runs that return open nothing, and read no output, by themselves.
+  if (selection && !selected) setSelection(null);
   // A registration whose runs were never read shows no counts; one read before keeps them, possibly stale.
   const unread = snapshots.filter((snapshot) => snapshot.tests.failure !== null && snapshot.tests.runs === null);
   const stale = snapshots.filter((snapshot) => snapshot.tests.failure !== null && snapshot.tests.runs !== null);

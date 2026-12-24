@@ -408,6 +408,7 @@ export function useWorkspace(session: WorkspaceSession | null, view: Pick<Demand
       if (readable.length < registry.current.length) {
         registry.current = readable;
         setRegistryProjects(listedProjects(readable));
+        setIncompleteProjects(names => names.filter(name => readable.some(item => item.name === name)));
       }
       const parents = registrationParents(readable);
       const access = sessionAccess(answer, parents);

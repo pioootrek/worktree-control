@@ -226,6 +226,35 @@ test("Tests: a failed run's output is read once as its sheet opens, goes with lo
   expect(fixture.errors).toEqual([]);
 });
 
+test("Tests: an output that answers after logs:read is gone is not shown, and is not kept for its return", async ({ page }) => {
+  const failed = testRunFixture({ runId: fixtureRunId(1), logs: [OUTPUT], phase: "failed", processOutcome: "failed", exitCode: 1 });
+  const fixture = await mountAccount(page, { preAuthenticated: true, projects: configuredProjects({ presets: PRESETS }, { testRuns: [failed] }, rolePermissions("operator")) });
+  const LOGS = "/api/operations/test_run.logs";
+  const reads = () => ofRuns(fixture).filter(call => call.operation === "test_run.logs" && (call.body as { limit: number }).limit === 200).length;
+  await openTests(page);
+  // The list's own excerpt first, so that only the sheet's read is held.
+  await expect(run(page, failed.runId)).toContainText(OUTPUT);
+  fixture.holds.add(LOGS);
+  await run(page, failed.runId).getByRole("button", details).click();
+  const detail = page.getByRole("dialog");
+  await expect.poll(reads).toBe(1);
+
+  fixture.projects[0]!.permissions = rolePermissions("operator").filter(permission => permission !== "logs:read");
+  await emitChange(page, ["metadata"], ["web"]);
+  await expect(detail).toContainText(en("tests.output.denied", { permission: "logs:read" }));
+  fixture.holds.delete(LOGS);
+  await fixture.releaseHeld(LOGS);
+  await quiet(page);
+  await expect(detail.locator("[data-test-output]")).toHaveCount(0);
+  expect(await literalShown(page, OUTPUT)).toBe(false);
+
+  fixture.projects[0]!.permissions = rolePermissions("operator");
+  await emitChange(page, ["metadata"], ["web"]);
+  await expect(detail.locator("[data-test-output]")).toContainText(OUTPUT);
+  expect(reads()).toBe(2);
+  expect(fixture.errors).toEqual([]);
+});
+
 test("Tests: a refusal of access closes the run's detail, drops the runs and the output, and the focus returns to the view", async ({ page }) => {
   const listed = testRunFixture({ runId: fixtureRunId(1), logs: [OUTPUT] });
   const fixture = await mountAccount(page, { preAuthenticated: true, projects: configuredProjects({ presets: PRESETS }, { testRuns: [listed] }) });
@@ -244,6 +273,14 @@ test("Tests: a refusal of access closes the run's detail, drops the runs and the
   expect(await literalShown(page, OUTPUT)).toBe(false);
   await expect(screen(page)).toBeFocused();
   expect(runOps(fixture).slice(-2)).toEqual(["test_run.read", "test_run.history_list"]);
+
+  // The runs come back with the right; the detail that closed with them stays closed and reads nothing.
+  fixture.projects[0]!.permissions = rolePermissions("maintainer");
+  await screen(page).locator("[data-test-runs-unread]").getByRole("button").click();
+  await expect(run(page, listed.runId)).toBeVisible();
+  await quiet(page);
+  await expect(detail).toHaveCount(0);
+  expect(runOps(fixture).at(-1)).toBe("test_run.history_list");
   expect(fixture.errors).toEqual([]);
 });
 

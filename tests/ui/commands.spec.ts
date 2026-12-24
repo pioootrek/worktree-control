@@ -165,7 +165,8 @@ test("a command says where the server or the claim is when that is another workt
 test("in Tests the palette opens the form and a result, and runs the last choice again", async ({ page }) => {
   const data = dashboardFixture();
   data.projects[0].testRuns = [1, 2].map(n => testRunFixture({ runId: fixtureRunId(n), presetId: `node:check-${n}` }));
-  const { errors, tests } = await mountDashboard(page, data);
+  let gate: Promise<void> | null = null;
+  const { errors, tests } = await mountDashboard(page, data, { operationApi: async (_request, operation) => { if (operation === "test_run.enqueue") await gate; return null; } });
   await openView(page, "dashboard.navTests");
   const enqueued = () => tests.calls.filter(({ operation }) => operation === "test_run.enqueue").map(({ body }) => body);
   const view = palette(page).getByRole("group", { name: t("commands.group.view") });
@@ -180,9 +181,18 @@ test("in Tests the palette opens the form and a result, and runs the last choice
   await expect(form).toBeHidden();
   await expect(origin(page)).toBeFocused();
 
+  let answer: () => void = () => undefined;
+  gate = new Promise<void>(resolve => { answer = resolve; });
   await choose(page, t("tests.runAgain"));
   await expect.poll(() => enqueued().length).toBe(2);
   expect(enqueued()[1]).toEqual(enqueued()[0]);
+  // Until that is answered the command says why it does nothing, and queues no second run.
+  await choose(page, t("tests.runAgain"));
+  await expect(palette(page).getByRole("option")).toContainText(t("tests.command.sending"));
+  answer();
+  await expect(palette(page).getByRole("option")).not.toContainText(t("tests.command.sending"));
+  expect(enqueued()).toHaveLength(2);
+  await page.keyboard.press("Escape");
 
   await choose(page, t("tests.command.open").slice(0, -1));
   await palette(page).getByRole("option", { name: /^check-2/ }).click();

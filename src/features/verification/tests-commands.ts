@@ -50,6 +50,7 @@ export function useTestsCommands({ runnable, rows, aggregate, enqueue, configura
         id: `tests.again.${project.id}`, title: t("tests.runAgain"), icon: RotateCcw,
         hint: [presetParts(choice.presetId).name, tree.branch ?? tree.path, ...(aggregate ? [project.name] : [])].join(" · "),
         run: () => void runAgain(project.id, choice),
+        ...(sending.includes(project.id) ? { disabled: t("tests.command.sending") } : {}),
       });
     }
     if (rows.length > 0) commands.push({
@@ -61,5 +62,5 @@ export function useTestsCommands({ runnable, rows, aggregate, enqueue, configura
       })),
     });
     return commands;
-  }, [aggregate, enqueue, onOpen, onRun, rows, runAgain, runnable, t]));
+  }, [aggregate, enqueue, onOpen, onRun, rows, runAgain, runnable, sending, t]));
 }

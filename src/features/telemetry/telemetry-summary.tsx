@@ -43,10 +43,10 @@ export function TelemetrySummary({ metrics, newest, filters }: {
   const share = judged ? passed / answered : null;
   // Runs left out of the period could be failures: such a period may be called bad, never good.
   const tone = share === null || sampleSize(answered) !== "ok" ? "unknown" : share < POOR ? "problem" : share < GOOD || slower.length ? "attention" : metrics.selection.truncated ? "unknown" : "good";
-  // Runs without a result count for neither side, so the sentence names both numbers where they differ.
+  // A cancelled run and one without a recorded result count for neither side; the sentence says how many were left out.
   const runs = t(answered === 1 ? "analysis.verdict.run" : "analysis.verdict.runs");
   const verdict = judged
-    ? `${answered === matched ? t("analysis.verdict.passed", { passed, total: answered, runs }) : t("analysis.verdict.passedOf", { passed, total: answered, runs, all: matched })} ${time ? t("analysis.verdict.typical", { time }) : t("analysis.verdict.unmeasured")}`
+    ? `${t("analysis.verdict.passed", { passed, total: answered, runs })}${answered < matched ? ` ${t("analysis.verdict.leftOut", { count: matched - answered })}` : ""} ${time ? t("analysis.verdict.typical", { time }) : t("analysis.verdict.unmeasured")}`
     : filters.processOutcome !== null && time ? t("analysis.verdict.time", { time }) : t("analysis.verdict.none");
   const trend = slower.length
     ? t("analysis.verdict.slower", { presets: slower.slice(0, 3).map(({ presetId, change }) => `${presetLabel(presetId)} (+${Math.round(change * 100)}%)`).join(", ") })

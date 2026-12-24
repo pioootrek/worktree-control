@@ -384,8 +384,8 @@ test("a forced release waits for the claim to be read, sends exactly that claim,
   const reads = statusReads(operations);
   await dialog.getByRole("button", { name: "Force release", exact: true }).click();
   await expect.poll(() => lifecycleCalls(operations)).toEqual([["claim.force_release", { registrationId: "web", claimId: fixtureClaimId(5) }]]);
-  // Confirming read nothing again: the claim sent is the claim that was shown.
-  expect(statusReads(operations)).toBe(reads);
+  // Confirming read nothing again before it sent: the claim sent is the claim that was shown. The state after it is read as usual.
+  expect(statusReads(operations.slice(0, operations.findIndex(call => call.operation === "claim.force_release")))).toBe(reads);
   expect(errors).toEqual([]);
 });
 

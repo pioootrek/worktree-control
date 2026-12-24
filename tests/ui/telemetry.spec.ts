@@ -372,14 +372,14 @@ test("the verdict names the runs it counts when some gave no result, in both lan
   const { errors } = await mountDashboard(page, dashboardFixture(), { operationApi: handler });
   const screen = await openAnalysis(page, 1440);
   const kpis = screen.locator("[data-analysis-kpis]");
-  await expect(kpis).toContainText("2 of 3 runs with a result passed (5 in all). A typical run takes ");
+  await expect(kpis).toContainText("2 of 3 runs passed. Left out as cancelled or without a result: 2. A typical run takes ");
   await selectLanguage(page);
-  await expect(kpis).toContainText("Zaliczone: 2 z 3 uruchomień z wynikiem (wszystkich: 5). Typowy czas: ");
+  await expect(kpis).toContainText("Zaliczone: 2 z 3 uruchomień. Pominięte, bo anulowane lub bez wyniku: 2. Typowy czas: ");
   entries = [outcome(1, "passed"), outcome(4, "cancelled")];
   await screen.getByRole("button", { name: translate("pl", "analysis.refresh"), exact: true }).click();
-  await expect(kpis).toContainText("Zaliczone: 1 z 1 uruchomienia z wynikiem (wszystkich: 2).");
+  await expect(kpis).toContainText("Zaliczone: 1 z 1 uruchomienia. Pominięte, bo anulowane lub bez wyniku: 1.");
   await selectLanguage(page, "pl");
-  await expect(kpis).toContainText("1 of 1 run with a result passed (2 in all).");
+  await expect(kpis).toContainText("1 of 1 run passed. Left out as cancelled or without a result: 1.");
   expect(errors).toEqual([]);
 });
 

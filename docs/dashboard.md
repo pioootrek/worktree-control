@@ -125,9 +125,9 @@ again; select **Refresh output** for that. Reading output requires the
 not apply to the current code.
 
 **Test analysis** starts with how many runs passed. A run that was cancelled or
-has no recorded result counts only in the total. The list of runs comes next;
-select two and then **Compare**. Results, phase times, memory and CPU are under
-**Performance details**.
+has no recorded result is left out, and the sentence says how many. The list
+of runs comes next; select two and then **Compare**. Results, phase times,
+memory and CPU are under **Performance details**.
 
 ## Copy and compare
 
