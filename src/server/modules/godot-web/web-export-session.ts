@@ -3,6 +3,8 @@ import type { WebExportFailureCode, WebExportGeneration, WebExportStatus, WebExp
 
 /** Consecutive superseded exports before automatic rebuilds pause (self-trigger guard). */
 export const MAX_CONSECUTIVE_SUPERSEDED = 3;
+/** Manual requests that may wait for the next export. Each retains its requester's authority until the export takes it. */
+export const MAX_PENDING_REBUILDS = 32;
 
 export type SettlementDecision =
   | { kind: "publish" }
@@ -14,7 +16,7 @@ export type SettlementDecision =
 export interface ManualRebuild {
   /** Throws when the requester may no longer rebuild. */
   recheck(): unknown;
-  /** The request was refused. Exports the preview starts by itself are unaffected. */
+  /** The request was refused, or the preview ended while it waited. Exports the preview starts by itself are unaffected. */
   dropped(): void;
 }
 
@@ -61,9 +63,13 @@ export class WebExportSession {
     return !this.busy;
   }
 
+  /** False when no further manual request may wait. Check in the synchronous step that requests. */
+  get acceptsManual(): boolean { return this.manual.length < MAX_PENDING_REBUILDS; }
+
   /** As `request`. A pause of automatic rebuilds ends only when the request passes its check (`resume`). */
   requestManual(request: ManualRebuild): boolean {
     if (this.disposed) return false;
+    if (!this.acceptsManual) throw new Error("Too many rebuild requests wait for this preview.");
     this.manual.push(request);
     return !this.busy;
   }
@@ -134,6 +140,7 @@ export class WebExportSession {
 
   dispose(): void {
     this.disposed = true;
+    for (const request of this.manual.splice(0)) request.dropped();
     if (!this.activeRunId) for (const resolve of this.settledWaiters.splice(0)) resolve();
   }
 

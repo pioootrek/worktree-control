@@ -1,7 +1,7 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import type { TestRun } from "@/shared/contracts";
-import { MAX_CONSECUTIVE_SUPERSEDED, WebExportSession, type ManualRebuild } from "./web-export-session";
+import { MAX_CONSECUTIVE_SUPERSEDED, MAX_PENDING_REBUILDS, WebExportSession, type ManualRebuild } from "./web-export-session";
 
 function run(overrides: Partial<TestRun> & { processOutcome?: TestRun["source"]["processOutcome"]; termination?: string; queueComparison?: TestRun["source"]["queueComparison"] } = {}): TestRun {
   const { processOutcome = "passed", termination = "exit", queueComparison = "match", ...rest } = overrides;
@@ -42,6 +42,31 @@ describe("Godot Web export session", () => {
     expect(session.takeWork()).toEqual({ automatic: false, manual: [first, second] });
     session.requestManual(third);
     expect(session.takeWork()).toEqual({ automatic: false, manual: [third] });
+  });
+
+  it("bounds the waiting manual requests until an export takes them", () => {
+    const session = new WebExportSession("p", "/w", () => 0);
+    session.activeRunId = "run-1";
+    for (let index = 0; index < MAX_PENDING_REBUILDS; index += 1) session.requestManual(manual());
+    expect(session.acceptsManual).toBe(false);
+    expect(() => session.requestManual(manual())).toThrow("Too many rebuild requests");
+    // Automatic work is one flag and needs no room.
+    session.request("change");
+    const work = session.takeWork();
+    expect(work.automatic).toBe(true);
+    expect(work.manual).toHaveLength(MAX_PENDING_REBUILDS);
+    expect(session.acceptsManual).toBe(true);
+    expect(session.requestManual(manual())).toBe(false);
+  });
+
+  it("reports the requests that still wait when the preview ends", () => {
+    const session = new WebExportSession("p", "/w", () => 0);
+    session.activeRunId = "run-1";
+    const dropped = vi.fn();
+    session.requestManual({ recheck: () => undefined, dropped });
+    session.dispose();
+    expect(dropped).toHaveBeenCalledOnce();
+    expect(session.hasWork).toBe(false);
   });
 
   it("treats process success with edits during the export as superseded, not published", () => {

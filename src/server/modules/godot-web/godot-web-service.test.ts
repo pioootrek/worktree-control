@@ -436,6 +436,21 @@ if (!existsSync(${JSON.stringify(started)})) {
     expect(kept.dropped).not.toHaveBeenCalled();
   });
 
+  it("takes at most 32 waiting manual requests and accepts more after the next export took them", async () => {
+    const f = fixture({ delayMs: 400 });
+    expect(f.service.acceptsRebuild(f.project.id)).toBe(false);
+    f.setRuntime("running");
+    await vi.waitFor(() => expect(f.runs()[0]?.phase).toBe("running"), { timeout: 10_000 });
+    for (let index = 0; index < 32; index += 1) {
+      expect(f.service.acceptsRebuild(f.project.id)).toBe(true);
+      expect(f.service.rebuild(f.project.id, manual())).toBe("coalesced");
+    }
+    expect(f.service.acceptsRebuild(f.project.id)).toBe(false);
+    expect(() => f.service.rebuild(f.project.id, manual())).toThrow("Too many rebuild requests");
+    await vi.waitFor(() => expect(f.service.acceptsRebuild(f.project.id)).toBe(true), { timeout: 10_000 });
+    await vi.waitFor(() => expect(f.runs().filter((run) => run.finishedAt)).toHaveLength(2), { timeout: 15_000 });
+  });
+
   it("starts no export for refused manual requests alone, and automatic exports continue", async () => {
     const f = fixture();
     f.setRuntime("running");

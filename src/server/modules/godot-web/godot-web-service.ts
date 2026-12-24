@@ -142,6 +142,11 @@ export class GodotWebService {
     return this.sessions.get(projectId)?.session.worktreePath ?? null;
   }
 
+  /** Whether the running preview can take one more manual request. Check in the synchronous step that calls `rebuild`. */
+  acceptsRebuild(projectId: string): boolean {
+    return this.sessions.get(projectId)?.session.acceptsManual ?? false;
+  }
+
   /**
    * Synchronous. The export is enqueued later by a background flow, which
    * checks the request again. `coalesced`: an export was in flight.

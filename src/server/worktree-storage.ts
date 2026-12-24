@@ -137,8 +137,13 @@ export interface ScanRequest {
   dropped(): void;
 }
 
+/** Requests that may wait for one scan. Each retains its requester's authority until the scan starts. */
+export const MAX_PENDING_SCAN_REQUESTS = 32;
+
 /** A share in the scan permit of one worktree. */
 export interface ScanReservation {
+  /** False while the pending scan has all the requests it may hold. Check in the synchronous step that queues. */
+  canQueue(): boolean;
   /** Queue one scan, or join the pending one. A scan that already runs answers the request as it is. */
   queue(request?: ScanRequest): "queued" | "already_pending";
   release(): void;
@@ -197,7 +202,14 @@ export class WorktreeStorageManager {
   reserve(projectId: string, worktreePath: string): ScanReservation | null {
     if (this.closing) return null;
     const release = this.share(projectId, worktreePath);
-    return release && { queue: (request) => this.enqueue(projectId, worktreePath, request), release };
+    return release && {
+      canQueue: () => {
+        const scan = this.queued.get(this.key(projectId, worktreePath));
+        return !scan || scan.running || scan.requests.length < MAX_PENDING_SCAN_REQUESTS;
+      },
+      queue: (request) => this.enqueue(projectId, worktreePath, request),
+      release,
+    };
   }
 
   async close(): Promise<void> {
@@ -234,7 +246,9 @@ export class WorktreeStorageManager {
     const joined = this.queued.get(key);
     if (joined?.running) return "already_pending";
     const scan = joined ?? { requests: [], unconditional: false, running: false };
-    if (request) scan.requests.push(request); else scan.unconditional = true;
+    if (!request) scan.unconditional = true;
+    else if (scan.requests.length < MAX_PENDING_SCAN_REQUESTS) scan.requests.push(request);
+    else throw new Error("Too many requests wait for this scan.");
     if (joined) return "already_pending";
     const release = this.share(projectId, worktreePath);
     if (!release) throw new Error("A scan is queued only under its reservation.");
@@ -274,11 +288,12 @@ export class WorktreeStorageManager {
           try { request.recheck(); return false; } catch { return true; }
         });
         scan.running = scan.unconditional || refused.length < scan.requests.length;
+        scan.requests.length = 0;
         if (scan.running) this.states.set(key, { status: "scanning", error: null });
         else drop();
       }, { reserved: true });
     } catch {
-      refused = scan.requests;
+      refused = scan.requests.splice(0);
       scan.running = false;
       drop();
     }

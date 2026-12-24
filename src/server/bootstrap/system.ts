@@ -43,6 +43,7 @@ export interface SystemOptions {
 
 const conflict = (reason: string) => new OperationError("conflict", reason);
 const unavailable = (reason: string) => new OperationError("unavailable", reason, { retry: "retry" });
+const tooManyPending = () => new OperationError("busy", "too_many_pending_requests", { retry: "retry" });
 const closing = () => new OperationError("unavailable", "controller_closing");
 
 /** A pre-commit filesystem failure carries a path. Answer with a fixed reason. */
@@ -169,6 +170,7 @@ export function systemPorts(store: SqliteStateStore, options: SystemOptions): Sy
             assertRepository(registrationId, repositoryPath);
             const actor = claimAuditActor(by);
             if (!storage.accepting) throw closing();
+            if (!held.permit.canQueue()) throw tooManyPending();
             commit();
             const outcome = held.permit.queue({
               recheck,
@@ -296,6 +298,7 @@ export function systemPorts(store: SqliteStateStore, options: SystemOptions): Sy
       const runtime = processes.statusSummary(registrationId);
       if (worktreePath === null || runtime.phase !== "running" || runtime.worktreePath !== worktreePath) throw conflict("preview_not_running");
       assertSlot(registrationId, release, worktreePath);
+      if (!service.acceptsRebuild(registrationId)) throw tooManyPending();
       const actor = claimAuditActor(by);
       commit();
       const outcome = service.rebuild(registrationId, {

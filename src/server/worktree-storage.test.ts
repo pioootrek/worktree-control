@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { SqliteStateStore } from "./sqlite-store";
 import { ProjectLifecycle } from "./modules/lifecycle";
-import { AllowlistedWorktreeCacheCleaner, FilesystemWorktreeDiskScanner, WorktreeStorageManager, type ScanRequest, type WorktreeDiskScanner } from "./worktree-storage";
+import { AllowlistedWorktreeCacheCleaner, FilesystemWorktreeDiskScanner, MAX_PENDING_SCAN_REQUESTS, WorktreeStorageManager, type ScanRequest, type WorktreeDiskScanner } from "./worktree-storage";
 
 const directories: string[] = [];
 
@@ -101,7 +101,7 @@ describe("WorktreeStorageManager", () => {
     await f.idle("/code/app-feature");
     expect(maximumActive).toBe(1);
     expect(f.store.getWorktreeStorage(f.project.id, PATH)?.nextCacheBytes).toBe(30);
-    expect(f.status("/code/app-feature")).toBe("ready");
+    expect(f.status("/code/app-feature")).toBe("available");
     await f.close();
   });
 
@@ -173,7 +173,7 @@ describe("WorktreeStorageManager", () => {
     expect(first.dropped).toHaveBeenCalledOnce();
     expect(second.dropped).not.toHaveBeenCalled();
     expect(f.scanner).toHaveBeenCalledOnce();
-    expect(f.status()).toBe("ready");
+    expect(f.status()).toBe("available");
     await f.close();
   });
 
@@ -185,6 +185,33 @@ describe("WorktreeStorageManager", () => {
     await f.idle();
     expect(request.dropped).toHaveBeenCalledOnce();
     expect(f.scanner).toHaveBeenCalledOnce();
+    await f.close();
+  });
+
+  it("bounds the requests that wait for one scan and accepts new ones once it runs", async () => {
+    const f = managed();
+    f.hold();
+    f.refresh(undefined, "/code/blocker");
+    await vi.waitFor(() => expect(f.status("/code/blocker")).toBe("scanning"));
+    const waiting = Array.from({ length: MAX_PENDING_SCAN_REQUESTS }, () => requester());
+    for (const request of waiting) f.refresh(request);
+    const reservation = f.manager.reserve(f.project.id, PATH)!;
+    const extra = requester();
+    expect(reservation.canQueue()).toBe(false);
+    expect(() => reservation.queue(extra)).toThrow("Too many requests");
+    f.finish();
+    f.hold();
+    await vi.waitFor(() => expect(f.status()).toBe("scanning"));
+    for (const request of waiting) expect(request.recheck).toHaveBeenCalledOnce();
+    expect(extra.recheck).not.toHaveBeenCalled();
+    // The running scan answers a request without recording it.
+    expect(reservation.canQueue()).toBe(true);
+    expect(reservation.queue(extra)).toBe("already_pending");
+    f.finish();
+    await f.idle();
+    expect(reservation.queue(requester())).toBe("queued");
+    reservation.release();
+    await f.idle();
     await f.close();
   });
 
