@@ -41,6 +41,8 @@ async function refusedThenUncertainDeletion(page: Page, system: FixtureSystem, n
   await open.click();
   await expect(confirm.locator("[data-delete-target]")).toHaveText(`${WORKTREE}/.next`);
   await expect(confirm.getByText(en("storage.deleteDescription", { project: name, worktree: WORKTREE }), { exact: true })).toBeVisible();
+  // The dialog library hands Escape over to the top dialog shortly after it was painted; no person is faster than that.
+  await settle();
   await page.keyboard.press("Escape");
   await expect(confirm).toHaveCount(0);
   await expect(open).toBeFocused();
@@ -255,7 +257,8 @@ test("Account: a lost storage:read hides the measurement while storage:manage ke
   await expect(storage.getByRole("heading", { name: en("storage.largestDirectories"), exact: true, level: 5 })).toBeVisible();
 
   fixture.projects[0]!.permissions = ["project:read", "storage:manage"];
-  await page.getByRole("button", { name: en("accountProjects.refresh"), exact: true }).click();
+  // The projects' own button; the storage section has one of the same name.
+  await page.getByRole("button", { name: en("accountProjects.refresh"), exact: true }).and(page.locator(":not([data-system-refresh])")).click();
   await expect(storage.locator("[data-storage-unreadable]")).toBeVisible();
   await expect(storage.locator("[data-storage-panel]")).toHaveAttribute("data-storage-panel", "unread");
   await expect(storage.getByRole("heading", { name: en("storage.largestDirectories"), exact: true })).toHaveCount(0);
