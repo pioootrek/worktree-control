@@ -5,7 +5,7 @@ import type { BackupOverview } from "../../src/shared/contracts/backups";
 import type { KnowledgeHistoryEntry, KnowledgeMemoryHistorySnapshot, KnowledgeTask, KnowledgeThread } from "../../src/shared/contracts/knowledge";
 import type { KnowledgeMemory, KnowledgeSearchHit } from "../../src/shared/contracts/knowledge-memory";
 import type { DiscoveredWorktree, RegistrationFailure, RegistrationPhase, WorktreeInsights } from "../../src/shared/contracts/operations";
-import { answerAttachmentRead, fixtureConfiguration, fixtureRegistration, mountAccount, type FixtureProject } from "./account-fixture";
+import { answerAttachmentRead, fixtureConfiguration, fixtureRegistration, mountAccount, type FixtureEnvironmentProfile, type FixtureProject, type FixtureTestProfile } from "./account-fixture";
 import { accountOperationsFixture, publicError, SELF_ID, setProjectRoles } from "./account-operations-fixture";
 import { dashboardFixture, fixtureClaimId, fixtureRunId, mountDashboard, testRunFixture, type FixtureClaim, type FixtureSnapshot, type FixtureTestRun } from "./dashboard-fixture";
 import { createKnowledgeOperations } from "./knowledge-operations-fixture";
@@ -166,11 +166,11 @@ const PROJECTS = [
   { projectId: PLATFORM, name: "Customer integration platform for regional partners" }, { projectId: NOTES, name: "Team notes" },
 ];
 const PRESETS = [["test", 900_000], ["test:e2e", 1_800_000], ["lint", 300_000], ["typecheck", 300_000], ["build", 900_000]] as const;
-const PROFILES = [
+const PROFILES: FixtureEnvironmentProfile[] = [
   { name: "default", environment: { DATABASE_URL: "postgres://localhost:5432/storefront", PAYMENT_API_URL: "https://sandbox.example.test", PAYMENT_API_KEY: "invented-key", FEATURE_SAVED_CARDS: "1" } },
   { name: "staging-with-production-like-catalogue", environment: { DATABASE_URL: "postgres://staging.example.test/storefront", CATALOGUE_SNAPSHOT: null } },
 ];
-const TEST_PROFILES = [{ name: "browser", policy: { mode: "clean" as const, serverProfile: null }, environment: { TZ: "UTC", E2E_BASE_URL: null }, nodeEnv: "test" as const, requiredVariables: ["E2E_BASE_URL"] }];
+const TEST_PROFILES: FixtureTestProfile[] = [{ name: "browser", policy: { mode: "clean", serverProfile: null }, environment: { TZ: "UTC", E2E_BASE_URL: null }, nodeEnv: "test", requiredVariables: ["E2E_BASE_URL"] }];
 
 // Knowledge --------------------------------------------------------------------------------------
 
@@ -222,7 +222,7 @@ function knowledge(name: string, input: Record<string, unknown>): unknown {
     case "memory": return memory;
     case "history": {
       const entry = (id: number, operation: KnowledgeHistoryEntry["operation"], before: KnowledgeMemoryHistorySnapshot | null, after: KnowledgeMemoryHistorySnapshot): KnowledgeHistoryEntry => ({
-        id, projectId: STOREFRONT, recordKind: "memory", recordId: MEMORY, operation, previousJson: before && JSON.stringify(before), principalId: person, authenticationMethod: "human_session",
+        id, projectId: STOREFRONT, recordKind: "memory", recordId: MEMORY, operation, previousJson: before && JSON.stringify(before), principalId: person, authenticationMethod: "provider_session",
         revision: id, createdAt: ago((3 - id) * DAY), comparison: { before, after },
       });
       return page([entry(2, "updated", EARLIER, SNAPSHOT), entry(1, "created", null, EARLIER)]);

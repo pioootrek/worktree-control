@@ -1,7 +1,7 @@
 "use client";
 
 import { FlaskConical, Play, RotateCcw } from "lucide-react";
-import { useCallback, useMemo, useRef } from "react";
+import { useCallback, useMemo, useState } from "react";
 
 import { type Command, useCommands } from "@/features/commands";
 import { type ConfiguredSnapshot, presetParts } from "@/features/configuration/configuration-model";
@@ -30,14 +30,14 @@ export function useTestsCommands({ runnable, rows, aggregate, enqueue, configura
 }) {
   const { t } = useI18n();
   /** One run at a time: a command chosen twice queues once. */
-  const sending = useRef(false);
+  const [sending, setSending] = useState(false);
   const runAgain = useCallback(async (registrationId: string, choice: TestChoice) => {
-    if (sending.current) return;
-    sending.current = true;
+    if (sending) return;
+    setSending(true);
     const failure = await enqueueTest(enqueue, { registrationId, ...choice, mappingVersion: configurationFor(registrationId).mappingVersion(registrationId) }, t);
-    sending.current = false;
+    setSending(false);
     if (failure !== null) setError(failure);
-  }, [configurationFor, enqueue, setError, t]);
+  }, [configurationFor, enqueue, sending, setError, t]);
 
   useCommands("view", useMemo(() => {
     const commands: Command[] = [];
