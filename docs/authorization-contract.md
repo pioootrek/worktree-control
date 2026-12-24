@@ -3354,7 +3354,7 @@ the worktrees of those that stay. Named registrations and changes without a
 name of one window are separate frames, so an unnamed change never widens a
 named one. A stored registration row the resolver refuses, such as an unstamped
 one, is withheld from everybody and ends no stream; when registrations cannot
-be read at all, the stream ends.
+be read at all, the connection of the stream is cut.
 
 **Accepted timing signals.** Two kinds of change reach every subscriber,
 without a name:
@@ -3367,8 +3367,10 @@ without a name:
   pending kind of the registrations, or `topology` for the projects.
 
 Such a frame can tell a reader that something changed, and of which kind, in a
-project it cannot read. It never tells which project or registration. Knowledge changes have no `all`:
-more than 128 projects in one window end the stream.
+project it cannot read. It never tells which project or registration. The cut
+connection of a controller that cannot read its registrations tells the same.
+Knowledge changes have no `all`: more than 128 projects in one window end the
+stream.
 
 **Admission.** One change wakes every open stream. The streams take their
 decisions one after another, so together they hold at most one place in the

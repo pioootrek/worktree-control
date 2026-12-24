@@ -5,7 +5,7 @@ import type { AddressInfo } from "node:net";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { decodeEventFrame, type EventFrame } from "@/shared/contracts/event-operations";
 import { EventHub } from "../bootstrap/event-hub";
-import { createEventsSubscribe, OperationRegistry, OperationRunner, type OperationObserver } from "../modules/operations";
+import { createEventsSubscribe, OperationError, OperationRegistry, OperationRunner, type OperationObserver } from "../modules/operations";
 import { A, createWorld, P, presented } from "../modules/operations/operations-fixture";
 import { EVENTS_END_GRACE_MS, openOperationsEvents, type OperationsEventsOpening } from "./operations-events-http";
 
@@ -150,6 +150,18 @@ describe("event stream over HTTP", () => {
 });
 
 describe("event stream on a response", () => {
+  it("destroys the connection when the controller cannot read what an event names", async () => {
+    const state = world();
+    const stream = await serve(state);
+    await stream.opening;
+    vi.spyOn(state.fixture.resolver, "resolve").mockImplementation(() => { throw new OperationError("internal", "registration_read_failed"); });
+    state.hub.publish({ kinds: ["runtime"], registrationIds: ["reg-a"] });
+    await stream.ended;
+    await stream.closed();
+    expect(types(stream.frames)).toEqual(["ready"]);
+    expect([stream.response.complete, state.hub.streams, state.failures]).toEqual([false, 0, []]);
+  });
+
   it("destroys the connection of a client that does not keep up, and writes nothing after that frame", async () => {
     const state = world();
     const texts: string[] = [];
