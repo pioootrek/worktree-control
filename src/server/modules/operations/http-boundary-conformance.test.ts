@@ -745,17 +745,19 @@ describe("real API and unix acceptance", () => {
   it("keeps legacy paths working in legacy mode, five per listener (unix executor stubbed)", async () => {
     const f = await fixture("legacy");
     f.legacy.mockClear();
-    const supported = ["status", "project", "backup", "auth-provider"];
+    const supported = ["status", "backup", "auth-provider"];
     for (const command of supported) {
       const reply = await f.send("unix", { path: "/auth", body: JSON.stringify({ command }) }).reply;
       expect(reply.status).toBe(200);
       expect(reply.body).toEqual({ result: { echo: { command } } });
     }
     expect(f.legacy.mock.calls.map(([body]) => body)).toEqual(supported.map(command => ({ command })));
-    // identity-admin was removed with owner sessions (D3-1a): the socket refuses it before the executor.
-    const removed = await f.send("unix", { path: "/auth", body: JSON.stringify({ command: "identity-admin" }) }).reply;
-    expect(removed.status).toBe(404);
-    expect(removed.body).toEqual({ error: "Unknown admin operation." });
+    // identity-admin was removed with owner sessions (D3-1a) and project with its dashboard read (D3-8b): the socket refuses both before the executor.
+    for (const command of ["identity-admin", "project"]) {
+      const removed = await f.send("unix", { path: "/auth", body: JSON.stringify({ command }) }).reply;
+      expect(removed.status).toBe(404);
+      expect(removed.body).toEqual({ error: "Unknown admin operation." });
+    }
     expect(f.legacy).toHaveBeenCalledTimes(supported.length);
     for (const path of ["/", "/index.html", "/api/auth/status", "/api/unknown", "/api/operations-old/session.describe"]) {
       const reply = await new Promise<number>((resolve, reject) => {
@@ -1908,10 +1910,11 @@ describe("MCP listener boundary conformance", () => {
       expect(served.filter(id => id.startsWith("coordination."))).toEqual(coordination);
       expect(OPERATIONS_MCP_TOOLS.map(tool => tool.operation)).toEqual(served.filter(id => !coordination.includes(id)));
       expect(OPERATIONS_MCP_TOOLS.filter(tool => tool.name.startsWith("coordination") || tool.operation.startsWith("coordination."))).toEqual([]);
-      // Project and run waits are the registry's only streams, served on API, unix and MCP and on neither the worker nor an
-      // offline context. Its tool project_wait follows project_status in the catalogue and is offered to every caller (no M†).
+      // The registry's streams are the two waits, served on API, unix and MCP and on neither the worker nor an offline
+      // context, and the event stream, served on the API alone. Its tool project_wait follows project_status in the catalogue and is offered to every caller (no M†).
       const registry = f.built.registry, tools = OPERATIONS_MCP_TOOLS.map(tool => tool.name), wait = OPERATIONS_MCP_TOOLS.find(tool => tool.name === "project_wait");
-      expect(registry.ids().filter(id => registry.get(id)?.kind === "stream")).toEqual(["project.wait", "test_run.wait"]);
+      expect(registry.ids().filter(id => registry.get(id)?.kind === "stream")).toEqual(["events.subscribe", "project.wait", "test_run.wait"]);
+      expect(listenerKinds.filter(listener => registry.availableOn("events.subscribe", listener))).toEqual(["api"]);
       expect(listenerKinds.filter(listener => registry.availableOn("test_run.wait", listener))).toEqual(["api", "mcp", "unix"]);
       expect(listenerKinds.filter(listener => registry.availableOn("project.wait", listener))).toEqual(["api", "mcp", "unix"]);
       expect(tools.slice(tools.indexOf("project_status"), tools.indexOf("project_status") + 2)).toEqual(["project_status", "project_wait"]);

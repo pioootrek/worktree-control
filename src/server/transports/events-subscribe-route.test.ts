@@ -119,7 +119,7 @@ describe("events.subscribe: callers", () => {
     const error = async (reply: Awaited<ReturnType<typeof send>>) => [reply.status, await reply.json()];
     expect(await error(await send(w.port, ROUTE, {}))).toMatchObject([401, { error: { category: "unauthenticated" } }]);
     expect(await error(await send(w.port, ROUTE, w.credentials.agent, '{"projectId":"project-a"}'))).toMatchObject([400, { error: { reason: "invalid_events_input" } }]);
-    expect((await send(w.port, ROUTE, w.credentials.agent, "", "GET")).status).toBe(405);
+    expect(await error(await send(w.port, ROUTE, w.credentials.agent, "", "GET"))).toMatchObject([400, { error: { reason: "method_not_allowed" } }]);
     await w.f.revoke("agent");
     expect(await error(await send(w.port, ROUTE, w.credentials.agent))).toMatchObject([403, { error: { reason: "permission_denied" } }]);
     w.mint.mockClear();
