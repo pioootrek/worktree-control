@@ -18,7 +18,6 @@ import { ProcessManager } from "./process-manager";
 import { createControllerServer } from "./http-server";
 import { createMcpControllerServer } from "./mcp-http-server";
 import { EventStream } from "./events";
-import type { DirectoryBrowser } from "./directory-browser";
 import { authenticationAdminHandler } from "./authentication-admin";
 import type { AppPaths } from "./paths";
 import { runKnowledgeCommand } from "../cli/knowledge-management";
@@ -46,16 +45,18 @@ async function expectRetiredTools(client: Client, projectId: string) {
     "delete_test_environment_profile", "assign_test_preset_profile", "set_test_preset_timeout",
     // The test tools and the shared wait left with the test-run operations (D3-7).
     "run_test", "get_test_run", "get_test_run_status", "get_test_run_summary", "cancel_test_run", "list_test_runs", "get_test_metrics",
-    "compare_test_runs", "get_test_queue", "wait_for_status_change"]) {
+    "compare_test_runs", "get_test_queue", "wait_for_status_change",
+    // The last ordinary tools left with the system operations (D3-8a).
+    "get_runtime_logs", "get_project_storage", "get_server_capacity", "configure_godot_web", "get_web_export_status", "rebuild_web_export"]) {
     expect(names).not.toContain(name);
     expect(await client.callTool({ name, arguments: { projectId } })).toMatchObject(notFoundTool(name));
   }
 }
-/** Installation authority keeps the capacity resource only: the test queue, the project URIs and both templates are unknown. */
+/** Installation authority keeps no resource and no template: the lists are empty and every former URI is unknown. */
 async function expectInstallationResources(client: Client, projectId: string) {
-  expect((await client.listResources()).resources.map(({ uri }) => uri)).toEqual(["worktree-switcher://capacity"]);
+  expect((await client.listResources()).resources).toEqual([]);
   expect((await client.listResourceTemplates()).resourceTemplates).toEqual([]);
-  for (const uri of ["worktree-switcher://tests/queue", ...RETIRED_URIS(projectId)]) {
+  for (const uri of ["worktree-switcher://capacity", "worktree-switcher://tests/queue", ...RETIRED_URIS(projectId)]) {
     await expect(client.readResource({ uri })).rejects.toMatchObject({ code: -32602, message: expect.stringContaining(`Resource ${uri} not found`) });
   }
 }
@@ -88,7 +89,7 @@ async function setup(mode: "token" | "open" = "token") {
   const git = { list: vi.fn(async () => []) };
   const service = new ControlService(store, git as never, new ProcessManager());
   const web = createControllerServer({
-    service, identity, authentication, events, directoryBrowser: {} as DirectoryBrowser, webRoot: directory,
+    service, identity, authentication, events, webRoot: directory,
     host: "127.0.0.1", port: 0, accessToken: "pairing",
     mcpStatus: () => ({ phase: "disabled", endpoint: null, transport: "streamable-http", network: "loopback", authentication: "bearer", activeSessions: 0 }),
   });
@@ -238,14 +239,13 @@ describe("installation token mode across transports", () => {
     expect((await fetch(`${f.base}/api/dashboard`, { headers: { Authorization: `Bearer ${f.installationToken}` } })).status).toBe(200);
   });
 
-  it("opens the runtime MCP tools for the installation token, lists no Knowledge tool for any session and rejects the legacy MCP token", async () => {
+  it("opens an MCP session without tools for the installation token, lists no tool for any session and rejects the legacy MCP token", async () => {
     const f = await setup();
     const client = await f.mcpClient(f.installationToken);
     const describeIdentity = vi.spyOn(f.identity, "describeIdentity");
-    const tools = (await client.listTools()).tools.map(({ name }) => name);
-    expect(tools).toEqual(expect.arrayContaining(["get_runtime_logs", "get_server_capacity"]));
+    // D3-8a: without a vault or remote verification the installation session has no tool; its list is empty, not unknown.
+    expect((await client.listTools()).tools).toEqual([]);
     // Every Knowledge tool left this listener, the lifecycle writes last (D3-2b, D3-2c, D3-3b): an unknown tool, never a dispatch.
-    expect(tools.filter(name => name.startsWith("knowledge_"))).toEqual([]);
     const lifecycle = { ...f.lifecycle(), runtimeProjectId: null };
     for (const name of RETIRED_KNOWLEDGE.map(operation => `knowledge_${operation}`)) {
       expect(await client.callTool({ name, arguments: lifecycle }), name).toMatchObject(notFoundTool(name));
@@ -269,7 +269,9 @@ describe("installation token mode across transports", () => {
     "delete_test_environment_profile", "assign_test_preset_profile", "set_test_preset_timeout",
     // The test tools and the shared wait left with the test-run operations (D3-7).
     "run_test", "get_test_run", "get_test_run_status", "get_test_run_summary", "cancel_test_run", "list_test_runs", "get_test_metrics",
-    "compare_test_runs", "get_test_queue", "wait_for_status_change"]) {
+    "compare_test_runs", "get_test_queue", "wait_for_status_change",
+    // The last ordinary tools left with the system operations (D3-8a).
+    "get_runtime_logs", "get_project_storage", "get_server_capacity", "configure_godot_web", "get_web_export_status", "rebuild_web_export"]) {
       await expect(scoped.callTool({ name, arguments: lifecycle }), name).rejects.toMatchObject({ code: -32601 });
     }
     await expect(scoped.listResources()).rejects.toMatchObject({ code: -32601 });
@@ -369,9 +371,7 @@ describe("installation token mode across transports", () => {
     const client = new Client({ name: "anonymous", version: "1" });
     await client.connect(new StreamableHTTPClientTransport(f.endpoint));
     cleanups.push(() => client.close());
-    const anonymousTools = (await client.listTools()).tools.map(({ name }) => name);
-    expect(anonymousTools).toEqual(expect.arrayContaining(["get_runtime_logs", "get_server_capacity"]));
-    expect(anonymousTools.filter(name => name.startsWith("knowledge_"))).toEqual([]);
+    expect((await client.listTools()).tools).toEqual([]);
     for (const name of RETIRED_LIFECYCLE.map(operation => `knowledge_${operation}`)) {
       expect(await client.callTool({ name, arguments: { ...f.lifecycle(), runtimeProjectId: null } }), name).toMatchObject(notFoundTool(name));
     }
@@ -391,7 +391,7 @@ describe("installation token mode across transports", () => {
     expect(nextAuth.anonymousInstallation()).toBeNull();
     expect(() => nextIdentity.authorizeKnowledge(anonymous, f.project.id, "knowledge:read")).toThrow("Nieprawidłowe lub nieaktywne poświadczenie.");
     const nextWeb = createControllerServer({ service: f.service, authentication: nextAuth, identity: nextIdentity,
-      events: f.events, directoryBrowser: {} as DirectoryBrowser, webRoot: ".", host: "127.0.0.1", port: 0, accessToken: "pairing",
+      events: f.events, webRoot: ".", host: "127.0.0.1", port: 0, accessToken: "pairing",
       mcpStatus: () => ({ phase: "disabled", endpoint: null, transport: "streamable-http", network: "loopback", authentication: "bearer", activeSessions: 0 }) });
     await new Promise<void>(resolve => nextWeb.server.listen(0, "127.0.0.1", resolve));
     cleanups.push(() => nextWeb.close());

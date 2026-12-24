@@ -1,4 +1,5 @@
 // test-tier: heavy (child processes, network listeners)
+import { CAPACITY_TOOLS, DIAGNOSTIC_TOOLS, RUNTIME_LOGS_TOOLS, STORAGE_TOOLS } from "@/server/transports/system-expectations-fixture";
 import { TEST_RUN_TOOLS } from "@/server/transports/test-run-expectations-fixture";
 import { CONFIG_TOOLS, PROFILE_TOOLS, TEST_CONFIG_TOOLS } from "./configuration-expectations-fixture";
 import * as nodeHttp from "node:http";
@@ -32,7 +33,6 @@ import * as authenticationHttp from "@/server/transports/authentication-http";
 import { createControllerOperationEligibility } from "@/server/bootstrap/authentication-provider-lifetime";
 import { createControllerShutdown } from "@/server/bootstrap/controller-shutdown";
 import { createControllerServer } from "@/server/http-server";
-import { DirectoryBrowser } from "@/server/directory-browser";
 import { EventStream } from "@/server/events";
 import type { ControlService } from "@/server/control-service";
 import type { McpCoordinationDiagnostics } from "@/shared/contracts/mcp-diagnostics";
@@ -193,14 +193,14 @@ async function fixture(mode = "open", limits?: Parameters<typeof createOperation
   const oldAuthentication = { mode: () => authentication.mode(),
     authenticateInstallation: vi.fn((secret: string) => authentication.authenticateInstallation(secret)),
     anonymousInstallation: vi.fn(() => authentication.anonymousInstallation()) };
-  // The legacy API write the boundary cases target: POST /api/settings/capacity, still on the legacy router after
-  // D3-3b retired POST /api/projects and D3-7 the queue limit. Its one service effect is counted and must never run in a refusal.
-  const legacyWrite = vi.fn(() => ({ enabled: false, limit: 1 }));
+  // The legacy API write the boundary cases target: POST /api/projects/project-a/metadata/refresh, the last one of the legacy
+  // router after D3-8a retired the server limit. Its one service effect is counted and must never run in a refusal.
+  const legacyWrite = vi.fn();
   // Real unix HTTP/parser/capacity/close; execute and its maintenance gate are
   // stubbed. The CLI command dispatcher is not exported independently of startup.
   const legacy = vi.fn((body: unknown) => { if (state.maintenance) throw new Error("Controller is in maintenance."); return hooks.legacy ? hooks.legacy(body) : { echo: body }; });
   writeFileSync(join(root, "index.html"), "fixture");
-  const controller = createControllerServer({ service: { setServerCapacity: legacyWrite } as unknown as ControlService, directoryBrowser: new DirectoryBrowser(root),
+  const controller = createControllerServer({ service: { refreshProjectMetadata: legacyWrite } as unknown as ControlService,
     events: new EventStream(), webRoot: root, host: "127.0.0.1", port: 0, accessToken: "synthetic-pairing",
     mcpStatus: () => ({ phase: "disabled", endpoint: null, transport: "streamable-http", network: "loopback", authentication: "none", activeSessions: 0 }),
     operationsCookieBoundary: cookieMount ? { origin: "https://controller.test", cookieBytes: 8192 } : undefined, authentication: oldAuthentication, operations: fault === "unmounted" ? undefined : runtime, maintenance: () => state.maintenance, admission: store.admission });
@@ -228,7 +228,7 @@ async function fixture(mode = "open", limits?: Parameters<typeof createOperation
   }
   const drivers = {
     api: createBoundaryDriver({ kind: "api", server: controller.server, close: () => controller.close(),
-      legacyPath: "/api/settings/capacity", acceptedCredentials: mode === "open" ? ["none"] : mode === "token" ? ["installation"] : mode === "better-auth" ? ["agent"] : [] }),
+      legacyPath: "/api/projects/project-a/metadata/refresh", acceptedCredentials: mode === "open" ? ["none"] : mode === "token" ? ["installation"] : mode === "better-auth" ? ["agent"] : [] }),
     unix: createBoundaryDriver({ kind: "unix", server: admin.server, socketPath, close: () => admin.close(),
       legacyPath: "/auth", acceptedCredentials: mode === "legacy" ? [] : ["none"] }),
   };
@@ -1926,12 +1926,11 @@ describe("MCP listener boundary conformance", () => {
     // D3-3b: /mcp registers no Knowledge tool. The content tools, thread creation, the project reads (D3-2b), the five
     // attachment tools (D3-2c) and the last three project lifecycle tools (D3-3b) left it with no alias; their replacements
     // are the /mcp/operations tools above, project_status/project_list and the project and registration mutations.
-    // Without a vault, remote verification or the scoped runtime, the better-auth agent's /mcp session has no tool at all,
-    // so a tool call is an unknown method, as its resources are; every other mode keeps the installation runtime tools.
+    // D3-8a: without a vault or remote verification no /mcp session has a tool or a resource. For the better-auth agent a
+    // tool call is an unknown method, as its resources are; every other mode answers empty lists and unknown names.
     const legacyTools = mode === "better-auth" ? [] : (await legacy.listTools()).tools.map(tool => tool.name);
     if (mode === "better-auth") await expect(legacy.listTools()).rejects.toMatchObject({ code: -32601 });
-    else expect(legacyTools).toContain("get_server_capacity");
-    expect(legacyTools.filter(name => name.startsWith("knowledge_"))).toEqual([]);
+    else expect(legacyTools).toEqual([]);
     const refusedOnLegacy = async (name: string, args: Record<string, unknown>) => {
       expect(legacyTools, name).not.toContain(name);
       if (mode === "better-auth") await expect(legacy.callTool({ name, arguments: args }), name).rejects.toMatchObject({ code: -32601 });
@@ -1942,16 +1941,17 @@ describe("MCP listener boundary conformance", () => {
     // D3-1e: the identity and project reads left /mcp in every mode, with no alias; their replacements live on /mcp/operations only.
     for (const name of ["get_identity", "list_projects", "get_project_status", "get_project_status_compact", "list_worktrees"]) await refusedOnLegacy(name, {});
     for (const name of ["wait_for_status_change", "get_test_queue", "run_test", "get_test_run", "get_test_run_status",
-      "get_test_run_logs", "cancel_test_run", "get_test_run_summary", "list_test_runs", "compare_test_runs", "get_test_metrics"]) {
+      "get_test_run_logs", "cancel_test_run", "get_test_run_summary", "list_test_runs", "compare_test_runs", "get_test_metrics",
+      "get_runtime_logs", "get_project_storage", "get_server_capacity", "configure_godot_web", "get_web_export_status", "rebuild_web_export"]) {
       await refusedOnLegacy(name, {});
     }
-    const retiredUris = ["worktree-switcher://tests/queue", "worktree-switcher://projects", "worktree-switcher://projects/project-a/status", "worktree-switcher://projects/project-a/worktrees"];
+    const retiredUris = ["worktree-switcher://capacity", "worktree-switcher://tests/queue", "worktree-switcher://projects", "worktree-switcher://projects/project-a/status", "worktree-switcher://projects/project-a/worktrees"];
     if (mode === "better-auth") {
       // An agent principal registers no legacy resource at all.
       await expect(legacy.listResources()).rejects.toMatchObject({ code: -32601 });
       for (const uri of retiredUris) await expect(legacy.readResource({ uri })).rejects.toMatchObject({ code: -32601 });
     } else {
-      expect((await legacy.listResources()).resources.map(resource => resource.uri)).toEqual(["worktree-switcher://capacity"]);
+      expect((await legacy.listResources()).resources).toEqual([]);
       expect((await legacy.listResourceTemplates()).resourceTemplates).toEqual([]);
       for (const uri of retiredUris) await expect(legacy.readResource({ uri })).rejects.toMatchObject({ code: -32602, message: expect.stringContaining(`Resource ${uri} not found`) });
     }
@@ -1982,9 +1982,9 @@ describe("MCP listener boundary conformance", () => {
     const claimTools = ["claim_acquire", "claim_release", "claim_renew"];
     const runtimeTools = ["runtime_metrics", "runtime_restart", "runtime_start", "runtime_stop", "runtime_switch"];
     expect((await client.listTools()).tools.map(tool => tool.name)).toEqual(mode === "better-auth"
-      ? [...claimTools, ...CONFIG_TOOLS, ...EXPECTED_KNOWLEDGE_AGENT_TOOLS, ...PROFILE_TOOLS, ...projectTools, ...runtimeTools, "session_describe", ...TEST_CONFIG_TOOLS, ...TEST_RUN_TOOLS]
+      ? [...CAPACITY_TOOLS, ...claimTools, ...CONFIG_TOOLS, ...DIAGNOSTIC_TOOLS, ...EXPECTED_KNOWLEDGE_AGENT_TOOLS, ...PROFILE_TOOLS, ...projectTools, ...runtimeTools, ...RUNTIME_LOGS_TOOLS, "session_describe", ...STORAGE_TOOLS, ...TEST_CONFIG_TOOLS, ...TEST_RUN_TOOLS]
       : ["account_create", "account_disable", "account_enroll", "account_get", "account_list", "account_recover", "account_token_issue", "account_token_revoke", "admin_role_grant", "admin_role_revoke",
-      ...claimTools, ...CONFIG_TOOLS, ...EXPECTED_KNOWLEDGE_TOOLS, ...PROFILE_TOOLS, ...projectTools, "role_grant", "role_list", "role_revoke", ...runtimeTools, "session_describe", ...TEST_CONFIG_TOOLS, ...TEST_RUN_TOOLS]);
+      ...CAPACITY_TOOLS, ...claimTools, ...CONFIG_TOOLS, ...DIAGNOSTIC_TOOLS, ...EXPECTED_KNOWLEDGE_TOOLS, ...PROFILE_TOOLS, ...projectTools, "role_grant", "role_list", "role_revoke", ...runtimeTools, ...RUNTIME_LOGS_TOOLS, "session_describe", ...STORAGE_TOOLS, ...TEST_CONFIG_TOOLS, ...TEST_RUN_TOOLS]);
     expect((await client.callTool({ name: "session_describe", arguments: {} })).structuredContent).toMatchObject({ listener: "mcp", mode });
     // The pinned SDK sent initialize unbound (an open), then the handle with notifications/initialized, the listing and the
     // call; its GET for a stream was answered 405 before any mint.
