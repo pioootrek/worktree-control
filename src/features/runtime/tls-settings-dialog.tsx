@@ -12,13 +12,14 @@ import { CertificateFilePicker } from "@/features/runtime/certificate-file-picke
 import { useI18n } from "@/i18n/provider";
 import type { DevServerTlsMode, RuntimePhase } from "@/shared/contracts";
 import { AlertTriangle, LoaderCircle, ShieldCheck } from "lucide-react";
+import type { SystemSession } from "@/features/system/system-session";
 import { FormEvent, useState } from "react";
 
 /**
  * The development server's HTTPS settings of one registration (`config.tls_set`, D3-6). The draft starts from the
  * structure `config.read` gave each time the dialog opens. Saving needs a stopped server and never restarts one;
- * the controller refuses a live one (`runtime_active`) and a foreign claim. Paths are typed; with an installation
- * token they can also be browsed on the controller host.
+ * the controller refuses a live one (`runtime_active`) and a foreign claim. Paths are typed; a session
+ * that may browse the controller's directories can also choose them there.
  */
 export function TlsSettingsDialog({
   name,
@@ -28,7 +29,7 @@ export function TlsSettingsDialog({
   phase,
   session,
   access,
-  token,
+  browse = null,
 }: {
   name: string;
   registrationId: string;
@@ -38,8 +39,8 @@ export function TlsSettingsDialog({
   phase: RuntimePhase;
   session: ConfigurationSession | null;
   access: ConfigurationAccess;
-  /** The installation token for browsing certificate files; without it paths are typed. */
-  token?: string;
+  /** Browses certificate files (`directory.browse`, `projects:create`); without it paths are typed. */
+  browse?: SystemSession | null;
 }) {
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
@@ -73,8 +74,8 @@ export function TlsSettingsDialog({
     }
   };
 
-  const pathInput = (part: string, value: string, onChange: (path: string) => void, placeholder: string, required = false) => token
-    ? <CertificateFilePicker id={id(part)} token={token} value={value} onChange={onChange} placeholder={placeholder} required={required} />
+  const pathInput = (part: string, value: string, onChange: (path: string) => void, placeholder: string, required = false) => browse
+    ? <CertificateFilePicker id={id(part)} session={browse} value={value} onChange={onChange} placeholder={placeholder} required={required} />
     : <Input id={id(part)} value={value} onChange={event => onChange(event.target.value)} placeholder={placeholder} required={required} className="font-mono" />;
 
   return (
@@ -134,7 +135,7 @@ export function TlsSettingsDialog({
                 <Label htmlFor={id("ca")}>{t("tls.optionalCa")}</Label>
                 {pathInput("ca", caPath, setCaPath, "/home/me/certs/root-ca.pem")}
               </div>
-              <p className="text-xs text-muted-foreground">{t(token ? "tls.filesHint" : "tls.typedPathsHint")}</p>
+              <p className="text-xs text-muted-foreground">{t(browse ? "tls.filesHint" : "tls.typedPathsHint")}</p>
             </div>
           )}
 

@@ -7,11 +7,12 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { useI18n } from "@/i18n/provider";
-import type { DirectoryListing } from "@/shared/contracts";
+import { systemFailureMessage, type SystemSession } from "@/features/system/system-session";
+import type { SystemResult } from "@/shared/contracts/system-results";
 
 interface CertificateFilePickerProps {
   id: string;
-  token: string;
+  session: SystemSession;
   value: string;
   onChange: (path: string) => void;
   placeholder: string;
@@ -25,37 +26,25 @@ function containingDirectory(path: string): string | undefined {
 
 export function CertificateFilePicker({
   id,
-  token,
+  session,
   value,
   onChange,
   placeholder,
   required = false,
 }: CertificateFilePickerProps) {
-  const { locale, t } = useI18n();
+  const { t } = useI18n();
   const [open, setOpen] = useState(false);
-  const [listing, setListing] = useState<DirectoryListing | null>(null);
+  const [listing, setListing] = useState<SystemResult<"directory.browse"> | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const load = async (path?: string) => {
-    if (!token) return setError(t("dashboard.sessionPending"));
     setLoading(true);
     setError(null);
     try {
-      const query = new URLSearchParams({ files: "certificates" });
-      if (path) query.set("path", path);
-      const response = await fetch(`/api/directories?${query}`, {
-        cache: "no-store",
-        headers: {
-          "Accept-Language": locale,
-          "X-Worktree-Control-Token": token,
-        },
-      });
-      const body = await response.json() as DirectoryListing & { error?: string };
-      if (!response.ok) throw new Error(body.error ?? t("http.error", { status: response.status }));
-      setListing(body);
+      setListing(await session.read("directory.browse", { files: "certificates", ...(path ? { path } : {}) }));
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause));
+      setError(systemFailureMessage(cause, t("projectManage.failure.failed")));
     } finally {
       setLoading(false);
     }
@@ -75,7 +64,6 @@ export function CertificateFilePicker({
           type="button"
           variant="outline"
           onClick={() => { setOpen(true); void load(containingDirectory(value)); }}
-          disabled={!token}
         >
           <FolderOpen aria-hidden />{t("common.browse")}
         </Button>
@@ -140,6 +128,7 @@ export function CertificateFilePicker({
               </div>
             )}
           </ScrollArea>
+          {listing?.truncated && !loading && <p className="mt-2 text-xs text-muted-foreground" data-listing-truncated>{t("picker.truncated")}</p>}
           {error && <p className="mt-2 text-sm text-destructive" role="alert">{error}</p>}
           <div className="mt-3 flex justify-end">
             <Button type="button" size="sm" variant="ghost" onClick={() => setOpen(false)}>{t("common.close")}</Button>

@@ -18,6 +18,7 @@ import { GodotWebSettingsDialog } from "@/features/runtime/godot-web-settings-di
 import { WebExportPanel } from "@/features/runtime/web-export-panel";
 import { useI18n } from "@/i18n/provider";
 import { launchPresetOf, readFailureText, tlsApplies, type ConfiguredSnapshot } from "@/features/configuration/configuration-model";
+import type { SystemSession } from "@/features/system/system-session";
 import type { ConfigurationControls } from "@/features/configuration/use-configuration-session";
 import { AlertTriangle, Clock, GitBranch, LockKeyhole, Play, RefreshCw, RotateCcw, Server, Square, Unlink, UnlockKeyhole } from "lucide-react";
 import { useState } from "react";
@@ -35,7 +36,7 @@ export function ProjectCard({
   configuration,
   mutate,
   setError,
-  token,
+  system,
   onOpenLogs,
   onDetach,
 }: {
@@ -47,7 +48,8 @@ export function ProjectCard({
   configuration: ConfigurationControls;
   mutate: Mutate;
   setError: (message: string | null) => void;
-  token: string;
+  /** The system operations (D3-8a) of this session: Godot Web and the directory listing of the certificate picker. */
+  system: SystemSession | null;
   onOpenLogs: (projectId: string) => void;
   /**
    * Opens project management on this card's registration (`project.id` is the registration ID) to detach it, with
@@ -120,9 +122,10 @@ export function ProjectCard({
   const projectHeaderActions = <>
     <EnvironmentSettingsDialog name={project.name} registrationId={project.id} mappingVersion={view.mappingVersion} configuration={structure}
       phase={runtime.phase} session={configuration.session} access={configuration.access} />
-    {(preset === "none" || preset === "godot-web") && <GodotWebSettingsDialog project={project} launchPreset={preset} phase={runtime.phase} mutate={mutate} setError={setError} />}
+    {(preset === "none" || preset === "godot-web") && <GodotWebSettingsDialog name={project.name} registrationId={project.id} mappingVersion={view.mappingVersion}
+      configured={preset === "godot-web"} config={project.godotWeb} phase={runtime.phase} session={system} />}
     {tlsApplies(preset) && <TlsSettingsDialog name={project.name} registrationId={project.id} mappingVersion={view.mappingVersion} configuration={structure}
-      phase={runtime.phase} session={configuration.session} access={configuration.access} token={token} />}
+      phase={runtime.phase} session={configuration.session} access={configuration.access} browse={system} />}
     {onDetach && <Button variant="ghost" size="icon" disabled={isBusy} aria-label={t("project.detach")} onClick={(event) => onDetach(project.id, event.currentTarget)}><Unlink aria-hidden /></Button>}
   </>;
 
@@ -206,7 +209,8 @@ export function ProjectCard({
             </AlertDescription>
           </Alert>
         )}
-        {preset === "godot-web" && <WebExportPanel snapshot={snapshot} mutate={mutate} setError={setError} />}
+        {preset === "godot-web" && <WebExportPanel name={project.name} registrationId={project.id} mappingVersion={view.mappingVersion} port={project.port}
+          running={runtime.phase === "running"} status={snapshot.webExport ?? null} session={system} />}
         {section !== "worktrees" && selectedWorktree?.dirty && (
           <Alert variant="warning" className="mb-4">
             <AlertTriangle aria-hidden />

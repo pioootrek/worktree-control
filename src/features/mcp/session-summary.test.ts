@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest";
-import type { McpSessionDiagnostics } from "@/shared/contracts/mcp-diagnostics";
-import { qualifyingIdleMs, remainingLifetimeMs, sortSessions } from "./session-summary";
+import { translate } from "@/i18n/messages";
+import { closeReasonText, qualifyingIdleMs, remainingLifetimeMs, sortSessions, type McpSessionView } from "./session-summary";
 const now = Date.parse("2026-10-08T12:00:00Z");
-const session = (label: number, claims: number, activity: string | null) => ({ label, claims, lastQualifyingActivityAt: activity, createdAt: "2026-10-08T11:00:00Z", closeDueAt: "2026-10-08T12:01:00Z" }) as McpSessionDiagnostics;
+const session = (label: number, claims: number, activity: string | null) => ({ label, claims, lastQualifyingActivityAt: activity, createdAt: "2026-10-08T11:00:00Z", closeDueAt: "2026-10-08T12:01:00Z" }) as McpSessionView;
 describe("MCP session display observations", () => {
   it("keeps never-active sessions unknown and clamps future activity", () => {
     expect(qualifyingIdleMs(session(1, 0, null), now)).toBeNull();
@@ -20,5 +20,10 @@ describe("MCP session display observations", () => {
     const row = session(1, 0, null);
     expect(remainingLifetimeMs(row, 8 * 3600, now)).toBe(7 * 3600_000);
     expect(remainingLifetimeMs(row, 8 * 3600, now + 8 * 3600_000)).toBe(0);
+  });
+  it("names a known close reason and never shows an unknown one as a raw code", () => {
+    const t = (key: Parameters<typeof translate>[1]) => translate("en", key);
+    expect(closeReasonText("idle-expired", t)).toBe("Idle expired");
+    expect(closeReasonText("future-reason", t)).toBe("Unknown");
   });
 });

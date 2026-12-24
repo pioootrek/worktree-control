@@ -31,6 +31,10 @@ import { decodeConfigurationResult, type ConfigurationResult } from "@/shared/co
 import { CONFIGURATION_VALUE_BYTES, configurationLargeReads, configurationValueWrites } from "@/shared/contracts/configuration-limits";
 import { isTestRunOperationId, parseTestRunInput, type TestRunInput, type TestRunOperationId } from "@/shared/contracts/test-run-operations";
 import { decodeTestRunResult, TEST_RUN_RESULT_MAX_BYTES, type TestRunResult } from "@/shared/contracts/test-run-results";
+import {
+  isSystemOperationId, parseSystemInput, systemMutationIds, type SystemInput, type SystemMutationId, type SystemOperationId,
+} from "@/shared/contracts/system-operations";
+import { decodeSystemResult, type SystemResult } from "@/shared/contracts/system-results";
 import { pageLargeRequests, type LargeRequestPriority } from "@/features/projects/large-request-gate";
 import { knowledgeThreadContentConfirms, knowledgeWriteConfirmationFault } from "@/features/knowledge/knowledge-write-confirmation";
 import { knowledgeAttachmentAnswer } from "@/features/knowledge/knowledge-attachment-answers";
@@ -219,6 +223,10 @@ import { knowledgeAttachmentAnswer } from "@/features/knowledge/knowledge-attach
  * under the read rules, and the enqueue, the cancellation and the queue limit under the single-send and key rules of
  * a project mutation. An enqueue and a cancellation are never sent without the tab's coordination session, which
  * originates the run and alone may cancel it. Status is the safe DTO; output is read separately.
+ *
+ * System operations (D3-8a). `systemOperation` sends one of the twelve storage, server limit, runtime log, MCP
+ * diagnostics, directory and Godot Web operations: the seven reads under the read rules, the four retained writes under
+ * the single-send and key rules of a project mutation, and the absolute server limit once, without a key.
  *
  * Nothing here sends to the retired `/api/knowledge` route: every request is
  * `POST /api/operations/{id}`. `tabCoordinationEnd` gives the handle's end
@@ -481,7 +489,7 @@ const IDEMPOTENCY_HEADER = "Idempotency-Key";
  */
 async function post(prepared: Prepared,
   operation: ProjectReadOperationId | CoordinationOperationId | KnowledgeOperationId | ProjectMutationId | ClaimOperationId | RuntimeOperationId | ConfigurationOperationId
-    | TestRunOperationId,
+    | TestRunOperationId | SystemOperationId,
   input: object,
   signal: AbortSignal | undefined,
   options: { presentation?: string; mutation?: boolean; idempotencyKey?: string; serialized?: string; responseBytes?: number } = {}): Promise<unknown> {
@@ -1710,6 +1718,94 @@ export async function testRunOperation<N extends DashboardTestRunOperationId>(cr
       throw sentWriteFailure(error);
     }
   }, true, SESSION_BOUND_TEST_OPERATIONS.has(operation));
+}
+
+// System operations (D3-8a) ------------------------------------------------------
+
+export type SystemReadId = Exclude<SystemOperationId, SystemMutationId>;
+
+export function isSystemMutationId(operation: unknown): operation is SystemMutationId {
+  return typeof operation === "string" && (systemMutationIds as readonly string[]).includes(operation);
+}
+
+/** Whether a system write is retained under an idempotency key; the server limit is an absolute setting and takes none. */
+export function isKeyedSystemMutation(operation: SystemMutationId): boolean {
+  return operation !== "capacity.set";
+}
+
+/**
+ * The checked copy of a system answer for the parsed request: `decodeSystemResult` decides its shape, and the answer
+ * must name what was asked: the registration, the worktree and cache of a storage write, exactly the worktrees of a
+ * storage read, the limit set, and whether a Godot Web configuration was saved or removed.
+ */
+function systemAnswer<N extends SystemOperationId>(operation: N, request: SystemInput<N>, answer: unknown): SystemResult<N> {
+  let result: SystemResult<N>;
+  try { result = decodeSystemResult(operation, answer); } catch { throw malformed(); }
+  const sent = request as unknown as Record<string, unknown>;
+  const got = result as unknown as Record<string, unknown>;
+  if (sent.registrationId !== got.registrationId) throw mismatched();
+  switch (operation) {
+    case "storage.read": {
+      const { worktreePaths } = request as SystemInput<"storage.read">;
+      const { snapshots } = result as SystemResult<"storage.read">;
+      if (worktreePaths === undefined ? snapshots.length !== 1
+        : snapshots.length !== worktreePaths.length || new Set(snapshots.map(entry => entry.worktreePath)).size !== worktreePaths.length
+          || snapshots.some(entry => !worktreePaths.includes(entry.worktreePath))) throw mismatched();
+      break;
+    }
+    case "storage.refresh": case "storage.cache_delete":
+      if (got.worktreePath !== sent.worktreePath) throw mismatched();
+      break;
+    case "runtime_logs.read":
+      if ((result as SystemResult<"runtime_logs.read">).lines.length > (request as SystemInput<"runtime_logs.read">).limit) throw mismatched();
+      break;
+    case "capacity.set":
+      if (got.enabled !== sent.enabled || got.limit !== sent.limit) throw mismatched();
+      break;
+    case "godot_web.configure":
+      if (got.configured !== (sent.config !== null)) throw mismatched();
+      break;
+  }
+  return result;
+}
+
+/**
+ * One system operation (D3-8a: storage, the server limit, runtime logs, MCP diagnostics, directories and Godot Web)
+ * as `POST /api/operations/<id>`, under the same credential, bounds and tab coordination as every other request here.
+ * The input must pass the shared `parseSystemInput` and never carries `idempotencyKey`.
+ *
+ * A read never carries a key. A write is sent at most once and reports an unclassified failure after sending with the
+ * effect `unknown`; the four retained writes take one key, `capacity.set` none. None of them acts for the tab's
+ * coordination session alone: a claim that pins the target is compared by the controller, so without a binding the
+ * request is refused there and never here. An answer is delivered only as the checked copy `systemAnswer` gives.
+ */
+export async function systemOperation<N extends SystemOperationId>(credential: ProjectReadCredential, operation: N, input: object,
+  options: { idempotencyKey?: string; signal?: AbortSignal; tab?: TabCoordination } = {}): Promise<SystemResult<N>> {
+  const prepared = prepare(credential);
+  if (!isSystemOperationId(operation)) throw localError("unknown_operation");
+  const raw = plainInput(input);
+  if (Object.prototype.hasOwnProperty.call(raw, "idempotencyKey")) throw localError("invalid_input");
+  const { idempotencyKey: key, signal, tab } = options;
+  const write = isSystemMutationId(operation);
+  if (key !== undefined && (!write || !isKeyedSystemMutation(operation) || typeof key !== "string" || !IDEMPOTENCY_KEY.test(key))) {
+    throw localError("invalid_idempotency_key");
+  }
+  let serialized: string;
+  // The parsed body as sent: the answer is confirmed against it, never against `raw`, which the caller may change.
+  let request: SystemInput<N>;
+  try { serialized = JSON.stringify(raw); request = parseSystemInput(operation, JSON.parse(serialized)); } catch { throw localError("invalid_input"); }
+  if (new TextEncoder().encode(serialized).byteLength > PROJECT_MUTATION_BODY_BYTES) throw localError("request_too_large");
+  return coordinated(prepared, tab, signal, async presentation => {
+    try {
+      const answer = await post(prepared, operation, raw, signal, {
+        ...(presentation === undefined ? {} : { presentation }), ...(write ? { mutation: true } : {}),
+        ...(key === undefined ? {} : { idempotencyKey: key }), serialized,
+      });
+      return systemAnswer(operation, request, answer);
+    } catch (error) {
+      throw write ? sentWriteFailure(error) : error;
+    }
+  }, write);
 }
 
 /**
