@@ -859,7 +859,7 @@ async function main() {
   });
   // The legacy /mcp session no longer serves identity, project reads, claims, runtime operations, test runs, their
   // wait and the test queue or, since D3-8a, storage, logs, capacity and Godot Web. This installation configures no
-  // vault and no remote verification, so its lists are empty.
+  // remote verification, so the DEV vault is the one tool left, and there is no resource.
   await step("legacy-mcp-project-reads-removed", async () => {
     const { McpError } = await import(pathToFileURL(join(packageRoot, "node_modules", "@modelcontextprotocol", "sdk", "dist", "esm", "types.js")));
     const removed = ["get_identity", "list_projects", "get_project_status", "get_project_status_compact", "list_worktrees",
@@ -876,7 +876,7 @@ async function main() {
       const result = await client.callTool({ name, arguments: name === "get_identity" || name === "list_projects" ? {} : { projectId: project.id } });
       check(result.isError === true && result.content.length === 1 && result.content[0].text === `MCP error -32602: Tool ${name} not found`, `Removed legacy MCP tool ${name} is not unknown.`);
     }
-    check(tools.length === 0, "Legacy MCP tools differ.");
+    check(tools.length === 1 && tools[0] === "dev_vault", "Legacy MCP tools differ.");
     check((await client.listResources()).resources.length === 0, "Legacy MCP resources differ.");
     check((await client.listResourceTemplates()).resourceTemplates.length === 0, "Legacy MCP still lists project resource templates.");
     // The SDK server sends its McpError's prefixed message, and the SDK client prefixes it again (SDK 1.30.0).
