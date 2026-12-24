@@ -122,6 +122,7 @@ describe("operational backups in the packaged controller", () => {
     // project is listed too, empty.
     const listed = await f.operation<ProjectListResult>("project.list", {});
     expect(listed.status).toBe(200);
+    expect(listed.body.items.map(item => item.registrations.length).sort()).toEqual([0, 1]);
     expect(listed.body.items.flatMap(item => item.registrations)).toMatchObject([{ registrationId: project.id, phase: "stopped" }]);
     expect(await scopedProbe(f, scopedCredential.token)).toEqual(scopedRefused);
     expect(await retiredKnowledge(f, scopedCredential.token)).toEqual({ status: 404, ok: false, body: { code: "not_found" } });

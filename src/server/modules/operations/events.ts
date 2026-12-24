@@ -23,9 +23,14 @@ export type EventsSubscribeOperation = StreamOperation<EventsSubscribeInput, Eve
 
 const readable = (release: ReleaseContext, projectId: string | null) => release.can("project:read", projectId as ProjectId | null);
 
+/** The resolver's refusals of one stored row it cannot carry; any other failure is not about the row. */
+const ROW_REFUSALS: ReadonlySet<string> = new Set(["invalid_stored_registration", "registration_unstamped"]);
+const refusesRow = (cause: unknown) => cause instanceof OperationError && cause.category === "internal" && ROW_REFUSALS.has(cause.reason);
+
 /**
  * The registrations among `ids` the caller may read now, by their current parent. One that no longer exists is nobody's,
  * and so is one the resolver cannot carry (a stored row it refuses): it must not end the streams of everybody else.
+ * Every other failure ends the stream, so nobody waits on one that can name nothing any more.
  */
 function visibleRegistrations(resolver: Pick<ResourceResolver, "resolve">, ids: readonly string[], release: ReleaseContext): string[] {
   const resolve = (names: readonly string[]) => {
@@ -37,9 +42,10 @@ function visibleRegistrations(resolver: Pick<ResourceResolver, "resolve">, ids: 
       return registration !== undefined && readable(release, registration.projectId);
     });
   };
-  try { return resolve(ids); } catch {
-    return ids.filter(id => { try { return resolve([id]).length > 0; } catch { return false; } });
-  }
+  const unlessRefused = <T>(attempt: () => T, otherwise: () => T): T => {
+    try { return attempt(); } catch (cause) { if (refusesRow(cause)) return otherwise(); throw cause; }
+  };
+  return unlessRefused(() => resolve(ids), () => ids.filter(id => unlessRefused(() => resolve([id]).length > 0, () => false)));
 }
 
 const changed = (kinds: ReadonlySet<EventKind>, registrationIds: string[]): EventFrame =>

@@ -74,7 +74,7 @@ const refusesCredential = (cause: unknown) => cause instanceof ProjectReadError
  *   keep;
  * - `stale`: the same failure, or a failed read of the installation's own
  *   status, while the last successful read stays shown;
- * - `connectionLost`: the event stream dropped; shown data may be stale.
+ * - `connectionLost`: no event stream is open, because it dropped or was refused for load; shown data may be stale.
  */
 export type RefreshFailure = "refused" | "unavailable" | "untrusted" | "notLoaded" | "stale" | "connectionLost";
 
@@ -187,7 +187,10 @@ export function useDashboard(sessionsActive = false) {
   const [loading, setLoading] = useState(true);
   const [observedAt, setObservedAt] = useState(0);
   const [error, setError] = useState<string | null>(null);
-  const [refreshFailure, setRefreshFailure] = useState<RefreshFailure | null>(null);
+  const [readFailure, setRefreshFailure] = useState<RefreshFailure | null>(null);
+  /** No event stream is open, until the next `ready`. A read that succeeds meanwhile does not make the page live again. */
+  const [streamLost, setStreamLost] = useState(false);
+  const refreshFailure = readFailure ?? (streamLost ? "connectionLost" : null);
   /** Whether a registry read of the current session succeeded and its projects are still shown. */
   const projectsLoaded = useRef(false);
   const [notice, setNotice] = useState<string | null>(null);
@@ -243,6 +246,7 @@ export function useDashboard(sessionsActive = false) {
     setRegistryParents(NO_PARENTS);
     setRegistryViews(NO_VIEWS);
     setRefreshFailure(null);
+    setStreamLost(false);
     setError(null);
     setNotice(null);
   }, [update]);
@@ -676,10 +680,13 @@ export function useDashboard(sessionsActive = false) {
         changes.publish(frame);
         reconcile(token, planFor(frame), owner);
       },
-      onReady: readEverything,
+      onReady() {
+        if (owned()) setStreamLost(false);
+        readEverything();
+      },
       onDenied: readEverything,
       onLost() {
-        if (owned()) setRefreshFailure(current => keepHiding(current, "connectionLost"));
+        if (owned()) setStreamLost(true);
       },
       // After a rotation or mode change the registry read shows the sign-in form on 401.
       onUnauthorized: () => reconcile(token, { list: true }, owner),

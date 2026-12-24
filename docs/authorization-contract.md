@@ -3352,8 +3352,9 @@ reads again without seeing its ID. A named project becomes a frame with `all`
 and the kind `topology`: the list of registrations changed, and nothing about
 the worktrees of those that stay. Named registrations and changes without a
 name of one window are separate frames, so an unnamed change never widens a
-named one. A registration the resolver cannot carry, such as an unstamped row,
-is withheld from everybody and ends no stream.
+named one. A stored registration row the resolver refuses, such as an unstamped
+one, is withheld from everybody and ends no stream; when registrations cannot
+be read at all, the stream ends.
 
 **Accepted timing signals.** Two kinds of change reach every subscriber,
 without a name:

@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { EventKind } from "@/shared/contracts/event-operations";
 import type { AuthenticationContext } from "./authentication-context";
 import type { EventSourceItem } from "./event-ports";
+import { OperationError } from "./errors";
 import { createEventsSubscribe } from "./events";
 import { OperationRegistry } from "./operation";
 import { A, createWorld, P, presented } from "./operations-fixture";
@@ -141,11 +142,19 @@ describe("events.subscribe: what a frame may tell", () => {
     await result;
   });
 
+  it("ends the stream when the registrations cannot be read at all, instead of staying open and silent", async () => {
+    const { fixture, contexts, subscribe, send } = world();
+    const result = subscribe(contexts.reader);
+    vi.spyOn(fixture.resolver, "resolve").mockImplementation(() => { throw new OperationError("internal", "registration_read_failed"); });
+    expect(await send(registrations({ "reg-a": ["runtime"] }))).toEqual([]);
+    expect(await result).toMatchObject({ status: "ended", error: { category: "internal" } });
+  });
+
   it("withholds a registration the resolver cannot carry and keeps every stream and the other names", async () => {
     const { fixture, contexts, abort, subscribe, send } = world();
     const resolve = fixture.resolver.resolve.bind(fixture.resolver);
     vi.spyOn(fixture.resolver, "resolve").mockImplementation((reference, ...rest) => {
-      if (reference.id === "reg-broken") throw new Error("synthetic unstamped row");
+      if (reference.id === "reg-broken") throw new OperationError("internal", "registration_unstamped");
       return resolve(reference, ...rest);
     });
     const result = subscribe(contexts.reader);
