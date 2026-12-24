@@ -50,7 +50,7 @@ const frameSchemas = Object.freeze({
 });
 type FrameType = keyof typeof frameSchemas;
 /** One frame: `type` is the SSE event name, the other fields are its JSON data. */
-export type EventFrame = { [K in FrameType]: { type: K } & z.output<(typeof frameSchemas)[K]> }[FrameType];
+export type EventFrame = { [K in FrameType]: K extends "heartbeat" ? { type: K } : { type: K } & z.output<(typeof frameSchemas)[K]> }[FrameType];
 
 /** Validates one received frame. Throws `malformed_event` for an unknown name or any data outside its closed schema. */
 export function decodeEventFrame(type: string, data: string): EventFrame {

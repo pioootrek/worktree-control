@@ -169,14 +169,14 @@ describe("installation token mode across transports", () => {
     const f = await setup();
     const probe = (headers: Record<string, string>) => runtimeStatus(f.base, headers);
 
-    expect((await probe({ "X-Worktree-Control-Token": f.installationToken })).status).toBe(404);
+    expect(await probe({ "X-Worktree-Control-Token": f.installationToken })).toBe(404);
     // Pre-rename header name, accepted during the transition.
-    expect((await probe({ "X-Worktree-Switcher-Token": f.installationToken })).status).toBe(404);
-    expect((await probe({ "X-Worktree-Switcher-Token": "pairing" })).status).toBe(401);
-    expect((await probe({ Authorization: `Bearer ${f.installationToken}` })).status).toBe(404);
-    expect((await probe({ "X-Worktree-Control-Token": "pairing" })).status).toBe(401);
-    expect((await probe({ Authorization: `Bearer ${f.agentToken}` })).status).toBe(401);
-    expect((await probe({ "X-Worktree-Control-Token": `${f.installationToken.slice(0, -1)}${f.installationToken.endsWith("0") ? "1" : "0"}` })).status).toBe(401);
+    expect(await probe({ "X-Worktree-Switcher-Token": f.installationToken })).toBe(404);
+    expect(await probe({ "X-Worktree-Switcher-Token": "pairing" })).toBe(401);
+    expect(await probe({ Authorization: `Bearer ${f.installationToken}` })).toBe(404);
+    expect(await probe({ "X-Worktree-Control-Token": "pairing" })).toBe(401);
+    expect(await probe({ Authorization: `Bearer ${f.agentToken}` })).toBe(401);
+    expect(await probe({ "X-Worktree-Control-Token": `${f.installationToken.slice(0, -1)}${f.installationToken.endsWith("0") ? "1" : "0"}` })).toBe(401);
     const bootstrap = await fetch(`${f.base}/api/identity/bootstrap`, {
       method: "POST", headers: { "X-Worktree-Control-Token": "pairing", "Content-Type": "application/json" }, body: "{}",
     });

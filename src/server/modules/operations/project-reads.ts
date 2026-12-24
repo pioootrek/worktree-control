@@ -412,7 +412,7 @@ export interface CompactProjectState {
   registrations: RegistrationSummary[];
 }
 
-export function compactProjectState(ports: Pick<ProjectReadPorts, "catalog" | "placement">, id: ProjectId, now: number, release: ReleaseContext): CompactProjectState {
+export function compactProjectState(ports: { catalog: ProjectCatalogReader; placement: RegistrationPlacementReader }, id: ProjectId, now: number, release: ReleaseContext): CompactProjectState {
   const project = projectRow(port(() => ports.catalog.project(id), "project_read_failed"));
   if (!project || project.id !== id) throw corrupt();
   return { project, registrations: registrations(ports.catalog, now, project.id).map(registration => summary(placed(ports.placement, registration), release)) };

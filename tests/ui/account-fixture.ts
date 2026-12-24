@@ -1251,6 +1251,7 @@ export async function mountAccount(page: Page, options: AccountFixtureOptions = 
     testRunCalls: [],
     testRunOverride: null,
     system: createSystem(),
+    events: { calls: [], refusal: null },
     serverCapacity: { enabled: false, limit: 2, used: 0, available: null, holders: [] },
     async releaseHeld(path, answer) {
       const matching = held.filter(entry => path === undefined || entry.path === path);
