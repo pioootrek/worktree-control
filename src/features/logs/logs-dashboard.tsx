@@ -28,9 +28,14 @@ export interface RuntimeLogs {
   failure: string | null;
 }
 
-/** A registration's retained lines (`runtime_logs.read`), read again when `revision` changes and never on a timer. */
-export function useRuntimeLogs(session: SystemSession | null, registrationId: string, revision: unknown, enabled = true): RuntimeLogs & { loading: boolean; refresh: () => void } {
-  const { value, failure, loading, refresh } = useSystemRead(session, "runtime_logs.read", { registrationId, limit: RUNTIME_LOGS_MAX_LIMIT }, { enabled, revision });
+/**
+ * A registration's retained lines (`runtime_logs.read`), read again when `revision` changes. `fallback` also reads them
+ * at that slow interval on a visible page, for a view that does not say when the event stream is lost.
+ */
+export function useRuntimeLogs(session: SystemSession | null, registrationId: string, revision: unknown, { enabled = true, fallback }: { enabled?: boolean; fallback?: number } = {}): RuntimeLogs & { loading: boolean; refresh: () => void } {
+  const { value, failure, loading, refresh } = useSystemRead(session, "runtime_logs.read", { registrationId, limit: RUNTIME_LOGS_MAX_LIMIT }, {
+    enabled, revision, ...(fallback === undefined ? {} : { polls: () => true, every: fallback, limit: Infinity }),
+  });
   return { lines: value?.lines ?? null, truncated: value?.truncated ?? false, failure, loading, refresh };
 }
 
@@ -50,7 +55,7 @@ function SnapshotLogConsole({ snapshot, session, ...view }: { snapshot: Configur
   const revision = useChangeRevision(["runtime", "logs"], project.id);
   // A server that never ran has no lines to ask for.
   const enabled = runtime.phase !== "stopped" || runtime.startedAt !== null || snapshot.discovery.result === "unavailable" || snapshot.worktrees.some((w) => w.insights?.lastLaunchedAt);
-  const logs = useRuntimeLogs(session, project.id, `${revision}:${runtime.phase}`, enabled);
+  const logs = useRuntimeLogs(session, project.id, `${revision}:${runtime.phase}`, { enabled });
   return <LogConsole {...view} name={project.name} registrationId={project.id} port={project.port} phase={runtime.phase} startedAt={runtime.startedAt}
     noServer={withoutServer(snapshot)} place={snapshot.worktrees.find((w) => w.path === runtime.worktreePath)?.branch ?? runtime.worktreePath} logs={enabled ? logs : NO_LOGS} />;
 }

@@ -16,7 +16,7 @@ import {
 import { admitTestRun, decideTestRun, isKeyedTestRunWrite, isTestRunOperation, type TestRunContext } from "./test-run-fixture";
 import type { TestRunOperationId } from "../../src/shared/contracts/test-run-operations";
 import { answerSubscription, installEventStreams, isEventSubscription, quiet, type FixtureEventSubscriptions } from "./event-fixture";
-import { answerSystem, createSystem, disabledDiagnostics, isSystemOperation, type SystemStore } from "./system-fixture";
+import { answerSystem, createSystem, disabledDiagnostics, isSystemOperation, type FixtureSystem, type SystemStore } from "./system-fixture";
 import {
   COORDINATION_HEADER, createCoordination, installationIdentity, isCoordinationOperation,
   type CoordinationCredential, type CoordinationFixture, type OperationAnswer,
@@ -664,6 +664,8 @@ export async function mountDashboard(
      * A configuration operation reaches it after the fixture's contract checks and before the configuration store.
      */
     operationApi?: FixtureOperationApi;
+    /** `system.override` from the first read on. */
+    systemOverride?: FixtureSystem["override"];
     /** Configuration revisions by registration ID; 1 when omitted. */
     configurationRevisions?: Record<string, number>;
     /** Runs once the fixture's routes are installed and before the first navigation, e.g. to add a route of its own. */
@@ -696,6 +698,7 @@ export async function mountDashboard(
   const tests: FixtureTestRuns = { calls: [], answered: [], override: null, committed: new Map() };
   const testClock = { runs: 100 };
   const system = createSystem();
+  system.override = options.systemOverride ?? null;
   system.diagnostics = () => ({ ...disabledDiagnostics(), server: data.mcp, listen: data.listen });
   const systemStore = (): SystemStore => ({
     capacity: data.capacity, installationPermissions: new Set(installationPermissions),

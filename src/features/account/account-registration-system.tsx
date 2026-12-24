@@ -25,6 +25,8 @@ import type { GodotWebConfig } from "@/shared/contracts/godot-web";
 
 type Section = "storage" | "logs" | "godot";
 type Registration = RegistrationStatus | RegistrationSummary;
+/** Open logs without the event stream are as old as the status beside them at most. */
+const LOGS_POLL_MS = 30_000;
 
 /**
  * Storage, runtime logs and Godot Web of one registration on the account Projects tab (D3-8a), on the account's cookie
@@ -206,7 +208,7 @@ function WorktreeStorage({ id, registration, permissions, view, worktrees, sessi
       {read.failure && <ReadFailureAlert failure={read.failure} stale={read.value !== null} />}
       {read.exhausted && <p role="status" className="text-sm text-muted-foreground" data-system-poll-stopped>{t("accountSystem.pollStopped")}</p>}
       {(measured || permissions.has("storage:manage")) && (
-        <WorktreeStoragePanel worktreePath={path} selected={measured} blockedReason={blocked && t(blocked)} readOnly={missing} manageable={permissions.has("storage:manage")}
+        <WorktreeStoragePanel heading="h5" name={registration.name} worktreePath={path} selected={measured} blockedReason={blocked && t(blocked)} readOnly={missing} manageable={permissions.has("storage:manage")}
           refresh={async () => {
             await live().write("storage.refresh", target, result => t(result.outcome === "queued" ? "storage.refreshQueued" : "storage.alreadyPending"));
           }}
@@ -224,7 +226,7 @@ function LogsSection({ id, registration, worktrees, session }: { id: string; reg
   const searchId = useId();
   const [query, setQuery] = useState("");
   const changes = useChangeRevision(["runtime", "logs"], registration.registrationId);
-  const logs = useRuntimeLogs(session, registration.registrationId, `${registration.phase}:${changes}`);
+  const logs = useRuntimeLogs(session, registration.registrationId, `${registration.phase}:${changes}`, { fallback: LOGS_POLL_MS });
   return (
     <SectionFrame id={id} section="logs" title={t("accountSystem.title.logs")} loading={logs.loading} refresh={logs.refresh}>
       <p className="text-xs text-muted-foreground">{t("accountSystem.logsHint")}</p>

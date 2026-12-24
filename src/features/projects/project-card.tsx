@@ -109,7 +109,8 @@ export function ProjectCard({
   const projectHeaderActions = <>
     <EnvironmentSettingsDialog name={project.name} registrationId={project.id} mappingVersion={view.mappingVersion} configuration={structure}
       phase={runtime.phase} session={configuration.session} access={configuration.access} />
-    {(preset === "none" || preset === "godot-web") && <GodotWebSettingsDialog name={project.name} registrationId={project.id} mappingVersion={view.mappingVersion}
+    {/* Not before the saved configuration was read: the dialog would offer the defaults in its place. */}
+    {(preset === "none" || (preset === "godot-web" && snapshot.godotWeb)) && <GodotWebSettingsDialog name={project.name} registrationId={project.id} mappingVersion={view.mappingVersion}
       configured={preset === "godot-web"} config={snapshot.godotWeb?.config} phase={runtime.phase} session={system} />}
     {tlsApplies(preset) && <TlsSettingsDialog name={project.name} registrationId={project.id} mappingVersion={view.mappingVersion} configuration={structure}
       phase={runtime.phase} session={configuration.session} access={configuration.access} browse={system} />}
@@ -188,8 +189,9 @@ export function ProjectCard({
             </AlertDescription>
           </Alert>
         )}
-        {preset === "godot-web" && <WebExportPanel name={project.name} registrationId={project.id} mappingVersion={view.mappingVersion} port={project.port}
-          running={runtime.phase === "running"} status={snapshot.godotWeb?.export ?? null} session={system} />}
+        {preset === "godot-web" && !snapshot.godotWeb && !snapshot.godotWebFailure && <p role="status" className="mb-4 text-sm text-muted-foreground" data-godot-web-unread>{t("accountSystem.loading")}</p>}
+        {preset === "godot-web" && snapshot.godotWeb && <WebExportPanel name={project.name} registrationId={project.id} mappingVersion={view.mappingVersion} port={project.port}
+          running={runtime.phase === "running"} status={snapshot.godotWeb.export ?? null} session={system} />}
         {snapshot.godotWebFailure && <p className="mb-4 text-sm text-muted-foreground" data-godot-web-failure={snapshot.godotWebFailure}>{t("webExport.readFailed")} {t(READ_FAILURE_KEYS[snapshot.godotWebFailure])}</p>}
         {section !== "worktrees" && selectedWorktree?.dirty && (
           <Alert variant="warning" className="mb-4">

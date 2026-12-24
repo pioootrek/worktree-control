@@ -137,19 +137,25 @@ export function ResourcesDashboard({ snapshots, aggregate, session, view, setVie
 }
 
 /** The history and largest directories of one worktree, which only a read of that tree alone releases. */
-function StorageDetails({ row, session, ...actions }: {
+function StorageDetails({ row, session, blockedReason, refresh, deleteCache }: {
   row: StorageRow; session: SystemSession | null; blockedReason: string | null;
   refresh: (path: string) => Promise<void>; deleteCache: (path: string) => Promise<void>;
 }) {
   const { t } = useI18n();
   const registrationId = row.snapshot.project.id;
-  const revision = useChangeRevision(["storage"], registrationId);
-  const read = useSystemRead(session, "storage.read", { registrationId, worktreePaths: [row.worktree.path] }, { revision });
+  const changes = useChangeRevision(["storage"], registrationId);
+  // The own writes read again as well, for a time without the event stream; a failed one may have had an effect.
+  const [writes, setWrites] = useState(0);
+  const thenRead = (write: (path: string) => Promise<void>) => async (path: string) => {
+    try { await write(path); } finally { setWrites(count => count + 1); }
+  };
+  const read = useSystemRead(session, "storage.read", { registrationId, worktreePaths: [row.worktree.path] }, { revision: `${changes}:${writes}` });
   const { value } = read;
   return <>
     {read.failure && <Alert variant="warning" role="alert" data-storage-detail-failure><AlertTriangle aria-hidden /><AlertDescription>{read.failure}</AlertDescription></Alert>}
     {!value && !read.failure && <p role="status" className="text-sm text-muted-foreground">{t("accountSystem.loading")}</p>}
-    <WorktreeStoragePanel worktreePath={row.worktree.path} readOnly={row.worktree.prunable} {...actions}
+    <WorktreeStoragePanel name={row.snapshot.project.name} worktreePath={row.worktree.path} readOnly={row.worktree.prunable} blockedReason={blockedReason}
+      refresh={thenRead(refresh)} deleteCache={thenRead(deleteCache)}
       selected={value && { ...value.snapshots[0], history: value.detail?.history ?? [], topDirectories: value.detail?.topDirectories ?? [] }} />
   </>;
 }

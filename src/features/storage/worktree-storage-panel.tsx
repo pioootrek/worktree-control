@@ -47,6 +47,7 @@ function linePoints(history: StorageView["history"], key: "totalBytes" | "nextBy
  * moment the confirmation opened: a registration remapped meanwhile is refused, never deleted again under a new request.
  */
 export function WorktreeStoragePanel({
+  name,
   worktreePath,
   selected,
   blockedReason,
@@ -54,7 +55,10 @@ export function WorktreeStoragePanel({
   manageable = true,
   refresh,
   deleteCache,
+  heading = "h3",
 }: {
+  /** The registration both writes address; another one may list the same worktree. */
+  name: string;
   worktreePath: string;
   /** Null when the measurement was not released to this session. */
   selected: StorageView | null;
@@ -64,6 +68,8 @@ export function WorktreeStoragePanel({
   manageable?: boolean;
   refresh: (path: string) => Promise<void>;
   deleteCache: (path: string) => Promise<void>;
+  /** `h5` inside a registration's own section. */
+  heading?: "h3" | "h5";
 }) {
   const { t } = useI18n();
   const [operationError, setOperationError] = useState<string | null>(null);
@@ -122,7 +128,7 @@ export function WorktreeStoragePanel({
             <AlertDialogContent>
               <AlertDialogHeader>
                 <AlertDialogTitle>{t("storage.deleteTitle")}</AlertDialogTitle>
-                <AlertDialogDescription>{t("storage.deleteDescription", { worktree: worktreePath })}</AlertDialogDescription>
+                <AlertDialogDescription>{t("storage.deleteDescription", { project: name, worktree: worktreePath })}</AlertDialogDescription>
               </AlertDialogHeader>
               <p className="break-all rounded-md border bg-muted/50 p-2 font-mono text-xs" data-delete-target>{`${worktreePath}/.next`}</p>
               {failure}
@@ -144,12 +150,12 @@ export function WorktreeStoragePanel({
       </div> : null}
 
       {manageable && blocked ? <p className="text-xs text-muted-foreground">{blocked}</p> : null}
-      {selected ? <StorageMeasurement selected={selected} scanning={scanning} /> : null}
+      {selected ? <StorageMeasurement selected={selected} scanning={scanning} heading={heading} /> : null}
     </div>
   );
 }
 
-function StorageMeasurement({ selected, scanning }: { selected: StorageView; scanning: boolean }) {
+function StorageMeasurement({ selected, scanning, heading: Heading }: { selected: StorageView; scanning: boolean; heading: "h3" | "h5" }) {
   const { locale, t } = useI18n();
   const maximum = Math.max(...selected.history.flatMap(({ totalBytes, nextBytes }) => [totalBytes, nextBytes]), 1);
   const totalPoints = linePoints(selected.history, "totalBytes", maximum);
@@ -202,7 +208,7 @@ function StorageMeasurement({ selected, scanning }: { selected: StorageView; sca
           )}
 
           <div>
-            <h3 className="mb-2 text-sm font-medium">{t("storage.largestDirectories")}</h3>
+            <Heading className="mb-2 text-sm font-medium">{t("storage.largestDirectories")}</Heading>
             {selected.topDirectories.length ? (
               <div className="space-y-2">
                 {selected.topDirectories.map((directory) => (

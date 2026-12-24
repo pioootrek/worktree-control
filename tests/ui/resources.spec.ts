@@ -90,6 +90,7 @@ test("resource details keep cleanup on the chosen project and block active workt
   await drawer.getByRole("button", { name: "Delete .next", exact: true }).click();
   const confirm = page.getByRole("alertdialog");
   await expect(confirm.locator("[data-delete-target]")).toHaveText("/fixture/worktree-0/.next");
+  await expect(confirm).toContainText("Fixture API");
   await confirm.getByRole("button", { name: "Cancel", exact: true }).click();
   expect(deletions()).toEqual([]);
   await drawer.getByRole("button", { name: "Delete .next", exact: true }).click();

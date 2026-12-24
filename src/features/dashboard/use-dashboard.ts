@@ -24,7 +24,7 @@ import type { RuntimeResourceMetrics } from "@/shared/contracts";
 import type { SystemMutationId } from "@/shared/contracts/system-operations";
 import type { McpDiagnosticsDto } from "@/shared/contracts/system-results";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { EMPTY_CAPACITY, UNKNOWN_MCP_STATUS } from "./defaults";
+import { UNKNOWN_MCP_STATUS } from "./defaults";
 import { completeListing, installationCredential, listedEntries, needsList, OPEN_ACCESS, projectsToRead, registrationParents, relist } from "./installation-session";
 import { covers, EVERYTHING, isIdle, mergePlan, NOTHING, ON_FOCUS, planAfter, planFor, scopeSize, type RefreshPlan, type Scope } from "./refresh-plan";
 import { readDetails, readStorage, readWorktrees } from "./registration-reads";
@@ -34,14 +34,15 @@ const NO_PARENTS: ReadonlyMap<string, ProjectId | null> = new Map();
 /** What the dashboard shows, composed from its operations; never a literal value, a command or an output. */
 export interface DashboardData {
   projects: ConfiguredSnapshot[];
-  capacity: CapacityView;
+  /** The server limit; null until its first read answered. */
+  capacity: CapacityView | null;
   testQueue: TestQueueView;
   /** The MCP listener; null until its first read answered, and of an unknown phase when that failed. */
   mcp: McpDiagnosticsDto["server"] | null;
   /** `host:port` of the API listener, once known. */
   listen: string | null;
 }
-const EMPTY_DATA: DashboardData = Object.freeze({ projects: [], capacity: EMPTY_CAPACITY, testQueue: UNKNOWN_TEST_QUEUE, mcp: null, listen: null });
+const EMPTY_DATA: DashboardData = Object.freeze({ projects: [], capacity: null, testQueue: UNKNOWN_TEST_QUEUE, mcp: null, listen: null });
 const ACCESS_TOKEN_KEY = "token";
 /**
  * The separate Knowledge credential of earlier versions. Knowledge now reads and writes with the session's own
@@ -272,7 +273,7 @@ export function useDashboard(sessionsActive = false) {
       // The holders' names come back with the projects.
       owed.current = mergePlan(owed.current, { capacity: true });
       setListedSession(null);
-      update(current => ({ ...current, projects: [], capacity: { ...current.capacity, holders: [] } }));
+      update(current => ({ ...current, projects: [], capacity: current.capacity && { ...current.capacity, holders: [] } }));
       setIncompleteProjects([]);
       setRegistryParents(NO_PARENTS);
       setRegistryViews(NO_VIEWS);
