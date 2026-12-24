@@ -249,9 +249,9 @@ The project/worktree interface has since adopted this direction; the approved
 mock remains a design reference rather than a claim that every proposed flow
 has shipped.
 
-The dashboard uses shadcn/ui source components with the `new-york` style,
-Radix primitives, Tailwind CSS, and CSS-variable design tokens. It is dark-first
-for a developer-tool context while retaining a light/system theme option.
+The dashboard uses shadcn/ui source components with the `radix-nova` style,
+Radix primitives, Tailwind CSS, and CSS-variable design tokens. It is dark by
+default for a developer-tool context and offers a light theme.
 
 The interface supports Polish and English through an owned, typed translation
 layer with no hosted localization dependency. English is the default and
@@ -259,10 +259,8 @@ fallback language. A visible control persists manual preference locally, and API
 requests carry the selected language so controller errors match the dashboard.
 CLI output follows the operating-system locale.
 
-Only components used by an implemented flow are added to the repository. The
-initial set covers buttons, cards, badges, tables, dialogs, destructive
-confirmations, tabs, selects, tooltips, scroll areas, skeletons, alerts, and a
-responsive sheet. Reservation and runtime states always combine color with
+Only components used by an implemented flow are added to the repository.
+Reservation and runtime states always combine color with
 text and an icon so meaning does not depend on color perception.
 
 ## MVP
@@ -313,7 +311,7 @@ design is in `docs/reservations-and-mcp.md`.
 - Keep finite test jobs separate from long-lived server state. Bound them with
   a global queue limit and permit at most one active run per worktree.
 - Build the dashboard from owned shadcn/ui source components using the
-  `new-york` Radix variant, Tailwind CSS, and token-based theming.
+  `radix-nova` style, Tailwind CSS, and token-based theming.
 - Include visible reservations in MVP. Human locks may be indefinite; agent
   leases expire and renew. Force release remains a human UI/CLI action.
 - Serve authenticated MCP Streamable HTTP on a dedicated loopback listener in

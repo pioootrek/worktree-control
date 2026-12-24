@@ -37,6 +37,10 @@ in `THIRD_PARTY_NOTICES.md`.
 The document reader adds `react-markdown@10.1.0` and `remark-gfm@4.0.1`,
 both MIT-licensed, with their parsing dependencies included in the counts above.
 
+The command palette adds `cmdk@1.1.1` (MIT, checked on 2026-12-24 in the
+installed package). The counts above are older than this package and other
+lockfile changes, so repeat the review before the next release.
+
 Three transitive entries need explicit attention during package releases:
 
 - `caniuse-lite@1.0.30001810` contains compatibility data under CC-BY-4.0.

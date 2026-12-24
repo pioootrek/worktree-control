@@ -851,6 +851,7 @@ intended to remain complete and independent. Read Knowledge memory `570757852db1
 | Guide | What it covers |
 | --- | --- |
 | [Authentication](docs/authentication.md) | Tokens, open mode, agent credentials, optional accounts, security fence and recovery |
+| [Dashboard](https://github.com/pioootrek/worktree-control/blob/main/docs/dashboard.md) | Views, project choice, command palette and shortcuts (authorization integration branch) |
 | [User service](docs/user-service.md) | Installation, lifecycle, logs and removal |
 | [Installation](docs/package-trial.md) | npm install, verified tarball, checksums, user-prefix installation and the 0.1.1 → 0.2.0 upgrade |
 | [Changelog](CHANGELOG.md) | Release notes, the rename from worktree-switcher, platform status and known limitations |

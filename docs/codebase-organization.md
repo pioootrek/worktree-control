@@ -20,8 +20,9 @@ are not a claim that the directory migration is complete.
 
 | Responsibility | Current location | Destination when extracted |
 | --- | --- | --- |
-| Pages, layouts, dashboard composition | `src/app/`, `src/features/dashboard/`, feature compositions in `src/features/<area>/` | Keep new feature UI, hooks, and API clients with their area |
-| Reusable UI controls | `src/components/ui/` | Keep here; feature-specific composition stays with its feature |
+| Page, shell and views | `src/app/`, `src/features/shell/` (frame, list of views, addresses), `src/features/commands/` (palette, shortcuts), feature compositions in `src/features/<area>/` | Keep new feature UI, hooks, and API clients with their area; a view imports nothing of the shell |
+| Session and data of the dashboard | `src/features/dashboard/`, `src/features/account/`, `src/features/events/` | Keep one `useWorkspace` for every kind of session |
+| Reusable UI controls | `src/components/ui/` (shadcn), `src/components/` (shared presentation such as `Verdict` and `DiffView`) | Keep here; feature-specific composition stays with its feature |
 | Application operations | `src/server/modules/` (including lifecycle, runtime, verification, identity, authentication and knowledge), remaining operations in `src/server/control-service.ts` | Extract the next touched workflow behind the existing facade |
 | Authorization decision and operation registry | `src/server/modules/operations/` and `src/shared/contracts/operations.ts`, not yet used by any transport | Target of every HTTP, MCP and CLI operation in the auth unification; follow [the authorization contract](authorization-contract.md) and [operation dispositions](authorization-operation-dispositions.md) |
 | HTTP and MCP adapters | `src/server/http-server.ts`, `src/server/mcp-http-server.ts`, `src/server/mcp-diagnostics*.ts`; the MCP session runtime and knowledge tools under `src/server/transports/mcp/`; other extracted handlers under `src/server/transports/` | Move the next touched route/tool family under `src/server/transports/` |

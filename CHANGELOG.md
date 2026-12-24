@@ -18,9 +18,18 @@ pre-1.0: the CLI, configuration and data model may change between minor versions
 
 ### Changed
 
+- **One dashboard for every session on the authorization integration branch.**
+  Accounts and installation sessions use the same views, each limited to what
+  the session may do. The separate account dashboard is gone. **Configuration**
+  and **System** replace the project settings dialogs and the scattered
+  administration panels. A command palette, keyboard shortcuts, copy buttons
+  and line-by-line comparisons are new. Worktrees are read from Git when a view
+  needs them, and disk use is measured only on request. See
+  [Find your way in the dashboard](https://github.com/pioootrek/worktree-control/blob/main/docs/dashboard.md).
+
 - **The dashboard snapshot is gone on the authorization integration branch.**
   `GET /api/dashboard`, `GET /api/dashboard/live`, `GET /api/events` and
-  `POST /api/projects/<id>/metadata/refresh` answer 404. Both dashboards use the
+  `POST /api/projects/<id>/metadata/refresh` answer 404. The dashboard uses the
   shared operations and the new `events.subscribe` stream, and each event
   refreshes only what it names. `project.worktrees` also reads one registration
   and long worktree lists, and with `insights` returns the last commit, merge
