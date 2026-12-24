@@ -127,11 +127,11 @@ function fixture(options: { configured?: boolean } = {}) {
     granted?: (grants: Parameters<SystemOperationPorts["read"]>[1]) => void; answer?: (raw: unknown) => unknown;
   } = {};
   const answered = <T>(raw: T): T => hooks.answer ? hooks.answer(raw) as T : raw;
-  const prepare = <T extends object>(preparation: T) => {
+  const prepare = () => {
     expect(world.admission.admitted).toBe(false);
     calls.push("prepare");
     hooks.prepared?.();
-    return { release() { calls.push("release"); }, ...preparation };
+    return { release() { calls.push("release"); } };
   };
   const admittedWrite = <T>(commit: () => void, value: T): T => {
     expect(world.admission.admitted).toBe(true);
@@ -159,12 +159,12 @@ function fixture(options: { configured?: boolean } = {}) {
       return admittedWrite(() => undefined, { ...capacity, enabled: input.enabled, limit: input.limit });
     },
     async prepareStorageRefresh(input) {
-      return prepare({ queue(requester: WorkRequester, commit: () => void) {
+      return { ...prepare(), queue(requester: WorkRequester, commit: () => void) {
         return admittedWrite(() => { commit(); work.push(requester); }, { registrationId: input.registrationId, worktreePath: input.worktreePath, outcome: "queued" as const });
-      } });
+      } };
     },
     async prepareCacheDeletion(input) {
-      return prepare({ async remove(principal: StoredPrincipal, commit: () => Promise<void>) {
+      return { ...prepare(), async remove(principal: StoredPrincipal, commit: () => Promise<void>) {
         expect(world.admission.admitted).toBe(false);
         hooks.beforeCommit?.();
         await commit();
@@ -172,12 +172,12 @@ function fixture(options: { configured?: boolean } = {}) {
         calls.push("effect");
         hooks.committed?.();
         return answered({ registrationId: input.registrationId, worktreePath: input.worktreePath, cache: "next" as const, removed: true });
-      } });
+      } };
     },
     async prepareGodotWeb(input) {
-      return prepare({ write(principal: StoredPrincipal, _release: ReleaseContext, commit: () => void) {
+      return { ...prepare(), write(principal: StoredPrincipal, _release: ReleaseContext, commit: () => void) {
         return admittedWrite(() => { commit(); by.push(principal); }, { registrationId: input.registrationId, configured: input.config !== null });
-      } });
+      } };
     },
     rebuildGodotWeb(input, requester, _release, commit) {
       return admittedWrite(() => { commit(); work.push(requester); }, { registrationId: input.registrationId, outcome: "requested" as const });

@@ -70,7 +70,7 @@ function fixture() {
   const gate = new Promise<void>((resolve) => { open = resolve; });
   const cleaner = new AllowlistedWorktreeCacheCleaner();
   const ports = systemPorts(store, {
-    lifecycle, git, processes, storage, logs: nullLogWriter, changed: () => undefined, directories: { list: vi.fn() }, mcp: {} as SystemOptions["mcp"],
+    lifecycle, git: git as unknown as SystemOptions["git"], processes, storage, logs: nullLogWriter, changed: () => undefined, directories: { list: vi.fn() }, mcp: {} as SystemOptions["mcp"],
     cacheCleaner: {
       inspect: (worktreePath, kind) => cleaner.inspect(worktreePath, kind),
       async remove(inspected) { entered(); await gate; await cleaner.remove(inspected); order.push("deleted"); },
