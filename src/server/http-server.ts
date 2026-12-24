@@ -12,11 +12,8 @@ import { createReadStream, existsSync, statSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { extname, join, normalize, resolve, sep } from "node:path";
 
-import type { DashboardLiveResponse, AggregateDashboardResponse as DashboardResponse, DashboardSection, McpStatus, AggregateProjectSnapshot as ProjectSnapshot } from "@/shared/contracts";
-import { ControlService } from "./control-service";
 import { localeFrom } from "../i18n/messages";
 import { localizeServerMessage } from "../i18n/server-errors";
-import { EventStream } from "./events";
 import { resolveControllerAuthentication, type ControllerAuthenticationDependencies } from "./modules/authentication";
 import { databaseAdmissionFailure, directAdmission, type DatabaseAdmission } from "./database-admission";
 import { IdentityError, type AuthenticatedPrincipal, type ControllerAuthentication, type IdentityService } from "./modules/identity";
@@ -33,15 +30,6 @@ const MIME_TYPES: Record<string, string> = {
   ".svg": "image/svg+xml",
   ".woff2": "font/woff2",
 };
-
-type JsonRecord = Record<string, unknown>;
-
-function strictRecord(value: unknown, allowed: readonly string[]): JsonRecord {
-  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Oczekiwano obiektu JSON.");
-  const record = value as JsonRecord;
-  if (Object.keys(record).some((key) => !allowed.includes(key))) throw new Error("Żądanie zawiera nieobsługiwane pole.");
-  return record;
-}
 
 async function readRequestJson(request: IncomingMessage, limit = JSON_LIMIT): Promise<unknown> {
   let size = 0;
@@ -69,56 +57,6 @@ function json(response: ServerResponse, status: number, body: unknown): void {
   response.end(JSON.stringify(body));
 }
 
-function messageFrom(error: unknown): string {
-  if (error instanceof Error) return error.message;
-  return String(error);
-}
-
-function localizedProjectSnapshot(snapshot: ProjectSnapshot, locale: "pl" | "en"): ProjectSnapshot {
-  if (locale === "pl") return snapshot;
-  return {
-      ...snapshot,
-      discoveryError: snapshot.discoveryError
-        ? localizeServerMessage(snapshot.discoveryError, locale)
-        : undefined,
-      runtime: {
-        ...snapshot.runtime,
-        error: snapshot.runtime.error ? localizeServerMessage(snapshot.runtime.error, locale) : null,
-      },
-  };
-}
-
-function localizedDashboard(dashboard: DashboardResponse, locale: "pl" | "en"): DashboardResponse {
-  if (locale === "pl") return dashboard;
-  return {
-    ...dashboard,
-    projects: dashboard.projects.map((snapshot) => localizedProjectSnapshot(snapshot, locale)),
-  };
-}
-
-function parseLiveQuery(url: URL): { projectIds: string[]; sections: DashboardSection[] } {
-  const projectIds = [...new Set(url.searchParams.getAll("project"))];
-  const sections = [...new Set(url.searchParams.getAll("section"))] as DashboardSection[];
-  const allowed: DashboardSection[] = ["runtime", "tests", "storage", "controller"];
-  if (projectIds.length > 128 || projectIds.some((id) => !id || id.length > 160)) throw new Error("Nieprawidłowa lista projektów.");
-  if (sections.length === 0 || sections.some((section) => !allowed.includes(section))) throw new Error("Nieprawidłowy zakres odświeżenia.");
-  return { projectIds, sections };
-}
-
-function localizedLive(response: DashboardLiveResponse, locale: "pl" | "en"): DashboardLiveResponse {
-  if (locale === "pl") return response;
-  return {
-    ...response,
-    projects: response.projects.map((project) => ({
-      ...project,
-      runtime: project.runtime ? {
-        ...project.runtime,
-        error: project.runtime.error ? localizeServerMessage(project.runtime.error, locale) : null,
-      } : undefined,
-    })),
-  };
-}
-
 /**
  * Retired with no alias or fallback, for every method and credential:
  *
@@ -134,14 +72,15 @@ function localizedLive(response: DashboardLiveResponse, locale: "pl" | "en"): Da
  *
  * - D3-7: the run, history, account tests and queue settings routes.
  * - D3-8a: MCP diagnostics, directory browsing, the server limit and the Godot Web and storage subpaths.
+ * - D3-8b: the dashboard snapshot, its live part, the event stream (replaced by `events.subscribe`) and the metadata refresh.
  *
  * The pathname is derived exactly as the legacy router derives it, so every spelling that once
- * reached a handler is refused. `/api/projects/:id/metadata/refresh` stays on the legacy router.
+ * reached a handler is refused.
  */
 const RETIRED_API_PATHS: ReadonlySet<string> = new Set(["/api/runtime/tests", "/api/settings/test-queue", "/api/identity", "/api/runtime/read", "/api/runtime/mutate", "/api/runtime/configuration", "/api/metrics", "/api/projects", "/api/identity/admin", "/api/knowledge",
-  "/api/mcp/diagnostics", "/api/directories", "/api/settings/capacity"]);
-/** Registration removal (D3-3b), the claim, runtime and configuration subpaths (D3-4 through D3-6) and Godot Web and storage (D3-8a). */
-const RETIRED_PROJECT_PATH = /^\/api\/projects\/[^/]+(?:\/(?:operation|reservation|tls|environment|environment-profiles|environment-profile-selection|test-environment-profiles|test-preset-timeouts|test-preset-profiles|godot-web(?:\/rebuild)?|storage\/(?:refresh|cache)))?$/;
+  "/api/mcp/diagnostics", "/api/directories", "/api/settings/capacity", "/api/dashboard", "/api/dashboard/live", "/api/events"]);
+/** Registration removal (D3-3b), the claim, runtime and configuration subpaths (D3-4 through D3-6), Godot Web and storage (D3-8a) and the metadata refresh (D3-8b). */
+const RETIRED_PROJECT_PATH = /^\/api\/projects\/[^/]+(?:\/(?:operation|reservation|tls|environment|environment-profiles|environment-profile-selection|test-environment-profiles|test-preset-timeouts|test-preset-profiles|godot-web(?:\/rebuild)?|storage\/(?:refresh|cache)|metadata\/refresh))?$/;
 
 const RETIRED_TEST_PATH = /^\/api\/(?:test-runs\/[^/]+(?:\/cancel)?|projects\/[^/]+\/(?:tests|(?:test-runs|test-metrics|test-run-comparison)(?:\/[^/]+)?))$/;
 
@@ -195,9 +134,6 @@ function hasValidOrigin(request: IncomingMessage, publicOrigin?: string): boolea
 }
 
 export function createControllerServer(options: {
-  service: ControlService;
-  events: EventStream;
-  mcpStatus: () => McpStatus;
   webRoot: string;
   host: string;
   port: number;
@@ -213,9 +149,8 @@ export function createControllerServer(options: {
   userSchedules?: UserSchedules;
   maintenance?: () => boolean;
   /**
-   * Each API request runs as one admitted operation. Body reads, project
-   * serialization, process readiness, Git and other long waits inside release
-   * admission (`idle`); SSE subscriptions return after registration.
+   * Each API request outside `/api/operations` runs as one admitted
+   * operation. Body reads and other long waits inside release admission (`idle`).
    */
   admission?: DatabaseAdmission;
   operations?: OperationsHttpRuntime;
@@ -233,7 +168,7 @@ export function createControllerServer(options: {
   };
   const fallbackOrigin = `http://${options.host}:${options.port}`;
   const dependencies = { authentication: options.authentication, identity: options.identity };
-  /** Dashboard and runtime API: the pairing token in legacy mode, the installation token in token mode. */
+  /** Backups and the unknown endpoints: the pairing token in legacy mode, the installation token in token mode. */
   const authenticateRuntime = (request: IncomingMessage): ControllerAuthentication | null => {
     const header = controllerTokenHeader(request);
     const bearer = bearerToken(request);
@@ -326,54 +261,12 @@ export function createControllerServer(options: {
         // `/api/identity/bootstrap` with owner sessions (D3-1a); the first two
         // never reach this router, the last is an unknown endpoint behind
         // runtime authentication below.
-        const runtimeAuthentication = authenticateRuntime(request);
-        if (!runtimeAuthentication) {
+        if (!authenticateRuntime(request)) {
           json(response, 401, { error: localizeServerMessage("Brak prawidłowego klucza dostępu.", locale) });
           return;
         }
         if (request.headers.origin && !hasValidOrigin(request, options.publicOrigin)) {
           json(response, 403, { error: localizeServerMessage("Odrzucono żądanie z obcego originu.", locale) });
-          return;
-        }
-        if (request.method === "GET" && url.pathname === "/api/dashboard") {
-          json(response, 200, {
-            ...localizedDashboard(await options.service.dashboard(), locale),
-            mcp: options.mcpStatus(),
-            authentication: { mode: options.authentication?.mode() ?? "legacy", listen: `${options.host}:${options.port}` },
-          });
-          return;
-        }
-        if (request.method === "GET" && url.pathname === "/api/dashboard/live") {
-          const query = parseLiveQuery(url);
-          json(response, 200, localizedLive({
-            ...options.service.dashboardLive(query.projectIds, query.sections),
-            version: options.events.version(),
-          }, locale));
-          return;
-        }
-        if (request.method === "GET" && url.pathname === "/api/events") {
-          response.writeHead(200, {
-            "Cache-Control": "no-cache, no-transform",
-            Connection: "keep-alive",
-            "Content-Type": "text/event-stream",
-            "X-Accel-Buffering": "no",
-          });
-          // Invalid optional knowledge credentials must not interrupt runtime events.
-          const actor = authenticateActor(request)
-            ?? (runtimeAuthentication.kind === "installation" ? runtimeAuthentication.actor : undefined);
-          options.events.add(response, actor && options.identity ? (projectId) => {
-            // authorizeKnowledge rechecks credential expiry, revocation and grants without recording passive usage.
-            options.identity!.authorizeKnowledge(actor, projectId, "knowledge:read");
-          } : undefined);
-          return;
-        }
-        const metadataRefreshMatch = url.pathname.match(/^\/api\/projects\/([^/]+)\/metadata\/refresh$/);
-        if (request.method === "POST" && metadataRefreshMatch) {
-          strictRecord(await readJson(request), []);
-          const projectId = decodeURIComponent(metadataRefreshMatch[1]);
-          const snapshot = await options.service.refreshProjectMetadata(projectId);
-          options.events.publish({ kinds: ["metadata", "storage"], projectIds: [projectId] });
-          json(response, 200, { snapshot: localizedProjectSnapshot(snapshot, locale) });
           return;
         }
         json(response, 404, { error: localizeServerMessage("Nie znaleziono endpointu.", locale) });
@@ -394,10 +287,7 @@ export function createControllerServer(options: {
         json(response, admissionFailure.status, { code: admissionFailure.code, error: admissionFailure.code });
         return;
       }
-      const rawMessage = messageFrom(error);
-      const conflict = /zajęty|zablokowany|osiągnięto limit|UNIQUE constraint/i.test(rawMessage);
-      const message = localizeServerMessage(rawMessage, locale);
-      json(response, conflict ? 409 : 400, { error: message });
+      json(response, 400, { error: localizeServerMessage(error instanceof Error ? error.message : String(error), locale) });
     }
   };
 
@@ -406,7 +296,6 @@ export function createControllerServer(options: {
     server,
     async close() {
       operations?.stop();
-      options.events.close();
       await closeServer();
       await operations?.drain();
     },

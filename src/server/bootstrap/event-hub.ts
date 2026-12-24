@@ -27,6 +27,21 @@ export interface EventChange {
 }
 
 /**
+ * What a project or registration mutation changed for one affected parent. A
+ * detached registration resolves no more and a moved one resolves only to its
+ * new project, so the project is named too, for the readers who lose it.
+ */
+export function projectMutationChange(projectId: string | null, registrationId: string | null, operationId: string): EventChange {
+  const detached = operationId === "registration.detach";
+  const nameProject = registrationId === null || detached || operationId === "registration.move";
+  return {
+    kinds: ["topology", "metadata"],
+    registrationIds: registrationId === null || detached ? [] : [registrationId],
+    projectIds: nameProject && projectId !== null ? [projectId] : [],
+  };
+}
+
+/**
  * The source of `events.subscribe` (D3-8b). Publishing only marks bounded sets
  * and arms timers: it never waits, never uses or joins an admission, and works
  * the same inside and outside an admitted operation. Authorization happens

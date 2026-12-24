@@ -5,12 +5,12 @@ import type { LogWriter } from "../log-writer";
 import { AuthenticationProviderError, type VerifiedProviderSession } from "../modules/authentication";
 import {
   AgentTokenVerifier, CoalescingWorktreeDiscovery, CompositeCredentialVerifier, createAccountOperations, createAccountProviderOperations, createAccountTokenOperations,
-  createConfigurationOperations, createCoordinationOperations, createKnowledgeAttachmentOperations, createKnowledgeContentOperations, createKnowledgeWrites, createListenerBoundary, createProjectMutations, createProjectReads, createProjectWait,
+  createConfigurationOperations, createCoordinationOperations, createEventsSubscribe, createKnowledgeAttachmentOperations, createKnowledgeContentOperations, createKnowledgeWrites, createListenerBoundary, createProjectMutations, createProjectReads, createProjectWait,
   createRoleOperations, createRuntimeOperations, createSystemOperations, createTestRunOperations, InstallationVerifier, OperationError, OperationRegistry, OperationRunner, ProviderSessionVerifier, sessionDescribe,
   sqliteGrants, SqliteResourceResolver, admissionFailureOf, classify, coordinationFacts, currentAuthorityWithCredential, mintOfflineContext, publicError,
   resolveAcceptance,
   type AccountProviderPort, type Actor, type AuthenticationContext, type CoordinationKind, type CoordinationPresentation, type CoordinationPurpose,
-  type CoordinationRow, type ListenerBoundary, type OperationRuntime, type PresentedCredentials,
+  type CoordinationRow, type EventSource, type ListenerBoundary, type OperationRuntime, type PresentedCredentials,
   type ProviderDecisionPhase, type RegistrationPlacementReader, type SystemOperationPorts, type TestRunOperationPorts, type WorktreeGit,
 } from "../modules/operations";
 import { StatusWaitPool } from "../modules/status";
@@ -180,6 +180,8 @@ export interface OperationsRuntimeOptions {
   testRuns?: TestRunOperationPorts;
   /** The online controller's storage, capacity, log, diagnostics, directory and Godot Web owners (D3-8a). Partial compositions fail closed. */
   system?: SystemOperationPorts;
+  /** The online controller's event hub (D3-8b). Absent: `events.subscribe` stays registered and refuses as `stream_closed`. */
+  events?: EventSource;
 }
 
 /** Never substitute an empty claim slot, an idle process or an uncoordinated hold. */
@@ -334,6 +336,7 @@ export function buildOperationsRuntime(options: OperationsRuntimeOptions) {
   const tests = createTestRunOperations(options.testRuns, pool);
   for (const operation of Object.values(tests)) registry.register(operation);
   for (const operation of Object.values(createSystemOperations(options.system))) registry.register(operation);
+  registry.register(createEventsSubscribe({ source: options.events ?? { subscribe: () => "closed" }, resolver: runtime.resolver }));
   // The project and registration mutations (D3-3b): the six D3-3a definitions over bootstrap's ports, in every supported
   // mode; each excludes the worker listener. Without configured options they stay registered and refuse unavailable.
   const configuredMutations = options.projectMutations;

@@ -79,7 +79,8 @@ export async function listenAdminSocket(
         catch { throw new ProviderAdminError("invalid_input"); }
         // Retired commands are terminal even when the supplied handler accepts arbitrary input.
         if (typeof body === "object" && body !== null && "command" in body
-          && (body.command === "identity-admin" || body.command === "test-run-admin" || body.command === "mcp-diagnostics")) {
+          && (body.command === "identity-admin" || body.command === "test-run-admin" || body.command === "mcp-diagnostics"
+            || body.command === "project")) {
           return reply(404, { error: "Unknown admin operation." });
         }
         provider = typeof body === "object" && body !== null && "command" in body && body.command === "auth-provider";
