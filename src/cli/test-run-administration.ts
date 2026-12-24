@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 
-import { AdminRequestError, requestAdminSocket } from "../server/admin-socket";
+import { ADMIN_UNAVAILABLE, AdminRequestError, requestAdminSocket } from "../server/admin-socket";
 import { TEST_RUN_ADMIN_COMMAND, TEST_RUN_ADMIN_MAX_WAIT_MS } from "../server/bootstrap/test-run-administration";
 
 export const TEST_RUN_USAGE = [
@@ -21,7 +21,7 @@ const MAX_RUN_TIMEOUT_SECONDS = 4 * 3_600;
 const WAIT_POLL_MS = 3_000;
 /** A controller restart closes the socket briefly; a longer outage fails the wait. */
 const WAIT_OUTAGE_GRACE_MS = 60_000;
-const OUTAGE_CODES = new Set(["ENOENT", "ECONNREFUSED", "ENOTSOCK", "ECONNRESET", "admin_timeout", "maintenance"]);
+const OUTAGE_CODES = new Set(["ENOENT", "ECONNREFUSED", "ENOTSOCK", "ECONNRESET", "admin_timeout", "maintenance", ADMIN_UNAVAILABLE]);
 
 /**
  * Exit codes: 0 confirmed (found for inspect, every run passed for wait), 2 pending, 3 unresolved or not found,

@@ -39,8 +39,8 @@ one hour. It repeats the read-only inspection every three seconds, writes no
 audit record and never changes a run, so stopping the command leaves the runs
 queued or running. Each line has the phase, exit code, process outcome and
 source attribution, and appears as soon as its run settles. When several exit
-codes apply, 3 takes precedence over 2, and 2 over 4. A controller restart is
-tolerated for up to one minute.
+codes apply, 3 takes precedence over 2, and 2 over 4. A controller restart,
+including its shutdown phase, is tolerated for up to one minute.
 
 An agent on the controller's host can start it as a background command and be
 woken once, instead of repeating the 20-second MCP `wait_for_status_change`.

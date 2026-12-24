@@ -5,7 +5,7 @@ import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { Worktree } from "@/shared/contracts";
-import { listenAdminSocket, requestAdminSocket } from "../server/admin-socket";
+import { AdminRequestError, listenAdminSocket, requestAdminSocket } from "../server/admin-socket";
 import { parseTestRunAdminRequest, testRunAdminHandler } from "../server/bootstrap/test-run-administration";
 import { admissionOf } from "../server/database-admission";
 import { nullLogWriter } from "../server/log-writer";
@@ -169,6 +169,10 @@ describe("test-run CLI", () => {
       return { found: true, run: { phase: "passed" }, resolution: { state: "confirmed", reason: "finalized" } };
     };
     expect(await runTestRunCommand(["wait", "run-1"], "/unused", { ...capture(), ...timing, request: restarted })).toBe(0);
+    const closing = new AdminRequestError("admin_unavailable", "Admin operation unavailable.");
+    const answers: Array<() => unknown> = [() => { throw closing; }, () => { throw down; }, () => ({ found: true, run: { phase: "passed" }, resolution: { state: "confirmed", reason: "finalized" } })];
+    expect(await runTestRunCommand(["wait", "run-1"], "/unused", { ...capture(), ...timing, request: async () => answers.shift()!() })).toBe(0);
+    expect(answers).toEqual([]);
     clock = 0;
     await expect(runTestRunCommand(["wait", "run-1"], "/unused", { ...capture(), ...timing, request: async () => { throw down; } }))
       .rejects.toMatchObject({ code: "controller_unavailable" });
