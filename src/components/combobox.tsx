@@ -17,35 +17,54 @@ export interface ComboboxItem {
   icon?: LucideIcon;
   /** A short state at the end of the row, in words and not only in colour. */
   state?: ReactNode;
+  /** The `ComboboxGroup` it stands in. Items without one come first. */
+  group?: string;
 }
+
+export interface ComboboxGroup {
+  id: string;
+  /** Its heading, searched with every item in it. */
+  label: string;
+  /** Said in place of the items of a group without any. */
+  note?: string;
+}
+
+interface ComboboxAction { label: string; icon: LucideIcon; run: () => void }
 
 interface ComboboxProps {
   label: string;
   items: readonly ComboboxItem[];
+  /** In their order; left out, the items make one list. */
+  groups?: readonly ComboboxGroup[];
   value: string | null;
   onValueChange: (value: string) => void;
   /** Shown while no item is chosen. */
   placeholder: string;
-  /** One action below the list, such as project management. It runs when the list has closed. */
-  action?: { label: string; icon: LucideIcon; run: () => void };
+  /** What the list offers below its items, such as project management. It runs when the list has closed. */
+  actions?: readonly ComboboxAction[];
   disabled?: boolean;
   triggerRef?: Ref<HTMLButtonElement>;
   className?: string;
 }
 
 /** A searchable choice of one item. */
-export function Combobox({ label, items, value, onValueChange, placeholder, action, disabled, triggerRef, className }: ComboboxProps) {
+export function Combobox({ label, items, groups = [], value, onValueChange, placeholder, actions = [], disabled, triggerRef, className }: ComboboxProps) {
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
-  const runAction = useRef(false);
+  const chosenAction = useRef<ComboboxAction | null>(null);
   const labelId = useId();
   const valueId = useId();
 
   const selected = items.find((item) => item.value === value);
-  const matches = rankBySearch(items, query, (item) => item.detail ? [item.label, item.detail] : [item.label]);
+  const groupLabel = (id: string | undefined) => groups.find((group) => group.id === id)?.label;
+  const matches = rankBySearch(items, query, (item) => [item.label, item.detail, groupLabel(item.group)].filter((text) => text !== undefined));
+  const notes = rankBySearch(groups.filter(({ id, note }) => note && !items.some((item) => item.group === id)), query, (group) => [group.label]);
+  const sections = [
+    { id: "", label: undefined, note: undefined, items: matches.filter((item) => groupLabel(item.group) === undefined) },
+    ...groups.map((group) => ({ ...group, note: notes.includes(group) ? group.note : undefined, items: matches.filter((item) => item.group === group.id) })),
+  ].filter((section) => section.items.length > 0 || section.note);
   const SelectedIcon = selected?.icon;
-  const ActionIcon = action?.icon;
   const changeOpen = (next: boolean) => { setOpen(next); if (next) setQuery(""); };
 
   // Modal, so that the list also scrolls when the combobox stands in a dialog.
@@ -73,8 +92,8 @@ export function Combobox({ label, items, value, onValueChange, placeholder, acti
         aria-label={label}
         className="max-h-(--radix-popover-content-available-height) w-[calc(100vw-1rem)] gap-0 overflow-hidden p-0 sm:w-[max(var(--radix-popover-trigger-width),24rem)]"
         onCloseAutoFocus={() => {
-          if (!runAction.current) return;
-          runAction.current = false;
+          const action = chosenAction.current;
+          chosenAction.current = null;
           // Radix focuses the trigger right after this handler; what the action opens starts from there.
           if (action) queueMicrotask(action.run);
         }}
@@ -82,9 +101,10 @@ export function Combobox({ label, items, value, onValueChange, placeholder, acti
         <Command label={label} defaultValue={value ?? undefined}>
           <CommandInput value={query} onValueChange={setQuery} placeholder={t("commands.choice.search")} />
           <CommandList label={label} className="max-h-80">
-            {matches.length > 0 && (
-              <CommandGroup>
-                {matches.map((item) => {
+            {sections.map((section) => (
+              <CommandGroup key={section.id} heading={section.label}>
+                {section.note && <p className="px-2 pb-1.5 text-xs text-muted-foreground">{section.note}</p>}
+                {section.items.map((item) => {
                   const Icon = item.icon;
                   return (
                     <CommandItem
@@ -103,16 +123,18 @@ export function Combobox({ label, items, value, onValueChange, placeholder, acti
                   );
                 })}
               </CommandGroup>
-            )}
+            ))}
           </CommandList>
-          <CommandEmpty>{matches.length === 0 && (query.trim() ? t("commands.noMatch", { query: query.trim() }) : t("commands.choice.none"))}</CommandEmpty>
+          <CommandEmpty>{sections.length === 0 && (query.trim() ? t("commands.noMatch", { query: query.trim() }) : t("commands.choice.none"))}</CommandEmpty>
         </Command>
-        {action && (
+        {actions.length > 0 && (
           <div className="border-t p-1">
-            <Button variant="ghost" className="w-full justify-start px-2 font-normal" onClick={() => { runAction.current = true; setOpen(false); }}>
-              {ActionIcon && <ActionIcon aria-hidden />}
-              {action.label}
-            </Button>
+            {actions.map((action) => (
+              <Button key={action.label} variant="ghost" className="w-full justify-start px-2 font-normal" onClick={() => { chosenAction.current = action; setOpen(false); }}>
+                <action.icon aria-hidden />
+                {action.label}
+              </Button>
+            ))}
           </div>
         )}
       </PopoverContent>

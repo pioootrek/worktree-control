@@ -19,6 +19,8 @@ interface CommandsContextValue {
   registry: CommandRegistry;
   openPalette: (origin: HTMLElement | null) => void;
   openShortcuts: () => void;
+  /** The same for a control: focus returns to `origin`. */
+  openShortcutsFrom: (origin: HTMLElement | null) => void;
 }
 
 const CommandsContext = createContext<CommandsContextValue | null>(null);
@@ -52,6 +54,8 @@ export function CommandsProvider({ children }: { children: ReactNode }) {
     paletteOrigin.current = origin;
     setDialog({ kind: "palette", commandId });
   }, []);
+
+  const showShortcuts = useCallback(() => setDialog({ kind: "shortcuts" }), []);
 
   const runFrom = useCallback((origin: HTMLElement | null, run: () => void) => {
     stopFocusReturn.current?.();
@@ -109,8 +113,9 @@ export function CommandsProvider({ children }: { children: ReactNode }) {
   const value = useMemo<CommandsContextValue>(() => ({
     registry,
     openPalette: (origin) => showPalette(origin, null),
-    openShortcuts: () => setDialog({ kind: "shortcuts" }),
-  }), [registry, showPalette]);
+    openShortcuts: showShortcuts,
+    openShortcutsFrom: (origin) => runFrom(origin, showShortcuts),
+  }), [registry, runFrom, showPalette, showShortcuts]);
 
   return (
     <CommandsContext.Provider value={value}>
@@ -162,6 +167,9 @@ export function useCommands(group: CommandGroup, commands: readonly Command[]) {
   useEffect(() => { registry.set(order, group, commands); }, [commands, group, order, registry]);
   useEffect(() => () => registry.remove(order), [order, registry]);
 }
+
+/** Opens the shortcut list for a control; call it once no other overlay holds the focus. */
+export const useOpenShortcuts = () => useCommandsContext().openShortcutsFrom;
 
 /** The visible way to the palette. On a narrow screen only its icon shows. */
 export function CommandPaletteButton() {

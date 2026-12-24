@@ -1,11 +1,13 @@
-import { BookOpen, ChartNoAxesGantt, FlaskConical, Gauge, GitBranch, HardDrive, KeyRound, ScrollText, SlidersHorizontal, Users, type LucideIcon } from "lucide-react";
+import {
+  BookOpen, ChartNoAxesGantt, FlaskConical, Gauge, GitBranch, HardDrive, KeyRound, ScrollText, ShieldCheck, SlidersHorizontal, UserCog, Users, type LucideIcon,
+} from "lucide-react";
 import type { ComponentType } from "react";
 
 import type { SessionAccess } from "@/features/dashboard/session-access";
 import type { WorkspaceSession } from "@/features/dashboard/workspace-session";
 import type { TranslationKey } from "@/i18n/messages";
 import type { Permission } from "@/shared/contracts/operations";
-import { AccountsPage } from "./accounts-page";
+import { AccountsPage, RolesPage, SecurityPage } from "./accounts-page";
 import { ConfigurationPage } from "./configuration-page";
 import { SystemPage } from "./system-page";
 import type { ViewId } from "./view-address";
@@ -23,39 +25,45 @@ export interface ViewDef {
   key: string;
   /** Shows registrations, so the project choice applies to it. */
   ofProjects: boolean;
-  /** Left out of the sidebar, the palette and the shortcuts where this is false. */
-  offered: (access: SessionAccess, kind: Kind) => boolean;
-  /** What a session it is not offered to lacks; null when it is a matter of the kind of session. */
+  /** The kinds of session that have it; left out, every kind. */
+  kinds?: readonly Kind[];
+  /** Whether the session may use it; without it the view is left out of the sidebar, the palette and the shortcuts. */
+  offered: (access: SessionAccess) => boolean;
+  /** What a session it is not offered to lacks. */
   permission: Permission | null;
+  /** Reached from the user menu instead of the sidebar. */
+  inUserMenu?: boolean;
   Page: ComponentType<ViewProps>;
 }
 
 const always = () => true;
-const signedInByInstallation = (kind: Kind) => kind !== "account";
+const inAnyProject = (permission: Parameters<SessionAccess["any"]>[0]) => (access: SessionAccess) => access.any(permission) !== "denied";
+const inInstallation = (permission: Parameters<SessionAccess["installation"]>[0]) => (access: SessionAccess) => access.installation(permission) !== "denied";
+const either = (...rules: readonly ViewDef["offered"][]) => (access: SessionAccess) => rules.some(rule => rule(access));
 
 export const VIEWS: readonly ViewDef[] = [
-  { id: "worktrees", icon: GitBranch, label: "dashboard.navWorktrees", key: "w", ofProjects: true, offered: always, permission: null, Page: WorktreesPage },
-  { id: "tests", icon: FlaskConical, label: "dashboard.navTests", key: "t", ofProjects: true, offered: access => access.any("tests:read") !== "denied", permission: "tests:read", Page: TestsPage },
-  { id: "analysis", icon: ChartNoAxesGantt, label: "dashboard.navAnalysis", key: "a", ofProjects: true, offered: access => access.any("tests:read") !== "denied", permission: "tests:read", Page: AnalysisPage },
-  { id: "resources", icon: HardDrive, label: "dashboard.navResources", key: "r", ofProjects: true, offered: access => access.any("project:read") !== "denied", permission: "project:read", Page: ResourcesPage },
-  { id: "logs", icon: ScrollText, label: "project.logs", key: "l", ofProjects: true, offered: access => access.any("logs:read") !== "denied", permission: "logs:read", Page: LogsPage },
+  // Whoever may only create projects adds the first one here.
+  { id: "worktrees", icon: GitBranch, label: "dashboard.navWorktrees", key: "w", ofProjects: true, offered: either(inAnyProject("project:read"), inInstallation("projects:create")), permission: "project:read", Page: WorktreesPage },
+  { id: "tests", icon: FlaskConical, label: "dashboard.navTests", key: "t", ofProjects: true, offered: inAnyProject("tests:read"), permission: "tests:read", Page: TestsPage },
+  { id: "analysis", icon: ChartNoAxesGantt, label: "dashboard.navAnalysis", key: "a", ofProjects: true, offered: inAnyProject("tests:read"), permission: "tests:read", Page: AnalysisPage },
+  { id: "resources", icon: HardDrive, label: "dashboard.navResources", key: "r", ofProjects: true, offered: inAnyProject("project:read"), permission: "project:read", Page: ResourcesPage },
+  { id: "logs", icon: ScrollText, label: "project.logs", key: "l", ofProjects: true, offered: inAnyProject("logs:read"), permission: "logs:read", Page: LogsPage },
+  // Values and the detaching of a registration have permissions of their own, and a role with values alone lists no project.
+  { id: "configuration", icon: SlidersHorizontal, label: "dashboard.navConfiguration", key: "c", ofProjects: true, offered: always, permission: null, Page: ConfigurationPage },
+  { id: "knowledge", icon: BookOpen, label: "knowledge.title", key: "k", ofProjects: false, offered: inAnyProject("knowledge:read"), permission: "knowledge:read", Page: KnowledgePage },
+  { id: "vault", icon: KeyRound, label: "dashboard.navVault", key: "v", ofProjects: true, kinds: ["installation", "open"], offered: always, permission: null, Page: VaultPage },
   {
-    id: "configuration", icon: SlidersHorizontal, label: "dashboard.navConfiguration", key: "c", ofProjects: true, permission: "config:read",
-    // Its values and the detaching of a registration have permissions of their own.
-    offered: access => (["config:read", "secrets:read", "secrets:write", "project:manage"] as const).some(permission => access.any(permission) !== "denied"),
-    Page: ConfigurationPage,
-  },
-  { id: "knowledge", icon: BookOpen, label: "knowledge.title", key: "k", ofProjects: false, offered: access => access.any("knowledge:read") !== "denied", permission: "knowledge:read", Page: KnowledgePage },
-  { id: "vault", icon: KeyRound, label: "dashboard.navVault", key: "v", ofProjects: true, offered: (_access, kind) => signedInByInstallation(kind), permission: null, Page: VaultPage },
-  {
-    id: "system", icon: Gauge, label: "layout.system", key: "s", ofProjects: false, permission: "diagnostics:read",
-    // The installation's view also holds the backups, which have credentials of their own.
-    offered: (access, kind) => signedInByInstallation(kind) || (["diagnostics:read", "capacity:read"] as const).some(permission => access.installation(permission) !== "denied"),
+    id: "system", icon: Gauge, label: "layout.system", key: "s", ofProjects: false, permission: "project:read",
+    // Whoever reads a project sees how many servers and tests may run.
+    offered: either(inAnyProject("project:read"), inInstallation("capacity:read"), inInstallation("diagnostics:read")),
     Page: SystemPage,
   },
-  {
-    id: "accounts", icon: Users, label: "accountAdmin.title", key: "u", ofProjects: false, permission: "accounts:manage",
-    offered: (access, kind) => signedInByInstallation(kind) && access.installation("accounts:manage") !== "denied",
-    Page: AccountsPage,
-  },
+  { id: "accounts", icon: Users, label: "accountAdmin.title", key: "u", ofProjects: false, offered: inInstallation("accounts:manage"), permission: "accounts:manage", Page: AccountsPage },
+  { id: "roles", icon: UserCog, label: "account.tab.roles", key: "o", ofProjects: false, kinds: ["account"], offered: inAnyProject("roles:manage"), permission: "roles:manage", Page: RolesPage },
+  { id: "security", icon: ShieldCheck, label: "account.tab.security", key: "y", ofProjects: false, kinds: ["account"], offered: always, permission: null, inUserMenu: true, Page: SecurityPage },
 ];
+
+export const existsFor = ({ kinds }: ViewDef, kind: Kind) => kinds === undefined || kinds.includes(kind);
+
+/** The view of an address that names none: the first one of the sidebar the session may use. */
+export const firstView = (views: readonly ViewDef[]): ViewId => views.find(({ inUserMenu }) => !inUserMenu)?.id ?? "configuration";

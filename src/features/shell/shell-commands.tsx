@@ -46,7 +46,7 @@ interface ShellCommandsProps {
 export function ShellCommands({ workspace, views, onOpenView, onChooseProject, onChooseWorktree, current, openProjectDialog, mayCreateProject, theme, onSignOut }: ShellCommandsProps) {
   const { t, locale, setLocale } = useI18n();
   const host = useWorktreeActionHost();
-  const { data: { projects }, registryViews, notify } = workspace;
+  const { data: { projects }, registryProjects, registryViews, refreshList, notify } = workspace;
 
   useCommands("worktree", useMemo(() => {
     const snapshot = current && projects.find(({ project }) => project.id === current.registrationId);
@@ -72,23 +72,25 @@ export function ShellCommands({ workspace, views, onOpenView, onChooseProject, o
   useCommands("projects", useMemo(() => {
     const commands: Command[] = [];
     if (projects.length > 0) {
+      const parents = new Map(registryProjects.flatMap(({ projectId, name, registrationIds }) => (projectId === null ? [] : registrationIds.map(id => [id, name] as const))));
       commands.push({
         id: "project.choose", title: t("shell.command.project"), icon: FolderGit2, shortcut: "g p",
         choices: [
           { id: `project.choose.${ALL_PROJECTS}`, title: t("projectSwitcher.all"), icon: Layers, run: () => onChooseProject(ALL_PROJECTS) },
           ...projects.map(snapshot => ({
-            id: `project.choose.${snapshot.project.id}`, title: snapshot.project.name, icon: FolderGit2, hint: projectHint(snapshot, registrationState(snapshot, registryViews, t)),
+            id: `project.choose.${snapshot.project.id}`, title: snapshot.project.name, icon: FolderGit2, hint: projectHint(snapshot, parents.get(snapshot.project.id), registrationState(snapshot, registryViews, t)),
             run: () => onChooseProject(snapshot.project.id),
           })),
         ],
       });
     }
+    commands.push({ id: "project.refresh", title: t("shell.refreshList"), icon: RefreshCw, run: refreshList });
     if (openProjectDialog) {
       commands.push({ id: "project.manage", title: t("project.manage"), icon: FolderCog, run: () => openProjectDialog("manage", { trigger: focused() }) });
       if (mayCreateProject) commands.push({ id: "project.create", title: t("add.trigger"), icon: FolderPlus, run: () => openProjectDialog("create", { trigger: focused() }) });
     }
     return commands;
-  }, [mayCreateProject, onChooseProject, openProjectDialog, projects, registryViews, t]));
+  }, [mayCreateProject, onChooseProject, openProjectDialog, projects, refreshList, registryProjects, registryViews, t]));
 
   useCommands("worktrees", useMemo(() => {
     const choices = projects.flatMap(({ project, worktrees }) => worktrees.map(({ path, branch }) => ({
@@ -111,4 +113,5 @@ export function ShellCommands({ workspace, views, onOpenView, onChooseProject, o
   return null;
 }
 
-const projectHint = ({ project }: ConfiguredSnapshot, state: string | undefined) => [state, project.repositoryPath].filter(Boolean).join(" · ") || undefined;
+/** The parent project is named where the registration's own name does not say it. */
+const projectHint = ({ project }: ConfiguredSnapshot, parent: string | undefined, state: string | undefined) => [state, parent === project.name ? undefined : parent, project.repositoryPath].filter(Boolean).join(" · ") || undefined;

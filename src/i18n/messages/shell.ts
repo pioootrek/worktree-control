@@ -10,7 +10,7 @@ const pl = {
   "dashboard.sessionPending": "Sesja kontrolera nie jest jeszcze gotowa.",
   "dashboard.refresh.hiddenTitle": "Projekty nie są wyświetlane",
   "dashboard.refresh.staleTitle": "Projekty mogą być nieaktualne",
-  "dashboard.refresh.refused": "Kontroler odmówił tej sesji odczytu projektów, więc dane projektów są ukryte. Odśwież stronę, aby spróbować ponownie. Jeśli to się powtarza, wyloguj się i zaloguj aktualnym tokenem instalacji.",
+  "dashboard.refresh.refused": "Kontroler odmówił tej sesji odczytu projektów, więc dane projektów są ukryte. Odśwież stronę, aby spróbować ponownie. Jeśli to się powtarza, wyloguj się i zaloguj ponownie.",
   "dashboard.refresh.unavailable": "Kontroler nie może teraz podać listy projektów, więc dane projektów są ukryte. Kolejna próba nastąpi po ponownym połączeniu z kontrolerem albo po powrocie do tego okna. Odśwież stronę, aby spróbować od razu.",
   "dashboard.refresh.untrusted": "Nie udało się zweryfikować listy projektów otrzymanej z kontrolera, więc dane projektów są ukryte. Odśwież stronę, aby spróbować ponownie.",
   "dashboard.refresh.notLoaded": "Nie udało się wczytać danych projektów z kontrolera, więc nic nie jest jeszcze wyświetlane. Kolejna próba nastąpi po ponownym połączeniu z kontrolerem albo po powrocie do tego okna. Odśwież stronę, aby spróbować od razu.",
@@ -87,6 +87,11 @@ const pl = {
   "shell.command.worktree": "Wybierz worktree…",
   "shell.command.notNow": "trwa inna operacja albo stan na to nie pozwala.",
   "shell.copyByHand": "Kopiowanie jest niedostępne. Skopiuj tekst: {value}",
+  "shell.refreshList": "Odśwież listę",
+  "shell.withoutProject": "Bez projektu",
+  "shell.projectWithoutRegistration": "Brak rejestracji w tej instalacji.",
+  "shell.noRegistrations": "Żaden projekt nie ma rejestracji w tej instalacji",
+  "shell.projectRemoved": "„{name}” nie jest już dostępne w tej sesji.",
 } as const;
 
 const en: Record<keyof typeof pl, string> = {
@@ -101,7 +106,7 @@ const en: Record<keyof typeof pl, string> = {
   "dashboard.sessionPending": "The controller session is not ready yet.",
   "dashboard.refresh.hiddenTitle": "Projects are not shown",
   "dashboard.refresh.staleTitle": "Projects may be out of date",
-  "dashboard.refresh.refused": "The controller refused this session's project reads, so no project data is shown. Reload the page to try again. If this keeps happening, sign out and sign in with the current installation token.",
+  "dashboard.refresh.refused": "The controller refused this session's project reads, so no project data is shown. Reload the page to try again. If this keeps happening, sign out and sign in again.",
   "dashboard.refresh.unavailable": "The controller cannot list projects right now, so no project data is shown. The dashboard tries again when the controller reconnects or when you return to this window. Reload the page to try now.",
   "dashboard.refresh.untrusted": "The project list received from the controller could not be verified, so no project data is shown. Reload the page to try again.",
   "dashboard.refresh.notLoaded": "Project data could not be loaded from the controller, so nothing is shown yet. The dashboard tries again when the controller reconnects or when you return to this window. Reload the page to try now.",
@@ -178,6 +183,11 @@ const en: Record<keyof typeof pl, string> = {
   "shell.command.worktree": "Choose worktree…",
   "shell.command.notNow": "another operation is running, or the current state does not allow it.",
   "shell.copyByHand": "Copying is unavailable. Copy this text: {value}",
+  "shell.refreshList": "Refresh list",
+  "shell.withoutProject": "Without a project",
+  "shell.projectWithoutRegistration": "No registration on this installation.",
+  "shell.noRegistrations": "No project has a registration on this installation",
+  "shell.projectRemoved": "{name} is no longer available in this session.",
 };
 
 export const shell = { pl, en };

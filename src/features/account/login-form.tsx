@@ -9,7 +9,7 @@ import { Label } from "@/components/ui/label";
 import { useI18n } from "@/i18n/provider";
 import { AlertTriangle, CheckCircle2, Info, KeyRound, LoaderCircle } from "lucide-react";
 import { AccountApiError, passkeyOptions, passkeyVerify, signIn, totpVerify } from "./account-client";
-import type { SessionLostNotice } from "./account-dashboard";
+import type { SessionLostNotice } from "./session-lost-notice";
 import { serializeAssertion, toCredentialRequestOptions, webAuthnAvailable } from "./webauthn";
 
 type Step = { kind: "password" } | { kind: "totp" };

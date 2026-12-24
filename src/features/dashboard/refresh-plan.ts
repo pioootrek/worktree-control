@@ -142,8 +142,14 @@ const VIEW_READS: Record<ProjectSection, ReadonlyArray<"configuration" | "storag
   analysis: [],
   resources: ["configuration", "storage", "runs"],
   logs: ["configuration"],
-  vault: [],
+  // One registration at a time: with "All projects" the view asks for a choice.
+  configuration: ["configuration", "godotWeb"],
   knowledge: [],
+  vault: [],
+  system: [],
+  accounts: [],
+  roles: [],
+  security: [],
 };
 
 /** A plan whose scopes name listed registrations. */
@@ -189,7 +195,7 @@ export function permittedFlags(plan: Pick<RefreshPlan, "queue" | "capacity" | "m
 
 /** The part of `plan` that the page shows. A scan the user asked for runs wherever it was asked for. */
 export function within(plan: ListedPlan, demand: Demand, ids: readonly string[]): ListedPlan {
-  const shown = new Set(shownOf(demand, ids));
+  const shown = new Set(demand.all && demand.section === "configuration" ? [] : shownOf(demand, ids));
   const reads = VIEW_READS[demand.section];
   return eachScope(plan, (scope, key) => {
     if (key === "details" || key === "worktrees" || key === "outdated") return scope;

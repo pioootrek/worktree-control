@@ -22,7 +22,7 @@ import type { SystemMutationId } from "@/shared/contracts/system-operations";
 import type { McpDiagnosticsDto } from "@/shared/contracts/system-results";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { UNKNOWN_MCP_STATUS } from "./defaults";
-import { completeListing, listedEntries, needsList, projectsToRead, registrationParents, relist } from "./installation-session";
+import { completeListing, listedEntries, listedProjects, needsList, projectsToRead, registrationParents, relist, type ListedProject } from "./installation-session";
 import {
   afterGap, EVERYTHING, isIdle, mergePlan, nextReads, NOTHING, NOTHING_UNREAD, ON_FOCUS, passing, permittedFlags, planAfter, planFor, RETRY_FIRST_MS, RETRY_MAX_MS,
   SCAN_INTERVAL_MS, scannedIn, scopeSize, type Demand, type ListedPlan, type RefreshPlan,
@@ -34,6 +34,7 @@ import type { WorkspaceSession } from "./workspace-session";
 /** No registry read on screen: no registration has a known parent. */
 const NO_PARENTS: ReadonlyMap<string, ProjectId | null> = new Map();
 const NO_REGISTRATIONS: ReadonlySet<string> = new Set();
+const NO_PROJECTS: readonly ListedProject[] = Object.freeze([]);
 /** An account's rights and projects change without an event: they are read again on this timer, which scans nothing. */
 const ACCOUNT_REFRESH_MS = 60_000;
 const NO_DIAGNOSTICS: McpDiagnosticsRead = Object.freeze({ body: null, receivedAt: 0, loading: false, error: null });
@@ -142,6 +143,8 @@ export function useWorkspace(session: WorkspaceSession | null, view: Demand & {
    * expiry, the exact claim a human may force to release), cleared with the cards.
    */
   const [registryViews, setRegistryViews] = useState<RegistrationViews>(NO_VIEWS);
+  /** The projects of the same registry read, also those without a registration; cleared with the cards. */
+  const [registryProjects, setRegistryProjects] = useState(NO_PROJECTS);
   /** The registrations whose worktrees may have changed since they were read. */
   const [outdated, setOutdated] = useState(NO_REGISTRATIONS);
   const [mcpDiagnostics, setMcpDiagnostics] = useState<McpDiagnosticsRead>(NO_DIAGNOSTICS);
@@ -201,6 +204,7 @@ export function useWorkspace(session: WorkspaceSession | null, view: Demand & {
     setIncompleteProjects([]);
     setRegistryParents(NO_PARENTS);
     setRegistryViews(NO_VIEWS);
+    setRegistryProjects(NO_PROJECTS);
     setOutdated(NO_REGISTRATIONS);
     setMcpDiagnostics(NO_DIAGNOSTICS);
     setLoading(true);
@@ -262,6 +266,7 @@ export function useWorkspace(session: WorkspaceSession | null, view: Demand & {
       setIncompleteProjects([]);
       setRegistryParents(NO_PARENTS);
       setRegistryViews(NO_VIEWS);
+      setRegistryProjects(NO_PROJECTS);
     }
     // Fixed, localized text only: a cause's message may carry a raw reason or a controller string.
     const failure: RefreshFailure = refused ? registryFailure(cause) : projectsLoaded.current ? "stale" : "notLoaded";
@@ -481,6 +486,7 @@ export function useWorkspace(session: WorkspaceSession | null, view: Demand & {
       setIncompleteProjects(completed.incomplete);
       setRegistryParents(parents);
       setRegistryViews(registrationViews(completed.items));
+      setRegistryProjects(listedProjects(completed.items));
       update(current => ({
         ...current,
         projects: entries.map(entry => {
@@ -557,6 +563,17 @@ export function useWorkspace(session: WorkspaceSession | null, view: Demand & {
     })();
   }, [readSizes, scan, settleFailure, settleOwed, update, updateRegistration]);
 
+  /**
+   * A request of the session was refused with 401. An account's cookie is gone, so its session ends at once. After a
+   * rotation or mode change of the installation the next listing tells which sign-in it needs.
+   */
+  const loseSession = useCallback((owner: WorkspaceSession) => {
+    if (live.current !== owner) return;
+    if (owner.kind !== "account") { reconcile(owner, { list: true }); return; }
+    resetRequests();
+    owner.end("refused");
+  }, [reconcile, resetRequests]);
+
   // One session starts and ends here. The layout effect leaves no moment in which an answer of the old session reaches
   // the page of the new one; the first reads follow in a microtask, so an effect run twice sends them once.
   useLayoutEffect(() => {
@@ -620,11 +637,10 @@ export function useWorkspace(session: WorkspaceSession | null, view: Demand & {
       onLost() {
         if (owned()) setRefreshFailure(current => keepHiding(current, "connectionLost"));
       },
-      // After a rotation or mode change the registry read shows the sign-in form on 401.
-      onUnauthorized: () => reconcile(session, { list: true }),
+      onUnauthorized: () => loseSession(session),
     });
     return () => stream.close();
-  }, [changes, reconcile, session]);
+  }, [changes, loseSession, reconcile, session]);
 
   /** Shows a failed operation for this render's session; one that belongs to a replaced session changes nothing. */
   const reportError = useCallback((message: string | null) => {
@@ -642,11 +658,10 @@ export function useWorkspace(session: WorkspaceSession | null, view: Demand & {
   const refresh = useCallback((request: Partial<RefreshPlan>) => {
     if (session) reconcile(session, request);
   }, [reconcile, session]);
-  /**
-   * Knowledge or a panel reports a lost login, or project management a change it made: the registry is listed again,
-   * which shows the sign-in form on a refusal (or moves to open mode) and completes the cards otherwise.
-   */
+  /** Project management reports a change it made. */
   const refreshProjects = useCallback(() => refresh({ list: true }), [refresh]);
+  /** The user asks for the current list: what a regained focus reads. */
+  const refreshList = useCallback(() => refresh(ON_FOCUS), [refresh]);
   /** A claim or runtime change of one registration. */
   const refreshRegistration = useCallback((registrationId: string) => refresh({ details: new Set([registrationId]), capacity: true }), [refresh]);
   /** A change of profiles or assignments may change which presets the controller would enqueue. */
@@ -664,8 +679,8 @@ export function useWorkspace(session: WorkspaceSession | null, view: Demand & {
   const refreshSystem = useCallback((operation: SystemMutationId, registrationId: string | null) => refresh(planAfter(operation, registrationId)), [refresh]);
   // Stable for the session: a routine refresh, a stream event or a metrics poll changes no Knowledge prop.
   const knowledge = useMemo<KnowledgeBinding | null>(() => session && coordination ? {
-    credential: session.credential, coordination, access: session.kind, onSessionLost: refreshProjects,
-  } : null, [coordination, refreshProjects, session]);
+    credential: session.credential, coordination, access: session.kind, onSessionLost: () => loseSession(session),
+  } : null, [coordination, loseSession, session]);
   const access = useMemo(() => sessionAccess(describedAs, registryParents), [describedAs, registryParents]);
   const mayDiagnose = access.installation("diagnostics:read") !== "denied";
   const mayMeasure = access.any("project:read") !== "denied";
@@ -702,11 +717,15 @@ export function useWorkspace(session: WorkspaceSession | null, view: Demand & {
     let metricsPolling = false;
     let diagnosticsPolling = false;
     const pollDiagnostics = async () => {
+      // An account never reads unbound, and its rights are known only with the handle.
+      if (session.kind === "account" && !coordination) return;
       if (!sessionsActive || diagnosticsPolling || deniedDiagnostics.current === session || cancelled || document.hidden) return;
       diagnosticsPolling = true;
       setMcpDiagnostics(current => ({ ...current, loading: true }));
       try {
-        const body = await systemOperation(session.credential, "diagnostics.mcp", {}, { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10_000)]) });
+        const body = await systemOperation(session.credential, "diagnostics.mcp", {}, {
+          signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10_000)]), ...(coordination ? { tab: coordination } : {}),
+        });
         if (cancelled) return;
         setMcpDiagnostics({ body, receivedAt: Date.now(), loading: false, error: null });
         update(current => ({ ...current, mcp: body.server, listen: body.listen }));
@@ -716,6 +735,7 @@ export function useWorkspace(session: WorkspaceSession | null, view: Demand & {
           // The same session stays denied across tab and runtime changes.
           deniedDiagnostics.current = session;
           setMcpDiagnostics({ ...NO_DIAGNOSTICS, error: cause.status === 401 ? "unauthorized" : "forbidden" });
+          if (session.kind === "account" && cause.status === 401) loseSession(session);
         } else {
           setMcpDiagnostics(current => ({ ...current, loading: false, error: "failed" }));
         }
@@ -763,12 +783,12 @@ export function useWorkspace(session: WorkspaceSession | null, view: Demand & {
       document.removeEventListener("visibilitychange", visibility);
       if (refreshDiagnostics.current === refresh) refreshDiagnostics.current = null;
     };
-  }, [coordination, mayDiagnose, metricsShown, monitoredProjectIds, session, sessionsActive, update]);
+  }, [coordination, loseSession, mayDiagnose, metricsShown, monitoredProjectIds, session, sessionsActive, update]);
 
   return {
     data: shownData, access, changes, observedAt, knowledge, knowledgeChange, mcpDiagnostics, refreshMcpDiagnostics: () => refreshDiagnostics.current?.(),
-    projectsListed, refreshProjects, refreshRegistration, refreshConfiguration, refreshWorktrees, refreshTests, refreshSystem,
-    loading, projectsUnavailable, incompleteProjects, registryParents, registryViews, refreshFailure, error, notice, notify, dismissNotice: () => setNotice(null),
+    projectsListed, refreshProjects, refreshList, refreshRegistration, refreshConfiguration, refreshWorktrees, refreshTests, refreshSystem,
+    loading, projectsUnavailable, incompleteProjects, registryParents, registryProjects, registryViews, refreshFailure, error, notice, notify, dismissNotice: () => setNotice(null),
     setError: reportError, runningCount,
   };
 }

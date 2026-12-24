@@ -124,6 +124,23 @@ export function registrationParents(items: readonly ProjectListItem[]): Readonly
   return parents;
 }
 
+/** A project as the listing names it, with the registrations it shows there; `projectId` is null for a registration of no project. */
+export interface ListedProject {
+  projectId: ProjectId | null;
+  name: string;
+  archived: boolean;
+  registrationIds: readonly string[];
+}
+
+/** The listed projects by name, also those without a registration; the registrations of no project come last. */
+export function listedProjects(items: readonly ProjectListItem[]): ListedProject[] {
+  const listed = new Set<string>();
+  return items.map(({ projectId, name, status, registrations }): ListedProject => ({
+    projectId, name, archived: status === "archived",
+    registrationIds: (registrations as RegistrationEntry[]).map(entry => entry.registrationId as string).filter(id => !listed.has(id) && listed.add(id)),
+  })).sort((a, b) => Number(a.projectId === null) - Number(b.projectId === null) || BY_NAME.compare(a.name, b.name));
+}
+
 const BY_NAME = new Intl.Collator("en", { sensitivity: "base", numeric: true });
 /** Every listed registration once, by name; the registry's own order follows IDs, which say nothing to a person. */
 export function listedEntries(items: readonly ProjectListItem[]): RegistrationEntry[] {

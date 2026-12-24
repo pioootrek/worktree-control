@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import type { ProjectListItem, ProjectStatusResult, RegistrationSummary } from "@/features/projects/project-reads-client";
 import type { Outcome } from "@/features/projects/read-outcome";
-import { completeListing, installationCredential, listedEntries, MAX_LISTED_REGISTRATIONS, needsList, OPEN_ACCESS, projectsToRead, registrationParents, relist } from "./installation-session";
+import { completeListing, installationCredential, listedEntries, listedProjects, MAX_LISTED_REGISTRATIONS, needsList, OPEN_ACCESS, projectsToRead, registrationParents, relist } from "./installation-session";
 
 const TOKEN = `wsi_11111111-1111-4111-8111-111111111111_${"a".repeat(64)}`;
 
@@ -37,6 +37,19 @@ describe("installationCredential", () => {
     ["an empty value", ""],
   ])("refuses %s", (_label, token) => {
     expect(installationCredential(token)).toBeNull();
+  });
+});
+
+describe("listedProjects", () => {
+  it("names every project by name, also one without a registration, and the registrations of no project last", () => {
+    expect(listedProjects([item(null, "Solo", [detail("solo")]), item("k-web", "web", [registration("web"), registration("api")]), item("k-notes", "Notes", [])])
+      .map(({ projectId, name, registrationIds }) => [projectId, name, registrationIds])).toEqual([
+      ["k-notes", "Notes", []], ["k-web", "web", ["web", "api"]], [null, "Solo", ["solo"]],
+    ]);
+  });
+
+  it("puts a registration that moved between two pages of the listing under one project", () => {
+    expect(listedProjects([item("k-a", "A", [registration("web")]), item("k-b", "B", [registration("web")])]).map(({ registrationIds }) => registrationIds)).toEqual([["web"], []]);
   });
 });
 

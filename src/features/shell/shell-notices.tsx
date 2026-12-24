@@ -1,6 +1,6 @@
 "use client";
 
-import { AlertTriangle, CheckCircle2, X } from "lucide-react";
+import { AlertTriangle, CheckCircle2, Info, X } from "lucide-react";
 
 import { Alert, AlertAction, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -22,7 +22,12 @@ export function ShellBanners({ open, workspace: { data } }: { open: boolean; wor
 }
 
 /** Why what is on the page is not current or not complete, and what went wrong. */
-export function ShellAlerts({ workspace, ofProjects }: { workspace: Workspace; ofProjects: boolean }) {
+export function ShellAlerts({ workspace, ofProjects, removed }: {
+  workspace: Workspace;
+  ofProjects: boolean;
+  /** The name of the registration that was on screen until it was not listed any more. */
+  removed: string | null;
+}) {
   const { t } = useI18n();
   const { refreshFailure, error, loading, incompleteProjects } = workspace;
   return <>
@@ -40,6 +45,9 @@ export function ShellAlerts({ workspace, ofProjects }: { workspace: Workspace; o
         <AlertTitle>{t("dashboard.operationError")}</AlertTitle>
         <AlertDescription className="break-words">{error}</AlertDescription>
       </Alert>
+    )}
+    {ofProjects && removed !== null && (
+      <Alert role="status" data-project-removed><Info aria-hidden /><AlertDescription className="break-words">{t("shell.projectRemoved", { name: removed })}</AlertDescription></Alert>
     )}
     {ofProjects && !loading && incompleteProjects.length > 0 && (
       <Alert variant="warning" data-projects-incomplete>

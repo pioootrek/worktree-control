@@ -140,7 +140,7 @@ function RegistrationPage({
       {!structure && sections.length === 0 && <ViewEmpty title={t("accountConfiguration.denied")} />}
       <div className={sections.length > 1 ? "grid min-w-0 gap-6 lg:grid-cols-[10rem_minmax(0,1fr)] lg:gap-8" : "min-w-0"}>
         {sections.length > 1 && (
-          <nav aria-label={t("configuration.sections")} className="self-start lg:sticky lg:top-4">
+          <nav aria-label={t("configuration.sections")} className="self-start lg:sticky lg:top-18">
             <ul className="flex flex-wrap gap-1 lg:flex-col">
               {sections.map(({ key, title }) => (
                 <li key={key}>
