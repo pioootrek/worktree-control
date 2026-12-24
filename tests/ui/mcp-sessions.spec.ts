@@ -1,17 +1,24 @@
 import { expect, test, type Locator, type Page } from "@playwright/test";
 import { dashboardFixture, emitChange, FIXTURE_INSTALLATION_TOKEN, mountDashboard, openStreams, type FixtureDashboard } from "./dashboard-fixture";
 import { mcpCoordinationFixture, mcpDiagnosticsFixture } from "./mcp-sessions-fixture";
-import { openPreferences, selectLanguage } from "./shell-actions";
+import { openPreferences, openView, selectLanguage } from "./shell-actions";
 import { disabledDiagnostics, systemRefusal } from "./system-fixture";
 import { translate } from "../../src/i18n/messages";
 
 const DENIED = systemRefusal("forbidden", 403, "permission_denied", null);
 
-/** The dashboard after its own first reads of the diagnostics, so a test counts the Sessions view's reads alone. */
+/** The dashboard after its own first reads of the diagnostics, so a test counts the System view's reads alone. */
 async function mountStarted(page: Page, data: FixtureDashboard) {
   const f = await mountDashboard(page, data);
   await expect.poll(() => f.system.calls.filter(call => call.operation === "diagnostics.mcp").length).toBe(2);
   return f;
+}
+
+/** The System view holds the sessions; on a phone the sidebar opens first. */
+async function openSystem(page: Page, width = 1280) {
+  if (width < 768) await page.getByRole("button", { name: "Toggle navigation", exact: true }).click();
+  await openView(page, "layout.system");
+  return page.locator("[data-mcp-sessions]");
 }
 
 /** The first value of the term whose text is exactly `label` within `scope`. */
@@ -23,10 +30,7 @@ for (const width of [320, 390, 1366, 1440]) {
     const { requests, errors } = await mountDashboard(page);
     let reads = 0;
     await page.route("**/api/operations/diagnostics.mcp", route => { reads++; return route.fulfill({ json: mcpDiagnosticsFixture() }); });
-    if (width < 768) await page.getByRole("button", { name: "Toggle navigation", exact: true }).click();
-    await page.getByRole("navigation").getByRole("button", { name: "Resources", exact: true }).click();
-    await page.getByRole("tab", { name: "Sessions", exact: true }).click();
-    const panel = page.locator("[data-mcp-sessions]");
+    const panel = await openSystem(page, width);
     await expect(panel).toContainText("5 / 128");
     await expect(panel).toContainText("Details are incomplete");
     await expect(panel).toContainText("CPU Unknown");
@@ -69,7 +73,7 @@ for (const width of [320, 390, 1366, 1440]) {
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
     await page.screenshot({ path: test.info().outputPath("mcp-sessions.png"), fullPage: true, animations: "disabled" });
     await selectLanguage(page);
-    await expect(page.getByRole("tab", { name: "Sesje", exact: true })).toBeVisible();
+    await expect(panel.getByRole("heading", { name: translate("pl", "mcpSessions.title"), exact: true })).toBeVisible();
     await expect(panel).toContainText("Zasoby kontrolera");
     expect(requests).toEqual([]);
     expect(errors).toEqual([]);
@@ -83,10 +87,10 @@ test("MCP polling is active-only, non-overlapping, stale on error and clears den
   let reads = 0;
   let outcome: "ok" | "error" | "denied" = "ok";
   await page.route("**/api/operations/diagnostics.mcp", route => { reads++; return route.fulfill(outcome === "ok" ? { json: mcpDiagnosticsFixture() } : outcome === "denied" ? DENIED : systemRefusal("unavailable", 503, "diagnostics_unavailable", null, "retry")); });
-  await page.getByRole("navigation").getByRole("button", { name: "Resources", exact: true }).click();
+  await openView(page, "dashboard.navResources");
+  await page.clock.runFor(10_000);
   expect(reads).toBe(0);
-  await page.getByRole("tab", { name: "Sessions", exact: true }).click();
-  const panel = page.locator("[data-mcp-sessions]");
+  const panel = await openSystem(page);
   await expect(panel).toContainText("5 / 128");
   const visibleReads = reads;
   await page.evaluate(() => Object.defineProperty(document, "hidden", { configurable: true, value: true }));
@@ -109,20 +113,22 @@ test("MCP polling is active-only, non-overlapping, stale on error and clears den
   const deniedReads = reads;
   await page.clock.runFor(10_000);
   expect(reads).toBe(deniedReads);
-  await page.getByRole("tab", { name: /^Storage/ }).click();
+  await openView(page, "dashboard.navWorktrees");
+  await expect(panel).toHaveCount(0);
   await page.clock.runFor(10_000);
   expect(reads).toBe(deniedReads);
-  await page.getByRole("tab", { name: "Sessions", exact: true }).click();
+  await openSystem(page);
   await expect(panel).toContainText("This view requires owner or installation authority");
   await page.clock.runFor(10_000);
   expect(reads).toBe(deniedReads);
   await selectLanguage(page);
-  await expect(page.getByRole("tab", { name: "Sesje", exact: true })).toBeVisible();
+  await expect(panel.getByRole("heading", { name: translate("pl", "mcpSessions.title"), exact: true })).toBeVisible();
   await page.clock.runFor(10_000);
   expect(reads).toBe(deniedReads);
   data.projects[0].runtime.phase = "running";
+  const started = page.waitForResponse("**/api/operations/project.status");
   await emitChange(page, ["runtime"], ["web"]);
-  await expect(page.locator("[data-resources-dashboard]")).toContainText(translate("pl", "resourceView.activeServers", { count: 1 }));
+  await started;
   await page.clock.runFor(10_000);
   expect(reads).toBe(deniedReads);
   outcome = "ok";
@@ -132,7 +138,7 @@ test("MCP polling is active-only, non-overlapping, stale on error and clears den
   expect(errors).toEqual([]);
 });
 
-test("MCP loading read is cancelled when leaving Sessions; empty and disabled remain distinct", async ({ page }) => {
+test("MCP loading read is cancelled when leaving System; empty and disabled remain distinct", async ({ page }) => {
   await page.clock.install();
   const data = dashboardFixture();
   data.projects = [];
@@ -144,27 +150,26 @@ test("MCP loading read is cancelled when leaving Sessions; empty and disabled re
     await new Promise<void>(resolve => { release = resolve; });
     await route.fulfill({ json: disabledDiagnostics() }).catch(() => {});
   });
-  await page.getByRole("navigation").getByRole("button", { name: "Resources", exact: true }).click();
-  await page.getByRole("tab", { name: "Sessions", exact: true }).click();
-  await expect(page.locator("[data-mcp-sessions]")).toContainText("Loading sessions");
+  const panel = await openSystem(page);
+  await expect(panel).toContainText("Loading sessions");
   await expect.poll(() => reads).toBe(1);
   await page.clock.runFor(5000);
   expect(reads).toBe(1);
-  await page.getByRole("tab", { name: /^Storage/ }).click();
+  await openView(page, "dashboard.navWorktrees");
+  await expect(panel).toHaveCount(0);
   release();
   await page.unroute("**/api/operations/diagnostics.mcp");
   const fixture = mcpDiagnosticsFixture();
   fixture.mcp!.sessions = []; fixture.mcp!.truncated = 0; fixture.mcp!.omittedSessions = 0;
   await page.route("**/api/operations/diagnostics.mcp", route => route.fulfill({ json: fixture }));
-  await page.getByRole("tab", { name: "Sessions", exact: true }).click();
-  await expect(page.locator("[data-mcp-sessions]")).toContainText("No retained sessions.");
+  await openSystem(page);
+  await expect(panel).toContainText("No retained sessions.");
   await page.route("**/api/operations/diagnostics.mcp", route => route.fulfill({ json: { ...fixture, mcp: null, status: "disabled" } }));
   await page.getByRole("button", { name: "Refresh sessions" }).click();
-  await expect(page.locator("[data-mcp-sessions]")).toContainText("The MCP server is disabled.");
+  await expect(panel).toContainText("The MCP server is disabled.");
 });
 
-
-test("held and timed-out diagnostics leave runtime metrics updating independently", async ({ page }) => {
+test("held diagnostics time out in System, and Resources updates its runtime metrics without them", async ({ page }) => {
   await page.clock.install();
   await page.addInitScript(() => {
     // Make the browser's native timeout signal follow Playwright's controlled clock.
@@ -192,28 +197,31 @@ test("held and timed-out diagnostics leave runtime metrics updating independentl
     await new Promise<void>(resolve => { release = resolve; });
     await route.fulfill({ json: mcpDiagnosticsFixture() }).catch(() => {});
   });
-  await page.getByRole("navigation").getByRole("button", { name: "Resources", exact: true }).click();
-  await page.getByRole("tab", { name: "Sessions", exact: true }).click();
-  const panel = page.locator("[data-mcp-sessions]");
+  const panel = await openSystem(page);
   await expect(panel).toContainText("Loading sessions");
   await expect.poll(() => diagnosticsReads).toBe(1);
+  await page.clock.runFor(5000);
+  expect(diagnosticsReads).toBe(1);
+  await page.clock.runFor(5001);
+  await expect(panel).toContainText("Could not refresh sessions");
+  // Only Resources shows the servers' figures, so System polled none.
+  expect(metricsReads).toBe(0);
+  // The next diagnostics read is held again when the user leaves for Resources.
+  await page.clock.runFor(5000);
+  await expect.poll(() => diagnosticsReads).toBe(2);
+  await openView(page, "dashboard.navResources");
   await expect.poll(() => metricsReads).toBeGreaterThan(0);
   const readsBefore = metricsReads;
   await page.clock.runFor(5000);
   await expect.poll(() => metricsReads).toBeGreaterThan(readsBefore);
-  expect(diagnosticsReads).toBe(1);
-  const heldReads = metricsReads;
-  await expect(page.locator("[data-resource-metrics]")).toContainText(`${heldReads.toFixed(1)} MiB`);
-  await page.clock.runFor(5001);
-  await expect(panel).toContainText("Could not refresh sessions");
-  await expect.poll(() => metricsReads).toBeGreaterThan(heldReads);
   await expect(page.locator("[data-resource-metrics]")).toContainText(`${metricsReads.toFixed(1)} MiB`);
+  expect(diagnosticsReads).toBe(2);
   await expect.poll(() => openStreams(page)).toBe(1);
   release();
   expect(errors).toEqual([]);
 });
 
-test("runtime metrics keep their request lifetime outside Sessions", async ({ page }) => {
+test("a runtime metrics request outlives the next polls instead of being sent again", async ({ page }) => {
   await page.clock.install();
   await page.addInitScript(() => {
     AbortSignal.timeout = milliseconds => {
@@ -246,7 +254,7 @@ test("runtime metrics keep their request lifetime outside Sessions", async ({ pa
       cpuPercent: 12, sampledAt: new Date().toISOString(), sampleAgeSeconds: 0,
     } }], nextCursor: null } });
   });
-  await page.getByRole("navigation").getByRole("button", { name: "Resources", exact: true }).click();
+  await openView(page, "dashboard.navResources");
   await expect.poll(() => page.evaluate(() => typeof (window as unknown as { fixtureMetricsRelease: unknown }).fixtureMetricsRelease)).toBe("function");
   await page.clock.runFor(12_000);
   await page.evaluate(() => (window as unknown as { fixtureMetricsRelease(): void }).fixtureMetricsRelease());
@@ -262,14 +270,13 @@ test("a new credential can read diagnostics after the previous credential was de
   const { errors, operations } = await mountDashboard(page, dashboardFixture(), { accessToken: denied, acceptedTokens: [denied, allowed] });
   await page.route("**/api/operations/diagnostics.mcp", route => route.fulfill(route.request().headers().authorization === `Bearer ${denied}`
     ? DENIED : { json: mcpDiagnosticsFixture() }));
-  await page.getByRole("navigation").getByRole("button", { name: "Resources", exact: true }).click();
-  await page.getByRole("tab", { name: "Sessions", exact: true }).click();
-  await expect(page.locator("[data-mcp-sessions]")).toContainText("This view requires owner or installation authority");
+  const panel = await openSystem(page);
+  await expect(panel).toContainText("This view requires owner or installation authority");
   await openPreferences(page);
   await page.getByRole("menuitem", { name: "Sign out", exact: true }).click();
   await page.getByLabel("Access token", { exact: true }).fill(allowed);
   await page.getByRole("button", { name: "Sign in", exact: true }).click();
-  await expect(page.locator("[data-mcp-sessions]")).toContainText("5 / 128");
+  await expect(panel).toContainText("5 / 128");
   // The new session is described with the new bearer alone.
   const firstAllowed = operations.findIndex(call => call.authorization === `Bearer ${allowed}`);
   expect(firstAllowed).toBeGreaterThan(0);
@@ -279,21 +286,17 @@ test("a new credential can read diagnostics after the previous credential was de
 });
 
 for (const width of [320, 1440]) {
-  test(`zero-project Sessions can return to onboarding and open registration at ${width}px`, async ({ page }) => {
+  test(`System without a project can return to onboarding and open registration at ${width}px`, async ({ page }) => {
     await page.setViewportSize({ width, height: 850 });
     const data = dashboardFixture();
     data.projects = [];
     const { requests, errors } = await mountDashboard(page, data);
     await page.route("**/api/operations/diagnostics.mcp", route => route.fulfill({ json: mcpDiagnosticsFixture() }));
-    const navigate = async (name: string) => {
-      if (width < 768) await page.getByRole("button", { name: "Toggle navigation", exact: true }).click();
-      await page.getByRole("navigation").getByRole("button", { name, exact: true }).click();
-    };
     await expect(page.getByRole("button", { name: "Add repository", exact: true })).toBeVisible();
-    await navigate("Resources");
-    await page.getByRole("tab", { name: "Sessions", exact: true }).click();
-    await expect(page.locator("[data-mcp-sessions]")).toContainText("5 / 128");
-    await navigate("Worktrees");
+    const panel = await openSystem(page, width);
+    await expect(panel).toContainText("5 / 128");
+    if (width < 768) await page.getByRole("button", { name: "Toggle navigation", exact: true }).click();
+    await openView(page, "dashboard.navWorktrees");
     const add = page.getByRole("button", { name: "Add repository", exact: true });
     await add.click();
     // Registration opens project management on its create form (D3-3b); its view heading takes focus once read.
@@ -305,9 +308,8 @@ for (const width of [320, 1440]) {
     await page.keyboard.press("Escape");
     await expect(dialog).toHaveCount(0);
     await expect(add).toBeFocused();
-    await navigate("Resources");
-    await expect(page.getByRole("tab", { name: "Sessions", exact: true })).toHaveAttribute("aria-selected", "true");
-    await expect(page.locator("[data-mcp-sessions]")).toContainText("5 / 128");
+    await openSystem(page, width);
+    await expect(panel).toContainText("5 / 128");
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
     expect(requests).toEqual([]);
     expect(errors).toEqual([]);
@@ -315,10 +317,7 @@ for (const width of [320, 1440]) {
 }
 
 async function openSessions(page: Page, width: number) {
-  if (width < 768) await page.getByRole("button", { name: "Toggle navigation", exact: true }).click();
-  await page.getByRole("navigation").getByRole("button", { name: "Resources", exact: true }).click();
-  await page.getByRole("tab", { name: "Sessions", exact: true }).click();
-  const panel = page.locator("[data-mcp-sessions]");
+  const panel = await openSystem(page, width);
   return { panel, shared: panel.locator("[data-mcp-coordination]"), legacy: panel.locator("[data-mcp-legacy]") };
 }
 
