@@ -31,7 +31,7 @@ for (const locale of ["en", "pl"] as Locale[]) for (const width of [390, 1440]) 
     await page.getByRole("navigation").getByRole("button", { name: t("dashboard.navTests"), exact: true }).click();
     await page.getByRole("button", { name: t("tests.run"), exact: true }).click();
     const dialog = page.getByRole("dialog");
-    await dialog.getByRole("combobox", { name: t("tests.preset"), exact: true }).click();
+    await dialog.getByLabel(t("tests.preset"), { exact: true }).click();
     await page.getByRole("option", { name: /export-macos/ }).click();
     await dialog.getByRole("button", { name: t("tests.run"), exact: true }).click();
     await expect(dialog).toBeHidden();
