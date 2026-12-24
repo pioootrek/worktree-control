@@ -1298,7 +1298,7 @@ export async function mountAccount(page: Page, options: AccountFixtureOptions = 
     projectReadOverride: null,
     freshLogin: options.freshLogin ?? STALE_LOGIN,
     knowledgeCalls: [],
-    installationPermissions: [...(options.installationPermissions ?? (options.accountOperations ? ADMIN_INSTALLATION_PERMISSIONS : []))],
+    installationPermissions: [...(options.installationPermissions ?? (options.accountOperations && options.accountOperations.mode !== "denied" ? ADMIN_INSTALLATION_PERMISSIONS : []))],
     mutationCalls: [],
     mutationOverride: null,
     committedMutations: new Map(),
