@@ -1452,14 +1452,14 @@ describe("account GUI against the real controller over HTTPS", () => {
       // and names no project, and no Knowledge operation is sent.
       const knowledgeSelect = page.getByLabel("Knowledge project", { exact: true });
       const taskLink = page.getByRole("link", { name: knowledgeTaskTitle, exact: true });
-      const denied = page.getByText(en("shell.viewDenied", { view: en("knowledge.title"), permission: "knowledge:read" }), { exact: true });
+      const knowledgeDenied = page.getByText(en("shell.viewDenied", { view: en("knowledge.title"), permission: "knowledge:read" }), { exact: true });
       const discovered = await guiRead(page, "project.list", () => page.goto(`${publicOrigin}/?view=knowledge`));
       fromPage(discovered);
       expect(discovered.body).toEqual({ items: [], nextCursor: null });
       const binding = discovered.session as Binding;
       expect(binding).toEqual({ sessionId: expect.stringMatching(SESSION_ID), digest: expect.stringMatching(DIGEST) });
       await pwExpect.poll(() => tabStorage(page, operatorId)).toEqual(storesOnly(binding));
-      await pwExpect(denied).toBeVisible();
+      await pwExpect(knowledgeDenied).toBeVisible();
       await workspaceSettled(page);
       await pwExpect(knowledgeSelect).toHaveCount(0);
       await pwExpect(taskLink).toHaveCount(0);
@@ -1524,7 +1524,7 @@ describe("account GUI against the real controller over HTTPS", () => {
       expect(shownTasks.body).toMatchObject({ nextOffset: null, total: 1, items: [{ id: knowledgeTaskId, projectId: knowledgeProjectId, title: knowledgeTaskTitle }] });
       expect(shownHeader.body).toMatchObject({ projectId: knowledgeProjectId, name: knowledgeProjectName, status: "active", writable: false });
       // The seeded task is on screen; a reader may not add one.
-      await pwExpect(denied).toHaveCount(0);
+      await pwExpect(knowledgeDenied).toHaveCount(0);
       await pwExpect(knowledgeSelect).toHaveText(knowledgeProjectName);
       await pwExpect(taskLink).toBeVisible();
       await pwExpect(page.getByText("This project is read only or archived.", { exact: true })).toBeVisible();
@@ -1551,7 +1551,7 @@ describe("account GUI against the real controller over HTTPS", () => {
       fromPage(lost);
       expect(lost.body).toEqual({ items: [], nextCursor: null });
       const sentBeforeRevocation = knowledgeSeen.content.length;
-      await pwExpect(denied).toBeVisible();
+      await pwExpect(knowledgeDenied).toBeVisible();
       await workspaceSettled(page);
       await pwExpect(taskLink).toHaveCount(0);
       await pwExpect(knowledgeSelect).toHaveCount(0);

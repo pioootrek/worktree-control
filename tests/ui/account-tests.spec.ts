@@ -1,7 +1,7 @@
 import { expect, test, type Page } from "@playwright/test";
 import { translate, type TranslationKey } from "../../src/i18n/messages";
 import { mountAccount, rolePermissions, type AccountFixture } from "./account-fixture";
-import { fixtureRunId, fixtureRunTime, isTestRunMutation, testRunFixture } from "./test-run-fixture";
+import { fixtureRunId, fixtureRunTime, isTestRunMutation, testRunFixture, type FixtureTestRun } from "./test-run-fixture";
 import { en, KEY, openNarrowView, settle, PRESETS, configuredProjects, literalShown } from "./account-projects-support";
 import { mainNavigation, openView, selectLanguage, shellNotice } from "./shell-actions";
 
@@ -20,7 +20,7 @@ const runOps = (fixture: AccountFixture) => ofRuns(fixture).map(call => call.ope
 const runWrites = (fixture: AccountFixture) => fixture.testRunCalls.filter(call => isTestRunMutation(call.operation)).map(call => [call.operation, call.body] as const);
 const details = { name: en("testView.detailsFor", { name: "test", branch: "main" }), exact: true };
 const cancel = { name: en("tests.cancelFor", { name: "test", branch: "main" }), exact: true };
-const RUNNING = { phase: "running", processOutcome: null, finishedAt: null, exitCode: null, attribution: "pending", sourceReasonCodes: [] } as const;
+const RUNNING: Partial<FixtureTestRun> = { phase: "running", processOutcome: null, finishedAt: null, exitCode: null, attribution: "pending", sourceReasonCodes: [] };
 const OUTPUT = "fixture-output-5b2d";
 
 const openTests = (page: Page) => openView(page, "dashboard.navTests");
