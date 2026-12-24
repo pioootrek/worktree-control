@@ -15,6 +15,11 @@ pre-1.0: the CLI, configuration and data model may change between minor versions
   scoped and account verification requests take an optional `args` list. The
   arguments are separate argv elements, never a shell string. Presets without
   an allowlist refuse them. See [supported projects](README.md#supported-projects).
+- **A short-run slot for the test queue.** When turned on in the test-queue
+  dialog, one run with a timeout of 2 minutes or less can start while the
+  parallel limit is full, so a quick lint no longer waits for long suites. Off
+  by default; one run per worktree still applies. See
+  [short-run slot](docs/reservations-and-mcp.md#short-run-slot).
 
 ### Changed
 

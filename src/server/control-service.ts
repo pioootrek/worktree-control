@@ -374,8 +374,8 @@ export class ControlService {
     return this.verification.testQueueStatus();
   }
 
-  setTestQueueLimit(limit: number): TestQueueStatus {
-    return this.verification.setTestQueueLimit(limit);
+  setTestQueueLimit(limit: number, shortRunSlot?: boolean): TestQueueStatus {
+    return this.verification.setTestQueueLimit(limit, shortRunSlot);
   }
 
   async enqueueTest(

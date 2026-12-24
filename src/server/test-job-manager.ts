@@ -15,6 +15,8 @@ import { compareSource, legacySourceEvidence, pendingSourceEvidence, qualifySour
 const MAX_LOG_LINES = 200;
 const MAX_LOG_LINE_LENGTH = 2_000;
 const MAX_QUEUED_RUNS = 100;
+/** A run qualifies for the short-run slot only if its own timeout ends it within this time. */
+const SHORT_RUN_MAX_TIMEOUT_MS = 2 * 60_000;
 const LOG_PERSISTENCE_INTERVAL_MS = 250;
 const PROCESS_GROUP_CLEANUP_ATTEMPTS = 3;
 const PROCESS_GROUP_CLEANUP_RETRY_MS = 100;
@@ -55,6 +57,8 @@ export class TestJobManager implements AdministrableTestJobs {
   private readonly active = new Map<string, ActiveRun>();
   private readonly finalizations = new Map<string, Promise<void>>();
   private readonly preparing = new Set<string>();
+  /** Runs admitted into the short-run slot; they do not count against the regular limit. */
+  private readonly shortRuns = new Set<string>();
   private readonly preparationPromises = new Map<string, Promise<void>>();
   private readonly preparations = new Map<string, NonNullable<EnqueueTestInput["preparation"]>>();
   private readonly preparationSessions = new Map<string, PreparationSession>();
@@ -148,18 +152,27 @@ export class TestJobManager implements AdministrableTestJobs {
 
   status(): TestQueueStatus {
     const settings = this.store.getTestQueueSettings();
+    const shortRunning = this.shortRunCount();
     const queuedPreparations = [...this.preparing].filter(id => this.read(id)?.phase === "queued").length;
     return {
       ...settings,
       ...(this.admissionBlock ? { admissionBlockReason: this.admissionBlock } : {}),
-      running: this.active.size + this.preparing.size,
+      running: this.occupiedSlots(),
+      ...(shortRunning ? { shortRunning } : {}),
       queued: Math.max(0, this.store.countTestRuns(["queued"]) - queuedPreparations),
     };
   }
 
-  setLimit(limit: number): TestQueueStatus {
+  private occupiedSlots(): number { return this.active.size + this.preparing.size; }
+
+  private shortRunCount(): number {
+    return [...this.shortRuns].filter(id => this.active.has(id) || this.preparing.has(id)).length;
+  }
+
+  /** `shortRunSlot` keeps its current value when omitted. */
+  setLimit(limit: number, shortRunSlot = this.store.getTestQueueSettings().shortRunSlot === true): TestQueueStatus {
     if (!Number.isInteger(limit) || limit < 1 || limit > 16) throw new Error("Limit równoległych testów musi być liczbą całkowitą od 1 do 16.");
-    this.store.setTestQueueSettings({ limit });
+    this.store.setTestQueueSettings({ limit, ...(shortRunSlot ? { shortRunSlot } : {}) });
     this.pump();
     this.onChange();
     return this.status();
@@ -418,13 +431,16 @@ export class TestJobManager implements AdministrableTestJobs {
   private pumpAdmitted(): void {
     try {
       if (this.closed || this.admissionBlock) return;
-      const limit = this.store.getTestQueueSettings().limit;
+      const { limit, shortRunSlot } = this.store.getTestQueueSettings();
       const queued = this.queuedRuns();
       const occupiedWorktrees = new Set([...this.active.values()].map(({ worktreePath }) => worktreePath));
       for (const id of this.preparing) occupiedWorktrees.add(this.requireRun(id).worktreePath);
-      while (this.active.size + this.preparing.size < limit) {
-        const next = queued.find(({ worktreePath }) => !occupiedWorktrees.has(worktreePath));
+      for (;;) {
+        const short = this.occupiedSlots() - this.shortRunCount() >= limit;
+        if (short && (!shortRunSlot || this.shortRunCount() > 0)) break;
+        const next = queued.find(({ id, worktreePath }) => !occupiedWorktrees.has(worktreePath) && (!short || this.isShortRun(id)));
         if (!next) break;
+        if (short) this.shortRuns.add(next.id);
         queued.splice(queued.indexOf(next), 1);
         occupiedWorktrees.add(next.worktreePath);
         const run = this.requireRun(next.id);
@@ -444,6 +460,12 @@ export class TestJobManager implements AdministrableTestJobs {
     } finally {
       this.pumping = false;
     }
+  }
+
+  /** Preparation has its own time budget, so a prepared run is never short. */
+  private isShortRun(id: string): boolean {
+    const timeout = this.timeouts.get(id);
+    return timeout !== undefined && timeout <= SHORT_RUN_MAX_TIMEOUT_MS && !this.preparations.has(id);
   }
 
   /** Queued runs in queue order, as seen with not yet durable state applied. */
@@ -897,6 +919,7 @@ export class TestJobManager implements AdministrableTestJobs {
       }
       this.telemetry.forget(run.id);
       this.active.delete(run.id);
+      this.shortRuns.delete(run.id);
       if (!this.preparationPromises.has(run.id)) this.preparing.delete(run.id);
       this.logs.controller("test_run.finished", { runId: run.id, projectId: run.projectId, phase: run.phase, exitCode: run.exitCode });
       void this.pruneLogs();

@@ -16,7 +16,7 @@ import { LogsDashboard } from "@/features/logs/logs-dashboard";
 import { ResourcesDashboard } from "@/features/storage/resources-dashboard";
 import { TestsDashboard } from "@/features/verification/tests-dashboard";
 import { TelemetryDashboard } from "@/features/telemetry/telemetry-dashboard";
-import { TestQueueDialog } from "@/features/verification/test-queue-dialog";
+import { TestQueueDialog, testQueueSlots } from "@/features/verification/test-queue-dialog";
 import { dashboardSummary } from "@/i18n/messages";
 import { useI18n } from "@/i18n/provider";
 import { AlertTriangle, CheckCircle2, Gauge, Languages, LoaderCircle, LogOut, Moon, Radio, Settings2, Sun, TestTube2, X } from "lucide-react";
@@ -102,7 +102,7 @@ export function Dashboard() {
               <DropdownMenuContent align="end" className="w-64" onCloseAutoFocus={(event) => { if (systemDialog) event.preventDefault(); }}>
                 {!loading && !accessRequired && <DropdownMenuLabel>{dashboardSummary(locale, runningCount, data.projects.length)}</DropdownMenuLabel>}
                 <DropdownMenuItem onSelect={() => setSystemDialog("capacity")}><Gauge aria-hidden />{t("capacity.openSettings")}<span className="ml-auto tabular-nums text-muted-foreground">{data.capacity.enabled ? `${data.capacity.used}/${data.capacity.limit}` : data.capacity.used}</span></DropdownMenuItem>
-                <DropdownMenuItem onSelect={() => setSystemDialog("queue")}><TestTube2 aria-hidden />{t("tests.openSettings")}<span className="ml-auto tabular-nums text-muted-foreground">{data.testQueue.running}/{data.testQueue.limit}{data.testQueue.queued ? ` +${data.testQueue.queued}` : ""}</span></DropdownMenuItem>
+                <DropdownMenuItem onSelect={() => setSystemDialog("queue")}><TestTube2 aria-hidden />{t("tests.openSettings")}<span className="ml-auto tabular-nums text-muted-foreground">{data.testQueue.running}/{testQueueSlots(data.testQueue)}{data.testQueue.queued ? ` +${data.testQueue.queued}` : ""}</span></DropdownMenuItem>
                 <DropdownMenuItem onSelect={() => setSystemDialog("user-backups")}><Gauge aria-hidden />{t("userBackups.title")}</DropdownMenuItem>
                 {token.startsWith("wsi_") && <DropdownMenuItem onSelect={() => setSystemDialog("backups")}><Gauge aria-hidden />{t("backups.title")}</DropdownMenuItem>}
                 <DropdownMenuItem onSelect={() => setSystemDialog("mcp")}><Radio aria-hidden />{t("mcp.openStatus")}<span className="ml-auto text-muted-foreground">{t(`mcp.phase.${data.mcp.phase}`)}</span></DropdownMenuItem>

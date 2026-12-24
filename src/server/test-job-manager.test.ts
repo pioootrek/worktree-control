@@ -222,6 +222,39 @@ describe("TestJobManager", () => {
     managers.splice(managers.indexOf(manager), 1);
   });
 
+  it("starts one short run beside a full queue, without passing a busy worktree or a long run", async () => {
+    const { store, project, manager, worktree, command } = fixture();
+    const long = (delay: number): TestCommand => ({ ...command(delay), preset: { ...command(delay).preset, timeoutMs: 15 * 60_000 } });
+    const enqueue = (path: string, value: TestCommand) => manager.enqueue({ projectId: project.id, worktree: worktree(path), command: value, environment: resolved(), actor: "local-user" }).id;
+    const phase = (id: string) => store.getTestRun(id)?.phase;
+    const heavy = enqueue("/tmp/a", long(60_000));
+    await vi.waitFor(() => expect(phase(heavy)).toBe("running"));
+    const waiting = enqueue("/tmp/b", long(10));
+    const busy = enqueue("/tmp/a", command(10));
+    const short = enqueue("/tmp/b", command(60_000));
+    const second = enqueue("/tmp/c", command(10));
+
+    // Off by default: short runs wait like any other.
+    await vi.waitFor(() => expect(manager.status()).toEqual({ limit: 1, running: 1, queued: 4 }));
+
+    manager.setLimit(1, true);
+    await vi.waitFor(() => expect(phase(short)).toBe("running"));
+    expect(manager.status()).toEqual({ limit: 1, shortRunSlot: true, running: 2, shortRunning: 1, queued: 3 });
+    expect([waiting, busy, second].map(phase)).toEqual(["queued", "queued", "queued"]);
+
+    // A freed short slot goes to the next short run; the long run keeps waiting for the regular one.
+    await manager.cancel(short, "local-user");
+    await vi.waitFor(() => expect(phase(second)).toBe("passed"), { timeout: 3_000 });
+    expect([heavy, waiting, busy].map(phase)).toEqual(["running", "queued", "queued"]);
+
+    // Changing only the limit keeps the slot; the regular slot still serves the queue in order.
+    expect(manager.setLimit(1).shortRunSlot).toBe(true);
+    await manager.cancel(heavy, "local-user");
+    await vi.waitFor(() => expect([waiting, busy].map(phase)).toEqual(["passed", "passed"]), { timeout: 3_000 });
+    await vi.waitFor(() => expect(manager.status()).toEqual({ limit: 1, shortRunSlot: true, running: 0, queued: 0 }));
+    expect(manager.setLimit(1, false)).toEqual({ limit: 1, running: 0, queued: 0 });
+  });
+
   it("does not stop active runs when the global limit is lowered", async () => {
     const { store, project, manager, worktree, command } = fixture();
     manager.setLimit(2);

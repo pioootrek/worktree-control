@@ -51,9 +51,9 @@ export class VerificationService {
     };
   }
 
-  setTestQueueLimit(limit: number): TestQueueStatus {
-    const status = this.requireTests().setLimit(limit);
-    this.logs.controller("test_queue.updated", { limit });
+  setTestQueueLimit(limit: number, shortRunSlot?: boolean): TestQueueStatus {
+    const status = this.requireTests().setLimit(limit, shortRunSlot);
+    this.logs.controller("test_queue.updated", { limit, shortRunSlot: status.shortRunSlot === true });
     return status;
   }
 

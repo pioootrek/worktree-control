@@ -175,9 +175,10 @@ for (const locale of ["en", "pl"] as const) {
 
     await openSystemDialog(page, "tests.openSettings", locale);
     await dialog.getByLabel(t("tests.limit"), { exact: true }).fill("2");
+    await dialog.getByRole("switch", { name: t("tests.shortRunSlot"), exact: true }).click();
     await dialog.getByRole("button", { name: t("common.save"), exact: true }).click();
     await expect(dialog).toBeHidden();
-    expect(requests.at(-1)).toEqual({ path: "/api/settings/test-queue", method: "POST", body: { limit: 2 } });
+    expect(requests.at(-1)).toEqual({ path: "/api/settings/test-queue", method: "POST", body: { limit: 2, shortRunSlot: true } });
 
     await page.getByText(t("worktreeLayout.projectSettings"), { exact: true }).click();
     await page.getByRole("button", { name: t("environment.settings"), exact: true }).click();

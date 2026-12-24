@@ -115,12 +115,15 @@ function parseCapacitySettings(value: unknown): { enabled: boolean; limit: numbe
   return { enabled: record.enabled, limit: record.limit as number };
 }
 
-function parseTestQueueSettings(value: unknown): { limit: number } {
-  const record = strictRecord(value, ["limit"]);
+function parseTestQueueSettings(value: unknown): { limit: number; shortRunSlot?: boolean } {
+  const record = strictRecord(value, ["limit", "shortRunSlot"]);
   if (!Number.isInteger(record.limit) || (record.limit as number) < 1 || (record.limit as number) > 16) {
     throw new Error("Limit równoległych testów musi być liczbą całkowitą od 1 do 16.");
   }
-  return { limit: record.limit as number };
+  if (record.shortRunSlot !== undefined && typeof record.shortRunSlot !== "boolean") {
+    throw new Error("Ustawienie miejsca na krótkie testy musi być wartością logiczną.");
+  }
+  return { limit: record.limit as number, shortRunSlot: record.shortRunSlot };
 }
 
 function parseTestRun(value: unknown): { worktreePath: string; presetId: string; args?: string[] } {
@@ -714,7 +717,8 @@ export function createControllerServer(options: {
           return;
         }
         if (request.method === "POST" && url.pathname === "/api/settings/test-queue") {
-          const testQueue = options.service.setTestQueueLimit(parseTestQueueSettings(await readJson(request)).limit);
+          const { limit, shortRunSlot } = parseTestQueueSettings(await readJson(request));
+          const testQueue = options.service.setTestQueueLimit(limit, shortRunSlot);
           options.events.publish({ kinds: ["controller", "tests"] });
           json(response, 200, { testQueue });
           return;

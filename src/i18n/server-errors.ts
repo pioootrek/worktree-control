@@ -57,6 +57,7 @@ const exactEnglish = new Map<string, string>([
   ["Kontroler nie może uruchomić skonfigurowanej komendy.", "The controller cannot run the configured command."],
   ["Limit serwerów musi być liczbą całkowitą od 1 do 64.", "The server limit must be an integer from 1 to 64."],
   ["Limit równoległych testów musi być liczbą całkowitą od 1 do 16.", "The parallel test limit must be an integer from 1 to 16."],
+  ["Ustawienie miejsca na krótkie testy musi być wartością logiczną.", "The short-run slot setting must be true or false."],
   ["Kolejka testów nie jest dostępna w tym trybie kontrolera.", "The test queue is unavailable in this controller mode."],
   ["Nie znaleziono uruchomienia testu.", "Test run not found."],
   ["Obsługa poleceń Git jest zamknięta.", "Git command handling is closed."],
