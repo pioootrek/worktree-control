@@ -222,7 +222,8 @@ it("production shutdown retains SQLite and controller lock during a blocked real
       f.server.server.prependOnceListener("request", (_req, response) => {
         response.end = (() => { refusing.open(); return response; }) as ServerResponse["end"];
       });
-      const disconnected = f.send(); await refusing.promise; disconnected.call.destroy();
+      // A connection lost before the request arrives fails here with its cause, instead of waiting for the test's timeout.
+      const disconnected = f.send(); await Promise.race([refusing.promise, disconnected.reply]); disconnected.call.destroy();
       await expect(disconnected.reply).rejects.toMatchObject({ code: "ECONNRESET" });
       await vi.waitFor(() => expect(f.administration.requestBudget.active).toBe(1));
     }

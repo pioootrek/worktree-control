@@ -371,7 +371,8 @@ describe("D3-1e: provider session project reads on /api/operations", () => {
     // The registration's mapping stamp, never the project's Knowledge revision.
     expect(f.versions.alpha).not.toBe(status.body.revision);
     expect(f.rows("SELECT mapping_version v FROM projects WHERE id=?", f.ids.alpha)).toEqual([{ v: f.versions.alpha }]);
-    expect(Object.keys(detail).sort()).toEqual([...REGISTRATION_KEYS, "launch", "managedServer", "selectedWorktreePath", "startedAt"].sort());
+    // `failure` and `repositoryPath` came with the reads that replaced the dashboard snapshot (D3-8).
+    expect(Object.keys(detail).sort()).toEqual([...REGISTRATION_KEYS, "failure", "launch", "managedServer", "repositoryPath", "selectedWorktreePath", "startedAt"].sort());
     const trees = await r.read("project.worktrees", { projectId: f.ids.p });
     expect(trees.status).toBe(200);
     expect(trees.body).toEqual({ projectId: f.ids.p, registrations: [{ registrationId: f.ids.alpha, discovery: "complete", worktrees: [released("/code/alpha")], worktreesTruncated: false }], registrationsTruncated: false });
