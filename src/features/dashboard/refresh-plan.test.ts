@@ -198,4 +198,18 @@ describe("nextReads", () => {
     const granted = pass({ list: true }, view("tests"), { unread: still.unread, access: may(["project:read", "tests:read"], ["diagnostics:read"]) });
     expect(granted.reads).toEqual({ list: true, mcp: true, runs: ["web"] });
   });
+
+  it("reads again what a revocation cleared, once the right is back", () => {
+    const full = may(["project:read", "tests:read"], ["capacity:read", "diagnostics:read"]);
+    const read = start(view("tests"), full);
+    const kept = pass({ list: true }, view("tests"), { unread: read.unread, access: full });
+    expect(kept.reads).toEqual({ list: true });
+
+    const revoked = pass({ list: true }, view("tests"), { unread: kept.unread, access: may(["secrets:read"]) });
+    expect(revoked.reads).toEqual({ list: true });
+    const back = pass({ list: true }, view("tests"), { unread: revoked.unread, access: full, scanned: { web: NOW } });
+    expect(back.reads).toMatchObject({ ...INSTALLATION, runs: ["web"] });
+    // Once is enough.
+    expect(pass({ list: true }, view("tests"), { unread: back.unread, access: full, scanned: { web: NOW } }).reads).toEqual({ list: true });
+  });
 });

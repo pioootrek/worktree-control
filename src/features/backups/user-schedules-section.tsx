@@ -83,6 +83,9 @@ export function UserSchedulesSection({ token: initialToken, restore }: { token: 
 }
 
 type Draft = { id: string; version: number; configuration: UserScheduleInput };
+const CONFIGURATION_FIELDS = ["projectId", "scope", "targetId", "enabled", "intervalSeconds", "retainCount", "retainDays"] as const satisfies ReadonlyArray<keyof UserScheduleInput>;
+const savesDraft = (input: Draft, draft: Draft) =>
+  input.id === draft.id && input.version === draft.version && CONFIGURATION_FIELDS.every(field => input.configuration[field] === draft.configuration[field]);
 
 function UserSchedulesPanel({ token, takeFocus, disconnect }: { token: string; takeFocus: boolean; disconnect: () => void }) {
   const { t, locale } = useI18n();
@@ -138,7 +141,8 @@ function UserSchedulesPanel({ token, takeFocus, disconnect }: { token: string; t
       saved.current = input; setRetry(input);
       writeStoredValue(sessionStorage, requestStorageName, JSON.stringify({ credential: token.slice(0, 40), input }));
       await request(token, input);
-      if (alive.current) { if (draft) closeForm(); await refresh(); }
+      // Only the form whose own values were saved closes; another schedule's request leaves the draft alone.
+      if (alive.current) { if (draft && savesDraft(input, draft)) closeForm(); await refresh(); }
     } catch (cause) { if (alive.current) report(cause); }
     finally { busy.current = false; if (alive.current) setPending(false); }
   };

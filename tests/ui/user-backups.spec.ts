@@ -99,6 +99,34 @@ for (const locale of ["en", "pl"] as const) {
     await page.screenshot({ path: testInfo.outputPath(`s4u-${locale}-${width}.png`) });
   });
 }
+test("a request for one schedule leaves the open draft of another one alone", async ({ page }) => {
+  const f = await mount(page);
+  await openSchedules(page, "en");
+  const dialog = page.getByRole("dialog");
+  const interval = dialog.getByRole("spinbutton", { name: "Interval (seconds)" });
+  const save = dialog.getByRole("button", { name: "Save schedule" });
+  for (const count of [1, 2]) {
+    await dialog.getByRole("button", { name: "Add schedule" }).click();
+    await save.click();
+    await expect(interval).toHaveCount(0);
+    await expect(dialog.getByRole("button", { name: "Edit schedule" })).toHaveCount(count);
+  }
+  await dialog.getByRole("button", { name: "Edit schedule" }).first().click();
+  await interval.fill("240");
+  // The other schedule is switched off, first with an uncertain answer and then by its retry.
+  f.disconnect();
+  await dialog.getByRole("button", { name: "Disable", exact: true }).last().click();
+  await expect(dialog.getByRole("alert")).toBeVisible();
+  await expect(interval).toHaveValue("240");
+  await dialog.getByRole("button", { name: translate("en", "backups.retry"), exact: true }).click();
+  await expect(dialog.getByRole("button", { name: "Enable", exact: true })).toHaveCount(1);
+  await expect(interval).toHaveValue("240");
+  await save.click();
+  await expect(interval).toHaveCount(0);
+  await expect(dialog.getByText(/Every 4\smin/)).toBeVisible();
+  expect(f.errors).toEqual([]);
+});
+
 test("installation session remains separate from a connected schedule credential", async ({ page }) => {
   const installation = `wsi_00000000-0000-4000-8000-000000000003_${"b".repeat(64)}`;
   const f = await mountDashboard(page, undefined, { accessToken: installation });
