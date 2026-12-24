@@ -134,7 +134,7 @@ export function WorktreeRow({ insight, controls, aggregate, now, tabbable, lette
     }
   };
   const run = ({ id, disabled }: WorktreeAction, pressed: HTMLElement | null) => {
-    if (disabled || progress) return;
+    if (disabled) return;
     origin.current = pressed ?? menuTrigger.current;
     switch (id) {
       case "switch": case "restart": case "stop": setAsked(id); break;

@@ -151,7 +151,7 @@ export function WorktreeOverview({ snapshots, aggregate = false, rowActions, bus
   const table = (group: WorktreeRowInsight[], index: number) => (
     <table className="w-full table-fixed caption-bottom text-sm @max-3xl:block">
       <colgroup className="@max-3xl:hidden">
-        <col /><col className="w-28" /><col className="w-32" /><col className="w-28" /><col className="hidden w-28 @5xl:table-column" /><col className="w-24" /><col className="w-44" />
+        <col /><col className="w-32" /><col className="w-32" /><col className="w-28" /><col className="hidden w-28 @5xl:table-column" /><col className="w-24" /><col className="w-44" />
       </colgroup>
       {/* One heading serves every group on screen; each table still names its columns. */}
       <TableHeader className={index > 0 ? "sr-only" : "@max-3xl:sr-only"}>
@@ -159,7 +159,7 @@ export function WorktreeOverview({ snapshots, aggregate = false, rowActions, bus
           {([
             [t("project.branch"), ""], [t("project.runtimeState"), ""], [t("overview.changes"), ""], [t("overview.lastCommit"), ""],
             [t("overview.lastLaunch"), "hidden @5xl:table-cell"], [t("overview.size"), "text-right"],
-          ] as const).map(([label, className]) => <TableHead key={label} scope="col" className={cn("h-8 truncate text-xs text-muted-foreground", className)}>{label}</TableHead>)}
+          ] as const).map(([label, className]) => <TableHead key={label} scope="col" title={label} className={cn("h-8 truncate text-xs text-muted-foreground", className)}>{label}</TableHead>)}
           <TableHead scope="col" className="h-8"><span className="sr-only">{t("row.actions")}</span></TableHead>
         </TableRow>
       </TableHeader>
