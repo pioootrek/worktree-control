@@ -5,7 +5,6 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as adminSocket from "../server/admin-socket";
 import { acquireControllerLock } from "../server/controller-lock";
-import { OperationError, publicError } from "../server/modules/operations";
 import { resolveAppPaths } from "../server/paths";
 import { systemMutationIds, systemOperationIds, type SystemOperationId } from "../shared/contracts/system-operations";
 import { decodeSystemResult } from "../shared/contracts/system-results";
@@ -189,7 +188,7 @@ describe("system on the private operator socket", () => {
   });
 
   it("passes a typed refusal through and reports a lost write as unknown, never repeating either", async () => {
-    const f = fixture(), error = publicError(new OperationError("conflict", "tests_pending", { effect: "not_started" }));
+    const f = fixture(), error = { category: "conflict", status: 409, reason: "tests_pending", retry: "none", effect: "not_started" };
     const seen = await controller(f, ({ path }) => path.endsWith("cache_delete") ? { status: 409, body: { error } } : null);
     expect(await refusal(f.run("storage.cache_delete", cases["storage.cache_delete"].input))).toEqual(error);
     expect(await refusal(f.run("godot_web.rebuild", { registrationId: "reg" }))).toMatchObject({ category: "outcome_unknown", reason: "admin_outcome_unknown", effect: "unknown" });
