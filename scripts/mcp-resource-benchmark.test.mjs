@@ -38,7 +38,8 @@ test('the report names its probes under schema version 4', () => {
 });
 
 test('diagnostics and capacity are system operations, never the retired socket command or /mcp tool', () => {
-  assert.doesNotMatch(source, /get_server_capacity|mcp-diagnostics/);
+  // The quoted name is the retired socket command; the module of the same name is measured in this process.
+  assert.doesNotMatch(source, /get_server_capacity|(['"`])mcp-diagnostics\1/);
   assert.match(source, /\/api\/operations\/diagnostics\.mcp`, \{ method: 'POST'/);
   assert.match(source, /stateRead = await direct\(operationsEndpoint/);
   assert.match(source, /stateRead\.c\.callTool\(\{ name: 'capacity_detail_read', arguments: \{\} \}\)/);
