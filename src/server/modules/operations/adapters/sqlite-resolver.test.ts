@@ -255,7 +255,7 @@ describe("SQLite resolver: namespaces and refusals", () => {
     const { resolver, project: create } = freshInstall();
     const id = create("project-a");
     const unsupported = resourceKinds.filter(kind => kind !== "project" && kind !== "registration" && kind !== "knowledge_record");
-    expect(unsupported).toHaveLength(9);
+    expect(unsupported).toHaveLength(8);
     for (const kind of unsupported) {
       expect(() => resolver.resolve({ kind, id }), kind).toThrowError(internal("resource_kind_unsupported"));
       expect(() => resolver.resolve({ kind, id: "missing" }), kind).toThrowError(internal("resource_kind_unsupported"));

@@ -16,15 +16,19 @@ describe("Vault dotenv", () => {
 
   it.each<[string, string, VaultDotenvReason]>([
     ["no assignment", "FAKE", "not_an_assignment"], ["a space before =", "FAKE =x", "not_an_assignment"], ["a digit first", "1FAKE=x", "not_an_assignment"],
-    ["an inline comment", "FAKE=x # comment", "needs_quotes"], ["interpolation", "FAKE=$OTHER", "needs_quotes"],
+    ["an inline comment", "FAKE=x # comment", "needs_quotes"], ["an unquoted space", "FAKE=one two", "needs_quotes"], ["an unquoted escape", "FAKE=one\\ntwo", "needs_quotes"], ["interpolation", "FAKE=$OTHER", "needs_quotes"],
     ["interpolation between double quotes", "FAKE=\"${OTHER}\"", "needs_quotes"], ["an escape between double quotes", "FAKE=\"a\\nb\"", "needs_quotes"],
     ["an unclosed quote", "FAKE='x", "unclosed_quote"], ["text after a quote", "FAKE='x' y", "unclosed_quote"], ["a lone quote", "FAKE='", "unclosed_quote"],
     ["a reserved name", "PATH=/x", "reserved_name"], ["a loader name", "DYLD_X=/x", "reserved_name"], ["a controller name", "WORKTREE_CONTROL_TOKEN=x", "reserved_name"],
     ["a record key", "__proto__=x", "reserved_name"], ["a production label", "APP_ENV=Production", "shared_environment"], ["a staging label", "STAGE=staging", "shared_environment"],
+    ["a short production label", "DEPLOYMENT_ENV=prod", "shared_environment"], ["a stage label", "STAGE=stage", "shared_environment"],
     ["a control character", "FAKE='a\u0000b'", "invalid_value"], ["a long value", `FAKE=${"x".repeat(VAULT_VALUE_BYTES + 1)}`, "value_too_long"],
   ])("names the line of %s", (_name, line, reason) => {
     expect(parseVaultDotenv(`OK=1\n\n${line}\n`)).toEqual({ ok: false, problems: [{ line: 3, reason }] });
   });
+
+  it.each(["PORT", "NODE_ENV", "NODE_OPTIONS", "PATH", "LD_PRELOAD", "LD_LIBRARY_PATH", "PYTHONPATH", "PYTHONSTARTUP", "PYTHONHOME", "HOME", "TMPDIR", "BASH_ENV", "ENV", "SHELLOPTS", "IFS", "WORKTREE_SWITCHER_TOKEN"])(
+    "reserves %s", name => { expect(vaultVariableProblem(name, "x")).toBe("reserved_name"); });
 
   it("lists several problems at once, and problems of the whole text on line 0", () => {
     expect(parseVaultDotenv("A=1\nA=2\nbad\nPORT=3")).toEqual({ ok: false, problems: [
@@ -47,6 +51,7 @@ describe("Vault dotenv", () => {
     expect(vaultVariableProblem("FAKE", "it's \"both\" $x")).toBeNull();
     expect(vaultVariableProblem("FAKE", "a\nb")).toBe("invalid_value");
     expect(vaultVariableProblem("FAKE", "\ud800")).toBe("invalid_value");
+    expect(vaultVariableProblem("FAKE", "é".repeat(4097)), "the limit counts bytes").toBe("value_too_long");
     expect(vaultVariableProblem("FAKE-X", "a")).toBe("invalid_name");
     expect(vaultVariableProblem("ENVIRONMENT", " prod ")).toBe("shared_environment");
     expect(vaultVariableProblem("ENVIRONMENT", "development")).toBeNull();

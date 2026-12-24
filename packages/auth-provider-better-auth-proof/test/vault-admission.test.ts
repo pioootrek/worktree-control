@@ -56,7 +56,8 @@ describe("the Vault behind a provider session", () => {
     // Queued first, so it is committed before the call is decided.
     const revoked = f.core(store => { seedProjectRole(store, human.accountId, f.projectId, "secrets", false); });
     const pending = human.run(operation, operation === "vault.read" ? target : { ...target, expectedRevision: 1, values: { FAKE_NAME: "FAKE_OTHER" } }).finally(() => { settled = true; });
-    await vi.waitFor(() => expect(f.admission().queuedCore).toBeGreaterThanOrEqual(1));
+    // The revocation and the call behind it.
+    await vi.waitFor(() => expect(f.admission().queuedCore).toBeGreaterThanOrEqual(2));
     await sleep(50);
     expect(settled).toBe(false);
     await release(); await revoked;
