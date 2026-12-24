@@ -7,7 +7,6 @@ import { createControllerServer } from "@/server/http-server";
 import { createMcpControllerServer } from "@/server/mcp-http-server";
 import { EventStream } from "@/server/events";
 import type { ControlService } from "@/server/control-service";
-import type { DirectoryBrowser } from "@/server/directory-browser";
 import { ProviderAdminError } from "@/server/modules/authentication";
 import type { ProviderSessionActor } from "@/server/modules/identity";
 import * as knowledgeModule from "@/server/modules/knowledge";
@@ -94,7 +93,7 @@ async function setup(options: Parameters<typeof onlineCliFixture>[0] = {}) {
   const composed = composeIsolatedBrowser({ store: f.store, authentication: f.authentication,
     runtime: f.runtime(), origin: ORIGIN, maxInFlight: 8,
     trustedFixturePeer: `198.18.10.${peer++}`, limits: TRANSPORT_LIMITS });
-  const http = createControllerServer({ service: {} as ControlService, directoryBrowser: {} as DirectoryBrowser,
+  const http = createControllerServer({ service: {} as ControlService,
     identity: composed.identity, authentication: f.authentication, browserAuthentication: composed.browserAuthentication,
     admission: f.store.admission, events: new EventStream(f.store.admission), webRoot: f.root, host: "127.0.0.1", port: 0, accessToken: "fixture",
     mcpStatus: () => ({ phase: "disabled", endpoint: null, transport: "streamable-http", network: "loopback", authentication: "bearer", activeSessions: 0 }) });

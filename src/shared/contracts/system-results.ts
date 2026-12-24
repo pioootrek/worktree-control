@@ -82,7 +82,7 @@ const runtimeLogs = z.strictObject({
   lines: z.array(z.string().max(4000)).max(RUNTIME_LOGS_MAX_LIMIT).refine(lines => utf8Bytes(lines) <= RUNTIME_LOGS_MAX_BYTES),
   /** Older or longer output is, or may be, missing from `lines`. */
   truncated: z.boolean(),
-  observedAt: instant,
+  // No time of the read: `/mcp/operations` repeats a read before it answers and refuses one that changed.
 });
 
 // MCP diagnostics -----------------------------------------------------------

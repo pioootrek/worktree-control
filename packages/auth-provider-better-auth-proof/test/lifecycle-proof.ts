@@ -4,7 +4,6 @@ import { expect, vi } from "vitest";
 import { AuthenticationRequestBudget } from "@/server/bootstrap/authentication-request-budget";
 import { activateCoordinationSessions } from "@/server/bootstrap/coordination-activation";
 import { ControlService } from "@/server/control-service";
-import type { DirectoryBrowser } from "@/server/directory-browser";
 import { EventStream } from "@/server/events";
 import { SystemGitWorktreeReader } from "@/server/git-worktrees";
 import { createControllerServer } from "@/server/http-server";
@@ -53,7 +52,7 @@ export async function lifecycleProof(f: StrictProof, processes = new ProcessMana
   let http: ReturnType<typeof createControllerServer> | undefined;
   async function listen(operations: NonNullable<Parameters<typeof createControllerServer>[0]["operations"]>) {
     http = createControllerServer({ service, authentication, identity: f.identity, admission: store.admission, operations,
-      directoryBrowser: {} as DirectoryBrowser, events, maintenance: () => maintenance,
+      events, maintenance: () => maintenance,
       mcpStatus: () => ({ phase: "disabled", endpoint: null, transport: "streamable-http", network: "loopback", authentication: "bearer", activeSessions: 0 }),
       webRoot: root, host: "127.0.0.1", port: 0, accessToken: "fixture" });
     const { server } = http;

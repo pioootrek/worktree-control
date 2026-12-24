@@ -68,8 +68,8 @@ export function capacityDetailResult(status: ServerCapacityStatus): SystemResult
 /** `retained` is everything the process manager keeps: a full buffer or a line of its maximum length may already be cut. */
 export function runtimeLogsResult(registrationId: string, retained: readonly string[], limit: number): SystemResult<"runtime_logs.read"> {
   const mayBeCut = retained.length >= RUNTIME_LOGS_MAX_LIMIT || retained.slice(-limit).some(line => line.length >= LINE_LIMIT);
-  const { lines, truncated, observedAt } = boundedLogs(retained, limit, mayBeCut, RUNTIME_LOGS_MAX_BYTES);
-  return decodeSystemResult("runtime_logs.read", { registrationId, lines: lines.map(wellFormed), truncated, observedAt });
+  const { lines, truncated } = boundedLogs(retained, limit, mayBeCut, RUNTIME_LOGS_MAX_BYTES);
+  return decodeSystemResult("runtime_logs.read", { registrationId, lines: lines.map(wellFormed), truncated });
 }
 
 const waits = (value: McpStatusWaitDiagnostics) => fields(value, ["waiters", "waiterTimers", "targets", "samplerTimers"]);

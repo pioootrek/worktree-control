@@ -20,7 +20,7 @@ const snapshot = (worktreePath: string) => ({ worktreePath, status: "available",
 const storage = (worktreePath = "/tree", registrationId = "reg") => ({ registrationId, snapshots: [snapshot(worktreePath)], detail: { worktreePath, history: [], topDirectories: [] } });
 const capacity = { enabled: true, limit: 2, used: 0, available: 2 };
 const refreshed = { ...target, outcome: "queued" }, deleted = { ...target, cache: "next", removed: true };
-const logs = { registrationId: "reg", lines: ["one"], truncated: true, observedAt: AT };
+const logs = { registrationId: "reg", lines: ["one"], truncated: true };
 const directory = { root: "/srv", current: "/srv", parent: null, directories: [], files: [], truncated: false };
 const configured = { registrationId: "reg", configured: false }, rebuilt = { registrationId: "reg", outcome: "requested" };
 const status = { registrationId: "reg", configured: true, export: null };

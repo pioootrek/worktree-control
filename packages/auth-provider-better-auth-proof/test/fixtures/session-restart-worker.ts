@@ -18,7 +18,6 @@ import { establishSecurityFenceWithBackup, maintainSecurityFence } from "@/serve
 import { applyUpgrade, inspectUpgrade } from "@/server/bootstrap/upgrade-maintenance";
 import { resolveAppPaths } from "@/server/paths";
 import type { ControlService } from "@/server/control-service";
-import type { DirectoryBrowser } from "@/server/directory-browser";
 import { EventStream } from "@/server/events";
 import { createControllerServer } from "@/server/http-server";
 import { OwnedSqliteDatabase, SqliteStateStore } from "@/server/infrastructure/sqlite";
@@ -252,7 +251,7 @@ async function owner(): Promise<void> {
     return lifetime;
   };
   const service = { dashboard: () => { throw new Error("unconverted provider route reached installation authority"); } } as unknown as ControlService;
-  const http = createControllerServer({ service, identity: composed, authentication, admission: store.admission, browserAuthentication, directoryBrowser: {} as DirectoryBrowser,
+  const http = createControllerServer({ service, identity: composed, authentication, admission: store.admission, browserAuthentication,
     events: new EventStream(store.admission), mcpStatus: () => ({ phase: "disabled" as const, endpoint: null, transport: "streamable-http" as const, network: "loopback" as const, authentication: "bearer" as const, activeSessions: 0 }),
     webRoot: boot.root, host: "127.0.0.1", port: 0, accessToken: "fixture" });
   await new Promise<void>((resolve, reject) => { http.server.once("error", reject); http.server.listen(socketPath, resolve); });

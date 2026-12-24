@@ -11,5 +11,5 @@ export function boundedLogs(input: readonly string[], limit: number, priorTrunca
     if (bytes > maxBytes) break;
   }
   const truncated = priorTruncation || input.length > lines.length || first > 0 || input.some(line => line.length > 4000);
-  return { lines: lines.slice(first), truncated, observedAt: new Date().toISOString() };
+  return { lines: lines.slice(first), truncated };
 }

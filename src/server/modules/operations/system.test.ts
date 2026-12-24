@@ -79,7 +79,7 @@ function readAnswer(request: SystemReadRequest): unknown {
     case "capacity.read": return { ...capacity, holders: HOLDERS };
     case "capacity.detail_read": return { ...capacity, holders: HOLDERS, holdersTruncated: false };
     case "runtime_logs.read": return {
-      registrationId: request.input.registrationId, lines: ["one", "two", "three"].slice(-request.input.limit), truncated: request.input.limit < 3, observedAt: AT,
+      registrationId: request.input.registrationId, lines: ["one", "two", "three"].slice(-request.input.limit), truncated: request.input.limit < 3,
     };
     case "godot_web.status": return { ...webStatus, registrationId: request.input.registrationId };
   }

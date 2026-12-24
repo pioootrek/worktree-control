@@ -15,7 +15,6 @@ import { gate } from "./strict-fixture";
 import type { ProofFaultInjection } from "../src/index";
 import { createControllerServer } from "@/server/http-server";
 import type { ControlService } from "@/server/control-service";
-import type { DirectoryBrowser } from "@/server/directory-browser";
 import { EventStream } from "@/server/events";
 import { BrowserClient } from "./browser-authentication-fixture";
 import { providerAuthority } from "./legacy-knowledge-probes";
@@ -279,7 +278,7 @@ describe("protected CLI provider administration against actual SQLite/Better Aut
   it("keeps production public login unavailable after real account administration and rejects forged private fields and retired bodies", async () => {
     const f = await onlineCliFixture();
     const http = createControllerServer({ service: {} as ControlService, authentication: f.authentication,
-      identity: new IdentityService(f.store), admission: f.store.admission, directoryBrowser: {} as DirectoryBrowser,
+      identity: new IdentityService(f.store), admission: f.store.admission,
       events: new EventStream(f.store.admission), webRoot: f.root, host: "127.0.0.1", port: 0, accessToken: "fixture",
       mcpStatus: () => ({ phase: "disabled", endpoint: null, transport: "streamable-http", network: "loopback", authentication: "bearer", activeSessions: 0 }) });
     try {

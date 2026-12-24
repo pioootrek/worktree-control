@@ -242,7 +242,7 @@ export function createSystemOperations(configured: SystemOperationPorts | undefi
     "capacity.read": read("capacity.read", anyProject("project:read"), none, [...capacityKeys, "holders"]),
     "capacity.detail_read": read("capacity.detail_read", installation("capacity:read"), none, [...capacityKeys, "holders", "holdersTruncated"]),
     "capacity.set": setCapacity,
-    "runtime_logs.read": read("runtime_logs.read", onProject("logs:read", "registration"), registration, ["registrationId", "lines", "truncated", "observedAt"]),
+    "runtime_logs.read": read("runtime_logs.read", onProject("logs:read", "registration"), registration, ["registrationId", "lines", "truncated"]),
     "diagnostics.mcp": query("diagnostics.mcp", installation("diagnostics:read"), ["server", "listen", "status", "mcp", "statusWaits"],
       (_input, signal) => ports().diagnostics(signal)),
     "directory.browse": query("directory.browse", installation("projects:create"), ["root", "current", "parent", "directories", "files", "truncated"],
