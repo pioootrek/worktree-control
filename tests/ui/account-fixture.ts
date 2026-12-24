@@ -54,8 +54,9 @@ import type { GodotWebConfig } from "../../src/shared/contracts/godot-web";
  * registration entry carries its `mappingVersion` (null when unstamped).
  * `project.status` pages 16 registrations at a time from the exclusive
  * `afterRegistrationId` anchor, in detail or `compact` summary form, with the
- * project's own `revision`; `project.list` and `project.worktrees` release the
- * first 16. The answers are typed against the contract through the browser
+ * project's own `revision`; `project.list` and `project.worktrees` of a project
+ * release the first 16, and `project.worktrees` of one registration pages its
+ * worktrees. The answers are typed against the contract through the browser
  * client's re-exports, so a drift fails the typecheck, and the real client
  * validates them, so a shape it refuses fails the test. A project read that
  * carries a bearer or product token is refused and recorded in `errors`. No
