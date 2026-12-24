@@ -16,9 +16,9 @@ it("reads bounded MCP observations through the built local admin CLI and reports
   expect(before.mcp).toMatchObject({ logicalSessions: 0, operations: 0, lifetimeTimers: 0, controllerProcess: { cpuPercent: null } });
   const { endpoint } = before.server;
   if (!endpoint) throw new Error("The fixture controller serves no MCP endpoint.");
-  // One completed request on the legacy listener, which has no installation tool left since D3-8a.
+  // One completed request on the legacy listener, which offers the Vault alone since D3-8a.
   const { client } = await sdk(new URL(endpoint), fixture.installationToken);
-  expect((await client.listTools()).tools).toEqual([]);
+  expect((await client.listTools()).tools.map(tool => tool.name)).toEqual(["dev_vault"]);
   const after = await cliRead(fixture);
   expect(after.mcp).toMatchObject({ logicalSessions: 1, operations: 0, lifetimeTimers: 1, sessions: [{ agentState: "unknown", lastClientRequestAt: expect.any(String) }] });
   expect(Buffer.byteLength(JSON.stringify(after))).toBeLessThan(64 * 1024);
@@ -209,8 +209,9 @@ it("observes legacy and durable MCP sessions in the shared budget through the bu
     expectNoSecrets(await response.text(), secrets);
   }
   const got = await httpCall(f, { Authorization: `Bearer ${token}` }, "GET");
-  await got.text();
-  expect(got.status).toBe(405);
+  // The operation route answers another method as an invalid request, not with 405.
+  expect(got.status).toBe(400);
+  expect(await got.json()).toEqual({ error: { category: "invalid_request", status: 400, reason: "method_not_allowed", retry: "none", effect: null } });
   expect(counts(coordinationOf(await cliRead(f)))).toEqual(limitedCounts);
 
   // Close everything: every place is released; the attempts stay as they were.
