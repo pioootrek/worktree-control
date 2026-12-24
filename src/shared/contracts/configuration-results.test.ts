@@ -98,6 +98,7 @@ describe("configuration release DTOs", () => {
     ]) refused("config.read", { ...config, ...extra });
     refused("profile.list", { ...profiles, environmentProfiles: [{ ...profile, values }] });
     refused("test_profile.list", { ...testProfiles, testEnvironmentProfiles: [{ ...testProfile, values }] });
+    expect(decodeConfigurationResult("config.read", { ...config, vaultEntries: null }).vaultEntries).toBeNull();
     const copied = decodeConfigurationResult("config.read", config);
     expect(copied.environmentProfiles[0].variableNames).not.toBe(profile.variableNames);
     expect(copied.testEnvironmentProfiles[0].policy).not.toBe(testProfile.policy);

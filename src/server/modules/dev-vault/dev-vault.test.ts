@@ -112,13 +112,15 @@ describe("DEV Vault service", () => {
   it("answers a missing key and a foreign key with codes that name neither a path nor a value", () => {
     const f = fixture(), { entryId } = f.add();
     f.keys(null, null);
-    for (const action of [() => f.service.list(REG), () => f.service.read(REG, entryId), () => f.service.audit(REG), () => f.add("x"), () => f.service.configurationEntries(REG)]) {
+    for (const action of [() => f.service.list(REG), () => f.service.read(REG, entryId), () => f.service.audit(REG), () => f.add("x")]) {
       expect(code(action)).toBe("vault_unavailable");
     }
-    // `config.read` of a registration without a vault needs no key.
+    // `config.read` of a registration without a vault needs no key, and with one it still answers.
     expect(f.service.configurationEntries(OTHER)).toEqual([]);
+    expect(f.service.configurationEntries(REG)).toBeNull();
     f.keys(randomBytes(32), null);
     expect(code(() => f.service.read(REG, entryId))).toBe("vault_unreadable");
+    expect(f.service.configurationEntries(REG)).toBeNull();
   });
 
   it("records writes only, newest first and bounded", () => {

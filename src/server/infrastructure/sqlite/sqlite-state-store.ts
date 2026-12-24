@@ -557,7 +557,7 @@ export class SqliteStateStore implements StateStore, AuthenticationStore, Identi
   assertProjectRemovalAllowed(projectId: string, now = new Date().toISOString()): void {
     if (this.getEffectiveReservation(projectId, now)) throw new ReservationError("claim_conflict", "Registration is claimed.");
     if (this.database.prepare("SELECT 1 FROM dev_environment_vaults WHERE project_id = ?").get(projectId)) {
-      throw new Error("Project has an encrypted DEV vault; removal requires a dedicated owner-authorized vault deletion workflow.");
+      throw new Error("Project has an encrypted DEV Vault, and no operation deletes one.");
     }
   }
 

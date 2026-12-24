@@ -135,7 +135,7 @@ marks as implemented:
 | Operation kinds | `read` (a synchronous callback; a Promise is rejected), `mutation`, `stream` |
 | Requirement kinds | `authenticated`, `installation`, `project` (a permission on a resource slot), `all`, `collection`, `predicate` |
 | Predicates | `claim_holder`, `run_originating_session`, `worker_assignment` |
-| Resource kinds | `project`, `registration`, `claim`, `test_run`, `profile`, `vault_entry`, `knowledge_record`, `worker_attempt` |
+| Resource kinds | `project`, `registration`, `claim`, `test_run`, `profile`, `knowledge_record`, `worker_attempt` |
 | Flags | `agents: false`, `freshLogin` |
 | Permissions | the closed list of 24 project and 9 installation permissions |
 | Roles | `reader`, `operator`, `maintainer`, `secrets`, `executor`, `admin` |

@@ -3432,6 +3432,10 @@ Repeating it is safe, because a Vault that the current key opens is skipped. A
 Vault that neither key opens is counted and left unchanged. The operation
 returns no plaintext.
 
+`config.read` also lists entry names and revisions. When no key opens the
+Vault it answers `vaultEntries: null` and the rest of the configuration stays
+readable.
+
 A state sealed by a released version still contains requests, grants and
 receipts. The service reads only its entries and audit events, so those records
 have no effect on access, also after a restore. The next write drops them. This
@@ -4409,9 +4413,8 @@ the CLI owns lock-first socket/offline selection and offline drain before releas
   call `verify` and `current` where `currentSession` may read: the storage
   requires core admission. It must not release a `credentialId`, because for a
   provider session it is the session's row ID.
-- **Operation-bound proof.** Slice 2 does not remove the Ed25519 owner proof.
-  Fresh login replaces it only once a transport mounts the provider-session
-  verifier.
+- **Operation-bound proof.** Closed. D3-9 removed the Ed25519 owner proof
+  together with the Vault's own access flow.
 
 ## Not implemented
 

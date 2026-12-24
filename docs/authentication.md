@@ -3251,12 +3251,12 @@ records account mode for the next start, which still requires the provider
 configuration, an enrolled active owner (recover its password first) and a
 matching `--public-url`; there is no fallback.
 
-On the integration branch the Vault keeps no grants or proof, so this paragraph
-applies there to schedules only. The receipt adds a generation/time floor to
-`controllerRestoreBoundary` for schedules and encrypted vault grants/receipts. The existing Ed25519 owner proof,
-strict proof/grant `createdAt` checks, credential binding and encrypted state
-remain required. Recovery neither substitutes a provider session for that proof
-nor revives a previous vault grant. Process cleanup continues through existing
+The receipt adds a generation/time floor to `controllerRestoreBoundary` for
+schedules and, on the release candidate, for encrypted vault grants and receipts.
+There the Ed25519 owner proof, the `createdAt` checks and the credential binding
+remain required, and recovery neither replaces that proof with a provider session
+nor revives a previous vault grant. On the integration branch the Vault keeps no
+grants or proof, so only schedules use the floor. Process cleanup continues through existing
 verified owned-process shutdown; recovery never infers ownership from an occupied
 port and never reauthorizes old pending work.
 

@@ -111,7 +111,7 @@ describe("decision", () => {
     // A human holding only secrets: visible, cannot read.
     const secretsOnly = grants().grant({ accountId: alice, role: "secrets", scope: { kind: "project", projectId: projectA } });
     expect(verdict(check(human(), { require: onProject("project:read", "p") }, { p: resource("project", projectA) }, secretsOnly))).toBe("forbidden:permission_denied");
-    expect(verdict(check(human(), { require: onProject("secrets:read", "p") }, { p: resource("vault_entry", "v", projectA) }, secretsOnly))).toBe("allowed");
+    expect(verdict(check(human(), { require: onProject("secrets:read", "p") }, { p: resource("profile", "v", projectA) }, secretsOnly))).toBe("allowed");
     // Another project stays invisible: not_found, not forbidden.
     expect(verdict(check(agent(), { require: onProject("worker:execute", "p") }, { p: resource("project", projectB, projectB) }, executorOnly))).toBe("not_found:resource_not_found");
     // admin sees every project; a role that fails re-validation gives no visibility.

@@ -24,7 +24,7 @@ The sidebar lists the views your session may use.
 | **Logs** | Read and search server output | `g` `l` |
 | **Configuration** | Change environment profiles, HTTPS, Godot Web and test presets of one registration | `g` `c` |
 | **Knowledge** | Read and write tasks, discussions and memory | `g` `k` |
-| **DEV vault** | See why the vault is unavailable. Accounts do not have this view | `g` `v` |
+| **DEV vault** | Placeholder. Use MCP, HTTP or the CLI, see the [Vault guide](dev-environment-vault.md). Accounts do not have this view | `g` `v` |
 | **System** | Check the server limit, MCP sessions, the test queue and backups | `g` `s` |
 | **Accounts** | See accounts. A signed-in administrator can also change them | `g` `u` |
 | **Roles** | Grant and revoke project roles. Accounts only | `g` `o` |

@@ -48,10 +48,16 @@ export class DevVaultService {
     this.recovery = new DevVaultCipher(recoveryKeys);
   }
 
-  /** For `config.read`: names and revisions, from the outer envelope alone. No key is needed without a vault. */
-  configurationEntries(registrationId: string): { name: string; revision: number }[] {
+  /**
+   * For `config.read`: names and revisions, from the outer envelope alone. No key is needed without a vault, and
+   * null means that no key opens it: the rest of the configuration stays readable.
+   */
+  configurationEntries(registrationId: string): { name: string; revision: number }[] | null {
     if (!this.store.load(registrationId)) return [];
-    return this.open(registrationId).state.profiles.map(profile => ({ name: nameOf(profile), revision: profile.revision }));
+    try { return this.open(registrationId).state.profiles.map(profile => ({ name: nameOf(profile), revision: profile.revision })); } catch (error) {
+      if (error instanceof DevVaultError) return null;
+      throw error;
+    }
   }
 
   list(registrationId: string): (VaultEntry & { variableNames: string[] })[] {

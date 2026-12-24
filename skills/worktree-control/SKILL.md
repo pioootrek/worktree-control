@@ -281,7 +281,7 @@ variable names of a registration without values. Call `vault_read` only when
 the task needs the values and the user expects you to have them: whatever it
 returns stays in your transcript. Never repeat a value in a reply, a log, a
 commit or Knowledge. `vault_update` changes only the variables you send and
-needs the `revision` you last read. If access is refused, report that the
+needs `expectedRevision`, the revision you last read. If access is refused, report that the
 `secrets` role is missing. There is no request to file.
 
 ## Godot Web previews

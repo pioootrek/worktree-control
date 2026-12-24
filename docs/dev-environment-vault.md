@@ -10,7 +10,8 @@ status: "active"
 The Vault keeps development credentials encrypted, one Vault per registration.
 Each Vault holds up to 16 named entries, and an entry is a set of variables.
 Whoever holds the `secrets` role on the project can read and change them over
-HTTP or MCP, or with the CLI.
+HTTP or MCP. The CLI on the controller host needs no role. It acts as the local
+operator, with full authority.
 
 **Integration branch.** This page describes the next breaking release. Released
 versions still use the request and approval flow with a signed owner proof. For
@@ -40,7 +41,8 @@ The controller never creates, repairs or searches for a key. It refuses a
 symbolic link, a file that group or others can access, a file in a Git
 checkout and any size other than 32 bytes. It also refuses a file whose content
 changes while the controller runs. Without a usable key the Vault answers
-`vault_unavailable` and everything else works.
+`vault_unavailable`, and `config.read` returns `vaultEntries: null` for a
+registration that has one. Everything else works.
 
 **Back the key up separately.** A controller backup contains the encrypted
 Vaults and never the key. Without the key the values are gone, and
@@ -63,7 +65,8 @@ agent only if that is what you want. What an agent reads also stays in its
 transcript.
 
 HTTP uses `POST /api/operations/<operation>`. The MCP tools on `/mcp/operations`
-have the same names with an underscore for the dot. The CLI reads one JSON
+have the same names with an underscore for the dot, and `vault_recover_key` is
+listed for full authority only. The CLI reads one JSON
 object from a pipe and talks to the running controller:
 
 ```sh
@@ -89,10 +92,12 @@ value. The caller's permission is checked again each time.
 ### Dotenv format
 
 One `NAME=value` per line, up to 32 KiB, 100 variables, 8192 bytes per value and
-48 KiB of values per entry. Empty values, comment lines, CRLF and single or
-double quotes around a one-line value are accepted. These are refused:
-duplicate names, `export`, escapes, `$` interpolation, command substitution,
-values over several lines and comments after a value. The text is never
+48 KiB of values per entry. Empty values, comment lines, CRLF, a leading
+`export` and quotes around a one-line value are accepted. Quote a value that
+contains spaces, quotes, `#`, `$`, a backtick or a backslash. Single quotes keep
+it literal. Double quotes refuse `$`, backticks and backslashes, because other
+tools would expand them. Duplicate names, control characters, values over
+several lines and comments after a value are refused. The text is never
 evaluated. Names that control the runtime, such as `PATH`, `PORT`, `NODE_ENV`,
 loader and shell startup variables and the controller's own, are reserved.
 
@@ -106,8 +111,8 @@ say where the problem is, because the text holds secrets.
    `WORKTREE_CONTROL_DEV_VAULT_RECOVERY_KEY_FILE` to the old one.
 3. Restart the controller. Vaults under the old key answer `vault_unreadable`.
 4. Run `printf '{}' | worktree-control vault vault.recover_key --input-stdin`.
-   An account needs the installation `admin` role and a fresh login. Agents
-   cannot run it.
+   This runs as the local operator. Over HTTP an account needs the
+   installation `admin` role and a fresh login. Agents cannot run it.
 5. Check the counts, remove the recovery variable, and restart.
 
 The answer has three counts. `recovered` Vaults moved to the new key, `current`
@@ -153,9 +158,13 @@ Vault data.
 ## What is recorded
 
 Changes are recorded inside the encrypted Vault: the time, the operation, the
-account or local operator, and the entry's ID. Reads are not recorded.
+entry's ID, and the account, installation or local operator that made them.
+Reads are not recorded. An older Vault also lists its earlier events, reads and
+access requests included, until newer changes push them out.
+
 Logs, errors, receipts and events contain no values, variable names, ciphertext
-or keys. Every failure is one of these codes:
+or keys. The Vault itself refuses with one of these codes. Login, permission and
+request errors are the same as for every other operation.
 
 | Code | Meaning |
 | --- | --- |
