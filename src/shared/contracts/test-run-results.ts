@@ -128,7 +128,7 @@ const filter = z.strictObject({
   registrationId, from: instant, to: instant, presetId: storedPresetId.optional(), worktreePath: worktreePath.optional(),
   head: identity.optional(), statusDigest: identity.optional(), dirty: z.boolean().optional(),
   processOutcome: z.enum(["passed", "failed", "cancelled", "timed_out", "interrupted", "unknown"]).optional(),
-  attribution: attribution.optional(),
+  attribution: attribution.optional(), active: z.literal(true).optional(),
 });
 const coverage = z.strictObject({
   records: count, bytes: count, evicted: count, lastPrunedAt: instant.nullable(),

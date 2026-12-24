@@ -12,6 +12,8 @@ export interface TestHistoryFilter {
   dirty?: boolean;
   processOutcome?: TestProcessOutcome | "unknown";
   attribution?: TestSourceAttribution;
+  /** Only queued and running runs. History pages alone take it, metrics do not. */
+  active?: true;
 }
 export interface TestHistoryRequest extends TestHistoryFilter { limit?: number; cursor?: string }
 export interface TestSummaryEntry { summary: TestRunSummary; detailAvailable: boolean }

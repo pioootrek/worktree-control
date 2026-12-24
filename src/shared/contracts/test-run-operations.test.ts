@@ -82,6 +82,8 @@ describe("test-run operation inputs", () => {
     refused("test_run.wait", { runId, cursor: "a\u0007b" });
     refused("test_run.wait", { runId, cursor: "c", timeoutMs: 20_001 });
     refused("test_run.history_list", { ...window, limit: 51 });
+    refused("test_run.history_list", { ...window, active: false });
+    refused("test_run.metrics", { ...window, active: true });
     refused("test_run.history_list", { ...window, to: "2026-11-01T00:00:00.000Z" });
     refused("test_run.metrics", { ...window, from: "2026-10-01T00:00:00.000Z" });
     refused("test_run.metrics", { ...window, from: "2026-12-01" });

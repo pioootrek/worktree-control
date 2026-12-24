@@ -348,7 +348,7 @@ const testRunDescriptions: Record<TestRunOperationId, string> = {
   "test_run.logs": "Read bounded, redacted output. Requires tests:read and logs:read. Application logs may contain secrets.",
   "test_run.cancel": "Request cancellation from the originating session. Requires tests:run. Check run status for cleanup.",
   "test_run.wait": "Wait for one run cursor to change, up to 20 seconds (default 10). Returns changed and status. Requires tests:read.",
-  "test_run.history_list": "List up to 50 compact run summaries in a 31-day window. Pass nextCursor as cursor to continue. Requires tests:read.",
+  "test_run.history_list": "List up to 50 compact run summaries in a 31-day window. Pass active=true for only queued and running runs, nextCursor as cursor to continue. Requires tests:read.",
   "test_run.summary": "Read one retained compact run summary. Requires tests:read.",
   "test_run.metrics": "Read aggregate test metrics for up to 5000 candidates in a 31-day window. Requires tests:read.",
   "test_run.compare": "Compare two retained run summaries. Requires tests:read on both runs.",

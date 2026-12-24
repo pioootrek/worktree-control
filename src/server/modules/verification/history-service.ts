@@ -33,7 +33,8 @@ function matches(s: TestRunSummary, f: TestHistoryFilter): boolean {
     && (f.statusDigest === undefined || s.sourceIdentity.statusDigest === f.statusDigest)
     && (f.dirty === undefined || s.sourceIdentity.dirty === f.dirty)
     && (f.processOutcome === undefined || (s.processOutcome ?? "unknown") === f.processOutcome)
-    && (f.attribution === undefined || s.attribution === f.attribution);
+    && (f.attribution === undefined || s.attribution === f.attribution)
+    && (f.active === undefined || s.phase === "queued" || s.phase === "running");
 }
 function scope(filter: TestHistoryFilter): string {
   return createHash("sha256").update(JSON.stringify([ORDER, ...Object.entries(filter).sort(([a], [b]) => a.localeCompare(b))])).digest("hex");

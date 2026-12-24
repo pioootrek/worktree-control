@@ -82,7 +82,10 @@ export const testRunSchemas = Object.freeze({
     runId, cursor: testRunCursor, timeoutMs: z.number().int().min(1).max(TEST_RUN_WAIT_MAX_MS).default(TEST_RUN_WAIT_DEFAULT_MS),
   }),
   "test_run.history_list": z.strictObject({
-    ...filters, limit: z.number().int().min(1).max(TEST_RUN_HISTORY_MAX_LIMIT).default(TEST_RUN_HISTORY_MAX_LIMIT),
+    ...filters,
+    /** Only runs that are queued or running, found without scanning the finished ones. */
+    active: z.literal(true).optional(),
+    limit: z.number().int().min(1).max(TEST_RUN_HISTORY_MAX_LIMIT).default(TEST_RUN_HISTORY_MAX_LIMIT),
     cursor: z.string().min(1).max(2048).regex(/^[A-Za-z0-9_.-]+$/).optional(),
   }).refine(window),
   "test_run.summary": run,

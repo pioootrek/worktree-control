@@ -63,6 +63,26 @@ describe("verification history on the existing SQLite owner", () => {
     for (const secret of ["SECRET_ARG", "SECRET_ERROR", "SECRET_LOG", "SECRET_PROFILE", "SECRET_ENV"]) expect(JSON.stringify(page)).not.toContain(secret);
   });
 
+  it("finds active runs behind any number of newer ones without visiting those", () => {
+    const f = fixture();
+    const active = (phase: "queued" | "running", queuedAt: string, projectId = f.project.id) => f.run({ projectId, phase, queuedAt, finishedAt: null });
+    const running = active("running", f.at(-30_000)), queued = active("queued", f.at(-20_000));
+    for (const run of [running, queued, active("running", f.at(-10_000), f.other.id)]) f.store.saveTestRun(run);
+    // Cancelled before they started: finished, although their source attribution never left `pending`.
+    for (let i = 0; i < 60; i++) f.store.saveTestRun(f.run({ phase: "cancelled", startedAt: null, queuedAt: f.at(i), source: { ...legacySourceEvidence(), attribution: "pending" } }));
+    const page = f.history.list({ ...f.filter, active: true });
+    expect(page.items.map(item => [item.summary.runId, item.summary.phase])).toEqual([[queued.id, "queued"], [running.id, "running"]]);
+    expect(page).toMatchObject({ nextCursor: null, selection: { filter: { active: true }, scanned: 2 } });
+    const first = f.history.list({ ...f.filter, active: true, limit: 1 });
+    expect(f.history.list({ ...f.filter, active: true, limit: 1, cursor: first.nextCursor }).items.map(item => item.summary.runId)).toEqual([running.id]);
+    // The cursor belongs to its filter, and metrics take no such filter.
+    expect(() => f.history.list({ ...f.filter, cursor: first.nextCursor })).toThrow("Invalid verification history cursor.");
+    expect(() => f.history.metrics({ ...f.filter, active: true })).toThrow("Invalid verification history request.");
+    const plan = f.db.prepare(`EXPLAIN QUERY PLAN ${historyScanSql({ ...f.filter, active: true })}`).all(f.project.id, f.filter.from, f.filter.to, "\uffff", 1001) as Array<{ detail: string }>;
+    expect(plan.some(p => p.detail.includes("test_runs_phase_queue") && p.detail.includes("SEARCH r"))).toBe(true);
+    expect(plan.some(p => /SCAN [rs]/.test(p.detail))).toBe(false);
+  });
+
   it("persists versioned resources across detail pruning and maps old JSON to unknown", () => {
     const f = fixture(), run = f.run();
     run.telemetry!.resources = { ...emptyRunResources("sampled", 1000), sampleCount: 2, attemptCount: 2, cpuIntervalCount: 1,

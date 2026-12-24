@@ -485,11 +485,17 @@ describe("cancel, stop and reads", () => {
     const f = await fixture();
     f.hold();
     const session = await f.open(), { runId } = await f.enqueue(session);
+    const at = Date.parse((await f.stored(runId)).queuedAt);
+    const range = { registrationId, from: new Date(at - 60_000).toISOString(), to: new Date(at + 60_000).toISOString() };
+    const active = async () => (await f.value<TestRunResult<"test_run.history_list">>(f.call("test_run.history_list", { ...range, active: true }))).items.map(item => item.summary.runId);
+    expect(await active()).toEqual([runId]);
     expect(await f.call("test_run.cancel", { runId }, await f.open())).toMatchObject(refusal("forbidden", "not_originating_session"));
     expect(await f.call("test_run.cancel", { runId }, session, "cancel-1")).toMatchObject({ ok: true, value: { runId, phase: "cancelled" } });
     expect(f.logs.controller).toHaveBeenCalledWith("test_run.cancelled", { runId, registrationId });
     f.gate.open();
     expect(await f.finished(runId)).toMatchObject({ phase: "cancelled", startedAt: null });
+    // Its source attribution stays `pending`; the phase alone says that it is no longer active.
+    expect(await active()).toEqual([]);
     expect(await f.call("test_run.cancel", { runId }, session, "cancel-2")).toMatchObject(refusal("conflict", "run_terminal"));
     expect(f.started()).toBe(false);
   });

@@ -12,7 +12,7 @@ const filterShape = {
 };
 const windowValid = (s: { from: string; to: string }) => Date.parse(s.to) >= Date.parse(s.from)
   && Date.parse(s.to) - Date.parse(s.from) <= 31 * 24 * 60 * 60_000;
-export const testHistorySchema = z.strictObject({ ...filterShape, limit: z.number().int().min(1).max(50).optional(), cursor: z.string().min(1).max(2048).optional() }).refine(windowValid);
+export const testHistorySchema = z.strictObject({ ...filterShape, active: z.literal(true).optional(), limit: z.number().int().min(1).max(50).optional(), cursor: z.string().min(1).max(2048).optional() }).refine(windowValid);
 export const testMetricsSchema = z.strictObject(filterShape).refine(windowValid);
 export const testSummarySchema = z.strictObject({ projectId: filterShape.projectId, runId: z.string().uuid() });
 export const testComparisonSchema = z.strictObject({ projectId: filterShape.projectId, leftRunId: z.string().uuid(), rightRunId: z.string().uuid() });

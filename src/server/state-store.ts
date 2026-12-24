@@ -93,6 +93,8 @@ export interface ReservationRequest {
 export interface TestHistoryPosition { queuedAt: string; runId: string }
 export interface TestHistoryScan {
   projectId: string; from: string; to: string; before?: TestHistoryPosition; ceiling?: TestHistoryPosition;
+  /** Visit only the rows of queued and running runs. */
+  active?: true;
 }
 export interface TestHistoryScanResult {
   items: TestSummaryEntry[]; scanned: number; more: boolean;

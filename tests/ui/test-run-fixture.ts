@@ -280,7 +280,8 @@ function decide(operation: TestRunOperationId, input: TestRunInput<TestRunOperat
         && (!request.presetId || run.presetId === request.presetId)
         && (!request.worktreePath || run.worktreePath === request.worktreePath)
         && (!request.processOutcome || (run.processOutcome ?? "unknown") === request.processOutcome)
-        && (!request.attribution || run.attribution === request.attribution))
+        && (!request.attribution || run.attribution === request.attribution)
+        && (!request.active || active(run)))
         .sort((a, b) => b.queuedAt.localeCompare(a.queuedAt) || b.runId.localeCompare(a.runId));
       const entries = selected.map(run => entryOf(owned(run, snapshot.project.id)));
       if (operation === "test_run.metrics") return ok(metricsFor(entries, filter));

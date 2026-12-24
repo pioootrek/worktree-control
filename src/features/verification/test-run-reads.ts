@@ -16,11 +16,8 @@ import { activeRun, testWindowEnd, type TestActivity, type TestQueueView, type T
 /** The window of the dashboard's runs: inside the contract's 31 days. */
 export const TEST_ACTIVITY_WINDOW_MS = 30 * 24 * 60 * 60_000;
 const CONCURRENCY = 4;
-/**
- * Bound of the pages read for pending runs. A page ends at 50 matches or 1,000 scanned runs. The controller admits at
- * most 100 queued and 16 running runs and retains 5,000 a registration, so 8 pages reach the end; two are spare.
- */
-const PENDING_PAGES = 10;
+/** Bound of the pages of active runs: 50 a page, and the controller admits at most 100 queued and 16 running runs. */
+const ACTIVE_PAGES = 4;
 
 type Outcome<T> = { ok: true; value: T } | { ok: false; failure: ReadFailure };
 
@@ -52,28 +49,26 @@ type HistoryRead = (input: TestRunInput<"test_run.history_list">) => Promise<Tes
 /**
  * One registration's newest runs and its active ones, for both dashboards. The history is newest first by enqueue, so
  * 50 newer runs would push a still active run off the page, and with it its row, its cancel button and the poll that
- * follows it. Only when the page does not cover the window, the runs whose source attribution is `pending` are read to
- * the end of the window, page by page, and the active ones are added. A local run stays `pending` until it is finalized, also while its
- * processes are cleaned up, when it already has a process outcome. A run for a remote request has no source evidence before it is prepared, so
- * until then only the first page shows it.
+ * follows it. Only when the page does not cover the window, the active runs are read as well (`active: true`), page by
+ * page, and those not shown yet are added.
  */
 export async function readRecentRuns(read: HistoryRead, registrationId: string, now: number): Promise<{ runs: TestRunEntry[]; truncated: boolean }> {
   const input = activityInput(registrationId, now);
-  const page = await read(input);
-  const runs = page.items.map(item => item.summary);
-  const truncated = page.nextCursor !== null || page.selection.scanLimitReached;
+  const newest = await read(input);
+  const runs = newest.items.map(item => item.summary);
+  const truncated = newest.nextCursor !== null || newest.selection.scanLimitReached;
   if (!truncated) return { runs, truncated };
   const shown = new Set(runs.map(run => run.runId));
   let cursor: string | undefined;
-  for (let pages = 0; pages < PENDING_PAGES; pages += 1) {
-    const pending = await read({ ...input, attribution: "pending", ...(cursor === undefined ? {} : { cursor }) });
-    for (const { summary } of pending.items) {
+  for (let pages = 0; pages < ACTIVE_PAGES; pages += 1) {
+    const page = await read({ ...input, active: true, ...(cursor === undefined ? {} : { cursor }) });
+    for (const { summary } of page.items) {
       if (!activeRun(summary) || shown.has(summary.runId)) continue;
       shown.add(summary.runId);
       runs.push(summary);
     }
-    if (pending.nextCursor === null) break;
-    cursor = pending.nextCursor;
+    if (page.nextCursor === null) break;
+    cursor = page.nextCursor;
   }
   return { runs, truncated };
 }

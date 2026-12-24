@@ -189,7 +189,7 @@ function filter(registrationId: string, f: TestHistoryFilter) {
     ...(f.presetId !== undefined ? { presetId: f.presetId } : {}), ...(f.worktreePath !== undefined ? { worktreePath: f.worktreePath } : {}),
     ...(f.head !== undefined ? { head: f.head } : {}), ...(f.statusDigest !== undefined ? { statusDigest: f.statusDigest } : {}),
     ...(f.dirty !== undefined ? { dirty: f.dirty } : {}), ...(f.processOutcome !== undefined ? { processOutcome: f.processOutcome } : {}),
-    ...(f.attribution !== undefined ? { attribution: f.attribution } : {}),
+    ...(f.attribution !== undefined ? { attribution: f.attribution } : {}), ...(f.active !== undefined ? { active: f.active } : {}),
   };
 }
 

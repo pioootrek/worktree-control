@@ -57,11 +57,11 @@ describe("readTestActivity", () => {
     mocked.answer = async (_operation, input) => input.registrationId === "a"
       ? page([run("1", "running")], { nextCursor: "next" }) : page([run("2", "passed")], { scanLimitReached: input.registrationId === "c" });
     const read = await readTestActivity(["a", "b", "a", "c"], options());
-    // One page each; only the two whose page did not cover the window are asked for their pending runs.
-    expect(mocked.calls.filter(call => !call.input.attribution).map(call => [call.operation, call.input.registrationId])).toEqual([
+    // One page each; only the two whose page did not cover the window are asked for their active runs.
+    expect(mocked.calls.filter(call => !call.input.active).map(call => [call.operation, call.input.registrationId])).toEqual([
       ["test_run.history_list", "a"], ["test_run.history_list", "b"], ["test_run.history_list", "c"],
     ]);
-    expect(mocked.calls.filter(call => call.input.attribution).map(call => call.input.registrationId).sort()).toEqual(["a", "c"]);
+    expect(mocked.calls.filter(call => call.input.active).map(call => call.input.registrationId).sort()).toEqual(["a", "c"]);
     for (const call of mocked.calls) {
       expect(call.options.tab).toBe(tab);
       expect(call.options).not.toHaveProperty("idempotencyKey");
@@ -74,24 +74,23 @@ describe("readTestActivity", () => {
 
   it("keeps a run that is still active behind a full page of newer ones, once and without finished runs", async () => {
     const newest = Array.from({ length: 50 }, (_, index) => run(`new-${index}`, index === 0 ? "running" : "passed"));
-    mocked.answer = async (_operation, input) => input.attribution === "pending"
+    mocked.answer = async (_operation, input) => input.active === true
       ? page([run("new-0", "running"), run("old-queued", "queued"), run("old-lost", "interrupted"), run("old-running", "running")])
       : page(newest, { nextCursor: "next" });
     const read = await readTestActivity(["a"], options());
     expect(read.get("a")).toEqual({ ok: true, value: { runs: [...newest, run("old-queued", "queued"), run("old-running", "running")], failure: null, truncated: true } });
-    // The same window and bound; only the attribution is added.
-    expect(mocked.calls.map(call => call.input)).toEqual([mocked.calls[0]!.input, { ...mocked.calls[0]!.input, attribution: "pending" }]);
+    // The same window and bound; only the phase filter is added.
+    expect(mocked.calls.map(call => call.input)).toEqual([mocked.calls[0]!.input, { ...mocked.calls[0]!.input, active: true }]);
   });
 
-  it("reads every page of pending runs, also past an empty one, and stops at its bound", async () => {
+  it("reads every page of active runs and stops at its bound", async () => {
     const newest = Array.from({ length: 50 }, (_, index) => run(`new-${index}`, "queued"));
     const pages: Record<string, unknown> = {
       first: page(newest, { nextCursor: "p2" }),
-      // A scan that stopped at its limit can release a page without a match and still continue.
-      p2: page([], { nextCursor: "p3", scanLimitReached: true }),
+      p2: page([], { nextCursor: "p3" }),
       p3: page([run("old-running", "running")]),
     };
-    mocked.answer = async (_operation, input) => input.attribution === "pending"
+    mocked.answer = async (_operation, input) => input.active === true
       ? pages[String(input.cursor ?? "first")] : page(newest, { nextCursor: "next" });
     const read = await readTestActivity(["a"], options());
     expect(read.get("a")).toEqual({ ok: true, value: { runs: [...newest, run("old-running", "running")], failure: null, truncated: true } });
@@ -100,7 +99,7 @@ describe("readTestActivity", () => {
     mocked.calls.length = 0;
     mocked.answer = async () => page([], { nextCursor: "again" });
     await readTestActivity(["a"], options());
-    expect(mocked.calls).toHaveLength(11);
+    expect(mocked.calls).toHaveLength(5);
   });
 
   it("keeps a failure with its registration alone and rejects the refresh for a fatal one", async () => {
