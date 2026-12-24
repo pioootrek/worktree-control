@@ -825,6 +825,31 @@ function untilAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<{ valu
   });
 }
 
+/** Lets one caller at a time in, in the order they came. */
+class Turnstile {
+  #busy = false;
+  readonly #waiting = new Set<() => void>();
+
+  /** Runs `work` in this caller's turn. A caller whose `signal` aborts first leaves at once and `work` never runs. */
+  async run<T>(work: () => Promise<T>, signal: AbortSignal): Promise<T> {
+    if (signal.aborted) throw cancelled();
+    if (this.#busy) {
+      await new Promise<void>((resolve, reject) => {
+        const enter = () => { signal.removeEventListener("abort", leave); resolve(); };
+        const leave = () => { this.#waiting.delete(enter); reject(cancelled()); };
+        this.#waiting.add(enter);
+        signal.addEventListener("abort", leave, { once: true });
+      });
+    }
+    this.#busy = true;
+    try { return await work(); } finally {
+      // The next caller takes over without a moment in which a newcomer could pass it.
+      const [next] = this.#waiting;
+      if (next) { this.#waiting.delete(next); next(); } else this.#busy = false;
+    }
+  }
+}
+
 type CommitPoint = "entry" | "declared";
 interface EffectPlan { mode: "admitted" | "idle" | "provider"; commitPoint: CommitPoint; run: (input: unknown, scope: PhaseScope) => unknown }
 
@@ -887,6 +912,8 @@ export class OperationRunner {
   readonly #fingerprintKey: Buffer | null;
   /** Open bounded one-event streams per operation ID (`StreamOperation.wait`). */
   readonly #waiters = new Map<string, number>();
+  /** Shared by every `streamRelease`: one of them at a time asks for an event's admission. */
+  readonly #eventTurns = new Turnstile();
 
   constructor(private readonly runtime: OperationRuntime) {
     const key: unknown = runtime.fingerprintKey;
@@ -2947,13 +2974,14 @@ export class OperationRunner {
    * release policy's refusal by identity and take a fresh decision without
    * opening the source again. `hooks.deliver` (`streamRelease`) receives each
    * released event inside the admitted phase that decided it; a throw ends the
-   * stream like a denial.
+   * stream like a denial. With `hooks.turns` an event waits for its turn there
+   * before it asks for admission.
    */
   private async openStream<I, E, P extends object>(operation: StreamOperation<I, E, P>, context: AuthenticationContext, raw: unknown,
-    options: RunOptions, hooks: { check?: (now: number) => void; holdSlot?: boolean; deliver?: (event: P) => void }): Promise<StreamOpening<I, P>> {
+    options: RunOptions, hooks: { check?: (now: number) => void; holdSlot?: boolean; deliver?: (event: P) => void; turns?: Turnstile }): Promise<StreamOpening<I, P>> {
     const { admission } = this.runtime;
     const { signal } = options;
-    const { check, holdSlot, deliver } = hooks;
+    const { check, holdSlot, deliver, turns } = hooks;
     const operationId = typeof operation.id === "string" ? operation.id : "unknown";
     const created: { iterator: AsyncIterator<E> | null } = { iterator: null };
     let opened: { input: I; refs: Readonly<Record<string, ResourceRef>>; phase: Phase; iterator: AsyncIterator<E> };
@@ -3083,7 +3111,7 @@ export class OperationRunner {
         }
         let item: P | null;
         try {
-          item = await admission.run(() => {
+          const release = () => admission.run(() => {
             if (finished) return null;
             const phase = this.admit(context, gate, refs, check);
             if (!sameResolution(opened.phase.resources, phase.resources)) throw new OperationError("conflict", "resource_changed");
@@ -3092,6 +3120,7 @@ export class OperationRunner {
             if (released !== null) deliver?.(released);
             return released;
           }, { signal: stop.signal });
+          item = await (turns ? turns.run(release, stop.signal) : release());
         } catch (error) {
           if (finished) return done();
           return endWith(error);
@@ -3250,6 +3279,11 @@ export class OperationRunner {
    * the source is awaited, and the source is disposed exactly once, whatever
    * ends the stream. An event the projection withholds writes nothing.
    *
+   * One change reaches every open stream at once. The runner's streams take
+   * their events' phases one after another, so together they never hold more
+   * than one ticket of the admission queue and cannot fill it for ordinary
+   * requests. A stream that waits for its turn still ends at once on abort.
+   *
    * The release policy (`eligible`, `connected`, `signal`) is checked first in
    * the opening phase and in every event's phase; `deadline` bounds only the
    * time until the first event. A refusal before the first event is written by
@@ -3283,7 +3317,7 @@ export class OperationRunner {
         delivery.state = flowing === true ? "open" : "stalled";
         if (delivery.state === "stalled") throw new OperationError("unavailable", "stream_stalled", { retry: "retry" });
       };
-      const opening = await this.openStream(operation as StreamOperation<unknown, unknown, P>, context, raw, { signal, idempotencyKey }, { check, deliver });
+      const opening = await this.openStream(operation as StreamOperation<unknown, unknown, P>, context, raw, { signal, idempotencyKey }, { check, deliver, turns: this.#eventTurns });
       if (!opening.ok) {
         const { error, gate, refs } = opening;
         return await this.waitRefusal(active, error, () => {
