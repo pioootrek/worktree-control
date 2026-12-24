@@ -77,6 +77,7 @@ async function mountNavigation(page: Page) {
   });
   const fixture = await mountKnowledgeDashboard(page, data, { accessToken: FIXTURE_INSTALLATION_TOKEN, registry: { projects: [knowledgeRegistryProject(projectId, "Navigation project")] } }, knowledge);
   const navigation = page.getByRole("button", { name: "Knowledge", exact: true });
+  await expect(page.getByRole("button", { name: "Toggle navigation" })).toBeVisible();
   if (!await navigation.isVisible()) await page.getByRole("button", { name: "Toggle navigation" }).click();
   await navigation.click();
   await expect(page.getByLabel("Knowledge project", { exact: true })).toHaveText("Navigation project");

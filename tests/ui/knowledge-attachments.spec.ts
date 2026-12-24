@@ -54,6 +54,7 @@ async function mountAttachments(page: Page) {
   });
   const fixture = await mountKnowledgeDashboard(page, data, { accessToken: FIXTURE_INSTALLATION_TOKEN, registry: { projects: [knowledgeRegistryProject(projectId, "Knowledge without server")] } }, knowledge);
   const navigation = page.getByRole("button", { name: "Knowledge", exact: true });
+  await expect(page.getByRole("button", { name: "Toggle navigation" })).toBeVisible();
   if (!await navigation.isVisible()) await page.getByRole("button", { name: "Toggle navigation" }).click();
   await navigation.click();
   await expect(page.getByLabel("Knowledge project", { exact: true })).toHaveText("Knowledge without server");

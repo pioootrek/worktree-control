@@ -36,6 +36,7 @@ async function mountReading(page: Page) {
   });
   const fixture = await mountKnowledgeDashboard(page, data, { accessToken: FIXTURE_INSTALLATION_TOKEN, registry: { projects: [knowledgeRegistryProject(project.id, project.name)] } }, knowledge);
   const navigation = page.getByRole("button", { name: "Knowledge", exact: true });
+  await expect(page.getByRole("button", { name: "Toggle navigation" })).toBeVisible();
   if (!await navigation.isVisible()) await page.getByRole("button", { name: "Toggle navigation" }).click();
   await navigation.click();
   await page.getByRole("tab", { name: "Memory", exact: true }).click();

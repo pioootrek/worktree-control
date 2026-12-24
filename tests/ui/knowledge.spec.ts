@@ -114,6 +114,7 @@ async function mountKnowledge(page: Page, { withRuntimeProject = false, accepted
   });
   const fixture = await mountKnowledgeDashboard(page, data, { accessToken: FIXTURE_INSTALLATION_TOKEN, registry, ...(acceptedTokens ? { acceptedTokens } : {}) }, knowledge);
   const knowledgeNavigation = page.getByRole("button", { name: "Knowledge", exact: true });
+  await expect(page.getByRole("button", { name: "Toggle navigation" })).toBeVisible();
   if (!await knowledgeNavigation.isVisible()) await page.getByRole("button", { name: "Toggle navigation" }).click();
   await knowledgeNavigation.click();
   await expect(page.getByLabel("Knowledge project", { exact: true })).toHaveText(project.name);
@@ -347,15 +348,15 @@ test("attachment capacity shows WinPath logical usage, refresh, exceeded and den
   await selectLanguage(page);
   // Changing language bootstraps the existing dashboard and remounts its disclosures.
   await page.getByText("Wykorzystanie załączników", { exact: true }).click();
-  await expect(page.getByText("Przekroczona kwota. Nowe zapisy wymagają sprawdzenia pojemności.", { exact: true })).toBeVisible();
+  await expect(page.getByText("Przekroczono limit. Nowe zapisy wymagają sprawdzenia pojemności.", { exact: true })).toBeVisible();
   await page.setViewportSize({ width: 390, height: 844 });
-  await expect(page.getByText("Kwota logiczna liczy każdy rekord", { exact: false })).toBeVisible();
+  await expect(page.getByText("Limit obejmuje każdy rekord", { exact: false })).toBeVisible();
   denied = true;
   const beforeDenial = policies().length;
   await page.getByRole("button", { name: "Odśwież", exact: true }).click();
   await expect(page.getByText("Brak uprawnienia do odczytu wykorzystania załączników.", { exact: true })).toBeVisible();
-  await expect(page.getByText("Kwota logiczna liczy każdy rekord", { exact: false })).toBeHidden();
-  await expect(page.getByText("Przekroczona kwota. Nowe zapisy wymagają sprawdzenia pojemności.", { exact: true })).toBeHidden();
+  await expect(page.getByText("Limit obejmuje każdy rekord", { exact: false })).toBeHidden();
+  await expect(page.getByText("Przekroczono limit. Nowe zapisy wymagają sprawdzenia pojemności.", { exact: true })).toBeHidden();
   // The refusal is final: one read, never repeated on another route or credential.
   expect(policies()).toHaveLength(beforeDenial + 1);
   // Each read was the session's bearer alone with the tab's binding, as the content reads are, and nothing used the legacy route.
@@ -1525,6 +1526,50 @@ test("agent context remains copyable when clipboard access is denied", async ({ 
   expect(request.method()).toBe("POST");
   expect(request.postDataJSON()).toMatchObject({ projectId: "knowledge-only", taskId: "k0", format: "markdown" });
   expect(request.headers()["idempotency-key"]).toBeUndefined();
+  expect(f.errors).toEqual([]);
+});
+
+test("a context copy answered after another page was opened reaches neither the clipboard nor that page", async ({ page }) => {
+  await page.addInitScript(() => {
+    const record = window as unknown as { __copied: string[] };
+    record.__copied = [];
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: async (text: string) => { record.__copied.push(text); } } });
+  });
+  const f = await mountMemory(page);
+  const copied = () => page.evaluate(() => (window as unknown as { __copied: string[] }).__copied);
+  const exports: unknown[] = [];
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  f.knowledge.handle(async ({ name, input }) => {
+    if (name !== "task_context" && name !== "export_context") return undefined;
+    const context = { formatVersion: 1, projectId: input.projectId, task: f.records[0], scope: `Context page ${input.offset}`, decisions: [], proposals: [], openQuestions: [], evidence: [], nextOffset: input.offset === 0 ? 7 : null, fingerprint: "test", scopeTruncated: false };
+    if (name === "task_context") return { result: context };
+    exports.push(input.offset);
+    if (input.offset === 0) await held;
+    return { result: { ...context, format: input.format, content: `Copy of page ${input.offset}` } };
+  });
+  await page.getByRole("tab", { name: "Backlog", exact: true }).click();
+  await page.getByRole("link", { name: "K4 task", exact: true }).click();
+  await page.getByRole("button", { name: "Next session context", exact: true }).click();
+  const section = page.getByRole("region", { name: "Next session context", exact: true });
+  await expect(section.getByText("Context page 0", { exact: true })).toBeVisible();
+  const copy = section.getByRole("button", { name: "Copy context for agent", exact: true });
+  await copy.click();
+  await expect.poll(() => exports).toEqual([0]);
+  await expect(copy).toBeDisabled();
+  await section.getByRole("button", { name: "Next page", exact: true }).click();
+  await expect(section.getByText("Context page 7", { exact: true })).toBeVisible();
+  // The held copy belongs to the page that was left: this one can be copied at once.
+  await expect(copy).toBeEnabled();
+  release();
+  await quiet(page);
+  expect(await copied()).toEqual([]);
+  await expect(section.getByText("Context copied.", { exact: false })).toHaveCount(0);
+  await expect(section.getByText("Context page 7", { exact: true })).toBeVisible();
+  await copy.click();
+  await expect(section.getByText("Context copied.", { exact: false })).toBeVisible();
+  expect(await copied()).toEqual(["Copy of page 7"]);
+  expect(exports).toEqual([0, 7]);
   expect(f.errors).toEqual([]);
 });
 
