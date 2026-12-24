@@ -29,7 +29,7 @@ transaction for the revision check, project update and audit.
 The profile JSON maps store a declared name with no value as `null`. The
 runtime omits that entry and preserves an explicitly assigned empty string.
 Structure reads use the stored names. Only a separate literal read returns
-the values. Both dashboards request configuration and preset discovery
+the values. The dashboard requests configuration and preset discovery
 separately from the project overview.
 
 ## A5 account integration in the release candidate
@@ -45,7 +45,8 @@ artifact remains separate from Community. See the current
 inventory, protected CLI, account dashboard and installed acceptance. The static
 dashboard selects the separate account dashboard only for an active
 `better-auth` boot. Older slice descriptions below record their original
-boundaries; A5 supersedes the unconditional mode-refusal, missing-public-mount
+boundaries. On the integration branch the separate account dashboard is gone:
+every session uses the [shared dashboard](dashboard.md). A5 supersedes the unconditional mode-refusal, missing-public-mount
 and missing-GUI statements. General ENV roles remain unimplemented.
 
 ## Runtime shape
@@ -72,26 +73,25 @@ points if a future multi-user edition needs a remote control plane.
 
 ## GUI foundation
 
-The statically exported Next.js dashboard uses shadcn/ui with the `new-york`
-style and Radix base. Components are copied into `src/components/ui` and owned
+The statically exported Next.js dashboard uses shadcn/ui with the
+`radix-nova` style and Radix base. Components are copied into `src/components/ui` and owned
 by this repository; application-specific composition remains outside that
 directory. Tailwind CSS and CSS variables provide the design tokens.
 
-The UI is dark-first with a system/light option. Geist Sans is used for
+The UI is dark by default with a light option. Geist Sans is used for
 interface text and Geist Mono for branches, commits, paths, ports, commands,
 timestamps, and lease identifiers. Foundational surfaces use semantic tokens
 such as `background`, `card`, `foreground`, `muted`, `border`, and `ring`
 instead of ad-hoc palette values.
 
-Initial primitives are installed only when their owning flow is implemented:
+One shell (`src/features/shell`) frames every view, for installation and
+account sessions. Its `views.ts` lists the views, and `useWorkspace` reads
+their data. The shell also provides the command palette and the shortcuts
+(`src/features/commands`). Presentation shared by the views, such as
+`Verdict`, `Value`, `DiffView` and `Combobox`, is in `src/components`. The
+[UI standards](ui-standards.md#shared-components) say when to use each.
 
-- `Button`, `Card`, `Badge`, and `Table` for project/runtime overview;
-- `Tabs`, `Select`, `Tooltip`, and `ScrollArea` for worktree selection and logs;
-- `Dialog` for editing and `AlertDialog` for stop, force-release, and other
-  destructive confirmations;
-- `Skeleton`, `Alert`, and empty states for loading, failures, and no-project
-  onboarding;
-- `Sheet` for responsive project navigation.
+A shadcn component is added only when a flow needs it.
 
 Runtime and reservation status never relies on color alone. Each state has a
 label, icon, and accessible description. Keyboard navigation, visible focus,
@@ -399,7 +399,7 @@ controller must be event-driven and have bounded memory use:
   (opt-in, Git-ignored and output paths skipped, at most 4,096 directories,
   disposed when the runtime stops; see [Godot Web preview](godot-web.md));
 - no continuous Git polling while the dashboard is closed;
-- no server-side cache of worktrees: the dashboards compose shared reads, and
+- no server-side cache of worktrees: the dashboard composes shared reads, and
   only an explicit `project.worktrees` runs Git, with concurrent reads of one
   repository shared (see [project reads](authorization-contract.md#project-reads-d2a));
 - at most four Git subprocesses with separately bounded queues of 128 operational
