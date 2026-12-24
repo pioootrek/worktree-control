@@ -28,7 +28,9 @@ test("aggregate worktree actions fit the desktop work area", async ({ page }) =>
   const bounds = await action.boundingBox();
   expect(bounds).not.toBeNull();
   expect(bounds!.x + bounds!.width).toBeLessThanOrEqual(1440);
-  expect(await page.evaluate(() => document.querySelector('[data-all-projects] [data-slot="table-container"]')!.scrollWidth > document.querySelector('[data-all-projects] [data-slot="table-container"]')!.clientWidth)).toBe(false);
+  expect(await overview.locator("[data-worktree-list]").evaluate(list => list.scrollWidth > list.clientWidth)).toBe(false);
+  // One line per worktree on a wide screen.
+  expect((await row.boundingBox())!.height).toBeLessThanOrEqual(48);
 });
 
 for (const width of [320, 390]) {
@@ -43,7 +45,7 @@ for (const width of [320, 390]) {
     await selectAllProjects(page);
 
     const row = page.locator("[data-all-projects] [data-worktree-row]");
-    await expect(page.locator("[data-all-projects]").getByRole("columnheader", { name: "Project and branch" })).toHaveCount(1);
+    await expect(page.locator("[data-all-projects]").getByRole("columnheader", { name: "Branch", exact: true })).toHaveCount(1);
     const action = row.getByRole("button", { name: "Start", exact: true });
     await expect(row).toContainText(first.project.name);
     await expect(row).toContainText(first.worktrees[0].branch);
@@ -60,24 +62,25 @@ for (const width of [320, 390]) {
     await expect(page.getByRole("dialog")).toContainText(first.worktrees[0].head);
     await expect(page.getByRole("dialog")).toContainText(first.worktrees[0].path);
     await page.keyboard.press("Escape");
-    await page.getByRole("button", { name: "Filters", exact: true }).click();
     await page.getByRole("combobox", { name: "Show", exact: true }).click();
     await page.getByRole("option", { name: "Active server", exact: true }).click();
-    await expect(page.getByText("Active filter: Active server")).toBeVisible();
+    await expect(page.getByRole("combobox", { name: "Show", exact: true })).toContainText("Active server");
     await expect(page.getByText("No matching worktrees.")).toBeVisible();
-    await page.getByRole("button", { name: "Clear", exact: true }).click();
+    await page.getByRole("button", { name: "Clear filters", exact: true }).click();
     await expect(row).toBeVisible();
   });
 }
 
-test("aggregate server disclosure includes transitions without calling them running", async ({ page }) => {
+test("the aggregate server figure includes transitions without calling them running", async ({ page }) => {
   const data = dashboardFixture();
   data.projects[0].runtime.phase = "starting";
   data.projects[0].runtime.worktreePath = data.projects[0].worktrees[0].path;
   await mountDashboard(page, data);
   await selectAllProjects(page);
   const overview = page.locator("[data-all-projects]");
-  await expect(overview.getByText("Servers running or changing state: 1")).toBeVisible();
+  const servers = overview.getByRole("button", { name: /^Servers/ });
+  await expect(servers).toContainText("1");
+  await expect(servers).not.toContainText("Ready");
   await expect(overview.locator("[data-worktree-row]")).toContainText("Starting");
 });
 
