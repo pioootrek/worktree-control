@@ -391,20 +391,16 @@ test("a names save carries the revision shown, so an unseen change elsewhere is 
   await expect(button("environment.saveNames")).toBeDisabled();
 
   // Opened again, the view reads the configuration, which fails too: it shows the structure of revision 1 as possibly
-  // stale. A save decided on it is refused as before, and from then on names, deletion and activation wait.
+  // stale. The refusal is remembered, so names, deletion and activation wait and nothing is written again.
   await openView(page, "dashboard.navWorktrees");
   await expect(section).toHaveCount(0);
   await openProfiles(page);
   await expect(page.locator('[data-configuration-view] [data-configuration-failure="unavailable"]')).toContainText(en("configuration.stale"));
   await expect(names).toHaveValue("API_URL\nEMPTY_ONE\nFEATURE_FLAG\nUNSET_ONE");
-  await names.fill("API_URL\nNEW_NAME");
-  await button("environment.saveNames").click();
-  await expect(failure).toContainText(`${en("projectManage.failure.conflict")} ${en("configuration.reason.revisionConflict")}`);
-  await expect.poll(() => writeBodies(configuration).at(-1)).toEqual(
-    ["profile.structure_save", { registrationId: "web", expectedMappingVersion: 1, name: "default", variableNames: ["API_URL", "NEW_NAME"], expectedRevision: 1 }]);
-  expect(stored()).toEqual({ API_URL, EMPTY_ONE: "", FEATURE_FLAG: FLAG_ON, UNSET_ONE: null, ADDED_ELSEWHERE: null });
   await expect(changed).toContainText(en("environment.changedElsewhere"));
+  await names.fill("API_URL\nNEW_NAME");
   await expect(button("environment.saveNames")).toBeDisabled();
+  expect(writeBodies(configuration)).toHaveLength(1);
   await chooseProfile(page, section, "staging");
   await expect(button("environment.delete")).toBeDisabled();
   await expect(button("environment.activate")).toBeDisabled();

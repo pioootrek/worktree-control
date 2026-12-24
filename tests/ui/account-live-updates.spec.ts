@@ -152,6 +152,25 @@ test("the open view goes when a changed role no longer allows it, within a minut
   expect(fixture.errors).toEqual([]);
 });
 
+test("output shown under a right since lost goes, also when the list cannot be read", async ({ page }) => {
+  const OUTPUT = "fixture-captured-output-7c1e";
+  const projects = twoProjects();
+  Object.assign(projects[0]!.registrations[0]!, { phase: "failed", failure: { code: "port_in_use", details: OUTPUT } });
+  const { fixture } = await mountTwoProjects(page, { clock: true, projects });
+  const alert = page.locator('[data-runtime-failure="port_in_use"]');
+  await alert.getByText(en("project.technicalDetails"), { exact: true }).click();
+  await expect(alert.getByText(OUTPUT, { exact: true })).toBeVisible();
+
+  for (const project of fixture.projects) project.permissions = ["project:read"];
+  await page.route("**/api/operations/project.list", route => route.abort());
+  await page.clock.fastForward(60_000);
+  await expect(page.locator('[data-refresh-failure="stale"]')).toBeVisible();
+  // The card stays as possibly out of date, with the fixed text of the failure alone.
+  await expect(alert).toContainText(en("failure.port_in_use.message"));
+  await expect(alert.getByText(en("project.technicalDetails"), { exact: true })).toHaveCount(0);
+  await expect(page.getByText(OUTPUT)).toHaveCount(0);
+});
+
 test("a stream refused with 401 ends the session with its notice", async ({ page }) => {
   const { fixture } = await mountTwoProjects(page);
   fixture.session = null;

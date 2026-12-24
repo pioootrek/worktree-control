@@ -394,6 +394,9 @@ export function useWorkspace(session: WorkspaceSession | null, view: Demand & {
       described.current = null;
       description.current = answer;
       setDescribedAs(answer);
+      // What an earlier right had shown goes as soon as it is known to be gone, even when the listing below fails.
+      const access = sessionAccess(answer, registrationParents(registry.current));
+      update(current => ({ ...current, projects: current.projects.map(snapshot => keepPermitted(snapshot, access)) }));
       // The tab's coordination session is begun only now, for the identity just proved and the current session:
       // a replaced session's late answer returned above and cannot adopt it. The identity probe stays unbound.
       // Knowledge presents this same handle. Repeating it for a refresh of the session keeps the state unchanged, so
