@@ -9,6 +9,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import type { TabCoordination } from "@/features/coordination/tab-coordination";
+import { useChangeRevision } from "@/features/events/live-changes";
 import { LogConsole, useRuntimeLogs } from "@/features/logs/logs-dashboard";
 import type { ProjectReadCredential, RegistrationStatus, RegistrationSummary, RegistrationWorktrees } from "@/features/projects/project-reads-client";
 import type { RegistrationView } from "@/features/projects/registry-claims";
@@ -30,9 +31,9 @@ type Registration = RegistrationStatus | RegistrationSummary;
  * and the tab's coordination session, through the same operations and panels as the installation dashboard.
  *
  * Nothing is read before the account opens a section, and closing it drops what it read. Storage reads the stored
- * measurement of the chosen worktree; a scan runs only when the account asks for one. A pending scan and a running
- * export are read again at a bounded interval that stops. Logs are read when the section opens, when the run changes
- * and on request. `permissions` is the hint from `session.describe`: a section or action it excludes is neither offered
+ * measurement of the chosen worktree; a scan runs only when the account asks for one. An open section reads again when
+ * the event stream names what it shows; a pending scan and a running export also at a bounded interval that stops.
+ * Logs are read when the section opens, when the run changes and on request. `permissions` is the hint from `session.describe`: a section or action it excludes is neither offered
  * nor requested, and the controller decides every request.
  *
  * The session of the writes stays while the registration is shown, so a write whose outcome is unknown keeps its
@@ -184,8 +185,9 @@ function WorktreeStorage({ id, registration, permissions, view, worktrees, sessi
   const { t } = useI18n();
   const registrationId = registration.registrationId;
   const readable = permissions.has("storage:read");
+  const changes = useChangeRevision(["storage"], registrationId);
   const read = useSystemRead(session, "storage.read", { registrationId, worktreePaths: [path] }, {
-    enabled: readable, revision, polls: ({ snapshots }) => snapshots[0].status === "pending" || snapshots[0].status === "scanning",
+    enabled: readable, revision: `${revision}:${changes}`, polls: ({ snapshots }) => snapshots[0].status === "pending" || snapshots[0].status === "scanning",
   });
   const measured = read.value && { ...read.value.snapshots[0], history: read.value.detail?.history ?? [], topDirectories: read.value.detail?.topDirectories ?? [] };
   const active = ["running", "starting", "stopping"].includes(registration.phase) && registration.worktreePath === path;
@@ -221,7 +223,8 @@ function LogsSection({ id, registration, worktrees, session }: { id: string; reg
   const { t } = useI18n();
   const searchId = useId();
   const [query, setQuery] = useState("");
-  const logs = useRuntimeLogs(session, registration.registrationId, registration.phase);
+  const changes = useChangeRevision(["runtime"], registration.registrationId);
+  const logs = useRuntimeLogs(session, registration.registrationId, `${registration.phase}:${changes}`);
   return (
     <SectionFrame id={id} section="logs" title={t("accountSystem.title.logs")} loading={logs.loading} refresh={logs.refresh}>
       <p className="text-xs text-muted-foreground">{t("accountSystem.logsHint")}</p>
@@ -244,8 +247,9 @@ function GodotSection({ id, registration, permissions, view, session, revision }
 }) {
   const { t } = useI18n();
   const { registrationId, name, phase, port } = registration;
+  const changes = useChangeRevision(["runtime", "metadata"], registrationId);
   const read = useSystemRead(session, "godot_web.status", { registrationId }, {
-    revision: `${revision}:${phase}`, polls: value => value.export?.state === "queued" || value.export?.state === "building",
+    revision: `${revision}:${phase}:${changes}`, polls: value => value.export?.state === "queued" || value.export?.state === "building",
   });
   const status = read.value;
   return (

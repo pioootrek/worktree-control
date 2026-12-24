@@ -6,6 +6,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import type { TabCoordination } from "@/features/coordination/tab-coordination";
+import { useChangeRevision } from "@/features/events/live-changes";
 import { McpSessionsPanel } from "@/features/mcp/mcp-sessions-panel";
 import { classifyReadFailure, READ_FAILURE_KEYS, type ReadFailure } from "@/features/projects/project-management-model";
 import { describeSession, type ProjectReadCredential, type SessionDescription } from "@/features/projects/project-reads-client";
@@ -84,7 +85,8 @@ export function AccountSystem({ credential, coordination, onSessionLost }: { cre
 
 function Capacity({ session, operation, writable, revision }: { session: SystemSession | null; operation: "capacity.read" | "capacity.detail_read"; writable: boolean; revision: number }) {
   const { t } = useI18n();
-  const read = useSystemRead(session, operation, {}, { revision });
+  const changes = useChangeRevision(["controller", "runtime"]);
+  const read = useSystemRead(session, operation, {}, { revision: `${revision}:${changes}` });
   return (
     <>
       <div className="flex min-w-0 flex-wrap items-start justify-between gap-2">
@@ -106,7 +108,8 @@ function Capacity({ session, operation, writable, revision }: { session: SystemS
 
 function Diagnostics({ session }: { session: SystemSession | null }) {
   const { t } = useI18n();
-  const read = useSystemRead(session, "diagnostics.mcp", {}, { polls: () => true, every: DIAGNOSTICS_POLL_MS });
+  const revision = useChangeRevision(["controller"]);
+  const read = useSystemRead(session, "diagnostics.mcp", {}, { revision, polls: () => true, every: DIAGNOSTICS_POLL_MS });
   const body = read.value;
   return (
     <section className="grid min-w-0 gap-4 rounded-xl border border-border bg-card/30 p-4 sm:p-5" aria-label={t("mcpSessions.title")} data-account-diagnostics>

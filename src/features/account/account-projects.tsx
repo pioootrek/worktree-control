@@ -13,6 +13,8 @@ import {
   type DiscoveredWorktree, type ProjectId, type ProjectListItem, type ProjectStatusDetail, type ProjectWorktreesResult,
   type ProjectReadCredential, type RegistrationStatus, type RegistrationSummary, type RegistrationWorktrees,
 } from "@/features/projects/project-reads-client";
+import { concerns, useLiveChange } from "@/features/events/live-changes";
+import { FailureAlert } from "@/features/runtime/failure-alert";
 import { ProjectManagementDialog } from "@/features/projects/project-management-dialog";
 import { registrationViews, type RegistrationView } from "@/features/projects/registry-claims";
 import { useClaimRenewal } from "@/features/projects/use-claim-renewal";
@@ -65,10 +67,13 @@ import type { TabCoordination } from "@/features/coordination/tab-coordination";
  * the selected project's status are read again, through the same single
  * read of each kind.
  *
- * Polling is bounded: the list every 30 s and the selected project's status
- * every 10 s, only while the page is visible, and never a second read of the
- * same kind while one is in flight (a request made meanwhile runs once after
- * it). Worktrees are discovered only when asked, one discovery at a time.
+ * The event stream says when to read again: the list after a change of the
+ * registry, the status after a change of one of its registrations. A poll is
+ * the fallback and finds what no event tells, such as a lost grant: the list
+ * every 60 s and the status every 30 s, only while the page is visible. There
+ * is never a second read of the same kind while one is in flight (a request
+ * made meanwhile runs once after it). Worktrees are discovered only when
+ * asked, one discovery at a time.
  *
  * A 401 on any read ends the session. A 403 or 404 on the selected project
  * clears what was shown for it and refreshes the list once; the next status
@@ -88,8 +93,8 @@ import type { TabCoordination } from "@/features/coordination/tab-coordination";
  * worktrees again.
  */
 
-const LIST_POLL_MS = 30_000;
-const STATUS_POLL_MS = 10_000;
+const LIST_POLL_MS = 60_000;
+const STATUS_POLL_MS = 30_000;
 
 /** What a failed read means to this view. */
 type Failure = "session" | "access" | "changed" | "busy" | "rateLimited" | "unavailable" | "failed";
@@ -238,6 +243,7 @@ export function AccountProjects({ credential, coordination, onSessionLost }: {
     const timer = window.setInterval(() => { if (!document.hidden) void loadList(); }, LIST_POLL_MS);
     return () => window.clearInterval(timer);
   }, [loadList]);
+  useLiveChange(change => { if (concerns(change, ["topology", "metadata"])) void loadList(); });
 
   const refresh = () => {
     void loadList();
@@ -434,6 +440,10 @@ function ProjectDetail({ project, credential, coordination, refreshes, onAccessL
     const timer = window.setInterval(() => { if (!document.hidden) void loadStatus(); }, STATUS_POLL_MS);
     return () => window.clearInterval(timer);
   }, [loadStatus]);
+  // A registration moved here is not shown yet, so a change of the registry always counts.
+  useLiveChange(change => {
+    if (concerns(change, ["topology"]) || (shownRegistrations.current ?? []).some(id => concerns(change, ["runtime", "reservation", "metadata"], id))) void loadStatus();
+  });
   // A manual refresh made after this view mounted; the mount's own read covers earlier ones.
   const handledRefreshes = useRef(refreshes);
   useEffect(() => {
@@ -647,6 +657,7 @@ function RegistrationItem({ registration, controls, permissions, worktrees, cred
         {field(t("accountProjects.claim"), claim)}
         {detail?.startedAt && field(t("accountProjects.startedAt"), new Intl.DateTimeFormat(locale, { dateStyle: "short", timeStyle: "short" }).format(new Date(detail.startedAt)))}
       </dl>
+      {detail?.failure && <FailureAlert port={registration.port} executable={null} failure={detail.failure} />}
       {worktrees && <WorktreeList name={registration.name} entry={worktrees} />}
       <AccountRegistrationControls registration={registration} controls={controls} permissions={permissions} worktrees={worktrees} nameId={nameId} />
       {/* Unmounted with the controls: hiding them drops everything the section read. */}

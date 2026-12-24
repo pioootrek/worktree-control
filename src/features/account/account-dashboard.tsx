@@ -1,10 +1,12 @@
 "use client";
 
-import { useCallback, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
 import { Button } from "@/components/ui/button";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useI18n } from "@/i18n/provider";
 import { useTheme } from "@/features/dashboard/theme-toggle";
+import { subscribeEvents } from "@/features/events/event-stream";
+import { createChangeFeed, EVERYTHING_CHANGED, LiveChanges } from "@/features/events/live-changes";
 import { KnowledgeDashboard } from "@/features/knowledge/knowledge-dashboard";
 import { AccountAdministration } from "@/features/account-admin/account-administration";
 import { ProjectRolesView } from "@/features/account-admin/project-roles";
@@ -28,8 +30,35 @@ const rolesProjectSnapshot = (): string | null => new URLSearchParams(window.loc
 const serverAccountTabSnapshot = () => null;
 /** Knowledge and Projects read and write with the account session's cookie alone: no bearer, no separate or scoped credential. */
 const ACCOUNT_CREDENTIAL: ProjectReadCredential = Object.freeze({ kind: "session" });
-/** Account mode has no event stream, so Knowledge never receives a change notification; the same object every render. */
-const NO_KNOWLEDGE_CHANGE = { version: 0, projectIds: [] as string[] };
+
+/**
+ * The one event stream of a signed-in session, on the same cookie as its reads. Its changes reach the mounted panels,
+ * which read what they show again; Knowledge gets its own notification. After a lost connection everything shown is read
+ * again. A refused session ends as it does for any read. It closes with the session and with the dashboard.
+ */
+function useAccountEvents(sessionKey: string, onSessionLost: () => void) {
+  const [changes] = useState(createChangeFeed);
+  const [knowledgeChange, setKnowledgeChange] = useState({ version: 0, projectIds: [] as string[] });
+  useEffect(() => {
+    const stream = subscribeEvents({
+      credential: ACCOUNT_CREDENTIAL,
+      onChange(frame) {
+        if (frame.type === "changed") changes.publish(frame);
+        else setKnowledgeChange(current => ({ version: current.version + 1, projectIds: [...frame.projectIds] }));
+      },
+      onReady(missed) {
+        if (!missed) return;
+        changes.publish(EVERYTHING_CHANGED);
+        setKnowledgeChange(current => ({ version: current.version + 1, projectIds: [] }));
+      },
+      // The panels' own reads say what fails, and their fallback polls go on.
+      onLost: () => undefined,
+      onUnauthorized: onSessionLost,
+    });
+    return () => stream.close();
+  }, [changes, onSessionLost, sessionKey]);
+  return { changes, knowledgeChange };
+}
 
 /**
  * Notice shown on the sign-in screen after the session ends: an enrollment, a self-disable or a recovery of one's own
@@ -44,8 +73,9 @@ export type SessionLostNotice = "account.sessionLost" | "account.totpEnrolled" |
  * denial is shown as a current-authority answer, never inferred from the
  * principal kind or a role. Projects is a view of the shared project reads with
  * the shared project management dialog, which offers only the writes the
- * session's permissions allow; runtime, storage and Godot Web actions follow the same permissions. There is no SSE in account mode;
- * panels poll with bounded intervals and mutations refresh their own target.
+ * session's permissions allow; runtime, storage and Godot Web actions follow the same permissions. The tab holds one
+ * event stream: a panel reads again what an event names, with a slow poll as the fallback, and mutations refresh their
+ * own target.
  */
 export function AccountDashboard({ session, coordination, onSignOut, onSessionLost }: {
   session: AccountSession;
@@ -61,6 +91,7 @@ export function AccountDashboard({ session, coordination, onSignOut, onSessionLo
   // plain session-lost notice; the root ignores a report from an earlier generation. Stable for the generation, so a
   // re-render changes no prop of either.
   const plainSessionLost = useCallback(() => onSessionLost(), [onSessionLost]);
+  const { changes, knowledgeChange } = useAccountEvents(`${session.principal.id}:${session.expiresAt}`, plainSessionLost);
   const tab = useSyncExternalStore(subscribeLocation, accountTabSnapshot, serverAccountTabSnapshot);
   const rolesProject = useSyncExternalStore(subscribeLocation, rolesProjectSnapshot, serverAccountTabSnapshot);
   /** A tab change drops the Roles project; opening a project in the Roles view records it, so Back returns to the previous one. */
@@ -76,6 +107,7 @@ export function AccountDashboard({ session, coordination, onSignOut, onSessionLo
   };
 
   return (
+    <LiveChanges value={changes}>
     <div className="min-h-dvh">
       {/*
         Below lg the tabs take a full row under the title and the controls, and
@@ -126,7 +158,7 @@ export function AccountDashboard({ session, coordination, onSignOut, onSessionLo
             credential={ACCOUNT_CREDENTIAL}
             coordination={coordination}
             access="account"
-            change={NO_KNOWLEDGE_CHANGE}
+            change={knowledgeChange}
             onSessionLost={plainSessionLost}
           />
         )}
@@ -152,6 +184,7 @@ export function AccountDashboard({ session, coordination, onSignOut, onSessionLo
         {tab === "security" && <AccountSecurity onEnrollmentComplete={message => onSignOutAfterEnrollment(message)} onSessionLost={onSessionLost} />}
       </main>
     </div>
+    </LiveChanges>
   );
 
   function onSignOutAfterEnrollment(message: "account.totpEnrolled" | "account.passkeyEnrolled") {
