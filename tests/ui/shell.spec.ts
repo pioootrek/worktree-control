@@ -1,7 +1,7 @@
 import { expect, test } from "@playwright/test";
-import { translate } from "../../src/i18n/messages";
+import { translate, type TranslationKey } from "../../src/i18n/messages";
 import { dashboardFixture, FIXTURE_INSTALLATION_TOKEN, isProjectMutation, mountDashboard, fixtureRunId, openStreams } from "./dashboard-fixture";
-import { openSystemDialog, selectLanguage } from "./shell-actions";
+import { mainNavigation, openAddProject, openSystemDialog, openView, selectLanguage, shellNotice } from "./shell-actions";
 import { lifecycleCalls } from "./dashboard-support";
 
 test("sidebar scopes the test dashboard and follows the project picker", async ({ page }) => {
@@ -87,20 +87,19 @@ for (const locale of ["en", "pl"] as const) {
     await expect(discover).toBeEnabled();
     const reads = operations.length;
     await discover.click();
-    await expect.poll(() => scans.map(call => call.body)).toEqual(Array(3).fill({ registrationId: "web", insights: true }));
+    await expect.poll(() => scans.map(call => call.body)).toEqual(Array(2).fill({ registrationId: "web", insights: true }));
     await expect(discover).toBeEnabled();
     expect(operations).toHaveLength(reads);
     await expect(page.getByRole("button", { name: t("row.start"), exact: true })).toBeVisible();
 
-    await openSystemDialog(page, "capacity.openSettings", locale);
-    let dialog = page.getByRole("dialog");
-    await dialog.getByRole("switch", { name: t("capacity.enabled"), exact: true }).click();
-    await dialog.getByLabel(t("capacity.limit"), { exact: true }).fill("3");
-    await dialog.getByRole("button", { name: t("common.save"), exact: true }).click();
-    await expect(dialog).toBeHidden();
+    await openView(page, "layout.system", locale);
+    const capacity = page.locator("[data-system-capacity]");
+    await capacity.getByRole("switch", { name: t("capacity.enabled"), exact: true }).click();
+    await capacity.getByLabel(t("capacity.limit"), { exact: true }).fill("3");
+    await capacity.getByRole("button", { name: t("common.save"), exact: true }).click();
     // The server limit (D3-8a) is an absolute setting: one `capacity.set`, without an idempotency key.
-    expect(system.calls.filter(call => call.operation === "capacity.set")).toMatchObject([{ body: { enabled: true, limit: 3 }, idempotencyKey: null }]);
-    const notice = page.getByRole("status");
+    await expect.poll(() => system.calls.filter(call => call.operation === "capacity.set")).toMatchObject([{ body: { enabled: true, limit: 3 }, idempotencyKey: null }]);
+    const notice = shellNotice(page);
     await expect(notice).toContainText(t("capacity.saved"));
     await expect(notice).toBeInViewport();
     await notice.getByRole("button", { name: t("common.close"), exact: true }).click();
@@ -109,43 +108,47 @@ for (const locale of ["en", "pl"] as const) {
     // The queue limit (D3-7) is `test_queue.set`, sent without an idempotency key; the dialog showed `test_queue.read`.
     expect(testCall("test_queue.read")).toBeDefined();
     await openSystemDialog(page, "tests.openSettings", locale);
+    let dialog = page.getByRole("dialog");
     await dialog.getByLabel(t("tests.limit"), { exact: true }).fill("2");
     await dialog.getByRole("button", { name: t("common.save"), exact: true }).click();
     await expect(dialog).toBeHidden();
     expect(testCall("test_queue.set")).toMatchObject({ body: { limit: 2 }, idempotencyKey: null });
+    await expect(page.locator("[data-system-mcp]")).toContainText(t("accountSystem.mcpPhase"));
 
     // Configuration (D3-6) goes through the registration's operations: names alone, never a value, then TLS.
-    await page.getByText(t("worktreeLayout.projectSettings"), { exact: true }).click();
-    await page.getByRole("button", { name: t("environment.settings"), exact: true }).click();
-    await dialog.getByLabel(t("environment.variables"), { exact: true }).fill("APP_FEATURE");
-    await dialog.getByRole("button", { name: t("environment.saveNames"), exact: true }).click();
+    await openView(page, "dashboard.navConfiguration", locale);
+    const profiles = page.locator('[data-configuration-part="profiles"]');
+    const https = page.locator('[data-configuration-part="https"]');
+    await profiles.getByRole("tab", { name: t("environment.view.text"), exact: true }).click();
+    await profiles.getByLabel(t("environment.variables"), { exact: true }).fill("APP_FEATURE");
+    await profiles.getByRole("button", { name: t("environment.saveNames"), exact: true }).click();
     const writes = () => configuration.calls.filter(call => call.idempotencyKey !== null).map(call => [call.operation, call.body]);
     await expect.poll(writes).toEqual([["profile.structure_save", { registrationId: "web", expectedMappingVersion: 1, name: "default", variableNames: ["APP_FEATURE"], expectedRevision: 1 }]]);
-    // Saved: the names match the profile again, and the dialog stays open on it.
-    await expect(dialog.getByRole("button", { name: t("environment.saveNames"), exact: true })).toBeDisabled();
-    await page.keyboard.press("Escape");
-    await expect(dialog).toBeHidden();
-    await expect(page.getByRole("status")).toContainText(translate(locale, "environment.saved", { name: "Fixture Web" }));
+    // Saved: the names match the profile again.
+    await expect(profiles.getByRole("button", { name: t("environment.saveNames"), exact: true })).toBeDisabled();
+    await expect(notice).toContainText(translate(locale, "environment.saved", { name: "Fixture Web" }));
 
-    await page.getByRole("button", { name: t("tls.settings"), exact: true }).click();
-    await dialog.getByRole("combobox", { name: t("tls.mode"), exact: true }).click();
+    await https.getByRole("combobox", { name: t("tls.mode"), exact: true }).click();
     await page.getByRole("option", { name: t("tls.generated"), exact: true }).click();
-    await dialog.getByRole("button", { name: t("common.save"), exact: true }).click();
-    await expect(dialog).toBeHidden();
-    expect(writes().at(-1)).toEqual(["config.tls_set", { registrationId: "web", expectedMappingVersion: 1, mode: "generated", keyPath: null, certPath: null, caPath: null }]);
+    await https.getByRole("button", { name: t("common.save"), exact: true }).click();
+    await expect.poll(() => writes().at(-1)).toEqual(["config.tls_set", { registrationId: "web", expectedMappingVersion: 1, mode: "generated", keyPath: null, certPath: null, caPath: null }]);
     // No literal was read or written, and no configuration write restarted or started anything.
     expect(configuration.calls.some(call => /values_(read|set)$/.test(call.operation))).toBe(false);
     expect(lifecycleCalls(operations)).toEqual([]);
 
+    await openView(page, "dashboard.navWorktrees", locale);
     await page.getByRole("button", { name: t("row.start"), exact: true }).click();
     await expect(page.getByRole("button", { name: t("row.open"), exact: true })).toBeVisible();
     expect(lifecycleCalls(operations).at(-1)).toEqual(["runtime.start", { registrationId: "web", worktreePath: "/fixture/web", expectedMappingVersion: 1 }]);
-    await page.getByRole("button", { name: t("tls.settings"), exact: true }).click();
-    await expect(dialog.getByRole("button", { name: t("common.save"), exact: true })).toBeDisabled();
-    await page.keyboard.press("Escape");
-    await expect(page.getByRole("button", { name: t("tls.settings"), exact: true })).toBeFocused();
+    // HTTPS is changed only while the server is stopped.
+    await openView(page, "dashboard.navConfiguration", locale);
+    await https.getByRole("combobox", { name: t("tls.mode"), exact: true }).click();
+    await page.getByRole("option", { name: t("tls.off"), exact: true }).click();
+    await expect(https.getByRole("button", { name: t("common.save"), exact: true })).toBeDisabled();
+    await openView(page, "dashboard.navWorktrees", locale);
     await page.getByRole("button", { name: translate(locale, "worktreeLayout.moreForProject", { branch: "main", project: "Fixture Web" }), exact: true }).click();
     await page.getByRole("menuitem", { name: t("row.stop"), exact: true }).click();
+    await page.getByRole("alertdialog").getByRole("button", { name: t("row.stop"), exact: true }).click();
     await expect(page.getByRole("button", { name: t("row.start"), exact: true })).toBeVisible();
 
     await page.getByRole("navigation").getByRole("button", { name: t("dashboard.navTests"), exact: true }).click();
@@ -178,19 +181,11 @@ for (const locale of ["en", "pl"] as const) {
     expect(cancel.coordination).toBe(enqueue.coordination);
     await page.keyboard.press("Escape");
 
-    await openSystemDialog(page, "mcp.openStatus", locale);
-    await expect(dialog.getByRole("heading", { name: t("mcp.title") })).toBeVisible();
-    await page.keyboard.press("Escape");
-    await expect(dialog).toBeHidden();
     await page.getByRole("navigation").getByRole("button", { name: t("dashboard.navWorktrees"), exact: true }).click();
     await page.screenshot({ path: test.info().outputPath("dashboard-desktop.png"), fullPage: true });
     await page.setViewportSize({ width: 390, height: 844 });
     const switcher = page.getByRole("combobox", { name: t("projectSwitcher.label") });
-    await switcher.click();
-    await page.getByRole("button", { name: t("add.trigger"), exact: true }).click();
-    // Add project opens project management on its create form (D3-3b).
-    dialog = page.getByRole("dialog", { name: t("project.manage") });
-    await expect(dialog.getByRole("heading", { name: t("add.trigger"), exact: true, level: 3 })).toBeFocused();
+    dialog = await openAddProject(page, locale);
     await expect(dialog.getByLabel(t("add.name"), { exact: true })).toBeVisible();
     await page.keyboard.press("Escape");
     await expect(dialog).toBeHidden();
@@ -198,13 +193,14 @@ for (const locale of ["en", "pl"] as const) {
     await expect.poll(() => openStreams(page)).toBe(1);
     await page.screenshot({ path: test.info().outputPath("dashboard-mobile.png"), fullPage: true });
 
-    // The card's detach opens project management on its registration; the retired project DELETE is never sent.
-    await page.getByText(t("worktreeLayout.projectSettings"), { exact: true }).click();
+    // The detach of the Configuration view opens project management on its registration; the retired project DELETE is never sent.
+    await page.setViewportSize({ width: 1280, height: 720 });
+    await openView(page, "dashboard.navConfiguration", locale);
     await page.getByRole("button", { name: t("project.detach"), exact: true }).click();
     await expect(dialog.getByRole("heading", { name: translate(locale, "projectManage.detachTitle", { name: "Fixture Web" }), exact: true, level: 3 })).toBeFocused();
     await dialog.getByRole("button", { name: t("project.detach"), exact: true }).click();
     await expect(dialog.getByRole("status").filter({ hasText: translate(locale, "projectManage.done.detached", { name: "Fixture Web" }) })).toBeVisible();
-    await expect(page.locator('[data-project-id="web"]')).toBeHidden();
+    await expect(page.locator("[data-configuration-view]")).toHaveCount(0);
     expect(operations.filter(call => isProjectMutation(call.operation)).map(call => [call.operation, call.body])).toEqual([
       ["registration.detach", { registrationId: "web", expectedMappingVersion: 1 }],
     ]);
@@ -228,14 +224,13 @@ test("the global project switcher filters projects and persists the selection", 
   await expect(page.locator('[data-project-id="worker"]')).toBeHidden();
 
   await switcher.click();
-  const search = page.getByRole("textbox", { name: translate("en", "projectSwitcher.search") });
+  const search = page.getByPlaceholder(translate("en", "commands.choice.search"));
   await search.fill("worker");
   await expect(page.getByRole("option", { name: /Fixture Web/ })).toBeHidden();
-  await search.press("ArrowDown");
   const workerOption = page.getByRole("option", { name: /Fixture Worker/ });
-  await expect(workerOption).toBeFocused();
+  await expect(workerOption).toHaveAttribute("aria-selected", "true");
   await page.screenshot({ path: test.info().outputPath("project-switcher-filtered.png") });
-  await workerOption.press("Enter");
+  await search.press("Enter");
   await expect(switcher).toContainText("Fixture Worker");
   await expect(page.locator('[data-project-id="worker"]')).toBeVisible();
   await expect(page.locator('[data-project-id="web"]')).toBeHidden();
@@ -298,4 +293,125 @@ test("dashboard history restores each section without duplicate entries", async 
   await nav("Knowledge").click();
   await page.goBack(); await expect(nav("Resources")).toHaveAttribute("aria-current", "page");
   await page.reload(); await expect(nav("Resources")).toHaveAttribute("aria-current", "page");
+});
+
+const en = (key: TranslationKey, values?: Record<string, string | number>) => translate("en", key, values);
+/** One registration whose server runs on `main`, beside a second worktree. */
+function runningFixture() {
+  const data = dashboardFixture();
+  const [snapshot] = data.projects;
+  Object.assign(snapshot!.runtime, { phase: "running", worktreePath: "/fixture/web", startedAt: "2026-01-01T11:00:00.000Z" });
+  snapshot!.worktrees.push({ ...snapshot!.worktrees[0]!, path: "/fixture/alternate", branch: "feature/alternate" });
+  return data;
+}
+
+test("every view opens from the sidebar, by its shortcut and by its address", async ({ page }) => {
+  const { errors } = await mountDashboard(page);
+  const nav = mainNavigation(page);
+  const views = [
+    ["t", "tests", "dashboard.navTests"], ["a", "analysis", "dashboard.navAnalysis"], ["r", "resources", "dashboard.navResources"], ["l", "logs", "project.logs"],
+    ["c", "configuration", "dashboard.navConfiguration"], ["k", "knowledge", "knowledge.title"], ["v", "vault", "dashboard.navVault"], ["s", "system", "layout.system"],
+    ["u", "accounts", "accountAdmin.title"], ["w", null, "dashboard.navWorktrees"],
+  ] as const;
+  await expect(nav.getByRole("button")).toHaveCount(views.length);
+  for (const [key, view, label] of views) {
+    await nav.getByRole("button").first().focus();
+    await page.keyboard.press("g");
+    await page.keyboard.press(key);
+    await expect(nav.getByRole("button", { name: en(label), exact: true })).toHaveAttribute("aria-current", "page");
+    expect(new URL(page.url()).searchParams.get("view")).toBe(view);
+    await expect(page.locator("main > header").getByRole("heading", { level: 1 })).toHaveText(en(label));
+  }
+  await openView(page, "dashboard.navConfiguration");
+  await page.reload();
+  await expect(page.locator('[data-configuration-view="web"]')).toBeVisible();
+  await expect.poll(() => openStreams(page)).toBe(1);
+  expect(errors).toEqual([]);
+});
+
+test("the collapsed sidebar is remembered and keeps the names of its views", async ({ page }) => {
+  await mountDashboard(page);
+  const sidebar = page.locator('[data-slot="sidebar"][data-state]');
+  await expect(sidebar).toHaveAttribute("data-state", "expanded");
+  await page.locator("main > header").getByRole("button", { name: en("dashboard.toggleNavigation"), exact: true }).click();
+  await expect(sidebar).toHaveAttribute("data-state", "collapsed");
+  await page.reload();
+  await expect(sidebar).toHaveAttribute("data-state", "collapsed");
+  await openView(page, "dashboard.navTests");
+  await expect(page.locator("[data-tests-dashboard]")).toBeVisible();
+});
+
+test("the strip says what runs and who holds the claim, and confirms a stop with focus returned", async ({ page }) => {
+  const { operations, errors } = await mountDashboard(page, runningFixture());
+  const strip = page.locator('[data-registration-strip="web"]');
+  await expect(strip.locator("[data-strip-server]")).toContainText("http://switcher.test:3000/");
+  await expect(strip.getByText(en("strip.unclaimed"), { exact: true })).toBeVisible();
+
+  const stop = strip.getByRole("button", { name: en("strip.actionFor", { action: en("row.stop"), branch: "main" }), exact: true });
+  await stop.focus();
+  await page.keyboard.press("Enter");
+  const confirmation = page.getByRole("alertdialog");
+  // A stop needs a second deliberate step.
+  await expect(confirmation.getByRole("button", { name: en("common.cancel"), exact: true })).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(stop).toBeFocused();
+  expect(lifecycleCalls(operations)).toEqual([]);
+
+  await stop.click();
+  await confirmation.getByRole("button", { name: en("row.stop"), exact: true }).click();
+  await expect(strip.getByRole("button", { name: en("strip.actionFor", { action: en("row.start"), branch: "main" }), exact: true })).toBeEnabled();
+  expect(lifecycleCalls(operations).map(([operation]) => operation)).toEqual(["runtime.stop"]);
+  // The button is gone; focus stays in the strip it stood in.
+  await expect.poll(() => strip.evaluate(element => element.contains(document.activeElement))).toBe(true);
+
+  // A claim is made and released in the same place.
+  await strip.getByRole("button", { name: en("strip.actionFor", { action: en("project.reserve"), branch: "main" }), exact: true }).click();
+  await expect(strip.locator('[data-claim="own"]')).toContainText(en("strip.claimOwn"));
+  await strip.getByRole("button", { name: en("strip.actionFor", { action: en("project.release"), branch: "main" }), exact: true }).click();
+  await expect(strip.getByText(en("strip.unclaimed"), { exact: true })).toBeVisible();
+  expect(errors).toEqual([]);
+});
+
+test("a palette action asks in the same confirmation and returns focus to where the user was", async ({ page }) => {
+  const { operations, scans, errors } = await mountDashboard(page, runningFixture());
+  await expect(page.locator('[data-registration-strip="web"]')).toBeVisible();
+  const origin = mainNavigation(page).getByRole("button", { name: en("dashboard.navWorktrees"), exact: true });
+  const palette = page.getByRole("dialog", { name: en("commands.title"), exact: true });
+  const read = scans.length;
+  await origin.focus();
+  await page.keyboard.press("Control+k");
+  await palette.getByRole("combobox").fill(en("row.restart"));
+  await palette.getByRole("option", { name: new RegExp(`^${en("row.restart")}`) }).first().click();
+  const confirmation = page.getByRole("alertdialog");
+  await expect(confirmation).toContainText("Fixture Web · main");
+  // Enter confirms a restart.
+  await expect(confirmation.getByRole("button", { name: en("row.restart"), exact: true })).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(confirmation).toHaveCount(0);
+  await expect(origin).toBeFocused();
+  // With a row focused, the palette acts on its worktree.
+  await page.locator("[data-worktree-row]").filter({ hasText: "feature/alternate" }).focus();
+  await page.keyboard.press("Control+k");
+  await palette.getByRole("combobox").fill(en("row.switch"));
+  await palette.getByRole("option", { name: new RegExp(`^${en("row.switch")}`) }).first().click();
+  await expect(confirmation).toContainText(en("row.switchTitle", { branch: "feature/alternate" }));
+  await page.keyboard.press("Escape");
+  // The palette read nothing for its commands, and nothing was sent.
+  expect(scans).toHaveLength(read);
+  expect(lifecycleCalls(operations)).toEqual([]);
+  expect(errors).toEqual([]);
+});
+
+test("every view fits a 320 px screen with the sidebar in a sheet", async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 640 });
+  await mountDashboard(page, runningFixture());
+  const trigger = page.getByRole("button", { name: en("dashboard.toggleNavigation"), exact: true });
+  const sheet = page.getByRole("dialog", { name: en("dashboard.navigation") });
+  for (const label of ["dashboard.navWorktrees", "dashboard.navConfiguration", "layout.system", "accountAdmin.title"] as const) {
+    await trigger.click();
+    await sheet.getByRole("button", { name: en(label), exact: true }).click();
+    await expect(sheet).toBeHidden();
+    await expect(page.locator("main > header").getByRole("heading", { level: 1 })).toHaveText(en(label));
+    expect(await page.evaluate(() => document.documentElement.scrollWidth), label).toBeLessThanOrEqual(320);
+  }
 });

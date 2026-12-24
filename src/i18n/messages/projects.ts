@@ -199,15 +199,21 @@ const pl = {
   "accountProjects.prunable": "Do wyczyszczenia",
 
   "add.trigger": "Dodaj projekt",
-  "add.title": "Dodaj repozytorium",
-  "add.description": "Worktree Control wykryje wszystkie worktree i przypisze projektowi stały port.",
   "add.name": "Nazwa",
   "add.repositoryPath": "Ścieżka repozytorium",
   "add.port": "Port aplikacji",
   "add.preset": "Typ projektu",
   "add.commandHint": "Node.js jest wykrywany z package.json, a Django z manage.py. Django użyje lokalnego .venv lub venv, a następnie python3. Godot (project.godot) bez wyboru presetu służy wyłącznie do weryfikacji; preset Godot Web trzeba wybrać jawnie.",
   "add.submit": "Dodaj",
-  "add.success": "Projekt został dodany.",
+
+  "strip.label": "Serwer i rezerwacja: {name}",
+  "strip.noTarget": "Wybierz worktree z listy poniżej.",
+  "strip.unclaimed": "Bez rezerwacji",
+  "strip.claimOwn": "Zarezerwowane przez tę kartę",
+  "strip.claimOther": "Zarezerwowane przez inną sesję",
+  "strip.readClaim": "Pokaż szczegóły rezerwacji",
+  "strip.actionFor": "{action}: {branch}",
+  "strip.logs": "Pokaż logi",
 } as const;
 
 const en: Record<keyof typeof pl, string> = {
@@ -411,15 +417,21 @@ const en: Record<keyof typeof pl, string> = {
   "accountProjects.prunable": "Prunable",
 
   "add.trigger": "Add project",
-  "add.title": "Add repository",
-  "add.description": "Worktree Control will discover every worktree and assign a stable port to the project.",
   "add.name": "Name",
   "add.repositoryPath": "Repository path",
   "add.port": "Application port",
   "add.preset": "Project type",
   "add.commandHint": "Node.js is detected from package.json and Django from manage.py. Django uses a local .venv or venv, then python3. Godot (project.godot) without an explicit preset is verification only; choose Godot Web explicitly for a served preview.",
   "add.submit": "Add",
-  "add.success": "Project added.",
+
+  "strip.label": "Server and claim: {name}",
+  "strip.noTarget": "Choose a worktree from the list below.",
+  "strip.unclaimed": "Not claimed",
+  "strip.claimOwn": "Claimed by this tab",
+  "strip.claimOther": "Claimed by another session",
+  "strip.readClaim": "Show claim details",
+  "strip.actionFor": "{action}: {branch}",
+  "strip.logs": "Show logs",
 };
 
 export const projects = { pl, en };

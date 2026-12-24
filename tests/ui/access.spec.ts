@@ -5,7 +5,7 @@ import {
   dashboardFixture, emitChange, FIXTURE_INSTALLATION_TOKEN as INSTALLATION_TOKEN, mountDashboard, openStreams, quiet, type FixtureDashboard,
 } from "./dashboard-fixture";
 import { answerOnce, createKnowledgeOperations, knowledgeRefusal, knowledgeRegistryProject, mountKnowledgeDashboard, type KnowledgeOperationsFixture } from "./knowledge-operations-fixture";
-import { openPreferences } from "./shell-actions";
+import { openAddProject, openPreferences } from "./shell-actions";
 import { translate, type TranslationKey } from "../../src/i18n/messages";
 
 // Knowledge runs on the dashboard session (D3-2b): it describes the session as the shell does, discovers its projects
@@ -40,7 +40,7 @@ test("signs in with the installation token once for the dashboard and knowledge"
   const shellDescribes = f.operations.slice(signedIn).filter(call => call.operation === "session.describe").length;
 
   await page.getByRole("button", { name: "Knowledge", exact: true }).click();
-  await expect(page.getByLabel("Knowledge project", { exact: true })).toHaveValue("shared");
+  await expect(page.getByLabel("Knowledge project", { exact: true })).toHaveText("Shared knowledge");
   await expect(page.getByRole("button", { name: "Sign in to knowledge", exact: true })).toHaveCount(0);
   await expect(page.getByLabel("Knowledge credential", { exact: true })).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Sign out of knowledge" })).toHaveCount(0);
@@ -75,7 +75,7 @@ test("open mode needs no sign-in and shows that authentication is off", async ({
   await expect(page.getByRole("menuitem", { name: "Disconnect Knowledge access" })).toHaveCount(0);
   await page.keyboard.press("Escape");
   await page.getByRole("button", { name: "Knowledge", exact: true }).click();
-  await expect(page.getByLabel("Knowledge project", { exact: true })).toHaveValue("shared");
+  await expect(page.getByLabel("Knowledge project", { exact: true })).toHaveText("Shared knowledge");
   // In open mode every description, the shell's and Knowledge's, is read with no credential at all.
   const describes = f.operations.filter(call => call.operation === "session.describe");
   expect(describes.length).toBeGreaterThanOrEqual(2);
@@ -92,7 +92,7 @@ test("open mode needs no sign-in and shows that authentication is off", async ({
   await expect(page.getByText("Open mode — no authentication (0.0.0.0:47831)")).toBeVisible();
   await expect(page.getByLabel("Knowledge credential", { exact: true })).toHaveCount(0);
   await page.getByRole("button", { name: "Refresh", exact: true }).click();
-  await expect(page.getByLabel("Knowledge project", { exact: true })).toHaveValue("shared");
+  await expect(page.getByLabel("Knowledge project", { exact: true })).toHaveText("Shared knowledge");
   expect(await page.evaluate(() => sessionStorage.getItem("worktree-control-token"))).toBeNull();
   expect(f.errors).toEqual([]);
 });
@@ -115,7 +115,7 @@ test("rejected shared Knowledge access keeps the Worktree Control session and of
   await expect(page.getByRole("menuitem", { name: "Disconnect Knowledge access" })).toHaveCount(0);
   await page.keyboard.press("Escape");
   await page.getByRole("button", { name: "Refresh", exact: true }).click();
-  await expect(page.getByLabel("Knowledge project", { exact: true })).toHaveValue("shared");
+  await expect(page.getByLabel("Knowledge project", { exact: true })).toHaveText("Shared knowledge");
   expect(f.errors).toEqual([]);
 });
 
@@ -256,10 +256,12 @@ async function expectEndedSession(page: Page) {
  */
 async function applyLiveUpdate(page: Page, data: FixtureDashboard) {
   const card = page.locator('[data-project-id="web"]');
+  // The server's own line; the worktree's row says the same.
+  const failed = card.locator("[data-strip-server]").getByText("Failed", { exact: true });
   data.projects[0].runtime = { ...data.projects[0].runtime, phase: "failed", worktreePath: "/fixture/web", failure: { code: "startup_timeout" } };
-  await expect(card.getByText("Failed", { exact: true })).toHaveCount(0);
+  await expect(failed).toHaveCount(0);
   await emitChange(page, ["runtime"], ["web"]);
-  await expect(card.getByText("Failed", { exact: true })).toHaveCount(1);
+  await expect(failed).toHaveCount(1);
   await expect(card.getByText("Fixture Web", { exact: true })).toBeVisible();
   await expect(page.getByText("Stale Web")).toHaveCount(0);
   await expect(page.getByText(STALE_BRANCH)).toHaveCount(0);
@@ -272,10 +274,12 @@ async function mountScanned(page: Page, data: FixtureDashboard, options: Paramet
   await installFetchProbe(page);
   const f = await mountDashboard(page, data, options);
   await expect(page.locator('[data-project-id="web"]')).toBeVisible();
-  await expect.poll(() => f.system.calls.filter(call => call.operation === "storage.read").length).toBe(2);
-  expect(f.scans).toHaveLength(2);
+  await expect.poll(() => f.system.calls.filter(call => call.operation === "storage.read").length).toBe(1);
+  expect(f.scans).toHaveLength(1);
   return f;
 }
+/** The user's own refresh of the worktree list: the scan a topology change would start waits for its minute. */
+const requestScan = (page: Page) => page.getByRole("button", { name: translate("en", "discovery.refresh"), exact: true }).click();
 /** Captures the token session's next request to `url`; every other one reaches the fixture. */
 const captureNext = (page: Page, url: string, held: ReturnType<typeof hold>) => page.route(url, route => {
   if (!held.taken && route.request().headers().authorization === `Bearer ${INSTALLATION_TOKEN}`) return held.capture(route);
@@ -286,7 +290,7 @@ const refuseSession = (page: Page, url: string) => page.route(url, route => rout
   ? route.fulfill(unauthenticated("invalid_credential")).catch(() => undefined) : route.fallback());
 
 for (const { title, refusedUrl, heldUrl, read, heldKind, refusingKind, stale } of [
-  { title: "a registry refusal ends the session while a Git scan is still held", refusedUrl: LIST, heldUrl: SCAN, read: SCAN_READ, heldKind: "topology", refusingKind: "reservation", stale: staleScan },
+  { title: "a registry refusal ends the session while a Git scan is still held", refusedUrl: LIST, heldUrl: SCAN, read: SCAN_READ, heldKind: null, refusingKind: "reservation", stale: staleScan },
   { title: "a refused Git scan ends the session while the registry read is still held", refusedUrl: SCAN, heldUrl: LIST, read: REGISTRY_READ, heldKind: "reservation", refusingKind: null, stale: () => registryAnswer("Stale Web") },
 ] as const) test(title, async ({ page }) => {
   const data = dashboardFixture();
@@ -298,12 +302,13 @@ for (const { title, refusedUrl, heldUrl, read, heldKind, refusingKind, stale } o
     if (refusingKind === null) {
       // The scan is on its way before the registry is read again; it is refused once that read is held.
       await captureNext(page, SCAN, scan);
-      await emitChange(page, ["topology"], ["web"]);
+      await requestScan(page);
       await scan.present;
     }
     await armProbe(page, { ...read, ignoreAbort: true });
     await captureNext(page, heldUrl, held);
-    await emitChange(page, [heldKind], ["web"]);
+    if (heldKind === null) await requestScan(page);
+    else await emitChange(page, [heldKind], ["web"]);
     await held.present;
     if (refusingKind === null) expect(await scan.release(route => route.fulfill(unauthenticated("invalid_credential")), "headers")).toBe(true);
     else {
@@ -362,7 +367,7 @@ test("a registry refusal for open mode discards the token and starts an open ses
   try {
     await armProbe(page, { ...SCAN_READ, ignoreAbort: true });
     await captureNext(page, SCAN, scan);
-    await emitChange(page, ["topology"], ["web"]);
+    await requestScan(page);
     await scan.present;
     // The installation switched to open mode; the next read of the token session is refused as such.
     const before = f.operations.length;
@@ -418,7 +423,7 @@ test("a refused Git scan that arrives after a registry failure ends the session 
   let failed = false;
   try {
     await captureNext(page, SCAN, scan);
-    await emitChange(page, ["topology"], ["web"]);
+    await requestScan(page);
     await scan.present;
     await page.route(LIST, route => {
       if (failed || route.request().headers().authorization !== `Bearer ${INSTALLATION_TOKEN}`) return route.fallback();
@@ -580,10 +585,7 @@ test("open mode browses the controller's directories with no credential and crea
     return route.fallback();
   });
 
-  await page.getByRole("combobox", { name: "Choose project" }).click();
-  await page.getByRole("button", { name: en("add.trigger"), exact: true }).click();
-  const dialog = page.getByRole("dialog", { name: en("project.manage") });
-  await expect(dialog.getByRole("heading", { name: en("add.trigger"), exact: true, level: 3 })).toBeFocused();
+  const dialog = await openAddProject(page);
   // The installation's picker, with its fixed input ID and the browse hint, not the typed field of an account.
   const path = dialog.getByLabel(en("add.repositoryPath"), { exact: true });
   await expect(path).toHaveAttribute("id", "repositoryPath");

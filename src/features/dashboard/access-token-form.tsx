@@ -10,12 +10,12 @@ import { useI18n } from "@/i18n/provider";
 export function AccessTokenForm({ invalid, onSubmit }: { invalid: boolean; onSubmit: (token: string) => void }) {
   const { t } = useI18n();
   const [value, setValue] = useState("");
-  return <form className="mx-auto max-w-xl space-y-4 rounded-xl border border-border p-5" onSubmit={event => {
+  return <form className="space-y-4" onSubmit={event => {
     event.preventDefault();
     onSubmit(value);
     setValue("");
   }}>
-    <h3 className="text-lg font-semibold">{t("access.title")}</h3>
+    <h1 className="text-lg font-semibold">{t("access.title")}</h1>
     <p className="text-sm text-muted-foreground">{t("access.help")}</p>
     {invalid && <Alert variant="destructive"><AlertDescription>{t("access.invalid")}</AlertDescription></Alert>}
     <Label htmlFor="access-token">{t("access.token")}</Label>

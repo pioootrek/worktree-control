@@ -1,67 +1,50 @@
 import { expect, test, type Locator, type Page, type Route } from "@playwright/test";
 import { dashboardFixture, emitChange, FIXTURE_INSTALLATION_TOKEN, mountDashboard } from "./dashboard-fixture";
 import { translate, type TranslationKey } from "../../src/i18n/messages";
-import { openPreferences, openSystemDialog, selectLanguage } from "./shell-actions";
+import { openAddProject, openPreferences, openSystemDialog, openView, selectLanguage, shellNotice } from "./shell-actions";
 import { directoryListing, systemRefusal } from "./system-fixture";
 
-test("system settings and project creation return focus to their visible menu triggers", async ({ page }) => {
-  const { errors } = await mountDashboard(page);
-  const system = page.getByRole("button", { name: "System", exact: true });
-  await openSystemDialog(page, "capacity.openSettings");
-  const dialog = page.getByRole("dialog");
-  await expect(dialog.getByRole("heading", { name: "Server capacity" })).toBeVisible();
-  await page.keyboard.press("Escape");
-  await expect(dialog).toBeHidden();
-  await expect(system).toBeFocused();
+const en = (key: TranslationKey) => translate("en", key);
 
+test("the queue's limit and project creation return focus to their visible triggers", async ({ page }) => {
+  const { errors } = await mountDashboard(page);
+  const dialog = page.getByRole("dialog");
   await openSystemDialog(page, "tests.openSettings");
   await expect(dialog.getByRole("heading", { name: "Test queue" })).toBeVisible();
   await page.keyboard.press("Escape");
-  await expect(system).toBeFocused();
+  await expect(page.getByRole("button", { name: en("tests.openSettings"), exact: true })).toBeFocused();
 
-  await openSystemDialog(page, "mcp.openStatus");
-  await expect(dialog.getByRole("heading", { name: "MCP status" })).toBeVisible();
-  await page.keyboard.press("Escape");
-  await expect(system).toBeFocused();
-
-  const project = page.getByRole("combobox", { name: "Choose project" });
-  await project.click();
-  await page.getByRole("button", { name: "Add project", exact: true }).click();
-  // Add project opens project management on its create form (D3-3b).
-  await expect(page.getByRole("dialog", { name: "Manage projects" }).getByRole("heading", { name: "Add project", exact: true, level: 3 })).toBeFocused();
+  await openView(page, "dashboard.navWorktrees");
+  await openAddProject(page);
   await page.keyboard.press("Escape");
   await expect(dialog).toBeHidden();
-  await expect(project).toBeFocused();
+  await expect(page.getByRole("combobox", { name: "Choose project" })).toBeFocused();
   expect(errors).toEqual([]);
 });
 
-test("system settings discard cancelled drafts and reopen from the latest snapshot", async ({ page }) => {
+test("system settings left with a draft start again from the latest snapshot", async ({ page }) => {
   const data = dashboardFixture();
-  const t = (key: Parameters<typeof translate>[1]) => translate("en", key);
   await mountDashboard(page, data);
-  await openSystemDialog(page, "capacity.openSettings");
-  let dialog = page.getByRole("dialog");
-  await dialog.getByRole("switch", { name: t("capacity.enabled") }).click();
-  await dialog.getByLabel(t("capacity.limit")).fill("9");
-  await dialog.getByRole("button", { name: "Cancel" }).click();
+  await openView(page, "layout.system");
+  const capacity = page.locator("[data-system-capacity]");
+  await capacity.getByRole("switch", { name: en("capacity.enabled") }).click();
+  await capacity.getByLabel(en("capacity.limit")).fill("9");
+  await openView(page, "dashboard.navWorktrees");
   data.capacity.enabled = true;
   data.capacity.limit = 4;
   data.testQueue.limit = 3;
   await emitChange(page, ["controller"]);
-  await page.getByRole("button", { name: "System", exact: true }).click();
-  const capacityAction = page.getByRole("menuitem").filter({ hasText: t("capacity.openSettings") });
-  await expect(capacityAction).toContainText("0/4");
-  await capacityAction.click();
-  dialog = page.getByRole("dialog");
-  await expect(dialog.getByRole("switch", { name: t("capacity.enabled") })).toBeChecked();
-  await expect(dialog.getByLabel(t("capacity.limit"))).toHaveValue("4");
+  await openView(page, "layout.system");
+  await expect(capacity).toContainText(translate("en", "capacity.usage", { used: 0, limit: 4 }));
+  await expect(capacity.getByRole("switch", { name: en("capacity.enabled") })).toBeChecked();
+  await expect(capacity.getByLabel(en("capacity.limit"))).toHaveValue("4");
+  const dialog = page.getByRole("dialog");
+  await openSystemDialog(page, "tests.openSettings");
+  await expect(dialog.getByLabel(en("tests.limit"))).toHaveValue("3");
+  await dialog.getByLabel(en("tests.limit")).fill("8");
   await dialog.getByRole("button", { name: "Cancel" }).click();
   await openSystemDialog(page, "tests.openSettings");
-  await expect(page.getByRole("dialog").getByLabel(t("tests.limit"))).toHaveValue("3");
-  await page.getByRole("dialog").getByLabel(t("tests.limit")).fill("8");
-  await page.getByRole("dialog").getByRole("button", { name: "Cancel" }).click();
-  await openSystemDialog(page, "tests.openSettings");
-  await expect(page.getByRole("dialog").getByLabel(t("tests.limit"))).toHaveValue("3");
+  await expect(dialog.getByLabel(en("tests.limit"))).toHaveValue("3");
 });
 
 test("preferences change locale and theme without changing runtime or knowledge scope", async ({ page }) => {
@@ -100,7 +83,6 @@ for (const width of [320, 390]) {
 const NEXT_INSTALLATION_TOKEN = `wsi_33333333-3333-4333-8333-333333333333_${"c".repeat(64)}`;
 /** A machine-readable reason, so the dialog would show it as a reason code if the stale refusal reached it. */
 const STALE_ADD_FAILURE = "fixture_stale_add_refusal_sentinel";
-const en = (key: TranslationKey) => translate("en", key);
 
 /** Refuses the next session description as an invalid credential; later descriptions reach the fixture. */
 async function refuseNextDescription(page: Page) {
@@ -110,14 +92,6 @@ async function refuseNextDescription(page: Page) {
     refused = true;
     return route.fulfill({ status: 401, json: { error: { category: "unauthenticated", status: 401, reason: "invalid_credential", retry: "reauthenticate", effect: null } } });
   });
-}
-
-async function openAddProject(page: Page) {
-  await page.getByRole("combobox", { name: "Choose project" }).click();
-  await page.getByRole("button", { name: en("add.trigger"), exact: true }).click();
-  const dialog = page.getByRole("dialog", { name: en("project.manage") });
-  await expect(dialog.getByRole("heading", { name: en("add.trigger"), exact: true, level: 3 })).toBeFocused();
-  return dialog;
 }
 
 /** Records every `project.create` the page sends, then answers it with `answer`. */
@@ -138,19 +112,19 @@ function recordRetiredAdds(page: Page) {
   return retired;
 }
 
-/** A topology change whose refresh is refused ends the session while the dialog is open; then a sign-in starts the next one. */
-async function refuseAndSignIn(page: Page, dialog: Locator, token: string) {
+/** A topology change whose refresh is refused ends the session while `open` shows; then a sign-in starts the next one, which shows `next`. */
+async function refuseAndSignIn(page: Page, open: Locator, token: string, next = page.locator('[data-project-id="web"]')) {
   await refuseNextDescription(page);
   await emitChange(page, ["topology"], ["web"]);
   const tokenField = page.getByLabel(en("access.token"), { exact: true });
   await expect(tokenField).toBeVisible();
-  // The old session's dialog closes with it, and focus stays in the sign-in field that replaced it.
-  await expect(dialog).toHaveCount(0);
+  // What the old session had open closes with it, and focus stays in the sign-in field that replaced it.
+  await expect(open).toHaveCount(0);
   await expect(tokenField).toBeFocused();
   await page.keyboard.type(token);
   await expect(tokenField).toHaveValue(token);
   await page.getByRole("button", { name: en("access.submit"), exact: true }).click();
-  await expect(page.locator('[data-project-id="web"]')).toBeVisible();
+  await expect(next).toBeVisible();
 }
 
 function recordRequests(page: Page, pathname: string, answer: (route: Route, index: number) => Promise<void> | void) {
@@ -287,7 +261,7 @@ for (const outcome of ["success", "refusal"] as const) {
   });
 }
 
-// A system dialog belongs to one session too. A capacity save held across a refused credential and a new sign-in
+// A system setting belongs to one session too. A capacity save held across a refused credential and a new sign-in
 // settles while the next session's queue dialog is open with its own draft: it neither closes that dialog, nor moves
 // its focus, nor shows the old session's notice or error.
 const STALE_CAPACITY_FAILURE = "fixture_stale_capacity_refusal_sentinel";
@@ -312,25 +286,23 @@ for (const outcome of ["success", "refusal"] as const) {
       return route.fallback();
     });
     await capacity.routed;
-    const system = page.getByRole("button", { name: en("layout.system"), exact: true });
 
-    await openSystemDialog(page, "capacity.openSettings");
-    const dialog = page.getByRole("dialog");
-    await expect(dialog.getByRole("heading", { name: en("capacity.title") })).toBeVisible();
-    await dialog.getByLabel(en("capacity.limit")).fill("9");
-    await dialog.getByRole("button", { name: en("common.save"), exact: true }).click();
+    await openView(page, "layout.system");
+    const form = page.locator("[data-system-capacity]");
+    const save = form.getByRole("button", { name: en("common.save"), exact: true });
+    await form.getByLabel(en("capacity.limit")).fill("9");
+    await save.click();
     await expect.poll(() => held.length).toBe(1);
-    await expect(dialog.getByRole("button", { name: en("common.save"), exact: true })).toBeDisabled();
+    await expect(save).toBeDisabled();
 
-    await refuseAndSignIn(page, dialog, FIXTURE_INSTALLATION_TOKEN);
+    // The address keeps the view, so the next session opens it as well.
+    await refuseAndSignIn(page, form, FIXTURE_INSTALLATION_TOKEN, form);
 
-    // The next session's capacity dialog starts from its own snapshot, not from the old draft or its pending save.
-    await openSystemDialog(page, "capacity.openSettings");
-    await expect(dialog.getByLabel(en("capacity.limit"))).toHaveValue(String(initial.capacity.limit));
-    await expect(dialog.getByRole("button", { name: en("common.save"), exact: true })).toBeEnabled();
-    await dialog.getByRole("button", { name: en("common.cancel"), exact: true }).click();
-    await expect(system).toBeFocused();
+    // The next session's capacity form starts from its own snapshot, not from the old draft or its pending save.
+    await expect(form.getByLabel(en("capacity.limit"))).toHaveValue(String(initial.capacity.limit));
+    await expect(save).toBeEnabled();
 
+    const dialog = page.getByRole("dialog");
     await openSystemDialog(page, "tests.openSettings");
     await expect(dialog.getByRole("heading", { name: en("tests.queueTitle") })).toBeVisible();
     const limit = dialog.getByLabel(en("tests.limit"));
@@ -350,11 +322,11 @@ for (const outcome of ["success", "refusal"] as const) {
     await expect(page.getByText(en("capacity.saved"))).toHaveCount(0);
     await expect(page.getByText(en("projectManage.failure.conflict"))).toHaveCount(0);
 
-    // The queue dialog saves with the new session as usual and returns focus to the System menu.
+    // The queue dialog saves with the new session as usual and returns focus to its trigger.
     await dialog.getByRole("button", { name: en("common.save"), exact: true }).click();
     await expect(dialog).toHaveCount(0);
-    await expect(page.getByRole("status")).toContainText(en("tests.queueSaved"));
-    await expect(system).toBeFocused();
+    await expect(shellNotice(page)).toContainText(en("tests.queueSaved"));
+    await expect(page.getByRole("button", { name: en("tests.openSettings"), exact: true })).toBeFocused();
     expect(capacity.sent).toEqual([{ authorization: `Bearer ${FIXTURE_INSTALLATION_TOKEN}`, body: { enabled: initial.capacity.enabled, limit: 9 } }]);
     // The queue limit is `test_queue.set` (D3-7), once, with the next session's bearer.
     expect(tests.calls.filter(call => call.operation === "test_queue.set").map(({ authorization, body }) => ({ authorization, body })))
@@ -391,7 +363,7 @@ test("User backups opened from the sign-in form after a transient probe failure 
   await page.reload();
   await expect(page.getByRole("heading", { name: en("access.title") })).toBeVisible();
 
-  await openSystemDialog(page, "userBackups.title");
+  await page.getByRole("button", { name: en("userBackups.title"), exact: true }).click();
   const dialog = page.getByRole("dialog");
   const credential = dialog.getByLabel(en("userBackups.credential"), { exact: true });
   await expect(credential).toBeVisible();

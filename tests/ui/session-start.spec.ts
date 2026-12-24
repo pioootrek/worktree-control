@@ -1,7 +1,7 @@
 import { expect, test, type Route } from "@playwright/test";
 import { translate } from "../../src/i18n/messages";
 import { dashboardFixture, emitChange, FIXTURE_INSTALLATION_TOKEN, mountDashboard, openedStreams, openStreams, quiet } from "./dashboard-fixture";
-import { openPreferences, openSystemDialog, selectLanguage } from "./shell-actions";
+import { openPreferences, openView, selectLanguage, shellNotice } from "./shell-actions";
 import { en, lifecycleCalls, settle, refusal, extraSnapshot } from "./dashboard-support";
 
 test("rapid changes keep one registry read in flight and one coalesced follow-up", async ({ page }) => {
@@ -36,25 +36,25 @@ test("a token session reads with its bearer and one binding, and its refreshes r
   const { operations, requests, errors, coordination, configuration, tests, system, scans } = await mountDashboard(page);
   await expect(page.locator('[data-project-id="web"]').getByText("Fixture Web", { exact: true })).toBeVisible();
   await expect.poll(() => openStreams(page)).toBe(1);
-  // Everything is read for the new session and once more for the stream's first `ready`.
+  // The session's lists, and once more for the stream's first `ready`.
   expect(operations.map(call => [call.operation, call.body])).toEqual(Array(2).fill([["session.describe", {}], ["project.list", { limit: 100 }]]).flat());
-  /** Reads of the registration's structure (D3-6), and the discoveries of its presets and worktrees. */
+  /** Reads of the registration's structure (D3-6), of its test presets, which Worktrees does not show, and the Git scans. */
   const registrationReads = () => [...["config.read", "test_preset.list"].map(operation => configuration.calls.filter(call => call.operation === operation).length), scans.length];
-  await expect.poll(registrationReads).toEqual([2, 2, 2]);
+  await expect.poll(registrationReads).toEqual([2, 0, 1]);
 
   // A regained focus reads the structure again and never repeats a discovery; a runtime event reads neither.
   await page.evaluate(() => window.dispatchEvent(new Event("focus")));
   await expect.poll(() => operations.length).toBe(6);
-  await expect.poll(registrationReads).toEqual([3, 2, 2]);
+  await expect.poll(registrationReads).toEqual([3, 0, 1]);
   await emitChange(page, ["runtime"], ["web"]);
   await expect.poll(() => operations.length).toBe(8);
-  expect(registrationReads()).toEqual([3, 2, 2]);
-  // A topology change may change the worktrees: they and their presets are discovered again.
+  expect(registrationReads()).toEqual([3, 0, 1]);
+  // A topology change may change the worktrees, which are not scanned again within a minute of the last scan.
   await emitChange(page, ["topology"], ["web"]);
   await expect.poll(() => operations.length).toBe(10);
-  await expect.poll(registrationReads).toEqual([4, 3, 3]);
+  await expect.poll(registrationReads).toEqual([4, 0, 1]);
   expect(configuration.calls.every(call => JSON.stringify(call.body) === JSON.stringify({ registrationId: "web" }))).toBe(true);
-  expect(scans.map(call => call.body)).toEqual(Array(3).fill({ registrationId: "web", insights: true }));
+  expect(scans.map(call => call.body)).toEqual([{ registrationId: "web", insights: true }]);
 
   // A parentless registration has no status of its own: its placement comes with the list.
   expect(operations.map(call => call.operation)).toEqual(Array(5).fill(["session.describe", "project.list"]).flat());
@@ -79,8 +79,7 @@ test("a token session reads with its bearer and one binding, and its refreshes r
     expect([read.operation, read.session, read.outcome]).toEqual([read.operation, ...read.operation === "session.describe" ? [null, "unbound"] : [binding!.secret, "bound"]]);
   }
   expect(new Set(coordination.reads.map(read => read.operation))).toEqual(new Set([
-    "session.describe", "project.list", "config.read", "test_preset.list", "project.worktrees", "storage.read",
-    "test_run.history_list", "test_queue.read", "capacity.detail_read", "diagnostics.mcp",
+    "session.describe", "project.list", "config.read", "project.worktrees", "storage.read", "test_queue.read", "capacity.detail_read", "diagnostics.mcp",
   ]));
   // Every read carried the bearer and the binding, and no idempotency key.
   for (const call of [...configuration.calls, ...tests.calls, ...system.calls, ...scans]) {
@@ -220,16 +219,16 @@ test("a database outage hides holder names across live updates until the registr
   await expect(failure).toHaveAttribute("data-refresh-failure", "unavailable");
   await expect(failure).toContainText(translate("en", "dashboard.refresh.unavailable"));
   await expect(card).toHaveCount(0);
-  await openSystemDialog(page, "capacity.openSettings");
-  const dialog = page.getByRole("dialog");
+  await openView(page, "layout.system");
+  const capacity = page.locator("[data-system-capacity]");
   data.capacity.limit = 4;
   data.capacity.available = 3;
   await emitChange(page, ["controller"], ["web"]);
-  await expect(dialog).toContainText(translate("en", "capacity.usage", { used: 1, limit: 4 }));
-  await expect(dialog).not.toContainText("Fixture Web");
+  await expect(capacity).toContainText(translate("en", "capacity.usage", { used: 1, limit: 4 }));
+  await expect(capacity).not.toContainText("Fixture Web");
   unavailable = false;
   await emitChange(page, ["topology"], ["web"]);
-  await expect(dialog).toContainText("Fixture Web");
+  await expect(capacity).toContainText("Fixture Web");
   await expect(failure).toHaveCount(0);
   expect(errors).toEqual([]);
 });
@@ -499,11 +498,10 @@ for (const outcome of ["success", "refusal"] as const) {
       if (nextToken !== FIXTURE_INSTALLATION_TOKEN) {
         expect(sent.slice(signedOut.sent).filter(request => request.credentials.some(value => value.includes(FIXTURE_INSTALLATION_TOKEN)))).toEqual([]);
       }
-      // The new session's discovery has ended, so the notice area is the page's only status.
       const discover = page.getByRole("button", { name: en("discovery.refresh"), exact: true });
       await expect(discover).toBeEnabled();
       // Neither the old success notice nor the old refusal is shown to the new session.
-      await expect(page.getByRole("status")).toBeEmpty();
+      await expect(shellNotice(page)).toBeEmpty();
       await expect(page.getByText(STALE_ACTION_FAILURE)).toHaveCount(0);
       await expect(page.getByText(translate("en", "dashboard.operationError"), { exact: true })).toHaveCount(0);
       await expect(page.locator("[data-refresh-failure]")).toHaveCount(0);
