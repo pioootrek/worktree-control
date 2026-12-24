@@ -156,7 +156,7 @@ interface ControlGroup {
 const CONTROLS: readonly ControlGroup[] = [
   {
     view: "worktrees", open: openProjectManagement, anchor: page => page.getByRole("dialog", { name: en("project.manage") }),
-    rows: [["add a project", needsAll("projects:create"), page => button(page.getByRole("dialog"), "add.trigger")]],
+    rows: [["add a project", needsAll("projects:create"), page => page.getByRole("dialog").getByRole("button", { name: en("add.trigger"), exact: true, disabled: false })]],
   },
   {
     view: "configuration", only: needs("project:read"), anchor: page => page.locator('[data-configuration-view="web"]'),

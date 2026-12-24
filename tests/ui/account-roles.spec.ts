@@ -150,7 +150,7 @@ test("a listed project opens by its name, which then stands above its roles with
   const ops = accountOperationsFixture();
   setProjectRoles(ops, "agent-ci", FIXTURE_PROJECT_ID, ["executor"]);
   const fixture = await mountAccount(page, { preAuthenticated: true, accountOperations: ops, search: "?view=roles" });
-  const choice = page.getByRole("combobox", { name: new RegExp(`^${en("aggregate.project")} `) });
+  const choice = page.getByRole("combobox", { name: new RegExp(`^${en("aggregate.project")} (?!ID)`) });
   await choice.click();
   await page.getByRole("option", { name: /^Fixture Web/ }).click();
   await expect(page).toHaveURL(new RegExp(`rolesProject=${FIXTURE_PROJECT_ID}$`));

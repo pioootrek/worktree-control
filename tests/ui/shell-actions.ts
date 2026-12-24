@@ -14,9 +14,12 @@ export async function openPreferences(page: Page, locale: Locale = "en") {
   await page.getByRole("button", { name: translate(locale, "layout.preferences"), exact: true }).click();
 }
 
+/** Changes the language and waits until the closed menu gave the focus back, which would otherwise take it from what comes next. */
 export async function selectLanguage(page: Page, locale: Locale = "en") {
   await openPreferences(page, locale);
   await page.getByRole("menuitem", { name: translate(locale, "language.label"), exact: true }).click();
+  await expect(page.getByRole("menu")).toHaveCount(0);
+  await expect(page.getByRole("button", { name: translate(locale === "en" ? "pl" : "en", "layout.preferences"), exact: true })).toBeFocused();
 }
 
 /** The project shown in Knowledge; the control's own name also says what it chooses. */

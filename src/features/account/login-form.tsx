@@ -148,7 +148,7 @@ export function LoginForm({ onAuthenticated, notice }: { onAuthenticated: () => 
       {notice && <SignInNotice notice={notice} text={t(notice as Parameters<typeof t>[0])} />}
       {error && <Alert variant="destructive"><AlertTriangle aria-hidden /><AlertDescription>{error}</AlertDescription></Alert>}
       {step.kind === "password" ? (
-        <form className="grid gap-4" onSubmit={submitPassword}>
+        <form key="password" className="grid gap-4" onSubmit={submitPassword}>
           <div className="grid gap-1.5">
             <Label htmlFor="account-email">{t("account.email")}</Label>
             <Input ref={focusNode} id="account-email" aria-describedby={notice ? NOTICE_ID : undefined} type="email" autoComplete="username" required maxLength={254} value={email} onChange={event => setEmail(event.target.value)} />
@@ -170,7 +170,7 @@ export function LoginForm({ onAuthenticated, notice }: { onAuthenticated: () => 
           )}
         </form>
       ) : (
-        <form className="grid gap-4" onSubmit={submitTotp}>
+        <form key="totp" className="grid gap-4" onSubmit={submitTotp}>
           <div className="grid gap-1.5">
             <Label htmlFor="account-totp">{t("account.totpCode")}</Label>
             <Input ref={focusNode} id="account-totp" className="font-mono tracking-widest" inputMode="numeric" autoComplete="one-time-code" pattern="[0-9]{6}" minLength={6} maxLength={6} required value={code} onChange={event => setCode(event.target.value)} />

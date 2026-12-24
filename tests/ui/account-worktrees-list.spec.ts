@@ -69,13 +69,13 @@ test("Worktrees: session reads on the cookie and the tab's binding, one discover
   await settle();
   expect(readCount(fixture, "project.worktrees")).toBe(2);
 
-  // The session cookie is the only credential, every read but the identity probe presents the tab's session, and no
-  // retired route is asked.
+  // The session cookie is the only credential, every read but the identity's presents the tab's session, and no
+  // retired route is asked. The identity is read alone, and once more to confirm that the tab's session is its own.
   for (const call of fixture.projectCalls) expect(call).toMatchObject({ authorization: null, productToken: null });
   expect(fixture.requests.every(request => request.authorization === null)).toBe(true);
   expect(fixture.requests.filter(request => request.path.startsWith("/api/runtime/") || request.path === "/api/identity")).toEqual([]);
   const { secret } = fixture.coordination.sessions[0]!;
-  for (const read of fixture.coordination.reads) expect([read.operation, read.session]).toEqual([read.operation, read.operation === "session.describe" ? null : secret]);
+  for (const read of fixture.coordination.reads) expect([read.operation, read.operation === "session.describe" && read.session === null ? secret : read.session]).toEqual([read.operation, secret]);
   await expectOnlyTabBinding(page, fixture);
   expect([fixture.mutationCalls, fixture.lifecycleCalls, fixture.errors]).toEqual([[], [], []]);
 });

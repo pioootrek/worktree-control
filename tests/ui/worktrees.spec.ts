@@ -362,11 +362,13 @@ test("a forced release waits for the claim to be read, sends exactly that claim,
   const claims = OTHER_CLAIM();
   let release: () => void = () => undefined;
   const gate = new Promise<void>(resolve => { release = resolve; });
-  let gated = true;
+  let gated = false;
   const { errors, operations } = await mountDashboard(page, undefined, {
     registry: { claims, projects: [WEB_PROJECT] },
     operationApi: async (_request, operation) => { if (operation === "project.status" && gated) await gate; return null; },
   });
+  // The view itself needed one such read; the confirmation sends its own.
+  gated = true;
   const menu = page.locator("tbody tr").getByRole("button", { name: "Actions for main in Fixture Web", exact: true });
   await menu.click();
   await page.getByRole("menuitem", { name: "Force release", exact: true }).click();

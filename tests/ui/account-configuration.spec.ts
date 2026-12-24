@@ -525,8 +525,8 @@ test("Configuration: an account with secrets alone lists no project and edits va
   // Closing the entry unmounts everything; the typed target never caused a project or structure read.
   await toggle.click();
   await expect(entry.locator("[data-registration-values-form]")).toHaveCount(0);
-  // Only the list was ever read.
-  expect([...new Set(fixture.projectCalls.map(call => call.operation))]).toEqual(["project.list"]);
+  // Only the identity and the list were ever read.
+  expect([...new Set(fixture.projectCalls.map(call => call.operation))].sort()).toEqual(["project.list", "session.describe"]);
   expect(configurationOps(fixture).filter(operation => !["config.environment_values_read", "config.environment_values_set", "profile.values_read", "profile.values_set"].includes(operation))).toEqual([]);
   expectConfigurationTransport(fixture);
   expect(fixture.errors).toEqual([]);
@@ -618,7 +618,7 @@ test("Configuration: the active profile's values write carries the revision read
   expect(fixture.errors).toEqual([]);
 });
 
-test("Configuration: its refresh shows another session's change, leaving the view drops the presets, and a refused session ends the session", async ({ page }) => {
+test("Configuration: its refresh shows another session's change, coming back discovers nothing again, and a refused session ends the session", async ({ page }) => {
   const fixture = await mountAccount(page, { preAuthenticated: true, projects: configuredProjects({ presets: PRESETS }) });
   await openConfiguration(page);
   const preset = part(page, "presets").locator('[data-configuration-preset="node:test"]');
@@ -631,13 +631,13 @@ test("Configuration: its refresh shows another session's change, leaving the vie
   // The user asked for what is on screen, so the shown presets are discovered again as well.
   await expect.poll(() => configurationReads(fixture, "test_preset.list").length).toBe(2);
 
-  // Opened again, the view asks before it discovers.
+  // Opened again, the view shows the presets found before and discovers nothing on its own.
   await openView(page, "dashboard.navWorktrees");
   await expect(view(page)).toHaveCount(0);
   const discoveries = configurationReads(fixture, "test_preset.list").length;
   await openConfiguration(page);
   await expect(fact(page, "accountConfiguration.command")).toHaveText("pnpm dev --turbo");
-  await expect(preset).toHaveCount(0);
+  await expect(preset).toBeVisible();
   await settle();
   expect(configurationReads(fixture, "test_preset.list")).toHaveLength(discoveries);
 

@@ -74,14 +74,16 @@ function once(mutations: FixtureMutations, outcome: MutationOutcome | ((call: Fi
 }
 
 test("a failed refresh after a detach does not leave the stale registration disabled", async ({ page }) => {
+  let failing = false;
   const { requests, operations, errors } = await mountDashboard(page, dashboardFixture(), {
-    operationApi: (_request, operation) => operation === "project.list" && mutationCalls(operations).length > 0 ? "abort" : null,
+    operationApi: (_request, operation) => operation === "project.list" && failing ? "abort" : null,
   });
 
   const view = await openConfiguration(page, "web");
   const detach = view.getByRole("button", { name: translate("en", "project.detach"), exact: true });
   await detach.click();
   await expect(viewHeading(page, en("projectManage.detachTitle", { name: "Fixture Web" }))).toBeFocused();
+  failing = true;
   await dialogButton(page, "project.detach").click();
   await expectDone(page, "projectManage.done.detached", { name: "Fixture Web" });
 

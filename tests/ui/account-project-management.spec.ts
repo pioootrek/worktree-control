@@ -33,13 +33,13 @@ const dialogRow = (page: Page, registrationId: string) =>
 /** The value the dialog's confirmation shows for one observed fact. */
 const fact = (page: Page, key: TranslationKey) => dialog(page).locator("dt").filter({ hasText: new RegExp(`^${en(key)}$`) }).locator("+ dd");
 
-/** The project list says exactly these projects, each with its registrations. */
+/** The project list says exactly these projects, each with its registrations by name. */
 async function expectListed(page: Page, projects: Record<string, string[]>) {
   await switcher(page).click();
   const list = page.getByRole("dialog", { name: en("projectSwitcher.label"), exact: true });
   for (const [name, registrations] of Object.entries(projects)) {
     if (registrations.length === 0) await expect(list.getByText(name, { exact: true })).toBeVisible();
-    else await expect(list.getByRole("group", { name, exact: true }).getByRole("option")).toHaveText(registrations.map(id => new RegExp(`^${id}`)));
+    else await expect(list.getByRole("group", { name, exact: true }).getByRole("option")).toHaveText([...registrations].sort((a, b) => a.localeCompare(b)).map(id => new RegExp(`^${id}`)));
   }
   await expect(list.getByRole("option")).toHaveCount(1 + Object.values(projects).flat().length);
   await expect(list.getByText(en("shell.projectWithoutRegistration"), { exact: true })).toHaveCount(Object.values(projects).filter(ids => ids.length === 0).length);
@@ -191,6 +191,7 @@ test("Manage projects: a maintainer of both projects moves a registration betwee
       project(OTHER_PROJECT_ID, "Fixture API", [fixtureRegistration("api", { port: 3100, mappingVersion: 4 })]),
     ],
   });
+  await chooseRegistration(page, "web");
   await expect(strip(page)).toBeVisible();
   await openManagement(page, "Fixture Web");
 
@@ -255,6 +256,7 @@ test("Manage projects: operator, reader and maintainer roles enable only what th
       project(DOCS_PROJECT_ID, "Fixture Docs", [fixtureRegistration("docs", { port: 3200 })]),
     ],
   });
+  await chooseRegistration(page, "web");
   await expect(strip(page)).toBeVisible();
 
   // Operator: no project:manage, so nothing can be changed, and the dialog says why.
@@ -327,6 +329,7 @@ test("Manage projects: a revision or mapping conflict is refused, refreshed and 
       project(OTHER_PROJECT_ID, "Fixture API", [fixtureRegistration("api", { port: 3100 })]),
     ],
   });
+  await chooseRegistration(page, "web");
   await expect(strip(page)).toBeVisible();
   await openManagement(page, "Fixture Web");
 
@@ -557,8 +560,8 @@ test("Manage projects: long names fit the dialog at 320 and 390 px in English an
       await expect(confirm).toBeVisible();
       await expect(page.getByRole("dialog").getByRole("heading", { level: 3 })).toContainText("registration-with-a-long-identifier-for-the-dialog-layout");
       // Nothing in the dialog overflows sideways: long names and IDs wrap. Each offender is named, so a failure shows which element and by how much.
-      // The close button's visually hidden name is a 1 px clipped box by design, never visible content; it is the only one skipped.
-      await expect(page.getByRole("dialog").locator(".sr-only")).toHaveText([translate(locale, "common.close")]);
+      // The close button's visually hidden name is a 1 px clipped box by design, never visible content; it is the only text skipped.
+      await expect(page.getByRole("dialog").locator(".sr-only").filter({ hasText: /\S/ })).toHaveText([translate(locale, "common.close")]);
       expect(await page.getByRole("dialog").evaluate(root => [root, ...root.querySelectorAll("*")]
         .filter(element => !element.matches(".sr-only"))
         .filter(element => element.scrollWidth > element.clientWidth + 1 && getComputedStyle(element).overflowX !== "visible")

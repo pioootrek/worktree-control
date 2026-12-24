@@ -685,7 +685,10 @@ for (const operation of ["task_context", "export_context"] as const) {
     try {
       await expectLinkedTask(page);
       fixture.holds.add(knowledgePath(operation));
-      await triggerIndependentKnowledge(page, operation);
+      if (operation === "export_context") {
+        await triggerIndependentKnowledge(page, "task_context");
+        await page.getByRole("button", { name: en("knowledge.exportMarkdown"), exact: true }).click();
+      } else await triggerIndependentKnowledge(page, operation);
       await expect.poll(() => knowledgeCalls(fixture, operation).length).toBe(1);
       await signOut(page);
       await expect(page.getByRole("heading", { name: "Account sign-in" })).toBeVisible();
@@ -696,7 +699,7 @@ for (const operation of ["task_context", "export_context"] as const) {
       // The new session's reads do not wait behind the ended session's read, which the fixture still holds unanswered.
       await expectLinkedTask(page);
       await quiet(page);
-      // task_context is cancelled on unmount; export_context has no AbortSignal and really arrives late, on an ended tab handle.
+      // task_context is cancelled on unmount; a file export is not and really arrives late, on an ended tab handle.
       // Its 401 reaching the page is the proof that it arrived. No finished(), for it or for the fresh read below: it can stay
       // pending for a fulfilled response whose body the page streams or aborts.
       const late = operation === "export_context" ? page.waitForResponse(response => answeredAt(response, knowledgePath(operation), 401)) : null;

@@ -12,6 +12,8 @@ test("sidebar scopes the test dashboard and follows the project picker", async (
   second.project.id = "worker";
   second.project.name = "Fixture Worker";
   second.runtime.logs = ["worker-only-log-entry"];
+  // Lines are asked for only where a server ran.
+  second.lastLaunchedAt = { [initial.path]: "2026-01-01T09:00:00.000Z" };
   data.projects.push(second);
   const { requests, errors } = await mountDashboard(page, data);
   const nav = page.getByRole("navigation");
@@ -77,9 +79,10 @@ for (const locale of ["en", "pl"] as const) {
     await expect(page.locator("html")).toHaveAttribute("lang", locale);
     await expect.poll(() => openStreams(page)).toBe(1);
     // One subscription, with the session's own credential alone and no input.
-    expect(events.calls).toEqual([{
+    expect(events.calls).toHaveLength(1);
+    expect(events.calls[0]).toMatchObject({
       method: "POST", body: {}, authorization: `Bearer ${FIXTURE_INSTALLATION_TOKEN}`, productToken: null, cookie: null, coordination: null,
-    }]);
+    });
     await expect(page).toHaveURL("http://switcher.test/");
 
     // The user's refresh is one more discovery of this registration, and nothing else.

@@ -7,7 +7,8 @@ import type { OperationAnswer } from "./coordination-fixture";
  * The fixture's event stream (`events.subscribe`, D3-8b), for both dashboards. A subscription arrives at the fixture's
  * route like any other operation, which records it and admits it under its credential rules; a test route cannot
  * stream, so for an admitted one the page's own `fetch` serves the body, whose frames a test sends with `emitChange`,
- * `emitKnowledgeChange` and `emitEvent`. Nothing is sent on its own but the first `ready`.
+ * `emitKnowledgeChange` and `emitEvent`. Nothing is sent on its own but the first `ready` and, as the controller does,
+ * a heartbeat every 20 seconds of the page's clock: the page drops a stream it hears nothing from.
  */
 
 const EVENTS_PATH = `/api/operations/${EVENTS_SUBSCRIBE}`;
@@ -87,9 +88,11 @@ export async function installEventStreams(page: Page): Promise<void> {
       init?.signal?.throwIfAborted();
       let controller: ReadableStreamDefaultController<Uint8Array>;
       let connected = true;
+      let beat = 0;
       const release = () => {
         if (!connected) return false;
         connected = false;
+        window.clearInterval(beat);
         streams.delete(stream);
         events.active -= 1;
         return true;
@@ -109,6 +112,7 @@ export async function installEventStreams(page: Page): Promise<void> {
           events.active += 1;
           events.opened += 1;
           queueMicrotask(() => stream.send(frame("ready", { epoch: "fixture" })));
+          beat = window.setInterval(() => stream.send(frame("heartbeat", {})), 20_000);
         },
         cancel() { release(); },
       });

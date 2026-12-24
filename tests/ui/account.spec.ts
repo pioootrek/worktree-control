@@ -621,7 +621,8 @@ test("Accounts view: paged list, explicit detail with roles and token metadata, 
   for (const call of fixture.accountOperations.calls) {
     expect(call).toMatchObject({ authorization: null, productToken: null, key: null });
   }
-  // Polish labels.
+  // Polish labels, in the sidebar as well.
+  await page.setViewportSize({ width: 1280, height: 800 });
   await selectLanguage(page);
   await expect(mainNavigation(page, "pl").getByRole("button", { name: translate("pl", "accountAdmin.title"), exact: true })).toHaveAttribute("aria-current", "page");
   await expect(page.getByRole("heading", { name: translate("pl", "accountAdmin.listHeading") })).toBeVisible();
@@ -1178,7 +1179,7 @@ const INSTALLATION_TOKEN = `wsi_33333333-3333-4333-8333-333333333333_${"c".repea
 /**
  * The installation dashboard with `/api/operations/account.*` answered by the
  * fixture store. Every other operation falls back to the dashboard fixture's own
- * handler; `reads` records the credential each one carried.
+ * handler; `reads` records the credential each one carried, those of the mount included.
  */
 async function mountInstallationAccounts(page: Page, options: Parameters<typeof mountDashboard>[2] = {}, { awaitShell = true } = {}) {
   const ops: AccountOperationsFixture = accountOperationsFixture();
@@ -1186,17 +1187,22 @@ async function mountInstallationAccounts(page: Page, options: Parameters<typeof 
   ops.mode = "disabled";
   const held: Route[] = [];
   const reads: Array<{ operation: string; authorization: string | null; productToken: string | null; cookie: string | null }> = [];
+  const OPERATIONS = "/api/operations/";
+  const administers = (operation: string) => /^(account|role)\./.test(operation);
+  page.on("request", request => {
+    const { pathname } = new URL(request.url());
+    const operation = pathname.slice(OPERATIONS.length);
+    if (!pathname.startsWith(OPERATIONS) || administers(operation) || isCoordinationOperation(operation)) return;
+    const headers = request.headers();
+    reads.push({ operation, authorization: headers.authorization ?? null, productToken: headers["x-worktree-control-token"] ?? null, cookie: headers.cookie ?? null });
+  });
   const shell = await mountDashboard(page, dashboardFixture(), options);
   await page.route("**/api/operations/**", route => {
     const request = route.request();
     const headers = request.headers();
-    const operation = new URL(request.url()).pathname.slice("/api/operations/".length);
-    // The tab binding belongs to the dashboard fixture's store, in the fixture's own mode.
-    if (isCoordinationOperation(operation)) return route.fallback();
-    if (!/^(account|role)\./.test(operation)) {
-      reads.push({ operation, authorization: headers.authorization ?? null, productToken: headers["x-worktree-control-token"] ?? null, cookie: headers.cookie ?? null });
-      return route.fallback();
-    }
+    const operation = new URL(request.url()).pathname.slice(OPERATIONS.length);
+    // The tab binding and every other operation belong to the dashboard fixture's store, in the fixture's own mode.
+    if (!administers(operation)) return route.fallback();
     const answer = answerAccountOperation(ops, {
       operation, body: request.postDataJSON() ?? {},
       key: headers["idempotency-key"] ?? null, authorization: headers.authorization ?? null, productToken: headers["x-worktree-control-token"] ?? null,

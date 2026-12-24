@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test";
-import { dashboardFixture, fixtureRunId, fixtureRunTime, mountDashboard, testRunFixture } from "./dashboard-fixture";
+import { dashboardFixture, emitChange, fixtureRunId, fixtureRunTime, mountDashboard, testRunFixture } from "./dashboard-fixture";
 import { openSection } from "./detail-focus-support";
 
 // The sheet focuses its first control on opening: the run status's refresh (D3-7), which stays enabled while it reads.
@@ -76,7 +76,7 @@ test("test detail stays when a refresh removes its result, says so, and closes t
   const drawer = page.getByRole("dialog");
   await expect(drawer).toBeVisible();
   data.projects[0].testRuns = [];
-  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await emitChange(page, ["tests"], ["web"]);
   await expect(drawer).toContainText("No longer listed");
   await expect(screen.locator("[data-test-result]")).toHaveCount(0);
   await page.keyboard.press("Escape");
