@@ -9,7 +9,7 @@ import { EventHub, projectMutationChange } from "../bootstrap/event-hub";
 import { buildOperationsRuntime, type ConfiguredProjectMutationOptions } from "../bootstrap/operations-runtime";
 import { createControllerServer } from "../http-server";
 import { AuthenticationService } from "../modules/authentication";
-import { iso, NOW } from "../modules/operations/adapters/credential-verifier-fixture";
+import { hash, iso, NOW, token } from "../modules/operations/adapters/credential-verifier-fixture";
 import { knowledgeFixture, type GrantRows, type Mode } from "../modules/operations/knowledge-writes-fixture";
 import { createOperationsHttp, OPERATIONS_HTTP_LIMITS } from "./operations-http";
 
@@ -157,6 +157,27 @@ describe("events.subscribe: access is decided again for every frame", () => {
     await lose(w);
     w.visible();
     w.hub.publish({ kinds: ["controller"] });
+    await stream.ended;
+    expect(stream.received.text).toBe(before);
+    expect([stream.response.complete, w.hub.streams]).toEqual([true, 0]);
+  });
+
+  it.each(["a change", "the heartbeat"])("ends at the token's expiry with %s and writes nothing from that instant on", async next => {
+    const w = await world("better-auth", { heartbeatMs: next === "a change" ? 60_000 : 1_000 });
+    const secret = token("wts"), id = secret.slice(4, 40), expiresAt = NOW + 60_000;
+    await w.f.admitted(() => {
+      w.f.store.savePrincipal({ id: "expiring", kind: "agent", status: "active" }, "fixture");
+      w.f.store.saveCredential({ id, principalId: "expiring", kind: "agent_token", label: "fixture", tokenPrefix: `wts_${id}`, verifierHash: hash(secret),
+        status: "active", expiresAt: iso(expiresAt), createdAt: iso(NOW), revokedAt: null, lastUsedAt: null }, "fixture");
+    });
+    await w.f.grant("expiring", "reader", "project-a");
+    const stream = await subscribe(w.port, bearer(secret));
+    w.f.clock.now = expiresAt - 1;
+    w.visible();
+    await vi.waitFor(() => { expect(stream.frames().slice(1)).toEqual([RUNTIME_A]); });
+    const before = stream.received.text;
+    w.f.clock.now = expiresAt;
+    if (next === "a change") w.visible();
     await stream.ended;
     expect(stream.received.text).toBe(before);
     expect([stream.response.complete, w.hub.streams]).toEqual([true, 0]);
