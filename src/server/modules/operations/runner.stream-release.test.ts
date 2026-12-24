@@ -3,7 +3,7 @@ import type { ProjectId, PublicOperationError } from "@/shared/contracts/operati
 import type { StreamOperation } from "./operation";
 import { anyProject } from "./requirements";
 import { OperationRunner, type StreamReleaseOptions } from "./runner";
-import { fakeStart, gatedAdmission, projectA, projectB, setup, tick, unhandledDuring } from "./runner-fixture";
+import { deferred, fakeStart, gatedAdmission, heldAdmission, projectA, projectB, setup, tick, unhandledDuring } from "./runner-fixture";
 
 /**
  * `OperationRunner.streamRelease` (D3-8b): every event of a long-lived stream
@@ -269,5 +269,88 @@ describe("streamRelease: ends", () => {
       fail(new Error("source /secret"));
       expect(await result).toMatchObject({ status: "refused", error: { reason: "request_cancelled" } });
     })).toEqual([]);
+  });
+});
+
+describe("streamRelease: many streams of one runner", () => {
+  /** `count` open streams, each past its first event. `hold()` makes admissions wait until its answer is called. */
+  async function crowd(count: number) {
+    const { world: fixture, alice } = setup();
+    const gate = { waiting: 0, held: null as Promise<void> | null };
+    const admission = heldAdmission(fixture.admission, options => {
+      if (!gate.held) return undefined;
+      gate.waiting++;
+      // Like the real gate: an aborted wait leaves the queue at once.
+      const left = new Promise<void>(resolve => { options?.signal?.addEventListener("abort", () => { resolve(); }, { once: true }); });
+      return Promise.race([gate.held, left]).finally(() => { gate.waiting--; });
+    });
+    const runner = new OperationRunner({ ...fixture.runtime(), admission });
+    const written: [stream: number, seq: number][] = [];
+    const streams = Array.from({ length: count }, (_, index) => {
+      const source = pushed(), abort = new AbortController();
+      const policy = { eligible: true, flowing: true };
+      const result = runner.streamRelease<Frame>(source.operation, alice.context, {}, {
+        eligible: () => policy.eligible, connected: () => true, deadline: fixture.clock.now + 10_000, signal: abort.signal,
+        commit: frame => { written.push([index, frame.seq]); return policy.flowing; },
+      });
+      source.push(1);
+      return { source, abort, policy, result };
+    });
+    await turns();
+    expect(written.splice(0)).toHaveLength(count);
+    const hold = () => {
+      const { promise, resolve } = deferred();
+      gate.held = promise;
+      return () => { gate.held = null; resolve(); };
+    };
+    const pushAll = (seq: number) => { for (const { source } of streams) source.push(seq); };
+    const finish = async () => {
+      for (const { source } of streams) source.finish();
+      await Promise.all(streams.map(({ result }) => result));
+    };
+    return { gate, streams, written, hold, pushAll, finish };
+  }
+
+  it("asks for one event's admission at a time and serves the streams in the order they came", async () => {
+    const { gate, written, hold, pushAll, finish } = await crowd(6);
+    const open = hold();
+    pushAll(2);
+    await turns();
+    expect([gate.waiting, written]).toEqual([1, []]);
+    open();
+    await turns();
+    expect(written).toEqual([0, 1, 2, 3, 4, 5].map(stream => [stream, 2]));
+    await finish();
+  });
+
+  it("ends a stream that leaves while it waits, for its turn or for admission, at once and passes the turn on", async () => {
+    const { gate, streams, written, hold, pushAll, finish } = await crowd(4);
+    const open = hold();
+    pushAll(2);
+    await turns();
+    streams[2].abort.abort();
+    expect(await streams[2].result).toEqual({ status: "ended", error: null });
+    streams[0].abort.abort();
+    expect(await streams[0].result).toEqual({ status: "ended", error: null });
+    await turns();
+    // Stream 1 has taken over the only place in the queue.
+    expect([gate.waiting, written, streams[2].source.state.returns, streams[0].source.state.returns]).toEqual([1, [], 1, 1]);
+    open();
+    await turns();
+    expect(written).toEqual([[1, 2], [3, 2]]);
+    await finish();
+  });
+
+  it("is not held up by a stream that is refused or does not take its frame", async () => {
+    const { streams, written, pushAll, finish } = await crowd(3);
+    streams[0].policy.eligible = false;
+    streams[1].policy.flowing = false;
+    pushAll(2);
+    expect(await streams[0].result).toMatchObject({ status: "ended", error: { reason: "release_not_eligible" } });
+    expect(await streams[1].result).toEqual({ status: "ended", error: null });
+    pushAll(3);
+    await turns();
+    expect(written).toEqual([[1, 2], [2, 2], [2, 3]]);
+    await finish();
   });
 });

@@ -2,7 +2,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { EVENT_MAX_IDS } from "@/shared/contracts/event-operations";
 import { accountId } from "@/shared/contracts/operations";
-import { EVENT_HUB_LIMITS, EventHub } from "./event-hub";
+import { EVENT_HUB_LIMITS, EventHub, projectMutationChange } from "./event-hub";
 
 const { windowMs, heartbeatMs } = EVENT_HUB_LIMITS;
 const installation = { kind: "installation" } as const;
@@ -176,5 +176,19 @@ describe("event hub: ends", () => {
     open(hub);
     hub.close();
     expect(hub.subscribe(installation)).toBe("closed");
+  });
+});
+
+describe("event hub: the change of a project or registration mutation", () => {
+  it.each<[string, Parameters<typeof projectMutationChange>, { registrationIds: string[]; projectIds: string[] }]>([
+    ["an attached registration by its own name", ["project-1", "reg-1", "registration.attach"], { registrationIds: ["reg-1"], projectIds: [] }],
+    ["a created project without a registration by the project", ["project-1", null, "project.create"], { registrationIds: [], projectIds: ["project-1"] }],
+    ["an archived project by the project", ["project-1", null, "project.archive"], { registrationIds: [], projectIds: ["project-1"] }],
+    ["a detached registration by its former project alone", ["project-1", "reg-1", "registration.detach"], { registrationIds: [], projectIds: ["project-1"] }],
+    ["a moved registration by both", ["project-1", "reg-1", "registration.move"], { registrationIds: ["reg-1"], projectIds: ["project-1"] }],
+    ["a registration moved from no project by its own name", [null, "reg-1", "registration.move"], { registrationIds: ["reg-1"], projectIds: [] }],
+    ["a detached registration without a project by nothing", [null, "reg-1", "registration.detach"], { registrationIds: [], projectIds: [] }],
+  ])("names %s", (_name, args, names) => {
+    expect(projectMutationChange(...args)).toEqual({ kinds: ["topology", "metadata"], ...names });
   });
 });

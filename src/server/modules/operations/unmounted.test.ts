@@ -327,6 +327,7 @@ const APPROVED_IMPORTERS: Readonly<Record<string, string>> = Object.freeze({
   "src/server/bootstrap/event-hub.test.ts": "D3-8b event hub test builds its principals with the shared contract's accountId; not a production importer",
   "src/server/transports/operations-events-http.ts": "D3-8b SSE adapter of the released event stream, called by the HTTP operations adapter: the module's public types and the shared contract's PublicOperationError only",
   "src/server/transports/operations-events-http.test.ts": "D3-8b event stream test drives the real operation and runner over the module's in-memory world; not a production importer",
+  "src/server/transports/events-subscribe-route.test.ts": "D3-8b route test drives the mounted event stream over the module's store and credential fixtures; not a production importer",
 });
 /**
  * The D3-1a to D3-1e entries of {@link APPROVED_IMPORTERS}, and the cookie
@@ -467,6 +468,7 @@ const NARROW_IMPORTERS: Readonly<Record<string, readonly string[]>> = Object.fre
   "src/server/bootstrap/event-hub.test.ts": ["src/shared/contracts/operations.ts"],
   "src/server/transports/operations-events-http.ts": ["src/server/modules/operations/index.ts", "src/shared/contracts/operations.ts"],
   "src/server/transports/operations-events-http.test.ts": ["src/server/modules/operations/index.ts", "src/server/modules/operations/operations-fixture.ts"],
+  "src/server/transports/events-subscribe-route.test.ts": ["src/server/modules/operations/adapters/credential-verifier-fixture.ts", "src/server/modules/operations/knowledge-writes-fixture.ts"],
 });
 /** D1c-2 browser coordination helper: it imports nothing, so neither the module, the contract nor any server path. */
 const TAB_COORDINATION = "src/features/coordination/tab-coordination.ts";
