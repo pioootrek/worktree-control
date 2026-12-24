@@ -73,7 +73,7 @@ const refusesCredential = (cause: unknown) => cause instanceof ProjectReadError
  *   keep;
  * - `stale`: the same failure, or a failed read of the installation's own
  *   status, while the last successful read stays shown;
- * - `connectionLost`: the event stream dropped; shown data may be stale.
+ * - `connectionLost`: no event stream is open, because it dropped or was refused for load; shown data may be stale.
  */
 export type RefreshFailure = "refused" | "unavailable" | "untrusted" | "notLoaded" | "stale" | "connectionLost";
 
@@ -172,7 +172,10 @@ export function useWorkspace(session: WorkspaceSession | null, view: Pick<Demand
   const [loading, setLoading] = useState(true);
   const [observedAt, setObservedAt] = useState(0);
   const [error, setError] = useState<string | null>(null);
-  const [refreshFailure, setRefreshFailure] = useState<RefreshFailure | null>(null);
+  const [readFailure, setRefreshFailure] = useState<RefreshFailure | null>(null);
+  /** No event stream is open, until the next `ready`. A read that succeeds meanwhile does not make the page live again. */
+  const [streamLost, setStreamLost] = useState(false);
+  const refreshFailure = readFailure ?? (streamLost ? "connectionLost" : null);
   /** Whether a registry read of the current session succeeded and its projects are still shown. */
   const projectsLoaded = useRef(false);
   const [notice, setNotice] = useState<string | null>(null);
@@ -217,6 +220,7 @@ export function useWorkspace(session: WorkspaceSession | null, view: Pick<Demand
     setMcpDiagnostics(NO_DIAGNOSTICS);
     setLoading(true);
     setRefreshFailure(null);
+    setStreamLost(false);
     setError(null);
     setNotice(null);
   }
@@ -653,10 +657,13 @@ export function useWorkspace(session: WorkspaceSession | null, view: Pick<Demand
         changes.publish(frame);
         reconcile(session, planFor(frame));
       },
-      onReady: readEverything,
+      onReady() {
+        if (owned()) setStreamLost(false);
+        readEverything();
+      },
       onDenied: readEverything,
       onLost() {
-        if (owned()) setRefreshFailure(current => keepHiding(current, "connectionLost"));
+        if (owned()) setStreamLost(true);
       },
       onUnauthorized: () => loseSession(session),
     });

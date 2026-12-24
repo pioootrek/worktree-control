@@ -150,6 +150,10 @@ test("Installation: a stream ended in order is reopened without a notice; a brok
   await expect(card(page, "api")).toBeVisible();
   // While the stream is away nothing else is asked for in its place.
   await reads.expect([]);
+  // A read that succeeds meanwhile is no live stream.
+  await focusWindow(page);
+  await reads.expect([...COMMON, "config.read api"]);
+  await expect(notice).toBeVisible();
   events.refusal = null;
   await expect.poll(() => openStreams(page), { timeout: 15_000 }).toBe(1);
   await reads.expect(reread("api"));

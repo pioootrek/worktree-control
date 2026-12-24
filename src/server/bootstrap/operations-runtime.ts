@@ -240,7 +240,8 @@ export function buildOperationsRuntime(options: OperationsRuntimeOptions) {
    * The same decision for a request that may wait: at once when admission is
    * free, otherwise in the gate's bounded queue behind its current holder.
    * Rejects with `busy`/`admission_refused` when the wait is refused or runs
-   * out, and with `unavailable`/`request_cancelled` when `signal` ended it.
+   * out, with `unavailable`/`request_cancelled` when `signal` ended it, and
+   * with `unavailable`/`database_unavailable` when the gate is closed.
    */
   const awaitProviderSessionEligibility = async (signal?: AbortSignal): Promise<Exclude<ProviderSessionEligibility, "busy">> => {
     const checked = providerSessionEligibility();
