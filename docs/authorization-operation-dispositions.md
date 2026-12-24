@@ -406,7 +406,7 @@ stay as lifecycle invariants ([section 4.1](#41-lifecycle-invariants-and-the-cla
 | `capacity.set` | mutation | none | `installation capacity:write` | - | - | entry: an absolute-value write, no typed refusal known | no | H M C | OPEN-16: capacity limits. Idempotent by nature. |
 | `test_queue.read` | read | none | `any_project(project:read)` | `any_project` | - | - | no | H M C | Limit, running, queued, available and whether the queue takes work; no reason, no identities. |
 | `test_queue.set` | mutation | none | `installation settings:write` | - | - | entry: as `capacity.set` | no | H M C | OPEN-16: the test-queue settings (maximum parallel runs). `settings:write` guards actual controller settings; no generic settings operation is invented to consume it. |
-| `runtime_logs.read` | read | `project` | `logs:read on project` | - | - | - | no | H M C | Always bounded and credential-redacted. Application output may still hold secrets. |
+| `runtime_logs.read` | query | `project` | `logs:read on project` | `query` | - | - | no | H M C | Always bounded and credential-redacted. Application output may still hold secrets. |
 | `diagnostics.mcp` | query | none | `installation diagnostics:read` | `query` | - | - | no | H M C | MCP session and diagnostic snapshot, the state of the MCP server and the listen address of the controller. A query since D3-8, because the snapshot is collected asynchronously. Field allowlist ([section 4.9](#49-sensitive-output-allowlists)). |
 | `events.subscribe` | stream | none | `any_project(project:read)` for controller-wide events; per project events by `project:read on project` | `any_project` | - | - | no | H (SSE framing); M and C excluded (MCP keeps `project.wait`) | OPEN-9. A registry stream with SSE as its adapter: every event is authorized and projected per subscriber. Replaces the one-event-for-all broadcast. Mounted since D3-8b ([event stream](authorization-contract.md#event-stream-d3-8b)). |
 | `directory.browse` | query | none | `installation projects:create` | `query` | - | - | no | H M C | OPEN-8. Listing confined to the configured browse root by real path. A maintainer without `projects:create` types the TLS path by hand. |
@@ -829,7 +829,7 @@ DTO to fill it.
 | `test_run.read`, `history_list`, `summary`, `metrics`, `compare` | ids, preset id, phase, outcome, timestamps, bounded counts and durations | raw command, output, environment, holder identity |
 | `test_run.logs` | redacted bounded lines | application output may still hold secrets |
 | `test_run.admin_inspect` | bounded ownership, persistence and resolution evidence | see [section 4.7](#47-administrative-stop-and-inspect) |
-| `godot_web.status` | export state and counts | error text: `logs:read`; paths and commands: `config:read` |
+| `godot_web.status` | export state and counts, the previewed worktree (as in `project.status`) | error text: `logs:read`; configured paths and commands: `config:read` |
 | `remote_verification.get`, `get_logs` | request, attempt, flags, bounded latest report; last uploaded output | authentication material and assignment secrets: never |
 | `diagnostics.mcp` | counts and states | tokens, session secrets, grants: never |
 | `user_export.recovery_list`, `recovery_preview` | recovery item ids, sizes, ages | paths and contents |

@@ -2497,7 +2497,7 @@ describe("MCP listener boundary conformance", () => {
 
   it("legacy session capacity is independent; Node connection/request defaults cover both surfaces", async () => {
     const f = await mcpFixture();
-    const client = await f.client(true); expect((await client.listTools()).tools.length).toBeGreaterThan(0);
+    const client = await f.client(true); expect((await client.listTools()).tools).toEqual([]);
     const refused = await f.driver.send({ path: "/mcp", body: JSON.stringify(mcpInitialize) }).reply;
     expect(refused.status).toBe(503); expect(refused.body.error.data).toEqual({ reason: "admission-refused", scope: "credential", limit: 1 });
     expect((await f.driver.send().reply).status).toBe(200);
@@ -2536,7 +2536,7 @@ it("MCP deadline retains capacity until real work settles; legacy requests retai
   try {
     expect((await f.driver.send().reply).body.error.reason).toBe("listener_capacity");
     // Session capacity and request capacity are different owners.
-    const legacy = await f.client(true); expect((await legacy.listTools()).tools.length).toBeGreaterThan(0);
+    const legacy = await f.client(true); expect((await legacy.listTools()).tools).toEqual([]);
     await cancelled.promise;
     expect((await f.driver.send().reply).body.error.reason).toBe("listener_capacity");
     f.mcp.stopOperations();

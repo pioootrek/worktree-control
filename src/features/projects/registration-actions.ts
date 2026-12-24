@@ -172,6 +172,7 @@ const REASON_KEYS: Readonly<Record<string, TranslationKey>> = Object.freeze({
   mapping_version_conflict: "projectManage.reason.mappingConflict",
   no_managed_server: "registration.reason.noManagedServer",
   runtime_busy: "registration.reason.runtimeBusy",
+  worktree_busy: "system.reason.worktreeBusy",
   port_in_use: "registration.reason.portInUse",
   capacity_exhausted: "registration.reason.capacity",
   cleanup_unconfirmed: "registration.reason.cleanupUnconfirmed",

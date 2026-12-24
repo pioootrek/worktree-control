@@ -312,18 +312,29 @@ export class ProjectLifecycle {
     });
   }
 
+  /**
+   * Exclusive for the worktree, whichever registration lists it: refused
+   * while any registration scans or maintains the path. A runtime start and a
+   * test enqueue ask `underMaintenance`, since another registration's hold
+   * does not exclude them.
+   */
   acquireMaintenance(projectId: string, worktreePath: string): (() => void) | null {
     if (this.closing || this.registrationHeld(projectId)) return null;
+    if (this.underMaintenance(worktreePath) || this.hasPath(this.scans, worktreePath)) return null;
     const key = this.worktreeKey(projectId, worktreePath);
-    if (this.maintenance.has(key) || this.scans.has(key)) return null;
     this.maintenance.add(key);
     return this.releaseFrom(this.maintenance, key);
+  }
+
+  /** Whether some registration maintains the worktree now. Synchronous: ask in the step that starts to use it. */
+  underMaintenance(worktreePath: string): boolean {
+    return this.hasPath(this.maintenance, worktreePath);
   }
 
   acquireScan(projectId: string, worktreePath: string): (() => void) | null {
     if (this.closing || this.registrationHeld(projectId)) return null;
     const key = this.worktreeKey(projectId, worktreePath);
-    if (this.maintenance.has(key) || this.scans.has(key)) return null;
+    if (this.underMaintenance(worktreePath) || this.scans.has(key)) return null;
     this.scans.add(key);
     return this.releaseFrom(this.scans, key);
   }
@@ -373,6 +384,12 @@ export class ProjectLifecycle {
     const prefix = `${projectId}\0`;
     for (const key of this.maintenance) if (key.startsWith(prefix)) return true;
     for (const key of this.scans) if (key.startsWith(prefix)) return true;
+    return false;
+  }
+
+  private hasPath(permits: ReadonlySet<string>, worktreePath: string): boolean {
+    const suffix = `\0${worktreePath}`;
+    for (const key of permits) if (key.endsWith(suffix)) return true;
     return false;
   }
 

@@ -97,9 +97,15 @@ export function systemPorts(store: SqliteStateStore, options: SystemOptions): Sy
    * The lifecycle refuses new permits of a held registration, so the permit
    * comes first: when the work ahead in the chain has ended, in the same
    * synchronous step, and then the hold behind whatever queued meanwhile.
+   *
+   * A permit excludes other registrations' work on the path, so it is never
+   * taken for a path the caller only named: the worktree is discovered under
+   * the first hold. That hold, and then the permit, refuse a detach. The
+   * discovery under the second hold decides.
    */
-  const holdWithPermit = async <P extends Lease>(id: string, signal: AbortSignal | undefined, take: () => P): Promise<Lease & { permit: P }> => {
-    (await hold(id, signal)).release();
+  const holdWithPermit = async <P extends Lease>(id: string, worktreePath: string, signal: AbortSignal | undefined, take: () => P): Promise<Lease & { permit: P }> => {
+    const first = await hold(id, signal);
+    try { await discover(id, worktreePath, signal); } finally { first.release(); }
     const permit = take();
     try {
       const lease = await hold(id, signal);
@@ -162,7 +168,7 @@ export function systemPorts(store: SqliteStateStore, options: SystemOptions): Sy
     },
 
     async prepareStorageRefresh({ registrationId, worktreePath }, signal) {
-      const held = await holdWithPermit(registrationId, signal, () => {
+      const held = await holdWithPermit(registrationId, worktreePath, signal, () => {
         const reservation = storage.reserve(registrationId, worktreePath);
         if (!reservation) throw storage.accepting ? conflict("worktree_busy") : closing();
         return reservation;
@@ -192,7 +198,7 @@ export function systemPorts(store: SqliteStateStore, options: SystemOptions): Sy
     },
 
     async prepareCacheDeletion({ registrationId, worktreePath, cache }, signal) {
-      const held = await holdWithPermit(registrationId, signal, () => {
+      const held = await holdWithPermit(registrationId, worktreePath, signal, () => {
         const release = lifecycle.acquireMaintenance(registrationId, worktreePath);
         if (!release) throw conflict(storage.isBusy(registrationId, worktreePath) ? "storage_scan_active" : "worktree_busy");
         return { release };
@@ -202,7 +208,8 @@ export function systemPorts(store: SqliteStateStore, options: SystemOptions): Sy
         let measure = false;
         /**
          * Admitted, in the phase of the commit. The hold keeps every answer about this registration true until the removal
-         * ends. Another registration can list the same worktree; its hold is its own, so its use is refused as found here.
+         * ends. Another registration can list the same worktree. What it uses already is refused here; the permit excludes its
+         * scans, its own deletion, and its later server starts and test runs until the removal ends.
          */
         const guard = () => {
           assertRepository(registrationId, repositoryPath);

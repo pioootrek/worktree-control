@@ -479,6 +479,29 @@ if (!existsSync(${JSON.stringify(started)})) {
     expect(f.runs()).toHaveLength(1);
   });
 
+  it("reports a manual request as dropped when the preview ends while its export is prepared", async () => {
+    const f = fixture();
+    f.setRuntime("running");
+    await vi.waitFor(() => expect(f.service.status(f.project.id)?.state).toBe("ready"), { timeout: 10_000 });
+    const request = manual();
+    const observe = f.git.observe;
+    vi.spyOn(f.git, "observe").mockImplementation(async () => { f.setRuntime("stopped"); return observe(); });
+    f.service.rebuild(f.project.id, request);
+    await vi.waitFor(() => expect(request.dropped).toHaveBeenCalledOnce());
+    expect(f.runs()).toHaveLength(1);
+  });
+
+  it("never reports a queued manual request as dropped", async () => {
+    const f = fixture();
+    f.setRuntime("running");
+    await vi.waitFor(() => expect(f.service.status(f.project.id)?.state).toBe("ready"), { timeout: 10_000 });
+    const request = manual();
+    f.service.rebuild(f.project.id, request);
+    await vi.waitFor(() => expect(f.runs().filter((run) => run.finishedAt)).toHaveLength(2), { timeout: 10_000 });
+    f.setRuntime("stopped");
+    expect(request.dropped).not.toHaveBeenCalled();
+  });
+
   it("keeps the cause of a refused queue out of the public status", async () => {
     const f = fixture();
     vi.spyOn(f.jobs, "enqueue").mockImplementation(() => { throw new Error("kolejka /private/path"); });

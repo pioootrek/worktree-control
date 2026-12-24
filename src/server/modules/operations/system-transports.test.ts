@@ -95,8 +95,9 @@ async function world(mode: Mode) {
     : { phase: "stopped", worktreePath: null, startedAt: null, failureCode: null, ownsProcess: false };
   const processes = {
     statusSummary,
-    snapshot: (id: string) => ({ ...statusSummary(id), pid: null, error: null, failure: null, logs: LOGS, resources: {} }) as unknown as RuntimeSnapshot,
+    snapshot: (id: string) => ({ ...statusSummary(id), pid: null, error: null, failure: null, logs: output(), resources: {} }) as unknown as RuntimeSnapshot,
   };
+  const output = vi.fn(() => LOGS);
   const lifecycle = new ProjectLifecycle(store, processes);
   const scan = vi.fn(async (worktreePath: string) => ({ worktreePath, totalBytes: 100, nextBytes: 40, nextCacheBytes: 30, nodeModulesBytes: 20, topDirectories: [] }));
   const storage = new WorktreeStorageManager(store, lifecycle, { scan });
@@ -202,7 +203,7 @@ async function world(mode: Mode) {
     cache: existsSync(cache), scans: scan.mock.calls.length, rebuilds: rebuild.mock.calls.length, diagnostics: diagnostics.mock.calls.length,
   }));
   const measured = () => expect.poll(async () => (await f.admitted(() => storage.snapshots(ALPHA, [tree])))[0].status).toBe("available");
-  return { f, store, tree, other, browse, cache, running, preview, scan, rebuild, call, rpc, agent, admin, inputs, operations, state, measured, runtime };
+  return { f, store, tree, other, browse, cache, running, output, preview, scan, rebuild, call, rpc, agent, admin, inputs, operations, state, measured, runtime };
 }
 
 describe("system operations on the mounted transports (D3-8a)", () => {
@@ -228,7 +229,7 @@ describe("system operations on the mounted transports (D3-8a)", () => {
     await w.preview();
     const reads: readonly string[] = ["storage.read", "capacity.read", "runtime_logs.read", "godot_web.status"];
     const allowed: Record<string, readonly string[]> = { stranger: [], reader: reads, operator: [...reads, "godot_web.rebuild"] };
-    const callers = { stranger: await w.agent("stranger"), reader: await w.agent("reader", "reader"), operator: await w.agent("operator", "operator") };
+    const callers = { stranger: await w.agent("stranger"), reader: await w.agent("reader", "reader"), operator: await w.agent("runner", "operator") };
     const before = await w.state();
     for (const listener of ["api", "mcp"] as const) {
       for (const operation of w.operations) {
@@ -256,7 +257,7 @@ describe("system operations on the mounted transports (D3-8a)", () => {
     await w.f.admitted(() => w.store.setServerCapacitySettings({ enabled: true, limit: 3 }));
     const settings = { enabled: true, limit: 3, used: 2, available: 1 };
     const alpha = { registrationId: ALPHA, registrationName: "alpha", phase: "running" }, beta = { registrationId: BETA, registrationName: "beta", phase: "running" };
-    const reader = await w.agent("reader", "reader"), operator = await w.agent("operator", "operator"), admin = await w.admin();
+    const reader = await w.agent("reader", "reader"), operator = await w.agent("runner", "operator"), admin = await w.admin();
     for (const listener of ["api", "mcp"] as const) {
       expect(await w.call(listener, "capacity.read", {}, reader)).toEqual({ status: 200, body: { ...settings, holders: [] } });
       expect(await w.call(listener, "capacity.read", {}, operator)).toEqual({ status: 200, body: { ...settings, holders: [alpha] } });
@@ -280,6 +281,16 @@ describe("system operations on the mounted transports (D3-8a)", () => {
         export: { state: "failed", watcher: "watching", worktreePath: w.tree, current: null, currentStale: false, activeRunId: null, pendingRebuild: false,
           lastRunId: null, lastChangeAt: null, lastFailure: { code: "export_failed", message: FAILURE_TEXT, runId: null, at: iso(NOW) } },
       } });
+    }
+  });
+
+  it("answers one snapshot of a server that keeps printing, over the API and MCP", async () => {
+    const w = await world("better-auth"), reader = await w.agent("reader", "reader");
+    let printed = 0;
+    w.output.mockImplementation(() => [...LOGS, `request ${++printed}`]);
+    for (const [index, listener] of (["api", "mcp"] as const).entries()) {
+      expect(await w.call(listener, "runtime_logs.read", w.inputs["runtime_logs.read"], reader), listener)
+        .toMatchObject({ status: 200, body: { lines: [LOGS[2], `request ${index + 1}`], truncated: true } });
     }
   });
 

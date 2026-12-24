@@ -111,6 +111,30 @@ describe("shared project lifecycle", () => {
     expect(lifecycle.acquireScan("web", "/code/web")).not.toBeNull();
   });
 
+  it("keeps maintenance exclusive for the worktree across registrations, while two registrations may scan it", () => {
+    const lifecycle = new ProjectLifecycle({
+      getProject: () => null,
+      listProjects: () => [],
+      authorizeReservation: () => null,
+      getServerCapacitySettings: () => ({ enabled: false, limit: 2 }),
+    }, { snapshot: vi.fn() });
+
+    const release = lifecycle.acquireMaintenance("web", "/code/web")!;
+    expect(lifecycle.underMaintenance("/code/web")).toBe(true);
+    expect(lifecycle.underMaintenance("/code")).toBe(false);
+    expect(lifecycle.underMaintenance("web")).toBe(false);
+    expect(lifecycle.acquireMaintenance("other", "/code/web")).toBeNull();
+    expect(lifecycle.acquireScan("other", "/code/web")).toBeNull();
+    release();
+    expect(lifecycle.underMaintenance("/code/web")).toBe(false);
+    const scans = [lifecycle.acquireScan("web", "/code/web")!, lifecycle.acquireScan("other", "/code/web")!];
+    expect(scans).not.toContain(null);
+    scans[0]();
+    expect(lifecycle.acquireMaintenance("web", "/code/web")).toBeNull();
+    scans[1]();
+    expect(lifecycle.acquireMaintenance("web", "/code/web")).not.toBeNull();
+  });
+
   it("closes admission and drains accepted serialized work", async () => {
     const lifecycle = new ProjectLifecycle({
       getProject: () => null,

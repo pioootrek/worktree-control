@@ -30,7 +30,7 @@ describe("system operation inputs", () => {
   it("lists twelve operations with their writes and queries", () => {
     expect(systemOperationIds).toStrictEqual(Object.keys(minimal));
     expect(systemMutationIds).toStrictEqual(["storage.refresh", "storage.cache_delete", "capacity.set", "godot_web.configure", "godot_web.rebuild"]);
-    expect(systemQueryIds).toStrictEqual(["diagnostics.mcp", "directory.browse"]);
+    expect(systemQueryIds).toStrictEqual(["runtime_logs.read", "diagnostics.mcp", "directory.browse"]);
     expect(isSystemOperationId("events.subscribe")).toBe(false);
     expect(isSystemOperationId("toString")).toBe(false);
   });

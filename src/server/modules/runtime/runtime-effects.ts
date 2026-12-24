@@ -42,6 +42,7 @@ import { OperationError } from "../operations";
  * | starting or stopping; start while a server is owned elsewhere or failed with an owned process | `conflict`/`runtime_busy` |
  * | not a discovered, not prunable worktree of the registration | `conflict`/`worktree_unavailable` |
  * | the Git listing failed | `unavailable`/`worktree_discovery_failed` (retry) |
+ * | the cache of the worktree is being deleted, on behalf of any registration (start, restart, switch) | `conflict`/`worktree_busy` |
  * | the port is occupied while no owned process holds it | `conflict`/`port_in_use` (an occupied port never proves ownership) |
  * | no free capacity slot | `busy`/`capacity_exhausted` (retry) |
  * | the signal aborted | `unavailable`/`request_cancelled` (retry) |
@@ -145,7 +146,7 @@ export interface RuntimeEffectsPorts {
   git: { listTrees(repositoryPath: string, options: { signal?: AbortSignal }): Promise<ReadonlyArray<{ path: string; prunable: boolean }>> };
   processes: RuntimeProcesses;
   commands: Pick<LaunchCommandResolver, "resolve">;
-  lifecycle: Pick<ProjectLifecycle, "acquireCapacity" | "releaseCapacity" | "capacityStatus">;
+  lifecycle: Pick<ProjectLifecycle, "acquireCapacity" | "releaseCapacity" | "capacityStatus" | "underMaintenance">;
   /** Whether something accepts connections on the port; outside admission, bounded. */
   portInUse(port: number, signal: AbortSignal | undefined): Promise<boolean>;
   /** Change notification of a registration (runtime and claim kinds); may throw, never reaches the caller. */
@@ -203,7 +204,7 @@ export class RuntimeEffects {
       return this.#result(registrationId, "start", "noop", null, { stopped: false, spawned: false, pin });
     }
     await this.#requirePortFree(project, gate);
-    const launched = await this.#withCapacity(project, async () => {
+    const launched = await this.#withCapacity(project, worktreePath, async () => {
       await this.#commit(gate);
       return this.#launch(registrationId, worktreePath, pin, gate, input.actor, true);
     });
@@ -222,7 +223,7 @@ export class RuntimeEffects {
     if (pin.claimId !== null && pin.worktreePath !== target) throw refuse("conflict", "claim_worktree_mismatch");
     await this.#requireWorktree(project, target, gate);
     if (!server.owned) await this.#requirePortFree(project, gate);
-    const done = await this.#withCapacity(project, async () => {
+    const done = await this.#withCapacity(project, target, async () => {
       await this.#commit(gate);
       if (server.owned) {
         const failure = await this.#stopStep(registrationId, pin, gate);
@@ -268,7 +269,7 @@ export class RuntimeEffects {
     if (server.phase === "starting" || server.phase === "stopping") throw refuse("conflict", "runtime_busy");
     await this.#requireWorktree(project, worktreePath, gate);
     if (!server.owned) await this.#requirePortFree(project, gate);
-    const done = await this.#withCapacity(project, async () => {
+    const done = await this.#withCapacity(project, worktreePath, async () => {
       await this.#commit(gate);
       if (server.owned) {
         const failure = await this.#stopStep(registrationId, pin, gate);
@@ -401,6 +402,7 @@ export class RuntimeEffects {
         try {
           const { now } = gate.decideNow();
           this.#recheck(pin, now);
+          this.#requireUnmaintained(worktreePath);
         } catch (error) {
           refusal = error;
           throw error;
@@ -452,6 +454,11 @@ export class RuntimeEffects {
     if (!trees.some(tree => tree?.path === worktreePath && tree?.prunable === false)) throw refuse("conflict", "worktree_unavailable");
   }
 
+  /** Synchronous, admitted: a deletion that began before this step excludes it, and a later one finds the starting server. */
+  #requireUnmaintained(worktreePath: string): void {
+    if (this.#ports.lifecycle.underMaintenance(worktreePath)) throw refuse("conflict", "worktree_busy");
+  }
+
   async #requirePortFree(project: Project, gate: RuntimeEffectGate): Promise<void> {
     let busy: unknown;
     try { busy = await this.#ports.portInUse(project.port, gate.signal); } catch {
@@ -469,8 +476,9 @@ export class RuntimeEffects {
    * no owned process then occupies nothing, while one whose cleanup is
    * unconfirmed still occupies its slot through its owned process.
    */
-  async #withCapacity<T>(project: Project, body: () => Promise<T>): Promise<T> {
+  async #withCapacity<T>(project: Project, worktreePath: string, body: () => Promise<T>): Promise<T> {
     await this.#admitted(() => {
+      this.#requireUnmaintained(worktreePath);
       try { this.#ports.lifecycle.acquireCapacity(project); } catch {
         throw new OperationError("busy", "capacity_exhausted", { retry: "retry" });
       }

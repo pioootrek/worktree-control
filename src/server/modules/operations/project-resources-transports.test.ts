@@ -234,8 +234,8 @@ describe("project resources on /mcp/operations (D3-1e, row 1.R)", () => {
     expect(page2.body.result).not.toHaveProperty("nextCursor");
     expect(page2.text).not.toContain("nextCursor");
     const uris = [...page1.body.result.resources, ...page2.body.result.resources].map((resource: { uri: string }) => resource.uri);
-    // The root and queue once, then two URIs for each of the 62 projects; no registration ID is ever an address.
-    expect(uris).toHaveLength(2 + 2 * 62);
+    // The root, the queue and the capacity once, then two URIs for each of the 62 projects; no registration ID is ever an address.
+    expect(uris).toHaveLength(3 + 2 * 62);
     expect(new Set(uris).size).toBe(uris.length);
     expect(uris.filter(uri => uri === ROOT)).toHaveLength(1);
     for (const id of Object.values(f.ids)) expect(uris.join("\n")).not.toContain(id);

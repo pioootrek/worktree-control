@@ -1,5 +1,5 @@
 import type { Dirent } from "node:fs";
-import { opendir, realpath } from "node:fs/promises";
+import { lstat, opendir, realpath } from "node:fs/promises";
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { DIRECTORY_ENTRIES_MAX, type SystemResult } from "@/shared/contracts/system-results";
 import { OperationError } from "./modules/operations";
@@ -33,6 +33,20 @@ function assertActive(signal: AbortSignal): void {
   if (signal.aborted) throw new OperationError("unavailable", "request_cancelled", { retry: "retry" });
 }
 
+/**
+ * Whether `path`, which has no real path, is missing below `root` itself. A
+ * link that does not resolve counts as leaving the root: its target is unknown.
+ */
+async function missingInside(root: string, path: string, signal: AbortSignal): Promise<boolean> {
+  for (let current = path; current !== dirname(current); current = dirname(current)) {
+    assertActive(signal);
+    if ((await lstat(current).catch(() => null))?.isSymbolicLink()) return false;
+    const parent = await realpath(dirname(current)).catch(() => null);
+    if (parent !== null) return inside(root, parent);
+  }
+  return false;
+}
+
 /** Lists directories below one configured root, compared by real path. */
 export class DirectoryBrowser {
   constructor(private readonly configuredRoot: string) {}
@@ -45,8 +59,8 @@ export class DirectoryBrowser {
     const requested = resolve(requestedPath ?? root);
     let current: string;
     try { current = await realpath(requested); } catch (error) {
-      // The answer must not tell whether a path outside the root exists.
-      if (!inside(root, requested) && !inside(resolve(this.configuredRoot), requested)) throw new OperationError("forbidden", "directory_not_allowed");
+      // The answer must not tell whether a path outside the root exists, by its own name or through a link.
+      if (!await missingInside(root, requested, signal)) throw new OperationError("forbidden", "directory_not_allowed");
       throw refusal(error);
     }
     if (!inside(root, current)) throw new OperationError("forbidden", "directory_not_allowed");

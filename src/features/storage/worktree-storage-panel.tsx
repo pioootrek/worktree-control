@@ -1,7 +1,7 @@
 "use client";
 
 import { AlertTriangle, HardDrive, LoaderCircle, RefreshCw, Trash2 } from "lucide-react";
-import { useState } from "react";
+import { useRef, useState } from "react";
 
 import {
   AlertDialog,
@@ -43,7 +43,8 @@ function linePoints(history: StorageView["history"], key: "totalBytes" | "nextBy
 /**
  * One worktree's stored measurement and its two writes. Nothing here measures on its own: a scan runs only when the
  * user asks for it. The deletion names the worktree and the directory before it is sent, and its refusal or unknown
- * outcome stays in the open confirmation, where the same decision can be repeated.
+ * outcome stays in the open confirmation, where the same decision can be repeated. That decision is the request of the
+ * moment the confirmation opened: a registration remapped meanwhile is refused, never deleted again under a new request.
  */
 export function WorktreeStoragePanel({
   worktreePath,
@@ -69,6 +70,7 @@ export function WorktreeStoragePanel({
   const [pending, setPending] = useState(false);
   const [deletePending, setDeletePending] = useState(false);
   const [deleteOpen, setDeleteOpen] = useState(false);
+  const confirmed = useRef(deleteCache);
 
   const scanning = selected?.status === "pending" || selected?.status === "scanning";
   const deleteBlocked = scanning || blockedReason !== null;
@@ -90,7 +92,7 @@ export function WorktreeStoragePanel({
     setOperationError(null);
     setDeletePending(true);
     try {
-      await deleteCache(worktreePath);
+      await confirmed.current(worktreePath);
       setDeleteOpen(false);
     } catch (cause) {
       setOperationError(systemFailureMessage(cause, t("projectManage.failure.failed")));
@@ -113,7 +115,7 @@ export function WorktreeStoragePanel({
             {pending || scanning ? <LoaderCircle className="animate-spin motion-reduce:animate-none" aria-hidden /> : <RefreshCw aria-hidden />}
             {t(selected && !selected.measuredAt ? "storage.measure" : "storage.refresh")}
           </Button>
-          <AlertDialog open={deleteOpen} onOpenChange={next => { if (next) setOperationError(null); setDeleteOpen(next); }}>
+          <AlertDialog open={deleteOpen} onOpenChange={next => { if (next) { setOperationError(null); confirmed.current = deleteCache; } setDeleteOpen(next); }}>
             <AlertDialogTrigger asChild>
               <Button variant="destructive" disabled={deleteBlocked || pending || deletePending || readOnly}><Trash2 aria-hidden />{t("storage.deleteNext")}</Button>
             </AlertDialogTrigger>

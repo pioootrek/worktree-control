@@ -62,8 +62,11 @@ export const systemMutationIds = Object.freeze([
   "storage.refresh", "storage.cache_delete", "capacity.set", "godot_web.configure", "godot_web.rebuild",
 ] as const satisfies readonly SystemOperationId[]);
 export type SystemMutationId = (typeof systemMutationIds)[number];
-/** Their work waits outside admission: the diagnostics snapshot and the directory listing. */
-export const systemQueryIds = Object.freeze(["diagnostics.mcp", "directory.browse"] as const satisfies readonly SystemOperationId[]);
+/**
+ * Read once and decided again before the answer: the diagnostics snapshot and the directory listing wait outside
+ * admission, and the output of a server that prints would differ in every further read.
+ */
+export const systemQueryIds = Object.freeze(["runtime_logs.read", "diagnostics.mcp", "directory.browse"] as const satisfies readonly SystemOperationId[]);
 type SystemInputs = { [K in SystemOperationId]: z.output<(typeof systemSchemas)[K]> };
 export type SystemInput<N extends SystemOperationId> = SystemInputs[N];
 export type SystemRequest = { [N in SystemOperationId]: { operation: N; input: SystemInput<N> } }[SystemOperationId];

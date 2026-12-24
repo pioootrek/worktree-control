@@ -191,6 +191,15 @@ async function fixture() {
     stored, finished, started, identity, direct, reasonOf, archive };
 }
 
+describe("a worktree whose cache is being deleted", () => {
+  it("refuses a run there, and accepts one in another worktree", async () => {
+    const f = await fixture();
+    vi.spyOn(f.service, "worktreeUnderMaintenance").mockImplementation(path => path === f.main);
+    expect(await f.direct()).toEqual({ category: "conflict", reason: "worktree_busy" });
+    expect(await f.direct({ worktreePath: f.other })).toHaveProperty("run");
+  });
+});
+
 describe("reservation rules at the enqueue commit", () => {
   const conflict = (reason: string) => ({ category: "conflict", reason });
   const held = { category: "claim_held", reason: "claim_held_by_another_session" };
