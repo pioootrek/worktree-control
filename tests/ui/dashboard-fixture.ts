@@ -16,6 +16,7 @@ import {
 } from "./configuration-fixture";
 import { admitTestRun, decideTestRun, isKeyedTestRunWrite, isTestRunOperation, type TestRunContext } from "./test-run-fixture";
 import type { TestRunOperationId } from "../../src/shared/contracts/test-run-operations";
+import { answerSystem, createSystem, isSystemOperation, type SystemStore } from "./system-fixture";
 import {
   COORDINATION_HEADER, createCoordination, installationIdentity, isCoordinationOperation,
   type CoordinationCredential, type CoordinationFixture, type OperationAnswer,
@@ -110,6 +111,8 @@ export type FixtureOperationApi = (request: Request, operation: string) =>
 const MAX_PROJECT_REGISTRATIONS = 16;
 /** The registration configuration suffixes retired by D3-6. */
 const RETIRED_CONFIGURATION_ROUTE = /^\/api\/projects\/[^/]+\/(tls|environment|environment-profiles|environment-profile-selection|test-environment-profiles|test-preset-profiles|test-preset-timeouts)(\/|$)/;
+/** The routes retired by D3-8a: storage, server limit, MCP diagnostics, directories and Godot Web are system operations. */
+const RETIRED_SYSTEM_ROUTE = /^\/api\/(mcp\/diagnostics|directories|settings\/capacity|projects\/[^/]+\/(godot-web|godot-web\/rebuild|storage\/refresh|storage\/cache))$/;
 /** The contract's project and registration ID grammar. */
 const ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$/;
 const operationError = (category: string, status: number, reason: string, retry: string) => ({ status, json: { error: { category, status, reason, retry, effect: null } } });
@@ -613,7 +616,8 @@ export type FixtureReadApi = (url: URL) => Promise<{ status?: number; json: unkn
  * grammar, an input the shared `parseProjectMutation` accepts, the tab's coordination admission,
  * then the store. A success is retained under its key: the same key and body replays the retained
  * answer, another body is `conflict`/`idempotency_conflict`; a refusal retains nothing.
- * `mutations.override` replaces the decision for one call. The retired `POST /api/projects` and
+ * `mutations.override` replaces the decision for one call. The system operations (D3-8a) are recorded in
+ * `system.calls`, apart from `operations`, and decided by `system-fixture`. The retired `POST /api/projects` and
  * `DELETE /api/projects/<id>` answer 404 and are reported in `errors`.
  */
 export async function mountDashboard(
@@ -661,6 +665,26 @@ export async function mountDashboard(
   const coordination = options.coordination ?? createCoordination();
   const tests: FixtureTestRuns = { calls: [], answered: [], override: null, committed: new Map() };
   const testClock = { runs: 100 };
+  const system = createSystem();
+  const systemStore = (): SystemStore => ({
+    capacity: data.capacity, installationPermissions: new Set(installationPermissions),
+    registrations: data.projects.filter(({ project }) => !registry.unlisted?.includes(project.id)).map(snapshot => {
+      const { project, runtime } = snapshot;
+      const claim = registry.claims?.[project.id];
+      return {
+        registrationId: project.id, permissions: new Set(projectPermissions), mappingVersion: mappingVersionOf(project.id, registry),
+        archived: (registry.projects ?? []).some(entry => entry.status === "archived" && entry.registrationIds.includes(project.id)),
+        phase: runtime.phase, runtimeWorktreePath: runtime.worktreePath, selectedWorktreePath: project.selectedWorktreePath ?? project.repositoryPath,
+        worktreePaths: snapshot.worktrees.map(({ path }) => path), claim: claim ? { relation: claim.relation, worktreePath: claim.worktreePath } : null,
+        logs: runtime.logs, configured: project.launchPreset === "godot-web", config: project.godotWeb,
+        configure(config) {
+          project.launchPreset = config ? "godot-web" : "none";
+          project.godotWeb = config;
+        },
+        state: snapshot,
+      };
+    }),
+  });
   // A loopback origin is a secure context, which Web Crypto requires; requests are still intercepted.
   const origin = options.origin ?? "http://switcher.test";
   const webRoot = resolve("out");
@@ -998,6 +1022,14 @@ export async function mountDashboard(
           tests.calls.push(call);
           return answerTestRun(route, operation, call, coordination.admit(request, operation, credential));
         }
+        // System operations (D3-8a) are recorded apart as well, and admitted like every other operation.
+        if (isSystemOperation(operation)) {
+          const call = { ...callOf(request, operation, body), operation };
+          system.calls.push(call);
+          const answer = await answerSystem(system, call, coordination.admit(request, operation, credential), systemStore, retained, errors);
+          // The page may have given up on the request meanwhile.
+          return (answer === "abort" ? route.abort("connectionreset") : route.fulfill({ status: answer.status, json: answer.json })).catch(() => undefined);
+        }
         operations.push(callOf(request, operation, body));
         const refused = coordination.admit(request, operation, credential);
         if (isProjectMutation(operation)) return answerMutation(route, operation, operations.at(-1)!, refused);
@@ -1013,6 +1045,10 @@ export async function mountDashboard(
         errors.push(`Retired configuration route ${request.method()} ${url.pathname}`);
         return route.fulfill({ status: 404, json: { error: "Not found" } });
       }
+      if (RETIRED_SYSTEM_ROUTE.test(url.pathname)) {
+        errors.push(`Retired system route ${request.method()} ${url.pathname}`);
+        return route.fulfill({ status: 404, json: { error: "Not found" } });
+      }
       if (!openMode && !acceptedTokens.includes(request.headers()["x-worktree-control-token"] ?? "")) {
         return route.fulfill({ status: 401, json: { error: "Missing fixture session" } });
       }
@@ -1026,15 +1062,16 @@ export async function mountDashboard(
         }
         if (url.pathname === "/api/dashboard/live") {
           const sections = new Set(url.searchParams.getAll("section"));
-          const snapshot = data.projects[0];
+          const wanted = url.searchParams.getAll("project");
+          const live = wanted.length ? data.projects.filter(({ project }) => wanted.includes(project.id)) : data.projects.slice(0, 1);
           // Runs and the queue are the `test_run.*` and `test_queue.*` operations' alone (D3-7).
           if (sections.has("tests")) errors.push("Retired live section tests requested");
           return route.fulfill({ json: {
-            projects: [{
+            projects: live.map(snapshot => ({
               projectId: snapshot.project.id,
-              ...(sections.has("runtime") ? { runtime: snapshot.runtime } : {}),
+              ...(sections.has("runtime") ? { runtime: snapshot.runtime, webExport: snapshot.webExport ?? null } : {}),
               ...(sections.has("storage") ? { storage: snapshot.storage } : {}),
-            }],
+            })),
             ...(sections.has("controller") ? { capacity: data.capacity } : {}),
           } });
         }
@@ -1064,14 +1101,6 @@ export async function mountDashboard(
           }
           snapshot.metadata = { status: "fresh", lastSuccessfulAt: now, lastAttemptAt: now, retryAt: null, error: null };
           break;
-        case "/api/settings/capacity": Object.assign(data.capacity, body); break;
-        case "/api/projects/web/godot-web":
-          snapshot.project.launchPreset = body.config ? "godot-web" : "none";
-          snapshot.project.godotWeb = body.config;
-          break;
-        case "/api/projects/web/godot-web/rebuild":
-          if (snapshot.webExport) snapshot.webExport = { ...snapshot.webExport, state: "queued", activeRunId: "export-2" };
-          break;
         default: return route.fulfill({ status: 400, json: { error: "Unconfigured fixture mutation" } });
       }
       return route.fulfill({ json: {} });
@@ -1082,5 +1111,5 @@ export async function mountDashboard(
   });
   await options.beforeGoto?.();
   await page.goto(options.openWithToken === false ? `${origin}/` : `${origin}/#token=${accessToken}`);
-  return { requests, errors, operations, metricsCalls, coordination, mutations, configuration, tests };
+  return { requests, errors, operations, metricsCalls, coordination, mutations, configuration, tests, system };
 }

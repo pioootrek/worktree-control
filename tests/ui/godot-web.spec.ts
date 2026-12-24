@@ -19,7 +19,7 @@ for (const locale of ["en", "pl"] as Locale[]) for (const width of [390, 1440]) 
       currentStale: true, activeRunId: null, pendingRebuild: false, lastRunId: "export-1", lastChangeAt: "2026-01-01T11:30:00.000Z",
       lastFailure: { code: "export_failed", message: "The export command exited with code 3.", runId: "export-1", at: "2026-01-01T11:31:00.000Z" },
     };
-    const { requests, errors } = await mountDashboard(page, data);
+    const { errors, system } = await mountDashboard(page, data);
     if (locale === "pl") await selectLanguage(page);
     const t = (key: Parameters<typeof translate>[1], values?: Record<string, string | number>) => translate(locale, key, values);
     const panel = page.locator("[data-web-export]");
@@ -32,7 +32,8 @@ for (const locale of ["en", "pl"] as Locale[]) for (const width of [390, 1440]) 
     await expect(panel.getByRole("link", { name: t("webExport.open") })).toHaveAttribute("href", /:3000\/$/);
     await expect(page.getByRole("button", { name: /HTTPS/ })).toHaveCount(0);
     await panel.getByRole("button", { name: t("webExport.rebuild") }).click();
-    await expect.poll(() => requests.at(-1)).toEqual({ path: "/api/projects/web/godot-web/rebuild", method: "POST", body: {} });
+    await expect(page.getByRole("status").filter({ hasText: t("webExport.rebuildRequested", { name: "Fixture Godot Web" }) })).toBeVisible();
+    expect(system.calls.at(-1)).toMatchObject({ operation: "godot_web.rebuild", body: { registrationId: "web", expectedMappingVersion: 1 }, idempotencyKey: expect.stringMatching(/^[0-9a-f]{48}$/) });
     await page.screenshot({ path: test.info().outputPath(`godot-web-${locale}-${width}.png`), fullPage: true, animations: "disabled" });
 
     const settings = page.getByRole("button", { name: t("godotWeb.settings") });
@@ -50,7 +51,7 @@ for (const locale of ["en", "pl"] as Locale[]) for (const width of [390, 1440]) 
 test("opts a stopped verification-only Godot project into a project-command exporter", async ({ page }) => {
   const data = dashboardFixture(), snapshot = data.projects[0];
   snapshot.project.launchPreset = "none"; snapshot.project.executable = ""; snapshot.project.args = [];
-  const { requests, errors } = await mountDashboard(page, data);
+  const { errors, system } = await mountDashboard(page, data);
   const t = (key: Parameters<typeof translate>[1]) => translate("en", key);
   // The launch preset comes from `config.read` (D3-6): until it answers, the card cannot know there is no server.
   await expect(page.locator("[data-worktree-row]").first().getByText(t("project.noServer"), { exact: true })).toBeVisible();
@@ -67,9 +68,9 @@ test("opts a stopped verification-only Godot project into a project-command expo
   await dialog.getByRole("switch", { name: t("godotWeb.liveReload") }).click();
   await dialog.getByRole("button", { name: t("godotWeb.save") }).click();
   await expect(dialog).toBeHidden();
-  expect(requests.at(-1)).toEqual({
-    path: "/api/projects/web/godot-web", method: "POST",
-    body: { config: {
+  expect(system.calls.at(-1)).toMatchObject({
+    operation: "godot_web.configure",
+    body: { registrationId: "web", expectedMappingVersion: 1, config: {
       exporter: { kind: "command", command: ["bash", "scripts/project.sh", "export-playable-web"], outputDirectory: "exports/playable-web" },
       watch: { paths: ["game", "scenes", "project.godot"], ignore: [], debounceMs: 750 },
       liveReload: false, crossOriginIsolation: true,

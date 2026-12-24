@@ -1,4 +1,5 @@
-import type { McpCoordinationDiagnostics, McpDiagnosticsResponse, McpSessionDiagnostics } from "../../src/shared/contracts/mcp-diagnostics";
+import type { McpCoordinationDiagnostics, McpSessionDiagnostics } from "../../src/shared/contracts/mcp-diagnostics";
+import type { McpDiagnosticsDto } from "../../src/shared/contracts/system-results";
 
 /** A shared-budget read whose numbers differ from every legacy /mcp count so a test can tell them apart. */
 export function mcpCoordinationFixture(observedAt: string): McpCoordinationDiagnostics {
@@ -9,7 +10,8 @@ export function mcpCoordinationFixture(observedAt: string): McpCoordinationDiagn
     attempts: { admitted: 23, rateRefused: 2, ownerRefused: 1, globalRefused: 0 },
   };
 }
-export function mcpDiagnosticsFixture(): McpDiagnosticsResponse {
+/** An answer of `diagnostics.mcp` (D3-8a). */
+export function mcpDiagnosticsFixture(): McpDiagnosticsDto {
   const observedAt = new Date().toISOString();
   const at = (seconds: number) => new Date(Date.parse(observedAt) - seconds * 1000).toISOString();
   const session = (label: number, claims: number, idleSeconds: number | null): McpSessionDiagnostics => ({
@@ -27,7 +29,9 @@ export function mcpDiagnosticsFixture(): McpDiagnosticsResponse {
   const claimed = session(1, 2, 600);
   const draining = session(4, 0, 3600);
   Object.assign(draining, { closed: true, state: "draining", transportPhase: "closed", operations: 1, closeReason: "idle-expired", renewalPolicyState: "stopped-idle", drainTimers: 1, statusWaits: null });
-  return { status: "enabled", statusWaits: { waiters: 0, waiterTimers: 0, targets: 0, samplerTimers: 0 }, mcp: {
+  return { status: "enabled", listen: "127.0.0.1:47831", server: {
+    phase: "running", endpoint: "http://127.0.0.1:47832/mcp", transport: "streamable-http", network: "loopback", authentication: "bearer", activeSessions: 5,
+  }, statusWaits: { waiters: 0, waiterTimers: 0, targets: 0, samplerTimers: 0 }, mcp: {
     schemaVersion: 1, observedAt, logicalSessions: 3, initializingSessions: 1, drainingSessions: 1,
     connections: 2, openResponses: 4, sseResponses: 4, operations: 1, claims: 2,
     renewalTimers: 1, lifetimeTimers: 3, drainTimers: 1, runtimeRetryEntries: 0,

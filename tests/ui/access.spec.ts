@@ -655,8 +655,8 @@ test("a fresh sign-in link ends the previous session's drafts and separate crede
   expect(f.errors).toEqual([]);
 });
 
-// An open installation browses the controller's directories as a token one does (#34 review): the same legacy
-// `GET /api/directories`, with no credential at all. The open-mode marker, a bearer and a cookie are never sent.
+// An open installation browses the controller's directories as a token one does (#34 review): the same
+// `directory.browse` (D3-8a), with no credential at all. The open-mode marker, a bearer and a cookie are never sent.
 test("open mode browses the controller's directories with no credential and creates the project it chose", async ({ page }) => {
   const en = (key: TranslationKey, values?: Record<string, string | number>) => translate("en", key, values);
   const data = dashboardFixture();
@@ -667,18 +667,14 @@ test("open mode browses the controller's directories with no credential and crea
   // A same-origin cookie the page can see, so its absence from the listings is the picker's own choice.
   await page.context().addCookies([{ name: "fixture-probe", value: "1", url: new URL(page.url()).origin }]);
   expect(await page.evaluate(() => document.cookie)).toContain("fixture-probe=1");
-  const listings: Array<{ method: string; path: string | null; productToken: string | null; authorization: string | null; cookie: string | null }> = [];
-  await page.route(url => url.pathname === "/api/directories", async route => {
+  const listings: Array<{ body: unknown; productToken: string | null; authorization: string | null; cookie: string | null }> = [];
+  await page.route("**/api/operations/directory.browse", async route => {
     const request = route.request();
     // `allHeaders`, not `headers`: only it reports the cookie the browser attached.
     const headers = await request.allHeaders();
-    const path = new URL(request.url()).searchParams.get("path");
-    listings.push({ method: request.method(), path, productToken: headers["x-worktree-control-token"] ?? null, authorization: headers.authorization ?? null, cookie: headers.cookie ?? null });
-    const current = path ?? "/fixture";
-    return route.fulfill({ json: {
-      root: "/fixture", current, parent: path ? "/fixture" : null, files: [],
-      directories: path ? [] : [{ name: "app", path: "/fixture/app" }],
-    } });
+    listings.push({ body: request.postDataJSON(), productToken: headers["x-worktree-control-token"] ?? null, authorization: headers.authorization ?? null, cookie: headers.cookie ?? null });
+    // The fixture's own listing: `/fixture` holds `app`, which is empty.
+    return route.fallback();
   });
 
   await page.getByRole("combobox", { name: "Choose project" }).click();
@@ -697,8 +693,8 @@ test("open mode browses the controller's directories with no credential and crea
   await dialog.getByRole("button", { name: en("picker.selectDirectory"), exact: true }).click();
   await expect(path).toHaveValue("/fixture/app");
   expect(listings).toEqual([
-    { method: "GET", path: null, productToken: null, authorization: null, cookie: null },
-    { method: "GET", path: "/fixture/app", productToken: null, authorization: null, cookie: null },
+    { body: {}, productToken: null, authorization: null, cookie: null },
+    { body: { path: "/fixture/app" }, productToken: null, authorization: null, cookie: null },
   ]);
 
   // The chosen path registers through the operations surface, which also sends no credential in open mode.

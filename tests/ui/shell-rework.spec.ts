@@ -2,6 +2,7 @@ import { expect, test, type Locator, type Page, type Route } from "@playwright/t
 import { dashboardFixture, FIXTURE_INSTALLATION_TOKEN, mountDashboard } from "./dashboard-fixture";
 import { translate, type TranslationKey } from "../../src/i18n/messages";
 import { openPreferences, openSystemDialog, selectLanguage } from "./shell-actions";
+import { directoryListing, systemRefusal } from "./system-fixture";
 
 test("system settings and project creation return focus to their visible menu triggers", async ({ page }) => {
   const { errors } = await mountDashboard(page);
@@ -100,10 +101,6 @@ const NEXT_INSTALLATION_TOKEN = `wsi_33333333-3333-4333-8333-333333333333_${"c".
 /** A machine-readable reason, so the dialog would show it as a reason code if the stale refusal reached it. */
 const STALE_ADD_FAILURE = "fixture_stale_add_refusal_sentinel";
 const en = (key: TranslationKey) => translate("en", key);
-const directoryListing = (current: string, names: string[]) => ({
-  root: "/fixture", current, parent: "/fixture", files: [],
-  directories: names.map(name => ({ name, path: `${current}/${name}` })),
-});
 const emitTopologyChange = (page: Page, revision: number) => page.evaluate(revision => {
   (window as unknown as { fixtureEvents: { emit(type: string, data: unknown): void } }).fixtureEvents.emit(
     "changed", { epoch: "fixture", revision, kinds: ["topology"], projectIds: ["web"], allProjects: false, at: "2026-01-01T12:00:01.000Z" },
@@ -162,10 +159,10 @@ async function refuseAndSignIn(page: Page, dialog: Locator, token: string) {
 }
 
 function recordRequests(page: Page, pathname: string, answer: (route: Route, index: number) => Promise<void> | void) {
-  const sent: Array<{ path: string | null; token: string | undefined; body: unknown }> = [];
+  const sent: Array<{ authorization: string | undefined; body: unknown }> = [];
   const routed = page.route(url => url.pathname === pathname, route => {
     const request = route.request();
-    sent.push({ path: new URL(request.url()).searchParams.get("path"), token: request.headers()["x-worktree-control-token"], body: request.postDataJSON() });
+    sent.push({ authorization: request.headers().authorization, body: request.postDataJSON() });
     return answer(route, sent.length - 1);
   });
   return { sent, routed };
@@ -176,7 +173,7 @@ test("a directory listing held across a refused credential and a new sign-in nev
   const { errors } = await mountDashboard(page, undefined, { acceptedTokens: [FIXTURE_INSTALLATION_TOKEN, NEXT_INSTALLATION_TOKEN] });
   await expect(page.locator('[data-project-id="web"]')).toBeVisible();
   const held: Route[] = [];
-  const listings = recordRequests(page, "/api/directories", (route, index) => {
+  const listings = recordRequests(page, "/api/operations/directory.browse", (route, index) => {
     if (index === 0) { held.push(route); return; }
     return route.fulfill({ json: directoryListing("/fixture/next", ["next-app"]) });
   });
@@ -190,7 +187,7 @@ test("a directory listing held across a refused credential and a new sign-in nev
   await dialog.getByRole("button", { name: en("common.browse"), exact: true }).click();
   await expect.poll(() => held.length).toBe(1);
   await expect(dialog.getByText(en("picker.readingDirectories"))).toBeVisible();
-  expect(listings.sent).toEqual([{ path: "/fixture/old-draft", token: FIXTURE_INSTALLATION_TOKEN, body: null }]);
+  expect(listings.sent).toEqual([{ authorization: `Bearer ${FIXTURE_INSTALLATION_TOKEN}`, body: { path: "/fixture/old-draft" } }]);
 
   await refuseAndSignIn(page, dialog, NEXT_INSTALLATION_TOKEN);
 
@@ -202,13 +199,13 @@ test("a directory listing held across a refused credential and a new sign-in nev
   await expect(dialog.getByRole("alert")).toHaveCount(0);
 
   // The old session's listing answers only now, with directories the next session never asked for.
-  const settled = page.waitForEvent("requestfinished", request => new URL(request.url()).pathname === "/api/directories");
+  const settled = page.waitForEvent("requestfinished", request => new URL(request.url()).pathname === "/api/operations/directory.browse");
   await held[0].fulfill({ json: directoryListing("/fixture/stale", ["stale-app"]) });
   await settled;
   // The new dialog browses with its own credential, after the stale answer arrived; that answer shows nowhere.
   await dialog.getByRole("button", { name: en("common.browse"), exact: true }).click();
   await expect(dialog.getByRole("button", { name: "next-app", exact: true })).toBeVisible();
-  expect(listings.sent.slice(1)).toEqual([{ path: null, token: NEXT_INSTALLATION_TOKEN, body: null }]);
+  expect(listings.sent.slice(1)).toEqual([{ authorization: `Bearer ${NEXT_INSTALLATION_TOKEN}`, body: {} }]);
   await expect(page.getByText("/fixture/stale")).toHaveCount(0);
   await expect(page.getByText("stale-app")).toHaveCount(0);
 
@@ -240,7 +237,7 @@ for (const outcome of ["success", "refusal"] as const) {
       return route.fallback();
     });
     await added.routed;
-    const listings = recordRequests(page, "/api/directories", route => route.fulfill({ json: directoryListing("/fixture/next", ["next-app"]) }));
+    const listings = recordRequests(page, "/api/operations/directory.browse", route => route.fulfill({ json: directoryListing("/fixture/next", ["next-app"]) }));
     await listings.routed;
 
     const dialog = await openAddProject(page);
@@ -298,7 +295,7 @@ for (const outcome of ["success", "refusal"] as const) {
 // A system dialog belongs to one session too. A capacity save held across a refused credential and a new sign-in
 // settles while the next session's queue dialog is open with its own draft: it neither closes that dialog, nor moves
 // its focus, nor shows the old session's notice or error.
-const STALE_CAPACITY_FAILURE = "fixture-stale-capacity-refusal-sentinel";
+const STALE_CAPACITY_FAILURE = "fixture_stale_capacity_refusal_sentinel";
 
 /** A page round trip begun after the held answer arrived, so the old save's continuation has run when it ends. */
 async function afterHeldAnswer(page: Page) {
@@ -315,7 +312,7 @@ for (const outcome of ["success", "refusal"] as const) {
     const { errors, tests } = await mountDashboard(page, initial);
     await expect(page.locator('[data-project-id="web"]')).toBeVisible();
     const held: Route[] = [];
-    const capacity = recordRequests(page, "/api/settings/capacity", (route, index) => {
+    const capacity = recordRequests(page, "/api/operations/capacity.set", (route, index) => {
       if (index === 0) { held.push(route); return; }
       return route.fallback();
     });
@@ -345,9 +342,9 @@ for (const outcome of ["success", "refusal"] as const) {
     await limit.fill("7");
     await expect(limit).toBeFocused();
 
-    const settled = page.waitForEvent("requestfinished", request => new URL(request.url()).pathname === "/api/settings/capacity");
-    if (outcome === "success") await held[0].fulfill({ json: {} });
-    else await held[0].fulfill({ status: 409, json: { error: STALE_CAPACITY_FAILURE } });
+    const settled = page.waitForEvent("requestfinished", request => new URL(request.url()).pathname === "/api/operations/capacity.set");
+    if (outcome === "success") await held[0].fulfill({ json: { enabled: initial.capacity.enabled, limit: 9, used: 0, available: null } });
+    else await held[0].fulfill(systemRefusal("conflict", 409, STALE_CAPACITY_FAILURE));
     await settled;
     await afterHeldAnswer(page);
 
@@ -356,16 +353,14 @@ for (const outcome of ["success", "refusal"] as const) {
     await expect(limit).toBeFocused();
     await expect(page.getByText(STALE_CAPACITY_FAILURE)).toHaveCount(0);
     await expect(page.getByText(en("capacity.saved"))).toHaveCount(0);
-    await expect(page.getByText(en("dashboard.operationError"))).toHaveCount(0);
+    await expect(page.getByText(en("projectManage.failure.conflict"))).toHaveCount(0);
 
     // The queue dialog saves with the new session as usual and returns focus to the System menu.
     await dialog.getByRole("button", { name: en("common.save"), exact: true }).click();
     await expect(dialog).toHaveCount(0);
     await expect(page.getByRole("status")).toContainText(en("tests.queueSaved"));
     await expect(system).toBeFocused();
-    expect(capacity.sent.map(({ token, body }) => ({ token, body }))).toEqual([
-      { token: FIXTURE_INSTALLATION_TOKEN, body: { enabled: initial.capacity.enabled, limit: 9 } },
-    ]);
+    expect(capacity.sent).toEqual([{ authorization: `Bearer ${FIXTURE_INSTALLATION_TOKEN}`, body: { enabled: initial.capacity.enabled, limit: 9 } }]);
     // The queue limit is `test_queue.set` (D3-7), once, with the next session's bearer.
     expect(tests.calls.filter(call => call.operation === "test_queue.set").map(({ authorization, body }) => ({ authorization, body })))
       .toEqual([{ authorization: `Bearer ${FIXTURE_INSTALLATION_TOKEN}`, body: { limit: 7 } }]);

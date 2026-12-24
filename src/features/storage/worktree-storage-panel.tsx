@@ -114,7 +114,7 @@ export function WorktreeStoragePanel({
             {pending || scanning ? <LoaderCircle className="animate-spin motion-reduce:animate-none" aria-hidden /> : <RefreshCw aria-hidden />}
             {t(selected && !selected.measuredAt ? "storage.measure" : "storage.refresh")}
           </Button>
-          <AlertDialog open={deleteOpen} onOpenChange={setDeleteOpen}>
+          <AlertDialog open={deleteOpen} onOpenChange={next => { if (next) setOperationError(null); setDeleteOpen(next); }}>
             <AlertDialogTrigger asChild>
               <Button variant="destructive" disabled={deleteBlocked || pending || deletePending || readOnly}><Trash2 aria-hidden />{t("storage.deleteNext")}</Button>
             </AlertDialogTrigger>
