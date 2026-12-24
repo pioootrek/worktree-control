@@ -58,6 +58,10 @@ interface TestRunLiveDetailProps {
   listed?: boolean;
   /** The viewer holds `runtime:administer` for the run's project; the controller still decides. */
   administer?: boolean;
+  /** False when the session may not cancel this project's runs (`tests:run`): the control is absent. */
+  mayCancel?: boolean;
+  /** False when the session may not read their output (`logs:read`): nothing is offered to load. */
+  mayReadOutput?: boolean;
   /** The run may have changed through this detail (a cancellation), or its access was refused: the owner reads its runs again. */
   onChanged?: () => void;
   /** What the owner offers once the run has ended. */
@@ -66,7 +70,7 @@ interface TestRunLiveDetailProps {
   details?: ReactNode;
 }
 
-function SessionRunDetail({ session, entry, listed = true, administer = false, onChanged, actions, details }: TestRunLiveDetailProps) {
+function SessionRunDetail({ session, entry, listed = true, administer = false, mayCancel = true, mayReadOutput = true, onChanged, actions, details }: TestRunLiveDetailProps) {
   const { t } = useI18n();
   const [status, setStatus] = useState<Loaded<TestRunFullStatus>>({ state: "idle" });
   const [logs, setLogs] = useState<Loaded<{ lines: string[]; truncated: boolean }>>({ state: "idle" });
@@ -218,18 +222,18 @@ function SessionRunDetail({ session, entry, listed = true, administer = false, o
       </dl> : null}
     </div>
     {!active && actions ? <div className="space-y-2">{actions}</div> : null}
-    {active ? <div className="space-y-2">
+    {active && (mayCancel || administer) ? <div className="space-y-2">
       <div className="flex flex-wrap items-center gap-2">
-        <Button variant="outline" disabled={!session || cancelling} onClick={() => void cancel()}>
+        {mayCancel ? <Button variant="outline" disabled={!session || cancelling} onClick={() => void cancel()}>
           {cancelling ? <LoaderCircle className="animate-spin motion-reduce:animate-none" aria-hidden /> : <Square aria-hidden />}{t("tests.cancel")}
-        </Button>
+        </Button> : null}
         {/* Never disabled while it stops: the confirmation returns focus here when it closes. */}
         {administer ? <Button variant="destructive" aria-busy={stopping} disabled={!session} ref={stopOpenRef} data-test-admin-stop-open
           onClick={() => { if (!stopPending.current) { answeredSinceOpen.current = false; setStopOpen(true); } }}>
           {stopping ? <LoaderCircle className="animate-spin motion-reduce:animate-none" aria-hidden /> : <ShieldAlert aria-hidden />}{t("tests.adminStop.action")}
         </Button> : null}
       </div>
-      <p className="text-xs text-muted-foreground">{t("tests.cancelHint")}</p>
+      {mayCancel ? <p className="text-xs text-muted-foreground">{t("tests.cancelHint")}</p> : null}
       {administer ? <p className="text-xs text-muted-foreground">{t("tests.adminStop.hint")}</p> : null}
     </div> : null}
     {/* A refusal stays visible after the re-read, also when it found the run ended. */}
@@ -257,15 +261,15 @@ function SessionRunDetail({ session, entry, listed = true, administer = false, o
     <div className="space-y-2">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h4 className="text-sm font-medium">{t("tests.output.title")}</h4>
-        <Button variant="outline" size="sm" aria-busy={logs.state === "loading"} onClick={() => { if (logs.state !== "loading") void readLogs(); }} disabled={!session}>
+        {mayReadOutput ? <Button variant="outline" size="sm" aria-busy={logs.state === "loading"} onClick={() => { if (logs.state !== "loading") void readLogs(); }} disabled={!session}>
           {logs.state === "loading" ? <LoaderCircle className="animate-spin motion-reduce:animate-none" aria-hidden /> : <FileText aria-hidden />}
           {t(logs.state === "loaded" ? "tests.output.reload" : "tests.output.load")}
-        </Button>
+        </Button> : null}
       </div>
-      <p className="text-xs text-muted-foreground">{t("tests.output.hint", { limit: TEST_RUN_LOGS_MAX_LIMIT })}</p>
-      {logs.state === "failed" ? <Alert variant="destructive" data-test-output-error><AlertTriangle aria-hidden /><AlertDescription>{logs.message}</AlertDescription></Alert> : null}
-      {logs.state === "loaded" && logs.value.truncated ? <p className="text-xs text-warning-foreground" data-test-output-truncated>{t("tests.output.truncated")}</p> : null}
-      {logs.state === "loaded" ? <RunOutput lines={logs.value.lines} /> : null}
+      <p className="text-xs text-muted-foreground">{mayReadOutput ? t("tests.output.hint", { limit: TEST_RUN_LOGS_MAX_LIMIT }) : t("tests.output.denied", { permission: "logs:read" })}</p>
+      {mayReadOutput && logs.state === "failed" ? <Alert variant="destructive" data-test-output-error><AlertTriangle aria-hidden /><AlertDescription>{logs.message}</AlertDescription></Alert> : null}
+      {mayReadOutput && logs.state === "loaded" && logs.value.truncated ? <p className="text-xs text-warning-foreground" data-test-output-truncated>{t("tests.output.truncated")}</p> : null}
+      {mayReadOutput && logs.state === "loaded" ? <RunOutput lines={logs.value.lines} /> : null}
     </div>
     {shown || details ? <details className="space-y-3"><summary className="cursor-pointer text-sm text-muted-foreground">{t("project.technicalDetails")}</summary>
       {shown ? <div className="space-y-2" data-test-run-technical>

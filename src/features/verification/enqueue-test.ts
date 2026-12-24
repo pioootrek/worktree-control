@@ -1,4 +1,5 @@
 import type { TranslationKey } from "@/i18n/messages";
+import { rememberTestChoice } from "./test-choice";
 import { testRunFailureMessage, type TestRunSession } from "./test-run-session";
 
 /**
@@ -21,7 +22,7 @@ export interface TestTarget {
   mappingVersion: number | null;
 }
 
-/** Queues one run and answers null, or the fixed text of why it was not queued. */
+/** Queues one run, remembers it as the last choice of its registration and answers null, or the fixed text of why it was not queued. */
 export async function enqueueTest({ session, reservation, onQueued }: EnqueueControls, target: TestTarget, t: (key: TranslationKey) => string): Promise<string | null> {
   const { registrationId, worktreePath, presetId, mappingVersion } = target;
   if (!session) return t("projectManage.failure.failed");
@@ -35,6 +36,7 @@ export async function enqueueTest({ session, reservation, onQueued }: EnqueueCon
       ...(reservationId === null ? {} : { reservationId }),
     }, t("tests.queuedNotice"));
   } catch (cause) { return testRunFailureMessage(cause, t("projectManage.failure.failed")); }
+  rememberTestChoice(session.owner, registrationId, { worktreePath, presetId });
   onQueued?.();
   return null;
 }
