@@ -6,7 +6,6 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { ControlService } from "./control-service";
-import { DirectoryBrowser } from "./directory-browser";
 import { EventStream } from "./events";
 import { createControllerServer, type ControllerServer } from "./http-server";
 import { IdentityError, type IdentityService } from "./modules/identity";
@@ -43,17 +42,11 @@ async function fixture(options: {
   const runtimeMetrics = vi.fn(() => ({ projects: [] }));
   const refreshWorktreeStorage = vi.fn(async () => undefined);
   const deleteWorktreeCache = vi.fn(async () => ({ cache: "next" as const, worktreePath: "/code/web-feature", removed: true }));
-  const listDirectories = vi.fn(async () => ({
-    root: "/home/test",
-    current: "/home/test",
-    parent: null,
-    directories: [{ name: "code", path: "/home/test/code" }],
-    files: [],
-  }));
-  const service = { addProject, executeKnowledge, cancelTest, dashboard, dashboardLive, deleteWorktreeCache, enqueueTest, refreshProjectMetadata, refreshWorktreeStorage, removeProject, runtimeMetrics, setServerCapacity, setTestQueueLimit, testRun } as unknown as ControlService;
+  const configureGodotWeb = vi.fn();
+  const rebuildWebExport = vi.fn();
+  const service = { addProject, configureGodotWeb, executeKnowledge, cancelTest, dashboard, dashboardLive, deleteWorktreeCache, enqueueTest, rebuildWebExport, refreshProjectMetadata, refreshWorktreeStorage, removeProject, runtimeMetrics, setServerCapacity, setTestQueueLimit, testRun } as unknown as ControlService;
   const controller = createControllerServer({
     service,
-    directoryBrowser: { list: listDirectories } as unknown as DirectoryBrowser,
     events: new EventStream(),
     mcpStatus: () => ({
       phase: "running",
@@ -78,7 +71,7 @@ async function fixture(options: {
     controller.server.listen(0, "127.0.0.1", resolve);
   });
   const address = controller.server.address() as AddressInfo;
-  return { addProject, executeKnowledge, base: `http://127.0.0.1:${address.port}`, cancelTest, dashboard, dashboardLive, deleteWorktreeCache, enqueueTest, listDirectories, refreshProjectMetadata, refreshWorktreeStorage, removeProject, runtimeMetrics, setServerCapacity, setTestQueueLimit, testRun };
+  return { addProject, executeKnowledge, base: `http://127.0.0.1:${address.port}`, cancelTest, configureGodotWeb, dashboard, dashboardLive, deleteWorktreeCache, enqueueTest, rebuildWebExport, refreshProjectMetadata, refreshWorktreeStorage, removeProject, runtimeMetrics, setServerCapacity, setTestQueueLimit, testRun };
 }
 
 afterEach(async () => {
@@ -344,12 +337,10 @@ describe("controller access boundary", () => {
       expect(await unknown.json(), path).not.toEqual({ code: "not_found" });
     }
     expect(run).toHaveBeenCalledTimes(neighbours.length * 2);
-    // Project subpaths and the directory listing are kept.
+    // The metadata refresh is kept.
     const token = { "X-Worktree-Control-Token": "test-access-token", "Content-Type": "application/json" };
     expect((await fetch(`${base}/api/projects/project-1/metadata/refresh`, { method: "POST", headers: token, body: "{}" })).status).toBe(200);
     expect(f.refreshProjectMetadata).toHaveBeenCalledWith("project-1");
-    expect((await fetch(`${base}/api/directories`, { headers: token })).status).toBe(200);
-    expect(f.listDirectories).toHaveBeenCalledOnce();
     for (const [name, spy] of Object.entries({ ...writers, ...services })) expect(spy, name).not.toHaveBeenCalled();
   });
 
@@ -486,56 +477,19 @@ describe("controller access boundary", () => {
   });
 
   it("keeps conflict status codes when localizing an error", async () => {
-    const { base, refreshWorktreeStorage } = await fixture();
-    refreshWorktreeStorage.mockRejectedValueOnce(new Error("Projekt jest zablokowany przez agent:test."));
-    const response = await fetch(`${base}/api/projects/project-1/storage/refresh`, {
+    const { base, refreshProjectMetadata } = await fixture();
+    refreshProjectMetadata.mockRejectedValueOnce(new Error("Projekt jest zablokowany przez agent:test."));
+    const response = await fetch(`${base}/api/projects/project-1/metadata/refresh`, {
       method: "POST",
       headers: {
         "Accept-Language": "en-US",
         "Content-Type": "application/json",
         "X-Worktree-Control-Token": "test-access-token",
       },
-      body: JSON.stringify({ worktreePath: "/code/web" }),
+      body: "{}",
     });
     expect(response.status).toBe(409);
     expect(await response.json()).toEqual({ error: "The project is locked by agent:test." });
-  });
-
-  it("serves authenticated directory listings through the browser service", async () => {
-    const { base, listDirectories } = await fixture();
-    const response = await fetch(`${base}/api/directories?path=${encodeURIComponent("/home/test/code")}`, {
-      headers: { "X-Worktree-Control-Token": "test-access-token" },
-    });
-
-    expect(response.status).toBe(200);
-    expect((await response.json()).directories).toEqual([{ name: "code", path: "/home/test/code" }]);
-    expect(listDirectories).toHaveBeenCalledWith("/home/test/code", false);
-  });
-
-  it("rejects authenticated mutations from a different browser origin", async () => {
-    const { base, refreshWorktreeStorage } = await fixture();
-    const response = await fetch(`${base}/api/projects/project-1/storage/refresh`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Origin: "http://attacker.invalid",
-        "X-Worktree-Control-Token": "test-access-token",
-      },
-      body: JSON.stringify({ worktreePath: "/code/web" }),
-    });
-    expect(response.status).toBe(403);
-    expect(refreshWorktreeStorage).not.toHaveBeenCalled();
-  });
-
-  it("updates the global server capacity", async () => {
-    const { base, setServerCapacity } = await fixture();
-    const response = await fetch(`${base}/api/settings/capacity`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "X-Worktree-Control-Token": "test-access-token" },
-      body: JSON.stringify({ enabled: true, limit: 2 }),
-    });
-    expect(response.status).toBe(200);
-    expect(setServerCapacity).toHaveBeenCalledWith({ enabled: true, limit: 2 });
   });
 
   it("refuses retired test routes before legacy authentication or dispatch, even with a token", async () => {
@@ -552,33 +506,27 @@ describe("controller access boundary", () => {
     for (const call of [cancelTest, enqueueTest, setTestQueueLimit, testRun]) expect(call).not.toHaveBeenCalled();
   });
 
-  it("queues a storage refresh for an explicit worktree", async () => {
-    const { base, refreshWorktreeStorage } = await fixture();
-    const response = await fetch(`${base}/api/projects/project-1/storage/refresh`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "X-Worktree-Control-Token": "test-access-token" },
-      body: JSON.stringify({ worktreePath: "/code/web-feature" }),
-    });
-    expect(response.status).toBe(202);
-    expect(refreshWorktreeStorage).toHaveBeenCalledWith("project-1", "/code/web-feature");
-  });
-
-  it("accepts only the allowlisted Next.js cache deletion", async () => {
-    const { base, deleteWorktreeCache } = await fixture();
-    const response = await fetch(`${base}/api/projects/project-1/storage/cache`, {
-      method: "DELETE",
-      headers: { "Content-Type": "application/json", "X-Worktree-Control-Token": "test-access-token" },
-      body: JSON.stringify({ worktreePath: "/code/web-feature", cache: "next" }),
-    });
-    expect(response.status).toBe(200);
-    expect(deleteWorktreeCache).toHaveBeenCalledWith("project-1", "/code/web-feature", "next");
-
-    const rejected = await fetch(`${base}/api/projects/project-1/storage/cache`, {
-      method: "DELETE",
-      headers: { "Content-Type": "application/json", "X-Worktree-Control-Token": "test-access-token" },
-      body: JSON.stringify({ worktreePath: "/code/web-feature", cache: "node_modules" }),
-    });
-    expect(rejected.status).toBe(400);
-    expect(deleteWorktreeCache).toHaveBeenCalledOnce();
+  it("refuses the retired system routes with a terminal 404 for every method and credential, before authentication, admission or any service (D3-8a)", async () => {
+    const run = vi.fn(directAdmission.run);
+    const f = await fixture({ admission: { ...directAdmission, run: run as DatabaseAdmission["run"] } });
+    const credentials: Record<string, string>[] = [{}, { "X-Worktree-Control-Token": "test-access-token" }, { Authorization: `Bearer wsi_${"a".repeat(64)}` },
+      { "X-Worktree-Control-Token": "test-access-token", Origin: "https://attacker.invalid" }];
+    // Each path with a body its old handler once accepted, so only the route decides the refusal.
+    const retired: Array<[string, object]> = [
+      ["/api/mcp/diagnostics", {}], ["/api/directories?path=/home/test&files=certificates", {}],
+      ["/api/settings/capacity", { enabled: true, limit: 2 }],
+      ["/api/projects/project-1/storage/refresh", { worktreePath: "/code/web-feature" }],
+      ["/api/projects/project-1/storage/cache", { worktreePath: "/code/web-feature", cache: "next" }],
+      ["/api/projects/project-1/godot-web", { config: null }], ["/api/projects/project-1/godot-web/rebuild", {}],
+    ];
+    for (const [path, payload] of retired) for (const method of ["GET", "HEAD", "POST", "PUT", "DELETE"]) for (const headers of credentials) {
+      const label = `${method} ${path} with ${Object.keys(headers).join("+")}`;
+      const body = method === "GET" || method === "HEAD" ? undefined : JSON.stringify(payload);
+      const response = await fetch(`${f.base}${path}`, { method, headers: { ...headers, ...(body ? { "Content-Type": "application/json" } : {}) }, body });
+      expect(response.status, label).toBe(404);
+      if (method !== "HEAD") expect(await response.json(), label).toEqual({ code: "not_found" });
+    }
+    expect(run).not.toHaveBeenCalled();
+    for (const call of [f.setServerCapacity, f.refreshWorktreeStorage, f.deleteWorktreeCache, f.configureGodotWeb, f.rebuildWebExport, f.dashboard]) expect(call).not.toHaveBeenCalled();
   });
 });
