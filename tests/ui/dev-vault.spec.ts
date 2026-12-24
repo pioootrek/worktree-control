@@ -105,6 +105,7 @@ async function expectRetiredNotice(page: Page, locale: Locale, projectName: stri
   await expect(notice).toContainText(translate(locale, "vault.dashboardUnavailable"));
   await expect(section.getByRole("note", { name: translate(locale, "vault.disclaimerTitle") })).toContainText(translate(locale, "vault.disclaimer"));
   await expect(section.getByText(translate(locale, "vault.agentContractTitle"), { exact: true })).toBeVisible();
+  await expect(section.getByText(translate(locale, "vault.agentContract"), { exact: true })).toBeVisible();
   // No credential, key or file field, no form and no Vault action.
   await expect(section.locator("form, input, textarea, select, button, [contenteditable]")).toHaveCount(0);
   for (const key of ["vault.ownerToken", "vault.ownerKey"] as const) await expect(page.getByLabel(translate(locale, key))).toHaveCount(0);

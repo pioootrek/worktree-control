@@ -5,7 +5,7 @@ import {
   ROLE_LIST_LIMIT, TOKEN_LABEL_MAX, accountOperations, deliversToken, emailProblem, enrollmentEmail, enrollmentName, installationCredential,
   nameProblem, passwordProblem, providerRefusal, isAccountNotFound, isAccountsDisabled, isCanonicalInstant, isForbidden, isLastAdmin, isLoginStale,
   isResourceHidden, isRevisionConflict, isRevocableTokenId, isSensitiveProjectRole, isTokenNotFound, isUnauthenticated, localInstant,
-  mayHaveTakenEffect, newIntentKey, projectRoles, recipientAccepts, roleRecipient, toAccountId, toProjectId, tokenLabelProblem, tookEffect,
+  mayHaveTakenEffect, newIntentKey, projectRoles, recipientAccepts, rolePermissions, roleRecipient, toAccountId, toProjectId, tokenLabelProblem, tookEffect,
   type AccountId, type ProjectId,
 } from "./account-admin-client";
 
@@ -429,6 +429,16 @@ describe("role administration client", () => {
     expect(roleRecipient("maintainer")).toBe("human");
     expect(roleRecipient("executor")).toBe("agent");
     expect(roleRecipient("reader")).toBe("any");
+  });
+
+  it("a role's permissions add up over the held roles, and a role the kind cannot hold adds none", () => {
+    expect(rolePermissions([], "human")).toEqual([]);
+    expect(rolePermissions(["secrets"], "agent")).toEqual(["secrets:read", "secrets:write"]);
+    expect(rolePermissions(["reader", "operator"], "human")).toEqual(rolePermissions(["operator"], "human"));
+    expect(rolePermissions(["operator"], "human")).toEqual(expect.arrayContaining([...rolePermissions(["reader"], "human"), "runtime:control"]));
+    expect(rolePermissions(["maintainer"], "human")).toContain("roles:manage");
+    expect(rolePermissions(["maintainer", "executor"], "agent")).toEqual(["worker:execute"]);
+    expect(rolePermissions(["executor"], "human")).toEqual([]);
   });
 
   it("role.list sends the project, the bounded size and the cursor with the session cookie only", async () => {

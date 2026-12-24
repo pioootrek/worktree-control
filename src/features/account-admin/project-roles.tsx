@@ -5,21 +5,26 @@ import { Alert, AlertDescription } from "@/components/ui/alert";
 import {
   AlertDialog, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
+import { CopyButton } from "@/components/copy-button";
+import { DiffView } from "@/components/diff-view";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogClose, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { ViewEmpty, ViewLoading } from "@/components/view-state";
 import { useI18n } from "@/i18n/provider";
 import { cn } from "@/lib/utils";
-import { AlertTriangle, ChevronLeft, ChevronRight, FolderKey, LoaderCircle, RefreshCw, ShieldAlert, UserPlus, X } from "lucide-react";
+import { AlertTriangle, Check, ChevronLeft, ChevronRight, FolderKey, LoaderCircle, Plus, RefreshCw, ShieldAlert, UserPlus, X } from "lucide-react";
 import {
   isAccountNotFound, isForbidden, isResourceHidden, isRevisionConflict, isSensitiveProjectRole, mayHaveTakenEffect, newIntentKey, projectRoles,
-  recipientAccepts, roleRecipient, toAccountId, toProjectId, tookEffect,
+  recipientAccepts, rolePermissions, roleRecipient, toAccountId, toProjectId, tookEffect,
   type AccountAdminCredential, type AccountId, type AccountOperationError, type ProjectId, type ProjectRole, type RoleChangeResult,
   type RoleListItem, type RoleRevision,
 } from "./account-admin-client";
-import { AdminRefusal, AttemptError, IneffectiveRole, describeAdminError, describeRoleChangeError, focusable } from "./account-admin-views";
+import { AdminRefusal, AttemptError, IneffectiveRole, StatusBadge, describeAdminError, describeRoleChangeError, focusable, roleName } from "./account-admin-views";
+import { filterHolders } from "./account-admin-model";
 import type { AccountMutationResult } from "./use-account-administration";
 import { useProjectRoles, type ProjectRoles as Roles } from "./use-project-roles";
 
@@ -66,7 +71,7 @@ export function ProjectRolesView({ currentAccountId, projectId, onOpenProject, o
       </div>
       <ProjectChooser key={projectId ?? ""} initial={projectId ?? ""} recent={recent} onOpen={onOpenProject} />
       {projectId === null ? (
-        <p className="text-sm text-muted-foreground">{t("accountRoles.project.choose")}</p>
+        <ViewEmpty title={t("accountRoles.project.choose")} />
       ) : valid === null ? (
         <Alert variant="destructive" data-roles-invalid-project><AlertTriangle aria-hidden /><AlertDescription>{t("accountRoles.project.invalid")}</AlertDescription></Alert>
       ) : (
@@ -118,7 +123,6 @@ function ProjectChooser({ initial, recent, onOpen }: { initial: string; recent: 
   );
 }
 
-const roleName = (t: T, role: ProjectRole) => t(`accountRoles.role.${role}`);
 /** This attempt's own refusal (403, or 404 once the project is hidden) states that its change committed before the release was refused. */
 const committedBeforeRefusal = (result: AccountMutationResult<unknown>) =>
   result.outcome === "refused" && (isForbidden(result.error) || isResourceHidden(result.error)) && tookEffect(result.error);
@@ -144,22 +148,29 @@ function ProjectRolesPanel({ projectId, currentAccountId, onSessionLost, onReaut
   const [lostAfterSave, setLostAfterSave] = useState<"selfDemoted" | "saved" | null>(null);
   const accessProven = useCallback(() => setLostAfterSave(null), []);
   /** The open grant dialog, by a number unique to each opening. */
-  const [granting, setGranting] = useState<number | null>(null);
+  const [granting, setGranting] = useState<GrantRequest | null>(null);
   const openings = useRef(0);
   const [revoking, setRevoking] = useState<RevokeRequest | null>(null);
   /** The panel's persistent heading: focus lands here when a dialog or its control did not survive. */
   const heading = useRef<HTMLHeadingElement>(null);
   const listHeading = useRef<HTMLHeadingElement>(null);
   const grantTrigger = useRef<HTMLButtonElement>(null);
+  /** The control that opened the grant dialog: the button above the list or one in a holder's row. */
+  const grantOrigin = useRef<HTMLButtonElement | null>(null);
   /**
    * A grant dialog closed into its own re-read (a success or a conflict
    * refresh) while that re-read disabled the trigger: focus waits on the
    * heading and returns to the trigger once the page is ready again.
    */
   const triggerAfterRead = useRef(false);
+  /** The account and role of the last grant from a row, as `data-revoke-role` names them. */
+  const granted = useRef<string | null>(null);
   /** The session ended: the sign-in screen owns focus from now on. */
   const signInOwnsFocus = useRef(false);
-  const reset = useCallback(() => { triggerAfterRead.current = false; setNotice(null); setGranting(null); setRevoking(null); }, []);
+  const reset = useCallback(() => {
+    triggerAfterRead.current = false; grantOrigin.current = null; granted.current = null;
+    setNotice(null); setGranting(null); setRevoking(null);
+  }, []);
   const lost = useCallback(() => { signInOwnsFocus.current = true; onSessionLost(); }, [onSessionLost]);
   const roles = useProjectRoles({ credential: SESSION_CREDENTIAL, projectId, onUnauthenticated: lost, onAuthorityReset: reset, onPageReleased: accessProven });
   const { access, list } = roles;
@@ -194,9 +205,18 @@ function ProjectRolesPanel({ projectId, currentAccountId, onSessionLost, onReaut
     triggerAfterRead.current = false;
     const active = document.activeElement;
     if (signInOwnsFocus.current || (active !== heading.current && active !== document.body)) return;
-    if (focusable(grantTrigger.current)) grantTrigger.current.focus();
+    // After a grant from a row, the control that revokes the role stands in place of the one that granted it.
+    const target = [grantOrigin.current, revokeControl(granted.current), grantTrigger.current].find(focusable);
+    target?.focus();
   }, [ready]);
 
+  const openGrant = (origin: HTMLButtonElement, accountId?: AccountId, role?: ProjectRole) => {
+    setNotice(null);
+    grantOrigin.current = origin;
+    granted.current = accountId && role ? `${accountId}:${role}` : null;
+    openings.current += 1;
+    setGranting({ opening: openings.current, accountId: accountId ?? "", role: role ?? "reader" });
+  };
   const reload = () => { setLostAfterSave(null); signInOwnsFocus.current = false; roles.reload(); };
   const changed = (result: RoleChangeResult, expectedRevision: RoleRevision) => {
     const role = roleName(t, result.role as ProjectRole);
@@ -218,7 +238,7 @@ function ProjectRolesPanel({ projectId, currentAccountId, onSessionLost, onReaut
             <RefreshCw aria-hidden />{t("accountAdmin.refresh")}
           </Button>
           <Button ref={grantTrigger} type="button" disabled={!ready} aria-describedby={!allowed && !refusal ? "roles-grant-unavailable" : undefined}
-            onClick={() => { setNotice(null); openings.current += 1; setGranting(openings.current); }}>
+            onClick={event => openGrant(event.currentTarget)}>
             <UserPlus aria-hidden />{t("accountRoles.grant.open")}
           </Button>
         </div>
@@ -241,26 +261,28 @@ function ProjectRolesPanel({ projectId, currentAccountId, onSessionLost, onReaut
           roles={roles}
           currentAccountId={currentAccountId}
           canChange={ready}
+          onGrant={openGrant}
           onRevoke={(item, role) => {
             if (!page) return;
             setNotice(null);
-            setRevoking({ accountId: item.accountId, role, expectedRevision: page.revision, key: newIntentKey(), opening: ++openings.current });
+            setRevoking({ holder: item, accountId: item.accountId, role, expectedRevision: page.revision, key: newIntentKey(), opening: ++openings.current });
           }}
           onPage={() => setNotice(null)}
         />
       )}
       {allowed && granting !== null && page && (
         <GrantRoleDialog
-          key={granting}
+          key={granting.opening}
           projectId={projectId}
+          request={granting}
           revision={page.revision}
           roles={roles}
-          onClose={() => { const opening = granting; setGranting(current => (current === opening ? null : current)); }}
+          onClose={() => { const { opening } = granting; setGranting(current => (current?.opening === opening ? null : current)); }}
           returnFocus={rereading => {
             // The trigger stays, but it is disabled while the page is re-read and after a refusal. A re-read this dialog
             // started gives it focus back once the page is ready; a refusal leaves focus on the heading.
-            triggerAfterRead.current = rereading && grantTrigger.current?.disabled === true && !signInOwnsFocus.current;
-            restoreFocus(grantTrigger.current);
+            triggerAfterRead.current = rereading && grantOrigin.current?.disabled === true && !signInOwnsFocus.current;
+            restoreFocus(grantOrigin.current);
           }}
           onGranted={changed}
           onSavedBeforeLoss={() => setLostAfterSave("saved")}
@@ -279,8 +301,7 @@ function ProjectRolesPanel({ projectId, currentAccountId, onSessionLost, onReaut
           returnFocus={completed => {
             // A completed revocation removes its control once the page is re-read, and a refusal removes every control
             // and the list heading with them.
-            const control = `[data-revoke-role="${revoking.accountId}:${revoking.role}"]`;
-            restoreFocus(completed ? listHeading.current : document.querySelector<HTMLButtonElement>(control));
+            restoreFocus(completed ? listHeading.current : revokeControl(`${revoking.accountId}:${revoking.role}`));
           }}
           onRevoked={changed}
           onSavedBeforeLoss={self => setLostAfterSave(self ? "selfDemoted" : "saved")}
@@ -292,35 +313,48 @@ function ProjectRolesPanel({ projectId, currentAccountId, onSessionLost, onReaut
   );
 }
 
-interface RevokeRequest { accountId: AccountId; role: ProjectRole; expectedRevision: RoleRevision; key: string; opening: number }
+const revokeControl = (held: string | null) => (held ? document.querySelector<HTMLButtonElement>(`[data-revoke-role="${held}"]`) : null);
+
+/** What the grant dialog starts with; an empty account when it was not opened from a holder's row. */
+interface GrantRequest { opening: number; accountId: string; role: ProjectRole }
+/** `holder` is the row as shown when the dialog opened: its other roles decide which permissions stay. */
+interface RevokeRequest { holder: RoleListItem; accountId: AccountId; role: ProjectRole; expectedRevision: RoleRevision; key: string; opening: number }
 
 /**
- * The current page of accounts holding roles. Each held role carries its own
- * labelled revoke control; a stored role the holder's kind cannot hold is
- * marked as giving no permissions and can still be revoked.
+ * Who has what on this project: a row per account holding roles, a column per
+ * role. A held role carries its own labelled revoke control, a role the
+ * account may be given a grant one that opens the same dialog filled in. A
+ * stored role the holder's kind cannot hold is marked as giving no
+ * permissions and can still be revoked. In a narrow place each row shows its
+ * held roles under the account, with one grant control.
  */
 const RoleList = forwardRef<HTMLHeadingElement, {
   roles: Roles;
   currentAccountId: string;
   canChange: boolean;
+  onGrant: (origin: HTMLButtonElement, accountId: AccountId, role?: ProjectRole) => void;
   onRevoke: (item: RoleListItem, role: ProjectRole) => void;
   onPage: () => void;
-}>(function RoleList({ roles, currentAccountId, canChange, onRevoke, onPage }, ref) {
+}>(function RoleList({ roles, currentAccountId, canChange, onGrant, onRevoke, onPage }, ref) {
   const { t } = useI18n();
+  const [query, setQuery] = useState("");
+  const search = useRef<HTMLInputElement>(null);
   const { list } = roles;
   const loading = list.phase === "loading";
   const items = list.page?.items ?? null;
+  const shown = items && filterHolders(items, query);
+  const paged = roles.hasPrevious || roles.hasNext;
   return (
-    <section aria-labelledby="roles-list-heading" className="grid content-start gap-3" data-roles-list>
-      <div className="flex flex-wrap items-baseline justify-between gap-2">
+    <section aria-labelledby="roles-list-heading" className="@container grid min-w-0 content-start gap-3" data-roles-list>
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <h4 id="roles-list-heading" ref={ref} tabIndex={-1} className="text-sm font-semibold outline-none">{t("accountRoles.listHeading")}</h4>
-        <span className="text-xs text-muted-foreground">{t("accountAdmin.page", { page: list.index + 1 })}</span>
+        {paged && <span className="text-xs text-muted-foreground">{t("accountAdmin.page", { page: list.index + 1 })}</span>}
       </div>
-      {loading && !items && (
-        <p role="status" className="flex items-center gap-2 text-sm text-muted-foreground">
-          <LoaderCircle className="size-4 animate-spin motion-reduce:animate-none" aria-hidden />{t("accountRoles.loading")}
-        </p>
+      {items && items.length > 0 && (
+        <Input ref={search} type="search" data-view-search aria-label={t("accountRoles.search")} placeholder={t("accountRoles.searchHint")} value={query}
+          autoComplete="off" spellCheck={false} className="max-w-sm" onChange={event => setQuery(event.target.value)} />
       )}
+      {loading && !items && <ViewLoading shape="table" label={t("accountRoles.loading")} />}
       {list.error && (
         <Alert variant="destructive">
           <AlertTriangle aria-hidden />
@@ -340,47 +374,73 @@ const RoleList = forwardRef<HTMLHeadingElement, {
         </Alert>
       )}
       {items && items.length === 0 && (
-        <p className="text-sm text-muted-foreground">{t(list.index === 0 ? "accountRoles.empty" : "accountRoles.emptyPage")}</p>
+        <ViewEmpty title={t(list.index === 0 ? "accountRoles.empty" : "accountRoles.emptyPage")}
+          description={list.index === 0 ? t("accountRoles.emptyHelp") : undefined} />
       )}
-      {items && items.length > 0 && (
-        <ul className="grid gap-2" aria-labelledby="roles-list-heading" aria-busy={loading || undefined}>
-          {items.map(item => (
-            <li key={item.accountId} className="grid gap-2 rounded-lg border border-border p-3 text-sm" data-roles-row={item.accountId}>
-              <span className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
-                <span className="min-w-0 break-all font-mono text-xs font-medium">{item.accountId}</span>
-                {item.accountId === currentAccountId && <span className="text-xs text-muted-foreground">{t("accountRoles.you")}</span>}
-              </span>
-              <span className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
-                <span className="font-medium text-foreground">{t(`accountAdmin.kind.${item.kind}`)}</span>
-                <Badge variant={item.status === "active" ? "secondary" : "outline"}>{t(`accountAdmin.status.${item.status}`)}</Badge>
-                {item.status === "disabled" && <span>{t("accountRoles.disabledHolder")}</span>}
-              </span>
-              <ul className="flex flex-wrap gap-1.5" aria-label={t("accountRoles.heldRoles", { id: item.accountId })}>
-                {item.roles.map(role => (
-                  <li key={role} className="flex items-center gap-0.5 rounded-full border border-border py-0.5 pr-0.5 pl-2.5 text-xs">
-                    <span className="font-medium">{roleName(t, role)}</span>
-                    {isSensitiveProjectRole(role) && <><ShieldAlert className="size-3 text-muted-foreground" aria-hidden /><span className="sr-only">{t("accountRoles.sensitive")}</span></>}
-                    {!recipientAccepts(role, item.kind) && <span className="pl-1"><IneffectiveRole data={`${item.accountId}:${role}`} /></span>}
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="icon-xs"
-                      className="rounded-full"
-                      disabled={!canChange}
-                      data-revoke-role={`${item.accountId}:${role}`}
-                      aria-label={t("accountRoles.revoke.label", { role: roleName(t, role), id: item.accountId })}
-                      onClick={() => onRevoke(item, role)}
-                    >
-                      <X aria-hidden />
-                    </Button>
-                  </li>
-                ))}
-              </ul>
-            </li>
-          ))}
-        </ul>
+      {items && items.length > 0 && shown?.length === 0 && (
+        <ViewEmpty
+          title={t(paged ? "accountAdmin.noMatchPage" : "accountAdmin.noMatch")}
+          action={<Button type="button" variant="outline" size="sm" onClick={() => { setQuery(""); search.current?.focus(); }}>{t("accountRoles.clearSearch")}</Button>}
+        />
       )}
-      {(roles.hasPrevious || roles.hasNext) && (
+      {shown && shown.length > 0 && (
+        <div className="overflow-hidden rounded-lg border">
+          <Table aria-labelledby="roles-list-heading" aria-busy={loading || undefined} className="@max-2xl:block">
+            <TableHeader className="@max-2xl:hidden">
+              <TableRow className="hover:bg-transparent">
+                <TableHead scope="col" className="pl-3">{t("accountRoles.target.account")}</TableHead>
+                {projectRoles.map(role => <RoleHead key={role} role={role} />)}
+              </TableRow>
+            </TableHeader>
+            <TableBody className="@max-2xl:block">
+              {shown.map(item => (
+                <TableRow key={item.accountId} data-roles-row={item.accountId} className="@max-2xl:flex @max-2xl:flex-wrap @max-2xl:items-center @max-2xl:gap-1.5 @max-2xl:px-3 @max-2xl:py-2">
+                  <TableHead scope="row" className="h-auto py-2 pl-3 font-normal whitespace-normal @max-2xl:w-full @max-2xl:p-0">
+                    <Holder item={item} isSelf={item.accountId === currentAccountId} />
+                  </TableHead>
+                  {projectRoles.map(role => (item.roles.includes(role) ? (
+                    <TableCell key={role} className="whitespace-normal @max-2xl:p-0">
+                      <span className="inline-flex items-center gap-1 text-xs @max-2xl:rounded-md @max-2xl:border @max-2xl:pl-2">
+                        <Check aria-hidden className="size-4 shrink-0 text-success-foreground @max-2xl:hidden" />
+                        <span className="font-medium @2xl:sr-only">{roleName(t, role)}</span>
+                        <span className="@2xl:hidden"><Sensitive role={role} /></span>
+                        {!recipientAccepts(role, item.kind) && <IneffectiveRole data={`${item.accountId}:${role}`} />}
+                        <Button type="button" variant="ghost" size="icon-xs" className="text-muted-foreground" disabled={!canChange}
+                          data-revoke-role={`${item.accountId}:${role}`}
+                          aria-label={t("accountRoles.revoke.label", { role: roleName(t, role), id: item.accountId })}
+                          onClick={() => onRevoke(item, role)}>
+                          <X aria-hidden />
+                        </Button>
+                      </span>
+                    </TableCell>
+                  ) : (
+                    <TableCell key={role} className="@max-2xl:hidden">
+                      {item.status === "active" && recipientAccepts(role, item.kind) && (
+                        <Button type="button" variant="ghost" size="icon-xs" className="text-muted-foreground" disabled={!canChange}
+                          data-grant-role={`${item.accountId}:${role}`}
+                          aria-label={t("accountRoles.grant.label", { role: roleName(t, role), id: item.accountId })}
+                          onClick={event => onGrant(event.currentTarget, item.accountId, role)}>
+                          <Plus aria-hidden />
+                        </Button>
+                      )}
+                    </TableCell>
+                  )))}
+                  {item.status === "active" && (
+                    <TableCell className="p-0 @2xl:hidden">
+                      <Button type="button" variant="ghost" size="icon-xs" className="text-muted-foreground" disabled={!canChange}
+                        aria-label={t("accountRoles.grant.labelAny", { id: item.accountId })}
+                        onClick={event => onGrant(event.currentTarget, item.accountId)}>
+                        <Plus aria-hidden />
+                      </Button>
+                    </TableCell>
+                  )}
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
+        </div>
+      )}
+      {paged && (
         <nav aria-label={t("accountRoles.pagination")} className="flex flex-wrap items-center gap-2">
           <Button type="button" variant="outline" size="sm" disabled={!roles.hasPrevious || loading} onClick={() => { onPage(); roles.previousPage(); }}>
             <ChevronLeft aria-hidden />{t("accountAdmin.previousPage")}
@@ -393,6 +453,44 @@ const RoleList = forwardRef<HTMLHeadingElement, {
     </section>
   );
 });
+
+/** Marks a role that lets its holder widen access or read secrets. */
+function Sensitive({ role }: { role: ProjectRole }) {
+  const { t } = useI18n();
+  if (!isSensitiveProjectRole(role)) return null;
+  return <><ShieldAlert className="size-3 text-muted-foreground" aria-hidden /><span className="sr-only">{t("accountRoles.sensitive")}</span></>;
+}
+
+function RoleHead({ role }: { role: ProjectRole }) {
+  const { t } = useI18n();
+  const recipient = roleRecipient(role);
+  return (
+    <TableHead scope="col" className="h-auto py-2 align-bottom text-xs">
+      <span className="flex items-center gap-1">
+        {roleName(t, role)}
+        <Sensitive role={role} />
+      </span>
+      {recipient !== "any" && <span className="block font-normal text-muted-foreground">{t(`accountRoles.recipient.${recipient}`)}</span>}
+    </TableHead>
+  );
+}
+
+function Holder({ item, isSelf }: { item: RoleListItem; isSelf: boolean }) {
+  const { t } = useI18n();
+  return (
+    <span className="grid min-w-0 gap-0.5">
+      <span className="flex min-w-0 flex-wrap items-center gap-x-1">
+        <span className="min-w-0 break-all font-mono text-xs font-medium">{item.accountId}</span>
+        <CopyButton value={item.accountId} label={t("accountRoles.copyId", { id: item.accountId })} />
+        {isSelf && <span className="text-xs text-muted-foreground">{t("accountRoles.you")}</span>}
+      </span>
+      <span className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
+        <span>{t(`accountAdmin.kind.${item.kind}`)}</span>
+        {item.status === "disabled" && <><StatusBadge status={item.status} /><span>{t("accountRoles.disabledHolder")}</span></>}
+      </span>
+    </span>
+  );
+}
 
 /**
  * A grant failure in words: an unknown recipient account, which concerns only
@@ -421,8 +519,9 @@ function Target({ label, children, data }: { label: string; children: string; da
  * reuses it. A sensitive role needs the account ID typed again. Text that is
  * not an account ID is marked invalid as it is typed and cannot be sent.
  */
-function GrantRoleDialog({ projectId, revision, roles, onClose, returnFocus, onGranted, onSavedBeforeLoss, onConflictRefresh, onReauthenticate }: {
+function GrantRoleDialog({ projectId, request, revision, roles, onClose, returnFocus, onGranted, onSavedBeforeLoss, onConflictRefresh, onReauthenticate }: {
   projectId: ProjectId;
+  request: GrantRequest;
   /** The revision of the page shown when the dialog opened; later reads never change this request. */
   revision: RoleRevision;
   roles: Roles;
@@ -437,8 +536,8 @@ function GrantRoleDialog({ projectId, revision, roles, onClose, returnFocus, onG
 }) {
   const { t } = useI18n();
   const [expectedRevision] = useState(revision);
-  const [accountText, setAccountText] = useState("");
-  const [role, setRole] = useState<ProjectRole>("reader");
+  const [accountText, setAccountText] = useState(request.accountId);
+  const [role, setRole] = useState<ProjectRole>(request.role);
   const [typed, setTyped] = useState("");
   const [key, setKey] = useState(newIntentKey);
   const [pending, setPending] = useState(false);
@@ -545,6 +644,21 @@ function GrantRoleDialog({ projectId, revision, roles, onClose, returnFocus, onG
   );
 }
 
+/** What the holder may do on this project before and after the revocation, from its roles as shown when the dialog opened. */
+function LostPermissions({ holder, role }: { holder: RoleListItem; role: ProjectRole }) {
+  const { t } = useI18n();
+  const names = (held: readonly ProjectRole[]) => rolePermissions(held, holder.kind)
+    .map(permission => t(`accountRoles.permission.${permission}`)).join("\n");
+  const before = names(holder.roles);
+  const after = names(holder.roles.filter(held => held !== role));
+  if (holder.status === "disabled") return <p className="text-muted-foreground">{t("accountRoles.disabledHolder")}</p>;
+  if (before === after) return <p className="text-muted-foreground" data-role-nothing-lost>{t("accountRoles.revoke.nothingLost")}</p>;
+  return (
+    <DiffView label={t("accountRoles.revoke.permissions")} before={before} after={after}
+      beforeLabel={t("accountRoles.revoke.before")} afterLabel={t("accountRoles.revoke.after")} />
+  );
+}
+
 /**
  * Revoke one held role after an explicit confirmation of the exact project,
  * account and role, decided on the revision of the page that showed it. One
@@ -607,7 +721,7 @@ function RevokeRoleDialog({ projectId, request, isSelf, roles, onClose, returnFo
 
   return (
     <AlertDialog open onOpenChange={open => { if (!open && !pending) onClose(); }}>
-      <AlertDialogContent onCloseAutoFocus={event => { event.preventDefault(); returnFocus(completed.current); }}>
+      <AlertDialogContent className="data-[size=default]:sm:max-w-lg" onCloseAutoFocus={event => { event.preventDefault(); returnFocus(completed.current); }}>
         <AlertDialogHeader>
           <AlertDialogTitle>{t("accountRoles.revoke.title")}</AlertDialogTitle>
           <AlertDialogDescription>{t("accountRoles.revoke.description")}</AlertDialogDescription>
@@ -616,6 +730,7 @@ function RevokeRoleDialog({ projectId, request, isSelf, roles, onClose, returnFo
           <Target label={t("accountRoles.target.project")} data="project">{projectId}</Target>
           <Target label={t("accountRoles.target.account")} data="account">{request.accountId}</Target>
           <Target label={t("accountRoles.target.role")} data="role">{roleName(t, request.role)}</Target>
+          <LostPermissions holder={request.holder} role={request.role} />
           {demotion && (
             <>
               <Alert variant="destructive"><AlertTriangle aria-hidden /><AlertDescription>{t("accountRoles.revoke.self")}</AlertDescription></Alert>
