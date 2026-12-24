@@ -525,8 +525,6 @@ const OPENINGS: ReadonlyArray<Opening & { class: OpeningClass; why: string }> = 
   { file: `${SQLITE}/fixtures/schema-rewind.ts`, kind: "better-sqlite3", context: "body of step55Definitions", args: "\":memory:\"", class: "test support", why: "the in-memory step-55 reference tables of the synthetic rewind, no file" },
   { file: `${SQLITE}/fixtures/security-fence-child.ts`, kind: "SqliteStateStore", context: "module level", args: "path!", class: "test support", why: "fence crash child" },
   { file: "src/server/modules/backups/fixtures/handoff-crash-worker.ts", kind: "SqliteStateStore", context: "module level", args: "database", class: "test support", why: "handoff crash worker" },
-  { file: "src/server/modules/dev-vault/test-fixture.ts", kind: "SqliteStateStore", context: "body of vaultFixture", args: "path", class: "test support", why: "vault fixture" },
-  { file: "src/server/modules/dev-vault/test-fixture.ts", kind: "SqliteStateStore", context: "body of vaultFixture", args: "path", class: "test support", why: "vault fixture, reopened" },
   { file: "src/server/modules/remote-verification/fixtures/remote-worker-process.ts", kind: "SqliteStateStore", context: "module level", args: "databasePath", class: "test support", why: "remote worker process" },
   { file: "src/server/modules/operations/knowledge-writes-fixture.ts", kind: "SqliteStateStore", context: "body of knowledgeFixture", args: "paths.databasePath", class: "test support", why: "thread write fixture, opened again on each reopen" },
   { file: "src/server/unmanaged-sqlite-fixture.ts", kind: "better-sqlite3", context: "body of unmanagedFixtureDatabase", args: "filename,options", class: "test support", why: "unmanaged fixture connections" },

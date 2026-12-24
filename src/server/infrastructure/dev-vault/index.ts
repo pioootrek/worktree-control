@@ -3,8 +3,10 @@ import { dirname, isAbsolute, join, relative } from "node:path";
 import { timingSafeEqual } from "node:crypto";
 import { DevVaultError, type DevVaultKeyProvider } from "@/server/modules/dev-vault";
 
+const KEY_BYTES = 32;
+
 /** Explicit external files only. No creation, chmod, fallback, or host-key discovery. */
-export function readExternalVaultFile(path: string | undefined, excludedRoots: readonly string[], secret: boolean, maxBytes: number): Buffer {
+function readKeyFile(path: string | undefined, excludedRoots: readonly string[]): Buffer {
   let fd: number | undefined;
   try {
     if (!path || !isAbsolute(path)) throw new Error();
@@ -13,21 +15,19 @@ export function readExternalVaultFile(path: string | undefined, excludedRoots: r
       const inside = relative(realpathSync(root), canonical);
       if (!inside || (!inside.startsWith("../") && inside !== ".." && !isAbsolute(inside))) throw new Error();
     }
-    if (secret) {
-      // Secret key files cannot live in a Git working tree, even if currently ignored.
-      let parent = dirname(canonical), visited = 0;
-      for (;;) {
-        if (++visited > 128 || existsSync(join(parent, ".git"))) throw new Error();
-        const next = dirname(parent);
-        if (next === parent) break;
-        parent = next;
-      }
+    // A key cannot live in a Git working tree, even if currently ignored.
+    let parent = dirname(canonical), visited = 0;
+    for (;;) {
+      if (++visited > 128 || existsSync(join(parent, ".git"))) throw new Error();
+      const next = dirname(parent);
+      if (next === parent) break;
+      parent = next;
     }
     fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     const stat = fstatSync(fd);
-    if (!stat.isFile() || stat.size < 1 || stat.size > maxBytes || (stat.mode & (secret ? 0o077 : 0o022)) !== 0) throw new Error();
+    if (!stat.isFile() || stat.size !== KEY_BYTES || (stat.mode & 0o077) !== 0) throw new Error();
     const bytes = readFileSync(fd);
-    if (bytes.length !== stat.size) throw new Error();
+    if (bytes.length !== KEY_BYTES) throw new Error();
     return bytes;
   } catch { throw new DevVaultError("vault_unavailable"); }
   finally { if (fd !== undefined) closeSync(fd); }
@@ -37,8 +37,8 @@ export class ExternalFileDevVaultKeyProvider implements DevVaultKeyProvider {
   private pinned: Buffer | undefined;
   constructor(private readonly path: string | undefined, private readonly excludedRoots: readonly string[]) {}
   key(): Buffer {
-    const key = readExternalVaultFile(this.path, this.excludedRoots, true, 32);
-    if (key.length !== 32 || (this.pinned && !timingSafeEqual(this.pinned, key))) throw new DevVaultError("vault_unavailable");
+    const key = readKeyFile(this.path, this.excludedRoots);
+    if (this.pinned && !timingSafeEqual(this.pinned, key)) throw new DevVaultError("vault_unavailable");
     this.pinned ??= key;
     return key;
   }
