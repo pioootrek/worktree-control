@@ -39,11 +39,12 @@ describe("vault SQLite atomicity and backup", () => {
     const { store, first, second, vault, writer } = fixture();
     vault.import(second, "other", { FAKE: "x" }, writer);
     const before = [first, second].map(id => store.devVault.load(id));
-    const replacement = (projectId: string, expectedVersion: number) => ({ projectId, expectedVersion, ciphertext: "replaced" });
+    const ciphertext = "replaced".repeat(8);
+    const replacement = (projectId: string, expectedVersion: number) => ({ projectId, expectedVersion, ciphertext });
     expect(store.devVault.replace([replacement(first, 1), replacement(second, 9)])).toBe(false);
     expect([first, second].map(id => store.devVault.load(id))).toEqual(before);
     expect(store.devVault.replace([replacement(first, 1), replacement(second, 1)])).toBe(true);
-    expect([first, second].map(id => store.devVault.load(id))).toEqual([{ version: 2, ciphertext: "replaced" }, { version: 2, ciphertext: "replaced" }]);
+    expect([first, second].map(id => store.devVault.load(id))).toEqual([{ version: 2, ciphertext }, { version: 2, ciphertext }]);
   });
 
   it("moves the stored vaults to a new key, and the old one opens nothing afterwards", () => {
