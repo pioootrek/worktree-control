@@ -55,7 +55,7 @@ export function ShellAlerts({ workspace, ofProjects }: { workspace: Workspace; o
 export function ShellNotice({ workspace: { error, notice, dismissNotice } }: { workspace: Workspace }) {
   const { t } = useI18n();
   return (
-    <div role="status" aria-live="polite" aria-atomic="true" className="fixed right-4 bottom-4 z-40 w-[calc(100%-2rem)] max-w-sm">
+    <div role="status" aria-live="polite" aria-atomic="true" data-shell-notice className="fixed right-4 bottom-4 z-40 w-[calc(100%-2rem)] max-w-sm">
       {!error && notice && (
         <Alert variant="success" role="presentation" className="shadow-lg">
           <CheckCircle2 aria-hidden />
