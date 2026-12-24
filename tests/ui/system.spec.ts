@@ -3,6 +3,7 @@ import { DEFAULT_GODOT_WEB_CONFIG } from "../../src/shared/contracts/godot-web";
 import { systemMutationIds } from "../../src/shared/contracts/system-operations";
 import { dashboardFixture, emitChange, FIXTURE_INSTALLATION_TOKEN, mountDashboard } from "./dashboard-fixture";
 import { storageMeasurement, systemRefusal, type FixtureSystem } from "./system-fixture";
+import { openAddProject, openView } from "./shell-actions";
 import { en, KEY, MIB, WORKTREE, settle, refusedThenUncertainDeletion } from "./system-support";
 
 // ---------------------------------------------------------------------------
@@ -77,14 +78,13 @@ test("Installation: a server limit that was never read is not offered for saving
   const { system, errors } = await mountDashboard(page, dashboardFixture(), {
     systemOverride: ({ operation }) => (operation === "capacity.detail_read" && !readable ? systemRefusal("unavailable", 503, "database_unavailable", null, "retry") : null),
   });
-  await page.getByRole("button", { name: en("layout.system"), exact: true }).click();
-  await page.getByRole("menuitem").filter({ hasText: en("capacity.openSettings") }).click();
-  const dialog = page.getByRole("dialog", { name: en("capacity.title") });
-  await expect(dialog.locator("[data-capacity-unread]")).toHaveText(en("capacity.unread"));
-  await expect(dialog.getByRole("button", { name: en("common.save"), exact: true })).toHaveCount(0);
+  await openView(page, "layout.system");
+  const capacity = page.locator("[data-system-capacity]");
+  await expect(capacity).toContainText(en("systemView.capacityUnread"));
+  await expect(capacity.getByRole("button", { name: en("common.save"), exact: true })).toHaveCount(0);
   readable = true;
   await emitChange(page, ["controller"]);
-  await expect(dialog.getByRole("button", { name: en("common.save"), exact: true })).toBeEnabled();
+  await expect(capacity.getByRole("button", { name: en("common.save"), exact: true })).toBeEnabled();
   expect(writes(system)).toEqual([]);
   expect(errors).toEqual([]);
 });
@@ -93,19 +93,18 @@ test("Installation: the server limit says who holds the slots and follows the co
   const data = dashboardFixture();
   data.capacity = { enabled: true, limit: 3, used: 2, available: 1, holders: [{ projectId: "web", projectName: "Fixture Web", phase: "running" }] };
   const { system, errors } = await mountDashboard(page, data);
-  await page.getByRole("button", { name: en("layout.system"), exact: true }).click();
-  await page.getByRole("menuitem").filter({ hasText: en("capacity.openSettings") }).click();
-  const dialog = page.getByRole("dialog", { name: en("capacity.title") });
-  const limit = dialog.getByLabel(en("capacity.limit"), { exact: true });
-  await expect(dialog.locator("[data-capacity-usage]")).toContainText("Fixture Web");
-  await expect(dialog.locator("[data-capacity-usage]")).toContainText(en("capacity.unnamedHolders", { count: 1 }));
+  await openView(page, "layout.system");
+  const capacity = page.locator("[data-system-capacity]");
+  const limit = capacity.getByLabel(en("capacity.limit"), { exact: true });
+  await expect(capacity.locator("[data-capacity-usage]")).toContainText("Fixture Web");
+  await expect(capacity.locator("[data-capacity-usage]")).toContainText(en("capacity.unnamedHolders", { count: 1 }));
   Object.assign(data.capacity, { limit: 5, available: 3 });
   await emitChange(page, ["controller"]);
   await expect(limit).toHaveValue("5");
   await limit.fill("7");
   Object.assign(data.capacity, { limit: 6, available: 4 });
   await emitChange(page, ["controller"]);
-  await expect(dialog.locator("[data-capacity-usage]")).toContainText(en("capacity.usage", { used: 2, limit: 6 }));
+  await expect(capacity.locator("[data-capacity-usage]")).toContainText(en("capacity.usage", { used: 2, limit: 6 }));
   await expect(limit).toHaveValue("7");
   expect(writes(system)).toEqual([]);
   expect(errors).toEqual([]);
@@ -121,12 +120,15 @@ test("Installation: Godot Web settings wait for the saved configuration", async 
   const card = page.locator('[data-project-id="web"]');
   await expect(card.locator("[data-godot-web-failure]")).toBeVisible();
   await expect(card.locator("[data-web-export]")).toHaveCount(0);
-  await card.getByText(en("worktreeLayout.projectSettings"), { exact: true }).click();
-  await expect(page.getByRole("button", { name: en("godotWeb.settings"), exact: true })).toHaveCount(0);
+  await openView(page, "dashboard.navConfiguration");
+  const settings = page.locator('[data-configuration-part="godot-web"]');
+  await expect(page.locator('[data-configuration-part="profiles"]')).toBeVisible();
+  await expect(settings).toHaveCount(0);
   readable = true;
   await emitChange(page, ["runtime"], ["web"]);
+  await expect(settings.getByLabel(en("godotWeb.exporter"), { exact: true })).toBeVisible();
+  await openView(page, "dashboard.navWorktrees");
   await expect(card.locator("[data-web-export]")).toBeVisible();
-  await expect(page.getByRole("button", { name: en("godotWeb.settings"), exact: true })).toHaveCount(1);
   expect(writes(system)).toEqual([]);
   expect(errors).toEqual([]);
 });
@@ -135,9 +137,7 @@ test("Installation: a refused directory says why and never looks like an empty o
   const { system } = await mountDashboard(page, dashboardFixture());
   system.override = call => call.operation === "directory.browse" && (call.body as { path?: string }).path === "/outside"
     ? systemRefusal("forbidden", 403, "directory_not_allowed", null) : null;
-  await page.getByRole("combobox", { name: "Choose project" }).click();
-  await page.getByRole("button", { name: en("add.trigger"), exact: true }).click();
-  const dialog = page.getByRole("dialog", { name: en("project.manage") });
+  const dialog = await openAddProject(page);
   const path = dialog.getByLabel(en("add.repositoryPath"), { exact: true });
   await path.fill("/outside");
   await dialog.getByRole("button", { name: en("common.browse"), exact: true }).click();

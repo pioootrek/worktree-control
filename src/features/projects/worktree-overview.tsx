@@ -76,7 +76,6 @@ export function WorktreeOverview({ snapshots, aggregate = false, viewOf, busy, r
   const visible = results.slice(first, first + PAGE_SIZE);
   const tabStop = visible.some(row => rowKey(row) === activeKey) ? activeKey : visible.length > 0 ? rowKey(visible[0]) : null;
   const opened = openKey === null ? undefined : rows.find(row => rowKey(row) === openKey);
-  const narrowed = query.trim() !== "" || filter !== "all";
 
   const changeSort = (value: WorktreeSort) => {
     try { window.localStorage.setItem(SORT_KEY, value); window.dispatchEvent(new Event(SORT_KEY)); } catch { /* Storage unavailable. */ }

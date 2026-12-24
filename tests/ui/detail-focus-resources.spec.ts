@@ -31,11 +31,14 @@ for (const width of [390, 1440]) {
 test("resource detail falls back to search when a refresh removes its worktree", async ({ page }) => {
   const data = dashboardFixture();
   data.projects[0].storage = [{ worktreePath: "/fixture/web", status: "available", totalBytes: 1024, nextBytes: 0, nextCacheBytes: 0, nodeModulesBytes: 0, otherBytes: 1024, measuredAt: "2026-01-01T12:00:00.000Z", topDirectories: [], history: [], error: null }];
+  await page.clock.install();
   await mountDashboard(page, data);
   await openSection(page, "Resources", 1440);
   const screen = page.locator("[data-resources-dashboard]");
   await screen.getByRole("button", { name: "Resources: Fixture Web · main", exact: true }).click();
   await expect(page.getByRole("dialog")).toBeVisible();
+  // An event may start one scan of the trees a minute.
+  await page.clock.fastForward(60_000);
   data.projects[0].worktrees = [];
   data.projects[0].storage = [];
   await emitChange(page, ["topology"], ["web"]);

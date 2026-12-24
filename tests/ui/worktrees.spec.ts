@@ -972,7 +972,7 @@ test("the first read shows a skeleton in the place of the list", async ({ page }
   let release: () => void = () => undefined;
   const gate = new Promise<void>(resolve => { release = resolve; });
   const { errors } = await mountDashboard(page, undefined, {
-    beforeGoto: () => page.route("**/api/operations/project.worktrees", async route => { await gate; await route.fallback(); }),
+    beforeGoto: async () => { await page.route("**/api/operations/project.worktrees", async route => { await gate; await route.fallback(); }); },
   });
   const list = page.locator("[data-worktree-list]");
   await expect(list.getByRole("status")).toContainText(translate("en", "discovery.loading"));

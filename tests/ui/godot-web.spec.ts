@@ -2,7 +2,7 @@ import { expect, test } from "@playwright/test";
 import { translate, type Locale } from "../../src/i18n/messages";
 import { DEFAULT_GODOT_WEB_CONFIG } from "../../src/shared/contracts/godot-web";
 import { dashboardFixture, mountDashboard } from "./dashboard-fixture";
-import { selectLanguage } from "./shell-actions";
+import { openView, selectLanguage, shellNotice } from "./shell-actions";
 
 for (const locale of ["en", "pl"] as Locale[]) for (const width of [390, 1440]) {
   test(`Godot Web preview status and settings ${locale} at ${width}px`, async ({ page }) => {
@@ -36,13 +36,12 @@ for (const locale of ["en", "pl"] as Locale[]) for (const width of [390, 1440]) 
     expect(system.calls.find(call => call.operation === "godot_web.rebuild")).toMatchObject({ body: { registrationId: "web", expectedMappingVersion: 1 }, idempotencyKey: expect.stringMatching(/^[0-9a-f]{48}$/) });
     await page.screenshot({ path: test.info().outputPath(`godot-web-${locale}-${width}.png`), fullPage: true, animations: "disabled" });
 
-    const settings = page.getByRole("button", { name: t("godotWeb.settings") });
-    if (!(await settings.isVisible())) await page.getByText(t("worktreeLayout.projectSettings")).click();
-    await settings.click();
-    const dialog = page.getByRole("dialog");
-    await expect(dialog.getByText(t("godotWeb.stopFirst"))).toBeVisible();
-    await expect(dialog.getByRole("button", { name: t("godotWeb.save") })).toBeDisabled();
-    await page.keyboard.press("Escape");
+    if (width < 768) await page.getByRole("button", { name: t("dashboard.toggleNavigation"), exact: true }).click();
+    await openView(page, "dashboard.navConfiguration", locale);
+    const settings = page.locator('[data-configuration-part="godot-web"]');
+    await expect(settings.getByText(t("godotWeb.stopFirst"))).toBeVisible();
+    await expect(settings.getByRole("button", { name: t("godotWeb.save") })).toBeDisabled();
+    await expect(page.getByRole("button", { name: /HTTPS/ })).toHaveCount(0);
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
     expect(errors).toEqual([]);
   });
@@ -56,18 +55,16 @@ test("opts a stopped verification-only Godot project into a project-command expo
   // The launch preset comes from `config.read` (D3-6): until it answers, the card cannot know there is no server.
   await expect(page.locator("[data-worktree-row]").first().getByText(t("project.noServer"), { exact: true })).toBeVisible();
   await expect(page.locator("[data-web-export]")).toHaveCount(0);
-  const settings = page.getByRole("button", { name: t("godotWeb.settings") });
-  if (!(await settings.isVisible())) await page.getByText(t("worktreeLayout.projectSettings")).click();
-  await settings.click();
-  const dialog = page.getByRole("dialog");
-  await dialog.getByRole("combobox", { name: t("godotWeb.exporter") }).click();
+  await openView(page, "dashboard.navConfiguration");
+  const settings = page.locator('[data-configuration-part="godot-web"]');
+  await settings.getByRole("combobox", { name: t("godotWeb.exporter") }).click();
   await page.getByRole("option", { name: t("godotWeb.exporterCommand") }).click();
-  await dialog.getByLabel(t("godotWeb.command")).fill("bash\nscripts/project.sh\nexport-playable-web");
-  await dialog.getByLabel(t("godotWeb.outputDirectory")).fill("exports/playable-web");
-  await dialog.getByLabel(t("godotWeb.watchPaths")).fill("game\nscenes\nproject.godot");
-  await dialog.getByRole("switch", { name: t("godotWeb.liveReload") }).click();
-  await dialog.getByRole("button", { name: t("godotWeb.save") }).click();
-  await expect(dialog).toBeHidden();
+  await settings.getByLabel(t("godotWeb.command")).fill("bash\nscripts/project.sh\nexport-playable-web");
+  await settings.getByLabel(t("godotWeb.outputDirectory")).fill("exports/playable-web");
+  await settings.getByLabel(t("godotWeb.watchPaths")).fill("game\nscenes\nproject.godot");
+  await settings.getByRole("switch", { name: t("godotWeb.liveReload") }).click();
+  await settings.getByRole("button", { name: t("godotWeb.save") }).click();
+  await expect(shellNotice(page)).toContainText(translate("en", "godotWeb.saved", { name: "Fixture Web" }));
   expect(system.calls.find(call => call.operation === "godot_web.configure")).toMatchObject({
     body: { registrationId: "web", expectedMappingVersion: 1, config: {
       exporter: { kind: "command", command: ["bash", "scripts/project.sh", "export-playable-web"], outputDirectory: "exports/playable-web" },

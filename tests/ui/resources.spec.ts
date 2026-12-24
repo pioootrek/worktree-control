@@ -25,6 +25,8 @@ for (const width of [390, 1440]) {
     const { requests, errors } = await mountDashboard(page, data);
     await page.getByRole("combobox", { name: /Choose project/ }).click();
     await page.getByRole("option", { name: /All projects/ }).click();
+    // With "All projects" only Worktrees reads the trees.
+    await expect(page.locator("[data-worktree-group]")).toHaveCount(2);
     if (width < 768) await page.getByRole("button", { name: "Toggle navigation", exact: true }).click();
     await page.getByRole("navigation").getByRole("button", { name: "Resources", exact: true }).click();
     const screen = page.locator("[data-resources-dashboard]");
@@ -77,6 +79,8 @@ test("resource details keep cleanup on the chosen project and block active workt
   const deletions = () => system.calls.filter(call => call.operation === "storage.cache_delete");
   await page.getByRole("combobox", { name: /Choose project/ }).click();
   await page.getByRole("option", { name: /All projects/ }).click();
+  // With "All projects" only Worktrees reads the trees.
+  await expect(page.locator("[data-worktree-group]")).toHaveCount(2);
   await page.getByRole("navigation").getByRole("button", { name: "Resources", exact: true }).click();
   const screen = page.locator("[data-resources-dashboard]");
   await screen.getByRole("searchbox").fill("worktree-0");
