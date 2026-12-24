@@ -101,7 +101,7 @@ export function DotenvSource({ concealed, disabled, onValues }: {
           }} />
         <div className="flex flex-wrap items-center justify-between gap-2">
           <p id={`${id}-hint`} className="min-w-0 grow basis-60 text-xs text-muted-foreground">{t("vault.dotenv.hint")}</p>
-          {text !== "" && <Button type="button" size="sm" disabled={disabled} onClick={() => take(text, refused?.fileName ?? null)}>{t("vault.dotenv.read")}</Button>}
+          {text !== "" && <Button type="button" variant="secondary" size="sm" disabled={disabled} onClick={() => take(text, refused?.fileName ?? null)}>{t("vault.dotenv.read")}</Button>}
         </div>
       </div>
       {refused && (

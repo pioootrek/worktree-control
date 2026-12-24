@@ -8,7 +8,7 @@ import { useI18n } from "@/i18n/provider";
 import { cn } from "@/lib/utils";
 import type { FoundEntry } from "./vault-model";
 
-const NAMES_SHOWN = 5;
+const NAMES_SHOWN = 4;
 
 /** Moves between the entries with the arrow keys; Enter opens the one with focus, as for any button. */
 function moveFocus(event: KeyboardEvent<HTMLElement>) {
@@ -41,7 +41,7 @@ export function EntryList({ found, selected, compact, now, onOpen }: {
           <li key={entry.entryId} className="first:rounded-t-lg last:rounded-b-lg">
             <button type="button" data-vault-open={entry.entryId} aria-current={entry.entryId === selected || undefined} onClick={() => onOpen(entry.entryId)}
               className={cn("grid w-full min-w-0 gap-x-6 gap-y-1.5 px-3 py-2.5 text-left outline-none hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset aria-[current]:bg-muted aria-[current]:shadow-[inset_2px_0_0_var(--primary)]",
-                !compact && "md:grid-cols-[minmax(0,1fr)_minmax(0,2fr)_auto] md:items-center")}>
+                !compact && "md:grid-cols-[minmax(0,2fr)_minmax(0,5fr)_9rem] md:items-center")}>
               <span className="grid min-w-0 gap-0.5">
                 <span className="text-sm font-medium break-all">{entry.name}</span>
                 <span className="text-xs text-muted-foreground tabular-nums">{facts}</span>

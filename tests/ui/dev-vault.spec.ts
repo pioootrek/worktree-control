@@ -100,6 +100,33 @@ async function hideTab(page: Page) {
   });
 }
 
+test("the check for exposed values finds one in every place it looks", async ({ page }) => {
+  await openVault(page);
+  const plant: Record<string, (secret: string) => unknown> = {
+    localStorage: secret => localStorage.setItem("planted", secret),
+    sessionStorage: secret => sessionStorage.setItem("planted", secret),
+    address: secret => history.replaceState(null, "", `#${secret}`),
+    history: secret => history.replaceState({ secret }, ""),
+    title: secret => { document.title = secret; },
+    cookie: secret => { document.cookie = `planted=${secret}`; },
+    attribute: secret => document.body.setAttribute("data-planted", secret),
+    field: secret => { document.querySelector("input")!.value = secret; },
+    cache: async secret => (await caches.open("planted")).put("/planted", new Response(secret)),
+    database: secret => new Promise((resolve, reject) => {
+      const request = indexedDB.open("planted", 1);
+      request.onupgradeneeded = () => request.result.createObjectStore("values").put(secret, "key");
+      request.onsuccess = () => { request.result.close(); resolve(null); };
+      request.onerror = () => reject(request.error);
+    }),
+  };
+  const secrets = Object.keys(plant).map(place => `FAKE_in_${place}`);
+  expect(await exposed(page, secrets)).toEqual([]);
+  for (const [place, put] of Object.entries(plant)) {
+    await page.evaluate(put, `FAKE_in_${place}`);
+    expect(await exposed(page, [`FAKE_in_${place}`]), place).toEqual([`FAKE_in_${place}`]);
+  }
+});
+
 test("finds entries by name and variable, moves by keyboard, and reads no value to list them", async ({ page }) => {
   const { sent, vault, errors } = await openVault(page);
   const rows = page.locator("[data-vault-open]");
@@ -254,7 +281,8 @@ for (const locale of ["en", "pl"] as const) {
     const value = editor.getByLabel(t("vault.valueOf", { variable: "DATABASE_URL" }), { exact: true });
     await expect(value).toBeFocused();
     await expect(value).toHaveValue(LOCAL.DATABASE_URL);
-    await value.fill("FAKE_postgres_new");
+    // The value is selected, so typing replaces it.
+    await page.keyboard.type("FAKE_postgres_new");
     await expect(row(page, "DATABASE_URL")).toHaveAttribute("data-mark", "changed");
     // The last row's removal hands the focus to a neighbour.
     await button(row(page, "SESSION_SECRET"), t("vault.removeVariable", { variable: "SESSION_SECRET" })).press("Enter");
@@ -471,15 +499,17 @@ test("the history names who changed what, and says that reads are not recorded",
     { at, operation: "vault.update", actor: { kind: "account", accountId: "agent-ci" }, entryId: "entry-ci" },
     { at, operation: "vault.recover_key", actor: { kind: "operator" }, entryId: null },
     { at, operation: "vault.import", actor: { kind: "installation" }, entryId: "entry-gone" },
+    { at, operation: "approve", actor: { kind: "account", accountId: "former-owner" }, entryId: null },
   ] } } });
   await page.getByRole("tab", { name: en("vault.history.title"), exact: true }).click();
   const events = page.locator("[data-vault-history]").getByRole("listitem");
-  await expect(events).toHaveCount(3);
+  await expect(events).toHaveCount(4);
   await expect(events.nth(0)).toContainText(`${en("vault.history.update")}: ci`);
   await expect(events.nth(0)).toContainText("agent-ci");
   await expect(events.nth(1)).toContainText(en("vault.history.recover"));
   await expect(events.nth(1)).toContainText(en("vault.history.operator"));
   await expect(events.nth(2)).toContainText("entry-gone");
+  await expect(events.nth(3)).toContainText(en("vault.history.former", { operation: "approve" }));
   await expect(page.locator("[data-vault-history]")).toContainText(en("vault.history.note"));
   expect(errors).toEqual([]);
 });

@@ -7,7 +7,6 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { useI18n } from "@/i18n/provider";
-import { cn } from "@/lib/utils";
 import { parseVaultDotenv, VAULT_MAX_VARIABLES } from "@/shared/contracts/vault-dotenv";
 import { DOTS } from "./secret-text";
 import {
@@ -43,7 +42,10 @@ export function DraftRows({ id, draft, base, isNew, problems, open, setOpen, loc
   const add = useRef<HTMLButtonElement>(null);
   useEffect(() => {
     if (focus.current === null) return;
-    (document.getElementById(focus.current) ?? add.current)?.focus();
+    const target = document.getElementById(focus.current) ?? add.current;
+    target?.focus();
+    // Typing into a value that was just opened replaces it.
+    if (target instanceof HTMLInputElement && focus.current.startsWith(`${id}-value-`)) target.select();
     focus.current = null;
   });
 
@@ -77,7 +79,7 @@ export function DraftRows({ id, draft, base, isNew, problems, open, setOpen, loc
             const invalid = (wrong: boolean) => (problem !== null && wrong ? { "aria-invalid": true, "aria-describedby": problemId } : {});
             return (
               <li key={row.key} data-vault-draft-row={label} data-mark={mark ?? undefined}
-                className="grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-x-2 gap-y-1.5 px-3 py-2 sm:grid-cols-[minmax(0,2fr)_minmax(0,3fr)_auto]">
+                className="grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-x-2 gap-y-1.5 px-3 py-2 sm:grid-cols-[minmax(0,2fr)_minmax(0,3fr)_6.5rem_auto]">
                 {row.removed ? (
                   <span className="min-w-0 font-mono text-xs break-all text-muted-foreground line-through sm:col-span-2">{row.origin}</span>
                 ) : (
@@ -113,8 +115,10 @@ export function DraftRows({ id, draft, base, isNew, problems, open, setOpen, loc
                     </div>
                   </>
                 )}
-                <div className="flex items-center justify-end gap-0.5 sm:w-44">
-                  {mark && <Badge variant="outline" className={cn("mr-1", MARKS[mark].className)}>{t(MARKS[mark].key)}</Badge>}
+                <div className="flex justify-end empty:max-sm:hidden max-sm:col-span-2 max-sm:row-start-3 max-sm:justify-start">
+                  {mark && <Badge variant="outline" className={MARKS[mark].className}>{t(MARKS[mark].key)}</Badge>}
+                </div>
+                <div className="flex items-center justify-end gap-0.5 max-sm:col-start-2 max-sm:row-start-1 sm:w-24">
                   {!row.removed && (
                     <Button type="button" variant="ghost" size="icon-sm" className="text-muted-foreground" aria-pressed={visible}
                       aria-label={t(visible ? "vault.hideValue" : "vault.showValue", { variable: label })} title={t(visible ? "vault.hide" : "vault.show")} onClick={() => show(row, !visible)}>
@@ -135,7 +139,7 @@ export function DraftRows({ id, draft, base, isNew, problems, open, setOpen, loc
                       }}><Trash2 aria-hidden /></Button>
                   )}
                 </div>
-                {problem !== null && <p id={problemId} className="col-span-full text-xs text-destructive">{t(PROBLEM_KEYS[problem])}</p>}
+                {problem !== null && <p id={problemId} className="col-span-full text-xs text-destructive max-sm:row-start-4">{t(PROBLEM_KEYS[problem])}</p>}
               </li>
             );
           })}

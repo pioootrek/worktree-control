@@ -285,7 +285,7 @@ const vaultWorld = (): Pick<FixtureVault, "entries" | "events"> => ({
     { at: ago(26 * HOUR), operation: "vault.update", actor: { kind: "account", accountId: "agent-ci" }, entryId: "vault-ci" },
     { at: ago(5 * DAY), operation: "vault.recover_key", actor: { kind: "operator" }, entryId: null },
     { at: ago(9 * DAY), operation: "vault.import", actor: { kind: "account", accountId: SELF_ID }, entryId: "vault-payments" },
-    { at: ago(40 * DAY), operation: "import", actor: { kind: "installation" }, entryId: "vault-local" },
+    { at: ago(40 * DAY), operation: "approve", actor: { kind: "account", accountId: SELF_ID }, entryId: "vault-local" },
   ] },
 });
 

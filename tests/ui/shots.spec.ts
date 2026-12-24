@@ -100,7 +100,8 @@ for (const session of SESSIONS) for (const { width, theme, locale } of PASSES) {
         await shoot("run-test");
         await close();
       }
-      if (name === "vault") {
+      // A maintainer has the history alone, which the picture of the view shows.
+      if (name === "vault" && session === "installation") {
         const button = (key: TranslationKey) => page.getByRole("button", { name: t(key), exact: true });
         await page.locator('[data-vault-open="vault-local"]').click();
         await settled(page);
@@ -135,11 +136,10 @@ for (const session of SESSIONS) for (const { width, theme, locale } of PASSES) {
         await button("vault.dotenv.read").click();
         await shoot("vault-new", true);
         await button("common.cancel").click();
-        if (session === "maintainer") {
-          await page.getByRole("tab", { name: t("vault.history.title"), exact: true }).click();
-          await settled(page);
-          await shoot("vault-history", true);
-        }
+        await page.getByRole("tab", { name: t("vault.history.title"), exact: true }).click();
+        await button("vault.recovery.title").click();
+        await settled(page);
+        await shoot("vault-history", true);
       }
       if (name === "analysis") {
         const details = page.getByRole("button", { name: t("analysis.details"), exact: true });

@@ -163,7 +163,7 @@ function RegistrationVault({ session, registration, recovered, mayRecover, onUnr
   const newButton = writable && (
     <div className="flex flex-wrap items-center justify-end gap-x-3 gap-y-1">
       {blocked && <span className="text-xs text-muted-foreground">{blocked}</span>}
-      <Button type="button" onClick={create} disabled={limit} data-vault-new><Plus aria-hidden />{t("vault.new")}</Button>
+      <Button type="button" variant={detail ? "outline" : "default"} onClick={create} disabled={limit} data-vault-new><Plus aria-hidden />{t("vault.new")}</Button>
     </div>
   );
   let content: ReactNode;
@@ -207,7 +207,7 @@ function RegistrationVault({ session, registration, recovered, mayRecover, onUnr
           <TabsContent value="entries" className="min-w-0">{content}</TabsContent>
           <TabsContent value="history" className="min-w-0">{history}</TabsContent>
         </Tabs>
-      ) : listable ? content : history}
+      ) : listable ? content : <section aria-labelledby="vault-history-heading" className="grid min-w-0 gap-2"><h2 id="vault-history-heading" className="text-base font-semibold">{t("vault.history.title")}</h2>{history}</section>}
       {listable && <p className="flex max-w-prose items-start gap-2 text-xs text-pretty text-muted-foreground"><KeyRound aria-hidden className="mt-0.5 size-3.5 shrink-0" />{t("vault.about")}</p>}
     </div>
   );

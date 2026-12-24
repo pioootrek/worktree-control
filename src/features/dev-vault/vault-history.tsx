@@ -9,7 +9,10 @@ import type { VaultAuditEventDto, VaultEntryDto } from "@/shared/contracts/vault
 import type { VaultSession } from "./use-vault-session";
 import { useVaultList } from "./use-vault-list";
 
+/** An event from before the role-based operations has an operation without the prefix; its other operations no longer exist. */
 const OPERATIONS: Readonly<Record<string, { key: TranslationKey; icon: typeof Pencil }>> = {
+  import: { key: "vault.history.import", icon: FilePlus2 },
+  update: { key: "vault.history.update", icon: Pencil },
   "vault.import": { key: "vault.history.import", icon: FilePlus2 },
   "vault.update": { key: "vault.history.update", icon: Pencil },
   "vault.recover_key": { key: "vault.history.recover", icon: KeyRound },
@@ -38,13 +41,13 @@ export function VaultHistory({ session, registrationId, entries, revision }: {
             const Icon = known?.icon ?? ScrollText;
             const entry = entries.find(({ entryId }) => entryId === event.entryId)?.name;
             return (
-              <li key={index} className="grid min-w-0 gap-x-4 gap-y-0.5 px-3 py-2 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto] sm:items-center">
+              <li key={index} className="grid min-w-0 gap-x-4 gap-y-0.5 px-3 py-2 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_12rem] sm:items-center">
                 <span className="flex min-w-0 items-center gap-2">
                   <Icon aria-hidden className="size-4 shrink-0 text-muted-foreground" />
-                  <span className="min-w-0 break-words">{known ? t(known.key) : event.operation}{event.entryId !== null && <>: <span className={entry ? "font-medium" : "font-mono text-xs break-all"}>{entry ?? event.entryId}</span></>}</span>
+                  <span className="min-w-0 break-words">{known ? t(known.key) : t("vault.history.former", { operation: event.operation })}{event.entryId !== null && <>: <span className={entry ? "font-medium" : "font-mono text-xs break-all"}>{entry ?? event.entryId}</span></>}</span>
                 </span>
                 <span className="min-w-0 text-xs break-all text-muted-foreground max-sm:pl-6">{actor(event)}</span>
-                <time dateTime={event.at} className="text-xs text-muted-foreground tabular-nums max-sm:pl-6">{new Date(event.at).toLocaleString(locale)}</time>
+                <time dateTime={event.at} className="text-xs text-muted-foreground tabular-nums max-sm:pl-6 sm:text-right">{new Date(event.at).toLocaleString(locale)}</time>
               </li>
             );
           })}
