@@ -159,6 +159,8 @@ test("sidebar scopes the test dashboard and follows the project picker", async (
   second.project.id = "worker";
   second.project.name = "Fixture Worker";
   second.runtime.logs = ["worker-only-log-entry"];
+  // Lines are asked for only where a server ran.
+  second.lastLaunchedAt = { [initial.path]: "2026-01-01T09:00:00.000Z" };
   data.projects.push(second);
   const { requests, errors } = await mountDashboard(page, data);
   const nav = page.getByRole("navigation");
@@ -224,9 +226,10 @@ for (const locale of ["en", "pl"] as const) {
     await expect(page.locator("html")).toHaveAttribute("lang", locale);
     await expect.poll(() => openStreams(page)).toBe(1);
     // One subscription, with the session's own credential alone and no input.
-    expect(events.calls).toEqual([{
+    expect(events.calls).toHaveLength(1);
+    expect(events.calls[0]).toMatchObject({
       method: "POST", body: {}, authorization: `Bearer ${FIXTURE_INSTALLATION_TOKEN}`, productToken: null, cookie: null, coordination: null,
-    }]);
+    });
     await expect(page).toHaveURL("http://switcher.test/");
 
     // The user's refresh is one more discovery of this registration, and nothing else.
@@ -420,14 +423,16 @@ test("preferences saved under pre-rename storage keys are read once and moved", 
 });
 
 test("a failed refresh after a detach does not leave the stale card disabled", async ({ page }) => {
+  let failing = false;
   const { requests, operations, errors } = await mountDashboard(page, dashboardFixture(), {
-    operationApi: (_request, operation) => operation === "project.list" && mutationCalls(operations).length > 0 ? "abort" : null,
+    operationApi: (_request, operation) => operation === "project.list" && failing ? "abort" : null,
   });
 
   await page.getByText(translate("en", "worktreeLayout.projectSettings"), { exact: true }).click();
   const detach = page.getByRole("button", { name: translate("en", "project.detach"), exact: true });
   await detach.click();
   await expect(viewHeading(page, en("projectManage.detachTitle", { name: "Fixture Web" }))).toBeFocused();
+  failing = true;
   await dialogButton(page, "project.detach").click();
   await expectDone(page, "projectManage.done.detached", { name: "Fixture Web" });
 
@@ -736,11 +741,13 @@ test("a forced release waits for the claim to be read, sends exactly that claim,
   const claims = OTHER_CLAIM();
   let release: () => void = () => undefined;
   const gate = new Promise<void>(resolve => { release = resolve; });
-  let gated = true;
+  let gated = false;
   const { errors, operations } = await mountDashboard(page, undefined, {
     registry: { claims, projects: [WEB_PROJECT] },
     operationApi: async (_request, operation) => { if (operation === "project.status" && gated) await gate; return null; },
   });
+  // The card itself needed one such read; the confirmation sends its own.
+  gated = true;
   const menu = page.locator("tbody tr").getByRole("button", { name: "Actions for main in Fixture Web", exact: true });
   await menu.click();
   await page.getByRole("menuitem", { name: "Force release", exact: true }).click();

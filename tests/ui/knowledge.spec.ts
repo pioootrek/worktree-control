@@ -339,8 +339,7 @@ test("attachment capacity shows WinPath logical usage, refresh, exceeded and den
   await emitKnowledgeChange(page, ["knowledge-only"]);
   await expect(page.getByText("Quota exceeded. New writes require a capacity check.", { exact: true })).toBeVisible();
   await selectLanguage(page);
-  // Changing language bootstraps the existing dashboard and remounts its disclosures.
-  await page.getByText("Wykorzystanie załączników", { exact: true }).click();
+  // A change of language reads nothing again and keeps an open disclosure open.
   await expect(page.getByText("Przekroczona kwota. Nowe zapisy wymagają sprawdzenia pojemności.", { exact: true })).toBeVisible();
   await page.setViewportSize({ width: 390, height: 844 });
   await expect(page.getByText("Kwota logiczna liczy każdy rekord", { exact: false })).toBeVisible();
@@ -367,7 +366,6 @@ test("historical imported replies distinguish source attribution from the record
   await expect(page.getByText("Recorded by: import-owner",{exact:false})).toBeHidden();
   await page.getByRole("region",{name:"Record reader"}).getByRole("region",{name:"Replies"}).getByText("Record details").click();await expect(page.getByText("Recorded by: import-owner",{exact:false})).toBeVisible();
   await selectLanguage(page);await expect(page.getByText("Źródło historyczne importu — autor: Ada · data: 2026-09-13",{exact:true})).toBeVisible();
-  await page.getByRole("region",{name:"Czytnik wpisu"}).getByRole("region",{name:"Odpowiedzi"}).getByText("Szczegóły zapisu").click();
   await expect(page.getByText("Zapis: import-owner",{exact:false})).toBeVisible();
 });
 

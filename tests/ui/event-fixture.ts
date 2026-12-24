@@ -7,7 +7,8 @@ import type { OperationAnswer } from "./coordination-fixture";
  * The fixture's event stream (`events.subscribe`, D3-8b), for both dashboards. A subscription arrives at the fixture's
  * route like any other operation, which records it and admits it under its credential rules; a test route cannot
  * stream, so for an admitted one the page's own `fetch` serves the body, whose frames a test sends with `emitChange`,
- * `emitKnowledgeChange` and `emitEvent`. Nothing is sent on its own but the first `ready`.
+ * `emitKnowledgeChange` and `emitEvent`. Nothing is sent on its own but the first `ready` and, as the controller does,
+ * a heartbeat every 20 seconds of the page's clock: the page drops a stream it hears nothing from.
  */
 
 const EVENTS_PATH = `/api/operations/${EVENTS_SUBSCRIBE}`;
@@ -56,12 +57,12 @@ const lastRequest = new WeakMap<Page, number>();
 /**
  * Waits until the page has sent no API request for a moment. A session reads everything twice at first, because the
  * stream's first `ready` reads it again; a mount waits here, and a test that signs in or reloads itself does before it
- * counts requests or changes an answer.
+ * counts requests or changes an answer. A page that has asked nothing yet has not started: its scripts still load.
  */
 export async function quiet(page: Page): Promise<void> {
   const started = Date.now();
   const since = () => Date.now() - Math.max(started, lastRequest.get(page) ?? 0);
-  while (since() < 200) await new Promise(resolve => setTimeout(resolve, 200 - since()));
+  while (!lastRequest.has(page) || since() < 200) await new Promise(resolve => setTimeout(resolve, lastRequest.has(page) ? 200 - since() : 50));
 }
 
 /** Lets the page's `fetch` serve the body of each admitted subscription. Call it before the first navigation. */
@@ -87,9 +88,11 @@ export async function installEventStreams(page: Page): Promise<void> {
       init?.signal?.throwIfAborted();
       let controller: ReadableStreamDefaultController<Uint8Array>;
       let connected = true;
+      let beat = 0;
       const release = () => {
         if (!connected) return false;
         connected = false;
+        window.clearInterval(beat);
         streams.delete(stream);
         events.active -= 1;
         return true;
@@ -109,6 +112,7 @@ export async function installEventStreams(page: Page): Promise<void> {
           events.active += 1;
           events.opened += 1;
           queueMicrotask(() => stream.send(frame("ready", { epoch: "fixture" })));
+          beat = window.setInterval(() => stream.send(frame("heartbeat", {})), 20_000);
         },
         cancel() { release(); },
       });

@@ -103,7 +103,7 @@ test("test detail falls back to search when a refresh removes its result", async
   await screen.getByRole("button", { name: "Result: test · main", exact: true }).click();
   await expect(page.getByRole("dialog")).toBeVisible();
   data.projects[0].testRuns = [];
-  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await emitChange(page, ["tests"], ["web"]);
   await expect(page.getByRole("dialog")).toBeHidden();
   await expect(screen.getByRole("searchbox", { name: "Search runs" })).toBeFocused();
 });
