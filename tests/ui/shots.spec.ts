@@ -3,7 +3,7 @@ import { expect, test, type Page } from "@playwright/test";
 import { translate, type Locale, type TranslationKey } from "../../src/i18n/messages";
 import { storageKey } from "../../src/lib/browser-storage";
 import { quiet } from "./event-fixture";
-import { FAILED_RUN, MEMORY, mountWorld, STOREFRONT, WEB, type SessionName } from "./shots-world";
+import { FAILED_RUN, MEMORY, mountWorld, STOREFRONT, TASK, WEB, type SessionName } from "./shots-world";
 
 /**
  * Pictures of every view for a person to look at: both kinds of session, two widths, both themes, and Polish once.
@@ -49,6 +49,13 @@ async function settled(page: Page) {
   await expect(page.locator("[data-slot=skeleton]")).toHaveCount(0);
 }
 
+async function dress(page: Page, theme: "light" | "dark", locale: Locale) {
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await page.addInitScript(stored => { for (const [key, value] of stored) localStorage.setItem(key, value); }, [
+    [storageKey("theme"), theme], [storageKey("locale"), locale],
+  ] as [string, string][]);
+}
+
 for (const session of SESSIONS) for (const { width, theme, locale } of PASSES) {
   const pass = `${session}-${width}-${theme}-${locale}`;
   test(`shows ${pass}`, { tag: "@shots" }, async ({ page }) => {
@@ -65,10 +72,7 @@ for (const session of SESSIONS) for (const { width, theme, locale } of PASSES) {
     };
 
     await page.setViewportSize({ width, height: width > 700 ? 1000 : 720 });
-    await page.emulateMedia({ reducedMotion: "reduce" });
-    await page.addInitScript(stored => { for (const [key, value] of stored) localStorage.setItem(key, value); }, [
-      [storageKey("theme"), theme], [storageKey("locale"), locale],
-    ] as [string, string][]);
+    await dress(page, theme, locale);
     const errors = await mountWorld(page, session);
 
     for (const { name, search, title, only } of VIEWS) {
@@ -133,3 +137,28 @@ for (const session of SESSIONS) for (const { width, theme, locale } of PASSES) {
     expect.soft(errors, "requests the fixture refused").toEqual([]);
   });
 }
+
+/** The pictures of README.md and the site, in the names and the size of `.github/assets/`. Copy them from there by hand. */
+test("shows the README's pictures", { tag: "@shots" }, async ({ page }) => {
+  const t = (key: TranslationKey) => translate("en", key);
+  const shoot = async (name: string) => {
+    await page.mouse.move(0, 0);
+    await page.screenshot({ path: resolve("test-results/shots", `readme-${name}.png`), animations: "disabled" });
+  };
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await dress(page, "dark", "en");
+  const errors = await mountWorld(page, "installation");
+  await open(page, `?project=${WEB}`, t("dashboard.navWorktrees"));
+  await shoot("dashboard");
+  await open(page, `?view=tests&project=${WEB}`, t("dashboard.navTests"));
+  await shoot("tests");
+  const knowledge = `?view=knowledge&knowledgeProject=${STOREFRONT}`;
+  await open(page, `${knowledge}&knowledgeTab=backlog&record=${TASK}`, t("knowledge.title"));
+  await shoot("knowledge");
+  await open(page, `${knowledge}&knowledgeTab=memory&record=${MEMORY}`, t("knowledge.title"));
+  await page.getByText(t("knowledge.history"), { exact: true }).click();
+  await page.getByText(t("knowledge.historyCompare"), { exact: true }).first().click();
+  await settled(page);
+  await shoot("memory");
+  expect(errors, "requests the fixture refused").toEqual([]);
+});

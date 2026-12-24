@@ -179,7 +179,7 @@ const task = (id: string, title: string, status: KnowledgeTask["status"], priori
   id, projectId: STOREFRONT, title, status, priority, revision: 3, createdBy: person, createdAt: ago(9 * DAY), updatedAt: ago(hours * HOUR),
   description: "## Goal\nA returning customer pays with a saved card in one step.\n\n## Done when\n- the saved card survives the bank's confirmation page\n- the order total stays the same after a currency change\n- `pnpm test:e2e` passes on the branch\n\n```ts\nconst card = await cards.current(customer);\n```",
 });
-const TASK = "task-saved-cards";
+export const TASK = "task-saved-cards";
 const TASKS = [
   task(TASK, "Pay with a saved card after the bank's confirmation page", "in_progress", "now", 1), task("task-rounding", "Round cart totals once, in the order's currency", "done", "now", 60),
   task("task-inventory", "Sync the inventory every five minutes without locking the catalogue", "blocked", "next", 7), task("task-search", "Search the catalogue by a part of the product code", "open", "next", 22),
@@ -218,7 +218,7 @@ function knowledge(name: string, input: Record<string, unknown>): unknown {
     case "thread": return THREADS.find(({ id }) => id === input.threadId);
     case "replies": return { ...page([]), offset: 0 };
     case "relations": return page([]);
-    case "search": return page(HITS);
+    case "search": return page(HITS.filter(({ kind }) => !input.kind || kind === input.kind));
     case "memory": return memory;
     case "history": {
       const entry = (id: number, operation: KnowledgeHistoryEntry["operation"], before: KnowledgeMemoryHistorySnapshot | null, after: KnowledgeMemoryHistorySnapshot): KnowledgeHistoryEntry => ({
