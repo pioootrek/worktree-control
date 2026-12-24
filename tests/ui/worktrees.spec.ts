@@ -3,7 +3,7 @@ import { translate } from "../../src/i18n/messages";
 import {
   dashboardFixture, emitChange, FIXTURE_INSTALLATION_TOKEN, fixtureClaimId, mountDashboard, openStreams, quiet, type FixtureOperationCall, type FixtureRegistry,
 } from "./dashboard-fixture";
-import { selectLanguage } from "./shell-actions";
+import { openView, selectLanguage } from "./shell-actions";
 import { KEY, lifecycleCalls, settle } from "./dashboard-support";
 
 /** Records what the page copies, in place of a clipboard the browser may refuse. */
@@ -301,8 +301,10 @@ test("a claim on a project without a managed server offers no server action and 
   const data = dashboardFixture();
   data.projects[0].project.launchPreset = "none";
   const { errors, operations } = await mountDashboard(page, data, { registry: { claims: OTHER_CLAIM(), projects: [WEB_PROJECT] } });
-  await expect(page.getByText("Reserved by another session", { exact: true })).toBeVisible();
-  await expect(page.getByText("Project reserved · server operations are blocked")).toHaveCount(0);
+  const strip = page.locator('[data-registration-strip="web"]');
+  await expect(strip.locator('[data-claim="other"]')).toContainText("Claimed by another session");
+  await expect(strip.locator("[data-strip-server]")).toContainText("No server");
+  await expect(strip.locator("[data-strip-server]").getByRole("button")).toHaveCount(0);
   const menu = page.locator("tbody tr").getByRole("button", { name: "Actions for main in Fixture Web", exact: true });
   await menu.click();
   await expect(page.getByRole("menuitem", { name: "Force release", exact: true })).toBeVisible();
@@ -470,8 +472,10 @@ test("a failed runtime reports its location without claiming it is running", asy
   await mountDashboard(page, data);
 
   const card = page.locator('[data-project-id="web"]');
-  await expect(card.getByText("Failed", { exact: true })).toHaveCount(1);
-  await expect(card.getByText("Running", { exact: true })).toHaveCount(0);
+  // The server's strip and the row of the worktree it was started from; neither says that it runs.
+  await expect(card.locator("[data-strip-server]").getByText("Failed", { exact: true })).toBeVisible();
+  await expect(card.locator("[data-worktree-row]").getByText("Failed", { exact: true })).toBeVisible();
+  await expect(card.getByText(translate("en", "phase.running"), { exact: true })).toHaveCount(0);
   await expect(card.getByText("No server is running", { exact: true })).toBeVisible();
 });
 
@@ -502,14 +506,13 @@ for (const [reads, kinds] of [["registry", ["topology", "controller"]], ["instal
       Object.assign(data.capacity, { enabled: true, limit, available: limit });
       return emitChange(page, [...kinds]);
     };
-    const expectCapacity = async (usage: string) => {
-      await page.getByRole("button", { name: "System", exact: true }).click();
-      await expect(page.getByRole("menuitem").filter({ hasText: "Open server capacity" })).toContainText(usage);
-      await page.keyboard.press("Escape");
-    };
+    // The error stays in sight in every view; the System view shows the capacity.
+    await openView(page, "layout.system");
+    const expectCapacity = (limit: number) =>
+      expect(page.locator("[data-system-capacity]")).toContainText(translate("en", "capacity.usage", { used: 0, limit }));
     await refresh(3);
     // The capacity change confirms that React applied the refresh response.
-    await expectCapacity("0/3");
+    await expectCapacity(3);
     await expect(operationError).toBeVisible();
 
     failing = true;
@@ -519,11 +522,13 @@ for (const [reads, kinds] of [["registry", ["topology", "controller"]], ["instal
     await expect(refreshError).not.toContainText(rawRefreshFailure);
     failing = false;
     await refresh(4);
-    await expectCapacity("0/4");
+    await expectCapacity(4);
     await expect(refreshError).toBeHidden();
     await expect(operationError).toBeVisible();
 
     await page.unroute(operationPath);
+    await openView(page, "dashboard.navWorktrees");
+    await expect(operationError).toBeVisible();
     await page.getByRole("button", { name: "Start", exact: true }).click();
     await expect(operationError).toBeHidden();
     expect(errors).toEqual([]);
@@ -557,6 +562,54 @@ for (const state of ["partial", "unavailable"] as const) {
   });
 }
 
+test("a confirmation whose worktree left the list can no longer be confirmed", async ({ page }) => {
+  const data = dashboardFixture();
+  const [snapshot] = data.projects;
+  const [main] = snapshot.worktrees;
+  // The server runs in a detached tree, which only its path tells apart.
+  snapshot.worktrees.push({ ...main, path: "/fixture/detached", branch: null, detached: true }, { ...main, path: "/fixture/alternate", branch: "feature/alternate" });
+  Object.assign(snapshot.runtime, { phase: "running", worktreePath: "/fixture/detached" });
+  const { scans, operations, errors } = await mountDashboard(page, data);
+  await rowOf(page, "feature/alternate").getByRole("button", { name: "Switch here", exact: true }).click();
+  const dialog = page.getByRole("alertdialog");
+  const confirm = dialog.getByRole("button", { name: "Switch here", exact: true });
+  await expect(dialog).toContainText(translate("en", "row.switchDescription", { from: "/fixture/detached", to: "feature/alternate", port: 3000 }));
+  await expect(confirm).toBeEnabled();
+
+  snapshot.worktrees.pop();
+  const read = scans.length;
+  // The list behind the dialog is read again, as an event does later on.
+  await page.locator("[data-worktree-overview]").getByRole("button", { name: "Read the worktrees again", exact: true, includeHidden: true }).evaluate((button: HTMLButtonElement) => button.click());
+  await expect.poll(() => scans.length).toBeGreaterThan(read);
+  await expect(confirm).toBeDisabled();
+  await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+  await expect(dialog).toHaveCount(0);
+  // Its row is gone, so the focus stays with the registration.
+  await expect(page.locator('[data-registration-strip="web"]')).toBeFocused();
+  expect(lifecycleCalls(operations)).toEqual([]);
+  expect(errors).toEqual([]);
+});
+
+test("an action under way holds back its own project alone", async ({ page }) => {
+  const data = dashboardFixture();
+  const second = structuredClone(data.projects[0]);
+  Object.assign(second.project, { id: "api", name: "Fixture API", port: 3002 });
+  data.projects.push(second);
+  let release: () => void = () => undefined;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const { operations, errors } = await mountDashboard(page, data, { holdLifecycleAnswer: () => gate });
+  await page.locator('header [role="combobox"]').click();
+  await page.getByRole("option", { name: /All projects/ }).click();
+  const web = rowOf(page, "main");
+  await web.getByRole("button", { name: "Start", exact: true }).click();
+  await expect(web.getByRole("button", { name: "In progress", exact: true })).toBeDisabled();
+  await expect(rowOf(page, "main", "Fixture API").getByRole("button", { name: "Start", exact: true })).toBeEnabled();
+  release();
+  await expect(web.getByRole("button", { name: "Open", exact: true })).toBeVisible();
+  expect(lifecycleCalls(operations)).toEqual([["runtime.start", { registrationId: "web", worktreePath: "/fixture/web", expectedMappingVersion: 1 }]]);
+  expect(errors).toEqual([]);
+});
+
 for (const width of [390, 768, 1440]) {
   test(`long worktree names fit at ${width}px`, async ({ page }) => {
     await page.setViewportSize({ width, height: 1000 });
@@ -576,11 +629,11 @@ for (const width of [390, 768, 1440]) {
     await page.keyboard.press("Escape");
     await expect(page.getByRole("dialog")).toBeHidden();
     await expect(menu).toBeFocused();
-    await page.getByText("Project settings", { exact: true }).click();
-    const path = page.getByText("Project directory: /home/example/development/a-very-long-repository-directory-name", { exact: true });
-    await expect(path).toBeVisible();
-    const pathBox = await path.boundingBox();
-    expect(pathBox!.x + pathBox!.width).toBeLessThanOrEqual(width - 16);
+    // The repository's path keeps its readable end, and its copy button stays on the page.
+    const card = page.locator('[data-project-id="web"]');
+    await expect(card.getByText("/a-very-long-repository-directory-name", { exact: true })).toBeVisible();
+    const copyBox = await card.getByRole("button", { name: "Copy path", exact: true }).boundingBox();
+    expect(copyBox!.x + copyBox!.width).toBeLessThanOrEqual(width);
     await selectLanguage(page);
     await expect(page.locator("html")).toHaveAttribute("lang", "pl");
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
@@ -639,8 +692,9 @@ for (const width of [390, 1440]) {
     const { requests, errors, operations } = await mountDashboard(page, data);
     const picker = page.locator('header [role="combobox"]');
     await picker.click();
-    await page.getByRole("textbox", { name: "Filter projects" }).press("ArrowDown");
-    await expect(page.getByRole("option", { name: /All projects/ })).toBeFocused();
+    // The search field keeps the focus; the arrows move the choice from the project shown now.
+    await page.getByPlaceholder(translate("en", "commands.choice.search")).press("ArrowUp");
+    await expect(page.getByRole("option", { name: /All projects/ })).toHaveAttribute("aria-selected", "true");
     await page.keyboard.press("Enter");
     const overview = page.locator("[data-all-projects]");
     await expect(picker).toContainText("All projects");

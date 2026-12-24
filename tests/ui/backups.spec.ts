@@ -1,8 +1,8 @@
 import { expect, test, type Page } from "@playwright/test";
 import { dashboardFixture, FIXTURE_INSTALLATION_TOKEN, mountDashboard, openedStreams } from "./dashboard-fixture";
-import { openSystemDialog, selectLanguage } from "./shell-actions";
+import { mainNavigation, openView, selectLanguage } from "./shell-actions";
 import type { BackupOverview } from "../../src/shared/contracts/backups";
-import { translate } from "../../src/i18n/messages";
+import { translate, type Locale } from "../../src/i18n/messages";
 const token = `wsi_00000000-0000-4000-8000-000000000001_${"a".repeat(64)}`;
 const id = "backup-00000000-0000-4000-8000-000000000002";
 function overview(): BackupOverview { return {
@@ -28,44 +28,50 @@ async function mount(page: Page, copies = overview().copies) {
   });
   return { ...fixture, requests, deny: () => { denied = true; }, denyStatus: () => { statusDenial = true; }, disconnect: () => { loseConnection = true; }, rejectCreate: () => { rejectCreate = true; } };
 }
+/** The backups' own part of the System view. */
+const backupsPart = (page: Page, locale: Locale = "en") => page.getByRole("region", { name: translate(locale, "backups.title"), exact: true });
+async function openBackups(page: Page, locale: Locale = "en") {
+  await openView(page, "layout.system", locale);
+  const part = backupsPart(page, locale);
+  await expect(part).toBeVisible();
+  return part;
+}
 for (const locale of ["en", "pl"] as const) for (const failure of ["limit", "disconnect"] as const) test(`pre-admission ${failure} retains catalog and explicit retry after reopen and reload in ${locale}`, async ({ page }) => {
   const f = await mount(page);
   if (locale === "pl") await selectLanguage(page);
-  await openSystemDialog(page, "backups.title", locale);
+  const part = await openBackups(page, locale);
   const createName = locale === "pl" ? "Utwórz teraz" : "Create now";
   const retryName = locale === "pl" ? "Ponów to samo zlecenie" : "Retry the same request";
   if (failure === "limit") f.rejectCreate(); else f.disconnect();
-  await page.getByRole("button", { name: createName, exact: true }).click();
-  await expect(page.getByRole("alert")).toBeVisible();
+  await part.getByRole("button", { name: createName, exact: true }).click();
+  await expect(part.getByRole("alert")).toBeVisible();
   const original = f.requests.find(input => input.action === "create")!;
   for (const reload of [false, true]) {
-    await page.keyboard.press("Escape");
     if (reload) await page.reload();
-    await openSystemDialog(page, "backups.title", locale);
-    const dialog = page.getByRole("dialog");
-    await expect(dialog.getByText(id, { exact: true })).toBeVisible();
-    await expect(dialog.getByRole("button", { name: createName, exact: true })).toBeEnabled();
-    await expect(dialog.getByRole("button", { name: retryName, exact: true })).toBeEnabled();
-    await expect(dialog.getByRole("status")).toHaveCount(0);
-    await expect(dialog.getByRole("alert")).toBeVisible();
-    await dialog.getByRole("button", { name: locale === "pl" ? "Odśwież status" : "Refresh status", exact: true }).click();
-    await expect(dialog.getByText(id, { exact: true })).toBeVisible();
+    else await openView(page, "dashboard.navWorktrees", locale);
+    await openBackups(page, locale);
+    await expect(part.getByText(id, { exact: true })).toBeVisible();
+    await expect(part.getByRole("button", { name: createName, exact: true })).toBeEnabled();
+    await expect(part.getByRole("button", { name: retryName, exact: true })).toBeEnabled();
+    await expect(part.getByRole("status")).toHaveCount(0);
+    await expect(part.getByRole("alert")).toBeVisible();
+    await part.getByRole("button", { name: locale === "pl" ? "Odśwież status" : "Refresh status", exact: true }).click();
+    await expect(part.getByText(id, { exact: true })).toBeVisible();
     expect(f.requests.filter(input => input.action === "create")).toHaveLength(1);
   }
-  await page.getByRole("button", { name: retryName, exact: true }).click();
-  await expect(page.getByRole("dialog").getByRole("status")).toBeVisible();
+  await part.getByRole("button", { name: retryName, exact: true }).click();
+  await expect(part.getByRole("status")).toBeVisible();
   expect(f.requests.filter(input => input.action === "create").map(input => input.idempotencyKey)).toEqual([original.idempotencyKey, original.idempotencyKey]);
 });
 test("status authorization loss clears catalog even when its error code matches a missing receipt", async ({ page }) => {
-  const f = await mount(page); await openSystemDialog(page, "backups.title");
-  f.rejectCreate(); await page.getByRole("button", { name: "Create now", exact: true }).click();
-  await expect(page.getByRole("alert")).toBeVisible();
-  f.denyStatus(); await page.getByRole("button", { name: "Refresh status", exact: true }).click();
-  const dialog = page.getByRole("dialog");
-  await expect(dialog.getByRole("alert")).toContainText("operator authority");
-  await expect(dialog.getByText(id, { exact: true })).toHaveCount(0);
-  await expect(dialog.getByRole("button", { name: "Create now", exact: true })).toHaveCount(0);
-  await expect(dialog.getByRole("button", { name: "Retry the same request", exact: true })).toHaveCount(0);
+  const f = await mount(page); const part = await openBackups(page);
+  f.rejectCreate(); await part.getByRole("button", { name: "Create now", exact: true }).click();
+  await expect(part.getByRole("alert")).toBeVisible();
+  f.denyStatus(); await part.getByRole("button", { name: "Refresh status", exact: true }).click();
+  await expect(part.getByRole("alert")).toContainText("operator authority");
+  await expect(part.getByText(id, { exact: true })).toHaveCount(0);
+  await expect(part.getByRole("button", { name: "Create now", exact: true })).toHaveCount(0);
+  await expect(part.getByRole("button", { name: "Retry the same request", exact: true })).toHaveCount(0);
 });
 for (const locale of ["en", "pl"] as const) {
   test(`migration backup verification states are distinct in ${locale}`, async ({ page }) => {
@@ -73,76 +79,72 @@ for (const locale of ["en", "pl"] as const) {
     const failed = { ...overview().copies[0], id: "backup-00000000-0000-4000-8000-000000000004", verification: "failed" as const };
     await mount(page, [migration, failed]);
     if (locale === "pl") await selectLanguage(page);
-    await openSystemDialog(page, "backups.title", locale);
-    const dialog = page.getByRole("dialog");
-    await expect(dialog.getByText(locale === "pl" ? /Brak zapisanego wyniku weryfikacji/ : /No stored verification result/)).toBeVisible();
-    await expect(dialog.getByText(locale === "pl" ? /Weryfikacja nieudana/ : /Verification failed/)).toBeVisible();
-    await expect(dialog.getByRole("button", { name: `${locale === "pl" ? "Odtwórz" : "Restore"} ${migration.id}`, exact: true })).toBeEnabled();
-    await page.keyboard.press("Escape"); await expect(dialog).toHaveCount(0);
+    const part = await openBackups(page, locale);
+    await expect(part.getByText(locale === "pl" ? /Brak zapisanego wyniku weryfikacji/ : /No stored verification result/)).toBeVisible();
+    await expect(part.getByText(locale === "pl" ? /Weryfikacja nieudana/ : /Verification failed/)).toBeVisible();
+    await expect(part.getByRole("button", { name: `${locale === "pl" ? "Odtwórz" : "Restore"} ${migration.id}`, exact: true })).toBeEnabled();
   });
   test(`operator backup policy, loss confirmation and keyboard in ${locale}`, async ({ page }) => {
     const f = await mount(page);
     if (locale === "pl") await selectLanguage(page);
-    await openSystemDialog(page, "backups.title", locale);
-    const dialog = page.getByRole("dialog"); await expect(dialog).toBeVisible();
-    await expect(dialog.getByText(locale === "pl" ? "Wyłączony" : "Disabled", { exact: true })).toBeVisible();
-    expect(await dialog.locator("input:not([type=checkbox])").count()).toBe(0);
-    await dialog.getByRole("button", { name: `${locale === "pl" ? "Odtwórz" : "Restore"} ${id}`, exact: true }).click();
-    const confirm = dialog.getByRole("button", { name: locale === "pl" ? "Potwierdzam odtworzenie instalacji" : "Confirm installation restore" });
+    const part = await openBackups(page, locale);
+    await expect(part.getByText(locale === "pl" ? "Wyłączony" : "Disabled", { exact: true })).toBeVisible();
+    expect(await part.locator("input:not([type=checkbox])").count()).toBe(0);
+    await part.getByRole("button", { name: `${locale === "pl" ? "Odtwórz" : "Restore"} ${id}`, exact: true }).click();
+    const confirm = part.getByRole("button", { name: locale === "pl" ? "Potwierdzam odtworzenie instalacji" : "Confirm installation restore" });
     await expect(confirm).toBeDisabled();
-    await dialog.getByRole("checkbox").focus(); await page.keyboard.press("Space");
+    await part.getByRole("checkbox").focus(); await page.keyboard.press("Space");
     await expect(confirm).toBeEnabled(); await confirm.focus(); await page.keyboard.press("Enter");
-    await expect(dialog.getByRole("status")).toContainText(locale === "pl" ? "Przyjęta" : "Accepted");
+    await expect(part.getByRole("status")).toContainText(locale === "pl" ? "Przyjęta" : "Accepted");
     const restore = f.requests.find(input => input.action === "restore")!;
     expect(Object.keys(restore).sort()).toEqual(["action", "backupId", "confirmation", "idempotencyKey"]);
-    await page.keyboard.press("Escape"); await expect(dialog).toHaveCount(0);
-    await expect(page.getByRole("button", { name: locale === "pl" ? "System" : "System", exact: true })).toBeFocused();
+    // The preview is gone; the focus returns to the button that opened it.
+    await expect(part.getByRole("button", { name: `${locale === "pl" ? "Odtwórz" : "Restore"} ${id}`, exact: true })).toBeFocused();
     expect(f.errors).toEqual([]);
   });
 }
 test("lost response and reload retain the same request key, refresh reauthorizes and clears forbidden data", async ({ page }) => {
-  const f = await mount(page); await openSystemDialog(page, "backups.title");
-  f.disconnect(); await page.getByRole("button", { name: "Create now", exact: true }).click();
-  await expect(page.getByRole("alert")).toContainText("Connection lost");
-  await page.getByRole("button", { name: "Retry the same request", exact: true }).click();
+  const f = await mount(page); const part = await openBackups(page);
+  f.disconnect(); await part.getByRole("button", { name: "Create now", exact: true }).click();
+  await expect(part.getByRole("alert")).toContainText("Connection lost");
+  await part.getByRole("button", { name: "Retry the same request", exact: true }).click();
+  await expect(part.getByRole("status")).toBeVisible();
   const keys = f.requests.filter(request => request.action === "create").map(request => request.idempotencyKey);
   expect(keys).toHaveLength(2); expect(keys[0]).toBe(keys[1]);
-  await page.keyboard.press("Escape"); await openSystemDialog(page, "backups.title");
-  await expect(page.getByRole("dialog").getByRole("status")).toContainText("Restored and verified");
+  await openView(page, "dashboard.navWorktrees"); await openBackups(page);
+  await expect(part.getByRole("status")).toContainText("Restored and verified");
   expect(f.requests.find(request => request.action === "status")?.idempotencyKey).toBe(keys[0]);
-  f.deny(); await page.getByRole("button", { name: "Refresh status", exact: true }).click();
-  await expect(page.getByRole("alert")).toContainText("operator authority");
+  f.deny(); await part.getByRole("button", { name: "Refresh status", exact: true }).click();
+  await expect(part.getByRole("alert")).toContainText("operator authority");
   await expect(page.getByText(id, { exact: true })).toHaveCount(0);
 });
 test("operator backup list fits mobile", async ({ page }) => {
-  await page.setViewportSize({ width: 320, height: 640 }); await mount(page);
-  await openSystemDialog(page, "backups.title");
-  await expect(page.getByText(id, { exact: true })).toBeVisible();
-  const overflow = await page.getByRole("dialog").evaluate(element => element.scrollWidth > element.clientWidth); expect(overflow).toBe(false);
-  await page.keyboard.press("Escape");
+  await mount(page);
+  const part = await openBackups(page);
+  await page.setViewportSize({ width: 320, height: 640 });
+  await expect(part.getByText(id, { exact: true })).toBeVisible();
+  expect(await part.evaluate(element => element.scrollWidth > element.clientWidth)).toBe(false);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(320);
 });
-const backupsItem = (page: Page) => page.getByRole("menuitem", { name: translate("en", "backups.title"), exact: true });
-async function openSystemMenu(page: Page) {
-  await page.getByRole("button", { name: translate("en", "layout.system"), exact: true }).click();
-  // The menu is open: its other entries are there, so a missing backups entry is an absence, not a closed menu.
-  await expect(page.getByRole("menu")).toBeVisible();
-  await expect(page.getByRole("menuitem", { name: translate("en", "accountAdmin.title"), exact: true })).toBeVisible();
-}
-test("an installation token session offers the installation-backup menu", async ({ page }) => {
+const schedulesPart = (page: Page) => page.getByRole("region", { name: translate("en", "userBackups.title"), exact: true });
+test("an installation token session offers the installation backups in the System view", async ({ page }) => {
   await mountDashboard(page);
   await expect(page.locator('[data-project-id="web"]')).toBeVisible();
-  await openSystemMenu(page);
-  await expect(backupsItem(page)).toHaveCount(1);
+  await openView(page, "layout.system");
+  await expect(schedulesPart(page)).toBeVisible();
+  await expect(backupsPart(page)).toHaveCount(1);
 });
-test("open session has no installation-backup menu, even after a linked installation token was discarded", async ({ page }) => {
+test("open session has no installation backups, even after a linked installation token was discarded", async ({ page }) => {
   const data = dashboardFixture();
   data.listen = "127.0.0.1:47831";
   await mountDashboard(page, data, { openMode: true });
   await expect(page.locator('[data-project-id="web"]')).toBeVisible();
-  await openSystemMenu(page);
-  await expect(backupsItem(page)).toHaveCount(0);
+  await openView(page, "layout.system");
+  // The view is there with its other parts, so a missing backups part is an absence, not a closed view.
+  await expect(schedulesPart(page)).toBeVisible();
+  await expect(backupsPart(page)).toHaveCount(0);
 });
-test("a legacy pairing credential is refused before it is sent: sign-in, and no installation-backup menu, dialog or request", async ({ page }) => {
+test("a legacy pairing credential is refused before it is sent: sign-in, and no installation backups, dialog or request", async ({ page }) => {
   const legacy = "ui-fixture-token";
   const sent: string[] = [];
   const carried: string[] = [];
@@ -158,9 +160,9 @@ test("a legacy pairing credential is refused before it is sent: sign-in, and no 
   await expect(page.getByText(translate("en", "access.invalid"), { exact: true })).toBeVisible();
   await expect(page.getByLabel(translate("en", "access.token"), { exact: true })).toBeVisible();
   await expect(page.getByRole("button", { name: translate("en", "access.submit"), exact: true })).toBeVisible();
-  await openSystemMenu(page);
-  await expect(backupsItem(page)).toHaveCount(0);
-  await page.keyboard.press("Escape");
+  // Without a session there is no view to hold them.
+  await expect(mainNavigation(page)).toHaveCount(0);
+  await expect(backupsPart(page)).toHaveCount(0);
   await expect(page.getByRole("dialog")).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Create now", exact: true })).toHaveCount(0);
   expect(await page.evaluate(() => sessionStorage.getItem("worktree-control-token"))).toBeNull();
@@ -170,19 +172,20 @@ test("a legacy pairing credential is refused before it is sent: sign-in, and no 
   expect(carried).toEqual([]);
   expect(errors).toEqual([]);
 });
-test("backup dialogs remain usable across widths, short screens and both themes", async ({ page }) => {
+test("the backups remain usable across widths, short screens and both themes", async ({ page }) => {
   await mount(page);
+  const part = await openBackups(page);
   for (const [width, height, theme] of [[1440, 1000, "dark"], [1366, 650, "light"], [390, 844, "dark"], [320, 320, "light"]] as const) {
     await page.setViewportSize({ width, height });
     await page.evaluate(theme => document.documentElement.classList.toggle("dark", theme === "dark"), theme);
-    await openSystemDialog(page, "backups.title");
-    const dialog = page.getByRole("dialog");
-    expect(await dialog.evaluate(element => element.scrollWidth > element.clientWidth)).toBe(false);
-    await dialog.getByRole("button", { name: `Restore ${id}`, exact: true }).click();
-    await expect(dialog.getByRole("region")).toBeFocused();
-    await page.keyboard.press("Tab"); await expect(dialog.getByRole("checkbox")).toBeFocused();
+    expect(await part.evaluate(element => element.scrollWidth > element.clientWidth)).toBe(false);
+    const restore = part.getByRole("button", { name: `Restore ${id}`, exact: true });
+    await restore.click();
+    await expect(part.getByRole("region", { name: translate("en", "backups.preview"), exact: true })).toBeFocused();
+    await page.keyboard.press("Tab"); await expect(part.getByRole("checkbox")).toBeFocused();
     await page.screenshot({ path: test.info().outputPath(`backups-${width}-${height}-${theme}.png`), animations: "disabled" });
-    await page.keyboard.press("Escape");
+    await part.getByRole("button", { name: translate("en", "common.cancel"), exact: true }).click();
+    await expect(restore).toBeFocused();
   }
 });
 const row = (page: Page, copyId: string) => page.locator(`[data-backup-row="${copyId}"]`);
@@ -192,40 +195,37 @@ test("the verdict names the age of the last good backup, never an unverified or 
   const unverified = { ...good, id: "pre-migration-v1-00000000-0000-4000-8000-000000000003", createdAt: hoursAgo(1), verification: "unverified" as const };
   const damaged = { ...good, id: "backup-00000000-0000-4000-8000-000000000004", createdAt: hoursAgo(2), compatibility: "unsupported" as const };
   await mount(page, [unverified, damaged, good]);
-  await openSystemDialog(page, "backups.title");
-  const dialog = page.getByRole("dialog");
-  await expect(dialog.getByText(translate("en", "backups.verdict.good", { age: "5 hours ago" }))).toBeVisible();
+  const part = await openBackups(page);
+  await expect(part.getByText(translate("en", "backups.verdict.good", { age: "5 hours ago" }))).toBeVisible();
   // The unsupported copy says why it cannot be restored.
   await expect(row(page, damaged.id)).toContainText(translate("en", "backups.compatibility.unsupported"));
   await expect(row(page, damaged.id).getByRole("button", { name: `Restore ${damaged.id}`, exact: true })).toBeDisabled();
 
   // The filter narrows the list and names itself; the verdict stays about all copies.
-  await dialog.getByRole("combobox", { name: translate("en", "backups.filter"), exact: true }).click();
+  await part.getByRole("combobox", { name: translate("en", "backups.filter"), exact: true }).click();
   await page.getByRole("option", { name: translate("en", "backups.filter.problem"), exact: true }).click();
-  await expect(dialog.locator("[data-backup-row]")).toHaveCount(2);
+  await expect(part.locator("[data-backup-row]")).toHaveCount(2);
   await expect(row(page, good.id)).toHaveCount(0);
-  await expect(dialog.getByText(translate("en", "backups.verdict.good", { age: "5 hours ago" }))).toBeVisible();
+  await expect(part.getByText(translate("en", "backups.verdict.good", { age: "5 hours ago" }))).toBeVisible();
 });
 test("clearing a filter that shows nothing brings the copies back and puts the focus on the filter", async ({ page }) => {
   const second = { ...overview().copies[0]!, id: "backup-00000000-0000-4000-8000-000000000005" };
   await mount(page, [overview().copies[0]!, second]);
-  await openSystemDialog(page, "backups.title");
-  const dialog = page.getByRole("dialog");
-  const filter = dialog.getByRole("combobox", { name: translate("en", "backups.filter"), exact: true });
+  const part = await openBackups(page);
+  const filter = part.getByRole("combobox", { name: translate("en", "backups.filter"), exact: true });
   await filter.click();
   await page.getByRole("option", { name: translate("en", "backups.filter.problem"), exact: true }).click();
-  await expect(dialog.getByText(translate("en", "backups.filter.none"))).toBeVisible();
-  await dialog.getByRole("button", { name: translate("en", "backups.filter.clear"), exact: true }).click();
-  await expect(dialog.locator("[data-backup-row]")).toHaveCount(2);
+  await expect(part.getByText(translate("en", "backups.filter.none"))).toBeVisible();
+  await part.getByRole("button", { name: translate("en", "backups.filter.clear"), exact: true }).click();
+  await expect(part.locator("[data-backup-row]")).toHaveCount(2);
   await expect(filter).toBeFocused();
 });
 test("without a verified copy the verdict is a problem, and an empty list says what a backup holds", async ({ page }) => {
   await mount(page, []);
-  await openSystemDialog(page, "backups.title");
-  const dialog = page.getByRole("dialog");
-  await expect(dialog.getByText(translate("en", "backups.verdict.none"))).toBeVisible();
-  await expect(dialog.getByText(translate("en", "backups.emptyHelp"))).toBeVisible();
-  await expect(dialog.getByRole("button", { name: "Create now", exact: true })).toBeEnabled();
+  const part = await openBackups(page);
+  await expect(part.getByText(translate("en", "backups.verdict.none"))).toBeVisible();
+  await expect(part.getByText(translate("en", "backups.emptyHelp"))).toBeVisible();
+  await expect(part.getByRole("button", { name: "Create now", exact: true })).toBeEnabled();
 });
 test("a backup ID is copied whole, and Cancel in the preview returns the focus to its Restore button", async ({ page }) => {
   await page.addInitScript(() => {
@@ -234,13 +234,12 @@ test("a backup ID is copied whole, and Cancel in the preview returns the focus t
     Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: (text: string) => { record.__clipboardWrites.push(text); return Promise.resolve(); } } });
   });
   const f = await mount(page);
-  await openSystemDialog(page, "backups.title");
-  const dialog = page.getByRole("dialog");
+  const part = await openBackups(page);
   await row(page, id).getByRole("button", { name: translate("en", "copy.id"), exact: true }).click();
   await expect.poll(() => page.evaluate(() => (window as unknown as { __clipboardWrites: string[] }).__clipboardWrites)).toEqual([id]);
-  const restore = dialog.getByRole("button", { name: `Restore ${id}`, exact: true });
+  const restore = part.getByRole("button", { name: `Restore ${id}`, exact: true });
   await restore.click();
-  const preview = dialog.getByRole("region", { name: translate("en", "backups.preview"), exact: true });
+  const preview = part.getByRole("region", { name: translate("en", "backups.preview"), exact: true });
   await expect(preview).toBeFocused();
   for (const effect of ["replaces", "stops", "revokes", "keeps"] as const) await expect(preview).toContainText(translate("en", `backups.restoreEffect.${effect}.what`));
   await preview.getByRole("button", { name: translate("en", "common.cancel"), exact: true }).click();

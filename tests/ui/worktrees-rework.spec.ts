@@ -5,8 +5,7 @@ import { dashboardFixture, fixtureClaimId, mountDashboard } from "./dashboard-fi
 async function selectAllProjects(page: import("@playwright/test").Page) {
   const picker = page.locator('header [role="combobox"]');
   await picker.click();
-  await page.getByRole("textbox", { name: "Filter projects" }).press("ArrowDown");
-  await page.keyboard.press("Enter");
+  await page.getByRole("option", { name: /All projects/ }).click();
 }
 
 test("aggregate worktree actions fit the desktop work area", async ({ page }) => {
@@ -94,7 +93,7 @@ test("a failed startup belongs to its attempted worktree and a foreign claim blo
   snapshot.runtime.failure = { code: "process_exit" };
   // The registry releases the relation, the pinned worktree and the holder's kind: never an owner string or a reason.
   const claims = { web: { relation: "other" as const, claimId: fixtureClaimId(1), worktreePath: "/fixture/alternate", expiresAt: "2026-01-01T12:15:00.000Z", holder: "agent" as const } };
-  // The holder is in the detail of the registration's project, read when the claim details open.
+  // The holder is in the detail of the registration's project, read when the claim's details are asked for.
   const { requests } = await mountDashboard(page, data, { registry: { claims, projects: [{ projectId: "p-web", name: "Web project", registrationIds: ["web"] }] } });
   const rows = page.locator("[data-worktree-overview] [data-worktree-row]");
   await expect(rows.filter({ hasText: "main" })).toContainText("Stopped");
@@ -102,9 +101,12 @@ test("a failed startup belongs to its attempted worktree and a foreign claim blo
   const failed = rows.filter({ hasText: "feature/alternate" });
   await expect(failed).toContainText("Failed");
   await expect(failed.getByRole("button", { name: "Start", exact: true })).toBeDisabled();
-  await expect(page.getByText("Project reserved · server operations are blocked")).toBeVisible();
-  await expect(page.getByText("Held by: an agent.")).toBeHidden();
-  await page.getByText("Claim details").click();
-  await expect(page.getByText("Held by: an agent.")).toBeVisible();
+  await expect(failed.getByText("Reserved", { exact: true })).toBeVisible();
+  const claim = page.locator('[data-registration-strip="web"] [data-claim="other"]');
+  await expect(claim).toContainText(translate("en", "strip.claimOther"));
+  await expect(claim).toContainText("feature/alternate");
+  await expect(claim).not.toContainText("Held by:");
+  await claim.getByRole("button", { name: translate("en", "strip.readClaim"), exact: true }).click();
+  await expect(claim).toContainText("Held by: an agent.");
   expect(requests).toEqual([]);
 });
