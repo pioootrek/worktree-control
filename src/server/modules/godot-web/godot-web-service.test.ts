@@ -99,7 +99,8 @@ describe("GodotWebService", () => {
     expect(f.runs()[0].phase).toBe("queued");
 
     await f.jobs.cancel(heavy.id, "local-user");
-    await vi.waitFor(() => expect(f.runs()[0].phase).toBe("passed"), { timeout: 10_000 });
+    // A dirty source never counts as passed, so check that the export process itself ran.
+    await vi.waitFor(() => expect(f.runs()[0].source.processOutcome).toBe("passed"), { timeout: 10_000 });
   }, 20_000);
 
   it("drains a finalized cancelled export after normal history retention removes its details", async () => {
