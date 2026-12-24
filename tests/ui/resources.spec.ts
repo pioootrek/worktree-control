@@ -152,3 +152,21 @@ test("a server over its memory threshold is the first thing the page says", asyn
   await expect(drawer).toContainText("250%");
   await expect(drawer.getByRole("button", { name: "Copy path", exact: true })).toHaveCount(1);
 });
+
+test("arrows, j and k move between the rows of storage and servers, and Enter opens the one with the focus", async ({ page }) => {
+  const { errors } = await mountDashboard(page, fixture());
+  await page.getByRole("navigation").getByRole("button", { name: "Resources", exact: true }).click();
+  const rows = page.locator("[data-resources-dashboard]").getByRole("tabpanel").locator("tbody").getByRole("button");
+  await expect(rows).toHaveCount(10);
+  await rows.first().focus();
+  await page.keyboard.press("ArrowDown");
+  await page.keyboard.press("j");
+  await expect(rows.nth(2)).toBeFocused();
+  await page.keyboard.press("k");
+  await expect(rows.nth(1)).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(page.getByRole("dialog")).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(rows.nth(1)).toBeFocused();
+  expect(errors).toEqual([]);
+});

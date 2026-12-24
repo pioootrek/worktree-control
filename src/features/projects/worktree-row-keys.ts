@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useRef } from "react";
+import { type KeyboardEvent as ReactKeyboardEvent, useCallback, useEffect, useRef } from "react";
 
 import { singleKeysEnabled } from "@/features/commands/shortcut-setting";
 import { isModifierKey } from "@/features/commands/shortcuts";
@@ -39,4 +39,18 @@ export function useListLetters(): () => boolean {
     return () => window.removeEventListener("keydown", note, true);
   }, []);
   return useCallback(() => free.current, []);
+}
+
+/** Moves the focus between the rows of a table by the button that opens each; Enter is the button's own key. */
+export function useRowKeys(button: string): (event: ReactKeyboardEvent<HTMLElement>) => void {
+  const lettersFree = useListLetters();
+  return useCallback((event) => {
+    if (event.defaultPrevented || hasModifier(event) || event.nativeEvent.isComposing) return;
+    const buttons = [...event.currentTarget.querySelectorAll<HTMLElement>(button)];
+    const focused = buttons.findIndex(({ parentElement }) => parentElement?.closest("tr")?.contains(event.target as Node));
+    const next = focused < 0 ? null : rowStep(event.key, focused, buttons.length, lettersFree());
+    if (next === null) return;
+    event.preventDefault();
+    buttons[next].focus();
+  }, [button, lettersFree]);
 }

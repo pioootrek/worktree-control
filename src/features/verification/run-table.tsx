@@ -6,6 +6,7 @@ import { Fragment, type MouseEvent, type ReactNode } from "react";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { formatAge } from "@/components/view-state";
 import type { ConfiguredSnapshot } from "@/features/configuration/configuration-model";
+import { useRowKeys } from "@/features/projects/worktree-row-keys";
 import type { TranslationKey } from "@/i18n/messages";
 import { useI18n } from "@/i18n/provider";
 import { cn } from "@/lib/utils";
@@ -60,8 +61,9 @@ export function RunTable({ rows, group, aggregate, now, onOpen, stopFor, below }
   const { t, locale } = useI18n();
   const head = (key: TranslationKey, className?: string) => <TableHead className={cn("h-8 text-xs font-normal text-muted-foreground", className)}>{t(key)}</TableHead>;
   const columns = aggregate ? 8 : 7;
+  const onKeyDown = useRowKeys("[data-detail-identity]");
   return (
-    <div className="@container min-w-0">
+    <div className="@container min-w-0" onKeyDown={onKeyDown}>
       <div className="overflow-hidden rounded-lg border">
         <Table className="block @4xl:table @4xl:table-fixed">
           <TableHeader className="hidden @4xl:table-header-group">
