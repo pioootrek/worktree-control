@@ -1,5 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
-import { dashboardFixture, fixtureRunId, fixtureRunTime, mountDashboard, testRunFixture } from "./dashboard-fixture";
+import { dashboardFixture, emitChange, fixtureRunId, fixtureRunTime, mountDashboard, testRunFixture } from "./dashboard-fixture";
 
 // The sheet focuses its first control on opening: the run status's refresh (D3-7), which stays enabled while it reads.
 
@@ -118,7 +118,7 @@ test("resource detail falls back to search when a refresh removes its worktree",
   await expect(page.getByRole("dialog")).toBeVisible();
   data.projects[0].worktrees = [];
   data.projects[0].storage = [];
-  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await emitChange(page, ["topology"], ["web"]);
   await expect(page.getByRole("dialog")).toBeHidden();
   await expect(screen.getByRole("searchbox", { name: "Search resources" })).toBeFocused();
 });

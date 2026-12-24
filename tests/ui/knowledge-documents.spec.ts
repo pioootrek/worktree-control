@@ -1,7 +1,7 @@
 import { expect, test, type Page, type Request as PageRequest } from "@playwright/test";
 import { readFile } from "node:fs/promises";
 import type { KnowledgeAttachment } from "@/shared/contracts/knowledge-attachments";
-import { dashboardFixture, FIXTURE_INSTALLATION_TOKEN } from "./dashboard-fixture";
+import { dashboardFixture, emitKnowledgeChange, FIXTURE_INSTALLATION_TOKEN } from "./dashboard-fixture";
 import {
   attachmentTransportProblems, createKnowledgeOperations, KNOWLEDGE_ATTACHMENT_NAMES, KNOWLEDGE_OPERATION_NAMES, knowledgeAttachmentDownload, knowledgeAttachmentFile,
   knowledgeRefusal, knowledgeRegistryProject, mountKnowledgeDashboard, sha256Hex, type KnowledgeAttachmentFields,
@@ -97,7 +97,7 @@ async function mountDocuments(page: Page) {
 }
 
 async function refreshKnowledge(page: Page, projectIds = ["knowledge-only"]) {
-  await page.evaluate(ids => (window as unknown as { fixtureEvents: { emit: (event: string, value: unknown) => void } }).fixtureEvents.emit("knowledge-changed", { projectIds: ids }), projectIds);
+  await emitKnowledgeChange(page, projectIds);
 }
 
 test("Markdown document opens by URL, links only to an authorized sibling, and Back restores the note", async ({ page }) => {

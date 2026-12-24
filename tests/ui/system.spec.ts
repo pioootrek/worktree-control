@@ -3,11 +3,12 @@ import { expect, test, type Page } from "@playwright/test";
 import { translate, type TranslationKey } from "../../src/i18n/messages";
 import { DEFAULT_GODOT_WEB_CONFIG, type WebExportStatus } from "../../src/shared/contracts/godot-web";
 import type { ProjectPermission } from "../../src/shared/contracts/operations";
+import { systemMutationIds } from "../../src/shared/contracts/system-operations";
 import {
   ADMIN_INSTALLATION_PERMISSIONS, FIXTURE_PROJECT_ID, fixtureRegistration, mountAccount,
   type AccountFixture, type AccountFixtureOptions, type FixtureRegistration, type FixtureRegistrationSystem,
 } from "./account-fixture";
-import { dashboardFixture, FIXTURE_INSTALLATION_TOKEN, mountDashboard } from "./dashboard-fixture";
+import { dashboardFixture, emitChange, FIXTURE_INSTALLATION_TOKEN, mountDashboard } from "./dashboard-fixture";
 import { mcpDiagnosticsFixture } from "./mcp-sessions-fixture";
 import { storageMeasurement, systemRefusal, type FixtureSystem } from "./system-fixture";
 
@@ -27,11 +28,7 @@ const WORKTREE = "/fixture/web";
 /** Real time for whatever the page would still send. */
 const settle = (ms = 400) => new Promise(resolve => setTimeout(resolve, ms));
 const sent = (system: FixtureSystem, operation: string) => system.calls.filter(call => call.operation === operation);
-const emitChange = (page: Page, kinds: string[], revision: number) => page.evaluate(({ kinds, revision }) => {
-  (window as unknown as { fixtureEvents: { emit(type: string, data: unknown): void } }).fixtureEvents.emit(
-    "changed", { epoch: "fixture", revision, kinds, projectIds: ["web"], allProjects: false, at: "2026-01-01T12:00:01.000Z" },
-  );
-}, { kinds, revision });
+const writes = (system: FixtureSystem) => system.calls.filter(call => (systemMutationIds as readonly string[]).includes(call.operation));
 
 /** The deletion confirmation: a refusal, a lost answer and the same decision again, whichever dashboard shows it. */
 async function refusedThenUncertainDeletion(page: Page, system: FixtureSystem) {
@@ -94,17 +91,17 @@ test("Installation: an unmeasured worktree says so and is measured only on reque
   await expect(panel).toHaveAttribute("data-storage-panel", "unmeasured");
   await expect(panel).toContainText(en("storage.unmeasured"));
   await settle();
-  expect(system.calls).toEqual([]);
+  expect(writes(system)).toEqual([]);
 
   await panel.getByRole("button", { name: en("storage.measure"), exact: true }).click();
   await expect(panel).toHaveAttribute("data-storage-panel", "pending");
   await expect(panel.getByRole("button", { name: en("storage.deleteNext"), exact: true })).toBeDisabled();
   data.projects[0]!.storage = [storageMeasurement(WORKTREE, 5 * MIB)];
-  await emitChange(page, ["storage"], 1);
+  await emitChange(page, ["storage"], ["web"]);
   await expect(panel).toHaveAttribute("data-storage-panel", "available");
   await expect(panel.getByRole("button", { name: en("storage.refresh"), exact: true })).toBeEnabled();
   await settle();
-  expect(system.calls).toMatchObject([{
+  expect(writes(system)).toMatchObject([{
     operation: "storage.refresh", body: { registrationId: "web", expectedMappingVersion: 1, worktreePath: WORKTREE },
     idempotencyKey: expect.stringMatching(KEY), authorization: `Bearer ${FIXTURE_INSTALLATION_TOKEN}`, productToken: null, coordination: expect.any(String),
   }]);
@@ -129,7 +126,7 @@ test("Installation: a failed log read keeps the lines read before it and says th
   const viewer = page.locator("[data-log-console]");
   await expect(viewer.locator("[data-log-lines]")).toContainText("fixture ready");
   system.override = () => systemRefusal("unavailable", 503, "database_unavailable", null, "retry");
-  await emitChange(page, ["runtime"], 1);
+  await emitChange(page, ["runtime"], ["web"]);
   await expect(viewer.locator("[data-log-failure]")).toContainText(en("system.read.unavailable"));
   await expect(viewer.locator("[data-log-failure]")).toContainText(en("logsView.stale"));
   await expect(viewer.locator("[data-log-lines]")).toContainText("fixture ready");

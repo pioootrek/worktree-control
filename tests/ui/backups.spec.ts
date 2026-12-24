@@ -1,5 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
-import { dashboardFixture, FIXTURE_INSTALLATION_TOKEN, mountDashboard } from "./dashboard-fixture";
+import { dashboardFixture, FIXTURE_INSTALLATION_TOKEN, mountDashboard, openedStreams } from "./dashboard-fixture";
 import { openSystemDialog, selectLanguage } from "./shell-actions";
 import type { BackupOverview } from "../../src/shared/contracts/backups";
 import { translate } from "../../src/i18n/messages";
@@ -136,7 +136,7 @@ test("an installation token session offers the installation-backup menu", async 
 });
 test("open session has no installation-backup menu, even after a linked installation token was discarded", async ({ page }) => {
   const data = dashboardFixture();
-  data.authentication = { mode: "open", listen: "127.0.0.1:47831" };
+  data.listen = "127.0.0.1:47831";
   await mountDashboard(page, data, { openMode: true });
   await expect(page.locator('[data-project-id="web"]')).toBeVisible();
   await openSystemMenu(page);
@@ -164,7 +164,7 @@ test("a legacy pairing credential is refused before it is sent: sign-in, and no 
   await expect(page.getByRole("dialog")).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Create now", exact: true })).toHaveCount(0);
   expect(await page.evaluate(() => sessionStorage.getItem("worktree-control-token"))).toBeNull();
-  expect(await page.evaluate(() => (window as unknown as { fixtureEvents: { opened: number } }).fixtureEvents.opened)).toBe(0);
+  expect(await openedStreams(page)).toBe(0);
   expect(operations).toEqual([]);
   expect(sent).toEqual([]);
   expect(carried).toEqual([]);

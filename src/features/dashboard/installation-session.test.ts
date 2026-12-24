@@ -51,7 +51,14 @@ describe("registrationParents", () => {
     expect([...parents]).toEqual([["api", "k-web"], ["web", "k-web"], ["solo", null]]);
     expect(parents.has("unlisted")).toBe(false);
     expect(registrationParents([]).size).toBe(0);
-    expect(idsOf(listedEntries([item("k-web", "Web", [registration("web")]), item(null, "Solo", [detail("solo")]), item("k-late", "Late", [registration("web")])]))).toEqual(["web", "solo"]);
+    expect(idsOf(listedEntries([item("k-web", "Web", [registration("web")]), item(null, "Solo", [detail("solo")]), item("k-late", "Late", [registration("web")])]))).toEqual(["solo", "web"]);
+  });
+
+  it("orders the entries by name whatever their case and number, and keeps the registry's order for equal names", () => {
+    const named = (id: string, name: string) => registration(id, { name });
+    expect(idsOf(listedEntries([
+      item("k-b", "B", [named("1", "beta"), named("2", "Alpha 10"), named("3", "same")]), item("k-a", "A", [named("4", "alpha 2"), named("0", "Same")]),
+    ]))).toEqual(["4", "2", "1", "3", "0"]);
   });
 });
 

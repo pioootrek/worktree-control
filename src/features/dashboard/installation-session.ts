@@ -124,7 +124,9 @@ export function registrationParents(items: readonly ProjectListItem[]): Readonly
   return parents;
 }
 
-/** Every listed registration once, in the registry's order. */
+const BY_NAME = new Intl.Collator("en", { sensitivity: "base", numeric: true });
+/** Every listed registration once, by name; the registry's own order follows IDs, which say nothing to a person. */
 export function listedEntries(items: readonly ProjectListItem[]): RegistrationEntry[] {
-  return [...new Map(entriesOf(items).reverse().map(entry => [entry.registrationId, entry])).values()].reverse();
+  return [...new Map(entriesOf(items).reverse().map(entry => [entry.registrationId, entry])).values()].reverse()
+    .sort((a, b) => BY_NAME.compare(a.name, b.name));
 }

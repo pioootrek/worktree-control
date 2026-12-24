@@ -33,7 +33,7 @@ for (const locale of ["en", "pl"] as Locale[]) for (const width of [390, 1440]) 
     await expect(page.getByRole("button", { name: /HTTPS/ })).toHaveCount(0);
     await panel.getByRole("button", { name: t("webExport.rebuild") }).click();
     await expect(page.getByRole("status").filter({ hasText: t("webExport.rebuildRequested", { name: "Fixture Godot Web" }) })).toBeVisible();
-    expect(system.calls.at(-1)).toMatchObject({ operation: "godot_web.rebuild", body: { registrationId: "web", expectedMappingVersion: 1 }, idempotencyKey: expect.stringMatching(/^[0-9a-f]{48}$/) });
+    expect(system.calls.find(call => call.operation === "godot_web.rebuild")).toMatchObject({ body: { registrationId: "web", expectedMappingVersion: 1 }, idempotencyKey: expect.stringMatching(/^[0-9a-f]{48}$/) });
     await page.screenshot({ path: test.info().outputPath(`godot-web-${locale}-${width}.png`), fullPage: true, animations: "disabled" });
 
     const settings = page.getByRole("button", { name: t("godotWeb.settings") });
@@ -68,8 +68,7 @@ test("opts a stopped verification-only Godot project into a project-command expo
   await dialog.getByRole("switch", { name: t("godotWeb.liveReload") }).click();
   await dialog.getByRole("button", { name: t("godotWeb.save") }).click();
   await expect(dialog).toBeHidden();
-  expect(system.calls.at(-1)).toMatchObject({
-    operation: "godot_web.configure",
+  expect(system.calls.find(call => call.operation === "godot_web.configure")).toMatchObject({
     body: { registrationId: "web", expectedMappingVersion: 1, config: {
       exporter: { kind: "command", command: ["bash", "scripts/project.sh", "export-playable-web"], outputDirectory: "exports/playable-web" },
       watch: { paths: ["game", "scenes", "project.godot"], ignore: [], debounceMs: 750 },

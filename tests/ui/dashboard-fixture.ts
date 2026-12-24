@@ -679,7 +679,7 @@ export async function mountDashboard(
   const accessToken = options.accessToken ?? FIXTURE_INSTALLATION_TOKEN;
   const acceptedTokens = options.acceptedTokens ?? [accessToken];
   const registry = options.registry ?? {};
-  const openMode = options.openMode ?? false;
+  let openMode = options.openMode ?? false;
   const operations: FixtureOperationCall[] = [];
   /** The `runtime.metrics` polls, which `operations` leaves out. */
   const metricsCalls: FixtureOperationCall[] = [];
@@ -1057,5 +1057,9 @@ export async function mountDashboard(
   });
   await options.beforeGoto?.();
   await page.goto(options.openWithToken === false ? `${origin}/` : `${origin}/#token=${accessToken}`);
-  return { requests, errors, operations, scans, metricsCalls, coordination, mutations, configuration, tests, system, events };
+  return {
+    requests, errors, operations, scans, metricsCalls, coordination, mutations, configuration, tests, system, events,
+    /** The installation runs in open mode from now on: a request with a credential is refused as such. */
+    openInstallation: () => { openMode = true; },
+  };
 }

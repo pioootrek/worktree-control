@@ -1,7 +1,7 @@
 import { expect, test, type Page } from "@playwright/test";
 import { translate, type Locale } from "../../src/i18n/messages";
 import { storageKey } from "../../src/lib/browser-storage";
-import { dashboardFixture, mountDashboard } from "./dashboard-fixture";
+import { dashboardFixture, mountDashboard, openStreams } from "./dashboard-fixture";
 import { selectLanguage } from "./shell-actions";
 
 /**
@@ -75,7 +75,7 @@ async function mount(page: Page, origin: string) {
   const project = data.projects[0].project;
   // The session has started and stored its bearer before any baseline is taken.
   await expect(page.locator(`[data-project-id="${project.id}"]`).getByText(project.name, { exact: true })).toBeVisible();
-  await expect.poll(() => page.evaluate(() => (window as unknown as { fixtureEvents: { active: number } }).fixtureEvents.active)).toBe(1);
+  await expect.poll(() => openStreams(page)).toBe(1);
   const probe = () => page.evaluate(() => (window as unknown as { vaultProbe: VaultProbe }).vaultProbe);
   return { project, vaultCalls, sent, probe, errors: shell.errors };
 }

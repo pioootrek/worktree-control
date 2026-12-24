@@ -49,7 +49,7 @@ function SnapshotLogConsole({ snapshot, session, ...view }: { snapshot: Configur
   const { project, runtime } = snapshot;
   const revision = useChangeRevision(["runtime"], project.id);
   // A server that never ran has no lines to ask for.
-  const enabled = runtime.phase !== "stopped" || snapshot.discovery.result === "unavailable" || snapshot.worktrees.some((w) => w.insights?.lastLaunchedAt);
+  const enabled = runtime.phase !== "stopped" || runtime.startedAt !== null || snapshot.discovery.result === "unavailable" || snapshot.worktrees.some((w) => w.insights?.lastLaunchedAt);
   const logs = useRuntimeLogs(session, project.id, `${revision}:${runtime.phase}`, enabled);
   return <LogConsole {...view} name={project.name} registrationId={project.id} port={project.port} phase={runtime.phase} startedAt={runtime.startedAt}
     noServer={withoutServer(snapshot)} place={snapshot.worktrees.find((w) => w.path === runtime.worktreePath)?.branch ?? runtime.worktreePath} logs={enabled ? logs : NO_LOGS} />;
