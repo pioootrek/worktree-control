@@ -1,13 +1,18 @@
 "use client";
 
-import { useEffect, useId, useState } from "react";
+import { ChevronRight, RefreshCw } from "lucide-react";
+import { Fragment, useEffect, useId, useState } from "react";
+
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { useI18n } from "@/i18n/provider";
-import type { Locale, Translate } from "@/i18n/messages";
+import { ViewEmpty, ViewLoading } from "@/components/view-state";
 import { bytes } from "@/features/storage/resource-summary";
-import { closeReasonText, qualifyingIdleMs, remainingLifetimeMs, sortSessions, type McpDiagnosticsRead, type McpSessionView, type McpSnapshotView, type SessionSort } from "./session-summary";
+import { Disclosure, Figures } from "@/features/system/disclosure";
+import type { Translate } from "@/i18n/messages";
+import { useI18n } from "@/i18n/provider";
+import { closeReasonText, formatDuration, qualifyingIdleMs, remainingLifetimeMs, sortSessions, type McpDiagnosticsRead, type McpSessionView, type McpSnapshotView, type SessionSort } from "./session-summary";
 
 function stateLabel(session: McpSessionView, t: Translate) {
   const state = !session.initialized && !session.closed ? t("mcpSessions.initializing") : session.state === "open" ? t("mcpSessions.state.open") : session.state === "draining" ? t("mcpSessions.state.draining") : t("mcpSessions.state.closed");
@@ -17,64 +22,150 @@ function stateLabel(session: McpSessionView, t: Translate) {
 function renewalLabel(value: string, t: Translate) {
   return value === "renewing" ? t("mcpSessions.renewing") : value === "stopped-idle" ? t("mcpSessions.stopped-idle") : t("mcpSessions.none");
 }
+
+const Hint = ({ children }: { children: string }) => <p className="max-w-prose text-xs text-pretty text-muted-foreground">{children}</p>;
+
 /**
  * The shared `/mcp` + `/mcp/operations` budget. Absent (older controller) and
  * null (unreadable) are both unknown, never zero. Places below a limit are
  * shown as occupancy only; admission can still refuse.
  */
-function SharedCapacity({ coordination, now, t, locale, date }: { coordination: McpSnapshotView["coordination"]; now: number; t: Translate; locale: Locale; date: (at: string) => string }) {
-  const headingId = useId();
+function SharedCapacity({ coordination: c, now }: { coordination: McpSnapshotView["coordination"]; now: number }) {
+  const { t, locale } = useI18n();
+  const title = t("mcpSessions.shared.title");
+  if (!c) return (
+    <Disclosure title={title} value={t("mcpSessions.unknown")} data-mcp-coordination={c === null ? "unavailable" : "absent"}>
+      <Hint>{t(c === null ? "mcpSessions.shared.unavailable" : "mcpSessions.shared.notReported")}</Hint>
+    </Disclosure>
+  );
   const count = (value: number) => value.toLocaleString(locale);
   const ratio = (value: number, limit: number) => `${count(value)} / ${count(limit)}`;
-  const heading = <h3 id={headingId} className="text-sm font-semibold">{t("mcpSessions.shared.title")}</h3>;
-  if (!coordination) return <section data-mcp-coordination={coordination === null ? "unavailable" : "absent"} aria-labelledby={headingId} className="space-y-1">
-    {heading}<p className="text-sm">{t(coordination === null ? "mcpSessions.shared.unavailable" : "mcpSessions.shared.notReported")}</p>
-  </section>;
-  const c = coordination;
   const refill = (ms: number) => (ms / 1000).toLocaleString(locale, { maximumFractionDigits: 1 });
   const oldest = c.oldestUnusedSeconds !== null ? t("mcpSessions.shared.oldest", { age: count(c.oldestUnusedSeconds), deadline: count(c.firstUseSeconds) })
     : c.unused === 0 ? t("mcpSessions.shared.oldestNone") : t("mcpSessions.shared.oldestUnknown");
-  const row = (label: string, value: string, note?: string) => <div className="flex min-w-0 flex-wrap items-baseline justify-between gap-x-3"><dt className="min-w-0">{label}</dt><dd className="font-mono">{value}</dd>{note ? <dd className="w-full text-xs text-muted-foreground">{note}</dd> : null}</div>;
-  return <section data-mcp-coordination="reported" aria-labelledby={headingId} className="space-y-3">
-    <div>{heading}<p className="text-xs text-muted-foreground">{t("mcpSessions.shared.scope", { at: date(c.observedAt), seconds: Math.floor(Math.max(0, now - Date.parse(c.observedAt)) / 1000) })}</p></div>
-    <dl className="grid grid-cols-2 gap-3 sm:grid-cols-3">
-      <div data-shared-reading="slots" className="min-w-0"><dt className="text-xs text-muted-foreground">{t("mcpSessions.shared.slots")}</dt><dd className="font-mono text-lg">{ratio(c.slots, c.limit)}</dd></div>
-      <div data-shared-reading="owner" className="min-w-0"><dt className="text-xs text-muted-foreground">{t("mcpSessions.shared.owner")}</dt><dd className="font-mono text-lg">{ratio(c.largestOwnerSlots, c.ownerLimit)}</dd></div>
-      <div data-shared-reading="unused" className="col-span-2 min-w-0 sm:col-span-1"><dt className="text-xs text-muted-foreground">{t("mcpSessions.shared.unused")}</dt><dd><span className="font-mono text-lg">{count(c.unused)}</span><p className="text-xs text-muted-foreground">{oldest}</p></dd></div>
-    </dl>
-    <p className="max-w-3xl text-xs text-muted-foreground">{t("mcpSessions.shared.caveat")}</p>
-    <details><summary className="cursor-pointer text-sm font-medium">{t("mcpSessions.shared.breakdown")}</summary>
-      <dl className="mt-2 max-w-md space-y-1 text-sm">
-        {row(t("mcpSessions.shared.legacy"), count(c.legacy))}
-        {row(t("mcpSessions.shared.pending"), count(c.pending))}
-        {row(t("mcpSessions.shared.live"), count(c.live), t("mcpSessions.shared.liveUnused", { count: count(c.unused) }))}
-        {row(t("mcpSessions.shared.draining"), count(c.draining))}
-        {row(t("mcpSessions.shared.total"), ratio(c.slots, c.limit))}
-      </dl>
-      <p className="mt-2 max-w-3xl text-xs text-muted-foreground">{t("mcpSessions.shared.breakdownHint")}</p>
-    </details>
-    <details><summary className="cursor-pointer text-sm font-medium">{t("mcpSessions.shared.admissions")}</summary>
-      <div className="mt-2 grid gap-4 text-sm md:grid-cols-2">
-        <div className="min-w-0 space-y-1"><h4 className="font-medium">{t("mcpSessions.shared.decisions")}</h4><dl className="max-w-md space-y-1">
-          {row(t("mcpSessions.shared.admitted"), count(c.attempts.admitted))}
-          {row(t("mcpSessions.shared.rateRefused"), count(c.attempts.rateRefused))}
-          {row(t("mcpSessions.shared.ownerRefused"), count(c.attempts.ownerRefused))}
-          {row(t("mcpSessions.shared.globalRefused"), count(c.attempts.globalRefused))}
-        </dl><p className="text-xs text-muted-foreground">{t("mcpSessions.shared.decisionsHint")}</p></div>
-        <div className="min-w-0 space-y-1"><h4 className="font-medium">{t("mcpSessions.shared.limiter")}</h4><dl className="max-w-md space-y-1">
-          {row(t("mcpSessions.shared.ownerBurst"), t("mcpSessions.shared.burst", { count: count(c.limiter.ownerBurst), seconds: refill(c.limiter.ownerRefillMs) }))}
-          {row(t("mcpSessions.shared.globalBurst"), t("mcpSessions.shared.burst", { count: count(c.limiter.globalBurst), seconds: refill(c.limiter.globalRefillMs) }))}
-          {row(t("mcpSessions.shared.trackedOwners"), ratio(c.limiter.trackedOwners, c.limiter.maxOwners))}
-        </dl><p className="text-xs text-muted-foreground">{t("mcpSessions.shared.limiterHint")}</p></div>
+  return (
+    <Disclosure title={title} value={ratio(c.slots, c.limit)} data-mcp-coordination="reported">
+      <Hint>{t("mcpSessions.shared.scope", { at: new Date(c.observedAt).toLocaleString(locale), seconds: Math.floor(Math.max(0, now - Date.parse(c.observedAt)) / 1000) })}</Hint>
+      <Figures items={[
+        { label: t("mcpSessions.shared.owner"), value: ratio(c.largestOwnerSlots, c.ownerLimit) },
+        { label: t("mcpSessions.shared.unused"), value: count(c.unused), note: oldest },
+      ]} />
+      <Hint>{t("mcpSessions.shared.caveat")}</Hint>
+      <div className="grid gap-2">
+        <h4 className="text-sm font-medium">{t("mcpSessions.shared.breakdown")}</h4>
+        <Figures items={[
+          { label: t("mcpSessions.shared.legacy"), value: count(c.legacy) },
+          { label: t("mcpSessions.shared.pending"), value: count(c.pending) },
+          { label: t("mcpSessions.shared.live"), value: count(c.live) },
+          { label: t("mcpSessions.shared.draining"), value: count(c.draining) },
+        ]} />
+        <Hint>{t("mcpSessions.shared.breakdownHint")}</Hint>
       </div>
-    </details>
-  </section>;
+      <div className="grid gap-2">
+        <h4 className="text-sm font-medium">{t("mcpSessions.shared.decisions")}</h4>
+        <Figures items={[
+          { label: t("mcpSessions.shared.admitted"), value: count(c.attempts.admitted) },
+          { label: t("mcpSessions.shared.rateRefused"), value: count(c.attempts.rateRefused) },
+          { label: t("mcpSessions.shared.ownerRefused"), value: count(c.attempts.ownerRefused) },
+          { label: t("mcpSessions.shared.globalRefused"), value: count(c.attempts.globalRefused) },
+        ]} />
+        <Hint>{t("mcpSessions.shared.decisionsHint")}</Hint>
+      </div>
+      <div className="grid gap-2">
+        <h4 className="text-sm font-medium">{t("mcpSessions.shared.limiter")}</h4>
+        <Figures items={[
+          { label: t("mcpSessions.shared.ownerBurst"), value: t("mcpSessions.shared.burst", { count: count(c.limiter.ownerBurst), seconds: refill(c.limiter.ownerRefillMs) }) },
+          { label: t("mcpSessions.shared.globalBurst"), value: t("mcpSessions.shared.burst", { count: count(c.limiter.globalBurst), seconds: refill(c.limiter.globalRefillMs) }) },
+          { label: t("mcpSessions.shared.trackedOwners"), value: ratio(c.limiter.trackedOwners, c.limiter.maxOwners) },
+        ]} />
+        <Hint>{t("mcpSessions.shared.limiterHint")}</Hint>
+      </div>
+    </Disclosure>
+  );
 }
+
+/** The retained sessions of the legacy endpoint, claim holders first; a row opens the rest of what is known of it. */
+function SessionTable({ snapshot, now }: { snapshot: McpSnapshotView; now: number }) {
+  const { t, locale } = useI18n();
+  const id = useId();
+  const [query, setQuery] = useState("");
+  const [sort, setSort] = useState<SessionSort>({ field: "claims", descending: true });
+  const [opened, setOpened] = useState<readonly number[]>([]);
+  const words = query.trim().toLowerCase();
+  const rows = sortSessions(snapshot.sessions, sort, now)
+    .filter(session => `#${session.label} ${stateLabel(session, t)} ${renewalLabel(session.renewalPolicyState, t)}`.toLowerCase().includes(words));
+
+  const date = (at: string) => new Date(at).toLocaleString(locale);
+  const changeSort = (field: SessionSort["field"]) => setSort(current => ({ field, descending: current.field === field ? !current.descending : true }));
+  const sortHead = (field: SessionSort["field"], className: string) => (
+    <TableHead scope="col" className={className} aria-sort={sort.field === field ? sort.descending ? "descending" : "ascending" : "none"}>
+      <Button variant="ghost" size="sm" className="-ml-2 px-2" aria-label={t(field === "claims" ? "mcpSessions.sortClaims" : "mcpSessions.sortIdle")} onClick={() => changeSort(field)}>
+        {t(field === "claims" ? "mcpSessions.claims" : "mcpSessions.idle")}<span aria-hidden>{sort.field === field ? sort.descending ? "↓" : "↑" : ""}</span>
+      </Button>
+    </TableHead>
+  );
+  const idle = (session: McpSessionView) => { const age = qualifyingIdleMs(session, now); return age === null ? t("mcpSessions.never") : formatDuration(age); };
+  const details = (session: McpSessionView) => [
+    { label: t("mcpSessions.closeDue"), value: session.closeDueAt ? formatDuration(Date.parse(session.closeDueAt) - now) : t("mcpSessions.none"), note: session.closeDueAt && session.closeDueReason ? closeReasonText(session.closeDueReason, t) : undefined },
+    { label: t("mcpSessions.lifetime"), value: formatDuration(remainingLifetimeMs(session, snapshot.policy.absoluteLifetimeSeconds, now)) },
+    { label: t("mcpSessions.created"), value: date(session.createdAt) },
+    { label: t("mcpSessions.activity"), value: session.lastQualifyingActivityAt ? date(session.lastQualifyingActivityAt) : t("mcpSessions.never") },
+    { label: t("mcpSessions.renewal"), value: `${renewalLabel(session.renewalPolicyState, t)} · ${session.renewalTimers}`, note: t("mcpSessions.skipped", { count: session.renewalsSkippedByPolicy }) },
+    { label: t("mcpSessions.responses"), value: `${session.openResponses} / ${session.sseResponses}` },
+    { label: t("mcpSessions.operations"), value: session.operations },
+    { label: t("mcpSessions.waiters"), value: session.statusWaits?.waiters ?? t("mcpSessions.unknown") },
+  ];
+
+  if (!snapshot.sessions.length) return <ViewEmpty title={t("mcpSessions.empty")} />;
+  return (
+    <div className="grid min-w-0 gap-2">
+      <Input type="search" data-view-search aria-label={t("mcpSessions.search")} placeholder={t("mcpSessions.searchHint")} className="max-w-sm" value={query} onChange={event => setQuery(event.target.value)} />
+      {rows.length ? (
+        <div className="overflow-hidden rounded-lg border">
+          <Table className="table-fixed">
+            <caption className="sr-only">{t("mcpSessions.title")}</caption>
+            <TableHeader>
+              <TableRow>
+                <TableHead scope="col">{t("mcpSessions.label")}</TableHead>
+                {sortHead("claims", "w-20 sm:w-28")}
+                {sortHead("idle", "w-28 sm:w-44")}
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {rows.map(session => {
+                const open = opened.includes(session.label);
+                const detailId = `${id}-${session.label}`;
+                return (
+                  <Fragment key={session.label}>
+                    <TableRow data-session-label={session.label} className="relative">
+                      <TableCell className="whitespace-normal">
+                        <button type="button" aria-expanded={open} aria-controls={open ? detailId : undefined} aria-label={t("mcpSessions.detailsFor", { label: session.label })}
+                          className="group flex items-center gap-1 rounded-sm font-mono text-xs font-medium outline-none after:absolute after:inset-0 focus-visible:after:ring-2 focus-visible:after:ring-ring focus-visible:after:ring-inset"
+                          onClick={() => setOpened(open ? opened.filter(label => label !== session.label) : [...opened, session.label])}>
+                          <ChevronRight aria-hidden className="size-3.5 text-muted-foreground transition-transform duration-150 group-aria-expanded:rotate-90 motion-reduce:transition-none" />#{session.label}
+                        </button>
+                        <p className="pl-4.5 text-xs text-muted-foreground">{stateLabel(session, t)}</p>
+                      </TableCell>
+                      <TableCell className="font-mono text-xs tabular-nums">{session.claims}</TableCell>
+                      <TableCell className="text-xs whitespace-normal tabular-nums">{idle(session)}</TableCell>
+                    </TableRow>
+                    {open && <TableRow id={detailId} className="hover:bg-transparent"><TableCell colSpan={3} className="p-4 whitespace-normal"><Figures items={details(session)} /></TableCell></TableRow>}
+                  </Fragment>
+                );
+              })}
+            </TableBody>
+          </Table>
+        </div>
+      ) : <ViewEmpty title={t("mcpSessions.noMatch")} action={<Button size="sm" variant="outline" onClick={() => setQuery("")}>{t("mcpSessions.clearSearch")}</Button>} />}
+      <Hint>{t("mcpSessions.coverage", { shown: rows.length, omitted: snapshot.omittedSessions })}</Hint>
+      {snapshot.truncated > 0 && <p role="status" className="text-xs font-medium">{t("mcpSessions.incomplete")}</p>}
+    </div>
+  );
+}
+
 export function McpSessionsPanel({ read, refresh }: { read: McpDiagnosticsRead; refresh: () => void }) {
   const { t, locale } = useI18n();
   const [tick, setTick] = useState(() => Date.now());
-  const [sort, setSort] = useState<SessionSort>({ field: "claims", descending: true });
-  const legacyHeadingId = useId();
   useEffect(() => {
     const interval = window.setInterval(() => setTick(Date.now()), 1000);
     return () => window.clearInterval(interval);
@@ -82,39 +173,67 @@ export function McpSessionsPanel({ read, refresh }: { read: McpDiagnosticsRead; 
   const elapsed = read.receivedAt ? Math.max(0, tick - read.receivedAt) : 0;
   const snapshot = read.body?.mcp;
   const now = snapshot ? Date.parse(snapshot.observedAt) + elapsed : tick;
-  const seconds = (ms: number) => t("mcpSessions.seconds", { seconds: Math.floor(Math.max(0, ms) / 1000) });
   const date = (at: string) => new Date(at).toLocaleString(locale);
   const stale = !!snapshot && (elapsed >= 15_000 || !!read.error);
-  const rows = snapshot ? sortSessions(snapshot.sessions, sort, now) : [];
-  const changeSort = (field: SessionSort["field"]) => setSort(current => ({ field, descending: current.field === field ? !current.descending : true }));
-  const sortButton = (field: SessionSort["field"]) => <Button variant="ghost" size="sm" aria-label={t(field === "claims" ? "mcpSessions.sortClaims" : "mcpSessions.sortIdle")} onClick={() => changeSort(field)}>{t(field === "claims" ? "mcpSessions.claims" : "mcpSessions.idle")}{sort.field === field ? sort.descending ? " ↓" : " ↑" : ""}</Button>;
-  const idle = (session: McpSessionView) => { const age = qualifyingIdleMs(session, now); return age === null ? t("mcpSessions.never") : seconds(age); };
-  const closeDue = (session: McpSessionView) => session.closeDueAt ? <>{seconds(Date.parse(session.closeDueAt) - now)}{session.closeDueReason ? <p className="text-xs text-muted-foreground">{closeReasonText(session.closeDueReason, t)}</p> : null}</> : t("mcpSessions.none");
-  return <section data-mcp-sessions className="min-w-0 space-y-4" aria-label={t("mcpSessions.title")}>
-    <div className="flex flex-wrap items-start justify-between gap-3"><div className="max-w-3xl"><h2 className="font-semibold">{t("mcpSessions.title")}</h2><p className="text-sm text-muted-foreground">{t("mcpSessions.scope")}</p></div><Button variant="outline" disabled={read.loading} onClick={refresh}>{t("mcpSessions.refresh")}</Button></div>
-    {read.error ? <Alert variant="destructive"><AlertDescription>{t(`mcpSessions.${read.error}`)}</AlertDescription></Alert> : null}
-    {stale ? <p role="status" className="text-sm font-medium">{t("mcpSessions.stale")}</p> : null}
-    {!read.body && !read.error ? <p role="status">{t("mcpSessions.loading")}</p> : null}
-    {read.body?.status === "disabled" ? <p>{t("mcpSessions.disabled")}</p> : null}
-    {snapshot ? <>
-      <p className="text-xs text-muted-foreground">{t("mcpSessions.observed", { at: date(snapshot.observedAt), seconds: Math.floor(elapsed / 1000) })}</p>
-      <SharedCapacity coordination={snapshot.coordination} now={now} t={t} locale={locale} date={date} />
-      <section data-mcp-legacy aria-labelledby={legacyHeadingId} className="space-y-3"><div><h3 id={legacyHeadingId} className="text-sm font-semibold">{t("mcpSessions.legacy.title")}</h3><p className="text-xs text-muted-foreground">{t("mcpSessions.legacy.scope")}</p></div>
-      <dl className="grid grid-cols-2 gap-3 sm:grid-cols-3 xl:grid-cols-6">{([
-        ["admission", `${snapshot.admission.admittedSessions} / ${snapshot.admission.limit}`], ["logical", snapshot.logicalSessions],
-        ["initializing", snapshot.initializingSessions], ["draining", snapshot.drainingSessions], ["connections", snapshot.connections],
-        ["claims", snapshot.claims], ["renewalTimers", snapshot.renewalTimers], ["refusals", snapshot.closeReasons["admission-refused"] ?? 0],
-      ] as const).map(([key, value]) => <div key={key}><dt className="text-xs text-muted-foreground">{t(`mcpSessions.${key}`)}</dt><dd className="font-mono text-lg">{value}</dd></div>)}</dl>
-      <p className="text-xs text-muted-foreground">{t("mcpSessions.claimScope")}</p></section>
-      <div className="space-y-2"><h3 className="text-sm font-semibold">{t("mcpSessions.controller")}</h3><p className="font-mono text-sm">RSS {bytes(snapshot.controllerProcess.rssBytes)} · CPU {snapshot.controllerProcess.cpuPercent === null ? t("mcpSessions.unknown") : `${snapshot.controllerProcess.cpuPercent.toLocaleString(locale, { maximumFractionDigits: 1 })}%`}</p><p className="text-xs text-muted-foreground">{t("mcpSessions.sample", { at: date(snapshot.controllerProcess.sampledAt), seconds: Math.floor((snapshot.processSampleAgeMs + elapsed) / 1000), interval: snapshot.processSampleIntervalMs / 1000 })}</p><p className="text-xs text-muted-foreground">{t("mcpSessions.processScope")}</p></div>
-      <details><summary className="cursor-pointer text-sm font-medium">{t("mcpSessions.policy")}</summary><dl className="mt-2 grid gap-2 text-sm sm:grid-cols-2"><div><dt>{t("mcpSessions.perCredential")}</dt><dd className="font-mono">{snapshot.admission.perCredentialLimit}</dd></div>{Object.entries(snapshot.policy).map(([key, value]) => <div key={key}><dt>{t(`mcpSessions.${key as keyof typeof snapshot.policy}`)}</dt><dd className="font-mono">{seconds(value * 1000)}</dd></div>)}</dl></details>
-      <p className="text-sm">{t("mcpSessions.coverage", { shown: rows.length, omitted: snapshot.omittedSessions })}</p>
-      {snapshot.truncated > 0 ? <p role="status" className="text-sm font-medium">{t("mcpSessions.incomplete")}</p> : null}
-      <div className="flex flex-wrap gap-2 md:hidden">{sortButton("claims")}{sortButton("idle")}</div>
-      <div className="space-y-3 md:hidden">{rows.map(session => <article key={session.label} data-session-label={session.label} className="space-y-2 rounded-lg border p-3"><p className="font-medium">{t("mcpSessions.label")} #{session.label} · {stateLabel(session, t)}</p><dl className="grid grid-cols-2 gap-2 text-sm"><div><dt>{t("mcpSessions.claims")}</dt><dd>{session.claims}</dd></div><div><dt>{t("mcpSessions.idle")}</dt><dd>{idle(session)}</dd></div><div><dt>{t("mcpSessions.responses")}</dt><dd>{session.openResponses} / {session.sseResponses}</dd></div><div><dt>{t("mcpSessions.operations")}</dt><dd>{session.operations}</dd></div></dl><details><summary className="cursor-pointer text-sm">{t("row.details")}</summary><dl className="mt-2 space-y-2 text-sm"><div><dt>{t("mcpSessions.created")}</dt><dd>{date(session.createdAt)}</dd></div><div><dt>{t("mcpSessions.activity")}</dt><dd>{session.lastQualifyingActivityAt ? date(session.lastQualifyingActivityAt) : t("mcpSessions.never")}</dd></div><div><dt>{t("mcpSessions.renewal")}</dt><dd>{renewalLabel(session.renewalPolicyState, t)} · {session.renewalTimers}<p>{t("mcpSessions.skipped", { count: session.renewalsSkippedByPolicy })}</p></dd></div><div><dt>{t("mcpSessions.closeDue")}</dt><dd>{closeDue(session)}</dd></div><div><dt>{t("mcpSessions.lifetime")}</dt><dd>{seconds(remainingLifetimeMs(session, snapshot.policy.absoluteLifetimeSeconds, now))}</dd></div><div><dt>{t("mcpSessions.waiters")}</dt><dd>{session.statusWaits?.waiters ?? t("mcpSessions.unknown")}</dd></div></dl></details></article>)}</div>
-      <div className="hidden max-w-full overflow-hidden rounded-lg border md:block"><Table className="min-w-[1200px]"><caption className="sr-only">{t("mcpSessions.title")}</caption><TableHeader><TableRow><TableHead scope="col">{t("mcpSessions.label")}</TableHead><TableHead scope="col" aria-sort={sort.field === "claims" ? sort.descending ? "descending" : "ascending" : "none"}>{sortButton("claims")}</TableHead><TableHead scope="col" aria-sort={sort.field === "idle" ? sort.descending ? "descending" : "ascending" : "none"}>{sortButton("idle")}</TableHead>{(["created", "activity", "transport", "responses", "operations", "renewal", "closeDue", "lifetime", "waiters"] as const).map(key => <TableHead key={key} scope="col">{t(`mcpSessions.${key}`)}</TableHead>)}</TableRow></TableHeader><TableBody>{rows.map(session => <TableRow key={session.label} data-session-label={session.label}><TableCell className="font-mono">#{session.label}</TableCell><TableCell>{session.claims}</TableCell><TableCell className="whitespace-nowrap">{idle(session)}</TableCell><TableCell className="text-xs">{date(session.createdAt)}</TableCell><TableCell className="text-xs">{session.lastQualifyingActivityAt ? date(session.lastQualifyingActivityAt) : t("mcpSessions.never")}</TableCell><TableCell>{stateLabel(session, t)}</TableCell><TableCell>{session.openResponses} / {session.sseResponses}</TableCell><TableCell>{session.operations}</TableCell><TableCell>{renewalLabel(session.renewalPolicyState, t)} · {session.renewalTimers}<p className="text-xs text-muted-foreground">{t("mcpSessions.skipped", { count: session.renewalsSkippedByPolicy })}</p></TableCell><TableCell>{closeDue(session)}</TableCell><TableCell className="whitespace-nowrap">{seconds(remainingLifetimeMs(session, snapshot.policy.absoluteLifetimeSeconds, now))}</TableCell><TableCell>{session.statusWaits?.waiters ?? t("mcpSessions.unknown")}</TableCell></TableRow>)}</TableBody></Table></div>
-      {!rows.length ? <p className="text-sm text-muted-foreground">{t("mcpSessions.empty")}</p> : null}
-      <div className="space-y-2"><h3 className="text-sm font-semibold">{t("mcpSessions.history")}</h3><p className="text-xs text-muted-foreground">{t("mcpSessions.historyHint")}</p><ul className="space-y-2 text-sm">{[...snapshot.recentClosures].reverse().map((closure, index) => <li key={`${closure.at}-${index}`} className="flex flex-wrap gap-x-3"><time dateTime={closure.at}>{date(closure.at)}</time><span>{closeReasonText(closure.reason, t)}</span><span>{t("mcpSessions.operations")}: {closure.operationsAtClose}</span></li>)}</ul>{!snapshot.recentClosures.length ? <p className="text-sm text-muted-foreground">{t("mcpSessions.historyEmpty")}</p> : null}<details><summary className="cursor-pointer text-sm">{t("mcpSessions.totals")}</summary><dl className="mt-2 grid gap-2 text-sm sm:grid-cols-2">{Object.entries(snapshot.closeReasons).map(([reason, count]) => <div key={reason}><dt>{closeReasonText(reason, t)}</dt><dd>{count}</dd></div>)}</dl></details></div>
-    </> : null}
-  </section>;
+  const cpu = snapshot?.controllerProcess.cpuPercent ?? null;
+
+  return (
+    <section data-mcp-sessions className="grid min-w-0 gap-4" aria-label={t("mcpSessions.title")}>
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="min-w-0">
+          <h2 className="font-semibold">{t("mcpSessions.title")}</h2>
+          {snapshot && <p className="text-xs text-muted-foreground tabular-nums">{t("mcpSessions.observed", { at: date(snapshot.observedAt), seconds: Math.floor(elapsed / 1000) })}</p>}
+        </div>
+        <Button variant="outline" size="sm" disabled={read.loading} onClick={refresh}><RefreshCw aria-hidden />{t("mcpSessions.refresh")}</Button>
+      </div>
+      {read.error && <Alert variant="destructive"><AlertDescription>{t(`mcpSessions.${read.error}`)}</AlertDescription></Alert>}
+      {stale && <p role="status" className="text-sm font-medium">{t("mcpSessions.stale")}</p>}
+      {!read.body && !read.error && <ViewLoading shape="table" label={t("mcpSessions.loading")} />}
+      {read.body?.status === "disabled" && <ViewEmpty title={t("mcpSessions.disabled")} />}
+      {snapshot && <>
+        <SessionTable snapshot={snapshot} now={now} />
+        <div className="border-b">
+          <SharedCapacity coordination={snapshot.coordination} now={now} />
+          <Disclosure title={t("mcpSessions.legacy.title")} value={`${snapshot.admission.admittedSessions} / ${snapshot.admission.limit}`} data-mcp-legacy>
+            <Hint>{t("mcpSessions.legacy.scope")}</Hint>
+            <Figures items={([
+              ["logical", snapshot.logicalSessions], ["initializing", snapshot.initializingSessions], ["draining", snapshot.drainingSessions],
+              ["connections", snapshot.connections], ["claims", snapshot.claims], ["renewalTimers", snapshot.renewalTimers],
+              ["refusals", snapshot.closeReasons["admission-refused"] ?? 0],
+            ] as const).map(([key, value]) => ({ label: t(`mcpSessions.${key}`), value }))} />
+            <Hint>{t("mcpSessions.claimScope")}</Hint>
+          </Disclosure>
+          <Disclosure title={t("mcpSessions.controller")} value={`RSS ${bytes(snapshot.controllerProcess.rssBytes)} · CPU ${cpu === null ? t("mcpSessions.unknown") : `${cpu.toLocaleString(locale, { maximumFractionDigits: 1 })}%`}`}>
+            <Hint>{t("mcpSessions.sample", { at: date(snapshot.controllerProcess.sampledAt), seconds: Math.floor((snapshot.processSampleAgeMs + elapsed) / 1000), interval: snapshot.processSampleIntervalMs / 1000 })}</Hint>
+            <Hint>{t("mcpSessions.processScope")}</Hint>
+          </Disclosure>
+          <Disclosure title={t("mcpSessions.policy")}>
+            <Figures items={[
+              { label: t("mcpSessions.perCredential"), value: snapshot.admission.perCredentialLimit },
+              ...Object.entries(snapshot.policy).map(([key, value]) => ({ label: t(`mcpSessions.${key as keyof typeof snapshot.policy}`), value: formatDuration(value * 1000) })),
+            ]} />
+          </Disclosure>
+          <Disclosure title={t("mcpSessions.history")} value={snapshot.recentClosures.length}>
+            {snapshot.recentClosures.length ? (
+              <ul className="grid gap-1.5 text-xs">
+                {[...snapshot.recentClosures].reverse().map((closure, index) => (
+                  <li key={`${closure.at}-${index}`} className="flex flex-wrap gap-x-3">
+                    <time dateTime={closure.at} className="font-mono tabular-nums">{date(closure.at)}</time>
+                    <span>{closeReasonText(closure.reason, t)}</span>
+                    <span className="text-muted-foreground">{t("mcpSessions.operations")}: {closure.operationsAtClose}</span>
+                  </li>
+                ))}
+              </ul>
+            ) : <p className="text-sm text-muted-foreground">{t("mcpSessions.historyEmpty")}</p>}
+            <Hint>{t("mcpSessions.historyHint")}</Hint>
+            <div className="grid gap-2">
+              <h4 className="text-sm font-medium">{t("mcpSessions.totals")}</h4>
+              <Figures items={Object.entries(snapshot.closeReasons).map(([reason, value]) => ({ label: closeReasonText(reason, t), value }))} />
+            </div>
+          </Disclosure>
+        </div>
+        <Hint>{t("mcpSessions.scope")}</Hint>
+      </>}
+    </section>
+  );
 }

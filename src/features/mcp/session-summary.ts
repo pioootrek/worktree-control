@@ -18,6 +18,13 @@ export function qualifyingIdleMs(session: McpSessionView, now: number): number |
 export function remainingLifetimeMs(session: McpSessionView, seconds: number, now: number): number {
   return Math.max(0, Date.parse(session.createdAt) + seconds * 1000 - now);
 }
+/** The two largest units, for example `2 min 5 s` or `8 h`; the units read the same in both languages. */
+export function formatDuration(ms: number): string {
+  const seconds = Math.max(0, Math.floor(ms / 1000));
+  const parts = [[Math.floor(seconds / 3600), "h"], [Math.floor(seconds / 60) % 60, "min"], [seconds % 60, "s"]] as const;
+  const first = parts.findIndex(([value]) => value > 0);
+  return first < 0 ? "0 s" : parts.slice(first, first + 2).filter(([value]) => value > 0).map(([value, unit]) => `${value} ${unit}`).join(" ");
+}
 export function sortSessions(sessions: McpSessionView[], sort: SessionSort, now: number): McpSessionView[] {
   return [...sessions].sort((left, right) => {
     const a = sort.field === "claims" ? left.claims : qualifyingIdleMs(left, now);

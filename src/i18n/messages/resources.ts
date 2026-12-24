@@ -108,6 +108,7 @@ const pl = {
   "capacity.saved": "Ustawienia pojemności zapisane.",
   "capacity.readOnly": "Twoje uprawnienia nie pozwalają zmienić tego limitu.",
   "capacity.holdersTruncated": "Lista zajętych slotów jest niepełna; licznik obejmuje wszystkie.",
+  "capacity.unnamedHolders": "Zajęte przez serwery, których tu nie wymieniono: {count}.",
 
   "logsView.searchAll": "Szukaj w logach wszystkich projektów",
   "logsView.matches": "Trafienia: {count}",
@@ -254,6 +255,7 @@ const en: Record<keyof typeof pl, string> = {
   "capacity.saved": "Capacity settings saved.",
   "capacity.readOnly": "Your permissions do not allow changing this limit.",
   "capacity.holdersTruncated": "The list of occupied slots is incomplete; the count covers every slot.",
+  "capacity.unnamedHolders": "Taken by servers not listed here: {count}.",
 
   "logsView.searchAll": "Search logs across all projects",
   "logsView.matches": "Matches: {count}",

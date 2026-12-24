@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { translate } from "@/i18n/messages";
-import { closeReasonText, qualifyingIdleMs, remainingLifetimeMs, sortSessions, type McpSessionView } from "./session-summary";
+import { closeReasonText, formatDuration, qualifyingIdleMs, remainingLifetimeMs, sortSessions, type McpSessionView } from "./session-summary";
 const now = Date.parse("2026-10-08T12:00:00Z");
 const session = (label: number, claims: number, activity: string | null) => ({ label, claims, lastQualifyingActivityAt: activity, createdAt: "2026-10-08T11:00:00Z", closeDueAt: "2026-10-08T12:01:00Z" }) as McpSessionView;
 describe("MCP session display observations", () => {
@@ -25,5 +25,9 @@ describe("MCP session display observations", () => {
     const t = (key: Parameters<typeof translate>[1]) => translate("en", key);
     expect(closeReasonText("idle-expired", t)).toBe("Idle expired");
     expect(closeReasonText("future-reason", t)).toBe("Unknown");
+  });
+  it("shortens a duration to its two largest units", () => {
+    expect([-5, 0, 45_900, 60_000, 125_000, 900_000, 3_605_000, 7 * 3600_000 + 5 * 60_000 + 9000, 8 * 3600_000].map(formatDuration))
+      .toEqual(["0 s", "0 s", "45 s", "1 min", "2 min 5 s", "15 min", "1 h", "7 h 5 min", "8 h"]);
   });
 });

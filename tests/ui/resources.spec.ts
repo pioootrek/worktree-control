@@ -146,5 +146,5 @@ test("a server over its memory threshold is the first thing the page says", asyn
   const drawer = page.getByRole("dialog");
   await expect(drawer).toContainText("RAM usage exceeded the 2.0 GiB warning threshold.");
   await expect(drawer).toContainText("250%");
-  await expect(drawer.getByRole("button", { name: "Copy path", exact: false })).toHaveCount(1);
+  await expect(drawer.getByRole("button", { name: "Copy path", exact: true })).toHaveCount(1);
 });

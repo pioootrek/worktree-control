@@ -167,7 +167,10 @@ export function ResourcesDashboard({ snapshots, aggregate, session, view, setVie
         </nav>}
       </div>}
     </Tabs>
-    <Sheet open={!!selectedSnapshot} onOpenChange={(next) => { if (!next) setSelection(null); }}><SheetContent closeLabel={t("common.close")} className="overflow-y-auto data-[side=right]:w-full data-[side=right]:sm:max-w-xl" onCloseAutoFocus={(event) => { event.preventDefault(); restoreDetailFocus(sectionRef.current, focusReturn.current); focusReturn.current = null; }}>
+    <Sheet open={!!selectedSnapshot} onOpenChange={(next) => { if (!next) setSelection(null); }}><SheetContent closeLabel={t("common.close")} className="overflow-y-auto outline-none data-[side=right]:w-full data-[side=right]:sm:max-w-xl"
+      // The first control is a copy button; its tooltip would open with the sheet and take the first Escape.
+      onOpenAutoFocus={(event) => { event.preventDefault(); (event.currentTarget as HTMLElement).focus(); }}
+      onCloseAutoFocus={(event) => { event.preventDefault(); restoreDetailFocus(sectionRef.current, focusReturn.current); focusReturn.current = null; }}>
       {selectedSnapshot ? <>
         <SheetHeader className="pr-12">
           <SheetTitle className="break-words">{selectedRow ? worktreeName(selectedRow.worktree) : selectedSnapshot.project.name}</SheetTitle>
