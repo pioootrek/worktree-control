@@ -150,7 +150,7 @@ export function TestsDashboard({ snapshots: shown, access, aggregate, configurat
     { label: t("testView.failed"), count: latest.filter((r) => r.failed).length, problem: true, pressed: view === "latest" && result === "failures", action: () => show("latest", { result: "failures" }) },
     { label: t("testView.unverified"), hint: t("testView.outdatedHint"), count: latest.filter((r) => r.freshness !== "current").length, pressed: view === "latest" && source === "unverified", action: () => show("latest", { source: "unverified" }) },
   ];
-  const options = (values: Iterable<readonly [string, string]>) => [[ALL, t("testView.all")] as const, ...values];
+  const options = (values: readonly (readonly [string, string])[]) => [[ALL, t("testView.all")] as const, ...values];
 
   if (shown.length > 0 && snapshots.length === 0) return <p data-tests-denied className="rounded-lg border p-4 text-sm text-muted-foreground">{t("accountTests.denied")}</p>;
   const runTest = runnable.length ? <TestRunDialog snapshots={runnable} configurationFor={configurationFor} enqueue={enqueue} onShow={onShowForm} onDiscover={onDiscover} /> : null;
@@ -193,8 +193,8 @@ export function TestsDashboard({ snapshots: shown, access, aggregate, configurat
         </div>
         <div id="test-extra-filters" className={cn("flex-wrap items-center gap-2 md:flex", filtersOpen ? "flex" : "hidden")}>
           {aggregate ? <FilterSelect label={t("aggregate.project")} value={project} onChange={(value) => change({ project: value, worktree: ALL })} options={options(snapshots.map((s) => [s.project.id, s.project.name]))} /> : null}
-          <FilterSelect label={t("testView.worktree")} value={worktree} onChange={(value) => change({ worktree: value })} options={options(new Map(rows.filter((r) => project === ALL || r.snapshot.project.id === project).map((r) => [JSON.stringify([r.snapshot.project.id, r.run.worktreePath]), `${aggregate ? `${r.snapshot.project.name} · ` : ""}${runPlace(r)}`])))} />
-          <FilterSelect label={t("tests.preset")} value={preset} onChange={(value) => change({ preset: value })} options={options(new Map(rows.map((r) => [r.run.presetId, r.presetName])))} />
+          <FilterSelect label={t("testView.worktree")} value={worktree} onChange={(value) => change({ worktree: value })} options={options([...new Map(rows.filter((r) => project === ALL || r.snapshot.project.id === project).map((r) => [JSON.stringify([r.snapshot.project.id, r.run.worktreePath]), `${aggregate ? `${r.snapshot.project.name} · ` : ""}${runPlace(r)}`]))])} />
+          <FilterSelect label={t("tests.preset")} value={preset} onChange={(value) => change({ preset: value })} options={options([...new Map(rows.map((r) => [r.run.presetId, r.presetName]))])} />
           <FilterSelect label={t("testView.result")} value={result} onChange={(value) => change({ result: value })} options={options([
             ...(["queued", "running", "passed", "failed", "timed_out", "cancelled", "interrupted"] as const).map((value) => [value, t(`testPhase.${value}`)] as const),
             ["active", t("testView.activeFilter")], ["failures", t("testView.failed")],
