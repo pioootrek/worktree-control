@@ -381,6 +381,38 @@ describe("project reads over every transport (D2a)", () => {
       }
     }
     expect(f.git.listTrees.mock.calls.map(([path]) => path)).toEqual([alpha, alpha, alpha]);
+
+    // By registration, with the facts of each branch; a merged branch and the default one tell apart.
+    const byRegistration = { registrationId: f.ids.a, insights: true };
+    const lastCommitAt = new Date(execFileSync("git", ["-C", alpha, "log", "-1", "--format=%cI"]).toString().trim()).toISOString();
+    const [mainTree, featureTree] = expected.registrations[0].worktrees;
+    const withInsights = { ...expected, registrations: [{ ...expected.registrations[0], worktrees: [
+      { ...mainTree, insights: { lastCommitAt: expect.any(String), merged: false, mergedInto: "main", isDefaultBranch: true, lastLaunchedAt: null } },
+      { ...featureTree, insights: { lastCommitAt: expect.any(String), merged: true, mergedInto: "main", isDefaultBranch: false, lastLaunchedAt: null } },
+    ] }] };
+    const insightsApi = await f.post("api", "project.worktrees", byRegistration);
+    expect(insightsApi).toEqual({ status: 200, body: withInsights });
+    const released = (insightsApi.body as { registrations: Array<{ worktrees: Array<{ insights: { lastCommitAt: string } }> }> }).registrations[0].worktrees;
+    expect(released.map(({ insights }) => new Date(insights.lastCommitAt).toISOString())).toEqual([lastCommitAt, lastCommitAt]);
+    expect(await f.post("unix", "project.worktrees", byRegistration)).toEqual(insightsApi);
+    expect((await c.callTool({ name: "project_worktrees", arguments: byRegistration })).structuredContent).toEqual(insightsApi.body);
+    // The rest of the listing after its first tree, and a tree Git does not list.
+    expect((await f.post("api", "project.worktrees", { registrationId: f.ids.a, afterWorktreePath: alpha })).body)
+      .toEqual({ ...expected, registrations: [{ ...expected.registrations[0], worktrees: [featureTree] }] });
+    expect(await f.post("api", "project.worktrees", { registrationId: f.ids.a, afterWorktreePath: beta }))
+      .toMatchObject({ status: 409, body: { error: { category: "conflict", reason: "resource_changed" } } });
+    // Another project's registration, a parentless one and a missing one are the same refusal.
+    for (const registrationId of [f.ids.b, f.ids.loose, "missing-registration"]) {
+      const hidden = await f.post("api", "project.worktrees", { registrationId });
+      expect(hidden, registrationId).toEqual({ status: 404, body: refusal("not_found", 404, "resource_not_found") });
+      expect(await c.callTool({ name: "project_worktrees", arguments: { registrationId } })).toMatchObject({ isError: true, structuredContent: hidden.body });
+    }
+    // Neither or both IDs reach the operation, whose parse refuses them.
+    for (const both of [{}, { projectId: "project-a", registrationId: f.ids.a }]) {
+      const refused = await f.post("api", "project.worktrees", both);
+      expect(refused.status).toBe(400);
+      expect(await c.callTool({ name: "project_worktrees", arguments: both })).toMatchObject({ isError: true, structuredContent: refused.body });
+    }
   });
 
   it.each(["open", "better-auth"] as const)("%s: targeted MCP reads and refusals need neither the global project list nor session.describe", async mode => {

@@ -112,7 +112,7 @@ const KNOWLEDGE_ATTACHMENT_TOOLS: readonly OperationsMcpToolDescriptor[] = KNOWL
  * call's authority. All six are writes with the reserved key.
  */
 const PROJECT_MUTATION_TOOLS: readonly OperationsMcpToolDescriptor[] = PROJECT_MUTATION_MCP_TOOLS;
-/** A registration ID, as the contract's ID grammar: an exclusive keyset anchor of `project_status`. */
+/** A registration ID, as the contract's ID grammar. */
 const REGISTRATION_ID_SCHEMA = Object.freeze({ type: "string" as const, pattern: "^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$" });
 function deepFreeze<T>(value: T): T {
   if (typeof value === "object" && value !== null && !Object.isFrozen(value)) {
@@ -252,7 +252,7 @@ const LOCAL_TOOLS = Object.freeze([
   }),
   Object.freeze({
     name: "project_status", operation: "project.status",
-    description: `Read one project's status: Knowledge revision, writability and each registration's placement, claim and mappingVersion, at most ${MAX_PROJECT_REGISTRATIONS} registrations in registration ID order. compact omits the detail. When registrationsTruncated is true, ask again with the last registration's ID as afterRegistrationId: the page starts strictly after that ID, which need not exist any more; absent or null starts at the first.`,
+    description: `Read one project's status: Knowledge revision, writability and each registration's placement, claim, failure and mappingVersion, at most ${MAX_PROJECT_REGISTRATIONS} registrations in registration ID order. compact omits the detail. When registrationsTruncated is true, ask again with the last registration's ID as afterRegistrationId: the page starts strictly after that ID, which need not exist any more; absent or null starts at the first.`,
     inputSchema: Object.freeze({ type: "object" as const, additionalProperties: false, required: Object.freeze(["projectId"]),
       properties: Object.freeze({
         projectId: PROJECT_ID_SCHEMA, compact: Object.freeze({ type: "boolean" as const }),
@@ -266,9 +266,12 @@ const LOCAL_TOOLS = Object.freeze([
   }),
   Object.freeze({
     name: "project_worktrees", operation: "project.worktrees",
-    description: "Discover the Git worktrees of each registration of one project. Every call discovers.",
-    inputSchema: Object.freeze({ type: "object" as const, additionalProperties: false, required: Object.freeze(["projectId"]),
-      properties: Object.freeze({ projectId: PROJECT_ID_SCHEMA }) }),
+    description: "Discover the Git worktrees of one project's registrations, or of one registration. Pass exactly one of projectId and registrationId. insights adds each tree's last commit, merge state, default-branch flag and last launch; null means unknown, never false. When a registration's worktreesTruncated is true, ask by registrationId with the last tree's path as afterWorktreePath; a tree Git no longer lists is conflict/resource_changed. Every call discovers.",
+    inputSchema: Object.freeze({ type: "object" as const, additionalProperties: false,
+      properties: Object.freeze({
+        projectId: PROJECT_ID_SCHEMA, registrationId: REGISTRATION_ID_SCHEMA, insights: Object.freeze({ type: "boolean" as const }),
+        afterWorktreePath: Object.freeze({ type: "string" as const, pattern: "^/", maxLength: CLAIM_WORKTREE_PATH_MAX_LENGTH }),
+      }) }),
   }),
   Object.freeze({
     name: "role_grant", operation: "role.grant", fullAuthorityOnly: true as const,

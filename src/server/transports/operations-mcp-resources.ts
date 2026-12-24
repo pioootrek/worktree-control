@@ -26,7 +26,7 @@ export const OPERATIONS_MCP_RESOURCE_TEMPLATES = Object.freeze([
   }),
   Object.freeze({
     uriTemplate: `${PROJECT_RESOURCE_PREFIX}{projectId}/worktrees`, name: "project-worktrees", mimeType: PROJECT_RESOURCE_MIME_TYPE,
-    description: "The discovered Git worktrees of one project, as project_worktrees; every read discovers. The projectId is taken exactly as written.",
+    description: "The discovered Git worktrees of one project, as project_worktrees with projectId alone; every read discovers. The projectId is taken exactly as written.",
   }),
 ]);
 
