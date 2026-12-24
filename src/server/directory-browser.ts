@@ -33,6 +33,14 @@ function assertActive(signal: AbortSignal): void {
   if (signal.aborted) throw new OperationError("unavailable", "request_cancelled", { retry: "retry" });
 }
 
+/** The real path of the nearest existing ancestor of `path`, itself excluded. */
+async function existingAncestor(path: string, signal: AbortSignal): Promise<string> {
+  for (let ancestor = dirname(path); ; ancestor = dirname(ancestor)) {
+    assertActive(signal);
+    try { return await realpath(ancestor); } catch (error) { if (ancestor === dirname(ancestor)) throw refusal(error); }
+  }
+}
+
 /** Lists directories below one configured root, compared by real path. */
 export class DirectoryBrowser {
   constructor(private readonly configuredRoot: string) {}
@@ -45,8 +53,8 @@ export class DirectoryBrowser {
     const requested = resolve(requestedPath ?? root);
     let current: string;
     try { current = await realpath(requested); } catch (error) {
-      // The answer must not tell whether a path outside the root exists.
-      if (!inside(root, requested) && !inside(resolve(this.configuredRoot), requested)) throw new OperationError("forbidden", "directory_not_allowed");
+      // The answer must not tell whether a path outside the root exists, a path through a link that leaves the root included.
+      if (!inside(root, await existingAncestor(requested, signal))) throw new OperationError("forbidden", "directory_not_allowed");
       throw refusal(error);
     }
     if (!inside(root, current)) throw new OperationError("forbidden", "directory_not_allowed");

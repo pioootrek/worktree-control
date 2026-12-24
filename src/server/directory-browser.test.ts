@@ -44,7 +44,10 @@ describe("DirectoryBrowser", () => {
     await expect(list(root, join(root, "escape"))).rejects.toMatchObject(refused);
     await expect(list(root, dirname(root))).rejects.toMatchObject(refused);
     // A path outside answers the same whether it exists or not.
-    await expect(list(root, join(outside, "missing"))).rejects.toMatchObject(refused);
+    mkdirSync(join(outside, "present"));
+    for (const base of [outside, join(root, "escape")]) {
+      for (const path of ["present", "missing", "missing/deeper"]) await expect(list(root, join(base, path)), path).rejects.toMatchObject(refused);
+    }
     expect((await list(root)).directories).toEqual([]);
   });
 

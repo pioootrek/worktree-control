@@ -89,6 +89,7 @@ export function systemPorts(store: SqliteStateStore, options: SystemOptions): Sy
   };
   /** The repository of the registration, after `worktreePath` was found among its worktrees. */
   const discover = async (id: string, worktreePath: string, signal: AbortSignal | undefined): Promise<string> => {
+    if (signal?.aborted) throw unavailable("request_cancelled");
     const { repositoryPath } = await store.admission.run(() => projectOf(id), { signal });
     if (!(await worktrees(repositoryPath, signal)).includes(worktreePath)) throw conflict("worktree_unavailable");
     return repositoryPath;
@@ -162,6 +163,8 @@ export function systemPorts(store: SqliteStateStore, options: SystemOptions): Sy
     },
 
     async prepareStorageRefresh({ registrationId, worktreePath }, signal) {
+      // A permit excludes other registrations' work on the path, so it is never taken for a path the caller only named.
+      await discover(registrationId, worktreePath, signal);
       const held = await holdWithPermit(registrationId, signal, () => {
         const reservation = storage.reserve(registrationId, worktreePath);
         if (!reservation) throw storage.accepting ? conflict("worktree_busy") : closing();
@@ -192,6 +195,8 @@ export function systemPorts(store: SqliteStateStore, options: SystemOptions): Sy
     },
 
     async prepareCacheDeletion({ registrationId, worktreePath, cache }, signal) {
+      // As above. The discovery under the hold decides; this one only earns the permit.
+      await discover(registrationId, worktreePath, signal);
       const held = await holdWithPermit(registrationId, signal, () => {
         const release = lifecycle.acquireMaintenance(registrationId, worktreePath);
         if (!release) throw conflict(storage.isBusy(registrationId, worktreePath) ? "storage_scan_active" : "worktree_busy");

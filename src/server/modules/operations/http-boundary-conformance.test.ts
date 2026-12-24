@@ -70,7 +70,7 @@ import { upgradeFixture } from "@/server/infrastructure/sqlite/fixtures/protecte
  * :32 directory/socket privacy     | keeps real admin directory/socket permissions private
  * :56 POST /auth                   | keeps legacy paths working in legacy mode (unix executor stubbed); preserves legacy h2c status and bodies
  * :35 work/closing/32              | shares the real unix ceiling and drain with a stubbed /auth executor; shutdown retains the real open SQLite handle
- * :65 body/project exception       | %s enforces production byte ceilings; refuses project-command exception on operations
+ * :65 body/project command         | %s enforces production byte ceilings; keeps one body ceiling for the project command
  * :59 body deadline                | uses the socket's real ten second deadline; revalidates deadline between mint and actual write (real runtime clock)
  * :69 UTF-8/protected JSON         | rejects malformed UTF-8 and duplicate singleton headers; strict JSON, content type, path and all method refusals
  * :84 provider response ceiling    | controlled adapter: commits exactly one 413 envelope (DTO bound, provider-only ceiling does not apply)
@@ -525,13 +525,13 @@ describe("real API and unix acceptance", () => {
     expect(mint).not.toHaveBeenCalled();
   });
 
-  it("refuses project-command exception on operations (legacy unix executor stubbed)", async () => {
+  it("keeps one body ceiling for the project command on operations and the admin route (unix executor stubbed)", async () => {
     const f = await fixture(), driver = f.drivers.unix;
     const body = JSON.stringify({ command: "project", padding: "x".repeat(17 * 1024) });
     const reply = await driver.send({ body }).reply;
     expect(reply.status).toBe(413); expect(reply.body).toEqual(refusal("request_too_large", "payload_too_large", 413, "none"));
+    expect((await driver.send({ path: driver.legacyPath, body }).reply).body).toMatchObject({ code: "invalid_input" });
     expect(f.legacy).not.toHaveBeenCalled();
-    expect((await driver.send({ path: driver.legacyPath, body }).reply).status).toBe(200);
   });
 
   it("preserves legacy h2c status and bodies against listeners without the operations mount", async () => {
@@ -2495,7 +2495,7 @@ describe("MCP listener boundary conformance", () => {
 
   it("legacy session capacity is independent; Node connection/request defaults cover both surfaces", async () => {
     const f = await mcpFixture();
-    const client = await f.client(true); expect((await client.listTools()).tools.length).toBeGreaterThan(0);
+    const client = await f.client(true); expect((await client.listTools()).tools).toEqual([]);
     const refused = await f.driver.send({ path: "/mcp", body: JSON.stringify(mcpInitialize) }).reply;
     expect(refused.status).toBe(503); expect(refused.body.error.data).toEqual({ reason: "admission-refused", scope: "credential", limit: 1 });
     expect((await f.driver.send().reply).status).toBe(200);
@@ -2534,7 +2534,7 @@ it("MCP deadline retains capacity until real work settles; legacy requests retai
   try {
     expect((await f.driver.send().reply).body.error.reason).toBe("listener_capacity");
     // Session capacity and request capacity are different owners.
-    const legacy = await f.client(true); expect((await legacy.listTools()).tools.length).toBeGreaterThan(0);
+    const legacy = await f.client(true); expect((await legacy.listTools()).tools).toEqual([]);
     await cancelled.promise;
     expect((await f.driver.send().reply).body.error.reason).toBe("listener_capacity");
     f.mcp.stopOperations();

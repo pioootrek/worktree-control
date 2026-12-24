@@ -373,7 +373,7 @@ const systemDescriptions: Record<SystemOperationId, string> = {
   "storage.read": "Read the stored disk measurements of up to 64 discovered worktrees; without worktreePaths, of the selected one. One path includes its history. Starts no scan: storage_refresh does. Requires storage:read.",
   "storage.refresh": "Queue one disk scan of an exact discovered worktree. Read the result with storage_read. Requires storage:manage.",
   "storage.cache_delete": "Delete one build cache (next is .next) of an exact discovered worktree. Refused while the managed server, a job or another process may use it. Requires storage:manage.",
-  "capacity.read": "Read the global managed-server limit, its usage and the slot holders in projects you can read. Requires project:read on at least one project.",
+  "capacity.read": "Read the global managed-server limit, its usage and the slot holders in projects where you hold claims:manage. Requires project:read on at least one project.",
   "capacity.detail_read": "Read the global managed-server limit with every slot holder. Requires installation capacity:read.",
   "capacity.set": "Set the global managed-server limit. Requires installation capacity:write. No idempotency key.",
   "runtime_logs.read": "Read bounded, redacted output of the managed server. Requires logs:read. Application logs may contain secrets.",

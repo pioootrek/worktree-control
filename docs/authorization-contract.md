@@ -3256,22 +3256,30 @@ leaves out the failure text without `logs:read` and the configuration without
 `config:read`.
 
 **Queries.** `diagnostics.mcp` and `directory.browse` work outside admission
-and are decided again before release. Diagnostics contain counts, states, the
+and are decided again before release. `runtime_logs.read` is a query as well: it
+takes one snapshot of the output, so a server that prints between the decision
+and the answer does not turn the answer into a conflict. Diagnostics contain counts, states, the
 MCP endpoint and the listen address, never a token, session ID or grant.
-Browsing stays below the configured root by real path.
+Browsing stays below the configured root by real path, and a refusal does not
+tell whether a path outside it exists.
 
 **Background work.** `storage.refresh` and `godot_web.rebuild` accept a request
 and start the work later. The runner keeps the immutable authority of the
-requester. The owner of the work checks it in its own admission immediately
-before the start. Ending the web session does not cancel accepted work. A
-revoked credential, a removed grant or a changed parent mapping does. A refused
+requester. The owner of the work checks it in its own admission: a scan
+immediately before it starts, a rebuild immediately before its export enters
+the test queue. A queued export is not checked again. A
+revoked credential, a removed grant or a changed parent mapping cancels accepted
+work. The end of the web session does so only when the session held the claim at the request;
+for unclaimed work it does not. Archiving the parent project cancels nothing,
+and an archived project can still be measured, cleaned and rebuilt; only
+`godot_web.configure` refuses it. A refused
 rebuild drops only that request. Exports that the running preview starts by
 itself continue, because the start of the server authorized them.
 Nothing measures storage without a request.
 
 **Deleting a cache.** `storage.cache_delete` removes `.next` below a discovered
-Next.js worktree and nothing else. It holds the registration and a maintenance
-permit for that worktree. It refuses while a server of that registration is starting,
+Next.js worktree and nothing else. It holds the registration and, once Git
+lists the worktree for it, a maintenance permit for that worktree. It refuses while a server of that registration is starting,
 running or stopping there, while a claim or reservation pins the worktree, the
 caller's own included, while a measurement is pending, and while tests are
 queued or running there. Another registration that lists the same worktree and

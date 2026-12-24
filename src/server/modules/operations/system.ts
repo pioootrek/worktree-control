@@ -15,7 +15,8 @@ import type {
   WorkRequester,
 } from "./system-ports";
 
-type ReadId = SystemReadRequest["operation"];
+type LogsId = "runtime_logs.read";
+type ReadId = Exclude<SystemReadRequest["operation"], LogsId>;
 type QueryId = "diagnostics.mcp" | "directory.browse";
 /** An answer that is not decoded yet, beside the request it must match. */
 type Answer<N extends SystemOperationId> = { input: SystemInput<N>; raw: unknown };
@@ -25,7 +26,8 @@ type Mutation<N extends SystemMutationId> = MutationOperation<SystemInput<N>, Sy
 type Requested = { registrationId: string; expectedMappingVersion?: number };
 
 export type SystemOperations = { readonly [N in ReadId]: Read<N> } & { readonly [N in QueryId]: Query<N> }
-  & { readonly [N in SystemMutationId]: Mutation<N> };
+  & { readonly [N in SystemMutationId]: Mutation<N> }
+  & { readonly [N in LogsId]: QueryOperation<SystemInput<N>, Answer<N>, SystemResult<N>, Answer<N>> };
 
 const excludedListeners = Object.freeze(["worker", "offline"] as const);
 const capacityKeys = ["enabled", "limit", "used", "available"] as const;
@@ -41,7 +43,7 @@ function parse<N extends SystemOperationId>(id: N) {
   };
 }
 
-function grantsOf(id: ReadId, release: ReleaseContext): SystemReadGrants {
+function grantsOf(id: SystemReadRequest["operation"], release: ReleaseContext): SystemReadGrants {
   const resolved = release.resources.registration;
   return Object.freeze({
     logs: !!resolved && release.can("logs:read", resolved.projectId),
@@ -111,7 +113,6 @@ export function createSystemOperations(configured: SystemOperationPorts | undefi
       project({ input, raw }, release) {
         const decoded = checked(id, raw, release);
         const value: SystemResult<ReadId> = decoded, request: SystemInput<ReadId> = input;
-        if ("lines" in value && "limit" in request && value.lines.length > request.limit) throw invalidResult();
         if ("snapshots" in value) {
           // Without paths the read covers the selected worktree alone.
           const paths = "worktreePaths" in request ? request.worktreePaths : undefined;
@@ -142,6 +143,24 @@ export function createSystemOperations(configured: SystemOperationPorts | undefi
       },
     };
   }
+
+  /**
+   * One snapshot of the output, taken in the phase that authorized it and released under a fresh decision. A plain read
+   * would be repeated before an MCP answer, and a server that prints meanwhile would make every answer a conflict.
+   */
+  const logs: SystemOperations[LogsId] = {
+    id: "runtime_logs.read", kind: "query", excludedListeners, parse: parse("runtime_logs.read"),
+    requirement: { require: onProject("logs:read", "registration") }, resources: registration, publicKeys: ["registrationId", "lines", "truncated"],
+    plan(input, scope) {
+      return { input, raw: synchronous(ports().read({ operation: "runtime_logs.read", input }, grantsOf("runtime_logs.read", scope.release)), "system_not_synchronous") };
+    },
+    work: async answer => answer,
+    project({ input, raw }, release) {
+      const value = checked("runtime_logs.read", raw, release);
+      if (value.lines.length > input.limit) throw invalidResult();
+      return value;
+    },
+  };
 
   const refreshes = preparations<SystemInput<"storage.refresh">, StorageRefreshPreparation>(
     async (input, signal) => ports().prepareStorageRefresh(parseSystemInput("storage.refresh", input), signal));
@@ -242,7 +261,7 @@ export function createSystemOperations(configured: SystemOperationPorts | undefi
     "capacity.read": read("capacity.read", anyProject("project:read"), none, [...capacityKeys, "holders"]),
     "capacity.detail_read": read("capacity.detail_read", installation("capacity:read"), none, [...capacityKeys, "holders", "holdersTruncated"]),
     "capacity.set": setCapacity,
-    "runtime_logs.read": read("runtime_logs.read", onProject("logs:read", "registration"), registration, ["registrationId", "lines", "truncated"]),
+    "runtime_logs.read": logs,
     "diagnostics.mcp": query("diagnostics.mcp", installation("diagnostics:read"), ["server", "listen", "status", "mcp", "statusWaits"],
       (_input, signal) => ports().diagnostics(signal)),
     "directory.browse": query("directory.browse", installation("projects:create"), ["root", "current", "parent", "directories", "files", "truncated"],

@@ -108,10 +108,14 @@ async function fixture(change: Partial<SystemOptions> = {}) {
 
   const claim = (worktreePath: string, by: ClaimHolder = fixtureHolder()) => admitted(() => sessionClaimFixture(store, registrationId, worktreePath, by));
   /** The decision the runner hands over: the slot as it is now, and the session of `caller`. */
-  const release = (caller: ClaimHolder | null = null) => admitted(() => ({
-    now: Date.now(), ownsSession: (session: ClaimHolder | null) => session !== null && session.id === caller?.id,
-    resources: { registration: { projectId: "project-a" }, slot: { version: store.claimSlots().readSlot(registrationId, Date.now())!.version } },
-  }) as unknown as ReleaseContext);
+  const release = (caller: ClaimHolder | null = null) => admitted(() => {
+    // One instant for the whole decision: the claim store refuses a read earlier than the last one it answered.
+    const now = Date.now();
+    return {
+      now, ownsSession: (session: ClaimHolder | null) => session !== null && session.id === caller?.id,
+      resources: { registration: { projectId: "project-a" }, slot: { version: store.claimSlots().readSlot(registrationId, now)!.version } },
+    } as unknown as ReleaseContext;
+  });
   const audit = () => admitted(() => (ownedFixtureDatabase(store)
     .prepare("SELECT event_type AS event, actor, details_json AS details FROM audit_events WHERE event_type LIKE 'worktree_cache.%' ORDER BY id").all() as
     Array<{ event: string; actor: string; details: string }>).map(row => ({ ...row, details: JSON.parse(row.details) as unknown })));
@@ -228,7 +232,9 @@ describe("storage", () => {
     const f = await fixture();
     const abort = new AbortController();
     const first = await f.lifecycle.holdRegistration(registrationId);
+    const hold = vi.spyOn(f.lifecycle, "holdRegistration");
     const waiting = refusal(f.ports.prepareStorageRefresh({ registrationId, worktreePath: f.main }, abort.signal));
+    await vi.waitFor(() => expect(hold).toHaveBeenCalledOnce());
     // Queued behind the request: it is granted between the request's permit and its second hold.
     const second = f.lifecycle.holdRegistration(registrationId);
     first.release();
@@ -267,7 +273,8 @@ describe("cache deletion", () => {
     const commit = vi.fn(async () => undefined), linked = join(f.root, "linked"), external = join(f.root, "external");
     mkdirSync(external);
     symlinkSync(f.main, linked);
-    f.listTrees.mockResolvedValueOnce([{ path: linked, prunable: false }]);
+    // Discovered before the permit and again under the hold.
+    for (let read = 0; read < 2; read++) f.listTrees.mockResolvedValueOnce([{ path: linked, prunable: false }]);
     expect(await refusal(deleteCache(f, commit, linked))).toEqual(conflict("worktree_not_a_directory"));
     renameSync(f.cache, join(f.root, "moved"));
     symlinkSync(external, f.cache);
@@ -346,6 +353,17 @@ describe("cache deletion", () => {
     expect(await deleteCache(f)).toMatchObject({ removed: true });
     expect(seen).toEqual([true, null, null]);
     expect(f.lifecycle.underMaintenance(f.main)).toBe(false);
+  });
+
+  it("takes no permit for a path that is not a worktree of the registration, even while the registration is busy", async () => {
+    const f = await fixture(), foreign = "/srv/another-project";
+    const permits = [vi.spyOn(f.lifecycle, "acquireMaintenance"), vi.spyOn(f.lifecycle, "acquireScan")];
+    const held = await f.lifecycle.holdRegistration(registrationId);
+    try {
+      expect(await refusal(deleteCache(f, async () => undefined, foreign))).toEqual(conflict("worktree_unavailable"));
+      expect(await refusal(refresh(f, foreign))).toEqual(conflict("worktree_unavailable"));
+    } finally { held.release(); }
+    for (const permit of permits) expect(permit).not.toHaveBeenCalled();
   });
 
   it("does not mind a server or a claim of another worktree", async () => {
@@ -490,7 +508,7 @@ describe("Godot Web configuration", () => {
     const decided = await f.release(), holder = fixtureHolder();
     await f.claim(f.main, holder);
     expect(await refusal(configure(f, config(), { commit }))).toEqual({ category: "claim_held", reason: "claim_held_by_another_session" });
-    const own = { ...decided, ownsSession: () => true } as ReleaseContext;
+    const own = { ...decided, now: Date.now(), ownsSession: () => true } as ReleaseContext;
     expect(await refusal(configure(f, config(), { commit, decided: own }))).toEqual(conflict("resource_changed"));
     expect(commit).not.toHaveBeenCalled();
     expect(await configure(f, config(), { commit, caller: holder })).toMatchObject({ configured: true });
