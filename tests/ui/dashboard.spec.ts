@@ -3,7 +3,7 @@ import { translate, type TranslationKey } from "../../src/i18n/messages";
 import type { CoordinationFixture } from "./coordination-fixture";
 import {
   dashboardFixture, emitChange, FIXTURE_INSTALLATION_TOKEN, fixtureClaimId, isClaimOperation, isProjectMutation, isRuntimeMutation, mountDashboard, mutationRefusal,
-  fixtureRunId, openedStreams, openStreams, testRunFixture,
+  fixtureRunId, openedStreams, openStreams, quiet, testRunFixture,
   type FixtureMutations, type FixtureOperationCall, type FixtureRegistry, type MutationOutcome,
 } from "./dashboard-fixture";
 import { openPreferences, openSystemDialog, selectLanguage } from "./shell-actions";
@@ -234,7 +234,7 @@ for (const locale of ["en", "pl"] as const) {
     await expect(discover).toBeEnabled();
     const reads = operations.length;
     await discover.click();
-    await expect.poll(() => scans.map(call => call.body)).toEqual(Array(2).fill({ registrationId: "web", insights: true }));
+    await expect.poll(() => scans.map(call => call.body)).toEqual(Array(3).fill({ registrationId: "web", insights: true }));
     await expect(discover).toBeEnabled();
     expect(operations).toHaveLength(reads);
     await expect(page.getByRole("button", { name: t("row.start"), exact: true })).toBeVisible();
@@ -752,6 +752,7 @@ test("a forced release waits for the claim to be read, sends exactly that claim,
   release();
   await expect(dialog.getByText("Reading the claim that will be released…")).toHaveCount(0);
   await expect(dialog).toContainText("an operator");
+  await quiet(page);
   const reads = statusReads(operations);
   await dialog.getByRole("button", { name: "Force release", exact: true }).click();
   await expect.poll(() => lifecycleCalls(operations)).toEqual([["claim.force_release", { registrationId: "web", claimId: fixtureClaimId(5) }]]);
@@ -1150,7 +1151,7 @@ for (const [state, width] of [["unavailable", 390], ["loading", 1440]] as const)
     await expect(drawer.getByText(/^Now: Local changes at last read$/)).toBeVisible();
     await expect(drawer).toContainText(translate("en", `testView.reasonDetail.discovery_${state}`));
     await expect(drawer).not.toContainText("Now: Matches current commit");
-    expect(scans).toHaveLength(state === "unavailable" ? 2 : 1);
+    expect(scans).toHaveLength(state === "unavailable" ? 3 : 2);
     expect(requests).toEqual([]);
     expect(errors).toEqual([]);
   });
@@ -1172,7 +1173,7 @@ test("refreshing a dirty worktree keeps relevance unknown until Git reports it c
   const refresh = drawer.getByRole("button", { name: en("discovery.refresh"), exact: true });
   await expect(refresh).toBeEnabled();
   await refresh.click();
-  await expect.poll(() => scans.length).toBe(2);
+  await expect.poll(() => scans.length).toBe(3);
   await expect(refresh).toBeEnabled();
   await expect(drawer).toContainText("Now: Local changes");
   await expect(drawer).not.toContainText("Now: Matches current commit");
@@ -1180,7 +1181,7 @@ test("refreshing a dirty worktree keeps relevance unknown until Git reports it c
   await refresh.click();
   await expect(drawer).toContainText("Now: Matches current commit");
   await expect(refresh).toHaveCount(0);
-  expect(scans).toHaveLength(3);
+  expect(scans).toHaveLength(4);
   expect(errors).toEqual([]);
 });
 
@@ -1216,7 +1217,7 @@ for (const [width, locale] of [[320, "en"], [1440, "pl"]] as const) {
     await expect(drawer.getByRole("region", { name: translate(locale, "tests.output.title") })).toBeFocused();
     const refresh = drawer.getByRole("button", { name: translate(locale, "discovery.refresh"), exact: true });
     await refresh.click();
-    await expect.poll(() => scans.length).toBe(3);
+    await expect.poll(() => scans.length).toBe(4);
     await expect(drawer).toContainText(translate(locale, "testView.reasonDetail.discovery_unavailable"));
     snapshot.discoveryFails = false;
     await refresh.click();
@@ -1224,7 +1225,7 @@ for (const [width, locale] of [[320, "en"], [1440, "pl"]] as const) {
     await expect(refresh).toHaveCount(0);
     await page.keyboard.press("Escape");
     await expect(screen.getByRole("button", { name: translate(locale, "testView.detailsFor", { name: "test", branch: "main" }) })).toBeFocused();
-    expect(scans).toHaveLength(4);
+    expect(scans).toHaveLength(5);
     expect(errors).toEqual([]);
   });
 }
@@ -1345,29 +1346,28 @@ test("a token session reads with its bearer and one binding, and its refreshes r
   const { operations, requests, errors, coordination, configuration, tests, system, scans } = await mountDashboard(page);
   await expect(page.locator('[data-project-id="web"]').getByText("Fixture Web", { exact: true })).toBeVisible();
   await expect.poll(() => openStreams(page)).toBe(1);
-  expect(operations.map(call => [call.operation, call.body])).toEqual([["session.describe", {}], ["project.list", { limit: 100 }]]);
-  // A new session reads the registration's structure (D3-6); worktrees and presets are discovered once the cards show.
-  const configurationReads = () => configuration.calls.map(call => [call.operation, call.body]);
-  const structure = ["config.read", { registrationId: "web" }], discovery = ["test_preset.list", { registrationId: "web" }];
-  await expect.poll(configurationReads).toEqual([structure, discovery]);
-  expect(scans).toHaveLength(1);
+  // Everything is read for the new session and once more for the stream's first `ready`.
+  expect(operations.map(call => [call.operation, call.body])).toEqual(Array(2).fill([["session.describe", {}], ["project.list", { limit: 100 }]]).flat());
+  /** Reads of the registration's structure (D3-6), and the discoveries of its presets and worktrees. */
+  const registrationReads = () => [...["config.read", "test_preset.list"].map(operation => configuration.calls.filter(call => call.operation === operation).length), scans.length];
+  await expect.poll(registrationReads).toEqual([2, 2, 2]);
 
   // A regained focus reads the structure again and never repeats a discovery; a runtime event reads neither.
   await page.evaluate(() => window.dispatchEvent(new Event("focus")));
-  await expect.poll(() => operations.length).toBe(4);
-  await expect.poll(configurationReads).toEqual([structure, discovery, structure]);
-  await emitChange(page, ["runtime"], ["web"]);
   await expect.poll(() => operations.length).toBe(6);
-  expect(configurationReads()).toEqual([structure, discovery, structure]);
-  expect(scans).toHaveLength(1);
+  await expect.poll(registrationReads).toEqual([3, 2, 2]);
+  await emitChange(page, ["runtime"], ["web"]);
+  await expect.poll(() => operations.length).toBe(8);
+  expect(registrationReads()).toEqual([3, 2, 2]);
   // A topology change may change the worktrees: they and their presets are discovered again.
   await emitChange(page, ["topology"], ["web"]);
-  await expect.poll(() => operations.length).toBe(8);
-  await expect.poll(configurationReads).toEqual([structure, discovery, structure, structure, discovery]);
-  expect(scans.map(call => call.body)).toEqual(Array(2).fill({ registrationId: "web", insights: true }));
+  await expect.poll(() => operations.length).toBe(10);
+  await expect.poll(registrationReads).toEqual([4, 3, 3]);
+  expect(configuration.calls.every(call => JSON.stringify(call.body) === JSON.stringify({ registrationId: "web" }))).toBe(true);
+  expect(scans.map(call => call.body)).toEqual(Array(3).fill({ registrationId: "web", insights: true }));
 
   // A parentless registration has no status of its own: its placement comes with the list.
-  expect(operations.map(call => call.operation)).toEqual(Array(4).fill(["session.describe", "project.list"]).flat());
+  expect(operations.map(call => call.operation)).toEqual(Array(5).fill(["session.describe", "project.list"]).flat());
   for (const call of operations) {
     expect(call).toMatchObject({
       method: "POST", authorization: `Bearer ${FIXTURE_INSTALLATION_TOKEN}`, productToken: null, cookie: null, contentType: "application/json", accept: "application/json",
@@ -1406,8 +1406,8 @@ test("open mode describes and lists without any credential and keeps the listen 
   const { operations, errors, coordination } = await mountDashboard(page, data, { openMode: true, openWithToken: false });
   await expect(page.getByText("Open mode — no authentication (0.0.0.0:47831)")).toBeVisible();
   await expect(page.locator('[data-project-id="web"]')).toBeVisible();
-  // The probe's description authenticates the first bootstrap; nothing is described twice.
-  expect(operations.map(call => call.operation)).toEqual(["session.describe", "project.list"]);
+  // The probe's description authenticates the first bootstrap, which describes nothing; the second pair is the stream's first `ready`.
+  expect(operations.map(call => call.operation)).toEqual(Array(2).fill(["session.describe", "project.list"]).flat());
   for (const call of operations) expect(call).toMatchObject({ authorization: null, productToken: null, cookie: null });
   expect(JSON.stringify(operations)).not.toContain("open-mode");
   // The open installation's tab binding is opened without any credential, the open-mode marker included.
@@ -1415,7 +1415,7 @@ test("open mode describes and lists without any credential and keeps the listen 
     ["open", null, null, null, null, 200],
   ]);
   expect(coordination.calls.every(call => call.identity === "open" && call.authorization === null && call.productToken === null && call.cookie === null)).toBe(true);
-  expect(coordination.reads.filter(read => read.operation === "project.list").map(read => [read.session, read.outcome])).toEqual([[coordination.sessions[0]!.secret, "bound"]]);
+  expect(coordination.reads.filter(read => read.operation === "project.list").map(read => [read.session, read.outcome])).toEqual(Array(2).fill([coordination.sessions[0]!.secret, "bound"]));
   expect(errors).toEqual([]);
 });
 
@@ -1425,7 +1425,7 @@ test("a token refused because the installation is open is discarded before an op
   const { operations, errors } = await mountDashboard(page, data, { openMode: true });
   await expect(page.locator('[data-project-id="web"]')).toBeVisible();
   expect(operations.map(call => [call.operation, call.authorization])).toEqual([
-    ["session.describe", `Bearer ${FIXTURE_INSTALLATION_TOKEN}`], ["session.describe", null], ["project.list", null],
+    ["session.describe", `Bearer ${FIXTURE_INSTALLATION_TOKEN}`], ["session.describe", null], ["project.list", null], ["session.describe", null], ["project.list", null],
   ]);
   expect(await page.evaluate(() => sessionStorage.getItem("worktree-control-token"))).toBeNull();
   await openPreferences(page);
@@ -1454,7 +1454,8 @@ for (const [label, token] of [
     await page.getByLabel("Access token", { exact: true }).fill(FIXTURE_INSTALLATION_TOKEN);
     await page.getByRole("button", { name: "Sign in", exact: true }).click();
     await expect(page.locator('[data-project-id="web"]')).toBeVisible();
-    expect(operations.map(call => call.authorization)).toEqual([`Bearer ${FIXTURE_INSTALLATION_TOKEN}`, `Bearer ${FIXTURE_INSTALLATION_TOKEN}`]);
+    expect(operations.length).toBeGreaterThanOrEqual(2);
+    expect(operations.every(call => call.authorization === `Bearer ${FIXTURE_INSTALLATION_TOKEN}`)).toBe(true);
     expect(errors).toEqual([]);
   });
 }
@@ -1579,9 +1580,9 @@ test("a registry page refused as too large is asked again smaller and every page
   data.projects.push(extraSnapshot(data, "api", "Fixture API", 3001), extraSnapshot(data, "more", "Fixture More", 3002), extraSnapshot(data, "solo", "Fixture Solo", 3003));
   const { operations, errors } = await mountDashboard(page, data, { registry: { maxPageItems: 3 } });
   await expect(page.getByRole("combobox", { name: "Choose project" })).toBeVisible();
-  expect(operations.filter(call => call.operation === "project.list").map(call => call.body)).toEqual([
+  expect(operations.filter(call => call.operation === "project.list").map(call => call.body)).toEqual(Array(2).fill([
     { limit: 100 }, { limit: 50 }, { limit: 25 }, { limit: 12 }, { limit: 6 }, { limit: 3 }, { limit: 3, cursor: "after:r:solo" },
-  ]);
+  ]).flat());
   await page.getByRole("combobox", { name: "Choose project" }).click();
   for (const name of ["Fixture Web", "Fixture API", "Fixture More", "Fixture Solo"]) await expect(page.getByRole("listbox").getByRole("option").filter({ hasText: name })).toHaveCount(1);
   expect(errors).toEqual([]);
@@ -1598,7 +1599,7 @@ test("registrations beyond the first 16 of a registry project are read page by p
   await expect(page.locator("[data-projects-incomplete]")).toHaveCount(0);
   // The project's detail completes the list: pages on the exclusive keyset, past the list's 16th entry.
   const status = operations.filter(call => call.operation === "project.status");
-  expect(status.map(call => call.body)).toEqual([{ projectId: "k-many", compact: false }, { projectId: "k-many", compact: false, afterRegistrationId: "reg-15" }]);
+  expect(status.map(call => call.body)).toEqual(Array(2).fill([{ projectId: "k-many", compact: false }, { projectId: "k-many", compact: false, afterRegistrationId: "reg-15" }]).flat());
   const [binding] = coordination.sessions;
   for (const call of status) expect(call).toMatchObject({ authorization: `Bearer ${FIXTURE_INSTALLATION_TOKEN}`, productToken: null, cookie: null, coordination: binding!.secret });
   expect(errors).toEqual([]);
@@ -1779,6 +1780,7 @@ for (const outcome of ["success", "refusal"] as const) {
       await page.getByLabel("Access token", { exact: true }).fill(nextToken);
       await page.getByRole("button", { name: "Sign in", exact: true }).click();
       await expect(card).toBeVisible();
+      await quiet(page);
 
       // The old session's answer arrives only now: the controller's 200 for the start it applied, or its refusal.
       const answered = page.waitForResponse(response => new URL(response.url()).pathname === "/api/operations/runtime.start");
@@ -1788,13 +1790,13 @@ for (const outcome of ["success", "refusal"] as const) {
       // A refresh of the new session that starts after the old answer arrived; whatever that answer caused precedes it.
       await page.evaluate(() => window.dispatchEvent(new Event("focus")));
       const after = () => operations.slice(signedOut.operations);
-      await expect.poll(() => after().length).toBe(4);
+      await expect.poll(() => after().length).toBe(6);
 
-      // Only the new session's bootstrap and its focus refresh: the late answer made no read and sent nothing, with either token.
+      // Only the new session's bootstrap, its stream's first `ready` and its focus refresh: the late answer made no read and sent nothing, with either token.
       const bearer = `Bearer ${nextToken}`;
-      expect(after().map(call => [call.operation, call.authorization])).toEqual([
-        ["session.describe", bearer], ["project.list", bearer], ["session.describe", bearer], ["project.list", bearer],
-      ]);
+      expect(after().map(call => [call.operation, call.authorization])).toEqual(
+        Array(3).fill([["session.describe", bearer], ["project.list", bearer]]).flat(),
+      );
       // No second start, and none under the new session; the old session's binding is not one the new session presents.
       expect(startCalls()).toHaveLength(outcome === "success" ? 1 : 0);
       if (outcome === "success") {
@@ -1840,7 +1842,7 @@ test("Add project creates a project with or without its repository; Manage proje
   const switcher = page.getByRole("combobox", { name: en("projectSwitcher.label") });
   await expect(switcher).toContainText("Fixture Web");
   // The dashboard's own reads: nothing is read for project management before it opens.
-  expect(operations.map(call => call.operation)).toEqual(["session.describe", "project.list", "project.status"]);
+  expect(operations.map(call => call.operation)).toEqual(Array(2).fill(["session.describe", "project.list", "project.status"]).flat());
 
   // project.create with its first repository, from the switcher's Add project; the controller picks the port.
   await switcher.click();

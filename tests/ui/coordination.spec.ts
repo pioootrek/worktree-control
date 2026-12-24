@@ -135,10 +135,11 @@ test("a token tab opens one binding after the identity probe, presents it on eve
   expectFreshOpen(opens[0]!, BEARER);
   expect(opens[0]).toMatchObject({ cookie: null, status: 200, reason: null });
   const { secret } = opened(coordination, opens[0]!);
-  // Every read of the session follows the list under the same binding, once each; their order is the network's.
+  // Every read of the session follows the list under the same binding, once for the session and once for the stream's
+  // first `ready`; their order is the network's.
   expect(coordination.reads.slice(0, 2).map(read => [read.operation, ...presentation(read)])).toEqual([["session.describe", null, "unbound"], ["project.list", secret, "bound"]]);
-  expect(coordination.reads.slice(1).map(read => read.operation).sort()).toEqual([...SESSION_READS].sort());
-  expect(coordination.reads.slice(1).map(presentation)).toEqual(Array(SESSION_READS.length).fill([secret, "bound"]));
+  expect(coordination.reads.map(read => read.operation).sort()).toEqual(Array(2).fill(["session.describe", ...SESSION_READS]).flat().sort());
+  expect(coordination.reads.filter(read => read.operation !== "session.describe").map(presentation)).toEqual(Array(2 * SESSION_READS.length).fill([secret, "bound"]));
   // The event stream presents the credential alone.
   expect(events.calls.map(call => [call.authorization, call.coordination])).toEqual([[BEARER, null]]);
 
@@ -151,15 +152,15 @@ test("a token tab opens one binding after the identity probe, presents it on eve
 
   // Later refreshes reuse the binding: no second open, every list presents the same handle.
   await emitChange(page, ["topology"], ["web"]);
-  await expect.poll(() => lists(coordination.reads).length).toBe(2);
-  await emitChange(page, ["topology"], ["web"]);
   await expect.poll(() => lists(coordination.reads).length).toBe(3);
-  expect(lists(coordination.reads).map(presentation)).toEqual(Array(3).fill([secret, "bound"]));
+  await emitChange(page, ["topology"], ["web"]);
+  await expect.poll(() => lists(coordination.reads).length).toBe(4);
+  expect(lists(coordination.reads).map(presentation)).toEqual(Array(4).fill([secret, "bound"]));
   expect(coordination.reads.filter(read => read.operation === "session.describe").every(read => read.session === null)).toBe(true);
   expect(coordination.lifecycle("coordination.open")).toHaveLength(1);
   expect(coordination.lifecycle("coordination.close")).toEqual([]);
   // The read log keeps its D3-1e shape: lifecycle calls are not reads.
-  expect(operations.map(call => call.operation)).toEqual(["session.describe", "project.list", "session.describe", "project.list", "session.describe", "project.list"]);
+  expect(operations.map(call => call.operation)).toEqual(Array(4).fill(["session.describe", "project.list"]).flat());
   expect(errors).toEqual([]);
 });
 
@@ -196,14 +197,14 @@ test("without Web Locks the binding stays in memory, bound across live reads, an
   expect(opens).toHaveLength(1);
   expectFreshOpen(opens[0]!, BEARER);
   const first = opened(coordination, opens[0]!);
-  expect(lists(coordination.reads).map(presentation)).toEqual([[first.secret, "bound"]]);
+  expect(lists(coordination.reads).map(presentation)).toEqual(Array(2).fill([first.secret, "bound"]));
 
   // Later refreshes present the binding held in memory; no new open, and nothing of it in the tab.
   await emitChange(page, ["topology"], ["web"]);
-  await expect.poll(() => lists(coordination.reads).length).toBe(2);
-  await emitChange(page, ["topology"], ["web"]);
   await expect.poll(() => lists(coordination.reads).length).toBe(3);
-  expect(lists(coordination.reads).map(presentation)).toEqual(Array(3).fill([first.secret, "bound"]));
+  await emitChange(page, ["topology"], ["web"]);
+  await expect.poll(() => lists(coordination.reads).length).toBe(4);
+  expect(lists(coordination.reads).map(presentation)).toEqual(Array(4).fill([first.secret, "bound"]));
   expect(coordination.calls.map(call => call.operation)).toEqual(["coordination.open"]);
   // A memory-only binding has no keeper, so no entry can appear later either.
   expect((await secretPlacement(page, first.secret)).holders).toEqual([]);
@@ -565,7 +566,7 @@ test("an account reload renews the same binding, and a copied account tab opens 
   const own = opened(shared, calls[0]!);
   // Same cookie, so the same identity: only the tab's ownership tells the two bindings apart.
   expect(own.identity).toBe(shared.sessions.find(session => session.sessionId === sessionId)!.identity);
-  expect(lists(shared.reads.slice(mark.reads)).map(presentation)).toEqual([[own.secret, "bound"]]);
+  expectListsBound(shared.reads.slice(mark.reads), own.secret);
   expect(sent.filter(request => request.includes(secret))).toEqual([]);
   expect((await secretPlacement(copy, secret)).holders).toEqual([]);
   expect(shared.bySecret(secret)?.state).toBe("live");
@@ -578,7 +579,6 @@ test("an account handle refused on the second page restarts the list from the fi
   const fixture = await mountAccount(page, { preAuthenticated: true, projects });
   const { coordination } = fixture;
   await expect(projectHeading(page, `Project ${id(0)}`)).toBeVisible();
-  await expect.poll(() => lists(coordination.reads).length).toBe(2);
   const stale = coordination.sessions[0]!;
   const mark = { reads: coordination.reads.length, calls: coordination.calls.length };
   // The handle expires between the two pages of the refresh.
@@ -721,7 +721,7 @@ test("account sign-out discards the handle and closes it with the cookie before 
   expect(next.identity).not.toBe(first.identity);
   expect(coordination.reads.slice(signedOut.reads).every(read => read.session !== first.secret)).toBe(true);
   expect(coordination.calls.slice(signedOut.calls).every(call => call.session !== first.secret)).toBe(true);
-  expect(lists(coordination.reads.slice(signedOut.reads)).map(presentation)).toEqual([[next.secret, "bound"]]);
+  expectListsBound(coordination.reads.slice(signedOut.reads), next.secret);
   expect((await secretPlacement(page, next.secret)).holders).toEqual([`session:${COORDINATION_STORAGE_KEY}`]);
   expect(fixture.errors).toEqual([]);
 });

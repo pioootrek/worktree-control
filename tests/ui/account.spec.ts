@@ -10,7 +10,7 @@ import {
 import { translate, type TranslationKey } from "../../src/i18n/messages";
 import { accountOperationsFixture, answerAccountOperation, LONG_LABEL, publicError, SELF_ID, tokenIdOf, type AccountOperationsFixture } from "./account-operations-fixture";
 import { COORDINATION_HEADER, COORDINATION_STORAGE_KEY, isCoordinationOperation, secretPlacement, type CoordinationReadCall } from "./coordination-fixture";
-import { dashboardFixture, mountDashboard } from "./dashboard-fixture";
+import { dashboardFixture, mountDashboard, quiet } from "./dashboard-fixture";
 import { openSystemDialog, selectLanguage } from "./shell-actions";
 
 /** An input held across the change that removes or empties it. */
@@ -873,6 +873,7 @@ for (const operation of ["task_context", "export_context"] as const) {
       await page.getByRole("button", { name: "Sign in", exact: true }).click();
       // The new session's reads do not wait behind the ended session's read, which the fixture still holds unanswered.
       await expectLinkedTask(page);
+      await quiet(page);
       // task_context is cancelled on unmount; export_context has no AbortSignal and really arrives late, on an ended tab handle.
       // Its 401 reaching the page is the proof that it arrived. No finished(), for it or for the fresh read below: it can stay
       // pending for a fulfilled response whose body the page streams or aborts.
@@ -2288,7 +2289,8 @@ test("Projects: read-only session reads with real DTOs, no bearer and no runtime
   for (const name of ["Claim", "Renew", "Release", "Start", "Restart", "Stop", "Run", "Select profile", "Save"]) {
     await expect(page.getByRole("button", { name, exact: true })).toHaveCount(0);
   }
-  expect(projectCalls(fixture, "project.list").map(call => call.body)).toEqual([{ limit: 100 }]);
+  // The panel's own first read, and the one the stream's first `ready` asks for.
+  expect(projectCalls(fixture, "project.list").map(call => call.body)).toEqual([{ limit: 100 }, { limit: 100 }]);
   await expect.poll(() => readCount(fixture, "project.status")).toBeGreaterThanOrEqual(1);
   expect(projectCalls(fixture, "project.status")[0]!.body).toEqual({ projectId: FIXTURE_PROJECT_ID, compact: false });
   expect(fixture.mutationCalls).toEqual([]);
@@ -2350,8 +2352,9 @@ test("Projects: every page of a long list, archived projects, none and many regi
   const fixture = await mountAccount(page, { preAuthenticated: true, projects });
 
   await expect(projectHeading(page, "Alpha multi")).toBeVisible();
-  // Both pages were read, the second at the first one's cursor.
-  expect(projectCalls(fixture, "project.list").map(call => call.body)).toEqual([{ limit: 100 }, { limit: 100, cursor: `p:${id(99)}` }]);
+  // Both pages were read, the second at the first one's cursor, and both again for the stream's first `ready`.
+  const pages = [{ limit: 100 }, { limit: 100, cursor: `p:${id(99)}` }];
+  expect(projectCalls(fixture, "project.list").map(call => call.body)).toEqual([...pages, ...pages]);
   const select = page.getByLabel(en("account.projects"), { exact: true });
   await expect(select.locator("option")).toHaveCount(101);
   await expect(select.locator(`option[value="${id(100)}"]`)).toHaveText(`Project ${id(100)}`);
@@ -2437,8 +2440,9 @@ test("Projects: an account with no readable project sees an honest empty state a
   await expect(page.getByText(en("account.noProjects"))).toBeVisible();
   await expect(page.getByRole("heading", { level: 2 })).toHaveCount(0);
   await expect(loadWorktreesButton(page)).toHaveCount(0);
+  const lists = readCount(fixture, "project.list");
   await page.getByRole("button", { name: en("accountProjects.refresh"), exact: true }).click();
-  await expect.poll(() => readCount(fixture, "project.list")).toBe(2);
+  await expect.poll(() => readCount(fixture, "project.list")).toBe(lists + 1);
   // A project granted meanwhile appears on the next read.
   fixture.projects.push({ projectId: FIXTURE_PROJECT_ID, name: "Fixture Web", status: "active", registrations: [fixtureRegistration("web")] });
   await page.getByRole("button", { name: en("accountProjects.refresh"), exact: true }).click();

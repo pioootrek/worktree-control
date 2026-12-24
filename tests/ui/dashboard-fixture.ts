@@ -15,7 +15,7 @@ import {
 } from "./configuration-fixture";
 import { admitTestRun, decideTestRun, isKeyedTestRunWrite, isTestRunOperation, type TestRunContext } from "./test-run-fixture";
 import type { TestRunOperationId } from "../../src/shared/contracts/test-run-operations";
-import { answerSubscription, installEventStreams, isEventSubscription, type FixtureEventSubscriptions } from "./event-fixture";
+import { answerSubscription, installEventStreams, isEventSubscription, quiet, type FixtureEventSubscriptions } from "./event-fixture";
 import { answerSystem, createSystem, disabledDiagnostics, isSystemOperation, type SystemStore } from "./system-fixture";
 import {
   COORDINATION_HEADER, createCoordination, installationIdentity, isCoordinationOperation,
@@ -30,7 +30,7 @@ export {
   browserSnapshot, configurationValueReads, configurationValueWrites, isConfigurationMutation, isConfigurationOperation, storedLiterals,
   type FixtureDashboard, type FixtureEnvironment, type FixtureEnvironmentProfile, type FixtureProject, type FixtureSnapshot, type FixtureTestProfile,
 } from "./configuration-fixture";
-export { emitChange, emitEvent, emitKnowledgeChange, endStreams, openedStreams, openStreams } from "./event-fixture";
+export { emitChange, emitEvent, emitKnowledgeChange, endStreams, openedStreams, openStreams, quiet } from "./event-fixture";
 
 const worktreePath = "/fixture/web";
 const now = "2026-01-01T12:00:00.000Z";
@@ -1057,6 +1057,7 @@ export async function mountDashboard(
   });
   await options.beforeGoto?.();
   await page.goto(options.openWithToken === false ? `${origin}/` : `${origin}/#token=${accessToken}`);
+  await quiet(page);
   return {
     requests, errors, operations, scans, metricsCalls, coordination, mutations, configuration, tests, system, events,
     /** The installation runs in open mode from now on: a request with a credential is refused as such. */

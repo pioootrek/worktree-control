@@ -2,7 +2,7 @@ import { expect, test, type Page, type Route } from "@playwright/test";
 import { discoveredWorktrees } from "./configuration-fixture";
 import { COORDINATION_STORAGE_KEY, secretPlacement } from "./coordination-fixture";
 import {
-  dashboardFixture, emitChange, FIXTURE_INSTALLATION_TOKEN as INSTALLATION_TOKEN, mountDashboard, openStreams, type FixtureDashboard,
+  dashboardFixture, emitChange, FIXTURE_INSTALLATION_TOKEN as INSTALLATION_TOKEN, mountDashboard, openStreams, quiet, type FixtureDashboard,
 } from "./dashboard-fixture";
 import { answerOnce, createKnowledgeOperations, knowledgeRefusal, knowledgeRegistryProject, mountKnowledgeDashboard, type KnowledgeOperationsFixture } from "./knowledge-operations-fixture";
 import { openPreferences } from "./shell-actions";
@@ -103,6 +103,7 @@ test("rejected shared Knowledge access keeps the Worktree Control session and of
   await page.getByRole("button", { name: "Sign in", exact: true }).click();
   await expect(page.getByText("Fixture Web").first()).toBeVisible();
   // The shell has read the registry; Knowledge's own discovery read is refused once.
+  await quiet(page);
   const refusal = answerOnce(f.knowledge, "project.list", knowledgeRefusal.forbidden());
   await page.getByRole("button", { name: "Knowledge", exact: true }).click();
   await expect(page.getByText("Knowledge rejected the current Worktree Control session.", { exact: false })).toBeVisible();
@@ -266,13 +267,13 @@ async function applyLiveUpdate(page: Page, data: FixtureDashboard) {
   await expect(page.getByRole("heading", { name: SIGN_IN })).toHaveCount(0);
 }
 
-/** The dashboard with its first Git scan finished, so the next one is the one a test holds. */
+/** The dashboard with the Git scans of its first reads finished, so the next one is the one a test holds. */
 async function mountScanned(page: Page, data: FixtureDashboard, options: Parameters<typeof mountDashboard>[2]) {
   await installFetchProbe(page);
   const f = await mountDashboard(page, data, options);
   await expect(page.locator('[data-project-id="web"]')).toBeVisible();
-  await expect.poll(() => f.system.calls.filter(call => call.operation === "storage.read").length).toBe(1);
-  expect(f.scans).toHaveLength(1);
+  await expect.poll(() => f.system.calls.filter(call => call.operation === "storage.read").length).toBe(2);
+  expect(f.scans).toHaveLength(2);
   return f;
 }
 /** Captures the token session's next request to `url`; every other one reaches the fixture. */

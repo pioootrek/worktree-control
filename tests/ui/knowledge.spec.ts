@@ -1,5 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
-import { dashboardFixture, emitChange, emitKnowledgeChange, FIXTURE_INSTALLATION_TOKEN, openedStreams, openStreams, type FixtureRegistry } from "./dashboard-fixture";
+import { dashboardFixture, emitChange, emitKnowledgeChange, FIXTURE_INSTALLATION_TOKEN, openedStreams, openStreams, quiet, type FixtureRegistry } from "./dashboard-fixture";
 import {
   answerOnce, attachmentTransportProblems, createKnowledgeOperations, isKnowledgeWriteName, KNOWLEDGE_OPERATION_NAMES, knowledgeAttachmentDownload,
   knowledgeAttachmentFile, knowledgeAttachmentPolicy, knowledgeRefusal, knowledgeRegistryProject, mountKnowledgeDashboard, type KnowledgeOutcome,
@@ -666,6 +666,7 @@ test("conflict and failed save keep drafts after reload; knowledge events avoid 
   expect(updates().at(-1)!.idempotencyKey).toBe(failedKey);
   // What only the shell reads: the registrations' trees, sizes and configuration, and the installation's own status.
   const shellReads = () => f.scans.length + f.system.calls.length + f.configuration.calls.length;
+  await quiet(page);
   const before = shellReads();
   f.records[0].description = "Live update"; f.records[0].revision = 4;
   await emitKnowledgeChange(page, ["knowledge-only"]);
@@ -929,11 +930,11 @@ test("a Knowledge read refused for a revoked token ends the dashboard session an
 test("Knowledge shares the installation session's one stream; sign-out closes it and sign-in reopens exactly one", async ({ page }) => {
   const f = await mountKnowledge(page, { withRuntimeProject: true });
   const streams = async () => [await openStreams(page), await openedStreams(page)];
-  /** The installation's status, which only a new session of the shell reads here. */
+  /** The installation's status, which only a new session of the shell reads here: once itself, once for its stream's `ready`. */
   const statusReads = () => f.system.calls.filter(call => call.operation === "capacity.detail_read").length;
   const describes = () => f.operations.filter(call => call.operation === "session.describe");
   await expect.poll(streams).toEqual([1, 1]);
-  await expect.poll(statusReads).toBe(1);
+  await expect.poll(statusReads).toBe(2);
   // The shell and Knowledge each describe the session, with the installation bearer alone.
   expect(describes().length).toBeGreaterThanOrEqual(2);
   expect(describes().every(call => call.authorization === `Bearer ${FIXTURE_INSTALLATION_TOKEN}` && call.cookie === null && call.productToken === null)).toBe(true);
@@ -943,14 +944,14 @@ test("Knowledge shares the installation session's one stream; sign-out closes it
   await expect(page.getByLabel("Knowledge project", { exact: true })).toHaveValue("knowledge-only");
   // Switching sections reuses the subscription and the runtime snapshot.
   await expect.poll(streams).toEqual([1, 1]);
-  await expect.poll(statusReads).toBe(1);
+  await expect.poll(statusReads).toBe(2);
   await signOut(page);
   await expect.poll(streams).toEqual([0, 1]);
   expect(await page.evaluate(() => [sessionStorage.getItem("worktree-control-token"), sessionStorage.getItem("worktree-control-knowledge-token")])).toEqual([null, null]);
   await signIn(page);
   await expect(page.getByLabel("Knowledge project", { exact: true })).toHaveValue("knowledge-only");
   await expect.poll(streams).toEqual([1, 2]);
-  await expect.poll(statusReads).toBe(2);
+  await expect.poll(statusReads).toBe(4);
   // Each subscription carries the session's own bearer alone: no product token, no cookie, no coordination handle.
   expect(f.events.calls.map(({ authorization, productToken, cookie, coordination, body }) => ({ authorization, productToken, cookie, coordination, body }))).toEqual(
     Array(2).fill({ authorization: `Bearer ${FIXTURE_INSTALLATION_TOKEN}`, productToken: null, cookie: null, coordination: null, body: {} }));
@@ -1012,8 +1013,8 @@ test("Back and Forward never initialize an editor from the previous record", asy
   expect(f.errors).toEqual([]);
 });
 
-async function mountMemory(page: Page, options: Pick<KnowledgeMountOptions, "acceptedTokens"> = {}) {
-  const fixture = await mountKnowledge(page, options);
+async function mountMemory(page: Page) {
+  const fixture = await mountKnowledge(page);
   const memories: import("../../src/shared/contracts/knowledge-memory").KnowledgeMemory[] = [];
   const entries: import("../../src/shared/contracts/knowledge").KnowledgeHistoryEntry[] = [];
   const memoryWrites = ["create_memory", "update_memory", "approve_memory", "archive_memory", "restore_memory", "supersede_memory"];

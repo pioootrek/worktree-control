@@ -1,5 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
-import { dashboardFixture, FIXTURE_INSTALLATION_TOKEN } from "./dashboard-fixture";
+import { dashboardFixture, FIXTURE_INSTALLATION_TOKEN, quiet } from "./dashboard-fixture";
 import { attachmentTransportProblems, createKnowledgeOperations, KNOWLEDGE_OPERATION_NAMES, knowledgeRefusal, knowledgeRegistryProject, mountKnowledgeDashboard } from "./knowledge-operations-fixture";
 import { selectLanguage } from "./shell-actions";
 
@@ -182,6 +182,7 @@ test("reply paging keeps the reader and relation page, while SPA Back refocuses 
   const reader=page.getByRole("region",{name:"Record reader"});
   const selected=page.locator('[data-reply-id="reply-30"]');
   await expect(selected).toBeFocused();
+  await quiet(page);
   const relations=reader.getByRole("region",{name:"Relations"});
   await relations.getByRole("button",{name:"Next page"}).click();
   await expect(relations.getByText("Last relation page")).toBeVisible();

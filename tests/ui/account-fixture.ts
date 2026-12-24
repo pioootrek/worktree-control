@@ -30,7 +30,7 @@ import {
 } from "../../src/shared/contracts/operations";
 import { accountOperationsFixture, answerAccountOperation, publicError, type AccountOperationsFixture } from "./account-operations-fixture";
 import { createCoordination, isCoordinationOperation, type CoordinationCredential, type CoordinationFixture } from "./coordination-fixture";
-import { answerSubscription, installEventStreams, isEventSubscription, type FixtureEventSubscriptions } from "./event-fixture";
+import { answerSubscription, installEventStreams, isEventSubscription, quiet, type FixtureEventSubscriptions } from "./event-fixture";
 import { answerSystem, createSystem, isSystemOperation, type FixtureSystem, type RetainedAnswers, type SystemCall, type SystemRegistration, type SystemStore } from "./system-fixture";
 import { admitTestRun, decideTestRun, isKeyedTestRunWrite, isTestRunMutation, isTestRunOperation, type FixtureTestRun } from "./test-run-fixture";
 import type { ServerCapacityStatus } from "../../src/shared/contracts";
@@ -1667,6 +1667,7 @@ export async function mountAccount(page: Page, options: AccountFixtureOptions = 
   });
   if (options.clock) await page.clock.install();
   await page.goto(`${origin}/${options.search ?? ""}`);
+  await quiet(page);
   return fixture;
 }
 

@@ -105,7 +105,7 @@ test("the bootstrap reads each registration's structure two at a time and discov
 
   release();
   await expect(page.locator("[data-project-id]").first()).toBeVisible();
-  await expect.poll(() => calls(configuration, "test_preset.list").length).toBe(4);
+  await expect.poll(() => calls(configuration, "test_preset.list").length).toBe(8);
   const structure = calls(configuration, "config.read").slice(0, 4);
   expect(structure.map(call => (call.body as { registrationId: string }).registrationId).sort()).toEqual(["alpha", "beta", "delta", "gamma"]);
   expect(configuration.peak.get("config.read")).toBeLessThanOrEqual(2);
@@ -286,7 +286,7 @@ for (const [label, change, reason] of REFUSALS) {
     await expect(card(page)).toBeVisible();
     await openSettings(page, "environment.settings");
     const dialog = environmentDialog(page);
-    await expect.poll(() => calls(configuration, "test_preset.list").length).toBe(1);
+    await expect.poll(() => calls(configuration, "test_preset.list").length).toBe(2);
     // The controller's state changes behind the page's back; the page still decides on what it read.
     change(data, registry);
     const reads = calls(configuration, "config.read").length;
@@ -350,7 +350,7 @@ test("a names save carries the revision shown, so an unseen change elsewhere is 
     },
   });
   await expect(card(page)).toBeVisible();
-  await expect.poll(() => calls(configuration, "test_preset.list").length).toBe(1);
+  await expect.poll(() => calls(configuration, "test_preset.list").length).toBe(2);
   await expect.poll(() => firstStructure).not.toBeNull();
   await openSettings(page, "environment.settings");
   const dialog = environmentDialog(page);
@@ -435,7 +435,7 @@ test("a values read that reveals a newer revision blocks names and deletion unti
     },
   });
   await expect(card(page)).toBeVisible();
-  await expect.poll(() => calls(configuration, "test_preset.list").length).toBe(1);
+  await expect.poll(() => calls(configuration, "test_preset.list").length).toBe(2);
   await expect.poll(() => firstStructure).not.toBeNull();
   await openSettings(page, "environment.settings");
   const dialog = environmentDialog(page);
@@ -511,7 +511,7 @@ test("a reload answered after the dialog closed changes nothing the reopened dia
     operationApi: async (_request, operation) => { if (operation === "config.read" && hold) await gate; return null; },
   });
   await expect(card(page)).toBeVisible();
-  await expect.poll(() => calls(configuration, "test_preset.list").length).toBe(1);
+  await expect.poll(() => calls(configuration, "test_preset.list").length).toBe(2);
   await openSettings(page, "environment.settings");
   const dialog = environmentDialog(page);
   const names = dialog.getByLabel(en("environment.variables"), { exact: true });
@@ -557,7 +557,7 @@ test("a values write naming a variable the profile lost is refused as invalid wi
   const dialog = environmentDialog(page);
   await dialog.getByRole("button", { name: en("environment.showValues"), exact: true }).click();
   await expect(valueField(dialog, "FEATURE_FLAG")).toHaveValue(FLAG_ON);
-  await expect.poll(() => calls(configuration, "test_preset.list").length).toBe(1);
+  await expect.poll(() => calls(configuration, "test_preset.list").length).toBe(2);
   // Another client removed the name from the profile.
   delete snapshot.project.environmentProfiles[0]!.environment.FEATURE_FLAG;
   const reads = calls(configuration, "config.read").length;
@@ -595,8 +595,8 @@ test("HTTPS settings send typed paths only in custom mode and never restart the 
 
   // The reopened dialog starts from the stored structure, once the refresh after the write delivered it; another mode
   // sends no paths, whatever was typed.
-  await expect.poll(() => answered(configuration, "config.read").length).toBeGreaterThanOrEqual(2);
-  await expect.poll(() => answered(configuration, "test_preset.list").length).toBeGreaterThanOrEqual(2);
+  await expect.poll(() => answered(configuration, "config.read").length).toBeGreaterThanOrEqual(3);
+  await expect.poll(() => answered(configuration, "test_preset.list").length).toBeGreaterThanOrEqual(3);
   await openSettings(page, "tls.settings");
   await expect(dialog.getByLabel(en("tls.privateKey"), { exact: true })).toHaveValue("/fixture/certs/dev-key.pem");
   await mode("tls.generated");
@@ -725,7 +725,7 @@ test("a structure read that fails keeps the card without configuration, and a re
   await page.evaluate(() => window.dispatchEvent(new Event("focus")));
   await page.getByRole("navigation").getByRole("button", { name: en("dashboard.navWorktrees"), exact: true }).click();
   await expect(card(page).locator("[data-configuration-failure]")).toHaveCount(0);
-  expect(calls(configuration, "config.read").length).toBeGreaterThanOrEqual(2);
+  expect(calls(configuration, "config.read").length).toBeGreaterThanOrEqual(3);
   expect(errors).toEqual([]);
 });
 

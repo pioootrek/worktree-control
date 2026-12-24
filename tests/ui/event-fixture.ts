@@ -52,8 +52,21 @@ interface PageStreams {
 }
 type StreamWindow = typeof window & { fixtureEvents: PageStreams };
 
+const lastRequest = new WeakMap<Page, number>();
+/**
+ * Waits until the page has sent no API request for a moment. A session reads everything twice at first, because the
+ * stream's first `ready` reads it again; a mount waits here, and a test that signs in or reloads itself does before it
+ * counts requests or changes an answer.
+ */
+export async function quiet(page: Page): Promise<void> {
+  const started = Date.now();
+  const since = () => Date.now() - Math.max(started, lastRequest.get(page) ?? 0);
+  while (since() < 200) await new Promise(resolve => setTimeout(resolve, 200 - since()));
+}
+
 /** Lets the page's `fetch` serve the body of each admitted subscription. Call it before the first navigation. */
 export async function installEventStreams(page: Page): Promise<void> {
+  page.on("request", request => { if (new URL(request.url()).pathname.startsWith("/api/")) lastRequest.set(page, Date.now()); });
   await page.addInitScript(path => {
     const nativeFetch = window.fetch.bind(window);
     const encoder = new TextEncoder();

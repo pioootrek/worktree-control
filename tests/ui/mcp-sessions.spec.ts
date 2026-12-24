@@ -7,10 +7,10 @@ import { translate } from "../../src/i18n/messages";
 
 const DENIED = systemRefusal("forbidden", 403, "permission_denied", null);
 
-/** The dashboard after its own first read of the diagnostics, so a test counts the Sessions view's reads alone. */
+/** The dashboard after its own first reads of the diagnostics, so a test counts the Sessions view's reads alone. */
 async function mountStarted(page: Page, data: FixtureDashboard) {
   const f = await mountDashboard(page, data);
-  await expect.poll(() => f.system.calls.filter(call => call.operation === "diagnostics.mcp").length).toBe(1);
+  await expect.poll(() => f.system.calls.filter(call => call.operation === "diagnostics.mcp").length).toBe(2);
   return f;
 }
 
