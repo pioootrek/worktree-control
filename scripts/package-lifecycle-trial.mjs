@@ -209,13 +209,15 @@ async function verifyDashboard(stateDirectory, expectedVersion, environment, tok
   // New installations run in token mode: the access record carries no secret.
   check(access.authenticationMode === "token", "service does not run in token mode");
   check(new URL(access.accessUrl).hash === "", "service access record exposes a browser token");
-  const response = await fetch(`${access.localDashboardEndpoint}/api/dashboard`, {
-    headers: { "X-Worktree-Control-Token": token },
+  const response = await fetch(`${access.localDashboardEndpoint}/api/operations/diagnostics.mcp`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Worktree-Control-Token": token },
+    body: "{}",
     signal: AbortSignal.timeout(2_000),
   });
-  check(response.ok, `dashboard returned HTTP ${response.status}`);
-  const dashboard = await response.json();
-  check(dashboard.mcp?.phase === "running", "packaged MCP endpoint is not running");
+  check(response.ok, `MCP diagnostics returned HTTP ${response.status}`);
+  const diagnostics = await response.json();
+  check(diagnostics.server?.phase === "running", "packaged MCP endpoint is not running");
   const accessRecordMode = (await stat(join(stateDirectory, "service-access.json"))).mode & 0o777;
   check(accessRecordMode === 0o600, "service access record is not owner-only");
   return { version: access.version, dashboardReachable: true, mcpRunning: true, accessRecordMode: "0600" };

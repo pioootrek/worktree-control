@@ -383,8 +383,9 @@ async function main() {
         check(terminal.exitCode === null, `Interactive first start exited early: ${redact(output)}`);
         const [printed] = output.match(INSTALLATION_TOKEN) ?? [];
         check(printed, "The installation token has not been printed yet.");
-        const response = await fetch(`http://127.0.0.1:${port}/api/dashboard`, { headers: { "X-Worktree-Control-Token": printed }, signal: AbortSignal.timeout(1_000) });
-        check(response.ok, `Dashboard returned ${response.status} for the printed token.`);
+        const response = await fetch(`http://127.0.0.1:${port}/api/operations/session.describe`, { method: "POST", headers: { "Content-Type": "application/json", "X-Worktree-Control-Token": printed },
+          body: "{}", signal: AbortSignal.timeout(1_000) });
+        check(response.ok, `The operations API returned ${response.status} for the printed token.`);
         return printed;
       }, "Interactive first start did not issue a working installation token");
       check(output.includes("it is not shown again") && output.includes("auth token rotate"), "Interactive first start omitted the save-once warning.");
@@ -557,10 +558,11 @@ async function main() {
       const body = await response.text();
       check(response.ok && body.length > 0 && !response.headers.get("content-type")?.includes("text/html"), `Invalid packaged asset: ${path}`);
     }
-    const denied = await fetch(`http://127.0.0.1:${dashboardPort}/api/dashboard`);
-    check(denied.status === 401, "Dashboard API accepted a missing token.");
-    const allowed = await fetch(`http://127.0.0.1:${dashboardPort}/api/dashboard`, { headers: { "X-Worktree-Control-Token": token } });
-    check(allowed.ok && (await allowed.json()).projects.length === 1, "Authenticated dashboard API failed.");
+    const projectList = headers => fetch(`http://127.0.0.1:${dashboardPort}/api/operations/project.list`, { method: "POST", headers: { "Content-Type": "application/json", ...headers }, body: "{}" });
+    const denied = await projectList({});
+    check(denied.status === 401, "The operations API accepted a missing token.");
+    const allowed = await projectList({ "X-Worktree-Control-Token": token });
+    check(allowed.ok && (await allowed.json()).items.flatMap(item => item.registrations).length === 1, "The authenticated project list failed.");
   });
 
   await step("live-cli-forwarding", async () => {
@@ -580,7 +582,9 @@ async function main() {
       ["POST", "/api/settings/test-queue", { limit: 2 }], ["GET", `/api/projects/${project.id}/tests`, undefined],
       ["POST", `/api/projects/${project.id}/test-runs`, { worktreePath: fixture, presetId: "node:test" }],
       ["GET", `/api/projects/${project.id}/test-metrics`, undefined], ["GET", `/api/projects/${project.id}/test-run-comparison`, undefined],
-      ["GET", `/api/test-runs/${randomUUID()}`, undefined], ["POST", `/api/test-runs/${randomUUID()}/cancel`, {}]]) {
+      ["GET", `/api/test-runs/${randomUUID()}`, undefined], ["POST", `/api/test-runs/${randomUUID()}/cancel`, {}],
+      ["GET", "/api/dashboard", undefined], ["GET", "/api/dashboard/live", undefined], ["GET", "/api/events", undefined],
+      ["POST", `/api/projects/${project.id}/metadata/refresh`, {}]]) {
       const retired = await fetch(`http://127.0.0.1:${dashboardPort}${path}`, { method, headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
         ...(body === undefined ? {} : { body: JSON.stringify(body) }), signal: AbortSignal.timeout(10_000) });
       check(retired.status === 404 && JSON.stringify(await retired.json()) === JSON.stringify({ code: "not_found" }), `Retired route ${method} ${path} is not a terminal 404.`);
@@ -592,7 +596,7 @@ async function main() {
     await refuseRemovedProjectList({ ...runtimeEnv, WORKTREE_CONTROL_TOKEN: token });
     await refuseRemovedRegistrationCommands({ ...runtimeEnv, WORKTREE_CONTROL_TOKEN: token }, project.id);
     // The token-aware HTTP gateway stays exercised through doctor: in token mode a supplied token selects the
-    // controller's recorded local endpoint (/api/dashboard), not the private socket, and it sees the one registration.
+    // controller's recorded local endpoint (the operations API), not the private socket, and it sees the one registration.
     const doctor = await run(cliCommand, ["doctor", ...common], { cwd: root, env: { ...runtimeEnv, WORKTREE_CONTROL_TOKEN: token } });
     const doctorLines = doctor.stdout.split("\n").map(line => line.trimEnd());
     check(doctorLines.includes("OK  Application state (controller); registered projects: 1") && doctorLines.includes("Worktree Control is ready."),

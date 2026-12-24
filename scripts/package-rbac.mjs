@@ -222,16 +222,22 @@ const UPGRADE_REQUIRED = { code: "upgrade_required", error: "upgrade_required: T
 /** Whether anything accepts a connection on the loopback port: true, or false only for a refused connection; any other error fails the step. */
 const accepting = port => new Promise((accept, reject) => { const socket = createConnection({ port, host: "127.0.0.1" });
   socket.once("connect", () => { socket.destroy(); accept(true); }); socket.once("error", error => error.code === "ECONNREFUSED" ? accept(false) : reject(error)); });
+/** The operation that decides on nothing but the credential. */
+const sessionURL = () => endpoint + "/api/operations/session.describe";
+/** One request to `url` with a bearer, or without a credential: a POST for {@link sessionURL}, a GET otherwise. */
+const bearerProbe = (url, token) => fetch(url, { headers: { "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+  ...(url === sessionURL() ? { method: "POST", body: "{}" } : {}) });
 /**
  * The product's authentication refusal of a bearer credential: status 401 with the server's own JSON
  * body (over MCP, the JSON-RPC error of an invalid bearer token). A request that does not reach the
  * product throws, and any other status or body fails the step.
  */
 async function credentialRejected(url, token, message = "A revoked or pre-upgrade credential must be rejected by authentication") {
-  const response = await fetch(url, { headers: { Authorization: `Bearer ${token}` } }), text = await response.text();
+  const response = await bearerProbe(url, token), text = await response.text();
   assert.equal(response.status, 401, `${message} (${url}).`);
   const body = JSON.parse(text);
   if (url === mcpURL) assert.deepEqual(body.error, { code: -32000, message: "A valid MCP bearer token is required." });
+  else if (url === sessionURL()) assert.equal(body.error.category, "unauthenticated", "The refusal is the operation's own.");
   else assert.equal(typeof body.error, "string", "The refusal is the controller's own JSON error body.");
 }
 /**
@@ -423,7 +429,7 @@ const repositoryEvidence = [];
 /** D3-1e: every caller that exercised the project resources on /mcp/operations, and every legacy /mcp removal probe. */
 const resourceEvidence = [], legacyReadEvidence = [];
 /**
- * D3-1e (#28), D3-3b, D3-7 and D3-8a: the removed client routes and the operations that replace them. Each route is a terminal 404,
+ * D3-1e (#28), D3-3b, D3-7, D3-8a and D3-8b: the removed client routes and the operations that replace them. Each route is a terminal 404,
  * answered after the fixed cookie, credential and boundary refusals and before legacy authentication, admission or any
  * handler, whatever else the request carries. With a provider session it is the authentication boundary's 401 for an
  * unknown route, and in better-auth an installation bearer is the fixed 401 for a credential of another mode. None
@@ -457,6 +463,11 @@ const RETIRED_CLIENT_ROUTES = Object.freeze([
   { path: "/api/projects/installed-retired-registration/godot-web/rebuild", method: "POST", body: {}, replacement: "godot_web.rebuild" },
   { path: "/api/projects/installed-retired-registration/storage/refresh", method: "POST", body: { worktreePath: "/nonexistent/retired-route" }, replacement: "storage.refresh" },
   { path: "/api/projects/installed-retired-registration/storage/cache", method: "DELETE", replacement: "storage.cache_delete" },
+  // D3-8b: the dashboard snapshot, its live part, the metadata refresh and the old event stream.
+  { path: "/api/dashboard", method: "GET", replacement: "project.list, project.status and the other reads" },
+  { path: "/api/dashboard/live", method: "GET", replacement: "runtime.metrics, capacity.read, test_queue.read and events.subscribe" },
+  { path: "/api/projects/installed-retired-registration/metadata/refresh", method: "POST", body: {}, replacement: "project.worktrees and test_preset.list" },
+  { path: "/api/events", method: "GET", replacement: "events.subscribe" },
 ]);
 /** The whole answer of a removed route: no field of the old identity or runtime-read DTO, no other route's answer. */
 const RETIRED_ROUTE_ANSWERS = Object.freeze({ 404: Object.freeze({ code: "not_found" }), 401: Object.freeze({ code: "invalid_credential" }) });
@@ -1003,6 +1014,8 @@ async function operationWorker(mode, secret) {
       assert.deepEqual(await call(secret, {}, id, {}), { status: 404, body: operationRefusal("operation_not_found", "not_found", 404, "none") }, `worker/${mode} ${id}`);
     }
     systemEvidence.worker.push({ mode, operations: SYSTEM_OPERATIONS.length, answer: "operation_not_found" });
+    assert.deepEqual(await call(secret, {}, EVENTS_SUBSCRIBE, {}), { status: 404, body: operationRefusal("operation_not_found", "not_found", 404, "none") }, `worker/${mode} ${EVENTS_SUBSCRIBE}`);
+    eventEvidence.notServed.push({ listener: "worker", mode });
     matrixCell("worker-tls", mode, mode === "better-auth" ? "agent" : "installation", "worker", mode === "better-auth" ? "invalid_credential" : mode === "open" ? "credential_in_open_mode" : "credential_not_accepted_here", `operations-worker-${mode}`);
   });
 }
@@ -1178,6 +1191,8 @@ async function accountsOverMcp(mode, secret) {
     const input = { registrationId: MISSING_TOKEN, ...(id === "claim.force_release" ? { claimId: MISSING_TOKEN } : {}) };
     assert.deepEqual(await rpc(MCP_TOOL(id), input), unknown, `mcp/${mode}: ${id} is unknown even on a direct call`);
   }
+  assert.deepEqual(await rpc(MCP_TOOL(EVENTS_SUBSCRIBE), {}), unknown, `mcp/${mode}: the event stream is unknown even on a direct call`);
+  eventEvidence.notServed.push({ listener: "mcp", mode });
   const before = accountState(), provider = providerState();
   if (mode !== "better-auth") {
     for (const id of ACCOUNT_OPERATIONS) {
@@ -1981,6 +1996,8 @@ const REMOVED_SYSTEM_COMMANDS = Object.freeze([
 ]);
 /** D3-8a installed evidence: no path, log line, address or session label enters it. */
 const systemEvidence = { worker: [], offline: [], installation: [], roles: null };
+/** D3-8b installed evidence of `events.subscribe`: listeners, modes and callers, never a frame or an ID. */
+const eventEvidence = { notServed: [], installation: [], accounts: null };
 const LOCAL_OPERATION_TOOLS = [...CAPACITY_TOOLS, ...CLAIM_TOOLS, ...CONFIG_TOOLS, ...DIAGNOSTIC_TOOLS, "knowledge_create_thread", ...PROFILE_TOOLS, "project_archive", "project_create", "project_list", "project_restore", "project_status", "project_wait",
   "project_worktrees", "registration_attach", "registration_detach", "registration_move", ...RUNTIME_TOOLS, "runtime_logs_read", "session_describe", ...STORAGE_TOOLS, ...TEST_CONFIG_TOOLS, ...TEST_RUN_TOOLS];
 /** A better-auth agent lists 95 tools, including all Knowledge tools except approval. */
@@ -2005,8 +2022,10 @@ for (const catalogue of [FULL_TOOLS, OPERATION_TOOLS]) {
 }
 /** Coordination runs on the protocol. Force release and force stop are unavailable on MCP in every mode. */
 const FORCE_OPERATIONS = ["claim.force_release", "runtime.force_stop"];
-const REGISTRY_OPERATIONS = 114, COORDINATION_OPERATIONS = 3;
-assert.equal(FULL_TOOLS.length + COORDINATION_OPERATIONS + FORCE_OPERATIONS.length, REGISTRY_OPERATIONS);
+/** D3-8b: the event stream is served on the API listener alone. */
+const EVENTS_SUBSCRIBE = "events.subscribe";
+const REGISTRY_OPERATIONS = 115, COORDINATION_OPERATIONS = 3;
+assert.equal(FULL_TOOLS.length + COORDINATION_OPERATIONS + FORCE_OPERATIONS.length + 1, REGISTRY_OPERATIONS);
 assert.deepEqual(FULL_TOOLS.filter(name => name.startsWith("knowledge_")), KNOWLEDGE_TOOLS, "Full authority lists all 32 Knowledge tools.");
 assert.deepEqual(OPERATION_TOOLS.filter(name => name.startsWith("knowledge_")), KNOWLEDGE_TOOLS.filter(name => !KNOWLEDGE_FULL_AUTHORITY_TOOLS.includes(name)),
   "An agent lists the 31 Knowledge tools without the approval.");
@@ -2016,7 +2035,7 @@ assert.deepEqual(FULL_TOOLS.filter(name => !OPERATION_TOOLS.includes(name)), [..
   "Only the account, role and approval tools are full authority's alone.");
 knowledgeChecks.evidence.catalogue = { full: FULL_TOOLS.length, agent: OPERATION_TOOLS.length, knowledgeTools: { full: KNOWLEDGE_TOOLS.length, agent: KNOWLEDGE_TOOLS.length - 1 },
   contentTools: KNOWLEDGE_CONTENT_TOOLS.length, attachmentTools: KNOWLEDGE_ATTACHMENT_TOOLS.length, retiredLegacy: RETIRED_LEGACY_KNOWLEDGE.length,
-  projectMutationTools: PROJECT_MUTATION_TOOLS.length, registry: { operations: REGISTRY_OPERATIONS, tools: FULL_TOOLS.length, coordination: COORDINATION_OPERATIONS, excludedForce: FORCE_OPERATIONS },
+  projectMutationTools: PROJECT_MUTATION_TOOLS.length, registry: { operations: REGISTRY_OPERATIONS, tools: FULL_TOOLS.length, coordination: COORDINATION_OPERATIONS, excludedForce: FORCE_OPERATIONS, apiOnly: EVENTS_SUBSCRIBE },
   fullAuthorityOnly: KNOWLEDGE_FULL_AUTHORITY_TOOLS, order: "operation ID" };
 /** The operations catalogue of one MCP caller in `mode`: 109 tools for the installation, 95 for a better-auth agent. */
 const mcpToolsFor = mode => mode === "better-auth" ? OPERATION_TOOLS : FULL_TOOLS;
@@ -2939,6 +2958,78 @@ async function installationSystem(mode, secret, { registrationId, worktreePath }
     systemEvidence.installation.push({ mode, surfaces: ["api", "mcp", "cli"], refreshReplayed: true, cacheDeletion: "nothing to remove", diagnostics: "running" });
   } finally { await closeClient(client); }
 }
+/** One open `events.subscribe` stream: its frames as they arrive, and whether the server ended it. */
+async function eventStream(label, headers) {
+  const stream = { frames: [], ended: false };
+  const response = await new Promise((accept, reject) => {
+    const request = httpRequest(`${endpoint}/api/operations/${EVENTS_SUBSCRIBE}`, { method: "POST", agent: false, headers: { "Content-Type": "application/json", ...headers } }, accept);
+    // Longer than the 20 s between two heartbeats.
+    request.setTimeout(30_000, () => request.destroy(new Error("Event stream deadline"))); request.on("error", reject); request.end("{}");
+    stream.close = () => request.destroy();
+  });
+  let text = "";
+  response.setEncoding("utf8"); response.on("error", () => {}); response.once("close", () => { stream.ended = true; });
+  response.on("data", chunk => {
+    const parts = (text + chunk).split("\n\n"); text = parts.pop();
+    for (const part of parts) { const frame = /^event: (.+)\ndata: (.+)$/.exec(part); stream.frames.push(frame ? { type: frame[1], ...JSON.parse(frame[2]) } : { type: "malformed" }); }
+  });
+  assert.deepEqual([response.statusCode, response.headers["content-type"]], [200, "text/event-stream; charset=utf-8"], `${label}: the stream opens`);
+  await wait(() => stream.frames.length > 0);
+  assert.deepEqual([stream.frames[0].type, Object.keys(stream.frames[0])], ["ready", ["type", "epoch"]], `${label}: the first frame is ready`);
+  return stream;
+}
+const changedFrames = stream => stream.frames.filter(frame => frame.type !== "ready" && frame.type !== "heartbeat");
+const announces = (stream, registrationId) => changedFrames(stream).some(frame => frame.registrationIds?.includes(registrationId));
+/** D3-8b for the installation in token or open mode: `ready`, then the change of a registration. The private socket offers no stream. */
+async function installationEvents(mode, secret, target) {
+  const label = `events/${mode}`, stream = await eventStream(label, secret ? { Authorization: `Bearer ${secret}` } : {});
+  try {
+    await cliSystem("storage.refresh", target, `installed-event-refresh-${mode}`);
+    await wait(() => announces(stream, target.registrationId));
+  } finally { stream.close(); }
+  assert.deepEqual(await socketOperation(EVENTS_SUBSCRIBE, {}), { status: 404, body: operationRefusal("operation_not_found", "not_found", 404, "none") }, `unix/${mode} ${EVENTS_SUBSCRIBE}`);
+  eventEvidence.notServed.push({ listener: "unix", mode }); eventEvidence.installation.push({ mode, frames: ["ready", "changed"] });
+}
+/**
+ * D3-8b in better-auth: a human without the admin role (cookie) and a new agent (token) read `visible` alone, the human
+ * admin (cookie) reads everything. A change of `hidden` reaches the admin and neither reader, a change of `visible`
+ * reaches all three. Then the agent's token is revoked: its stream ends without another frame, the others stay open.
+ */
+async function accountEvents({ admin, reader }, { visible, hidden }) {
+  const label = "events/better-auth", session = jar => ({ Host: "controller.test", Origin: origin, Cookie: [...jar.cookies].map(([key, value]) => `${key}=${value}`).join("; ") });
+  const change = (operation, accountId, expectedRevision) => json(currentCli, roleArgs(operation, { projectId: visible.projectId, accountId, role: "reader", expectedRevision }));
+  const revision = async () => (await json(currentCli, ["role", "list", visible.projectId])).revision;
+  const refresh = ({ registrationId, worktreePath }, key) => cliSystem("storage.refresh", { registrationId, worktreePath }, key);
+  const { accountId } = (await json(currentCli, ["account", "create", "agent"])).account;
+  const issued = delivered(await json(currentCli, ["account", "token-issue", accountId]), accountId);
+  for (const id of [accountId, reader.accountId]) await change("role.grant", id, await revision());
+  const streams = {};
+  try {
+    streams.admin = await eventStream(`${label}: admin`, session(admin));
+    streams.reader = await eventStream(`${label}: reader`, session(reader.jar));
+    streams.agent = await eventStream(`${label}: agent`, { Authorization: `Bearer ${issued.token}` });
+    await refresh(hidden, "installed-event-refresh-hidden"); await wait(() => announces(streams.admin, hidden.registrationId));
+    await refresh(visible, "installed-event-refresh-visible");
+    for (const [name, stream] of Object.entries(streams)) {
+      await wait(() => announces(stream, visible.registrationId));
+      if (name === "admin") continue;
+      for (const frame of changedFrames(stream)) assert.deepEqual([frame.registrationIds, frame.all], [[visible.registrationId], false], `${label}: the ${name} learns nothing about the other project`);
+    }
+
+    await json(currentCli, ["account", "token-revoke", accountId, issued.id]);
+    const received = changedFrames(streams.agent).length, others = [streams.admin, streams.reader].map(stream => changedFrames(stream).length);
+    await refresh(visible, "installed-event-refresh-revoked");
+    await wait(() => streams.agent.ended);
+    await wait(() => [streams.admin, streams.reader].every((stream, index) => changedFrames(stream).length > others[index]));
+    assert.equal(changedFrames(streams.agent).length, received, `${label}: nothing is written after the revocation`);
+    assert.deepEqual([streams.admin.ended, streams.reader.ended], [false, false], `${label}: the other streams stay open`);
+    assert.deepEqual(await bearerCall(issued.token)(EVENTS_SUBSCRIBE, {}), { status: 401, body: operationRefusal("invalid_credential") }, `${label}: the revoked token opens no stream`);
+  } finally { for (const stream of Object.values(streams)) stream.close(); }
+  await change("role.revoke", reader.accountId, await revision());
+  await json(currentCli, ["account", "disable", accountId]);
+  eventEvidence.accounts = { callers: ["human admin (cookie)", "reader human (cookie)", "reader agent (token)"], hiddenProject: "announced to the admin alone",
+    revokedToken: "the stream ended without another frame" };
+}
 /**
  * D3-8a, the roles in better-auth, with the clients of {@link testRunRoles}: without a role nothing is visible, a reader
  * reads its project's storage, logs and Godot Web state and changes nothing, an operator agent manages no storage, and
@@ -3749,7 +3840,7 @@ async function interruptedWriteAcceptance({ maintenanceBackups }) {
  * D3-3b on the installed package, self-contained on two synthetic repositories and two projects of its own: the six
  * project and registration mutations on every surface that serves them (the offline and connected CLI, the private
  * socket, the API and /mcp/operations; the worker listener refuses them in operationWorker). Entered and left with the
- * controller stopped and token mode configured; no dashboard read runs in it, so no storage scan holds a registration.
+ * controller stopped and token mode configured; no storage scan runs in it, so none holds a registration.
  *
  * - Offline (operator/local_lock): `projects create` with a repository and no port (one is chosen from 3000 to 3999);
  *   a keyed offline write is idempotency_unavailable and writes nothing; the removed `project add` and `project remove`
@@ -4193,12 +4284,13 @@ try {
   /**
    * D3-1c, dispositions point 16 (OPEN-19): agent tokens belong to better-auth. With the controller running in token
    * mode, every given account token (`{ id, token, accountId }`: an active agent_token row of that account, issued by
-   * account.token_issue in better-auth) authenticates nowhere. The legacy dashboard and the legacy MCP endpoint refuse it
-   * as they refuse a revoked credential, the retired legacy Knowledge route answers it 404 like every bearer (D3-3b),
+   * account.token_issue in better-auth) authenticates nowhere. The controller's own HTTP authentication (an endpoint
+   * that no longer exists, behind it) and the legacy MCP endpoint refuse it as they refuse a revoked credential, the
+   * retired legacy Knowledge route answers it 404 like every bearer (D3-3b),
    * and the shared operations API and MCP
    * answer credential_not_accepted_here, as for any bearer that is not the installation token. No refusal records a
    * credential use (last_used_at) or changes a credential, account, account grant, account audit or account record row.
-   * The positive controls come after that comparison: the given installation token reads the dashboard, reads the
+   * The positive controls come after that comparison: the given installation token passes that authentication, reads the
    * restored or seeded task with knowledge.task on the operations API and /mcp/operations (D3-2b), reads the
    * attachment policy with knowledge.attachment_policy on both (D3-2c), holds a legacy MCP session that lists no
    * Knowledge tool and refuses all 37 legacy Knowledge operations, as the retired route does (D3-3b; the lifecycle names
@@ -4213,7 +4305,7 @@ try {
     for (const { id, token, accountId } of tokens) {
       assert.deepEqual(observe(db => db.prepare("SELECT principal_id, kind, status, revoked_at FROM principal_credentials WHERE id=?").get(id)),
         { principal_id: accountId, kind: "agent_token", status: "active", revoked_at: null }, `${label}: the refused token is an active agent token of its account`);
-      await credentialRejected(endpoint + "/api/dashboard", token, message); await credentialRejected(mcpURL, token, message);
+      await credentialRejected(endpoint + "/api/identity/bootstrap", token, message); await credentialRejected(mcpURL, token, message);
       await knowledgeRouteRetired(token, knowledge.id);
       assert.deepEqual(await bearerCall(token)("session.describe", {}), { status: 401, body: operationRefusal("credential_not_accepted_here") }, `${label}: operations API`);
       assert.deepEqual(await bearerCall(token)("knowledge.task", { projectId: knowledge.id, taskId: task.value.id }), { status: 401, body: operationRefusal("credential_not_accepted_here") },
@@ -4223,17 +4315,17 @@ try {
       assert.equal(mcp.status, 401, `${label}: operations MCP`); assert.deepEqual(await mcp.json(), operationRefusal("credential_not_accepted_here"), `${label}: operations MCP`);
     }
     assert.deepEqual(written(), before, `${label}: no refusal recorded a credential use or wrote a credential, account or account audit row`);
-    const dashboard = await fetch(endpoint + "/api/dashboard", { headers: { Authorization: `Bearer ${installationToken}` } }); await dashboard.arrayBuffer();
-    assert.equal(dashboard.status, 200, `${label}: the installation token keeps the dashboard`);
+    const authenticated = await bearerProbe(endpoint + "/api/identity/bootstrap", installationToken); await authenticated.arrayBuffer();
+    assert.equal(authenticated.status, 404, `${label}: the installation token passes the authentication that refused the account tokens`);
     await knowledgeChecks.taskRead(`${label}: installation`, installationToken, { projectId: knowledge.id, taskId: task.value.id, title: "Old history", visible: true });
     const operationsAttachmentPolicy = await knowledgeChecks.attachmentPolicyRead(`${label}: installation`, installationToken, { projectId: knowledge.id, visible: true });
     await knowledgeChecks.legacySurface(`${label}: legacy installation`, { client: await connect(installationToken), call: legacyKnowledgeCall(installationToken),
       authority: "installation", projectId: knowledge.id });
     const described = await bearerCall(installationToken)("session.describe", {});
     assert.equal(described.status, 200); assert.deepEqual([described.body.mode, described.body.listener, described.body.actor.kind], ["token", "api", "installation"], `${label}: the installation on the operations API`);
-    return { tokens: tokens.map(entry => entry.id), dashboard: 401, legacyMcp: 401, knowledge: "retired route: 404 not_found", operationsApi: "credential_not_accepted_here",
+    return { tokens: tokens.map(entry => entry.id), controllerHttp: 401, legacyMcp: 401, knowledge: "retired route: 404 not_found", operationsApi: "credential_not_accepted_here",
       operationsMcp: "credential_not_accepted_here", operationsKnowledgeTask: "credential_not_accepted_here", credentialUseRecorded: false, rowsWritten: false,
-      installation: { dashboard: 200, operationsTaskRead: ["api", "mcp"], operationsAttachmentPolicy, legacyKnowledge: "retired (404 route, unknown tools, project unchanged)",
+      installation: { controllerHttp: "authenticated", operationsTaskRead: ["api", "mcp"], operationsAttachmentPolicy, legacyKnowledge: "retired (404 route, unknown tools, project unchanged)",
         legacyRetired: `${RETIRED_LEGACY_KNOWLEDGE.length} operations refused on both`, operationsActor: "installation" } };
   };
   /**
@@ -4416,9 +4508,9 @@ try {
     const cookieRefused = await cookieJar().call("/api/operations/session.describe", {}, { Cookie: "__Secure-wtc.session_token=invalid" });
     assert.equal(cookieRefused.status, 401); assert.deepEqual(cookieRefused.body, operationRefusal("credential_not_accepted_here"));
     matrixCell("api-cookie", "token", null, "api", "credential_not_accepted_here", "community-token-mode-without-provider");
-    const authorized = await fetch(endpoint + "/api/dashboard", { headers: { Authorization: `Bearer ${installation.token}` } }); await authorized.arrayBuffer();
+    const authorized = await bearerProbe(sessionURL(), installation.token); await authorized.arrayBuffer();
     assert.equal(authorized.status, 200, "Installation token must keep working without a provider.");
-    const anonymous = await fetch(endpoint + "/api/dashboard"); await anonymous.arrayBuffer(); assert.equal(anonymous.status, 401);
+    const anonymous = await bearerProbe(sessionURL()); await anonymous.arrayBuffer(); assert.equal(anonymous.status, 401);
     const installationClient = await connect(installation.token);
     // D3-8a: the runtime tools have left this endpoint; its session stays open to the installation.
     assert.deepEqual(await installationClient.ping(), {}, "Installation token must keep working over MCP.");
@@ -4426,7 +4518,7 @@ try {
     await knowledgeChecks.legacySurface("mcp-legacy/token installation", { client: installationClient, call: legacyKnowledgeCall(installation.token), authority: "installation", projectId: knowledge.id });
     // Rejected over HTTP and MCP: a credential revoked before the upgrade, and after an upgrade every pre-upgrade one.
     const rejected = fresh ? [revokedBefore] : [revokedBefore, oldOwner, oldAgentCredential, revokedAfter];
-    for (const { token } of rejected) for (const url of [endpoint + "/api/dashboard", mcpURL]) await credentialRejected(url, token);
+    for (const { token } of rejected) for (const url of [sessionURL(), mcpURL]) await credentialRejected(url, token);
     if (fresh) {
       // D3-1c, dispositions point 16: the seeded agent's one active token came from account.token_issue in better-auth,
       // and the first token-mode start after its issue already refuses it on every path. Its better-auth use is proven
@@ -4483,10 +4575,11 @@ try {
     await closeClient(anonymousLegacy);
     await installationTestRun("open", undefined, { registrationId: repositories.neighbourRegistration, worktreePath: repositories.neighbour, phase: "passed" });
     await installationSystem("open", undefined, { registrationId: repositories.neighbourRegistration, worktreePath: repositories.neighbour });
+    await installationEvents("open", undefined, { registrationId: repositories.neighbourRegistration, worktreePath: repositories.neighbour });
     const cookieRefused = await cookieJar().call("/api/operations/session.describe", {}, { Cookie: "__Secure-wtc.session_token=invalid" });
     assert.equal(cookieRefused.status, 401); assert.deepEqual(cookieRefused.body, operationRefusal("credential_in_open_mode"));
     matrixCell("api-cookie", "open", null, "api", "credential_in_open_mode", "community-open-mode-without-provider");
-    const anonymous = await fetch(endpoint + "/api/dashboard"); await anonymous.arrayBuffer(); assert.equal(anonymous.status, 200);
+    const anonymous = await bearerProbe(sessionURL()); await anonymous.arrayBuffer(); assert.equal(anonymous.status, 200);
     await stop(); await json(currentCli, ["auth", "mode", "set", "token"]);
   });
   /**
@@ -4642,6 +4735,7 @@ try {
       assert(!(await client.listTools()).tools.some(tool => tool.name === "list_test_presets"));
       await installationTestRun("token", installation.token, { registrationId: project.id, worktreePath: repo, phase: "failed", evidence: "finite test failure evidence" });
       await installationSystem("token", installation.token, { registrationId: project.id, worktreePath: repo });
+      await installationEvents("token", installation.token, { registrationId: project.id, worktreePath: repo });
     } finally { await client.close(); clients.splice(clients.indexOf(client), 1); }
     if (input.legacyLauncher) await legacyLauncher(installation.token);
     await stop();
@@ -4740,7 +4834,7 @@ try {
     // D3-3b: in better-auth the installation bearer is the fixed refusal of a credential of another mode, before the retirement.
     await retiredClientRoutes("api-installation-bearer/better-auth", "better-auth", "installation_token", plainRouteCall(installation.token));
     assert.equal((await browser.call("/api/auth/get-session")).body.principal.id, humanId, "The removed routes leave the session signed in.");
-    for (const path of ["/api/dashboard", "/api/events", "/api/backups", "/api/identity/bootstrap", "/api/dev-vault", "/api/auth/sign-up/email", "/api/auth/revoke-sessions"]) assert.equal((await browser.call(path, {})).status, 401);
+    for (const path of ["/api/backups", "/api/identity/bootstrap", "/api/dev-vault", "/api/auth/sign-up/email", "/api/auth/revoke-sessions"]) assert.equal((await browser.call(path, {})).status, 401);
     assert.equal((await browser.call("/api/auth/get-session", undefined, { Authorization: `Bearer ${installation.token}`, "X-Worktree-Switcher-Token": installation.token })).status, 401);
   });
   /**
@@ -4899,6 +4993,8 @@ try {
    *    replay on the CLI and the raw socket, idempotency_conflict for a changed password on both; the audit names the
    *    operator by local_socket. The admin's session ends; the new password signs in and the admin keeps its role.
    */
+  /** The sessions this step leaves signed in, for the event streams: the provider limits sign-ins. */
+  const signedIn = { admin: cookieJar(), reader: { jar: cookieJar(), accountId: null } };
   await step("account-enroll-recover-admin-api-session-loss-and-operator-last-admin-recovery", async () => {
     const roles = roleState(), conflict = { status: 409, body: idempotencyConflict };
     const signIn = (jar, email, secret) => jar.call("/api/auth/sign-in/email", { email, password: secret });
@@ -4951,7 +5047,7 @@ try {
       assert.deepEqual(await describe(second), lost, "The recovery ended the second human's session.");
       assert.deepEqual(providerAudit(secondId), [provisioned(human, enrollReceipt.revision), ...recoveredRows(human, recoverReceipt.revision)], "The recovery ran once, as the admin's.");
       assert.equal((await signIn(cookieJar(), SECOND_EMAIL, secondPassword)).status, 401, "The old password no longer signs in.");
-      assert.equal((await signIn(cookieJar(), SECOND_EMAIL, secondReplacement)).status, 200, "The new password signs in.");
+      assert.equal((await signIn(signedIn.reader.jar, SECOND_EMAIL, secondReplacement)).status, 200, "The new password signs in."); signedIn.reader.accountId = secondId;
       assert.deepEqual(accountRecords().filter(record => [enrollKey, recoverKey].includes(record.key)),
         [{ key: enrollKey, principal: `account:${humanId}`, state: "completed" }, { key: recoverKey, principal: `account:${humanId}`, state: "completed" }]);
       assert.deepEqual(accountGrantRows(secondId), [], "The enrolled and recovered human holds no grant.");
@@ -4993,7 +5089,7 @@ try {
       assert.deepEqual(providerAuditSince(humanId, lastBefore), recoveredRows(socket, lastReceipt.revision), "One recovery, by the operator on the socket.");
       assert.deepEqual(accountRecords().filter(record => record.key === lastKey), [{ key: lastKey, principal: OPERATOR, state: "completed" }]);
       assert.deepEqual(await describe(renewed), lost, "The last administrator's session ended with the recovery.");
-      const after = cookieJar();
+      const after = signedIn.admin;
       assert.equal((await signIn(after, HUMAN_EMAIL, selfPassword)).status, 401, "The replaced password no longer signs in.");
       assert.equal((await signIn(after, HUMAN_EMAIL, lastAdminPassword)).status, 200, "The operator's new password signs in.");
       humanPassword = lastAdminPassword;
@@ -5009,6 +5105,13 @@ try {
       replayAfterNewSignIn: "the committed receipt, nothing run again", roleKept: true };
     providerEvidence.lastAdmin = { by: "operator/local_socket (connected CLI)", admins: 1, replay: ["cli", "socket"], conflict: "idempotency_conflict (cli, socket)",
       sessionEnded: true, newPasswordSignsIn: true, roleKept: true, receiptRevision: REVISION_HEX.test(lastReceipt.revision) };
+  });
+  await step("event-stream-by-account-with-hidden-project-and-revoked-token", async () => {
+    await start();
+    try {
+      await accountEvents(signedIn, { visible: { projectId: project.projectId, registrationId: project.id, worktreePath: repo },
+        hidden: { registrationId: repositories.neighbourRegistration, worktreePath: repositories.neighbour } });
+    } finally { await stop(); }
   });
   await step("installed-public-integrated-totp-replay-and-durable-budget", async () => {
     await start(); const enrollment = cookieJar();
@@ -5270,12 +5373,12 @@ try {
         await start();
         for (const token of new Set([installation.token, oldOwner.token, oldAgentCredential.token, revokedBefore.token, revokedAfter.token, disposable.token.token,
           currentAgentCredential.token, roleFixture.agent.token, ...issuedTokens.map(issued => issued.token)])) {
-          for (const url of [endpoint + "/api/dashboard", mcpURL]) {
-            const denied = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
+          for (const url of [sessionURL(), mcpURL]) {
+            const denied = await bearerProbe(url, token);
             await denied.arrayBuffer(); assert.equal(denied.status, 401, "Restoring old data must never revive any prior authority.");
           }
         }
-        const authorized = await fetch(endpoint + "/api/dashboard", { headers: { Authorization: `Bearer ${freshToken.token}` } });
+        const authorized = await bearerProbe(sessionURL(), freshToken.token);
         await authorized.arrayBuffer(); assert.equal(authorized.status, 200);
         // The new installation token reads the restored task on the operations API and /mcp/operations (D3-2b); its legacy
         // session lists no Knowledge tool and refuses all 37 legacy Knowledge operations, and the legacy route is retired (D3-3b).
@@ -5341,16 +5444,16 @@ try {
           "No principal, grant, role or earlier credential changed: only the new token was added, and it is revoked.");
         await start();
         try {
-          await credentialRejected(endpoint + "/api/dashboard", restoredToken.token); await credentialRejected(mcpURL, restoredToken.token);
+          await credentialRejected(sessionURL(), restoredToken.token); await credentialRejected(mcpURL, restoredToken.token);
           await knowledgeRouteRetired(restoredToken.token, knowledge.id);
           for (const token of new Set([installation.token, oldOwner.token, oldAgentCredential.token, revokedBefore.token, revokedAfter.token, disposable.token.token,
             currentAgentCredential.token, roleFixture.agent.token, ...issuedTokens.map(issued => issued.token)])) {
-            for (const url of [endpoint + "/api/dashboard", mcpURL]) {
-              const denied = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
+            for (const url of [sessionURL(), mcpURL]) {
+              const denied = await bearerProbe(url, token);
               await denied.arrayBuffer(); assert.equal(denied.status, 401, "No earlier token comes back after the renewal and its revoke.");
             }
           }
-          const kept = await fetch(endpoint + "/api/dashboard", { headers: { Authorization: `Bearer ${freshToken.token}` } });
+          const kept = await bearerProbe(sessionURL(), freshToken.token);
           await kept.arrayBuffer(); assert.equal(kept.status, 200, "The new installation token keeps its access.");
           await knowledgeChecks.taskRead(`${label}-restore installation kept`, freshToken.token, { projectId: knowledge.id, taskId: task.value.id, title: "Old history", visible: true });
         } finally { await stop(); }
@@ -5465,7 +5568,7 @@ try {
     assert(legacyReadEvidence.some(entry => entry.label === label), `legacy removal: ${label}`);
   }
   assert(providerEvidence.leaks.length >= 4 && providerEvidence.leaks.every(entry => entry.found === 0), "Every provider step checked that no password leaked.");
-  // D3-1e (#28), D3-3b, D3-7 and D3-8a: every removed client route was probed in every installed mode without a credential, with the
+  // D3-1e (#28), D3-3b, D3-7, D3-8a and D3-8b: every removed client route was probed in every installed mode without a credential, with the
   // mode's accepted bearer, with the installation bearer in better-auth, and with a live provider session (signed in,
   // and the no-role human after the quarantine recovery).
   for (const { path } of RETIRED_CLIENT_ROUTES) {
@@ -5477,7 +5580,7 @@ try {
     assert(probed("better-auth", "installation_token", 401, "api-installation-bearer/better-auth"), `${path}: installation bearer in better-auth mode`);
     for (const label of ["api-cookie/better-auth", "api-cookie/better-auth/after-quarantine-recovery"]) assert(probed("better-auth", "provider_session", 401, label), `${path}: ${label}`);
   }
-  assert.equal(RETIRED_CLIENT_ROUTES.length, 21, "The two D3-1e, four D3-3b, eight D3-7 and seven D3-8a routes are probed.");
+  assert.equal(RETIRED_CLIENT_ROUTES.length, 25, "The two D3-1e, four D3-3b, eight D3-7, seven D3-8a and four D3-8b routes are probed.");
   assert(retiredRouteEvidence.every(entry => entry.status === retiredRouteStatus(entry.mode, entry.credential)), "No removed client route answered otherwise.");
   // D3-2b and D3-2c: the Knowledge content and attachment operations ran on the operations surfaces in every installed
   // mode, the legacy sessions kept only project archive, restore and linking, and the agent, human and operator
@@ -5515,6 +5618,12 @@ try {
   for (const mode of ["open", "token", "better-auth"]) for (const surface of ["worker", "offline"]) {
     assert(systemEvidence[surface].some(entry => entry.mode === mode), `${surface}/${mode}: the system operations are refused`);
   }
+  // D3-8b: the event stream ran for every kind of caller and is offered on the API listener alone.
+  assert.deepEqual(eventEvidence.installation.map(entry => entry.mode).sort(), ["open", "token"], "The installation subscribed in open and token mode.");
+  assert(eventEvidence.accounts, "The accounts subscribed in better-auth.");
+  for (const mode of ["open", "token", "better-auth"]) for (const listener of ["mcp", "worker"]) {
+    assert(eventEvidence.notServed.some(entry => entry.listener === listener && entry.mode === mode), `${listener}/${mode}: the event stream is not offered`);
+  }
   if (oldBackup) assert.deepEqual(knowledgeEvidence.restored.map(entry => entry.label), ["existing-installation", "empty-installation"], "Each restore lane read its task on the operations surfaces.");
   const snapshot = { baseline, oldSchema: before.schema, currentSchema: CURRENT_SCHEMA, communityWithoutProvider: ["token", "open"], ownerContinuity: true, authority,
     oldCredentialsNotWidened: true, restorationQuarantinesAuthority: true, publicBackupRestore: oldBackup ? ["existing-installation", "empty-installation"] : [],
@@ -5528,6 +5637,7 @@ try {
     projectMutations: { tools: PROJECT_MUTATION_TOOLS, catalogue: { full: FULL_TOOLS.length, agent: OPERATION_TOOLS.length }, registry: REGISTRY_OPERATIONS, ...projectMutationEvidence },
     testRuns: { tools: TEST_RUN_TOOLS, cli: "test-run OPERATION --input-stdin [--idempotency-key KEY]", ...testRunEvidence },
     system: { tools: SYSTEM_TOOLS, cli: "system OPERATION --input-stdin [--idempotency-key KEY]", ...systemEvidence },
+    events: { operation: EVENTS_SUBSCRIBE, ...eventEvidence },
     projectWaits: { operation: "project.wait", tool: PROJECT_WAIT_TOOL, cli: "projects wait PROJECT_ID --cursor CURSOR [--timeout-ms N] (online only)", seed: WAIT_SEED,
       timeoutsMs: { short: WAIT_SHORT_MS, default: WAIT_DEFAULT_MS, max: WAIT_MAX_MS }, cursors: { binding: "issued per caller binding, never reported",
         issued: waitIssued.size, distinct: new Set(waitIssued.values()).size, sharedPrincipalPairs: WAIT_SHARED_PRINCIPAL.map(pair => pair.join(" = ")) },
