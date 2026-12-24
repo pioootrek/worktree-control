@@ -337,13 +337,15 @@ A registration without a project appears only to full authority, as an item with
 
 `project.status` adds the project's Knowledge `revision`, whether the caller may
 write Knowledge there (`writable`), and per registration `selectedWorktreePath`,
-`startedAt` and `managedServer`. `launch` (executable and arguments) appears only
+`startedAt`, `managedServer` and `failure`. `failure` tells why a server in the
+phase `failed` is not running: a `code`, and with `logs:read` the redacted
+`details`. `repositoryPath` and `launch` (executable and arguments) appear only
 with `config:read` on the project. `claimHolder` appears only with `claims:manage`
 and an active claim, and names only the holder (`kind`, `accountId`), never the
 claim's reason or times. An authorized holder sees the ID, path and expiry
 in `ownClaim`. A human administrator on API or unix can see another
-session's `forceReleaseClaimId`. For parentless registrations these action
-fields appear on the list instead. `{"compact":true}` returns the list's registration
+session's `forceReleaseClaimId`. For parentless registrations the claim action
+fields and the placement, `failure` and `repositoryPath` appear on the list instead. `{"compact":true}` returns the list's registration
 entries instead. When `registrationsTruncated` is true, call `project.status`
 with the same project ID and the last registration ID in `afterRegistrationId`.
 Repeat until the flag is false. Use `--after-registration-id` in the CLI.
@@ -355,6 +357,11 @@ not read a tree's status within 6 s of the call's start, or `unavailable`) and
 up to 64 worktrees in total with
 `path`, `branch`, `head`, `shortHead`, `detached`, `locked`, `prunable` and
 `dirty` (null when its status could not be read).
+To read one registration, also one without a project, send
+`{"registrationId":"..."}` instead of the project ID. When its
+`worktreesTruncated` is true, repeat the call with the last path returned in
+`afterWorktreePath`. `"insights":true` adds the last commit, merge state,
+default-branch flag and last launch of each tree; null means unknown, not "no".
 
 An account with no role on any project gets an empty list. A hidden project and a
 missing project both refuse `resource_not_found` (404). A project visible only
@@ -412,7 +419,7 @@ JSON-RPC errors for application refusals as well. A targeted project call
 reads neither `session describe` nor the full project list. A call the MCP SDK
 refuses, for example without `text/event-stream` in `Accept` or with an
 unsupported `Mcp-Protocol-Version`, gets the SDK's error and runs no project
-read or Git discovery. The three CLI commands below use the private socket
+read or Git discovery. The CLI commands below use the private socket
 while a controller owns the lock. They also work offline, where every
 registration reports `phase: "stopped"`.
 
@@ -420,6 +427,7 @@ registration reports `phase: "stopped"`.
 worktree-control projects list --data-dir /tmp/wtc-example/data --state-dir /tmp/wtc-example/state
 worktree-control projects status example --data-dir /tmp/wtc-example/data --state-dir /tmp/wtc-example/state
 worktree-control projects worktrees example --data-dir /tmp/wtc-example/data --state-dir /tmp/wtc-example/state
+worktree-control projects worktrees --registration-id example-app --insights --data-dir /tmp/wtc-example/data --state-dir /tmp/wtc-example/state
 ```
 
 ### Manage projects and registrations (integration branch)

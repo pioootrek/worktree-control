@@ -1942,7 +1942,7 @@ so a clock rollback after restart cannot revive an expired claim.
 | --- | --- | --- | --- |
 | `project.list` | read | `collection(project:read)` | API, unix, MCP (`project_list`), CLI `projects list` |
 | `project.status` | read | `project:read` on `project` | API, unix, MCP (`project_status`), CLI `projects status` |
-| `project.worktrees` | query | `project:read` on `project` | API, unix, MCP (`project_worktrees`), CLI `projects worktrees` |
+| `project.worktrees` | query | `project:read` on `project`, or on the project of `registration` | API, unix, MCP (`project_worktrees`), CLI `projects worktrees` |
 | [`project.wait`](#waits) (D3-3c) | bounded stream | `project:read` on `project` | API, unix, MCP (`project_wait`), online CLI `projects wait` |
 
 The first three operations exclude the worker. The wait also excludes
@@ -1962,18 +1962,25 @@ registrations are the `projects` rows whose parent it is, sorted by ID. A
 project may have none or several. Archived projects are read like active ones
 and release their `status`. A parentless registration is its own
 `project.list` item with `projectId: null`. Because `projectOf` is `null`, it is
-released to full authority only. No project-addressed read reaches it. A project
-or registration whose stored ID the contract grammar cannot carry is left out,
-as the resolver's listing does, and so are the registrations of such a project.
+released to full authority only. No project-addressed read reaches it;
+`project.worktrees` reaches it by its registration ID, again with full authority
+only. A project or registration whose stored ID the contract grammar cannot
+carry is left out, as the resolver's listing does, and so are the registrations
+of such a project.
 
 **Field allowlists (D5 for these operations).** Every holder of `project:read`
 receives the project's `projectId`, `name` and `status`. Each registration has
 `registrationId`, `mappingVersion`, `name`, `port`, `phase` and `worktreePath` (running, otherwise
 selected, otherwise null), plus `claim`. `project.status` adds `revision`,
 `writable` (`knowledge:write` on the project) and `compact`. Its detailed
-registrations add `selectedWorktreePath`, `startedAt` and `managedServer`. Gated
-fields are absent, never null, when not released:
+registrations add `selectedWorktreePath`, `startedAt`, `managedServer` and
+`failure`. `failure` is null unless the phase is `failed`. Its `code` names why
+the server is not running; a failure the runtime did not classify is `unknown`.
+Gated fields are absent, never null, when not released:
 
+- `failure.details`: the output of the failed start, redacted and bounded like
+  `runtime_logs.read`, only with `logs:read` on the project.
+- `repositoryPath`: only with `config:read` on the project.
 - `launch` (`executable`, `args`): only with `config:read` on the project.
 - `claimHolder` (`kind`, `accountId`) requires `claims:manage` and an
   active claim. A missing account ID stays null. The
@@ -1981,6 +1988,9 @@ fields are absent, never null, when not released:
   also governs the worktree pin, the holder's own claim details and the
   target of a forced release. No client receives a coordination binding,
   credential, owner string, reason or another holder's expiry.
+
+A parentless `project.list` item has no detail page, so its registration carries
+the detail fields and gates itself, except `launch` and `claimHolder`.
 
 The mapping version is a positive safe integer. An older registration
 without a recorded version returns `null`. Clients cannot move or detach
@@ -1994,7 +2004,8 @@ requested project. The boundary need not exist. When
 boundary. Each page is a new authorized read. A concurrent change can
 affect later pages. The boundary conveys no authority over a registration.
 
-`project.worktrees`
+`project.worktrees` takes exactly one of `projectId`, for all registrations of a
+project, and `registrationId`, for one registration. It
 releases per registration `discovery` and the worktree allowlist `path`,
 `branch`, `head`, `shortHead`, `detached`, `locked`, `prunable` and `dirty`.
 `discovery` is `complete` when every released tree has its status, `partial`
@@ -2002,6 +2013,18 @@ when Git listed the trees but could not read the status of at least one, or
 not within the call's status budget of 6 s (its `dirty` is null), and
 `unavailable` when the listing failed or was malformed.
 Nothing about a cause is released.
+
+`insights: true` adds `insights` to every tree: `lastCommitAt`, `merged`,
+`mergedInto` and `isDefaultBranch` of its branch, and `lastLaunchedAt`, the last
+start of this registration that the controller recorded from the tree. Null means
+unknown, never "no": a client that offers to clean up a tree treats it as in use.
+A failed branch read leaves those facts null and the listing as it is.
+A detached tree has no branch, so its branch facts are null too.
+
+`afterWorktreePath`, with `registrationId` only, continues one listing after that
+tree in Git's order. When `worktreesTruncated` is true, pass the path of the last
+tree returned. A tree that Git no longer lists answers
+`conflict`/`resource_changed`: start again without it.
 
 **Claim relation.** The relation is `none` without an active claim.
 Only the exact coordination session that holds the live claim sees
@@ -2019,8 +2042,12 @@ truncated. One call lists every repository of the project first, with no status
 read. It then assigns its budget of 64 status reads in registration order, so
 the first registration's trees come first, and runs `git status` only on the
 assigned trees. Trees past the budget are never read and set
-`worktreesTruncated`. Discovery keeps at most 16 distinct listings and 64
-distinct status reads in flight and at most 64 trees from one listing. A call
+`worktreesTruncated`. With `insights` it also reads the branches of each
+repository once, for all its trees, next to the listing. Discovery keeps at most
+16 distinct listings, 16 distinct branch reads and 64
+distinct status reads in flight; the Git reader bounds the output of a listing at
+2 MiB. These reads wait behind operational Git commands, so a dashboard cannot
+delay a server start. A call
 that would exceed a bound starts nothing new and is refused as
 `busy`/`discovery_capacity` with retry, as is a call whose Git command admission
 is full; neither is reported as a failed discovery. The query bound is 8000 ms,
@@ -2028,8 +2055,8 @@ below the 10 s transport deadline, so slow Git answers
 `unavailable`/`query_timed_out` with retry.
 
 **Discovery and release.** Concurrent callers share the one Git listing of a
-repository, and the one status read of a worktree, while it is in flight.
-Nothing is cached after it settles, so every call discovers. A caller's
+repository, its one branch read and the one status read of a worktree, while it
+is in flight. Nothing is cached after it settles, so every call discovers. A caller's
 cancellation detaches only that caller. When the last caller of a shared read
 leaves before it settles, the read is aborted: Git command admission drops it
 from its queue or stops its process. Release of `project.worktrees`

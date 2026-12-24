@@ -51,13 +51,11 @@ verification admission and the facade's project/reservation operations.
 A profile restart calls `operateLocked` while already holding the project lock.
 It does not reacquire that lock. Capacity remains held across the stop and start.
 
-`DashboardQueryService` owns display-only worktree/preset metadata caching,
-repository single-flight refresh, stale/error disclosure, cheap live sections,
-and cheap project summaries. `ControlService` exposes compatible full snapshots,
-explicit project metadata refresh and live queries through that module. The
-cache is never passed to runtime, reservation, verification, storage or cache
-maintenance operations; those continue to validate against fresh Git discovery.
-`SystemGitWorktreeReader` shares one bounded, priority-aware subprocess admission
+The server keeps no dashboard projection: the browser composes the shared reads.
+`CoalescingWorktreeDiscovery` runs the Git reads of `project.worktrees`, shares
+the ones in flight and caches nothing. Its result never reaches runtime, claim,
+verification, storage or cache maintenance operations; those
+validate against fresh Git discovery. `SystemGitWorktreeReader` shares one bounded, priority-aware subprocess admission
 boundary across both display reads and operational validation. Each priority has
 its own queue budget so display saturation cannot reject fresh validation.
 

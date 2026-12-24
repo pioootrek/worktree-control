@@ -18,6 +18,18 @@ pre-1.0: the CLI, configuration and data model may change between minor versions
 
 ### Changed
 
+- **The dashboard snapshot is gone on the authorization integration branch.**
+  `GET /api/dashboard`, `GET /api/dashboard/live`, `GET /api/events` and
+  `POST /api/projects/<id>/metadata/refresh` answer 404. Both dashboards use the
+  shared operations and the new `events.subscribe` stream, and each event
+  refreshes only what it names. `project.worktrees` also reads one registration
+  and long worktree lists, and with `insights` returns the last commit, merge
+  state, default branch and last launch, with null for unknown.
+  `project.status` shows why a server failed to start. `doctor` and
+  `service status` use the same operations; `service status` now shows the
+  server slots without a token in every mode. See
+  [replacements](docs/authentication.md#replace-old-browser-and-cli-reads-integration-branch).
+
 - **Accounts on the authorization integration branch.** Schema 57 converts
   owners to human accounts during the explicit upgrade. Only a sole, active
   owner receives an installation admin grant. Owner sessions and the old

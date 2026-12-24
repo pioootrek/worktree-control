@@ -399,9 +399,9 @@ controller must be event-driven and have bounded memory use:
   (opt-in, Git-ignored and output paths skipped, at most 4,096 directories,
   disposed when the runtime stops; see [Godot Web preview](godot-web.md));
 - no continuous Git polling while the dashboard is closed;
-- a repository-keyed dashboard metadata projection with single-flight refresh,
-  30-second freshness/error disclosure, at most 128 entries and an 8 MiB
-  serialized metadata budget;
+- no server-side cache of worktrees: the dashboards compose shared reads, and
+  only an explicit `project.worktrees` runs Git, with concurrent reads of one
+  repository shared (see [project reads](authorization-contract.md#project-reads-d2a));
 - at most four Git subprocesses with separately bounded queues of 128 operational
   and 128 background commands, prioritizing fresh operational validation even
   when the display queue is full;
@@ -934,11 +934,7 @@ from core admission to provider borrowing fail immediately.
 `idle` releases the participant for a SQL-free wait, then waits for admission
 again before returning. It suspends the whole participant, including joined
 calls. Joined branches must therefore run sequential phases; independently
-idling branches need separate `detached` admissions. The dashboard's existing
-`Promise.all` projection does not idle during bounded Git discovery and retains
-admission until its branches settle. This avoids sibling suspension there but
-can delay provider access. It is not a general proof that all future fan-out is
-safe.
+idling branches need separate `detached` admissions.
 
 The current `ProjectLifecycle.serialized` implementation releases the caller's
 admission before waiting for the project lock. The callback runs admitted under
@@ -1029,7 +1025,8 @@ worktree-control projects create --name <name> [--repository <path> [--port <por
 worktree-control projects list
 worktree-control projects status <project-id> [--compact] [--after-registration-id <registration-id>]
 worktree-control projects wait <project-id> --cursor <cursor> [--timeout-ms <ms>]
-worktree-control projects worktrees <project-id>
+worktree-control projects worktrees <project-id> [--insights]
+worktree-control projects worktrees --registration-id <registration-id> [--after-worktree-path <path>] [--insights]
 worktree-control projects attach <project-id> --name <name> --repository <path>
 worktree-control projects move <registration-id> --destination-project <project-id> --expected-mapping-version <version>
 worktree-control projects detach <registration-id> --expected-mapping-version <version>
@@ -1049,7 +1046,8 @@ candidate used `project list [--json]` for its dashboard snapshot.
 
 The `projects` commands run the shared operations over the controller's
 owner-only admin socket in every mode, and publish the same events as the API.
-`doctor` reads the same project operations. With a running user service it uses
+`doctor` reads `project.list` and then `project.worktrees` for each registration,
+and reports each repository that Git cannot read. With a running user service it uses
 the owner-only access record and the HTTP API: token mode requires
 `WORKTREE_CONTROL_TOKEN`; open mode does not. Account mode issues no CLI
 credential, so `doctor` uses the socket there.
@@ -1097,7 +1095,8 @@ printing it; `service url` prints it only after an explicit request.
 `service status` combines manager state with the runtime access record and a
 single `ps` sample. It reports PID, uptime, version, endpoints, restart and exit
 data when the platform provides them, controller RSS, controller CPU, and log
-locations. Full process-tree resource monitoring for managed servers remains a
+locations. The used and free server slots come from `capacity.detail_read` over
+the owner-only socket, so they need no token in any mode. Full process-tree resource monitoring for managed servers remains a
 separate feature.
 
 The controller acquires an atomic state-directory lock before opening SQLite,
