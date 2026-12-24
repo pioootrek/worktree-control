@@ -19,6 +19,9 @@ export class AdminSocketStartupError extends Error {
   constructor(readonly owner: AdminSocketServer) { super("Admin listener cleanup is unconfirmed."); }
 }
 
+/** The controller is shutting down or too busy; the request was not accepted and can be retried. */
+export const ADMIN_UNAVAILABLE = "admin_unavailable";
+
 /**
  * Local administration channel for a running controller. Operating-system permissions are the
  * credential: a 0700 directory and a 0600 socket, reachable only by the controller's user.
@@ -40,7 +43,7 @@ export async function listenAdminSocket(
         response.end(JSON.stringify(body));
       };
       if (request.url !== "/auth" || request.method !== "POST") return reply(404, { error: "Unknown admin operation." });
-      if (closing || accepted.size >= 32) return reply(503, { error: "Admin operation unavailable." });
+      if (closing || accepted.size >= 32) return reply(503, { error: "Admin operation unavailable.", code: ADMIN_UNAVAILABLE });
       let provider = false;
       const deadline = setTimeout(() => { request.destroy(); }, 10_000);
       try {

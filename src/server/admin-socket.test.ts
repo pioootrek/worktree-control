@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { request } from "node:http";
 
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { AdminRequestError, listenAdminSocket, requestAdminSocket } from "./admin-socket";
 
@@ -61,6 +61,21 @@ describe("admin socket", () => {
     expect(statSync(join(root, "state")).mode & 0o777).toBe(0o700);
     expect(await requestAdminSocket(path, { command: "status" })).toEqual({ echo: { command: "status" } });
     await expect(requestAdminSocket(path, { fail: true })).rejects.toEqual(new AdminRequestError("auth_mode_unavailable", "Refused."));
+  });
+
+  it("answers a request it cannot accept with a retryable code", async () => {
+    const path = join(directory(), "admin.sock");
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    let started = 0;
+    const admin = await listenAdminSocket(path, async () => { started += 1; await held; return "done"; });
+    cleanups.push(() => admin.close());
+    const accepted = Array.from({ length: 32 }, () => requestAdminSocket(path, {}));
+    try {
+      await vi.waitFor(() => expect(started).toBe(32));
+      await expect(requestAdminSocket(path, {})).rejects.toMatchObject({ code: "admin_unavailable" });
+    } finally { release(); }
+    expect(await Promise.all(accepted)).toEqual(Array(32).fill("done"));
   });
 
   it("refuses to replace a regular file at the socket path", async () => {

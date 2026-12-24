@@ -7,6 +7,10 @@ pre-1.0: the CLI, configuration and data model may change between minor versions
 
 ### Added
 
+- **`worktree-control test-run wait <run-id>...`** blocks until up to 16 runs
+  are finalized and exits 0 only when all of them passed. One background
+  command replaces repeated 20-second status waits. See
+  [test run administration](docs/test-run-administration.md).
 - **`list_test_presets` for one worktree.** Compatibility MCP sessions can pass
   an exact `worktreePath`. Without it, a project with many worktrees returns
   every preset of each, which can exceed the size a client accepts.
