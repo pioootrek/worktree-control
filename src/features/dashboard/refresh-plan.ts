@@ -1,4 +1,5 @@
 import type { LiveChange } from "@/features/events/live-changes";
+import type { ReadFailure } from "@/features/projects/project-management-model";
 import type { SystemMutationId } from "@/shared/contracts/system-operations";
 
 /** The registrations a read covers: named ones, or every shown one. */
@@ -42,6 +43,17 @@ export const ON_FOCUS: Partial<RefreshPlan> = Object.freeze({ list: true, detail
 export const scopeSize = (scope: Scope): number => (scope === "all" ? Infinity : scope.size);
 export const covers = (scope: Scope, id: string): boolean => scope === "all" || scope.has(id);
 export const union = (a: Scope, b: Scope): Scope => (a === "all" || b === "all" ? "all" : new Set([...a, ...b]));
+
+/** The first and the longest wait before what a passing failure left unread is read again. */
+export const RETRY_FIRST_MS = 15_000;
+export const RETRY_MAX_MS = 60_000;
+
+/**
+ * Whether a read failed for a reason that passes by itself: a busy or unavailable controller, not a refusal or a
+ * broken answer. A lost connection is not one of them; it ends the event stream too, and its return reads everything.
+ */
+export const passing = (read: { ok: true } | { ok: false; failure: ReadFailure } | null | undefined): boolean =>
+  read?.ok === false && (read.failure === "busy" || read.failure === "unavailable");
 
 const SCOPES = ["details", "configuration", "worktrees", "presets", "storage", "godotWeb", "runs"] as const;
 const FLAGS = ["list", "queue", "capacity", "mcp"] as const;

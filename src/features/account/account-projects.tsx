@@ -13,7 +13,7 @@ import {
   type DiscoveredWorktree, type ProjectId, type ProjectListItem, type ProjectStatusDetail, type ProjectWorktreesResult,
   type ProjectReadCredential, type RegistrationStatus, type RegistrationSummary, type RegistrationWorktrees,
 } from "@/features/projects/project-reads-client";
-import { concerns, useLiveChange } from "@/features/events/live-changes";
+import { concerns, EVERYTHING_CHANGED, useLiveChange } from "@/features/events/live-changes";
 import { FailureAlert } from "@/features/runtime/failure-alert";
 import { ProjectManagementDialog } from "@/features/projects/project-management-dialog";
 import { registrationViews, type RegistrationView } from "@/features/projects/registry-claims";
@@ -95,6 +95,8 @@ import type { TabCoordination } from "@/features/coordination/tab-coordination";
 
 const LIST_POLL_MS = 60_000;
 const STATUS_POLL_MS = 30_000;
+/** How often open controls read the account's permissions again: no event reports a changed role. */
+const PERMISSIONS_POLL_MS = 60_000;
 
 /** What a failed read means to this view. */
 type Failure = "session" | "access" | "changed" | "busy" | "rateLimited" | "unavailable" | "failed";
@@ -514,6 +516,13 @@ function ProjectDetail({ project, credential, coordination, refreshes, onAccessL
   }, [credential, onSessionLost, projectId, read]);
   const loadPermissions = useCoalesced(readPermissions);
   useEffect(() => { if (controlsShown) void loadPermissions(); }, [controlsShown, loadPermissions, refreshes]);
+  // Controls of a permission taken away meanwhile, and the values they show, go without a reload.
+  useEffect(() => {
+    if (!controlsShown) return;
+    const timer = window.setInterval(() => { if (!document.hidden) void loadPermissions(); }, PERMISSIONS_POLL_MS);
+    return () => window.clearInterval(timer);
+  }, [controlsShown, loadPermissions]);
+  useLiveChange(change => { if (controlsShown && change === EVERYTHING_CHANGED) void loadPermissions(); });
 
   const views = useMemo(() => registrationViews(
     [{ projectId, name: project.name, status: status?.status ?? project.status, registrations: status?.registrations ?? [], registrationsTruncated: false }],

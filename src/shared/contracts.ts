@@ -1,6 +1,6 @@
 export type RuntimePhase = "stopped" | "starting" | "running" | "stopping" | "failed";
 export type DevServerTlsMode = "off" | "generated" | "custom";
-import type { GodotWebConfig, WebExportStatus } from "./contracts/godot-web";
+import type { GodotWebConfig } from "./contracts/godot-web";
 
 export type LaunchPreset = "auto" | "node" | "django" | "none" | "godot-web";
 export type TestAdapterKind = "node" | "django" | "godot";

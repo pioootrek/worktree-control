@@ -58,7 +58,7 @@ import { runBackupMonitor } from "./backup-monitor";
 import { pairingUrl } from "./pairing-url";
 import { runDoctorCommand } from "./project-management";
 import { isProjectsMutation, runProjectsMutationCommand } from "./project-mutations";
-import { localDashboardEndpoint, publicDashboardEndpoint, readServiceAccess, removeServiceAccess, writeServiceAccess } from "./service-access";
+import { publicDashboardEndpoint, readServiceAccess, removeServiceAccess, writeServiceAccess } from "./service-access";
 import { mcpConfigToken } from "./mcp-config";
 import { AdminRequestError, AdminSocketStartupError, listenAdminSocket, type AdminSocketServer } from "../server/admin-socket";
 import { buildServiceStartArguments } from "./service-install";

@@ -18,7 +18,6 @@ import { NO_VIEWS, registrationViews, type RegistrationViews } from "@/features/
 import type { CapacityView } from "@/features/runtime/capacity-dialog";
 import { UNKNOWN_TEST_QUEUE, type TestQueueView } from "@/features/verification/test-activity";
 import { mergeActivity, mergeQueue, readTestActivity, readTestQueue } from "@/features/verification/test-run-reads";
-import { useI18n } from "@/i18n/provider";
 import { readStoredValue, removeStoredValue, writeStoredValue } from "@/lib/browser-storage";
 import type { RuntimeResourceMetrics } from "@/shared/contracts";
 import type { SystemMutationId } from "@/shared/contracts/system-operations";
@@ -26,7 +25,7 @@ import type { McpDiagnosticsDto } from "@/shared/contracts/system-results";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { UNKNOWN_MCP_STATUS } from "./defaults";
 import { completeListing, installationCredential, listedEntries, needsList, OPEN_ACCESS, projectsToRead, registrationParents, relist } from "./installation-session";
-import { covers, EVERYTHING, isIdle, mergePlan, NOTHING, ON_FOCUS, planAfter, planFor, scopeSize, type RefreshPlan, type Scope } from "./refresh-plan";
+import { covers, EVERYTHING, isIdle, mergePlan, NOTHING, ON_FOCUS, passing, planAfter, planFor, RETRY_FIRST_MS, RETRY_MAX_MS, scopeSize, type RefreshPlan, type Scope } from "./refresh-plan";
 import { readDetails, readStorage, readWorktrees } from "./registration-reads";
 
 /** No registry read on screen: no registration has a known parent. */
@@ -114,7 +113,6 @@ function newestResources(current: RuntimeResourceMetrics, incoming: RuntimeResou
 }
 
 export function useDashboard(sessionsActive = false) {
-  const { t } = useI18n();
   const [data, setData] = useState<DashboardData>(EMPTY_DATA);
   /** What `data` holds, for a read that needs the current trees or presets; every change goes through `update`. */
   const store = useRef<DashboardData>(EMPTY_DATA);
@@ -204,8 +202,11 @@ export function useDashboard(sessionsActive = false) {
   const [sessionGeneration, setSessionGeneration] = useState(0);
   /** What the session still has to read. The registry and its fast reads run in one lane, Git scans in another. */
   const pending = useRef<RefreshPlan>(NOTHING);
-  /** What a pass that failed had to read: the next one reads it as well, so a change it named is not forgotten. */
+  /** What a failed pass or a passing failure left unread: the next pass, or the retry, reads it as well. */
   const owed = useRef<RefreshPlan>(NOTHING);
+  /** The registry refused the last pass, or answered untrustworthily: asking again on a timer would not help. */
+  const refusedPass = useRef(false);
+  const retry = useRef<{ timer: number | null; delay: number }>({ timer: null, delay: RETRY_FIRST_MS });
   const pendingScan = useRef<{ worktrees: ReadonlySet<string>; presets: ReadonlySet<string> }>(NO_SCAN);
   const lane = useRef<object | null>(null);
   const scanLane = useRef<object | null>(null);
@@ -224,6 +225,9 @@ export function useDashboard(sessionsActive = false) {
     requests.current = new AbortController();
     pending.current = NOTHING;
     owed.current = NOTHING;
+    refusedPass.current = false;
+    if (retry.current.timer !== null) window.clearTimeout(retry.current.timer);
+    retry.current = { timer: null, delay: RETRY_FIRST_MS };
     pendingScan.current = NO_SCAN;
     lane.current = null;
     scanLane.current = null;
@@ -296,15 +300,42 @@ export function useDashboard(sessionsActive = false) {
     const trees = store.current.projects.find(({ project }) => project.id === registrationId)?.worktrees ?? [];
     if (trees.length === 0) return;
     const read = await readStorage(registrationId, trees.map(({ path }) => path), options);
-    if (generation.current === owner) updateRegistration(registrationId, snapshot => withStorage(snapshot, read));
+    if (generation.current !== owner) return;
+    if (passing(read)) owed.current = mergePlan(owed.current, { storage: new Set([registrationId]) });
+    updateRegistration(registrationId, snapshot => withStorage(snapshot, read));
   }, [updateRegistration]);
+
+  /**
+   * Called when a lane ends: what a passing failure left unread is read again after 15 seconds, then at growing
+   * intervals up to a minute, because no event announces that a read would succeed now. Nothing owed ends it.
+   */
+  const settleOwed = useCallback((again: () => void) => {
+    if (lane.current || scanLane.current) return;
+    const state = retry.current;
+    if (isIdle(owed.current) || refusedPass.current) {
+      if (state.timer !== null) window.clearTimeout(state.timer);
+      retry.current = { timer: null, delay: RETRY_FIRST_MS };
+      return;
+    }
+    if (state.timer !== null) return;
+    const wait = (delay: number) => {
+      state.timer = window.setTimeout(() => {
+        // A hidden page asks for nothing; it waits as long again.
+        if (document.hidden) { wait(delay); return; }
+        state.timer = null;
+        state.delay = Math.min(delay * 2, RETRY_MAX_MS);
+        again();
+      }, delay);
+    };
+    wait(state.delay);
+  }, []);
 
   /**
    * Queues a Git scan: the worktrees of some registrations, then their storage sizes, and their test presets. Four
    * registrations are scanned at once, each shown as soon as it answers. Scans have their own lane, so a slow
    * repository never holds back a status, a run or a claim.
    */
-  const scan = useCallback((accessToken: string, options: RefreshReadOptions, worktrees: ReadonlySet<string>, presets: ReadonlySet<string>) => {
+  const scan = useCallback((accessToken: string, options: RefreshReadOptions, worktrees: ReadonlySet<string>, presets: ReadonlySet<string>, again: () => void) => {
     if (worktrees.size === 0 && presets.size === 0) return;
     const queued = pendingScan.current;
     pendingScan.current = { worktrees: new Set([...queued.worktrees, ...worktrees]), presets: new Set([...queued.presets, ...presets]) };
@@ -322,21 +353,26 @@ export function useDashboard(sessionsActive = false) {
             if (batch.worktrees.has(registrationId)) {
               const read = await readWorktrees(registrationId, options);
               if (!live()) return;
+              if (passing(read)) owed.current = mergePlan(owed.current, { worktrees: new Set([registrationId]) });
               updateRegistration(registrationId, snapshot => withWorktrees(snapshot, read, Date.now()));
               if (read.ok) await readSizes(registrationId, options);
             }
             if (live() && batch.presets.has(registrationId)) {
               const found = await readConfigurations([registrationId], { ...options, structure: false, discover: () => true });
-              if (live()) updateRegistration(registrationId, snapshot => configure(snapshot, snapshot, found.get(registrationId)));
+              if (!live()) return;
+              if (passing(found.get(registrationId)?.presets)) owed.current = mergePlan(owed.current, { presets: new Set([registrationId]) });
+              updateRegistration(registrationId, snapshot => configure(snapshot, snapshot, found.get(registrationId)));
             }
           });
         } catch (cause) {
           settleFailure(accessToken, owner, cause);
         }
       }
-      if (live()) scanLane.current = null;
+      if (!live()) return;
+      scanLane.current = null;
+      settleOwed(again);
     })();
-  }, [readSizes, settleFailure, updateRegistration]);
+  }, [readSizes, settleFailure, settleOwed, updateRegistration]);
 
   /**
    * Queues a refresh for `accessToken` and coalesces it with the one in flight.
@@ -345,11 +381,14 @@ export function useDashboard(sessionsActive = false) {
    * request changes nothing, so a late focus, stream event or action of the old
    * session never sends its token on behalf of the new one.
    */
-  const reconcile = useCallback((accessToken: string, request: Partial<RefreshPlan>, owner: number): void => {
+  const reconcile = useCallback(function run(accessToken: string, request: Partial<RefreshPlan>, owner: number): void {
     if (owner !== generation.current) return;
     pending.current = mergePlan(pending.current, request);
     if (lane.current || isIdle(pending.current)) return;
     const live = () => generation.current === owner;
+    const again = () => run(accessToken, owed.current, owner);
+    /** Remembers what a passing failure of this session left unread. */
+    const miss = (request: Partial<RefreshPlan>) => { if (live()) owed.current = mergePlan(owed.current, request); };
     const { signal } = requests.current;
     const fatal = (cause: unknown) => isAbort(cause) || refusesCredential(cause);
     const credential = installationCredential(accessToken);
@@ -391,6 +430,7 @@ export function useDashboard(sessionsActive = false) {
         plan.queue ? readTestQueue(options) : undefined,
       ]);
       if (!live()) return true;
+      miss({ capacity: passing(capacity), mcp: passing(mcp), queue: passing(queue) });
       update(current => ({
         ...current,
         // The counts stay useful while the registry is unavailable; the holders' names go with the projects.
@@ -415,6 +455,10 @@ export function useDashboard(sessionsActive = false) {
       const structure = await readConfigurations(wanted(plan.configuration), { ...options, structure: true, discover: () => false });
       if (!live()) return;
       registry.current = completed.items;
+      miss({
+        details: new Set([...completed.failures].filter(([, failure]) => passing({ ok: false, failure })).map(([id]) => id)),
+        configuration: new Set([...structure].filter(([, read]) => passing(read.configuration)).map(([id]) => id)),
+      });
       if (listed) {
         projectsLoaded.current = true;
         setProjectsUnavailable(false);
@@ -436,9 +480,10 @@ export function useDashboard(sessionsActive = false) {
       setLoading(false);
       setObservedAt(Date.now());
       const worktrees = new Set(wanted(plan.worktrees));
-      scan(accessToken, options, worktrees, new Set(wanted(plan.presets)));
+      scan(accessToken, options, worktrees, new Set(wanted(plan.presets)), again);
       const runs = readTestActivity(wanted(plan.runs), { ...options, now: Date.now() }).then(activity => {
         if (!live() || activity.size === 0) return;
+        miss({ runs: new Set([...activity].filter(([, read]) => passing(read)).map(([id]) => id)) });
         update(current => ({
           ...current,
           projects: current.projects.map(snapshot => (activity.has(snapshot.project.id) ? { ...snapshot, tests: mergeActivity(snapshot.tests, activity.get(snapshot.project.id)) } : snapshot)),
@@ -453,11 +498,13 @@ export function useDashboard(sessionsActive = false) {
           return;
         }
         const read = await readOutcome(() => systemOperation(options.credential, "godot_web.status", { registrationId }, { signal, tab: options.tab }), options);
-        if (live()) updateRegistration(registrationId, snapshot => withGodotWeb(snapshot, read));
+        if (!live()) return;
+        if (passing(read)) miss({ godotWeb: new Set([registrationId]) });
+        updateRegistration(registrationId, snapshot => withGodotWeb(snapshot, read));
       });
       await Promise.all([runs, sizes, previews]);
       // A project the session may no longer read: the list decides whether it is still shown.
-      if (!listed && [...reads.values()].some(read => !read.ok && read.failure === "access")) pending.current = mergePlan(pending.current, { list: true });
+      if (live() && !listed && [...reads.values()].some(read => !read.ok && read.failure === "access")) pending.current = mergePlan(pending.current, { list: true });
     };
 
     lane.current = {};
@@ -467,6 +514,7 @@ export function useDashboard(sessionsActive = false) {
         const plan = mergePlan(pending.current, owed.current);
         pending.current = NOTHING;
         owed.current = NOTHING;
+        refusedPass.current = false;
         try {
           const bound = boundOptions();
           const listed = plan.list || bound === null || (scopeSize(plan.details) > 0 && needsList(registry.current, plan.details));
@@ -482,13 +530,18 @@ export function useDashboard(sessionsActive = false) {
           setRefreshFailure(failure => keepHiding(failure, current ? null : "stale"));
           setObservedAt(Date.now());
         } catch (cause) {
-          owed.current = plan;
+          // The failure of a replaced session leaves nothing for the new one to read.
+          if (!live()) return;
+          owed.current = mergePlan(owed.current, plan);
+          refusedPass.current = isRegistryRefusal(cause) && registryFailure(cause) !== "unavailable";
           settleFailure(accessToken, owner, cause);
         }
       }
-      if (live()) lane.current = null;
+      if (!live()) return;
+      lane.current = null;
+      settleOwed(again);
     })();
-  }, [readSizes, scan, settleFailure, update, updateRegistration]);
+  }, [readSizes, scan, settleFailure, settleOwed, update, updateRegistration]);
 
   /**
    * Starts a session for one credential. Everything shown for the previous

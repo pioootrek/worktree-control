@@ -2,13 +2,20 @@ import { describe, expect, it } from "vitest";
 
 import { EVERYTHING_CHANGED } from "@/features/events/live-changes";
 import { eventKinds, type EventKind } from "@/shared/contracts/event-operations";
-import { covers, EVERYTHING, isIdle, mergePlan, NOTHING, ON_FOCUS, planAfter, planFor, scopeSize, type RefreshPlan } from "./refresh-plan";
+import { covers, EVERYTHING, isIdle, mergePlan, NOTHING, ON_FOCUS, passing, planAfter, planFor, scopeSize, type RefreshPlan } from "./refresh-plan";
 
 /** The reads a plan asks for, with the registrations of the ones that name some. */
 const asked = (request: Partial<RefreshPlan>) => Object.fromEntries(Object.entries(mergePlan(NOTHING, request))
   .filter(([, value]) => value === "all" || value === true || (value instanceof Set && value.size > 0))
   .map(([key, value]) => [key, value instanceof Set ? [...value] : value]));
 const change = (kinds: EventKind[], ...registrationIds: string[]) => asked(planFor({ kinds, registrationIds }));
+
+describe("passing", () => {
+  it("covers a busy or unavailable controller, never a refusal, a broken answer or a read not made", () => {
+    expect((["busy", "unavailable", "access", "failed"] as const).filter(failure => passing({ ok: false, failure }))).toEqual(["busy", "unavailable"]);
+    expect([passing({ ok: true }), passing(null), passing(undefined)]).toEqual([false, false, false]);
+  });
+});
 
 describe("planFor", () => {
   it("reads only what an event names", () => {

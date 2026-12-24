@@ -19,19 +19,19 @@ interface ProjectReads {
 }
 
 /**
- * Runs `use` over the project reads: a token or open mode controller through its API, an
+ * Runs `work` over the project reads: a token or open mode controller through its API, an
  * account mode controller through its owner-only socket, which needs no user account, and
  * a stopped one through the offline runner under the held lock.
  */
-async function withProjectReads<T>(paths: AppPaths, locale: Locale, use: (reads: ProjectReads) => Promise<T>): Promise<T> {
+async function withProjectReads<T>(paths: AppPaths, locale: Locale, work: (reads: ProjectReads) => Promise<T>): Promise<T> {
   const access = readServiceAccess(paths.serviceAccessPath);
   if (access && processExists(access.pid)) {
     const token = controllerAccessToken(access);
     if (!token && access.authenticationMode === "token") throw new Error(translate(locale, "cli.project.installationTokenRequired"));
     // An open-mode controller authenticates nobody and refuses a credential.
-    if (access.authenticationMode === "open") return use(controllerReads(localDashboardEndpoint(access), null, locale));
-    if (!token || access.authenticationMode === "better-auth") return use(socketReads(paths, access, locale));
-    return use(controllerReads(localDashboardEndpoint(access), token, locale));
+    if (access.authenticationMode === "open") return work(controllerReads(localDashboardEndpoint(access), null, locale));
+    if (!token || access.authenticationMode === "better-auth") return work(socketReads(paths, access, locale));
+    return work(controllerReads(localDashboardEndpoint(access), token, locale));
   }
 
   let lock: ControllerLock;
@@ -43,7 +43,7 @@ async function withProjectReads<T>(paths: AppPaths, locale: Locale, use: (reads:
     }
     throw error;
   }
-  return withOfflineRuntime(lock, paths, (runtime) => use({
+  return withOfflineRuntime(lock, paths, (runtime) => work({
     mode: "offline",
     async read<O extends keyof ProjectReadResults>(operation: O, input: Record<string, unknown>) {
       let result: unknown;

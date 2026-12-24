@@ -644,13 +644,13 @@ export async function releaseOffline(runtime: OfflineOperationsRuntime, read: Pi
 }
 
 /**
- * Opens the offline store under the held lock, runs `use` over its reads and
- * then closes both, whatever `use` does. No controller runs managed servers
+ * Opens the offline store under the held lock, runs `work` over its reads and
+ * then closes both, whatever `work` does. No controller runs managed servers
  * then, so every placement is stopped; discovery uses this command's own Git
  * reader. Only refusals and storage errors made for the operator leave it
  * unchanged.
  */
-export async function withOfflineRuntime<T>(lock: ControllerLock, paths: AppPaths, use: (runtime: OfflineOperationsRuntime) => Promise<T>,
+export async function withOfflineRuntime<T>(lock: ControllerLock, paths: AppPaths, work: (runtime: OfflineOperationsRuntime) => Promise<T>,
   withAttachments?: true): Promise<T> {
   let store: SqliteStateStore | null = null;
   let git: SystemGitWorktreeReader | null = null;
@@ -665,7 +665,7 @@ export async function withOfflineRuntime<T>(lock: ControllerLock, paths: AppPath
     const activeMode = await store.admission.run(() => store!.getAuthenticationPolicy().mode);
     const attachments = withAttachments ? offlineAttachments(paths) : undefined;
     git = new SystemGitWorktreeReader();
-    return await use(buildOfflineOperationsRuntime({ store, controllerLock: lock, activeMode, now: Date.now,
+    return await work(buildOfflineOperationsRuntime({ store, controllerLock: lock, activeMode, now: Date.now,
       logs: { controller() {} }, requestBudget: new AuthenticationRequestBudget(16, 4),
       projectReads: { placement: { statusSummary: () => ({ phase: "stopped", worktreePath: null, startedAt: null }) }, git },
       eligibility: { controllerEligible: () => true, providerSessionEligible: () => false },

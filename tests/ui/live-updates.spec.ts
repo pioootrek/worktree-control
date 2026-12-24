@@ -9,6 +9,7 @@ import {
   type FixtureRegistry,
 } from "./dashboard-fixture";
 import { openPreferences, selectLanguage } from "./shell-actions";
+import { systemRefusal } from "./system-fixture";
 
 /**
  * What the tab's one event stream (`events.subscribe`, D3-8b) makes each dashboard read again: exactly what an event
@@ -257,6 +258,32 @@ test("Installation: a tab hidden for a minute closes its stream and reads everyt
   expect(errors).toEqual([]);
 });
 
+test("Installation: a read the controller could not answer is asked for again after 15 and then 30 seconds, alone, until it answers", async ({ page }) => {
+  let busy = false;
+  const { reads, errors } = await mountThree(page, {
+    beforeGoto: () => page.clock.install(),
+    systemOverride: ({ operation }) => (busy && operation === "storage.read" ? systemRefusal("unavailable", 503, "database_unavailable", null, "retry") : null),
+  });
+  await expect(card(page, "api")).toBeVisible();
+  await quiet(page);
+  reads.forget();
+  busy = true;
+  await emitChange(page, ["storage"], ["web"]);
+  await reads.expect(["storage.read web"]);
+  await page.clock.fastForward(14_000);
+  await reads.expect([]);
+  await page.clock.fastForward(1_000);
+  await reads.expect(["storage.read web"]);
+  busy = false;
+  await page.clock.fastForward(29_000);
+  await reads.expect([]);
+  await page.clock.fastForward(1_000);
+  await reads.expect(["storage.read web"]);
+  await page.clock.fastForward(60_000);
+  await reads.expect([]);
+  expect(errors).toEqual([]);
+});
+
 test("Installation: a parentless registration follows its server, and a reread keeps the focus and the typed search", async ({ page }) => {
   const { data, reads, errors } = await mountThree(page);
   await choose(page, "Fixture Solo");
@@ -423,7 +450,7 @@ test("Account: an event reads exactly the shown data it names, never a Git scan,
 
   // Reopened: everything shown is read again, and the worktrees still wait for a request.
   await endStreams(page);
-  await reads.expect([LISTED, STATUS, "test_run.history_list web"]);
+  await reads.expect(["session.describe", LISTED, STATUS, "test_run.history_list web"]);
   expect(await streams(page)).toEqual([1, 2]);
   expect(fixture.errors).toEqual([]);
 });
@@ -470,6 +497,20 @@ test("Account: a denied stream shows the authority that is left and keeps the se
   await expect(accountSignIn(page)).toHaveCount(0);
   expect(fixture.session).not.toBeNull();
   expect(fixture.events.calls).toHaveLength(2);
+  expect(fixture.errors).toEqual([]);
+});
+
+test("Account: open controls drop what a changed role no longer allows, within a minute and without an event", async ({ page }) => {
+  const { fixture, reads } = await mountTwoProjects(page, { clock: true });
+  await page.locator("[data-account-controls-toggle]").click();
+  const tests = accountRegistration(page).locator("[data-tests-toggle]");
+  await expect(tests).toBeVisible();
+  await quiet(page);
+  reads.forget();
+  fixture.projects[0]!.permissions = ["project:read"];
+  await page.clock.fastForward(60_000);
+  await expect(tests).toHaveCount(0);
+  expect(reads.sent().filter(read => read === "session.describe")).toHaveLength(1);
   expect(fixture.errors).toEqual([]);
 });
 
