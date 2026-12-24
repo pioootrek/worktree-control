@@ -225,12 +225,22 @@ function Documents(props: Props) {
   </section>;
 }
 
+/** An image of the document's own record. It is read when the reader comes near it: a document may name a thousand. */
 function SiblingImage({ file, alt, props }: { file: KnowledgeAttachment; alt: string; props: Props }) {
   const { t } = useI18n();
   const { token, projectId, recordId, recordKind } = props;
   const [url, setUrl] = useState<string | null>(null);
   const [failed, setFailed] = useState(false);
+  const [near, setNear] = useState(false);
+  const place = useRef<HTMLSpanElement>(null);
   useEffect(() => {
+    if (!place.current) return;
+    const observer = new IntersectionObserver(entries => { if (entries.some(entry => entry.isIntersecting)) { setNear(true); observer.disconnect(); } }, { rootMargin: "400px" });
+    observer.observe(place.current);
+    return () => observer.disconnect();
+  }, []);
+  useEffect(() => {
+    if (!near) return;
     const abort = new AbortController(); let blobUrl: string | null = null;
     void fetchChecked(file, { token, projectId, recordId, recordKind }, abort.signal).then(bytes => {
       if (abort.signal.aborted) return;
@@ -238,9 +248,9 @@ function SiblingImage({ file, alt, props }: { file: KnowledgeAttachment; alt: st
       blobUrl = URL.createObjectURL(new Blob([bytes], { type: imageMime(file) })); setUrl(blobUrl);
     }).catch(() => { if (!abort.signal.aborted) setFailed(true); });
     return () => { abort.abort(); if (blobUrl) URL.revokeObjectURL(blobUrl); };
-  }, [file, token, projectId, recordId, recordKind]);
+  }, [file, near, token, projectId, recordId, recordKind]);
   if (failed) return <span>{alt || file.filename} — {t("knowledge.documentInvalid")}</span>;
-  if (!url) return <span role="status">{alt || file.filename} — {t("knowledge.documentLoading")}</span>;
+  if (!url) return <span ref={place} role={near ? "status" : undefined}>{alt || file.filename} — {t("knowledge.documentLoading")}</span>;
   return <img src={url} alt={alt || file.filename} className="max-h-[70vh] max-w-full object-contain" onError={() => setFailed(true)} />;
 }
 
