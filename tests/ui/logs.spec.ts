@@ -156,6 +156,12 @@ test("aggregate log search leaves empty and zero-match consoles compact", async 
   }
   await expect(consoleOf("failing")).toContainText("Matches: 1");
   await expect(consoleOf("failing").locator("mark")).toHaveText("ERROR");
+  // Folded, the console still says that its count is of held lines, and offers to follow again.
+  await consoleOf("failing").getByRole("button", { name: en("logsView.collapse", { project: "Failing worker" }) }).click();
+  await expect(consoleOf("failing").locator("[data-log-lines]")).toHaveCount(0);
+  await expect(consoleOf("failing")).toContainText(en("logsView.paused"));
+  await consoleOf("failing").getByRole("button", { name: en("logsView.follow"), exact: true }).click();
+  await expect(consoleOf("failing")).not.toContainText(en("logsView.paused"));
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
   expect(errors).toEqual([]);
 });

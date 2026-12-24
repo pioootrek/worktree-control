@@ -56,6 +56,11 @@ describe("resource summary", () => {
     expect(resourceVerdict([snapshot])).toEqual({ tone: "good", sentences: [
       { key: "resourceView.noServers" }, { key: "resourceView.diskWithNext", values: { total: "2.0 GiB", next: "1.0 GiB" } },
     ] });
+    // One tree of two without a size: the sum is known, the state of the disk is not. A tree that is gone has none.
+    const second = { ...snapshot.worktrees[0], path: `${path}-second` };
+    const partly = { ...snapshot, worktrees: [snapshot.worktrees[0], second] };
+    expect(resourceVerdict([partly])).toMatchObject({ tone: "unknown", sentences: [{ key: "resourceView.noServers" }, { key: "resourceView.diskWithNext" }] });
+    expect(resourceVerdict([{ ...partly, worktrees: [snapshot.worktrees[0], { ...second, prunable: true }] }]).tone).toBe("good");
     snapshot.storageFailure = "busy";
     expect(resourceVerdict([snapshot]).tone).toBe("unknown");
     snapshot.storageFailure = null;

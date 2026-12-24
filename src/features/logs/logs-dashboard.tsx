@@ -223,6 +223,8 @@ export function LogConsole({ name, registrationId, port, phase, startedAt, noSer
 
   const empty = logs.lines === null ? logs.failure ? "logsView.unread" : "logsView.loading" : noServer ? "logsView.noServer" : startedAt === null && phase === "stopped" ? "logsView.neverRan" : "logsView.empty";
 
+  const follow = <Button variant="ghost" size="sm" onClick={() => following ? pause() : resume()}>{following ? <Pause aria-hidden /> : <Play aria-hidden />}{t(following ? "logsView.pause" : "logsView.follow")}</Button>;
+
   return <Collapsible open={open} onOpenChange={setExpanded} asChild><section ref={root} aria-label={name} className="min-w-0 scroll-mt-20 rounded-lg border bg-card" data-log-console data-project-id={registrationId}>
     {/* Below the page's own sticky header, so the project of the lines on screen is always named. */}
     <div className={cn("sticky top-[4.25rem] z-10 flex min-h-11 flex-wrap items-center gap-x-2 gap-y-1 rounded-t-lg bg-card px-3 py-1.5 sm:top-14", open ? "border-b" : "rounded-b-lg")}>
@@ -239,13 +241,17 @@ export function LogConsole({ name, registrationId, port, phase, startedAt, noSer
             <Button variant="ghost" size="icon-sm" disabled={!matches.length} aria-label={t("logsView.next")} title={`${t("logsView.next")} (Enter)`} onClick={() => move(1)}><ChevronDown aria-hidden /></Button>
           </> : null}
           {errors.length ? <Button variant="ghost" size="sm" title={t("logsView.showError")} onClick={showError}><CircleAlert aria-hidden className="text-destructive" />{t("logsView.errors", { count: errors.length })}</Button> : null}
-          <Button variant="ghost" size="sm" onClick={() => following ? pause() : resume()}>{following ? <Pause aria-hidden /> : <Play aria-hidden />}{t(following ? "logsView.pause" : "logsView.follow")}</Button>
+          {follow}
           <Button variant={wrap ? "secondary" : "ghost"} size="icon-sm" aria-pressed={wrap} aria-label={t("logsView.wrap")} title={t("logsView.wrap")} onClick={() => setWrap(!wrap)}><WrapText aria-hidden /></Button>
           {content ? <>
             <CopyButton value={content} label={t("logsView.copy")} className="size-7" />
             <Button variant="ghost" size="icon-sm" className="text-muted-foreground" aria-label={t("logsView.download")} title={t("logsView.download")} onClick={download}><Download aria-hidden /></Button>
           </> : null}
-        </> : null}
+        </> : following ? null : <>
+          {/* The count beside it is that of the held lines. */}
+          <span className="text-xs text-muted-foreground">{t("logsView.paused")}</span>
+          {follow}
+        </>}
       </div>
     </div>
     <CollapsibleContent>

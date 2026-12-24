@@ -67,8 +67,10 @@ export function resourceVerdict(snapshots: ProjectSnapshot[]): { tone: VerdictTo
   const unread = snapshots.some((snapshot) => snapshot.storageFailure !== null);
   const total = sumKnown(rows.map((row) => row.storage.totalBytes));
   const next = sumKnown(rows.map((row) => row.storage.nextBytes));
+  // A tree that is gone from the disk has no size to wait for.
+  const unsized = rows.some((row) => !row.worktree.prunable && row.storage.totalBytes === null);
   return {
-    tone: over.length ? "attention" : unmeasured || undiscovered || unread || (rows.length > 0 && total === null) ? "unknown" : "good",
+    tone: over.length ? "attention" : unmeasured || undiscovered || unread || unsized || (rows.length > 0 && total === null) ? "unknown" : "good",
     sentences: [
       ...over.map(({ project, runtime }): Sentence => ({ key: "resourceView.overThreshold", values: { name: project.name, value: bytes(runtime.resources.currentRssBytes), threshold: bytes(runtime.resources.warningThresholdBytes) } })),
       active.length ? { key: "resourceView.activeServers", values: { count: active.length } } : { key: "resourceView.noServers" },

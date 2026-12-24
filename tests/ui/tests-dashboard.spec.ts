@@ -1,6 +1,7 @@
-import { expect, test } from "@playwright/test";
+import { expect, test, type Page } from "@playwright/test";
 import { translate } from "../../src/i18n/messages";
 import { dashboardFixture, emitChange, mountDashboard, fixtureRunId, testRunFixture } from "./dashboard-fixture";
+import { openSection } from "./detail-focus-support";
 import { selectLanguage } from "./shell-actions";
 import { en } from "./dashboard-support";
 
@@ -24,7 +25,7 @@ for (const width of [390, 1440]) {
     expect(tests.calls.filter(call => call.operation === "test_run.history_list").map(call => call.body)).toContainEqual(expect.objectContaining({ registrationId: "web", limit: 50 }));
     await expect(screen.getByRole("button", { name: /^Failed results/ })).toContainText("0");
     await expect(screen.getByRole("button", { name: /^Running\s/ })).toContainText("1");
-    await expect(screen.locator('[data-slot="badge"]').filter({ hasText: /^Failed$/ })).toHaveCount(0);
+    await expect(screen.locator('[data-test-outcome="failed"]')).toHaveCount(0);
     await expect(screen.locator("[data-operation-target]")).toHaveCount(0);
     await expect(screen.getByRole("button", { name: "Start", exact: true })).toHaveCount(0);
     await screen.getByRole("tab", { name: "History", exact: true }).click();
@@ -76,14 +77,15 @@ for (const width of [390, 1440]) {
     if (width < 768) await page.getByRole("button", { name: "Toggle navigation", exact: true }).click();
     await page.getByRole("navigation").getByRole("button", { name: "Tests", exact: true }).click();
     const screen = page.locator("[data-tests-dashboard]");
-    const entry = width < 1280 ? screen.locator("[data-test-result]") : screen.getByRole("tabpanel").locator("tbody tr");
-    await expect(entry.getByText("At execution: Source matched at observation points", { exact: true })).toBeVisible();
-    await expect(entry).toContainText("Now: Local changes");
-    await expect(entry).toContainText("Local changes at last read");
+    await expect(screen.locator("[data-test-result] [data-code-state]")).toHaveText("Local changes");
+    // The verdict on top agrees: the passed run says nothing certain about the changed code.
+    await expect(screen.locator('[data-tests-verdict="outdated"]')).toContainText("main: test");
     await expect(screen.getByRole("button", { name: /Possibly outdated/ })).toContainText("1");
     await screen.getByRole("button", { name: "Result: test · main" }).click();
     const drawer = page.getByRole("dialog");
-    await expect(drawer).toContainText("Now: Local changes");
+    // What the run observed stands beside what the last read says, in the detail alone.
+    await expect(drawer.locator("[data-test-source-at-run]")).toHaveText("At execution: Source matched at observation points");
+    await expect(drawer.locator("[data-test-source-now]")).toHaveText("Now: Local changes");
     await expect(drawer).toContainText("The last read found local changes. The result does not confirm their contents");
     await expect(drawer).not.toContainText("Now: Matches current commit");
     expect(requests).toEqual([]);
@@ -102,23 +104,26 @@ for (const [state, width] of [["unavailable", 390], ["loading", 1440]] as const)
     if (width < 768) await page.getByRole("button", { name: "Toggle navigation", exact: true }).click();
     await page.getByRole("navigation").getByRole("button", { name: "Tests", exact: true }).click();
     const screen = page.locator("[data-tests-dashboard]");
-    const entry = width < 1280 ? screen.locator("[data-test-result]") : screen.getByRole("tabpanel").locator("tbody tr");
-    await expect(entry.getByText(/^Now: Local changes(?: · |$)/)).toBeVisible();
+    const code = screen.locator("[data-test-result] [data-code-state]");
+    await expect(code).toHaveText("Local changes");
+    const before = scans.length;
+    await screen.getByRole("button", { name: "Result: test · main" }).click();
+    const drawer = page.getByRole("dialog");
     // The next discovery fails, or its answer never comes: the last read is still shown, as such.
     if (state === "unavailable") snapshot.discoveryFails = true;
     else await page.route("**/api/operations/project.worktrees", () => undefined);
     const discovery = page.waitForRequest("**/api/operations/project.worktrees");
-    await emitChange(page, ["metadata"], ["web"]);
+    await drawer.getByRole("button", { name: en("discovery.refresh"), exact: true }).click();
     await discovery;
-    await expect(entry).toContainText("At execution: Source matched at observation points");
-    await expect(entry.getByText(/^Now: Local changes at last read(?: · |$)/)).toBeVisible();
-    await expect(entry).toContainText(translate("en", `testView.reason.discovery_${state}`));
-    await screen.getByRole("button", { name: "Result: test · main" }).click();
-    const drawer = page.getByRole("dialog");
-    await expect(drawer.getByText(/^Now: Local changes at last read$/)).toBeVisible();
-    await expect(drawer).toContainText(translate("en", `testView.reasonDetail.discovery_${state}`));
-    await expect(drawer).not.toContainText("Now: Matches current commit");
-    expect(scans).toHaveLength(state === "unavailable" ? 3 : 2);
+    const text = `Local changes at last read · ${en(`testView.reason.discovery_${state}`)}`;
+    await expect(drawer.locator("[data-test-source-at-run]")).toHaveText("At execution: Source matched at observation points");
+    await expect(drawer.locator("[data-test-source-now]")).toHaveText(`Now: ${text}`);
+    await expect(drawer).toContainText(en(`testView.reasonDetail.discovery_${state}`));
+    await page.keyboard.press("Escape");
+    await expect(drawer).toBeHidden();
+    await expect(code).toHaveText(text);
+    // A held scan never reaches the fixture.
+    expect(scans).toHaveLength(state === "unavailable" ? before + 1 : before);
     expect(requests).toEqual([]);
     expect(errors).toEqual([]);
   });
@@ -139,8 +144,9 @@ test("refreshing a dirty worktree keeps relevance unknown until Git reports it c
   const drawer = page.getByRole("dialog");
   const refresh = drawer.getByRole("button", { name: en("discovery.refresh"), exact: true });
   await expect(refresh).toBeEnabled();
+  const before = scans.length;
   await refresh.click();
-  await expect.poll(() => scans.length).toBe(3);
+  await expect.poll(() => scans.length).toBe(before + 1);
   await expect(refresh).toBeEnabled();
   await expect(drawer).toContainText("Now: Local changes");
   await expect(drawer).not.toContainText("Now: Matches current commit");
@@ -148,7 +154,7 @@ test("refreshing a dirty worktree keeps relevance unknown until Git reports it c
   await refresh.click();
   await expect(drawer).toContainText("Now: Matches current commit");
   await expect(refresh).toHaveCount(0);
-  expect(scans).toHaveLength(4);
+  expect(scans).toHaveLength(before + 2);
   expect(errors).toEqual([]);
 });
 
@@ -161,30 +167,42 @@ for (const [width, locale] of [[320, "en"], [1440, "pl"]] as const) {
     snapshot.testRuns = [run];
     const { errors, scans } = await mountDashboard(page, data);
     if (locale === "pl") await selectLanguage(page, "en");
-    if (width < 768) await page.getByRole("button", { name: translate(locale, "dashboard.toggleNavigation") }).click();
-    await page.getByRole("navigation").getByRole("button", { name: translate(locale, "dashboard.navTests"), exact: true }).click();
+    const openView = async (view: "dashboard.navTests" | "dashboard.navWorktrees") => {
+      if (width < 768) await page.getByRole("button", { name: translate(locale, "dashboard.toggleNavigation") }).click();
+      await page.getByRole("navigation").getByRole("button", { name: translate(locale, view), exact: true }).click();
+    };
+    await openView("dashboard.navTests");
     const screen = page.locator("[data-tests-dashboard]");
-    const entry = width < 1280 ? screen.locator("[data-test-result]") : screen.getByRole("tabpanel").locator("tbody tr");
-    await expect(entry).toContainText(translate(locale, "testView.source.current"));
-    snapshot.discoveryFails = true;
+    const code = screen.locator("[data-test-result] [data-code-state]");
+    await expect(code).toHaveText(translate(locale, "testView.source.current"));
+    // An event marks the trees, and the view reads them again when it opens; it scans by itself at most once a minute.
+    await openView("dashboard.navWorktrees");
+    const listed = page.waitForRequest("**/api/operations/project.list");
     await emitChange(page, ["metadata"], ["web"]);
-    await expect(entry).toContainText(translate(locale, "testSource.observed_match"));
-    await expect(entry).toContainText(translate(locale, "testView.reason.discovery_unavailable"));
+    await listed;
+    snapshot.discoveryFails = true;
+    const before = scans.length;
+    await openView("dashboard.navTests");
+    await expect(code).toHaveText(`${translate(locale, "testView.source.unknown")} · ${translate(locale, "testView.reason.discovery_unavailable")}`);
+    expect(scans).toHaveLength(before + 1);
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
     await screen.getByRole("button", { name: translate(locale, "testView.detailsFor", { name: "test", branch: "main" }) }).click();
     const drawer = page.getByRole("dialog");
     await expect(drawer).toContainText(translate(locale, "testView.reasonDetail.discovery_unavailable"));
+    await expect(drawer.locator("[data-test-source-at-run]")).toContainText(translate(locale, "testSource.observed_match"));
     // The summary names the observed HEAD; the status read alone names the HEADs at queueing and before the start.
-    await expect(drawer).toContainText(`${translate(locale, "testView.observedRevision")}: ${run.sourceIdentity.head}`);
-    const status = drawer.locator("[data-test-run-status]");
-    await expect(status).toContainText(translate(locale, "testView.queuedRevision"));
-    await expect(status).toContainText(translate(locale, "testView.preflightRevision"));
-    await expect(status).toContainText(run.sourceIdentity.head!);
+    const values = drawer.locator("[data-test-run-values]");
+    await expect(values).toContainText(translate(locale, "testView.observedRevision"));
+    await expect(values).toContainText(run.sourceIdentity.head!);
+    const technical = drawer.locator("[data-test-run-technical]");
+    await expect(technical).toContainText(translate(locale, "testView.queuedRevision"));
+    await expect(technical).toContainText(translate(locale, "testView.preflightRevision"));
+    await expect(technical).toContainText(run.sourceIdentity.head!);
     await drawer.getByRole("button", { name: translate(locale, "tests.output.load") }).click();
     await expect(drawer.getByRole("region", { name: translate(locale, "tests.output.title") })).toBeFocused();
     const refresh = drawer.getByRole("button", { name: translate(locale, "discovery.refresh"), exact: true });
     await refresh.click();
-    await expect.poll(() => scans.length).toBe(4);
+    await expect.poll(() => scans.length).toBe(before + 2);
     await expect(drawer).toContainText(translate(locale, "testView.reasonDetail.discovery_unavailable"));
     snapshot.discoveryFails = false;
     await refresh.click();
@@ -192,7 +210,7 @@ for (const [width, locale] of [[320, "en"], [1440, "pl"]] as const) {
     await expect(refresh).toHaveCount(0);
     await page.keyboard.press("Escape");
     await expect(screen.getByRole("button", { name: translate(locale, "testView.detailsFor", { name: "test", branch: "main" }) })).toBeFocused();
-    expect(scans).toHaveLength(5);
+    expect(scans).toHaveLength(before + 3);
     expect(errors).toEqual([]);
   });
 }
@@ -223,13 +241,150 @@ test("test launch dialog follows the chosen worktree and resets its preset", asy
   await page.getByRole("navigation").getByRole("button", { name: "Tests", exact: true }).click();
   await page.getByRole("button", { name: "Run test", exact: true }).click();
   const dialog = page.getByRole("dialog");
-  await dialog.getByRole("combobox", { name: "Worktree", exact: true }).click();
+  // The choice's name carries its value: "Worktree main · abcdef1".
+  await dialog.getByRole("combobox", { name: /^Worktree/ }).click();
   await page.getByRole("option", { name: /feature\/alt/ }).click();
-  await expect(dialog.getByRole("combobox", { name: "Test preset", exact: true })).toContainText("check");
+  await expect(dialog.getByRole("combobox", { name: /^Test preset/ })).toContainText("check");
   await dialog.getByRole("button", { name: "Run test", exact: true }).click();
   await expect(dialog).toBeHidden();
   const enqueued = tests.calls.filter(call => call.operation === "test_run.enqueue").map(call => call.body);
   expect(enqueued).toEqual([expect.objectContaining({ registrationId: "web", worktreePath: "/fixture/alt", presetId: "node:check" })]);
   expect(requests).toEqual([]);
+  expect(errors).toEqual([]);
+});
+
+/** The text the page wrote to the clipboard, newest last. */
+async function recordClipboard(page: Page) {
+  await page.addInitScript(() => {
+    const written: string[] = [];
+    Object.assign(window, { fixtureClipboard: written });
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: async (text: string) => { written.push(text); } } });
+  });
+  return () => page.evaluate(() => (window as unknown as { fixtureClipboard: string[] }).fixtureClipboard);
+}
+const enqueued = (tests: Awaited<ReturnType<typeof mountDashboard>>["tests"]) => tests.calls.filter(call => call.operation === "test_run.enqueue");
+const failure = { phase: "failed", processOutcome: "failed", exitCode: 1 } as const;
+
+for (const width of [320, 1440]) {
+  test(`a failed run says why in the list, and Tests that the current code fails, at ${width}px`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 900 });
+    const data = dashboardFixture();
+    const { head } = data.projects[0].worktrees[0];
+    data.projects[0].testPresets[0].presets.push({ ...data.projects[0].testPresets[0].presets[0], id: "node:lint", name: "lint" });
+    const failed = { ...matchedRun(head), ...failure, runId: fixtureRunId(2), logs: ["first line", "AssertionError: expected 1 to be 2", "  at sum.test.ts:3", "ELIFECYCLE  Command failed with exit code 1."] };
+    data.projects[0].testRuns = [failed, { ...matchedRun(head), presetId: "node:lint" }];
+    const { errors, tests } = await mountDashboard(page, data);
+    await openSection(page, "Tests", width);
+    const screen = page.locator("[data-tests-dashboard]");
+    await expect(screen.locator('[data-tests-verdict="failing"]')).toContainText(en("testView.verdict.failing", { scope: "main", presets: "test" }));
+    const excerpt = screen.locator("[data-test-excerpt]");
+    await expect(excerpt).toHaveCount(1);
+    await expect(excerpt).toContainText("AssertionError: expected 1 to be 2");
+    await expect(excerpt).not.toContainText("ELIFECYCLE");
+    // One bounded read for the one failed result, none for the passed one.
+    expect(tests.calls.filter(call => call.operation === "test_run.logs").map(call => (call.body as { runId: string }).runId)).toEqual([failed.runId]);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
+    await page.screenshot({ path: test.info().outputPath("failed-run.png"), fullPage: true, animations: "disabled" });
+
+    // The count is a filter, and one button leaves it.
+    await screen.getByRole("button", { name: /^Failed results/ }).click();
+    await expect(screen.locator("[data-test-result]")).toHaveCount(1);
+    await screen.getByRole("searchbox", { name: "Search runs", exact: true }).fill("nothing like it");
+    await expect(screen.getByRole("tabpanel")).toContainText("No runs match these filters.");
+    await screen.getByRole("tabpanel").getByRole("button", { name: en("testView.clearFilters"), exact: true }).click();
+    await expect(screen.locator("[data-test-result]")).toHaveCount(2);
+    expect(errors).toEqual([]);
+  });
+}
+
+test("a run's output marks its errors, can be searched and is copied whole, like the run's own values", async ({ page }) => {
+  const clipboard = await recordClipboard(page);
+  const data = dashboardFixture();
+  const lines = ["building", "Error: no such module", "building again", "done"];
+  const run = { ...matchedRun(data.projects[0].worktrees[0].head), ...failure, logs: lines };
+  data.projects[0].testRuns = [run];
+  const { errors } = await mountDashboard(page, data);
+  await openSection(page, "Tests", 1440);
+  await page.locator("[data-tests-dashboard]").getByRole("button", { name: "Result: test · main" }).click();
+  const drawer = page.getByRole("dialog");
+  await drawer.getByRole("button", { name: en("tests.output.load"), exact: true }).click();
+  const output = drawer.getByRole("region", { name: en("tests.output.title"), exact: true });
+  await expect(output).toBeFocused();
+  await expect(output.locator("[data-error-line]")).toHaveCount(1);
+  await expect(output.locator("[data-error-line]")).toContainText("Error: no such module");
+
+  const search = drawer.getByRole("searchbox", { name: en("tests.output.search"), exact: true });
+  await search.fill("BUILDING");
+  await expect(output.locator("mark")).toHaveCount(2);
+  await expect(drawer.getByText("1/2", { exact: true })).toBeVisible();
+  await search.press("Enter");
+  await expect(drawer.getByText("2/2", { exact: true })).toBeVisible();
+  await expect(output.locator("mark").nth(1)).toHaveAttribute("data-current-hit", "true");
+  await search.fill("absent");
+  await expect(drawer.getByText("0/0", { exact: true })).toBeVisible();
+  await expect(drawer.getByRole("button", { name: en("tests.output.next"), exact: true })).toBeDisabled();
+
+  await drawer.getByRole("button", { name: en("tests.output.copy"), exact: true }).click();
+  await expect.poll(clipboard).toEqual([lines.join("\n")]);
+  const values = drawer.locator("[data-test-run-values]");
+  await values.getByRole("button", { name: en("copy.commit"), exact: true }).click();
+  await values.getByRole("button", { name: en("copy.id"), exact: true }).first().click();
+  await expect.poll(clipboard).toEqual([lines.join("\n"), run.sourceIdentity.head, run.runId]);
+  expect(errors).toEqual([]);
+});
+
+test("Run again queues the same preset in the same worktree, and says in the detail why it could not", async ({ page }) => {
+  const data = dashboardFixture();
+  data.projects[0].testRuns = [{ ...matchedRun(data.projects[0].worktrees[0].head), ...failure }];
+  const { errors, tests } = await mountDashboard(page, data);
+  await openSection(page, "Tests", 1440);
+  const screen = page.locator("[data-tests-dashboard]");
+  await screen.getByRole("button", { name: "Result: test · main" }).click();
+  const drawer = page.getByRole("dialog");
+  const again = drawer.getByRole("button", { name: en("tests.runAgain"), exact: true });
+  tests.override = call => call.operation === "test_run.enqueue"
+    ? { status: 503, json: { error: { category: "busy", status: 503, reason: "queue_full", retry: "none", effect: "not_started" } } } : null;
+  await again.click();
+  await expect(drawer.locator("[data-test-run-again-error]")).toContainText(en("tests.reason.queueFull"));
+  tests.override = null;
+  // Two clicks in one task, before React renders the pending state.
+  await again.evaluate(button => { (button as HTMLButtonElement).click(); (button as HTMLButtonElement).click(); });
+  await expect(drawer).toBeHidden();
+  await expect(screen.getByRole("button", { name: "Cancel run: test · main", exact: true })).toHaveCount(1);
+  expect(enqueued(tests)).toHaveLength(2);
+  expect(enqueued(tests)[1]).toMatchObject({ body: { registrationId: "web", worktreePath: "/fixture/web", presetId: "node:test" }, idempotencyKey: expect.any(String) });
+  expect(errors).toEqual([]);
+});
+
+test("the run dialog offers the last choice again, and Enter starts it", async ({ page }) => {
+  const data = dashboardFixture();
+  const snapshot = data.projects[0];
+  const [preset] = snapshot.testPresets[0].presets;
+  snapshot.worktrees.push({ ...snapshot.worktrees[0], path: "/fixture/alt", branch: "feature/alt" });
+  snapshot.testPresets.push({ worktreePath: "/fixture/alt", presets: [preset, { ...preset, id: "node:check", name: "check" }], error: null });
+  const { errors, tests } = await mountDashboard(page, data);
+  await openSection(page, "Tests", 1440);
+  const run = page.locator("[data-tests-dashboard]").getByRole("button", { name: "Run test", exact: true });
+  const dialog = page.getByRole("dialog").filter({ has: page.getByRole("heading", { name: "Run test", exact: true }) });
+  const tree = dialog.getByRole("combobox", { name: /^Worktree/ }), choice = dialog.getByRole("combobox", { name: /^Test preset/ });
+  await run.click();
+  await expect(tree).toContainText("main");
+  await tree.click();
+  await page.getByRole("option", { name: /feature\/alt/ }).click();
+  await choice.click();
+  await page.getByRole("option", { name: /^check/ }).click();
+  await expect(choice).toContainText("check");
+  // On a closed list Enter starts the test; Space opens the list.
+  await choice.press("Enter");
+  await expect(dialog).toBeHidden();
+
+  await run.click();
+  await expect(tree).toContainText("feature/alt");
+  await expect(choice).toContainText("check");
+  await expect(dialog.getByRole("button", { name: "Run test", exact: true })).toBeEnabled();
+  await tree.press("Enter");
+  await expect(dialog).toBeHidden();
+  const target = { registrationId: "web", worktreePath: "/fixture/alt", presetId: "node:check" };
+  expect(enqueued(tests).map(call => call.body)).toEqual([expect.objectContaining(target), expect.objectContaining(target)]);
   expect(errors).toEqual([]);
 });

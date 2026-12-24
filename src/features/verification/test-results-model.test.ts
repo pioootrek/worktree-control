@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { browserSnapshot, dashboardFixture } from "../../../tests/ui/dashboard-fixture";
 import { fixtureRunId, fixtureRunTime, summaryOf, testRunFixture, type FixtureTestRun } from "../../../tests/ui/test-run-fixture";
 import { NO_DISCOVERY } from "@/features/projects/registration-snapshot";
-import { executionResult, latestTestResults, runsAvailability, testResults } from "./test-results-model";
+import { codeState, executionResult, latestTestResults, runPlace, runsAvailability, testResults, testsState } from "./test-results-model";
 
 /** The fixture's `web` snapshot with `runs` as the registry's history released them. */
 function snapshotWith(runs: FixtureTestRun[], id = "web") {
@@ -103,5 +103,51 @@ describe("test result presentation", () => {
   it("shows nothing for a registration whose runs were not read", () => {
     const snapshot = { ...snapshotWith([]), tests: { runs: null, failure: "access" as const, truncated: false } };
     expect(testResults([snapshot])).toEqual([]);
+  });
+
+  it("names local changes and says when they come from an older read", () => {
+    const snapshot = snapshotWith([]);
+    snapshot.tests = { ...snapshot.tests, runs: [summaryOf(matched(snapshot.worktrees[0].head))] };
+    expect(codeState(testResults([snapshot])[0])).toBe("current");
+    snapshot.worktrees[0].dirty = true;
+    expect(codeState(testResults([snapshot])[0])).toBe("local");
+    snapshot.discovery.result = "unavailable";
+    expect(codeState(testResults([snapshot])[0])).toBe("localLastRead");
+  });
+
+  it("names a run's branch, or the end of a path nobody discovered", () => {
+    const [row] = testResults([snapshotWith([testRunFixture()])]);
+    expect(runPlace(row)).toBe("main");
+    expect(runPlace({ ...row, branch: null, run: { ...row.run, worktreePath: "/gone/feature-x/" } })).toBe("feature-x");
+  });
+});
+
+describe("what the latest results say about the code", () => {
+  const state = (runs: FixtureTestRun[], read = true, change: (snapshot: ReturnType<typeof snapshotWith>) => void = () => {}) => {
+    const snapshot = snapshotWith(runs);
+    change(snapshot);
+    const { state: result, rows } = testsState(latestTestResults(testResults([snapshot])), read);
+    return [result, ...rows.map(row => row.presetName)];
+  };
+  const head = snapshotWith([]).worktrees[0].head;
+  const passed = matched(head);
+  const failed = matched(head, { runId: fixtureRunId(2), presetId: "node:lint", phase: "failed", processOutcome: "failed", exitCode: 1 });
+
+  it("passes only when every latest result saw the current code and the runs were read", () => {
+    expect(state([passed])).toEqual(["passed", "test"]);
+    expect(state([passed], false)).toEqual(["unknown"]);
+    expect(state([])).toEqual(["none"]);
+    expect(state([], false)).toEqual(["unknown"]);
+  });
+
+  it("puts a failure of the current code first, then an older failure", () => {
+    expect(state([passed, failed])).toEqual(["failing", "lint"]);
+    expect(state([passed, { ...failed, sourceIdentity: { ...failed.sourceIdentity, head: "older" } }])).toEqual(["failed", "lint"]);
+  });
+
+  it("separates changed code from code nobody could compare", () => {
+    expect(state([passed], true, snapshot => { snapshot.worktrees[0].dirty = true; })).toEqual(["outdated", "test"]);
+    expect(state([passed], true, snapshot => { snapshot.worktrees[0].head = "newer"; })).toEqual(["outdated", "test"]);
+    expect(state([passed], true, snapshot => { snapshot.discovery.result = "unavailable"; })).toEqual(["unknown", "test"]);
   });
 });

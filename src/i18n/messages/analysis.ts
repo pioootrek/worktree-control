@@ -211,6 +211,18 @@ const pl = {
   "analysis.caveat.timing": "Brakujące czasy pozostają puste; nic nie jest szacowane z godzin zegarowych.",
   "analysis.caveat.resources": "Pamięć i CPU to próbkowane szczyty, nie dokładne sumy. O pokazaniu różnicy decyduje jakość próbkowania każdego uruchomienia.",
   "analysis.caveat.singlePair": "Jedna para uruchomień nie dowodzi trwałego przyspieszenia ani spowolnienia.",
+  "analysis.howMeasured": "Jak to jest mierzone",
+  "analysis.verdict.passedTime": "Zaliczone: {passed} z {total}. Typowy czas: {time}.",
+  "analysis.verdict.passed": "Zaliczone: {passed} z {total}. Czasu nie zmierzono.",
+  "analysis.verdict.time": "Typowy czas uruchomień z wybranym wynikiem: {time}.",
+  "analysis.verdict.none": "Brak zmierzonych wyników w tym okresie.",
+  "analysis.verdict.slower": "Ostatnio wolniej: {presets}.",
+  "analysis.verdict.steady": "Żaden test ostatnio wyraźnie nie zwolnił.",
+  "analysis.verdict.noTrend": "Za mało uruchomień, by ocenić, czy testy zwalniają.",
+  "analysis.compare.faster": "Późniejsze uruchomienie było krótsze o {time}.",
+  "analysis.compare.slower": "Późniejsze uruchomienie było dłuższe o {time}.",
+  "analysis.compare.sameTime": "Oba uruchomienia trwały tyle samo.",
+  "analysis.compare.noTime": "Czasu tych uruchomień nie da się porównać.",
 } as const;
 
 const en: Record<keyof typeof pl, string> = {
@@ -428,4 +440,16 @@ const en: Record<keyof typeof pl, string> = {
   "analysis.caveat.singlePair": "One pair of runs cannot show a lasting speed-up or slow-down.",
 };
 
-export const analysis = { pl, en };
+export const analysis = { pl, en   "analysis.howMeasured": "How this is measured",
+  "analysis.verdict.passedTime": "{passed} of {total} runs passed. A typical run takes {time}.",
+  "analysis.verdict.passed": "{passed} of {total} runs passed. Their time was not measured.",
+  "analysis.verdict.time": "A typical run with the chosen result takes {time}.",
+  "analysis.verdict.none": "No measured results in this period.",
+  "analysis.verdict.slower": "Slower lately: {presets}.",
+  "analysis.verdict.steady": "No test has become clearly slower lately.",
+  "analysis.verdict.noTrend": "Too few runs to tell whether tests are getting slower.",
+  "analysis.compare.faster": "The later run was {time} shorter.",
+  "analysis.compare.slower": "The later run was {time} longer.",
+  "analysis.compare.sameTime": "Both runs took the same time.",
+  "analysis.compare.noTime": "The times of these runs cannot be compared.",
+};

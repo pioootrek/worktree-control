@@ -414,14 +414,21 @@ export function useWorkspace(session: WorkspaceSession | null, view: Demand & {
       ]);
       if (!current()) return true;
       miss({ capacity: passing(capacity), mcp: passing(mcp), queue: passing(queue) });
+      const allowed = permittedFlags({ queue: true, capacity: true, mcp: true }, access);
+      const shownCapacity = (previous: CapacityView | null): CapacityView | null => {
+        if (!allowed.capacity || (capacity && !capacity.ok && capacity.failure === "access")) return null;
+        // The counts stay useful while the registry is unavailable; the holders' names go with the projects.
+        if (capacity?.ok) return listed || projectsLoaded.current ? capacity.value : { ...capacity.value, holders: [] };
+        // Without the installation's right the names shown before may be of projects the session no longer reads.
+        return previous && access.installation("capacity:read") === "denied" ? { ...previous, holders: [] } : previous;
+      };
       update(current => ({
         ...current,
-        // The counts stay useful while the registry is unavailable; the holders' names go with the projects.
-        ...(capacity?.ok ? { capacity: listed || projectsLoaded.current ? capacity.value : { ...capacity.value, holders: [] } } : {}),
+        capacity: shownCapacity(current.capacity),
         ...(mcp?.ok ? { mcp: mcp.value.server, listen: mcp.value.listen } : mcp ? { mcp: current.mcp ?? UNKNOWN_MCP_STATUS } : {}),
         // What the session may not read any more is gone, not out of date.
-        ...(access.installation("diagnostics:read") === "denied" ? { mcp: null, listen: null } : {}),
-        testQueue: mergeQueue(current.testQueue, queue),
+        ...(allowed.mcp ? {} : { mcp: null, listen: null }),
+        testQueue: allowed.queue ? mergeQueue(current.testQueue, queue) : UNKNOWN_TEST_QUEUE,
       }));
       return capacity?.ok !== false && mcp?.ok !== false;
     };
@@ -686,6 +693,9 @@ export function useWorkspace(session: WorkspaceSession | null, view: Demand & {
   const sessionsActive = diagnostics && mayDiagnose;
   const metricsShown = section === "resources" && mayMeasure;
   useEffect(() => {
+    // A refusal holds as long as the session is described with the right. Once it is described without it, the refusal
+    // is explained, and a right that comes back is used at once.
+    if (!mayDiagnose) deniedDiagnostics.current = null;
     if (!session || (!monitoredProjectIds && !sessionsActive)) return;
     let cancelled = false;
     const controller = new AbortController();
@@ -753,7 +763,7 @@ export function useWorkspace(session: WorkspaceSession | null, view: Demand & {
       document.removeEventListener("visibilitychange", visibility);
       if (refreshDiagnostics.current === refresh) refreshDiagnostics.current = null;
     };
-  }, [coordination, metricsShown, monitoredProjectIds, session, sessionsActive, update]);
+  }, [coordination, mayDiagnose, metricsShown, monitoredProjectIds, session, sessionsActive, update]);
 
   return {
     data: shownData, access, changes, observedAt, knowledge, knowledgeChange, mcpDiagnostics, refreshMcpDiagnostics: () => refreshDiagnostics.current?.(),

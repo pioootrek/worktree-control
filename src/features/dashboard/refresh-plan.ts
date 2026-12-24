@@ -253,7 +253,10 @@ export function nextReads(plan: RefreshPlan, unread: ListedPlan, { access, deman
   const permitted = permit(plan.opened ? all : { ...all, presets: fresh.presets }, access);
   const { scan, wait } = scansFor(permitted.outdated, demand, ids, { opened: plan.opened, scannedAt, now });
   const read = { ...within(permitted, demand, ids), worktrees: new Set([...permitted.worktrees, ...scan]) };
-  return { read, unread: without(all, { ...read, outdated: read.worktrees }), wait };
+  // What the session may not read is cleared from the page, so it is unread again, also when it was read before.
+  const every = forListed({ ...EVERYTHING, presets: "all" }, ids);
+  const refused = without(every, permit(every, access));
+  return { read, unread: forListed(mergePlan(without(all, { ...read, outdated: read.worktrees }), refused), ids), wait };
 }
 /** Nothing is waiting. */
 export const NOTHING_UNREAD: ListedPlan = forListed(NOTHING, []);

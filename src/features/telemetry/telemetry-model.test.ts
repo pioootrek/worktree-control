@@ -1,10 +1,10 @@
 import { describe, expect, it } from "vitest";
 import {
   activeFilterCount, caveatKey, chronologicalPair, currentCursor, DEFAULT_FILTERS, dominantPhase, firstPage, formatBytes, formatCpu,
-  formatDuration, formatSignedBytes, formatSignedDuration, historyFilter, historyWindow, nextPage, phaseSegments, previousPage, relativeChange,
+  formatDuration, formatSignedBytes, formatSignedDuration, historyFilter, historyWindow, nextPage, phaseSegments, presetLabel, presetTrends, previousPage, relativeChange, reliability,
   resourceComparability, resourceStatus, resourceStatusCounts, runFacts, sampleSize, timingComparability, toggleSelection,
 } from "./telemetry-model";
-import { pilotComparison, pilotSummary } from "./telemetry-fixtures.test-support";
+import { pilotComparison, pilotEntry, pilotSummary } from "./telemetry-fixtures.test-support";
 
 const anchor = Date.parse("2026-10-19T20:00:00.000Z");
 
@@ -129,5 +129,38 @@ describe("comparison", () => {
     expect(toggleSelection(["a", "b"], "a")).toEqual(["b"]);
     expect(chronologicalPair([{ runId: "late", queuedAt: "2026-10-19T17:47:49.952Z" }, { runId: "early", queuedAt: "2026-10-19T17:46:38.204Z" }])).toEqual(["early", "late"]);
     expect(chronologicalPair([{ runId: "only", queuedAt: "2026-10-19T17:47:49.952Z" }])).toBeNull();
+  });
+});
+
+describe("analysis verdict", () => {
+  const timed = (presetId: string, seconds: readonly (number | null)[], overrides: Parameters<typeof pilotEntry>[0] = {}) => seconds.map((value) => pilotEntry({
+    presetId, ...overrides, telemetry: { ...pilotSummary().telemetry, durations: { ...pilotSummary().telemetry.durations, processMs: value === null ? null : value * 1000 } },
+  }));
+
+  it("names a preset by its command, without the adapter", () => {
+    expect(presetLabel("node:test:integration")).toBe("test:integration");
+    expect(presetLabel("check")).toBe("check");
+  });
+
+  it("names the presets whose newer runs take clearly longer, the largest change first", () => {
+    const trends = presetTrends([...timed("node:lint", [13, 12, 14, 10, 10, 10]), ...timed("node:build", [40, 41, 39, 20, 21, 19]), ...timed("node:check", [30, 30, 30, 30, 30, 30])]);
+    expect(trends.compared).toBe(3);
+    expect(trends.slower.map(({ presetId }) => presetId)).toEqual(["node:build", "node:lint"]);
+    expect(trends.slower[0].change).toBeCloseTo(1);
+    // A faster preset is not a slower one.
+    expect(presetTrends(timed("node:build", [20, 21, 19, 40, 41, 39]))).toEqual({ compared: 1, slower: [] });
+  });
+
+  it("ignores small and short changes, one outlier, and runs without a passed, measured command", () => {
+    expect(presetTrends(timed("node:build", [11, 11, 11, 10, 10, 10])).slower).toEqual([]);
+    expect(presetTrends(timed("node:lint", [0.9, 0.9, 0.9, 0.3, 0.3, 0.3])).slower).toEqual([]);
+    expect(presetTrends(timed("node:build", [10, 90, 10, 10, 10, 10])).slower).toEqual([]);
+    expect(presetTrends(timed("node:build", [40, 40, 40, 20, 20]))).toEqual({ compared: 0, slower: [] });
+    expect(presetTrends(timed("node:build", [40, 40, 40, 20, 20, null]))).toEqual({ compared: 0, slower: [] });
+    expect(presetTrends(timed("node:build", [40, 40, 40, 20, 20, 20], { phase: "failed", processOutcome: "failed" }))).toEqual({ compared: 0, slower: [] });
+  });
+
+  it("counts reliability over the commands that gave an answer", () => {
+    expect(reliability({ passed: 8, failed: 1, timed_out: 1, interrupted: 0, cancelled: 5, unknown: 3 })).toEqual({ passed: 8, total: 10 });
   });
 });

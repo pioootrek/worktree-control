@@ -1,21 +1,24 @@
 "use client";
 
-import { Info } from "lucide-react";
 import type { ReactNode } from "react";
+import { Value as CopyableValue } from "@/components/value";
 import { Button } from "@/components/ui/button";
 import { SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { useI18n } from "@/i18n/provider";
 import { cn } from "@/lib/utils";
 import type { TelemetryEntry as TestSummaryEntry } from "./telemetry-types";
 import {
-  dominantPhase, formatBytes, formatCpu, formatDuration, knownResourceReason, knownSourceReason, phaseSegments, resourceStatus, runFacts, runResources, worktreeLabel,
+  dominantPhase, formatBytes, formatCpu, formatDuration, knownResourceReason, knownSourceReason, phaseSegments, presetLabel, resourceStatus, runFacts, runResources,
 } from "./telemetry-model";
 import { CommandBadge, Missing, PhaseBadge, ResourceBadge, SourceBadge, Value } from "./telemetry-parts";
 
 const segmentTone = { queueMs: "bg-chart-2", prepareMs: "bg-chart-3", processMs: "bg-primary", cleanupMs: "bg-chart-4", finalizationMs: "bg-chart-5" } as const;
 
-export function RunDetail({ entry, selected, selectionFull, onToggleSelection }: {
-  entry: TestSummaryEntry; selected: boolean; selectionFull: boolean; onToggleSelection: () => void;
+export function RunDetail({ entry, worktree, selected, selectionFull, onToggleSelection }: {
+  entry: TestSummaryEntry;
+  /** The name of the run's worktree. */
+  worktree: string;
+  selected: boolean; selectionFull: boolean; onToggleSelection: () => void;
 }) {
   const { t, locale } = useI18n();
   const { summary } = entry;
@@ -29,12 +32,12 @@ export function RunDetail({ entry, selected, selectionFull, onToggleSelection }:
 
   return <>
     <SheetHeader className="pr-12">
-      <SheetTitle className="break-all">{summary.presetId}</SheetTitle>
-      <SheetDescription className="break-all">{new Date(summary.queuedAt).toLocaleString(locale)} · {worktreeLabel(summary.worktreePath)}</SheetDescription>
+      <SheetTitle className="break-all">{presetLabel(summary.presetId)}</SheetTitle>
+      <SheetDescription className="break-all">{worktree} · {new Date(summary.queuedAt).toLocaleString(locale)}</SheetDescription>
     </SheetHeader>
     <div className="space-y-6 px-4 pb-6" data-analysis-detail>
       <section aria-labelledby="run-outcome" className="space-y-3">
-        <h3 id="run-outcome" className="text-sm font-semibold">{t("analysis.detail.outcome")}</h3>
+        <h3 id="run-outcome" className="text-sm font-medium">{t("analysis.detail.outcome")}</h3>
         <dl className="grid grid-cols-[minmax(7rem,auto)_1fr] gap-x-3 gap-y-2 text-sm">
           <dt className="text-muted-foreground">{t("analysis.runStatus")}</dt><dd><PhaseBadge phase={facts.phase} /></dd>
           <dt className="text-muted-foreground">{t("analysis.commandResult")}</dt>
@@ -52,7 +55,7 @@ export function RunDetail({ entry, selected, selectionFull, onToggleSelection }:
       </section>
 
       <section aria-labelledby="run-timing" className="space-y-3">
-        <h3 id="run-timing" className="text-sm font-semibold">{t("analysis.detail.timing")}</h3>
+        <h3 id="run-timing" className="text-sm font-medium">{t("analysis.detail.timing")}</h3>
         {complete ? <div className="flex h-3 overflow-hidden rounded-full bg-muted" aria-hidden>
           {segments.map((segment) => <span key={segment.key} className={segmentTone[segment.key]} style={{ width: `${(segment.share ?? 0) * 100}%` }} />)}
         </div> : <p className="text-xs text-muted-foreground">{t("analysis.timelineIncomplete")}</p>}
@@ -60,13 +63,11 @@ export function RunDetail({ entry, selected, selectionFull, onToggleSelection }:
         <dl className="grid grid-cols-[1fr_auto] gap-x-3 gap-y-1.5 text-sm">
           {segments.map((segment) => <Row key={segment.key} label={<span className="inline-flex items-center gap-2"><span className={cn("size-2 rounded-full", segmentTone[segment.key])} aria-hidden />{t(`analysis.duration.${segment.key}`)}</span>} value={<Value text={formatDuration(segment.ms, locale)} />} />)}
           <Row label={<span className="font-medium">{t("analysis.duration.totalMs")}</span>} value={<Value className="font-medium" text={formatDuration(durations.totalMs, locale)} />} />
-          <Row label={t("analysis.runnerWait")} value={<span className="text-xs text-muted-foreground">{t("analysis.notObservable")}</span>} />
         </dl>
-        <p className="flex items-start gap-1.5 text-xs text-muted-foreground"><Info className="mt-0.5 size-3 shrink-0" aria-hidden />{t("analysis.phaseNote")}</p>
       </section>
 
       <section aria-labelledby="run-resources" className="space-y-3">
-        <div className="flex flex-wrap items-center gap-2"><h3 id="run-resources" className="text-sm font-semibold">{t("analysis.resources")}</h3><ResourceBadge status={status} /></div>
+        <div className="flex flex-wrap items-center gap-2"><h3 id="run-resources" className="text-sm font-medium">{t("analysis.resources")}</h3><ResourceBadge status={status} /></div>
         {resources && status !== "legacy_unknown" ? <>
           <dl className="grid grid-cols-[1fr_auto] gap-x-3 gap-y-1.5 text-sm">
             <Row label={t("analysis.peakMemory")} value={<Value text={formatBytes(resources.peakSampledRssBytes)} />} />
@@ -81,22 +82,24 @@ export function RunDetail({ entry, selected, selectionFull, onToggleSelection }:
             {resources.reasons.map((reason) => <li key={reason}>{knownResourceReason(reason) ? t(`analysis.resourceReason.${reason}`) : <span className="font-mono">{reason}</span>}</li>)}
           </ul></div> : null}
         </> : <p className="text-sm text-muted-foreground">{t("analysis.resourcesLegacy")}</p>}
-        <p className="flex items-start gap-1.5 text-xs text-muted-foreground"><Info className="mt-0.5 size-3 shrink-0" aria-hidden />{t("analysis.resourceNote")}</p>
       </section>
 
       <section aria-labelledby="run-record" className="space-y-2">
-        <h3 id="run-record" className="text-sm font-semibold">{t("analysis.detail.record")}</h3>
+        <h3 id="run-record" className="text-sm font-medium">{t("analysis.detail.record")}</h3>
         <p className="text-sm text-muted-foreground">{entry.detailAvailable ? t("analysis.detailRetained") : t("analysis.summaryOnly")}</p>
         <Button variant="outline" size="sm" aria-pressed={selected} disabled={!selected && selectionFull} onClick={onToggleSelection}>{selected ? t("analysis.unselect") : t("analysis.selectForComparison")}</Button>
         {!selected && selectionFull ? <p className="text-xs text-muted-foreground">{t("analysis.selectionFull")}</p> : null}
+        <div className="grid gap-3 pt-2 sm:grid-cols-2">
+          <CopyableValue kind="id" label={t("analysis.tech.runId")} value={summary.runId} />
+          <CopyableValue kind="id" label={t("tests.preset")} value={summary.presetId} />
+          {summary.sourceIdentity.head ? <CopyableValue kind="commit" value={summary.sourceIdentity.head} /> : null}
+          <CopyableValue kind="path" label={t("testView.worktree")} value={summary.worktreePath} />
+        </div>
       </section>
 
       <details className="space-y-2 text-xs">
         <summary className="cursor-pointer text-sm">{t("project.technicalDetails")}</summary>
         <dl className="mt-2 grid grid-cols-[minmax(7rem,auto)_1fr] gap-x-3 gap-y-1 break-all">
-          <Row align="start" label={t("analysis.tech.runId")} value={<span className="font-mono">{summary.runId}</span>} />
-          <Row align="start" label={t("testView.worktree")} value={<span className="font-mono">{summary.worktreePath}</span>} />
-          <Row align="start" label="HEAD" value={summary.sourceIdentity.head ? <span className="font-mono">{summary.sourceIdentity.head}</span> : <Missing />} />
           <Row align="start" label={t("analysis.tech.status")} value={summary.sourceIdentity.statusDigest ? <span className="font-mono">{summary.sourceIdentity.statusDigest}</span> : <Missing />} />
           <Row align="start" label={t("analysis.tech.dirty")} value={summary.sourceIdentity.dirty === null ? <Missing /> : summary.sourceIdentity.dirty ? t("analysis.yes") : t("analysis.no")} />
           <Row align="start" label={t("analysis.tech.command")} value={<span className="font-mono">{summary.commandDigest}</span>} />
@@ -105,6 +108,8 @@ export function RunDetail({ entry, selected, selectionFull, onToggleSelection }:
           {(["admittedAt", "prepareFinishedAt", "spawnedAt", "exitedAt", "stopRequestedAt", "cleanupStartedAt", "cleanupFinishedAt", "finalizationStartedAt", "finalizedAt", "recoveredAt"] as const).map((key) =>
             <Row align="start" key={key} label={<span className="font-mono">{key}</span>} value={<Value text={time(summary.telemetry[key])} />} />)}
         </dl>
+        <p className="text-muted-foreground">{t("analysis.phaseNote")}</p>
+        <p className="text-muted-foreground">{t("analysis.resourceNote")}</p>
       </details>
     </div>
   </>;
