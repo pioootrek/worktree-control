@@ -55,13 +55,15 @@ export function mergePlan(plan: RefreshPlan, request: Partial<RefreshPlan>): Ref
 
 export const isIdle = (plan: RefreshPlan): boolean => FLAGS.every(key => !plan[key]) && SCOPES.every(key => scopeSize(plan[key]) === 0);
 
-/** What an event reads: only what it names. A log line changes nothing here; the log view follows the feed itself. */
+/** What an event reads: only what it names. */
 export function planFor({ kinds, registrationIds }: LiveChange): Partial<RefreshPlan> {
   const scope: Scope = registrationIds.length === 0 ? "all" : new Set(registrationIds);
   let plan = NOTHING;
   for (const kind of kinds) {
     switch (kind) {
       case "runtime": plan = mergePlan(plan, { details: scope, godotWeb: scope, capacity: true }); break;
+      // The log view follows the feed itself.
+      case "logs": break;
       case "tests": plan = mergePlan(plan, { runs: scope, queue: true }); break;
       case "storage": plan = mergePlan(plan, { storage: scope }); break;
       case "controller": plan = mergePlan(plan, { queue: true, capacity: true, mcp: true }); break;

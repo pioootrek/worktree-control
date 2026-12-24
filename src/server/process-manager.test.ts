@@ -88,6 +88,24 @@ describe("ProcessManager", () => {
     expect(manager.snapshot(fixture.id).phase).toBe("stopped");
   });
 
+  it("reports the server's own output apart from its state changes", async () => {
+    const changes: string[] = [];
+    const manager = new ProcessManager((id, change) => changes.push(`${id}:${change}`));
+    managers.push(manager);
+    const fixture = project(await unusedPort());
+    fixture.args = ["-e", "require('node:http').createServer((_,r)=>{console.log('request');r.end()}).listen(Number(process.env.PORT),'127.0.0.1')"];
+    await manager.start(fixture, process.cwd());
+    expect(changes).toContain(`${fixture.id}:runtime`);
+    await waitFor(() => manager.snapshot(fixture.id).logs.at(-1) === "request");
+    changes.length = 0;
+    await (await fetch(`http://127.0.0.1:${fixture.port}`)).text();
+    await waitFor(() => changes.length > 0);
+    expect(new Set(changes)).toEqual(new Set([`${fixture.id}:logs`]));
+    changes.length = 0;
+    await manager.stop(fixture.id);
+    expect(changes).toContain(`${fixture.id}:runtime`);
+  });
+
   it("retains ownership after cleanup failure and permits a safe retry", async () => {
     const manager = new ProcessManager();
     managers.push(manager);

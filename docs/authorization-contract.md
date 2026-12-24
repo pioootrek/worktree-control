@@ -3342,7 +3342,9 @@ and the response ends. A frame names only registrations whose current project
 the caller may read, and only projects in which it holds `knowledge:read` for
 Knowledge changes. A change with nothing for the caller sends no frame.
 
-**Names.** A publisher names the registrations that changed. A detached
+**Names.** A publisher names the registrations that changed. Output of a
+server is the kind `logs` alone, so a client that shows no log reads nothing
+for it. A detached
 registration no longer resolves, so its former project is named instead. A
 move names both projects as well, so the side that lost the registration
 reads again without seeing its ID.

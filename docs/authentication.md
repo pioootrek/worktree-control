@@ -999,9 +999,9 @@ Both dashboards use the same [claim and server operations](#reserve-and-operate-
 The account dashboard checks the current project permissions before
 offering an action. Its configuration and test controls return with their
 [delivery steps](auth-phase-p-delivery-plan.md#explicit-deferrals-and-exclusions).
-The installation dashboard reads its data from the shared operations and
-follows changes with `events.subscribe`. The account dashboard does not
-subscribe yet; it refreshes the Projects tab at an interval.
+Both dashboards read their data from the shared operations and follow changes
+with `events.subscribe`. The account dashboard also refreshes the Projects tab
+at an interval, for the case that the stream is not available.
 
 ## Use Knowledge content (integration branch)
 
@@ -2977,9 +2977,10 @@ or CSRF value reaches the URL, web storage or logs. A non-secret marker
 sign-out across a reload; it is never authority.
 
 The release candidate has no live updates in account mode. On the integration
-branch `events.subscribe` accepts an account's session cookie, but the account
-dashboard does not use it yet.
-Account mode excludes runtime downloads, ENV and DEV vault administration, backups,
+branch the account dashboard follows changes with `events.subscribe` on the
+same session cookie, and the Projects tab offers storage, logs and the Godot
+Web preview according to the permissions of the account.
+Account mode of the release candidate excludes runtime downloads, ENV and DEV vault administration, backups,
 schedules, project registration and settings, Godot Web preview, and the broad
 token-mode dashboard views. They are shown as unavailable or hidden, never
 silently retried. The dashboard creates no owner and offers no signup,

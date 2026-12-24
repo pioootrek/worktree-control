@@ -223,7 +223,7 @@ function LogsSection({ id, registration, worktrees, session }: { id: string; reg
   const { t } = useI18n();
   const searchId = useId();
   const [query, setQuery] = useState("");
-  const changes = useChangeRevision(["runtime"], registration.registrationId);
+  const changes = useChangeRevision(["runtime", "logs"], registration.registrationId);
   const logs = useRuntimeLogs(session, registration.registrationId, `${registration.phase}:${changes}`);
   return (
     <SectionFrame id={id} section="logs" title={t("accountSystem.title.logs")} loading={logs.loading} refresh={logs.refresh}>

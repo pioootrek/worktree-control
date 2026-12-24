@@ -18,7 +18,8 @@ export const EVENT_MAX_IDS = 128;
 /** Far above the largest valid frame. */
 const FRAME_MAX_LENGTH = 64 * 1024;
 
-export const eventKinds = Object.freeze(["runtime", "tests", "storage", "controller", "reservation", "topology", "metadata"] as const);
+/** `logs` says only that a server wrote output; its other changes, which may add a line as well, are `runtime`. */
+export const eventKinds = Object.freeze(["runtime", "logs", "tests", "storage", "controller", "reservation", "topology", "metadata"] as const);
 export type EventKind = (typeof eventKinds)[number];
 
 export const eventsSubscribeSchema = z.strictObject({});

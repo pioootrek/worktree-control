@@ -370,8 +370,8 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
   } catch (error) { await logs.close(); store.close(); controllerLock.release(); throw error; }
   // Runtime changes reach the Godot Web service once it exists below.
   const preview: { service?: GodotWebService } = {};
-  const processes = new ProcessManager((registrationId) => {
-    events.publish({ kinds: ["runtime"], registrationIds: [registrationId] });
+  const processes = new ProcessManager((registrationId, change) => {
+    events.publish({ kinds: [change], registrationIds: [registrationId] });
     preview.service?.runtimeChanged(registrationId);
   }, logs, {
     memoryWarningThresholdBytes: memoryWarningMiB === null ? null : Math.round(memoryWarningMiB * 1024 * 1024),
@@ -530,7 +530,7 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
     system: systemPorts(store, { lifecycle, git, processes, storage, godotWeb, logs,
       directories: new DirectoryBrowser(option("--browse-root") ?? homedir()),
       mcp: { diagnostics: readMcpDiagnostics, server: mcpStatus, listen: `${host}:${port}` },
-      changed: ({ kinds, projectIds }) => events.publish({ kinds, registrationIds: projectIds }) }),
+      changed: events.publish }),
     events,
     configuration: {
       vaultEntries: registrationId => devVault.configurationEntries(registrationId),

@@ -13,6 +13,7 @@ const change = (kinds: EventKind[], ...registrationIds: string[]) => asked(planF
 describe("planFor", () => {
   it("reads only what an event names", () => {
     expect(change(["runtime"], "web")).toEqual({ details: ["web"], godotWeb: ["web"], capacity: true });
+    expect(change(["logs"], "web")).toEqual({});
     expect(change(["tests"], "web")).toEqual({ runs: ["web"], queue: true });
     expect(change(["storage"], "web")).toEqual({ storage: ["web"] });
     expect(change(["controller"])).toEqual({ queue: true, capacity: true, mcp: true });

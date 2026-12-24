@@ -118,10 +118,13 @@ async function isPortOpen(port: number, signal?: AbortSignal): Promise<boolean> 
   return results.some(Boolean);
 }
 
+/** `logs`: only the server's own output grew; `runtime`: anything else, perhaps with a line of its own. */
+export type RuntimeChange = "runtime" | "logs";
+
 export class ProcessManager {
   private closing = false;
   private readonly runtimes = new Map<string, RuntimeEntry>();
-  private readonly onChange: (projectId: string) => void;
+  private readonly onChange: (projectId: string, change: RuntimeChange) => void;
   private readonly logs: LogWriter;
   private readonly resourceSampler: ProcessResourceSampler;
   private readonly resourceSampleIntervalMs: number;
@@ -129,7 +132,7 @@ export class ProcessManager {
   private readonly memoryWarningThresholdBytes: number | null;
   private readonly admission: Pick<DatabaseAdmission, "idle">;
 
-  constructor(onChange: (projectId: string) => void = () => undefined, logs: LogWriter = nullLogWriter, options: ProcessManagerOptions = {}) {
+  constructor(onChange: (projectId: string, change: RuntimeChange) => void = () => undefined, logs: LogWriter = nullLogWriter, options: ProcessManagerOptions = {}) {
     this.onChange = onChange;
     this.logs = logs;
     this.resourceSampler = options.resourceSampler ?? defaultProcessResourceSampler();
@@ -229,7 +232,7 @@ export class ProcessManager {
       const failure = processExitFailure(project, runtime.logs, code, signal);
       void this.cleanupRuntime(runtime).then(() => this.markFailed(runtime, failure), () => undefined);
     });
-    this.onChange(project.id);
+    this.onChange(project.id, "runtime");
 
     // `beforeSpawn` and spawn ran admitted; readiness polling is long and SQL-free.
     await idleWithCompletion(this.admission, () => this.awaitReady(project, runtime));
@@ -247,7 +250,7 @@ export class ProcessManager {
         runtime.phase = "running";
         runtime.error = null;
         runtime.failure = null;
-        this.onChange(project.id);
+        this.onChange(project.id, "runtime");
         return;
       }
       await new Promise((resolve) => setTimeout(resolve, 250));
@@ -266,7 +269,7 @@ export class ProcessManager {
   private cleanupRuntime(runtime: RuntimeEntry): Promise<void> {
     if (runtime.cleanup) return runtime.cleanup;
     runtime.phase = "stopping";
-    this.onChange(runtime.projectId);
+    this.onChange(runtime.projectId, "runtime");
     runtime.cleanup = (async () => {
       try {
         await runtime.group?.stop();
@@ -290,7 +293,7 @@ export class ProcessManager {
         throw error;
       } finally {
         runtime.cleanup = null;
-        this.onChange(runtime.projectId);
+        this.onChange(runtime.projectId, "runtime");
       }
     })();
     return runtime.cleanup;
@@ -323,7 +326,7 @@ export class ProcessManager {
   }
 
   private appendChunk(runtime: RuntimeEntry, chunk: Buffer): void {
-    for (const line of chunk.toString("utf8").split(/\r?\n/).filter(Boolean)) this.append(runtime, line);
+    for (const line of chunk.toString("utf8").split(/\r?\n/).filter(Boolean)) this.append(runtime, line, "logs");
   }
 
   private startResourceMonitoring(runtime: RuntimeEntry): void {
@@ -387,11 +390,11 @@ export class ProcessManager {
     }
   }
 
-  private append(runtime: RuntimeEntry, line: string): void {
+  private append(runtime: RuntimeEntry, line: string, change: RuntimeChange = "runtime"): void {
     runtime.logs.push(line.slice(0, 4000));
     this.logs.project(runtime.projectId, line.slice(0, 4000));
     if (runtime.logs.length > MAX_LOG_LINES) runtime.logs.splice(0, runtime.logs.length - MAX_LOG_LINES);
-    this.onChange(runtime.projectId);
+    this.onChange(runtime.projectId, change);
   }
 
   private markFailed(runtime: RuntimeEntry, failure: RuntimeFailure): void {

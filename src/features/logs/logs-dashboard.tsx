@@ -44,10 +44,10 @@ export function LogsDashboard({ snapshots, aggregate, session }: { snapshots: Co
   </section>;
 }
 
-/** One registration of the installation dashboard: its lines are read again when the event stream names its runtime. */
+/** One registration of the installation dashboard: its lines are read again when the event stream names its runtime or output. */
 function SnapshotLogConsole({ snapshot, session, ...view }: { snapshot: ConfiguredSnapshot; session: SystemSession | null; aggregate: boolean; query: string; clearQuery: () => void }) {
   const { project, runtime } = snapshot;
-  const revision = useChangeRevision(["runtime"], project.id);
+  const revision = useChangeRevision(["runtime", "logs"], project.id);
   // A server that never ran has no lines to ask for.
   const enabled = runtime.phase !== "stopped" || runtime.startedAt !== null || snapshot.discovery.result === "unavailable" || snapshot.worktrees.some((w) => w.insights?.lastLaunchedAt);
   const logs = useRuntimeLogs(session, project.id, `${revision}:${runtime.phase}`, enabled);
