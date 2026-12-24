@@ -306,7 +306,7 @@ function Roles({ account, onManageProject }: { account: AccountDetail; onManageP
                 <span className="break-all font-mono text-xs">{entry.projectId}</span>
                 {entry.roles.map(role => (
                   <span key={role} className="flex items-center gap-1">
-                    <Badge variant="outline">{roleName(t, role)}</Badge>
+                    <Badge variant="outline">{role === "admin" ? t("accountAdmin.detail.installationAdmin") : roleName(t, role)}</Badge>
                     {!recipientAccepts(role, account.kind) && <IneffectiveRole data={`${entry.projectId}:${role}`} />}
                   </span>
                 ))}
