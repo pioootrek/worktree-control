@@ -114,7 +114,7 @@ export function BackupsSection({ token }: { token: string }) {
   const age = (value: string) => formatAge(locale, Date.parse(value), readAt);
 
   return (
-    <div className="grid min-w-0 gap-4 text-sm">
+    <div className="grid min-w-0 grid-cols-[minmax(0,1fr)] gap-4 text-sm">
       {error && <Alert variant="destructive"><AlertDescription className="break-words">{error}</AlertDescription></Alert>}
       {operation && (
         <div className="flex flex-wrap items-center gap-x-3 gap-y-1">

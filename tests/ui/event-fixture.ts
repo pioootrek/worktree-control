@@ -56,12 +56,12 @@ const lastRequest = new WeakMap<Page, number>();
 /**
  * Waits until the page has sent no API request for a moment. A session reads everything twice at first, because the
  * stream's first `ready` reads it again; a mount waits here, and a test that signs in or reloads itself does before it
- * counts requests or changes an answer.
+ * counts requests or changes an answer. A page that has asked nothing yet has not started: its scripts still load.
  */
 export async function quiet(page: Page): Promise<void> {
   const started = Date.now();
   const since = () => Date.now() - Math.max(started, lastRequest.get(page) ?? 0);
-  while (since() < 200) await new Promise(resolve => setTimeout(resolve, 200 - since()));
+  while (!lastRequest.has(page) || since() < 200) await new Promise(resolve => setTimeout(resolve, lastRequest.has(page) ? 200 - since() : 50));
 }
 
 /** Lets the page's `fetch` serve the body of each admitted subscription. Call it before the first navigation. */

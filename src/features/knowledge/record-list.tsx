@@ -70,7 +70,7 @@ function RecordRow({ row, open, href, onOpen }: { row: KnowledgeTaskSummary | Kn
       {presentation?.preview && <span className="line-clamp-2 text-sm break-words text-muted-foreground">{presentation.preview}</span>}
     </span>
     <span className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
-      {"status" in row && <span className="@2xl:w-44"><TaskStatus status={row.status} priority={row.priority} /></span>}
+      {"status" in row && <span className="@2xl:w-52 @2xl:[&>span]:grid @2xl:[&>span]:grid-cols-[7.5rem_auto]"><TaskStatus status={row.status} priority={row.priority} /></span>}
       {presentation?.imported && <span>{t("knowledge.importedDiscussion")}</span>}
       {presentation && <span>{t("knowledge.replyCount", { count: presentation.replyCount })}</span>}
       {updated && !presentation?.imported && <time dateTime={row.updatedAt} className="ml-auto tabular-nums @2xl:w-24 @2xl:text-right">{updated}</time>}
