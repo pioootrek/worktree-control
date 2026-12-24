@@ -51,7 +51,7 @@ const pl = {
   "knowledge.historyFailed": "Nie udało się wczytać historii.",
   "knowledge.historyEmpty": "Brak zapisanych zmian.",
   "knowledge.historyPages": "Strony historii",
-  "knowledge.historyRecordedBy": "Zapisane przez identyfikator {principal}",
+  "knowledge.historyRecordedBy": "Zapisane przez: {principal}",
   "knowledge.historyUnknownDate": "Data zapisu nieznana",
   "knowledge.historyCompare": "Pokaż zmiany",
   "knowledge.historyUnavailable": "Nie można wiarygodnie porównać tych rewizji.",
@@ -337,9 +337,9 @@ const pl = {
   "attachmentCapacity.recordsUnit": "rekordów",
   "attachmentCapacity.usage": "{used} / {limit}",
   "attachmentCapacity.remaining": "Pozostało: {value}",
-  "attachmentCapacity.accounting": "Kwota logiczna liczy każdy rekord i jego bajty, także wspólne hashe i zarchiwizowane treści. Nie jest pomiarem zajętości ani wolnego miejsca na dysku.",
-  "attachmentCapacity.exceeded": "Przekroczona kwota. Nowe zapisy wymagają sprawdzenia pojemności.",
-  "attachmentCapacity.within": "W granicach kwoty projektu. Zapis ponownie sprawdza pojemność.",
+  "attachmentCapacity.accounting": "Limit obejmuje każdy rekord i jego bajty, także wspólne hashe i zarchiwizowane treści. Nie jest pomiarem zajętości ani wolnego miejsca na dysku.",
+  "attachmentCapacity.exceeded": "Przekroczono limit. Nowe zapisy wymagają sprawdzenia pojemności.",
+  "attachmentCapacity.within": "W granicach limitu projektu. Zapis ponownie sprawdza pojemność.",
   "attachmentCapacity.denied": "Brak uprawnienia do odczytu wykorzystania załączników.",
 } as const;
 

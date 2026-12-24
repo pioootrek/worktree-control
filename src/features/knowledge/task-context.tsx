@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ChevronDown, Copy, Download } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Label } from "@/components/ui/label";
@@ -49,17 +49,26 @@ export function TaskContext({ token, projectId, taskId, changeVersion, exportabl
       setExported({ fingerprint: value.fingerprint, offset, limit }); setError(false); setVersion(v => v + 1);
     } catch { setError(true); }
   };
+  /** The copy under way. Another page or task ends it, so its late answer never replaces a newer copy in the clipboard. */
+  const copying = useRef<AbortController | null>(null);
+  useEffect(() => () => copying.current?.abort(), []);
   const copyForAgent = async () => {
+    copying.current?.abort();
+    const { signal } = copying.current = new AbortController();
     setCopyState("busy"); setCopyFallback("");
     try {
-      const value = await knowledgeRequest<KnowledgeExport>(token, "export_context", { projectId, taskId, offset, limit, format: "markdown" });
-      if (await writeClipboard(value.content)) setCopyState("copied");
+      const value = await knowledgeRequest<KnowledgeExport>(token, "export_context", { projectId, taskId, offset, limit, format: "markdown" }, signal);
+      if (signal.aborted) return;
+      const written = await writeClipboard(value.content);
+      if (signal.aborted) return;
+      if (written) setCopyState("copied");
       else { setCopyFallback(value.content); setCopyState("idle"); }
       setExported({ fingerprint: value.fingerprint, offset, limit }); setError(false); setOpen(true); setVersion(v => v + 1);
-    } catch { setError(true); setCopyState("idle"); }
+    } catch { if (!signal.aborted) { setError(true); setCopyState("idle"); } }
   };
   /** Another page or page size: what was copied or shown before belongs to the old one. */
   const show = (next: { offset: number; limit?: number; previous: number[] }) => {
+    copying.current?.abort();
     if (next.limit) setLimit(next.limit);
     setOffset(next.offset); setPreviousOffsets(next.previous); setContext(null); setCopyState("idle"); setCopyFallback("");
   };
