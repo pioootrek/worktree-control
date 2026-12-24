@@ -75,6 +75,10 @@ for (const width of [320, 390, 1366, 1440]) {
     await selectLanguage(page);
     await expect(panel.getByRole("heading", { name: translate("pl", "mcpSessions.title"), exact: true })).toBeVisible();
     await expect(panel).toContainText("Zasoby kontrolera");
+    // The number of claims has the product's word, and the page says what it counts without opening anything.
+    await expect(panel.getByRole("columnheader", { name: "Sortuj według liczby rezerwacji", exact: true })).toContainText("Rezerwacje");
+    await expect(panel.getByText(translate("pl", "mcpSessions.claimScope"), { exact: true })).toBeVisible();
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
     expect(requests).toEqual([]);
     expect(errors).toEqual([]);
   });

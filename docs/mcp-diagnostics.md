@@ -184,7 +184,8 @@ renewal policy, the effective close deadline and remaining absolute lifetime.
 A null activity timestamp means no qualifying activity has been observed; it
 never proves an agent is dead. Local labels do not identify clients, credentials
 or projects, and the snapshot has no per-session claim project, worktree or
-lease expiry. Recent closures show time, reason and operations at close; they
+lease expiry. The **Claims** column counts the project claims a session holds;
+the line below the table says so. Recent closures show time, reason and operations at close; they
 have no session labels. Omitted details remain explicit beside aggregate counts.
 
 Controller RSS/CPU has its own scope and sample age, separate from the existing
