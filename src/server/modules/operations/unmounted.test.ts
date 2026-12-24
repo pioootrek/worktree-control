@@ -328,6 +328,20 @@ const APPROVED_IMPORTERS: Readonly<Record<string, string>> = Object.freeze({
   "src/server/transports/operations-events-http.ts": "D3-8b SSE adapter of the released event stream, called by the HTTP operations adapter: the module's public types and the shared contract's PublicOperationError only",
   "src/server/transports/operations-events-http.test.ts": "D3-8b event stream test drives the real operation and runner over the module's in-memory world; not a production importer",
   "src/server/transports/events-subscribe-route.test.ts": "D3-8b route test drives the mounted event stream over the module's store and credential fixtures; not a production importer",
+  "src/features/dashboard/registration-reads.ts": "D3-8b dashboard types a registration's released status and worktrees by the shared contract only; never the module or a server path",
+  "src/features/dashboard/registration-reads.test.ts": "D3-8b dashboard read test types its released answers by the shared contract only; not a production importer",
+  "src/features/projects/registration-snapshot.ts": "D3-8b registration snapshot joins the released status and worktree types of the shared contract only; never the module or a server path",
+  "src/features/projects/registration-snapshot.test.ts": "D3-8b registration snapshot test types its released answers by the shared contract only; not a production importer",
+  "src/features/projects/worktree-overview.tsx": "D3-8b worktree overview types what it shows by the shared contract only; never the module or a server path",
+  "src/features/projects/worktree-row-actions.tsx": "D3-8b worktree row types what it shows by the shared contract only; never the module or a server path",
+  "src/features/runtime/failure-alert.tsx": "D3-8b failure alert types the released failure by the shared contract only; never the module or a server path",
+  "src/features/runtime/localized-failure.ts": "D3-8b failure texts are chosen by the released failure type of the shared contract only; never the module or a server path",
+  "src/features/logs/logs-dashboard.tsx": "D3-8b logs view types the released phase by the shared contract only; never the module or a server path",
+  "packages/auth-provider-better-auth-proof/test/event-stream-proof.ts": "D3-8b event stream proof verifies credentials with the module's verifier fixture; test support, not a production importer",
+  "tests/integration/backup-operations.test.ts": "D3-8b integration test types the released project list by the shared contract only; not a production importer",
+  "tests/integration/knowledge-flow.test.ts": "D3-8b integration test types the released project list by the shared contract only; not a production importer",
+  "tests/integration/multi-project-switching.test.ts": "D3-8b integration test types the released project status by the shared contract only; not a production importer",
+  "tests/ui/configuration-fixture.ts": "D3-8b UI fixture types its released registration facts by the shared contract only; test support, not a production importer",
 });
 /**
  * The D3-1a to D3-1e entries of {@link APPROVED_IMPORTERS}, and the cookie
@@ -469,6 +483,20 @@ const NARROW_IMPORTERS: Readonly<Record<string, readonly string[]>> = Object.fre
   "src/server/transports/operations-events-http.ts": ["src/server/modules/operations/index.ts", "src/shared/contracts/operations.ts"],
   "src/server/transports/operations-events-http.test.ts": ["src/server/modules/operations/index.ts", "src/server/modules/operations/operations-fixture.ts"],
   "src/server/transports/events-subscribe-route.test.ts": ["src/server/modules/operations/adapters/credential-verifier-fixture.ts", "src/server/modules/operations/knowledge-writes-fixture.ts"],
+  "src/features/dashboard/registration-reads.ts": ["src/shared/contracts/operations.ts"],
+  "src/features/dashboard/registration-reads.test.ts": ["src/shared/contracts/operations.ts"],
+  "src/features/projects/registration-snapshot.ts": ["src/shared/contracts/operations.ts"],
+  "src/features/projects/registration-snapshot.test.ts": ["src/shared/contracts/operations.ts"],
+  "src/features/projects/worktree-overview.tsx": ["src/shared/contracts/operations.ts"],
+  "src/features/projects/worktree-row-actions.tsx": ["src/shared/contracts/operations.ts"],
+  "src/features/runtime/failure-alert.tsx": ["src/shared/contracts/operations.ts"],
+  "src/features/runtime/localized-failure.ts": ["src/shared/contracts/operations.ts"],
+  "src/features/logs/logs-dashboard.tsx": ["src/shared/contracts/operations.ts"],
+  "packages/auth-provider-better-auth-proof/test/event-stream-proof.ts": ["src/server/modules/operations/adapters/credential-verifier-fixture.ts"],
+  "tests/integration/backup-operations.test.ts": ["src/shared/contracts/operations.ts"],
+  "tests/integration/knowledge-flow.test.ts": ["src/shared/contracts/operations.ts"],
+  "tests/integration/multi-project-switching.test.ts": ["src/shared/contracts/operations.ts"],
+  "tests/ui/configuration-fixture.ts": ["src/shared/contracts/operations.ts"],
 });
 /** D1c-2 browser coordination helper: it imports nothing, so neither the module, the contract nor any server path. */
 const TAB_COORDINATION = "src/features/coordination/tab-coordination.ts";
