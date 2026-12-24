@@ -1,13 +1,16 @@
 "use client";
 
-import { createContext, type ReactNode, useCallback, useContext, useMemo, useSyncExternalStore } from "react";
+import { useCallback, useSyncExternalStore } from "react";
 
 import { readStoredValue, storageKey, writeStoredValue } from "@/lib/browser-storage";
+import type { WorkspaceSession } from "./workspace-session";
 
 export const ALL_PROJECTS = "__all_projects__";
 
-const STORAGE_NAME = "project-selection";
-const STORAGE_KEY = storageKey(STORAGE_NAME);
+/** An account sees other registrations than the installation, so each has a choice of its own. */
+const STORAGE_NAMES: Record<WorkspaceSession["kind"], string> = {
+  installation: "project-selection", open: "project-selection", account: "account-project-selection",
+};
 const STORAGE_VERSION = 1;
 
 interface StoredProjectSelection {
@@ -15,12 +18,6 @@ interface StoredProjectSelection {
   projectId: string;
 }
 
-interface ProjectSelectionContextValue {
-  selectedProjectId: string | null;
-  selectProject: (projectId: string) => void;
-}
-
-const ProjectSelectionContext = createContext<ProjectSelectionContextValue | null>(null);
 const SELECTION_EVENT = "worktree-control-project-selection-change";
 
 function readSelection(value: string | null): string | null {
@@ -33,34 +30,28 @@ function readSelection(value: string | null): string | null {
   }
 }
 
-function subscribe(notify: () => void) {
-  const onStorage = (event: StorageEvent) => { if (event.key === STORAGE_KEY) notify(); };
-  window.addEventListener("storage", onStorage);
-  window.addEventListener(SELECTION_EVENT, notify);
-  return () => {
-    window.removeEventListener("storage", onStorage);
-    window.removeEventListener(SELECTION_EVENT, notify);
-  };
-}
-
-const getSnapshot = () => readSelection(readStoredValue(window.localStorage, STORAGE_NAME));
 const getServerSnapshot = () => null;
 
-export function ProjectSelectionProvider({ children }: { children: ReactNode }) {
+/** The registration chosen last in this browser (or `ALL_PROJECTS`), null before the first choice. It may not be listed any more. */
+export function useProjectSelection(kind: WorkspaceSession["kind"]): { selectedProjectId: string | null; selectProject: (projectId: string) => void } {
+  const name = STORAGE_NAMES[kind];
+  const subscribe = useCallback((notify: () => void) => {
+    const onStorage = (event: StorageEvent) => { if (event.key === storageKey(name)) notify(); };
+    window.addEventListener("storage", onStorage);
+    window.addEventListener(SELECTION_EVENT, notify);
+    return () => {
+      window.removeEventListener("storage", onStorage);
+      window.removeEventListener(SELECTION_EVENT, notify);
+    };
+  }, [name]);
+  const getSnapshot = useCallback(() => readSelection(readStoredValue(window.localStorage, name)), [name]);
   const selectedProjectId = useSyncExternalStore(subscribe, getSnapshot, getServerSnapshot);
 
   const selectProject = useCallback((projectId: string) => {
     const stored: StoredProjectSelection = { version: STORAGE_VERSION, projectId };
-    writeStoredValue(window.localStorage, STORAGE_NAME, JSON.stringify(stored));
+    writeStoredValue(window.localStorage, name, JSON.stringify(stored));
     window.dispatchEvent(new Event(SELECTION_EVENT));
-  }, []);
+  }, [name]);
 
-  const value = useMemo(() => ({ selectedProjectId, selectProject }), [selectProject, selectedProjectId]);
-  return <ProjectSelectionContext.Provider value={value}>{children}</ProjectSelectionContext.Provider>;
-}
-
-export function useProjectSelection(): ProjectSelectionContextValue {
-  const context = useContext(ProjectSelectionContext);
-  if (!context) throw new Error("useProjectSelection must be used inside ProjectSelectionProvider");
-  return context;
+  return { selectedProjectId, selectProject };
 }

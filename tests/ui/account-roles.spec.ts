@@ -6,9 +6,11 @@ import { mountAccount } from "./account-fixture";
 import {
   accountOperationsFixture, nextRevision, OTHER_PROJECT, PROJECT, publicError, SELF_ID, setProjectRoles, type AccountOperationCall, type AccountOperationsFixture,
 } from "./account-operations-fixture";
+import { administrator } from "./account-support";
+import { mainNavigation, openView, selectLanguage } from "./shell-actions";
 
 // ---------------------------------------------------------------------------
-// Role administration (D3-1b): the account-mode Roles view for project roles
+// Role administration (D3-1b): the Roles view of an account for project roles
 // and the administrator role in the Accounts detail. One typed client, the
 // session cookie only, no automatic retry, and nothing private left behind a
 // refusal, a project change or a revocation.
@@ -123,10 +125,15 @@ test("a maintainer without account.list pages through every grantee, Back and Fo
   await expect(page.locator('[data-account-refusal="hidden"]')).toBeVisible();
   await expect(rows(page)).toHaveCount(0);
 
-  // The Accounts view needs accounts:manage, which a maintainer does not hold.
-  await page.getByRole("tab", { name: en("account.tab.accounts"), exact: true }).click();
-  await expect(page.locator('[data-account-refusal="denied"]')).toContainText(en("accountAdmin.refusal.denied"));
+  // Leaving the view drops the project from the address.
+  await openView(page, "dashboard.navWorktrees");
   await expect(page).not.toHaveURL(/rolesProject/);
+  // The Accounts view needs accounts:manage, which a maintainer does not hold: it is not offered, and its address says
+  // so without asking for an account.
+  await expect(mainNavigation(page).getByRole("button", { name: en("accountAdmin.title"), exact: true })).toHaveCount(0);
+  await page.goto(`${new URL(page.url()).origin}/?view=accounts`);
+  await expect(page.getByText(en("shell.viewDenied", { view: en("accountAdmin.title"), permission: "accounts:manage" }), { exact: true })).toBeVisible();
+  expect(calls(ops, "account.list")).toEqual([]);
   // An invalid project in the URL is explained without any request.
   const listed = calls(ops, "role.list").length;
   await page.goto(`${new URL(page.url()).origin}/${rolesUrl("bad%20id")}`);
@@ -396,8 +403,8 @@ test("revoke: a revision conflict changes nothing, an explicit refresh shows the
   expect(ops.accounts.get("human-reader")!.roles.projects).toEqual([]);
 
   // Polish labels.
-  await page.getByRole("button", { name: en("language.label") }).click();
-  await expect(page.getByRole("tab", { name: translate("pl", "account.tab.roles"), exact: true })).toHaveAttribute("aria-selected", "true");
+  await selectLanguage(page);
+  await expect(mainNavigation(page, "pl").getByRole("button", { name: translate("pl", "account.tab.roles"), exact: true })).toHaveAttribute("aria-current", "page");
   await expect(page.getByRole("heading", { name: translate("pl", "accountRoles.project.heading", { id: PROJECT }), exact: true })).toBeVisible();
   expectCookieOnly(ops.calls);
   expect(fixture.errors).toEqual([]);
@@ -905,7 +912,7 @@ test("a grant answered 404 for the project fails closed; an unknown recipient st
 });
 
 test("administrator role from the account detail: typed confirmation, last-admin refusal, stale revision, and self-revocation ends account administration", async ({ page }) => {
-  const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts" });
+  const fixture = await mountAccount(page, { ...administrator, search: "?view=accounts" });
   const ops = fixture.accountOperations;
   await expect(page.locator("[data-account-row]")).toHaveCount(20);
   const openDetail = async (id: string) => {
@@ -1029,7 +1036,7 @@ test("administrator self-revocation is confirmed only by its committed refusal: 
 });
 
 test("an administrator change to another account saved before this session lost the role says only that it was saved", async ({ page }) => {
-  const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts" });
+  const fixture = await mountAccount(page, { ...administrator, search: "?view=accounts" });
   const ops = fixture.accountOperations;
   const denied = page.locator('[data-account-refusal="denied"]');
   const self = ops.accounts.get(SELF_ID)!;
@@ -1076,15 +1083,15 @@ test("an administrator change to another account saved before this session lost 
 });
 
 test("a project named in an account's roles opens in the Roles view", async ({ page }) => {
-  const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts" });
+  const fixture = await mountAccount(page, { ...administrator, search: "?view=accounts" });
   await page.locator('[data-account-row="agent-ci"]').click();
   await page.getByRole("button", { name: en("accountAdmin.detail.manageRoles", { id: PROJECT }), exact: true }).click();
   await expect(page).toHaveURL(new RegExp(`\\?view=roles&rolesProject=${PROJECT}$`));
-  await expect(page.getByRole("tab", { name: en("account.tab.roles"), exact: true })).toHaveAttribute("aria-selected", "true");
+  await expect(mainNavigation(page).getByRole("button", { name: en("account.tab.roles"), exact: true })).toHaveAttribute("aria-current", "page");
   await expect(projectHeading(page, PROJECT)).toBeFocused();
   await expect(roleRow(page, "agent-ci")).toBeVisible();
   // Leaving the view drops the project from the URL.
-  await page.getByRole("tab", { name: en("account.tab.projects"), exact: true }).click();
-  await expect(page).not.toHaveURL(/rolesProject|view=/);
+  await openView(page, "dashboard.navWorktrees");
+  await expect(page).not.toHaveURL(/rolesProject|view=(roles|accounts)/);
   expect(fixture.errors).toEqual([]);
 });

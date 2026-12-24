@@ -1,15 +1,16 @@
 import { expect, test, type Page, type Route } from "@playwright/test";
 
 import { translate, type TranslationKey } from "../../src/i18n/messages";
-import { mountAccount, type FixtureProject } from "./account-fixture";
+import { fixtureRegistration, mountAccount, type FixtureProject } from "./account-fixture";
+import { signOut, workspace } from "./account-support";
 import {
   CANONICAL_INSTANT, COORDINATION_SECRET, COORDINATION_STORAGE_KEY, createCoordination, secretPlacement, tabState,
   type CoordinationFixture, type CoordinationLifecycleCall, type CoordinationReadCall, type CoordinationSession,
 } from "./coordination-fixture";
-import { dashboardFixture, emitChange, FIXTURE_INSTALLATION_TOKEN, mountDashboard } from "./dashboard-fixture";
-import { openPreferences } from "./shell-actions";
+import { dashboardFixture, emitChange, FIXTURE_INSTALLATION_TOKEN, mountDashboard, quiet } from "./dashboard-fixture";
+import { mainNavigation, openPreferences } from "./shell-actions";
 
-// Tab coordination bindings of both dashboards (D1c-2), against the static export and the shared
+// Tab coordination bindings of the installation and of an account (D1c-2), against the static export and the shared
 // coordination store of `coordination-fixture`. Every secret is random and bound to the one credential
 // that opened it, so a handle the page should not hold is refused rather than silently accepted. Each
 // step waits on an observed request, a recorded call or a rendered state, never on a delay.
@@ -492,10 +493,12 @@ test("a credential lost while a reopen is pending ends the login, and the late h
   expect(errors).toEqual([]);
 });
 
-// The account dashboard: the cookie is the only credential, and a binding belongs to one cookie session.
+// An account: the cookie is the only credential, and a binding belongs to one cookie session. The identity alone is read
+// without it, because it proves the cookie the binding belongs to.
 
-const projectHeading = (page: Page, name: string) => page.getByRole("heading", { name, exact: true, level: 2 });
-const refreshProjects = (page: Page) => page.getByRole("button", { name: en("accountProjects.refresh"), exact: true }).first().click();
+/** An event that names a list read, and nothing of the installation. */
+const refreshProjects = (page: Page) => emitChange(page, ["topology"], ["web"]);
+const withoutIdentity = (reads: CoordinationReadCall[]) => reads.filter(read => read.operation !== "session.describe");
 const requestIndex = (requests: Array<{ path: string }>, path: string) => requests.findIndex(request => request.path === path);
 
 async function signInWithPassword(page: Page) {
@@ -507,7 +510,7 @@ async function signInWithPassword(page: Page) {
 test("an account tab binds with the cookie alone after the session probe and presents it on list, status and worktrees", async ({ page }) => {
   const fixture = await mountAccount(page, { preAuthenticated: true });
   const { coordination } = fixture;
-  await expect(projectHeading(page, "Fixture Web")).toBeVisible();
+  await expect(workspace(page)).toBeVisible();
   await expect.poll(() => coordination.reads.filter(read => read.operation === "project.status").length).toBeGreaterThanOrEqual(1);
   const opens = coordination.lifecycle("coordination.open");
   expect(opens).toHaveLength(1);
@@ -519,7 +522,6 @@ test("an account tab binds with the cookie alone after the session probe and pre
   expect(requestIndex(fixture.requests, "/api/auth/get-session")).toBeLessThan(openIndex);
   expect(openIndex).toBeLessThan(requestIndex(fixture.requests, `${OPERATIONS}project.list`));
 
-  await page.getByRole("button", { name: en("accountProjects.loadWorktrees"), exact: true }).click();
   await expect.poll(() => coordination.reads.filter(read => read.operation === "project.worktrees").length).toBe(1);
   for (const read of coordination.reads) {
     // A fresh session description may present the binding to check the cookie's actor; the project reads must.
@@ -537,12 +539,12 @@ test("an account tab binds with the cookie alone after the session probe and pre
 test("an account reload renews the same binding, and a copied account tab opens its own under the same cookie", async ({ page }) => {
   const fixture = await mountAccount(page, { preAuthenticated: true });
   const shared = fixture.coordination;
-  await expect(projectHeading(page, "Fixture Web")).toBeVisible();
+  await expect(workspace(page)).toBeVisible();
   const { secret, sessionId } = shared.sessions[0]!;
 
   let mark = { reads: shared.reads.length, calls: shared.calls.length };
   await page.reload();
-  await expect(projectHeading(page, "Fixture Web")).toBeVisible();
+  await expect(workspace(page)).toBeVisible();
   await expect.poll(() => lists(shared.reads.slice(mark.reads)).length).toBeGreaterThanOrEqual(1);
   const renewals = shared.calls.slice(mark.calls);
   expect(renewals.length).toBeGreaterThanOrEqual(1);
@@ -554,12 +556,13 @@ test("an account reload renews the same binding, and a copied account tab opens 
   expect(lists(shared.reads.slice(mark.reads)).every(read => read.session === secret && read.outcome === "bound")).toBe(true);
 
   const copied = (await tabState(page)).session;
+  await quiet(page);
   mark = { reads: shared.reads.length, calls: shared.calls.length };
   const copy = await page.context().newPage();
   const sent = outgoing(copy);
   await copy.addInitScript(entries => { for (const [key, value] of Object.entries(entries)) sessionStorage.setItem(key, value); }, copied);
   const second = await mountAccount(copy, { session: fixture.session, coordination: shared });
-  await expect(projectHeading(copy, "Fixture Web")).toBeVisible();
+  await expect(workspace(copy)).toBeVisible();
   const calls = shared.calls.slice(mark.calls);
   expect(calls.map(call => call.operation)).toEqual(["coordination.open"]);
   expectFreshOpen(calls[0]!, null);
@@ -575,10 +578,10 @@ test("an account reload renews the same binding, and a copied account tab opens 
 
 test("an account handle refused on the second page restarts the list from the first page with one fresh binding", async ({ page }) => {
   const id = (index: number) => `p-${String(index).padStart(3, "0")}`;
-  const projects: FixtureProject[] = Array.from({ length: 101 }, (_, index) => ({ projectId: id(index), name: `Project ${id(index)}`, status: "active", registrations: [] }));
+  const projects: FixtureProject[] = Array.from({ length: 101 }, (_, index) => ({ projectId: id(index), name: `Project ${id(index)}`, status: "active", registrations: index === 0 ? [fixtureRegistration("web")] : index === 100 ? [fixtureRegistration("last", { port: 3100 })] : [] }));
   const fixture = await mountAccount(page, { preAuthenticated: true, projects });
   const { coordination } = fixture;
-  await expect(projectHeading(page, `Project ${id(0)}`)).toBeVisible();
+  await expect(workspace(page)).toBeVisible();
   const stale = coordination.sessions[0]!;
   const mark = { reads: coordination.reads.length, calls: coordination.calls.length };
   // The handle expires between the two pages of the refresh.
@@ -601,16 +604,18 @@ test("an account handle refused on the second page restarts the list from the fi
     [{ limit: 100 }, fresh.secret, "bound"],
     [{ limit: 100, cursor: `p:${id(99)}` }, fresh.secret, "bound"],
   ]);
-  await expect(page.getByLabel(en("account.projects"), { exact: true }).locator("option")).toHaveCount(101);
+  // The registration of the second page's only project is listed beside the first page's.
+  await page.getByRole("combobox", { name: en("projectSwitcher.label") }).click();
+  await expect(page.getByRole("dialog", { name: en("projectSwitcher.label"), exact: true }).getByRole("group", { name: `Project ${id(100)}`, exact: true }).getByRole("option")).toHaveCount(1);
   await expect(page.getByRole("heading", { name: "Account sign-in" })).toHaveCount(0);
   expect((await secretPlacement(page, fresh.secret)).holders).toEqual([`session:${COORDINATION_STORAGE_KEY}`]);
   expect(fixture.errors).toEqual([]);
 });
 
-test("a second account refusal shows the list failure, keeps the login and never reads unbound", async ({ page }) => {
+test("a second account refusal hides the projects as unavailable, keeps the login and never reads unbound", async ({ page }) => {
   const fixture = await mountAccount(page, { preAuthenticated: true });
   const { coordination } = fixture;
-  await expect(projectHeading(page, "Fixture Web")).toBeVisible();
+  await expect(workspace(page)).toBeVisible();
   const mark = { reads: coordination.reads.length, calls: coordination.calls.length };
   coordination.beforeRead = read => {
     const session = read.operation === "project.list" ? coordination.bySecret(read.session) : undefined;
@@ -618,28 +623,29 @@ test("a second account refusal shows the list failure, keeps the login and never
   };
 
   await refreshProjects(page);
-  // A lost binding is a retryable failure; the last projects stay beside it.
-  await expect(page.getByText(`${en("accountProjects.listFailed")} ${en("account.unavailable")} ${en("accountProjects.stale")}`)).toBeVisible();
+  // A lost binding is a retryable failure; without a list nothing is known about the projects, so none is shown.
+  await expect(page.locator("[data-refresh-failure]")).toHaveAttribute("data-refresh-failure", "unavailable");
+  await expect(workspace(page)).toHaveCount(0);
   const failed = lists(coordination.reads.slice(mark.reads));
   expect(failed.map(read => read.outcome)).toEqual(["coordination_session_not_live", "coordination_session_not_live"]);
   expect(failed.every(read => read.session !== null && JSON.stringify(read.body) === JSON.stringify({ limit: 100 }))).toBe(true);
   expect(coordination.calls.slice(mark.calls).filter(call => call.operation !== "coordination.close").map(call => call.operation)).toEqual(["coordination.open"]);
   await expect(page.getByRole("heading", { name: "Account sign-in" })).toHaveCount(0);
-  await expect(page.getByRole("button", { name: "Sign out" })).toBeVisible();
+  await expect(mainNavigation(page)).toBeVisible();
   expect(fixture.errors).toEqual([]);
 });
 
-const PROJECT_READ_PATHS = ["session.describe", "project.list", "project.status", "project.worktrees"].map(operation => `${OPERATIONS}${operation}`);
+const PROJECT_READ_PATHS = ["project.list", "project.status", "project.worktrees"].map(operation => `${OPERATIONS}${operation}`);
 
 test("an account tab without room for a binding fails its project reads closed: nothing is read unbound and the login stays", async ({ page }) => {
   const coordination = createCoordination();
   coordination.capacity = 0;
   const fixture = await mountAccount(page, { preAuthenticated: true, coordination });
   // A retryable failure of the list, not a lost login.
-  await expect(page.getByText(`${en("accountProjects.listFailed")} ${en("account.unavailable")}`)).toBeVisible();
+  await expect(page.locator("[data-refresh-failure]")).toHaveAttribute("data-refresh-failure", "unavailable");
   await expect(page.getByRole("heading", { name: "Account sign-in" })).toHaveCount(0);
-  await expect(page.getByRole("button", { name: "Sign out" })).toBeVisible();
-  await expect(projectHeading(page, "Fixture Web")).toHaveCount(0);
+  await expect(mainNavigation(page)).toBeVisible();
+  await expect(workspace(page)).toHaveCount(0);
 
   const opens = coordination.lifecycle("coordination.open");
   expect(opens.length).toBeGreaterThanOrEqual(1);
@@ -647,8 +653,8 @@ test("an account tab without room for a binding fails its project reads closed: 
     expectFreshOpen(call, null);
     expect([call.status, call.reason]).toEqual([503, "coordination_capacity"]);
   }
-  // No project read and no session description reached the host, so no project data was released unbound.
-  expect(coordination.reads).toEqual([]);
+  // Nothing but the identity reached the host, so no project data was released unbound.
+  expect(withoutIdentity(coordination.reads)).toEqual([]);
   expect(fixture.requests.filter(request => PROJECT_READ_PATHS.includes(request.path))).toEqual([]);
   expect(coordination.sessions).toEqual([]);
   expect(Object.keys((await tabState(page)).session)).toEqual([]);
@@ -658,7 +664,7 @@ test("an account tab without room for a binding fails its project reads closed: 
 test("an account tab whose binding expires while capacity is exhausted keeps the login and never reads unbound", async ({ page }) => {
   const fixture = await mountAccount(page, { preAuthenticated: true });
   const { coordination } = fixture;
-  await expect(projectHeading(page, "Fixture Web")).toBeVisible();
+  await expect(workspace(page)).toBeVisible();
   await expect.poll(() => coordination.reads.filter(read => read.operation === "project.status").length).toBeGreaterThanOrEqual(1);
   const first = coordination.sessions[0]!;
   const mark = { reads: coordination.reads.length, calls: coordination.calls.length };
@@ -666,7 +672,7 @@ test("an account tab whose binding expires while capacity is exhausted keeps the
   coordination.capacity = 0;
 
   await refreshProjects(page);
-  await expect(page.getByText(`${en("accountProjects.listFailed")} ${en("account.unavailable")} ${en("accountProjects.stale")}`)).toBeVisible();
+  await expect(page.locator("[data-refresh-failure]")).toHaveAttribute("data-refresh-failure", "unavailable");
   // The refused handle was replaced by one refused open; nothing was then read without a binding.
   const reopened = coordination.calls.slice(mark.calls).filter(call => call.operation === "coordination.open");
   expect(reopened.length).toBeGreaterThanOrEqual(1);
@@ -678,11 +684,11 @@ test("an account tab whose binding expires while capacity is exhausted keeps the
   const refused = lists(coordination.reads.slice(mark.reads));
   expect(refused.map(read => read.session)).toEqual([first.secret]);
   expect(["coordination_session_not_live", "invalid_coordination_session"]).toContain(refused[0]!.outcome);
-  expect(coordination.reads.every(read => read.session !== null)).toBe(true);
-  // The last projects stay with the failure, and the login is untouched.
-  await expect(projectHeading(page, "Fixture Web")).toBeVisible();
+  expect(withoutIdentity(coordination.reads).every(read => read.session !== null)).toBe(true);
+  // The projects are gone with the list, and the login is untouched.
+  await expect(workspace(page)).toHaveCount(0);
   await expect(page.getByRole("heading", { name: "Account sign-in" })).toHaveCount(0);
-  await expect(page.getByRole("button", { name: "Sign out" })).toBeVisible();
+  await expect(mainNavigation(page)).toBeVisible();
   expect(coordination.lifecycle("coordination.close")).toEqual([]);
   expect((await secretPlacement(page, first.secret)).holders).toEqual([]);
   expect(fixture.errors).toEqual([]);
@@ -691,11 +697,11 @@ test("an account tab whose binding expires while capacity is exhausted keeps the
 test("account sign-out discards the handle and closes it with the cookie before signing out; the next cookie opens a new binding", async ({ page }) => {
   const fixture = await mountAccount(page, { preAuthenticated: true });
   const { coordination } = fixture;
-  await expect(projectHeading(page, "Fixture Web")).toBeVisible();
+  await expect(workspace(page)).toBeVisible();
   const first = coordination.sessions[0]!;
   coordination.holds.add("coordination.close");
   try {
-    await page.getByRole("button", { name: "Sign out" }).click();
+    await signOut(page);
     await expect.poll(() => coordination.lifecycle("coordination.close").length).toBe(1);
     expect((await secretPlacement(page, first.secret)).holders).toEqual([]);
     expectPresented(coordination.lifecycle("coordination.close")[0]!, null, first.secret);
@@ -713,7 +719,7 @@ test("account sign-out discards the handle and closes it with the cookie before 
 
   const signedOut = { reads: coordination.reads.length, calls: coordination.calls.length };
   await signInWithPassword(page);
-  await expect(projectHeading(page, "Fixture Web")).toBeVisible();
+  await expect(workspace(page)).toBeVisible();
   const opens = coordination.calls.slice(signedOut.calls).filter(call => call.operation === "coordination.open");
   expect(opens).toHaveLength(1);
   const next = opened(coordination, opens[0]!);

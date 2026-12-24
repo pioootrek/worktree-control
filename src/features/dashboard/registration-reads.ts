@@ -81,10 +81,16 @@ export function readStorage(registrationId: string, paths: readonly string[], op
  * an earlier permission had shown; it is gone, not failed.
  */
 export function keepPermitted(snapshot: ConfiguredSnapshot, access: SessionAccess): ConfiguredSnapshot {
-  const denied = (permission: "config:read" | "storage:read" | "tests:read") => access.project(snapshot.project.id, permission) === "denied";
+  const denied = (permission: "config:read" | "logs:read" | "storage:read" | "tests:read") => access.project(snapshot.project.id, permission) === "denied";
+  const { failure } = snapshot.runtime;
+  const exported = snapshot.godotWeb?.export;
   return {
     ...snapshot,
-    ...(denied("config:read") ? { configuration: null, configurationFailure: null } : {}),
+    ...(denied("logs:read") && failure ? { runtime: { ...snapshot.runtime, failure: { code: failure.code } } } : {}),
+    ...(denied("logs:read") && exported?.lastFailure ? { godotWeb: { ...snapshot.godotWeb!, export: { ...exported, lastFailure: { ...exported.lastFailure, message: undefined } } } } : {}),
+    ...(denied("config:read") ? {
+      project: { ...snapshot.project, repositoryPath: null }, configuration: null, configurationFailure: null, godotWeb: null, godotWebFailure: null,
+    } : {}),
     ...(denied("storage:read") ? { storage: [], storageFailure: null } : {}),
     ...(denied("tests:read") ? { presets: null, presetsFailure: null, tests: NO_TEST_ACTIVITY } : {}),
   };

@@ -1,5 +1,5 @@
 import type { ReadFailure } from "@/features/projects/project-management-model";
-import type { ProjectId, ProjectListItem, ProjectReadCredential, ProjectStatusResult } from "@/features/projects/project-reads-client";
+import type { ProjectId, ProjectListItem, ProjectReadCredential, ProjectStatusResult, SessionDescription } from "@/features/projects/project-reads-client";
 import type { Outcome } from "@/features/projects/read-outcome";
 import { hasPlacement, type RegistrationEntry } from "@/features/projects/registration-snapshot";
 import { covers, type Scope } from "./refresh-plan";
@@ -47,6 +47,16 @@ export function relist(listed: readonly ProjectListItem[], previous: readonly Pr
       return !hasPlacement(entry) && detail && hasPlacement(detail) && agrees(detail, entry) ? { ...detail, ...entry } : entry;
     }),
   }));
+}
+
+/**
+ * The registry read before, without the projects whose rights the session has gained or lost since: their detail
+ * carries fields that depend on them (repository, failed output, claim), so it is read again.
+ */
+export function withSameRights(items: readonly ProjectListItem[], before: SessionDescription | null, now: SessionDescription): ProjectListItem[] {
+  if (before === null || before.fullAuthority && now.fullAuthority) return [...items];
+  const rights = (of: SessionDescription, id: ProjectId | null) => JSON.stringify([...of.projects.find(({ projectId }) => projectId === id)?.permissions ?? []].sort());
+  return items.filter(({ projectId }) => rights(before, projectId) === rights(now, projectId));
 }
 
 /**
@@ -122,6 +132,23 @@ export function registrationParents(items: readonly ProjectListItem[]): Readonly
     }
   }
   return parents;
+}
+
+/** A project as the listing names it, with the registrations it shows there; `projectId` is null for a registration of no project. */
+export interface ListedProject {
+  projectId: ProjectId | null;
+  name: string;
+  archived: boolean;
+  registrationIds: readonly string[];
+}
+
+/** The listed projects by name, also those without a registration; the registrations of no project come last. */
+export function listedProjects(items: readonly ProjectListItem[]): ListedProject[] {
+  const listed = new Set<string>();
+  return items.map(({ projectId, name, status, registrations }): ListedProject => ({
+    projectId, name, archived: status === "archived",
+    registrationIds: (registrations as RegistrationEntry[]).map(entry => entry.registrationId as string).filter(id => !listed.has(id) && listed.add(id)),
+  })).sort((a, b) => Number(a.projectId === null) - Number(b.projectId === null) || BY_NAME.compare(a.name, b.name));
 }
 
 const BY_NAME = new Intl.Collator("en", { sensitivity: "base", numeric: true });

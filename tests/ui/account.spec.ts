@@ -5,8 +5,11 @@ import { translate, type TranslationKey } from "../../src/i18n/messages";
 import { accountOperationsFixture, answerAccountOperation, LONG_LABEL, publicError, SELF_ID, tokenIdOf, type AccountOperationsFixture } from "./account-operations-fixture";
 import { isCoordinationOperation } from "./coordination-fixture";
 import { dashboardFixture, mountDashboard } from "./dashboard-fixture";
-import { openSystemDialog, selectLanguage } from "./shell-actions";
-import { expectOnlyTabBinding, signInNotice, expectSignInNotice, LIST_READ, STATUS_READ, WORKTREES_READ, unauthenticatedRead, en } from "./account-support";
+import { mainNavigation, openView, selectLanguage } from "./shell-actions";
+import {
+  administrator, en, expectOnlyTabBinding, expectSignInNotice, LIST_READ, openSecurity, signInNotice, signOut, STATUS_READ, unauthenticatedRead, workspace, WORKTREES_READ,
+} from "./account-support";
+import { refreshList, settle } from "./account-projects-support";
 
 /** An input held across the change that removes or empties it. */
 type HeldNode = Awaited<ReturnType<Locator["elementHandle"]>>;
@@ -28,14 +31,8 @@ test("rejects a wrong password and signs in with the right one without storing a
 
   await page.getByLabel("Password", { exact: true }).fill("fixture-password");
   await page.getByRole("button", { name: "Sign in", exact: true }).click();
-  await expect(page.getByRole("heading", { name: "Fixture Web" })).toBeVisible();
-  // The signed-in page shows the web registration's own claim: exactly the localized label, and exactly its value beside it.
-  const web = page.locator('[data-project-registration="web"]');
-  await expect(web.getByRole("heading", { name: "web", exact: true, level: 3 })).toBeVisible();
-  const claimTerm = web.locator("dt").filter({ hasText: new RegExp(`^${en("accountProjects.claim")}$`) });
-  await expect(claimTerm).toHaveCount(1);
-  await expect(claimTerm).toBeVisible();
-  await expect(claimTerm.locator("+ dd")).toHaveText(en("accountProjects.claim.none"));
+  await expect(workspace(page)).toBeVisible();
+  await expect(workspace(page)).toContainText(en("strip.unclaimed"));
 
   // The cookie is the sole authority: no token is stored or sent as a header; the tab keeps only its coordination handle.
   await expectOnlyTabBinding(page, fixture);
@@ -57,7 +54,7 @@ test("completes the TOTP challenge after a password sign-in", async ({ page }) =
 
   await page.getByLabel("TOTP code").fill("123456");
   await page.getByRole("button", { name: "Verify" }).click();
-  await expect(page.getByRole("heading", { name: "Fixture Web" })).toBeVisible();
+  await expect(workspace(page)).toBeVisible();
 });
 
 test("a sign-in password hidden with the page is emptied in the same node and in what a submit sends, and ordinary renders keep it", async ({ page }) => {
@@ -95,7 +92,7 @@ test("a sign-in password hidden with the page is emptied in the same node and in
   expect(await isTheField(node)).toBe(true);
   await password.fill("fixture-password");
   await page.getByRole("button", { name: "Sign in", exact: true }).click();
-  await expect(page.getByRole("heading", { name: "Fixture Web" })).toBeVisible();
+  await expect(workspace(page)).toBeVisible();
   expect(signIns()).toEqual(["", "fixture-password"]);
   expect(await node!.evaluate(element => [element.isConnected, (element as HTMLInputElement).value])).toEqual([false, ""]);
   expect(fixture.requests.filter(request => JSON.stringify(request.body).includes(secret))).toHaveLength(0);
@@ -112,7 +109,7 @@ test("a typed sign-in password left behind by a passkey sign-in is emptied in it
   await password.fill(secret);
   const node = await password.elementHandle();
   await page.getByRole("button", { name: "Sign in with a passkey" }).click();
-  await expect(page.getByRole("heading", { name: "Fixture Web" })).toBeVisible();
+  await expect(workspace(page)).toBeVisible();
   // The form left with the password typed and never sent: React detached the node, and the detach emptied it.
   expect(await node!.evaluate(element => [element.isConnected, (element as HTMLInputElement).value])).toEqual([false, ""]);
   expect(fixture.requests.filter(request => JSON.stringify(request.body).includes(secret))).toHaveLength(0);
@@ -125,12 +122,12 @@ test("signs in with a passkey through the platform credential API", async ({ pag
   await mountAccount(page, { passkey: true });
   await expect(page.getByRole("heading", { name: "Account sign-in" })).toBeVisible();
   await page.getByRole("button", { name: "Sign in with a passkey" }).click();
-  await expect(page.getByRole("heading", { name: "Fixture Web" })).toBeVisible();
+  await expect(workspace(page)).toBeVisible();
 });
 
 test("resumes a live session after a reload and drops to sign-in when it is gone", async ({ page }) => {
   const fixture = await mountAccount(page, { preAuthenticated: true });
-  await expect(page.getByRole("heading", { name: "Fixture Web" })).toBeVisible();
+  await expect(workspace(page)).toBeVisible();
 
   const sessionProbes = fixture.requests.filter(request => request.path === "/api/auth/get-session").length;
   const [resumed] = await Promise.all([
@@ -138,14 +135,14 @@ test("resumes a live session after a reload and drops to sign-in when it is gone
     page.reload(),
   ]);
   expect(await resumed.json()).toMatchObject({ authenticated: true, principal: { id: "acct-1", kind: "human" } });
-  await expect(page.getByRole("heading", { name: "Fixture Web" })).toBeVisible();
+  await expect(workspace(page)).toBeVisible();
   expect(fixture.requests.filter(request => request.path === "/api/auth/get-session")).toHaveLength(sessionProbes + 1);
   expect(fixture.requests.some(request => request.path === "/api/auth/sign-in/email")).toBe(false);
   await expectOnlyTabBinding(page, fixture);
 
   await expireSessionOnRefresh(page, fixture);
   await expect(page.getByRole("heading", { name: "Account sign-in" })).toBeVisible();
-  await expect(page.getByRole("heading", { name: "Fixture Web" })).toHaveCount(0);
+  await expect(workspace(page)).toHaveCount(0);
   expect(await page.evaluate(() => [localStorage.length, sessionStorage.length])).toEqual([0, 0]);
   expect(fixture.requests.every(request => request.authorization === null)).toBe(true);
   expect(fixture.errors).toEqual([]);
@@ -158,9 +155,11 @@ async function expireSessionOnRefresh(page: Page, fixture: AccountFixture): Prom
   // Hold every project read while the session is live, the manual refresh's included.
   for (const path of [LIST_READ, STATUS_READ, WORKTREES_READ]) fixture.holds.add(path);
   try {
-    await page.getByRole("button", { name: "Refresh", exact: true }).first().click();
+    await refreshList(page);
     await expect.poll(lists).toBeGreaterThan(before);
-    await expect(page.getByRole("heading", { name: "Fixture Web" })).toBeVisible();
+    await expect(workspace(page)).toBeVisible();
+    // Whatever else the refresh asked for was answered meanwhile.
+    await settle();
 
     // The session ends server-side; the refresh's list read is the one answered 401.
     fixture.session = null;
@@ -170,7 +169,7 @@ async function expireSessionOnRefresh(page: Page, fixture: AccountFixture): Prom
     ]);
     expect(await expired.json()).toEqual(unauthenticatedRead.json);
     await expect(page.getByRole("heading", { name: "Account sign-in" })).toBeVisible();
-    await expect(page.getByRole("heading", { name: "Fixture Web" })).toHaveCount(0);
+    await expect(workspace(page)).toHaveCount(0);
   } finally {
     fixture.holds.clear();
     await fixture.releaseHeld();
@@ -179,11 +178,11 @@ async function expireSessionOnRefresh(page: Page, fixture: AccountFixture): Prom
 
 test("sign-out ends the session and leaves no stale project data", async ({ page }) => {
   const fixture = await mountAccount(page, { preAuthenticated: true });
-  await expect(page.getByRole("heading", { name: "Fixture Web" })).toBeVisible();
+  await expect(workspace(page)).toBeVisible();
 
-  await page.getByRole("button", { name: "Sign out" }).click();
+  await signOut(page);
   await expect(page.getByRole("heading", { name: "Account sign-in" })).toBeVisible();
-  await expect(page.getByRole("heading", { name: "Fixture Web" })).toHaveCount(0);
+  await expect(workspace(page)).toHaveCount(0);
   expect(fixture.session).toBeNull();
   expect(fixture.requests.some(request => request.path === "/api/auth/sign-out")).toBe(true);
 });
@@ -191,9 +190,9 @@ test("sign-out ends the session and leaves no stale project data", async ({ page
 test("enrolling TOTP ends the session and returns to sign-in with a notice", async ({ page }) => {
   const clipboard = await recordClipboard(page);
   await mountAccount(page, { preAuthenticated: true, totpCode: "123456" });
-  await expect(page.getByRole("heading", { name: "Fixture Web" })).toBeVisible();
+  await expect(workspace(page)).toBeVisible();
 
-  await page.getByRole("tab", { name: "Security" }).click();
+  await openSecurity(page);
   await page.getByLabel("Confirm with password").fill("fixture-password");
   await page.getByRole("button", { name: "Enable TOTP" }).click();
   const uri = page.getByLabel("Authenticator app URI");
@@ -215,7 +214,7 @@ test("enrolling TOTP ends the session and returns to sign-in with a notice", asy
 test("registers a passkey in two steps and returns to sign-in", async ({ page }) => {
   await mockWebAuthn(page);
   await mountAccount(page, { preAuthenticated: true, passkey: true });
-  await page.getByRole("tab", { name: "Security" }).click();
+  await openSecurity(page);
 
   await page.getByRole("button", { name: "Register a passkey" }).click();
   await expect(page.getByText("Passkey created. Confirm it to finish registration.")).toBeVisible();
@@ -270,18 +269,18 @@ test("a failed session probe hides account data and the sign-in form until a ret
   const fixture = await mountAccount(page, { preAuthenticated: true, getSessionFailures: 1 });
   await expect(page.getByText("Could not check the session")).toBeVisible();
   await expect(page.getByRole("heading", { name: "Account sign-in" })).toHaveCount(0);
-  await expect(page.getByRole("heading", { name: "Fixture Web" })).toHaveCount(0);
+  await expect(workspace(page)).toHaveCount(0);
 
   await page.getByRole("button", { name: "Try again" }).click();
-  await expect(page.getByRole("heading", { name: "Fixture Web" })).toBeVisible();
+  await expect(workspace(page)).toBeVisible();
   expect(fixture.requests.filter(request => request.path === "/api/auth/get-session")).toHaveLength(2);
 });
 
 test("sign-out retries once after a failure and then confirms", async ({ page }) => {
   const fixture = await mountAccount(page, { preAuthenticated: true, signOutFailures: 1 });
-  await expect(page.getByRole("heading", { name: "Fixture Web" })).toBeVisible();
+  await expect(workspace(page)).toBeVisible();
 
-  await page.getByRole("button", { name: "Sign out" }).click();
+  await signOut(page);
   await expect(page.getByRole("heading", { name: "Account sign-in" })).toBeVisible();
   // The first attempt failed with a 503; the bounded retry confirmed the sign-out.
   expect(fixture.requests.filter(request => request.path === "/api/auth/sign-out")).toHaveLength(2);
@@ -292,13 +291,13 @@ test("sign-out retries once after a failure and then confirms", async ({ page })
 
 test("an unconfirmed sign-out blocks the account UI until a manual retry confirms it", async ({ page }) => {
   const fixture = await mountAccount(page, { preAuthenticated: true, signOutFailures: 2 });
-  await expect(page.getByRole("heading", { name: "Fixture Web" })).toBeVisible();
+  await expect(workspace(page)).toBeVisible();
 
-  await page.getByRole("button", { name: "Sign out" }).click();
+  await signOut(page);
   // Both bounded attempts failed: the honest unconfirmed state, never a fake sign-in screen.
   await expect(page.getByText("Sign-out was not confirmed")).toBeVisible();
   await expect(page.getByRole("heading", { name: "Account sign-in" })).toHaveCount(0);
-  await expect(page.getByRole("heading", { name: "Fixture Web" })).toHaveCount(0);
+  await expect(workspace(page)).toHaveCount(0);
   expect(fixture.session).not.toBeNull();
   expect(await page.evaluate(key => localStorage.getItem(key), SIGN_OUT_UNCONFIRMED_KEY)).not.toBeNull();
 
@@ -311,7 +310,7 @@ test("an unconfirmed sign-out blocks the account UI until a manual retry confirm
 
 test("a reload with an unconfirmed sign-out marker finishes the sign-out instead of resuming the session", async ({ page }) => {
   const fixture = await mountAccount(page, { preAuthenticated: true, signOutFailures: 2 });
-  await page.getByRole("button", { name: "Sign out" }).click();
+  await signOut(page);
   await expect(page.getByText("Sign-out was not confirmed")).toBeVisible();
 
   // The session survived server-side and the marker remembers the intent: a reload
@@ -319,21 +318,21 @@ test("a reload with an unconfirmed sign-out marker finishes the sign-out instead
   fixture.signOutFailures = 0;
   await page.reload();
   await expect(page.getByRole("heading", { name: "Account sign-in" })).toBeVisible();
-  await expect(page.getByRole("heading", { name: "Fixture Web" })).toHaveCount(0);
+  await expect(workspace(page)).toHaveCount(0);
   expect(fixture.session).toBeNull();
   expect(await page.evaluate(() => [localStorage.length, sessionStorage.length])).toEqual([0, 0]);
 });
 
 test("a reload whose session probe fails keeps a pending sign-out unconfirmed instead of offering sign-in", async ({ page }) => {
   const fixture = await mountAccount(page, { preAuthenticated: true, signOutFailures: 2 });
-  await page.getByRole("button", { name: "Sign out" }).click();
+  await signOut(page);
   await expect(page.getByText("Sign-out was not confirmed")).toBeVisible();
 
   fixture.getSessionFailures = 1;
   await page.reload();
   await expect(page.getByText("Sign-out was not confirmed")).toBeVisible();
   await expect(page.getByRole("heading", { name: "Account sign-in" })).toHaveCount(0);
-  await expect(page.getByRole("heading", { name: "Fixture Web" })).toHaveCount(0);
+  await expect(workspace(page)).toHaveCount(0);
   expect(fixture.session).not.toBeNull();
 
   await page.getByRole("button", { name: "Retry sign-out" }).click();
@@ -351,7 +350,7 @@ test("a fresh sign-in supersedes a stale sign-out marker from another tab instea
   await page.getByLabel("Email address").fill("user@example.com");
   await page.getByLabel("Password", { exact: true }).fill("fixture-password");
   await page.getByRole("button", { name: "Sign in", exact: true }).click();
-  await expect(page.getByRole("heading", { name: "Fixture Web" })).toBeVisible();
+  await expect(workspace(page)).toBeVisible();
   expect(fixture.requests.filter(request => request.path === "/api/auth/sign-out")).toHaveLength(0);
   expect(fixture.session).not.toBeNull();
   expect(await page.evaluate(key => localStorage.getItem(key), SIGN_OUT_UNCONFIRMED_KEY)).toBeNull();
@@ -359,23 +358,23 @@ test("a fresh sign-in supersedes a stale sign-out marker from another tab instea
 
 test("a reload that cannot confirm the sign-out stays on the unconfirmed screen until the user chooses", async ({ page }) => {
   const fixture = await mountAccount(page, { preAuthenticated: true, signOutFailures: 99 });
-  await page.getByRole("button", { name: "Sign out" }).click();
+  await signOut(page);
   await expect(page.getByText("Sign-out was not confirmed")).toBeVisible();
 
   await page.reload();
   await expect(page.getByText("Sign-out was not confirmed")).toBeVisible();
-  await expect(page.getByRole("heading", { name: "Fixture Web" })).toHaveCount(0);
+  await expect(workspace(page)).toHaveCount(0);
 
   // An explicit user choice returns to the account and clears the intent marker.
   await page.getByRole("button", { name: "Return to account" }).click();
-  await expect(page.getByRole("heading", { name: "Fixture Web" })).toBeVisible();
+  await expect(workspace(page)).toBeVisible();
   expect(await page.evaluate(key => localStorage.getItem(key), SIGN_OUT_UNCONFIRMED_KEY)).toBeNull();
   fixture.signOutFailures = 0;
 });
 
 test("losing the session mid-work returns to sign-in with a session-lost notice", async ({ page }) => {
   const fixture = await mountAccount(page, { preAuthenticated: true });
-  await expect(page.getByRole("heading", { name: "Fixture Web" })).toBeVisible();
+  await expect(workspace(page)).toBeVisible();
 
   await expireSessionOnRefresh(page, fixture);
   await expect(page.getByRole("heading", { name: "Account sign-in" })).toBeVisible();
@@ -390,10 +389,10 @@ const marker = (page: Page) => page.evaluate(key => localStorage.getItem(key), S
 test("the sign-out intent is recorded before the request, so a reload during a stalled sign-out finishes it", async ({ page }) => {
   const fixture = await mountAccount(page, { preAuthenticated: true });
   try {
-    await expect(page.getByRole("heading", { name: "Fixture Web" })).toBeVisible();
+    await expect(workspace(page)).toBeVisible();
     fixture.holds.add("/api/auth/sign-out");
 
-    await page.getByRole("button", { name: "Sign out" }).click();
+    await signOut(page);
     await expect(page.getByText("Signing out…")).toBeVisible();
     await expect.poll(() => signOutRequests(fixture)).toBe(1);
     // No answer exists yet, but the intent is already durable and the session is still live.
@@ -403,7 +402,7 @@ test("the sign-out intent is recorded before the request, so a reload during a s
     fixture.holds.clear();
     await page.reload();
     await expect(page.getByRole("heading", { name: "Account sign-in" })).toBeVisible();
-    await expect(page.getByRole("heading", { name: "Fixture Web" })).toHaveCount(0);
+    await expect(workspace(page)).toHaveCount(0);
     expect(fixture.session).toBeNull();
     expect(await page.evaluate(() => [localStorage.length, sessionStorage.length])).toEqual([0, 0]);
     await fixture.releaseHeld();
@@ -417,17 +416,17 @@ test("a sign-out that never answers becomes unconfirmed in bounded time and keep
   await page.clock.install();
   const fixture = await mountAccount(page, { preAuthenticated: true });
   try {
-    await expect(page.getByRole("heading", { name: "Fixture Web" })).toBeVisible();
+    await expect(workspace(page)).toBeVisible();
     fixture.holds.add("/api/auth/sign-out");
 
-    await page.getByRole("button", { name: "Sign out" }).click();
+    await signOut(page);
     await expect.poll(() => signOutRequests(fixture)).toBe(1);
     await page.clock.fastForward(SIGN_OUT_ATTEMPT_TIMEOUT_MS);
     await expect.poll(() => signOutRequests(fixture)).toBe(2);
     await expect(page.getByText("Signing out…")).toBeVisible();
     await page.clock.fastForward(SIGN_OUT_ATTEMPT_TIMEOUT_MS);
     await expect(page.getByText("Sign-out was not confirmed")).toBeVisible();
-    await expect(page.getByRole("heading", { name: "Fixture Web" })).toHaveCount(0);
+    await expect(workspace(page)).toHaveCount(0);
     expect(await marker(page)).toBe("1");
     expect(fixture.session).not.toBeNull();
 
@@ -445,10 +444,10 @@ test("a sign-out that never answers becomes unconfirmed in bounded time and keep
 
 test("a 200 sign-out without the server's sign-out proof is not a confirmation", async ({ page }) => {
   const fixture = await mountAccount(page, { preAuthenticated: true });
-  await expect(page.getByRole("heading", { name: "Fixture Web" })).toBeVisible();
+  await expect(workspace(page)).toBeVisible();
   fixture.signOutAnswer = { json: {} };
 
-  await page.getByRole("button", { name: "Sign out" }).click();
+  await signOut(page);
   await expect(page.getByText("Sign-out was not confirmed")).toBeVisible();
   expect(signOutRequests(fixture)).toBe(2);
   expect(fixture.session).not.toBeNull();
@@ -472,24 +471,24 @@ for (const [name, answer] of [
     const fixture = await mountAccount(page, { preAuthenticated: true, getSessionAnswer: answer });
     await expect(page.getByText("Could not check the session")).toBeVisible();
     await expect(page.getByRole("heading", { name: "Account sign-in" })).toHaveCount(0);
-    await expect(page.getByRole("heading", { name: "Fixture Web" })).toHaveCount(0);
+    await expect(workspace(page)).toHaveCount(0);
 
     fixture.getSessionAnswer = null;
     await page.getByRole("button", { name: "Try again" }).click();
-    await expect(page.getByRole("heading", { name: "Fixture Web" })).toBeVisible();
+    await expect(workspace(page)).toBeVisible();
   });
 }
 
 test("a malformed get-session answer keeps a pending sign-out unconfirmed and its marker", async ({ page }) => {
   const fixture = await mountAccount(page, { preAuthenticated: true, signOutFailures: 2 });
-  await page.getByRole("button", { name: "Sign out" }).click();
+  await signOut(page);
   await expect(page.getByText("Sign-out was not confirmed")).toBeVisible();
 
   fixture.getSessionAnswer = { json: {} };
   await page.reload();
   await expect(page.getByText("Sign-out was not confirmed")).toBeVisible();
   await expect(page.getByRole("heading", { name: "Account sign-in" })).toHaveCount(0);
-  await expect(page.getByRole("heading", { name: "Fixture Web" })).toHaveCount(0);
+  await expect(workspace(page)).toHaveCount(0);
   // No proof arrived, so the intent survives.
   expect(await marker(page)).toBe("1");
 
@@ -503,28 +502,28 @@ test("a malformed get-session answer keeps a pending sign-out unconfirmed and it
 test("a late 401 from the previous session's view cannot end the next session", async ({ page }) => {
   const fixture = await mountAccount(page, { preAuthenticated: true });
   try {
-    await expect(page.getByRole("heading", { name: "Fixture Web", exact: true })).toBeVisible();
+    await expect(workspace(page)).toBeVisible();
     const reads = () => fixture.requests.filter(request => request.path === LIST_READ).length;
     const before = reads();
 
     // Hold a manual refresh's list read across a whole session change.
     fixture.holds.add(LIST_READ);
-    await page.getByRole("button", { name: "Refresh", exact: true }).click();
+    await refreshList(page);
     await expect.poll(reads).toBeGreaterThan(before);
-    await page.getByRole("button", { name: "Sign out" }).click();
+    await signOut(page);
     await expect(page.getByRole("heading", { name: "Account sign-in" })).toBeVisible();
     fixture.holds.delete(LIST_READ);
 
     await page.getByLabel("Email address").fill("user@example.com");
     await page.getByLabel("Password", { exact: true }).fill("fixture-password");
     await page.getByRole("button", { name: "Sign in", exact: true }).click();
-    await expect(page.getByRole("heading", { name: "Fixture Web", exact: true })).toBeVisible();
+    await expect(workspace(page)).toBeVisible();
 
     // The previous view aborted its read when it unmounted; whether or not the
     // browser still takes the late 401, it reaches nothing of the new session.
     await fixture.releaseHeld(LIST_READ, unauthenticatedRead);
     await page.evaluate(() => new Promise(resolve => setTimeout(resolve, 100)));
-    await expect(page.getByRole("heading", { name: "Fixture Web", exact: true })).toBeVisible();
+    await expect(workspace(page)).toBeVisible();
     await expect(page.getByRole("heading", { name: "Account sign-in" })).toHaveCount(0);
     await expect(page.getByText("The session expired or was revoked. Sign in again.")).toHaveCount(0);
     expect(fixture.session).not.toBeNull();
@@ -537,8 +536,8 @@ test("a late 401 from the previous session's view cannot end the next session", 
 });
 
 // ---------------------------------------------------------------------------
-// Account administration (D3-1a): the account-mode Accounts view and the
-// installation dashboard's System menu entry share one typed client.
+// Account administration (D3-1a): the Accounts view of an account and of the
+// installation share one typed client.
 // ---------------------------------------------------------------------------
 
 const rows = (page: Page) => page.locator("[data-account-row]");
@@ -547,7 +546,7 @@ const detailHeading = (page: Page, id: string) => page.getByRole("heading", { na
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 async function openAccounts(page: Page) {
-  await page.getByRole("tab", { name: en("account.tab.accounts"), exact: true }).click();
+  await openView(page, "accountAdmin.title");
   await expect(page.getByRole("heading", { name: en("accountAdmin.title"), level: 2 })).toBeVisible();
 }
 
@@ -570,8 +569,8 @@ const selfWarning = (dialog: Locator) => dialog.getByRole("alert").filter({ hasT
 const attemptAlert = (dialog: Locator) => dialog.getByRole("alert").filter({ hasNotText: en("accountAdmin.disable.self") });
 
 test("Accounts view: paged list, explicit detail with roles and token metadata, refresh in place and Back focus", async ({ page }) => {
-  const fixture = await mountAccount(page, { preAuthenticated: true });
-  await expect(page.getByRole("heading", { name: "Fixture Web" })).toBeVisible();
+  const fixture = await mountAccount(page, administrator);
+  await expect(workspace(page)).toBeVisible();
   await openAccounts(page);
   await expect(page).toHaveURL(/\?view=accounts$/);
   await expect(rows(page)).toHaveCount(20);
@@ -623,15 +622,15 @@ test("Accounts view: paged list, explicit detail with roles and token metadata, 
     expect(call).toMatchObject({ authorization: null, productToken: null, key: null });
   }
   // Polish labels.
-  await page.getByRole("button", { name: en("language.label") }).click();
-  await expect(page.getByRole("tab", { name: translate("pl", "account.tab.accounts"), exact: true })).toHaveAttribute("aria-selected", "true");
+  await selectLanguage(page);
+  await expect(mainNavigation(page, "pl").getByRole("button", { name: translate("pl", "accountAdmin.title"), exact: true })).toHaveAttribute("aria-current", "page");
   await expect(page.getByRole("heading", { name: translate("pl", "accountAdmin.listHeading") })).toBeVisible();
   expect(fixture.errors).toEqual([]);
 });
 
 test("Accounts view: the search and filters narrow the loaded page, a full ID opens an account from another page, and IDs are copied on request", async ({ page }) => {
   const clipboard = await recordClipboard(page);
-  const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts" });
+  const fixture = await mountAccount(page, { ...administrator, search: "?view=accounts" });
   const ops = fixture.accountOperations;
   await expect(rows(page)).toHaveCount(20);
   const search = page.getByRole("searchbox", { name: en("accountAdmin.search"), exact: true });
@@ -696,103 +695,8 @@ test("Accounts view: a token whose expiry passed is not shown or counted as work
   expect(fixture.errors).toEqual([]);
 });
 
-const ACCOUNT_TABS = ["account.tab.projects", "knowledge.title", "account.tab.accounts", "account.tab.roles", "account.tab.system", "account.tab.security"] as const satisfies readonly TranslationKey[];
-
-/**
- * The account header's geometry: nothing scrolls sideways, every tab lies
- * inside its list and the header, no tab, control or the title overlaps
- * another, and the topmost element at the centre of each tab and control is
- * that tab or control, so a pointer reaches it.
- */
-async function headerLayout(page: Page) {
-  return page.evaluate(() => {
-    const header = document.querySelector<HTMLElement>("[data-account-header]")!;
-    const list = header.querySelector<HTMLElement>('[role="tablist"]')!;
-    const tabs = [...list.querySelectorAll<HTMLElement>('[role="tab"]')];
-    const controls = [...header.querySelectorAll<HTMLElement>('button:not([role="tab"])')];
-    const title = header.querySelector<HTMLElement>("h1")!;
-    const name = (element: HTMLElement) => (element.getAttribute("aria-label") ?? element.textContent ?? "").trim();
-    const box = (element: HTMLElement) => element.getBoundingClientRect();
-    const inside = (inner: DOMRect, outer: DOMRect) =>
-      inner.left >= outer.left - 0.5 && inner.right <= outer.right + 0.5 && inner.top >= outer.top - 0.5 && inner.bottom <= outer.bottom + 0.5;
-    const overlap = (a: DOMRect, b: DOMRect) => a.left < b.right - 0.5 && b.left < a.right - 0.5 && a.top < b.bottom - 0.5 && b.top < a.bottom - 0.5;
-    const reachable = (element: HTMLElement) => {
-      const rect = box(element);
-      const top = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
-      return top !== null && element.contains(top);
-    };
-    const items = [title, ...tabs, ...controls];
-    const overlapping: string[] = [];
-    items.forEach((a, index) => items.slice(index + 1).forEach(b => { if (overlap(box(a), box(b))) overlapping.push(`${name(a)} / ${name(b)}`); }));
-    return {
-      overflow: header.scrollWidth > header.clientWidth + 1 || list.scrollWidth > list.clientWidth + 1 || box(header).right > window.innerWidth + 0.5,
-      outsideList: tabs.filter(tab => !inside(box(tab), box(list))).map(name),
-      outsideHeader: items.filter(item => !inside(box(item), box(header))).map(name),
-      overlapping,
-      unreachable: [...tabs, ...controls].filter(element => !reachable(element)).map(name),
-      tabRows: new Set(tabs.map(tab => Math.round(box(tab).top))).size,
-      headerHeight: box(header).height,
-    };
-  });
-}
-
-async function expectUsableHeader(page: Page) {
-  const { tabRows, headerHeight, ...problems } = await headerLayout(page);
-  expect(problems).toEqual({ overflow: false, outsideList: [], outsideHeader: [], overlapping: [], unreachable: [] });
-  return { tabRows, headerHeight };
-}
-
-test("account header: six tabs and the controls stay reachable without overflow at phone widths in English and Polish, compact on desktop", async ({ page }) => {
-  const fixture = await mountAccount(page, { preAuthenticated: true });
-  await expect(page.getByRole("heading", { name: "Fixture Web" })).toBeVisible();
-
-  for (const locale of ["en", "pl"] as const) {
-    const tab = (key: TranslationKey) => page.getByRole("tab", { name: translate(locale, key), exact: true });
-    await expect(page.getByRole("tablist", { name: translate(locale, "account.navigation"), exact: true }).getByRole("tab")).toHaveCount(ACCOUNT_TABS.length);
-
-    // Desktop keeps one compact row.
-    await page.setViewportSize({ width: 1280, height: 800 });
-    const desktop = await expectUsableHeader(page);
-    expect(desktop.tabRows).toBe(1);
-    expect(desktop.headerHeight).toBeLessThanOrEqual(60);
-
-    for (const viewport of [{ width: 390, height: 800 }, { width: 320, height: 640 }]) {
-      await page.setViewportSize(viewport);
-      await expectUsableHeader(page);
-
-      // Pointer: every tab takes a real click and becomes the selected view.
-      for (const key of ACCOUNT_TABS) {
-        await tab(key).click();
-        await expect(tab(key)).toHaveAttribute("aria-selected", "true");
-        await expectUsableHeader(page);
-      }
-
-      // Keyboard: the selected tab is in the Tab order, and the arrow keys move through all six and loop.
-      await tab(ACCOUNT_TABS[0]).click();
-      for (const [index, key] of ACCOUNT_TABS.entries()) {
-        const next = ACCOUNT_TABS[(index + 1) % ACCOUNT_TABS.length]!;
-        await expect(tab(key)).toHaveAttribute("tabindex", "0");
-        await tab(key).focus();
-        await expect(tab(key)).toBeFocused();
-        await page.keyboard.press("ArrowRight");
-        await expect(tab(next)).toHaveAttribute("aria-selected", "true");
-      }
-      await expect(tab(ACCOUNT_TABS[0])).toHaveAttribute("aria-selected", "true");
-    }
-
-    // The language control takes a real click at the smallest width.
-    await page.getByRole("button", { name: translate(locale, "language.label"), exact: true }).click();
-    const other = locale === "en" ? "pl" : "en";
-    await expect(page.getByRole("tab", { name: translate(other, "account.tab.projects"), exact: true })).toHaveAttribute("aria-selected", "true");
-  }
-
-  // Back in English after two real switches.
-  await expect(page.getByRole("tab", { name: en("account.tab.security"), exact: true })).toBeVisible();
-  expect(fixture.errors).toEqual([]);
-});
-
 test("create: no issuance, one stable intent key across an explicit retry of an unknown outcome, a new key per intent", async ({ page }) => {
-  const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts" });
+  const fixture = await mountAccount(page, { ...administrator, search: "?view=accounts" });
   const ops = fixture.accountOperations;
   await expect(rows(page)).toHaveCount(20);
   // The first create commits, but its answer is lost in transit.
@@ -842,7 +746,7 @@ test("create: no issuance, one stable intent key across an explicit retry of an 
 });
 
 test("disable: exact-ID confirmation, last-admin and stale-login refusals keep the account, success reports its effects", async ({ page }) => {
-  const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts" });
+  const fixture = await mountAccount(page, { ...administrator, search: "?view=accounts" });
   const ops = fixture.accountOperations;
   await expect(rows(page)).toHaveCount(20);
 
@@ -901,7 +805,7 @@ test("self-disable that commits and then loses the session ends it with an expli
   const ops = accountOperationsFixture();
   const user = ops.accounts.get("user-01")!;
   ops.accounts.set("user-01", { ...user, roles: { installation: ["admin"], projects: [] } });
-  const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts", accountOperations: ops });
+  const fixture = await mountAccount(page, { ...administrator, search: "?view=accounts", accountOperations: ops });
   await expect(rows(page)).toHaveCount(20);
   // The release check refuses the answer after the commit: the session was reclaimed by the disable itself.
   ops.override = call => {
@@ -937,7 +841,7 @@ for (const [name, answer, expected, locale] of [
     const ops = accountOperationsFixture();
     const user = ops.accounts.get("user-01")!;
     ops.accounts.set("user-01", { ...user, roles: { installation: ["admin"], projects: [] } });
-    const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts", accountOperations: ops });
+    const fixture = await mountAccount(page, { ...administrator, search: "?view=accounts", accountOperations: ops });
     const tr = (key: TranslationKey, values?: Record<string, string | number>) => translate(locale, key, values);
     await expect(rows(page)).toHaveCount(20);
     if (answer) {
@@ -948,7 +852,7 @@ for (const [name, answer, expected, locale] of [
         return answer;
       };
     }
-    if (locale === "pl") await page.getByRole("button", { name: en("language.label") }).click();
+    if (locale === "pl") await selectLanguage(page);
     await row(page, SELF_ID).click();
     await expect(page.getByRole("heading", { name: tr("accountAdmin.detailHeading", { id: SELF_ID }), exact: true })).toBeFocused();
     await page.getByRole("button", { name: tr("accountAdmin.disable.open"), exact: true }).click();
@@ -971,7 +875,7 @@ test("a self-disable answer about another account claims nothing; the next answe
   const ops = accountOperationsFixture();
   const user = ops.accounts.get("user-01")!;
   ops.accounts.set("user-01", { ...user, roles: { installation: ["admin"], projects: [] } });
-  const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts", accountOperations: ops });
+  const fixture = await mountAccount(page, { ...administrator, search: "?view=accounts", accountOperations: ops });
   await expect(rows(page)).toHaveCount(20);
   // The disable commits (the fixture ends the session), but the released answer names another account.
   ops.override = call => (call.operation === "account.disable"
@@ -1000,7 +904,7 @@ test("a self-disable answer about another account claims nothing; the next answe
 });
 
 test("mismatched and malformed mutation answers stay unknown; an explicit retry reuses the key and a cleanup uses a fresh one", async ({ page }) => {
-  const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts" });
+  const fixture = await mountAccount(page, { ...administrator, search: "?view=accounts" });
   const ops = fixture.accountOperations;
   await expect(rows(page)).toHaveCount(20);
 
@@ -1075,7 +979,7 @@ test("mismatched and malformed mutation answers stay unknown; an explicit retry 
 });
 
 test("a late refresh refusal clears an ID-bearing success notice, and re-admission shows no stale ID", async ({ page }) => {
-  const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts" });
+  const fixture = await mountAccount(page, { ...administrator, search: "?view=accounts" });
   try {
     await expect(rows(page)).toHaveCount(20);
     const dialog = await openDisable(page, "agent-ci");
@@ -1114,7 +1018,7 @@ test("a late refresh refusal clears an ID-bearing success notice, and re-admissi
 });
 
 test("a concurrent refusal closes the create dialog and cancels its pending create; its late answer is discarded even after a reload", async ({ page }) => {
-  const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts" });
+  const fixture = await mountAccount(page, { ...administrator, search: "?view=accounts" });
   const ops = fixture.accountOperations;
   try {
     await page.setViewportSize({ width: 390, height: 800 });
@@ -1169,7 +1073,7 @@ test("a concurrent refusal closes the create dialog and cancels its pending crea
 });
 
 test("a refusal clears the rows and leaves other views usable; late answers are discarded; a 401 ends the session", async ({ page }) => {
-  const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts" });
+  const fixture = await mountAccount(page, { ...administrator, search: "?view=accounts" });
   const ops = fixture.accountOperations;
   await expect(rows(page)).toHaveCount(20);
   await row(page, "agent-ci").click();
@@ -1197,8 +1101,8 @@ test("a refusal clears the rows and leaves other views usable; late answers are 
   await expect(page.getByText(LONG_LABEL)).toHaveCount(0);
   await expect(page.getByRole("button", { name: en("accountAdmin.create.open"), exact: true })).toBeDisabled();
   await expect(page.getByText(en("accountAdmin.create.unavailable"))).toBeVisible();
-  await page.getByRole("tab", { name: "Projects", exact: true }).click();
-  await expect(page.getByRole("heading", { name: "Fixture Web" })).toBeVisible();
+  await openView(page, "dashboard.navWorktrees");
+  await expect(workspace(page)).toBeVisible();
 
   // Permission regained: a fresh visit re-proves it.
   ops.mode = "allowed";
@@ -1226,10 +1130,10 @@ test("a refusal clears the rows and leaves other views usable; late answers are 
   mark = fixture.requests.length;
   await page.getByRole("button", { name: en("accountAdmin.refresh"), exact: true }).click();
   await expect.poll(() => since(mark, LIST_PATH)).toEqual([{}]);
-  await page.getByRole("tab", { name: "Projects", exact: true }).click();
+  await openView(page, "dashboard.navWorktrees");
   fixture.holds.delete(LIST_PATH);
   await fixture.releaseHeld(LIST_PATH, { status: 200, json: { items: [], nextCursor: null } });
-  await expect(page.getByRole("heading", { name: "Fixture Web" })).toBeVisible();
+  await expect(workspace(page)).toBeVisible();
 
   // The session ends server-side: the next account read returns to sign-in with the session notice.
   // The session stays live, so no background read can end it first; the
@@ -1240,7 +1144,7 @@ test("a refusal clears the rows and leaves other views usable; late answers are 
     mark = fixture.requests.length;
     const [listRequest] = await Promise.all([
       page.waitForRequest(request => new URL(request.url()).pathname === LIST_PATH),
-      page.getByRole("tab", { name: en("account.tab.accounts"), exact: true }).click(),
+      openView(page, "accountAdmin.title"),
     ]);
     // Exactly this visit's read is held, and the account view is still signed in.
     await expect.poll(() => since(mark, LIST_PATH)).toEqual([{}]);
@@ -1309,45 +1213,44 @@ async function mountInstallationAccounts(page: Page, options: Parameters<typeof 
   return { ops, shell, held, reads };
 }
 
-test("installation dashboard: the System menu explains disabled account administration with the installation bearer only", async ({ page }) => {
+/** The Accounts view of the installation. */
+const installationAccounts = (page: Page) => page.locator("[data-installation-accounts]");
+
+test("installation dashboard: the Accounts view explains disabled account administration with the installation bearer only", async ({ page }) => {
   const { ops, shell, reads } = await mountInstallationAccounts(page, { accessToken: INSTALLATION_TOKEN });
-  await openSystemDialog(page, "accountAdmin.title");
-  const dialog = page.getByRole("dialog");
-  await expect(dialog.locator('[data-account-refusal="disabled"]')).toContainText(en("accountAdmin.refusal.disabled"));
-  // Roles do not exist in open and token mode; the dialog says so instead of offering them.
-  await expect(dialog.locator("[data-installation-roles-note]")).toHaveText(en("accountAdmin.installation.roles"));
-  await expect(dialog.getByRole("button", { name: en("accountAdmin.create.open") })).toHaveCount(0);
-  await expect(dialog.getByRole("button", { name: en("accountAdmin.disable.open") })).toHaveCount(0);
-  await dialog.getByRole("button", { name: en("accountAdmin.refusal.retry"), exact: true }).click();
+  await openView(page, "accountAdmin.title");
+  const accounts = installationAccounts(page);
+  await expect(accounts.locator('[data-account-refusal="disabled"]')).toContainText(en("accountAdmin.refusal.disabled"));
+  // Roles do not exist in open and token mode; the view says so instead of offering them.
+  await expect(accounts.locator("[data-installation-roles-note]")).toHaveText(en("accountAdmin.installation.roles"));
+  await expect(accounts.getByRole("button", { name: en("accountAdmin.create.open") })).toHaveCount(0);
+  await expect(accounts.getByRole("button", { name: en("accountAdmin.disable.open") })).toHaveCount(0);
+  await accounts.getByRole("button", { name: en("accountAdmin.refusal.retry"), exact: true }).click();
   await expect.poll(() => ops.calls.length).toBe(2);
-  await expect(dialog.locator('[data-account-refusal="disabled"]')).toBeVisible();
+  await expect(accounts.locator('[data-account-refusal="disabled"]')).toBeVisible();
   for (const call of ops.calls) {
     expect(call).toMatchObject({ operation: "account.list", body: {}, key: null, authorization: `Bearer ${INSTALLATION_TOKEN}`, productToken: null, cookie: null });
   }
   // The shared reads the dashboard made went to its own fixture, with the installation bearer only, and so did its tab binding.
-  await expect.poll(() => reads.map(read => read.operation)).toEqual(expect.arrayContaining(["config.read", "test_preset.list"]));
+  await expect.poll(() => reads.map(read => read.operation)).toEqual(expect.arrayContaining(["config.read"]));
   for (const read of reads) expect(read).toMatchObject({ authorization: `Bearer ${INSTALLATION_TOKEN}`, productToken: null, cookie: null });
   expect(shell.coordination.lifecycle("coordination.open").map(call => [call.authorization, call.productToken, call.cookie, call.status])).toEqual([
     [`Bearer ${INSTALLATION_TOKEN}`, null, null, 200],
   ]);
-  await page.keyboard.press("Escape");
-  await expect(dialog).toHaveCount(0);
-  await expect(page.getByRole("button", { name: en("layout.system"), exact: true })).toBeFocused();
 
   await selectLanguage(page);
-  await openSystemDialog(page, "accountAdmin.title", "pl");
-  await expect(page.getByRole("dialog")).toContainText(translate("pl", "accountAdmin.refusal.disabled.title"));
+  await expect(accounts).toContainText(translate("pl", "accountAdmin.refusal.disabled.title"));
   expect(shell.errors).toEqual([]);
 });
 
 test("installation dashboard: open mode sends no credential, not even the open-mode placeholder", async ({ page }) => {
   const open = await mountInstallationAccounts(page, { openMode: true, openWithToken: false });
-  await openSystemDialog(page, "accountAdmin.title");
-  await expect(page.getByRole("dialog").locator('[data-account-refusal="disabled"]')).toBeVisible();
+  await openView(page, "accountAdmin.title");
+  await expect(installationAccounts(page).locator('[data-account-refusal="disabled"]')).toBeVisible();
   expect(open.ops.calls).toHaveLength(1);
   expect(open.ops.calls[0]).toMatchObject({ operation: "account.list", authorization: null, productToken: null, cookie: null });
   expect(JSON.stringify(open.ops.calls)).not.toContain("open-mode");
-  await expect.poll(() => open.reads.map(read => read.operation)).toEqual(expect.arrayContaining(["config.read", "test_preset.list"]));
+  await expect.poll(() => open.reads.map(read => read.operation)).toEqual(expect.arrayContaining(["config.read"]));
   for (const read of open.reads) expect(read).toMatchObject({ authorization: null, productToken: null, cookie: null });
   expect(JSON.stringify(open.reads)).not.toContain("open-mode");
   expect(open.shell.coordination.lifecycle("coordination.open").map(call => [call.identity, call.authorization, call.productToken, call.cookie, call.status])).toEqual([
@@ -1363,9 +1266,8 @@ test("installation dashboard: a legacy token is refused at sign-in, never stored
   await expect(page.getByRole("heading", { name: en("access.title"), exact: true })).toBeVisible();
   await expect(page.getByText(en("access.invalid"))).toBeVisible();
   await expect(page.getByText(en("dashboard.connecting"))).toHaveCount(0);
-  // The System menu still explains that account administration needs the installation bearer.
-  await openSystemDialog(page, "accountAdmin.title");
-  await expect(page.getByRole("dialog").locator('[data-account-refusal="credential"]')).toContainText(en("accountAdmin.installation.credentialRequired"));
+  // No view opens before a sign-in, whatever the address names.
+  await expect(mainNavigation(page)).toHaveCount(0);
   // Nothing was sent: no account operation, no shared read (no session was opened), no other request carrying it.
   expect(legacy.ops.calls).toEqual([]);
   expect(legacy.reads).toEqual([]);
@@ -1376,54 +1278,55 @@ test("installation dashboard: a legacy token is refused at sign-in, never stored
   expect(legacy.shell.errors).toEqual([]);
 });
 
-test("installation dashboard: a released list is read-only, keyboard detail returns focus, and closing discards a pending read", async ({ page }) => {
+test("installation dashboard: a released list is read-only, keyboard detail returns focus, and leaving discards a pending read", async ({ page }) => {
   const { ops, shell, held } = await mountInstallationAccounts(page, { accessToken: INSTALLATION_TOKEN });
   ops.mode = "allowed";
-  await openSystemDialog(page, "accountAdmin.title");
-  const dialog = page.getByRole("dialog");
-  await expect(dialog.locator("[data-account-row]")).toHaveCount(20);
-  await expect(dialog).toContainText(en("accountAdmin.installation.readOnly"));
+  // One column: the list or the detail.
+  await page.setViewportSize({ width: 900, height: 800 });
+  await openView(page, "accountAdmin.title");
+  const accounts = installationAccounts(page);
+  await expect(accounts.locator("[data-account-row]")).toHaveCount(20);
+  await expect(accounts).toContainText(en("accountAdmin.installation.readOnly"));
   // The search works here too, and Back from the detail finds it as it was.
-  const search = dialog.getByRole("searchbox", { name: en("accountAdmin.search"), exact: true });
+  const search = accounts.getByRole("searchbox", { name: en("accountAdmin.search"), exact: true });
   await search.fill("reader");
-  await expect(dialog.locator("[data-account-row]")).toHaveCount(1);
+  await expect(accounts.locator("[data-account-row]")).toHaveCount(1);
   await row(page, "human-reader").focus();
   await page.keyboard.press("Enter");
   await expect(detailHeading(page, "human-reader")).toBeFocused();
-  await expect(dialog.locator('[data-account-detail="human-reader"]')).toContainText("reader");
-  await expect(dialog.getByRole("button", { name: en("accountAdmin.disable.open") })).toHaveCount(0);
+  await expect(accounts.locator('[data-account-detail="human-reader"]')).toContainText("reader");
+  await expect(accounts.getByRole("button", { name: en("accountAdmin.disable.open") })).toHaveCount(0);
   // Roles are shown, never changed, here: no administrator control and no link into role management.
-  await expect(dialog.locator("[data-admin-role]")).toHaveCount(0);
-  await expect(dialog.getByRole("button", { name: en("accountAdmin.detail.manageRoles", { id: "fixture-web" }) })).toHaveCount(0);
-  await expect(dialog.getByRole("button", { name: en("accountAdmin.create.open") })).toHaveCount(0);
+  await expect(accounts.locator("[data-admin-role]")).toHaveCount(0);
+  await expect(accounts.getByRole("button", { name: en("accountAdmin.detail.manageRoles", { id: "fixture-web" }) })).toHaveCount(0);
+  await expect(accounts.getByRole("button", { name: en("accountAdmin.create.open") })).toHaveCount(0);
   // A human's sign-in is never set up or recovered here.
-  await expect(dialog.locator("[data-provider-credential], [data-provider-open]")).toHaveCount(0);
-  await expect(dialog.getByRole("button", { name: en("accountAdmin.provider.enroll") })).toHaveCount(0);
-  await dialog.getByRole("button", { name: en("accountAdmin.back"), exact: true }).click();
+  await expect(accounts.locator("[data-provider-credential], [data-provider-open]")).toHaveCount(0);
+  await expect(accounts.getByRole("button", { name: en("accountAdmin.provider.enroll") })).toHaveCount(0);
+  await accounts.getByRole("button", { name: en("accountAdmin.back"), exact: true }).click();
   await expect(row(page, "human-reader")).toBeFocused();
   await expect(search).toHaveValue("reader");
   await search.fill("");
   // Token metadata is shown read-only: no issue, replacement or revocation here.
   await row(page, "agent-ci").click();
   await expect(detailHeading(page, "agent-ci")).toBeFocused();
-  await expect(dialog.locator("[data-account-tokens] li")).toHaveCount(8);
-  await expect(dialog.locator("[data-token-revoke]")).toHaveCount(0);
-  await expect(dialog.locator("[data-token-issue]")).toHaveCount(0);
-  await expect(dialog.getByRole("button", { name: en("accountAdmin.tokenIssue.replace") })).toHaveCount(0);
-  await dialog.getByRole("button", { name: en("accountAdmin.back"), exact: true }).click();
+  await expect(accounts.locator("[data-account-tokens] li")).toHaveCount(8);
+  await expect(accounts.locator("[data-token-revoke]")).toHaveCount(0);
+  await expect(accounts.locator("[data-token-issue]")).toHaveCount(0);
+  await expect(accounts.getByRole("button", { name: en("accountAdmin.tokenIssue.replace") })).toHaveCount(0);
+  await accounts.getByRole("button", { name: en("accountAdmin.back"), exact: true }).click();
   await expect(row(page, "agent-ci")).toBeFocused();
 
-  // A pending read is cancelled with the dialog; its late answer has nowhere to go.
+  // A pending read is cancelled with the view; its late answer has nowhere to go.
   ops.override = call => (call.operation === "account.list" ? "hold" : null);
-  await dialog.getByRole("button", { name: en("accountAdmin.refresh"), exact: true }).click();
+  await accounts.getByRole("button", { name: en("accountAdmin.refresh"), exact: true }).click();
   await expect.poll(() => held.length).toBe(1);
-  await page.keyboard.press("Escape");
-  await expect(dialog).toHaveCount(0);
-  await expect(page.getByRole("button", { name: en("layout.system"), exact: true })).toBeFocused();
+  await openView(page, "dashboard.navWorktrees");
+  await expect(accounts).toHaveCount(0);
   await held[0]!.fulfill({ status: 200, json: { items: [], nextCursor: null } }).catch(() => undefined);
   ops.override = null;
-  await openSystemDialog(page, "accountAdmin.title");
-  await expect(page.getByRole("dialog").locator("[data-account-row]")).toHaveCount(20);
+  await openView(page, "accountAdmin.title");
+  await expect(installationAccounts(page).locator("[data-account-row]")).toHaveCount(20);
   for (const call of ops.calls) expect(call).toMatchObject({ authorization: `Bearer ${INSTALLATION_TOKEN}`, productToken: null, key: null });
   expect(shell.errors).toEqual([]);
 });
@@ -1471,7 +1374,7 @@ test("token issue: explicit replacement shows the token once in a transient view
   const logs: string[] = [];
   page.on("console", message => logs.push(message.text()));
   const clipboard = await recordClipboard(page);
-  const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts" });
+  const fixture = await mountAccount(page, { ...administrator, search: "?view=accounts" });
   const ops = fixture.accountOperations;
   await expect(rows(page)).toHaveCount(20);
 
@@ -1551,7 +1454,7 @@ test("token issue: explicit replacement shows the token once in a transient view
 });
 
 test("token issue: a lost answer is retried with the same key only on request, yields a receipt without the token, and recovery is a new deliberate replacement", async ({ page }) => {
-  const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts" });
+  const fixture = await mountAccount(page, { ...administrator, search: "?view=accounts" });
   const ops = fixture.accountOperations;
   await expect(rows(page)).toHaveCount(20);
   await openAgent(page, "agent-ci");
@@ -1621,7 +1524,7 @@ test("token issue: an explicit retry resends the first request after its expiry 
   // The browser clock stands still and moves only when the test moves it; timers keep running. The fixture controller
   // judges expiry by the real clock, for which 2028 is in the future.
   await page.clock.setFixedTime(new Date("2028-01-01T00:00:00.000Z"));
-  const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts" });
+  const fixture = await mountAccount(page, { ...administrator, search: "?view=accounts" });
   const ops = fixture.accountOperations;
   await expect(rows(page)).toHaveCount(20);
   await openAgent(page, "agent-ci");
@@ -1680,7 +1583,7 @@ test("token issue: a first request that never reached the controller is retried 
   const ops = accountOperationsFixture();
   // No active token is shown when the dialog opens.
   ops.accounts.set("agent-ci", { ...ops.accounts.get("agent-ci")!, tokens: [], tokensTruncated: false });
-  const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts", accountOperations: ops });
+  const fixture = await mountAccount(page, { ...administrator, search: "?view=accounts", accountOperations: ops });
   await expect(rows(page)).toHaveCount(20);
   await openAgent(page, "agent-ci");
   const dialog = issueDialog(page);
@@ -1724,7 +1627,7 @@ test("token issue: a first request that never reached the controller is retried 
 });
 
 test("token issue: a stale login, a refusal while the token is shown, a late answer and leaving the page never keep or show a token", async ({ page }) => {
-  const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts" });
+  const fixture = await mountAccount(page, { ...administrator, search: "?view=accounts" });
   const ops = fixture.accountOperations;
   const dialog = issueDialog(page);
   try {
@@ -1816,7 +1719,7 @@ test("token issue: a stale login, a refusal while the token is shown, a late ans
 });
 
 test("token revoke: one exact token after an explicit confirmation, by keyboard, with already-revoked and unknown-token outcomes", async ({ page }) => {
-  const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts" });
+  const fixture = await mountAccount(page, { ...administrator, search: "?view=accounts" });
   const ops = fixture.accountOperations;
   await expect(rows(page)).toHaveCount(20);
   await openAgent(page, "agent-ci");
@@ -1872,7 +1775,7 @@ test("token revoke: one exact token after an explicit confirmation, by keyboard,
   expect(new Set(calls.map(call => call.key)).size).toBe(3);
 
   // Polish labels.
-  await page.getByRole("button", { name: en("language.label") }).click();
+  await selectLanguage(page);
   await expect(page.getByRole("button", { name: translate("pl", "accountAdmin.tokenIssue.replace"), exact: true })).toBeVisible();
   await expect(page.getByRole("button", { name: translate("pl", "accountAdmin.tokenRevoke.openNamed", { id: tokenIdOf(4) }), exact: true })).toBeVisible();
   expect(fixture.errors).toEqual([]);
@@ -1883,7 +1786,7 @@ const savedBeforeLoss = (page: Page) => page.locator('[data-saved-before-loss="s
 const detailReads = (ops: AccountOperationsFixture, id: string) => ops.calls.filter(call => call.operation === "account.get" && call.body.accountId === id).length;
 
 test("token issue and revoke saved before another administrator took accounts:manage say only that the change was saved, never the token", async ({ page }) => {
-  const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts" });
+  const fixture = await mountAccount(page, { ...administrator, search: "?view=accounts" });
   const ops = fixture.accountOperations;
   const self = ops.accounts.get(SELF_ID)!;
   const demote = () => ops.accounts.set(SELF_ID, { ...self, roles: { ...self.roles, installation: [] } });
@@ -1963,7 +1866,7 @@ test("token issue and revoke saved before another administrator took accounts:ma
 test("token issue: a first request answered request_in_progress keeps its key and exact input past the expiry, and only an explicit retry returns the receipt", async ({ page }) => {
   // The browser clock stands still and moves only when the test moves it; the fixture controller judges expiry by the real clock.
   await page.clock.setFixedTime(new Date("2028-01-01T00:00:00.000Z"));
-  const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts" });
+  const fixture = await mountAccount(page, { ...administrator, search: "?view=accounts" });
   const ops = fixture.accountOperations;
   await expect(rows(page)).toHaveCount(20);
   await openAgent(page, "agent-ci");
@@ -2014,10 +1917,10 @@ for (const locale of ["en", "pl"] as const) {
     // A message of its own in each language, not the lost-answer one.
     expect(tr("accountAdmin.tokenIssue.previousUnknown")).not.toBe(tr("accountAdmin.tokenIssue.uncertain"));
     expect(translate("pl", "accountAdmin.tokenIssue.previousUnknown")).not.toBe(translate("en", "accountAdmin.tokenIssue.previousUnknown"));
-    const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts" });
+    const fixture = await mountAccount(page, { ...administrator, search: "?view=accounts" });
     const ops = fixture.accountOperations;
     await expect(rows(page)).toHaveCount(20);
-    if (locale === "pl") await page.getByRole("button", { name: en("language.label") }).click();
+    if (locale === "pl") await selectLanguage(page);
     await row(page, "agent-ci").click();
     await expect(page.getByRole("heading", { name: tr("accountAdmin.detailHeading", { id: "agent-ci" }), exact: true })).toBeFocused();
     const trigger = page.getByRole("button", { name: tr("accountAdmin.tokenIssue.replace"), exact: true });
@@ -2070,7 +1973,7 @@ for (const locale of ["en", "pl"] as const) {
 }
 
 test("token issue: an agent disabled meanwhile is refused 409 account_disabled before any effect, with nothing to retry", async ({ page }) => {
-  const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts" });
+  const fixture = await mountAccount(page, { ...administrator, search: "?view=accounts" });
   const ops = fixture.accountOperations;
   await expect(rows(page)).toHaveCount(20);
   await openAgent(page, "agent-ci");
@@ -2090,10 +1993,10 @@ test("token issue: an agent disabled meanwhile is refused 409 account_disabled b
 });
 
 test("token issue: cancelling an unresolved attempt re-reads the token metadata, and browser Back drops a shown token for good", async ({ page }) => {
-  const fixture = await mountAccount(page, { preAuthenticated: true });
+  const fixture = await mountAccount(page, administrator);
   const ops = fixture.accountOperations;
-  await expect(page.getByRole("heading", { name: "Fixture Web" })).toBeVisible();
-  // A real tab switch, so Back has an entry to return to.
+  await expect(workspace(page)).toBeVisible();
+  // A real change of view, so Back has an entry to return to.
   await openAccounts(page);
   await expect(rows(page)).toHaveCount(20);
   await openAgent(page, "agent-ci");
@@ -2128,7 +2031,7 @@ test("token issue: cancelling an unresolved attempt re-reads the token metadata,
   await expect(secretField(page)).toHaveValue(shown);
   await page.goBack();
   await expect(page).not.toHaveURL(/view=accounts/);
-  await expect(page.getByRole("heading", { name: "Fixture Web" })).toBeVisible();
+  await expect(workspace(page)).toBeVisible();
   await expect(dialog).toHaveCount(0);
   await expect(secretField(page)).toHaveCount(0);
   expect(await pageText(page)).not.toContain(shown);
@@ -2185,7 +2088,7 @@ async function fillRecovery(dialog: Locator, password: string) {
 test("sign-in setup: only an active human without a sign-in offers it; the email is normalized and the password sent untrimmed, once, and kept nowhere", async ({ page }) => {
   const logs: string[] = [];
   page.on("console", message => logs.push(message.text()));
-  const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts" });
+  const fixture = await mountAccount(page, { ...administrator, search: "?view=accounts" });
   const ops = fixture.accountOperations;
   ops.accounts.set("user-02", { ...ops.accounts.get("user-02")!, status: "disabled" });
   ops.accounts.set("user-03", { ...ops.accounts.get("user-03")!, enrollment: "revoked" });
@@ -2278,14 +2181,14 @@ test("sign-in setup: only an active human without a sign-in offers it; the email
   for (const entry of ops.calls) expect(entry).toMatchObject({ authorization: null, productToken: null });
 
   // Polish labels.
-  await page.getByRole("button", { name: en("language.label") }).click();
+  await selectLanguage(page);
   await expect(page.getByRole("button", { name: translate("pl", "accountAdmin.provider.recover"), exact: true })).toBeVisible();
   await expect(page.locator("[data-provider-credential]")).toContainText(translate("pl", "accountAdmin.provider.heading"));
   expect(fixture.errors).toEqual([]);
 });
 
 test("password recovery keeps the factors unless removing them is confirmed by the account ID; refusals before any effect change nothing", async ({ page }) => {
-  const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts" });
+  const fixture = await mountAccount(page, { ...administrator, search: "?view=accounts" });
   const ops = fixture.accountOperations;
   await expect(rows(page)).toHaveCount(20);
   await openHuman(page, "user-01");
@@ -2393,7 +2296,7 @@ for (const [answer, refusal, expected, locale] of [
   ["non-contract 401 claiming a commit with a safe retry", publicError("unauthenticated", 401, "invalid_credential", "retry", "committed"), "accountAdmin.provider.selfRecoverUncertain", "en"],
 ] as const) {
   test(`recovering one's own password says beforehand that it ends this session, and a ${answer} returns to sign-in saying what is known`, async ({ page }) => {
-    const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts" });
+    const fixture = await mountAccount(page, { ...administrator, search: "?view=accounts" });
     const ops = fixture.accountOperations;
     const tr = (key: TranslationKey, values?: Record<string, string | number>) => translate(locale, key, values);
     // The provider ends the sessions of the recovered account.
@@ -2409,7 +2312,7 @@ for (const [answer, refusal, expected, locale] of [
       };
     }
     await expect(rows(page)).toHaveCount(20);
-    if (locale === "pl") await page.getByRole("button", { name: en("language.label") }).click();
+    if (locale === "pl") await selectLanguage(page);
     await row(page, SELF_ID).click();
     await expect(page.getByRole("heading", { name: tr("accountAdmin.detailHeading", { id: SELF_ID }), exact: true })).toBeFocused();
     await expect(page.locator("[data-provider-credential]")).toContainText(tr("accountAdmin.provider.selfRecoverHelp"));
@@ -2438,7 +2341,7 @@ for (const [answer, refusal, expected, locale] of [
 }
 
 test("recovering one's own password answered by a non-contract 403 claiming an unauthenticated commit is an access denial that confirms nothing", async ({ page }) => {
-  const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts" });
+  const fixture = await mountAccount(page, { ...administrator, search: "?view=accounts" });
   const ops = fixture.accountOperations;
   const denied = page.locator('[data-account-refusal="denied"]');
   // `unauthenticated` is released only with 401: the body is not believed. The 403 alone says that authority was lost
@@ -2493,7 +2396,7 @@ const accountReads = (ops: AccountOperationsFixture) => ops.calls.filter(call =>
 
 for (const branch of ["retry", "cancel"] as const) {
   test(`recovering one's own password: after a lost first answer, a bare lost session on the ${branch === "retry" ? "exact retry" : "re-read Cancel starts"} still says the outcome is unknown`, async ({ page }) => {
-    const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts" });
+    const fixture = await mountAccount(page, { ...administrator, search: "?view=accounts" });
     const ops = fixture.accountOperations;
     await expect(rows(page)).toHaveCount(20);
     const dialog = await loseRecoveryAnswer(page, ops, SELF_ID);
@@ -2528,7 +2431,7 @@ for (const branch of ["retry", "cancel"] as const) {
 
 for (const control of ["another account", "a later read"] as const) {
   test(`a lost recovery answer leaves an unrelated lost session neutral: ${control}`, async ({ page }) => {
-    const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts" });
+    const fixture = await mountAccount(page, { ...administrator, search: "?view=accounts" });
     const ops = fixture.accountOperations;
     await expect(rows(page)).toHaveCount(20);
     const cancel = (dialog: Locator) => dialog.getByRole("button", { name: en("common.cancel"), exact: true }).click();
@@ -2582,7 +2485,7 @@ const sessionLostAnswer = () => publicError("unauthenticated", 401, "invalid_cre
 
 for (const moment of ["after its answer was lost", "while it runs"] as const) {
   test(`recovering one's own password: a page hidden ${moment} and restored to a lost session says the outcome is unknown; hiding sends nothing and keeps no password`, async ({ page }) => {
-    const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts" });
+    const fixture = await mountAccount(page, { ...administrator, search: "?view=accounts" });
     const ops = fixture.accountOperations;
     try {
       await expect(rows(page)).toHaveCount(20);
@@ -2645,7 +2548,7 @@ for (const moment of ["after its answer was lost", "while it runs"] as const) {
 }
 
 test("recovering one's own password: the re-read Cancel starts, still running when the page is hidden, hands its unknown outcome to the restored page's re-read", async ({ page }) => {
-  const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts" });
+  const fixture = await mountAccount(page, { ...administrator, search: "?view=accounts" });
   const ops = fixture.accountOperations;
   const detailRequests = () => fixture.requests.filter(request => request.path === DETAIL_PATH).length;
   try {
@@ -2681,7 +2584,7 @@ test("recovering one's own password: the re-read Cancel starts, still running wh
 
 for (const control of ["another account", "no attempt", "a surviving session", "a refusal and restart"] as const) {
   test(`a page hidden and restored to a lost session stays neutral after ${control}`, async ({ page }) => {
-    const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts" });
+    const fixture = await mountAccount(page, { ...administrator, search: "?view=accounts" });
     const ops = fixture.accountOperations;
     const denied = page.locator('[data-account-refusal="denied"]');
     await expect(rows(page)).toHaveCount(20);
@@ -2737,7 +2640,7 @@ for (const control of ["another account", "no attempt", "a surviving session", "
 }
 
 test("sign-in setup: a lost answer is retried with the same key and exact request only on request; an edit is a new request; a forgotten outcome offers no retry", async ({ page }) => {
-  const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts" });
+  const fixture = await mountAccount(page, { ...administrator, search: "?view=accounts" });
   const ops = fixture.accountOperations;
   await expect(rows(page)).toHaveCount(20);
   await openHuman(page, "human-reader");
@@ -2821,7 +2724,7 @@ test("sign-in setup: a lost answer is retried with the same key and exact reques
 });
 
 test("sign-in setup: a refusal closes the dialog and discards a pending answer, a change refused at release is reported only as saved, and leaving the page drops typed passwords", async ({ page }) => {
-  const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts" });
+  const fixture = await mountAccount(page, { ...administrator, search: "?view=accounts" });
   const ops = fixture.accountOperations;
   const self = ops.accounts.get(SELF_ID)!;
   const denied = page.locator('[data-account-refusal="denied"]');
@@ -2922,7 +2825,7 @@ test("sign-in setup: a refusal closes the dialog and discards a pending answer, 
 });
 
 test("provider passwords stay out of the serialized page while typing, after a reveal, a validation re-render and pagehide, and keep their typed value until dropped", async ({ page }) => {
-  const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts" });
+  const fixture = await mountAccount(page, { ...administrator, search: "?view=accounts" });
   const ops = fixture.accountOperations;
   const secret = PASSWORD.trim();
   /** No secret text in the markup, and no `value` attribute on either password input: only their live values hold it. */
@@ -3010,7 +2913,7 @@ test("provider passwords stay out of the serialized page while typing, after a r
 });
 
 test("sign-in setup and recovery keep long values inside the dialog at 320 and 390 px, with UTF-16 limits named in words", async ({ page }) => {
-  const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts" });
+  const fixture = await mountAccount(page, { ...administrator, search: "?view=accounts" });
   const ops = fixture.accountOperations;
   const dialog = providerDialog(page);
   /** Neither the page nor the dialog scrolls sideways, and the dialog stays inside the viewport. */
@@ -3100,7 +3003,7 @@ test("sign-in setup and recovery keep long values inside the dialog at 320 and 3
 });
 
 test("subject_conflict names sign-in history, a revoked sign-in included, for a setup, and a changed sign-in for a recovery", async ({ page }) => {
-  const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=accounts" });
+  const fixture = await mountAccount(page, { ...administrator, search: "?view=accounts" });
   const ops = fixture.accountOperations;
   const dialog = providerDialog(page);
   // The server keeps every mapping, revoked ones included, and refuses before any effect.

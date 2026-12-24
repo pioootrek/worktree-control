@@ -1,7 +1,21 @@
 import { expect, type Page } from "@playwright/test";
-import type { AccountFixture } from "./account-fixture";
+import { ADMIN_INSTALLATION_PERMISSIONS, type AccountFixture } from "./account-fixture";
 import { translate, type TranslationKey } from "../../src/i18n/messages";
 import { COORDINATION_STORAGE_KEY, secretPlacement } from "./coordination-fixture";
+import { openPreferences } from "./shell-actions";
+
+/** Signed in as an installation administrator, who has the Accounts view. */
+export const administrator = { preAuthenticated: true, installationPermissions: ADMIN_INSTALLATION_PERMISSIONS } as const;
+
+/** The signed-in page: the server of the one registration the fixture lists. */
+export const workspace = (page: Page) => page.locator('[data-registration-strip="web"]');
+
+export async function chooseUserMenu(page: Page, item: TranslationKey) {
+  await openPreferences(page);
+  await page.getByRole("menuitem", { name: en(item), exact: true }).click();
+}
+export const signOut = (page: Page) => chooseUserMenu(page, "access.signOut");
+export const openSecurity = (page: Page) => chooseUserMenu(page, "account.tab.security");
 
 /**
  * Signed in with the projects listed: the tab's one live coordination session is the only thing it

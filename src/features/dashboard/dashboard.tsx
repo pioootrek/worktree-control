@@ -14,7 +14,7 @@ export function Dashboard() {
   const open = session.kind === "open";
   return (
     <CommandsProvider key={session.key}>
-      <WorkspaceShell session={session} installation={{ token, userBackupsSession }} who={t(open ? "shell.session.open" : "shell.session.installation")} onSignOut={open ? undefined : signOut} />
+      <WorkspaceShell session={session} installation={{ token, userBackupsSession }} account={null} who={t(open ? "shell.session.open" : "shell.session.installation")} onSignOut={open ? undefined : signOut} />
     </CommandsProvider>
   );
 }

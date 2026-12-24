@@ -3,12 +3,13 @@ import { translate, type TranslationKey } from "../../src/i18n/messages";
 import {
   ADMIN_INSTALLATION_PERMISSIONS, FIXTURE_PROJECT_ID, fixtureRegistration, mountAccount, rolePermissions, type AccountFixture, type MutationOutcome, type ProjectMutationCall,
 } from "./account-fixture";
-import { en, KEY, tabRegistration, settle, project } from "./account-projects-support";
+import { chooseRegistration, en, KEY, settle, project, strip, tree } from "./account-projects-support";
+import { openAddProject, openProjectManagement, openView, selectLanguage } from "./shell-actions";
 
 // ---------------------------------------------------------------------------
-// Project management from the account Projects tab (D3-3b). "Manage projects"
-// and each registration's "Detach registration" open the shared management
-// dialog, which reads `session.describe`, every `project.list` page and every
+// Project management of an account (D3-3b). "Manage projects" of the project
+// list and "Detach registration" of the Configuration view open the shared
+// management dialog, which reads `session.describe`, every `project.list` page and every
 // registration of the open project (compact `project.status` pages), and sends
 // the six mutations on `/api/operations/<id>` with the session cookie, the
 // tab's coordination binding and one idempotency key per intent. The fixture
@@ -21,7 +22,8 @@ const OTHER_PROJECT_ID = "22222222-2222-4222-8222-222222222222";
 const DOCS_PROJECT_ID = "33333333-3333-4333-8333-333333333333";
 
 const dialog = (page: Page) => page.getByRole("dialog", { name: en("project.manage") });
-const manageButton = (page: Page) => page.getByRole("button", { name: en("project.manage"), exact: true });
+const switcher = (page: Page) => page.getByRole("combobox", { name: en("projectSwitcher.label") });
+const detachButton = (page: Page) => page.locator("[data-configuration-view]").getByRole("button", { name: en("project.detach"), exact: true });
 const viewHeading = (page: Page, name: string) => dialog(page).getByRole("heading", { name, exact: true, level: 3 });
 const dialogButton = (page: Page, key: TranslationKey, values?: Record<string, string | number>) =>
   dialog(page).getByRole("button", { name: en(key, values), exact: true });
@@ -31,7 +33,18 @@ const dialogRow = (page: Page, registrationId: string) =>
 /** The value the dialog's confirmation shows for one observed fact. */
 const fact = (page: Page, key: TranslationKey) => dialog(page).locator("dt").filter({ hasText: new RegExp(`^${en(key)}$`) }).locator("+ dd");
 
-const tabOptions = (page: Page) => page.locator("#account-project option");
+/** The project list says exactly these projects, each with its registrations. */
+async function expectListed(page: Page, projects: Record<string, string[]>) {
+  await switcher(page).click();
+  const list = page.getByRole("dialog", { name: en("projectSwitcher.label"), exact: true });
+  for (const [name, registrations] of Object.entries(projects)) {
+    if (registrations.length === 0) await expect(list.getByText(name, { exact: true })).toBeVisible();
+    else await expect(list.getByRole("group", { name, exact: true }).getByRole("option")).toHaveText(registrations.map(id => new RegExp(`^${id}`)));
+  }
+  await expect(list.getByRole("option")).toHaveCount(1 + Object.values(projects).flat().length);
+  await expect(list.getByText(en("shell.projectWithoutRegistration"), { exact: true })).toHaveCount(Object.values(projects).filter(ids => ids.length === 0).length);
+  await page.keyboard.press("Escape");
+}
 const mutations = (fixture: AccountFixture, operation?: string) =>
   fixture.mutationCalls.filter(call => operation === undefined || call.operation === operation);
 const compactReads = (fixture: AccountFixture, projectId: string) =>
@@ -57,11 +70,12 @@ function expectMutationTransport(fixture: AccountFixture) {
   expect(fixture.requests.filter(request => request.path === "/api/knowledge" || request.path.startsWith("/api/projects"))).toEqual([]);
 }
 
-async function openManagement(page: Page, heading: string) {
-  await manageButton(page).click();
-  await expect(dialog(page)).toBeVisible();
-  // The view's heading takes focus once its state was read.
-  await expect(viewHeading(page, heading)).toBeFocused();
+/** Opens a project in the dialog; each view's heading takes focus once its state was read. */
+async function openManagement(page: Page, name: string) {
+  await openProjectManagement(page);
+  await expect(viewHeading(page, en("projectManage.listTitle"))).toBeFocused();
+  await dialog(page).getByRole("listitem").filter({ hasText: name }).getByRole("button").first().click();
+  await expect(viewHeading(page, name)).toBeFocused();
 }
 
 async function closeManagement(page: Page) {
@@ -79,8 +93,8 @@ const success = (page: Page, key: TranslationKey, values: Record<string, string 
 
 test("Manage projects: an administrator creates a project with its repository and a bare one, attaches, archives and restores", async ({ page }) => {
   const fixture = await mountAccount(page, { preAuthenticated: true, installationPermissions: ADMIN_INSTALLATION_PERMISSIONS });
-  await expect(tabRegistration(page, "web")).toBeVisible();
-  // The tab reads nothing for the dialog before it opens.
+  await expect(strip(page)).toBeVisible();
+  // Nothing is read for the dialog before it opens.
   expect(compactReads(fixture, FIXTURE_PROJECT_ID)).toEqual([]);
   const describes = fixture.projectCalls.filter(call => call.operation === "session.describe").length;
 
@@ -103,8 +117,6 @@ test("Manage projects: an administrator creates a project with its repository an
   expect(mutations(fixture).map(call => [call.operation, call.body])).toEqual([
     ["project.create", { name: "Fixture Docs", registration: { repositoryPath: "/fixture/docs", launchPreset: "auto" } }],
   ]);
-  // The tab re-reads its list after the reported change.
-  await expect.poll(async () => (await tabOptions(page).allTextContents()).sort()).toEqual(["Fixture Docs", "Fixture Web"]);
 
   // registration.attach with an explicit port.
   await dialogButton(page, "projectManage.attach").click();
@@ -160,13 +172,18 @@ test("Manage projects: an administrator creates a project with its repository an
   expect(created).toMatchObject({ status: "active", revision: 3 });
   expectMutationTransport(fixture);
 
+  // The page read its list again after each reported change.
   await closeManagement(page);
-  await expect(manageButton(page)).toBeFocused();
-  await expect.poll(async () => (await tabOptions(page).allTextContents()).sort()).toEqual(["Fixture Docs", "Fixture Web", "Notes only"]);
+  await expect(switcher(page)).toBeFocused();
+  await expectListed(page, { "Fixture Web": ["web"], "Fixture Docs": created.registrations.map(registration => registration.name), "Notes only": [] });
+
+  // An account that may create is offered the form again.
+  await openAddProject(page);
+  await closeManagement(page);
   expect(fixture.errors).toEqual([]);
 });
 
-test("Manage projects: a maintainer of both projects moves a registration between them, then detaches one from the tab; the project remains", async ({ page }) => {
+test("Manage projects: a maintainer of both projects moves a registration between them, then detaches one from Configuration; the project remains", async ({ page }) => {
   const fixture = await mountAccount(page, {
     preAuthenticated: true,
     projects: [
@@ -174,7 +191,7 @@ test("Manage projects: a maintainer of both projects moves a registration betwee
       project(OTHER_PROJECT_ID, "Fixture API", [fixtureRegistration("api", { port: 3100, mappingVersion: 4 })]),
     ],
   });
-  await expect(tabRegistration(page, "web")).toBeVisible();
+  await expect(strip(page)).toBeVisible();
   await openManagement(page, "Fixture Web");
 
   // registration.move to the other project, bound to the mapping version the dialog read.
@@ -193,15 +210,15 @@ test("Manage projects: a maintainer of both projects moves a registration betwee
   expect(mutations(fixture).map(call => [call.operation, call.body])).toEqual([
     ["registration.move", { registrationId: "web", expectedMappingVersion: 7, destinationProjectId: OTHER_PROJECT_ID }],
   ]);
-  // The tab's selected project lost its only registration.
-  await expect(page.locator("[data-project-no-registrations]")).toBeVisible();
   await closeManagement(page);
-  await expect(manageButton(page)).toBeFocused();
+  await expect(switcher(page)).toBeFocused();
+  // The first project lost its only registration and is still listed.
+  await expectListed(page, { "Fixture Web": [], "Fixture API": ["api", "web"] });
 
-  // registration.detach from the registration's own control in the tab.
-  await page.locator("#account-project").selectOption(OTHER_PROJECT_ID);
-  await expect(tabRegistration(page, "api")).toBeVisible();
-  await tabRegistration(page, "api").getByRole("button", { name: en("project.detach"), exact: true }).click();
+  // registration.detach from the registration's own page.
+  await chooseRegistration(page, "api");
+  await openView(page, "dashboard.navConfiguration");
+  await detachButton(page).click();
   await expect(viewHeading(page, en("projectManage.detachTitle", { name: "api" }))).toBeFocused();
   await expect(fact(page, "projectManage.fact.mappingVersion")).toHaveText("4");
   await expect(fact(page, "projectManage.fact.parent")).toContainText("Fixture API");
@@ -211,10 +228,10 @@ test("Manage projects: a maintainer of both projects moves a registration betwee
   await expect(viewHeading(page, "Fixture API")).toBeVisible();
   await expect(dialogRow(page, "api")).toHaveCount(0);
   await expect(dialogRow(page, "web")).toBeVisible();
-  await expect(tabRegistration(page, "api")).toHaveCount(0);
-  // The detached control is gone, so focus returns to "Manage projects".
+  await expect(page.locator('[data-configuration-view="api"]')).toHaveCount(0);
+  // The detached registration took its control, so focus returns to the project list.
   await closeManagement(page);
-  await expect(manageButton(page)).toBeFocused();
+  await expect(switcher(page)).toBeFocused();
 
   expect(mutations(fixture).map(call => [call.operation, call.body])).toEqual([
     ["registration.move", { registrationId: "web", expectedMappingVersion: 7, destinationProjectId: OTHER_PROJECT_ID }],
@@ -224,7 +241,7 @@ test("Manage projects: a maintainer of both projects moves a registration betwee
   expect(fixture.projects.map(item => [item.name, item.registrations.map(registration => registration.registrationId)])).toEqual([
     ["Fixture Web", []], ["Fixture API", ["web"]],
   ]);
-  await expect.poll(async () => (await tabOptions(page).allTextContents())).toEqual(["Fixture Web", "Fixture API"]);
+  await expectListed(page, { "Fixture Web": [], "Fixture API": ["web"] });
   expectMutationTransport(fixture);
   expect(fixture.errors).toEqual([]);
 });
@@ -238,7 +255,7 @@ test("Manage projects: operator, reader and maintainer roles enable only what th
       project(DOCS_PROJECT_ID, "Fixture Docs", [fixtureRegistration("docs", { port: 3200 })]),
     ],
   });
-  await expect(tabRegistration(page, "web")).toBeVisible();
+  await expect(strip(page)).toBeVisible();
 
   // Operator: no project:manage, so nothing can be changed, and the dialog says why.
   await openManagement(page, "Fixture Web");
@@ -269,17 +286,22 @@ test("Manage projects: operator, reader and maintainer roles enable only what th
   await expect(dialogButton(page, "projectManage.moveSubmit")).toBeDisabled();
   await closeManagement(page);
 
-  // The tab's detach control on the operator's project opens the dialog, which offers no confirmation.
-  await tabRegistration(page, "web").getByRole("button", { name: en("project.detach"), exact: true }).click();
-  await expect(viewHeading(page, en("projectManage.detachTitle", { name: "web" }))).toBeFocused();
-  await expect(dialog(page).getByText(en("projectManage.blocker.denied"))).toBeVisible();
-  await expect(dialogButton(page, "project.detach")).toBeDisabled();
-  await closeManagement(page);
+  // The configuration of a registration offers its detach to a maintainer alone.
+  await openView(page, "dashboard.navConfiguration");
+  await expect(page.locator('[data-configuration-view="web"]')).toBeVisible();
+  await expect(detachButton(page)).toHaveCount(0);
+  await chooseRegistration(page, "docs");
+  await expect(page.locator('[data-configuration-view="docs"]')).toBeVisible();
+  await expect(detachButton(page)).toBeEnabled();
+  // Without `projects:create` neither the palette nor the list offers a new project.
+  await page.keyboard.press("Control+k");
+  const palette = page.getByRole("dialog", { name: en("commands.title"), exact: true });
+  await palette.getByRole("combobox").fill(en("add.trigger"));
+  await expect(palette.getByRole("option", { name: en("add.trigger"), exact: true })).toHaveCount(0);
+  await page.keyboard.press("Escape");
   expect(fixture.mutationCalls).toEqual([]);
 
   // Another administrator takes the maintainer role after the dialog read it: the controller refuses the one request.
-  await page.locator("#account-project").selectOption(DOCS_PROJECT_ID);
-  await expect(tabRegistration(page, "docs")).toBeVisible();
   await openManagement(page, "Fixture Docs");
   await dialogButton(page, "projectManage.archive").click();
   await expect(dialogButton(page, "projectManage.archive")).toBeEnabled();
@@ -305,7 +327,7 @@ test("Manage projects: a revision or mapping conflict is refused, refreshed and 
       project(OTHER_PROJECT_ID, "Fixture API", [fixtureRegistration("api", { port: 3100 })]),
     ],
   });
-  await expect(tabRegistration(page, "web")).toBeVisible();
+  await expect(strip(page)).toBeVisible();
   await openManagement(page, "Fixture Web");
 
   // Another administrator archived and restored the project after the dialog read revision 1.
@@ -375,7 +397,7 @@ test("Manage projects: a pending change holds the dialog; an unknown outcome is 
     preAuthenticated: true,
     projects: [project(FIXTURE_PROJECT_ID, "Fixture Web", [fixtureRegistration("web")])],
   });
-  await expect(tabRegistration(page, "web")).toBeVisible();
+  await expect(strip(page)).toBeVisible();
   await openManagement(page, "Fixture Web");
 
   // While the request is pending the dialog cannot be closed and its actions are disabled.
@@ -416,18 +438,25 @@ test("Manage projects: a pending change holds the dialog; an unknown outcome is 
   await expect(dialog(page).getByText(en("projectManage.failure.unknown"))).toBeVisible();
   await expect(dialog(page).getByText(en("projectManage.blocker.gone"))).toBeVisible();
   await expect(dialogButton(page, "project.detach")).toBeDisabled();
-  // The tab re-read after the unknown outcome too.
-  await expect(tabRegistration(page, "web")).toHaveCount(0);
+  // The page read its list again after the unknown outcome too: the project is left without a registration.
+  await expect(strip(page)).toHaveCount(0);
+  await expect(page.getByText(en("shell.noRegistrations"), { exact: true })).toBeVisible();
   await settle();
   expect(mutations(fixture, "registration.detach")).toHaveLength(1);
   expect([...fixture.committedMutations.values()]).toEqual(["project.archive", "project.restore", "registration.detach"]);
+  // The project list is gone with the last registration; project management stays in reach, to attach one again.
+  await closeManagement(page);
+  const manage = page.getByRole("button", { name: en("project.manage"), exact: true });
+  await expect(manage).toBeFocused();
+  await openManagement(page, "Fixture Web");
+  await expect(dialogButton(page, "projectManage.attach")).toBeEnabled();
   expectMutationTransport(fixture);
   expect(fixture.errors).toEqual([]);
 });
 
 test("Manage projects: a session lost under a mutation or a dialog read ends the session; nothing is resent after signing in again", async ({ page }) => {
   const fixture = await mountAccount(page, { preAuthenticated: true });
-  await expect(tabRegistration(page, "web")).toBeVisible();
+  await expect(strip(page)).toBeVisible();
   await openManagement(page, "Fixture Web");
   await dialogButton(page, "projectManage.attach").click();
   await dialog(page).getByLabel(en("projectManage.registrationName"), { exact: true }).fill("lost-draft");
@@ -444,7 +473,7 @@ test("Manage projects: a session lost under a mutation or a dialog read ends the
   await page.getByLabel("Email address").fill("user@example.com");
   await page.getByLabel("Password", { exact: true }).fill("fixture-password");
   await page.getByRole("button", { name: "Sign in", exact: true }).click();
-  await expect(tabRegistration(page, "web")).toBeVisible();
+  await expect(strip(page)).toBeVisible();
   // A new dialog session: no draft, nothing resent.
   await openManagement(page, "Fixture Web");
   await dialogButton(page, "projectManage.attach").click();
@@ -461,20 +490,20 @@ test("Manage projects: a session lost under a mutation or a dialog read ends the
   expect(fixture.errors).toEqual([]);
 });
 
-test("Manage projects: registrations beyond the first 16 are read page by page and changed from the tab and the dialog; discovery keeps its notice", async ({ page }) => {
+test("Manage projects: registrations beyond the first 16 are listed, discovered and changed from Configuration and the dialog", async ({ page }) => {
   const wide = Array.from({ length: 18 }, (_, index) => fixtureRegistration(`wide-${String(index).padStart(2, "0")}`, { port: 4000 + index, mappingVersion: 10 + index }));
   const fixture = await mountAccount(page, {
     preAuthenticated: true,
     projects: [project(FIXTURE_PROJECT_ID, "Wide project", wide), project(OTHER_PROJECT_ID, "Fixture API", [fixtureRegistration("api", { port: 3100 })])],
   });
-  await expect(page.locator("[data-project-detail] [data-project-registration]")).toHaveCount(18);
-  // Discovery covers the first 16 and says so; the 17th and 18th are shown without worktrees.
-  await page.getByRole("button", { name: en("accountProjects.loadWorktrees"), exact: true }).click();
-  await expect(page.locator("[data-worktree-registrations-truncated]")).toHaveText(en("accountProjects.worktreeRegistrationsTruncated", { count: 16 }));
-  await expect(tabRegistration(page, "wide-17").locator("[data-project-worktree]")).toHaveCount(0);
+  await expectListed(page, { "Wide project": wide.map(({ registrationId }) => registrationId), "Fixture API": ["api"] });
+  // The 18th registration's worktrees are discovered like any other's.
+  await chooseRegistration(page, "wide-17");
+  await expect(tree(page, "/fixture/wide-17", "wide-17")).toBeVisible();
 
-  // The 18th registration's own control: the dialog reads every compact page and binds the detach to its version.
-  await tabRegistration(page, "wide-17").getByRole("button", { name: en("project.detach"), exact: true }).click();
+  // Its own control: the dialog reads every compact page and binds the detach to its version.
+  await openView(page, "dashboard.navConfiguration");
+  await detachButton(page).click();
   await expect(viewHeading(page, en("projectManage.detachTitle", { name: "wide-17" }))).toBeFocused();
   expect(compactReads(fixture, FIXTURE_PROJECT_ID)).toEqual([
     { projectId: FIXTURE_PROJECT_ID, compact: true }, { projectId: FIXTURE_PROJECT_ID, compact: true, afterRegistrationId: "wide-15" },
@@ -502,8 +531,7 @@ test("Manage projects: registrations beyond the first 16 are read page by page a
     ["registration.move", { registrationId: "wide-16", expectedMappingVersion: 26, destinationProjectId: OTHER_PROJECT_ID }],
   ]);
   await closeManagement(page);
-  await expect(page.locator("[data-project-detail] [data-project-registration]")).toHaveCount(16);
-  await expect(tabRegistration(page, "wide-16")).toHaveCount(0);
+  await expectListed(page, { "Wide project": wide.slice(0, 16).map(({ registrationId }) => registrationId), "Fixture API": ["api", "wide-16"] });
   expectMutationTransport(fixture);
   expect(fixture.errors).toEqual([]);
 });
@@ -514,14 +542,14 @@ test("Manage projects: long names fit the dialog at 320 and 390 px in English an
     preAuthenticated: true,
     projects: [project(FIXTURE_PROJECT_ID, long, [fixtureRegistration("registration-with-a-long-identifier-for-the-dialog-layout")])],
   });
-  await expect(page.locator("[data-project-detail]")).toBeVisible();
-  await page.locator('[data-detach-registration="registration-with-a-long-identifier-for-the-dialog-layout"]').click();
+  await openView(page, "dashboard.navConfiguration");
+  await detachButton(page).click();
   await expect(dialog(page)).toBeVisible();
   for (const locale of ["en", "pl"] as const) {
     if (locale === "pl") {
       await closeManagement(page);
-      await page.getByRole("button", { name: translate("en", "language.label"), exact: true }).click();
-      await page.locator('[data-detach-registration="registration-with-a-long-identifier-for-the-dialog-layout"]').click();
+      await selectLanguage(page);
+      await page.locator("[data-configuration-view]").getByRole("button", { name: translate("pl", "project.detach"), exact: true }).click();
     }
     const confirm = page.getByRole("dialog").getByRole("button", { name: translate(locale, "project.detach"), exact: true });
     for (const viewport of [{ width: 390, height: 800 }, { width: 320, height: 640 }]) {

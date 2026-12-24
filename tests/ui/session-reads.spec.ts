@@ -2,7 +2,10 @@ import { expect, test, type Page } from "@playwright/test";
 
 import { translate, type TranslationKey } from "../../src/i18n/messages";
 import type { EventKind } from "../../src/shared/contracts/event-operations";
-import { dashboardFixture, emitChange, endStreams, mountDashboard, openStreams, quiet, type FixtureRegistry } from "./dashboard-fixture";
+import { ADMIN_INSTALLATION_PERMISSIONS, fixtureRegistration, mountAccount, rolePermissions, type FixtureProjectRole } from "./account-fixture";
+import { dashboardFixture, emitChange, endStreams, mountDashboard, openStreams, type FixtureRegistry } from "./dashboard-fixture";
+import { recordReads } from "./read-recorder";
+import { openView } from "./shell-actions";
 
 /**
  * The request budget of one session: what the workspace hook reads, per view, at the start, when the event stream
@@ -32,45 +35,20 @@ import { dashboardFixture, emitChange, endStreams, mountDashboard, openStreams, 
  * | Role                        | Left out                                                                            |
  * | --------------------------- | ----------------------------------------------------------------------------------- |
  * | Installation, open mode     | nothing                                                                             |
- * | Administrator               | nothing of its projects                                                             |
+ * | Administrator               | nothing                                                                             |
  * | Reader, operator, maintainer | `diagnostics.mcp`; `capacity.read` in place of `capacity.detail_read`              |
  * | Secrets alone               | everything but LIST                                                                 |
  *
- * The roles are proven in `src/features/dashboard/refresh-plan.test.ts`: the account dashboard does not use the hook yet.
+ * An account's first list also confirms its tab's binding with one `session.describe` that presents it.
  */
 
 const en = (key: TranslationKey, values?: Record<string, string | number>) => translate("en", key, values);
-const OPERATIONS = "/api/operations/";
 const LIST = ["session.describe", "project.list"];
 const STATUSES = ["project.status p-web", "project.status p-api"];
 const COUNTS = ["test_queue.read", "capacity.detail_read", "diagnostics.mcp"];
 const COMMON = [...LIST, ...STATUSES, ...COUNTS];
 /** What one Git scan of a registration sends: the trees, then their recorded sizes. */
 const scanOf = (id: string) => [`project.worktrees ${id}`, `storage.read ${id}`];
-
-/** The reads the page sends, each as its operation and the registration or project it names. */
-function recordReads(page: Page) {
-  let reads: string[] = [];
-  page.on("request", request => {
-    const { pathname } = new URL(request.url());
-    if (!pathname.startsWith(OPERATIONS)) return;
-    const operation = pathname.slice(OPERATIONS.length);
-    // The tab's binding, the stream itself and the lines of the log view are not reads of the hook.
-    if (/^(coordination|events|runtime_logs)\./.test(operation)) return;
-    const { registrationId, projectId } = (request.postDataJSON() ?? {}) as { registrationId?: string; projectId?: string };
-    reads.push([operation, registrationId ?? projectId].filter(Boolean).join(" "));
-  });
-  return {
-    /** The page sends exactly these reads, in any order, and then none; the next call starts from here. */
-    async expect(expected: readonly string[]) {
-      const sorted = [...expected].sort();
-      await expect.poll(() => [...reads].sort()).toEqual(sorted);
-      await quiet(page);
-      expect([...reads].sort()).toEqual(sorted);
-      reads = [];
-    },
-  };
-}
 
 /** `web` and `api` in projects of their own and `solo` in none; `api`, the first by name, is selected. */
 async function mountThree(page: Page, { view, clock = false }: { view?: string; clock?: boolean } = {}) {
@@ -244,4 +222,58 @@ test("the test form reads the presets when it opens, and the trees that may have
   await reads.expect(["config.read api", "project.worktrees api", "test_preset.list api"]);
   await expect(find).toHaveCount(0);
   expect(errors).toEqual([]);
+});
+
+/** What an account of each role reads in Worktrees at its start: everything but the installation's own state, or the list alone. */
+const ACCOUNT_STARTS: Array<[name: string, role: FixtureProjectRole, installation: readonly typeof ADMIN_INSTALLATION_PERMISSIONS[number][], counts: string[]]> = [
+  ["an administrator", "maintainer", ADMIN_INSTALLATION_PERMISSIONS, COUNTS],
+  ["a maintainer", "maintainer", [], ["test_queue.read", "capacity.read"]],
+  ["an operator", "operator", [], ["test_queue.read", "capacity.read"]],
+  ["a reader", "reader", [], ["test_queue.read", "capacity.read"]],
+];
+for (const [name, role, installationPermissions, counts] of ACCOUNT_STARTS) {
+  test(`${name} reads what the role may read, and the list again each minute`, async ({ page }) => {
+    const reads = recordReads(page);
+    const permissions = rolePermissions(role);
+    const fixture = await mountAccount(page, {
+      preAuthenticated: true, clock: true, installationPermissions, projects: [
+        { projectId: "p-web", name: "Web", status: "active", registrations: [fixtureRegistration("web")], permissions },
+        { projectId: "p-api", name: "API", status: "active", registrations: [fixtureRegistration("api", { port: 3001 })], permissions },
+      ],
+    });
+    const listed = [...LIST, ...STATUSES, ...counts, "config.read api"];
+    await reads.expect(["session.describe", ...listed, ...scanOf("api"), ...listed]);
+    // The rights of an account change without an event. Nothing else is on a timer, and no list repeats a detail.
+    for (let minute = 0; minute < 2; minute += 1) {
+      await page.clock.fastForward(60_000);
+      await reads.expect(LIST);
+    }
+    await page.evaluate(() => { window.dispatchEvent(new Event("focus")); });
+    await reads.expect(listed);
+    await emitChange(page, ["controller"], []);
+    await reads.expect(counts);
+    if (installationPermissions.length === 0) {
+      // System names the MCP server as not readable instead of asking for it.
+      await openView(page, "layout.system");
+      await page.clock.fastForward(10_000);
+      await reads.expect([]);
+    }
+    expect(fixture.errors).toEqual([]);
+  });
+}
+
+test("an account with secrets alone reads the list and nothing else", async ({ page }) => {
+  const reads = recordReads(page);
+  const fixture = await mountAccount(page, {
+    preAuthenticated: true, clock: true,
+    projects: [{ projectId: "p-web", name: "Web", status: "active", registrations: [fixtureRegistration("web")], permissions: rolePermissions("secrets") }],
+  });
+  await reads.expect(["session.describe", ...LIST, ...LIST]);
+  await emitChange(page, ["tests", "storage", "controller"], []);
+  await reads.expect([]);
+  await page.clock.fastForward(60_000);
+  await reads.expect(LIST);
+  await page.evaluate(() => { window.dispatchEvent(new Event("focus")); });
+  await reads.expect(LIST);
+  expect(fixture.errors).toEqual([]);
 });

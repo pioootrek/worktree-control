@@ -5,17 +5,33 @@ import { useEffect } from "react";
 import { ViewEmpty } from "@/components/view-state";
 import { offered } from "@/features/configuration/configuration-model";
 import { ConfigurationView } from "@/features/configuration/configuration-view";
+import { RegistrationValues } from "@/features/configuration/registration-values";
 import { useI18n } from "@/i18n/provider";
 import type { ViewProps } from "./view-props";
 
-export function ConfigurationPage({ workspace, actions, selected, testForm, setTestForm, openProjectDialog }: ViewProps) {
+export function ConfigurationPage(props: ViewProps) {
+  const { workspace: { access, data, knowledge }, account, selected } = props;
   const { t } = useI18n();
-  const id = selected?.project.id;
-  // The presets are read for this view only while it shows the registration they were asked for.
-  useEffect(() => () => setTestForm(null), [id, setTestForm]);
+  const may = { read: access.any("secrets:read"), write: access.any("secrets:write") };
+  // A role with values alone lists no project, so an account may name a registration it does not see.
+  const byId = account && knowledge && (offered(may.read) || offered(may.write)) ? knowledge : null;
+  const unlisted = data.projects.length === 0;
 
-  if (!selected) return <ViewEmpty title={t("shell.chooseProject")} description={t("shell.chooseProjectHint")} />;
+  return (
+    <div className="grid min-w-0 gap-8">
+      {selected ? <SelectedConfiguration {...props} selected={selected} />
+        : unlisted ? !byId && <ViewEmpty title={t("shell.noProjects")} />
+          : <ViewEmpty title={t("shell.chooseProject")} description={t("shell.chooseProjectHint")} />}
+      {byId && <RegistrationValues credential={byId.credential} coordination={byId.coordination} onSessionLost={byId.onSessionLost} access={may} startsOpen={unlisted} />}
+    </div>
+  );
+}
+
+function SelectedConfiguration({ workspace, actions, selected, testForm, setTestForm, openProjectDialog }: ViewProps & { selected: NonNullable<ViewProps["selected"]> }) {
   const { project, runtime, configuration, configurationFailure, presets, presetsFailure, discovery, godotWeb } = selected;
+  // The presets are read for this view only while it shows the registration they were asked for.
+  useEffect(() => () => setTestForm(null), [project.id, setTestForm]);
+
   const { access, registryParents, refreshConfiguration, refreshWorktrees } = workspace;
   const { session, access: may, mappingVersion } = actions.configurationFor(project.id);
   const asked = testForm === project.id;
@@ -38,7 +54,7 @@ export function ConfigurationPage({ workspace, actions, selected, testForm, setT
       }}
       godotWeb={godotWeb}
       system={actions.systemSession}
-      browse={actions.systemSession}
+      browse={offered(access.installation("projects:create")) ? actions.systemSession : null}
       onDetach={openProjectDialog && offered(access.project(project.id, "project:manage"))
         ? trigger => openProjectDialog("detach", { registrationId: project.id, projectId: registryParents.get(project.id) ?? null, trigger })
         : undefined}

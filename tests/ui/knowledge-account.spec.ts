@@ -7,7 +7,9 @@ import type { TranslationKey } from "../../src/i18n/messages";
 import { publicError } from "./account-operations-fixture";
 import { COORDINATION_HEADER, COORDINATION_STORAGE_KEY, secretPlacement, type CoordinationReadCall } from "./coordination-fixture";
 import { quiet } from "./dashboard-fixture";
-import { expectOnlyTabBinding, LIST_READ, STATUS_READ, WORKTREES_READ, unauthenticatedRead, en } from "./account-support";
+import { expectOnlyTabBinding, LIST_READ, openSecurity, signOut, STATUS_READ, WORKTREES_READ, unauthenticatedRead, workspace, en } from "./account-support";
+import { runCommand } from "./account-projects-support";
+import { mainNavigation, openView } from "./shell-actions";
 
 // ---------------------------------------------------------------------------
 // Knowledge (D3-2b, D3-2c): the account's Knowledge view runs on the
@@ -48,20 +50,21 @@ async function expectLatestTabBinding(page: Page, fixture: AccountFixture): Prom
 
 test("Knowledge runs on the operations surface with the session cookie and the tab's binding, never a bearer or the legacy route", async ({ page }) => {
   const fixture = await mountAccount(page, { preAuthenticated: true });
-  await expect(page.getByRole("heading", { name: "Fixture Web" })).toBeVisible();
+  await expect(workspace(page)).toBeVisible();
   const live = fixture.coordination.sessions.filter(session => session.state === "live");
   expect(live).toHaveLength(1);
   const secret = live[0]!.secret;
   const presented = (reads: CoordinationReadCall[], operation: string) => reads.filter(read => read.operation === operation).map(read => read.session);
 
-  // The Projects panel acquired the tab's binding: acquiring it confirms the account with one `session.describe` that
-  // presents the new binding, and the panel shows its list only after that. It never reads unbound.
+  // The workspace acquired the tab's binding: acquiring it confirms the account with one `session.describe` that
+  // presents the new binding. The identity is read unbound, and it is the only unbound read.
   const projectsPhase = fixture.coordination.reads.length;
   const beforeKnowledge = fixture.coordination.reads.slice(0, projectsPhase);
-  expect(presented(beforeKnowledge, "session.describe")).toEqual([secret]);
-  expect(beforeKnowledge.every(read => read.session === secret && read.outcome === "bound")).toBe(true);
+  expect(presented(beforeKnowledge, "session.describe").filter(session => session !== null)).toEqual([secret]);
+  expect(beforeKnowledge.filter(read => read.session === null).every(read => read.operation === "session.describe" && read.outcome === "unbound")).toBe(true);
+  expect(beforeKnowledge.filter(read => read.session !== null).every(read => read.session === secret && read.outcome === "bound")).toBe(true);
 
-  await page.getByRole("tab", { name: "Knowledge" }).click();
+  await openView(page, "knowledge.title");
   // Knowledge discovers the projects the session may read; there is no separate Knowledge project list.
   await expect(page.getByLabel("Knowledge project", { exact: true })).toHaveText("Fixture Web");
   await expect.poll(() => knowledgeCalls(fixture, "tasks").length).toBeGreaterThan(0);
@@ -74,7 +77,7 @@ test("Knowledge runs on the operations surface with the session cookie and the t
     expect(call).toMatchObject({ authorization: null, productToken: null, idempotencyKey: null, coordination: secret });
   }
   // After the switch the identity is read unbound, and it is the only unbound read; discovery, the project header and
-  // the content present the binding the Projects panel acquired, never another secret.
+  // the content present the binding the workspace acquired, never another secret.
   const afterSwitch = knowledgePhase();
   expect(presented(afterSwitch, "session.describe").every(session => session === null)).toBe(true);
   for (const operation of ["project.list", "project.status"]) {
@@ -123,7 +126,7 @@ function accountKnowledge(call: KnowledgeCall): KnowledgeAnswer {
 }
 
 async function expectLinkedTask(page: Page, task = linkedTask) {
-  await expect(page.getByRole("tab", { name: "Knowledge", exact: true })).toHaveAttribute("aria-selected", "true");
+  await expect(mainNavigation(page).getByRole("button", { name: en("knowledge.title"), exact: true })).toHaveAttribute("aria-current", "page");
   await expect(page.getByRole("tab", { name: "Backlog", exact: true })).toHaveAttribute("aria-selected", "true");
   await expect(page.getByLabel("Knowledge project", { exact: true })).toHaveText(linkedProject.name);
   await expect(page.getByRole("heading", { name: task.title, exact: true })).toBeVisible();
@@ -134,13 +137,15 @@ async function expectLinkedTask(page: Page, task = linkedTask) {
   expect(params.get("record")).toBe(task.id);
 }
 
-/** Never mounting the Projects panel means no worktree discovery and no status read beyond the linked project's header. */
-function expectNoProjectsPanel(fixture: AccountFixture) {
+/** The Knowledge view discovers no worktree and reads no status beyond the linked project's header and the listed registration's. */
+function expectNoScan(fixture: AccountFixture) {
   expect(fixture.requests.filter(request => request.path.startsWith("/api/runtime/") || request.path === WORKTREES_READ)).toEqual([]);
-  const statuses = fixture.projectCalls.filter(call => call.operation === "project.status");
-  expect(statuses.length).toBeGreaterThan(0);
-  expect(statuses.every(call => call.body.projectId === linkedProject.id)).toBe(true);
+  const read = new Set(fixture.projectCalls.filter(call => call.operation === "project.status").map(call => call.body.projectId));
+  expect(read.delete(linkedProject.id)).toBe(true);
+  expect([...read].filter(id => id !== FIXTURE_PROJECT_ID)).toEqual([]);
 }
+/** The Knowledge view's own Refresh. */
+const refreshKnowledge = (page: Page) => page.locator("[data-knowledge-workspace]").getByRole("button", { name: en("knowledge.refresh"), exact: true }).first().click();
 
 for (const knowledgeOnly of [false, true]) {
   test(`account Knowledge deep link survives an actual reload${knowledgeOnly ? " with Knowledge-only access" : ""}`, async ({ page }) => {
@@ -156,7 +161,7 @@ for (const knowledgeOnly of [false, true]) {
     await expectLinkedTask(page);
     expect(new URL(page.url()).search).toBe(linkedSearch);
     expect(fixture.requests.filter(request => request.path === "/api/auth/get-session").length).toBeGreaterThan(probes);
-    expectNoProjectsPanel(fixture);
+    expectNoScan(fixture);
     expect(legacyKnowledgeRequests(fixture)).toEqual([]);
     expect(fixture.requests.every(request => request.authorization === null)).toBe(true);
     // Knowledge presents the tab's one binding, renewed across the reload, and it is all the tab stores.
@@ -173,29 +178,31 @@ test("sign-in preserves the account Knowledge deep-link destination", async ({ p
   await page.getByRole("button", { name: "Sign in", exact: true }).click();
   await expectLinkedTask(page);
   expect(new URL(page.url()).search).toBe(linkedSearch);
-  expectNoProjectsPanel(fixture);
+  expectNoScan(fixture);
   expect(legacyKnowledgeRequests(fixture)).toEqual([]);
   expect(fixture.errors).toEqual([]);
 });
 
-test("account tabs and Knowledge record links follow browser Back and Forward", async ({ page }) => {
+test("the account's views and Knowledge record links follow browser Back and Forward", async ({ page }) => {
+  const totp = page.getByRole("button", { name: "Enable TOTP" });
   const fixture = await mountAccount(page, { preAuthenticated: true, knowledge: accountKnowledge, projects: knowledgeProjects() });
-  await expect(page.getByRole("heading", { name: "Fixture Web" })).toBeVisible();
-  await page.getByRole("tab", { name: "Knowledge", exact: true }).click();
+  await expect(workspace(page)).toBeVisible();
+  await openView(page, "knowledge.title");
   await page.getByLabel("Knowledge project", { exact: true }).click();
   await page.getByRole("option", { name: linkedProject.name, exact: true }).click();
   await page.getByRole("link", { name: linkedTask.title, exact: true }).click();
   await expectLinkedTask(page);
   await page.getByRole("link", { name: secondLinkedTask.title, exact: true }).click();
   await expectLinkedTask(page, secondLinkedTask);
-  await page.getByRole("tab", { name: "Security", exact: true }).click();
-  await expect(page.getByRole("button", { name: "Enable TOTP" })).toBeVisible();
-  expect(new URL(page.url()).searchParams.get("record")).toBe(secondLinkedTask.id);
-  await page.getByRole("tab", { name: "Projects", exact: true }).click();
-  await expect(page.getByRole("heading", { name: "Fixture Web" })).toBeVisible();
+  await openSecurity(page);
+  await expect(totp).toBeVisible();
+  // Another view's address names no record: only Back returns to it.
+  expect(new URL(page.url()).search).toBe("?view=security");
+  await openView(page, "dashboard.navWorktrees");
+  await expect(workspace(page)).toBeVisible();
 
   await page.goBack();
-  await expect(page.getByRole("tab", { name: "Security", exact: true })).toHaveAttribute("aria-selected", "true");
+  await expect(totp).toBeVisible();
   await page.goBack();
   await expectLinkedTask(page, secondLinkedTask);
   await page.goBack();
@@ -208,9 +215,9 @@ test("account tabs and Knowledge record links follow browser Back and Forward", 
   await page.goForward();
   await expectLinkedTask(page, secondLinkedTask);
   await page.goForward();
-  await expect(page.getByRole("tab", { name: "Security", exact: true })).toHaveAttribute("aria-selected", "true");
+  await expect(totp).toBeVisible();
   await page.goForward();
-  await expect(page.getByRole("heading", { name: "Fixture Web" })).toBeVisible();
+  await expect(workspace(page)).toBeVisible();
   expect(fixture.errors).toEqual([]);
 });
 
@@ -238,7 +245,7 @@ for (const source of [DESCRIBE_READ, knowledgePath("tasks")]) {
       const clicked = fixture.requests.length;
       fixture.holds.add("/api/auth/get-session");
       fixture.holds.add(source);
-      await page.getByRole("button", { name: "Refresh", exact: true }).first().click();
+      await refreshKnowledge(page);
       // Only the refused read is held. For the task list the identity and the listing it waited behind were answered.
       await expect.poll(() => reads(source)).toBe(before + 1);
       const refreshed = fixture.requests.slice(clicked).map(request => request.path).filter(isSessionRead);
@@ -264,7 +271,7 @@ for (const source of [DESCRIBE_READ, knowledgePath("tasks")]) {
       await expect(page.getByText("The session expired or was revoked. Sign in again.")).toBeVisible();
       await expect(page.locator("[data-knowledge-workspace]")).toHaveCount(0);
       await expect(page.getByRole("heading", { name: linkedTask.title, exact: true })).toHaveCount(0);
-      await expect(page.getByRole("button", { name: "Sign out" })).toHaveCount(0);
+      await expect(mainNavigation(page)).toHaveCount(0);
       fixture.holds.clear();
       await fixture.releaseHeld();
 
@@ -304,7 +311,7 @@ test("an actual reload after the session ended server-side asks get-session once
   await expect(page.getByRole("heading", { name: "Account sign-in" })).toBeVisible();
   await expect(page.locator("[data-knowledge-workspace]")).toHaveCount(0);
   await expect(page.getByRole("heading", { name: linkedTask.title, exact: true })).toHaveCount(0);
-  await expect(page.getByRole("button", { name: "Sign out" })).toHaveCount(0);
+  await expect(mainNavigation(page)).toHaveCount(0);
   expect(probes()).toBe(sessionProbes + 1);
   // Nothing follows the anonymous answer: no Knowledge, discovery or lifecycle request, and the ended binding is gone.
   expect(fixture.requests.slice(probed + 1)).toEqual([]);
@@ -335,21 +342,21 @@ for (const denial of ["session.describe", "tasks"] as const) {
     await expectLinkedTask(page);
     const before = sent();
     denied = true;
-    await page.getByRole("button", { name: "Refresh", exact: true }).first().click();
+    await refreshKnowledge(page);
     await expect(page.getByRole("alert").first()).toBeVisible();
     await expect(page.getByRole("heading", { name: linkedTask.title, exact: true })).toHaveCount(0);
     await expect(page.getByRole("heading", { name: "Account sign-in" })).toHaveCount(0);
-    await expect(page.getByRole("button", { name: "Sign out" })).toBeVisible();
+    await expect(mainNavigation(page)).toBeVisible();
     expect(fixture.session).not.toBeNull();
     // One refusal, one request: it is neither repeated nor tried on another route or credential.
     await pause(page);
     expect(sent()).toBe(before + 1);
     expect(legacyKnowledgeRequests(fixture)).toEqual([]);
-    // Another authorized account panel remains usable after the denial.
-    await page.getByRole("tab", { name: "Projects", exact: true }).click();
-    await expect(page.getByRole("heading", { name: "Fixture Web" })).toBeVisible();
+    // Another view of the account remains usable after the denial.
+    await openView(page, "dashboard.navWorktrees");
+    await expect(workspace(page)).toBeVisible();
     denied = false;
-    await page.getByRole("tab", { name: "Knowledge", exact: true }).click();
+    await page.goBack();
     await expectLinkedTask(page);
     expect(fixture.requests.some(request => request.path === "/api/auth/sign-in/email" || request.path === "/api/auth/sign-out")).toBe(false);
     expect(fixture.errors).toEqual([]);
@@ -368,7 +375,7 @@ test("a Knowledge record-read 401 ends the account session while the identity pr
     denied = true;
     const [expired] = await Promise.all([
       page.waitForResponse(response => answeredAt(response, knowledgePath("task"), 401)),
-      page.getByRole("button", { name: "Refresh", exact: true }).first().click(),
+      refreshKnowledge(page),
     ]);
     expect(await expired.json()).toEqual(unauthenticatedRead.json);
     await expect(page.getByRole("heading", { name: "Account sign-in" })).toBeVisible();
@@ -381,19 +388,40 @@ test("a Knowledge record-read 401 ends the account session while the identity pr
   }
 });
 
+/** A project the session is described with, for Knowledge alone, and `project.list` leaves out: the view opens without a project. */
+const unlistedProject = knowledgeOnlyProject(linkedProject.id, linkedProject.name, ["knowledge:read"]);
+
+// An account without any role has no Knowledge view: its address names the missing permission and nothing of it is read.
+// A first role arrives with the next description, here the list the person asks for, and opens the view.
+test("account Knowledge without a role names the missing permission, reads nothing and opens after a first grant", async ({ page }) => {
+  const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=knowledge", projects: [], knowledge: accountKnowledge });
+  await expect(page.getByText(en("shell.viewDenied", { view: en("knowledge.title"), permission: "knowledge:read" }), { exact: true })).toBeVisible();
+  await expect(mainNavigation(page).getByRole("button", { name: en("knowledge.title"), exact: true })).toHaveCount(0);
+  await expect(page.locator("[data-knowledge-workspace]")).toHaveCount(0);
+  expect(fixture.knowledgeCalls).toEqual([]);
+
+  fixture.projects = [knowledgeOnlyProject(linkedProject.id, linkedProject.name, rolePermissions("reader"))];
+  await runCommand(page, "shell.refreshList");
+  await expect(page.getByLabel("Knowledge project", { exact: true })).toHaveText(linkedProject.name);
+  await expect(page.getByRole("link", { name: linkedTask.title, exact: true })).toBeVisible();
+  await expect(mainNavigation(page).getByRole("button", { name: en("knowledge.title"), exact: true })).toHaveAttribute("aria-current", "page");
+  expect(legacyKnowledgeRequests(fixture)).toEqual([]);
+  expect(fixture.errors).toEqual([]);
+});
+
 // Without a readable project the owner's help is shown once, and only after the identity and the listing both answered.
 // A refresh refused by either is the one localized alert in place of the help, on every tab, and nothing repeats it.
 // The manual refresh after the owner grants a first role, on a project without registrations, selects that project and
 // reads its backlog under the tab's original binding.
 for (const failing of ["session.describe", "project.list"] as const) {
   test(`account Knowledge without projects reports a ${failing} 503 and shows a first granted project after a manual refresh`, async ({ page }) => {
-    const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=knowledge", projects: [], knowledge: accountKnowledge });
-    const workspace = page.locator("[data-knowledge-workspace]");
-    const help = workspace.getByText(en("knowledge.noProjectsHelp"), { exact: true });
-    const alerts = workspace.getByRole("alert");
+    const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=knowledge", projects: [unlistedProject], knowledge: accountKnowledge });
+    const knowledge = page.locator("[data-knowledge-workspace]");
+    const help = knowledge.getByText(en("knowledge.noProjectsHelp"), { exact: true });
+    const alerts = knowledge.getByRole("alert");
     const select = page.getByLabel("Knowledge project", { exact: true });
-    const refresh = workspace.getByRole("button", { name: en("knowledge.refresh"), exact: true });
-    const knowledgeTab = (key: TranslationKey) => workspace.getByRole("tab", { name: en(key), exact: true });
+    const refresh = knowledge.getByRole("button", { name: en("knowledge.refresh"), exact: true });
+    const knowledgeTab = (key: TranslationKey) => knowledge.getByRole("tab", { name: en(key), exact: true });
     // The view's own identity reads are unbound; a bound `session.describe` only confirms a binding.
     const identityReads = () => fixture.coordination.reads.filter(read => read.operation === "session.describe" && read.session === null).length;
     const listReads = () => fixture.projectCalls.filter(call => call.operation === "project.list").length;
@@ -484,10 +512,10 @@ for (const failing of ["session.describe", "project.list"] as const) {
 // identity lost the listing. The view therefore sends its reads one at a time in the order it called them. Each is held
 // here until it is answered, as the fixture answers it, and nothing else is sent while it is out.
 test("the manual refresh after a first role grant sends one Knowledge read at a time and then shows the granted project", async ({ page }) => {
-  const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=knowledge", projects: [], knowledge: accountKnowledge });
-  const workspace = page.locator("[data-knowledge-workspace]");
-  const help = workspace.getByText(en("knowledge.noProjectsHelp"), { exact: true });
-  const refresh = workspace.getByRole("button", { name: en("knowledge.refresh"), exact: true });
+  const fixture = await mountAccount(page, { preAuthenticated: true, search: "?view=knowledge", projects: [unlistedProject], knowledge: accountKnowledge });
+  const knowledge = page.locator("[data-knowledge-workspace]");
+  const help = knowledge.getByText(en("knowledge.noProjectsHelp"), { exact: true });
+  const refresh = knowledge.getByRole("button", { name: en("knowledge.refresh"), exact: true });
   try {
     await expect(help).toHaveCount(1);
     const live = fixture.coordination.sessions.filter(session => session.state === "live");
@@ -528,7 +556,7 @@ test("the manual refresh after a first role grant sends one Knowledge read at a 
     await expect(page.getByRole("link", { name: linkedTask.title, exact: true })).toBeVisible();
     await expect(page.getByText(en("knowledge.readOnly"), { exact: true })).toBeVisible();
     await expect(page.getByRole("button", { name: en("knowledge.addTask"), exact: true })).toBeDisabled();
-    await expect(workspace.getByRole("alert")).toHaveCount(0);
+    await expect(knowledge.getByRole("alert")).toHaveCount(0);
     await expect(help).toHaveCount(0);
     // Each read was answered before the next was sent, and none was repeated.
     expect(sent().map(request => request.path)).toEqual(expected);
@@ -620,12 +648,12 @@ for (const operation of independentOperations) for (const status of [401, 403]) 
         await expect(page.getByRole("heading", { name: "Account sign-in" })).toBeVisible();
         await expect(page.getByText("The session expired or was revoked. Sign in again.")).toBeVisible();
         await expect(page.locator("[data-knowledge-workspace]")).toHaveCount(0);
-        await expect(page.getByRole("button", { name: "Sign out" })).toHaveCount(0);
+        await expect(mainNavigation(page)).toHaveCount(0);
         await expect(page.getByText(memory ? linkedMemory.body : linkedTask.description, { exact: true })).toHaveCount(0);
       } else {
         if (operation === "task_state") await expect(page.getByText("The current state could not be loaded.")).toBeVisible();
         else await expect(page.getByRole("alert").filter({ hasText: /Could not|Saving failed/i }).first()).toBeVisible();
-        await expect(page.getByRole("button", { name: "Sign out" })).toBeVisible();
+        await expect(mainNavigation(page)).toBeVisible();
         await expect(page.getByRole("heading", { name: "Account sign-in" })).toHaveCount(0);
         expect(fixture.session).not.toBeNull();
         // The refusal is final: nothing repeats the request on its own.
@@ -633,8 +661,9 @@ for (const operation of independentOperations) for (const status of [401, 403]) 
         expect(knowledgeCalls(fixture, operation)).toHaveLength(before + 1);
         // Recovery remounts Knowledge without another login, after removing the denial.
         fixture.holds.clear(); await fixture.releaseHeld(); denied = false;
-        await page.getByRole("tab", { name: "Security", exact: true }).click();
-        await page.getByRole("tab", { name: "Knowledge", exact: true }).click();
+        await openSecurity(page);
+        await expect(page.getByRole("button", { name: "Enable TOTP" })).toBeVisible();
+        await page.goBack();
         await expect(page.getByRole("heading", { name: memory ? linkedMemory.title : linkedTask.title, exact: true })).toBeVisible();
         if (operation === "task_context" || operation === "export_context" || operation === "history") {
           await triggerIndependentKnowledge(page, operation);
@@ -658,7 +687,7 @@ for (const operation of ["task_context", "export_context"] as const) {
       fixture.holds.add(knowledgePath(operation));
       await triggerIndependentKnowledge(page, operation);
       await expect.poll(() => knowledgeCalls(fixture, operation).length).toBe(1);
-      await page.getByRole("button", { name: "Sign out" }).click();
+      await signOut(page);
       await expect(page.getByRole("heading", { name: "Account sign-in" })).toBeVisible();
       fixture.holds.clear();
       await page.getByLabel("Email address").fill("user@example.com");
@@ -830,7 +859,7 @@ test("an archive committed as its binding ended is an unknown outcome: the login
 
     await expect(page.getByRole("alert").filter({ hasText: en("knowledge.outcomeUnknown") })).toBeVisible();
     await expect(page.getByRole("heading", { name: "Account sign-in" })).toHaveCount(0);
-    await expect(page.getByRole("button", { name: "Sign out" })).toBeVisible();
+    await expect(mainNavigation(page)).toBeVisible();
     expect(fixture.session).not.toBeNull();
     await expect(retryButton(page)).toBeVisible();
     await pause(page);

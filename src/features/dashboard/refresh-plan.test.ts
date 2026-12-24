@@ -110,12 +110,21 @@ describe("nextReads", () => {
     ["logs", { configuration: ["web"] }],
     ["vault", {}],
     ["knowledge", {}],
+    ["configuration", { configuration: ["web"], godotWeb: ["web"] }],
+    ["system", {}],
+    ["accounts", {}],
+    ["roles", {}],
+    ["security", {}],
   ] as const)("starts %s with the list, every status and only what the view shows of the selection", (section, own) => {
     expect(start(view(section)).reads).toEqual({ ...INSTALLATION, details: IDS, ...own });
   });
 
   it("reads all registrations in the view of all projects, and no Godot preview", () => {
     expect(start(view("worktrees", null, ALL)).reads).toEqual({ ...INSTALLATION, details: IDS, configuration: IDS, worktrees: IDS, storage: IDS });
+  });
+
+  it("reads no registration for Configuration before one is chosen", () => {
+    expect(start(view("configuration", null, ALL)).reads).toEqual({ ...INSTALLATION, details: IDS });
   });
 
   it("reads what another view or selection shows once, when it opens", () => {

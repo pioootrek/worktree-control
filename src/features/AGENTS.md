@@ -1,10 +1,16 @@
 # Dashboard features
 
-`dashboard/use-installation-session.ts` signs in and out and gives a
-`WorkspaceSession`; `useWorkspace` in `dashboard/use-dashboard.ts` serves any
-such session. It owns the registry, one event stream and the polls, and composes
-each registration's snapshot from separate operations. An answer for a replaced
-session changes nothing.
+`dashboard/use-installation-session.ts` (token and open mode) and
+`account/account-workspace.tsx` (account mode) each give a `WorkspaceSession`;
+`useWorkspace` in `dashboard/use-dashboard.ts` serves any such session, and
+`shell/workspace-shell.tsx` shows the same views for all of them. The hook owns
+the registry, one event stream and the polls, and composes each registration's
+snapshot from separate operations. An answer for a replaced session changes
+nothing.
+
+`shell/views.ts` is the one list of views: what each is called, who has it and
+the permission it needs. A view imports nothing of the shell. What each role
+reaches is the table in `tests/ui/account-access.spec.ts`.
 
 `dashboard/refresh-plan.ts` decides what is read: only what the open view shows
 (`VIEW_READS`) and the session may read. A view that needs another read is added
@@ -26,9 +32,8 @@ the controller decides. What a worktree offers comes from
 or switch is confirmed.
 
 A tab holds one event stream (`events/event-stream.ts`), opened by
-`useWorkspace` or by `account/account-dashboard.tsx`. A panel that reads its
-own data follows it through `events/live-changes.ts`; adding a panel must not
-open another stream.
+`useWorkspace`. A panel that reads its own data follows it through
+`events/live-changes.ts`; adding a panel must not open another stream.
 
 A fact Git could not read is unknown, never "clean" or "not merged"
 (`projects/worktree-insights.ts`): such a worktree is not offered for cleanup.

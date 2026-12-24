@@ -118,7 +118,8 @@ describe("readStorage", () => {
 
 describe("keepPermitted", () => {
   const shown = {
-    project: { id: "web" }, worktrees: trees(0, 1), configuration: { launchPreset: "node" }, configurationFailure: "busy", storage: [{ worktreePath: "/w/0" }], storageFailure: "busy",
+    project: { id: "web", repositoryPath: "/repo" }, runtime: { phase: "failed", failure: { code: "process_exit", details: "output" } }, worktrees: trees(0, 1), configuration: { launchPreset: "godot-web" }, configurationFailure: "busy",
+    godotWeb: { configured: true, config: { preset: "Web" }, export: { state: "failed", lastFailure: { code: "export_failed", message: "output" } } }, godotWebFailure: null, storage: [{ worktreePath: "/w/0" }], storageFailure: "busy",
     presets: { worktrees: [] }, presetsFailure: "busy", tests: { runs: [], failure: "busy", truncated: true },
   } as unknown as ConfiguredSnapshot;
   const parents = new Map([["web", "p-web"]]) as unknown as Parameters<typeof sessionAccess>[1];
@@ -127,11 +128,14 @@ describe("keepPermitted", () => {
 
   it("drops what a lost permission had shown, without a failure in its place, and nothing else", () => {
     expect(keepPermitted(shown, access("project:read"))).toEqual({
-      ...shown, configuration: null, configurationFailure: null, storage: [], storageFailure: null, presets: null, presetsFailure: null,
+      ...shown, project: { id: "web", repositoryPath: null }, runtime: { phase: "failed", failure: { code: "process_exit" } }, configuration: null, configurationFailure: null, godotWeb: null, godotWebFailure: null, storage: [], storageFailure: null, presets: null, presetsFailure: null,
       tests: { runs: null, failure: null, truncated: false },
     });
     expect(keepPermitted(shown, access("project:read", "storage:read"))).toMatchObject({ storage: shown.storage, storageFailure: "busy", configuration: null });
-    expect(keepPermitted(shown, access("project:read", "config:read", "storage:read", "tests:read"))).toEqual(shown);
+    expect(keepPermitted(shown, access("project:read", "config:read")).godotWeb).toEqual({
+      configured: true, config: { preset: "Web" }, export: { state: "failed", lastFailure: { code: "export_failed" } },
+    });
+    expect(keepPermitted(shown, access("project:read", "config:read", "logs:read", "storage:read", "tests:read"))).toEqual(shown);
     expect(keepPermitted(shown, sessionAccess(null, parents))).toEqual(shown);
   });
 });
