@@ -42,7 +42,8 @@ export function TelemetrySummary({ metrics, newest, filters, setFilters, heading
   const judged = filters.processOutcome === null && answered > 0;
   const time = ms(total.medianMs);
   const share = judged ? passed / answered : null;
-  const tone = share === null || sampleSize(answered) !== "ok" ? "unknown" : share < POOR ? "problem" : share < GOOD || slower.length ? "attention" : "good";
+  // Runs left out of the period could be failures: such a period may be called bad, never good.
+  const tone = share === null || sampleSize(answered) !== "ok" ? "unknown" : share < POOR ? "problem" : share < GOOD || slower.length ? "attention" : metrics.selection.truncated ? "unknown" : "good";
   const verdict = judged ? time ? t("analysis.verdict.passedTime", { passed, total: answered, time }) : t("analysis.verdict.passed", { passed, total: answered })
     : filters.processOutcome !== null && time ? t("analysis.verdict.time", { time }) : t("analysis.verdict.none");
   const trend = slower.length

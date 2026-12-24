@@ -12,7 +12,7 @@ import { AlertTriangle, LoaderCircle, Play } from "lucide-react";
 import { type KeyboardEvent, type RefObject, useRef, useState } from "react";
 
 import { enqueueTest, type EnqueueControls } from "./enqueue-test";
-import { lastTestChoice, rememberTestChoice } from "./test-choice";
+import { lastTestChoice } from "./test-choice";
 
 export type { EnqueueControls };
 
@@ -90,7 +90,6 @@ export function TestPanel({
     sending.current = false;
     setPending(false);
     if (failure !== null) return setError(failure);
-    rememberTestChoice(enqueue.session.owner, projectId, { worktreePath, presetId: effectivePresetId });
     onQueued();
   };
 

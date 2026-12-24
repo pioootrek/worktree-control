@@ -221,6 +221,7 @@ export function TestsDashboard({ snapshots: shown, access, aggregate, configurat
         onCloseAutoFocus={(event) => { event.preventDefault(); restoreDetailFocus(sectionRef.current, returnFocus.current); returnFocus.current = null; }}>
         {selected ? <RunSheet row={selected} listed={listed !== undefined} now={now} session={session} onDiscover={onDiscover} onChanged={onTestsChanged}
           administer={offered(access.project(selected.snapshot.project.id, "runtime:administer"))}
+          mayCancel={offered(access.project(selected.snapshot.project.id, "tests:run"))} mayReadOutput={offered(access.project(selected.snapshot.project.id, "logs:read"))}
           runAgain={offered(access.project(selected.snapshot.project.id, "tests:run")) && !selected.reasons.includes("missing_worktree")
             ? { row: selected, enqueue, mappingVersion: configurationFor(selected.snapshot.project.id).mappingVersion(selected.snapshot.project.id), onQueued: () => setSelection(null) } : null} />
         : null}

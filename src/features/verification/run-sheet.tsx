@@ -20,13 +20,15 @@ import type { TestRunSession } from "./test-run-session";
 const REREAD: readonly FreshnessReason[] = ["discovery_missing", "discovery_loading", "discovery_unavailable", "status_error", "current_dirty"];
 
 /** One run: its outcome, whether it answers for the current code, its live status and output, and the values to carry on. */
-export function RunSheet({ row, listed, now, session, administer, runAgain, onDiscover, onChanged }: {
+export function RunSheet({ row, listed, now, session, administer, mayCancel, mayReadOutput, runAgain, onDiscover, onChanged }: {
   row: TestRow;
   /** False once the run left the list: `row` is its last sight of it. */
   listed: boolean;
   now: number;
   session: TestRunSession | null;
   administer: boolean;
+  mayCancel: boolean;
+  mayReadOutput: boolean;
   /** Null when the session may not run tests or the worktree is gone. */
   runAgain: RunAgainProps | null;
   onDiscover: (registrationIds: readonly string[]) => void;
@@ -58,7 +60,7 @@ export function RunSheet({ row, listed, now, session, administer, runAgain, onDi
         ) : null}
       </div>
       {/* Keyed by run: status and output of another run never show here; a new session reads them again. */}
-      <TestRunLiveDetail key={run.runId} session={session} entry={run} listed={listed} administer={administer} onChanged={onChanged}
+      <TestRunLiveDetail key={run.runId} session={session} entry={run} listed={listed} administer={administer} mayCancel={mayCancel} mayReadOutput={mayReadOutput} onChanged={onChanged}
         actions={runAgain ? <RunAgain {...runAgain} /> : undefined}
         details={<div className="space-y-2">
           {worktree?.head ? <Value kind="commit" label={t("testView.currentRevision")} value={worktree.head} /> : null}
