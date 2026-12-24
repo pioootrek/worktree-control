@@ -781,6 +781,58 @@ A status no longer contains the command or an output tail, for any caller.
 A scoped `wts_` token in token mode cannot use `/mcp/operations`, so it can no
 longer run tests. Use account mode with an agent token and a project role.
 
+### Storage, capacity, logs and Godot Web (integration branch)
+
+These tools share the `/mcp/operations` session with the ones above. HTTP uses
+`POST /api/operations/<operation>`.
+
+| Task | MCP tool on `/mcp/operations` | Required permission |
+| --- | --- | --- |
+| See measured disk use | `storage_read` | `storage:read` |
+| Measure a worktree now | `storage_refresh` | `storage:manage` |
+| Delete a worktree's `.next` directory | `storage_cache_delete` | `storage:manage` |
+| See free server slots | `capacity_read` | `project:read` on any project. Holders need `claims:manage`. |
+| See every slot holder | `capacity_detail_read` | installation `capacity:read` |
+| Change the server limit | `capacity_set` | installation `capacity:write` |
+| Read the output of a server | `runtime_logs_read` | `logs:read` |
+| Examine MCP sessions | `diagnostics_mcp` | installation `diagnostics:read` |
+| Choose a directory on the controller host | `directory_browse` | installation `projects:create` |
+| See the state of a Web export | `godot_web_status` | `project:read`. Failure text needs `logs:read`, settings need `config:read`. |
+| Change the Web export settings | `godot_web_configure` | `config:write` |
+| Export again | `godot_web_rebuild` | `runtime:control` |
+
+The controller no longer measures storage on its own. A worktree is
+`unmeasured` until someone requests a measurement. Read it again after
+`storage_refresh` until its status is `available` or `unavailable`.
+
+Before deleting `.next`, stop the server on that worktree, release its claim
+and wait for its tests and measurements. The controller refuses otherwise. If
+the answer is `outcome_unknown`, repeat the call with the same
+`idempotencyKey` to read the recorded outcome. It does not delete again. Then measure the
+worktree to see what is left.
+
+On the controller host, pass the operation ID and its JSON input through a pipe.
+
+```sh
+printf '%s' '{"enabled":true,"limit":2}' |
+  worktree-control system capacity.set --input-stdin
+```
+
+`storage.refresh`, `storage.cache_delete`, `godot_web.configure` and
+`godot_web.rebuild` accept `--idempotency-key KEY`.
+
+| Retired access | Replacement |
+| --- | --- |
+| `get_project_storage`, `get_server_capacity`, `get_runtime_logs` on `/mcp` | `storage_read`, `capacity_read`, `runtime_logs_read` |
+| `configure_godot_web`, `get_web_export_status`, `rebuild_web_export` | `godot_web_configure`, `godot_web_status`, `godot_web_rebuild` |
+| `/api/settings/capacity`, `/api/directories`, `/api/mcp/diagnostics` | `capacity.set`, `directory.browse`, `diagnostics.mcp` |
+| `/api/projects/<id>/storage/…` and `/api/projects/<id>/godot-web…` | `storage.refresh`, `storage.cache_delete`, `godot_web.*` |
+| `worktree-control mcp diagnostics` | `system diagnostics.mcp` |
+| `worktree-control project godot-web` and `project rebuild-web` | `system godot_web.configure` and `system godot_web.rebuild` |
+
+An installation connected to `/mcp` finds no tools there any more. Connect it
+to `/mcp/operations`.
+
 ### Replace old browser and CLI reads (integration branch)
 
 Use `worktree-control projects list` in scripts. The singular `project list`

@@ -445,9 +445,10 @@ leave a Git-discovered worktree root.
 The scanner records allocated bytes for the complete tree, `.next`,
 `.next/cache`, `node_modules`, and the five largest top-level directories.
 Results are persisted in SQLite with the first measurement and at most 179
-recent samples per worktree. Successful metadata discovery or an explicit
-refresh may schedule a missing or stale measurement. Live dashboard reads and
-read-only MCP summaries only consume stored snapshots and cannot requeue scans.
+recent samples per worktree. On the integration branch only an
+explicit `storage.refresh`, or the measurement that follows a cache deletion,
+schedules a scan. In released versions successful metadata discovery also
+schedules a missing or stale measurement. Reads only consume stored snapshots.
 
 The first maintenance action uses a closed allowlist containing only the
 Next.js `.next` directory. The service resolves the worktree through current

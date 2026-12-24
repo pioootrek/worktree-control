@@ -232,7 +232,7 @@ controller exit is not part of the MVP.
 On the integration branch, supporting commands cover `auth`, `account`,
 `role`, `admin-role`, `knowledge`, `backup`, `config path`, `config mcp`,
 [`projects`](authentication.md#manage-projects-and-registrations-integration-branch),
-`project godot-web|rebuild-web`, `doctor`, and the
+`system`, `doctor`, and the
 `service install|status|start|stop|restart|open|url|uninstall` lifecycle.
 Project commands delegate to an authenticated running user service or acquire
 the controller singleton lock for offline access. Standalone platform binaries

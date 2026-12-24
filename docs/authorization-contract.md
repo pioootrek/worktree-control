@@ -7,7 +7,7 @@ status: "active"
 
 # Authorization contract
 
-**Unreleased breaking change.** The registry contains 88 operations.
+**Unreleased breaking change.** The registry contains 114 operations.
 The original four reads now run alongside [thread creation](#knowledge-thread-write-d2b-2),
 26 other [Knowledge content operations](#knowledge-content-and-approvals-d3-2a),
 five [attachment operations](#knowledge-attachments-d3-2c),
@@ -19,7 +19,9 @@ four [account operations](#account-administration-d3-1a), five
 [human enrollment and recovery](#human-enrollment-and-recovery-d3-1d),
 three [coordination operations](#coordination-authority-d1c-1),
 [four claim and six runtime operations](#claims-and-runtime-d3-4-and-d3-5)
-and [19 configuration and preset operations](#configuration-and-presets-d3-6).
+[19 configuration and preset operations](#configuration-and-presets-d3-6),
+[14 test run and queue operations](#local-test-runs-and-the-queue-d3-7) and
+[12 system operations](#storage-capacity-logs-diagnostics-and-godot-web-d3-8).
 The coordination operations serve the API, the online unix socket and MCP protocol
 messages. The MCP catalogue contains 83 tool descriptors for a full-authority caller.
 Only `session.describe` reaches the worker listener. It
@@ -3231,6 +3233,56 @@ return up to 1 MiB and shares the large-response budget.
 `test_run.wait` delivers at most one event and shares the
 [wait limits](#waits) with `project.wait`.
 
+### Storage, capacity, logs, diagnostics and Godot Web (D3-8)
+
+The online API, operator socket and MCP mount twelve operations of
+[sections 3.5](authorization-operation-dispositions.md#35-configuration) and
+[3.7](authorization-operation-dispositions.md#37-storage-capacity-logs-and-system-reads).
+The worker and offline CLI exclude them. The
+[input schemas](../src/shared/contracts/system-operations.ts) address a
+registration. The [result schemas](../src/shared/contracts/system-results.ts)
+are closed. The [operator guide](authentication.md#storage-capacity-logs-and-godot-web-integration-branch)
+maps tools to grants.
+
+**Reads.** `storage.read` answers from stored measurements. The controller never
+opens a path taken from the request, and an unknown path is `unmeasured`.
+`capacity.read` needs `project:read` on any project. Its `used` counts every
+slot, while `holders` lists only projects in which the caller has
+`claims:manage`. `capacity.detail_read` lists all holders and needs the
+installation permission `capacity:read`. `runtime_logs.read` returns at most 400
+redacted lines and 64 KiB, the newest first to be kept. `godot_web.status`
+leaves out the failure text without `logs:read` and the configuration without
+`config:read`.
+
+**Queries.** `diagnostics.mcp` and `directory.browse` work outside admission
+and are decided again before release. Diagnostics contain counts, states, the
+MCP endpoint and the listen address, never a token, session ID or grant.
+Browsing stays below the configured root by real path.
+
+**Background work.** `storage.refresh` and `godot_web.rebuild` accept a request
+and start the work later. The runner keeps the immutable authority of the
+requester. The owner of the work checks it in its own admission immediately
+before the start. Ending the web session does not cancel accepted work. A
+revoked credential, a removed grant or a changed parent mapping does. A refused
+rebuild drops only that request. Exports that the running preview starts by
+itself continue, because the start of the server authorized them.
+Nothing measures storage without a request.
+
+**Deleting a cache.** `storage.cache_delete` removes `.next` below a discovered
+Next.js worktree and nothing else. It holds the registration and a maintenance
+permit for that worktree. It refuses while a server of that registration is starting,
+running or stopping there, while a claim or reservation pins the worktree, the
+caller's own included, while a measurement is pending, and while tests are
+queued or running there. After these checks the commit point takes a fresh
+decision. The directory is examined again and must be the inspected one, and
+only then is it removed. A failure after the commit point is
+`outcome_unknown`. The audit record names the caller.
+
+**Settings.** `godot_web.configure` follows the rules of the
+[configuration writes](#configuration-and-presets-d3-6) and needs a stopped
+server. `capacity.set` writes an absolute value and keeps no receipt.
+The other four writes accept an idempotency key.
+
 ### Commit point
 
 Decision N. The operation definition fixes the commit point through
@@ -4322,9 +4374,8 @@ the CLI owns lock-first socket/offline selection and offline drain before releas
   not before the grants snapshot is mounted, and the release stays blocked on
   conforming IDs, prevention and an approved repair procedure. The upgrade does
   not remap them, and the grammar is not widened.
-- The project resource views in row 1.R and the test queue moved
-  to the operations listener. The capacity resource remains
-  on the legacy endpoint until D3-8.
+- The project resource views in row 1.R, the test queue and capacity are
+  on the operations listener. The legacy endpoint has no resource left.
 - Moving the 204 current operations onto the registry, as decided in the
   accepted [authorization operation dispositions](authorization-operation-dispositions.md).
 - Admin without `secrets` and reader with `logs:read` do not guarantee
