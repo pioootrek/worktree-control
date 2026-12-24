@@ -4,11 +4,14 @@ import { useEffect, useId, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { Textarea } from "@/components/ui/textarea";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { useI18n } from "@/i18n/provider";
 import type { KnowledgeFailure, KnowledgeTask, KnowledgeTaskPriority, KnowledgeTaskStatus, KnowledgeThread } from "@/shared/contracts/knowledge";
 import { KnowledgeClientError, KnowledgeWriteOutcomeError, knowledgeRequest, type KnowledgeAccess, type KnowledgeCredential } from "./knowledge-client";
 import { knowledgeDraftIdentity, openKnowledgeDraftStore, type KnowledgeDraftStore } from "./installation-draft-session";
+import { ChoiceField } from "./choice-field";
+import { RecordConflict, type ConflictVersion } from "./record-conflict";
 
 function retryKey(): string {
   return Array.from(crypto.getRandomValues(new Uint8Array(24)), byte => byte.toString(16).padStart(2, "0")).join("");
@@ -41,8 +44,9 @@ export function editorFailureMessage(code: string): "knowledge.conflict" | "know
   return "knowledge.saveFailed";
 }
 
-export const fieldClass = "w-full rounded-lg border border-input bg-background px-3 py-2 text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50";
 export type EditorMode = "thread" | "task" | "reply" | "from_thread" | "edit";
+const PRIORITIES = ["now", "next", "later"] as const;
+const STATUSES = ["open", "in_progress", "blocked", "done", "archived"] as const;
 interface Draft { title: string; body: string; priority: KnowledgeTaskPriority; status: KnowledgeTaskStatus; expectedRevision: number; idempotencyKey: string; error: KnowledgeFailure | null }
 
 export function KnowledgeEditor({ token, access, principalId, projectId, mode, record, onSaved, onCancel, onConflict }: {
@@ -112,20 +116,25 @@ export function KnowledgeEditor({ token, access, principalId, projectId, mode, r
     } finally { if (mountedRef.current && storeRef.current === store) setBusy(false); }
   };
   const conflict = draft.error?.code === "revision_conflict";
-  return <form className="space-y-4 rounded-xl border border-border p-4" onSubmit={event => { event.preventDefault(); void submit(); }}>
-    <h3 className="text-lg font-semibold">{t(mode === "reply" ? "knowledge.reply" : mode === "edit" ? "knowledge.edit" : mode === "from_thread" ? "knowledge.fromThread" : mode === "thread" ? "knowledge.addDiscussion" : "knowledge.addTask")}</h3>
+  const version = (value: Pick<Draft, "title" | "body"> & Partial<Pick<Draft, "priority" | "status">>): ConflictVersion => ({
+    fields: {
+      [t("knowledge.recordTitle")]: value.title,
+      ...(value.status && value.priority ? { [t("knowledge.status")]: t(`knowledge.${value.status}`), [t("knowledge.priority")]: t(`knowledge.${value.priority}`) } : {}),
+    },
+    body: value.body,
+  });
+  const newer = record && record.revision > draft.expectedRevision ? record : null;
+  return <form className="space-y-4" onSubmit={event => { event.preventDefault(); void submit(); }}>
     {draft.error && <Alert variant="destructive"><AlertDescription>{t(editorFailureMessage(draft.error.code))}</AlertDescription></Alert>}
-    {conflict && record && <div className="space-y-2">
-      <p>{t("knowledge.savedVersion", { revision: record.revision })}</p>
-      <p className="font-medium">{record.title}</p>
-      <p className="max-h-64 overflow-auto whitespace-pre-wrap break-words text-sm">{"description" in record ? record.description : record.body}</p>
-      <Button type="button" variant="outline" disabled={busy || record.revision <= draft.expectedRevision} onClick={() => edit({ expectedRevision: record.revision, error: null })}>{t("knowledge.rebaseDraft")}</Button>
-    </div>}
-    {mode !== "reply" && <div className="space-y-2"><Label htmlFor={`${id}-title`}>{t("knowledge.recordTitle")}</Label><Input autoFocus id={`${id}-title`} required maxLength={200} value={draft.title} onChange={event => edit({ title: event.target.value })} disabled={busy} /></div>}
-    <div className="space-y-2"><Label htmlFor={`${id}-body`}>{t("knowledge.body")}</Label><textarea autoFocus={mode === "reply"} id={`${id}-body`} className={`${fieldClass} min-h-36`} required maxLength={65536} value={draft.body} onChange={event => edit({ body: event.target.value })} disabled={busy} /></div>
-    {mode !== "reply" && mode !== "thread" && <div className="flex flex-wrap gap-4">
-      <div className="space-y-2"><Label htmlFor={`${id}-priority`}>{t("knowledge.priority")}</Label><select id={`${id}-priority`} className={fieldClass} value={draft.priority} disabled={busy} onChange={event => edit({ priority: event.target.value as KnowledgeTaskPriority })}>{(["now", "next", "later"] as const).map(value => <option key={value} value={value}>{t(`knowledge.${value}`)}</option>)}</select></div>
-      {mode === "edit" && <div className="space-y-2"><Label htmlFor={`${id}-status`}>{t("knowledge.status")}</Label><select id={`${id}-status`} className={fieldClass} value={draft.status} disabled={busy} onChange={event => edit({ status: event.target.value as KnowledgeTaskStatus })}>{(["open", "in_progress", "blocked", "done", "archived"] as const).map(value => <option key={value} value={value}>{t(`knowledge.${value}`)}</option>)}</select></div>}
+    {conflict && record && <RecordConflict revision={newer?.revision ?? null} busy={busy} rebaseDisabled={!newer} note={newer ? undefined : t("knowledge.savedVersionLoading")}
+      saved={version("description" in record ? { ...record, body: record.description } : record)} draft={version(draft)}
+      onRebase={() => edit({ expectedRevision: record.revision, error: null })}
+      onDiscard={() => { storeRef.current?.discard(); setDraft(null); onCancel(); }} />}
+    {mode !== "reply" && <div className="space-y-1.5"><Label htmlFor={`${id}-title`}>{t("knowledge.recordTitle")}</Label><Input autoFocus id={`${id}-title`} required maxLength={200} value={draft.title} onChange={event => edit({ title: event.target.value })} disabled={busy} /></div>}
+    <div className="space-y-1.5"><Label htmlFor={`${id}-body`}>{t("knowledge.body")}</Label><Textarea autoFocus={mode === "reply"} id={`${id}-body`} className="max-h-[50dvh] min-h-36" required maxLength={65536} value={draft.body} onChange={event => edit({ body: event.target.value })} disabled={busy} /></div>
+    {mode !== "reply" && mode !== "thread" && <div className="grid gap-4 sm:grid-cols-2">
+      <ChoiceField id={`${id}-priority`} label={t("knowledge.priority")} value={draft.priority} disabled={busy} options={PRIORITIES.map(value => [value, t(`knowledge.${value}`)] as const)} onChange={priority => edit({ priority })} />
+      {mode === "edit" && <ChoiceField id={`${id}-status`} label={t("knowledge.status")} value={draft.status} disabled={busy} options={STATUSES.map(value => [value, t(`knowledge.${value}`)] as const)} onChange={status => edit({ status })} />}
     </div>}
     <div className="flex flex-wrap gap-2"><Button type="submit" disabled={busy || conflict}>{t(busy ? "knowledge.saving" : "knowledge.save")}</Button><Button type="button" variant="outline" disabled={busy} onClick={onCancel}>{t("knowledge.closeDraft")}</Button></div>
   </form>;

@@ -80,7 +80,7 @@ async function mountDocuments(page: Page) {
   const navigation = page.getByRole("button", { name: "Knowledge", exact: true });
   if (!await navigation.isVisible()) await page.getByRole("button", { name: "Toggle navigation" }).click();
   await navigation.click();
-  await expect(page.getByLabel("Knowledge project", { exact: true })).toHaveValue(project.id);
+  await expect(page.getByLabel("Knowledge project", { exact: true })).toHaveText(project.name);
   await page.getByRole("tab", { name: "Memory", exact: true }).click();
   await page.getByRole("link", { name: note.title, exact: true }).click();
   await expect(page.getByRole("heading", { name: "Documents" })).toBeVisible();

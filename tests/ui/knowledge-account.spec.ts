@@ -63,7 +63,7 @@ test("Knowledge runs on the operations surface with the session cookie and the t
 
   await page.getByRole("tab", { name: "Knowledge" }).click();
   // Knowledge discovers the projects the session may read; there is no separate Knowledge project list.
-  await expect(page.getByLabel("Knowledge project", { exact: true })).toHaveValue(FIXTURE_PROJECT_ID);
+  await expect(page.getByLabel("Knowledge project", { exact: true })).toHaveText("Fixture Web");
   await expect.poll(() => knowledgeCalls(fixture, "tasks").length).toBeGreaterThan(0);
   expect(knowledgeCalls(fixture, "tasks")[0]!.input).toMatchObject({ projectId: FIXTURE_PROJECT_ID, offset: 0 });
   const knowledgePhase = () => fixture.coordination.reads.slice(projectsPhase);
@@ -125,7 +125,7 @@ function accountKnowledge(call: KnowledgeCall): KnowledgeAnswer {
 async function expectLinkedTask(page: Page, task = linkedTask) {
   await expect(page.getByRole("tab", { name: "Knowledge", exact: true })).toHaveAttribute("aria-selected", "true");
   await expect(page.getByRole("tab", { name: "Backlog", exact: true })).toHaveAttribute("aria-selected", "true");
-  await expect(page.getByLabel("Knowledge project", { exact: true })).toHaveValue(linkedProject.id);
+  await expect(page.getByLabel("Knowledge project", { exact: true })).toHaveText(linkedProject.name);
   await expect(page.getByRole("heading", { name: task.title, exact: true })).toBeVisible();
   const params = new URL(page.url()).searchParams;
   expect(params.get("view")).toBe("knowledge");
@@ -182,7 +182,8 @@ test("account tabs and Knowledge record links follow browser Back and Forward", 
   const fixture = await mountAccount(page, { preAuthenticated: true, knowledge: accountKnowledge, projects: knowledgeProjects() });
   await expect(page.getByRole("heading", { name: "Fixture Web" })).toBeVisible();
   await page.getByRole("tab", { name: "Knowledge", exact: true }).click();
-  await page.getByLabel("Knowledge project", { exact: true }).selectOption(linkedProject.id);
+  await page.getByLabel("Knowledge project", { exact: true }).click();
+  await page.getByRole("option", { name: linkedProject.name, exact: true }).click();
   await page.getByRole("link", { name: linkedTask.title, exact: true }).click();
   await expectLinkedTask(page);
   await page.getByRole("link", { name: secondLinkedTask.title, exact: true }).click();
@@ -400,7 +401,7 @@ for (const failing of ["session.describe", "project.list"] as const) {
 
     await expect(help).toHaveCount(1);
     await expect(alerts).toHaveCount(0);
-    await expect(select).toHaveValue("");
+    await expect(select).toHaveText(en("knowledge.noProjects"));
     // The empty Memory tab repeats nothing: the same help, once.
     await knowledgeTab("knowledge.memory").click();
     await expect(knowledgeTab("knowledge.memory")).toHaveAttribute("aria-selected", "true");
@@ -419,7 +420,7 @@ for (const failing of ["session.describe", "project.list"] as const) {
     fixture.projectReadOverride = call => call.operation === failing ? publicError("unavailable", 503, "service_unavailable", "retry", null) : null;
     await refresh.click();
     await expect(alerts).toHaveCount(1);
-    await expect(alerts).toHaveText(en("knowledge.loadFailed"));
+    await expect(alerts).toContainText(en("knowledge.loadFailed"));
     await expect(help).toHaveCount(0);
     // The refresh sent the identity and then the listing, each once.
     await expect.poll(() => [identityReads(), listReads()]).toEqual([identities + 1, lists + 1]);
@@ -431,7 +432,7 @@ for (const failing of ["session.describe", "project.list"] as const) {
     await expect(knowledgeTab("knowledge.backlog")).toHaveAttribute("aria-selected", "true");
     await expect(alerts).toHaveCount(1);
     await expect(help).toHaveCount(0);
-    await expect(select).toHaveValue("");
+    await expect(select).toHaveText(en("knowledge.noProjects"));
     expect(fixture.knowledgeCalls).toEqual([]);
     expect(statusReads()).toEqual([]);
     await expect(page.getByRole("heading", { name: "Account sign-in" })).toHaveCount(0);
@@ -442,7 +443,7 @@ for (const failing of ["session.describe", "project.list"] as const) {
     fixture.projects = [knowledgeOnlyProject(linkedProject.id, linkedProject.name, rolePermissions("reader"))];
     const refreshPhase = fixture.coordination.reads.length;
     await refresh.click();
-    await expect(select).toHaveValue(linkedProject.id);
+    await expect(select).toHaveText(linkedProject.name);
     await expect(page.getByRole("link", { name: linkedTask.title, exact: true })).toBeVisible();
     await expect(page.getByText(en("knowledge.readOnly"), { exact: true })).toBeVisible();
     await expect(page.getByRole("button", { name: en("knowledge.addTask"), exact: true })).toBeDisabled();
@@ -523,7 +524,7 @@ test("the manual refresh after a first role grant sends one Knowledge read at a 
       await fixture.releaseHeld(path, { status: answer.status ?? 200, json: answer.json });
     }
 
-    await expect(page.getByLabel("Knowledge project", { exact: true })).toHaveValue(linkedProject.id);
+    await expect(page.getByLabel("Knowledge project", { exact: true })).toHaveText(linkedProject.name);
     await expect(page.getByRole("link", { name: linkedTask.title, exact: true })).toBeVisible();
     await expect(page.getByText(en("knowledge.readOnly"), { exact: true })).toBeVisible();
     await expect(page.getByRole("button", { name: en("knowledge.addTask"), exact: true })).toBeDisabled();

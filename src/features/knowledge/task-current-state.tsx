@@ -12,7 +12,7 @@ import { knowledgeRequest, type KnowledgeCredential } from "./knowledge-client";
 type Tone = "ok" | "bad" | "warn" | "progress" | "partial" | "neutral" | "unknown";
 const TONE: Record<string, Tone> = { merged: "ok", passed: "ok", findings_closed: "ok", verified: "ok", done: "ok", failed: "bad", closed_unmerged: "bad",
   findings_open: "warn", stored: "partial", pending: "progress", running: "progress", in_progress: "progress", pr_open: "progress" };
-const toneClass: Record<Tone, string> = { ok: "text-emerald-700 dark:text-emerald-300", bad: "text-destructive", warn: "text-amber-700 dark:text-amber-300",
+const toneClass: Record<Tone, string> = { ok: "text-success-foreground", bad: "text-destructive", warn: "text-warning-foreground",
   progress: "", partial: "", neutral: "", unknown: "text-muted-foreground" };
 const toneIcon: Record<Tone, typeof CheckCircle2> = { ok: CheckCircle2, bad: XCircle, warn: AlertTriangle, progress: Clock, partial: CircleDashed, neutral: CircleMinus, unknown: CircleHelp };
 const STAGES: TaskDeliveryStage[] = ["merge", "ci", "review", "evidence", "deploy"];
@@ -59,8 +59,8 @@ export function TaskCurrentState({ token, projectId, taskId, changeVersion, onSh
     return () => abort.abort();
   }, [token, projectId, taskId, changeVersion, retry]);
 
-  const heading = <h4 id={`task-state-${taskId}`} className="text-xs font-semibold uppercase tracking-[0.09em] text-muted-foreground">{t("taskState.panel")}</h4>;
-  const frame = (children: ReactNode) => <section aria-labelledby={`task-state-${taskId}`} className="space-y-4 rounded-md border border-border bg-card p-4 sm:p-5">{children}</section>;
+  const heading = <h4 id={`task-state-${taskId}`} className="text-sm font-medium">{t("taskState.panel")}</h4>;
+  const frame = (children: ReactNode) => <section aria-labelledby={`task-state-${taskId}`} className="space-y-4 border-t pt-4">{children}</section>;
   if (!view) return frame(<>{heading}{failed
     ? <div className="flex flex-wrap items-center gap-3 text-sm"><p role="status">{t("taskState.unavailable")}</p><Button size="sm" variant="outline" onClick={() => setRetry(value => value + 1)}><RefreshCw aria-hidden className="size-4" />{t("knowledge.refresh")}</Button></div>
     : <p role="status" className="text-sm text-muted-foreground">{t("knowledge.loading")}</p>}</>);
@@ -71,9 +71,9 @@ export function TaskCurrentState({ token, projectId, taskId, changeVersion, onSh
   if (!state) return frame(<>
     <div className="flex flex-wrap items-center justify-between gap-2">{heading}<Chip tone={current.stateUnreadable ? "warn" : "unknown"}>{t(current.stateUnreadable ? "taskState.unreadable" : "taskState.missing")}</Chip></div>
     <p className="max-w-[75ch] text-sm text-muted-foreground">{t("taskState.missingHelp")}</p>
-    <dl className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+    <dl className="grid grid-cols-2 gap-x-4 gap-y-3 sm:grid-cols-4">
       {([["taskState.factDecisions", current.systemFacts.approvedDecisions], ["taskState.factProposals", current.systemFacts.proposals], ["taskState.factQuestions", current.systemFacts.openQuestions], ["taskState.factAttachments", current.systemFacts.attachments]] as const).map(([label, value]) =>
-        <div key={label} className="rounded-md border border-border px-3 py-2"><dt className="text-xs text-muted-foreground">{t(label)}</dt><dd className="text-lg font-semibold tabular-nums">{value}</dd></div>)}
+        <div key={label}><dt className="text-xs text-muted-foreground">{t(label)}</dt><dd className="font-mono text-lg tabular-nums">{value}</dd></div>)}
     </dl>
     <div>{historyButton}</div>
   </>);
@@ -93,7 +93,7 @@ export function TaskCurrentState({ token, projectId, taskId, changeVersion, onSh
       <Chip tone={assessment.freshness === "current" ? "ok" : "warn"}>{assessment.freshness === "current" ? t("taskState.current") : t("taskState.changedSince", { count: assessment.changeCount })}</Chip>
       <p className="basis-full text-xs text-muted-foreground">{t("taskState.meta", { revision: state.taskRevision, time: formatTime(state.writtenAt, locale), method: t(key(`taskState.method.${state.writtenBy.authenticationMethod}`)), who: state.declaredBy ?? state.writtenBy.principalId })}</p>
     </div>
-    {assessment.freshness === "changed_since" && <div role="note" className="rounded-md border border-amber-500/40 p-3 text-sm">
+    {assessment.freshness === "changed_since" && <div role="note" className="rounded-md border border-warning-foreground/40 bg-warning p-3 text-sm text-warning-foreground">
       <p className="font-medium">{t("taskState.staleTitle", { count: assessment.changeCount })}</p>
       <ul className="mt-1 list-disc space-y-0.5 pl-5">
         {assessment.changes.taskRevisions > 0 && <li>{t("taskState.changeTaskRevisions", { count: assessment.changes.taskRevisions })}{assessment.changes.statusChanged ? ` — ${t("taskState.changeStatus")}` : ""}{assessment.changes.descriptionChanged ? ` — ${t("taskState.changeDescription")}` : ""}</li>}
@@ -102,9 +102,9 @@ export function TaskCurrentState({ token, projectId, taskId, changeVersion, onSh
     </div>}
     <dl>
       <dt className="text-xs text-muted-foreground">{t("taskState.result")}</dt>
-      <dd className="mt-1 max-w-[70ch] break-words text-lg leading-7">{state.outcome.known ? <><span>{state.outcome.text}</span>{sources(state.outcome.sources)}</> : <Unknown />}</dd>
+      <dd className="mt-1 break-words text-base leading-7">{state.outcome.known ? <><span>{state.outcome.text}</span>{sources(state.outcome.sources)}</> : <Unknown />}</dd>
     </dl>
-    <dl className="grid gap-2 sm:grid-cols-2 xl:grid-cols-4">
+    <dl className="grid gap-x-6 gap-y-4 sm:grid-cols-2">
       <Cell label={t("taskState.blocker")} tone={!Array.isArray(state.blockers) ? "unknown" : open.length ? "warn" : "ok"}>
         {!Array.isArray(state.blockers) ? <><Unknown />{state.blockers.reason && <span className="block text-xs text-muted-foreground">{state.blockers.reason}</span>}</>
           : open.length ? <ul className="space-y-2">{open.map(blocker => <li key={blocker.key}>
@@ -133,7 +133,7 @@ export function TaskCurrentState({ token, projectId, taskId, changeVersion, onSh
     </dl>
     <div>
       <h5 className="text-sm font-medium">{t("taskState.delivery")}</h5>
-      <dl className="mt-1 divide-y divide-border text-sm">
+      <dl className="mt-1 divide-y text-sm">
         {STAGES.map(stage => {
           const fact = state.delivery[stage];
           const applied = "applies" in fact && fact.applies ? fact : null;
@@ -148,9 +148,9 @@ export function TaskCurrentState({ token, projectId, taskId, changeVersion, onSh
       </dl>
     </div>
     {assessment.findings.length > 0 && <div className="border-t border-border pt-3">
-      <h5 className="flex items-center gap-2 text-sm font-medium"><AlertTriangle aria-hidden className="size-4 text-amber-600 dark:text-amber-300" />{t("taskState.attention", { count: assessment.findings.length })}</h5>
+      <h5 className="flex items-center gap-2 text-sm font-medium"><AlertTriangle aria-hidden className="size-4 text-warning-foreground" />{t("taskState.attention", { count: assessment.findings.length })}</h5>
       <ul className="mt-2 space-y-1.5 text-sm">{assessment.findings.map((finding, index) => <li key={`${finding.code}-${index}`} className="flex gap-2">
-        {finding.severity === "conflict" ? <XCircle aria-hidden className="mt-0.5 size-4 shrink-0 text-destructive" /> : <AlertTriangle aria-hidden className="mt-0.5 size-4 shrink-0 text-amber-600 dark:text-amber-300" />}
+        {finding.severity === "conflict" ? <XCircle aria-hidden className="mt-0.5 size-4 shrink-0 text-destructive" /> : <AlertTriangle aria-hidden className="mt-0.5 size-4 shrink-0 text-warning-foreground" />}
         <span><span className="font-medium">{t(finding.severity === "conflict" ? "taskState.conflict" : "taskState.attentionItem")}:</span> <span>{t(key(`taskState.finding.${finding.code}`), finding.values.method ? { ...finding.values, method: t(key(`taskState.method.${finding.values.method}`)) } : finding.values)}</span></span>
       </li>)}</ul>
     </div>}
@@ -165,7 +165,7 @@ function Chip({ tone, children }: { tone: Tone; children: ReactNode }) {
 
 function Cell({ label, tone, children }: { label: string; tone: Tone; children: ReactNode }) {
   const Icon = toneIcon[tone];
-  return <div className={`min-w-0 rounded-md border p-3 ${tone === "warn" ? "border-amber-500/50" : tone === "bad" ? "border-destructive/50" : "border-border"}`}>
+  return <div className={`min-w-0 border-l-2 pl-3 ${tone === "warn" ? "border-warning-foreground" : tone === "bad" ? "border-destructive" : "border-border"}`}>
     <dt className="flex items-center gap-1.5 text-xs text-muted-foreground"><Icon aria-hidden className={`size-3.5 ${toneClass[tone]}`} />{label}</dt>
     <dd className="mt-1 break-words text-sm">{children}</dd>
   </div>;

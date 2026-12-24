@@ -20,9 +20,9 @@ export function KnowledgeRelations({ projectId, recordKind, recordId, page, offs
 }) {
   const { t } = useI18n();
   if (!page.items.length && offset === 0) return null;
-  return <section className="max-w-[75ch] space-y-3 border-t border-border pt-5" aria-label={t("knowledge.relations")}>
-    <h4 className="font-medium">{t("knowledge.relations")}</h4>
-    <ul className="space-y-2">{page.items.map(relation => {
+  return <section className="space-y-2 border-t pt-4" aria-label={t("knowledge.relations")}>
+    <h4 className="text-sm font-medium">{t("knowledge.relations")}</h4>
+    <ul className="divide-y">{page.items.map(relation => {
       const source = relation.sourceKind === recordKind && relation.sourceId === recordId;
       const destination = relation.destination;
       const label = t(relationLabels[relation.type][source ? "source" : "target"]);
@@ -38,10 +38,10 @@ export function KnowledgeRelations({ projectId, recordKind, recordId, page, offs
         <span className="block break-all font-mono text-[11px] text-muted-foreground">{id}</span></span>
         {href ? <ArrowUpRight aria-hidden className="size-4 shrink-0 text-muted-foreground" /> : <Link2Off aria-hidden className="size-4 shrink-0 text-muted-foreground" />}</>;
       return <li key={relation.id}>{href
-        ? <a className="flex items-start gap-3 rounded-lg border border-border p-3 text-sm hover:bg-muted/60 focus-visible:outline-2 focus-visible:outline-ring" href={href}
+        ? <a className="-mx-2 flex items-start gap-3 rounded-md px-2 py-2 text-sm hover:bg-muted/60 focus-visible:outline-2 focus-visible:outline-ring" href={href}
             onClick={event => { if (event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return; event.preventDefault(); onNavigate(tab, kind === "reply" ? destination!.threadId! : id, kind === "reply" ? id : undefined); }}>{content}</a>
-        : <div className="flex items-start gap-3 rounded-lg border border-border/60 bg-muted/20 p-3 text-sm" aria-disabled="true">{content}</div>}</li>;
+        : <div className="flex items-start gap-3 py-2 text-sm text-muted-foreground" aria-disabled="true">{content}</div>}</li>;
     })}</ul>
-    {(offset > 0 || page.nextOffset !== null) && <div className="flex gap-2"><Button variant="outline" disabled={offset === 0} onClick={() => onPage(Math.max(0, offset - 25))}>{t("knowledge.previous")}</Button><Button variant="outline" disabled={page.nextOffset === null} onClick={() => onPage(page.nextOffset!)}>{t("knowledge.nextPage")}</Button></div>}
+    {(offset > 0 || page.nextOffset !== null) && <div className="flex gap-2"><Button size="sm" variant="outline" disabled={offset === 0} onClick={() => onPage(Math.max(0, offset - 25))}>{t("knowledge.previous")}</Button><Button size="sm" variant="outline" disabled={page.nextOffset === null} onClick={() => onPage(page.nextOffset!)}>{t("knowledge.nextPage")}</Button></div>}
   </section>;
 }
