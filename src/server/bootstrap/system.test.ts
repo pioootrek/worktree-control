@@ -311,6 +311,32 @@ describe("cache deletion", () => {
     await f.free();
   });
 
+  it("refuses while another registration that lists the worktree uses it, without telling which or how", async () => {
+    const f = await fixture(), neighbour = "22222222-2222-4222-8222-222222222222";
+    const time = new Date().toISOString();
+    await f.admitted(() => {
+      f.store.saveKnowledgeProject({ id: "project-b", name: "B", status: "active", revision: 1, createdAt: time, updatedAt: time }, "fixture");
+      f.store.projectCreationWriter().attach("project-b", {
+        id: neighbour, name: "B", repositoryPath: f.other, selectedWorktreePath: f.main, port: 4101,
+        launchPreset: "node", godotWeb: null, executable: "node", args: ["server.js"],
+      }, "fixture", time);
+    });
+    const commit = vi.fn(async () => undefined);
+    const idle = f.processes.statusSummary();
+    const status = vi.spyOn(f.processes, "statusSummary").mockImplementation(((id: string) =>
+      id === neighbour ? { ...idle, phase: "running", worktreePath: f.main, ownsProcess: true } : idle) as never);
+    expect(await refusal(deleteCache(f, commit))).toEqual(conflict("worktree_busy"));
+    status.mockImplementation((() => idle) as never);
+    const tests = vi.spyOn(f.store, "countTestRuns").mockImplementation((_phases, id) => id === undefined ? 1 : 0);
+    expect(await refusal(deleteCache(f, commit))).toEqual(conflict("worktree_busy"));
+    tests.mockRestore();
+    await f.admitted(() => sessionClaimFixture(f.store, neighbour, f.main, fixtureHolder()));
+    expect(await refusal(deleteCache(f, commit))).toEqual(conflict("worktree_busy"));
+    expect(commit).not.toHaveBeenCalled();
+    expect(existsSync(f.cache)).toBe(true);
+    await f.free();
+  });
+
   it("does not mind a server or a claim of another worktree", async () => {
     const f = await fixture();
     f.runs("running", f.other);

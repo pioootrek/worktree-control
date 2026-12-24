@@ -3274,8 +3274,10 @@ Next.js worktree and nothing else. It holds the registration and a maintenance
 permit for that worktree. It refuses while a server of that registration is starting,
 running or stopping there, while a claim or reservation pins the worktree, the
 caller's own included, while a measurement is pending, and while tests are
-queued or running there. After these checks the commit point takes a fresh
-decision. The directory is examined again and must be the inspected one, and
+queued or running there. Another registration that lists the same worktree and
+uses it at that moment refuses the deletion as `worktree_busy`; what that
+registration starts later is not excluded. After these checks the commit point
+takes a fresh decision. The directory is examined again and must be the inspected one, and
 only then is it removed. A failure after the commit point is
 `outcome_unknown`. The audit record names the caller.
 

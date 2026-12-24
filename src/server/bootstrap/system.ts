@@ -70,6 +70,11 @@ export function systemPorts(store: SqliteStateStore, options: SystemOptions): Sy
     if (!slot) throw conflict("resource_changed");
     return slot;
   };
+  /** The managed server of `id` may still use `worktreePath`. */
+  const serves = (id: string, worktreePath: string) => {
+    const { phase, ownsProcess, worktreePath: served } = processes.statusSummary(id);
+    return served === worktreePath && (ownsProcess || phase === "starting" || phase === "running" || phase === "stopping");
+  };
   const assertRepository = (id: string, repositoryPath: string) => {
     const project = projectOf(id);
     if (project.repositoryPath !== repositoryPath) throw conflict("resource_changed");
@@ -150,7 +155,7 @@ export function systemPorts(store: SqliteStateStore, options: SystemOptions): Sy
 
     setCapacity({ enabled, limit }, by) {
       const actor = claimAuditActor(by);
-      store.setServerCapacitySettings({ enabled, limit });
+      store.setServerCapacitySettings({ enabled, limit }, actor);
       logs.controller("server_capacity.updated", { enabled, limit, actor });
       options.changed({ kinds: ["controller"] });
       return capacitySetResult(lifecycle.capacityStatusCompact());
@@ -195,18 +200,21 @@ export function systemPorts(store: SqliteStateStore, options: SystemOptions): Sy
       try {
         const repositoryPath = await discover(registrationId, worktreePath, signal);
         let measure = false;
-        /** Admitted, in the phase of the commit. The hold keeps every answer true until the removal ends. */
+        /**
+         * Admitted, in the phase of the commit. The hold keeps every answer about this registration true until the removal
+         * ends. Another registration can list the same worktree; its hold is its own, so its use is refused as found here.
+         */
         const guard = () => {
           assertRepository(registrationId, repositoryPath);
-          const runtime = processes.statusSummary(registrationId);
-          if (runtime.worktreePath === worktreePath
-            && (runtime.ownsProcess || runtime.phase === "starting" || runtime.phase === "running" || runtime.phase === "stopping")) {
-            throw conflict("server_active");
-          }
+          if (serves(registrationId, worktreePath)) throw conflict("server_active");
           const slot = slotOf(registrationId, now());
           if (slot.legacyOccupied || slot.claim?.worktreePath === worktreePath) throw conflict("worktree_claimed");
           if (storage.isBusy(registrationId, worktreePath)) throw conflict("storage_scan_active");
           if (store.countTestRuns(["queued", "running"], registrationId, worktreePath) > 0) throw conflict("tests_pending");
+          // The answer names no other registration and does not tell what uses the worktree.
+          if (store.countTestRuns(["queued", "running"], undefined, worktreePath) > 0 || store.listProjects().some(({ id }) => id !== registrationId
+            && (serves(id, worktreePath) || storage.isBusy(id, worktreePath)
+              || store.claimSlots().readSlot(id, now())?.claim?.worktreePath === worktreePath))) throw conflict("worktree_busy");
         };
         return {
           release() {
