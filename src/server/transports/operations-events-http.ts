@@ -72,7 +72,9 @@ export async function openOperationsEvents(request: OperationsEventsRequest): Pr
     signal.removeEventListener("abort", abort);
     response.off("close", abort);
   });
-  const closed = released.then(result => outcome.opened ? endResponse(response, outcome.stalled || result.status === "commit_failed") : undefined);
+  // A controller fault cuts the connection, so the browser says that its updates stopped; every other end is an orderly one.
+  const closed = released.then(result => outcome.opened
+    ? endResponse(response, outcome.stalled || result.status === "commit_failed" || (result.status === "ended" && result.error?.category === "internal")) : undefined);
   const result = await Promise.race([first, released]);
   return outcome.opened ? { status: "opened", closed } : result as ReadReleaseResult;
 }

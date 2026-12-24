@@ -150,6 +150,16 @@ describe("events.subscribe: what a frame may tell", () => {
     expect(await result).toMatchObject({ status: "ended", error: { category: "internal" } });
   });
 
+  it("ends the stream when a reader failure comes with an unusable row", async () => {
+    const { fixture, contexts, subscribe, send } = world();
+    const result = subscribe(contexts.reader);
+    vi.spyOn(fixture.resolver, "resolve").mockImplementation(({ id }) => {
+      throw new OperationError("internal", id === "reg-a" ? "invalid_stored_registration" : "registration_read_failed");
+    });
+    expect(await send(registrations({ "reg-a": ["runtime"], "reg-b": ["runtime"] }))).toEqual([]);
+    expect(await result).toMatchObject({ status: "ended", error: { category: "internal" } });
+  });
+
   it("withholds a registration the resolver cannot carry and keeps every stream and the other names", async () => {
     const { fixture, contexts, abort, subscribe, send } = world();
     const resolve = fixture.resolver.resolve.bind(fixture.resolver);
