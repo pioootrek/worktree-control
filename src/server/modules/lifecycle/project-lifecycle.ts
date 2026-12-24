@@ -234,11 +234,11 @@ export class ProjectLifecycle {
    * registration are refused, as under a registration hold. Permits taken
    * before the grant stay valid: the hold neither waits for nor refuses
    * because of them. A storage scan only reads, so refusing a runtime change
-   * for it would deny normal runtime work for a background measurement; cache
-   * deletion, the destructive maintenance of a registration's worktree, runs
-   * as serialized work of the same chain and is over before the grant; and a
+   * for it would deny normal runtime work for a background measurement; and a
    * remote verification attempt's permits cover its own controller-owned
    * workspace and source cache, never a worktree the runtime launches from.
+   * A cache deletion can hold its permit across the grant of another hold:
+   * work that uses a worktree asks {@link underMaintenance} itself.
    */
   async holdRegistration(id: string, signal?: AbortSignal): Promise<RegistrationLease> {
     if (typeof id !== "string" || id.length === 0) throw new TypeError("A lifecycle hold needs a registration ID.");

@@ -514,6 +514,9 @@ const ISOLATED_BROWSER_COMPOSITION = "packages/auth-provider-better-auth-proof/t
 const BROWSER_PROOF_FIXTURE = "packages/auth-provider-better-auth-proof/test/browser-authentication-fixture.ts";
 const SESSION_RESTART_WORKER = "packages/auth-provider-better-auth-proof/test/fixtures/session-restart-worker.ts";
 const BROWSER_FACTOR_HELPERS = "packages/auth-provider-better-auth-proof/test/browser-factor-helpers.ts";
+/** The D3-8b proof of the event stream over the real provider: test support without a test file name, so the guards scan it. */
+const EVENT_STREAM_PROOF = "packages/auth-provider-better-auth-proof/test/event-stream-proof.ts";
+const LIFECYCLE_PROOF = "packages/auth-provider-better-auth-proof/test/lifecycle-proof.ts";
 const ISOLATED_BROWSER_APPROVAL = "D3-3b isolated browser proof composition builds the operations runtime behind the provider proofs' isolated listener over production code; test support, not a production importer";
 
 interface Analysis { literals: string[]; dynamic: string[] }
@@ -1202,7 +1205,8 @@ describe("authorization contract stays unmounted", () => {
       [OFFLINE_PROJECT_MUTATIONS]: "D3-3b offline project mutation composition types its options by the composition's ConfiguredProjectMutationOptions; a type-only import",
       [RUNTIME_OPERATIONS_FIXTURE]: "D3-6 provider fixture builds the runtime for mounted claim, runtime and configuration proofs only",
       [CLI_PROVIDER_FIXTURE]: "D3-1d provider proof fixture builds the controller runtime behind the online CLI's operations socket; test support, not a production importer",
-      [ISOLATED_BROWSER_COMPOSITION]: ISOLATED_BROWSER_APPROVAL };
+      [ISOLATED_BROWSER_COMPOSITION]: ISOLATED_BROWSER_APPROVAL,
+      [EVENT_STREAM_PROOF]: "D3-8b event stream proof builds the operations runtime over a real provider session; test support, not a production importer" };
     const guard = createGuard(repository, true);
     expect(guard.violations(ALLOWLIST, approved)).toEqual([]);
     expect(guard.invalidImporters(approved)).toEqual([]);
@@ -1279,7 +1283,11 @@ describe("authorization contract stays unmounted", () => {
       factory: "createEventsSubscribe", definition: "src/server/modules/operations/events.ts", from: "./events", composed: true,
     })).toEqual([]);
     for (const [target, importers] of [
-      ["src/server/bootstrap/event-hub.ts", { "src/cli/index.ts": "controller start owns the one hub, publishes to it and passes it to the composition" }],
+      ["src/server/bootstrap/event-hub.ts", {
+        "src/cli/index.ts": "controller start owns the one hub, publishes to it and passes it to the composition",
+        [EVENT_STREAM_PROOF]: "the provider proof publishes to a hub of its own; test support, not a production importer",
+        [LIFECYCLE_PROOF]: "the provider proof types the changes it publishes; a type-only import in test support",
+      }],
       ["src/server/transports/operations-events-http.ts", { "src/server/transports/operations-http.ts": "the operations adapter opens the stream after the mint" }],
     ] as const) {
       const guard = createGuard(repository, false, target);
