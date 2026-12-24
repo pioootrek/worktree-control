@@ -16,7 +16,6 @@ import type { RuntimeSnapshot, Worktree } from "@/shared/contracts";
 import type { RuntimeAction } from "@/shared/contracts/runtime-access";
 import { IDENTITY_REMOVED, removedCommandRefusal } from "../cli/help";
 import { ControlService } from "./control-service";
-import { EventStream } from "./events";
 import type { GitWorktreeReader } from "./git-worktrees";
 import { createControllerServer } from "./http-server";
 import { createMcpControllerServer } from "./mcp-http-server";
@@ -114,9 +113,7 @@ async function fixture(clock?: ManualMcpClock, eagerClients = true) {
   for (const index of [0, 1]) grant(index);
   const issue = (index: number, actions = all, expiresAt?: string) => authority.issue({ principalId: agents[index].id, label: `client-${index}`, projects: [{ projectId: projects[index].id, actions }], expiresAt });
   const issued = [issue(0), issue(1)];
-  const events = new EventStream();
-  cleanups.push(() => events.close());
-  const web = createControllerServer({ service, identity, authentication, events, webRoot: directory, host: "127.0.0.1", port: 0, accessToken: "pairing", mcpStatus: () => ({ phase: "disabled", endpoint: null, transport: "streamable-http", network: "loopback", authentication: "bearer", activeSessions: 0 }) });
+  const web = createControllerServer({ identity, authentication, webRoot: directory, host: "127.0.0.1", port: 0, accessToken: "pairing" });
   const mcp = createMcpControllerServer({ service, identity, authentication, port: 0, accessToken: "legacy", sessionClock: clock });
   for (const controller of [web, mcp]) {
     await new Promise<void>((resolve, reject) => { controller.server.once("error", reject); controller.server.listen(0, "127.0.0.1", resolve); });

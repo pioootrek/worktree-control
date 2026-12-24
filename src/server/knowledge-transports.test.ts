@@ -18,7 +18,6 @@ import { ControlService } from "./control-service";
 import { ProcessManager } from "./process-manager";
 import { createControllerServer } from "./http-server";
 import { createMcpControllerServer } from "./mcp-http-server";
-import { EventStream } from "./events";
 import { listenAdminSocket } from "./admin-socket";
 import { AuthenticationRequestBudget } from "./bootstrap/authentication-request-budget";
 import { initializeOperationRetention } from "./bootstrap/operation-retention";
@@ -31,8 +30,6 @@ import { runKnowledgeOperationCommand } from "../cli/knowledge-operations";
 import { runProjectsMutationCommand } from "../cli/project-mutations";
 import { writeServiceAccess } from "../cli/service-access";
 import { resolveAppPaths, type AppPaths } from "./paths";
-import type { KnowledgePermission } from "./modules/identity";
-import type { KnowledgeRoleBinding } from "@/shared/contracts/authorization";
 import { knowledgeSchemas, type KnowledgeOperation } from "@/shared/contracts/knowledge";
 import type { KnowledgeAttachmentLimits } from "@/shared/contracts/knowledge-attachments";
 import { knowledgeContentNames } from "@/shared/contracts/knowledge-content";
@@ -46,7 +43,6 @@ import { OPERATOR_PRINCIPAL_ID } from "@/shared/contracts/operator-provenance";
  * `archive_project`, `restore_project` and `link_runtime`: every one of the
  * 37 names is a terminal refusal with no authentication, authorization or
  * effect, under token-mode installation and scoped agent credentials alike.
- * The stored legacy grants and roles remain for the SSE Knowledge filter.
  *
  * The flows these legacy suites used to carry run on the mounted operations:
  * the real composition (`buildOperationsRuntime`) with configured attachment
@@ -64,7 +60,7 @@ import { OPERATOR_PRINCIPAL_ID } from "@/shared/contracts/operator-provenance";
 const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
 
-async function setup(clock?: () => string) {
+async function setup() {
   const directory = mkdtempSync(join(tmpdir(), "knowledge-transports-"));
   cleanups.push(() => rmSync(directory, { recursive: true, force: true }));
   writeFileSync(join(directory, "index.html"), "<title>Knowledge</title>");
@@ -72,7 +68,7 @@ async function setup(clock?: () => string) {
   cleanups.push(() => store.close());
   // A token-mode installation: its installation token administers and writes without a grant;
   // the two scoped agents are established through the store, granted and issued through the service.
-  const accounts = tokenModeIdentity(store, clock), { identity, authentication, installation, installationToken } = accounts;
+  const accounts = tokenModeIdentity(store), { identity, authentication, installation, installationToken } = accounts;
   const project = identity.createKnowledgeProject({ name: "Knowledge without runtime" }, installation);
   const privateProject = identity.createKnowledgeProject({ name: "Private" }, installation);
   const agentTokens: string[] = [];
@@ -82,15 +78,13 @@ async function setup(clock?: () => string) {
     agents.push(agent.id);
     agentTokens.push(agent.token);
   }
-  const events = new EventStream();
-  cleanups.push(() => events.close());
   /** Seeds content directly as a released build stored it; never mounted on a transport under test. */
-  const seed = new LegacyKnowledgeContentService(store, identity, undefined, undefined, events.publishKnowledge);
+  const seed = new LegacyKnowledgeContentService(store, identity);
   const git = { list: vi.fn(() => { throw new Error("Knowledge must not scan Git"); }) };
   const processes = new ProcessManager();
   // D3-3b: no Knowledge application; the legacy routes and tools serve no Knowledge operation.
   const service = new ControlService(store, git as never, processes);
-  const web = createControllerServer({ service, identity, authentication, events, webRoot: directory, host: "127.0.0.1", port: 0, accessToken: "pairing", mcpStatus: () => ({ phase: "disabled", endpoint: null, transport: "streamable-http", network: "loopback", authentication: "bearer", activeSessions: 0 }) });
+  const web = createControllerServer({ identity, authentication, webRoot: directory, host: "127.0.0.1", port: 0, accessToken: "pairing" });
   const mcp = createMcpControllerServer({ service, identity, authentication, port: 0, accessToken: "legacy" });
   for (const controller of [web, mcp]) {
     await new Promise<void>(resolve => controller.server.listen(0, "127.0.0.1", resolve));
@@ -111,42 +105,7 @@ async function setup(clock?: () => string) {
   });
   const paths = { serviceAccessPath: join(directory, "access.json"), databasePath: join(directory, "never-open.sqlite3") } as AppPaths;
   writeServiceAccess(paths.serviceAccessPath, { pid: process.pid, startedAt: new Date().toISOString(), version: "test", dashboardEndpoint: base, mcpEndpoint: endpoint.href, accessUrl: base, logDirectory: directory });
-  // Historical agent tokens by the installation actor, on the setup clock (D3-1c removed the identity service's writers).
-  const tokens = accounts.agentTokens;
-  return { store, identity, seed, installationToken, installation, project, privateProject, agents, agentTokens, tokens, clients, base, http, paths, git, service, events, legacy: legacyKnowledgeAccess(store, clock), databasePath: join(directory, "state.sqlite3") };
-}
-
-/**
- * Test-only writers for the legacy Knowledge grant and role rows that the
- * SSE Knowledge filter still reads. Their administration was
- * removed (D3-1b: `role.grant` replaced it), so these write through the
- * store's own writers, never raw SQL, with the removed writers' revision and
- * active-row preconditions. They prove nothing about how a grant is issued.
- */
-function legacyKnowledgeAccess(store: SqliteStateStore, clock: () => string = () => new Date().toISOString()) {
-  const actor = "knowledge-transports-fixture";
-  return {
-    grant(principalId: string, projectId: string, permissions: KnowledgePermission[]): void {
-      store.saveKnowledgeProjectGrant({ principalId, projectId, permissions, revokedAt: null }, actor);
-    },
-    revokeGrant(principalId: string, projectId: string): void {
-      const current = store.getKnowledgeProjectGrant(principalId, projectId);
-      if (!current || current.revokedAt !== null) throw new Error("No active synthetic grant.");
-      store.saveKnowledgeProjectGrant({ ...current, revokedAt: clock() }, actor);
-    },
-    role(principalId: string, projectId: string, role: KnowledgeRoleBinding["role"], expectedRevision: number): void {
-      const binding = { principalId, projectId, role, revision: expectedRevision + 1, updatedAt: clock(), revokedAt: null };
-      if (!store.saveKnowledgeRoleBinding(binding, expectedRevision, actor)) throw new Error("Stale synthetic role revision.");
-    },
-    revokeRole(principalId: string, projectId: string, expectedRevision: number): void {
-      const current = store.getKnowledgeRoleBinding(principalId, projectId);
-      if (!current || current.revokedAt !== null || current.revision !== expectedRevision) throw new Error("Stale synthetic role revision.");
-      const now = clock();
-      if (!store.saveKnowledgeRoleBinding({ ...current, revision: expectedRevision + 1, updatedAt: now, revokedAt: now }, expectedRevision, actor)) {
-        throw new Error("Stale synthetic role revision.");
-      }
-    },
-  };
+  return { store, identity, seed, installationToken, installation, project, privateProject, agents, agentTokens, clients, base, http, paths, git, service, databasePath: join(directory, "state.sqlite3") };
 }
 
 type Fixture = Awaited<ReturnType<typeof setup>>;
@@ -266,47 +225,6 @@ describe("retired legacy Knowledge HTTP, MCP and CLI (D3-3b)", () => {
     for (const client of f.clients) await expect(client.listTools()).rejects.toMatchObject({ code: -32601 });
   });
 
-  it.each(["grant", "role", "credential", "expiry"] as const)("filters SSE with current %s state without recording passive credential usage", async kind => {
-    let now = "2026-01-01T12:00:00.000Z";
-    const f = await setup(() => now);
-    f.legacy.grant(f.agents[0], f.privateProject.id, ["knowledge:read"]);
-    const eventCredential = f.tokens.issue({ principalId: f.agents[0], label: "SSE", ...(kind === "expiry" ? { expiresAt: "2026-01-01T13:00:00.000Z" } : {}) });
-    const eventToken = eventCredential.token;
-    const used = vi.spyOn(f.store, "recordCredentialUsed");
-    const abort = new AbortController();
-    const response = await fetch(`${f.base}/api/events`, { headers: { "X-Worktree-Control-Token": f.installationToken, Authorization: `Bearer ${eventToken}` }, signal: abort.signal });
-    expect(response.status).toBe(200);
-    expect(used.mock.calls.filter(([id]) => id === eventCredential.credential.id)).toHaveLength(1);
-    used.mockClear();
-    const reader = response.body!.getReader();
-    let frames = "";
-    const read = (async () => {
-      try { while (true) { const chunk = await reader.read(); if (chunk.done) break; frames += new TextDecoder().decode(chunk.value); } }
-      catch { if (!abort.signal.aborted) throw new Error("Unexpected stream failure"); }
-      finally { reader.releaseLock(); }
-    })();
-    try {
-      f.events.publishKnowledge(f.project.id); f.events.publishKnowledge(f.privateProject.id);
-      await vi.waitFor(() => expect(frames).toContain(`"projectIds":["${f.project.id}","${f.privateProject.id}"]`));
-      expect(used.mock.calls.filter(([id]) => id === eventCredential.credential.id)).toHaveLength(0);
-      if (kind === "grant") f.legacy.revokeGrant(f.agents[0], f.project.id);
-      else if (kind === "role") {
-        f.legacy.role(f.agents[0], f.project.id, "reader", 0);
-        f.legacy.revokeRole(f.agents[0], f.project.id, 1);
-      }
-      else if (kind === "credential") f.tokens.revoke(eventCredential.credential.id);
-      else now = "2100-01-01T00:00:00.000Z";
-      frames = "";
-      f.events.publishKnowledge(f.project.id); f.events.publishKnowledge(f.privateProject.id);
-      f.events.publish({ kinds: ["runtime"] });
-      await vi.waitFor(() => expect(frames).toContain("event: changed"));
-      if (kind === "grant" || kind === "role") {
-        expect(frames).toContain(`"projectIds":["${f.privateProject.id}"]`);
-        expect(frames).not.toContain(f.project.id);
-      } else expect(frames).not.toContain("knowledge-changed");
-      expect(used.mock.calls.filter(([id]) => id === eventCredential.credential.id)).toHaveLength(0);
-    } finally { abort.abort(); await read; used.mockRestore(); }
-  });
 });
 
 // The mounted attachment operations (D3-2c) -----------------------------------

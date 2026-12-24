@@ -17,7 +17,6 @@ import { ControlService } from "./control-service";
 import { ProcessManager } from "./process-manager";
 import { createControllerServer } from "./http-server";
 import { createMcpControllerServer } from "./mcp-http-server";
-import { EventStream } from "./events";
 import { authenticationAdminHandler } from "./authentication-admin";
 import type { AppPaths } from "./paths";
 import { runKnowledgeCommand } from "../cli/knowledge-management";
@@ -62,6 +61,9 @@ async function expectInstallationResources(client: Client, projectId: string) {
 }
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
 
+/** An unknown endpoint behind the listener's runtime authentication: 404 once authenticated, 401 otherwise. */
+const runtimeStatus = async (base: string, headers: Record<string, string> = {}) => (await fetch(`${base}/api/unknown`, { headers })).status;
+
 async function setup(mode: "token" | "open" = "token") {
   const directory = mkdtempSync(join(tmpdir(), "installation-token-"));
   cleanups.push(() => rmSync(directory, { recursive: true, force: true }));
@@ -83,15 +85,12 @@ async function setup(mode: "token" | "open" = "token") {
   const authentication = new AuthenticationService(store);
   const identity = new IdentityService(store, undefined, undefined, undefined, authentication);
 
-  const events = new EventStream();
-  cleanups.push(() => events.close());
   // D3-3b: no Knowledge application; the legacy routes and tools serve no Knowledge operation.
   const git = { list: vi.fn(async () => []) };
   const service = new ControlService(store, git as never, new ProcessManager());
   const web = createControllerServer({
-    service, identity, authentication, events, webRoot: directory,
+    identity, authentication, webRoot: directory,
     host: "127.0.0.1", port: 0, accessToken: "pairing",
-    mcpStatus: () => ({ phase: "disabled", endpoint: null, transport: "streamable-http", network: "loopback", authentication: "bearer", activeSessions: 0 }),
   });
   const mcp = createMcpControllerServer({ service, identity, authentication, port: 0, accessToken: "legacy-mcp" });
   for (const controller of [web, mcp]) {
@@ -137,7 +136,7 @@ async function setup(mode: "token" | "open" = "token") {
     } finally { database.close(); }
   };
   const knowledgeProjects = () => store.listKnowledgeProjects(null, 100, 0).items;
-  return { store, service, web, databasePath, directory, authentication, identity, project, agent, agentToken, agentCredential, installationToken, base, endpoint, knowledgeCall, admin, mcpClient, mcp, events, cli, cliPaths, lifecycle, lifecycleHistory, knowledgeProjects };
+  return { store, service, web, databasePath, directory, authentication, identity, project, agent, agentToken, agentCredential, installationToken, base, endpoint, knowledgeCall, admin, mcpClient, mcp, cli, cliPaths, lifecycle, lifecycleHistory, knowledgeProjects };
 }
 
 /**
@@ -168,17 +167,16 @@ const retiredAdministration = (f: Awaited<ReturnType<typeof setup>>) => [
 describe("installation token mode across transports", () => {
   it("accepts only the installation token for the runtime API and rejects legacy secrets", async () => {
     const f = await setup();
-    // `GET /api/dashboard` is the runtime API probe.
-    const dashboard = (headers: Record<string, string>) => fetch(`${f.base}/api/dashboard`, { headers });
+    const probe = (headers: Record<string, string>) => runtimeStatus(f.base, headers);
 
-    expect((await dashboard({ "X-Worktree-Control-Token": f.installationToken })).status).toBe(200);
+    expect((await probe({ "X-Worktree-Control-Token": f.installationToken })).status).toBe(404);
     // Pre-rename header name, accepted during the transition.
-    expect((await dashboard({ "X-Worktree-Switcher-Token": f.installationToken })).status).toBe(200);
-    expect((await dashboard({ "X-Worktree-Switcher-Token": "pairing" })).status).toBe(401);
-    expect((await dashboard({ Authorization: `Bearer ${f.installationToken}` })).status).toBe(200);
-    expect((await dashboard({ "X-Worktree-Control-Token": "pairing" })).status).toBe(401);
-    expect((await dashboard({ Authorization: `Bearer ${f.agentToken}` })).status).toBe(401);
-    expect((await dashboard({ "X-Worktree-Control-Token": `${f.installationToken.slice(0, -1)}${f.installationToken.endsWith("0") ? "1" : "0"}` })).status).toBe(401);
+    expect((await probe({ "X-Worktree-Switcher-Token": f.installationToken })).status).toBe(404);
+    expect((await probe({ "X-Worktree-Switcher-Token": "pairing" })).status).toBe(401);
+    expect((await probe({ Authorization: `Bearer ${f.installationToken}` })).status).toBe(404);
+    expect((await probe({ "X-Worktree-Control-Token": "pairing" })).status).toBe(401);
+    expect((await probe({ Authorization: `Bearer ${f.agentToken}` })).status).toBe(401);
+    expect((await probe({ "X-Worktree-Control-Token": `${f.installationToken.slice(0, -1)}${f.installationToken.endsWith("0") ? "1" : "0"}` })).status).toBe(401);
     const bootstrap = await fetch(`${f.base}/api/identity/bootstrap`, {
       method: "POST", headers: { "X-Worktree-Control-Token": "pairing", "Content-Type": "application/json" }, body: "{}",
     });
@@ -236,7 +234,7 @@ describe("installation token mode across transports", () => {
     expect(f.store.listRuntimeCredentialScopes(f.agentCredential.id)).toEqual([]);
     expect(f.lifecycleHistory()).toEqual([]);
     // Positive control: the same token still authenticates the runtime API on this listener.
-    expect((await fetch(`${f.base}/api/dashboard`, { headers: { Authorization: `Bearer ${f.installationToken}` } })).status).toBe(200);
+    expect(await runtimeStatus(f.base, { Authorization: `Bearer ${f.installationToken}` })).toBe(404);
   });
 
   it("opens an MCP session without tools for the installation token, lists no tool for any session and rejects the legacy MCP token", async () => {
@@ -293,8 +291,7 @@ describe("installation token mode across transports", () => {
       expiresAt: "2999-01-01T00:00:00.000Z", at: new Date().toISOString(), author: { principalId: "installation", authenticationMethod: "installation_token" },
     });
     // The runtime API is the installation's alone; the retired Knowledge and identity routes answer before authentication.
-    const runtime = await fetch(`${f.base}/api/dashboard`, { headers: { Authorization: `Bearer ${accountToken}` } });
-    expect(runtime.status).toBe(401);
+    expect(await runtimeStatus(f.base, { Authorization: `Bearer ${accountToken}` })).toBe(401);
     const retired = await f.knowledgeCall(accountToken, "archive_project", f.lifecycle());
     expect(retired.status).toBe(404);
     expect(await retired.json()).toEqual({ code: "not_found" });
@@ -311,7 +308,7 @@ describe("installation token mode across transports", () => {
     // session with nothing registered for it), and the installation reaches the runtime API.
     const agentSession = await f.mcpClient(f.agentToken);
     await expect(agentSession.listTools()).rejects.toMatchObject({ code: -32601 });
-    expect((await fetch(`${f.base}/api/dashboard`, { headers: { Authorization: `Bearer ${f.installationToken}` } })).status).toBe(200);
+    expect(await runtimeStatus(f.base, { Authorization: `Bearer ${f.installationToken}` })).toBe(404);
     // The same rows under the shared better-auth agent verifier: the account token is valid, the synthetic one is not.
     const betterAuth = new AgentTokenVerifier({ reader: f.store.machineCredentialReader(), now: () => Date.now() });
     expect(betterAuth.verify("agent_token", accountToken)).toMatchObject({ identity: { path: "agent_token", credentialId: tokenId } });
@@ -323,18 +320,16 @@ describe("installation token mode across transports", () => {
     const actor = f.authentication.authenticateInstallation(f.installationToken)!;
     const rotated = f.authentication.rotateToken("test").token;
 
-    expect((await fetch(`${f.base}/api/dashboard`, { headers: { "X-Worktree-Control-Token": f.installationToken } })).status).toBe(401);
-    expect((await fetch(`${f.base}/api/dashboard`, { headers: { "X-Worktree-Control-Token": rotated } })).status).toBe(200);
-    // Long-lived consumers such as SSE filters recheck the actor and lose knowledge access at once.
+    expect(await runtimeStatus(f.base, { "X-Worktree-Control-Token": f.installationToken })).toBe(401);
+    expect(await runtimeStatus(f.base, { "X-Worktree-Control-Token": rotated })).toBe(404);
+    // A holder of the earlier actor is rechecked and loses knowledge access at once.
     expect(() => f.identity.authorizeKnowledge(actor, f.project.id, "knowledge:read")).toThrow("Nieprawidłowe lub nieaktywne poświadczenie.");
   });
 
   it("requires no credentials in open mode, serves the anonymous installation authority on the runtime surfaces and keeps the retired routes and tools closed", async () => {
     const f = await setup("open");
-    const opened = await fetch(`${f.base}/api/dashboard`);
-    expect(opened.status).toBe(200);
-    const dashboard = await opened.json() as { authentication: { mode: string; listen: string } };
-    expect(dashboard.authentication).toEqual({ mode: "open", listen: "127.0.0.1:0" });
+    expect(await runtimeStatus(f.base)).toBe(404);
+    expect(await (await fetch(`${f.base}/api/auth/status`)).json()).toMatchObject({ mode: "open" });
     // Grants were never a boundary for anonymous callers, and the retired Knowledge envelope and identity
     // administration are no fallback for them either: the same terminal 404, with or without an ignored credential.
     const before = f.store.getKnowledgeProject(f.project.id);
@@ -382,7 +377,7 @@ describe("installation token mode across transports", () => {
 
     const anonymous = f.authentication.anonymousInstallation()!;
     f.authentication.setMode("token", "test");
-    expect((await fetch(`${f.base}/api/dashboard`)).status).toBe(200);
+    expect(await runtimeStatus(f.base)).toBe(404);
     await f.mcp.close(); await f.web.close(); await f.service.shutdown();
     const nextStore = new SqliteStateStore(f.databasePath);
     cleanups.push(() => nextStore.close());
@@ -390,12 +385,11 @@ describe("installation token mode across transports", () => {
     const nextIdentity = new IdentityService(nextStore, undefined, undefined, undefined, nextAuth);
     expect(nextAuth.anonymousInstallation()).toBeNull();
     expect(() => nextIdentity.authorizeKnowledge(anonymous, f.project.id, "knowledge:read")).toThrow("Nieprawidłowe lub nieaktywne poświadczenie.");
-    const nextWeb = createControllerServer({ service: f.service, authentication: nextAuth, identity: nextIdentity,
-      events: f.events, webRoot: ".", host: "127.0.0.1", port: 0, accessToken: "pairing",
-      mcpStatus: () => ({ phase: "disabled", endpoint: null, transport: "streamable-http", network: "loopback", authentication: "bearer", activeSessions: 0 }) });
+    const nextWeb = createControllerServer({ authentication: nextAuth, identity: nextIdentity,
+      webRoot: ".", host: "127.0.0.1", port: 0, accessToken: "pairing" });
     await new Promise<void>(resolve => nextWeb.server.listen(0, "127.0.0.1", resolve));
     cleanups.push(() => nextWeb.close());
-    expect((await fetch(`http://127.0.0.1:${(nextWeb.server.address() as AddressInfo).port}/api/dashboard`)).status).toBe(401);
+    expect(await runtimeStatus(`http://127.0.0.1:${(nextWeb.server.address() as AddressInfo).port}`)).toBe(401);
   });
 
   it.each(["open", "token"] as const)("refuses the retired Knowledge lifecycle and identity CLI commands against a %s-mode controller before any credential, request or store (D3-3b)", async mode => {
@@ -455,26 +449,23 @@ describe("installation token mode across transports", () => {
     await expect((await f.mcpClient(f.installationToken)).listTools()).resolves.toMatchObject({ tools: [] });
   });
 
-  it("ends live MCP sessions and event streams when the admin channel changes the policy", async () => {
+  it("ends live MCP sessions and disconnects the event streams when the admin channel changes the policy", async () => {
     const f = await setup();
     const client = await f.mcpClient(f.installationToken);
     await expect(client.listTools()).resolves.toMatchObject({ tools: [] });
-    const stream = await fetch(`${f.base}/api/events`, { headers: { "X-Worktree-Control-Token": f.installationToken } });
-    expect(stream.status).toBe(200);
-    const reader = stream.body!.getReader();
-    await reader.read();
-
+    // The mounted streams' own end at a policy change is in transports/events-subscribe-route.test.ts.
+    const disconnectEvents = vi.fn();
     const admin = authenticationAdminHandler({
       authentication: f.authentication,
       closeMcpSessions: () => f.mcp.closeSessions(),
-      disconnectEvents: () => f.events.disconnectAll(),
+      disconnectEvents,
     });
     expect(await admin({ command: "status" })).toMatchObject({ mode: "token" });
     await expect(client.listTools()).resolves.toMatchObject({ tools: [] });
 
+    expect(disconnectEvents).not.toHaveBeenCalled();
     const rotated = await admin({ command: "token rotate" }) as { token: string };
-    let ended = false;
-    while (!ended) ended = (await reader.read()).done;
+    expect(disconnectEvents).toHaveBeenCalledOnce();
     await expect(client.listTools()).rejects.toThrow();
     const fresh = await f.mcpClient(rotated.token);
     await expect(fresh.listTools()).resolves.toMatchObject({ tools: [] });

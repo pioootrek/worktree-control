@@ -12,7 +12,6 @@ import { projectRegistrationFixture } from "./project-registration-fixture";
 import { ProcessManager } from "./process-manager";
 import { createControllerServer } from "./http-server";
 import { createMcpControllerServer } from "./mcp-http-server";
-import { EventStream } from "./events";
 import { runDevVaultCommand } from "../cli/dev-vault";
 import { DevVaultError, DevVaultOperations } from "./modules/dev-vault";
 import { devVaultFailure } from "./transports/dev-vault";
@@ -30,15 +29,13 @@ async function setup(mode: "token" | "open" = "token") {
   const f = vaultFixture(); cleanups.push(() => f.close());
   const authentication = f.authentication, installationToken = f.installationToken;
   if (mode === "open") authentication.setMode(mode, "fixture");
-  const events = new EventStream(); cleanups.push(() => events.close());
   const diagnostics: unknown[] = [];
   const processes = new ProcessManager(), lifecycle = new ProjectLifecycle(f.store, processes);
   const service = new ControlService(f.store, { list: vi.fn(() => { throw new Error("Vault must not inspect or run source"); }) } as never,
     processes, undefined, undefined, undefined, undefined, undefined, undefined, lifecycle);
   const vault = new DevVaultOperations(f.productVault, lifecycle);
-  const web = createControllerServer({ service, identity: f.identity, authentication, devVault: vault, events,
-    webRoot: f.root, host: "127.0.0.1", port: 0, accessToken: "legacy-pairing",
-    mcpStatus: () => ({ phase: "disabled", endpoint: null, transport: "streamable-http", network: "loopback", authentication: "bearer", activeSessions: 0 }) });
+  const web = createControllerServer({ identity: f.identity, authentication, devVault: vault,
+    webRoot: f.root, host: "127.0.0.1", port: 0, accessToken: "legacy-pairing" });
   const mcp = createMcpControllerServer({ service, identity: f.identity, authentication, devVault: vault, port: 0, accessToken: "legacy-mcp",
     onDiagnostic: (message, details) => diagnostics.push({ message, details }) });
   for (const controller of [web, mcp]) { await new Promise<void>(resolve => controller.server.listen(0, "127.0.0.1", resolve)); cleanups.push(() => controller.close()); }

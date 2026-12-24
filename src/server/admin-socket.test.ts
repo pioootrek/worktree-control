@@ -146,7 +146,7 @@ describe("admin socket", () => {
     expect(seen).toEqual([{ command: "status" }]);
   });
 
-  it("refuses the removed test-run-admin (D3-7) and mcp-diagnostics (D3-8a) commands before any handler", async () => {
+  it("refuses the removed test-run-admin (D3-7), mcp-diagnostics (D3-8a) and project (D3-8b) commands before any handler", async () => {
     const path = join(directory(), "state", "admin.sock");
     const execute = vi.fn(() => ({ ok: true }));
     const admin = await listenAdminSocket(path, execute);
@@ -157,6 +157,8 @@ describe("admin socket", () => {
       { command: "test-run-admin", action: "stop", runId, reason: "stuck run", waitMs: 0, requestId: "request-0001" },
       { command: "test-run-admin" },
       { command: "mcp-diagnostics" },
+      { command: "project", action: "dashboard" },
+      { command: "project", action: "start", projectId: "project-1" },
     ]) {
       await expect(requestAdminSocket(path, body)).rejects.toEqual(new AdminRequestError(undefined, "Unknown admin operation."));
     }
@@ -170,7 +172,7 @@ describe("admin socket", () => {
     const admin = await listenAdminSocket(path, (body) => { seen.push((body as { command: string }).command); return { ok: true }; });
     cleanups.push(() => admin.close());
     expect(await requestAdminSocket(path, { command: "backup", padding: "x".repeat(15 * 1024) })).toEqual({ ok: true });
-    for (const command of ["project", "backup"]) {
+    for (const command of ["status", "backup"]) {
       await expect(requestAdminSocket(path, { command, padding: "x".repeat(17 * 1024) }), command).rejects.toMatchObject({ code: "invalid_input" });
     }
     expect(seen).toEqual(["backup"]);

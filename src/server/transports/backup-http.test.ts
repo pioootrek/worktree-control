@@ -9,8 +9,6 @@ import { AuthenticationService } from "@/server/modules/authentication";
 import { IdentityService } from "@/server/modules/identity";
 import { BackupOperations, RestoreOperations, backupPolicySchema } from "@/server/modules/backups";
 import { createControllerServer } from "@/server/http-server";
-import { ControlService } from "@/server/control-service";
-import { EventStream } from "@/server/events";
 import { scopedAgent } from "@/server/modules/backups/fixtures/backup-accounts";
 const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
@@ -23,7 +21,7 @@ async function fixture(actions: Array<"create" | "restore"> = [], mode: "open" |
   let maintenance = false;
   const backups = new BackupOperations(backupPolicySchema.parse({ directory: join(root, "copies"), uiActions: actions }), { databasePath: database, attachmentDirectory: join(root, "attachments"), applicationVersion: "test", source: store, estimateBytes: () => store.backupEstimateBytes(), authorize: actor => auth.isCurrentInstallationActor(actor), maintenance: () => maintenance });
   const restart = vi.fn(async () => {}), restores = new RestoreOperations(backups, database, join(root, "attachments"), { authentication: () => store.getAuthenticationPolicy(), executionMode: () => auth.mode(), enterMaintenance: () => { maintenance = true; }, restart, failure: vi.fn() });
-  const server = createControllerServer({ service: {} as ControlService, webRoot: root, events: new EventStream(), mcpStatus: () => ({ phase: "disabled", activeSessions: 0, endpoint: null, transport: "streamable-http", network: "loopback", authentication: "none" }), host: "127.0.0.1", port: 0, accessToken: "legacy-pairing", identity, authentication: auth, backups, restores, maintenance: () => maintenance });
+  const server = createControllerServer({ webRoot: root, host: "127.0.0.1", port: 0, accessToken: "legacy-pairing", identity, authentication: auth, backups, restores, maintenance: () => maintenance });
   await new Promise<void>(resolve => server.server.listen(0, "127.0.0.1", resolve));
   const base = `http://127.0.0.1:${(server.server.address() as AddressInfo).port}`;
   cleanups.push(() => rmSync(root, { recursive: true, force: true }), () => store.close(), () => backups.close(), () => server.close());

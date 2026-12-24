@@ -12,7 +12,6 @@ import { buildOperationsRuntime } from "@/server/bootstrap/operations-runtime";
 import { createControllerShutdown } from "@/server/bootstrap/controller-shutdown";
 import { acquireControllerLock } from "@/server/controller-lock";
 import type { ControlService } from "@/server/control-service";
-import { EventStream } from "@/server/events";
 import { createControllerServer } from "@/server/http-server";
 import { createHttpServerCloser } from "@/server/http-server-lifecycle";
 import { ExclusiveSqliteConnection } from "@/server/infrastructure/sqlite/exclusive-connection";
@@ -103,6 +102,7 @@ async function transports(mode: StoredMode, setup: { humans?: boolean; mcpDeadli
   const releases: Promise<MutationReleaseResult>[] = [];
   const mcpRuntime = built.supported && runner ? { ...built, runner: {
     readRelease: runner.readRelease.bind(runner), queryRelease: runner.queryRelease.bind(runner), waitRelease: runner.waitRelease.bind(runner),
+    streamRelease: runner.streamRelease.bind(runner),
     mutationRelease: ((operation, context, raw, options) => {
       const released = runner.mutationRelease(operation, context, raw, options.stage ? { ...options,
         async stage(value: Parameters<NonNullable<typeof options.stage>>[0]) { await options.stage!.call(options, value); hooks.staged?.(); } } : options);
@@ -174,9 +174,7 @@ function countWrites(t: Transports): number[] {
 async function owners(t: Transports, setup: { drainAccepted?: boolean } = {}) {
   const runtime = t.mcpRuntime as OperationsHttpRuntime;
   writeFileSync(join(t.f.root, "index.html"), "fixture");
-  const controller = createControllerServer({ service: {} as unknown as ControlService,
-    events: new EventStream(), webRoot: t.f.root, host: "127.0.0.1", port: 0, accessToken: "synthetic-pairing",
-    mcpStatus: () => ({ phase: "disabled", endpoint: null, transport: "streamable-http", network: "loopback", authentication: "none", activeSessions: 0 }),
+  const controller = createControllerServer({ webRoot: t.f.root, host: "127.0.0.1", port: 0, accessToken: "synthetic-pairing",
     operations: runtime, maintenance: () => false, admission: t.f.store.admission });
   await new Promise<void>(resolve => controller.server.listen(0, "127.0.0.1", resolve));
   cleanups.push(() => controller.close());
