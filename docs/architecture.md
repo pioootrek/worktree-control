@@ -455,7 +455,9 @@ Next.js `.next` directory. The service resolves the worktree through current
 Git discovery, verifies a regular worktree root and a Next.js dependency,
 rejects a symlinked `.next`, and refuses deletion while that worktree is
 running, reserved, or being scanned. Browser input selects the `next` cache
-kind and never supplies the deletion target. Successful, missing-directory,
+kind and never supplies the deletion target. On Linux the removal works through
+the opened, checked directories, so a path replaced meanwhile leads nowhere
+else; other systems check right before a removal by path. Successful, missing-directory,
 and rejected attempts are written to the project audit trail. Cache deletion
 is not exposed through read-only MCP.
 

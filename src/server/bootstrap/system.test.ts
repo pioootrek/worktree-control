@@ -335,6 +335,13 @@ describe("cache deletion", () => {
     const tests = vi.spyOn(f.store, "countTestRuns").mockImplementation((_phases, id) => id === undefined ? 1 : 0);
     expect(await refusal(deleteCache(f, commit))).toEqual(conflict("worktree_busy"));
     tests.mockRestore();
+    const slots = Object.getPrototypeOf(f.store.claimSlots()) as ReturnType<typeof f.store.claimSlots>, readSlot = slots.readSlot;
+    const legacy = vi.spyOn(slots, "readSlot").mockImplementation(function (this: typeof slots, id, at) {
+      const slot = readSlot.call(this, id, at);
+      return slot && id === neighbour ? { ...slot, legacyOccupied: true } : slot;
+    });
+    expect(await refusal(deleteCache(f, commit))).toEqual(conflict("worktree_busy"));
+    legacy.mockRestore();
     await f.admitted(() => sessionClaimFixture(f.store, neighbour, f.main, fixtureHolder()));
     expect(await refusal(deleteCache(f, commit))).toEqual(conflict("worktree_busy"));
     expect(commit).not.toHaveBeenCalled();

@@ -1,5 +1,6 @@
 // test-tier: heavy (durable SQLite stores)
 import { existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { open } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -329,5 +330,48 @@ describe("AllowlistedWorktreeCacheCleaner", () => {
       await expect(cleaner.remove(inspected!)).rejects.toMatchObject({ reason: "cache_directory_changed" });
       expect(existsSync(join(f.external, "keep.txt"))).toBe(true);
     }
+  });
+
+  /** Runs `effect` once, right after `remove` has compared the cache directory it opened with the inspected one. */
+  async function afterTheLastCheck(root: string, effect: () => void) {
+    const handle = await open(root);
+    const prototype = Object.getPrototypeOf(handle) as { stat(options: unknown): Promise<unknown> };
+    await handle.close();
+    const stat = prototype.stat;
+    let calls = 0;
+    vi.spyOn(prototype, "stat").mockImplementation(async function (this: typeof prototype, options) {
+      const result = await stat.call(this, options);
+      if (++calls === 2) effect();
+      return result;
+    });
+    return () => calls;
+  }
+
+  it.runIf(process.platform === "linux")("removes only what it checked when the worktree or the cache is replaced during the removal", async () => {
+    const f = worktree(), target = worktree();
+    const inspected = await cleaner.inspect(f.root, "next");
+    const checks = await afterTheLastCheck(f.root, () => { renameSync(f.root, join(f.parent, "moved")); symlinkSync(target.root, f.root); });
+    await cleaner.remove(inspected!);
+    vi.restoreAllMocks();
+    expect(checks()).toBe(2);
+    expect(existsSync(join(target.cache, "cache"))).toBe(true);
+    expect(existsSync(join(f.parent, "moved", ".next"))).toBe(false);
+
+    const g = worktree();
+    const other = await cleaner.inspect(g.root, "next");
+    await afterTheLastCheck(g.root, () => { renameSync(g.cache, join(g.parent, "moved")); symlinkSync(g.external, g.cache); });
+    await expect(cleaner.remove(other!)).rejects.toMatchObject({ code: "ENOTDIR" });
+    vi.restoreAllMocks();
+    expect(existsSync(join(g.external, "keep.txt"))).toBe(true);
+  });
+
+  it("removes the links in a cache and nothing they lead to", async () => {
+    const { root, external, cache } = worktree();
+    symlinkSync(external, join(cache, "directory-link"));
+    symlinkSync(join(external, "keep.txt"), join(cache, "cache", "file-link"));
+    symlinkSync(join(external, "missing"), join(cache, "cache", "dead-link"));
+    await cleaner.remove((await cleaner.inspect(root, "next"))!);
+    expect(existsSync(cache)).toBe(false);
+    expect(existsSync(join(external, "keep.txt"))).toBe(true);
   });
 });
