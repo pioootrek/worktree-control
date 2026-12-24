@@ -220,9 +220,13 @@ export function systemPorts(store: SqliteStateStore, options: SystemOptions): Sy
           if (storage.isBusy(registrationId, worktreePath)) throw conflict("storage_scan_active");
           if (store.countTestRuns(["queued", "running"], registrationId, worktreePath) > 0) throw conflict("tests_pending");
           // The answer names no other registration and does not tell what uses the worktree.
-          if (store.countTestRuns(["queued", "running"], undefined, worktreePath) > 0 || store.listProjects().some(({ id }) => id !== registrationId
-            && (serves(id, worktreePath) || storage.isBusy(id, worktreePath)
-              || store.claimSlots().readSlot(id, now())?.claim?.worktreePath === worktreePath))) throw conflict("worktree_busy");
+          // An unreleased legacy reservation does not say here which worktree it pins, so it counts as this one.
+          const claims = (id: string) => {
+            const slot = store.claimSlots().readSlot(id, now());
+            return slot !== null && (slot.legacyOccupied || slot.claim?.worktreePath === worktreePath);
+          };
+          if (store.countTestRuns(["queued", "running"], undefined, worktreePath) > 0 || store.listProjects().some(({ id }) =>
+            id !== registrationId && (serves(id, worktreePath) || storage.isBusy(id, worktreePath) || claims(id)))) throw conflict("worktree_busy");
         };
         return {
           release() {
@@ -248,6 +252,8 @@ export function systemPorts(store: SqliteStateStore, options: SystemOptions): Sy
                 await cleaner.remove(inspected);
               }
             } catch (error) {
+              // A refusal comes before anything is removed; any other failure can leave a part of the cache.
+              if (error instanceof CacheRefusal) measure = false;
               const reason = error instanceof CacheRefusal ? error.reason : "cache_removal_failed";
               logs.controller("worktree_cache.delete_failed", { registrationId, worktreePath, cache, actor, error: String(error) });
               await audit("failed", { reason });

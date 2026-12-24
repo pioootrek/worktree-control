@@ -293,6 +293,9 @@ describe("cache deletion", () => {
     expect(existsSync(replacement)).toBe(true);
     expect(await f.audit()).toEqual([{ event: "worktree_cache.delete_failed", actor: "account:alice",
       details: { worktreePath: f.main, cache: "next", reason: "cache_directory_changed" } }]);
+    // Nothing was removed, so there is nothing to measure again.
+    expect(f.storage.isBusy(registrationId, f.main)).toBe(false);
+    expect(f.scan).not.toHaveBeenCalled();
   });
 
   it("refuses with each guard, checked after the inspection and before the commit", async () => {
@@ -335,6 +338,13 @@ describe("cache deletion", () => {
     const tests = vi.spyOn(f.store, "countTestRuns").mockImplementation((_phases, id) => id === undefined ? 1 : 0);
     expect(await refusal(deleteCache(f, commit))).toEqual(conflict("worktree_busy"));
     tests.mockRestore();
+    const slots = f.store.claimSlots();
+    const legacy = vi.spyOn(f.store, "claimSlots").mockReturnValue({ ...slots, readSlot(id, at) {
+      const slot = slots.readSlot(id, at);
+      return slot && id === neighbour ? { ...slot, legacyOccupied: true } : slot;
+    } });
+    expect(await refusal(deleteCache(f, commit))).toEqual(conflict("worktree_busy"));
+    legacy.mockRestore();
     await f.admitted(() => sessionClaimFixture(f.store, neighbour, f.main, fixtureHolder()));
     expect(await refusal(deleteCache(f, commit))).toEqual(conflict("worktree_busy"));
     expect(commit).not.toHaveBeenCalled();

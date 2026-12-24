@@ -408,6 +408,12 @@ describe("retained writes", () => {
     expect(after.calls.filter(entry => entry === "effect")).toHaveLength(1);
   });
 
+  it.each(RETAINED)("%s never reports a port's own refusal after the commit as one before it", async id => {
+    const f = fixture(), alice = f.caller("alice", "maintainer");
+    f.hooks.committed = () => { throw new OperationError("conflict", "cache_directory_changed"); };
+    expect(await f.call(id, alice.context, inputs[id], "key-1")).toMatchObject(refusal("outcome_unknown", "cache_directory_changed", "unknown"));
+  });
+
   it.each(RETAINED)("%s refuses a stale expectedMappingVersion before its commit", async id => {
     const f = fixture(), alice = f.caller("alice", "maintainer");
     expect(await f.call(id, alice.context, { ...inputs[id], expectedMappingVersion: 4 })).toMatchObject(refusal("conflict", "mapping_version_conflict"));

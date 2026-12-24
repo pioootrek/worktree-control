@@ -1,5 +1,6 @@
-import { lstat, opendir, readFile, rm } from "node:fs/promises";
-import { relative, resolve, sep } from "node:path";
+import { constants } from "node:fs";
+import { lstat, open, opendir, readdir, readFile, rm, rmdir, unlink, type FileHandle } from "node:fs/promises";
+import { basename, relative, resolve, sep } from "node:path";
 
 import type { SafeCacheKind, WorktreeStorageSnapshot } from "@/shared/contracts";
 import type { StateStore, WorktreeStorageSample } from "./state-store";
@@ -20,7 +21,11 @@ interface InspectedDirectory { readonly path: string; readonly dev: bigint; read
 export interface WorktreeCacheCleaner {
   /** Reads only. Null when the worktree has no cache directory; refuses everything that is not one. */
   inspect(worktreePath: string, cache: SafeCacheKind): Promise<InspectedCache | null>;
-  /** Refuses unless the worktree and the directory are still the inspected ones, then removes the directory. */
+  /**
+   * Refuses unless the worktree and the directory are still the inspected ones, then removes the directory. On Linux the
+   * removal works through the checked directories themselves, so a path replaced meanwhile leads nowhere else. Other
+   * systems have no such path: there the check comes right before the removal.
+   */
   remove(inspected: InspectedCache): Promise<void>;
 }
 
@@ -48,6 +53,49 @@ async function realDirectory(path: string, refusal: CacheRefusalReason): Promise
   return { path, dev: stats.dev, ino: stats.ino };
 }
 
+const errorCode = (error: unknown) => (error as NodeJS.ErrnoException).code ?? "";
+/** Linux resolves this path to the opened directory, whatever its former path names by now. */
+const anchored = (directory: FileHandle) => `/proc/self/fd/${directory.fd}`;
+const openDirectory = (path: string) => open(path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+
+async function openInspected(path: string, expected: InspectedDirectory): Promise<FileHandle> {
+  const changed = () => new CacheRefusal("cache_directory_changed");
+  const directory = await openDirectory(path).catch((error: unknown) => {
+    throw ["ENOENT", "ENOTDIR", "ELOOP"].includes(errorCode(error)) ? changed() : error;
+  });
+  try {
+    const { dev, ino } = await directory.stat({ bigint: true });
+    if (dev !== expected.dev || ino !== expected.ino) throw changed();
+    return directory;
+  } catch (error) {
+    await directory.close();
+    throw error;
+  }
+}
+
+/** Empties an opened directory and follows no link: an entry that turns into one while this runs ends the removal. */
+async function emptyDirectory(directory: FileHandle): Promise<void> {
+  for (const entry of await readdir(anchored(directory), { withFileTypes: true })) {
+    const path = `${anchored(directory)}/${entry.name}`;
+    if (!entry.isDirectory()) {
+      await unlink(path).catch((error: unknown) => { if (errorCode(error) !== "ENOENT") throw error; });
+      continue;
+    }
+    const child = await openDirectory(path);
+    try { await removeOpened(child, path); } finally { await child.close(); }
+  }
+}
+
+async function removeOpened(directory: FileHandle, path: string): Promise<void> {
+  for (let attempt = 0; ; attempt++) {
+    await emptyDirectory(directory);
+    try { return await rmdir(path); } catch (error) {
+      // A process that still writes into the cache can add an entry in between.
+      if (attempt === 2 || !["ENOTEMPTY", "EEXIST"].includes(errorCode(error))) throw error;
+    }
+  }
+}
+
 export class AllowlistedWorktreeCacheCleaner implements WorktreeCacheCleaner {
   async inspect(worktreePath: string, cache: SafeCacheKind): Promise<InspectedCache | null> {
     const worktree = await realDirectory(resolve(worktreePath), "worktree_not_a_directory");
@@ -65,6 +113,16 @@ export class AllowlistedWorktreeCacheCleaner implements WorktreeCacheCleaner {
   }
 
   async remove({ worktree, directory }: InspectedCache): Promise<void> {
+    if (process.platform === "linux") {
+      const parent = await openInspected(worktree.path, worktree);
+      try {
+        const path = `${anchored(parent)}/${basename(directory.path)}`;
+        const cache = await openInspected(path, directory);
+        try { return await removeOpened(cache, path); } finally { await cache.close(); }
+      } finally {
+        await parent.close();
+      }
+    }
     for (const expected of [worktree, directory]) {
       const current = await realDirectory(expected.path, "cache_directory_changed");
       if (!current || current.dev !== expected.dev || current.ino !== expected.ino) throw new CacheRefusal("cache_directory_changed");
