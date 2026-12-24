@@ -810,7 +810,7 @@ test("a preset's profile assignment and timeout are structure writes of the disc
   await page.getByRole("button", { name: en("tests.run"), exact: true }).click();
   const dialog = page.getByRole("dialog");
   // The preset's script and adapter come from its ID.
-  await expect(dialog.getByRole("combobox", { name: en("tests.preset"), exact: true })).toContainText("test · node");
+  await expect(dialog.getByLabel(en("tests.preset"), { exact: true })).toContainText("test · node");
   await dialog.getByText(en("testView.advanced"), { exact: true }).click();
   const profile = dialog.getByRole("combobox", { name: en("testProfile.label"), exact: true });
   await expect(profile).toContainText(en("testProfile.automatic"));
