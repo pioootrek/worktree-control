@@ -339,6 +339,8 @@ const APPROVED_IMPORTERS: Readonly<Record<string, string>> = Object.freeze({
   "tests/integration/backup-operations.test.ts": "D3-8b integration test types the released project list by the shared contract only; not a production importer",
   "tests/integration/knowledge-flow.test.ts": "D3-8b integration test types the released project list by the shared contract only; not a production importer",
   "tests/integration/multi-project-switching.test.ts": "D3-8b integration test types the released project status by the shared contract only; not a production importer",
+  "src/features/shell/views.ts": "D3-8c view list types the permission a view needs by the shared contract only; never the module or a server path",
+  "src/features/shell/current-worktree.test.ts": "D3-8c current worktree test types its trees by the shared contract only; not a production importer",
   "tests/ui/configuration-fixture.ts": "D3-8b UI fixture types its released registration facts by the shared contract only; test support, not a production importer",
 });
 /**
@@ -492,6 +494,8 @@ const NARROW_IMPORTERS: Readonly<Record<string, readonly string[]>> = Object.fre
   "tests/integration/backup-operations.test.ts": ["src/shared/contracts/operations.ts"],
   "tests/integration/knowledge-flow.test.ts": ["src/shared/contracts/operations.ts"],
   "tests/integration/multi-project-switching.test.ts": ["src/shared/contracts/operations.ts"],
+  "src/features/shell/views.ts": ["src/shared/contracts/operations.ts"],
+  "src/features/shell/current-worktree.test.ts": ["src/shared/contracts/operations.ts"],
   "tests/ui/configuration-fixture.ts": ["src/shared/contracts/operations.ts"],
 });
 /** D1c-2 browser coordination helper: it imports nothing, so neither the module, the contract nor any server path. */

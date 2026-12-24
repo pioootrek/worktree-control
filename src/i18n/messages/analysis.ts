@@ -438,9 +438,7 @@ const en: Record<keyof typeof pl, string> = {
   "analysis.caveat.timing": "Missing timings stay empty; nothing is estimated from clock times.",
   "analysis.caveat.resources": "Memory and CPU are sampled peaks, not exact totals. Each run's sampling quality decides whether a difference is shown.",
   "analysis.caveat.singlePair": "One pair of runs cannot show a lasting speed-up or slow-down.",
-};
-
-export const analysis = { pl, en   "analysis.howMeasured": "How this is measured",
+  "analysis.howMeasured": "How this is measured",
   "analysis.verdict.passedTime": "{passed} of {total} runs passed. A typical run takes {time}.",
   "analysis.verdict.passed": "{passed} of {total} runs passed. Their time was not measured.",
   "analysis.verdict.time": "A typical run with the chosen result takes {time}.",
@@ -453,3 +451,5 @@ export const analysis = { pl, en   "analysis.howMeasured": "How this is measured
   "analysis.compare.sameTime": "Both runs took the same time.",
   "analysis.compare.noTime": "The times of these runs cannot be compared.",
 };
+
+export const analysis = { pl, en };
