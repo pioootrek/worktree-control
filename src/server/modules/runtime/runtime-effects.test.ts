@@ -117,7 +117,9 @@ function harness(options: Options = {}) {
     },
   };
   let capacityHeld = false;
+  const maintained = new Set<string>();
   const lifecycle = {
+    underMaintenance: (path: string) => { admitted("underMaintenance"); return maintained.has(path); },
     acquireCapacity: () => { admitted("acquireCapacity"); if (options.capacity === false) throw new Error("limit"); capacityHeld = true; events.push("capacity"); },
     releaseCapacity: () => { capacityHeld = false; events.push("capacity-release"); },
     // As the lifecycle counts: a pending (re)start or an owned process tree, a failed one whose cleanup is unconfirmed included.
@@ -151,7 +153,7 @@ function harness(options: Options = {}) {
     },
     slotSwitched(answer) { events.push("slot-switched"); switched.push(answer); },
   };
-  return { effects, gate, admission, events, state, rechecks, decisions, refusals, switched, audits, capacity: () => capacityHeld, stored: () => stored };
+  return { effects, gate, admission, events, state, rechecks, decisions, refusals, switched, audits, maintained, capacity: () => capacityHeld, stored: () => stored };
 }
 
 const steps = (events: string[]) => events.filter(event => event !== "changed");
@@ -160,6 +162,36 @@ async function refused(promise: Promise<unknown>): Promise<unknown> {
   try { await promise; } catch (error) { return error; }
   throw new Error("expected a refusal");
 }
+
+describe("a worktree whose cache is being deleted", () => {
+  const BUSY = { category: "conflict", reason: "worktree_busy" };
+
+  it("refuses a start, restart and switch to it before the commit point", async () => {
+    for (const act of ["start", "restart", "switch"] as const) {
+      const h = harness({ project: { selectedWorktreePath: MAIN } });
+      h.maintained.add(MAIN);
+      expect(await refused(h.effects[act]({ registrationId: REG, worktreePath: MAIN, pin: EMPTY }, h.gate)), act).toMatchObject(BUSY);
+      expect(h.events, act).not.toContain("commit");
+      expect(h.events, act).not.toContain(`spawn:${MAIN}`);
+      expect(h.capacity(), act).toBe(false);
+    }
+  });
+
+  it("spawns nothing when the deletion begins between the commit point and the spawn", async () => {
+    const h = harness();
+    const commit = h.gate.commit.bind(h.gate);
+    h.gate.commit = async () => { await commit(); h.maintained.add(MAIN); };
+    expect(await refused(h.effects.start({ registrationId: REG, worktreePath: MAIN, pin: EMPTY }, h.gate))).toMatchObject(BUSY);
+    expect(h.events).not.toContain(`spawn:${MAIN}`);
+    expect(h.capacity()).toBe(false);
+  });
+
+  it("does not stand in the way of another worktree", async () => {
+    const h = harness();
+    h.maintained.add(OTHER);
+    expect(await h.effects.start({ registrationId: REG, worktreePath: MAIN, pin: EMPTY }, h.gate)).toMatchObject({ outcome: "completed" });
+  });
+});
 
 describe("runtime.start", () => {
   it("probes the port and reserves capacity before the commit point, then decides and compares the pin inside the spawn hook", async () => {

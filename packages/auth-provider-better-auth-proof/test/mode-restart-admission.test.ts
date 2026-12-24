@@ -11,7 +11,6 @@ import { authenticationAdminHandler } from "@/server/authentication-admin";
 import { createControllerShutdown } from "@/server/bootstrap/controller-shutdown";
 import { ControlService } from "@/server/control-service";
 import { acquireControllerLock } from "@/server/controller-lock";
-import type { DirectoryBrowser } from "@/server/directory-browser";
 import { EventStream } from "@/server/events";
 import { createControllerServer } from "@/server/http-server";
 import { SqliteStateStore } from "@/server/infrastructure/sqlite";
@@ -80,7 +79,7 @@ async function boot(root: string, paths: AppPaths) {
   const events = new EventStream(store.admission);
   let maintenance = false;
   const controller = createControllerServer({ service, identity, authentication, admission: store.admission,
-    events, directoryBrowser: {} as DirectoryBrowser, webRoot: root, host: "127.0.0.1", port: 0, accessToken: "legacy-pairing",
+    events, webRoot: root, host: "127.0.0.1", port: 0, accessToken: "legacy-pairing",
     maintenance: () => maintenance,
     mcpStatus: () => ({ phase: "running", endpoint: null, transport: "streamable-http", network: "loopback", authentication: authentication.mode() === "open" ? "none" : "bearer", activeSessions: 0 }) });
   const mcp = createMcpControllerServer({ service, identity, authentication, port: 0, accessToken: "legacy-mcp" });

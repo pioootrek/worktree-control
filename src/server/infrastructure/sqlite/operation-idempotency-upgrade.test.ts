@@ -1,3 +1,4 @@
+// test-tier: heavy (durable SQLite migrations)
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";

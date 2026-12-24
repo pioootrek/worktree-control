@@ -5,7 +5,6 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import { createControllerServer } from "./http-server";
 import { createMcpControllerServer } from "./mcp-http-server";
 import { EventStream } from "./events";
-import { DirectoryBrowser } from "./directory-browser";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -17,6 +16,7 @@ import { testRunPorts } from "./bootstrap/test-runs";
 import { ControlService } from "./control-service";
 import { SystemGitWorktreeReader } from "./git-worktrees";
 import { nullLogWriter } from "./log-writer";
+import { ProjectLifecycle } from "./modules/lifecycle";
 import { knowledgeFixture } from "./modules/operations/knowledge-writes-fixture";
 import type { RuntimeClaimPin, RuntimeEffectGate } from "./modules/runtime";
 import { ProcessManager } from "./process-manager";
@@ -48,13 +48,14 @@ function fixture(godot = true) {
   const processes = new ProcessManager(); cleanup.push(() => processes.stopAll());
   const start = vi.spyOn(processes, "start"), stop = vi.spyOn(processes, "stop");
   const manager = new TestJobManager(store, nullLogWriter); cleanup.push(() => manager.shutdown());
-  const service = new ControlService(store, git, processes, undefined, undefined, undefined, undefined, new ProjectTestCommandResolver(), manager);
+  const lifecycle = new ProjectLifecycle(store, processes);
+  const service = new ControlService(store, git, processes, undefined, undefined, undefined, undefined, new ProjectTestCommandResolver(), manager, lifecycle);
   store.setServerCapacitySettings({ enabled: true, limit: 1 });
   const registrations = projectRegistrationFixture({ build: buildOperationsRuntime, store, service, git });
   // The runtime effects of `runtime.*` (D3-5), as bootstrap's `runtimeLifecycle` builds them from this service.
   const portInUse = vi.fn(async () => false);
   const effects = service.runtimeEffects({ git, processes, portInUse });
-  return { root, repository, store, service, start, stop, processes, registrations, effects, portInUse };
+  return { root, repository, store, service, capacity: () => lifecycle.capacityStatusCompact(), start, stop, processes, registrations, effects, portInUse };
 }
 
 /** An empty slot as the definitions pin it. */
@@ -106,7 +107,7 @@ describe("verification-only application workflow", () => {
     expect(f.portInUse).not.toHaveBeenCalled();
     expect(f.store.claimSlots().readSlot(project.id, Date.now())?.claim ?? null).toBeNull();
     expect(f.store.getProject(project.id)?.selectedWorktreePath).toBe(selected);
-    expect(f.service.serverCapacity()).toMatchObject({ used: 0, available: 1, holders: [] });
+    expect(f.capacity()).toMatchObject({ used: 0, available: 1, holders: [] });
     expect(f.start).not.toHaveBeenCalled(); expect(f.stop).not.toHaveBeenCalled();
     await expect(f.processes.start(f.store.getProject(project.id)!, f.repository)).rejects.toThrow("no managed server");
     // A live session claim on the registration changes nothing: the same refusal before any decision or capacity.
@@ -120,7 +121,7 @@ describe("verification-only application workflow", () => {
       await expect(run(gate)).rejects.toMatchObject(refusal);
       expect(gate.calls).toEqual([]);
     }
-    expect(f.service.serverCapacity()).toMatchObject({ used: 0, available: 1, holders: [] });
+    expect(f.capacity()).toMatchObject({ used: 0, available: 1, holders: [] });
     expect(f.store.getProject(project.id)?.selectedWorktreePath).toBe(selected);
     expect(f.start).toHaveBeenCalledTimes(1); // The direct defensive start above refused before spawn.
     expect(f.stop).not.toHaveBeenCalled();
@@ -145,7 +146,6 @@ describe("verification-only application workflow", () => {
     expect(history.items.map(item => item.summary.presetId).sort()).toEqual(["godot:check", "godot:export-macos"]);
     expect(released(await caller.call("test_run.metrics", filter)).selection.matched).toBe(2);
     expect(await f.admitted(() => f.store.claimSlots().readSlot(w.registrationId, f.clock.now)?.claim ?? null)).toBeNull();
-    expect(await f.admitted(() => w.service.serverCapacity().used)).toBe(0);
     // Another session's claim still protects worktree isolation even when there is no runtime.
     const other = await w.open("mcp", f.installationSecret);
     released(await other.invoke("claim.acquire", { registrationId: w.registrationId, worktreePath: w.repository }));
@@ -159,7 +159,7 @@ describe("verification-only application workflow", () => {
 describe("verification-only HTTP/MCP handlers", () => {
   it("keeps the retired claim, runtime and test routes and tools closed", async () => {
     const f = fixture();
-    const http = createControllerServer({ service: f.service, directoryBrowser: new DirectoryBrowser(f.root), events: new EventStream(), webRoot: f.root, host: "127.0.0.1", port: 0, accessToken: "fixture-token",
+    const http = createControllerServer({ service: f.service, events: new EventStream(), webRoot: f.root, host: "127.0.0.1", port: 0, accessToken: "fixture-token",
       mcpStatus: () => ({ phase: "running", endpoint: null, transport: "streamable-http", network: "loopback", authentication: "bearer", activeSessions: 0 }) });
     const mcp = createMcpControllerServer({ service: f.service, port: 0, accessToken: "fixture-token" });
     for (const controller of [http, mcp]) {
@@ -178,19 +178,21 @@ describe("verification-only HTTP/MCP handlers", () => {
       const retired = await post(path, body);
       expect(retired.status, path).toBe(404); expect(await retired.json(), path).toEqual({ code: "not_found" });
     }
+    for (const path of ["godot-web", "godot-web/rebuild", "storage/refresh", "storage/cache"]) expect((await post(`/api/projects/${project.id}/${path}`, {})).status, path).toBe(404);
     const tls = await post(`/api/projects/${project.id}/tls`, { mode: "generated", keyPath: null, certPath: null, caPath: null });
     expect(tls.status).toBe(404); expect(await tls.json()).toEqual({ code: "not_found" });
     const client = new Client({ name: "godot-fixture", version: "1" }); cleanup.push(() => client.close());
     await client.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${(mcp.server.address() as AddressInfo).port}/mcp`), { requestInit: { headers: { Authorization: "Bearer fixture-token" } } }));
     const names = (await client.listTools()).tools.map(tool => tool.name);
-    for (const name of ["list_test_presets", "run_test", "get_test_run", "cancel_test_run", "wait_for_status_change", "claim_project", "renew_project_claim", "release_project_claim", "start_project", "restart_project", "stop_project"]) {
+    for (const name of ["list_test_presets", "run_test", "get_test_run", "cancel_test_run", "wait_for_status_change", "claim_project", "renew_project_claim", "release_project_claim", "start_project", "restart_project", "stop_project",
+      "configure_godot_web", "get_web_export_status", "rebuild_web_export"]) {
       expect(names).not.toContain(name);
       const retired = await client.callTool({ name, arguments: { projectId: project.id, worktreePath: f.repository, reason: "fixture", idempotencyKey: "no-server-claim" } });
       expect(retired).toMatchObject({ isError: true, content: [{ type: "text", text: `MCP error -32602: Tool ${name} not found` }] });
     }
     expect(f.store.claimSlots().readSlot(project.id, Date.now())?.claim ?? null).toBeNull();
     expect(f.store.listTestRuns()).toEqual([]);
-    expect(f.service.serverCapacity().used).toBe(0);
+    expect(f.capacity().used).toBe(0);
     expect(f.start).not.toHaveBeenCalled(); expect(f.stop).not.toHaveBeenCalled();
   });
 });

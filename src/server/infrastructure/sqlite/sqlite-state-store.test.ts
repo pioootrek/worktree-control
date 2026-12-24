@@ -1,6 +1,6 @@
 // test-tier: heavy (durable SQLite stores)
 import { configurationFixture } from "../../configuration-fixture";
-import { unmanagedFixtureDatabase } from "../../unmanaged-sqlite-fixture";
+import { ownedFixtureDatabase, unmanagedFixtureDatabase } from "../../unmanaged-sqlite-fixture";
 import { establishFixtureSecurity } from "./fixtures/protected-security";
 import { openStoreAt49 } from "./fixtures/released-schema";
 import { stripMigrationProvenance } from "./fixtures/legacy-registry";
@@ -307,8 +307,10 @@ describe("SqliteStateStore", () => {
   it("persists controller-wide server capacity settings", () => {
     const store = createStore();
     expect(store.getServerCapacitySettings()).toEqual({ enabled: false, limit: 2 });
-    store.setServerCapacitySettings({ enabled: true, limit: 3 });
+    store.setServerCapacitySettings({ enabled: true, limit: 3 }, "principal:changed-it");
     expect(store.getServerCapacitySettings()).toEqual({ enabled: true, limit: 3 });
+    expect(ownedFixtureDatabase(store).prepare("SELECT actor FROM controller_audit_events WHERE event_type='server_capacity.updated'").all())
+      .toEqual([{ actor: "principal:changed-it" }]);
     store.close();
   });
 

@@ -59,7 +59,6 @@ export const CLI_HELP = [
   "                     grant|revoke ACCOUNT_ID --expected-revision REV [--idempotency-key KEY]; REV is account get's adminRevision;",
   "                     offline, a key is refused before any write",
   "  backup             Installation backups: create, restore, now, list, status, monitor, remote, export-project, import-project, user-cleanup",
-  "  project            Registered projects: godot-web <id>, rebuild-web <id>",
   "  doctor             Check Node.js, Git and the application state",
   "  test-run           OPERATION --input-stdin [--data-dir PATH] [--state-dir PATH] through the running controller",
   "                     test_run.enqueue, test_run.cancel (session required), test_run.read, test_run.wait, test_run.logs,",
@@ -67,6 +66,11 @@ export const CLI_HELP = [
   "                     test_run.admin_inspect, test_run.admin_stop, test_queue.read, test_queue.set",
   "                     Use --idempotency-key KEY for enqueue, cancel or administrative stop to retry the same request.",
   "                     Without a key, repeating an uncertain enqueue can start another job. Lookup takes originalKey in JSON.",
+  "  system             OPERATION --input-stdin [--data-dir PATH] [--state-dir PATH] through the running controller",
+  "                     Supply one JSON object through a pipe ({} when an operation takes no input). Presents the saved session.",
+  "                     storage.read, storage.refresh, storage.cache_delete, capacity.read, capacity.detail_read, capacity.set,",
+  "                     runtime_logs.read, diagnostics.mcp, directory.browse, godot_web.configure, godot_web.status, godot_web.rebuild",
+  "                     Use --idempotency-key KEY for storage.refresh, storage.cache_delete, godot_web.configure or godot_web.rebuild.",
   "  knowledge          Project knowledge operations and Hub imports",
   "    threads create   Operator thread write as JSON, lock-first: --project ID --title TEXT (--body TEXT | --body-file PATH|-) [--idempotency-key KEY]",
   "                     Without a key, repeating it after an uncertain answer can create a second thread; offline, a key is refused before any write",
@@ -83,7 +87,6 @@ export const CLI_HELP = [
   "                     isolate {registrations [ID], remoteIdentities [ID]}",
   "  config mcp         Print the MCP client configuration",
   "  config path        Print the database path",
-  "  mcp diagnostics    Print MCP session diagnostics of the running controller",
   "  help, --help, -h   Show this help",
   "  --version, -v      Print the version",
   "",
@@ -107,6 +110,8 @@ export const CLI_HELP = [
   "The identity command is removed with its last action, create-knowledge-project; use projects create.",
   "The legacy knowledge archive_project, restore_project and link_runtime commands are removed; use projects archive and",
   "projects restore, and projects attach for a new registration or projects move for an existing one.",
+  "The project command is removed with its last actions, godot-web and rebuild-web; use system godot_web.configure and",
+  "system godot_web.rebuild. The mcp diagnostics command is removed; use system diagnostics.mcp.",
   "",
   "Guides: README.md and docs/ in the installed package.",
 ].join("\n");
@@ -117,12 +122,30 @@ export const CLI_HELP = [
  */
 export const IDENTITY_REMOVED = "The identity command was removed. Use projects create --name NAME for a project, and the account, role and admin-role commands for accounts and roles.";
 
+/** The refusal of the removed `project` command for an action without its own replacement text. */
+export const PROJECT_REMOVED = "The project command was removed. Use the projects commands for projects and registrations, and the system command for Godot Web.";
+
+/** The removed `project` actions and their replacements. */
+export const REMOVED_PROJECT_ACTIONS: Readonly<Record<string, string>> = Object.freeze({
+  list: "project list was removed. Use: projects list",
+  add: "project add was removed. Use: projects create --name NAME --repository PATH, or projects attach PROJECT_ID --name NAME --repository PATH",
+  remove: "project remove was removed. Use: projects detach REGISTRATION_ID --expected-mapping-version N",
+  "godot-web": "project godot-web was removed. Use: system godot_web.configure --input-stdin",
+  "rebuild-web": "project rebuild-web was removed. Use: system godot_web.rebuild --input-stdin",
+});
+
+export const MCP_DIAGNOSTICS_REMOVED = "mcp diagnostics was removed. Use: system diagnostics.mcp --input-stdin";
+
 /**
- * The refusal of a removed top-level command, or null. The entry calls it before any path,
+ * The refusal of a removed command, or null. The entry calls it before any path,
  * handoff check, lock, store, socket or network request: nothing is dispatched or aliased.
  */
 export function removedCommandRefusal(args: readonly string[]): string | null {
-  return args[0] === "identity" ? IDENTITY_REMOVED : null;
+  const [command, action = ""] = args;
+  if (command === "identity") return IDENTITY_REMOVED;
+  if (command === "project") return Object.prototype.hasOwnProperty.call(REMOVED_PROJECT_ACTIONS, action) ? REMOVED_PROJECT_ACTIONS[action]! : PROJECT_REMOVED;
+  if (command === "mcp" && action === "diagnostics") return MCP_DIAGNOSTICS_REMOVED;
+  return null;
 }
 
 const HELP = new Set(["help", "--help", "-h"]);

@@ -32,6 +32,7 @@ import {
   checkKnowledgeExpectations, EXPECTED_KNOWLEDGE_AGENT_TOOLS, EXPECTED_KNOWLEDGE_ATTACHMENT_IDS, EXPECTED_KNOWLEDGE_FULL_AUTHORITY_ONLY, EXPECTED_KNOWLEDGE_IDS,
   EXPECTED_KNOWLEDGE_TOOLS, EXPECTED_KNOWLEDGE_WRITES,
 } from "./knowledge-expectations-fixture";
+import { CAPACITY_TOOLS, DIAGNOSTIC_TOOLS, RUNTIME_LOGS_TOOLS, STORAGE_TOOLS } from "@/server/transports/system-expectations-fixture";
 
 const cleanups: (() => unknown | Promise<unknown>)[] = [];
 afterEach(async () => { for (const clean of cleanups.splice(0).reverse()) await clean(); vi.restoreAllMocks(); });
@@ -52,9 +53,10 @@ const PROJECT_TOOLS = ["project_archive", "project_create", "project_list", "pro
 const CLAIM_TOOLS = ["claim_acquire", "claim_release", "claim_renew"];
 const RUNTIME_TOOLS = ["runtime_metrics", "runtime_restart", "runtime_start", "runtime_stop", "runtime_switch"];
 const FULL_MCP_TOOLS = ["account_create", "account_disable", "account_enroll", "account_get", "account_list", "account_recover", "account_token_issue", "account_token_revoke",
-  "admin_role_grant", "admin_role_revoke", ...CLAIM_TOOLS, ...CONFIG_TOOLS, ...EXPECTED_KNOWLEDGE_TOOLS, ...PROFILE_TOOLS, ...PROJECT_TOOLS, "role_grant", "role_list", "role_revoke", ...RUNTIME_TOOLS,
-  "session_describe", ...TEST_CONFIG_TOOLS, ...TEST_RUN_TOOLS];
-const AGENT_MCP_TOOLS = [...CLAIM_TOOLS, ...CONFIG_TOOLS, ...EXPECTED_KNOWLEDGE_AGENT_TOOLS, ...PROFILE_TOOLS, ...PROJECT_TOOLS, ...RUNTIME_TOOLS, "session_describe", ...TEST_CONFIG_TOOLS, ...TEST_RUN_TOOLS];
+  "admin_role_grant", "admin_role_revoke", ...CAPACITY_TOOLS, ...CLAIM_TOOLS, ...CONFIG_TOOLS, ...DIAGNOSTIC_TOOLS, ...EXPECTED_KNOWLEDGE_TOOLS, ...PROFILE_TOOLS, ...PROJECT_TOOLS, "role_grant", "role_list", "role_revoke", ...RUNTIME_TOOLS,
+  ...RUNTIME_LOGS_TOOLS, "session_describe", ...STORAGE_TOOLS, ...TEST_CONFIG_TOOLS, ...TEST_RUN_TOOLS];
+const AGENT_MCP_TOOLS = [...CAPACITY_TOOLS, ...CLAIM_TOOLS, ...CONFIG_TOOLS, ...DIAGNOSTIC_TOOLS, ...EXPECTED_KNOWLEDGE_AGENT_TOOLS, ...PROFILE_TOOLS, ...PROJECT_TOOLS, ...RUNTIME_TOOLS,
+  ...RUNTIME_LOGS_TOOLS, "session_describe", ...STORAGE_TOOLS, ...TEST_CONFIG_TOOLS, ...TEST_RUN_TOOLS];
 
 type Fault = "premature_write" | "early_release" | "omit_list_authentication";
 async function fixture(mode = "open", limits?: Parameters<typeof createOperationsMcp>[0]["limits"], fault?: Fault, projectIds = ["project-a"]) {
@@ -146,7 +148,7 @@ describe("request-scoped MCP adapter", () => {
     // M†: the account, provider account, token, role and approval tools are listed for full authority (open and token) and never for an agent (better-auth).
     const full = mode !== "better-auth";
     checkKnowledgeExpectations();
-    expect(FULL_MCP_TOOLS).toHaveLength(97); expect(AGENT_MCP_TOOLS).toHaveLength(83);
+    expect(FULL_MCP_TOOLS).toHaveLength(109); expect(AGENT_MCP_TOOLS).toHaveLength(95);
     for (const id of EXPECTED_KNOWLEDGE_ATTACHMENT_IDS) expect(AGENT_MCP_TOOLS, id).toContain(`knowledge_${id.slice("knowledge.".length)}`);
     expect((await client.listTools()).tools.map(t => t.name)).toEqual(full ? FULL_MCP_TOOLS : AGENT_MCP_TOOLS);
     const result = await client.callTool({ name: "session_describe", arguments: {} });
@@ -701,6 +703,7 @@ describe("request-scoped MCP adapter", () => {
 // D3-1e (row 1.R): the three project resources are views of project.list, project.status and project.worktrees.
 const ROOT = "worktree-switcher://projects";
 const QUEUE = "worktree-switcher://tests/queue";
+const CAPACITY = "worktree-switcher://capacity";
 const viewUri = (id: string, kind: "status" | "worktrees") => `${ROOT}/${id}/${kind}`;
 const resourceRead = (uri: string, id: string | number = 7) => ({ jsonrpc: "2.0", id, method: "resources/read", params: { uri } });
 const resourceList = (cursor?: string) => ({ jsonrpc: "2.0", id: 7, method: "resources/list", ...(cursor === undefined ? {} : { params: { cursor } }) });
@@ -731,6 +734,7 @@ function writes(f: Fixture, throws?: "before output" | "after partial output") {
 describe("project resources on the request-scoped MCP adapter", () => {
   it("maps only exact view URIs and lists two URIs per non-null projectId", () => {
     expect(projectResourceTarget(QUEUE)).toEqual({ operation: "test_queue.read", input: {} });
+    expect(projectResourceTarget(CAPACITY)).toEqual({ operation: "capacity.read", input: {} });
     expect(projectResourceTarget(ROOT)).toEqual({ operation: "project.list", input: {} });
     expect(projectResourceTarget(viewUri("project-a", "status"))).toEqual({ operation: "project.status", input: { projectId: "project-a" } });
     expect(projectResourceTarget(viewUri("project-a", "worktrees"))).toEqual({ operation: "project.worktrees", input: { projectId: "project-a" } });
@@ -739,7 +743,7 @@ describe("project resources on the request-scoped MCP adapter", () => {
     expect(projectResourceTarget(`${ROOT}//worktrees`)).toEqual({ operation: "project.worktrees", input: { projectId: "" } });
     for (const uri of [`${ROOT}/`, `${ROOT}?limit=1`, `${ROOT}#top`, `${ROOT}/project-a`, `${ROOT}/project-a/status/`, `${ROOT}/project-a/status?compact=true`,
       `${ROOT}/project-a/worktrees#top`, `${ROOT}/a/b/status`, `${ROOT}/project-a/storage`, `${ROOT}/project-a/STATUS`, "WORKTREE-SWITCHER://projects/project-a/status",
-      "worktree-switcher://capacity", "worktree-switcher://tests/queue?limit=1", ` ${ROOT}`, `${ROOT} `, "worktree-switcher:/projects", ""]) {
+      "worktree-switcher://capacity/", "worktree-switcher://tests/queue?limit=1", ` ${ROOT}`, `${ROOT} `, "worktree-switcher:/projects", ""]) {
       expect(projectResourceTarget(uri), uri).toBeNull();
     }
     const item = (projectId: string | null, name: string, status: string | null) => ({ projectId, name, status, registrations: [], registrationsTruncated: false });
@@ -747,7 +751,8 @@ describe("project resources on the request-scoped MCP adapter", () => {
     const views = [{ uri: viewUri("project-b", "status"), name: "B status", mimeType: "application/json" }, { uri: viewUri("project-b", "worktrees"), name: "B worktrees", mimeType: "application/json" }];
     // A parentless item contributes no URI and never its registration's ID; the root leads the first page only.
     expect(projectResourceListing(page, true)).toEqual({ resources: [{ uri: ROOT, name: "projects", mimeType: "application/json", description: expect.any(String) },
-      { uri: QUEUE, name: "test-queue", mimeType: "application/json", description: expect.any(String) }, ...views] });
+      { uri: QUEUE, name: "test-queue", mimeType: "application/json", description: expect.any(String) },
+      { uri: CAPACITY, name: "server-capacity", mimeType: "application/json", description: expect.any(String) }, ...views] });
     expect(projectResourceListing({ ...page, nextCursor: "next" }, false)).toEqual({ resources: views, nextCursor: "next" });
     for (const bad of [null, {}, { items: {}, nextCursor: null }, { items: [], nextCursor: undefined }, { items: [], nextCursor: 1 }, { items: [{ projectId: 1, name: "x" }], nextCursor: null }]) {
       expect(() => projectResourceListing(bad, true)).toThrow(TypeError);
@@ -765,7 +770,7 @@ describe("project resources on the request-scoped MCP adapter", () => {
     expect((page.structuredContent as { items: { projectId: string; status: string }[] }).items.map(each => [each.projectId, each.status])).toEqual([["project-a", "active"], ["project-b", "archived"]]);
     const listed = await client.listResources();
     expect(listed.nextCursor).toBeUndefined();
-    expect(listed.resources.map(resource => resource.uri)).toEqual([ROOT, QUEUE, viewUri("project-a", "status"), viewUri("project-a", "worktrees"), viewUri("project-b", "status"), viewUri("project-b", "worktrees")]);
+    expect(listed.resources.map(resource => resource.uri)).toEqual([ROOT, QUEUE, CAPACITY, viewUri("project-a", "status"), viewUri("project-a", "worktrees"), viewUri("project-b", "status"), viewUri("project-b", "worktrees")]);
     expect((await client.listResourceTemplates()).resourceTemplates).toEqual(OPERATIONS_MCP_RESOURCE_TEMPLATES.map(template => ({ ...template })));
     const exact = async (uri: string, name: string, args: Record<string, unknown>) => {
       const { contents } = await client.readResource({ uri });
@@ -783,8 +788,8 @@ describe("project resources on the request-scoped MCP adapter", () => {
   it("answers JSON-RPC -32000 with the request ID: unknown and hidden alike, bad IDs and cursors by the operation's parse", async () => {
     const f = await fixture("better-auth", undefined, undefined, ["project-a", "project-b"]); await f.grant();
     const listed = await f.send(resourceList(), f.agent).reply;
-    expect(listed.body.result.resources.map((resource: { uri: string }) => resource.uri)).toEqual([ROOT, QUEUE, viewUri("project-a", "status"), viewUri("project-a", "worktrees")]);
-    for (const uri of [`${ROOT}/`, `${ROOT}/project-a/status?compact=true`, `${ROOT}/project-a`, "worktree-switcher://capacity", viewUri("missing-project", "status"),
+    expect(listed.body.result.resources.map((resource: { uri: string }) => resource.uri)).toEqual([ROOT, QUEUE, CAPACITY, viewUri("project-a", "status"), viewUri("project-a", "worktrees")]);
+    for (const uri of [`${ROOT}/`, `${ROOT}/project-a/status?compact=true`, `${ROOT}/project-a`, "worktree-switcher://capacity/", viewUri("missing-project", "status"),
       viewUri("missing-project", "worktrees"), viewUri("project-b", "status"), viewUri("project-b", "worktrees")]) {
       const reply = await f.send(resourceRead(uri, "r-1"), f.agent).reply;
       expect(reply.status, uri).toBe(200);
@@ -808,7 +813,7 @@ describe("project resources on the request-scoped MCP adapter", () => {
     expect(typeof page.nextCursor).toBe("string");
     const first = await f.send(resourceList()).reply;
     expect(first.body.result.nextCursor).toBe(page.nextCursor);
-    expect(first.body.result.resources.map((resource: { uri: string }) => resource.uri)).toEqual([ROOT, QUEUE, ...ids.slice(0, 50).flatMap(id => [viewUri(id, "status"), viewUri(id, "worktrees")])]);
+    expect(first.body.result.resources.map((resource: { uri: string }) => resource.uri)).toEqual([ROOT, QUEUE, CAPACITY, ...ids.slice(0, 50).flatMap(id => [viewUri(id, "status"), viewUri(id, "worktrees")])]);
     const second = await f.send(resourceList(page.nextCursor)).reply;
     expect(second.body.result).toEqual({ resources: [{ uri: viewUri("p50", "status"), name: "fixture status", mimeType: "application/json" }, { uri: viewUri("p50", "worktrees"), name: "fixture worktrees", mimeType: "application/json" }] });
     // The root read is the default first page, never a cursor's.
@@ -852,7 +857,7 @@ describe("project resources on the request-scoped MCP adapter", () => {
     ["a resource query", "open", resourceRead(viewUri("project-a", "worktrees"))],
     ["the resource listing", "open", resourceList()],
     ["a resource refusal", "open", resourceRead(viewUri("%41", "status"))],
-    ["an unknown resource under the witness", "open", resourceRead("worktree-switcher://capacity")],
+    ["an unknown resource under the witness", "open", resourceRead("worktree-switcher://capacity/")],
     ["a refusal before engagement", "token", list],
   ] as const;
   it.each((["before output", "after partial output"] as const).flatMap(point => torn.map(([label, mode, body]) => [point, label, mode, body] as const)))(

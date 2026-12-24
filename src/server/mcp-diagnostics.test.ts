@@ -1,6 +1,5 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { McpDiagnostics } from "./mcp-diagnostics";
-import { mcpDiagnosticsAdminHandler } from "./mcp-diagnostics-admin";
 import type { McpCloseReason, McpCoordinationDiagnostics, McpDiagnosticsResponse, McpDiagnosticsSnapshot, McpSessionDiagnostics } from "@/shared/contracts/mcp-diagnostics";
 afterEach(() => vi.useRealTimers());
 it("bounds details/history independently of exact aggregate counts and prunes history", () => {
@@ -37,12 +36,6 @@ it("caches process samples for five seconds without a sampling timer", () => {
   expect(d.snapshot().controllerProcess).not.toBe(first);
   expect(vi.getTimerCount()).toBe(0);
 });
-it("validates the exact local admin read and rejects extra fields without reading", async () => {
-  const read = vi.fn(async () => ({ mcp: null })), handler = mcpDiagnosticsAdminHandler(read);
-  for (const body of [null, [], {}, { command: "other" }, { command: "mcp-diagnostics", token: "secret" }]) expect(() => handler(body)).toThrow("Invalid MCP diagnostics request.");
-  expect(read).not.toHaveBeenCalled();
-  expect(await handler({ command: "mcp-diagnostics" })).toEqual({ mcp: null });
-});
 it("orders bounded details by claims, open responses and recent activity, and reports truncation", () => {
   const d = new McpDiagnostics();
   const entries = Array.from({ length: 40 }, () => d.create());
@@ -59,7 +52,7 @@ it("orders bounded details by claims, open responses and recent activity, and re
   expect(snapshot).toMatchObject({ truncated: 8, omittedSessions: 8, renewalsSkippedByPolicy: 1, closeReasons: { "admission-refused": 1 }, logicalSessions: 40 });
   expect(snapshot.sessions[1]).toMatchObject({ renewalsSkippedByPolicy: 1, lastQualifyingActivityAt: "2026-10-07T12:03:00.000Z" });
 });
-it("keeps the whole owner CLI reply within its 64 KiB socket bound with every detail, the full history and the shared budget at their widest", async () => {
+it("keeps the collected answer within 64 KiB with every detail, the full history and the shared budget at their widest", () => {
   // The collector's own bounds, from real observations: 32 retained details and 64 recent closures.
   const d = new McpDiagnostics();
   const entries = Array.from({ length: 100 }, () => d.create());
@@ -102,7 +95,5 @@ it("keeps the whole owner CLI reply within its 64 KiB socket bound with every de
   };
   expect(Object.keys(mcp.closeReasons)).toHaveLength(9);
   const response: McpDiagnosticsResponse = { mcp, status: "enabled", statusWaits: waits };
-  const result = await mcpDiagnosticsAdminHandler(async () => response)({ command: "mcp-diagnostics" });
-  // The admin socket answers `{ result }`; `mcp diagnostics` refuses more than 64 KiB of it (src/cli/index.ts).
-  expect(Buffer.byteLength(JSON.stringify({ result }))).toBeLessThanOrEqual(64 * 1024);
+  expect(Buffer.byteLength(JSON.stringify(response))).toBeLessThanOrEqual(64 * 1024);
 });

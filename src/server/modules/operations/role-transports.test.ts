@@ -1,4 +1,5 @@
 // test-tier: heavy (network listeners, durable SQLite stores)
+import { CAPACITY_TOOLS, DIAGNOSTIC_TOOLS, RUNTIME_LOGS_TOOLS, STORAGE_TOOLS } from "@/server/transports/system-expectations-fixture";
 import { TEST_RUN_TOOLS } from "@/server/transports/test-run-expectations-fixture";
 import { CONFIG_TOOLS, PROFILE_TOOLS, TEST_CONFIG_TOOLS } from "./configuration-expectations-fixture";
 import { createServer, request as httpRequest, type IncomingMessage, type Server as HttpServer, type ServerResponse } from "node:http";
@@ -53,10 +54,10 @@ const ROLE_TOOLS = ["admin_role_grant", "admin_role_revoke", "role_grant", "role
  * (independent fixture), the project reads with the six project and registration mutations of D3-3b (none M†), the
  * project wait after project_status (D3-3c, not M†), and describe.
  */
-const ORDINARY_TOOLS = ["claim_acquire", "claim_release", "claim_renew", ...CONFIG_TOOLS, ...EXPECTED_KNOWLEDGE_AGENT_TOOLS, ...PROFILE_TOOLS, "project_archive", "project_create", "project_list",
+const ORDINARY_TOOLS = [...CAPACITY_TOOLS, "claim_acquire", "claim_release", "claim_renew", ...CONFIG_TOOLS, ...DIAGNOSTIC_TOOLS, ...EXPECTED_KNOWLEDGE_AGENT_TOOLS, ...PROFILE_TOOLS, "project_archive", "project_create", "project_list",
   "project_restore", "project_status", "project_wait", "project_worktrees", "registration_attach", "registration_detach", "registration_move",
   // D3-5: the five runtime tools; no claim_force_release or runtime_force_stop on MCP.
-  "runtime_metrics", "runtime_restart", "runtime_start", "runtime_stop", "runtime_switch", "session_describe", ...TEST_CONFIG_TOOLS, ...TEST_RUN_TOOLS];
+  "runtime_metrics", "runtime_restart", "runtime_start", "runtime_stop", "runtime_switch", ...RUNTIME_LOGS_TOOLS, "session_describe", ...STORAGE_TOOLS, ...TEST_CONFIG_TOOLS, ...TEST_RUN_TOOLS];
 const REVISION = /^(?:0|[0-9a-f]{32})$/;
 type Reply = { status: number; body: Record<string, unknown>; headers: IncomingMessage["headers"] };
 type Row = Record<string, unknown>;

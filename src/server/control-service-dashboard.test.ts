@@ -46,8 +46,8 @@ describe("ControlService dashboard projection", () => {
       dirty: false,
     })));
     const git = { list } as unknown as GitWorktreeReader;
-    const ensureFresh = vi.fn();
-    const storage = { ensureFresh, snapshots: vi.fn(() => []), assertLifecycle: vi.fn() } as unknown as WorktreeStorageManager;
+    const reserve = vi.fn();
+    const storage = { reserve, snapshots: vi.fn(() => []), assertLifecycle: vi.fn() } as unknown as WorktreeStorageManager;
     const testCommands = new ProjectTestCommandResolver();
     const discover = vi.spyOn(testCommands, "discover").mockReturnValue([]);
     const service = new ControlService(store, git, new ProcessManager(), undefined, undefined, storage, undefined, testCommands);
@@ -70,7 +70,7 @@ describe("ControlService dashboard projection", () => {
     await Promise.all(requests);
     expect(list).toHaveBeenCalledTimes(2);
     expect(discover).not.toHaveBeenCalled();
-    expect(ensureFresh).toHaveBeenCalledTimes(2);
+    expect(reserve).not.toHaveBeenCalled();
 
     requests.length = 0;
     await vi.advanceTimersByTimeAsync(31_000);
@@ -82,7 +82,7 @@ describe("ControlService dashboard projection", () => {
     expect(requests).toHaveLength(12);
     expect(list).toHaveBeenCalledTimes(2);
     expect(discover).not.toHaveBeenCalled();
-    expect(ensureFresh).toHaveBeenCalledTimes(2);
+    expect(reserve).not.toHaveBeenCalled();
 
     const addedWorktree: Worktree = {
       path: "/repo/0/added",

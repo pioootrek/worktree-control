@@ -1,6 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ControlService } from "@/server/control-service";
-import type { DirectoryBrowser } from "@/server/directory-browser";
 import { EventStream } from "@/server/events";
 import { createControllerServer } from "@/server/http-server";
 import type { BackupOperations, RestoreOperations, UserSchedules } from "@/server/modules/backups";
@@ -24,7 +23,7 @@ function web(f: StrictProof) {
   const backupCreate = vi.fn(), scheduleCommand = vi.fn((_actor: unknown, _command: unknown) => ({ status: "fixture" }));
   const service = { dashboard: () => { throw new Error("an admission proof reached the dashboard"); } } as unknown as ControlService;
   const controller = createControllerServer({ service,
-    identity: f.identity, admission: f.store.admission, directoryBrowser: {} as DirectoryBrowser, events,
+    identity: f.identity, admission: f.store.admission, events,
     mcpStatus: () => ({ phase: "disabled", endpoint: null, transport: "streamable-http", network: "loopback", authentication: "bearer", activeSessions: 0 }),
     // Admits every caller: these proofs pin admission and body-read classification, not backup authority.
     backups: { authorize: () => undefined, create: backupCreate } as unknown as BackupOperations,

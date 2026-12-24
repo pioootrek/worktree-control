@@ -510,6 +510,27 @@ apply.
 
 Use `node:test:test-runs` for focused checks.
 
+## D3-8a storage, capacity, logs, diagnostics and Godot Web
+
+The base is `fc136828` (PR #216, schema 62). D3-8 is split on an authorization
+boundary. The first part moves
+[twelve bounded operations](authorization-contract.md#storage-capacity-logs-diagnostics-and-godot-web-d3-8)
+and brings the registry from 102 to 114. The second part adds the long-lived
+`events.subscribe` and removes the dashboard aggregate. There is no schema step.
+[Rows 5.1 to 5.3](authorization-operation-dispositions.md#5-disposition-of-every-matrix-row),
+6.1 to 6.5, 6.8, 13.1 and 13.4 apply.
+
+| Retired access | Replacement |
+| --- | --- |
+| `/api/settings/capacity`, `/api/directories`, `/api/mcp/diagnostics` | `capacity.set`, `directory.browse`, `diagnostics.mcp` |
+| Registration HTTP suffixes `storage/refresh`, `storage/cache`, `godot-web` and `godot-web/rebuild` | `storage.refresh`, `storage.cache_delete`, `godot_web.*` |
+| The remaining installation tools, scoped diagnostics tools and capacity resource on `/mcp` | The same operations on `/mcp/operations` |
+| CLI `mcp diagnostics`, `project godot-web`, `project rebuild-web` and their socket commands | `system OPERATION --input-stdin` |
+| Automatic storage measurements during dashboard refreshes | An explicit `storage.refresh` |
+
+Use `node:test:system` for focused checks. Cache deletion and Godot Web each
+need a separate review.
+
 ## Explicit deferrals and exclusions
 
 | Old path / unfinished obligation | Why it remains | Deleting or resolving step |
@@ -517,7 +538,7 @@ Use `node:test:test-runs` for focused checks.
 | `GET /api/dashboard` in `http-server.ts`, socket `dashboard` in `bootstrap/project-administration.ts` | `project-management.ts` still uses `gateway.dashboard()` for the local `doctor` report | D3-8 removes the aggregate dependency of the local report |
 | `GET /api/dashboard` and `GET /api/dashboard/live` in `http-server.ts` | `reconcile` in `features/dashboard/use-dashboard.ts` still needs the fields listed below | Remove each field with its family. D3-8 deletes the final aggregate endpoints |
 | `GET /api/events` in `http-server.ts` | `connectDashboardEvents` in `dashboard-events.ts` supplies refresh notifications to `useDashboard` | D3-8 replaces the subscription with `events.subscribe`. Events confer no authority |
-| Capacity resource on `/mcp` in `mcp-runtime.ts` and `scoped-diagnostics-tools.ts` | It is not a project read | D3-8 replaces capacity. E removes the empty router and F removes legacy mode |
+| Legacy `/mcp` in `mcp-runtime.ts` | Principals still use `dev_vault` and remote verification there. An installation finds no tool or resource | D3-9 and D3-12 replace the tools. E removes the empty router and F removes legacy mode |
 | Internal `IdentityService.describeIdentity` calls | `dev-vault-service.ts`, `UserSchedules.authorize` in `src/cli/index.ts` and `remote-verification-controller.ts` recheck existing actors | D3-9, D3-10 and D3-12 replace those readers. D3-1a retired owner sessions and preserved historical author IDs |
 | Unmounted owner UI in `src/features/dev-vault/` (`owner-connect-form.tsx`, `use-owner-session.ts`, `owner-session.ts`, `owner-signer.ts`, `project-vault.tsx` and its panels) | The dashboard shows an unavailable notice. `vault-client.ts` refuses owner access locally. Only a test double in `vault-flow.test.ts` still exercises the historical signing flow | D3-9 replaces owner proof and removes the remaining owner components when the secrets role takes over |
 | Sensitive output field allowlists (D5) and source-reading residues (D8) | different application resources and awaited effects | each affected family, with exact DTO and await-site assertions |
@@ -539,8 +560,9 @@ still supplies the following fields.
   D3-8 removes the remaining snapshot metadata and discovery diagnostics.
 - Claim details come from project reads and resource samples from
   `runtime.metrics`. D3-6 moves configuration and test presets to registration operations.
-- Test runs, history and the queue come from the D3-7 operations. D3-8 owns storage, capacity,
-  Godot web export, MCP status and the listen address of the open-mode banner.
+- Test runs, history and the queue come from the D3-7 operations. Storage, capacity
+  and Godot web export come from D3-8a. `diagnostics.mcp` also carries the MCP
+  status and the listen address, which the open-mode banner still takes from the snapshot.
   The listener kind in `session.describe` cannot supply a host and port.
 
 The deferral inventory is bounded by these deletion steps. Add each newly

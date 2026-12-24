@@ -22,7 +22,7 @@ import {
 
 interface TestRunOptions {
   jobs: TestJobManager;
-  service: Pick<ControlService, "holdRegistration" | "statusWaitPool">;
+  service: Pick<ControlService, "holdRegistration" | "statusWaitPool" | "worktreeUnderMaintenance">;
   git: Pick<GitWorktreeReader, "list" | "observe">;
   logs: Pick<LogWriter, "controller">;
   commands?: Pick<ProjectTestCommandResolver, "discover" | "resolve">;
@@ -151,6 +151,8 @@ export function testRunPorts(store: SqliteStateStore, options: TestRunOptions): 
           release: () => hold.release(),
           enqueue(identity, commit) {
             checkReservation(store, input, identity, identity.now, "commit");
+            // A cache deletion that began earlier excludes the run; a later one finds it in the queue.
+            if (service.worktreeUnderMaintenance(worktree.path)) throw conflict("worktree_busy");
             const project = store.getProject(registrationId);
             if (!project || project.repositoryPath !== repository) throw conflict("resource_changed");
             // Refused before the preset is discovered; the job manager checks again.

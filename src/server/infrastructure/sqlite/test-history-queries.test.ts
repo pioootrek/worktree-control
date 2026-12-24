@@ -16,7 +16,6 @@ import { createMcpControllerServer } from "@/server/mcp-http-server";
 import type { IdentityService } from "@/server/modules/identity";
 import { emptyRunResources, emptyTelemetry, VerificationHistoryService } from "@/server/modules/verification";
 import type { ProcessManager } from "@/server/process-manager";
-import type { DirectoryBrowser } from "@/server/directory-browser";
 import { legacySourceEvidence } from "@/server/test-source-attribution";
 import type { TestRun } from "@/shared/contracts";
 import { OwnedSqliteDatabase, SqliteStateStore } from "./index";
@@ -332,7 +331,7 @@ async function transports() {
   const actor = { principalId: "scoped-agent", principalKind: "agent" as const, credentialId: "credential", authenticationMethod: "agent_token" as const };
   const identity = { authenticateBearer: (token: string) => { if (token !== "scoped") throw Error("invalid credential"); return actor; } } as IdentityService;
   const http = createControllerServer({
-    service, directoryBrowser: {} as DirectoryBrowser, events: new EventStream(), webRoot: f.root,
+    service, events: new EventStream(), webRoot: f.root,
     host: "127.0.0.1", port: 0, accessToken: "runtime-token", identity,
     mcpStatus: () => ({ phase: "running", endpoint: null, transport: "streamable-http", network: "loopback", authentication: "bearer", activeSessions: 0 }),
   });

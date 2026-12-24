@@ -1,4 +1,5 @@
 import type { TestRunMutationId } from "../shared/contracts/test-run-operations";
+import type { SystemMutationId } from "../shared/contracts/system-operations";
 import type { ConfigurationMutationId } from "../shared/contracts/configuration-operations";
 import { closeSync, openSync, readSync, writeSync } from "node:fs";
 import type { Readable } from "node:stream";
@@ -854,7 +855,7 @@ export type AccountProviderSeams = Pick<AuthenticationAdministrationOptions, "lo
 /** One retained mutation of the lock-first CLI. */
 interface LockFirstMutation {
   operation: `knowledge.${KnowledgeOperationCommandName}` | "account.create" | "account.disable" | TokenMutationId | RoleMutationId | AccountProviderOperationId
-    | ProjectMutationId | ClaimOperationId | RuntimeMutationId | ConfigurationMutationId | TestRunMutationId;
+    | ProjectMutationId | ClaimOperationId | RuntimeMutationId | ConfigurationMutationId | TestRunMutationId | SystemMutationId;
   input: Record<string, unknown>;
   /** Sent as the `Idempotency-Key` header, or to the offline runner, which refuses it without retention. */
   key?: string;
@@ -884,7 +885,7 @@ interface LockFirstMutation {
 }
 
 export function runLifecycleMutation(mutation: Pick<LockFirstMutation, "input" | "key" | "success"> & {
-  operation: ClaimOperationId | RuntimeMutationId | ConfigurationMutationId | TestRunMutationId;
+  operation: ClaimOperationId | RuntimeMutationId | ConfigurationMutationId | TestRunMutationId | SystemMutationId;
 }, paths: AppPaths, output: ThreadsCreateOutput): Promise<void> {
   const { operation } = mutation;
   const online = operation === "runtime.force_stop" || operation === "claim.force_release" || operation === "test_run.admin_stop" ? "unbound"

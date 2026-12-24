@@ -83,6 +83,15 @@ function fixture(options: { delayMs?: number; queueLimit?: number; dropFinalized
   return { root, worktreePath, store, project, service, jobs, control, setRuntime, state, served, runs, notify, worktrees, git, logs };
 }
 
+/** A manual rebuild whose requester keeps its authority until `revoke`. */
+function manual(authorized = true) {
+  const state = { authorized };
+  return {
+    recheck: vi.fn(() => { if (!state.authorized) throw new Error("denied"); }), dropped: vi.fn(),
+    revoke: () => { state.authorized = false; },
+  };
+}
+
 describe("GodotWebService", () => {
   /** Holds the export's source preflight (the second Git observation) until released. */
   const holdPreflight = (f: ReturnType<typeof fixture>) => {
@@ -251,13 +260,15 @@ if (!existsSync(${JSON.stringify(started)})) {
 }
 `);
     chmodSync(executable, 0o755);
-    await f.service.configure(f.project.id, { exporter: { kind: "preset", preset: "Web", godotExecutable: executable }, watch: { paths: ["src"] } });
+    const configuration = parseGodotWebConfig({ exporter: { kind: "preset", preset: "Web", godotExecutable: executable }, watch: { paths: ["src"] } });
+    f.store.setProjectGodotWeb(f.project.id, f.service.resolveConfiguration(f.project, f.worktreePath, configuration), "local-user");
+    f.service.configured(f.project.id, configuration);
     f.setRuntime("running");
     await vi.waitFor(() => expect(existsSync(started)).toBe(true), { timeout: 10_000 });
     f.setRuntime("stopping");
     f.setRuntime("running", switchWorktree ? other : f.worktreePath);
     // Even a manual request while replacement initialization waits must not bypass the drain.
-    await f.service.rebuild(f.project.id);
+    expect(f.service.rebuild(f.project.id, manual())).toBe("coalesced");
     await vi.waitFor(() => expect(f.service.status(f.project.id)?.state).toBe("ready"), { timeout: 15_000 });
     const runs = f.runs();
     expect(runs).toHaveLength(2);
@@ -273,7 +284,7 @@ if (!existsSync(${JSON.stringify(started)})) {
     const good = f.service.status(f.project.id)!.current!.id;
     // Each exporter writes a watched source, so the completed output must be discarded.
     writeFileSync(join(f.worktreePath, "export.mjs"), EXPORTER.replace('mkdirSync("out",', 'writeFileSync("src/generated.gd", String(runs));\nmkdirSync("out",'));
-    await f.service.rebuild(f.project.id);
+    expect(f.service.rebuild(f.project.id, manual())).toBe("requested");
     await vi.waitFor(() => {
       expect(f.service.status(f.project.id)).toMatchObject({ state: "failed", activeRunId: null, pendingRebuild: false, lastFailure: { code: "superseded" } });
       expect(f.state()).toMatchObject({ generation: good, build: "failed", failureCode: "superseded" });
@@ -283,7 +294,14 @@ if (!existsSync(${JSON.stringify(started)})) {
     await new Promise((resolve) => setTimeout(resolve, 300));
     expect(f.runs()).toHaveLength(4);
     writeFileSync(join(f.worktreePath, "export.mjs"), EXPORTER);
-    await f.service.rebuild(f.project.id);
+    // A refused request exports nothing and leaves the pause in place.
+    const refused = manual(false);
+    f.service.rebuild(f.project.id, refused);
+    await vi.waitFor(() => expect(refused.dropped).toHaveBeenCalledOnce());
+    writeFileSync(join(f.worktreePath, "src/main.gd"), "paused");
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect(f.runs()).toHaveLength(4);
+    f.service.rebuild(f.project.id, manual());
     await vi.waitFor(() => {
       expect(f.service.status(f.project.id)?.state).toBe("ready");
       expect(f.state()).toMatchObject({ build: "idle", failureCode: null });
@@ -291,14 +309,11 @@ if (!existsSync(${JSON.stringify(started)})) {
     }, { timeout: 10_000 });
   }, 30_000);
 
-  it("returns to verification-only even with a Node manifest or missing Godot manifest", async () => {
+  it("returns to verification-only even with a Node manifest or missing Godot manifest", () => {
     const f = fixture();
     writeFileSync(join(f.worktreePath, "package.json"), JSON.stringify({ scripts: { dev: "node server.js" } }));
     rmSync(join(f.worktreePath, "project.godot"));
-    const view = await f.service.configure(f.project.id, null);
-    expect(view).toMatchObject({ godotWeb: null });
-    expect(view).not.toHaveProperty("launchPreset");
-    expect(f.store.getProject(f.project.id)).toMatchObject({ launchPreset: "none", godotWeb: null });
+    expect(f.service.resolveConfiguration(f.project, f.worktreePath, null)).toMatchObject({ launchPreset: "none", godotWeb: null });
   });
 
   it("reports initialization failure and can retry after storage recovers", async () => {
@@ -394,14 +409,104 @@ if (!existsSync(${JSON.stringify(started)})) {
 
   it("rebuilds on request only while running and coalesces with the export in flight", async () => {
     const f = fixture({ delayMs: 400 });
-    await expect(f.service.rebuild(f.project.id)).rejects.toThrow(/Start the Godot Web server/);
+    expect(f.service.previewWorktree(f.project.id)).toBeNull();
+    expect(() => f.service.rebuild(f.project.id, manual())).toThrow("No preview is running.");
     f.setRuntime("running");
     await vi.waitFor(() => expect(f.runs()[0]?.phase).toBe("running"), { timeout: 10_000 });
-    await f.service.rebuild(f.project.id);
-    await f.service.rebuild(f.project.id);
+    expect(f.service.previewWorktree(f.project.id)).toBe(f.worktreePath);
+    expect(f.service.rebuild(f.project.id, manual())).toBe("coalesced");
+    expect(f.service.rebuild(f.project.id, manual())).toBe("coalesced");
     expect(f.service.status(f.project.id)?.pendingRebuild).toBe(true);
     await vi.waitFor(() => expect(f.runs().filter((run) => run.finishedAt)).toHaveLength(2), { timeout: 15_000 });
     await new Promise((resolve) => setTimeout(resolve, 300));
     expect(f.runs()).toHaveLength(2);
+  });
+
+  it("drops only the refused one of two coalesced manual requests", async () => {
+    const f = fixture({ delayMs: 400 });
+    f.setRuntime("running");
+    await vi.waitFor(() => expect(f.runs()[0]?.phase).toBe("running"), { timeout: 10_000 });
+    const lost = manual(), kept = manual();
+    f.service.rebuild(f.project.id, lost);
+    f.service.rebuild(f.project.id, kept);
+    // The first requester loses its authority while the export in flight still runs.
+    lost.revoke();
+    await vi.waitFor(() => expect(f.runs().filter((run) => run.finishedAt)).toHaveLength(2), { timeout: 15_000 });
+    expect(lost.dropped).toHaveBeenCalledOnce();
+    expect(kept.dropped).not.toHaveBeenCalled();
+  });
+
+  it("takes at most 32 waiting manual requests and accepts more after the next export took them", async () => {
+    const f = fixture({ delayMs: 400 });
+    expect(f.service.acceptsRebuild(f.project.id)).toBe(false);
+    f.setRuntime("running");
+    await vi.waitFor(() => expect(f.runs()[0]?.phase).toBe("running"), { timeout: 10_000 });
+    for (let index = 0; index < 32; index += 1) {
+      expect(f.service.acceptsRebuild(f.project.id)).toBe(true);
+      expect(f.service.rebuild(f.project.id, manual())).toBe("coalesced");
+    }
+    expect(f.service.acceptsRebuild(f.project.id)).toBe(false);
+    expect(() => f.service.rebuild(f.project.id, manual())).toThrow("Too many rebuild requests");
+    await vi.waitFor(() => expect(f.service.acceptsRebuild(f.project.id)).toBe(true), { timeout: 10_000 });
+    await vi.waitFor(() => expect(f.runs().filter((run) => run.finishedAt)).toHaveLength(2), { timeout: 15_000 });
+  });
+
+  it("starts no export for refused manual requests alone, and automatic exports continue", async () => {
+    const f = fixture();
+    f.setRuntime("running");
+    await vi.waitFor(() => expect(f.service.status(f.project.id)?.state).toBe("ready"), { timeout: 10_000 });
+    const refused = manual(false);
+    expect(f.service.rebuild(f.project.id, refused)).toBe("requested");
+    await vi.waitFor(() => expect(refused.dropped).toHaveBeenCalledOnce());
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    expect(f.runs()).toHaveLength(1);
+    expect(f.service.status(f.project.id)).toMatchObject({ state: "ready", activeRunId: null, pendingRebuild: false, lastFailure: null });
+    writeFileSync(join(f.worktreePath, "src/main.gd"), "v2");
+    await vi.waitFor(() => expect(f.runs().filter((run) => run.finishedAt)).toHaveLength(2), { timeout: 10_000 });
+  });
+
+  it("checks a manual request again after its preparation, immediately before the run is queued", async () => {
+    const f = fixture();
+    f.setRuntime("running");
+    await vi.waitFor(() => expect(f.service.status(f.project.id)?.state).toBe("ready"), { timeout: 10_000 });
+    const request = manual();
+    const observe = f.git.observe;
+    vi.spyOn(f.git, "observe").mockImplementation(async () => { request.revoke(); return observe(); });
+    f.service.rebuild(f.project.id, request);
+    await vi.waitFor(() => expect(request.dropped).toHaveBeenCalledOnce());
+    expect(request.recheck).toHaveBeenCalledTimes(2);
+    await vi.waitFor(() => expect(f.service.status(f.project.id)).toMatchObject({ state: "ready", activeRunId: null }));
+    expect(f.runs()).toHaveLength(1);
+  });
+
+  it("reports a manual request as dropped when the preview ends while its export is prepared", async () => {
+    const f = fixture();
+    f.setRuntime("running");
+    await vi.waitFor(() => expect(f.service.status(f.project.id)?.state).toBe("ready"), { timeout: 10_000 });
+    const request = manual();
+    const observe = f.git.observe;
+    vi.spyOn(f.git, "observe").mockImplementation(async () => { f.setRuntime("stopped"); return observe(); });
+    f.service.rebuild(f.project.id, request);
+    await vi.waitFor(() => expect(request.dropped).toHaveBeenCalledOnce());
+    expect(f.runs()).toHaveLength(1);
+  });
+
+  it("never reports a queued manual request as dropped", async () => {
+    const f = fixture();
+    f.setRuntime("running");
+    await vi.waitFor(() => expect(f.service.status(f.project.id)?.state).toBe("ready"), { timeout: 10_000 });
+    const request = manual();
+    f.service.rebuild(f.project.id, request);
+    await vi.waitFor(() => expect(f.runs().filter((run) => run.finishedAt)).toHaveLength(2), { timeout: 10_000 });
+    f.setRuntime("stopped");
+    expect(request.dropped).not.toHaveBeenCalled();
+  });
+
+  it("keeps the cause of a refused queue out of the public status", async () => {
+    const f = fixture();
+    vi.spyOn(f.jobs, "enqueue").mockImplementation(() => { throw new Error("kolejka /private/path"); });
+    f.setRuntime("running");
+    await vi.waitFor(() => expect(f.service.status(f.project.id)?.lastFailure)
+      .toMatchObject({ code: "queue_rejected", message: "The export could not be queued." }), { timeout: 10_000 });
   });
 });

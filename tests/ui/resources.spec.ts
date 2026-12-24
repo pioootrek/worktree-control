@@ -1,6 +1,8 @@
 import { expect, test } from "@playwright/test";
 import { dashboardFixture, mountDashboard } from "./dashboard-fixture";
+import { translate } from "../../src/i18n/messages";
 import { selectLanguage } from "./shell-actions";
+import { systemRefusal } from "./system-fixture";
 
 function fixture() {
   const data = dashboardFixture();
@@ -67,13 +69,9 @@ test("resource details keep cleanup on the chosen project and block active workt
   const data = fixture();
   data.projects[0].runtime.phase = "running";
   data.projects[0].runtime.worktreePath = "/fixture/worktree-0";
-  const { errors } = await mountDashboard(page, data);
-  const mutations: unknown[] = [];
-  await page.route("**/api/projects/api/storage/cache", async (route) => {
-    mutations.push({ method: route.request().method(), body: route.request().postDataJSON() });
-    await route.fulfill({ json: {} });
-  });
-  await page.route("**/api/projects/api/storage/refresh", (route) => route.fulfill({ status: 503, json: { error: "Measurement fixture unavailable" } }));
+  const { errors, system } = await mountDashboard(page, data);
+  system.override = call => call.operation === "storage.refresh" ? systemRefusal("unavailable", 503, "database_unavailable") : null;
+  const deletions = () => system.calls.filter(call => call.operation === "storage.cache_delete");
   await page.getByRole("combobox", { name: /Choose project/ }).click();
   await page.getByRole("option", { name: /All projects/ }).click();
   await page.getByRole("navigation").getByRole("button", { name: "Resources", exact: true }).click();
@@ -88,16 +86,17 @@ test("resource details keep cleanup on the chosen project and block active workt
   const target = screen.getByRole("button", { name: "Resources: Fixture API · feature-0", exact: true });
   await target.click();
   await drawer.getByRole("button", { name: "Refresh measurement", exact: true }).click();
-  await expect(drawer.getByRole("alert")).toContainText("Measurement fixture unavailable");
+  await expect(drawer.getByRole("alert")).toContainText(translate("en", "projectManage.failure.retryable"));
   await drawer.getByRole("button", { name: "Delete .next", exact: true }).click();
   const confirm = page.getByRole("alertdialog");
-  await expect(confirm).toContainText("/fixture/worktree-0");
+  await expect(confirm.locator("[data-delete-target]")).toHaveText("/fixture/worktree-0/.next");
+  await expect(confirm).toContainText("Fixture API");
   await confirm.getByRole("button", { name: "Cancel", exact: true }).click();
-  expect(mutations).toEqual([]);
+  expect(deletions()).toEqual([]);
   await drawer.getByRole("button", { name: "Delete .next", exact: true }).click();
   await confirm.getByRole("button", { name: "Delete .next", exact: true }).click();
   await expect(confirm).toBeHidden();
-  expect(mutations).toEqual([{ method: "DELETE", body: { worktreePath: "/fixture/worktree-0", cache: "next" } }]);
+  expect(deletions().map(({ body }) => body)).toEqual([{ registrationId: "api", expectedMappingVersion: 1, worktreePath: "/fixture/worktree-0", cache: "next" }]);
   await page.screenshot({ path: test.info().outputPath("resource-details.png"), animations: "disabled" });
   await page.keyboard.press("Escape");
   await expect(drawer).toBeHidden();

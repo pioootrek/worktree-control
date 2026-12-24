@@ -235,8 +235,8 @@ export class RecoveryInstallation {
       requestInit: { headers: { Authorization: `Bearer ${as === "agent" ? this.agentToken : this.installationToken}` } },
     }), { timeout: 10_000 });
     const names = (await client.listTools(undefined, { timeout: 10_000 })).tools.map(tool => tool.name);
-    const required = path === "/mcp/operations" ? "test_preset_list" : as === "agent" ? "submit_remote_verification" : "get_server_capacity";
-    if (!names.includes(required)) throw new Error("fixture_mcp_tools_missing");
+    const required = path === "/mcp/operations" ? "test_preset_list" : as === "agent" ? "submit_remote_verification" : null;
+    if (required && !names.includes(required)) throw new Error("fixture_mcp_tools_missing");
     return mcp;
   }
   /**

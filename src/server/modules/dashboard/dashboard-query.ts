@@ -216,7 +216,6 @@ export class DashboardQueryService {
         entry.error = worktrees.some(({ statusError }) => statusError)
           ? "Nie udało się potwierdzić stanu co najmniej jednego worktree. Przyjęto bezpiecznie, że zawiera zmiany."
           : null;
-        this.dependencies.storage?.ensureFresh(project.id, worktrees.map(({ path }) => path));
       } catch (error) {
         entry.error = safeMessage(error);
       } finally {

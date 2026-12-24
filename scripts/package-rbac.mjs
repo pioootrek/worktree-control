@@ -16,7 +16,7 @@ import { installProductionPrefix, installedSqlite, productionInstallEnvironment 
 import { PUBLIC_BASELINE, verifyPublicBaseline } from "./package-artifact.mjs";
 import { assertReleasePair, PROVIDER_RELEASE_FILES, shrinkwrapClosure } from "./provider-release.mjs";
 import {
-  createKnowledgeAcceptance, KNOWLEDGE_ATTACHMENT_TOOLS, KNOWLEDGE_CONTENT_TOOLS, KNOWLEDGE_FULL_AUTHORITY_TOOLS, KNOWLEDGE_MODULE_URL, KNOWLEDGE_TOOLS,
+  byOperation, createKnowledgeAcceptance, KNOWLEDGE_ATTACHMENT_TOOLS, KNOWLEDGE_CONTENT_TOOLS, KNOWLEDGE_FULL_AUTHORITY_TOOLS, KNOWLEDGE_MODULE_URL, KNOWLEDGE_TOOLS,
   RETIRED_LEGACY_KNOWLEDGE, withKnowledgeOperationTools,
 } from "./package-rbac-knowledge.mjs";
 const exec = promisify(execFile);
@@ -423,7 +423,7 @@ const repositoryEvidence = [];
 /** D3-1e: every caller that exercised the project resources on /mcp/operations, and every legacy /mcp removal probe. */
 const resourceEvidence = [], legacyReadEvidence = [];
 /**
- * D3-1e (#28), D3-3b and D3-7: the removed client routes and the operations that replace them. Each route is a terminal 404,
+ * D3-1e (#28), D3-3b, D3-7 and D3-8a: the removed client routes and the operations that replace them. Each route is a terminal 404,
  * answered after the fixed cookie, credential and boundary refusals and before legacy authentication, admission or any
  * handler, whatever else the request carries. With a provider session it is the authentication boundary's 401 for an
  * unknown route, and in better-auth an installation bearer is the fixed 401 for a credential of another mode. None
@@ -449,6 +449,14 @@ const RETIRED_CLIENT_ROUTES = Object.freeze([
   { path: "/api/projects/installed-retired-registration/test-run-comparison", method: "GET", replacement: "test_run.compare" },
   { path: "/api/test-runs/installed-retired-run", method: "GET", replacement: "test_run.read and test_run.logs" },
   { path: "/api/test-runs/installed-retired-run/cancel", method: "POST", body: {}, replacement: "test_run.cancel" },
+  // D3-8a: storage, the server limit, MCP diagnostics, directory browsing and Godot Web.
+  { path: "/api/mcp/diagnostics", method: "GET", replacement: "diagnostics.mcp" },
+  { path: "/api/directories", method: "GET", replacement: "directory.browse" },
+  { path: "/api/settings/capacity", method: "POST", body: { enabled: false, limit: 2 }, replacement: "capacity.set" },
+  { path: "/api/projects/installed-retired-registration/godot-web", method: "GET", replacement: "godot_web.status and godot_web.configure" },
+  { path: "/api/projects/installed-retired-registration/godot-web/rebuild", method: "POST", body: {}, replacement: "godot_web.rebuild" },
+  { path: "/api/projects/installed-retired-registration/storage/refresh", method: "POST", body: { worktreePath: "/nonexistent/retired-route" }, replacement: "storage.refresh" },
+  { path: "/api/projects/installed-retired-registration/storage/cache", method: "DELETE", replacement: "storage.cache_delete" },
 ]);
 /** The whole answer of a removed route: no field of the old identity or runtime-read DTO, no other route's answer. */
 const RETIRED_ROUTE_ANSWERS = Object.freeze({ 404: Object.freeze({ code: "not_found" }), 401: Object.freeze({ code: "invalid_credential" }) });
@@ -897,6 +905,19 @@ async function operationOffline(mode) {
     }
     assert.deepEqual(ownerLocks(), [false, false], `cli-offline/${mode}: the refused test-run commands left no lock`);
     testRunEvidence.offline.push({ mode, invalidInput: "invalid_test_run_input", refusal: "unavailable", locksLeft: false });
+    // D3-8a: the system operations need the running controller too, and the removed commands name their replacement.
+    const offlineSystem = (operation, body) => refusal(currentCli, ["system", operation, "--input-stdin"], {}, body);
+    assert.deepEqual(await offlineSystem("runtime_logs.read", {}), operationRefusal("invalid_system_input", "invalid_request", 400, "none"), `cli-offline/${mode}: the system input is refused before any socket`);
+    for (const operation of ["capacity.read", "diagnostics.mcp"]) {
+      const refused = await offlineSystem(operation, {});
+      assert.deepEqual([refused.error.category, refused.error.status, refused.error.effect], ["unavailable", 503, null], `cli-offline/${mode}: ${operation} needs the running controller`);
+    }
+    for (const [args, answer] of REMOVED_SYSTEM_COMMANDS) {
+      const removed = await command(currentCli, args);
+      assert.deepEqual([removed.code, removed.stdout, removed.stderr.trim().split("\n").at(-1)], [1, "", answer], `cli-offline/${mode}: ${args.slice(0, 2).join(" ")} is removed`);
+    }
+    assert.deepEqual(ownerLocks(), [false, false], `cli-offline/${mode}: the refused system commands left no lock`);
+    systemEvidence.offline.push({ mode, invalidInput: "invalid_system_input", refusal: "unavailable", removedCommands: REMOVED_SYSTEM_COMMANDS.map(([args]) => args.slice(0, 2).join(" ")), locksLeft: false });
     // D2b-2 offline: no retention, so an unkeyed write runs and a keyed one answers idempotency_unavailable before any effect.
     const offlineThread = ["knowledge", "threads", "create", "--project", firstProjectId(), "--title", `Installed offline ${mode} thread`, "--body", "Written offline."];
     const offlineWritten = await json(currentCli, offlineThread);
@@ -978,6 +999,10 @@ async function operationWorker(mode, secret) {
       assert.deepEqual(await call(secret, {}, id, {}), { status: 404, body: operationRefusal("operation_not_found", "not_found", 404, "none") }, `worker/${mode} ${id}`);
     }
     testRunEvidence.worker.push({ mode, operations: TEST_RUN_OPERATIONS.length, answer: "operation_not_found" });
+    for (const id of SYSTEM_OPERATIONS) {
+      assert.deepEqual(await call(secret, {}, id, {}), { status: 404, body: operationRefusal("operation_not_found", "not_found", 404, "none") }, `worker/${mode} ${id}`);
+    }
+    systemEvidence.worker.push({ mode, operations: SYSTEM_OPERATIONS.length, answer: "operation_not_found" });
     matrixCell("worker-tls", mode, mode === "better-auth" ? "agent" : "installation", "worker", mode === "better-auth" ? "invalid_credential" : mode === "open" ? "credential_in_open_mode" : "credential_not_accepted_here", `operations-worker-${mode}`);
   });
 }
@@ -1657,16 +1682,16 @@ async function projectWaits(label, call, projectId, { visible, hidden = [], inva
 /**
  * D3-1e (row 1.R). The three project resources live on /mcp/operations as views of project.list, project.status and
  * project.worktrees; a refusal is JSON-RPC -32000 whose message is the reason and whose data is the public error. Every
- * URI outside the exact grammar is answered like a missing project: no normalization, no query alias, no capacity
- * resource (it stays on the legacy endpoint with its own family). D3-7 adds the test queue, a view of test_queue.read.
+ * URI outside the exact grammar is answered like a missing project: no normalization, no query alias. D3-7 adds the
+ * test queue, a view of test_queue.read, and D3-8a the server limit, a view of capacity.read.
  */
-const RESOURCE_ROOT = "worktree-switcher://projects", QUEUE_RESOURCE = "worktree-switcher://tests/queue";
+const RESOURCE_ROOT = "worktree-switcher://projects", QUEUE_RESOURCE = "worktree-switcher://tests/queue", CAPACITY_RESOURCE = "worktree-switcher://capacity";
 const resourceUri = (projectId, kind) => `${RESOURCE_ROOT}/${projectId}/${kind}`;
 const RESOURCE_TEMPLATES = [`${RESOURCE_ROOT}/{projectId}/status`, `${RESOURCE_ROOT}/{projectId}/worktrees`];
 const MISSING_RESOURCE = operationRefusal("resource_not_found", "not_found", 404, "none");
 const nonCanonicalUris = projectId => [`${RESOURCE_ROOT}?limit=1`, `${RESOURCE_ROOT}/`, `${RESOURCE_ROOT}/${projectId}`, `${RESOURCE_ROOT}/${projectId}/status/`,
   `${RESOURCE_ROOT}/${projectId}/status?compact=true`, `${RESOURCE_ROOT}/${projectId}/worktrees#top`, `${RESOURCE_ROOT}/${projectId}/storage`,
-  `WORKTREE-SWITCHER://projects/${projectId}/status`, "worktree-switcher://capacity", `${QUEUE_RESOURCE}/`];
+  `WORKTREE-SWITCHER://projects/${projectId}/status`, `${CAPACITY_RESOURCE}/`, `${QUEUE_RESOURCE}/`];
 /** One resource read: `{ status, body, text }` from its one JSON text item, or `{ status, body }` from its -32000 refusal. */
 async function resourceOutcome(client, uri) {
   const outcome = await client.readResource({ uri }).then(value => ({ value }), error => ({ error }));
@@ -1691,7 +1716,7 @@ const resourceRead = client => async (operation, input) => {
   return { status, body };
 };
 /**
- * The resource catalogue of one caller against its own tools: resources/list is the root, the test queue and, per visible non-null
+ * The resource catalogue of one caller against its own tools: resources/list is the root, the test queue, the server limit and, per visible non-null
  * projectId of the first project.list page, its status and worktrees URIs; the two static templates name no project;
  * every read returns exactly the text of the matching tool. Every project the caller cannot see, every registration ID
  * (never a project ID), and every non-canonical URI answers exactly like a missing project, so nothing enumerates a
@@ -1711,8 +1736,8 @@ async function projectResources(label, client) {
     assert.equal(parentless, registrations.filter(row => row.parent === null).length, `${label}: full authority sees every parentless registration as its own item`);
   } else assert.equal(parentless, 0, `${label}: only full authority sees a parentless registration`);
   const listed = await client.listResources();
-  assert.deepEqual(listed.resources.map(resource => resource.uri), [RESOURCE_ROOT, QUEUE_RESOURCE, ...visible.flatMap(id => [resourceUri(id, "status"), resourceUri(id, "worktrees")])],
-    `${label}: resources/list is the root, the queue and two URIs per visible project`);
+  assert.deepEqual(listed.resources.map(resource => resource.uri), [RESOURCE_ROOT, QUEUE_RESOURCE, CAPACITY_RESOURCE, ...visible.flatMap(id => [resourceUri(id, "status"), resourceUri(id, "worktrees")])],
+    `${label}: resources/list is the root, the queue, the server limit and two URIs per visible project`);
   assert.equal(listed.nextCursor, undefined, `${label}: the last page carries no cursor`);
   const templates = (await client.listResourceTemplates()).resourceTemplates;
   assert.deepEqual(templates.map(template => template.uriTemplate).sort(), RESOURCE_TEMPLATES, `${label}: the two static templates`);
@@ -1720,14 +1745,18 @@ async function projectResources(label, client) {
   for (const id of [...all.map(row => row.id), ...registrations.map(row => row.id)]) assert(!templateText.includes(id), `${label}: the templates name no project or registration`);
   const root = await resourceOutcome(client, RESOURCE_ROOT);
   assert.equal(root.text, page.content[0].text, `${label}: the root is the exact text of the default project_list page`);
-  // D3-7: the queue needs project:read on any project, so a caller without a visible project is refused.
-  const queue = await resourceOutcome(client, QUEUE_RESOURCE), queueTool = await client.callTool({ name: "test_queue_read", arguments: {} });
-  if (fullAuthority || visible.length) {
-    assert.notEqual(queueTool.isError, true, `${label}: test_queue_read`);
-    assert.equal(queue.text, queueTool.content[0].text, `${label}: the queue resource is the exact text of test_queue_read`);
-  } else {
-    assert.deepEqual(queue, { status: 403, body: operationRefusal("permission_denied", "forbidden", 403, "none") }, `${label}: a caller without a project reads no queue`);
-    assert.deepEqual([queueTool.isError, queueTool.structuredContent], [true, queue.body], `${label}: test_queue_read is refused alike`);
+  // D3-7 and D3-8a: the queue and the server limit need project:read on any project, so a caller without a visible project is refused.
+  const installation = {};
+  for (const [name, uri, tool] of [["queue", QUEUE_RESOURCE, "test_queue_read"], ["capacity", CAPACITY_RESOURCE, "capacity_read"]]) {
+    const read = await resourceOutcome(client, uri), called = await client.callTool({ name: tool, arguments: {} });
+    if (fullAuthority || visible.length) {
+      assert.notEqual(called.isError, true, `${label}: ${tool}`);
+      assert.equal(read.text, called.content[0].text, `${label}: the ${name} resource is the exact text of ${tool}`);
+    } else {
+      assert.deepEqual(read, { status: 403, body: operationRefusal("permission_denied", "forbidden", 403, "none") }, `${label}: a caller without a project reads no ${name}`);
+      assert.deepEqual([called.isError, called.structuredContent], [true, read.body], `${label}: ${tool} is refused alike`);
+    }
+    installation[name] = read.status;
   }
   for (const id of visible) for (const [kind, tool] of [["status", "project_status"], ["worktrees", "project_worktrees"]]) {
     const read = await resourceOutcome(client, resourceUri(id, kind)), called = await client.callTool({ name: tool, arguments: { projectId: id } });
@@ -1743,20 +1772,21 @@ async function projectResources(label, client) {
   }
   for (const uri of nonCanonicalUris(visible[0] ?? all[0]?.id ?? "missing-project")) assert.deepEqual(await resourceOutcome(client, uri), missing, `${label}: ${uri} is not a resource`);
   resourceEvidence.push({ label, fullAuthority, visible: visible.length, archivedVisible: all.filter(row => row.status === "archived" && visible.includes(row.id)).length,
-    parentlessItems: parentless, uris: listed.resources.length, templates: templates.length, queue: queue.status, exactText: 1 + visible.length * 2,
+    parentlessItems: parentless, uris: listed.resources.length, templates: templates.length, ...installation, exactText: 1 + visible.length * 2,
     hiddenProbed: hidden.length, registrationIdsProbed: probes.length - hidden.length, nonCanonical: nonCanonicalUris("x").length, answer: "resource_not_found" });
   return { visible, uris: listed.resources.map(resource => resource.uri) };
 }
 /**
- * On /mcp, the old identity, project read, claim, runtime and test-run tools are unknown tools, and the three project
- * resource forms and the queue are unknown resources. An installation session (open or token mode) keeps exactly the
- * capacity resource; an agent session either serves no resources at all or none of the project forms.
+ * On /mcp, the old identity, project read, claim, runtime, test-run and system tools are unknown tools, and every former
+ * resource is an unknown resource. An installation session (open or token mode) still answers its resource requests, with
+ * empty lists; an agent session serves no resources.
  */
 const REMOVED_LEGACY_TOOLS = ["get_identity", "list_projects", "get_project_status", "get_project_status_compact", "list_worktrees",
   "claim_project", "renew_project_claim", "release_project_claim", "start_project", "restart_project", "stop_project",
   "claim_force_release", "runtime_force_stop",
   "run_test", "get_test_run", "get_test_run_status", "get_test_run_summary", "get_test_run_logs", "cancel_test_run", "list_test_runs", "get_test_metrics",
-  "compare_test_runs", "get_test_queue", "wait_for_status_change"];
+  "compare_test_runs", "get_test_queue", "wait_for_status_change",
+  "get_runtime_logs", "get_project_storage", "get_server_capacity", "configure_godot_web", "get_web_export_status", "rebuild_web_export"];
 async function legacyProjectReadsRemoved(label, client, { installation }) {
   const names = (await client.listTools()).tools.map(tool => tool.name);
   const registrationId = observe(db => db.prepare("SELECT id FROM projects ORDER BY id LIMIT 1").get())?.id ?? MISSING_TOKEN;
@@ -1767,13 +1797,11 @@ async function legacyProjectReadsRemoved(label, client, { installation }) {
   }
   const rejection = async request => { const outcome = await request().then(value => ({ value }), error => ({ error })); assert(!("value" in outcome), `${label}: a removed resource request resolved`);
     assert(outcome.error instanceof operationsSdk.McpError, `${label}: a removed resource request rejects with an MCP error`); return outcome.error; };
-  const forms = [RESOURCE_ROOT, QUEUE_RESOURCE, resourceUri(registrationId, "status"), resourceUri(registrationId, "worktrees")];
+  const forms = [RESOURCE_ROOT, QUEUE_RESOURCE, CAPACITY_RESOURCE, resourceUri(registrationId, "status"), resourceUri(registrationId, "worktrees")];
   const served = client.getServerCapabilities()?.resources !== undefined;
-  if (installation) assert(served, `${label}: the installation keeps its capacity resource on the legacy session`);
+  if (installation) assert(served, `${label}: the installation's legacy session still answers resource requests`);
   if (served) {
-    const uris = (await client.listResources()).resources.map(resource => resource.uri).sort();
-    if (installation) assert.deepEqual(uris, ["worktree-switcher://capacity"], `${label}: only capacity remains`);
-    else assert(!uris.some(uri => uri.startsWith(RESOURCE_ROOT) || uri === QUEUE_RESOURCE), `${label}: no project or queue resource remains`);
+    assert.deepEqual((await client.listResources()).resources, [], `${label}: no resource remains`);
     assert.deepEqual((await client.listResourceTemplates()).resourceTemplates, [], `${label}: no project resource template remains`);
     // The SDK server sends its McpError's prefixed message, and the SDK client prefixes it again (SDK 1.30.0).
     for (const uri of forms) {
@@ -1787,7 +1815,7 @@ async function legacyProjectReadsRemoved(label, client, { installation }) {
     }
   }
   legacyReadEvidence.push({ label, removedTools: REMOVED_LEGACY_TOOLS, toolAnswer: "unknown tool (-32602 in an isError result)",
-    resources: served ? (installation ? ["worktree-switcher://capacity"] : "no project or queue resource") : "not served",
+    resources: served ? "served, none listed" : "not served",
     projectForms: served ? "unknown resource (-32602)" : "method not found (-32601)" });
 }
 const cookieJar = () => {
@@ -1940,22 +1968,35 @@ const TEST_RUN_TOOLS = ["test_queue_read", "test_queue_set", "test_run_admin_ins
 const TEST_RUN_OPERATIONS = TEST_RUN_TOOLS.map(name => name.replace(/^(test_run|test_queue)_/, "$1."));
 /** D3-7 installed evidence: run IDs, output and commands never enter it. */
 const testRunEvidence = { worker: [], offline: [], installation: [], roles: null };
-const LOCAL_OPERATION_TOOLS = [...CLAIM_TOOLS, ...CONFIG_TOOLS, "knowledge_create_thread", ...PROFILE_TOOLS, "project_archive", "project_create", "project_list", "project_restore", "project_status", "project_wait",
-  "project_worktrees", "registration_attach", "registration_detach", "registration_move", ...RUNTIME_TOOLS, "session_describe", ...TEST_CONFIG_TOOLS, ...TEST_RUN_TOOLS];
-/** A better-auth agent lists 83 tools, including all Knowledge tools except approval. */
+/** D3-8a: the twelve system tools, in operation-ID order. None is `M†`. The groups follow their places in the catalogue. */
+const CAPACITY_TOOLS = ["capacity_detail_read", "capacity_read", "capacity_set"], STORAGE_TOOLS = ["storage_cache_delete", "storage_read", "storage_refresh"];
+const DIAGNOSTIC_TOOLS = ["diagnostics_mcp", "directory_browse", "godot_web_configure", "godot_web_rebuild", "godot_web_status"];
+const SYSTEM_TOOLS = [...CAPACITY_TOOLS, ...DIAGNOSTIC_TOOLS, "runtime_logs_read", ...STORAGE_TOOLS];
+const SYSTEM_OPERATIONS = SYSTEM_TOOLS.map(name => name.replace(/^(capacity|diagnostics|directory|godot_web|runtime_logs|storage)_/, "$1."));
+/** The removed commands and the whole last line of their refusals. */
+const REMOVED_SYSTEM_COMMANDS = Object.freeze([
+  [["project", "godot-web", "installed-retired-registration", "--disable"], "project godot-web was removed. Use: system godot_web.configure --input-stdin"],
+  [["project", "rebuild-web", "installed-retired-registration"], "project rebuild-web was removed. Use: system godot_web.rebuild --input-stdin"],
+  [["mcp", "diagnostics"], "mcp diagnostics was removed. Use: system diagnostics.mcp --input-stdin"],
+]);
+/** D3-8a installed evidence: no path, log line, address or session label enters it. */
+const systemEvidence = { worker: [], offline: [], installation: [], roles: null };
+const LOCAL_OPERATION_TOOLS = [...CAPACITY_TOOLS, ...CLAIM_TOOLS, ...CONFIG_TOOLS, ...DIAGNOSTIC_TOOLS, "knowledge_create_thread", ...PROFILE_TOOLS, "project_archive", "project_create", "project_list", "project_restore", "project_status", "project_wait",
+  "project_worktrees", "registration_attach", "registration_detach", "registration_move", ...RUNTIME_TOOLS, "runtime_logs_read", "session_describe", ...STORAGE_TOOLS, ...TEST_CONFIG_TOOLS, ...TEST_RUN_TOOLS];
+/** A better-auth agent lists 95 tools, including all Knowledge tools except approval. */
 const OPERATION_TOOLS = withKnowledgeOperationTools(LOCAL_OPERATION_TOOLS, false);
 /** D3-1b: the five role tools, like the account tools listed to full authority only (`M†`). */
 const ROLE_TOOLS = ["admin_role_grant", "admin_role_revoke", "role_grant", "role_list", "role_revoke"];
 const LOCAL_FULL_TOOLS = ["account_create", "account_disable", "account_enroll", "account_get", "account_list", "account_recover", "account_token_issue", "account_token_revoke",
-  "admin_role_grant", "admin_role_revoke", ...CLAIM_TOOLS, ...CONFIG_TOOLS, "knowledge_create_thread", ...PROFILE_TOOLS, "project_archive", "project_create", "project_list", "project_restore", "project_status", "project_wait",
-  "project_worktrees", "registration_attach", "registration_detach", "registration_move", "role_grant", "role_list", "role_revoke", ...RUNTIME_TOOLS, "session_describe", ...TEST_CONFIG_TOOLS, ...TEST_RUN_TOOLS];
-assert.deepEqual([...ACCOUNT_TOOLS, ...ROLE_TOOLS, ...LOCAL_OPERATION_TOOLS].sort(), LOCAL_FULL_TOOLS);
-/** Full authority lists 97 tools, including all 32 Knowledge tools. */
+  "admin_role_grant", "admin_role_revoke", ...CAPACITY_TOOLS, ...CLAIM_TOOLS, ...CONFIG_TOOLS, ...DIAGNOSTIC_TOOLS, "knowledge_create_thread", ...PROFILE_TOOLS, "project_archive", "project_create", "project_list", "project_restore", "project_status", "project_wait",
+  "project_worktrees", "registration_attach", "registration_detach", "registration_move", "role_grant", "role_list", "role_revoke", ...RUNTIME_TOOLS, "runtime_logs_read", "session_describe", ...STORAGE_TOOLS, ...TEST_CONFIG_TOOLS, ...TEST_RUN_TOOLS];
+assert.deepEqual([...ACCOUNT_TOOLS, ...ROLE_TOOLS, ...LOCAL_OPERATION_TOOLS].sort(byOperation), LOCAL_FULL_TOOLS);
+/** Full authority lists 109 tools, including all 32 Knowledge tools. */
 const FULL_TOOLS = withKnowledgeOperationTools(LOCAL_FULL_TOOLS, true);
-assert.equal(LOCAL_FULL_TOOLS.length, 66); assert.equal(LOCAL_OPERATION_TOOLS.length, 53); assert.equal(TEST_RUN_TOOLS.length, 14); assert.equal(KNOWLEDGE_CONTENT_TOOLS.length, 26);
+assert.equal(LOCAL_FULL_TOOLS.length, 78); assert.equal(LOCAL_OPERATION_TOOLS.length, 65); assert.equal(TEST_RUN_TOOLS.length, 14); assert.equal(SYSTEM_TOOLS.length, 12); assert.equal(KNOWLEDGE_CONTENT_TOOLS.length, 26);
 assert.equal(KNOWLEDGE_ATTACHMENT_TOOLS.length, 5); assert.equal(RETIRED_LEGACY_KNOWLEDGE.length, 37); assert.equal(PROJECT_MUTATION_TOOLS.length, 6);
-assert.deepEqual([...PROJECT_MUTATION_TOOLS].sort(), PROJECT_MUTATION_TOOLS); assert.deepEqual([...LOCAL_OPERATION_TOOLS].sort(), LOCAL_OPERATION_TOOLS);
-assert.equal(FULL_TOOLS.length, 97); assert.equal(OPERATION_TOOLS.length, 83);
+assert.deepEqual([...PROJECT_MUTATION_TOOLS].sort(), PROJECT_MUTATION_TOOLS); assert.deepEqual([...LOCAL_OPERATION_TOOLS].sort(byOperation), LOCAL_OPERATION_TOOLS);
+assert.equal(FULL_TOOLS.length, 109); assert.equal(OPERATION_TOOLS.length, 95);
 assert(PROJECT_MUTATION_TOOLS.every(name => FULL_TOOLS.includes(name) && OPERATION_TOOLS.includes(name)), "Every caller lists the six project mutations.");
 /** D3-3c: the one bounded wait, listed to every caller right after project_status (it is not `M†`). */
 const PROJECT_WAIT_TOOL = "project_wait";
@@ -1964,7 +2005,7 @@ for (const catalogue of [FULL_TOOLS, OPERATION_TOOLS]) {
 }
 /** Coordination runs on the protocol. Force release and force stop are unavailable on MCP in every mode. */
 const FORCE_OPERATIONS = ["claim.force_release", "runtime.force_stop"];
-const REGISTRY_OPERATIONS = 102, COORDINATION_OPERATIONS = 3;
+const REGISTRY_OPERATIONS = 114, COORDINATION_OPERATIONS = 3;
 assert.equal(FULL_TOOLS.length + COORDINATION_OPERATIONS + FORCE_OPERATIONS.length, REGISTRY_OPERATIONS);
 assert.deepEqual(FULL_TOOLS.filter(name => name.startsWith("knowledge_")), KNOWLEDGE_TOOLS, "Full authority lists all 32 Knowledge tools.");
 assert.deepEqual(OPERATION_TOOLS.filter(name => name.startsWith("knowledge_")), KNOWLEDGE_TOOLS.filter(name => !KNOWLEDGE_FULL_AUTHORITY_TOOLS.includes(name)),
@@ -1977,7 +2018,7 @@ knowledgeChecks.evidence.catalogue = { full: FULL_TOOLS.length, agent: OPERATION
   contentTools: KNOWLEDGE_CONTENT_TOOLS.length, attachmentTools: KNOWLEDGE_ATTACHMENT_TOOLS.length, retiredLegacy: RETIRED_LEGACY_KNOWLEDGE.length,
   projectMutationTools: PROJECT_MUTATION_TOOLS.length, registry: { operations: REGISTRY_OPERATIONS, tools: FULL_TOOLS.length, coordination: COORDINATION_OPERATIONS, excludedForce: FORCE_OPERATIONS },
   fullAuthorityOnly: KNOWLEDGE_FULL_AUTHORITY_TOOLS, order: "operation ID" };
-/** The operations catalogue of one MCP caller in `mode`: 97 tools for the installation, 83 for a better-auth agent. */
+/** The operations catalogue of one MCP caller in `mode`: 109 tools for the installation, 95 for a better-auth agent. */
 const mcpToolsFor = mode => mode === "better-auth" ? OPERATION_TOOLS : FULL_TOOLS;
 /** A syntactically valid account ID that names no principal of the fixture. */
 const MISSING_ACCOUNT = "missing-account";
@@ -2579,18 +2620,20 @@ async function rolesAgent(admin, humanId) {
     assertNoThread(`${label} neighbour`, title); assert.deepEqual(idempotencyRecords(`${key}-neighbour`), []);
   };
   /**
-   * D3-1e: the agent's project resources on /mcp/operations follow its current role. Without one only the root and the test queue
-   * are listed, the root releases no item, the queue is refused, and the project's (and the neighbour's) URIs, saved or not, answer like a missing project.
+   * D3-1e: the agent's project resources on /mcp/operations follow its current role. Without one only the root, the test queue
+   * and the server limit are listed, the root releases no item, the other two are refused, and the project's (and the neighbour's) URIs, saved or not, answer like a missing project.
    */
   const resourcesHidden = async (label, saved = []) => {
     const viewer = await operationsClient(`installed-role-agent-resources-${resourceEvidence.length}`, agent.token);
     try {
-      assert.deepEqual((await viewer.listResources()).resources.map(resource => resource.uri), [RESOURCE_ROOT, QUEUE_RESOURCE], `${label}: only the root and the queue are listed`);
-      assert.deepEqual(await resourceOutcome(viewer, QUEUE_RESOURCE), { status: 403, body: operationRefusal("permission_denied", "forbidden", 403, "none") }, `${label}: the queue is not readable without a project`);
+      assert.deepEqual((await viewer.listResources()).resources.map(resource => resource.uri), [RESOURCE_ROOT, QUEUE_RESOURCE, CAPACITY_RESOURCE], `${label}: only the root, the queue and the server limit are listed`);
+      for (const uri of [QUEUE_RESOURCE, CAPACITY_RESOURCE]) {
+        assert.deepEqual(await resourceOutcome(viewer, uri), { status: 403, body: operationRefusal("permission_denied", "forbidden", 403, "none") }, `${label}: ${uri} is not readable without a project`);
+      }
       assert.deepEqual((await resourceOutcome(viewer, RESOURCE_ROOT)).body, { items: [], nextCursor: null }, `${label}: the root releases no project`);
       const uris = [...new Set([...saved, ...[projectId, neighbourId].flatMap(id => [resourceUri(id, "status"), resourceUri(id, "worktrees")])])];
       for (const uri of uris) assert.deepEqual(await resourceOutcome(viewer, uri), { status: 404, body: MISSING_RESOURCE }, `${label}: ${uri} answers like a missing project`);
-      resourceEvidence.push({ label: `mcp/better-auth role agent ${label}`, visible: 0, uris: 2, savedUrisRefused: saved.length, refused: uris.length, answer: "resource_not_found" });
+      resourceEvidence.push({ label: `mcp/better-auth role agent ${label}`, visible: 0, uris: 3, savedUrisRefused: saved.length, refused: uris.length, answer: "resource_not_found" });
     } finally { await closeClient(viewer); }
   };
   // 1. Zero roles: the normally issued token authenticates, sees no project and writes nothing; the refusal reserves no key.
@@ -2679,7 +2722,7 @@ async function rolesAgent(admin, humanId) {
     await scopedRepositoryReads("mcp-resource/better-auth reader", resourceRead(tools), projectId, neighbourId);
     const readable = await projectResources("mcp/better-auth reader", tools);
     assert.deepEqual(readable.visible, [projectId], "The reader's resources name exactly its project.");
-    readerUris = readable.uris.filter(uri => uri !== RESOURCE_ROOT && uri !== QUEUE_RESOURCE);
+    readerUris = readable.uris.filter(uri => ![RESOURCE_ROOT, QUEUE_RESOURCE, CAPACITY_RESOURCE].includes(uri));
   } finally { await tools.close(); clients.splice(clients.indexOf(tools), 1); }
   assert.deepEqual(await api("knowledge.create_thread", { ...input, title: `${input.title} as reader` }, `${key}-reader`), { status: 403, body: mutationRefusal("permission_denied", "forbidden", 403) },
     "reader holds no knowledge:write.");
@@ -2854,6 +2897,91 @@ async function installationTestRun(mode, secret, { registrationId, worktreePath,
     testRunEvidence.installation.push({ mode, phase, unboundEnqueue: "coordination_session_required", replayed: true, lookup: "found", removedVerbs: ["inspect", "stop"] });
   } finally { await closeClient(client); }
 }
+/** One `system` CLI command of the operator, with its JSON input on stdin. */
+const cliSystem = (operation, input, key) => json(currentCli, ["system", operation, "--input-stdin", ...(key ? ["--idempotency-key", key] : [])], {}, input);
+/** The stored measurement of one worktree once its scan has finished. */
+const measuredStorage = (read, target, label) => wait(async () => {
+  const body = testRunValue(await read("storage.read", { registrationId: target.registrationId, worktreePaths: [target.worktreePath] }), label);
+  return body.snapshots[0].status === "available" ? body : null;
+}, 30_000);
+/**
+ * D3-8a for the installation in token or open mode: the API, MCP and the CLI answer alike, a write takes the first
+ * receipt of its key, and the installation-wide reads are open to it.
+ */
+async function installationSystem(mode, secret, { registrationId, worktreePath }) {
+  const label = `system/${mode}`, api = bearerRead(secret), target = { registrationId, worktreePath };
+  const client = await operationsClient(`installed-system-${mode}`, secret), call = testRunCall(client);
+  try {
+    const capacity = testRunValue(await api("capacity.read", {}), `${label}: capacity`), { enabled, limit, used, available } = capacity;
+    assert.deepEqual(testRunValue(await call("capacity.read", {}), `${label}: capacity over MCP`), capacity, `${label}: MCP reads the same limit`);
+    assert.deepEqual(await cliSystem("capacity.read", {}), capacity, `${label}: the CLI prints the same limit`);
+    assert.deepEqual(testRunValue(await call("capacity.set", { enabled, limit }), `${label}: capacity.set`), { enabled, limit, used, available }, `${label}: the same limit changes nothing`);
+    assert.equal(testRunValue(await api("capacity.detail_read", {}), `${label}: capacity.detail_read`).holdersTruncated, false);
+
+    const key = `installed-storage-refresh-${mode}`, refreshed = testRunValue(await call("storage.refresh", target, key), `${label}: storage.refresh`);
+    assert.deepEqual([refreshed.registrationId, refreshed.worktreePath], [registrationId, worktreePath], `${label}: the refresh names its worktree`);
+    assert.deepEqual(testRunValue(await call("storage.refresh", target, key), `${label}: replay`), refreshed, `${label}: the key returns its first receipt`);
+    const measured = await measuredStorage(api, target, `${label}: storage.read`);
+    assert.deepEqual([measured.registrationId, measured.snapshots.length, measured.detail?.worktreePath], [registrationId, 1, worktreePath], `${label}: one worktree with its history`);
+    // The fixture repository is no Next.js project, so nothing in it counts as a build cache.
+    assert.deepEqual(await refusal(currentCli, ["system", "storage.cache_delete", "--input-stdin", "--idempotency-key", `installed-cache-delete-${mode}`], {}, { ...target, cache: "next" }),
+      mutationRefusal("not_a_nextjs_project", "conflict", 409), `${label}: no cache is deleted outside a Next.js project`);
+    // As a Next.js project for a moment: its build cache goes, and the key repeats the first receipt.
+    const manifest = join(worktreePath, "package.json"), written = await readFile(manifest, "utf8"), cache = join(worktreePath, ".next");
+    try {
+      await writeFile(manifest, JSON.stringify({ ...JSON.parse(written), dependencies: { next: "0.0.0" } }));
+      await mkdir(join(cache, "cache"), { recursive: true }); await writeFile(join(cache, "cache", "entry"), "cached\n");
+      const remove = () => cliSystem("storage.cache_delete", { ...target, cache: "next" }, `installed-cache-deleted-${mode}`), removed = { ...target, cache: "next", removed: true };
+      assert.deepEqual(await remove(), removed, `${label}: the build cache is deleted`);
+      assert(!existsSync(cache), `${label}: nothing is left of the build cache`);
+      await mkdir(cache);
+      assert.deepEqual(await remove(), removed, `${label}: the key returns its first receipt`);
+      assert(existsSync(cache), `${label}: a repeated key deletes nothing`);
+    } finally { await rm(cache, { recursive: true, force: true }); await writeFile(manifest, written); }
+
+    for (const [surface, read] of [["API", api], ["MCP", call]]) {
+      const logs = testRunValue(await read("runtime_logs.read", { registrationId }), `${label}: runtime logs over ${surface}`);
+      assert.deepEqual([logs.registrationId, Array.isArray(logs.lines)], [registrationId, true], `${label}: the runtime logs over ${surface}`);
+      const web = testRunValue(await read("godot_web.status", { registrationId }), `${label}: Godot Web over ${surface}`);
+      assert.deepEqual([web.registrationId, web.configured, web.export], [registrationId, false, null], `${label}: no Godot Web preview over ${surface}`);
+    }
+
+    const diagnostics = await cliSystem("diagnostics.mcp", {});
+    assert.deepEqual([diagnostics.status, diagnostics.server.phase], ["enabled", "running"], `${label}: the MCP listener`);
+    const directory = testRunValue(await call("directory.browse", {}), `${label}: directory.browse`);
+    assert.deepEqual([directory.current, directory.parent, directory.files], [directory.root, null, []], `${label}: browsing starts at the root, without files`);
+    systemEvidence.installation.push({ mode, surfaces: ["api", "mcp", "cli"], refreshReplayed: true, cacheDeletion: "deleted once, refused outside a Next.js project", diagnostics: "running" });
+  } finally { await closeClient(client); }
+}
+/**
+ * D3-8a, the roles in better-auth, with the clients of {@link testRunRoles}: without a role nothing is visible, a reader
+ * reads its project's storage, logs and Godot Web state and changes nothing, an operator agent manages no storage, and
+ * only the human admin (cookie) uses the installation-wide operations.
+ */
+async function systemRoles({ none, reader, agent, human }, { registrationId, worktreePath }) {
+  const label = "system/better-auth", target = { registrationId, worktreePath };
+  const hidden = { status: 404, body: operationRefusal("resource_not_found", "not_found", 404, "none") }, denied = { status: 403, body: operationRefusal("permission_denied", "forbidden", 403, "none") };
+  const forbidden = { status: 403, body: mutationRefusal("permission_denied", "forbidden", 403) };
+  const projectReads = ["storage.read", "runtime_logs.read", "godot_web.status"], installationReads = ["capacity.detail_read", "diagnostics.mcp", "directory.browse"];
+  for (const operation of projectReads) {
+    assert.deepEqual(await none(operation, { registrationId }), hidden, `${label}: ${operation} without a role`);
+    testRunValue(await reader(operation, { registrationId }), `${label}: the reader calls ${operation}`);
+  }
+  assert.deepEqual(await none("capacity.read", {}), denied, `${label}: no role, no server limit`);
+  assert.deepEqual(testRunValue(await reader("capacity.read", {}), `${label}: the reader reads the server limit`).holders, [], `${label}: no slot holder for a reader`);
+  for (const operation of installationReads) {
+    assert.deepEqual(await reader(operation, {}), denied, `${label}: ${operation} is not a reader's`);
+    testRunValue(await human(operation, {}), `${label}: the human admin calls ${operation}`);
+  }
+  for (const [name, call] of [["reader", reader], ["operator agent", agent]]) {
+    assert.deepEqual(await call("storage.refresh", target), forbidden, `${label}: a ${name} refreshes no storage`);
+    assert.deepEqual(await call("capacity.set", { enabled: false, limit: 1 }), forbidden, `${label}: a ${name} sets no server limit`);
+  }
+  assert.deepEqual(await reader("godot_web.rebuild", { registrationId }), forbidden, `${label}: a reader requests no export`);
+  const key = "installed-role-storage-refresh", refreshed = testRunValue(await human("storage.refresh", target, key), `${label}: the human admin refreshes storage`);
+  assert.deepEqual(testRunValue(await human("storage.refresh", target, key), `${label}: replay`), refreshed, `${label}: the key returns its first receipt`);
+  systemEvidence.roles = { callers: ["agent without a role", "reader agent", "operator agent", "human admin (cookie)"], projectReads, installationReads: "administrators only", writes: "human admin" };
+}
 /**
  * D3-7, the roles of a project's test runs in better-auth: three new agents (none, reader, operator on this project),
  * the signed-in human admin over the cookie and the local operator over the CLI. A caller without a role cannot tell a
@@ -2927,6 +3055,7 @@ async function testRunRoles(admin, { registrationId, projectId, worktreePath }) 
     const queue = testRunValue(await reader("test_queue.read", {}), `${label}: the reader reads the queue`);
     assert.deepEqual(await none("test_queue.read", {}), { status: 403, body: operationRefusal("permission_denied", "forbidden", 403, "none") }, `${label}: no role, no queue`);
     assert.deepEqual(testRunValue(await human("test_queue.set", { limit: queue.limit }), `${label}: the human admin sets the queue`), queue, `${label}: the same limit changes nothing`);
+    await systemRoles({ none, reader, agent: elsewhere, human }, { registrationId, worktreePath });
     testRunEvidence.roles = { callers: ["agent without a role", "reader agent", "operator agent", "human admin (cookie)", "operator (CLI)"], cancel: "originating session only",
       takeover: { by: "human admin", action: stopped.action, outcome: stopped.outcome, replayed: true }, audit: "administrators only", queue: "read with any role, set by an administrator" };
   } finally { for (const client of Object.values(opened)) await closeClient(client); }
@@ -4305,8 +4434,8 @@ try {
     assert.equal(authorized.status, 200, "Installation token must keep working without a provider.");
     const anonymous = await fetch(endpoint + "/api/dashboard"); await anonymous.arrayBuffer(); assert.equal(anonymous.status, 401);
     const installationClient = await connect(installation.token);
-    // D3-1e: the cheap supported capacity read proves the session; the identity and project reads left this endpoint.
-    assert(!(await installationClient.callTool({ name: "get_server_capacity", arguments: {} })).isError, "Installation token must keep working over MCP.");
+    // D3-8a: the runtime tools have left this endpoint; its session stays open to the installation.
+    assert.deepEqual(await installationClient.ping(), {}, "Installation token must keep working over MCP.");
     await legacyProjectReadsRemoved("mcp-legacy/token installation", installationClient, { installation: true });
     await knowledgeChecks.legacySurface("mcp-legacy/token installation", { client: installationClient, call: legacyKnowledgeCall(installation.token), authority: "installation", projectId: knowledge.id });
     // Rejected over HTTP and MCP: a credential revoked before the upgrade, and after an upgrade every pre-upgrade one.
@@ -4362,11 +4491,12 @@ try {
     await operationApi("open"); await operationSocket("open");
     // D3-1e: the anonymous legacy session of open mode is the installation's, without identity or project reads.
     const anonymousLegacy = await connect(null);
-    assert(!(await anonymousLegacy.callTool({ name: "get_server_capacity", arguments: {} })).isError, "Open mode keeps the legacy runtime session.");
+    assert.deepEqual(await anonymousLegacy.ping(), {}, "Open mode keeps the legacy session.");
     await legacyProjectReadsRemoved("mcp-legacy/open installation", anonymousLegacy, { installation: true });
     await knowledgeChecks.legacySurface("mcp-legacy/open installation", { client: anonymousLegacy, call: legacyKnowledgeCall(undefined), authority: "installation", projectId: knowledge.id });
     await closeClient(anonymousLegacy);
     await installationTestRun("open", undefined, { registrationId: repositories.neighbourRegistration, worktreePath: repositories.neighbour, phase: "passed" });
+    await installationSystem("open", undefined, { registrationId: repositories.neighbourRegistration, worktreePath: repositories.neighbour });
     const cookieRefused = await cookieJar().call("/api/operations/session.describe", {}, { Cookie: "__Secure-wtc.session_token=invalid" });
     assert.equal(cookieRefused.status, 401); assert.deepEqual(cookieRefused.body, operationRefusal("credential_in_open_mode"));
     matrixCell("api-cookie", "open", null, "api", "credential_in_open_mode", "community-open-mode-without-provider");
@@ -4504,15 +4634,14 @@ try {
       remainingIdentity: [], help: "no removed command advertised; role and admin-role listed", actor: "installation token (token mode)", written: false, bridge: "none" };
   });
   /**
-   * The runtime diagnostics over the legacy MCP endpoint. They ran with an agent's scoped runtime credential, which no
-   * actor can issue any more; they now run as the installation in token mode (a change of actor, reported). The test run
-   * and its logs moved to the operations (D3-7).
+   * The runtime diagnostics. They ran over the legacy MCP endpoint with an agent's scoped runtime credential, which no
+   * actor can issue any more; they now run as the installation in token mode (a change of actor, reported) on the
+   * operations surfaces: the test run and its logs (D3-7), storage, runtime logs and the server limit (D3-8a).
    */
   await step("installation-token-mcp-runtime-diagnostics", async () => {
     await start();
     const client = await connect(installation.token);
     try {
-      const call = async (name, args = {}) => { const result = await client.callTool({ name, arguments: args }); assert(!result.isError, `MCP ${name} denied`); return JSON.parse(result.content[0].text); };
       // D3-1e: the registration is found with project.list on the operations surface (D3-3b: under the project created
       // with it; its registration ID is the project ID of the legacy runtime tools); the legacy session serves no identity
       // or project read.
@@ -4521,13 +4650,12 @@ try {
       assert(listed.body.items.some(item => item.projectId === project.projectId && item.registrations.some(entry => entry.registrationId === project.id)),
         "The finite registration is listed under its own project.");
       await legacyProjectReadsRemoved("mcp-legacy/token installation diagnostics", client, { installation: true });
-      await call("get_runtime_logs", { projectId: project.id }); await call("get_project_storage", { projectId: project.id });
-      await call("get_server_capacity");
       const presets = await bearerRead(installation.token)("test_preset.list", { registrationId: project.id });
       assert.equal(presets.status, 200);
       assert(presets.body.worktrees.some(tree => tree.worktreePath === repo && tree.presets.some(preset => preset.id === "node:test" && preset.enqueueable)));
       assert(!(await client.listTools()).tools.some(tool => tool.name === "list_test_presets"));
       await installationTestRun("token", installation.token, { registrationId: project.id, worktreePath: repo, phase: "failed", evidence: "finite test failure evidence" });
+      await installationSystem("token", installation.token, { registrationId: project.id, worktreePath: repo });
     } finally { await client.close(); clients.splice(clients.indexOf(client), 1); }
     if (input.legacyLauncher) await legacyLauncher(installation.token);
     await stop();
@@ -4705,10 +4833,9 @@ try {
         AGENT_MCP_SECRETS_FILE: secrets, WORKTREE_SWITCHER_MCP_HEADER_FILE: headers, BROWSER: "false",
         npm_config_cache: join(root, "proxy-npm-cache"), npm_config_userconfig: join(root, "empty-npmrc"), npm_config_globalconfig: join(root, "empty-global-npmrc") }, stderr: "pipe" });
       await proxy.connect(transport);
-      // D3-1e and D3-7: the frozen launcher reaches the legacy session; its cheap supported read is capacity, while
-      // list_projects and get_test_queue are gone.
-      const capacity = await proxy.callTool({ name: "get_server_capacity", arguments: {} }); assert(!capacity.isError);
-      for (const name of ["list_projects", "get_test_queue"]) {
+      // D3-1e, D3-7 and D3-8a: the frozen launcher reaches the legacy session, where the runtime tools are gone.
+      assert((await proxy.listTools()).tools.some(tool => tool.name === "dev_vault"));
+      for (const name of ["list_projects", "get_test_queue", "get_server_capacity"]) {
         const removed = await proxy.callTool({ name, arguments: {} });
         assert.deepEqual([removed.isError, removed.content], [true, [{ type: "text", text: `MCP error -32602: Tool ${name} not found` }]]);
       }
@@ -5352,7 +5479,7 @@ try {
     assert(legacyReadEvidence.some(entry => entry.label === label), `legacy removal: ${label}`);
   }
   assert(providerEvidence.leaks.length >= 4 && providerEvidence.leaks.every(entry => entry.found === 0), "Every provider step checked that no password leaked.");
-  // D3-1e (#28), D3-3b and D3-7: every removed client route was probed in every installed mode without a credential, with the
+  // D3-1e (#28), D3-3b, D3-7 and D3-8a: every removed client route was probed in every installed mode without a credential, with the
   // mode's accepted bearer, with the installation bearer in better-auth, and with a live provider session (signed in,
   // and the no-role human after the quarantine recovery).
   for (const { path } of RETIRED_CLIENT_ROUTES) {
@@ -5364,7 +5491,7 @@ try {
     assert(probed("better-auth", "installation_token", 401, "api-installation-bearer/better-auth"), `${path}: installation bearer in better-auth mode`);
     for (const label of ["api-cookie/better-auth", "api-cookie/better-auth/after-quarantine-recovery"]) assert(probed("better-auth", "provider_session", 401, label), `${path}: ${label}`);
   }
-  assert.equal(RETIRED_CLIENT_ROUTES.length, 14, "The two D3-1e, four D3-3b and eight D3-7 routes are probed.");
+  assert.equal(RETIRED_CLIENT_ROUTES.length, 21, "The two D3-1e, four D3-3b, eight D3-7 and seven D3-8a routes are probed.");
   assert(retiredRouteEvidence.every(entry => entry.status === retiredRouteStatus(entry.mode, entry.credential)), "No removed client route answered otherwise.");
   // D3-2b and D3-2c: the Knowledge content and attachment operations ran on the operations surfaces in every installed
   // mode, the legacy sessions kept only project archive, restore and linking, and the agent, human and operator
@@ -5396,6 +5523,12 @@ try {
   for (const mode of ["open", "token", "better-auth"]) for (const surface of ["worker", "offline"]) {
     assert(testRunEvidence[surface].some(entry => entry.mode === mode), `${surface}/${mode}: the test-run operations are refused`);
   }
+  // D3-8a: the system operations ran in every installed mode and are refused offline and on the worker listener.
+  assert.deepEqual(systemEvidence.installation.map(entry => entry.mode).sort(), ["open", "token"], "The installation used the system operations in open and token mode.");
+  assert(systemEvidence.roles, "The system role matrix ran in better-auth.");
+  for (const mode of ["open", "token", "better-auth"]) for (const surface of ["worker", "offline"]) {
+    assert(systemEvidence[surface].some(entry => entry.mode === mode), `${surface}/${mode}: the system operations are refused`);
+  }
   if (oldBackup) assert.deepEqual(knowledgeEvidence.restored.map(entry => entry.label), ["existing-installation", "empty-installation"], "Each restore lane read its task on the operations surfaces.");
   const snapshot = { baseline, oldSchema: before.schema, currentSchema: CURRENT_SCHEMA, communityWithoutProvider: ["token", "open"], ownerContinuity: true, authority,
     oldCredentialsNotWidened: true, restorationQuarantinesAuthority: true, publicBackupRestore: oldBackup ? ["existing-installation", "empty-installation"] : [],
@@ -5408,6 +5541,7 @@ try {
     knowledge: knowledgeEvidence,
     projectMutations: { tools: PROJECT_MUTATION_TOOLS, catalogue: { full: FULL_TOOLS.length, agent: OPERATION_TOOLS.length }, registry: REGISTRY_OPERATIONS, ...projectMutationEvidence },
     testRuns: { tools: TEST_RUN_TOOLS, cli: "test-run OPERATION --input-stdin [--idempotency-key KEY]", ...testRunEvidence },
+    system: { tools: SYSTEM_TOOLS, cli: "system OPERATION --input-stdin [--idempotency-key KEY]", ...systemEvidence },
     projectWaits: { operation: "project.wait", tool: PROJECT_WAIT_TOOL, cli: "projects wait PROJECT_ID --cursor CURSOR [--timeout-ms N] (online only)", seed: WAIT_SEED,
       timeoutsMs: { short: WAIT_SHORT_MS, default: WAIT_DEFAULT_MS, max: WAIT_MAX_MS }, cursors: { binding: "issued per caller binding, never reported",
         issued: waitIssued.size, distinct: new Set(waitIssued.values()).size, sharedPrincipalPairs: WAIT_SHARED_PRINCIPAL.map(pair => pair.join(" = ")) },

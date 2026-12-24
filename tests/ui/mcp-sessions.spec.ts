@@ -2,14 +2,17 @@ import { expect, test, type Locator, type Page } from "@playwright/test";
 import { dashboardFixture, FIXTURE_INSTALLATION_TOKEN, mountDashboard } from "./dashboard-fixture";
 import { mcpCoordinationFixture, mcpDiagnosticsFixture } from "./mcp-sessions-fixture";
 import { openPreferences, selectLanguage } from "./shell-actions";
+import { disabledDiagnostics, systemRefusal } from "./system-fixture";
 import { translate } from "../../src/i18n/messages";
+
+const DENIED = systemRefusal("forbidden", 403, "permission_denied", null);
 
 for (const width of [320, 390, 1366, 1440]) {
   test(`MCP sessions observations and accessible sorting at ${width}px`, async ({ page }) => {
     await page.setViewportSize({ width, height: 850 });
     const { requests, errors } = await mountDashboard(page);
     let reads = 0;
-    await page.route("**/api/mcp/diagnostics", route => { reads++; return route.fulfill({ json: mcpDiagnosticsFixture() }); });
+    await page.route("**/api/operations/diagnostics.mcp", route => { reads++; return route.fulfill({ json: mcpDiagnosticsFixture() }); });
     if (width < 768) await page.getByRole("button", { name: "Toggle navigation", exact: true }).click();
     await page.getByRole("navigation").getByRole("button", { name: "Resources", exact: true }).click();
     await page.getByRole("tab", { name: "Sessions", exact: true }).click();
@@ -52,7 +55,7 @@ test("MCP polling is active-only, non-overlapping, stale on error and clears den
   const { errors } = await mountDashboard(page, data);
   let reads = 0;
   let outcome: "ok" | "error" | "denied" = "ok";
-  await page.route("**/api/mcp/diagnostics", route => { reads++; return route.fulfill(outcome === "ok" ? { json: mcpDiagnosticsFixture() } : { status: outcome === "denied" ? 403 : 503, json: { error: "Fixture unavailable" } }); });
+  await page.route("**/api/operations/diagnostics.mcp", route => { reads++; return route.fulfill(outcome === "ok" ? { json: mcpDiagnosticsFixture() } : outcome === "denied" ? DENIED : systemRefusal("unavailable", 503, "diagnostics_unavailable", null, "retry")); });
   await page.getByRole("navigation").getByRole("button", { name: "Resources", exact: true }).click();
   expect(reads).toBe(0);
   await page.getByRole("tab", { name: "Sessions", exact: true }).click();
@@ -113,10 +116,10 @@ test("MCP loading read is cancelled when leaving Sessions; empty and disabled re
   await mountDashboard(page, data);
   let release = () => {};
   let reads = 0;
-  await page.route("**/api/mcp/diagnostics", async route => {
+  await page.route("**/api/operations/diagnostics.mcp", async route => {
     reads++;
     await new Promise<void>(resolve => { release = resolve; });
-    await route.fulfill({ json: { status: "disabled", mcp: null, statusWaits: { waiters: 0, waiterTimers: 0 } } }).catch(() => {});
+    await route.fulfill({ json: disabledDiagnostics() }).catch(() => {});
   });
   await page.getByRole("navigation").getByRole("button", { name: "Resources", exact: true }).click();
   await page.getByRole("tab", { name: "Sessions", exact: true }).click();
@@ -126,13 +129,13 @@ test("MCP loading read is cancelled when leaving Sessions; empty and disabled re
   expect(reads).toBe(1);
   await page.getByRole("tab", { name: /^Storage/ }).click();
   release();
-  await page.unroute("**/api/mcp/diagnostics");
+  await page.unroute("**/api/operations/diagnostics.mcp");
   const fixture = mcpDiagnosticsFixture();
   fixture.mcp!.sessions = []; fixture.mcp!.truncated = 0; fixture.mcp!.omittedSessions = 0;
-  await page.route("**/api/mcp/diagnostics", route => route.fulfill({ json: fixture }));
+  await page.route("**/api/operations/diagnostics.mcp", route => route.fulfill({ json: fixture }));
   await page.getByRole("tab", { name: "Sessions", exact: true }).click();
   await expect(page.locator("[data-mcp-sessions]")).toContainText("No retained sessions.");
-  await page.route("**/api/mcp/diagnostics", route => route.fulfill({ json: { ...fixture, mcp: null, status: "disabled" } }));
+  await page.route("**/api/operations/diagnostics.mcp", route => route.fulfill({ json: { ...fixture, mcp: null, status: "disabled" } }));
   await page.getByRole("button", { name: "Refresh sessions" }).click();
   await expect(page.locator("[data-mcp-sessions]")).toContainText("The MCP server is disabled.");
 });
@@ -161,7 +164,7 @@ test("held and timed-out diagnostics leave runtime metrics updating independentl
       cpuPercent: metricsReads, processCount: 1, sampledAt: new Date(Date.now() + metricsReads * 1000).toISOString(), sampleAgeSeconds: 0,
     } }], nextCursor: null } });
   });
-  await page.route("**/api/mcp/diagnostics", async route => {
+  await page.route("**/api/operations/diagnostics.mcp", async route => {
     diagnosticsReads++;
     await new Promise<void>(resolve => { release = resolve; });
     await route.fulfill({ json: mcpDiagnosticsFixture() }).catch(() => {});
@@ -234,8 +237,8 @@ test("a new credential can read diagnostics after the previous credential was de
   const denied = FIXTURE_INSTALLATION_TOKEN;
   const allowed = `wsi_22222222-2222-4222-8222-222222222222_${"b".repeat(64)}`;
   const { errors, operations } = await mountDashboard(page, dashboardFixture(), { accessToken: denied, acceptedTokens: [denied, allowed] });
-  await page.route("**/api/mcp/diagnostics", route => route.fulfill(route.request().headers()["x-worktree-control-token"] === denied
-    ? { status: 403, json: { error: "Denied" } } : { json: mcpDiagnosticsFixture() }));
+  await page.route("**/api/operations/diagnostics.mcp", route => route.fulfill(route.request().headers().authorization === `Bearer ${denied}`
+    ? DENIED : { json: mcpDiagnosticsFixture() }));
   await page.getByRole("navigation").getByRole("button", { name: "Resources", exact: true }).click();
   await page.getByRole("tab", { name: "Sessions", exact: true }).click();
   await expect(page.locator("[data-mcp-sessions]")).toContainText("This view requires owner or installation authority");
@@ -258,7 +261,7 @@ for (const width of [320, 1440]) {
     const data = dashboardFixture();
     data.projects = [];
     const { requests, errors } = await mountDashboard(page, data);
-    await page.route("**/api/mcp/diagnostics", route => route.fulfill({ json: mcpDiagnosticsFixture() }));
+    await page.route("**/api/operations/diagnostics.mcp", route => route.fulfill({ json: mcpDiagnosticsFixture() }));
     const navigate = async (name: string) => {
       if (width < 768) await page.getByRole("button", { name: "Toggle navigation", exact: true }).click();
       await page.getByRole("navigation").getByRole("button", { name, exact: true }).click();
@@ -302,7 +305,7 @@ for (const width of [320, 390, 1366, 1440]) {
   test(`shared MCP capacity stays distinct from legacy /mcp counts at ${width}px`, async ({ page }) => {
     await page.setViewportSize({ width, height: 850 });
     const { requests, errors } = await mountDashboard(page);
-    await page.route("**/api/mcp/diagnostics", route => route.fulfill({ json: mcpDiagnosticsFixture() }));
+    await page.route("**/api/operations/diagnostics.mcp", route => route.fulfill({ json: mcpDiagnosticsFixture() }));
     const { shared, legacy } = await openSessions(page, width);
     await expect(shared).toHaveAttribute("data-mcp-coordination", "reported");
     await expect(shared.getByRole("heading", { name: "Shared MCP capacity", exact: true })).toBeVisible();
@@ -348,8 +351,8 @@ for (const width of [320, 390, 1366, 1440]) {
 test("shared MCP capacity: absent and null stay unknown, zero is a reading, limits come from data, denial hides it", async ({ page }) => {
   const { errors } = await mountDashboard(page);
   let variant: "absent" | "null" | "zero" | "unknown-age" | "denied" = "absent";
-  await page.route("**/api/mcp/diagnostics", route => {
-    if (variant === "denied") return route.fulfill({ status: 403, json: { error: "Denied" } });
+  await page.route("**/api/operations/diagnostics.mcp", route => {
+    if (variant === "denied") return route.fulfill(DENIED);
     const body = mcpDiagnosticsFixture();
     const mcp = body.mcp!;
     if (variant === "absent") delete mcp.coordination;

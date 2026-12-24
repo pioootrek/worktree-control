@@ -1,12 +1,8 @@
 import { execFile } from "node:child_process";
 import { createServer } from "node:net";
-import { readFileSync, statSync } from "node:fs";
-import { resolve } from "node:path";
 import { promisify } from "node:util";
 
-import type { ProjectView } from "../shared/contracts";
-import type { ProjectOverviewEntry, ProjectSummary } from "../server/bootstrap/project-administration";
-import type { WebExportStatus } from "../shared/contracts/godot-web";
+import type { ProjectOverviewEntry } from "../server/bootstrap/project-administration";
 import { localizeServerMessage } from "../i18n/server-errors";
 import { type Locale, translate } from "../i18n/messages";
 import { ControlService } from "../server/control-service";
@@ -26,12 +22,10 @@ const execFileAsync = promisify(execFile);
 export interface ProjectGateway {
   readonly mode: "controller" | "offline";
   dashboard(): Promise<ProjectOverview>;
-  configureGodotWeb(projectId: string, config: unknown): Promise<ProjectSummary>;
-  rebuildWebExport(projectId: string): Promise<WebExportStatus>;
   close(): Promise<void>;
 }
 
-/** The dashboard fields project commands read; a full dashboard response satisfies it. */
+/** The dashboard fields `doctor` reads; a full dashboard response satisfies it. */
 export interface ProjectOverview {
   projects: ProjectOverviewEntry[];
 }
@@ -46,17 +40,6 @@ function localizedOverview(overview: ProjectOverview, locale: Locale): ProjectOv
       runtime: { ...entry.runtime, error: entry.runtime.error ? localizeServerMessage(entry.runtime.error, locale) : null },
     })),
   };
-}
-
-/** Reads a bounded JSON configuration file named on the command line. */
-function readConfigFile(path: string): unknown {
-  const absolute = resolve(path);
-  if (statSync(absolute).size > 64 * 1024) throw new Error("The Godot Web configuration file is larger than 64 KiB.");
-  return JSON.parse(readFileSync(absolute, "utf8"));
-}
-
-export interface ProjectCommandDependencies {
-  write?: (line: string) => void;
 }
 
 export async function openProjectGateway(paths: AppPaths, locale: Locale): Promise<ProjectGateway> {
@@ -86,7 +69,7 @@ export async function openProjectGateway(paths: AppPaths, locale: Locale): Promi
     const processes = new ProcessManager(() => undefined, nullLogWriter);
     const git = new SystemGitWorktreeReader();
     const lifecycle = new ProjectLifecycle(store, processes);
-    // Offline access configures projects only; no runtime runs, so no export can be queued.
+    // Offline access reads the overview only; no runtime runs, so no export can be queued.
     const offlineJobs = {
       enqueue: () => { throw new Error("Exports run only in a running controller."); },
       cancel: () => Promise.reject(new Error("Exports run only in a running controller.")),
@@ -100,63 +83,6 @@ export async function openProjectGateway(paths: AppPaths, locale: Locale): Promi
     lock.release();
     throw error;
   }
-}
-
-/**
- * The `project` actions the CLI parses. The legacy `list` is removed without an alias: the
- * `projects list` read (project.list) replaces it. `add` and `remove` are removed the same way
- * (D3-3b): `projects create`, `projects attach` and `projects detach` replace them.
- */
-const PROJECT_ACTIONS: ReadonlySet<string> = new Set(["godot-web", "rebuild-web"]);
-
-/** The project usage; English only, like the `projects` family that replaces the removed actions. */
-export const PROJECT_USAGE = "Available project commands: godot-web <id>, rebuild-web <id>";
-
-/** The removed registration actions and their replacements. */
-export const REMOVED_PROJECT_ACTIONS: Readonly<Record<string, string>> = Object.freeze({
-  add: "project add was removed. Use: projects create --name NAME --repository PATH, or projects attach PROJECT_ID --name NAME --repository PATH",
-  remove: "project remove was removed. Use: projects detach REGISTRATION_ID --expected-mapping-version N",
-});
-
-/**
- * Refuses an unknown `project` action, including the removed `list`, `add` and `remove`. The
- * entry calls it before any path, handoff check, lock, store or controller request; a removed
- * action names its replacement.
- */
-export function assertProjectAction(args: readonly string[]): void {
-  const action = args[0] ?? "";
-  if (Object.prototype.hasOwnProperty.call(REMOVED_PROJECT_ACTIONS, action)) throw new Error(REMOVED_PROJECT_ACTIONS[action]);
-  if (!PROJECT_ACTIONS.has(action)) throw new Error(PROJECT_USAGE);
-}
-
-export async function runProjectCommand(
-  args: string[],
-  gateway: ProjectGateway,
-  locale: Locale,
-  dependencies: ProjectCommandDependencies = {},
-): Promise<void> {
-  assertProjectAction(args);
-  const write = dependencies.write ?? ((line) => process.stdout.write(`${line}\n`));
-  const action = args[0];
-  if (action === "godot-web") {
-    const projectId = positionalArgument(args, 1, ["--config"]);
-    const configPath = optionValue(args, "--config", locale);
-    const disable = args.includes("--disable");
-    if (!projectId || Boolean(configPath) === disable) throw new Error(translate(locale, "cli.project.godotWebUsage"));
-    const project = await gateway.configureGodotWeb(projectId, disable ? null : readConfigFile(configPath!));
-    write(translate(locale, "cli.project.godotWebConfigured", { name: project.name, preset: project.godotWeb ? "godot-web" : "none" }));
-    return;
-  }
-
-  if (action === "rebuild-web") {
-    const projectId = positionalArgument(args, 1, []);
-    if (!projectId) throw new Error(translate(locale, "cli.project.rebuildWebUsage"));
-    const status = await gateway.rebuildWebExport(projectId);
-    write(translate(locale, "cli.project.rebuildWebRequested", { state: status.state }));
-    return;
-  }
-
-  throw new Error(PROJECT_USAGE);
 }
 
 export async function runDoctorCommand(
@@ -225,14 +151,6 @@ class OfflineProjectGateway implements ProjectGateway {
     return localizedOverview(await this.service.dashboard(), this.locale);
   }
 
-  configureGodotWeb(projectId: string, config: unknown): Promise<ProjectView> {
-    return this.service.configureGodotWeb(projectId, config);
-  }
-
-  rebuildWebExport(projectId: string): Promise<WebExportStatus> {
-    return this.service.rebuildWebExport(projectId);
-  }
-
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
@@ -257,22 +175,14 @@ class AdminSocketProjectGateway implements ProjectGateway {
   constructor(private readonly socketPath: string, private readonly pid: number, private readonly locale: Locale) {}
 
   async dashboard(): Promise<ProjectOverview> {
-    return localizedOverview(await this.request<ProjectOverview>({ action: "dashboard" }), this.locale);
-  }
-
-  async configureGodotWeb(projectId: string, config: unknown): Promise<ProjectSummary> {
-    return (await this.request<{ project: ProjectSummary }>({ action: "configure-godot-web", projectId, config })).project;
-  }
-
-  async rebuildWebExport(projectId: string): Promise<WebExportStatus> {
-    return (await this.request<{ webExport: WebExportStatus }>({ action: "rebuild-web-export", projectId })).webExport;
+    return localizedOverview(await this.request(), this.locale);
   }
 
   async close(): Promise<void> {}
 
-  private async request<T>(body: Record<string, unknown>): Promise<T> {
+  private async request(): Promise<ProjectOverview> {
     try {
-      return await requestAdminSocket(this.socketPath, { command: "project", ...body }, 60_000, ADMIN_PROJECT_RESPONSE_LIMIT) as T;
+      return await requestAdminSocket(this.socketPath, { command: "project", action: "dashboard" }, 60_000, ADMIN_PROJECT_RESPONSE_LIMIT) as ProjectOverview;
     } catch (error) {
       if (error instanceof AdminRequestError) throw error;
       const code = (error as NodeJS.ErrnoException).code;
@@ -299,30 +209,17 @@ class ControllerProjectGateway implements ProjectGateway {
     return this.request<ProjectOverview>("/api/dashboard");
   }
 
-  async configureGodotWeb(projectId: string, config: unknown): Promise<ProjectView> {
-    const result = await this.request<{ project: ProjectView }>(`/api/projects/${encodeURIComponent(projectId)}/godot-web`, { method: "POST", body: JSON.stringify({ config }) });
-    return result.project;
-  }
-
-  async rebuildWebExport(projectId: string): Promise<WebExportStatus> {
-    const result = await this.request<{ webExport: WebExportStatus }>(`/api/projects/${encodeURIComponent(projectId)}/godot-web/rebuild`, { method: "POST", body: "{}" });
-    return result.webExport;
-  }
-
   async close(): Promise<void> {}
 
-  private async request<T>(path: string, init: RequestInit = {}): Promise<T> {
+  private async request<T>(path: string): Promise<T> {
     const failures: string[] = [];
     for (const endpoint of this.endpoints) {
       let response: Response;
       try {
         response = await fetch(`${endpoint}${path}`, {
-          ...init,
           headers: {
             "Accept-Language": this.locale,
-            "Content-Type": "application/json",
             ...(this.token ? { "X-Worktree-Control-Token": this.token } : {}),
-            ...init.headers,
           },
           signal: AbortSignal.timeout(15_000),
         });
@@ -349,32 +246,12 @@ class ControllerProjectGateway implements ProjectGateway {
   }
 }
 
-function optionValue(args: string[], name: string, locale: Locale): string | undefined {
-  const index = args.indexOf(name);
-  if (index === -1) return undefined;
-  const value = args[index + 1];
-  if (!value || value.startsWith("--")) throw new Error(translate(locale, "cli.optionMissing", { option: name }));
-  return value;
-}
-
 function controllerEndpoints(endpoint: string): string[] {
   const recorded = new URL(endpoint);
   recorded.pathname = recorded.pathname.replace(/\/$/, "");
   const loopback = new URL(recorded);
   loopback.hostname = "127.0.0.1";
   return [...new Set([loopback.toString().replace(/\/$/, ""), recorded.toString().replace(/\/$/, "")])];
-}
-
-function positionalArgument(args: string[], targetIndex: number, optionsWithValues: string[]): string | undefined {
-  const positional: string[] = [];
-  for (let index = 0; index < args.length; index += 1) {
-    if (optionsWithValues.includes(args[index])) {
-      index += 1;
-      continue;
-    }
-    if (!args[index].startsWith("--")) positional.push(args[index]);
-  }
-  return positional[targetIndex];
 }
 
 function isPortAvailable(port: number): Promise<boolean> {

@@ -1,3 +1,4 @@
+// test-tier: heavy (durable SQLite migrations)
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import type Database from "better-sqlite3";

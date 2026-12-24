@@ -238,11 +238,11 @@ export class ProjectLifecycle {
    * registration are refused, as under a registration hold. Permits taken
    * before the grant stay valid: the hold neither waits for nor refuses
    * because of them. A storage scan only reads, so refusing a runtime change
-   * for it would deny normal runtime work for a background measurement; cache
-   * deletion, the destructive maintenance of a registration's worktree, runs
-   * as serialized work of the same chain and is over before the grant; and a
+   * for it would deny normal runtime work for a background measurement; and a
    * remote verification attempt's permits cover its own controller-owned
    * workspace and source cache, never a worktree the runtime launches from.
+   * A cache deletion can hold its permit across the grant of another hold:
+   * work that uses a worktree asks {@link underMaintenance} itself.
    */
   async holdRegistration(id: string, signal?: AbortSignal): Promise<RegistrationLease> {
     if (typeof id !== "string" || id.length === 0) throw new TypeError("A lifecycle hold needs a registration ID.");
@@ -316,18 +316,29 @@ export class ProjectLifecycle {
     });
   }
 
+  /**
+   * Exclusive for the worktree, whichever registration lists it: refused
+   * while any registration scans or maintains the path. A runtime start and a
+   * test enqueue ask `underMaintenance`, since another registration's hold
+   * does not exclude them.
+   */
   acquireMaintenance(projectId: string, worktreePath: string): (() => void) | null {
     if (this.closing || this.registrationHeld(projectId)) return null;
+    if (this.underMaintenance(worktreePath) || this.hasPath(this.scans, worktreePath)) return null;
     const key = this.worktreeKey(projectId, worktreePath);
-    if (this.maintenance.has(key) || this.scans.has(key)) return null;
     this.maintenance.add(key);
     return this.releaseFrom(this.maintenance, key);
+  }
+
+  /** Whether some registration maintains the worktree now. Synchronous: ask in the step that starts to use it. */
+  underMaintenance(worktreePath: string): boolean {
+    return this.hasPath(this.maintenance, worktreePath);
   }
 
   acquireScan(projectId: string, worktreePath: string): (() => void) | null {
     if (this.closing || this.registrationHeld(projectId)) return null;
     const key = this.worktreeKey(projectId, worktreePath);
-    if (this.maintenance.has(key) || this.scans.has(key)) return null;
+    if (this.underMaintenance(worktreePath) || this.scans.has(key)) return null;
     this.scans.add(key);
     return this.releaseFrom(this.scans, key);
   }
@@ -377,6 +388,12 @@ export class ProjectLifecycle {
     const prefix = `${projectId}\0`;
     for (const key of this.maintenance) if (key.startsWith(prefix)) return true;
     for (const key of this.scans) if (key.startsWith(prefix)) return true;
+    return false;
+  }
+
+  private hasPath(permits: ReadonlySet<string>, worktreePath: string): boolean {
+    const suffix = `\0${worktreePath}`;
+    for (const key of permits) if (key.endsWith(suffix)) return true;
     return false;
   }
 

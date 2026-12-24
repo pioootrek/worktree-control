@@ -216,7 +216,7 @@ test("mobile sidebar supports keyboard dismissal, focus return and section selec
 
 for (const locale of ["en", "pl"] as const) {
   test(`dashboard modules preserve actions and accessible dialogs (${locale})`, async ({ page }) => {
-    const { requests, errors, operations, configuration, tests } = await mountDashboard(page);
+    const { requests, errors, operations, configuration, tests, system } = await mountDashboard(page);
     const testCall = (operation: string) => tests.calls.filter(call => call.operation === operation).at(-1);
     const t = (key: Parameters<typeof translate>[1]) => translate(locale, key);
     await expect(page.locator('[data-project-id="web"]').getByText("Fixture Web", { exact: true })).toBeVisible();
@@ -246,7 +246,8 @@ for (const locale of ["en", "pl"] as const) {
     await dialog.getByLabel(t("capacity.limit"), { exact: true }).fill("3");
     await dialog.getByRole("button", { name: t("common.save"), exact: true }).click();
     await expect(dialog).toBeHidden();
-    expect(requests.at(-1)).toEqual({ path: "/api/settings/capacity", method: "POST", body: { enabled: true, limit: 3 } });
+    // The server limit (D3-8a) is an absolute setting: one `capacity.set`, without an idempotency key.
+    expect(system.calls).toMatchObject([{ operation: "capacity.set", body: { enabled: true, limit: 3 }, idempotencyKey: null }]);
 
     // The queue limit (D3-7) is `test_queue.set`, sent without an idempotency key; the dialog showed `test_queue.read`.
     expect(testCall("test_queue.read")).toBeDefined();

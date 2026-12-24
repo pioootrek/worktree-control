@@ -1,12 +1,11 @@
 "use client";
 
-import type { McpDiagnosticsResponse } from "@/shared/contracts/mcp-diagnostics";
 import type { McpDiagnosticsRead } from "@/features/mcp/session-summary";
 import { EMPTY_RESOURCES } from "@/features/runtime/defaults";
 
 import { parseResponse } from "@/features/control-client";
 import { beginTabCoordination, endTabCoordination, type TabCoordination } from "@/features/coordination/tab-coordination";
-import { describeSession, listAllProjects, ProjectReadError, projectRegistrations, runtimeMetrics, type ProjectId, type ProjectReadCredential, type SessionDescription } from "@/features/projects/project-reads-client";
+import { describeSession, listAllProjects, ProjectReadError, projectRegistrations, runtimeMetrics, systemOperation, type ProjectId, type ProjectReadCredential, type SessionDescription } from "@/features/projects/project-reads-client";
 import { NO_VIEWS, registrationViews, type RegistrationViews } from "@/features/projects/registry-claims";
 import { configure, readConfigurations } from "@/features/configuration/configuration-reads";
 import type { ConfiguredSnapshot } from "@/features/configuration/configuration-model";
@@ -23,6 +22,7 @@ import type {
   DashboardSection,
   RuntimeResourceMetrics,
 } from "@/shared/contracts";
+import type { SystemMutationId } from "@/shared/contracts/system-operations";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { connectDashboardEvents } from "./dashboard-events";
 import { EMPTY_CAPACITY, EMPTY_MCP_STATUS } from "./defaults";
@@ -810,6 +810,13 @@ export function useDashboard(sessionsActive = false) {
     if (!token || generation.current !== sessionGeneration) return;
     void latestReconcile.current(token, { tests: true }, sessionGeneration);
   }, [sessionGeneration, token]);
+  /** What a system request of this session changed: the aggregate's sections that show it, or its bootstrap for a new launch preset. */
+  const refreshSystem = useCallback((operation: SystemMutationId, registrationId: string | null) => {
+    if (!token || generation.current !== sessionGeneration) return;
+    const projectIds = registrationId === null ? [] : [registrationId];
+    void latestReconcile.current(token, operation === "godot_web.configure" ? { bootstrap: true, discover: true }
+      : { projectIds, sections: [operation === "capacity.set" ? "controller" : operation === "godot_web.rebuild" ? "runtime" : "storage"] }, sessionGeneration);
+  }, [sessionGeneration, token]);
   const projectsListed = listedSession === sessionGeneration;
   // Stable for the session: a routine refresh, a stream event or a metrics poll changes no Knowledge prop.
   const knowledgeCredential = useMemo(() => (token ? installationCredential(token) : null), [token]);
@@ -837,26 +844,21 @@ export function useDashboard(sessionsActive = false) {
     let metricsPolling = false;
     let diagnosticsPolling = false;
     const pollDiagnostics = async () => {
-      if (!sessionsActive || diagnosticsPolling || deniedDiagnosticsCredential.current === token || cancelled || document.hidden) return;
+      if (!knowledgeCredential || !sessionsActive || diagnosticsPolling || deniedDiagnosticsCredential.current === token || cancelled || document.hidden) return;
       diagnosticsPolling = true;
       setMcpDiagnostics(current => ({ ...(current.credential === token ? current : { body: null, receivedAt: 0, error: null }), credential: token, loading: true }));
       try {
-        const response = await fetch("/api/mcp/diagnostics", {
-          cache: "no-store",
-          signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10_000)]),
-          headers: { "X-Worktree-Control-Token": token, "Accept-Language": locale },
-        });
+        const body = await systemOperation(knowledgeCredential, "diagnostics.mcp", {}, { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10_000)]) });
+        if (!cancelled) setMcpDiagnostics({ credential: token, body, receivedAt: Date.now(), loading: false, error: null });
+      } catch (cause) {
         if (cancelled) return;
-        if (response.status === 401 || response.status === 403) {
+        if (cause instanceof ProjectReadError && (cause.status === 401 || cause.status === 403)) {
           // The same credential stays denied across tab, locale and runtime changes.
           deniedDiagnosticsCredential.current = token;
-          setMcpDiagnostics({ credential: token, body: null, receivedAt: 0, loading: false, error: response.status === 401 ? "unauthorized" : "forbidden" });
+          setMcpDiagnostics({ credential: token, body: null, receivedAt: 0, loading: false, error: cause.status === 401 ? "unauthorized" : "forbidden" });
         } else {
-          const body = await parseResponse<McpDiagnosticsResponse>(response, t("mcpSessions.failed"));
-          if (!cancelled) setMcpDiagnostics({ credential: token, body, receivedAt: Date.now(), loading: false, error: null });
+          setMcpDiagnostics(current => ({ ...current, loading: false, error: "failed" }));
         }
-      } catch {
-        if (!cancelled) setMcpDiagnostics(current => ({ ...current, loading: false, error: "failed" }));
       } finally {
         diagnosticsPolling = false;
       }
@@ -902,8 +904,8 @@ export function useDashboard(sessionsActive = false) {
       document.removeEventListener("visibilitychange", visibility);
       if (refreshDiagnostics.current === refresh) refreshDiagnostics.current = null;
     };
-  }, [monitoredProjectIds, sessionsActive, locale, t, token, knowledgeCredential, knowledgeCoordination]);
+  }, [monitoredProjectIds, sessionsActive, token, knowledgeCredential, knowledgeCoordination]);
 
   return { mcpDiagnostics: mcpDiagnostics.credential === token ? mcpDiagnostics : { body: null, receivedAt: 0, loading: false, error: null }, refreshMcpDiagnostics: () => refreshDiagnostics.current?.(), data, observedAt, token, accessRequired, signIn, signOut, knowledge,
-    knowledgeChange, userBackupsSession, sessionGeneration, projectsListed, refreshProjects, refreshConfiguration, refreshTests, loading, projectsUnavailable, incompleteProjects, registryParents, registryViews, refreshFailure, error, notice, notify, dismissNotice: () => setNotice(null), mutate, setError: reportError, runningCount };
+    knowledgeChange, userBackupsSession, sessionGeneration, projectsListed, refreshProjects, refreshConfiguration, refreshTests, refreshSystem, loading, projectsUnavailable, incompleteProjects, registryParents, registryViews, refreshFailure, error, notice, notify, dismissNotice: () => setNotice(null), mutate, setError: reportError, runningCount };
 }

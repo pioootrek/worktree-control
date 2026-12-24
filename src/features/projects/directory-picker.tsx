@@ -1,70 +1,47 @@
 "use client";
 
 import { ArrowUp, Folder, FolderOpen, Home, LoaderCircle } from "lucide-react";
-import { useState } from "react";
+import { useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { useI18n } from "@/i18n/provider";
-import type { DirectoryListing } from "@/shared/contracts";
-
-/**
- * What the installation dashboard browses the controller's directories with,
- * on the legacy `GET /api/directories`: in token mode the installation token
- * in the product header; in open mode no credential at all, which the
- * controller answers as the open installation. The open-mode marker is never
- * sent, and an open request carries no cookie. No other credential browses.
- */
-export type DirectoryPickerAccess = { kind: "installation"; token: string } | { kind: "open" };
+import { systemFailureMessage, type SystemSession } from "@/features/system/system-session";
+import type { SystemResult } from "@/shared/contracts/system-results";
 
 interface DirectoryPickerProps {
-  access: DirectoryPickerAccess;
+  session: SystemSession;
   value: string;
   onChange: (path: string) => void;
+  invalid?: boolean;
+  describedBy?: string;
 }
 
-async function parseListing(response: Response, httpError: string): Promise<DirectoryListing> {
-  const body = await response.json() as DirectoryListing & { error?: string };
-  if (!response.ok) throw new Error(body.error ?? httpError);
-  return body;
-}
-
-export function DirectoryPicker({ access, value, onChange }: DirectoryPickerProps) {
-  const { locale, t } = useI18n();
+/** The repository path, typed or chosen from the controller's directories (`directory.browse`). */
+export function DirectoryPicker({ session, value, onChange, invalid = false, describedBy }: DirectoryPickerProps) {
+  const { t } = useI18n();
   const [open, setOpen] = useState(false);
-  const [listing, setListing] = useState<DirectoryListing | null>(null);
+  const [listing, setListing] = useState<SystemResult<"directory.browse"> | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  /** An installation session without its token yet is pending; an open session needs none. */
-  const ready = access.kind === "open" || access.token !== "";
+  const input = useRef<HTMLInputElement>(null);
 
   const load = async (path?: string) => {
-    if (!ready) {
-      setError(t("dashboard.sessionPending"));
-      return;
-    }
     setLoading(true);
     setListing(null);
     setError(null);
     try {
-      const query = path ? `?path=${encodeURIComponent(path)}` : "";
-      const response = await fetch(`/api/directories${query}`, access.kind === "installation"
-        ? {
-          cache: "no-store",
-          headers: {
-            "Accept-Language": locale,
-            "X-Worktree-Control-Token": access.token,
-          },
-        }
-        : { cache: "no-store", credentials: "omit", headers: { "Accept-Language": locale } });
-      setListing(await parseListing(response, t("http.error", { status: response.status })));
+      setListing(await session.read("directory.browse", path ? { path } : {}));
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause));
+      setError(systemFailureMessage(cause, t("projectManage.failure.failed")));
     } finally {
       setLoading(false);
     }
   };
+
+  /** The focused button goes away with the browser; the path it filled takes the focus. */
+  const close = () => { setOpen(false); input.current?.focus(); };
 
   const showBrowser = () => {
     setOpen(true);
@@ -75,14 +52,17 @@ export function DirectoryPicker({ access, value, onChange }: DirectoryPickerProp
     <div className="space-y-2">
       <div className="flex gap-2">
         <Input
+          ref={input}
           id="repositoryPath"
           name="repositoryPath"
           value={value}
           onChange={(event) => onChange(event.target.value)}
           placeholder="/home/me/code/app"
+          aria-invalid={invalid || undefined}
+          aria-describedby={describedBy}
           required
         />
-        <Button type="button" variant="outline" onClick={showBrowser} disabled={!ready}>
+        <Button type="button" variant="outline" onClick={showBrowser}>
           <FolderOpen aria-hidden />{t("common.browse")}
         </Button>
       </div>
@@ -101,7 +81,7 @@ export function DirectoryPicker({ access, value, onChange }: DirectoryPickerProp
               <ArrowUp aria-hidden />
             </Button>
             <p className="min-w-0 flex-1 truncate font-mono text-xs" title={listing?.current}>
-              {listing?.current ?? t("picker.loadingDirectory")}
+              {listing?.current ?? (loading ? t("picker.loadingDirectory") : null)}
             </p>
             <Button type="button" size="sm" variant="ghost" onClick={() => void load()} disabled={loading}>
               <Home aria-hidden />{t("common.home")}
@@ -129,21 +109,22 @@ export function DirectoryPicker({ access, value, onChange }: DirectoryPickerProp
                   </Button>
                 ))}
               </div>
-            ) : (
+            ) : error ? null : (
               <p className="p-6 text-center text-sm text-muted-foreground">{t("picker.noDirectories")}</p>
             )}
           </ScrollArea>
 
+          {listing?.truncated && !loading && <p className="mt-2 text-xs text-muted-foreground" data-listing-truncated>{t("picker.truncated")}</p>}
           {error && <p className="mt-2 text-sm text-destructive" role="alert">{error}</p>}
           <div className="mt-3 flex justify-end gap-2">
-            <Button type="button" size="sm" variant="ghost" onClick={() => setOpen(false)}>{t("common.close")}</Button>
+            <Button type="button" size="sm" variant="ghost" onClick={close}>{t("common.close")}</Button>
             <Button
               type="button"
               size="sm"
               disabled={!listing || loading}
               onClick={() => {
                 if (listing) onChange(listing.current);
-                setOpen(false);
+                close();
               }}
             >
               {t("picker.selectDirectory")}

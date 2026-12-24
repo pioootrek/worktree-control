@@ -1,6 +1,9 @@
 import type { AggregateProjectSnapshot, WorktreeStorageSnapshot } from "@/shared/contracts";
 import { NO_TEST_ACTIVITY, testsActiveIn, type TestActivity } from "@/features/verification/test-activity";
 
+/** A stored measurement as the panels show it; why a scan failed is not part of it. */
+export type StorageView = Omit<WorktreeStorageSnapshot, "error">;
+
 type ProjectSnapshot = AggregateProjectSnapshot & { tests?: TestActivity };
 
 export const runtimeActive = (snapshot: ProjectSnapshot) => ["running", "starting", "stopping"].includes(snapshot.runtime.phase);
@@ -8,9 +11,9 @@ export const currentMetrics = (snapshot: ProjectSnapshot) => runtimeActive(snaps
 
 export function storageRows<S extends ProjectSnapshot>(snapshots: S[]) {
   return snapshots.flatMap((snapshot) => snapshot.worktrees.map((worktree) => {
-    const storage: WorktreeStorageSnapshot = snapshot.storage.find((entry) => entry.worktreePath === worktree.path) ?? {
+    const storage: StorageView = snapshot.storage.find((entry) => entry.worktreePath === worktree.path) ?? {
       worktreePath: worktree.path, status: "unmeasured", totalBytes: null, nextBytes: null, nextCacheBytes: null,
-      nodeModulesBytes: null, otherBytes: null, measuredAt: null, history: [], topDirectories: [], error: null,
+      nodeModulesBytes: null, otherBytes: null, measuredAt: null, history: [], topDirectories: [],
     };
     return { key: JSON.stringify([snapshot.project.id, worktree.path]), snapshot, worktree, storage };
   }));

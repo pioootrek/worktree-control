@@ -10,6 +10,8 @@ import { createControllerRestoreFailure, createControllerShutdown } from "../ser
 import { projectAdminHandler } from "../server/bootstrap/project-administration";
 import { testRunWrite, runTestRunCommand } from "./test-run-commands";
 import { testRunPorts } from "../server/bootstrap/test-runs";
+import { runSystemCommand, systemWrite } from "./system-commands";
+import { systemPorts } from "../server/bootstrap/system";
 import { createDevVault } from "../server/bootstrap/dev-vault";
 import { runDevVaultCommand } from "./dev-vault";
 import { loadRemoteVerificationConfig, runRemoteVerificationCommand } from "./remote-verification";
@@ -34,7 +36,7 @@ import { extname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import packageJson from "../../package.json";
-import type { ControllerDashboardResponse } from "../shared/contracts";
+import type { ControllerDashboardResponse, McpStatus } from "../shared/contracts";
 import { systemLocale, translate } from "../i18n/messages";
 import { localizeServerMessage } from "../i18n/server-errors";
 import { openBrowser } from "./browser";
@@ -55,12 +57,11 @@ import { parseSandboxArgs, runSandboxCommand } from "./sandbox";
 import { runBackupCommand } from "./backup-management";
 import { runBackupMonitor } from "./backup-monitor";
 import { pairingUrl } from "./pairing-url";
-import { assertProjectAction, openProjectGateway, runDoctorCommand, runProjectCommand } from "./project-management";
+import { openProjectGateway, runDoctorCommand } from "./project-management";
 import { isProjectsMutation, runProjectsMutationCommand } from "./project-mutations";
 import { controllerAccessToken, localDashboardEndpoint, publicDashboardEndpoint, readServiceAccess, removeServiceAccess, writeServiceAccess } from "./service-access";
 import { mcpConfigToken } from "./mcp-config";
-import { mcpDiagnosticsAdminHandler } from "../server/mcp-diagnostics-admin";
-import { AdminRequestError, AdminSocketStartupError, requestAdminSocket, listenAdminSocket, type AdminSocketServer } from "../server/admin-socket";
+import { AdminRequestError, AdminSocketStartupError, listenAdminSocket, type AdminSocketServer } from "../server/admin-socket";
 import { buildServiceStartArguments } from "./service-install";
 import { resolveServiceInstallArguments, serviceSettingChanges, validateServiceCommand } from "./service-options";
 import { legacyServiceWarning, renderLaunchAgent, renderSystemdUnit, UserServiceManager, type ServiceInstallOptions } from "./service-manager";
@@ -113,12 +114,17 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
   }
   const locale = systemLocale(process.env);
   const command = process.argv[2] && !process.argv[2].startsWith("-") ? process.argv[2] : "start";
-  // A removed command (`identity`) is refused before any path, handoff check, lock, store, socket or network request.
+  // A removed command (`identity`, `project`, `mcp diagnostics`) is refused before any path, handoff check, lock, store, socket or network request.
   const removed = removedCommandRefusal(process.argv.slice(2));
   if (removed !== null) throw new Error(removed);
   if (command === "test-run") {
     sessionOutput = testRunWrite(process.argv[3]) ? createThreadsCreateOutput() : createSessionDescribeOutput();
     await runTestRunCommand(process.argv.slice(3), sessionOutput);
+    return;
+  }
+  if (command === "system") {
+    sessionOutput = systemWrite(process.argv[3]) ? createThreadsCreateOutput() : createSessionDescribeOutput();
+    await runSystemCommand(process.argv.slice(3), sessionOutput);
     return;
   }
   if (command === "configuration") {
@@ -155,10 +161,6 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
     await runProjectsWaitCommand(process.argv.slice(3), sessionOutput!.write);
     return;
   }
-  // The legacy `project list`, `add` and `remove` are removed (`projects list`, `create`, `attach` and `detach`
-  // replace them), with no alias: an unknown project action is refused before any path, handoff check, lock,
-  // store or controller request.
-  if (command === "project") assertProjectAction(process.argv.slice(3));
   if (command === "knowledge" && process.argv[3] === "threads" && process.argv[4] === "create") {
     // The operations thread write (D2b-2), routed before the local import commands and their pre-lock
     // handoff check: lock-first, with this finite command's output handling. Option values are opaque.
@@ -257,13 +259,7 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
   const paths = knowledgeArgs
     ? resolveAppPaths(knowledgeArgs.dataDir, knowledgeArgs.stateDir)
     : resolveAppPaths(option("--data-dir"), option("--state-dir"));
-  if (["remote-verification", "knowledge", "auth", "backup", "project", "doctor"].includes(command) || (command === "config" && process.argv[3] === "mcp")) assertBackupHandoffCompleted(paths.databasePath);
-  if (command === "mcp" && process.argv[3] === "diagnostics") {
-    if (withoutPathOptions(process.argv.slice(4)).length) throw new Error("Usage: mcp diagnostics [--data-dir PATH] [--state-dir PATH]");
-    const result = await requestAdminSocket(paths.adminSocketPath, { command: "mcp-diagnostics" }, 5000, 64 * 1024);
-    writeCliLine(JSON.stringify(result, null, 2));
-    return;
-  }
+  if (["remote-verification", "knowledge", "auth", "backup", "doctor"].includes(command) || (command === "config" && process.argv[3] === "mcp")) assertBackupHandoffCompleted(paths.databasePath);
   if (command === "config" && process.argv[3] === "path") {
     writeCliLine(paths.databasePath);
     return;
@@ -296,14 +292,10 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
     await runBackupCommand(withoutPathOptions(process.argv.slice(3)), paths, packageJson.version, writeCliLine);
     return;
   }
-  if (command === "project" || command === "doctor") {
+  if (command === "doctor") {
     const gateway = await openProjectGateway(paths, locale);
     try {
-      if (command === "project") {
-        await runProjectCommand(process.argv.slice(3), gateway, locale, { write: writeCliLine });
-      } else if (!await runDoctorCommand(gateway, locale, writeCliLine)) {
-        process.exitCode = 1;
-      }
+      if (!await runDoctorCommand(gateway, locale, writeCliLine)) process.exitCode = 1;
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       throw new Error(localizeServerMessage(message, locale));
@@ -527,6 +519,14 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
     status: mcp ? "enabled" as const : "disabled" as const,
     statusWaits: service.statusWaitDiagnostics(),
   });
+  const mcpStatus = (): McpStatus => ({
+    phase: !mcp ? "disabled" : mcp.server.listening ? "running" : "stopped",
+    endpoint: mcp ? mcpEndpoint : null,
+    transport: "streamable-http",
+    network: "loopback",
+    authentication: authentication.mode() === "open" ? "none" : "bearer",
+    activeSessions: mcpSessions.size,
+  });
   const operationListeners: { api?: import("node:http").Server; unix?: import("node:http").Server } = {};
   const operations = buildOperationsRuntime({ store, activeMode: authentication.mode(), now: Date.now, logs, retention,
     eligibility: providerAdministration, provider: providerAdministration.operationSessionAuthority(), requestBudget: providerAdministration.requestBudget,
@@ -537,6 +537,10 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
     // The attachment family (D3-2c) over this controller's object directory and installed policy.
     attachments: { objectDirectory: paths.knowledgeAttachmentDirectory, limits: knowledgeLimits },
     testRuns: testRunPorts(store, { jobs: tests, git, service, logs }),
+    system: systemPorts(store, { lifecycle, git, processes, storage, godotWeb, logs,
+      directories: new DirectoryBrowser(option("--browse-root") ?? homedir()),
+      mcp: { diagnostics: readMcpDiagnostics, server: mcpStatus, listen: `${host}:${port}` },
+      changed: change => events.publish(change) }),
     configuration: {
       vaultEntries: registrationId => devVault.configurationEntries(registrationId),
       changed(registrationId) {
@@ -569,17 +573,8 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
   mcp?.mountOperations(operations);
   const controller = createControllerServer({
     service,
-    directoryBrowser: new DirectoryBrowser(option("--browse-root") ?? homedir()),
     events,
-    mcpDiagnostics: readMcpDiagnostics,
-    mcpStatus: () => ({
-      phase: !mcp ? "disabled" : mcp.server.listening ? "running" : "stopped",
-      endpoint: mcp ? mcpEndpoint : null,
-      transport: "streamable-http",
-      network: "loopback",
-      authentication: authentication.mode() === "open" ? "none" : "bearer",
-      activeSessions: mcpSessions.size,
-    }),
+    mcpStatus,
     webRoot,
     host,
     port,
@@ -650,20 +645,15 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
       },
     });
     const backupHandler = backupAdminHandler(backups, restores, userSchedules);
-    const mcpDiagnosticsHandler = mcpDiagnosticsAdminHandler(readMcpDiagnostics);
     const projectHandler = projectAdminHandler({
       service,
       admission: store.admission,
-      publish: (change) => events.publish(change),
       maintenance: () => maintenance,
     });
     adminSocket = await listenAdminSocket(paths.adminSocketPath, body => {
       if (body && typeof body === "object" && "command" in body && body.command === "project") return projectHandler(body);
       if (body && typeof body === "object" && "command" in body && body.command === "auth-provider") return providerAdministration.execute(body);
       if (body && typeof body === "object" && "command" in body && (body.command === "backup" || body.command === "backup-remote" || body.command === "backup-monitor" || body.command === "user-export-recovery")) return backupHandler(body);
-      if (body && typeof body === "object" && "command" in body && body.command === "mcp-diagnostics") {
-        return mcpDiagnosticsHandler(body);
-      }
       if (maintenance) throw new Error("Controller is in maintenance.");
       return store.admission.run(() => authenticationHandler(body));
     }, operations);

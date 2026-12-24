@@ -10,6 +10,7 @@ import type { FailureKind, ReadFailure } from "@/features/projects/project-manag
 const TEST_REASON_KEYS: Readonly<Record<string, TranslationKey>> = Object.freeze({
   queue_full: "tests.reason.queueFull",
   test_queue_blocked: "tests.reason.queueUnavailable",
+  worktree_busy: "system.reason.worktreeBusy",
   test_runs_unavailable: "tests.reason.queueUnavailable",
   test_environment_forbidden: "tests.reason.environmentDenied",
   test_environment_unavailable: "tests.reason.environmentDenied",

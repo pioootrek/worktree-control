@@ -423,12 +423,6 @@ export interface WorktreeStorageSnapshot {
 
 export type SafeCacheKind = "next";
 
-export interface CacheDeletionResult {
-  cache: SafeCacheKind;
-  worktreePath: string;
-  removed: boolean;
-}
-
 export interface DashboardResponse {
   projects: ProjectSnapshot[];
   capacity: ServerCapacityStatus;

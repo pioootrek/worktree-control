@@ -130,7 +130,7 @@ describe("joint runtime and claim composition", () => {
     for (const activeMode of ["open", "token", "better-auth"]) {
       const built = buildOperationsRuntime({ ...options, activeMode });
       if (!built.supported) throw new Error("expected supported runtime");
-      expect(built.registry.ids()).toHaveLength(102);
+      expect(built.registry.ids()).toHaveLength(114);
       for (const id of [...shared, ...human]) {
         expect(built.registry.availableOn(id, "api"), id).toBe(true);
         expect(built.registry.availableOn(id, "unix"), id).toBe(true);

@@ -132,8 +132,16 @@ with the standard `Web` preset configuration.
 On the integration branch, register the repository with
 `worktree-control projects create --name Game --repository /path/to/game --preset godot-web --godot-web-config godot-web.json`.
 The CLI accepts a configuration file of up to 64 KiB. Use the
-returned registration ID for the `project godot-web` and
-`project rebuild-web` commands below.
+returned registration ID with the
+[`godot_web.*` operations](authentication.md#storage-capacity-logs-and-godot-web-integration-branch).
+A configuration of `null` returns the registration to verification-only.
+
+```bash
+printf '%s' '{"registrationId":"my-game","config":null}' |
+  worktree-control system godot_web.configure --input-stdin
+printf '%s' '{"registrationId":"my-game"}' |
+  worktree-control system godot_web.rebuild --input-stdin
+```
 
 The release candidate uses these commands with the JSON shown above.
 
@@ -144,16 +152,15 @@ worktree-control project godot-web <project-id> --disable
 worktree-control project rebuild-web <project-id>
 ```
 
-HTTP: `POST /api/projects/<id>/godot-web` with `{"config": {...}}` or
+In the release candidate, HTTP uses `POST /api/projects/<id>/godot-web` with `{"config": {...}}` or
 `{"config": null}`, `POST /api/projects/<id>/godot-web/rebuild`, and
 `GET /api/projects/<id>/godot-web`. MCP: `configure_godot_web`,
 `rebuild_web_export` and `get_web_export_status`. The 0.2.0 release candidate
-also includes `webExport` in `get_project_status`. On the integration branch,
-use `get_web_export_status`. Configuration changes require a stopped server,
+also includes `webExport` in `get_project_status`. Configuration changes require a stopped server,
 respect existing reservations and increment the project's configuration
 revision, like other launch settings.
 
-These HTTP routes and MCP tools require the installation authority (the
+The HTTP routes and MCP tools of the release candidate require the installation authority (the
 installation token or the legacy controller token). Scoped agent credentials
 do not receive them and cannot read export status, which contains worktree
 paths. A scoped agent with runtime delegation can still claim and start a

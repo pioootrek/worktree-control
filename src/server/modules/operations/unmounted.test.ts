@@ -39,6 +39,8 @@ const CONFIGURATION_PORTS = "src/server/bootstrap/configuration.ts";
 const TEST_RUN_PORTS = "src/server/bootstrap/test-runs.ts";
 /** The D3-7 transport proof fixture: test support without a test file name, so the guards scan it. */
 const TEST_RUN_TRANSPORTS_FIXTURE = "src/server/transports/test-run-transports-fixture.ts";
+/** D3-8a ports of the twelve system operations. The composition receives them from controller start and never imports them. */
+const SYSTEM_PORTS = "src/server/bootstrap/system.ts";
 /** Untracked build and dependency trees; never scanned, so the inventory does not depend on local builds. */
 const SKIPPED_DIRECTORIES = new Set(["node_modules", ".git", ".next", "dist", "out", "build", "coverage", ".turbo", "test-results", "playwright-report"]);
 const SOURCE_EXTENSIONS = new Set([".ts", ".tsx", ".js", ".mjs", ".cjs", ".mts", ".cts", ".jsx"]);
@@ -150,6 +152,9 @@ const CLAIM_ADAPTER_OPTIONAL_IMPORTERS: Readonly<Record<string, { readonly reaso
   [TEST_RUN_PORTS]: Object.freeze({
     reason: "D3-7 test-run ports name the actor of an administrative stop as the claim adapter does", values: Object.freeze(["claimAuditActor"]),
   }),
+  [SYSTEM_PORTS]: Object.freeze({
+    reason: "D3-8a system ports name the actor of a system write as the claim adapter does", values: Object.freeze(["claimAuditActor"]),
+  }),
 });
 /**
  * The values the composition may import from {@link CLAIM_PORTS_ADAPTER}
@@ -187,10 +192,11 @@ const RUNTIME_PORTS = "RuntimeOperationPorts";
  * composition imports it ({@link RUNTIME_LIFECYCLE_ADAPTER_IMPORTERS}).
  */
 const RUNTIME_LIFECYCLE_ADAPTER = "src/server/bootstrap/runtime-lifecycle.ts";
-/** The production importers of {@link RUNTIME_LIFECYCLE_ADAPTER}: the composition (D3-5) and the test-run ports, which may take the hold only (D3-7). */
+/** The production importers of {@link RUNTIME_LIFECYCLE_ADAPTER}: the composition (D3-5), and the test-run and system ports, which may take the hold only (D3-7, D3-8a). */
 const RUNTIME_LIFECYCLE_ADAPTER_IMPORTERS: Readonly<Record<string, string>> = Object.freeze({
   "src/server/bootstrap/operations-runtime.ts": "D3-5 composition builds the runtime ports once and gives the claim operations the same registration hold",
   [TEST_RUN_PORTS]: "D3-7 test-run admission and dispatch take the same registration hold as the runtime operations",
+  [SYSTEM_PORTS]: "D3-8a storage and Godot Web writes prepare under the same registration hold as the runtime operations",
 });
 /**
  * The browser-safe shared contracts of the runtime operations (D3-5). They
@@ -310,6 +316,13 @@ const APPROVED_IMPORTERS: Readonly<Record<string, string>> = Object.freeze({
   "src/server/transports/test-runs-transports.test.ts": "D3-7 transport tests drive the mounted test-run operations over the module's store and credential fixtures; not a production importer",
   "src/server/node-preset-arguments.test.ts": "D3-7 preset argument test enqueues through the mounted operations over the module's store fixture; not a production importer",
   "src/server/verification-only.test.ts": "D3-7 verification-only test enqueues through the mounted operations over the module's store fixture; not a production importer",
+  [SYSTEM_PORTS]: "D3-8a ports of the system operations over the storage manager, the process manager, Godot Web and the lifecycle hold, passed to the composition by controller start and never constructing the operations: the module's public index and the shared contract's projectId brand only",
+  "src/server/directory-browser.ts": "D3-8a directory browser raises its refusals through the module's public OperationError only",
+  "src/server/bootstrap/system.test.ts": "D3-8a system ports test checks refusals with the module's public OperationError and builds release contexts with the shared contract's ID brands; not a production importer",
+  "src/features/account/account-registration-system.tsx": "D3-8a browser registration system panel types its permissions by the shared contract's ProjectPermission only; never the module or a server path",
+  "src/features/account/account-system.tsx": "D3-8a browser account system view types its permissions by the shared contract's InstallationPermission only; never the module or a server path",
+  "tests/ui/system-fixture.ts": "D3-8a UI fixture of the system operations types its session description by the shared contract only; test support, not a production importer",
+  "tests/ui/system.spec.ts": "D3-8a system section browser tests type their permission combinations by the shared contract only",
 });
 /**
  * The D3-1a to D3-1e entries of {@link APPROVED_IMPORTERS}, and the cookie
@@ -365,6 +378,12 @@ const APPROVED_IMPORTERS: Readonly<Record<string, string>> = Object.freeze({
  * contract alone; and the tests and the transport fixture of the test-run
  * operations, which reach the public index, the contract and the module's
  * test fixtures only.
+ *
+ * D3-8a adds the system ports, which reach the public index and the shared
+ * contract's project ID brand, never the operation definitions or the runner
+ * behind the index; the directory browser, which reaches the public index
+ * alone; the browser system views, which reach the shared contract alone; and
+ * the tests and the UI fixture of the system operations.
  */
 const NARROW_IMPORTERS: Readonly<Record<string, readonly string[]>> = Object.freeze({
   "packages/auth-provider-better-auth-proof/test/account-lifecycle.test.ts": ["src/server/modules/operations/http-boundary-driver.ts", "src/shared/contracts/operations.ts"],
@@ -431,6 +450,13 @@ const NARROW_IMPORTERS: Readonly<Record<string, readonly string[]>> = Object.fre
   "src/server/transports/test-runs-transports.test.ts": ["src/server/modules/operations/adapters/credential-verifier-fixture.ts", "src/server/modules/operations/knowledge-writes-fixture.ts"],
   "src/server/node-preset-arguments.test.ts": ["src/server/modules/operations/knowledge-writes-fixture.ts"],
   "src/server/verification-only.test.ts": ["src/server/modules/operations/knowledge-writes-fixture.ts"],
+  [SYSTEM_PORTS]: ["src/server/modules/operations/index.ts", "src/shared/contracts/operations.ts"],
+  "src/server/directory-browser.ts": ["src/server/modules/operations/index.ts"],
+  "src/server/bootstrap/system.test.ts": ["src/server/modules/operations/index.ts", "src/shared/contracts/operations.ts"],
+  "src/features/account/account-registration-system.tsx": ["src/shared/contracts/operations.ts"],
+  "src/features/account/account-system.tsx": ["src/shared/contracts/operations.ts"],
+  "tests/ui/system-fixture.ts": ["src/shared/contracts/operations.ts"],
+  "tests/ui/system.spec.ts": ["src/shared/contracts/operations.ts"],
 });
 /** D1c-2 browser coordination helper: it imports nothing, so neither the module, the contract nor any server path. */
 const TAB_COORDINATION = "src/features/coordination/tab-coordination.ts";
@@ -1191,6 +1217,23 @@ describe("authorization contract stays unmounted", () => {
     expect(guard.invalidImporters(importers)).toEqual([]);
   }, 30_000);
 
+  it("mounts the system factory only once in the operations composition, over ports that only controller start builds", () => {
+    expect(factoryMentions(repository, {
+      factory: "createSystemOperations", definition: "src/server/modules/operations/system.ts", from: "./system", composed: true,
+    })).toEqual([]);
+    const importers = { "src/cli/index.ts": "controller start builds the ports over the one lifecycle and its services and passes them to the composition" };
+    const guard = createGuard(repository, false, SYSTEM_PORTS);
+    // The allowlist scan is textual and matches the word "system" in files that never name the ports' path.
+    const found = guard.violations(ALLOWLIST, importers);
+    const textScan = found.filter(line => line.endsWith(": target name in allowlisted text scan"));
+    expect(found.filter(line => !textScan.includes(line))).toEqual([]);
+    for (const line of textScan) {
+      const name = line.slice(0, line.indexOf(":"));
+      expect(readFileSync(join(repository, name), "utf8").includes("bootstrap/system"), name).toBe(false);
+    }
+    expect(guard.invalidImporters(importers)).toEqual([]);
+  }, 30_000);
+
   it("keeps the test-run transport fixture out of production reach", () => {
     expect(createGuard(repository, false, TEST_RUN_TRANSPORTS_FIXTURE).violations(ALLOWLIST)).toEqual([]);
   }, 30_000);
@@ -1698,6 +1741,7 @@ describe("authorization contract stays unmounted", () => {
     // The one hold chain: the composition builds the ports once and gives the claims their hold, so it never builds a second hold adapter.
     expect(compositionAdapterUses(repository, RUNTIME_LIFECYCLE_ADAPTER, ["runtimeLifecycle"], "runtimeLifecycle")).toEqual([]);
     expect(compositionAdapterUses(repository, RUNTIME_LIFECYCLE_ADAPTER, ["registrationHold"], null, TEST_RUN_PORTS)).toEqual([]);
+    expect(compositionAdapterUses(repository, RUNTIME_LIFECYCLE_ADAPTER, ["registrationHold"], null, SYSTEM_PORTS)).toEqual([]);
     for (const name of CLAIM_UNMOUNTED_COMPOSITIONS) {
       const text = readFileSync(join(repository, name), "utf8");
       // The CLI passes the composition's `runtimeLifecycle` option, a property of that name; it never imports the adapter (the guard above).

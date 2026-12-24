@@ -445,16 +445,19 @@ leave a Git-discovered worktree root.
 The scanner records allocated bytes for the complete tree, `.next`,
 `.next/cache`, `node_modules`, and the five largest top-level directories.
 Results are persisted in SQLite with the first measurement and at most 179
-recent samples per worktree. Successful metadata discovery or an explicit
-refresh may schedule a missing or stale measurement. Live dashboard reads and
-read-only MCP summaries only consume stored snapshots and cannot requeue scans.
+recent samples per worktree. On the integration branch only an
+explicit `storage.refresh`, or the measurement that follows a cache deletion,
+schedules a scan. In released versions successful metadata discovery also
+schedules a missing or stale measurement. Reads only consume stored snapshots.
 
 The first maintenance action uses a closed allowlist containing only the
 Next.js `.next` directory. The service resolves the worktree through current
 Git discovery, verifies a regular worktree root and a Next.js dependency,
 rejects a symlinked `.next`, and refuses deletion while that worktree is
 running, reserved, or being scanned. Browser input selects the `next` cache
-kind and never supplies the deletion target. Successful, missing-directory,
+kind and never supplies the deletion target. On Linux the removal works through
+the opened, checked directories, so a path replaced meanwhile leads nowhere
+else; other systems check right before a removal by path. Successful, missing-directory,
 and rejected attempts are written to the project audit trail. Cache deletion
 is not exposed through read-only MCP.
 

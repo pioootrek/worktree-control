@@ -1,7 +1,6 @@
 import { authenticationJson, hasProviderCookie, type AuthenticationHttp } from "./transports/authentication-http";
 import type { DevVaultOperations } from "./modules/dev-vault";
 import { devVaultFailure, executeDevVault } from "./transports/dev-vault";
-import type { McpDiagnosticsResponse } from "@/shared/contracts/mcp-diagnostics";
 import { handleUserBackupHttp } from "./transports/user-backup-http";
 import { handleBackupHttp } from "./transports/backup-http";
 import { createHttpServerCloser } from "./http-server-lifecycle";
@@ -17,7 +16,6 @@ import type { DashboardLiveResponse, AggregateDashboardResponse as DashboardResp
 import { ControlService } from "./control-service";
 import { localeFrom } from "../i18n/messages";
 import { localizeServerMessage } from "../i18n/server-errors";
-import { DirectoryBrowser } from "./directory-browser";
 import { EventStream } from "./events";
 import { resolveControllerAuthentication, type ControllerAuthenticationDependencies } from "./modules/authentication";
 import { databaseAdmissionFailure, directAdmission, type DatabaseAdmission } from "./database-admission";
@@ -43,32 +41,6 @@ function strictRecord(value: unknown, allowed: readonly string[]): JsonRecord {
   const record = value as JsonRecord;
   if (Object.keys(record).some((key) => !allowed.includes(key))) throw new Error("Żądanie zawiera nieobsługiwane pole.");
   return record;
-}
-
-function requiredString(record: JsonRecord, key: string, max: number): string {
-  const value = record[key];
-  if (typeof value !== "string" || value.length === 0 || value.length > max) throw new Error(`Nieprawidłowe pole ${key}.`);
-  return value;
-}
-
-function parseCapacitySettings(value: unknown): { enabled: boolean; limit: number } {
-  const record = strictRecord(value, ["enabled", "limit"]);
-  if (typeof record.enabled !== "boolean") throw new Error("Nieprawidłowe pole enabled.");
-  if (!Number.isInteger(record.limit) || (record.limit as number) < 1 || (record.limit as number) > 64) {
-    throw new Error("Limit serwerów musi być liczbą całkowitą od 1 do 64.");
-  }
-  return { enabled: record.enabled, limit: record.limit as number };
-}
-
-function parseStorageRefresh(value: unknown): { worktreePath: string } {
-  const record = strictRecord(value, ["worktreePath"]);
-  return { worktreePath: requiredString(record, "worktreePath", 4096) };
-}
-
-function parseCacheDeletion(value: unknown): { worktreePath: string; cache: "next" } {
-  const record = strictRecord(value, ["worktreePath", "cache"]);
-  if (record.cache !== "next") throw new Error("Nieprawidłowy katalog pamięci podręcznej.");
-  return { worktreePath: requiredString(record, "worktreePath", 4096), cache: record.cache };
 }
 
 async function readRequestJson(request: IncomingMessage, limit = JSON_LIMIT): Promise<unknown> {
@@ -160,14 +132,16 @@ function localizedLive(response: DashboardLiveResponse, locale: "pl" | "en"): Da
  * - D3-4/5: claim and runtime handlers, including both project subpaths and runtime metrics.
  * - D3-6: TLS, environments, profiles and preset settings, including the account envelope.
  *
- * D3-7 retires the run, history, account tests and queue settings routes.
+ * - D3-7: the run, history, account tests and queue settings routes.
+ * - D3-8a: MCP diagnostics, directory browsing, the server limit and the Godot Web and storage subpaths.
+ *
  * The pathname is derived exactly as the legacy router derives it, so every spelling that once
- * reached a handler is refused. The remaining project subpaths and
- * `GET /api/directories` stay on the legacy router.
+ * reached a handler is refused. `/api/projects/:id/metadata/refresh` stays on the legacy router.
  */
-const RETIRED_API_PATHS: ReadonlySet<string> = new Set(["/api/runtime/tests", "/api/settings/test-queue", "/api/identity", "/api/runtime/read", "/api/runtime/mutate", "/api/runtime/configuration", "/api/metrics", "/api/projects", "/api/identity/admin", "/api/knowledge"]);
-/** Registration removal (D3-3b) and the claim, runtime and configuration subpaths (D3-4 through D3-6). */
-const RETIRED_PROJECT_PATH = /^\/api\/projects\/[^/]+(?:\/(?:operation|reservation|tls|environment|environment-profiles|environment-profile-selection|test-environment-profiles|test-preset-timeouts|test-preset-profiles))?$/;
+const RETIRED_API_PATHS: ReadonlySet<string> = new Set(["/api/runtime/tests", "/api/settings/test-queue", "/api/identity", "/api/runtime/read", "/api/runtime/mutate", "/api/runtime/configuration", "/api/metrics", "/api/projects", "/api/identity/admin", "/api/knowledge",
+  "/api/mcp/diagnostics", "/api/directories", "/api/settings/capacity"]);
+/** Registration removal (D3-3b), the claim, runtime and configuration subpaths (D3-4 through D3-6) and Godot Web and storage (D3-8a). */
+const RETIRED_PROJECT_PATH = /^\/api\/projects\/[^/]+(?:\/(?:operation|reservation|tls|environment|environment-profiles|environment-profile-selection|test-environment-profiles|test-preset-timeouts|test-preset-profiles|godot-web(?:\/rebuild)?|storage\/(?:refresh|cache)))?$/;
 
 const RETIRED_TEST_PATH = /^\/api\/(?:test-runs\/[^/]+(?:\/cancel)?|projects\/[^/]+\/(?:tests|(?:test-runs|test-metrics|test-run-comparison)(?:\/[^/]+)?))$/;
 
@@ -222,10 +196,8 @@ function hasValidOrigin(request: IncomingMessage, publicOrigin?: string): boolea
 
 export function createControllerServer(options: {
   service: ControlService;
-  directoryBrowser: DirectoryBrowser;
   events: EventStream;
   mcpStatus: () => McpStatus;
-  mcpDiagnostics?: () => Promise<McpDiagnosticsResponse>;
   webRoot: string;
   host: string;
   port: number;
@@ -354,54 +326,6 @@ export function createControllerServer(options: {
         // `/api/identity/bootstrap` with owner sessions (D3-1a); the first two
         // never reach this router, the last is an unknown endpoint behind
         // runtime authentication below.
-        if (url.pathname === "/api/mcp/diagnostics") {
-          if (!hasValidOrigin(request, options.publicOrigin)) {
-            json(response, 403, { code: "origin_forbidden", error: localizeServerMessage("Odrzucono żądanie z obcego originu.", locale) });
-            return;
-          }
-          const invalidCredential = { code: "invalid_credential", error: localizeServerMessage("Brak prawidłowego klucza dostępu.", locale) };
-          // Synchronous: the caller's authority under the active mode, or the refusal to send.
-          const authorize = (): ControllerAuthentication | { refusal: [number, object] } => {
-            const resolved = resolveControllerAuthentication(dependencies, {
-              bearer: bearerToken(request) ?? controllerTokenHeader(request),
-              legacySecretValid: () => hasValidToken(request, options.accessToken),
-            });
-            if (!resolved) return { refusal: [401, invalidCredential] };
-            if (resolved.kind !== "legacy") {
-              if (!options.identity) return { refusal: [503, { error: "Identity service is unavailable." }] };
-              try { options.identity.requireOwnerSession(resolved.actor); }
-              catch (error) {
-                if (!(error instanceof IdentityError)) throw error;
-                return { refusal: [error.code === "owner_authentication_required" ? 403 : 401, { code: error.code, error: localizeServerMessage(error.message, locale) }] };
-              }
-            }
-            return resolved;
-          };
-          const authentication = authorize();
-          if ("refusal" in authentication) { json(response, ...authentication.refusal); return; }
-          if (request.method !== "GET") {
-            response.setHeader("Allow", "GET");
-            json(response, 405, { error: "Method not allowed." });
-            return;
-          }
-          if (!options.mcpDiagnostics) { json(response, 503, { error: "MCP diagnostics are unavailable." }); return; }
-          const diagnostics = await admission.idle(options.mcpDiagnostics);
-          // The read ran without admission and may have waited on a provider, so the token may have
-          // rotated or maintenance begun meanwhile. Re-admitted, check both again, with no await
-          // before the answer: the same caller's identity under the same mode, never a fallback.
-          if (options.maintenance?.()) { json(response, 503, { code: "backup_busy", error: "backup_busy" }); return; }
-          const current = authorize();
-          if ("refusal" in current) { json(response, ...current.refusal); return; }
-          if (current.kind !== authentication.kind || (current.kind !== "legacy" && authentication.kind !== "legacy"
-            && (current.actor.principalId !== authentication.actor.principalId
-              || current.actor.principalKind !== authentication.actor.principalKind
-              || current.actor.credentialId !== authentication.actor.credentialId
-              || current.actor.authenticationMethod !== authentication.actor.authenticationMethod))) {
-            json(response, 401, invalidCredential); return;
-          }
-          json(response, 200, diagnostics);
-          return;
-        }
         const runtimeAuthentication = authenticateRuntime(request);
         if (!runtimeAuthentication) {
           json(response, 401, { error: localizeServerMessage("Brak prawidłowego klucza dostępu.", locale) });
@@ -427,13 +351,6 @@ export function createControllerServer(options: {
           }, locale));
           return;
         }
-        if (request.method === "GET" && url.pathname === "/api/directories") {
-          json(response, 200, await admission.idle(() => options.directoryBrowser.list(
-            url.searchParams.get("path") ?? undefined,
-            url.searchParams.get("files") === "certificates",
-          )));
-          return;
-        }
         if (request.method === "GET" && url.pathname === "/api/events") {
           response.writeHead(200, {
             "Cache-Control": "no-cache, no-transform",
@@ -457,49 +374,6 @@ export function createControllerServer(options: {
           const snapshot = await options.service.refreshProjectMetadata(projectId);
           options.events.publish({ kinds: ["metadata", "storage"], projectIds: [projectId] });
           json(response, 200, { snapshot: localizedProjectSnapshot(snapshot, locale) });
-          return;
-        }
-        if (request.method === "POST" && url.pathname === "/api/settings/capacity") {
-          const capacity = options.service.setServerCapacity(parseCapacitySettings(await readJson(request)));
-          options.events.publish({ kinds: ["controller"] });
-          json(response, 200, { capacity });
-          return;
-        }
-        const godotWebMatch = url.pathname.match(/^\/api\/projects\/([^/]+)\/godot-web(\/rebuild)?$/);
-        if (godotWebMatch) {
-          const projectId = decodeURIComponent(godotWebMatch[1]);
-          if (request.method === "GET" && !godotWebMatch[2]) {
-            json(response, 200, { webExport: options.service.webExportStatus(projectId) });
-            return;
-          }
-          if (request.method === "POST" && godotWebMatch[2]) {
-            strictRecord(await readJson(request), []);
-            const webExport = await options.service.rebuildWebExport(projectId);
-            options.events.publish({ kinds: ["runtime", "tests"], projectIds: [projectId] });
-            json(response, 202, { webExport });
-            return;
-          }
-          if (request.method === "POST") {
-            const record = strictRecord(await readJson(request), ["config"]);
-            if (!("config" in record)) throw new Error("Nieprawidłowe pole config.");
-            const project = await options.service.configureGodotWeb(projectId, record.config);
-            options.events.publish({ kinds: ["topology", "metadata"], projectIds: [projectId] });
-            json(response, 200, { project });
-            return;
-          }
-        }
-        const storageRefreshMatch = url.pathname.match(/^\/api\/projects\/([^/]+)\/storage\/refresh$/);
-        if (request.method === "POST" && storageRefreshMatch) {
-          const input = parseStorageRefresh(await readJson(request));
-          await options.service.refreshWorktreeStorage(decodeURIComponent(storageRefreshMatch[1]), input.worktreePath);
-          json(response, 202, { queued: true });
-          return;
-        }
-        const cacheMatch = url.pathname.match(/^\/api\/projects\/([^/]+)\/storage\/cache$/);
-        if (request.method === "DELETE" && cacheMatch) {
-          const input = parseCacheDeletion(await readJson(request));
-          const result = await options.service.deleteWorktreeCache(decodeURIComponent(cacheMatch[1]), input.worktreePath, input.cache);
-          json(response, 200, result);
           return;
         }
         json(response, 404, { error: localizeServerMessage("Nie znaleziono endpointu.", locale) });

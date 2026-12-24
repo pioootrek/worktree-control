@@ -5,16 +5,16 @@ import type { GitWorktreeReader } from "@/server/git-worktrees";
 import { webWorktreeKey, type LaunchCommandResolver } from "@/server/launch-command";
 import type { LogWriter } from "@/server/log-writer";
 import type { ProcessManager } from "@/server/process-manager";
-import type { StateStore } from "@/server/state-store";
-import type { ProjectView, TestRun } from "@/shared/contracts";
-import { GODOT_WEB_EXPORT_PRESET_ID, parseGodotWebConfig, type GodotWebConfig, type WebExportStatus } from "@/shared/contracts/godot-web";
-import { redactProject, resolveTestEnvironment, testProfileFor } from "../environments";
-import type { LifecycleAccess, OperationActor } from "../lifecycle";
+import type { ProjectGodotWebUpdate, StateStore } from "@/server/state-store";
+import type { Project, TestRun } from "@/shared/contracts";
+import { GODOT_WEB_EXPORT_PRESET_ID, type GodotWebConfig, type WebExportStatus } from "@/shared/contracts/godot-web";
+import { resolveTestEnvironment, testProfileFor } from "../environments";
+import type { LifecycleAccess } from "../lifecycle";
 import { projectTestPreset, type VerificationJobs } from "../verification";
 import { GodotWebConfigurationError, resolveWebExport, type ResolvedWebExport } from "./export-command";
 import { GenerationOutputError, GenerationStore, GenerationSupersededError, type GenerationLimits } from "./generation-store";
 import { SourceWatcher, type WatchFactory } from "./source-watcher";
-import { WebExportSession } from "./web-export-session";
+import { WebExportSession, type ManualRebuild } from "./web-export-session";
 
 /** Owner recorded on automatic export runs; local-user may still cancel them. */
 export const GODOT_WEB_ACTOR = "worktree-control:godot-web";
@@ -23,11 +23,11 @@ const DRAIN_TIMEOUT_MS = 30_000;
 export interface GodotWebServiceOptions {
   /** Controller-owned root; each project gets `<root>/<projectId>`. */
   storeRoot: string;
-  store: Pick<StateStore, "getProject" | "getTestRun" | "setProjectGodotWeb" | "recordProjectEvent">;
+  store: Pick<StateStore, "getProject" | "getTestRun" | "recordProjectEvent">;
   git: Pick<GitWorktreeReader, "list" | "observe"> & Partial<Pick<GitWorktreeReader, "checkIgnoredPaths">>;
   processes: Pick<ProcessManager, "statusSummary">;
   jobs: Pick<VerificationJobs, "enqueue" | "cancel">;
-  lifecycle: LifecycleAccess & { isProjectActive(projectId: string): boolean };
+  lifecycle: Pick<LifecycleAccess, "serialized" | "requireProject" | "resolveWorktree">;
   commands: LaunchCommandResolver;
   logs: Pick<LogWriter, "controller">;
   notify(projectId: string): void;
@@ -50,8 +50,8 @@ function cleanupFinalized(run: Readonly<TestRun> | null): boolean {
  * Managed Godot Web previews. A session exists only while the project's owned
  * static-server runtime is running; exports are finite jobs in the shared queue.
  *
- * Database admission: transport calls (configure, rebuild, status, drain from
- * removal) run inside the caller's admitted operation. Runtime events, watcher
+ * Database admission: operations (rebuild, status, drain from removal) run
+ * inside the caller's admitted operation. Runtime events, watcher
  * timers, queue settlement and follow-up exports are background flows: they
  * never inherit a caller's admission and take their own for each store call.
  * Waits for export settlement release admission.
@@ -123,37 +123,41 @@ export class GodotWebService {
     return this.sessions.get(projectId)?.session.activeRunId === runId || this.ending.get(projectId)?.runId === runId;
   }
 
-  async configure(projectId: string, input: unknown, actor: OperationActor = { owner: "local-user" }): Promise<ProjectView> {
-    const config = input === null ? null : parseGodotWebConfig(input);
-    return this.options.lifecycle.serialized(projectId, async () => {
-      const project = this.options.lifecycle.requireProject(projectId);
-      if (this.options.lifecycle.isProjectActive(projectId)) throw new Error("Stop the server before changing the Godot Web configuration.");
-      const worktrees = await this.options.git.list(project.repositoryPath);
-      const worktree = this.options.lifecycle.resolveWorktree(project, worktrees);
-      this.options.lifecycle.assertReservationAllows(projectId, worktree.path, actor);
-      const launchPreset = config ? "godot-web" as const : "none" as const;
-      if (config) resolveWebExport(config, worktree.path, this.generationStore(projectId).stagingDirectory);
-      const launch = this.options.commands.resolve(worktree.path, project.port, launchPreset, undefined, { projectId, godotWeb: config });
-      this.options.store.setProjectGodotWeb(projectId, { launchPreset, godotWeb: config, executable: launch.executable, args: launch.args }, actor.owner);
-      this.ignoredRuntimes.delete(projectId);
-      if (!config) this.stopped.delete(projectId);
-      this.options.logs.controller("project.godot_web_configured", { projectId, launchPreset, exporter: config?.exporter.kind ?? null, actor: actor.owner });
-      return redactProject(this.options.lifecycle.requireProject(projectId));
-    });
+  /** The launch settings of a configuration in one discovered worktree; `null` turns the preview off. Writes nothing. */
+  resolveConfiguration(project: Pick<Project, "id" | "port">, worktreePath: string, config: GodotWebConfig | null): ProjectGodotWebUpdate {
+    const launchPreset = config ? "godot-web" as const : "none" as const;
+    if (config) resolveWebExport(config, worktreePath, this.generationStore(project.id).stagingDirectory);
+    const { executable, args } = this.options.commands.resolve(worktreePath, project.port, launchPreset, undefined, { projectId: project.id, godotWeb: config });
+    return { launchPreset, godotWeb: config, executable, args };
   }
 
-  async rebuild(projectId: string, actor: OperationActor = { owner: "local-user" }): Promise<WebExportStatus> {
-    const entry = await this.options.lifecycle.serialized(projectId, async () => {
-      const project = this.options.lifecycle.requireProject(projectId);
-      if (project.launchPreset !== "godot-web") throw new Error("The project does not use the godot-web preset.");
-      const current = this.sessions.get(projectId);
-      if (!current) throw new Error("Start the Godot Web server before requesting a rebuild.");
-      this.options.lifecycle.assertReservationAllows(projectId, current.session.worktreePath, actor);
-      return current;
-    });
-    // Enqueue outside this lock: the export takes the project lock itself.
-    this.request(entry.session, "manual");
-    return this.status(projectId)!;
+  /** After the configuration was stored: forget what was decided from the previous one. */
+  configured(projectId: string, config: GodotWebConfig | null): void {
+    this.ignoredRuntimes.delete(projectId);
+    if (!config) this.stopped.delete(projectId);
+  }
+
+  /** The worktree of the running preview, or null. */
+  previewWorktree(projectId: string): string | null {
+    return this.sessions.get(projectId)?.session.worktreePath ?? null;
+  }
+
+  /** Whether the running preview can take one more manual request. Check in the synchronous step that calls `rebuild`. */
+  acceptsRebuild(projectId: string): boolean {
+    return this.sessions.get(projectId)?.session.acceptsManual ?? false;
+  }
+
+  /**
+   * Synchronous. The export is enqueued later by a background flow, which
+   * checks the request again. `coalesced`: an export was in flight.
+   */
+  rebuild(projectId: string, request: ManualRebuild): "requested" | "coalesced" {
+    const session = this.sessions.get(projectId)?.session;
+    if (!session) throw new Error("No preview is running.");
+    const start = session.requestManual(request);
+    this.options.notify(projectId);
+    if (start) this.startEnqueue(session);
+    return start ? "requested" : "coalesced";
   }
 
   /** Ends the session and waits (bounded) until its export no longer runs. */
@@ -274,7 +278,6 @@ export class GodotWebService {
     if (session.disposed) { watcher.dispose(); return; }
     session.watcher = watcher.state;
     session.initializing = false;
-    session.pending = session.manualPending = false;
     this.request(session, "start");
   }
 
@@ -301,7 +304,7 @@ export class GodotWebService {
     this.options.notify(projectId);
   }
 
-  private request(session: WebExportSession, reason: "start" | "change" | "manual"): void {
+  private request(session: WebExportSession, reason: "start" | "change"): void {
     const start = session.request(reason);
     this.options.notify(session.projectId);
     if (start) this.startEnqueue(session);
@@ -312,13 +315,26 @@ export class GodotWebService {
     void this.admission.outside(() => this.enqueue(session));
   }
 
+  /** Whether the work may start now. Drops from `waiting` the requests whose requesters lost their authority. Synchronous, admitted. */
+  private authorized(automatic: boolean, waiting: Set<ManualRebuild>): boolean {
+    for (const request of waiting) {
+      try { request.recheck(); } catch { waiting.delete(request); request.dropped(); }
+    }
+    return automatic || waiting.size > 0;
+  }
+
   private async enqueue(session: WebExportSession): Promise<void> {
     session.enqueueing = true;
+    const { automatic, manual } = session.takeWork();
+    // Until the run is queued these requests belong to this flow, which reports each one that no run takes.
+    const waiting = new Set(manual);
     const { projectId } = session;
     const store = this.generationStore(projectId);
     try {
       await this.options.lifecycle.serialized(projectId, async () => {
         if (session.disposed) return;
+        // Before any preparation touches the export store, and again immediately before the run is queued.
+        if (!this.authorized(automatic, waiting)) return;
         const project = this.options.lifecycle.requireProject(projectId);
         const runtime = this.options.processes.statusSummary(projectId);
         if (project.launchPreset !== "godot-web" || !project.godotWeb || runtime.phase !== "running" || runtime.worktreePath !== session.worktreePath) return;
@@ -337,6 +353,8 @@ export class GodotWebService {
         const environment = resolveTestEnvironment({ project, worktree, profile: testProfileFor(project, preset) });
         const sourceObservation = await this.options.git.observe(worktree.path);
         if (session.disposed) return;
+        if (!this.authorized(automatic, waiting)) return;
+        if (waiting.size > 0) session.resume();
         const run = this.options.jobs.enqueue({
           projectId, worktree, environment, actor: GODOT_WEB_ACTOR, sourceObservation,
           command: { preset, executable: resolved.executable, args: resolved.args, cwd: resolved.cwd },
@@ -351,24 +369,24 @@ export class GodotWebService {
             }
           },
         });
+        waiting.clear();
         session.activeRunId = run.id;
         session.lastRunId = run.id;
         await store.writeState({ build: "building", failureCode: null });
       });
     } catch (error) {
       if (!session.disposed) {
-        session.fail("queue_rejected", error instanceof Error ? error.message : "The export could not be queued.", null);
+        // The cause can name paths or carry another language: it stays in the controller log.
+        this.options.logs.controller("godot_web.enqueue_failed", { projectId, error: String(error) });
+        session.fail("queue_rejected", "The export could not be queued.", null);
         await store.writeState({ build: "failed", failureCode: "queue_rejected" }).catch(() => undefined);
       }
     } finally {
+      for (const request of waiting) request.dropped();
       session.enqueueing = false;
       this.options.notify(projectId);
       // A request coalesced while enqueueing still needs its single follow-up.
-      if (!session.activeRunId && session.pending && !session.disposed) {
-        session.pending = false;
-        session.manualPending = false;
-        this.startEnqueue(session);
-      }
+      if (!session.activeRunId && session.hasWork && !session.disposed) this.startEnqueue(session);
     }
   }
 
