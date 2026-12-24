@@ -34,15 +34,16 @@ const emitChange = (page: Page, kinds: string[], revision: number) => page.evalu
 }, { kinds, revision });
 
 /** The deletion confirmation: a refusal, a lost answer and the same decision again, whichever dashboard shows it. */
-async function refusedThenUncertainDeletion(page: Page, system: FixtureSystem, meanwhile: () => Promise<void> = async () => undefined) {
+async function refusedThenUncertainDeletion(page: Page, system: FixtureSystem, name: string, meanwhile: () => Promise<void> = async () => undefined) {
   const open = page.locator("[data-storage-panel]").getByRole("button", { name: en("storage.deleteNext"), exact: true });
   const confirm = page.getByRole("alertdialog");
   const accept = confirm.getByRole("button", { name: en("storage.confirmDelete"), exact: true });
   const failure = confirm.locator("[data-storage-failure]");
 
-  // Nothing is sent before the confirmation, which names the worktree and the directory; cancelling returns the focus.
+  // Nothing is sent before the confirmation, which names the registration, the worktree and the directory; cancelling returns the focus.
   await open.click();
   await expect(confirm.locator("[data-delete-target]")).toHaveText(`${WORKTREE}/.next`);
+  await expect(confirm.getByText(en("storage.deleteDescription", { project: name, worktree: WORKTREE }), { exact: true })).toBeVisible();
   await page.keyboard.press("Escape");
   await expect(confirm).toHaveCount(0);
   await expect(open).toBeFocused();
@@ -118,7 +119,7 @@ test("Installation: a cache deletion shows its refusal, and an uncertain one rep
   data.projects[0]!.storage = [storageMeasurement(WORKTREE, 5 * MIB)];
   const { errors, system } = await mountDashboard(page, data);
   await openWorktreeStorage(page);
-  await refusedThenUncertainDeletion(page, system);
+  await refusedThenUncertainDeletion(page, system, "Fixture Web");
   expect(errors).toEqual([]);
 });
 
@@ -135,6 +136,23 @@ test("Installation: a failed log read keeps the lines read before it and says th
   await expect(viewer.locator("[data-log-failure]")).toContainText(en("logsView.stale"));
   await expect(viewer.locator("[data-log-lines]")).toContainText("fixture ready");
   expect(errors).toEqual([]);
+});
+
+test("Installation: a refused directory says why and never looks like an empty one", async ({ page }) => {
+  const { system } = await mountDashboard(page, dashboardFixture());
+  system.override = call => call.operation === "directory.browse" && (call.body as { path?: string }).path === "/outside"
+    ? systemRefusal("forbidden", 403, "directory_not_allowed", null) : null;
+  await page.getByRole("combobox", { name: "Choose project" }).click();
+  await page.getByRole("button", { name: en("add.trigger"), exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: en("project.manage") });
+  const path = dialog.getByLabel(en("add.repositoryPath"), { exact: true });
+  await path.fill("/outside");
+  await dialog.getByRole("button", { name: en("common.browse"), exact: true }).click();
+  await expect(dialog.getByRole("alert")).toHaveText(en("system.read.directoryNotAllowed"));
+  await expect(dialog.getByText(en("picker.noDirectories"), { exact: true })).toHaveCount(0);
+  await expect(dialog.getByRole("button", { name: en("picker.selectDirectory"), exact: true })).toBeDisabled();
+  await dialog.getByRole("button", { name: en("common.close"), exact: true }).first().click();
+  await expect(path).toBeFocused();
 });
 
 // Account dashboard ----------------------------------------------------------
@@ -194,6 +212,23 @@ test("Account: a reader without storage:manage sees the stored state and is offe
   expectAccountTransport(fixture);
 });
 
+test("Account: a lost storage:read hides the measurement while storage:manage keeps the section", async ({ page }) => {
+  const fixture = await mountRegistration(page, {
+    permissions: ["project:read", "storage:read", "storage:manage"], system: { storage: [storageMeasurement(WORKTREE, 5 * MIB)] },
+  });
+  await toggle(page, "storage").click();
+  const storage = section(page, "storage");
+  await expect(storage.locator("[data-storage-panel]")).toHaveAttribute("data-storage-panel", "available");
+  await expect(storage.getByRole("heading", { name: en("storage.largestDirectories"), exact: true, level: 5 })).toBeVisible();
+
+  fixture.projects[0]!.permissions = ["project:read", "storage:manage"];
+  await page.getByRole("button", { name: en("accountProjects.refresh"), exact: true }).click();
+  await expect(storage.locator("[data-storage-unreadable]")).toBeVisible();
+  await expect(storage.locator("[data-storage-panel]")).toHaveAttribute("data-storage-panel", "unread");
+  await expect(storage.getByRole("heading", { name: en("storage.largestDirectories"), exact: true })).toHaveCount(0);
+  expectAccountTransport(fixture);
+});
+
 test("Account: a requested scan is followed until it ends, then nothing polls", async ({ page }) => {
   const fixture = await mountRegistration(page, { account: { clock: true } });
   await toggle(page, "storage").click();
@@ -216,7 +251,7 @@ test("Account: a cache deletion shows its refusal, and an uncertain one repeats 
   const fixture = await mountRegistration(page, { account: { clock: true }, system: { storage: [storageMeasurement(WORKTREE, 5 * MIB)] } });
   await toggle(page, "storage").click();
   // The registration is remapped and the page has read that before the decision is repeated.
-  await refusedThenUncertainDeletion(page, fixture.system, async () => {
+  await refusedThenUncertainDeletion(page, fixture.system, "web", async () => {
     fixture.projects[0]!.registrations[0]!.mappingVersion = 2;
     const read = page.waitForResponse(response => new URL(response.url()).pathname === "/api/operations/project.status");
     await page.clock.runFor(10_000);

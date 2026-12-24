@@ -204,7 +204,7 @@ function WorktreeStorage({ id, registration, permissions, view, worktrees, sessi
       {read.failure && <ReadFailureAlert failure={read.failure} stale={read.value !== null} />}
       {read.exhausted && <p role="status" className="text-sm text-muted-foreground" data-system-poll-stopped>{t("accountSystem.pollStopped")}</p>}
       {(measured || permissions.has("storage:manage")) && (
-        <WorktreeStoragePanel worktreePath={path} selected={measured} blockedReason={blocked && t(blocked)} readOnly={missing} manageable={permissions.has("storage:manage")}
+        <WorktreeStoragePanel heading="h5" name={registration.name} worktreePath={path} selected={measured} blockedReason={blocked && t(blocked)} readOnly={missing} manageable={permissions.has("storage:manage")}
           refresh={async () => {
             await live().write("storage.refresh", target, result => t(result.outcome === "queued" ? "storage.refreshQueued" : "storage.alreadyPending"));
           }}

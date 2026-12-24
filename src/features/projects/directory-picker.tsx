@@ -1,7 +1,7 @@
 "use client";
 
 import { ArrowUp, Folder, FolderOpen, Home, LoaderCircle } from "lucide-react";
-import { useState } from "react";
+import { useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -25,6 +25,7 @@ export function DirectoryPicker({ session, value, onChange, invalid = false, des
   const [listing, setListing] = useState<SystemResult<"directory.browse"> | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const input = useRef<HTMLInputElement>(null);
 
   const load = async (path?: string) => {
     setLoading(true);
@@ -39,6 +40,9 @@ export function DirectoryPicker({ session, value, onChange, invalid = false, des
     }
   };
 
+  /** The focused button goes away with the browser; the path it filled takes the focus. */
+  const close = () => { setOpen(false); input.current?.focus(); };
+
   const showBrowser = () => {
     setOpen(true);
     void load(value || undefined);
@@ -48,6 +52,7 @@ export function DirectoryPicker({ session, value, onChange, invalid = false, des
     <div className="space-y-2">
       <div className="flex gap-2">
         <Input
+          ref={input}
           id="repositoryPath"
           name="repositoryPath"
           value={value}
@@ -76,7 +81,7 @@ export function DirectoryPicker({ session, value, onChange, invalid = false, des
               <ArrowUp aria-hidden />
             </Button>
             <p className="min-w-0 flex-1 truncate font-mono text-xs" title={listing?.current}>
-              {listing?.current ?? t("picker.loadingDirectory")}
+              {listing?.current ?? (loading ? t("picker.loadingDirectory") : null)}
             </p>
             <Button type="button" size="sm" variant="ghost" onClick={() => void load()} disabled={loading}>
               <Home aria-hidden />{t("common.home")}
@@ -104,7 +109,7 @@ export function DirectoryPicker({ session, value, onChange, invalid = false, des
                   </Button>
                 ))}
               </div>
-            ) : (
+            ) : error ? null : (
               <p className="p-6 text-center text-sm text-muted-foreground">{t("picker.noDirectories")}</p>
             )}
           </ScrollArea>
@@ -112,14 +117,14 @@ export function DirectoryPicker({ session, value, onChange, invalid = false, des
           {listing?.truncated && !loading && <p className="mt-2 text-xs text-muted-foreground" data-listing-truncated>{t("picker.truncated")}</p>}
           {error && <p className="mt-2 text-sm text-destructive" role="alert">{error}</p>}
           <div className="mt-3 flex justify-end gap-2">
-            <Button type="button" size="sm" variant="ghost" onClick={() => setOpen(false)}>{t("common.close")}</Button>
+            <Button type="button" size="sm" variant="ghost" onClick={close}>{t("common.close")}</Button>
             <Button
               type="button"
               size="sm"
               disabled={!listing || loading}
               onClick={() => {
                 if (listing) onChange(listing.current);
-                setOpen(false);
+                close();
               }}
             >
               {t("picker.selectDirectory")}

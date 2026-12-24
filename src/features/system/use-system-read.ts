@@ -29,7 +29,7 @@ export interface SystemRead<N extends SystemReadId> extends State<N> {
 }
 
 /**
- * One system read of a mounted view: it reads when it is enabled, when `revision` changes and on `refresh`, one read
+ * One system read of a mounted view, which drops its value when it is disabled: it reads when it is enabled, when `revision` changes and on `refresh`, one read
  * at a time, and once more after it for changes made meanwhile. While `polls` accepts the value it reads again at
  * `every`, only on a visible page and at most `SYSTEM_POLL_LIMIT` times. Mount it per target: a view of another
  * registration or worktree needs another key.
@@ -39,13 +39,20 @@ export function useSystemRead<N extends SystemReadId>(session: SystemSession | n
   const { t } = useI18n();
   const [state, setState] = useState<State<N>>({ value: null, receivedAt: 0, failure: null, kind: null, polls: 0 });
   const [loading, setLoading] = useState(false);
+  // What a disabled read gave before is not shown again: its permission may be gone.
+  const [wasEnabled, setWasEnabled] = useState(enabled);
+  if (wasEnabled !== enabled) {
+    setWasEnabled(enabled);
+    setState({ value: null, receivedAt: 0, failure: null, kind: null, polls: 0 });
+    setLoading(false);
+  }
   const request = JSON.stringify(input);
   const reader = useRef<((poll: boolean) => void) | null>(null);
   const texts = useRef(t);
   useEffect(() => { texts.current = t; }, [t]);
 
   useEffect(() => {
-    if (!session) return;
+    if (!session || !enabled) return;
     const controller = new AbortController();
     let busy = false;
     let again = false;
@@ -72,7 +79,7 @@ export function useSystemRead<N extends SystemReadId>(session: SystemSession | n
     };
     reader.current = poll => void read(poll);
     return () => { controller.abort(); reader.current = null; };
-  }, [operation, request, session]);
+  }, [enabled, operation, request, session]);
 
   useEffect(() => { if (enabled) reader.current?.(false); }, [enabled, operation, request, revision, session]);
 

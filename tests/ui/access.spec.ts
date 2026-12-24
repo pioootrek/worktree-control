@@ -692,6 +692,7 @@ test("open mode browses the controller's directories with no credential and crea
   await expect(dialog.getByText(en("picker.noDirectories"), { exact: true })).toBeVisible();
   await dialog.getByRole("button", { name: en("picker.selectDirectory"), exact: true }).click();
   await expect(path).toHaveValue("/fixture/app");
+  await expect(path).toBeFocused();
   expect(listings).toEqual([
     { body: {}, productToken: null, authorization: null, cookie: null },
     { body: { path: "/fixture/app" }, productToken: null, authorization: null, cookie: null },
