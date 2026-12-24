@@ -425,8 +425,8 @@ test("a names save carries the revision shown, so an unseen change elsewhere is 
     "profile.structure_save", { registrationId: "web", expectedMappingVersion: 1, name: "default", variableNames: ["ADDED_ELSEWHERE", "API_URL", "NEW_NAME"], expectedRevision: 2 },
   ]);
   await expect.poll(stored).toEqual({ ADDED_ELSEWHERE: null, API_URL, NEW_NAME: null });
-  expect(writes(configuration)).toHaveLength(3);
-  expect(new Set(writes(configuration).map(call => call.idempotencyKey)).size).toBe(3);
+  expect(writes(configuration)).toHaveLength(2);
+  expect(new Set(writes(configuration).map(call => call.idempotencyKey)).size).toBe(2);
   expect(calls(configuration, "profile.values_read")).toEqual([]);
   expect(await exposed(page, storedLiterals(snapshot))).toEqual([]);
   expect(lifecycleCalls(operations)).toEqual([]);
@@ -589,7 +589,9 @@ test("a values read that reveals a newer revision blocks names and deletion unti
   expect(calls(configuration, "config.read")).toHaveLength(reads);
   await names.fill("API_URL\nNEW_NAME");
   await expect(button("environment.saveNames")).toBeDisabled();
-  await valueField(section, "FEATURE_FLAG").press("Enter");
+  // Enter in a value does not send the names either.
+  await valueField(section, "API_URL").press("Enter");
+  expect(writes(configuration)).toEqual([]);
   await chooseProfile(page, section, "staging");
   await expect(button("environment.delete")).toBeDisabled();
   await expect(button("environment.activate")).toBeDisabled();

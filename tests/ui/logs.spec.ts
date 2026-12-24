@@ -42,14 +42,16 @@ for (const width of [390, 1440]) {
     await console.getByRole("button", { name: "Next match", exact: true }).click();
     await expect(console.locator('[data-current-hit="true"]')).toHaveText("error");
     await expect(text).toContainText("context line");
-    // Enter in the search walks the hits of every console, and wraps from the last one to the first.
-    await search.press("Enter");
-    await expect(otherConsole.locator('[data-current-hit="true"]')).toBeInViewport();
+    // Enter in the search walks the hits of every console in their order, and wraps from the last one to the first.
     await search.press("Enter");
     await expect(console.locator('[data-current-hit="true"]')).toHaveText("ERROR");
-    await search.press("Shift+Enter");
-    await search.press("Shift+Enter");
+    await search.press("Enter");
     await expect(console.locator('[data-current-hit="true"]')).toHaveText("error");
+    await search.press("Enter");
+    await expect(otherConsole.locator('[data-current-hit="true"]')).toBeInViewport();
+    await search.press("Shift+Enter");
+    await search.press("Shift+Enter");
+    await expect(console.locator('[data-current-hit="true"]')).toHaveText("ERROR");
     await search.fill("[a].*");
     await expect(console.locator("mark")).toHaveCount(1);
     await console.getByRole("button", { name: "Copy shown lines", exact: true }).click();

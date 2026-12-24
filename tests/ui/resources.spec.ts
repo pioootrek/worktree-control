@@ -134,10 +134,10 @@ test("a single storage sample shows its values and a visible chart point", async
 
 test("a server over its memory threshold is the first thing the page says", async ({ page }) => {
   const data = fixture();
-  Object.assign(data.projects[0].runtime, { phase: "running", worktreePath: "/fixture/worktree-0", startedAt: "2026-09-13T12:00:00Z" });
+  Object.assign(data.projects[0].runtime, { phase: "running", worktreePath: "/fixture/worktree-0", startedAt: "2026-09-13T12:00:00.000Z" });
   data.projects[0].runtime.resources = {
     status: "available", currentRssBytes: 3 * 1024 ** 3, peakRssBytes: 3 * 1024 ** 3, cpuPercent: 250, processCount: 4,
-    sampledAt: "2026-09-13T12:00:00Z", sampleAgeSeconds: 2, warningThresholdBytes: 2 * 1024 ** 3, history: [],
+    sampledAt: "2026-09-13T12:00:00.000Z", sampleAgeSeconds: 2, warningThresholdBytes: 2 * 1024 ** 3, history: [],
   };
   await mountDashboard(page, data);
   await page.getByRole("combobox", { name: /Choose project/ }).click();

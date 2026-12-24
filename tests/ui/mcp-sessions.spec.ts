@@ -126,7 +126,8 @@ test("MCP polling is active-only, non-overlapping, stale on error and clears den
   await page.clock.runFor(10_000);
   expect(reads).toBe(deniedReads);
   data.projects[0].runtime.phase = "running";
-  const started = page.waitForResponse("**/api/operations/project.status");
+  // The list alone carries the state of a registration of no project.
+  const started = page.waitForResponse("**/api/operations/project.list");
   await emitChange(page, ["runtime"], ["web"]);
   await started;
   await page.clock.runFor(10_000);
