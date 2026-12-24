@@ -46,7 +46,7 @@ function fakePage() {
 
 const fetcher = vi.fn<typeof fetch>();
 function subscribe(options: Partial<EventSubscription> = {}) {
-  const calls = { onChange: vi.fn(), onReady: vi.fn(), onLost: vi.fn(), onUnauthorized: vi.fn() };
+  const calls = { onChange: vi.fn(), onReady: vi.fn(), onDenied: vi.fn(), onLost: vi.fn(), onUnauthorized: vi.fn() };
   const subscription = subscribeEvents({ credential: { kind: "installation", token: TOKEN }, retryDelayMs: 0, page: fakePage().page, ...calls, ...options });
   return { ...calls, close: subscription.close };
 }
@@ -86,12 +86,11 @@ describe("event stream", () => {
     expect(await sent({ kind: "session" })).toEqual({ credentials: "same-origin", headers });
   });
 
-  it("delivers decoded changes, keeps a heartbeat to itself and reads again only after a reconnect", async () => {
+  it("delivers decoded changes, keeps a heartbeat to itself and reports every opening", async () => {
     const second = held(READY);
     fetcher.mockResolvedValueOnce(ended(READY, "event: heartbeat\ndata: {}\n\n", CHANGED)).mockResolvedValueOnce(second.response);
     const events = subscribe();
     await vi.waitFor(() => expect(events.onReady).toHaveBeenCalledTimes(2));
-    expect(events.onReady.mock.calls).toEqual([[false], [true]]);
     expect(events.onChange).toHaveBeenCalledExactlyOnceWith({ type: "changed", kinds: ["runtime"], registrationIds: ["alpha"], all: false });
     // The controller ends every stream in order after a while; that alone is no lost connection.
     expect(events.onLost).not.toHaveBeenCalled();
@@ -151,8 +150,34 @@ describe("event stream", () => {
     expect(cancel).toHaveBeenCalledOnce();
     await vi.advanceTimersByTimeAsync(1);
     expect(fetcher).toHaveBeenCalledTimes(2);
-    expect(events.onReady.mock.calls).toEqual([[true]]);
+    expect(events.onReady).toHaveBeenCalledOnce();
+    expect(events.onDenied).not.toHaveBeenCalled();
     expect(events.onLost).not.toHaveBeenCalled();
+    events.close();
+  });
+
+  it("reports missing authority once until the stream opens again, and keeps asking for it slowly", async () => {
+    vi.useFakeTimers();
+    const denied = () => new Response("{}", { status: 403 });
+    fetcher.mockResolvedValueOnce(ended(READY)).mockResolvedValueOnce(denied()).mockResolvedValueOnce(denied())
+      .mockResolvedValueOnce(ended(READY)).mockResolvedValueOnce(denied()).mockResolvedValue(held(READY).response);
+    const events = subscribe();
+    await vi.advanceTimersByTimeAsync(10);
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    expect(events.onDenied).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(14_980);
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(20);
+    expect(fetcher).toHaveBeenCalledTimes(3);
+    expect(events.onDenied).toHaveBeenCalledOnce();
+    // The authority is back for a moment: the next refusal is a new one.
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(fetcher).toHaveBeenCalledTimes(5);
+    expect(events.onReady).toHaveBeenCalledTimes(2);
+    expect(events.onDenied).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(events.onReady).toHaveBeenCalledTimes(3);
+    for (const callback of [events.onLost, events.onUnauthorized]) expect(callback).not.toHaveBeenCalled();
     events.close();
   });
 
@@ -182,7 +207,7 @@ describe("event stream", () => {
     response.resolve(new Response(new ReadableStream({ cancel }), { status: 401 }));
     await nextTurn();
     expect(cancel).toHaveBeenCalledOnce();
-    for (const callback of [events.onUnauthorized, events.onLost, events.onChange, events.onReady]) expect(callback).not.toHaveBeenCalled();
+    for (const callback of [events.onUnauthorized, events.onDenied, events.onLost, events.onChange, events.onReady]) expect(callback).not.toHaveBeenCalled();
     expect(fetcher).toHaveBeenCalledOnce();
   });
 
@@ -235,7 +260,7 @@ describe("event stream", () => {
     show(false);
     await vi.advanceTimersByTimeAsync(0);
     expect(fetcher).toHaveBeenCalledTimes(2);
-    expect(events.onReady.mock.calls).toEqual([[false], [true]]);
+    expect(events.onReady).toHaveBeenCalledTimes(2);
     expect(events.onLost).not.toHaveBeenCalled();
     events.close();
     show(true);

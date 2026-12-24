@@ -7,6 +7,7 @@ import { useI18n } from "@/i18n/provider";
 import { useTheme } from "@/features/dashboard/theme-toggle";
 import { subscribeEvents } from "@/features/events/event-stream";
 import { createChangeFeed, EVERYTHING_CHANGED, LiveChanges } from "@/features/events/live-changes";
+import { everyProjectChanged, NO_KNOWLEDGE_CHANGE, projectsChanged } from "@/features/knowledge/knowledge-change";
 import { KnowledgeDashboard } from "@/features/knowledge/knowledge-dashboard";
 import { AccountAdministration } from "@/features/account-admin/account-administration";
 import { ProjectRolesView } from "@/features/account-admin/project-roles";
@@ -33,24 +34,26 @@ const ACCOUNT_CREDENTIAL: ProjectReadCredential = Object.freeze({ kind: "session
 
 /**
  * The one event stream of a signed-in session, on the same cookie as its reads. Its changes reach the mounted panels,
- * which read what they show again; Knowledge gets its own notification. After a lost connection everything shown is read
- * again. A refused session ends as it does for any read. It closes with the session and with the dashboard.
+ * which read what they show again; Knowledge gets its own notification. Whenever the stream opens, or the session may no
+ * longer read it, everything shown is read again. A refused session ends as it does for any read. It closes with the
+ * session and with the dashboard.
  */
 function useAccountEvents(sessionKey: string, onSessionLost: () => void) {
   const [changes] = useState(createChangeFeed);
-  const [knowledgeChange, setKnowledgeChange] = useState({ version: 0, projectIds: [] as string[] });
+  const [knowledgeChange, setKnowledgeChange] = useState(NO_KNOWLEDGE_CHANGE);
   useEffect(() => {
+    const readEverything = () => {
+      changes.publish(EVERYTHING_CHANGED);
+      setKnowledgeChange(everyProjectChanged);
+    };
     const stream = subscribeEvents({
       credential: ACCOUNT_CREDENTIAL,
       onChange(frame) {
         if (frame.type === "changed") changes.publish(frame);
-        else setKnowledgeChange(current => ({ version: current.version + 1, projectIds: [...frame.projectIds] }));
+        else setKnowledgeChange(current => projectsChanged(current, frame.projectIds));
       },
-      onReady(missed) {
-        if (!missed) return;
-        changes.publish(EVERYTHING_CHANGED);
-        setKnowledgeChange(current => ({ version: current.version + 1, projectIds: [] }));
-      },
+      onReady: readEverything,
+      onDenied: readEverything,
       // The panels' own reads say what fails, and their fallback polls go on.
       onLost: () => undefined,
       onUnauthorized: onSessionLost,

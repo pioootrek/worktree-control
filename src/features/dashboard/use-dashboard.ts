@@ -6,6 +6,7 @@ import { configure, readConfigurations } from "@/features/configuration/configur
 import { subscribeEvents } from "@/features/events/event-stream";
 import { createChangeFeed, EVERYTHING_CHANGED } from "@/features/events/live-changes";
 import { endInstallationDraftSession } from "@/features/knowledge/installation-draft-session";
+import { everyProjectChanged, NO_KNOWLEDGE_CHANGE, projectsChanged } from "@/features/knowledge/knowledge-change";
 import type { McpDiagnosticsRead } from "@/features/mcp/session-summary";
 import {
   describeSession, listAllProjects, ProjectReadError, runtimeMetrics, systemOperation,
@@ -148,7 +149,7 @@ export function useDashboard(sessionsActive = false) {
    * only while it belongs to the session on screen; a refresh of the same session keeps the same object.
    */
   const [knowledgeTab, setKnowledgeTab] = useState<{ generation: number; coordination: TabCoordination } | null>(null);
-  const [knowledgeChange, setKnowledgeChange] = useState({ version: 0, projectIds: [] as string[] });
+  const [knowledgeChange, setKnowledgeChange] = useState(NO_KNOWLEDGE_CHANGE);
   /**
    * The generation whose latest read listed the registry successfully, or null after the registry refused or
    * answered untrustworthily. Project management is offered only while it names the session on screen, even when the
@@ -604,23 +605,25 @@ export function useDashboard(sessionsActive = false) {
     if (!credential) return;
     const owner = sessionGeneration;
     const owned = () => generation.current === owner;
+    const readEverything = () => {
+      if (!owned()) return;
+      setKnowledgeChange(everyProjectChanged);
+      changes.publish(EVERYTHING_CHANGED);
+      reconcile(token, EVERYTHING, owner);
+    };
     const stream = subscribeEvents({
       credential,
       onChange(frame) {
         if (!owned()) return;
         if (frame.type === "knowledge-changed") {
-          setKnowledgeChange(current => ({ version: current.version + 1, projectIds: [...frame.projectIds] }));
+          setKnowledgeChange(current => projectsChanged(current, frame.projectIds));
           return;
         }
         changes.publish(frame);
         reconcile(token, planFor(frame), owner);
       },
-      onReady(missed) {
-        if (!owned() || !missed) return;
-        setKnowledgeChange(current => ({ version: current.version + 1, projectIds: [] }));
-        changes.publish(EVERYTHING_CHANGED);
-        reconcile(token, EVERYTHING, owner);
-      },
+      onReady: readEverything,
+      onDenied: readEverything,
       onLost() {
         if (owned()) setRefreshFailure(current => keepHiding(current, "connectionLost"));
       },

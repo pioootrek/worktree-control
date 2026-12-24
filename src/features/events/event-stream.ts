@@ -4,7 +4,7 @@ import { decodeEventFrame, type EventFrame } from "@/shared/contracts/event-oper
 const MAX_EVENT_BYTES = 64 * 1024;
 const MAX_RETRY_DELAY_MS = 10_000;
 const STABLE_CONNECTION_MS = 30_000;
-/** After a refusal for load or for too many streams: the ordinary reads still work, so nothing is urgent. */
+/** After a refusal for load, for too many streams or for missing authority: nothing is urgent. */
 const REFUSED_RETRY_DELAY_MS = 15_000;
 const MAX_REFUSED_RETRY_DELAY_MS = 60_000;
 /** A tab hidden this long gives its stream back; an account may hold only a few. */
@@ -104,10 +104,15 @@ export interface EventSubscription {
   credential: ProjectReadCredential;
   onChange: (frame: ChangeFrame) => void;
   /**
-   * The stream is open. `missed` says that an earlier connection of this subscription was lost, refused or given back
-   * while the tab was hidden: changes may have passed unseen, so everything shown is read again.
+   * The stream is open. It replays nothing, so what changed before is unknown: everything shown is read again, after the
+   * first connection as well as after every later one.
    */
-  onReady: (missed: boolean) => void;
+  onReady: () => void;
+  /**
+   * The session may not read the stream at the moment. Everything shown is read again, which shows the authority that is
+   * left; the subscription goes on. Reported once until the stream opens again.
+   */
+  onDenied: () => void;
   /** The connection broke or could not be made; another attempt follows. */
   onLost: () => void;
   /**
@@ -122,11 +127,11 @@ export interface EventSubscription {
 /**
  * The one event stream of a tab's session (`events.subscribe`). It holds one connection at a time and opens the next
  * after a bounded delay. A stream the controller ends in order is only opened again; a broken or failed one is also
- * reported. A refusal for load or for too many streams is retried slowly and not reported. A tab hidden for
+ * reported. A refusal for load, for too many streams or for missing authority is retried slowly. A tab hidden for
  * `HIDDEN_STREAM_LIMIT_MS` closes its connection and opens another when it is shown.
  */
 export function subscribeEvents({
-  credential, onChange, onReady, onLost, onUnauthorized, retryDelayMs = 500, page = document,
+  credential, onChange, onReady, onDenied, onLost, onUnauthorized, retryDelayMs = 500, page = document,
 }: EventSubscription): { close(): void } {
   let closed = false;
   let paused = false;
@@ -158,7 +163,7 @@ export function subscribeEvents({
   watchVisibility();
 
   void (async () => {
-    let missed = false;
+    let denied = false;
     let retryDelay = retryDelayMs;
     let refusedDelay = REFUSED_RETRY_DELAY_MS;
     while (!closed) {
@@ -175,7 +180,6 @@ export function subscribeEvents({
         // A request may still answer although it was aborted.
         if (signal.aborted) {
           releaseBody(response);
-          missed = true;
           continue;
         }
         if (response.status === 401) {
@@ -185,9 +189,13 @@ export function subscribeEvents({
           onUnauthorized();
           return;
         }
-        refused = response.status === 429 || response.status === 503;
+        refused = response.status === 403 || response.status === 429 || response.status === 503;
         if (refused) {
           releaseBody(response);
+          if (response.status === 403 && !denied) {
+            denied = true;
+            onDenied();
+          }
         } else {
           if (!response.ok || !response.body || !response.headers.get("content-type")?.toLowerCase().startsWith("text/event-stream")) {
             releaseBody(response);
@@ -197,10 +205,9 @@ export function subscribeEvents({
           await consumeEventStream(response.body, (type, data) => {
             const frame = decodeEventFrame(type, data);
             if (frame.type === "ready") {
-              const again = missed;
-              missed = false;
+              denied = false;
               refusedDelay = REFUSED_RETRY_DELAY_MS;
-              onReady(again);
+              onReady();
             } else if (frame.type !== "heartbeat") {
               onChange(frame);
             }
@@ -209,7 +216,6 @@ export function subscribeEvents({
       } catch {
         if (!signal.aborted) onLost();
       }
-      missed = true;
       if (signal.aborted) continue;
       if (refused) {
         await waitForRetry(refusedDelay, signal);
