@@ -1,0 +1,200 @@
+import { randomUUID } from "node:crypto";
+import { EVENT_MAX_IDS, type EventKind } from "@/shared/contracts/event-operations";
+import type { EventSource, EventSourceItem, StoredPrincipal } from "../modules/operations";
+
+type Limits = { readonly [K in keyof typeof EVENT_HUB_LIMITS]: number };
+
+export const EVENT_HUB_LIMITS = Object.freeze({
+  /** Open streams, in total and per principal; the installation is one principal. */
+  streams: 32, streamsPerAccount: 4, streamsPerInstallation: 16,
+  /** Changes within one window reach a subscriber as one item. */
+  windowMs: 250,
+  heartbeatMs: 20_000,
+  /** A stream then ends normally and the client reconnects. */
+  lifetimeMs: 30 * 60_000,
+});
+
+/**
+ * Something changed: the named registrations, the named projects (a project
+ * itself, or a registration that was detached from it and resolves no more),
+ * or, without any name, the controller. An unnamed change reaches every
+ * subscriber, so a publisher names what it knows.
+ */
+export interface EventChange {
+  kinds: readonly EventKind[];
+  registrationIds?: readonly string[];
+  projectIds?: readonly string[];
+}
+
+/**
+ * The source of `events.subscribe` (D3-8b). Publishing only marks bounded sets
+ * and arms timers: it never waits, never uses or joins an admission, and works
+ * the same inside and outside an admitted operation. Authorization happens
+ * where an item is released, never here.
+ */
+export class EventHub implements EventSource {
+  readonly #epoch = randomUUID();
+  readonly #limits: Limits;
+  readonly #subscriptions = new Set<Subscription>();
+  readonly #principals = new Map<string, number>();
+  #closed = false;
+
+  constructor(limits: Partial<Limits> = {}) { this.#limits = { ...EVENT_HUB_LIMITS, ...limits }; }
+
+  /** Streams open now. */
+  get streams(): number { return this.#subscriptions.size; }
+
+  subscribe(principal: StoredPrincipal): AsyncIterableIterator<EventSourceItem> | "busy" | "closed" {
+    if (this.#closed) return "closed";
+    const { streams, streamsPerAccount, streamsPerInstallation } = this.#limits;
+    const account = principal.kind === "account";
+    const key = account ? `account:${principal.accountId}` : principal.kind;
+    const held = this.#principals.get(key) ?? 0;
+    if (this.#subscriptions.size >= streams || held >= (account ? streamsPerAccount : streamsPerInstallation)) return "busy";
+    this.#principals.set(key, held + 1);
+    const subscription = new Subscription(this.#epoch, this.#limits, () => {
+      this.#subscriptions.delete(subscription);
+      const left = this.#principals.get(key)! - 1;
+      if (left > 0) this.#principals.set(key, left); else this.#principals.delete(key);
+    });
+    this.#subscriptions.add(subscription);
+    return subscription;
+  }
+
+  publish = (change: EventChange): void => { for (const subscription of this.#subscriptions) subscription.changed(change); };
+
+  publishKnowledge = (projectId: string): void => { for (const subscription of this.#subscriptions) subscription.knowledgeChanged(projectId); };
+
+  /** Ends every stream after a policy change or when maintenance starts; clients reconnect under the current policy. */
+  disconnectAll(): void { for (const subscription of [...this.#subscriptions]) subscription.end(); }
+
+  /** Shutdown: ends every stream and refuses new ones. */
+  close(): void {
+    this.#closed = true;
+    this.disconnectAll();
+  }
+}
+
+type Changes = Map<string, Set<EventKind>>;
+
+/** One subscriber: its pending changes, timers and budget slot, all released by the first `end()`. */
+class Subscription implements AsyncIterableIterator<EventSourceItem> {
+  #registrations: Changes = new Map();
+  #projects: Changes = new Map();
+  #kinds = new Set<EventKind>();
+  #knowledge = new Set<string>();
+  #ready = true;
+  /** The window elapsed: what is pending may be taken. */
+  #due = false;
+  #heartbeat = false;
+  #ended = false;
+  #window: NodeJS.Timeout | null = null;
+  /** On its own fixed schedule, whatever is published, so it says nothing about hidden changes. */
+  readonly #beat: NodeJS.Timeout;
+  readonly #lifetime: NodeJS.Timeout;
+  #reader: ((result: IteratorResult<EventSourceItem>) => void) | null = null;
+
+  constructor(private readonly epoch: string, private readonly limits: Limits, private readonly released: () => void) {
+    this.#beat = setInterval(() => { this.#heartbeat = true; this.#wake(); }, limits.heartbeatMs);
+    this.#beat.unref();
+    this.#lifetime = setTimeout(() => { this.end(); }, limits.lifetimeMs);
+    this.#lifetime.unref();
+  }
+
+  changed({ kinds, registrationIds = [], projectIds = [] }: EventChange): void {
+    if (this.#ended) return;
+    if (registrationIds.length === 0 && projectIds.length === 0) for (const kind of kinds) this.#kinds.add(kind);
+    const fits = registrationIds.every(id => mark(this.#registrations, id, kinds)) && projectIds.every(id => mark(this.#projects, id, kinds));
+    if (!fits) {
+      // Too many names to keep: one change of everything, with every pending kind.
+      for (const changes of [this.#registrations, this.#projects]) {
+        for (const pending of changes.values()) for (const kind of pending) this.#kinds.add(kind);
+        changes.clear();
+      }
+      for (const kind of kinds) this.#kinds.add(kind);
+    }
+    this.#arm();
+  }
+
+  knowledgeChanged(projectId: string): void {
+    if (this.#ended) return;
+    // Knowledge has no `all`: the client reconnects and reads again instead of missing a project.
+    if (this.#knowledge.size >= EVENT_MAX_IDS && !this.#knowledge.has(projectId)) { this.end(); return; }
+    this.#knowledge.add(projectId);
+    this.#arm();
+  }
+
+  /** One read at a time, as the runner reads. */
+  next(): Promise<IteratorResult<EventSourceItem>> {
+    const result = this.#take();
+    return result ? Promise.resolve(result) : new Promise(resolve => { this.#reader = resolve; });
+  }
+
+  return(): Promise<IteratorResult<EventSourceItem>> {
+    this.end();
+    return Promise.resolve({ done: true, value: undefined });
+  }
+
+  [Symbol.asyncIterator]() { return this; }
+
+  end(): void {
+    if (this.#ended) return;
+    this.#ended = true;
+    if (this.#window) clearTimeout(this.#window);
+    clearInterval(this.#beat);
+    clearTimeout(this.#lifetime);
+    for (const pending of [this.#registrations, this.#projects, this.#kinds, this.#knowledge]) pending.clear();
+    this.released();
+    this.#wake();
+  }
+
+  #arm(): void {
+    if (this.#window || this.#due) return;
+    this.#window = setTimeout(() => { this.#window = null; this.#due = true; this.#wake(); }, this.limits.windowMs);
+    this.#window.unref();
+  }
+
+  #wake(): void {
+    const reader = this.#reader;
+    const result = reader && this.#take();
+    if (!reader || !result) return;
+    this.#reader = null;
+    reader(result);
+  }
+
+  /** The end, the next item, or `null` when there is nothing to tell yet. */
+  #take(): IteratorResult<EventSourceItem> | null {
+    if (this.#ended) return { done: true, value: undefined };
+    const item = this.#item();
+    return item && { done: false, value: item };
+  }
+
+  #item(): EventSourceItem | null {
+    if (this.#ready) { this.#ready = false; return { type: "ready", epoch: this.epoch }; }
+    if (this.#due) {
+      if (this.#registrations.size > 0 || this.#projects.size > 0 || this.#kinds.size > 0) {
+        const item: EventSourceItem = { type: "changed", registrations: this.#registrations, projects: this.#projects, kinds: this.#kinds };
+        this.#registrations = new Map(); this.#projects = new Map(); this.#kinds = new Set();
+        this.#due = this.#knowledge.size > 0;
+        return item;
+      }
+      const projectIds = [...this.#knowledge];
+      this.#knowledge.clear();
+      this.#due = false;
+      return { type: "knowledge-changed", projectIds };
+    }
+    if (this.#heartbeat) { this.#heartbeat = false; return { type: "heartbeat" }; }
+    return null;
+  }
+}
+
+/** Marks `id` as changed; `false` when the set is full. */
+function mark(changes: Changes, id: string, kinds: readonly EventKind[]): boolean {
+  let pending = changes.get(id);
+  if (!pending) {
+    if (changes.size >= EVENT_MAX_IDS) return false;
+    changes.set(id, pending = new Set());
+  }
+  for (const kind of kinds) pending.add(kind);
+  return true;
+}

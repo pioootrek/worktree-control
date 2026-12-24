@@ -310,6 +310,10 @@ const APPROVED_IMPORTERS: Readonly<Record<string, string>> = Object.freeze({
   "src/server/transports/test-runs-transports.test.ts": "D3-7 transport tests drive the mounted test-run operations over the module's store and credential fixtures; not a production importer",
   "src/server/node-preset-arguments.test.ts": "D3-7 preset argument test enqueues through the mounted operations over the module's store fixture; not a production importer",
   "src/server/verification-only.test.ts": "D3-7 verification-only test enqueues through the mounted operations over the module's store fixture; not a production importer",
+  "src/server/bootstrap/event-hub.ts": "D3-8b event hub is the subscription source of events.subscribe: the module's public port types only",
+  "src/server/bootstrap/event-hub.test.ts": "D3-8b event hub test builds its principals with the shared contract's accountId; not a production importer",
+  "src/server/transports/operations-events-http.ts": "D3-8b SSE adapter of the released event stream, called by no listener yet: the module's public types and the shared contract's PublicOperationError only",
+  "src/server/transports/operations-events-http.test.ts": "D3-8b event stream test drives the real operation and runner over the module's in-memory world; not a production importer",
 });
 /**
  * The D3-1a to D3-1e entries of {@link APPROVED_IMPORTERS}, and the cookie
@@ -365,6 +369,9 @@ const APPROVED_IMPORTERS: Readonly<Record<string, string>> = Object.freeze({
  * contract alone; and the tests and the transport fixture of the test-run
  * operations, which reach the public index, the contract and the module's
  * test fixtures only.
+ *
+ * D3-8b adds the event hub and the SSE adapter, which reach the public index
+ * and, for the adapter, the contract, and their tests.
  */
 const NARROW_IMPORTERS: Readonly<Record<string, readonly string[]>> = Object.freeze({
   "packages/auth-provider-better-auth-proof/test/account-lifecycle.test.ts": ["src/server/modules/operations/http-boundary-driver.ts", "src/shared/contracts/operations.ts"],
@@ -431,6 +438,10 @@ const NARROW_IMPORTERS: Readonly<Record<string, readonly string[]>> = Object.fre
   "src/server/transports/test-runs-transports.test.ts": ["src/server/modules/operations/adapters/credential-verifier-fixture.ts", "src/server/modules/operations/knowledge-writes-fixture.ts"],
   "src/server/node-preset-arguments.test.ts": ["src/server/modules/operations/knowledge-writes-fixture.ts"],
   "src/server/verification-only.test.ts": ["src/server/modules/operations/knowledge-writes-fixture.ts"],
+  "src/server/bootstrap/event-hub.ts": ["src/server/modules/operations/index.ts"],
+  "src/server/bootstrap/event-hub.test.ts": ["src/shared/contracts/operations.ts"],
+  "src/server/transports/operations-events-http.ts": ["src/server/modules/operations/index.ts", "src/shared/contracts/operations.ts"],
+  "src/server/transports/operations-events-http.test.ts": ["src/server/modules/operations/index.ts", "src/server/modules/operations/operations-fixture.ts"],
 });
 /** D1c-2 browser coordination helper: it imports nothing, so neither the module, the contract nor any server path. */
 const TAB_COORDINATION = "src/features/coordination/tab-coordination.ts";
@@ -1190,6 +1201,15 @@ describe("authorization contract stays unmounted", () => {
     expect(guard.violations(ALLOWLIST, importers)).toEqual(["scripts/package-rbac.mjs: target name in allowlisted text scan", "scripts/package-smoke.mjs: target name in allowlisted text scan"]);
     expect(guard.invalidImporters(importers)).toEqual([]);
   }, 30_000);
+
+  it("leaves events.subscribe unmounted: no production file constructs the operation or imports the hub or the SSE adapter", () => {
+    expect(factoryMentions(repository, {
+      factory: "createEventsSubscribe", definition: "src/server/modules/operations/events.ts", from: "./events", composed: false,
+    })).toEqual([]);
+    for (const target of ["src/server/bootstrap/event-hub.ts", "src/server/transports/operations-events-http.ts"]) {
+      expect(createGuard(repository, false, target).violations(ALLOWLIST), target).toEqual([]);
+    }
+  }, 60_000);
 
   it("keeps the test-run transport fixture out of production reach", () => {
     expect(createGuard(repository, false, TEST_RUN_TRANSPORTS_FIXTURE).violations(ALLOWLIST)).toEqual([]);
