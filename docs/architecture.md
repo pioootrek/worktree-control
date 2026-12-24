@@ -1,6 +1,6 @@
 ---
 audience: "contributors implementing the controller and user interface"
-last_reviewed: "2026-12-23"
+last_reviewed: "2026-12-24"
 source_of_truth: "runtime, persistence, configuration, and distribution decisions"
 status: "active"
 ---
@@ -57,8 +57,8 @@ no `next start` process and no server rendering at runtime.
 
 The process contains four replaceable layers:
 
-1. A thin HTTP layer serving static assets, JSON endpoints, and an SSE event
-   stream on the configured local interface.
+1. A thin HTTP layer serving static assets, JSON endpoints, and the SSE
+   response of `events.subscribe` on the configured local interface.
 2. Application services coordinating projects, switching, readiness, and
    configuration.
 3. Domain interfaces for persistence, Git inspection, process execution,
@@ -419,6 +419,9 @@ controller must be event-driven and have bounded memory use:
   controller's own large-request budget: configuration structure reads,
   literal value reads and writes, and each metrics page wait for a slot, and a
   dashboard's bulk structure refresh yields to metrics and dialog requests;
+- at most 32 event streams, whose changes are collected for 250 ms and whose
+  decisions take one place in the database admission queue together (see the
+  [event stream](authorization-contract.md#event-stream-d3-8b));
 - one controller process and no resident Next.js runtime;
 - release benchmarks report idle RSS, idle CPU, startup time, and growth while
   managing several fixture projects.
@@ -1044,12 +1047,12 @@ it releases the lock and reports `controller_unavailable` without opening
 the database. The release
 candidate used `project list [--json]` for its dashboard snapshot.
 
-Project mutations share `ControlService` with HTTP and MCP. When the user
-service is running, project CLI commands use its owner-only access record and
-HTTP API. Token mode requires `WORKTREE_CONTROL_TOKEN`; open mode does not.
-Account mode issues no CLI credential, so project commands and `doctor` use the
-controller's owner-only admin socket. Its handler validates input like the HTTP
-route, runs under database admission and publishes the same dashboard events.
+The `projects` commands run the shared operations over the controller's
+owner-only admin socket in every mode, and publish the same events as the API.
+`doctor` reads the same project operations. With a running user service it uses
+the owner-only access record and the HTTP API: token mode requires
+`WORKTREE_CONTROL_TOKEN`; open mode does not. Account mode issues no CLI
+credential, so `doctor` uses the socket there.
 When no controller owns the state, the CLI acquires the same
 singleton lock before opening SQLite. A foreground controller without a safe
 access record causes a clear refusal instead of concurrent database access.

@@ -1,6 +1,6 @@
 ---
 audience: "owner, implementers and reviewers of the authentication and authorization unification"
-last_reviewed: "2026-12-22"
+last_reviewed: "2026-12-24"
 source_of_truth: "accepted disposition of every current operation under the unreleased authorization contract; Knowledge task 040062b4, discussion 8a2683b8, replies e06943b7, 42019833, ce8aa214 and 29cf8fa5"
 status: "active"
 ---
@@ -408,7 +408,7 @@ stay as lifecycle invariants ([section 4.1](#41-lifecycle-invariants-and-the-cla
 | `test_queue.set` | mutation | none | `installation settings:write` | - | - | entry: as `capacity.set` | no | H M C | OPEN-16: the test-queue settings (maximum parallel runs). `settings:write` guards actual controller settings; no generic settings operation is invented to consume it. |
 | `runtime_logs.read` | read | `project` | `logs:read on project` | - | - | - | no | H M C | Always bounded and credential-redacted. Application output may still hold secrets. |
 | `diagnostics.mcp` | query | none | `installation diagnostics:read` | `query` | - | - | no | H M C | MCP session and diagnostic snapshot, the state of the MCP server and the listen address of the controller. A query since D3-8, because the snapshot is collected asynchronously. Field allowlist ([section 4.9](#49-sensitive-output-allowlists)). |
-| `events.subscribe` | stream | none | `any_project(project:read)` for controller-wide events; per project events by `project:read on project` | `any_project` | - | - | no | H (SSE framing); M and C excluded (MCP keeps `project.wait`) | OPEN-9. A registry stream with SSE as its adapter: every event is authorized and projected per subscriber. Replaces the one-event-for-all broadcast. |
+| `events.subscribe` | stream | none | `any_project(project:read)` for controller-wide events; per project events by `project:read on project` | `any_project` | - | - | no | H (SSE framing); M and C excluded (MCP keeps `project.wait`) | OPEN-9. A registry stream with SSE as its adapter: every event is authorized and projected per subscriber. Replaces the one-event-for-all broadcast. Mounted since D3-8b ([event stream](authorization-contract.md#event-stream-d3-8b)). |
 | `directory.browse` | query | none | `installation projects:create` | `query` | - | - | no | H M C | OPEN-8. Listing confined to the configured browse root by real path. A maintainer without `projects:create` types the TLS path by hand. |
 
 ### 3.8 Knowledge
@@ -922,7 +922,7 @@ version. Replacement:
 | `tests` | `test_run.history_list` and `test_run.read` |
 | `storage` | `storage.read` |
 | `controller` | `capacity.read`, `test_queue.read` and `runtime.metrics` |
-| version, changes | `events.subscribe` (SSE), re-reading the operations above |
+| changes | `events.subscribe` (SSE), re-reading the operations above; there is no version |
 
 ## 5. Disposition of every matrix row
 
@@ -964,7 +964,7 @@ former open item in [section 9.1](#91-decided). No row carries an undecided mark
 | --- | --- | --- | --- |
 | 2.1 | project.add: HTTP `POST /api/projects`; CLI and socket `project add` | REPLACED BY `project.create` | Needs `projects:create` on the installation. The result is a safe summary, not the full view with environment values. Port choice is part of the operation. |
 | 2.2 | project.remove: HTTP `DELETE`; CLI and socket `project remove` | REPLACED BY `registration.detach` | OPEN-3: there is no hard delete of a project. A maintainer may detach a registration of their own project. Knowledge is preserved, not archived; archiving is `project.archive`. `projects:remove` leaves the vocabulary. Declared expected transition. |
-| 2.3 | project.metadata_refresh: HTTP only | REPLACED BY `project.worktrees` and `test_preset.list` | A composition ([section 4.12](#412-replacement-compositions)): worktree discovery and preset discovery are two queries; freshness and error metadata stay internal cache state; the implicit storage freshness check is removed (scans are `storage.refresh`); the full snapshot response is gone. |
+| 2.3 | project.metadata_refresh: HTTP only | REPLACED BY `project.worktrees` and `test_preset.list` | A composition ([section 4.12](#412-replacement-compositions)): worktree discovery and preset discovery are two queries; freshness and error metadata stay internal cache state; the implicit storage freshness check is removed (scans are `storage.refresh`); the full snapshot response is gone. Retired with D3-8b: the route answers 404. |
 | 2.4 | project.tls_set: HTTP only | REPLACED BY `config.tls_set` | Needs `config:write` and respects an existing claim; now on MCP and CLI. |
 | 2.5 | project.overview: HTTP `GET /api/dashboard`; CLI `project list`, `doctor`; socket `dashboard` | REPLACED BY `project.list`, `project.status`, `runtime.metrics`, `events.subscribe` and `session.describe` | A composition: the dashboard composes the first four; mode and listener move to `session.describe`. `doctor` stays LOCAL. |
 
@@ -1198,8 +1198,8 @@ full authority.
 | Row | Current operation | Disposition | Target and behaviour change |
 | --- | --- | --- | --- |
 | 13.1 | mcp.diagnostics: HTTP; CLI `mcp diagnostics`; socket | REPLACED BY `diagnostics.mcp` | Needs `diagnostics:read`. The legacy secret and owner-session checks disappear. Field allowlist. |
-| 13.2 | dashboard.live: HTTP partial dashboard | REPLACED BY `project.status`, `test_run.history_list`, `test_run.read`, `storage.read`, `capacity.read`, `test_queue.read`, `runtime.metrics` and `events.subscribe` | A composition by section ([section 4.12](#412-replacement-compositions)): runtime and reservation from `project.status`; tests from the two test operations; storage from `storage.read`; controller from the three controller reads; version and changes from `events.subscribe`. No partial-section endpoint (accepted target point 7). |
-| 13.3 | events.subscribe: HTTP SSE | REPLACED BY `events.subscribe` | Every event authorized and projected per subscriber; controller-wide events as aggregates under `any_project(project:read)` (OPEN-9). |
+| 13.2 | dashboard.live: HTTP partial dashboard | REPLACED BY `project.status`, `test_run.history_list`, `test_run.read`, `storage.read`, `capacity.read`, `test_queue.read`, `runtime.metrics` and `events.subscribe` | A composition by section ([section 4.12](#412-replacement-compositions)): runtime and reservation from `project.status`; tests from the two test operations; storage from `storage.read`; controller from the three controller reads; changes from `events.subscribe`, which carries no version: the client reads again after `ready`. No partial-section endpoint (accepted target point 7). Retired with D3-8b: the route answers 404. |
+| 13.3 | events.subscribe: HTTP SSE | REPLACED BY `events.subscribe` | Every event authorized and projected per subscriber; controller-wide events as aggregates under `any_project(project:read)` (OPEN-9). `GET /api/events` is retired with D3-8b and answers 404. |
 | 13.4 | directories.browse: HTTP | REPLACED BY `directory.browse` | A query; needs `projects:create` (OPEN-8). |
 | 13.5 | auth.status_http: `GET /api/auth/status` | SPECIALIZED: public status route | Public, before any authentication. One body in every mode. |
 | 13.6 | mcp.session_endpoint: `/mcp` | SPECIALIZED: MCP transport route | The catalogue registered at session creation is the stable catalogue for the actor kind and listener, with call-time authorization. |

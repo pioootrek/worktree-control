@@ -1,13 +1,13 @@
 ---
 audience: "owner, implementers and reviewers of the authentication and authorization unification"
-last_reviewed: "2026-12-22"
+last_reviewed: "2026-12-24"
 source_of_truth: "shared operations and authorization for the unreleased breaking auth unification, Knowledge task 040062b4"
 status: "active"
 ---
 
 # Authorization contract
 
-**Unreleased breaking change.** The registry contains 114 operations.
+**Unreleased breaking change.** The registry contains 115 operations.
 The original four reads now run alongside [thread creation](#knowledge-thread-write-d2b-2),
 26 other [Knowledge content operations](#knowledge-content-and-approvals-d3-2a),
 five [attachment operations](#knowledge-attachments-d3-2c),
@@ -20,8 +20,9 @@ four [account operations](#account-administration-d3-1a), five
 three [coordination operations](#coordination-authority-d1c-1),
 [four claim and six runtime operations](#claims-and-runtime-d3-4-and-d3-5)
 [19 configuration and preset operations](#configuration-and-presets-d3-6),
-[14 test run and queue operations](#local-test-runs-and-the-queue-d3-7) and
-[12 system operations](#storage-capacity-logs-diagnostics-and-godot-web-d3-8).
+[14 test run and queue operations](#local-test-runs-and-the-queue-d3-7),
+[12 system operations](#storage-capacity-logs-diagnostics-and-godot-web-d3-8) and
+one [event stream](#event-stream-d3-8b), which only the API listener serves.
 The coordination operations serve the API, the online unix socket and MCP protocol
 messages. The MCP catalogue contains 109 tool descriptors for a full-authority caller.
 Only `session.describe` reaches the worker listener. It
@@ -3286,6 +3287,62 @@ only then is it removed. A failure after the commit point is
 server. `capacity.set` writes an absolute value and keeps no receipt.
 The other four writes accept an idempotency key.
 
+### Event stream (D3-8b)
+
+`POST /api/operations/events.subscribe` with `{}` answers a browser with
+`text/event-stream`. Only the API listener serves it. MCP keeps the bounded
+waits. Open mode, the installation token, an account cookie and an agent token
+use the same route. The [event contract](../src/shared/contracts/event-operations.ts)
+defines the frames `ready`, `changed`, `knowledge-changed` and `heartbeat`.
+A frame says what to read again and carries no value. There is no revision
+and no replay: after each `ready` the client reads everything again.
+
+**Access.** Opening needs `project:read` on any project. The runner decides
+that again for every frame, the heartbeat included, and writes the frame in
+the admitted phase that decided it. After a revoked credential, an ended
+session, a lost last grant, maintenance or shutdown nothing more is written
+and the response ends. A frame names only registrations whose current project
+the caller may read, and only projects in which it holds `knowledge:read` for
+Knowledge changes. A change with nothing for the caller sends no frame.
+
+**Names.** A publisher names the registrations that changed. A detached
+registration no longer resolves, so its former project is named instead. A
+move names both projects as well, so the side that lost the registration
+reads again without seeing its ID.
+
+**Accepted timing signals.** Two kinds of change reach every subscriber,
+without a name:
+
+- changes of the whole controller: the server limit, the test queue setting,
+  the start or end of a diagnosed MCP session, and the detachment of a
+  registration that had no project;
+- more than 128 changed registrations, or more than 128 changed projects,
+  within one window of 250 ms. They become one frame with `all` and every
+  pending kind.
+
+Such a frame can tell a reader that something changed, and of which kind, in a
+project it cannot read. It never tells which project or registration. Knowledge changes have no `all`:
+more than 128 projects in one window end the stream.
+
+**Admission.** One change wakes every open stream. The streams take their
+decisions one after another, so together they hold at most one place in the
+admission queue and cannot fill it for ordinary requests. A stream whose
+decision is refused by the queue, for example after 5 seconds behind provider
+work, ends. The client connects again and reads after `ready`. The first
+decision, which opens a stream, is admitted like any other request.
+
+**Limits.** At most 32 streams are open: 4 for one account and 16 for the
+installation. A stream above the limit is refused as `busy` /
+`too_many_streams`. A stream ends normally after 30 minutes. A client that
+does not take a frame at once is disconnected. An open stream holds no request
+slot, no browser slot and no request deadline. Shutdown ends every stream and
+waits until each has released its source.
+
+**Coordination.** A subscription is no activity of a coordination session. A
+request that presents one is refused with `invalid_coordination_presentation`
+before the credentials are resolved. An installation token rotation and the
+start of maintenance end all streams.
+
 ### Commit point
 
 Decision N. The operation definition fixes the commit point through
@@ -4029,6 +4086,7 @@ The claim and runtime definitions also exclude `worker` and `offline`:
 `claim.acquire`, `claim.renew` and `claim.release` exclude exactly those
 two, as their live-session requirement demands, and `claim.force_release`
 excludes `mcp`, `worker` and `offline`, so it is online only.
+`events.subscribe` excludes every listener but `api`.
 
 The human-only rule for `claim.force_release` is enforced in two ways,
 depending on the mode. This applies the existing decision `fb1567d5` and is
@@ -4182,7 +4240,8 @@ shared composition and admitted read-release. The API cookie path also shares
 the browser boundary and budget. MCP owns bounded per-request SDK lifetimes;
 the CLI owns lock-first socket/offline selection and offline drain before release.
 
-- **Transport handling of streams.** A transport must call `return()` when its
+- **Transport handling of streams.** Met by the event stream (D3-8b), which
+  releases through `streamRelease`. A transport must call `return()` when its
   consumer goes away or stops reading (abandonment). The runner provides no
   `throw()`. A transport that needs one must map it to `return()` and must not
   forward a consumer error into the source.

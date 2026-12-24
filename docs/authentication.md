@@ -1,6 +1,6 @@
 ---
 audience: "people running Worktree Control and choosing how callers authenticate"
-last_reviewed: "2026-12-22"
+last_reviewed: "2026-12-24"
 source_of_truth: "authentication modes, identities, optional account mode and protected recovery for the 0.2.0 release candidate"
 status: "active"
 ---
@@ -849,12 +849,28 @@ without a parent has no project details to open.
 | `/api/runtime/read` with `list-projects` | `project.list` | `{}` for the first page |
 | `/api/runtime/read` with `project-status` | `project.status` | `{"projectId":"example"}` |
 | `/api/runtime/read` with `list-worktrees` | `project.worktrees` | `{"projectId":"example"}` |
+| `GET /api/dashboard`, `GET /api/dashboard/live` | `project.list`, `project.status`, `runtime.metrics`, `capacity.read`, `test_queue.read`, `storage.read`, `test_run.history_list` | One read for each part you need |
+| `GET /api/events` | `events.subscribe` | `{}` |
+| `/api/projects/<id>/metadata/refresh` | `project.worktrees`, `test_preset.list` | The IDs of the project and registration |
 
 A browser in account mode uses its session cookie. In token mode send only
 the installation bearer. In open mode send no credential. Use one credential
 per request. A refusal ends the request. The session description gives a
 bounded summary of access. Each project operation checks current permissions
 again, including after Git discovery.
+
+`events.subscribe` keeps its response open and sends server-sent events. Each
+one says what changed, for example `changed` with the kinds and registration
+IDs, and you read the new state from the operations above. Read everything
+again after each `ready`, because changes missed while disconnected are not
+sent later. The stream ends after 30 minutes, when your access ends or when the
+installation token is rotated. Connect again after a short pause.
+
+```sh
+curl --no-buffer "$WTC_API/api/operations/events.subscribe" \
+  -H "Authorization: Bearer $WORKTREE_CONTROL_TOKEN" \
+  -H 'Content-Type: application/json' --data '{}'
+```
 
 The dashboard opens a coordination session for the tab when it first
 requests the project list. It sends the handle in `Coordination-Session`
@@ -975,8 +991,9 @@ Both dashboards use the same [claim and server operations](#reserve-and-operate-
 The account dashboard checks the current project permissions before
 offering an action. Its configuration and test controls return with their
 [delivery steps](auth-phase-p-delivery-plan.md#explicit-deferrals-and-exclusions).
-The installation dashboard still uses snapshots for test results and
-worktree metadata such as default-branch protection.
+The installation dashboard reads its data from the shared operations and
+follows changes with `events.subscribe`. The account dashboard does not
+subscribe yet; it refreshes the Projects tab at an interval.
 
 ## Use Knowledge content (integration branch)
 
@@ -2666,7 +2683,7 @@ The table below describes the release candidate unless marked otherwise.
 | Agent remote verification | Existing submitter/project and worker/project/preset checks remain independent |
 | Agent DEV vault | Existing explicit vault grants and separate Ed25519 owner proof remain required |
 | Public identity bootstrap/admin, broad dashboard/runtime API, directories, ENV, TLS and storage cleanup | Denied before effects; cookies and machine tokens gain no installation authority |
-| Cookie downloads/attachments/exports, SSE, Godot preview, backups/restore and schedules | Unsupported and denied; use converted operations or protected operator workflows |
+| Cookie downloads/attachments/exports, SSE (release candidate only; the integration branch uses `events.subscribe`), Godot preview, backups/restore and schedules | Unsupported and denied; use converted operations or protected operator workflows |
 | Agent attachments/exports/schedules | Only existing explicit Knowledge permissions and resource checks; no runtime right implies them |
 | Protected Unix admin socket | OS owner channel; provider/mode maintenance, project registration and current-owner identity administration on the same store |
 | Protected stopped CLI and recovery | Both singleton locks, current owner credential where required, protected fence preflight and existing recovery operations |
@@ -2951,8 +2968,10 @@ or CSRF value reaches the URL, web storage or logs. A non-secret marker
 (`worktree-control.signOutUnconfirmed`) in web storage keeps an unconfirmed
 sign-out across a reload; it is never authority.
 
-Account mode excludes live updates (server-sent events), runtime downloads,
-ENV and DEV vault administration, backups,
+The release candidate has no live updates in account mode. On the integration
+branch `events.subscribe` accepts an account's session cookie, but the account
+dashboard does not use it yet.
+Account mode excludes runtime downloads, ENV and DEV vault administration, backups,
 schedules, project registration and settings, Godot Web preview, and the broad
 token-mode dashboard views. They are shown as unavailable or hidden, never
 silently retried. The dashboard creates no owner and offers no signup,

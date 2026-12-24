@@ -1,6 +1,6 @@
 ---
 audience: "contributors developing and testing application modules"
-last_reviewed: "2026-12-21"
+last_reviewed: "2026-12-24"
 source_of_truth: "implemented module entry points and focused verification workflow"
 status: "active"
 ---
@@ -31,7 +31,8 @@ modules still share the facade's lifecycle dependencies.
 | Test analysis dashboard (history, metrics, comparison) | `src/server/modules/verification/history-service.ts` (read-only contract) | `src/features/telemetry/` | `pnpm test src/features/telemetry`; `pnpm build` followed by `pnpm test:ui tests/ui/telemetry.spec.ts` |
 | DEV vault operations and owner approval | `src/server/modules/dev-vault/`; signing text in `src/shared/contracts/dev-vault-signing.ts` | `src/features/dev-vault/` | `pnpm test:dev-vault`; `pnpm build` followed by `pnpm test:ui:dev-vault` |
 | Session, event subscription, dashboard refresh | `src/features/dashboard/use-dashboard.ts` | `src/features/dashboard/dashboard.tsx` | `pnpm build` followed by `pnpm test:ui` |
-| Dashboard read projection and Git refresh admission | `src/server/modules/dashboard/` and `src/server/git-worktrees.ts` | `src/features/dashboard/use-dashboard.ts` | `pnpm test src/server/modules/dashboard src/server/control-service-dashboard.test.ts src/server/events.test.ts` |
+| Event stream: publishing, access per frame and its HTTP response | `src/server/bootstrap/event-hub.ts`, `src/server/modules/operations/events.ts`, `src/server/transports/operations-events-http.ts` | `src/features/events/` | `pnpm test src/server/bootstrap/event-hub.test.ts src/server/transports/events-subscribe-route.test.ts src/server/transports/operations-events-http.test.ts src/server/modules/operations/runner.stream-release.test.ts` |
+| Dashboard composition and Git discovery | `src/server/modules/operations/adapters/worktree-discovery.ts` and `src/server/git-worktrees.ts` | `src/features/dashboard/use-dashboard.ts` | `pnpm test src/server/git-worktrees.test.ts src/server/modules/operations/project-reads-transports.test.ts` |
 
 These are entry points, not claims that a change can ignore its callers.
 Cross-workflow behavior still needs the relevant integration tests.
@@ -136,6 +137,5 @@ Cache deletion already shares lifecycle serialization with runtime, reservations
 project removal and test admission. That race was fixed in
 [DONE-20260908-cache-lifecycle-serialization](knowledge/AGENTS.md) (Knowledge task `0b0a441e853543691b7148f730062518`).
 Preserve the shared authority during further extraction.
-Dashboard event classification and browser reconciliation live at the existing
-event/feature boundaries; feature composition still has one SSE subscription
-and one metrics timer.
+The browser's subscription lives in `src/features/events/`. Feature composition
+still has one SSE subscription and one metrics timer.
