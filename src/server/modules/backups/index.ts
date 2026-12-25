@@ -6,7 +6,8 @@ export { rebindRemoteBackup } from "./remote-rebind";
 export type { RemoteBackupStatus } from "./remote-backups";
 export { backupMonitorMetadataSchema, type BackupMonitorMetadata } from "./monitor";
 export { userBackupPolicySchema, UserBackupError, type UserBackupErrorCode, type UserBackupPolicy } from "./user-policy";
-export { UserSchedules, type StoredExecution, type UserScheduleDependencies } from "./user-schedules";
+export { UserSchedules, type UserScheduleDependencies } from "./user-schedules";
+export type { StoredExecution } from "./user-schedule-ledger";
 export { RestoreOperations, recoverBackupHandoff, finishBackupHandoff, assertBackupHandoffCompleted, BackupHandoffPendingError } from "./restore-operations";
 
 export { acknowledgeRecoveredBackupHandoff, preflightSecurityRecoveryHandoff } from "./restore-operations";

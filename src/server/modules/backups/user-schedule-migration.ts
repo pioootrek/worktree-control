@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { recordHash } from "./records";
 import { legacyOwner } from "./user-export-artifact";
-import type { ScheduleLedger } from "./user-schedules";
+import type { ScheduleLedger } from "./user-schedule-ledger";
 
 /** Formats 1 and 2, read exactly as they were written: a default would change the checksum of a record. */
 const reason = z.enum(["disabled", "forbidden", "policy", "limit", "busy", "changed", "failed", "interrupted"]).nullable();
