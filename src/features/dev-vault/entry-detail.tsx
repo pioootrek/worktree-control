@@ -44,6 +44,8 @@ export function EntryDetail({ entry, readEntry, writable, comparable, onBack, on
   const { t, locale } = useI18n();
   const [shown, setShown] = useState<{ revision: number; values: VaultValues } | null>(null);
   const [concealed, setConcealed] = useState(0);
+  /** The newest revision known here, from the list or from a read. */
+  const [newest, setNewest] = useState(entry.revision);
   const [pending, setPending] = useState<string | null>(null);
   const [failure, setFailure] = useState<string | null>(null);
   const [changed, setChanged] = useState(false);
@@ -67,6 +69,11 @@ export function EntryDetail({ entry, readEntry, writable, comparable, onBack, on
     setShown(null);
     setChanged(true);
   }
+  // Nor does it keep one to copy by hand; one that came with the read of the newer revision stays.
+  if (entry.revision > newest) {
+    setNewest(entry.revision);
+    setConcealed(count => count + 1);
+  }
   // Copying by hand puts a value on the page too, so the timer always runs.
   useConceal(true, conceal);
 
@@ -75,6 +82,7 @@ export function EntryDetail({ entry, readEntry, writable, comparable, onBack, on
     setChanged(false);
     try {
       const answer = await readEntry(entry.entryId);
+      setNewest(current => Math.max(current, answer.revision));
       if (answer.revision > entry.revision) onOutdated();
       return answer;
     } catch (cause) {

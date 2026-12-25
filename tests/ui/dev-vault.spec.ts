@@ -271,6 +271,30 @@ test("without a clipboard the value to copy by hand leaves with the others", asy
   expect(await exposed(page)).toEqual([]);
 });
 
+test("a value to copy by hand leaves when the entry changes, and stays when it is the current one", async ({ page }) => {
+  const { vault, errors } = await openVault(page);
+  const local = vault.entries.web!.find(({ entryId }) => entryId === "entry-local")!;
+  const change = (token: string) => { local.values = { ...local.values, API_TOKEN: token }; local.revision += 1; };
+  const facts = page.locator('[data-vault-entry="entry-local"]');
+  const manual = page.getByLabel(en("copy.manualText"));
+  await page.evaluate(() => Object.defineProperty(navigator, "clipboard", { configurable: true, value: undefined }));
+  await openEntry(page);
+  await button(page, en("vault.copyValue", { variable: "API_TOKEN" })).click();
+  await expect(manual).toHaveValue(LOCAL.API_TOKEN);
+  change("FAKE_token_second");
+  await emitChange(page, ["metadata"], ["web"]);
+  await expect(facts).toContainText(en("vault.revision", { revision: 4 }));
+  await expect(manual).toHaveCount(0);
+  expect(await exposed(page, [...SECRETS, "FAKE_token_second"])).toEqual([]);
+
+  // Here the read for the copy is the first to find the newer revision, and the list follows it.
+  change("FAKE_token_third");
+  await button(page, en("vault.copyValue", { variable: "API_TOKEN" })).click();
+  await expect(facts).toContainText(en("vault.revision", { revision: 5 }));
+  await expect(manual).toHaveValue("FAKE_token_third");
+  expect(errors).toEqual([]);
+});
+
 for (const locale of ["en", "pl"] as const) {
   test(`edits by keyboard, reviews the difference and sends only what changed (${locale})`, async ({ page }) => {
     let lost = true;
