@@ -157,8 +157,7 @@ export class UserSchedules {
     }
     const schedules = existing ? this.ledger.schedules.map(value => value === existing ? schedule : value) : [...this.ledger.schedules, schedule];
     commit();
-    this.ledger = { ...this.ledger, schedules };
-    this.save();
+    this.save({ ...this.ledger, schedules });
     return schedule;
   }
 
@@ -281,7 +280,7 @@ export class UserSchedules {
   private finish(execution: StoredExecution, state: StoredExecution["state"], reason: UserExportReason | null): void { execution.state = state; execution.reason = reason; execution.finishedAt = this.iso(); this.save(); }
   private target(job: UserScheduleSettings): string { const target = this.policy.targets.find(value => value.id === job.targetId); if (!target) throw new UserBackupError("policy"); return target.directory; }
   private iso(): string { return new Date(this.now()).toISOString(); }
-  private save(): void { try { writeRecord(this.path, this.ledger); } catch (error) { this.broken = true; throw error; } }
+  private save(ledger = this.ledger): void { try { writeRecord(this.path, ledger); this.ledger = ledger; } catch (error) { this.broken = true; throw error; } }
   private arm(): void { if (this.closed) return; this.timer = setTimeout(() => this.scheduledTick(), 1000); this.timer.unref(); }
 }
 

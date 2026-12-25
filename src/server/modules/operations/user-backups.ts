@@ -80,10 +80,12 @@ export function createUserBackupOperations(configured: UserBackupOperationPorts 
       return { ...synchronous(ports().overview(caller), "user_backups_not_synchronous"), caller };
     },
     project({ caller, ...rows }, release) {
-      return checked("user_backup.overview", { ...rows,
-        projects: release.filter(rows.projects, project => project.projectId as ProjectId, EXPORT),
+      const projects = release.filter(rows.projects, project => project.projectId as ProjectId, EXPORT);
+      // The last run may belong to a project the schedule has left and the caller may no longer export.
+      const released = <T extends { projectId: string }>(result: T | null) => result && (release.filter([result], value => value.projectId as ProjectId, EXPORT)[0] ?? null);
+      return checked("user_backup.overview", { ...rows, projects, targets: projects.length ? rows.targets : [],
         schedules: mine(release, rows.schedules, schedule => schedule.projectId, schedule => schedule.owner as StoredPrincipal)
-          .map(schedule => ({ ...schedule, own: sameRelation({ kind: "schedule", owner: schedule.owner as StoredPrincipal }, { kind: "schedule", owner: caller }) })) });
+          .map(schedule => ({ ...schedule, lastResult: released(schedule.lastResult), own: sameRelation({ kind: "schedule", owner: schedule.owner as StoredPrincipal }, { kind: "schedule", owner: caller }) })) });
     },
   };
 

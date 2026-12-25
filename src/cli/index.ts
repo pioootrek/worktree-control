@@ -424,7 +424,9 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
   }
   try {
     const restoreBoundary = controllerRestoreBoundary(paths.databasePath);
-    userSchedules = new UserSchedules(userBackupPolicy, backups, {
+    // An installation before its upgrade has no operations and no grants to decide an owner with, and may still
+    // return to the previous release: its schedule ledger stays as it is.
+    if (authentication.mode() !== "legacy") userSchedules = new UserSchedules(userBackupPolicy, backups, {
       restoreGeneration: () => restoreBoundary.generation,
       refusal: scheduleOwnerRefusal(store, () => authentication.mode()),
       exportDiscussions: (projectId, maxBytes) => store.exportUserDiscussions(projectId, maxBytes),
@@ -536,7 +538,7 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
       mcp: { diagnostics: readMcpDiagnostics, server: mcpStatus, listen: `${host}:${port}` },
       changed: events.publish }),
     vault: vaultPorts(store, devVault, events.publish),
-    userBackups: userBackupPorts(store, userSchedules),
+    userBackups: userSchedules && userBackupPorts(store, userSchedules),
     events,
     configuration: {
       vaultEntries: registrationId => devVault.configurationEntries(registrationId),
@@ -674,8 +676,7 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
 
   if (!process.argv.includes("--no-open") && !serviceMode) openBrowser(interactiveAddress);
   backups.start();
-  // An unmigrated installation has no operations and no grants to decide an owner with.
-  if (operations.supported) userSchedules.start();
+  userSchedules?.start();
   const shutdown = createControllerShutdown({
     service: { closeAdmission: () => { maintenance = true; events.close(); service.closeAdmission(); }, shutdown: () => service.shutdown() },
     userSchedules, backups, remoteVerification, mcp, controller, adminSocket, controllerLock,

@@ -586,7 +586,8 @@ interval from now. The owner never changes. To hand an export to someone else,
 switch the schedule off and have the new owner create one. Switching off (the
 same project and target with `"enabled": false`) skips the policy and
 stored-owner checks; the caller still needs the permissions above. There is no
-delete, and a switched-off schedule still counts toward the owner's limit.
+delete: a switched-off schedule still counts toward the owner's limit, and so does
+one the owner no longer sees.
 
 Before every run, and again before the file gets its name, the controller checks
 the stored owner's current rights. A refusal suspends the schedule. It never
@@ -614,7 +615,8 @@ records cannot be written), `changed` (saved after the run was queued),
 
 ### Upgrading from an earlier version
 
-At its first start the controller rewrites the schedule ledger to format 3.
+A start in `legacy` mode leaves the schedule ledger as it is. The first start after
+the explicit upgrade rewrites it to format 3.
 Before that it copies the old ledger to
 `<database>.backup-operations/user-schedules.format-<n>.json` (`<n>` is 1 or 2;
 `worktree-control config path` prints `<database>`). Settings, versions, results,

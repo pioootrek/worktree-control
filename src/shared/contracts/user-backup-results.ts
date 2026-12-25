@@ -55,6 +55,7 @@ const resultSchemas = {
     }),
     /** Projects the operator allows and the caller may export now. */
     projects: z.array(z.strictObject({ projectId, name: z.string().min(1).max(160) })).max(256),
+    /** Empty without such a project. */
     targets: z.array(userBackupTargetId).max(16),
     schedules: z.array(schedule).max(256),
     /** How many more schedules the caller may own. */
