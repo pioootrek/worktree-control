@@ -1,5 +1,4 @@
-import type { AuthenticationMode } from "@/shared/contracts/authentication";
-import type { ProjectId } from "@/shared/contracts/operations";
+import type { AuthenticationMode, ErrorCategory, ProjectId } from "@/shared/contracts/operations";
 import type { UserExportResultDto, UserScheduleSuspension } from "@/shared/contracts/user-backup-results";
 import { databaseAdmissionFailure } from "../database-admission";
 import { UserBackupError, type StoredExecution, type UserBackupErrorCode, type UserScheduleDependencies, type UserSchedules } from "../modules/backups";
@@ -31,12 +30,12 @@ export function scheduleOwnerRefusal(store: Pick<SqliteStateStore, "projectDirec
 const FAILURE = {
   missing: ["not_found", "user_export_not_found"], owner: ["conflict", "schedule_owner_not_permitted"], policy: ["conflict", "user_backup_policy"],
   limit: ["conflict", "user_backup_limit"], changed: ["conflict", "user_backup_changed"], busy: ["busy", "user_backups_busy"], failed: ["unavailable", "user_backups_failed"],
-} as const satisfies Record<UserBackupErrorCode, readonly [string, string]>;
+} as const satisfies Record<UserBackupErrorCode, readonly [ErrorCategory, string]>;
 
 /** Only fixed codes leave the exports: a file failure names a host path. */
 function answered<T>(action: () => T): T {
   try { return action(); } catch (error) {
-    if (error instanceof UserBackupError) throw new OperationError(...FAILURE[error.code]);
+    if (error instanceof UserBackupError) throw new OperationError(FAILURE[error.code][0], FAILURE[error.code][1]);
     if (error instanceof OperationError || databaseAdmissionFailure(error)) throw error;
     throw new OperationError("unavailable", "user_backups_failed");
   }
@@ -67,7 +66,7 @@ export function userBackupPorts(store: Pick<SqliteStateStore, "projectCatalogRea
         policy, targets: targets.map(target => target.id), busy: schedules.busy, remainingSchedules: schedules.remaining(caller),
         projects: projects.flatMap(id => {
           const project = catalog.project(id);
-          return project?.status === "active" ? [{ projectId: project.id, name: project.name }] : [];
+          return project?.status === "active" ? [{ projectId: id, name: project.name as string }] : [];
         }),
         schedules: schedules.schedules().map(schedule => {
           const { id, restoreGeneration, nextAt, reason, ...settings } = schedule, latest = last.get(id);
