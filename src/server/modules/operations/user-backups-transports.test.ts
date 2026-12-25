@@ -350,8 +350,8 @@ describe("export schedules on the mounted transports (D3-10)", () => {
     for (const listener of ["api", "mcp", "unix"] as const) {
       const created = await w.ok(listener, "user_backup.save", settings, { ...credentials(listener), key: `create-${listener}` });
       made.push(created.scheduleId);
-      // One principal: another listener returns the receipt of the same key.
-      const other = listener === "mcp" ? "api" : "mcp";
+      // The two network listeners share the installation's keys; the operator on the socket has its own.
+      const other = listener === "api" ? "mcp" : listener === "mcp" ? "api" : "unix";
       expect(await w.ok(other, "user_backup.save", settings, { ...credentials(other), key: `create-${listener}` })).toEqual(created);
     }
     await w.run(); await w.run();

@@ -215,7 +215,7 @@ describe("system operations on the mounted transports (D3-8a)", () => {
     expect(listed.filter(tool => "idempotencyKey" in tool.inputSchema.properties).map(tool => tool.name))
       .toEqual(["godot_web_configure", "godot_web_rebuild", "storage_cache_delete", "storage_refresh"]);
     expect(listed.every(tool => tool.inputSchema.additionalProperties === false)).toBe(true);
-    expect(tools.filter(tool => tool.annotations).map(tool => [tool.name, tool.annotations])).toEqual([["storage_cache_delete", { destructiveHint: true }]]);
+    expect(listed.filter(tool => tool.annotations).map(tool => [tool.name, tool.annotations])).toEqual([["storage_cache_delete", { destructiveHint: true }]]);
     // The names that left the legacy listener have no alias here.
     for (const name of ["get_runtime_logs", "get_project_storage", "get_server_capacity", "configure_godot_web", "get_web_export_status", "rebuild_web_export"]) {
       const { body } = await w.rpc("tools/call", { name, arguments: { projectId: ALPHA } });

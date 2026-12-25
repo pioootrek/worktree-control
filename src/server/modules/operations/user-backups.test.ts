@@ -36,7 +36,7 @@ interface Caller { id: AccountId; context: AuthenticationContext }
 
 function fixture(options: { configured?: boolean } = {}) {
   const world = createWorld();
-  const project = (id: ProjectId) => ({ id, status: "active" as const });
+  const project = (id: string) => ({ id, status: "active" as const });
   const directory: ProjectDirectoryReader = {
     registration: () => null,
     project: id => id === PROJECT_A || id === PROJECT_B ? project(id) : null,
@@ -457,7 +457,8 @@ describe("answers the exports must not give", () => {
       const f = fixture(), context = f.world.installation().context, input = f.inputs(f.stored({ kind: "installation" }))[id];
       f.hooks.answer = answer;
       const result = await f.call(id, context, input, refusedEffect(id) ? "key-1" : undefined);
-      const reason = name === "a promise" ? "user_backups_not_synchronous" : "invalid_user_backup_result";
+      // The runner itself refuses the promise of a file, before the operation reads it.
+      const reason = name !== "a promise" ? "invalid_user_backup_result" : id === "user_backup.artifact" ? "read_not_synchronous" : "user_backups_not_synchronous";
       // A write had passed its commit point, so its internal failure is an unknown outcome.
       expect(result, name).toMatchObject(refusedEffect(id) ? refusal("outcome_unknown", reason, "unknown") : refusal("internal", reason, null));
       expect(JSON.stringify([result, ...f.idempotency.entries]), name).not.toMatch(/FAKE|secret/);
