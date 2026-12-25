@@ -3,6 +3,8 @@ import { randomUUID } from "node:crypto";
 import { renameSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { runTestRunWait } from "@/cli/test-run-commands";
+import { listenAdminSocket } from "@/server/admin-socket";
 import { buildOperationsRuntime } from "@/server/bootstrap/operations-runtime";
 import { testRunPorts } from "@/server/bootstrap/test-runs";
 import { iso, NOW } from "@/server/modules/operations/adapters/credential-verifier-fixture";
@@ -417,6 +419,36 @@ describe.each(TRANSPORTS)("test runs over %s", transport => {
     refusal(w, await caller.call("test_queue.set", { limit: 4 }, "queue-1"), "invalid_request", 400, "idempotency_not_supported");
     refusal(w, await caller.call("test_queue.set", { limit: 17 }), "invalid_request", 400, "invalid_test_run_input");
     expect(released(await caller.call("test_queue.read", {}))).toMatchObject({ limit: 3 });
+  });
+});
+
+describe("test-run wait over the admin socket", () => {
+  it.each<Mode>(["token", "better-auth"])("%s: needs no session, follows a run until it is finalized and reads the error text", async mode => {
+    const w = await world(mode);
+    const socket = await listenAdminSocket(w.f.paths.adminSocketPath, vi.fn(), w.runtime); cleanups.push(() => socket.close());
+    const caller = await w.open("api", mode === "token" ? w.f.installationSecret : await w.agent("agent-a"));
+    const wait = async (runId: string, onSleep: (printed: number) => void = () => undefined) => {
+      const lines: string[] = [];
+      const code = await runTestRunWait([runId, "--data-dir", w.f.paths.dataDirectory, "--state-dir", w.f.paths.stateDirectory], line => { lines.push(line); },
+        { sleep: async () => { onSleep(lines.length); await new Promise(resolve => setTimeout(resolve, 20)); } });
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).not.toContain(COMMAND_SENTINEL);
+      return { code, line: JSON.parse(lines[0]!) as unknown };
+    };
+
+    const held = released(await caller.call("test_run.enqueue", w.input(HELD))).runId;
+    await w.running(held);
+    const release = vi.fn((printed: number) => { expect(printed).toBe(0); w.releaseHeld(); });
+    expect(await wait(held, release)).toEqual({ code: 0, line: expect.objectContaining({ runId: held, presetId: HELD, worktreePath: w.repository, phase: "passed",
+      exitCode: 0, processOutcome: "passed", attribution: "observed_match", error: null, resolution: "confirmed", reason: "finalized" }) });
+    expect(release).toHaveBeenCalled();
+
+    // The operator holds logs:read, so the run's error text is released to it.
+    const failing = released(await caller.call("test_run.enqueue", w.input(FAILING))).runId;
+    expect(await wait(failing)).toEqual({ code: 4, line: expect.objectContaining({ runId: failing, phase: "failed", exitCode: 3, resolution: "confirmed",
+      error: expect.stringContaining("3") }) });
+    const absent = randomUUID();
+    expect(await wait(absent)).toEqual({ code: 3, line: expect.objectContaining({ runId: absent, phase: null, resolution: "unresolved", reason: "run_not_found" }) });
   });
 });
 

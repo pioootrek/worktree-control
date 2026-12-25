@@ -77,10 +77,10 @@ describe("DEV Vault service", () => {
     const many = Object.fromEntries(Array.from({ length: 100 }, (_, i) => [`FAKE_${i}`, "x"]));
     expect(code(() => f.service.update(REG, first.entryId, 1, { values: many }, f.writer()))).toBe("vault_limit");
     expect(code(() => f.add("big", Object.fromEntries(Array.from({ length: 7 }, (_, i) => [`FAKE_${i}`, "x".repeat(8000)]))))).toBe("vault_limit");
+    expect(f.rows.get(REG)).toEqual(before);
     for (let i = 2; i < 16; i++) f.add(`entry-${i}`);
     expect(code(() => f.add("one-too-many"))).toBe("vault_limit");
     expect(f.commits).toHaveLength(count + 14);
-    expect(before!.version).toBe(2);
   });
 
   it("commits once, after every check and before the store writes", () => {
@@ -104,6 +104,7 @@ describe("DEV Vault service", () => {
     for (const [registration, id, revision] of [[OTHER, entryId, 1], [REG, "other", 1], [REG, entryId, 2]] as const) {
       expect(() => cipher.open(payload, registration, id, revision)).toThrow("vault_unavailable");
     }
+    expect(cipher.seal("x", REG, entryId, 1), "a nonce is never reused").not.toBe(cipher.seal("x", REG, entryId, 1));
     // The AAD's text itself, as every stored vault was sealed with it.
     expect(canonicalJson(["wtc-dev-vault-v1", REG, "state", 1])).toBe(`["wtc-dev-vault-v1","${REG}","state",1]`);
     expect(canonicalJson({ b: 1, a: [null, undefined, "ż"], c: undefined })).toBe("{\"a\":[null,null,\"ż\"],\"b\":1}");
@@ -176,7 +177,10 @@ describe("key recovery", () => {
     const f = fixture(), { id } = legacy(f), other = f.add("other", { FAKE_OTHER: "y" }, OTHER), old = f.key, next = randomBytes(32);
     f.keys(next, old);
     expect(code(() => f.service.read(REG, id))).toBe("vault_unreadable");
-    expect(f.service.recoverKey(f.writer("recover"))).toEqual({ recovered: 2, current: 0, unreadable: 0 });
+    const before = [...f.rows.values()];
+    const writer = { actorId: "operator", commit: () => { expect([...f.rows.values()], "nothing is written before the commit point").toEqual(before); f.commits.push("recover"); } };
+    expect(f.service.recoverKey(writer)).toEqual({ recovered: 2, current: 0, unreadable: 0 });
+    expect(f.commits.filter(label => label === "recover")).toHaveLength(1);
     f.keys(next, null);
     expect(f.service.read(REG, id)).toMatchObject({ entryId: id, revision: 3, values: { FAKE_NAME: VALUE } });
     expect(f.service.read(OTHER, other.entryId)).toMatchObject({ name: "other", revision: 1, values: { FAKE_OTHER: "y" } });

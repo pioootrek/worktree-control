@@ -256,11 +256,19 @@ a terminal. If this session has no Worktree Control MCP connection, report it an
 stop. If only the test-queue tools are missing, follow the repository's own
 finite verification instructions and host resource policy.
 
-Newer controllers accept `responseMode: compact` for `run_test`. Follow a
-pending run with `wait_for_status_change` using its `runId` and cursor
-(10-second default, 20-second maximum). Verify the terminal result with
-`get_test_run_status`. Check both the process outcome and source attribution.
-Only `observed_match` supports a verified-source claim.
+On the controller's host, wait for queued runs with one background shell
+command, `worktree-control test-run wait <run-id>...`, when `worktree-control
+--help` lists `wait` under `test-run`. Queue every run first and pass all their
+IDs. It prints one JSON line per finished run and exits 0 only when all passed;
+continue other work until it exits. This is the one CLI command that complements
+a connected MCP session; the rule against CLI substitutes for missing MCP tools
+still holds.
+
+Newer controllers accept `responseMode: compact` for `run_test`. Without that
+command, follow a pending run with `wait_for_status_change` using its `runId`
+and cursor (10-second default, 20-second maximum). Verify the terminal result
+with `get_test_run_status`. Check both the process outcome and source
+attribution. Only `observed_match` supports a verified-source claim.
 On timeout, use `retryAfterMs`. On a lost session, inspect again and never repeat
 a mutation solely because waiting failed. Older controllers can be polled with
 the legacy status tools.

@@ -83,6 +83,9 @@ async function world(mode: Mode) {
 
   const sessions = new Map<string, VerifiedProviderSession>();
   const changes: object[] = [];
+  const printed: unknown[] = [];
+  const consoles = (["log", "info", "warn", "error", "debug"] as const).map(method => vi.spyOn(console, method).mockImplementation((...args) => { printed.push(...args.map(String)); }));
+  cleanups.push(() => { for (const spy of consoles) spy.mockRestore(); });
   /** One controller lifetime: the Vault pins its key files at their first use. */
   const start = async (current?: string, recovery?: string) => {
     const vault = createDevVault(f.store.devVault, f.paths,
@@ -178,7 +181,7 @@ async function world(mode: Mode) {
   const row = (registrationId = ALPHA) => f.admitted(() => f.store.devVault.load(registrationId));
   /** No answer, log line or change event may hold a value, the stored ciphertext, a key or where a key lives. */
   const nothingLeaked = async () => {
-    const text = JSON.stringify([answered, f.logs.lines, changes]), stored = await row();
+    const text = JSON.stringify([answered, f.logs.lines, printed, changes]), stored = await row();
     for (const secret of [VALUE, "FAKE_DEV_ONLY_VALUE_2", ...secrets, ...(stored ? [stored.ciphertext] : [])]) expect(text).not.toContain(secret);
   };
   /** Every file of the controller, the write-ahead log included, as one text. */
@@ -279,7 +282,7 @@ describe("Vault operations on the mounted transports (D3-9)", () => {
     expect(await w.row()).toEqual(before);
   });
 
-  it("needs a key only for a registration that has a vault or gets one, and names neither the file nor the cause", async () => {
+  it("answers nothing without the right key, and names neither the file nor the cause", async () => {
     const w = await world("open"), current = w.keyFile("current");
     await w.boot(current.path);
     const { entryId } = await w.ok("api", "vault.import", { registrationId: ALPHA, name: "app", values: { [NAME]: VALUE } }), before = await w.row();
@@ -332,6 +335,8 @@ describe("Vault operations on the mounted transports (D3-9)", () => {
     await w.boot(next.path);
     expect(await w.ok("api", "vault.read", { registrationId: ALPHA, entryId }, writer)).toMatchObject({ name: "app", revision: 1, values: { [NAME]: VALUE } });
     expect((await w.ok("api", "vault.audit", { registrationId: ALPHA }, admin)).events[0]).toMatchObject({ operation: "vault.recover_key", actor: { kind: "account", accountId: "ada" }, entryId: null });
+    expect(await w.cli("vault.update", { registrationId: ALPHA, entryId, expectedRevision: 1, name: "renamed" })).toEqual({ registrationId: ALPHA, entryId, name: "renamed", revision: 2 });
+    expect((await w.ok("api", "vault.audit", { registrationId: ALPHA }, admin)).events[0]).toMatchObject({ operation: "vault.update", actor: { kind: "operator" }, entryId });
     await w.boot(previous.path);
     expect(await w.call("api", "vault.read", { registrationId: ALPHA, entryId }, writer)).toEqual(refusal("unavailable", 503, "vault_unreadable", null));
     await w.nothingLeaked();
@@ -407,6 +412,9 @@ describe("Vault operations on the mounted transports (D3-9)", () => {
     for (const [operation, input] of [["vault.list", { registrationId: ALPHA }], ["vault.read", entry], ["vault.audit", { registrationId: ALPHA }]] as const) {
       expect(await w.cli(operation, input), operation).toEqual((await w.call("api", operation, input)).body);
     }
+    await w.ok("api", "vault.update", { ...entry, expectedRevision: 2, values: { FAKE_NEW: null } });
+    // Outside better-auth mode the local operator and the installation are one principal.
+    expect((await w.ok("api", "vault.audit", { registrationId: ALPHA })).events.map(event => event.actor)).toEqual(Array(3).fill({ kind: "installation" }));
     const stale = await w.cli("vault.update", { ...entry, expectedRevision: 1, values: { [NAME]: OTHER_VALUE } }).then(() => null, (error: unknown) => error as Error & { error?: unknown });
     expect(stale).toMatchObject({ error: { category: "conflict", reason: "vault_revision_conflict", effect: "not_started" } });
     expect(`${stale!.message}${stale!.stack}${JSON.stringify(stale)}`).not.toContain("FAKE_DEV_ONLY");
@@ -425,6 +433,7 @@ describe("Vault operations on the mounted transports (D3-9)", () => {
     running.mockRestore();
     expect(await registrations.detach(ALPHA)).toEqual({ ok: false, error: { category: "conflict", reason: "vault_present" } });
     expect(stop).not.toHaveBeenCalled();
+    await w.f.admitted(() => { expect(() => w.f.store.removeProject(ALPHA, "fixture")).toThrow("encrypted DEV Vault"); });
     expect(await w.row()).toEqual(stored);
   });
 

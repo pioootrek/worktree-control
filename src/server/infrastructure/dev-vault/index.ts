@@ -1,4 +1,4 @@
-import { constants, openSync, closeSync, existsSync, fstatSync, readFileSync, realpathSync } from "node:fs";
+import { constants, openSync, closeSync, existsSync, fstatSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { dirname, isAbsolute, join, relative } from "node:path";
 import { timingSafeEqual } from "node:crypto";
 import { DevVaultError, type DevVaultKeyProvider } from "@/server/modules/dev-vault";
@@ -24,7 +24,9 @@ function readKeyFile(path: string | undefined, excludedRoots: readonly string[])
       parent = next;
     }
     fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-    const stat = fstatSync(fd);
+    const stat = fstatSync(fd), checked = statSync(canonical);
+    // The file opened is the one whose location was checked, even if a directory above it was swapped meanwhile.
+    if (stat.dev !== checked.dev || stat.ino !== checked.ino) throw new Error();
     if (!stat.isFile() || stat.size !== KEY_BYTES || (stat.mode & 0o077) !== 0) throw new Error();
     const bytes = readFileSync(fd);
     if (bytes.length !== KEY_BYTES) throw new Error();

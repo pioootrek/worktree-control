@@ -10,7 +10,7 @@ import { resolveAppPaths } from "../server/paths";
 import { testRunMutationIds, testRunOperationIds, type TestRunMutationId, type TestRunOperationId } from "../shared/contracts/test-run-operations";
 import { decodeTestRunResult } from "../shared/contracts/test-run-results";
 import { OPERATOR_SESSION_FILE_NAME, saveOperatorSession } from "./coordination-file";
-import { parseTestRunCommand, runTestRunCommand, testRunWrite } from "./test-run-commands";
+import { parseTestRunCommand, parseTestRunWait, runTestRunCommand, runTestRunWait, TEST_RUN_WAIT_USAGE, testRunWrite } from "./test-run-commands";
 
 const RUN = "4f9a8b8e-3c51-4c55-9a0f-1d6d5a3f0b21", OTHER_RUN = "8b1c7d50-8c1d-4a7e-9a55-0c9f0e6f7a11";
 const KEY = "retry-1", CURSOR = "t1.first";
@@ -325,4 +325,164 @@ describe("test-run on the private operator socket", () => {
 it("names exactly the four writes", () => {
   const writes: TestRunMutationId[] = ["test_run.enqueue", "test_run.cancel", "test_run.admin_stop", "test_queue.set"];
   expect(ids.filter(testRunWrite).sort()).toEqual([...writes].sort());
+});
+
+describe("test-run wait", () => {
+  /** An inspection of a found run; the fake controller fills in the run ID. */
+  const inspected = (phase: string, state: string, reason: string, run: object = {}) => ({
+    registrationId: "reg", found: true, resolution: { state, reason, nextStep: "None.", stopEffect: "none" },
+    run: { worktreePath: "/tree", worktreeHead: "abcdef1", presetId: "node:test", presetName: "test", phase, queuedAt: QUEUED, startedAt: null,
+      finishedAt: null, exitCode: null, signal: null, telemetry: null, source: { attribution: "pending", processOutcome: null, reasonCodes: [] }, ...run },
+    ownership: { processGroup: "not_owned", stopping: false, preparing: false, preparationActive: false, preparationCleanupUnconfirmed: false,
+      finalizing: false, queueClosed: false, admissionBlockReason: null },
+    durableRecord: { write: "committed", phase, cleanup: null, finalizedAt: null },
+  });
+  type Inspected = ReturnType<typeof inspected>;
+  const of = (inspection: Inspected, runId: string) => ({ ...inspection, runId, run: { ...inspection.run, runId } });
+  const ended = (processOutcome: string) => ({ startedAt: QUEUED, finishedAt: TO, exitCode: processOutcome === "passed" ? 0 : 1, error: null,
+    source: { attribution: "observed_match", processOutcome, reasonCodes: [] } });
+  const queued = inspected("queued", "pending", "queued"), running = inspected("running", "pending", "running", { startedAt: QUEUED });
+  const passed = inspected("passed", "confirmed", "finalized", ended("passed"));
+  const failed = inspected("failed", "confirmed", "finalized", { ...ended("failed"), error: "exit code 1" });
+  const finalizing = inspected("failed", "pending", "finalizing", ended("failed"));
+  const refused = (...args: ConstructorParameters<typeof OperationError>) => {
+    const error = publicError(new OperationError(...args));
+    return { status: error.status, body: { error } };
+  };
+  const unknown = refused("not_found", "resource_not_found");
+  const systemError = (code: string) => Object.assign(new Error("connect"), { code });
+
+  /** A fake clock: only sleeping moves it. `onSleep` gets the time before each pause. */
+  function waiter(f: Fixture, onSleep: (at: number) => void = () => undefined) {
+    const clock = { ms: 0 };
+    const wait = (...args: string[]) => runTestRunWait([...args, "--data-dir", f.paths.dataDirectory, "--state-dir", f.paths.stateDirectory], f.output.write,
+      { now: () => clock.ms, sleep: async ms => { onSleep(clock.ms); clock.ms += ms; } });
+    return { clock, wait };
+  }
+  /** Answers each run with its next inspection; the last one repeats. */
+  const inspections = (f: Fixture, runs: Record<string, Inspected[]>) => controller(f, ({ body }) => {
+    const { runId } = body as { runId: string }, answers = runs[runId];
+    if (!answers) return unknown;
+    return { body: of(answers.length > 1 ? answers.shift()! : answers[0]!, runId) };
+  });
+
+  it("takes 1 to 16 distinct run IDs and its three options, and refuses any other form with the usage before a store, lock or socket", async () => {
+    expect(parseTestRunWait([RUN, OTHER_RUN, RUN])).toEqual({ runIds: [RUN, OTHER_RUN], timeoutSeconds: 3_600, dataDir: undefined, stateDir: undefined });
+    expect(parseTestRunWait([RUN, "--timeout-seconds", "14400", "--data-dir", "/data", "--state-dir", "/state"]))
+      .toEqual({ runIds: [RUN], timeoutSeconds: 14_400, dataDir: "/data", stateDir: "/state" });
+    const many = Array.from({ length: 17 }, (_, index) => `4f9a8b8e-3c51-4c55-9a0f-${String(index).padStart(12, "0")}`);
+    expect(parseTestRunWait(many.slice(1)).runIds).toHaveLength(16);
+
+    const f = fixture(false), request = vi.spyOn(adminSocket, "requestAdminSocket");
+    for (const args of [[], many, ["run-1"], [RUN, ""], [RUN, "--reason", "x"], [RUN, "--input-stdin"], [RUN, "--timeout-seconds"], [RUN, "--data-dir", "--state-dir"],
+      ...["0", "14401", "1.5", "-1", "1e3", "abc"].map(seconds => [RUN, "--timeout-seconds", seconds]),
+      [RUN, "--timeout-seconds", "5", "--timeout-seconds", "6"]]) {
+      // The fixture's directories keep a parsing regression away from the host's own controller.
+      await expect(runTestRunWait([...args, "--data-dir", f.paths.dataDirectory, "--state-dir", f.paths.stateDirectory], f.output.write), args.join(" ")).rejects.toThrow(TEST_RUN_WAIT_USAGE);
+    }
+    expect(request).not.toHaveBeenCalled(); expect(f.lines).toEqual([]);
+    expect(existsSync(f.paths.dataDirectory)).toBe(false); expect(existsSync(f.paths.stateDirectory)).toBe(false);
+  });
+
+  it("prints one compact line per run as soon as it is finalized, over unbound inspections only", async () => {
+    const f = fixture(), printed: number[] = [];
+    saveOperatorSession(f.paths.stateDirectory, SESSION);
+    const seen = await inspections(f, { [RUN]: [queued, running, finalizing, passed], [OTHER_RUN]: [running, passed] });
+    const { clock, wait } = waiter(f, () => { printed.push(f.lines.length); });
+    expect(await wait(RUN, OTHER_RUN)).toBe(0);
+    expect(printed).toEqual([0, 1, 1]); expect(clock.ms).toBe(9_000);
+    const line = { presetId: "node:test", worktreePath: "/tree", phase: "passed", exitCode: 0, processOutcome: "passed", attribution: "observed_match",
+      startedAt: QUEUED, finishedAt: TO, error: null, resolution: "confirmed", reason: "finalized" };
+    expect(f.lines).toEqual([JSON.stringify({ runId: OTHER_RUN, ...line }), JSON.stringify({ runId: RUN, ...line })]);
+    expect(seen).toHaveLength(6);
+    for (const { path, body, headers } of seen) {
+      expect(path).toBe("/api/operations/test_run.admin_inspect"); expect(Object.keys(body as object)).toEqual(["runId"]);
+      for (const name of ["coordination-session", "coordination-operator", "idempotency-key"]) expect(headers[name]).toBeUndefined();
+    }
+  });
+
+  it.each<[string, number, Record<string, Inspected[]>, number, object[]]>([
+    ["every run passed", 0, { [RUN]: [passed], [OTHER_RUN]: [passed] }, 0, [{ runId: RUN, resolution: "confirmed" }, { runId: OTHER_RUN, resolution: "confirmed" }]],
+    ["a run finished without passing", 4, { [RUN]: [failed], [OTHER_RUN]: [passed] }, 0, [{ runId: RUN, phase: "failed", exitCode: 1, error: "exit code 1", resolution: "confirmed" }, { runId: OTHER_RUN }]],
+    ["a run was still pending at the timeout, before one that failed", 2, { [RUN]: [running], [OTHER_RUN]: [failed] }, 100_000,
+      [{ runId: OTHER_RUN, phase: "failed" }, { runId: RUN, phase: "running", resolution: "pending", reason: "running" }]],
+    ["a run is unknown, before one that is pending", 3, { [RUN]: [running] }, 100_000,
+      [{ runId: OTHER_RUN, phase: null, presetId: null, resolution: "unresolved", reason: "run_not_found" }, { runId: RUN, resolution: "pending" }]],
+    ["the owner of an interrupted run was lost", 3, { [RUN]: [inspected("interrupted", "unresolved", "ownership_lost_after_restart")], [OTHER_RUN]: [passed] }, 0,
+      [{ runId: RUN, phase: "interrupted", resolution: "unresolved", reason: "ownership_lost_after_restart" }, { runId: OTHER_RUN }]],
+    ["the cleanup of a run that still says running failed", 3, { [RUN]: [running, inspected("running", "unresolved", "process_cleanup_unconfirmed")], [OTHER_RUN]: [passed] }, 3_000,
+      [{ runId: OTHER_RUN }, { runId: RUN, phase: "running", resolution: "unresolved", reason: "process_cleanup_unconfirmed" }]],
+  ])("answers when %s with exit code %i", async (_name, code, runs, elapsed, lines) => {
+    const f = fixture(); await inspections(f, runs);
+    const { clock, wait } = waiter(f);
+    expect(await wait(RUN, OTHER_RUN, "--timeout-seconds", "100")).toBe(code);
+    expect(clock.ms).toBe(elapsed);
+    expect(f.lines.map(line => JSON.parse(line))).toEqual(lines.map(line => expect.objectContaining(line)));
+  });
+
+  it("reports a run whose record is gone, and an error text the controller withholds", async () => {
+    const f = fixture(), withheld = of(failed, OTHER_RUN);
+    await controller(f, ({ body }) => ({ body: (body as { runId: string }).runId === RUN ? inspect() : { ...withheld, run: { ...withheld.run, error: undefined } } }));
+    expect(await waiter(f).wait(RUN, OTHER_RUN)).toBe(3);
+    expect(f.lines.map(line => JSON.parse(line))).toEqual([
+      expect.objectContaining({ runId: RUN, phase: null, resolution: "unresolved", reason: "run_not_found" }),
+      expect.objectContaining({ runId: OTHER_RUN, phase: "failed", error: null, resolution: "confirmed" })]);
+  });
+
+  it("survives a controller that shuts down, is away and starts again within a minute", async () => {
+    const f = fixture(), request = vi.spyOn(adminSocket, "requestAdminSocket");
+    for (const code of ["ECONNRESET", "EPIPE", "ENOENT", "ECONNREFUSED", "admin_timeout"]) request.mockRejectedValueOnce(systemError(code));
+    const closing = [refused("busy", "listener_capacity"), refused("unavailable", "release_not_eligible"), refused("unauthenticated", "listener_closed"),
+      refused("unavailable", "request_cancelled", { retry: "retry" }), refused("unavailable", "database_unavailable")];
+    await controller(f, () => closing.shift() ?? { body: of(passed, RUN) });
+    const { clock, wait } = waiter(f);
+    expect(await wait(RUN)).toBe(0);
+    expect(clock.ms).toBe(30_000); expect(closing).toEqual([]);
+  });
+
+  it("counts each outage on its own and gives up on one that lasts a minute", async () => {
+    const f = fixture(), request = vi.spyOn(adminSocket, "requestAdminSocket");
+    await controller(f, () => ({ body: of(running, RUN) }));
+    for (let index = 0; index < 15; index++) request.mockRejectedValueOnce(systemError("ECONNREFUSED"));
+    const { clock, wait } = waiter(f, at => { if (at === 45_000) request.mockRejectedValue(systemError("ECONNREFUSED")); });
+    expect(await refusal(wait(RUN))).toMatchObject({ category: "unavailable", reason: "controller_unavailable" });
+    expect(clock.ms).toBe(48_000 + 60_000); expect(f.lines).toEqual([]);
+  });
+
+  it("without a controller gives up after a minute, and opens no database and takes no lock", async () => {
+    const f = fixture(false), { clock, wait } = waiter(f, () => { expect(existsSync(f.paths.controllerLockPath)).toBe(false); });
+    expect(await refusal(wait(RUN))).toMatchObject({ category: "unavailable", reason: "controller_unavailable" });
+    expect(clock.ms).toBe(60_000);
+    expect(existsSync(f.paths.dataDirectory)).toBe(false); expect(existsSync(f.paths.stateDirectory)).toBe(false);
+  });
+
+  it("reports a run as pending when the timeout ends during an outage", async () => {
+    const f = fixture(false), { clock, wait } = waiter(f);
+    expect(await wait(RUN, "--timeout-seconds", "30")).toBe(2);
+    expect(clock.ms).toBe(30_000);
+    expect(f.lines.map(line => JSON.parse(line))).toEqual([expect.objectContaining({ runId: RUN, phase: null, resolution: "pending", reason: null })]);
+  });
+
+  it("bounds each read by the time left and starts none after the timeout", async () => {
+    const f = fixture(), { clock, wait } = waiter(f), request = vi.spyOn(adminSocket, "requestAdminSocket");
+    // The first answer takes longer than the whole wait.
+    const seen = await controller(f, () => { clock.ms += 10_000; return { body: of(running, RUN) }; });
+    expect(await wait(RUN, OTHER_RUN, "--timeout-seconds", "5")).toBe(2);
+    expect(request.mock.calls.map(call => call[2])).toEqual([5_000]);
+    expect(seen).toHaveLength(1); expect(clock.ms).toBe(10_000);
+    expect(f.lines.map(line => JSON.parse(line))).toEqual([
+      expect.objectContaining({ runId: RUN, phase: "running", resolution: "pending" }), expect.objectContaining({ runId: OTHER_RUN, phase: null, resolution: "pending" })]);
+  });
+
+  it("fails at once on another account's socket, a refusal and a foreign answer", async () => {
+    const f = fixture(), request = vi.spyOn(adminSocket, "requestAdminSocket");
+    const forbidden = refused("forbidden", "permission_denied"), answers = [forbidden, { body: of(passed, OTHER_RUN) }, { body: full }];
+    await controller(f, () => answers.shift()!);
+    const { clock, wait } = waiter(f);
+    request.mockRejectedValueOnce(systemError("EACCES"));
+    expect(await refusal(wait(RUN))).toMatchObject({ category: "unavailable", reason: "admin_socket_denied" });
+    expect(await refusal(wait(RUN))).toEqual(forbidden.body.error);
+    for (let index = 0; index < 2; index++) expect(await refusal(wait(RUN))).toMatchObject({ reason: "admin_invalid_response" });
+    expect(clock.ms).toBe(0); expect(f.lines).toEqual([]);
+  });
 });
