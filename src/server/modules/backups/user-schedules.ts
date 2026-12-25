@@ -102,14 +102,15 @@ export class UserSchedules {
   }
 
   /** The policy and then the owner, for one run. */
-  private validate(job: UserScheduleSettings & { owner: ScheduleOwner }): void {
+  private validate(job: UserScheduleSettings & { id: string; owner: ScheduleOwner }): void {
     if (!this.withinPolicy(job)) throw new UserBackupError("policy");
     const refusal = this.deps.refusal(job.owner, job.projectId);
     if (refusal) throw new Suspension(refusal);
   }
-  private withinPolicy(job: UserScheduleSettings): boolean {
+  private withinPolicy(job: UserScheduleSettings & { id: string; owner: ScheduleOwner }): boolean {
     return this.policy.enabled && this.policy.scopes.includes(job.scope) && this.policy.projects.includes(job.projectId) && this.policy.targets.some(value => value.id === job.targetId)
-      && job.intervalSeconds >= this.policy.minIntervalSeconds && job.retainCount <= this.policy.retainCount && job.retainDays <= this.policy.retainDays;
+      && job.intervalSeconds >= this.policy.minIntervalSeconds && job.retainCount <= this.policy.retainCount && job.retainDays <= this.policy.retainDays
+      && !(job.enabled && this.ledger.schedules.filter(value => value.enabled && value.id !== job.id && sameOwner(value.owner, job.owner)).length >= this.policy.maxSchedules);
   }
   private admission(): void {
     if (this.closed || this.broken || this.recovery.unavailable) throw new UserBackupError("busy");

@@ -587,7 +587,9 @@ switch the schedule off and have the new owner create one. Switching off (the
 same project and target with `"enabled": false`) skips the policy and
 stored-owner checks; the caller still needs the permissions above. There is no
 delete: a switched-off schedule still counts toward the owner's limit, and so does
-one the owner no longer sees.
+one the owner no longer sees. If the operator lowers the limit, an owner with more
+enabled schedules than it allows exports nothing (`policy`) until enough of them
+are off.
 
 Before every run, and again before the file gets its name, the controller checks
 the stored owner's current rights. A refusal suspends the schedule. It never

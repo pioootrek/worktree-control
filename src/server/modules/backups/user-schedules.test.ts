@@ -227,6 +227,19 @@ describe("runs", () => {
     expect(f.schedules.executions().map(value => [value.configuration.owner, value.state, value.reason])).toEqual([[f.bob, "succeeded", null], [f.alice, "denied", "limit"], [f.alice, "succeeded", null]]);
     expect(f.schedules.schedules().every(value => value.suspended === null && value.nextAt !== null)).toBe(true);
   });
+  it("a lowered schedule limit stops every run of an owner above it until enough schedules are off", async () => {
+    const f = fixture(), first = f.create(), second = f.create(), other = f.create({}, f.bob);
+    f.restart({}, { maxSchedules: 1 });
+    await f.run();
+    expect(f.schedules.executions().map(value => [value.configuration.id, value.state, value.reason])).toEqual([[other.id, "succeeded", null], [second.id, "denied", "policy"], [first.id, "denied", "policy"]]);
+    expect(f.schedules.schedules().map(value => f.schedules.attention(value))).toEqual(["policy", "policy", null]);
+    expect(() => f.update(first.id, { retainCount: 1 })).toThrow("policy");
+    f.update(second.id, { enabled: false });
+    expect(f.schedules.attention(f.schedules.schedule(first.id)!)).toBeNull();
+    await f.run();
+    expect(f.schedules.executions().find(value => value.configuration.id === first.id)).toMatchObject({ state: "succeeded", reason: null });
+    expect(() => f.update(second.id)).toThrow("policy");
+  });
   it("advances one overdue slot, whatever was missed, and none again after a restart", async () => {
     const f = fixture(); f.create();
     f.advance(86400_000); f.schedules.tick(); await f.backups.drain();
