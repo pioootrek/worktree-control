@@ -3570,10 +3570,11 @@ idempotency record, so no import writes one from it. An imported approval is
 | Import or create, after the transaction | The complete import | `outcome_unknown` | Import: everything is `present`. Create: `project_exists` |
 
 The project's row is protected by the [security fence](authentication.md#after-an-unclean-stop-or-a-storage-failure),
-as in every change of a project. An import writes it after all other records. A process killed
-between that row and the end of COMMIT leaves an installation that can need
-`auth fence resume` and the upgrade, which revoke credentials. For a bundle near the
-size limit that is less than a second, otherwise milliseconds.
+as in every change of a project. An import writes it after the bundle's records and their
+history. A process killed between that row and the end of COMMIT can leave an
+installation that needs `auth fence resume`, which revokes credentials and grants, and
+then the upgrade. This interval takes milliseconds, and less than a second for a bundle
+near the size limit.
 
 An export is refused in the data and state directories and among the attachment objects,
 also through a symbolic link. If another process takes the export's name between the last

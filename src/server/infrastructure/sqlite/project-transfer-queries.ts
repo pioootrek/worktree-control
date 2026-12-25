@@ -108,6 +108,7 @@ export class ProjectTransferQueries {
       if (stored && RECORDS.every(({ key }) => added[key].length === 0)) return result;
       // The project's row is the first protected one, new or changed, and it is written after the bulk. From that row until COMMIT ends,
       // a killed process can leave an installation that needs `auth fence resume`, which revokes every credential.
+      // SQLite ends the deferral with the outermost transaction, so this must never run inside another one.
       if (!stored) this.database.pragma("defer_foreign_keys = ON");
       for (const { key, table, columns } of RECORDS) this.insert(table, columns, added[key]);
       const written = new Set(RECORDS.flatMap(({ key, kind }) => kind ? added[key].map(row => `${kind}:${String(row.id)}`) : []));
