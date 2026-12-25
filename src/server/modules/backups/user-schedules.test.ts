@@ -1,396 +1,397 @@
 // test-tier: heavy (durable SQLite stores)
 import { resumeFixtureSecurity } from "../../infrastructure/sqlite/fixtures/protected-security";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { randomUUID } from "node:crypto";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import fs, { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { scheduleOwnerRefusal } from "@/server/bootstrap/user-backups";
 import { SqliteStateStore } from "@/server/infrastructure/sqlite";
-import { legacyAgentTokens } from "@/server/legacy-agent-token-fixture";
-import type { AuthenticatedPrincipal } from "@/server/modules/identity";
 import { LegacyKnowledgeContentService } from "@/server/modules/knowledge/legacy-content-fixture";
-import { userScheduleMutationKey, type UserSchedule, type UserScheduleCommand } from "@/shared/contracts/user-backups";
-import { BackupOperations, backupPolicySchema, UserSchedules, userBackupPolicySchema } from "./index";
-import { legacyKnowledgeAccess } from "../../infrastructure/sqlite/fixtures/token-mode-identity";
-import { disableAgentAccount, issueAgent, scopedAgent, tokenModeInstallation } from "./fixtures/backup-accounts";
-import { readRecord, recordHash, writeRecord } from "./records";
+import type { UserScheduleSettings } from "@/shared/contracts/user-backup-operations";
+import { BackupOperations, backupPolicySchema, UserSchedules, userBackupPolicySchema, type UserScheduleDependencies } from "./index";
+import { changeRole, createHumanAccount, disableAccount, tokenModeInstallation } from "./fixtures/backup-accounts";
+import { readRecord, writeRecord } from "./records";
+import type { ScheduleOwner } from "./user-export-artifact";
 import { z } from "zod";
 
 const cleanup: Array<() => void | Promise<void>> = [];
-afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await close(); });
+afterEach(async () => { vi.restoreAllMocks(); syncBuiltinESMExports(); for (const close of cleanup.splice(0).reverse()) await close(); });
+const noCommit = () => {};
+const INSTALLATION: ScheduleOwner = { kind: "installation" }, OPERATOR: ScheduleOwner = { kind: "operator" };
+
+/** A real store whose accounts own the schedules: Alice and Bob are human maintainers of the project. */
 function fixture(userOptions: Record<string, unknown> = {}, serviceOptions: Record<string, unknown> = {}) {
   const root = mkdtempSync(join(tmpdir(), "user-schedules-"));
-  // Fresh token-mode installation: the installation actor administers projects, grants and tokens; the schedule owners
-  // are two real agent accounts (owner sessions are retired, D3-1a). Alice may read, write and export; Bob may read and export.
   const store = new SqliteStateStore(join(root, "state.sqlite3"));
-  const { identity, actor: installation, authentication, token: installationToken, legacy, tokens } = tokenModeInstallation(store);
+  const { identity, actor: installation } = tokenModeInstallation(store);
   const project = identity.createKnowledgeProject({ name: "Allowed discussions" }, installation);
-  const aliceAgent = scopedAgent(store, identity, installation, { projectId: project.id, permissions: ["knowledge:read", "knowledge:write", "knowledge:export"], label: "schedule owner" });
-  const bobAgent = scopedAgent(store, identity, installation, { projectId: project.id, permissions: ["knowledge:read", "knowledge:export"], label: "other user" });
-  const alice = aliceAgent.actor, bob = bobAgent.actor;
+  const alice: ScheduleOwner = { kind: "account", accountId: createHumanAccount(store, "alice") }, bob: ScheduleOwner = { kind: "account", accountId: createHumanAccount(store, "bob") };
+  for (const account of ["alice", "bob"]) changeRole(store, account, project.id, "maintainer");
   const knowledge = new LegacyKnowledgeContentService(store, identity);
-  const thread = knowledge.createThread(project.id, { title: "Visible topic", body: "Visible content" }, { idempotencyKey: "thread" }, alice);
-  let now = Date.now(), maintenance = false, failExport = false;
+  knowledge.createThread(project.id, { title: "Visible topic", body: "Visible content" }, { idempotencyKey: "thread" }, installation);
+  let now = Date.now(), maintenance = false, mode = "better-auth";
   const backups = new BackupOperations(backupPolicySchema.parse({ directory: join(root, "service"), ...serviceOptions }), { source: store, databasePath: join(root, "state.sqlite3"), attachmentDirectory: join(root, "attachments"), applicationVersion: "test", estimateBytes: () => store.backupEstimateBytes(), authorize: () => true, maintenance: () => maintenance, clock: () => now });
-  const policy = userBackupPolicySchema.parse({ enabled: true, scopes: ["knowledge-discussions"], projects: [project.id], targets: [{ id: "local", directory: join(root, "exports") }], minIntervalSeconds: 60, ...userOptions });
-  const deps = { authorize: (actor: AuthenticatedPrincipal, id?: string) => { identity.describeIdentity(actor); if (id) { identity.authorizeKnowledge(actor, id, "knowledge:read"); identity.authorizeKnowledge(actor, id, "knowledge:export"); } }, projectName: (id: string) => store.getKnowledgeProject(id)?.name ?? null, exportDiscussions: (id: string, budget: number) => { if (failExport) throw new Error("injected failure"); return store.exportUserDiscussions(id, budget); }, clock: () => now };
-  const schedules = new UserSchedules(policy, backups, deps);
+  const policy = userBackupPolicySchema.parse({ enabled: true, scopes: ["knowledge-discussions"], projects: [project.id], targets: [{ id: "local", directory: join(root, "exports") }, { id: "other", directory: join(root, "other-exports") }], minIntervalSeconds: 60, ...userOptions });
+  const deps: UserScheduleDependencies = { refusal: scheduleOwnerRefusal(store, () => mode), exportDiscussions: (id, budget) => store.exportUserDiscussions(id, budget), clock: () => now };
+  let schedules = new UserSchedules(policy, backups, deps);
   cleanup.push(() => rmSync(root, { recursive: true, force: true }), () => store.close(), () => backups.close(), () => schedules.close());
-  const generation = schedules.overview(alice).mutationGeneration;
-  const input = (id: string = randomUUID(), version = 0): Extract<UserScheduleCommand, { action: "save" }> => ({ action: "save", id, version, idempotencyKey: userScheduleMutationKey(generation, id, version, randomUUID()), configuration: { projectId: project.id, scope: "knowledge-discussions", targetId: "local", enabled: true, intervalSeconds: 60, retainCount: 2, retainDays: 30 } });
-  const save = (command = input(), actor: AuthenticatedPrincipal = alice) => schedules.command(actor, command) as UserSchedule;
-  return { root, store, identity, authentication, installation, installationToken, legacy, tokens, alice, bob, aliceAgent, bobAgent, project, thread, knowledge, backups, schedules, policy, deps, input, save, advance: (ms = 60_000) => { now += ms; }, maintain: () => { maintenance = true; }, fail: () => { failExport = true; } };
+  const settings = (patch: Partial<UserScheduleSettings> = {}): UserScheduleSettings => ({ projectId: project.id, scope: "knowledge-discussions", targetId: "local", enabled: true, intervalSeconds: 60, retainCount: 2, retainDays: 30, ...patch });
+  const path = join(backups.recordDirectory, "user-schedules.json");
+  const advance = (ms = 60_000) => { now += ms; };
+  return {
+    root, store, identity, installation, project, knowledge, backups, policy, deps, alice, bob, settings, path, advance,
+    get schedules() { return schedules; },
+    ledger: () => readRecord(path, z.any())!,
+    create: (patch: Partial<UserScheduleSettings> = {}, owner = alice) => schedules.saveSchedule(settings(patch), { owner }, noCommit),
+    update: (id: string, patch: Partial<UserScheduleSettings> = {}, expectedVersion = schedules.schedule(id)!.version) => schedules.saveSchedule(settings(patch), { id, expectedVersion }, noCommit),
+    /** One due tick, with everything it queued. */
+    async run() { advance(); schedules.tick(); await backups.drain(); return schedules.executions()[0]!; },
+    /** Holds the executor, so a due run stays queued until `release`. */
+    async block() { let release!: () => void; backups.enqueueExport("blocking", 1, () => new Promise<void>(resolve => { release = resolve; }), () => {}); await Promise.resolve(); return () => { release(); return backups.drain(); }; },
+    restart: (patch: Partial<UserScheduleDependencies> = {}, options: Record<string, unknown> = {}) => { schedules.close(); schedules = new UserSchedules({ ...policy, ...options }, backups, { ...deps, ...patch }); return schedules; },
+    maintain: () => { maintenance = true; }, setMode: (value: string) => { mode = value; },
+    archive: () => knowledge.archiveProject(project.id, store.getKnowledgeProject(project.id)!.revision, { idempotencyKey: "archive" }, installation),
+    restore: () => knowledge.restoreProject(project.id, store.getKnowledgeProject(project.id)!.revision, { idempotencyKey: "restore" }, installation),
+  };
 }
-describe("independent user export schedules", () => {
+type Fixture = ReturnType<typeof fixture>;
+
+describe("export schedules and their policy", () => {
   it("defaults off without enabling service automation", async () => {
-    const f = fixture({ enabled: false }); expect(f.schedules.overview(f.alice).policy.enabled).toBe(false);
-    expect(() => f.save()).toThrow("policy"); f.advance(); f.schedules.tick(); await f.backups.drain();
-    expect(f.schedules.overview(f.alice).artifacts).toEqual([]);
+    const f = fixture({ enabled: false });
+    expect(f.schedules.policy.enabled).toBe(false);
+    expect(() => f.create()).toThrow("policy");
+    f.advance(); f.schedules.tick(); await f.backups.drain();
+    expect(f.schedules.executions()).toEqual([]);
     expect(f.backups.overview("local-admin").schedule.nextAt).toBeNull();
   });
-  it("runs user exports with the service schedule disabled and disabling users leaves service deadlines alone", async () => {
-    const f = fixture({}, { intervalSeconds: 60 }); const before = f.backups.overview("local-admin").schedule.nextAt;
-    const command = f.input(); f.save(command); f.save({ ...command, version: 1, idempotencyKey: f.input(command.id, 1).idempotencyKey, configuration: { ...command.configuration, enabled: false } });
+  it("runs user exports with the service schedule disabled, and switching one off leaves service deadlines alone", async () => {
+    const f = fixture({}, { intervalSeconds: 60 }), before = f.backups.overview("local-admin").schedule.nextAt;
+    const { id } = f.create(); f.update(id, { enabled: false });
     expect(f.backups.overview("local-admin").schedule.nextAt).toBe(before);
-    const g = fixture(); g.save(); g.advance(); g.schedules.tick(); await g.backups.drain();
-    expect(g.schedules.overview(g.alice).artifacts[0].state).toBe("succeeded");
+    const g = fixture(); g.create();
+    expect(await g.run()).toMatchObject({ state: "succeeded", reason: null });
     expect(g.backups.overview("local-admin").schedule.lastOperation).toBeNull();
   });
-  it("derives ownership, rejects foreign IDs, unknown projects/targets and injected policy fields", async () => {
-    const f = fixture(); const command = f.input(), saved = f.save(command);
-    expect(saved.ownerId).toBe(f.alice.principalId); expect(f.schedules.overview(f.bob).schedules).toEqual([]);
-    expect(() => f.save({ ...command, version: 1, idempotencyKey: f.input(command.id, 1).idempotencyKey }, f.bob)).toThrow("forbidden");
-    for (const patch of [{ projectId: "foreign" }, { targetId: "foreign" }, { intervalSeconds: 59 }, { retainCount: 11 }]) expect(() => f.save({ ...f.input(), configuration: { ...command.configuration, ...patch } })).toThrow();
-    expect(() => f.schedules.command(f.alice, { ...f.input(), ownerId: "foreign" } as UserScheduleCommand)).toThrow("invalid");
-    expect(() => f.schedules.command(f.alice, { ...f.input(), maxBytes: 1 } as UserScheduleCommand)).toThrow("invalid");
-    f.advance(); f.schedules.tick(); await f.backups.drain();
-    const run = f.schedules.overview(f.alice).artifacts[0];
-    expect(() => f.schedules.command(f.bob, { action: "artifact", executionId: run.executionId })).toThrow("forbidden");
-    expect(() => f.schedules.command(f.bob, { action: "status", idempotencyKey: command.idempotencyKey })).toThrow("invalid");
+  it("issues the ID, keeps the owner of an existing schedule and refuses settings outside the policy", () => {
+    const f = fixture(), saved = f.create();
+    expect(saved).toMatchObject({ owner: f.alice, version: 1, suspended: null, reason: null });
+    expect(f.create().id).not.toBe(saved.id);
+    // An update names no owner, whoever makes it.
+    expect(f.update(saved.id, { retainCount: 1 })).toMatchObject({ id: saved.id, owner: f.alice, version: 2 });
+    for (const patch of [{ projectId: "foreign" }, { targetId: "foreign" }, { intervalSeconds: 59 }, { retainCount: 11 }, { retainDays: 31 }]) {
+      expect(() => f.create(patch), JSON.stringify(patch)).toThrow("policy");
+      expect(() => f.update(saved.id, patch), JSON.stringify(patch)).toThrow("policy");
+    }
+    expect(f.schedules.schedule(saved.id)!.version).toBe(2);
   });
+  it("refuses an unknown schedule and a stale version without a change", () => {
+    const f = fixture(), { id } = f.create();
+    for (let version = 1; version < 6; version++) f.update(id);
+    const before = readFileSync(f.path), commit = vi.fn();
+    expect(() => f.schedules.saveSchedule(f.settings(), { id: randomUUID(), expectedVersion: 1 }, commit)).toThrow("missing");
+    for (const expectedVersion of [1, 5, 7]) expect(() => f.schedules.saveSchedule(f.settings(), { id, expectedVersion }, commit)).toThrow("changed");
+    expect(commit).not.toHaveBeenCalled(); expect(readFileSync(f.path).equals(before)).toBe(true);
+    expect(f.update(id).version).toBe(7);
+  });
+  it("commits once, after every check and before the first change", () => {
+    const f = fixture(), before = readFileSync(f.path);
+    const commit = vi.fn(() => { expect(readFileSync(f.path).equals(before)).toBe(true); expect(f.schedules.schedules()).toEqual([]); });
+    const refused = vi.fn(() => { throw new Error("stale authority"); });
+    expect(() => f.schedules.saveSchedule(f.settings(), { owner: f.alice }, refused)).toThrow("stale authority");
+    expect(refused).toHaveBeenCalledTimes(1); expect(f.schedules.schedules()).toEqual([]); expect(readFileSync(f.path).equals(before)).toBe(true);
+    f.schedules.saveSchedule(f.settings(), { owner: f.alice }, commit);
+    expect(commit).toHaveBeenCalledTimes(1); expect(f.ledger().schedules).toHaveLength(1);
+  });
+  it("stores an owner and settings, never a credential, session or grant", async () => {
+    const f = fixture(), { id } = f.create(); await f.run();
+    const ledger = f.ledger();
+    expect(ledger).toMatchObject({ format: 3, schedules: [{ id, owner: { kind: "account", accountId: "alice" } }] });
+    expect(Object.keys(ledger).sort()).toEqual(["executions", "format", "schedules"]);
+    expect(JSON.stringify(ledger)).not.toMatch(/credential|actor|session|grant|role|maintainer|token/i);
+  });
+  it("bounds the schedules of one owner and of the controller, and always lets one be switched off", () => {
+    const f = fixture({ maxSchedules: 1 }), { id } = f.create();
+    expect(f.schedules.remaining(f.alice)).toBe(0); expect(f.schedules.remaining(f.bob)).toBe(1);
+    expect(() => f.create()).toThrow("limit"); f.create({}, f.bob);
+    expect(() => f.store.exportUserDiscussions(f.project.id, 1)).toThrow("limits");
+    const ledger = f.ledger();
+    while (ledger.schedules.length < 256) ledger.schedules.push({ ...ledger.schedules[0], id: randomUUID(), owner: { kind: "account", accountId: `fixture-owner-${ledger.schedules.length}` } });
+    writeRecord(f.path, ledger); f.restart();
+    expect(f.schedules.remaining(INSTALLATION)).toBe(0); expect(() => f.create({}, INSTALLATION)).toThrow("limit");
+    expect(f.update(id, { enabled: false })).toMatchObject({ enabled: false, version: 2, nextAt: null });
+    expect(f.ledger().schedules.slice(1)).toEqual(ledger.schedules.slice(1));
+  });
+});
+
+describe("the stored owner", () => {
+  /** What takes the right away, its reason, and what gives it back. */
+  const losses: Record<string, { reason: string; owner?: ScheduleOwner; mode?: string; lose: (f: Fixture) => void; regain?: (f: Fixture) => void }> = {
+    "a revoked role": { reason: "permission_lost", lose: f => changeRole(f.store, "alice", f.project.id, "maintainer", false), regain: f => changeRole(f.store, "alice", f.project.id, "maintainer") },
+    "a role that only reads": { reason: "permission_lost", lose: f => { changeRole(f.store, "alice", f.project.id, "reader"); changeRole(f.store, "alice", f.project.id, "maintainer", false); }, regain: f => changeRole(f.store, "alice", f.project.id, "maintainer") },
+    "a disabled account": { reason: "owner_unavailable", lose: f => { disableAccount(f.store, "alice"); } },
+    "an archived project": { reason: "project_unavailable", lose: f => { f.archive(); }, regain: f => { f.restore(); } },
+    "an installation owner under better-auth": { reason: "owner_unavailable", owner: INSTALLATION, mode: "token", lose: f => f.setMode("better-auth"), regain: f => f.setMode("token") },
+  };
+  /** The moment the right is lost: before the run is due, while it waits, and while its complete file is staged. */
+  const moments: Record<string, { state: string; run: (f: Fixture, lose: () => void) => Promise<void> }> = {
+    "before dispatch": { state: "denied", async run(f, lose) { lose(); await f.run(); } },
+    "while queued": { state: "failed", async run(f, lose) { const release = await f.block(); f.advance(); f.schedules.tick(); lose(); await release(); } },
+    "while staged": { state: "failed", async run(f, lose) {
+      const rename = fs.renameSync; let staged = 0;
+      vi.spyOn(fs, "renameSync").mockImplementation((...args) => { rename(...args); if (String(args[1]).endsWith(".partial")) { staged++; lose(); } }); syncBuiltinESMExports();
+      await f.run(); vi.restoreAllMocks(); syncBuiltinESMExports();
+      expect(staged).toBe(1);
+    } },
+  };
+  for (const [loss, { reason, owner, mode, lose, regain }] of Object.entries(losses)) for (const [moment, { state, run }] of Object.entries(moments)) {
+    it(`publishes nothing after ${loss} ${moment}, and runs again only after a save`, async () => {
+      const f = fixture(); if (mode) f.setMode(mode);
+      const { id } = f.create({}, owner ?? f.alice);
+      await run(f, () => lose(f));
+      const execution = f.schedules.executions()[0]!;
+      expect(execution).toMatchObject({ state, reason, hash: null, bytes: 0 });
+      expect(f.schedules.schedule(id)).toMatchObject({ enabled: true, suspended: reason, nextAt: null, version: 1 });
+      expect(existsSync(execution.destination)).toBe(false); expect(f.schedules.available(execution)).toBe(false);
+      expect(() => f.schedules.artifact(execution)).toThrow("missing");
+      // A full authority the mode admits could export the project. It never stands in for the owner.
+      if (reason !== "project_unavailable") expect(f.deps.refusal(OPERATOR, f.project.id)).toBeNull();
+      await f.run(); expect(f.schedules.executions()).toHaveLength(1);
+      expect(() => f.update(id)).toThrow("owner");
+      if (!regain) return;
+      regain(f);
+      await f.run(); expect(f.schedules.executions()).toHaveLength(1);
+      f.restart(); await f.run(); expect(f.schedules.executions()).toHaveLength(1);
+      expect(f.schedules.schedule(id)!.suspended).toBe(reason);
+      expect(f.update(id)).toMatchObject({ version: 2, suspended: null });
+      expect(await f.run()).toMatchObject({ state: "succeeded", configuration: { version: 2 } });
+    });
+  }
+  it("suspends only the schedule whose owner lost the project", async () => {
+    const f = fixture(), a = f.create(), b = f.create({}, f.bob);
+    changeRole(f.store, "alice", f.project.id, "maintainer", false); await f.run();
+    expect(f.schedules.schedule(a.id)!.suspended).toBe("permission_lost"); expect(f.schedules.schedule(b.id)!.suspended).toBeNull();
+    expect(f.schedules.executions().map(value => [value.configuration.owner, value.state])).toEqual([[f.bob, "succeeded"], [f.alice, "denied"]]);
+  });
+  it.each(["open", "token", "better-auth"])("exports for a stored operator in %s mode", async mode => {
+    const f = fixture(); f.setMode(mode); f.create({}, OPERATOR);
+    expect(await f.run()).toMatchObject({ state: "succeeded", configuration: { owner: OPERATOR } });
+  });
+  it("switches a suspended or refused schedule off, but moves it only with the owner's right", async () => {
+    const f = fixture(), { id } = f.create();
+    changeRole(f.store, "alice", f.project.id, "maintainer", false); await f.run();
+    const commit = vi.fn();
+    for (const patch of [{ enabled: false, targetId: "other" }, { enabled: true }]) {
+      expect(() => f.schedules.saveSchedule(f.settings(patch), { id, expectedVersion: 1 }, commit)).toThrow("owner");
+    }
+    expect(commit).not.toHaveBeenCalled();
+    expect(f.update(id, { enabled: false })).toMatchObject({ enabled: false, version: 2, suspended: null, nextAt: null });
+    expect(() => f.update(id, { enabled: true })).toThrow("owner");
+    // The policy no longer allows the project at all.
+    f.restart({}, { projects: ["another"] });
+    expect(() => f.update(id, { enabled: false, targetId: "other" })).toThrow("policy");
+    expect(f.update(id, { enabled: false }).version).toBe(3);
+  });
+  it("needs the owner's right on another project when a switched-off schedule moves there", () => {
+    const f = fixture(), other = f.identity.createKnowledgeProject({ name: "Second" }, f.installation), { id } = f.create();
+    f.restart({}, { projects: [f.project.id, other.id] });
+    expect(() => f.update(id, { enabled: false, projectId: other.id })).toThrow("owner");
+    changeRole(f.store, "alice", other.id, "maintainer");
+    expect(f.update(id, { enabled: false, projectId: other.id })).toMatchObject({ projectId: other.id, owner: f.alice, version: 2 });
+  });
+});
+
+describe("runs", () => {
   it("exports only allowlisted discussion fields, excluding raw history, identities, secrets and another project", async () => {
-    const f = fixture(); const otherProject = f.identity.createKnowledgeProject({ name: "OTHER TENANT" }, f.installation);
-    f.legacy.grant(f.alice.principalId, otherProject.id, ["knowledge:write"]);
-    f.knowledge.createThread(otherProject.id, { title: "OTHER SECRET", body: "OTHER CONTENT" }, { idempotencyKey: "other" }, f.alice);
-    f.save(); f.advance(); f.schedules.tick(); await f.backups.drain();
-    const run = f.schedules.overview(f.alice).artifacts[0], artifact = f.schedules.command(f.alice, { action: "artifact", executionId: run.executionId });
-    const serialized = JSON.stringify(artifact);
+    const f = fixture(), other = f.identity.createKnowledgeProject({ name: "OTHER TENANT" }, f.installation);
+    f.knowledge.createThread(other.id, { title: "OTHER SECRET", body: "OTHER CONTENT" }, { idempotencyKey: "other" }, f.installation);
+    f.create();
+    const artifact = f.schedules.artifact(await f.run()), serialized = JSON.stringify(artifact);
+    expect(artifact).toMatchObject({ format: 2, owner: f.alice, projectId: f.project.id });
     expect(serialized).toContain("Visible content");
     for (const forbidden of ["OTHER TENANT", "OTHER CONTENT", "verifierHash", "created_by", "importSources", "history", "requiredPrincipals", "attachments", "actor", "credentialId"]) expect(serialized).not.toContain(forbidden);
-    expect(Object.keys((artifact as { data: Record<string, unknown> }).data).sort()).toEqual(["project", "replies", "threads"]);
+    expect(Object.keys(artifact.data).sort()).toEqual(["project", "replies", "threads"]);
   });
-  it("requires both export/read grants and blocks revoked principals and installation identities", () => {
-    const f = fixture(); f.legacy.grant(f.bob.principalId, f.project.id, ["knowledge:export"]);
-    expect(() => f.save(f.input(), f.bob)).toThrow("forbidden");
-    // Neither a forged installation claim nor the real installation actor owns user schedules.
-    expect(() => f.schedules.overview({ ...f.alice, principalKind: "installation", authenticationMethod: "installation_token" })).toThrow("forbidden");
-    expect(() => f.schedules.overview(f.installation)).toThrow("forbidden");
-    expect(() => f.save(f.input(), f.installation)).toThrow("forbidden");
-    // A disabled account: its token is revoked with it, it is refused, and no new token can be issued to it.
-    expect(disableAgentAccount(f.store, f.bob.principalId)).toMatchObject({ kind: "agent", changed: true, revokedTokens: 1 });
-    expect(() => f.schedules.overview(f.bob)).toThrow("forbidden");
-    expect(() => f.identity.authenticateBearer(f.bobAgent.token)).toThrow();
-    expect(() => issueAgent(f.store, f.identity, f.installation, f.bob.principalId)).toThrow(expect.objectContaining({ code: "principal_forbidden" }));
-    expect(f.store.listPrincipalCredentials(f.bob.principalId).filter(credential => credential.status === "active")).toEqual([]);
-    // Another agent's account is untouched.
-    expect(f.schedules.overview(f.alice).projects).toEqual([{ id: f.project.id, name: "Allowed discussions" }]);
+  it("chooses a queued service backup before user work, preserves active work and enforces per-owner capacity", async () => {
+    const f = fixture({ queueLimit: 1 }, { intervalSeconds: 60, queueLimit: 5 }), order: string[] = [], original = f.deps.exportDiscussions;
+    f.deps.exportDiscussions = (...args) => { order.push("user"); expect(f.backups.overview("local-admin").schedule.lastOperation?.state).toBe("succeeded"); return original(...args); };
+    f.create(); f.create(); f.create({}, f.bob);
+    const release = await f.block();
+    f.advance(); f.schedules.tick(); f.backups.tick();
+    expect(order).toEqual([]);
+    await release();
+    expect(order).toEqual(["user", "user"]);
+    // A limited run is a missed run: the schedule keeps its next deadline.
+    expect(f.schedules.executions().map(value => [value.configuration.owner, value.state, value.reason])).toEqual([[f.bob, "succeeded", null], [f.alice, "denied", "limit"], [f.alice, "succeeded", null]]);
+    expect(f.schedules.schedules().every(value => value.suspended === null && value.nextAt !== null)).toBe(true);
   });
-  it("rechecks grants after queuing and prevents artifact reads after grant removal", async () => {
-    const f = fixture(); let release!: () => void;
-    f.backups.enqueueExport("blocking", 1, () => new Promise<void>(resolve => { release = resolve; }), () => {});
-    await Promise.resolve(); f.save(); f.advance(); f.schedules.tick();
-    f.legacy.revokeGrant(f.alice.principalId, f.project.id);
-    release(); await f.backups.drain();
-    expect(f.schedules.overview(f.alice).schedules[0].reason).toBe("forbidden");
-    const ledger = JSON.parse(readFileSync(join(f.backups.recordDirectory, "user-schedules.json"), "utf8")).payload;
-    expect(ledger.executions[0]).toMatchObject({ state: "failed", reason: "forbidden" }); expect(existsSync(ledger.executions[0].destination)).toBe(false);
+  it("advances one overdue slot, whatever was missed, and none again after a restart", async () => {
+    const f = fixture(); f.create();
+    f.advance(86400_000); f.schedules.tick(); await f.backups.drain();
+    f.restart().tick(); await f.backups.drain(); expect(f.schedules.executions()).toHaveLength(1);
+    f.advance(86400_000); f.schedules.tick(); await f.backups.drain(); expect(f.schedules.executions()).toHaveLength(2);
   });
-  it("chooses a queued service backup before user work, preserves active work and enforces per-user capacity", async () => {
-    const f = fixture({ queueLimit: 1 }, { intervalSeconds: 60, queueLimit: 4 }); const order: string[] = []; let release!: () => void;
-    f.backups.enqueueExport("blocking", 1, () => { order.push("active"); return new Promise<void>(resolve => { release = resolve; }); }, () => {});
-    await Promise.resolve(); f.save(); f.save(); f.advance(); f.schedules.tick(); f.backups.tick();
-    const original = f.deps.exportDiscussions; f.deps.exportDiscussions = (...args) => { order.push("user"); expect(f.backups.overview("local-admin").schedule.lastOperation?.state).toBe("succeeded"); return original(...args); };
-    release(); await f.backups.drain();
-    expect(order).toEqual(["active", "user"]);
-    expect(f.schedules.overview(f.alice).schedules.map(value => value.lastResult?.state).sort()).toEqual(["denied", "succeeded"]);
+  it.each([["an edit", { intervalSeconds: 120 }], ["switching off", { enabled: false }]])("%s cancels the queued run of the old version", async (_name, patch) => {
+    const f = fixture(), { id } = f.create(), release = await f.block();
+    f.advance(); f.schedules.tick(); const changed = f.update(id, patch); await release();
+    expect(changed.nextAt).toBe("enabled" in patch ? null : f.deps.clock!() + 120_000);
+    expect(f.schedules.executions()).toEqual([expect.objectContaining({ state: "failed", reason: "changed", configuration: expect.objectContaining({ version: 1 }) })]);
+    expect(f.schedules.schedule(id)).toMatchObject({ version: 2, suspended: null });
   });
-  it("retains mutation keys across restart, rejects conflicting payloads and advances one overdue slot", async () => {
-    const f = fixture(); const command = f.input(); const before = f.save(command); expect(f.save(command).version).toBe(before.version);
-    expect(() => f.save({ ...command, configuration: { ...command.configuration, retainCount: 1 } })).toThrow("changed");
-    f.advance(86400_000); f.schedules.tick(); await f.backups.drain(); f.schedules.close();
-    const restarted = new UserSchedules(f.policy, f.backups, f.deps); cleanup.push(() => restarted.close());
-    expect((restarted.command(f.alice, command) as UserSchedule).version).toBe(1); restarted.tick(); await f.backups.drain();
-    expect(restarted.overview(f.alice).artifacts).toHaveLength(1);
-    f.advance(86400_000); restarted.tick(); await f.backups.drain(); expect(restarted.overview(f.alice).artifacts).toHaveLength(2);
-  });
-  it("configuration edits invalidate queued versions and reset the future deadline", async () => {
-    const f = fixture(); let release!: () => void;
-    f.backups.enqueueExport("block", 1, () => new Promise<void>(resolve => { release = resolve; }), () => {}); await Promise.resolve();
-    const command = f.input(); f.save(command); f.advance(); f.schedules.tick();
-    const changed = f.save({ ...command, version: 1, idempotencyKey: f.input(command.id, 1).idempotencyKey, configuration: { ...command.configuration, intervalSeconds: 120 } });
-    release(); await f.backups.drain(); expect(changed.nextAt).toBe(new Date(f.deps.clock() + 120_000).toISOString());
-    expect(f.schedules.overview(f.alice).artifacts[0]).toMatchObject({ state: "failed", reason: "changed" });
-  });
-  it("retention deletes only matching schedule artifacts and disabling retains every copy", async () => {
-    const f = fixture(); const a = f.input(), b = f.input(); a.configuration.retainCount = 1; f.save(a); f.save(b, f.bob);
-    f.advance(); f.schedules.tick(); await f.backups.drain();
-    const first = f.schedules.overview(f.alice).artifacts[0]; const other = f.schedules.overview(f.bob).artifacts[0];
+  it("retention deletes only matching schedule artifacts and switching off retains every copy", async () => {
+    const f = fixture(), a = f.create({ retainCount: 1 }); f.create({}, f.bob);
+    await f.run(); const [other, first] = f.schedules.executions();
     const unknown = join(f.root, "exports", "pre-migration-v1-protected.json"); writeFileSync(unknown, "protected", { mode: 0o600 });
-    f.advance(); f.schedules.tick(); await f.backups.drain();
-    expect(existsSync(join(f.root, "exports", `user-export-${first.executionId}.json`))).toBe(false);
-    expect(existsSync(join(f.root, "exports", `user-export-${other.executionId}.json`))).toBe(true); expect(readFileSync(unknown, "utf8")).toBe("protected");
-    f.save({ ...a, version: 1, idempotencyKey: f.input(a.id, 1).idempotencyKey, configuration: { ...a.configuration, enabled: false } });
-    const latest = f.schedules.overview(f.alice).artifacts.find(value => value.artifactAvailable)!;
-    f.advance(86400_000 * 60); f.schedules.tick(); await f.backups.drain(); expect(existsSync(join(f.root, "exports", `user-export-${latest.executionId}.json`))).toBe(true);
+    await f.run();
+    expect(existsSync(first!.destination)).toBe(false); expect(existsSync(other!.destination)).toBe(true); expect(readFileSync(unknown, "utf8")).toBe("protected");
+    f.update(a.id, { enabled: false, retainCount: 1 });
+    const latest = f.schedules.executions().find(value => value.configuration.id === a.id && f.schedules.available(value))!;
+    f.advance(86400_000 * 60); f.schedules.tick(); await f.backups.drain(); expect(existsSync(latest.destination)).toBe(true);
   });
-  it("restore-era credential invalidation requires reactivation without replaying prior deadlines", async () => {
-    const f = fixture(); const command = f.input(); f.save(command); f.advance(); f.schedules.tick(); await f.backups.drain();
-    // The historical token ends through the test-only writer, by the installation actor (D3-1c removed the identity service's revocation).
-    f.tokens.revoke(f.alice.credentialId); f.advance(); f.schedules.tick(); await f.backups.drain();
-    expect(() => f.schedules.overview(f.alice)).toThrow("forbidden");
-    // A token reissued to the same account by the installation actor; the schedule stays bound to the revoked one.
-    const fresh = issueAgent(f.store, f.identity, f.installation, f.alice.principalId, "reissued").actor;
-    expect(fresh.credentialId).not.toBe(f.alice.credentialId);
-    expect(f.schedules.overview(fresh).schedules[0].reason).toBe("forbidden");
-    // Another agent cannot reactivate it.
-    expect(() => f.save({ ...command, version: 1, idempotencyKey: f.input(command.id, 1).idempotencyKey }, f.bob)).toThrow("forbidden");
-    const reactivated = f.save({ ...command, version: 1, idempotencyKey: f.input(command.id, 1).idempotencyKey }, fresh);
-    expect(reactivated.version).toBe(2); expect(reactivated.nextAt).toBe(new Date(f.deps.clock() + 60_000).toISOString());
-    expect(f.schedules.overview(fresh).artifacts.filter(value => value.state === "succeeded")).toHaveLength(1);
+  it("retention removes copies past their age but never the last one", async () => {
+    const f = fixture(); f.create({ retainCount: 10, retainDays: 1 });
+    const first = await f.run(); f.advance(86400_000 * 2);
+    const second = await f.run(); expect(existsSync(first.destination)).toBe(false); expect(existsSync(second.destination)).toBe(true);
   });
-  it("records export failure and maintenance denial without a complete artifact", async () => {
-    const f = fixture(); f.save(); f.fail(); f.advance(); f.schedules.tick(); await f.backups.drain();
-    expect(f.schedules.overview(f.alice).artifacts[0]).toMatchObject({ state: "failed", artifactAvailable: false });
-    f.maintain(); expect(() => f.save()).toThrow("busy"); f.advance(); f.schedules.tick(); expect(f.schedules.overview(f.alice).artifacts).toHaveLength(1);
-  });
-  it("restart interrupts queued receipts and does not reconstruct the queue", async () => {
-    const f = fixture(); const command = f.input(); f.save(command);
-    const path = join(f.backups.recordDirectory, "user-schedules.json");
-    const ledger = readRecord(path, z.any())!; const schedule = ledger.schedules[0];
-    ledger.executions.push({ executionId: randomUUID(), configuration: schedule, dueAt: schedule.nextAt, deadline: null, state: "queued", reason: null, finishedAt: null, destination: join(f.root, "exports", "missing.json"), hash: null, bytes: 0 });
-    writeRecord(path, ledger); f.schedules.close();
-    const restarted = new UserSchedules(f.policy, f.backups, f.deps); cleanup.push(() => restarted.close());
-    expect(restarted.overview(f.alice).artifacts[0]).toMatchObject({ state: "interrupted", reason: "interrupted" });
-    expect(recordHash(ledger)).toMatch(/^[a-f0-9]{64}$/);
-  });
-  it("refuses an offline restore generation even if old credentials are active again", async () => {
-    const f = fixture(); f.save(); f.schedules.close();
-    const restored = new UserSchedules(f.policy, f.backups, { ...f.deps, restoreGeneration: () => "restored" }); cleanup.push(() => restored.close());
-    expect(restored.overview(f.alice).schedules[0].reason).toBe("forbidden");
-    f.advance(); restored.tick(); await f.backups.drain();
-    expect(restored.overview(f.alice).artifacts[0]).toMatchObject({ state: "denied", reason: "forbidden" });
-    const input = f.input(restored.overview(f.alice).schedules[0].id, 1);
-    expect((restored.command(f.alice, input) as UserSchedule).reason).toBeNull();
+  it("records export failure and skips runs in maintenance without a complete artifact", async () => {
+    const f = fixture(), exportDiscussions = f.deps.exportDiscussions; f.create();
+    f.deps.exportDiscussions = () => { throw new Error("injected failure"); };
+    const failed = await f.run();
+    expect(failed).toMatchObject({ state: "failed", reason: "failed" }); expect(f.schedules.available(failed)).toBe(false);
+    f.deps.exportDiscussions = exportDiscussions; f.maintain();
+    expect(f.schedules.busy).toBe(true); expect(() => f.create()).toThrow("busy"); expect(() => f.schedules.assertRecovery()).toThrow("busy");
+    await f.run(); expect(f.schedules.executions()).toHaveLength(1);
   });
   it("checks storage and cooperative time limits before publication", async () => {
     for (const failure of ["bytes", "time"] as const) {
-      const f = fixture({ maxBytes: 1024 ** 2 }); f.save();
+      const f = fixture({ maxBytes: 1024 ** 2 }); f.create();
       f.deps.exportDiscussions = () => { if (failure === "time") f.advance(31_000); return { body: "x".repeat(failure === "bytes" ? 1024 ** 2 : 1) }; };
-      f.advance(); f.schedules.tick(); await f.backups.drain();
-      expect(f.schedules.overview(f.alice).artifacts[0]).toMatchObject({ state: "failed", reason: "limit", artifactAvailable: false });
+      const run = await f.run();
+      expect(run).toMatchObject({ state: "failed", reason: "limit" }); expect(existsSync(run.destination)).toBe(false);
     }
   });
-  it("preserves foreign/corrupt publication material and refuses overwrite or download", async () => {
-    const f = fixture(); let release!: () => void;
-    f.backups.enqueueExport("block", 1, () => new Promise<void>(resolve => { release = resolve; }), () => {}); await Promise.resolve();
-    f.save(); f.advance(); f.schedules.tick();
-    const ledger = JSON.parse(readFileSync(join(f.backups.recordDirectory, "user-schedules.json"), "utf8")).payload;
-    const destination = ledger.executions[0].destination;
-    // Create the exact path as operator fixture material before the queued export runs.
-    const { mkdirSync } = await import("node:fs"); mkdirSync(join(f.root, "exports"), { mode: 0o700 }); writeFileSync(destination, "foreign evidence", { mode: 0o600 });
-    release(); await f.backups.drain();
+  it("preserves foreign publication material and refuses overwrite or download", async () => {
+    const f = fixture(), release = await f.block(); f.create(); f.advance(); f.schedules.tick();
+    const { destination } = f.schedules.executions()[0]!;
+    // The exact path is operator material before the queued export runs.
+    mkdirSync(join(f.root, "exports"), { mode: 0o700 }); writeFileSync(destination, "foreign evidence", { mode: 0o600 });
+    await release();
     expect(readFileSync(destination, "utf8")).toBe("foreign evidence");
-    expect(f.schedules.overview(f.alice).artifacts[0]).toMatchObject({ state: "failed", artifactAvailable: false });
-    expect(() => f.schedules.command(f.alice, { action: "artifact", executionId: ledger.executions[0].executionId })).toThrow("forbidden");
+    const run = f.schedules.executions()[0]!;
+    expect(run).toMatchObject({ state: "failed" }); expect(() => f.schedules.artifact(run)).toThrow("missing");
   });
-  it("reconciles an interrupted receipt only for its complete exact artifact", async () => {
-    const f = fixture(); f.save(); f.advance(); f.schedules.tick(); await f.backups.drain(); f.schedules.close();
-    const path = join(f.backups.recordDirectory, "user-schedules.json"), ledger = readRecord(path, z.any())!;
-    ledger.executions[0].state = "running"; ledger.executions[0].finishedAt = null; writeRecord(path, ledger);
-    const restarted = new UserSchedules(f.policy, f.backups, f.deps); cleanup.push(() => restarted.close());
-    expect(restarted.overview(f.alice).artifacts[0]).toMatchObject({ state: "succeeded", artifactAvailable: true });
-    writeFileSync(ledger.executions[0].destination, "corrupt", { mode: 0o600 });
-    expect(() => restarted.command(f.alice, { action: "artifact", executionId: ledger.executions[0].executionId })).toThrow();
-  });
-  it("fails closed after uncertain mutation persistence instead of confirming an in-memory retry", () => {
-    const f = fixture(); const command = f.input();
-    chmodSync(f.backups.recordDirectory, 0o500);
-    try {
-      expect(() => f.save(command)).toThrow();
-      expect(() => f.save(command)).toThrow("busy");
-      expect(f.schedules.overview(f.alice).maintenance).toBe(true);
-      expect(f.schedules.overview(f.alice).schedules[0].reason).toBe("busy");
-    } finally { chmodSync(f.backups.recordDirectory, 0o700); }
-  });
-  it("enforces per-principal schedule limits and refuses oversize discussion sets without truncation", () => {
-    const f = fixture({ maxSchedules: 1 }); f.save(); expect(() => f.save()).toThrow("limit"); f.save(f.input(), f.bob);
-    expect(() => f.store.exportUserDiscussions(f.project.id, 1)).toThrow("limits");
-  });
-  it("allows another principal and owner disable at the exhausted legacy receipt bound", () => {
-    const f = fixture(), initial = f.input(); f.save(initial); f.schedules.close();
-    const command = { ...initial, idempotencyKey: "legacy-original" };
-    const path = join(f.backups.recordDirectory, "user-schedules.json"), ledger = readRecord(path, z.any())!;
-    // Isolated fixture of an exhausted ledger, never an operator reset procedure.
-    ledger.format = 1; delete ledger.mutationGeneration;
-    ledger.mutations[0] = { ...ledger.mutations[0], key: command.idempotencyKey, hash: recordHash(command) };
-    const first = ledger.mutations[0];
-    for (let i = 1; i < 1024; i++) ledger.mutations.push({ ...first, key: `retained-${i}`, hash: recordHash({ ...command, version: i, idempotencyKey: `retained-${i}` }), response: { ...first.response, version: i + 1 } });
-    ledger.schedules[0].version = 1024;
-    writeRecord(path, ledger);
-    const restarted = new UserSchedules(f.policy, f.backups, f.deps); cleanup.push(() => restarted.close());
-    expect(() => restarted.command(f.alice, command)).toThrow("expired");
-    const retained = { ...command, version: 1023, idempotencyKey: "retained-1023" };
-    expect((restarted.command(f.alice, retained) as UserSchedule).version).toBe(1024);
-    expect(() => restarted.command(f.alice, { ...retained, configuration: { ...command.configuration, enabled: false } })).toThrow("changed");
-    const generation = restarted.overview(f.alice).mutationGeneration;
-    expect((restarted.command(f.alice, { ...command, version: 1024, idempotencyKey: userScheduleMutationKey(generation, command.id, 1024, randomUUID()), configuration: { ...command.configuration, enabled: false } }) as UserSchedule).enabled).toBe(false);
-    const other = f.input(); other.idempotencyKey = userScheduleMutationKey(generation, other.id, 0, randomUUID());
-    expect((restarted.command(f.bob, other) as UserSchedule).ownerId).toBe(f.bob.principalId);
-    expect(readRecord(path, z.any())!.format).toBe(2);
-    expect(readRecord(path, z.any())!.mutations).toHaveLength(5);
-    expect(readRecord(path, z.any())!.mutations.length).toBeLessThanOrEqual(1024);
-  });
-  it("bounds each schedule's receipts while another principal keeps its reserved history and can edit", () => {
-    const f = fixture(), a = f.input(), b = f.input();
-    f.save(a); f.save(b, f.bob);
-    const path = join(f.backups.recordDirectory, "user-schedules.json");
-    const otherReceipt = readRecord(path, z.any())!.mutations.find((value: { ownerId: string }) => value.ownerId === f.bob.principalId);
-    for (let version = 1; version < 20; version++) f.save(f.input(a.id, version));
-    const before = readRecord(path, z.any())!;
-    expect(before.mutations.filter((value: { ownerId: string }) => value.ownerId === f.alice.principalId)).toHaveLength(4);
-    expect(before.mutations.find((value: { ownerId: string }) => value.ownerId === f.bob.principalId)).toEqual(otherReceipt);
-    expect(f.save(f.input(b.id, 1), f.bob).version).toBe(2);
-    expect(f.schedules.overview(f.alice).schedules[0].version).toBe(20);
-    expect(f.save(b, f.bob).version).toBe(1);
-  });
-  it("never reexecutes compacted keys or rebinds them to other IDs/versions", () => {
-    const f = fixture(), first = f.input(); f.save(first);
-    for (let version = 1; version <= 4; version++) f.save(f.input(first.id, version));
-    const path = join(f.backups.recordDirectory, "user-schedules.json"), before = readFileSync(path);
-    expect(() => f.save(first)).toThrowError(expect.objectContaining({ code: "expired", status: 410 }));
-    expect(() => f.schedules.command(f.alice, { action: "status", idempotencyKey: first.idempotencyKey })).toThrow("expired");
-    expect(() => f.save({ ...first, version: 5 })).toThrow("changed");
-    expect(() => f.save({ ...first, id: randomUUID() })).toThrow("changed");
-    expect(() => f.save({ ...f.input(first.id, 5), idempotencyKey: "unknown-opaque-key" })).toThrow("expired");
-    const missing = f.input(first.id, 5);
-    expect(() => f.schedules.command(f.alice, { action: "status", idempotencyKey: missing.idempotencyKey })).toThrowError(expect.objectContaining({ status: 404 }));
-    expect(readFileSync(path).equals(before)).toBe(true);
-    const accepted = f.save(missing); expect(f.save(missing)).toEqual(accepted);
-    expect(() => f.save({ ...missing, configuration: { ...missing.configuration, enabled: false } })).toThrow("changed");
-  });
-  it("allows disable at the full 1024-slot bound without altering foreign schedules or receipts", () => {
-    const f = fixture(), command = f.input(); f.save(command); f.schedules.close();
-    const path = join(f.backups.recordDirectory, "user-schedules.json"), ledger = readRecord(path, z.any())!;
-    const template = ledger.schedules[0]; ledger.schedules = []; ledger.mutations = [];
-    for (let index = 0; index < 256; index++) {
-      const id = index === 0 ? command.id : randomUUID(), ownerId = index === 0 ? f.alice.principalId : index === 1 ? f.bob.principalId : `fixture-owner-${index}`;
-      const schedule = { ...template, id, ownerId, version: 4, actor: { ...template.actor, principalId: ownerId } }; ledger.schedules.push(schedule);
-      for (let version = 0; version < 4; version++) {
-        const input = { ...command, id, version, idempotencyKey: userScheduleMutationKey(ledger.mutationGeneration, id, version, randomUUID()) };
-        ledger.mutations.push({ ownerId, key: input.idempotencyKey, hash: recordHash(input), response: { ...schedule, version: version + 1 } });
-      }
+  it("reads a file only under a policy that still allows its project and target", async () => {
+    const f = fixture(); f.create(); const run = await f.run();
+    for (const options of [{ enabled: false }, { projects: ["another"] }, { targets: [f.policy.targets[1]] }]) {
+      f.restart({}, options); expect(() => f.schedules.artifact(run), JSON.stringify(options)).toThrow("policy");
     }
-    writeRecord(path, ledger);
-    const restarted = new UserSchedules(f.policy, f.backups, f.deps); cleanup.push(() => restarted.close());
-    const disable = { ...command, version: 4, idempotencyKey: userScheduleMutationKey(ledger.mutationGeneration, command.id, 4, randomUUID()), configuration: { ...command.configuration, enabled: false } };
-    expect((restarted.command(f.alice, disable) as UserSchedule)).toMatchObject({ enabled: false, version: 5, nextAt: null });
-    expect((restarted.command(f.alice, disable) as UserSchedule).version).toBe(5);
-    const after = readRecord(path, z.any())!; expect(after.mutations).toHaveLength(1024);
-    expect(after.schedules.slice(1)).toEqual(ledger.schedules.slice(1));
-    expect(after.mutations.filter((value: { ownerId: string }) => value.ownerId !== f.alice.principalId)).toEqual(ledger.mutations.filter((value: { ownerId: string }) => value.ownerId !== f.alice.principalId));
-    const foreign = { ...disable, id: ledger.schedules[1].id, idempotencyKey: userScheduleMutationKey(ledger.mutationGeneration, ledger.schedules[1].id, 4, randomUUID()) };
-    expect(() => restarted.command(f.alice, foreign)).toThrow("forbidden");
-    expect(readRecord(path, z.any())).toEqual(after);
-    expect(readFileSync(path).length).toBeLessThan(4 * 1024 ** 2);
+    expect(f.restart().artifact(run)).toMatchObject({ executionId: run.executionId });
   });
-  it("preserves the external fence through restart and an older SQLite snapshot", async () => {
-    const f = fixture(), first = f.input();
-    const snapshot = join(f.root, "before.sqlite3"); await f.store.backup(snapshot);
-    const laterProject = f.identity.createKnowledgeProject({ name: "After snapshot" }, f.installation);
-    f.save(first); for (let version = 1; version <= 5; version++) f.save(f.input(first.id, version)); f.schedules.close();
+  it("keeps every recent result and the last one of each schedule, and drops older ones without a file", async () => {
+    const f = fixture(), idle = f.create({}, f.bob); f.deps.exportDiscussions = () => { throw new Error("no file"); };
+    const kept = await f.run(); f.update(idle.id, { enabled: false }); f.create();
+    for (let index = 0; index < 60; index++) await f.run();
+    expect(f.schedules.executions()).toHaveLength(52);
+    expect(f.schedules.execution(kept.executionId)).not.toBeNull();
+  });
+});
+
+describe("restarts and restores", () => {
+  /** The ledger of a controller that stopped before it recorded the end of its last run. */
+  const unfinished = (f: Fixture) => {
+    const ledger = f.ledger();
+    Object.assign(ledger.executions[0], { state: "running", reason: null, finishedAt: null, hash: null, bytes: 0 }); writeRecord(f.path, ledger);
+  };
+  it("a restart interrupts a queued run and does not reconstruct the queue", async () => {
+    const f = fixture(), release = await f.block(); f.create(); f.advance(); f.schedules.tick();
+    const queued = readFileSync(f.path); await release(); rmSync(f.schedules.executions()[0]!.destination);
+    writeFileSync(f.path, queued, { mode: 0o600 });
+    f.restart(); f.schedules.tick(); await f.backups.drain();
+    expect(f.schedules.executions()).toEqual([expect.objectContaining({ state: "interrupted", reason: "interrupted" })]);
+  });
+  it("reconciles an interrupted run only for its complete exact artifact and an owner who may still export", async () => {
+    const f = fixture(); f.create(); await f.run();
+    unfinished(f); expect(f.restart().executions()[0]).toMatchObject({ state: "succeeded", reason: null });
+    unfinished(f); f.restart({ restoreGeneration: () => "restored" });
+    expect(f.schedules.executions()[0]).toMatchObject({ state: "interrupted" });
+    unfinished(f); changeRole(f.store, "alice", f.project.id, "maintainer", false);
+    expect(f.restart().executions()[0]).toMatchObject({ state: "interrupted" });
+    changeRole(f.store, "alice", f.project.id, "maintainer"); unfinished(f);
+    const { destination } = f.restart().executions()[0]!; expect(f.schedules.artifact(f.schedules.executions()[0]!)).toMatchObject({ projectId: f.project.id });
+    writeFileSync(destination, "corrupt", { mode: 0o600 });
+    expect(() => f.schedules.artifact(f.schedules.executions()[0]!)).toThrow();
+    unfinished(f); expect(f.restart().executions()[0]).toMatchObject({ state: "interrupted" });
+    expect(readFileSync(destination, "utf8")).toBe("corrupt");
+  });
+  it("suspends every running schedule after a restore, with the owner's rights intact, until it is saved", async () => {
+    const f = fixture(), { id } = f.create(), off = f.create({ enabled: false }), release = await f.block();
+    f.advance(); f.schedules.tick(); const queued = readFileSync(f.path); await release(); writeFileSync(f.path, queued, { mode: 0o600 });
+    const restored = { restoreGeneration: () => "restored" };
+    f.restart(restored); expect(f.deps.refusal(f.alice, f.project.id)).toBeNull();
+    expect(f.schedules.schedule(id)).toMatchObject({ suspended: "restored", nextAt: null, enabled: true, version: 1 });
+    expect(f.schedules.schedule(off.id)).toMatchObject({ suspended: null, enabled: false });
+    expect(f.schedules.executions()[0]).toMatchObject({ state: "interrupted" });
+    await f.run(); f.restart(restored); await f.run(); expect(f.schedules.executions()).toHaveLength(1);
+    expect(f.update(id)).toMatchObject({ version: 2, suspended: null });
+    expect(await f.run()).toMatchObject({ state: "succeeded" });
+    // The saved version belongs to this generation: another start does not suspend it.
+    expect(f.restart(restored).schedule(id)!.suspended).toBeNull();
+  });
+  it("keeps versions across an older SQLite snapshot and decides the owner on the restored grants", async () => {
+    const f = fixture(), snapshot = join(f.root, "before.sqlite3"); await f.store.backup(snapshot);
+    const { id } = f.create(); for (let version = 1; version <= 5; version++) f.update(id);
     await resumeFixtureSecurity(snapshot);
     const restoredStore = new SqliteStateStore(snapshot); cleanup.push(() => restoredStore.close());
-    expect(restoredStore.getKnowledgeProject(laterProject.id)).toBeNull();
-    // The restored installation: every restored token is revoked, its installation token is gone, and grants confer nothing.
-    const restored = tokenModeInstallation(restoredStore), restoredIdentity = restored.identity;
-    expect(restored.authentication.authenticateInstallation(f.installationToken)).toBeNull();
-    for (const old of [f.alice, f.bob]) expect(() => restoredIdentity.describeIdentity(old)).toThrow();
-    for (const token of [f.aliceAgent.token, f.bobAgent.token]) expect(() => restoredIdentity.authenticateBearer(token)).toThrow();
-    // The pre-restore installation actor is not current in the restored installation and seeds no credential there.
-    const credentialsBefore = restoredStore.listPrincipalCredentials(f.alice.principalId);
-    expect(() => legacyAgentTokens(restoredStore, restoredIdentity, f.installation).issue({ principalId: f.alice.principalId, label: "stale installation" }))
-      .toThrow(expect.objectContaining({ code: "invalid_credential" }));
-    expect(() => issueAgent(restoredStore, restoredIdentity, f.installation, f.alice.principalId, "stale installation")).toThrow(expect.objectContaining({ code: "invalid_credential" }));
-    expect(restoredStore.listPrincipalCredentials(f.alice.principalId)).toEqual(credentialsBefore);
-    // The same account gets a new token from the new installation token; the grant is a separate explicit act.
-    const reissued = issueAgent(restoredStore, restoredIdentity, restored.actor, f.alice.principalId, "after restore").actor;
-    const deps = { ...f.deps, authorize: (actor: AuthenticatedPrincipal, projectId?: string) => { restoredIdentity.describeIdentity(actor); if (projectId) { restoredIdentity.authorizeKnowledge(actor, projectId, "knowledge:read"); restoredIdentity.authorizeKnowledge(actor, projectId, "knowledge:export"); } }, projectName: (id: string) => restoredStore.getKnowledgeProject(id)?.name ?? null, restoreGeneration: () => "sqlite-rollback" };
-    const restarted = new UserSchedules(f.policy, f.backups, deps); cleanup.push(() => restarted.close());
-    expect(restarted.overview(reissued).mutationGeneration).toBe(f.schedules.overview(f.alice).mutationGeneration);
-    expect(restarted.overview(reissued).schedules[0].version).toBe(6);
-    expect(restarted.overview(reissued).projects).toEqual([]);
-    expect(() => restarted.overview(f.bob)).toThrow("forbidden");
-    const path = join(f.backups.recordDirectory, "user-schedules.json"), before = readFileSync(path);
-    expect(() => restarted.command(reissued, first)).toThrow("expired");
-    expect(() => restarted.command(reissued, { ...first, version: 6 })).toThrow("changed");
-    // Without a grant the restored schedule cannot be reactivated, and nothing is written.
-    const reactivate = f.input(first.id, 6);
-    expect(() => restarted.command(reissued, reactivate)).toThrow("forbidden");
-    expect(readFileSync(path).equals(before)).toBe(true);
-    // An explicit new grant: the same account reactivates its schedule under the restore generation.
-    // The pre-restore installation actor is not current in the restored installation and writes no grant there; its new actor does.
-    expect(() => legacyKnowledgeAccess(restoredStore, restoredIdentity, f.installation).grant(f.alice.principalId, f.project.id, ["knowledge:read", "knowledge:export"])).toThrow();
-    expect(restarted.overview(reissued).projects).toEqual([]);
-    restored.legacy.grant(f.alice.principalId, f.project.id, ["knowledge:read", "knowledge:export"]);
-    expect(restarted.overview(reissued).projects).toEqual([{ id: f.project.id, name: "Allowed discussions" }]);
-    expect(restarted.command(reissued, f.input(first.id, 6))).toMatchObject({ version: 7, reason: null });
+    f.restart({ refusal: scheduleOwnerRefusal(restoredStore, () => "better-auth"), restoreGeneration: () => "sqlite-rollback" });
+    expect(f.schedules.schedule(id)).toMatchObject({ version: 6, suspended: "restored", owner: f.alice });
+    const before = readFileSync(f.path);
+    expect(() => f.update(id, {}, 1)).toThrow("changed");
+    // The recovery quarantine reset every grant: the live store's own grant does not count.
+    expect(() => f.update(id)).toThrow("owner"); expect(readFileSync(f.path).equals(before)).toBe(true);
+    changeRole(restoredStore, "alice", f.project.id, "maintainer");
+    expect(f.update(id)).toMatchObject({ version: 7, suspended: null });
   });
-  it("fails closed if eviction and configuration cannot be durably committed", () => {
-    const f = fixture(), first = f.input(); f.save(first);
-    for (let version = 1; version < 4; version++) f.save(f.input(first.id, version));
-    const path = join(f.backups.recordDirectory, "user-schedules.json"), before = readFileSync(path), next = f.input(first.id, 4);
+  it("fails closed after uncertain persistence instead of confirming an in-memory change", () => {
+    const f = fixture(), { id } = f.create(), before = readFileSync(f.path);
     chmodSync(f.backups.recordDirectory, 0o500);
-    try { expect(() => f.save(next)).toThrow(); expect(() => f.save(next)).toThrow("busy"); expect(() => f.save(first)).toThrow("busy"); }
-    finally { chmodSync(f.backups.recordDirectory, 0o700); }
-    expect(readFileSync(path).equals(before)).toBe(true); f.schedules.close();
-    const restarted = new UserSchedules(f.policy, f.backups, f.deps); cleanup.push(() => restarted.close());
-    expect((restarted.command(f.alice, first) as UserSchedule).version).toBe(1);
-    expect((restarted.command(f.alice, next) as UserSchedule).version).toBe(5);
-    expect(() => restarted.command(f.alice, first)).toThrow("expired");
+    try {
+      expect(() => f.update(id)).toThrow(); expect(() => f.update(id)).toThrow("busy");
+      expect(f.schedules.busy).toBe(true); expect(f.schedules.attention(f.schedules.schedules()[0]!)).toBe("busy");
+    } finally { chmodSync(f.backups.recordDirectory, 0o700); }
+    expect(readFileSync(f.path).equals(before)).toBe(true);
+    f.restart(); expect(f.update(id, {}, 1).version).toBe(2);
   });
-  it("preserves a checksummed legacy ledger on migration write failure and migrates on restart", () => {
-    const f = fixture(), command = f.input(); f.save(command); f.schedules.close();
-    const path = join(f.backups.recordDirectory, "user-schedules.json"), ledger = readRecord(path, z.any())!;
-    ledger.format = 1; delete ledger.mutationGeneration;
-    const legacy = { ...command, idempotencyKey: "legacy-key" }; ledger.mutations[0].key = legacy.idempotencyKey; ledger.mutations[0].hash = recordHash(legacy); writeRecord(path, ledger);
-    const before = readFileSync(path); chmodSync(f.backups.recordDirectory, 0o500);
-    try { expect(() => new UserSchedules(f.policy, f.backups, f.deps)).toThrow(); }
-    finally { chmodSync(f.backups.recordDirectory, 0o700); }
-    expect(readFileSync(path).equals(before)).toBe(true);
-    const migrated = new UserSchedules(f.policy, f.backups, f.deps); cleanup.push(() => migrated.close());
-    expect((migrated.command(f.alice, legacy) as UserSchedule).version).toBe(1);
-    expect(() => migrated.command(f.alice, { ...legacy, configuration: { ...legacy.configuration, enabled: false } })).toThrow("changed");
-    expect(() => migrated.command(f.alice, command)).toThrow("expired");
-    const generation = migrated.overview(f.alice).mutationGeneration;
-    migrated.close(); const again = new UserSchedules(f.policy, f.backups, f.deps); cleanup.push(() => again.close());
-    expect(again.overview(f.alice).mutationGeneration).toBe(generation);
-    expect(() => again.command(f.alice, { ...legacy, idempotencyKey: "never-seen-legacy-key", version: 1 })).toThrow("expired");
+  it("tells why an enabled schedule exports nothing when the policy no longer allows it", async () => {
+    const f = fixture(), { id } = f.create();
+    f.restart({}, { minIntervalSeconds: 3600 });
+    expect(f.schedules.attention(f.schedules.schedules()[0]!)).toBe("policy");
+    expect(await f.run()).toMatchObject({ state: "denied", reason: "policy" });
+    // A policy is the operator's to change back: it does not suspend the schedule.
+    expect(f.schedules.schedule(id)).toMatchObject({ suspended: null }); expect(f.schedules.schedule(id)!.nextAt).not.toBeNull();
+    f.restart(); expect(await f.run()).toMatchObject({ state: "succeeded" });
   });
-  it("keeps expired complete publication as interrupted evidence and charges only its owner's quota", async () => {
-    const f = fixture({ maxBytes: 1024 ** 2 });
-    f.deps.exportDiscussions = () => ({ threads: [{ body: "x".repeat(700_000) }], replies: [] });
-    f.save(); f.advance(); f.schedules.tick(); await f.backups.drain(); f.schedules.close();
-    const path = join(f.backups.recordDirectory, "user-schedules.json"), ledger = readRecord(path, z.any())!;
-    const file = ledger.executions[0].destination, before = readFileSync(file);
-    ledger.executions[0].state = "running"; ledger.executions[0].hash = null; ledger.executions[0].bytes = 0; ledger.executions[0].finishedAt = null;
-    writeRecord(path, ledger); f.advance(600_000);
-    const restarted = new UserSchedules(f.policy, f.backups, f.deps); cleanup.push(() => restarted.close());
-    expect(restarted.overview(f.alice).artifacts[0]).toMatchObject({ state: "interrupted", artifactAvailable: false });
-    expect(() => restarted.command(f.alice, { action: "artifact", executionId: ledger.executions[0].executionId })).toThrow("forbidden");
-    restarted.tick(); await f.backups.drain();
-    expect(restarted.overview(f.alice).artifacts[0]).toMatchObject({ state: "failed", reason: "limit" });
-    restarted.command(f.bob, f.input()); f.advance(); restarted.tick(); await f.backups.drain();
-    expect(restarted.overview(f.bob).artifacts[0].state).toBe("succeeded");
+  it("keeps an expired complete publication as interrupted evidence and charges only its owner's quota", async () => {
+    const f = fixture({ maxBytes: 1024 ** 2 }); f.deps.exportDiscussions = () => ({ threads: [{ body: "x".repeat(700_000) }], replies: [] });
+    f.create(); await f.run();
+    const file = f.schedules.executions()[0]!.destination, before = readFileSync(file);
+    unfinished(f); f.advance(600_000); f.restart();
+    const interrupted = f.schedules.executions()[0]!;
+    expect(interrupted).toMatchObject({ state: "interrupted" }); expect(() => f.schedules.artifact(interrupted)).toThrow("missing");
+    f.schedules.tick(); await f.backups.drain();
+    expect(f.schedules.executions()[0]).toMatchObject({ state: "failed", reason: "limit" });
+    f.create({}, f.bob);
+    expect(await f.run()).toMatchObject({ configuration: { owner: f.bob }, state: "succeeded" });
     expect(readFileSync(file).equals(before)).toBe(true);
+  });
+  it("leaves the staged file of a refused owner to the recovery operations", async () => {
+    const f = fixture(); f.create(); const exportDiscussions = f.deps.exportDiscussions;
+    f.deps.exportDiscussions = (...args) => { changeRole(f.store, "alice", f.project.id, "maintainer", false); return exportDiscussions(...args); };
+    const { executionId } = await f.run();
+    expect(readdirSync(join(f.root, "exports"))).toEqual([`.user-export-${executionId}.partial`]);
+    const preview = f.schedules.recovery.preview(executionId); expect(preview).toMatchObject({ staging: true, eligible: true });
+    f.schedules.recovery.cleanup(executionId, preview.confirmation, noCommit);
+    expect(readdirSync(join(f.root, "exports"))).toEqual([]);
   });
 });

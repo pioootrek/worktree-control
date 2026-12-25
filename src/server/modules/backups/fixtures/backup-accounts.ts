@@ -24,6 +24,8 @@ import { IdentityService, OPERATOR_PRINCIPAL_ID, type CredentialAuthenticatedPri
  *   D3-1b). Both writers ask the identity service on every call whether the
  *   actor is the current installation actor, so an actor from before a
  *   restore or a token rotation writes nothing;
+ * - human accounts, which own the export schedules of D3-10, and their project
+ *   roles through the `account.create` and role store writers;
  * - account disable through the `account.disable` store writer, which revokes
  *   every active token of the account.
  *
@@ -67,6 +69,18 @@ export function createAgentAccount(store: SqliteStateStore, id: string = randomU
   return id;
 }
 
+/** A new active human account through the `account.create` writer; it holds no role. */
+export function createHumanAccount(store: SqliteStateStore, id: string): string {
+  store.accountAdministration().create(id, "human", new Date().toISOString(), OPERATOR);
+  return id;
+}
+
+/** Grants or revokes one project role through the role writer, at the project's current revision. */
+export function changeRole(store: SqliteStateStore, accountId: string, projectId: string, role: "reader" | "operator" | "maintainer", grant = true): void {
+  const roles = store.roleAdministration();
+  roles.change({ accountId, projectId, role, grant, protectLastAdmin: true, at: new Date().toISOString(), author: OPERATOR, expectedRevision: roles.facts(accountId, projectId, role).revision });
+}
+
 export interface IssuedAgent { token: string; actor: CredentialAuthenticatedPrincipal }
 
 /**
@@ -91,7 +105,7 @@ export function scopedAgent(store: SqliteStateStore, identity: IdentityService, 
   return { id, ...issueAgent(store, identity, installation, id, input.label, input.clock) };
 }
 
-/** Disables an agent account through the `account.disable` writer: status revoked and every active token revoked. */
-export function disableAgentAccount(store: SqliteStateStore, id: string, at: string = new Date().toISOString()) {
+/** Disables an account through the `account.disable` writer: status revoked and every active token revoked. */
+export function disableAccount(store: SqliteStateStore, id: string, at: string = new Date().toISOString()) {
   return store.accountAdministration().disable(id, { protectLastAdmin: true, at, sessionLimit: 100, author: OPERATOR });
 }

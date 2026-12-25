@@ -18,19 +18,19 @@ for (const expired of [false, true]) for (const boundary of ["staged", "publishe
     expect(outcome, outcome.output).toMatchObject({ code: null, signal: "SIGKILL" });
     backups = new BackupOperations(backupPolicySchema.parse({}), { databasePath: join(root, "state.sqlite3"), attachmentDirectory: join(root, "attachments"), applicationVersion: "test", source: { backup: async () => {} }, estimateBytes: () => 1, authorize: () => true, maintenance: () => false });
     const restartTime = Date.now() + (expired ? 600_000 : 60_000);
-    schedules = new UserSchedules(userBackupPolicySchema.parse({ enabled: true, scopes: ["knowledge-discussions"], projects: ["project"], targets: [{ id: "local", directory: join(root, "exports") }], minIntervalSeconds: 60 }), backups, { authorize: () => {}, projectName: () => "Fixture", exportDiscussions: () => { throw new Error("Restart must not recreate queued work."); }, clock: () => restartTime });
-    const actor = { principalId: "owner", principalKind: "owner" as const, credentialId: "fixture", authenticationMethod: "owner_session" as const };
-    const result = schedules.overview(actor).artifacts[0];
+    schedules = new UserSchedules(userBackupPolicySchema.parse({ enabled: true, scopes: ["knowledge-discussions"], projects: ["project"], targets: [{ id: "local", directory: join(root, "exports") }], minIntervalSeconds: 60 }), backups, { refusal: () => null, exportDiscussions: () => { throw new Error("Restart must not recreate queued work."); }, clock: () => restartTime });
+    const result = schedules.executions()[0]!;
     expect(result.state).toBe(boundary === "unlinked" && !expired ? "succeeded" : "interrupted");
-    expect(result.artifactAvailable).toBe(boundary === "unlinked" && !expired);
+    const available = schedules.available(result);
+    expect(available).toBe(boundary === "unlinked" && !expired);
     expect(existsSync(join(root, "exports", `user-export-${result.executionId}.json`))).toBe(boundary !== "staged");
-    if (result.artifactAvailable) expect(schedules.command(actor, { action: "artifact", executionId: result.executionId })).toMatchObject({ source: "user-schedule", data: { threads: [], replies: [] } });
-    if (!expired) { schedules.tick(); await backups.drain(); expect(schedules.overview(actor).artifacts).toHaveLength(1); }
+    if (available) expect(schedules.artifact(result)).toMatchObject({ source: "user-schedule", data: { threads: [], replies: [] } });
+    if (!expired) { schedules.tick(); await backups.drain(); expect(schedules.executions()).toHaveLength(1); }
     if (boundary === "staged") {
-      const view = await schedules.recover("local-admin", { action: "preview", executionId: result.executionId }) as { confirmation: string };
-      await schedules.recover("local-admin", { action: "cleanup", executionId: result.executionId, confirmation: view.confirmation });
+      const view = schedules.recovery.preview(result.executionId);
+      schedules.recovery.cleanup(result.executionId, view.confirmation, () => {});
       expect(existsSync(join(root, "exports", `.user-export-${result.executionId}.partial`))).toBe(false);
-      expect(schedules.overview(actor).artifacts[0].state).toBe("interrupted");
+      expect(schedules.executions()[0]!.state).toBe("interrupted");
     }
   } finally { schedules?.close(); await backups?.close(); rmSync(root, { recursive: true, force: true }); }
 });
