@@ -314,6 +314,29 @@ test("a new schedule whose answer was lost is sent again as it was, and exists o
   expect(errors).toEqual([]);
 });
 
+test("leaving a new schedule whose answer was lost says that it may exist, and the list shows it", async ({ page }) => {
+  const { sent, userBackups, errors } = await openExports(page);
+  userBackups.override = call => (call.operation === "user_backup.save" ? { commit: true, deliver: "abort" } : null);
+  await page.locator("[data-export-new]").click();
+  await page.locator("[data-export-save]").click();
+  await expect(editor(page)).toContainText(en("projectManage.failure.unknown"));
+  await button(editor(page), en("common.cancel")).click();
+  const dialog = page.getByRole("alertdialog", { name: en("exports.unsettled.title") });
+  await expect(dialog).toContainText(en("exports.unsettled.new"));
+  await button(dialog, en("common.cancel")).click();
+  await expect(page.locator("[data-export-save]")).toHaveText(en("exports.sendAgain"));
+  await button(editor(page), en("common.cancel")).click();
+  await button(dialog, en("exports.unsettled.leave")).click();
+  await expect(page.locator("[data-export-schedule]")).toHaveCount(1);
+  expect(sent("user_backup.save")).toHaveLength(1);
+  // A plain draft keeps the ordinary question.
+  await page.locator("[data-export-new]").click();
+  await editor(page).getByRole("radio", { name: en("exports.every.weekly"), exact: true }).check();
+  await button(editor(page), en("common.cancel")).click();
+  await expect(page.getByRole("alertdialog", { name: en("shell.unsaved.title") })).toContainText(en("shell.unsaved.description"));
+  expect(errors).toEqual([]);
+});
+
 test("a refusal after a lost answer keeps the form locked and the key, because the first attempt is still open", async ({ page }) => {
   const { sent, userBackups } = await openExports(page);
   const answers = ["abort" as const, systemRefusal("conflict", 409, "user_backup_limit"), systemRefusal("forbidden", 403, "permission_denied"), null];

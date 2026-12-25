@@ -32,7 +32,8 @@ const CHANGED: ReadonlySet<string | null> = new Set(["user_backup_changed", "res
 /**
  * Adds a schedule, or changes one. What the operator allows stands beside each field. When someone saved the schedule
  * meanwhile, the draft stays and can be put on top. After an unclear answer the form is locked: only the same save can
- * settle it, and another one could add a second schedule, which nobody can delete.
+ * settle it, and another one could add a second schedule, which nobody can delete. Leaving it then asks in its own words
+ * and reads the list again, because the save may have reached the controller.
  */
 export function ScheduleEditor({ session, overview, schedule, now, projectName, name, notify, onSaved, onClose, onStale }: {
   session: ExportsSession;
@@ -79,7 +80,9 @@ export function ScheduleEditor({ session, overview, schedule, now, projectName, 
   /** The session no longer sees the schedule, so there is nothing left to save. An open save stays, to be sent again. */
   const gone = base !== null && stored === null && open === null && !saving;
   useEffect(() => { heading.current?.focus(); }, [differs, gone]);
-  useUnsavedChanges(!gone && (changed.length > 0 || open !== null), onClose);
+  useUnsavedChanges(!gone && (changed.length > 0 || open !== null), () => { onClose(); if (open !== null) onStale(); }, open === null ? null : {
+    title: t("exports.unsettled.title"), description: t(base === null ? "exports.unsettled.new" : "exports.unsettled.change"), confirmLabel: t("exports.unsettled.leave"),
+  });
   const leave = useLeave();
 
   // The fields stay enabled while the save is on its way, because one of them may hold the focus.
