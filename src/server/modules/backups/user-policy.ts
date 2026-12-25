@@ -1,7 +1,7 @@
 import { z } from "zod";
 
 export const userBackupPolicySchema = z.object({
-  enabled: z.boolean().default(false), projects: z.array(z.string().regex(/^[a-zA-Z0-9_-]{1,120}$/)).max(256).default([]),
+  enabled: z.boolean().default(false), projects: z.array(z.string().regex(/^[A-Za-z0-9_-][A-Za-z0-9._:-]{0,159}$/)).max(256).default([]),
   scopes: z.array(z.literal("knowledge-discussions")).max(1).default([]),
   targets: z.array(z.object({ id: z.string().regex(/^[a-zA-Z0-9_-]{1,64}$/), directory: z.string().min(1).max(4096) }).strict()).max(16).default([]),
   minIntervalSeconds: z.number().int().min(60).max(30 * 86400).default(3600),

@@ -494,7 +494,7 @@ unsupported definition is refused before changing the service; inspect and
 reconcile it first.
 
 Repeat `--user-backup-target` for up to 16 private local targets. Projects are a
-comma-separated allowlist of project IDs made of letters, digits, `_` and `-`.
+comma-separated allowlist of project IDs.
 The only scope is current discussion text (`knowledge-discussions`). It excludes
 history, authorship, import sources, identities, credentials, attachments, tasks
 and memories.
