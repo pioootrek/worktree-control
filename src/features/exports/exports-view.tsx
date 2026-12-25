@@ -138,7 +138,7 @@ function Schedules({ session, projects, notify, deleted, editing, setEditing }: 
           <TabsList><TabsTrigger value="schedules" data-export-tab="schedules">{t("exports.schedules")}</TabsTrigger><TabsTrigger value="results" data-export-tab="results">{t("exports.results")}</TabsTrigger></TabsList>
           <TabsContent value="schedules" className="min-w-0">
             <h2 className="sr-only">{t("exports.schedules")}</h2>
-            <ScheduleList session={session} overview={overview} now={now} names={names} notify={notify} onChanged={refresh} onResults={scheduleId => { show("results", scheduleId); keep(PLACES.resultsTab); }} onEdit={schedule => setEditing({ schedule })} />
+            <ScheduleList session={session} overview={overview} now={now} names={names} notify={notify} onChanged={refresh} onResults={scheduleId => { show("results", scheduleId); move(PLACES.resultsTab); }} onEdit={schedule => setEditing({ schedule })} />
           </TabsContent>
           <TabsContent value="results" className="min-w-0">
             <ResultsList session={session} overview={overview} names={names} exportable={exportable} onStale={refresh} scheduleId={overview.schedules.some(({ scheduleId }) => scheduleId === only) ? only : null} onSchedule={setOnly} revision={revision} now={now} projectName={projectName} />

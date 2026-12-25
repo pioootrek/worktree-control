@@ -112,7 +112,7 @@ for (const locale of ["en", "pl"] as const) {
     const failing = own(2, { projectId: API, owner: OTHER });
     failing.lastResult = exportResult(2, failing, { state: "failed", reason: "limit", dueAt: from(-HOUR) });
     mine.lastResult = exportResult(1, mine, { dueAt: from(-3 * HOUR) });
-    const { t, errors } = await openExports(page, { locale, state: { schedules: [mine, failing, own(3, { enabled: false, nextAt: null })], results: [failing.lastResult, mine.lastResult] } });
+    const { t, errors } = await openExports(page, { locale, state: { schedules: [mine, failing, own(3, { owner: { kind: "installation" }, enabled: false, nextAt: null })], results: [failing.lastResult, mine.lastResult] } });
     // What needs the user first, what is off last.
     await expect(page.locator("[data-export-schedule]")).toHaveCount(3);
     expect(await page.locator("[data-export-schedule]").evaluateAll(rows => rows.map(entry => (entry as HTMLElement).dataset.state))).toEqual(["attention", "onTime", "off"]);
@@ -230,6 +230,7 @@ for (const locale of ["en", "pl"] as const) {
     const reasons = { owner_unavailable: "ownerUnavailable", permission_lost: "permissionLost", project_unavailable: "projectUnavailable", restored: "restored", upgraded: "upgraded" } as const;
     const schedules = Object.keys(reasons).map((reason, index) => own(index + 1, { owner: { kind: "installation" }, suspended: reason as keyof typeof reasons, reason: reason as keyof typeof reasons, nextAt: null, version: 2 }));
     const { t, sent, userBackups } = await openExports(page, { locale, state: { schedules } });
+    userBackups.policy.maxSchedules = schedules.length;
     for (const [index, name] of Object.values(reasons).entries()) {
       await expect(row(page, index + 1)).toContainText(t(`exports.suspended.${name}`));
       await expect(row(page, index + 1)).toContainText(t(`exports.suspended.${name}.next`));
@@ -556,7 +557,7 @@ test("the recovery is read only when opened, names nobody, and deletes a file af
   await expect(file.getByRole("button")).toBeFocused();
   expect(sent("user_export.recovery_cleanup")).toHaveLength(0);
 
-  const answers = [{ commit: true, deliver: "abort" } as const, systemRefusal("forbidden", 403, "permission_denied"), null];
+  const answers = ["abort" as const, systemRefusal("forbidden", 403, "permission_denied"), null];
   userBackups.override = call => (call.operation === "user_export.recovery_cleanup" ? answers.shift()! : null);
   await file.getByRole("button").click();
   await button(dialog, en("exports.recovery.delete")).click();
