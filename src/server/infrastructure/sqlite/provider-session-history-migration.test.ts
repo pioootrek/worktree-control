@@ -157,8 +157,7 @@ describe("provider session history migration 39", () => {
     const reopened = openStoreAt49(f.path), backup = join(f.root, "new-backup");
     const exported = join(f.root, "logical-export");
     try {
-      // The owner session held every Knowledge permission, export included, without a grant row.
-      exportKnowledgeProject(reopened, legacyOwnerAuthority(identityFor(reopened), session), "kept", exported, join(f.root, "attachments"), actor, { applicationVersion: "test" });
+      await exportKnowledgeProject(reopened, "kept", exported, join(f.root, "attachments"), { applicationVersion: "test" });
       await createControllerBackup(reopened, backup, { applicationVersion: "test", attachmentDirectory: join(f.root, "attachments") });
     } finally { reopened.close(); }
     const restoredPath = join(f.root, "restored39", "state.sqlite3");
@@ -173,11 +172,10 @@ describe("provider session history migration 39", () => {
     createFencedDatabase(join(f.root, "logical.sqlite3"), 56);
     const target = openStoreAt(join(f.root, "logical.sqlite3"), 56);
     try {
-      const targetIdentity = identityFor(target);
       // Logical import requires explicit existing historical IDs and creates no identities or grants. The owner row is written as a released build left it.
       ownedFixtureDatabase(target).prepare("INSERT INTO remote_principals(id,kind,status) VALUES('owner','owner','revoked')").run();
       target.savePrincipal({ id: "agent", kind: "agent", status: "revoked" }, "fixture");
-      importKnowledgeProject(target, targetIdentity, exported, join(f.root, "target-attachments"), LEGACY_INSTALLATION_ACTOR);
+      await importKnowledgeProject(target, exported, join(f.root, "target-attachments"), { author: LEGACY_INSTALLATION_ACTOR });
       expect(target.listHistory("kept", "task", task.value.id, 25, 0).items[0]?.authenticationMethod).toBe("provider_session");
     } finally { target.close(); }
   });

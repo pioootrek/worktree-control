@@ -3,6 +3,7 @@ import { EXPECTED_TEST_RUN_IDS } from "../transports/test-run-expectations-fixtu
 import { EXPECTED_SYSTEM_IDS } from "../transports/system-expectations-fixture";
 import { EXPECTED_USER_BACKUP_IDS } from "../transports/user-backup-expectations-fixture";
 import { EXPECTED_VAULT_IDS } from "../transports/vault-expectations-fixture";
+import { EXPECTED_PROJECT_TRANSFER_IDS } from "../transports/project-transfer-expectations-fixture";
 import { chmodSync, existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -275,8 +276,9 @@ describe("composition", () => {
       "coordination.close", "coordination.open", "coordination.renew", "events.subscribe", ...EXPECTED_KNOWLEDGE_IDS, "project.archive", "project.create", "project.list",
       "project.restore", "project.status", "project.wait", "project.worktrees", "registration.attach", "registration.detach", "registration.move",
       "role.grant", "role.list", "role.revoke", "runtime.force_stop", "runtime.metrics", "runtime.restart", "runtime.start",
-      "runtime.stop", "runtime.switch", "session.describe", ...EXPECTED_CONFIGURATION_IDS, ...EXPECTED_TEST_RUN_IDS, ...EXPECTED_SYSTEM_IDS, ...EXPECTED_USER_BACKUP_IDS, ...EXPECTED_VAULT_IDS].sort();
-    expect(expected).toHaveLength(128);
+      "runtime.stop", "runtime.switch", "session.describe", ...EXPECTED_CONFIGURATION_IDS, ...EXPECTED_TEST_RUN_IDS, ...EXPECTED_SYSTEM_IDS, ...EXPECTED_USER_BACKUP_IDS, ...EXPECTED_VAULT_IDS,
+      ...EXPECTED_PROJECT_TRANSFER_IDS].sort();
+    expect(expected).toHaveLength(131);
     expect([...built.registry.ids()].sort()).toEqual(expected);
     expect("fingerprintKey" in built.runtime).toBe(false);
     expect("idempotency" in built.runtime).toBe(false);

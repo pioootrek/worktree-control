@@ -34,6 +34,16 @@ function memoryChangedOnlyByApproval(database: Database.Database, projectId: str
   return currentRevision > sinceRevision && row.total === currentRevision - sinceRevision && row.approvals === row.total;
 }
 
+/**
+ * Whether a project import wrote the history row. An import ends with a
+ * `project` row that counts the rows it wrote directly before it
+ * (`ProjectTransferQueries.write`).
+ */
+function importedHistory(database: Database.Database, projectId: string, id: number): boolean {
+  return database.prepare(`SELECT 1 FROM knowledge_history WHERE project_id = @projectId AND record_kind = 'project' AND record_id = @projectId AND id > @id
+    AND CASE WHEN json_valid(previous_json) THEN json_extract(previous_json, '$.import.historyRows') END >= id - @id LIMIT 1`).get({ projectId, id }) !== undefined;
+}
+
 /** Bounded reads on the controller's single connection; no write and no separate transaction. */
 export function collectTaskStateFacts(database: Database.Database, projectId: string, task: KnowledgeTask, state: TaskCurrentState): TaskStateFacts {
   const since = state.writtenAt;
@@ -92,10 +102,11 @@ export function collectTaskStateFacts(database: Database.Database, projectId: st
       const approved = database.prepare("SELECT authentication_method FROM knowledge_history WHERE project_id = ? AND record_kind = 'memory' AND record_id = ? AND operation = 'approved' ORDER BY id DESC LIMIT 1")
         .get(projectId, decision.decisionRef.id) as { authentication_method: TaskStateAuthenticationMethod } | undefined;
       const atRevision = approvedAtCurrentRevision
-        ? database.prepare("SELECT authentication_method FROM knowledge_history WHERE project_id = ? AND record_kind = 'memory' AND record_id = ? AND operation = 'approved' AND revision = ? ORDER BY id DESC LIMIT 1")
-          .get(projectId, decision.decisionRef.id, memory.revision) as { authentication_method: TaskStateAuthenticationMethod } | undefined
+        ? database.prepare("SELECT id, authentication_method FROM knowledge_history WHERE project_id = ? AND record_kind = 'memory' AND record_id = ? AND operation = 'approved' AND revision = ? ORDER BY id DESC LIMIT 1")
+          .get(projectId, decision.decisionRef.id, memory.revision) as { id: number; authentication_method: TaskStateAuthenticationMethod } | undefined
         : undefined;
-      decisionFacts = { approvedAtCurrentRevision, matchesReferencedRevision, approvalMethod: atRevision?.authentication_method ?? null, everApproved: Boolean(approved) };
+      decisionFacts = { approvedAtCurrentRevision, matchesReferencedRevision, approvalMethod: atRevision?.authentication_method ?? null,
+        approvalImported: atRevision !== undefined && importedHistory(database, projectId, atRevision.id), everApproved: Boolean(approved) };
     }
   }
 

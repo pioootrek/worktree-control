@@ -58,7 +58,7 @@ export const CLI_HELP = [
   "  admin-role         Operator installation admin role as JSON, lock-first (better-auth mode only):",
   "                     grant|revoke ACCOUNT_ID --expected-revision REV [--idempotency-key KEY]; REV is account get's adminRevision;",
   "                     offline, a key is refused before any write",
-  "  backup             Installation backups: create, restore, now, list, status, monitor, remote, export-project, import-project",
+  "  backup             Installation backups: create, restore, now, list, status, monitor, remote",
   "  doctor             Check Node.js, Git and the application state",
   "  test-run           OPERATION --input-stdin [--data-dir PATH] [--state-dir PATH] through the running controller",
   "                     test_run.enqueue, test_run.cancel (session required), test_run.read, test_run.wait, test_run.logs,",
@@ -86,6 +86,9 @@ export const CLI_HELP = [
   "                     user_backup.overview, user_backup.save, user_backup.status, user_backup.artifact,",
   "                     user_export.recovery_list, user_export.recovery_preview, user_export.recovery_cleanup",
   "                     Use --idempotency-key KEY for the writes. user_backup.artifact prints discussion content on standard output.",
+  "  transfer           One Knowledge project as a directory on this host, lock-first: export PROJECT_ID DIRECTORY,",
+  "                     create DIRECTORY (a project this installation does not have), import PROJECT_ID DIRECTORY (adds what the project",
+  "                     lacks and never overwrites); [--idempotency-key KEY], refused offline; every author must already exist",
   "  remote-verification  Offline provisioning as installation authority: anonymous in open mode, the installation token in token mode,",
   "                     refused in better-auth: provision --file FILE (agent callers), revoke-token --credential-id ID;",
   "                     worker recovery inspect/reconcile is unavailable without an owner session;",
@@ -147,6 +150,12 @@ export const USER_CLEANUP_REMOVED = "backup user-cleanup was removed. Use: user-
 
 export const MCP_DIAGNOSTICS_REMOVED = "mcp diagnostics was removed. Use: system diagnostics.mcp --input-stdin";
 
+/** The logical project transfer left `backup` with D3-10b. */
+export const REMOVED_BACKUP_ACTIONS: Readonly<Record<string, string>> = Object.freeze({
+  "export-project": "backup export-project was removed. Use: transfer export PROJECT_ID DIRECTORY",
+  "import-project": "backup import-project was removed. Use: transfer create DIRECTORY, or transfer import PROJECT_ID DIRECTORY",
+});
+
 /**
  * The refusal of a removed command, or null. The entry calls it before any path,
  * handoff check, lock, store, socket or network request: nothing is dispatched or aliased.
@@ -156,6 +165,7 @@ export function removedCommandRefusal(args: readonly string[]): string | null {
   if (command === "identity") return IDENTITY_REMOVED;
   if (command === "project") return Object.prototype.hasOwnProperty.call(REMOVED_PROJECT_ACTIONS, action) ? REMOVED_PROJECT_ACTIONS[action]! : PROJECT_REMOVED;
   if (command === "backup" && action === "user-cleanup") return USER_CLEANUP_REMOVED;
+  if (command === "backup" && Object.hasOwn(REMOVED_BACKUP_ACTIONS, action)) return REMOVED_BACKUP_ACTIONS[action]!;
   if (command === "mcp" && action === "diagnostics") return MCP_DIAGNOSTICS_REMOVED;
   return null;
 }

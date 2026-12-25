@@ -13,7 +13,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { IdentityService } from "@/server/modules/identity";
 import { AuthenticationService } from "@/server/modules/authentication";
-import { calculateHubImportPlanHash, exportKnowledgeProject, importKnowledgeProject, type HubImportMapping, type HubImportPlan } from "@/server/modules/knowledge";
+import { calculateHubImportPlanHash, DEFAULT_ATTACHMENT_LIMITS, exportKnowledgeProject, importKnowledgeProject, type HubImportMapping, type HubImportPlan } from "@/server/modules/knowledge";
 import { executeHubImport } from "@/server/modules/knowledge/hub-import-history-fixture";
 import { LegacyKnowledgeContentService } from "@/server/modules/knowledge/legacy-content-fixture";
 import { knowledgeContent } from "./fixtures/knowledge-content-fixture";
@@ -602,12 +602,12 @@ describe("K6b Hub import execution",()=>{
     expect(()=>execute(f.store,f.identity,f.installation,{plan:legacy,targetProjectId:"legacy",targetProjectName:"Legacy"})).toThrowError(expect.objectContaining({code:"invalid_request"}));expect(f.store.getKnowledgeProject("legacy")).toBeNull();f.store.close();
   });
 
-  it("round-trips imported memories and their original provenance",()=>{
+  it("round-trips imported memories and their original provenance",async()=>{
     const source=fixture(),comment=mapping("docs/backlog/feature/one.json#notes/0","task_note","historical_comment",{id:"one:note:0",text:"History",author:"Ada",date:"2026-09-13"});comment.legacyId="one:note:0";const report=plan([mapping("docs/backlog/notes/NOTE-one/note.json","note","memory",{id:"NOTE-one",title:"Decision",body:"Keep source",status:"archived",custom:{answer:42}}),mapping("docs/backlog/feature/one.json","task","task",{id:"one",title:"One"}),comment]);
     execute(source.store,source.identity,source.installation,{plan:report,targetProjectId:"portable",targetProjectName:"Portable"});
     const before=source.store.exportKnowledgeProject("portable")!,directory=join(source.root,"export");
-    exportKnowledgeProject(source.store,source.identity,"portable",directory,join(source.root,"attachments"),source.installation,{applicationVersion:"test",clock:()=>NOW}); source.store.close();
-    const target=fixture(); importKnowledgeProject(target.store,target.identity,directory,join(target.root,"attachments"),target.installation);
+    await exportKnowledgeProject(source.store, "portable", directory, join(source.root,"attachments"), {applicationVersion:"test",clock:()=>NOW}); source.store.close();
+    const target=fixture(); await importKnowledgeProject(target.store, directory, join(target.root,"attachments"), { author: target.installation });
     expect(target.store.exportKnowledgeProject("portable")?.importSources).toEqual(before.importSources);
     expect(target.store.searchKnowledge("portable",25,0,{legacyId:"one"}).items.map(hit=>hit.kind)).toEqual(["task","thread"]);
     expect(target.store.searchKnowledge("portable",25,0,{legacyId:"NOTE-one",includeInactive:true}).items.map(hit=>hit.kind)).toEqual(["memory"]);
@@ -746,7 +746,7 @@ describe("K6b Hub import execution",()=>{
     snapshot.tasks[0]!.description="Work";
     source.store.close();
 
-    const target=fixture();target.store.importKnowledgeProject(snapshot);
+    const target=fixture();target.store.importKnowledgeProject(snapshot,{destination:null,limits:DEFAULT_ATTACHMENT_LIMITS,author:target.installation,at:NOW});
     const updated=atCommit(plan([mapping("docs/backlog/done/DONE-one.json","done","task_completion",{id:"DONE-one",item_id:"one",title:"One",summary:"After"})]),"f".repeat(40));
     execute(target.store,target.identity,target.installation,{plan:updated,targetProjectId:"legacy-copy",targetProjectName:"Legacy copy",expectedTargetRevision:1});
     expect(target.store.exportKnowledgeProject("legacy-copy")!.importSources.find(row=>row.target_kind==="task_completion")?.mapping_version).toBe(2);

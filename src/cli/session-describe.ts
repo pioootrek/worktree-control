@@ -2,6 +2,7 @@ import type { TestRunMutationId } from "../shared/contracts/test-run-operations"
 import type { SystemMutationId } from "../shared/contracts/system-operations";
 import type { UserBackupMutationId } from "../shared/contracts/user-backup-operations";
 import type { VaultMutationId } from "../shared/contracts/vault-operations";
+import type { ProjectTransferId } from "../shared/contracts/project-transfer";
 import type { ConfigurationMutationId } from "../shared/contracts/configuration-operations";
 import { closeSync, openSync, readSync, writeSync } from "node:fs";
 import type { Readable } from "node:stream";
@@ -917,7 +918,7 @@ export type AccountProviderSeams = Pick<AuthenticationAdministrationOptions, "lo
 /** One retained mutation of the lock-first CLI. */
 interface LockFirstMutation {
   operation: `knowledge.${KnowledgeOperationCommandName}` | "account.create" | "account.disable" | TokenMutationId | RoleMutationId | AccountProviderOperationId
-    | ProjectMutationId | ClaimOperationId | RuntimeMutationId | ConfigurationMutationId | TestRunMutationId | SystemMutationId | UserBackupMutationId | VaultMutationId;
+    | ProjectMutationId | ClaimOperationId | RuntimeMutationId | ConfigurationMutationId | TestRunMutationId | SystemMutationId | UserBackupMutationId | VaultMutationId | ProjectTransferId;
   input: Record<string, unknown>;
   /** Sent as the `Idempotency-Key` header, or to the offline runner, which refuses it without retention. */
   key?: string;
@@ -927,6 +928,8 @@ interface LockFirstMutation {
   maxResponseBytes?: number;
   /** Offline only: compose the installation's Knowledge attachment storage ({@link offlineAttachments}). */
   attachments?: true;
+  /** Project transfers only (D3-10b), offline: the version an export records. */
+  applicationVersion?: string;
   /**
    * Account provider operations only (D3-1d). Offline, the same guarded
    * provider administration as `auth provider` is composed on this store under
@@ -953,6 +956,15 @@ export function runLifecycleMutation(mutation: Pick<LockFirstMutation, "input" |
   const online = operation === "runtime.force_stop" || operation === "claim.force_release" || operation === "test_run.admin_stop" ? "unbound"
     : operation.startsWith("claim.") || operation === "test_run.enqueue" || operation === "test_run.cancel" ? "required" : "optional";
   return runLockFirstMutation({ ...mutation, online }, paths, output, 15_000 + runtimeExtensionMs(operation, mutation.input));
+}
+
+/**
+ * A project transfer (D3-10b), lock-first. Its files may take minutes, so the
+ * socket and the offline run wait as long as the controller itself allows.
+ */
+export function runProjectTransfer(mutation: Pick<LockFirstMutation, "input" | "key" | "success" | "applicationVersion"> & { operation: ProjectTransferId },
+  paths: AppPaths, output: ThreadsCreateOutput): Promise<void> {
+  return runLockFirstMutation({ ...mutation, attachments: true }, paths, output, 15_000 + runtimeExtensionMs(mutation.operation));
 }
 
 /**
@@ -1031,14 +1043,14 @@ async function runLockFirstMutation(mutation: LockFirstMutation, paths: AppPaths
       logs: { controller() {} }, requestBudget: new AuthenticationRequestBudget(16, 4),
       projectReads: { placement: { statusSummary: () => ({ phase: "stopped", worktreePath: null, startedAt: null }) }, git: { listTrees: async () => [], worktreeDirty: async () => false } },
       eligibility: { controllerEligible: () => true, providerSessionEligible: () => false },
-      ...(attachments !== undefined ? { attachments } : {}), ...(projects !== null ? { projectMutations: projects.options } : {}) });
+      ...(attachments !== undefined ? { attachments, applicationVersion: mutation.applicationVersion } : {}), ...(projects !== null ? { projectMutations: projects.options } : {}) });
     const minted = await runtime.mintOffline({});
     if (!minted.ok) throw new SessionDescribeError(minted.error);
     if (!runtime.supported) throw localFailure("unknown_mode");
     const registered = runtime.registry.get(operation);
     if (!registered) throw new SessionDescribeError(publicError(new OperationError("not_found", "operation_not_found")));
     const released = await runtime.runner.mutationRelease(registered, minted.context, input, {
-      eligible: runtime.eligible, connected: () => true, deadline: Date.now() + 15_000,
+      eligible: runtime.eligible, connected: () => true, deadline: Date.now() + 15_000 + runtimeExtensionMs(operation, input),
       ...(key !== undefined ? { idempotencyKey: key } : {}),
       // Both writes happen inside the admitted phase that established them. A failed write of the
       // DTO is the runner's failed delivery, reported below with the runner's error and effect.

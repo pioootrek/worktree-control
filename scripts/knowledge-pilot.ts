@@ -6,8 +6,8 @@ import { join, resolve } from "node:path";
 import { acquireControllerLock } from "../src/server/controller-lock";
 import { createControllerBackup, restoreControllerBackup } from "../src/server/controller-backup";
 import { SqliteStateStore } from "../src/server/infrastructure/sqlite/sqlite-state-store";
-import { AuthenticationService, resolveControllerAuthentication } from "../src/server/modules/authentication";
-import { IdentityService, OPERATOR_PRINCIPAL_ID } from "../src/server/modules/identity";
+import { AuthenticationService } from "../src/server/modules/authentication";
+import { OPERATOR_PRINCIPAL_ID } from "../src/server/modules/identity";
 import { executeLocalHubImport, exportKnowledgeProject, HUB_IMPORT_OPERATOR_METHOD, HubImportLockError, importKnowledgeProject, planHubImport } from "../src/server/modules/knowledge";
 
 // Explicit inputs keep host paths and the live controller out of this exercise.
@@ -76,17 +76,9 @@ for (const run of [...identityRuns, refused, wrongCredential, accepted]) assert.
 const checks: string[] = ["CLI initializes token mode; the removed identity command is refused for every credential; offline remote-verification rejects missing and wrong credentials and authenticates the installation token without a write"];
 // The Hub import runs as the CLI's `knowledge execute-import` does (row 7.41): as the reserved operator with
 // `local_lock`, under this real held controller lock, with no credential, identity service or grant. The installation
-// token is used only by the credential probe above and by the logical transfer below, which stay installation acts.
+// token is used only by the credential probe above; the logical transfer below names the installation as its author.
 const lock = acquireControllerLock(join(root, "state/controller.lock"));
 let store = new SqliteStateStore(database);
-/** Resolves the installation token under the persisted mode, as every transport does; used for the logical transfer only. */
-function installationActor(current: SqliteStateStore) {
-  const authentication = new AuthenticationService(current);
-  const identity = new IdentityService(current, undefined, undefined, undefined, authentication);
-  const result = resolveControllerAuthentication({ authentication, identity }, { bearer: installationToken, legacySecretValid: () => false });
-  if (result?.kind !== "installation") throw new Error("The installation token was not accepted.");
-  return { identity, actor: result.actor };
-}
 try {
   assert.equal(new AuthenticationService(store).status().mode, "token");
   assert.deepEqual(store.listKnowledgeProjects(null, 10, 0).items, []); // The credential probe created no project.
@@ -201,16 +193,18 @@ try {
   assert.deepEqual(executeLocalHubImport(store, lock, input, undefined, sourceRead, sourceRead), publishedBatch);
   assert.deepEqual(store.exportKnowledgeProject(projectId), snapshot);
   checks.push("identical import under the held lock is a no-op without re-planning or source reads");
-  const { identity, actor } = installationActor(store);
-  const exported = exportKnowledgeProject(store, identity, projectId, join(root, "project-export"), attachments, actor, { applicationVersion: implementation });
+  const exported = await exportKnowledgeProject(store, projectId, join(root, "project-export"), attachments, { applicationVersion: implementation });
   assert.equal(exported.formatVersion, 2); // The snapshot names the reserved operator, so only format 2 carries it.
   // Logical exports intentionally exclude credentials: provide the same identity baseline separately.
   copyFileSync(join(root, "identity-baseline.sqlite3"), join(root, "logical-restore.sqlite3"));
   const restored = new SqliteStateStore(join(root, "logical-restore.sqlite3"));
   try {
-    const restoredActor = installationActor(restored);
-    importKnowledgeProject(restored, restoredActor.identity, join(root, "project-export"), join(root, "logical-attachments"), restoredActor.actor);
-    assert.deepEqual(restored.exportKnowledgeProject(projectId), snapshot);
+    await importKnowledgeProject(restored, join(root, "project-export"), join(root, "logical-attachments"), { author: { principalId: "installation", authenticationMethod: "installation_token" } });
+    const copy = restored.exportKnowledgeProject(projectId)!, importRow = copy.history.pop()!;
+    // The import adds one row of its own, by its caller, after the history it brought.
+    assert.deepEqual([importRow.record_kind, importRow.operation, importRow.principal_id, importRow.previous_json],
+      ["project", "created", "installation", JSON.stringify({ import: { historyRows: snapshot.history.length } })]);
+    assert.deepEqual(copy, { ...snapshot, requiredPrincipals: [...new Set([...snapshot.requiredPrincipals, "installation"])].sort() });
   } finally { restored.close(); }
   checks.push("installation logical export (format 2, naming the operator) and restore match the full snapshot with a separate identity baseline");
   await createControllerBackup(store, join(root, "controller-backup"), { applicationVersion: implementation, attachmentDirectory: attachments });

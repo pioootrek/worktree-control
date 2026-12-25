@@ -2066,7 +2066,7 @@ for (const catalogue of [FULL_TOOLS, OPERATION_TOOLS]) {
 const FORCE_OPERATIONS = ["claim.force_release", "runtime.force_stop"];
 /** D3-8b: the event stream is served on the API listener alone. */
 const EVENTS_SUBSCRIBE = "events.subscribe";
-const REGISTRY_OPERATIONS = 128, COORDINATION_OPERATIONS = 3;
+const REGISTRY_OPERATIONS = 131, COORDINATION_OPERATIONS = 3;
 assert.equal(FULL_TOOLS.length + COORDINATION_OPERATIONS + FORCE_OPERATIONS.length + 1, REGISTRY_OPERATIONS);
 assert.deepEqual(FULL_TOOLS.filter(name => name.startsWith("knowledge_")), KNOWLEDGE_TOOLS, "Full authority lists all 32 Knowledge tools.");
 assert.deepEqual(OPERATION_TOOLS.filter(name => name.startsWith("knowledge_")), KNOWLEDGE_TOOLS.filter(name => !KNOWLEDGE_FULL_AUTHORITY_TOOLS.includes(name)),
@@ -2174,6 +2174,8 @@ const MISSING_PROJECT_MUTATION_INPUTS = Object.freeze({
 });
 /** D3-3b evidence: labels, surfaces and outcomes only, never a path, a token or a record body. */
 const projectMutationEvidence = { worker: [], installed: null };
+/** D3-10b: served on the private socket and offline alone, because their input is a path on this host. */
+const TRANSFER_OPERATIONS = ["knowledge.project_export", "knowledge.project_import", "project.create_from_import"];
 /** The retained account records: caller key, principal and state. */
 const accountRecords = () => observe(db => db.prepare("SELECT idempotency_key AS key, principal, state FROM operation_idempotency WHERE operation_id LIKE 'account.%' ORDER BY idempotency_key, principal").all());
 /** What nothing but an account write changes: the accounts, every account grant, the account audit and the account records. */
@@ -4017,6 +4019,73 @@ async function interruptedWriteAcceptance({ maintenanceBackups }) {
   });
 }
 /**
+ * D3-10b: one Knowledge project as a directory on this host, between two installations of the installed package. The
+ * running controller exports it through the private socket; an empty installation creates it offline, and a second
+ * import adds nothing. The operator is the only author, and every installation has that principal. A tampered bundle
+ * and one with a project ID outside the grammar leave the second installation as it was.
+ */
+async function projectTransfersInstalled() {
+  const knowledgeWrite = async (operation, value) => (await json(currentCli, ["knowledge", operation, "--json", JSON.stringify(value)])).value;
+  const transferTables = ["knowledge_projects", "knowledge_threads", "knowledge_replies", "knowledge_tasks", "knowledge_memories", "knowledge_relations",
+    "knowledge_attachments", "knowledge_import_sources", "knowledge_history", "controller_audit_events"];
+  const written = () => observe(db => transferTables.map(table => [table, db.prepare(`SELECT count(*) n FROM ${table}`).get().n]));
+  const directory = join(root, "transfer-bundle"), bytes = Buffer.from("Bytes of the installed project transfer.\n", "utf8"), sha256 = digest(bytes);
+  let projectId, taskId, exported;
+  await start();
+  try {
+    projectId = (await json(currentCli, ["projects", "create", "--name", "Installed transfer"])).project.projectId;
+    const task = await knowledgeWrite("create_task", { projectId, title: "Transferred task", description: "Written before the export." }); taskId = task.id;
+    const memory = await knowledgeWrite("create_memory", { projectId, title: "Transferred memory", body: "Written before the export.", category: "decision", tags: ["installed"],
+      legacyId: null, sources: [{ kind: "task", id: taskId, revision: task.revision }] });
+    await knowledgeWrite("approve_memory", { projectId, memoryId: memory.id, expectedRevision: memory.revision });
+    await knowledgeWrite("create_attachment", { projectId, recordKind: "task", recordId: taskId, filename: "transfer.txt", mediaType: "text/plain", dataBase64: bytes.toString("base64"), sha256 });
+    const args = ["transfer", "export", projectId, directory, "--idempotency-key", "installed-transfer-export"];
+    exported = await json(currentCli, args);
+    assert.deepEqual(await json(currentCli, args), exported, "The keyed export replays and leaves its directory alone.");
+    assert.deepEqual(await refusal(currentCli, ["transfer", "export", projectId, directory]), mutationRefusal("export_destination_exists", "conflict", 409), "An export never replaces a directory.");
+  } finally { await stop(); }
+  assert.deepEqual(Object.keys(exported).sort(), ["bytes", "counts", "format", "projectId"]); assert.equal(exported.projectId, projectId);
+  assert.deepEqual([exported.counts.tasks, exported.counts.memories, exported.counts.attachments, exported.counts.threads], [1, 1, 1, 0]);
+  assert.deepEqual((await readdir(directory)).sort(), ["attachments", "manifest.json", "project.json"]);
+  assert.equal((await lstat(directory)).mode & 0o777, 0o700, "The bundle's directory is private.");
+  for (const file of ["manifest.json", "project.json", `attachments/${sha256.slice(0, 2)}/${sha256}`]) assert.equal((await lstat(join(directory, file))).mode & 0o777, 0o600, "The bundle's files are private.");
+
+  const tampered = join(root, "transfer-tampered"), badId = join(root, "transfer-bad-id");
+  for (const copy of [tampered, badId]) await cp(directory, copy, { recursive: true });
+  await writeFile(join(tampered, "attachments", sha256.slice(0, 2), sha256), Buffer.alloc(bytes.length, 1));
+  // Size and digest stay right, so only the ID is wrong.
+  const invalidId = "-" + projectId.slice(1), data = (await readFile(join(badId, "project.json"), "utf8")).replaceAll(projectId, invalidId);
+  await writeFile(join(badId, "project.json"), data);
+  const manifest = JSON.parse(await readFile(join(badId, "manifest.json"), "utf8"));
+  await writeFile(join(badId, "manifest.json"), JSON.stringify({ ...manifest, projectId: invalidId, data: { ...manifest.data, size: Buffer.byteLength(data), sha256: digest(data) } }));
+
+  const originalArgs = directoryArgs;
+  directoryArgs = ["--data-dir", join(root, "transfer-data"), "--state-dir", join(root, "transfer-state")];
+  await mkdir(directoryArgs[1], { mode: 0o700 }); await mkdir(directoryArgs[3], { mode: 0o700 });
+  try {
+    // The first command of the empty installation initializes its database.
+    await json(currentCli, ["auth", "token", "generate"]);
+    const empty = written();
+    assert.deepEqual(await refusal(currentCli, ["transfer", "create", tampered]), mutationRefusal("bundle_integrity", "invalid_request", 400), "A changed attachment is refused.");
+    assert.deepEqual(await refusal(currentCli, ["transfer", "create", badId]), mutationRefusal("bundle_invalid", "invalid_request", 400), "A project ID outside the grammar is refused.");
+    assert.deepEqual(await refusal(currentCli, ["transfer", "create", directory, "--idempotency-key", "installed-transfer-offline"]),
+      mutationRefusal("idempotency_unavailable", "unavailable", 503), "An offline write has no retention.");
+    assert.deepEqual(written(), empty, "The refused imports wrote nothing.");
+    assert.deepEqual(await json(currentCli, ["transfer", "create", directory]), exported, "The created project holds what the export counted.");
+    const created = written();
+    const again = await json(currentCli, ["transfer", "import", projectId, directory]);
+    assert(Object.values(again.added).every(count => count === 0), "A second import adds nothing.");
+    assert.deepEqual([again.present.tasks, again.present.memories, again.present.attachments], [1, 1, 1], "It finds every record already there.");
+    assert.deepEqual(await refusal(currentCli, ["transfer", "create", directory]), mutationRefusal("project_exists", "conflict", 409), "A project is created once.");
+    assert.deepEqual(await refusal(currentCli, ["transfer", "import", projectId, tampered]), mutationRefusal("bundle_integrity", "invalid_request", 400));
+    assert.deepEqual(written(), created, "The second import and the refusals wrote nothing.");
+    assert.equal((await json(currentCli, ["knowledge", "task", "--json", JSON.stringify({ projectId, taskId })])).title, "Transferred task");
+    assert.deepEqual(ownerLocks(), [false, false], "The offline transfers left no lock.");
+  } finally { directoryArgs = originalArgs; }
+  return { operations: TRANSFER_OPERATIONS, export: "cli-socket/token, keyed and replayed", create: "cli-offline in an empty installation", import: "cli-offline, every record already present",
+    refusals: ["export_destination_exists", "bundle_integrity", "bundle_invalid", "idempotency_unavailable", "project_exists"] };
+}
+/**
  * D3-3b on the installed package, self-contained on two synthetic repositories and two projects of its own: the six
  * project and registration mutations on every surface that serves them (the offline and connected CLI, the private
  * socket, the API and /mcp/operations; the worker listener refuses them in operationWorker). Entered and left with the
@@ -4984,6 +5053,7 @@ try {
     if (!fresh) currentAgentCredential = renewed;
   });
   await step("project-registration-writes-installed-on-every-surface", () => projectMutationsInstalled({ installationToken: installation.token, agentToken: roleAgent.token }));
+  const projectTransferEvidence = await step("project-transfer-between-two-installations", projectTransfersInstalled);
   roleFixture = { projectId: knowledge.id, neighbourId: neighbourKnowledge.id, agent: roleAgent, otherAgentId: oldAgent.id, usage: credentialUsage(roleAgent.id), offlineRevision: null };
   assert.deepEqual(roleFixture.usage.map(row => [row.id, row.status]), [[roleAgent.credentialId, "active"]], "The role agent holds exactly its one ordinary token.");
   await step("protected-rbac-selection-and-real-restart", async () => {
@@ -5827,6 +5897,7 @@ try {
       archived: "archived projects participate and are counted per caller in archivedVisible; the fixture archives no project itself", refusal: "JSON-RPC -32000, data = public error" },
     knowledge: knowledgeEvidence,
     projectMutations: { tools: PROJECT_MUTATION_TOOLS, catalogue: { full: FULL_TOOLS.length, agent: OPERATION_TOOLS.length }, registry: REGISTRY_OPERATIONS, ...projectMutationEvidence },
+    projectTransfers: projectTransferEvidence,
     testRuns: { tools: TEST_RUN_TOOLS, cli: "test-run OPERATION --input-stdin [--idempotency-key KEY]", ...testRunEvidence },
     system: { tools: SYSTEM_TOOLS, cli: "system OPERATION --input-stdin [--idempotency-key KEY]", ...systemEvidence },
     events: { operation: EVENTS_SUBSCRIBE, ...eventEvidence },

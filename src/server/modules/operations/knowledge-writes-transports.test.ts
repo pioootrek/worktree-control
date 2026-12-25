@@ -3,6 +3,7 @@ import { CAPACITY_TOOLS, DIAGNOSTIC_TOOLS, RUNTIME_LOGS_TOOLS, STORAGE_TOOLS } f
 import { TEST_RUN_TOOLS } from "@/server/transports/test-run-expectations-fixture";
 import { USER_BACKUP_TOOLS } from "@/server/transports/user-backup-expectations-fixture";
 import { VAULT_TOOLS } from "@/server/transports/vault-expectations-fixture";
+import { EXPECTED_PROJECT_TRANSFER_IDS } from "@/server/transports/project-transfer-expectations-fixture";
 import { CONFIG_TOOLS, PROFILE_TOOLS, TEST_CONFIG_TOOLS } from "./configuration-expectations-fixture";
 import { writeFileSync } from "node:fs";
 import { createServer, request as httpRequest, type IncomingMessage, type Server as HttpServer, type ServerResponse } from "node:http";
@@ -704,15 +705,19 @@ describe("knowledge.create_thread on MCP", () => {
       // D3-10: the schedule write and the cleanup of an export's files.
       "user_backup.save": { projectId: "project-a", scope: "knowledge-discussions", targetId: "local", enabled: true, intervalSeconds: 60, retainCount: 1, retainDays: 1 },
       "user_export.recovery_cleanup": { executionId: CLAIM_ID, confirmation: "0".repeat(64) },
+      // D3-10b: the project transfers, on the private socket and offline alone.
+      "knowledge.project_export": { projectId: "project-a", directory: "/bundle" },
+      "knowledge.project_import": { projectId: "project-a", directory: "/bundle" },
+      "project.create_from_import": { directory: "/bundle" },
     };
-    const offMcp = ["claim.force_release", "runtime.force_stop"];
+    const offMcp = ["claim.force_release", "runtime.force_stop", ...EXPECTED_PROJECT_TRANSFER_IDS];
     const mutations = t.built.registry.idsOn("mcp").filter(id => t.built.supported && t.built.registry.get(id)?.kind === "mutation");
     for (const id of ["claim.acquire", "claim.release", "claim.renew", "coordination.close", "coordination.open", "coordination.renew", "knowledge.create_thread",
       ...EXPECTED_KNOWLEDGE_CONTENT_WRITES, ...EXPECTED_KNOWLEDGE_ATTACHMENT_WRITES, "project.archive", "project.create", "project.restore", "registration.attach",
       "registration.detach", "registration.move", "runtime.restart", "runtime.start", "runtime.stop", "runtime.switch"]) expect(mutations, id).toContain(id);
-    expect(Object.keys(valid)).toHaveLength(67);
+    expect(Object.keys(valid)).toHaveLength(70);
     expect(Object.keys(valid).filter(id => !offMcp.includes(id)).sort()).toEqual(mutations);
-    // The two forced mutations are registered, mutations, and off MCP; their parse refuses the reserved name as well.
+    // The two forced mutations and the transfers are registered, mutations, and off MCP; their parse refuses the reserved name as well.
     for (const id of offMcp) {
       expect(t.built.registry.get(id)?.kind, id).toBe("mutation");
       expect(t.built.registry.availableOn(id, "mcp"), id).toBe(false);

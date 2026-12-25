@@ -202,7 +202,7 @@ describe("Knowledge logical capacity and evidence preflight", () => {
     }
   });
 
-  it("imports → uploads → exports WinPath-sized logical records without dropping references or history", () => {
+  it("imports → uploads → exports WinPath-sized logical records without dropping references or history", async () => {
     const f = fixture(DEFAULT_ATTACHMENT_LIMITS), original = f.store.exportKnowledgeProject(f.project.id)!;
     const firstSize = Math.floor(183705590 / 1300), lastSize = 183705590 - firstSize * 1299;
     const objects = [Buffer.alloc(firstSize, 1), Buffer.alloc(lastSize, 2)];
@@ -212,20 +212,21 @@ describe("Knowledge logical capacity and evidence preflight", () => {
       return { id: `imported-${index}`, project_id: f.project.id, record_kind: "task", record_id: f.task.id, filename: `proof-${index}.bin`, media_type: "application/octet-stream", size: bytes.byteLength, sha256: sha(bytes), created_by: f.writer.principalId, created_at: "2026-10-04T21:00:00.000Z" };
     }) };
     const source = join(f.root, "source");
-    exportKnowledgeProject({ ...f.store, schemaVersion: () => f.store.schemaVersion(), exportKnowledgeProject: () => snapshot }, f.identity, f.project.id, source, f.directory, f.writer, { applicationVersion: "test" });
+    await exportKnowledgeProject({ ...f.store, schemaVersion: () => f.store.schemaVersion(), exportKnowledgeProject: () => snapshot }, f.project.id, source, f.directory, { applicationVersion: "test" });
     const target = fixture(DEFAULT_ATTACHMENT_LIMITS);
-    importKnowledgeProject(target.store, target.identity, source, target.directory, target.installation);
+    await importKnowledgeProject(target.store, source, target.directory, { author: target.installation });
     target.legacy.grant(target.writer.principalId, f.project.id, ["attachments:read", "attachments:write", "knowledge:export"]);
     const service = new KnowledgeAttachmentService(target.store, target.identity, target.directory);
     expect(service.policy(f.project.id, target.writer).used).toEqual({ bytes: 183705590, files: 1300 });
     service.upload(f.project.id, "task", f.task.id, { filename: "new-proof.txt", mediaType: "text/plain", data: Buffer.from("new evidence"), idempotencyKey: "new-proof" }, target.writer);
     const destination = join(target.root, "export");
-    const manifest = exportKnowledgeProject(target.store, target.identity, f.project.id, destination, target.directory, target.writer, { applicationVersion: "test" });
+    const manifest = await exportKnowledgeProject(target.store, f.project.id, destination, target.directory, { applicationVersion: "test" });
     expect(manifest.counts.attachments).toBe(1301);
     const roundtrip = JSON.parse(readFileSync(join(destination, "project.json"), "utf8"));
     expect(roundtrip.attachments.filter((row: { id: string }) => row.id.startsWith("imported-"))).toEqual(snapshot.attachments.sort((a, b) => a.id.localeCompare(b.id)));
-    expect(roundtrip.history).toEqual(snapshot.history);
+    // The import's own entry follows the imported history.
+    expect(roundtrip.history.slice(0, -1)).toEqual(snapshot.history);
     expect(manifest.attachments).toHaveLength(3); // physical objects are deduplicated; quota is not.
-    expect(() => exportKnowledgeProject(target.store, target.identity, f.project.id, join(target.root, "low-export"), target.directory, target.writer, { applicationVersion: "test", limits: { fileBytes: 10485760, projectBytes: 104857600, projectFiles: 1000 } })).toThrowError(expect.objectContaining({ details: expect.objectContaining({ violations: expect.arrayContaining([expect.objectContaining({ constraint: "projectBytes" }), expect.objectContaining({ constraint: "projectFiles" })]) }) }));
+    await expect(exportKnowledgeProject(target.store, f.project.id, join(target.root, "low-export"), target.directory, { applicationVersion: "test", limits: { fileBytes: 10485760, projectBytes: 104857600, projectFiles: 1000 } })).rejects.toThrowError(expect.objectContaining({ details: expect.objectContaining({ violations: expect.arrayContaining([expect.objectContaining({ constraint: "projectBytes" }), expect.objectContaining({ constraint: "projectFiles" })]) }) }));
   });
 });
