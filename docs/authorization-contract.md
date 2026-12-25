@@ -3569,7 +3569,7 @@ idempotency record, so no import writes one from it. An imported approval is
 | Import or create, after it and before the transaction ends | As above | `outcome_unknown` | Runs again |
 | Import or create, after the transaction | The complete import | `outcome_unknown` | Import: everything is `present`. Create: `project_exists` |
 
-An export is refused in the data directory and among the attachment objects,
+An export is refused in the data and state directories and among the attachment objects,
 also through a symbolic link. If another process takes the export's name between the last
 check and the rename, a file or a directory with content stays and the answer
 is `outcome_unknown` with `transfer_failed`. An empty directory is replaced,

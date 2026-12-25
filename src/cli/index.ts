@@ -537,7 +537,8 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
     // project.wait (D3-3c) takes the service's one wait pool: its counts, epoch and shutdown are shared with run waits.
     projectReads: { placement: processes, git, waitPool: service.statusWaitPool() }, knowledge: { changed: events.publishKnowledge },
     // The attachment family (D3-2c) over this controller's object directory and installed policy.
-    attachments: { objectDirectory: paths.knowledgeAttachmentDirectory, limits: knowledgeLimits }, applicationVersion: packageJson.version,
+    attachments: { objectDirectory: paths.knowledgeAttachmentDirectory, limits: knowledgeLimits },
+    projectTransfer: { applicationVersion: packageJson.version, stateDirectory: paths.stateDirectory },
     testRuns: testRunPorts(store, { jobs: tests, git, service, logs }),
     system: systemPorts(store, { lifecycle, git, processes, storage, godotWeb, logs,
       directories: new DirectoryBrowser(option("--browse-root") ?? homedir()),

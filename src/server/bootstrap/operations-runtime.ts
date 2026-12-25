@@ -150,11 +150,12 @@ export interface OperationsRuntimeOptions {
    */
   attachments?: KnowledgeAttachmentConfiguration;
   /**
-   * The version an export records in its manifest (D3-10b). The three transfer
+   * The project transfer (D3-10b): the version an export records in its
+   * manifest, and the state directory, where no export may lie. The three
    * operations also need `attachments`; without both they stay registered and
    * answer `unavailable`/`transfer_unavailable` before any file or effect.
    */
-  applicationVersion?: string;
+  projectTransfer?: { applicationVersion: string; stateDirectory: string };
   /**
    * The provider port of `account.enroll` and `account.recover` (D3-1d):
    * `accountProviderPort()` of the provider administration on this store
@@ -436,9 +437,9 @@ export function buildOperationsRuntime(options: OperationsRuntimeOptions) {
   for (const operation of Object.values(knowledgeAttachments)) registry.register(operation);
   // The project transfer (D3-10b), on the private socket and offline alone. A created project is published as
   // `project.create` publishes one, an import into an existing project as any Knowledge write.
-  const { attachments: storage, applicationVersion } = options;
-  const transfers = createProjectTransferOperations(storage === undefined || applicationVersion === undefined ? undefined
-    : projectTransferPorts(store, { storage, applicationVersion, now, logs, knowledgeChanged,
+  const { attachments: storage, projectTransfer } = options;
+  const transfers = createProjectTransferOperations(storage === undefined || projectTransfer === undefined ? undefined
+    : projectTransferPorts(store, { ...projectTransfer, storage, now, logs, knowledgeChanged,
       projectCreated: (projectId, operationId) => {
         try { Promise.resolve(configuredMutations?.changed(projectId, null, operationId)).catch(() => undefined); } catch { /* A missed refresh never changes the outcome. */ }
       } }));

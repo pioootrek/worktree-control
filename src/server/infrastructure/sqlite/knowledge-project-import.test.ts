@@ -182,8 +182,8 @@ describe("what a bundle's columns may name", () => {
     ["two IDs that SQLite would store as one", (snapshot, counts) => {
       snapshot.threads!.push({ ...snapshot.threads![0], id: "\ud800" }, { ...snapshot.threads![0], id: "\ud801" }); counts.threads! += 2;
     }],
-    ["an unpaired surrogate escaped in nested JSON", snapshot => { snapshot.memories![0]!.tags_json = '["\\ud800"]'; }],
-    ["an unpaired surrogate in a nested key", snapshot => { snapshot.history![0]!.previous_json = '{"a":[{"\\udfff":1}]}'; }],
+    ["an unpaired surrogate itself inside a JSON column", snapshot => { snapshot.memories![0]!.tags_json = '["\ud800"]'; }],
+    ...["constructor", "toString", "__proto__", "import_metadata", null].map(kind => [`a Hub source of the kind ${kind}, which names no record`, withSource({ target_kind: kind })] as const),
   ];
 
   it("refuses every reference out of the project and every text SQLite would change, before anything is written", async () => {

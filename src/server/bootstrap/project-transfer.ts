@@ -14,6 +14,8 @@ export interface ProjectTransferOptions {
   storage: KnowledgeAttachmentConfiguration;
   /** Recorded in the manifest of an export. */
   applicationVersion: string;
+  /** The controller's state directory. An export is refused in it, as in the data directory. */
+  stateDirectory: string;
   now(): number;
   logs: Pick<LogWriter, "controller">;
   /** The publishers of `project.create` and of the Knowledge writes. */
@@ -76,7 +78,7 @@ export function projectTransferPorts(store: SqliteStateStore, options: ProjectTr
       try {
         if (operation === "knowledge.project_export") {
           const prepared = await prepareProjectExport(store, input.projectId, input.directory, objectDirectory, { ...transfer, applicationVersion: options.applicationVersion,
-            dataDirectory: dirname(store.canonicalDatabasePath) });
+            closedDirectories: [dirname(store.canonicalDatabasePath), options.stateDirectory] });
           return {
             complete: completing(({ commit }) => { prepared.publish(commit); return result(prepared.manifest); }),
             release() {

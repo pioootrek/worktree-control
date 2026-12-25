@@ -57,7 +57,7 @@ async function installation(mode: Mode = "open", source = false) {
     changed: (projectId: string, _registrationId: string | null, operationId: string) => { published.push({ created: projectId, operationId }); },
   } as unknown as ConfiguredProjectMutationOptions;
   const compose = () => {
-    const built = buildOperationsRuntime({ ...f.runtimeOptions(), projectMutations, applicationVersion: "test",
+    const built = buildOperationsRuntime({ ...f.runtimeOptions(), projectMutations, projectTransfer: { applicationVersion: "test", stateDirectory: f.paths.stateDirectory },
       attachments: { objectDirectory: objects, limits: DEFAULT_ATTACHMENT_LIMITS },
       knowledge: { changed: projectId => { published.push({ changed: projectId }); } } });
     if (!built.supported) throw new Error("expected a supported mode");
@@ -248,7 +248,7 @@ describe("a transfer whose authority or caller goes away", () => {
 
 describe("a transfer that fails past its commit point", () => {
   it.each([
-    ["a directory with something in it", (path: string) => mkdirSync(join(path, "taken"), { recursive: true }), (path: string) => readdirSync(path)[0]],
+    ["a directory with something in it", (path: string) => mkdirSync(join(path, "taken"), { recursive: true }), (path: string) => readdirSync(path).join("/")],
     ["a file", (path: string) => writeFileSync(path, "taken"), (path: string) => readFileSync(path, "utf8")],
   ])("answers an export's unknown outcome when %s takes its name after the last check, leaves that alone, and a new key exports", async (_name, take, taken) => {
     const { source } = await bundle(), directory = place(source, "bundle-late"), whole = source.operation(EXPORT);
@@ -382,10 +382,12 @@ describe("transfer refusals", () => {
     expect(readdirSync(closed)).toEqual([]);
     expect(readFileSync(file, "utf8")).toBe("kept");
     // The controller's own directories, by their name, through a link and by an attachment object's future path.
-    const { dataDirectory } = source.f.paths, link = place(source, "own-data"), own = () => readdirSync(dataDirectory, { recursive: true }).filter(name => String(name).includes("bundle") || String(name).includes(".partial-"));
-    symlinkSync(dataDirectory, link);
+    const { dataDirectory, stateDirectory } = source.f.paths, link = place(source, "own-data"), stateLink = place(source, "own-state");
+    mkdirSync(stateDirectory, { recursive: true, mode: 0o700 });
+    const own = () => [dataDirectory, stateDirectory].flatMap(directory => readdirSync(directory, { recursive: true })).filter(name => String(name).includes("bundle") || String(name).includes(".partial-"));
+    symlinkSync(dataDirectory, link); symlinkSync(stateDirectory, stateLink);
     mkdirSync(join(source.objects, "ab"), { recursive: true, mode: 0o700 });
-    for (const path of [join(dataDirectory, "bundle-own"), join(link, "bundle-own"), join(source.objects, "bundle-own"), join(source.objects, "ab", "ab".repeat(32))]) {
+    for (const path of [join(dataDirectory, "bundle-own"), join(link, "bundle-own"), join(stateDirectory, "bundle-own"), join(stateLink, "bundle-own"), join(source.objects, "bundle-own"), join(source.objects, "ab", "ab".repeat(32))]) {
       expect(await source.run(EXPORT, { projectId: PROJECT, directory: path }), path).toMatchObject(refused("invalid_request", "transfer_directory_unusable"));
     }
     expect(own()).toEqual([]);

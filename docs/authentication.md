@@ -721,7 +721,7 @@ refused before anything is written. The controller runs one transfer at a time.
 
 | Reason | Meaning |
 | --- | --- |
-| `transfer_directory_unusable` | The directory, or for an export its parent, is missing or not a directory, or an export would lie in the controller's own data directory |
+| `transfer_directory_unusable` | The directory, or for an export its parent, is missing or not a directory, or an export would lie in the controller's own data or state directory |
 | `export_destination_exists` | Something already has the export's name |
 | `project_not_exportable` | A stored record would not pass the importer's checks |
 | `bundle_unsupported` | The format is unknown or comes from a newer schema |

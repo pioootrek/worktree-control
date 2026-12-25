@@ -615,6 +615,35 @@ describe("K6b Hub import execution",()=>{
     const thread=target.store.listThreads("portable",25,0).items[0]!;expect(target.store.listReplies("portable",thread.id,25,0).items[0]?.historicalImport).toEqual({sourceAttribution:"verified",sourceAuthor:"Ada",sourceDate:"2026-09-13",sourceDateStatus:"valid",sourceOrder:"verified"}); target.store.close();
   });
 
+  it("round-trips the unpaired surrogates that a Hub import and a later change keep escaped in JSON columns",async()=>{
+    // The text of a file cut in the middle of an emoji. SQLite replaces it in a plain column; in JSON it is the ASCII escape.
+    const cut="cut \ud83d",source=fixture(),report=plan([
+      mapping("docs/backlog/notes/NOTE-cut/note.json","note","memory",{id:"NOTE-cut",title:cut,body:cut,tags:[cut],[cut]:cut}),
+      mapping("docs/backlog/feature/one.json","task","task",{id:"one",title:cut,status:"open"}),
+    ]);
+    execute(source.store,source.identity,source.installation,{plan:report,targetProjectId:"portable",targetProjectName:"Portable"});
+    const imported=source.store.listMemories("portable",25,0,"",true).items[0]!;
+    knowledgeContent(source.store,{author:{principalId:source.installation.principalId,authenticationMethod:"installation_token"},clock:()=>NOW})
+      .run("archive_memory",{projectId:"portable",memoryId:imported.id,expectedRevision:imported.revision});
+    const before=source.store.exportKnowledgeProject("portable")!;
+    expect(before.memories[0]).toMatchObject({title:"cut \ufffd",body:"cut \ufffd",tags_json:'["cut \\ud83d"]'});
+    expect(before.history.filter(row=>row.record_id===imported.id&&String(row.previous_json).includes("cut \\ud83d"))).toHaveLength(1);
+    expect(before.importSources.map(row=>String(row.original_payload_json).includes("cut \\ud83d"))).toEqual([true,true]);
+
+    const directory=join(source.root,"export"),target=fixture(),objects=join(target.root,"attachments");
+    await exportKnowledgeProject(source.store,"portable",directory,join(source.root,"attachments"),{applicationVersion:"test",clock:()=>NOW});
+    await importKnowledgeProject(target.store,directory,objects,{author:target.installation});
+    // Every row is the source's; the import adds one history entry of its own at the end.
+    const after=target.store.exportKnowledgeProject("portable")!;
+    expect({...after,history:after.history.slice(0,-1)}).toEqual(before);
+    const reads=({store}:typeof source)=>({memory:store.getMemory("portable",imported.id),list:store.listMemories("portable",25,0,"",true),
+      search:["cut","\ufffd"].map(query=>store.searchKnowledge("portable",25,0,{query,includeInactive:true})),tag:store.searchKnowledge("portable",25,0,{tag:cut,includeInactive:true}),
+      history:store.listHistory("portable","memory",imported.id,25,0,true).items.map(({id,...entry})=>{void id;return entry;})});
+    expect(reads(target)).toEqual(reads(source));
+    expect(reads(target).memory?.tags).toEqual([cut]);
+    source.store.close();target.store.close();
+  });
+
   it("projects only proven current imported note bodies across detail, list and search",()=>{
     const f=fixture(),report=plan([
       mapping("docs/backlog/notes/NOTE-text/note.json","note","memory",{id:"NOTE-text",title:"Text",body:"  Plain note  "}),

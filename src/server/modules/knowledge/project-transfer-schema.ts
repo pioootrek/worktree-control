@@ -14,12 +14,9 @@ function wellFormed(value: unknown): boolean {
   if (value === null || typeof value !== "object") return true;
   return Array.isArray(value) ? value.every(item => wellFormed(item)) : Object.entries(value).every(([key, item]) => wellFormed(key) && wellFormed(item));
 }
-/** Whether `text` is JSON of `schema`. An escape in it can hide an unpaired surrogate from a check of the text alone. */
+/** Whether `text` is JSON of `schema`. An unpaired surrogate escaped in it is allowed: its text is ASCII, SQLite keeps it, and a Hub import can write one. */
 function nested(schema: z.ZodType, text: string): boolean {
-  try {
-    const value: unknown = JSON.parse(text);
-    return schema.safeParse(value).success && wellFormed(value);
-  } catch { return false; }
+  try { return schema.safeParse(JSON.parse(text)).success; } catch { return false; }
 }
 const json = (schema: z.ZodType) => z.string().refine(value => nested(schema, value), "Invalid nested JSON.");
 const nullableJson = (schema: z.ZodType) => z.string().nullable().refine(value => value === null || nested(schema, value), "Invalid nested JSON.");

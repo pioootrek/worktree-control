@@ -541,8 +541,9 @@ refuses a file whose size changed meanwhile. The project ID must follow the
 Every row of the bundle, history included, must belong to the bundle's
 project. Replies, relations, attachments, memory sources, Hub sources and
 history entries must name records of the bundle. Text with an
-unpaired surrogate is refused, also inside nested JSON, because SQLite would
-store another character. These checks run before the commit point, and the
+unpaired surrogate is refused, because SQLite would store another character.
+Escaped inside a JSON column it is kept: a Hub import can write it there, and
+SQLite stores the escape unchanged. These checks run before the commit point, and the
 transaction repeats those on projects, IDs and unique keys. A bad bundle is
 therefore a refusal without an effect.
 

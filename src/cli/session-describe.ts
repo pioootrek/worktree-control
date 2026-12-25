@@ -1043,7 +1043,8 @@ async function runLockFirstMutation(mutation: LockFirstMutation, paths: AppPaths
       logs: { controller() {} }, requestBudget: new AuthenticationRequestBudget(16, 4),
       projectReads: { placement: { statusSummary: () => ({ phase: "stopped", worktreePath: null, startedAt: null }) }, git: { listTrees: async () => [], worktreeDirty: async () => false } },
       eligibility: { controllerEligible: () => true, providerSessionEligible: () => false },
-      ...(attachments !== undefined ? { attachments, applicationVersion: mutation.applicationVersion } : {}), ...(projects !== null ? { projectMutations: projects.options } : {}) });
+      ...(attachments !== undefined ? { attachments } : {}),
+      ...(mutation.applicationVersion !== undefined ? { projectTransfer: { applicationVersion: mutation.applicationVersion, stateDirectory: paths.stateDirectory } } : {}), ...(projects !== null ? { projectMutations: projects.options } : {}) });
     const minted = await runtime.mintOffline({});
     if (!minted.ok) throw new SessionDescribeError(minted.error);
     if (!runtime.supported) throw localFailure("unknown_mode");
