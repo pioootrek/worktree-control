@@ -211,9 +211,9 @@ export function testRunPorts(store: SqliteStateStore, options: TestRunOptions): 
       const stopped = await admin.stopAuthorized({ ...input, requestId }, actor, recheck);
       return testRunAdminStopResult(registrationId, stopped);
     },
-    setLimit(limit) {
-      const queue = jobs.setLimit(limit);
-      logs.controller("test_queue.updated", { limit });
+    setLimit({ limit, shortRunSlot }) {
+      const queue = jobs.setLimit(limit, shortRunSlot);
+      logs.controller("test_queue.updated", { limit, shortRunSlot: queue.shortRunSlot === true });
       return testQueueResult(queue, jobs.acceptsRuns());
     },
     read(request, grants) {

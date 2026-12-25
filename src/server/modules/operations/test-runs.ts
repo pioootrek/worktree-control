@@ -32,7 +32,7 @@ export type TestRunOperations = { readonly [N in ReadId]: Read<N> } & { readonly
 
 const statusKeys = ["view", "runId", "registrationId", "worktreePath", "presetId", "phase", "queuePosition", "queuedAt", "startedAt",
   "finishedAt", "exitCode", "errorCode", "releaseSafe", "cursor", "signal", "source"] as const;
-const queueKeys = ["limit", "running", "queued", "available", "admissionAvailable"] as const;
+const queueKeys = ["limit", "shortRunSlot", "running", "shortRunning", "queued", "available", "admissionAvailable"] as const;
 const stopKeys = ["requestId", "runId", "registrationId", "action", "outcome", "reason", "nextStep", "waitedMs", "before", "after", "durableRecord"] as const;
 const lookupKeys = ["outcome", "status", "releaseSafe"] as const;
 const excludedListeners = Object.freeze(["worker", "offline"] as const);
@@ -172,7 +172,7 @@ export function createTestRunOperations(configured: TestRunOperationPorts | unde
     id: "test_queue.set", kind: "mutation", excludedListeners, parse: parse("test_queue.set"),
     requirement: { require: installation("settings:write") }, resources: () => ({}),
     // A partial composition has no effect to enter. Fail before marking a write as started.
-    effect: configured ? { mode: "admitted", run: (input: TestRunInput<"test_queue.set">) => result("test_queue.set", configured.setLimit(input.limit)) }
+    effect: configured ? { mode: "admitted", run: (input: TestRunInput<"test_queue.set">) => result("test_queue.set", configured.setLimit(input)) }
       : { mode: "admitted", commitPoint: "declared", run: unavailable },
     publicKeys: queueKeys,
     project: value => result("test_queue.set", value),

@@ -520,13 +520,19 @@ does not create a preset or authorize a command: enqueue still resolves only
 a supported command in an exact discovered worktree. An override can be
 removed even when that preset is no longer present.
 
+On the integration branch, `test_preset.list` reports the timeouts. Pass an
+exact `worktreePath` to read one worktree when the registration has many. An
+unknown path is refused with `worktree_unavailable`. If Git could not list the
+worktrees, the reason is `worktree_discovery_failed` and you can retry.
+
 Each new enqueue captures the effective timeout. Updating or removing an
 override leaves already queued/running jobs unchanged, including idempotent
 replays. Timing starts when the controller launches the process, so waiting
 inside a project runner counts against it; residence in the controller queue
 does not. Controller restarts interrupt jobs rather than resume their timers.
 Timeout overrides do not change resource limits, environment profiles, host
-runner policies, queue parallelism, or per-worktree serialization.
+runner policies, the queue limit, or per-worktree serialization. A short timeout
+does make a run eligible for the [short-run slot](#short-run-slot).
 
 Test environments are separate from development-server profiles. A test
 process starts from a fixed allowlist of system variables and receives only
@@ -552,6 +558,25 @@ gone. Each removal attempt is bounded in time. Remote-worker
 attempts keep their existing per-attempt directories. See
 [architecture](architecture.md#process-ownership-and-shutdown) for ownership
 and deletion safety.
+
+#### Short-run slot
+
+A queue limit of 1 makes a two-second lint wait for every long suite ahead of
+it. The test-queue dialog, or `test_queue.set` with
+`{ "limit": 1, "shortRunSlot": true }`, turns on one extra slot. It is off by
+default, and omitting `shortRunSlot` keeps the stored value.
+
+While every regular slot is taken, the extra slot starts the oldest queued run
+whose effective timeout is 2 minutes or less and whose worktree is free. The
+timeout stops the run, so a heavy preset cannot hold the slot for longer. Presets
+default to 15 minutes, so none qualifies until its project gives it a shorter
+timeout, for example `node:lint` with `timeoutMs: 60000`. Do this only for
+presets that stay small in memory: the slot runs beside a heavy job.
+
+Runs prepared for a remote worker or a Web export never use the slot. A short
+run can start before older queued runs, so `queuePosition` is queue order, not
+start order. `test_queue.read` counts the short run in `running` and reports it as
+`shortRunning`. `available` counts regular slots only.
 
 ## Session liveness, cleanup and admission
 

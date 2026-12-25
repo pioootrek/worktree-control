@@ -3196,6 +3196,12 @@ Preset discovery is a query bounded to 64 worktrees, 256 presets and
 64 KiB in total. The last returned worktree may contain a partial list
 if it reaches the preset limit. Later worktrees are omitted. An empty
 list for a returned worktree means discovery found no presets there.
+With an exact `worktreePath`, discovery reads only that worktree, wherever it
+stands in the listing. An unknown path is `conflict`/`worktree_unavailable`. A
+failed listing is `unavailable`/`worktree_discovery_failed` with `retry`, and an
+unreadable manifest is `unavailable`/`preset_discovery_unavailable`. These
+refusals follow a fresh decision, so a caller without `tests:read` gets
+`not_found`/`resource_not_found` for every path.
 Concurrent callers may share discovery. Each release
 resolves the caller's eligibility and effective timeouts again. The
 claim holder can enqueue on its own claimed worktree.
@@ -3258,6 +3264,11 @@ The error code of a run is always `test_error`. The reason codes in the full
 status say more about source checks. `test_queue.read` returns counts and
 `admissionAvailable`. When that is false, the queue admits no further run
 even with free slots, and enqueue answers `unavailable`/`test_queue_blocked`.
+`shortRunSlot` is the setting of the
+[short-run slot](reservations-and-mcp.md#short-run-slot). `running` includes the
+run in that slot, `shortRunning` counts it, and `available` counts regular slots
+only. `test_queue.set` takes `limit` and an optional `shortRunSlot`; an omitted
+`shortRunSlot` keeps the stored value.
 `test_run.admin_inspect` leaves a field out when the caller lacks its permission. `test_run.history_list` may
 return up to 1 MiB and shares the large-response budget.
 `test_run.wait` delivers at most one event and shares the

@@ -117,8 +117,8 @@ describe("readTestActivity", () => {
   });
 
   it("reads the queue without a key", async () => {
-    mocked.answer = async () => ({ limit: 2, running: 1, queued: 0, available: 1, admissionAvailable: true });
-    expect(await readTestQueue(options())).toEqual({ ok: true, value: { limit: 2, running: 1, queued: 0, available: 1, admissionAvailable: true } });
+    mocked.answer = async () => ({ limit: 2, shortRunSlot: false, running: 1, shortRunning: 0, queued: 0, available: 1, admissionAvailable: true });
+    expect(await readTestQueue(options())).toEqual({ ok: true, value: { limit: 2, shortRunSlot: false, running: 1, shortRunning: 0, queued: 0, available: 1, admissionAvailable: true } });
     expect(mocked.calls).toEqual([expect.objectContaining({ operation: "test_queue.read", input: {} })]);
   });
 });
@@ -135,7 +135,7 @@ describe("merging a refresh's reads", () => {
   });
 
   it("treats the queue the same way", () => {
-    const status = { limit: 1, running: 0, queued: 0, available: 1, admissionAvailable: true };
+    const status = { limit: 1, shortRunSlot: false, running: 0, shortRunning: 0, queued: 0, available: 1, admissionAvailable: true };
     const known = mergeQueue(UNKNOWN_TEST_QUEUE, { ok: true, value: status });
     expect(known).toEqual({ status, failure: null });
     expect(mergeQueue(known, { ok: false, failure: "unavailable" })).toEqual({ status, failure: "unavailable" });

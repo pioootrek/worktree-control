@@ -16,7 +16,7 @@ type ReadId = Exclude<ConfigurationOperationId, ConfigurationMutationId | "test_
 type MutationRequest = Extract<ConfigurationRequest, { operation: ConfigurationMutationId }>;
 type Read<N extends ReadId> = ReadOperation<ConfigurationInput<N>, ConfigurationResult<N>, ConfigurationResult<N>>;
 type Mutation<N extends ConfigurationMutationId> = MutationOperation<ConfigurationInput<N>, ConfigurationResult<N>, ConfigurationResult<N>>;
-type Plan = { registrationId: string; repositoryPath: string };
+type Plan = ConfigurationInput<"test_preset.list"> & { repositoryPath: string };
 type Discovery = Plan & { worktrees: readonly { worktreePath: string; presets: readonly TestPreset[] }[] };
 type List = QueryOperation<ConfigurationInput<"test_preset.list">, Discovery, ConfigurationResult<"test_preset.list">, Plan>;
 
@@ -32,7 +32,8 @@ export interface ConfigurationOperationPorts {
   read(request: ConfigurationRequest): unknown;
   prepare(request: MutationRequest, signal: AbortSignal | undefined): Promise<Preparation>;
   repositoryPath(registrationId: string): string;
-  discover(repositoryPath: string, signal: AbortSignal): Promise<Discovery["worktrees"]>;
+  /** With `worktreePath`, only that worktree; an unknown path is a refusal, never an empty list. */
+  discover(repositoryPath: string, signal: AbortSignal, worktreePath?: string): Promise<Discovery["worktrees"]>;
   /** Reads current assignments, timeouts, claim and environment eligibility in the release phase. */
   presets(discovery: Discovery, release: ReleaseContext, canRun: boolean): ConfigurationResult<"test_preset.list">;
 }
@@ -133,14 +134,15 @@ export function createConfigurationOperations(ports: ConfigurationOperationPorts
     requirement: { require: onProject("tests:read", "registration") },
     parse: raw => parseConfigurationInput("test_preset.list", raw),
     resources: input => ({ registration: registration(input) }),
-    plan: ({ registrationId }) => ({ registrationId, repositoryPath: ports.repositoryPath(registrationId) }),
+    plan: input => ({ ...input, repositoryPath: ports.repositoryPath(input.registrationId) }),
     async work(plan, signal) {
       // Share only discovery, never the caller's eligibility or timeouts.
-      const path = plan.repositoryPath;
-      if (!pending.has(path) && pending.size >= WORKTREE_DISCOVERY_LIMITS.maxRepositories) {
+      const { repositoryPath, worktreePath } = plan;
+      const key = JSON.stringify([repositoryPath, worktreePath]);
+      if (!pending.has(key) && pending.size >= WORKTREE_DISCOVERY_LIMITS.maxRepositories) {
         throw new OperationError("busy", "discovery_capacity", { retry: "retry" });
       }
-      const worktrees = await joinDiscovery(pending, path, shared => ports.discover(path, shared), signal);
+      const worktrees = await joinDiscovery(pending, key, shared => ports.discover(repositoryPath, shared, worktreePath), signal);
       return { ...plan, worktrees };
     },
     project(discovery, release) {

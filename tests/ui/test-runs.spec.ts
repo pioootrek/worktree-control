@@ -147,6 +147,35 @@ test("an administrator stops another session's run with a reason, after a confir
   expect(errors).toEqual([]);
 });
 
+test("the short-run slot is one more place, is sent only when changed and survives a change of the limit", async ({ page }) => {
+  const data = dashboardFixture();
+  data.testQueue = { limit: 1, running: 1, queued: 0 };
+  const { errors, tests } = await mountDashboard(page, data);
+  const dialog = page.getByRole("dialog", { name: en("tests.queueTitle"), exact: true });
+  const slot = dialog.getByRole("switch", { name: en("tests.shortRunSlot"), exact: true });
+  const save = dialog.getByRole("button", { name: en("common.save"), exact: true });
+  const written = () => tests.calls.filter(call => call.operation === "test_queue.set").map(call => call.body);
+
+  await openSystemDialog(page, "tests.openSettings");
+  await expect(slot).not.toBeChecked();
+  await expect(slot).toHaveAccessibleDescription(en("tests.shortRunSlotHint"));
+  await slot.click();
+  await save.click();
+  await expect(dialog).toBeHidden();
+  expect(written()).toEqual([{ limit: 1, shortRunSlot: true }]);
+  await expect(page.getByRole("button", { name: en("tests.openSettings"), exact: true })).toContainText("1/2");
+
+  await openSystemDialog(page, "tests.openSettings");
+  await expect(slot).toBeChecked();
+  await dialog.getByLabel(en("tests.limit"), { exact: true }).fill("2");
+  await save.click();
+  await expect(dialog).toBeHidden();
+  expect(written().at(-1)).toEqual({ limit: 2 });
+  expect(data.testQueue.shortRunSlot).toBe(true);
+  await expect((await openTests(page)).locator("[data-tests-active]")).toContainText("1/3");
+  expect(errors).toEqual([]);
+});
+
 test("a paused queue and a cut output are named, and neither is while the queue works and the output is whole", async ({ page }) => {
   const data = dashboardFixture();
   data.testQueue = { limit: 2, running: 0, queued: 0, admissionAvailable: false };

@@ -59,7 +59,10 @@ function answers(request: TestRunRequest, key: string | undefined, raw: unknown)
         const result = decodeTestRunResult(operation, raw);
         return result.runId === input.runId && (key === undefined || result.requestId === key);
       }
-      case "test_queue.set": return decodeTestRunResult(operation, raw).limit === input.limit;
+      case "test_queue.set": {
+        const queue = decodeTestRunResult(operation, raw);
+        return queue.limit === input.limit && (input.shortRunSlot === undefined || queue.shortRunSlot === input.shortRunSlot);
+      }
       case "test_queue.read": decodeTestRunResult(operation, raw); return true;
     }
   } catch { return false; }

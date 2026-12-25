@@ -131,7 +131,12 @@ describe("test-run logs and queue projections", () => {
 
   it("returns counts and whether the queue takes work, never the block reason", () => {
     expect(testQueueResult({ limit: 2, running: 3, queued: 1, admissionBlockReason: "remote_execution_cleanup_unconfirmed" }, false))
-      .toStrictEqual({ limit: 2, running: 3, queued: 1, available: 0, admissionAvailable: false });
+      .toStrictEqual({ limit: 2, shortRunSlot: false, running: 3, shortRunning: 0, queued: 1, available: 0, admissionAvailable: false });
+  });
+
+  it("counts the run in the short-run slot as running, never against the regular slots", () => {
+    expect(testQueueResult({ limit: 2, shortRunSlot: true, running: 2, shortRunning: 1, queued: 0 }, true))
+      .toStrictEqual({ limit: 2, shortRunSlot: true, running: 2, shortRunning: 1, queued: 0, available: 1, admissionAvailable: true });
   });
 });
 
