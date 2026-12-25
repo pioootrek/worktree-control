@@ -75,7 +75,7 @@ describe("mergePlan", () => {
 
 const IDS = ["api", "solo", "web"];
 const NOW = 1_000_000;
-const FULL: SessionAccess = { installation: () => "allowed", project: () => "allowed", any: () => "allowed", configuration: () => { throw new Error("unused"); } };
+const FULL: SessionAccess = { installation: () => "allowed", project: () => "allowed", onProject: () => "allowed", any: () => "allowed", configuration: () => { throw new Error("unused"); } };
 /** An account with `permissions` on every project but the one of `solo`, which has none. */
 const may = (permissions: ProjectPermission[], installation: InstallationPermission[] = []): SessionAccess => ({
   ...FULL,

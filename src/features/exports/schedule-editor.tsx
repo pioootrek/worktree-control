@@ -21,7 +21,7 @@ import {
   cadence, changedFields, draftInterval, draftOf, draftProblems, draftSettings, draftText, FIELD_KEYS, INTERVAL_PRESETS, INTERVAL_UNITS, minimumInterval, newDraft, overlaps, ownerName, rebaseDraft, retentionLimits, settingsRecord,
   type DraftProblem, type ExportsOverview, type IntervalPreset, type IntervalUnit, type ScheduleDraft, type ScheduleSave,
 } from "./exports-model";
-import { ExportsFailure, unsettled, type ExportsSession } from "./use-exports-session";
+import { ExportsFailure, type ExportsSession } from "./use-exports-session";
 import { PLACES, useFocusPlace } from "./use-focus-place";
 
 const PRESETS = Object.keys(INTERVAL_PRESETS) as IntervalPreset[];
@@ -76,8 +76,10 @@ export function ScheduleEditor({ session, overview, schedule, now, projectName, 
   const resumes = base !== null && base.enabled && base.suspended !== null;
   const locked = open !== null;
   const differs = comparing && theirs !== null;
-  useEffect(() => { heading.current?.focus(); }, [differs]);
-  useUnsavedChanges(changed.length > 0 || open !== null, onClose);
+  /** The session no longer sees the schedule, so there is nothing left to save. An open save stays, to be sent again. */
+  const gone = base !== null && stored === null && open === null && !saving;
+  useEffect(() => { heading.current?.focus(); }, [differs, gone]);
+  useUnsavedChanges(!gone && (changed.length > 0 || open !== null), onClose);
   const leave = useLeave();
 
   // The fields stay enabled while the save is on its way, because one of them may hold the focus.
@@ -93,9 +95,9 @@ export function ScheduleEditor({ session, overview, schedule, now, projectName, 
       if (mounted.current) onSaved(scheduleId); else onStale();
     } catch (cause) {
       if (!(cause instanceof ExportsFailure)) throw cause;
-      setOpen(unsettled(cause) ? input : null);
+      setOpen(cause.open ? input : null);
       setFailure(cause.message);
-      if (CHANGED.has(cause.reason) && !unsettled(cause)) setComparing(true);
+      if (CHANGED.has(cause.reason) && !cause.open) setComparing(true);
       onStale();
     } finally {
       setSaving(false);
@@ -115,6 +117,16 @@ export function ScheduleEditor({ session, overview, schedule, now, projectName, 
     }
     void send({ ...draftSettings(draft, base?.enabled ?? true), ...(base === null ? {} : { scheduleId: base.scheduleId, expectedVersion: base.version }) });
   };
+
+  if (gone) {
+    return (
+      <section aria-labelledby={`${id}-heading`} className="grid max-w-prose content-start justify-items-start gap-3" data-export-gone>
+        <h2 ref={heading} id={`${id}-heading`} tabIndex={-1} className="text-lg font-semibold outline-none">{t("exports.gone")}</h2>
+        <p className="text-sm text-muted-foreground">{t("exports.goneWhy")}</p>
+        <Button type="button" variant="outline" onClick={onClose}>{t("exports.goneBack")}</Button>
+      </section>
+    );
+  }
 
   const title = <h2 ref={heading} id={`${id}-heading`} tabIndex={-1} className="text-lg font-semibold wrap-anywhere outline-none">{base === null ? t("exports.new") : t("exports.editing", { project: name ?? projectName(base.projectId) })}</h2>;
 

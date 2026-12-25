@@ -39,6 +39,7 @@ interface Mount {
 async function openExports(page: Page, { as = "installation", locale = "en", state = {}, installationPermissions = [], exportable = [WEB, API], clock = false }: Mount = {}) {
   await page.addInitScript(([key, value]) => localStorage.setItem(key!, value!), [storageKey("locale"), locale]);
   let fixture: { userBackups: FixtureUserBackups; errors: string[] };
+  let accountProjects: FixtureProject[] = [];
   if (as === "installation") {
     const data = dashboardFixture();
     const api = structuredClone(data.projects[0]!);
@@ -49,10 +50,10 @@ async function openExports(page: Page, { as = "installation", locale = "en", sta
       beforeGoto: async () => { if (clock) await page.clock.install(); },
     });
   } else {
-    const projects = PROJECTS.map(({ projectId, name }): FixtureProject => ({
+    accountProjects = PROJECTS.map(({ projectId, name }): FixtureProject => ({
       projectId, name, status: "active", registrations: [fixtureRegistration(projectId === WEB ? "web" : "api")], ...(exportable.includes(projectId) ? {} : { permissions: ["project:read"] }),
     }));
-    fixture = await mountAccount(page, { preAuthenticated: true, projects, installationPermissions, clock });
+    fixture = await mountAccount(page, { preAuthenticated: true, projects: accountProjects, installationPermissions, clock });
   }
   const { userBackups, errors } = fixture;
   Object.assign(userBackups, { projects: PROJECTS, ...state });
@@ -61,11 +62,15 @@ async function openExports(page: Page, { as = "installation", locale = "en", sta
   await quiet(page);
   return {
     userBackups, errors, t: (key: TranslationKey, values?: Values) => translate(locale, key, values),
+    /** Takes the right to export a project from the account; the page learns of it only from an answer. */
+    revoke: (projectId: string) => { accountProjects.find(project => project.projectId === projectId)!.permissions = ["project:read"]; },
     sent: (operation: UserBackupOperationId) => userBackups.calls.filter(call => call.operation === operation),
   };
 }
 
 const button = (within: Page | Locator, name: string) => within.getByRole("button", { name, exact: true });
+/** The window comes back; after a read just before it the page rests for two seconds, so a test repeats this. */
+const regain = (page: Page) => page.evaluate(() => window.dispatchEvent(new Event("focus")));
 const row = (page: Page, n: number) => page.locator(`[data-export-schedule="${scheduleId(n)}"]`);
 const result = (page: Page, n: number) => page.locator(`[data-export-result="${executionId(n)}"]`);
 const editor = (page: Page) => page.locator("[data-export-editor]");
@@ -308,36 +313,39 @@ test("a new schedule whose answer was lost is sent again as it was, and exists o
   expect(errors).toEqual([]);
 });
 
-test("a refusal by the limit after a lost answer keeps the key, because the first attempt is still open", async ({ page }) => {
+test("a refusal after a lost answer keeps the form locked and the key, because the first attempt is still open", async ({ page }) => {
   const { sent, userBackups } = await openExports(page);
-  const answers = ["abort" as const, systemRefusal("conflict", 409, "user_backup_limit"), null];
+  const answers = ["abort" as const, systemRefusal("conflict", 409, "user_backup_limit"), systemRefusal("forbidden", 403, "permission_denied"), null];
   userBackups.override = call => (call.operation === "user_backup.save" ? answers.shift()! : null);
   await page.locator("[data-export-new]").click();
   await page.locator("[data-export-save]").click();
   await expect(editor(page)).toContainText(en("projectManage.failure.unknown"));
   await page.locator("[data-export-save]").click();
-  await expect(editor(page)).toContainText(en("exports.reason.limit"));
-  await page.locator("[data-export-save]").click();
+  for (const reason of ["exports.reason.limit", "projectManage.failure.access"] as const) {
+    await expect(editor(page)).toContainText(en(reason));
+    await expect(editor(page)).toContainText(en("projectManage.failure.unknown"));
+    await expect(editor(page).getByRole("radio", { name: en("exports.every.weekly"), exact: true })).toBeDisabled();
+    await page.locator("[data-export-save]").click();
+  }
   await expect(page.locator("[data-export-schedule]")).toHaveCount(1);
   const keys = sent("user_backup.save").map(({ idempotencyKey }) => idempotencyKey);
-  expect([keys.length, new Set(keys).size]).toEqual([3, 1]);
+  expect([keys.length, new Set(keys).size]).toEqual([4, 1]);
 });
 
 test("a switch whose answer was lost is sent again under its key", async ({ page }) => {
   const { sent, userBackups } = await openExports(page, { state: { schedules: [own(1)] } });
-  let lost = false;
-  userBackups.override = call => {
-    if (call.operation !== "user_backup.save" || lost) return null;
-    lost = true;
-    return "abort";
-  };
+  const answers = ["abort" as const, systemRefusal("forbidden", 403, "permission_denied"), null];
+  userBackups.override = call => (call.operation === "user_backup.save" ? answers.shift()! : null);
   await row(page, 1).getByRole("switch").click();
+  await button(row(page, 1).locator("[data-export-failure]"), en("exports.sendAgain")).click();
+  // The refusal says nothing about the first attempt.
+  await expect(row(page, 1).locator("[data-export-failure]")).toContainText(en("projectManage.failure.access"));
   await button(row(page, 1).locator("[data-export-failure]"), en("exports.sendAgain")).click();
   await expect(row(page, 1).getByRole("switch")).not.toBeChecked();
   await expect(row(page, 1).locator("[data-export-failure]")).toHaveCount(0);
   await expect(toggle(page, 1)).toBeFocused();
-  const [first, second] = sent("user_backup.save");
-  expect(second!.idempotencyKey).toBe(first!.idempotencyKey);
+  const keys = sent("user_backup.save").map(({ idempotencyKey }) => idempotencyKey);
+  expect([keys.length, new Set(keys).size]).toEqual([3, 1]);
 });
 
 test("says what stays behind when a schedule moves, and asks before a draft is lost", async ({ page }) => {
@@ -466,6 +474,55 @@ test("previews, searches and downloads an export, and leaves nothing of it in th
   expect(errors).toEqual([]);
 });
 
+test("an open export and every result of its project leave the page with the right to export it", async ({ page }) => {
+  const web = own(1), api = own(2, { projectId: API });
+  // Taken turns, so that the older page of one project also holds results of the other.
+  const results = Array.from({ length: 30 }, (_, index) => exportResult(index + 1, index % 2 === 0 ? web : api, { dueAt: from(-(index + 1) * HOUR) }));
+  const { revoke, errors } = await openExports(page, { as: "account", state: { schedules: [web, api], results, contents: { [executionId(1)]: content() } } });
+  await page.getByRole("tab", { name: en("exports.results"), exact: true }).click();
+  await button(page, en("exports.results.older")).click();
+  await expect(page.locator("[data-export-result]")).toHaveCount(30);
+  await result(page, 1).getByRole("button", { name: /^Preview the export/ }).click();
+  const preview = page.locator("[data-export-preview]");
+  await preview.getByRole("button", { name: /Release plan/ }).click();
+  await expect(preview).toContainText(LEAK);
+  revoke(WEB);
+  await expect(async () => { await regain(page); await expect(preview).toHaveCount(0, { timeout: 500 }); }).toPass();
+  expect(await page.content()).not.toContain(LEAK);
+  await expect(page.locator("[data-export-withdrawn]")).toContainText(en("exports.preview.withdrawn"));
+  await expect(page.getByRole("tab", { name: en("exports.results"), exact: true })).toBeFocused();
+  await expect(page.locator("[data-export-result]")).toHaveCount(15);
+  await expect(page.locator("[data-exports-view]")).not.toContainText("Fixture Web");
+  expect(errors).toEqual([]);
+});
+
+test("an open export of another project stays when one project is lost", async ({ page }) => {
+  const web = own(1), api = own(2, { projectId: API });
+  const { revoke, sent } = await openExports(page, { as: "account", state: { schedules: [web, api], results: [exportResult(1, web), exportResult(2, api)], contents: { [executionId(1)]: content() } } });
+  await page.getByRole("tab", { name: en("exports.results"), exact: true }).click();
+  await result(page, 1).getByRole("button", { name: /^Preview the export/ }).click();
+  await expect(page.locator("[data-export-thread]")).toHaveCount(2);
+  revoke(API);
+  await expect(async () => { await regain(page); await expect(result(page, 2)).toHaveCount(0, { timeout: 500 }); }).toPass();
+  await expect(result(page, 1)).toHaveCount(1);
+  await expect(page.locator("[data-export-thread]")).toHaveCount(2);
+  expect(sent("user_backup.artifact")).toHaveLength(1);
+});
+
+test("the form of a schedule the session no longer sees gives up its settings", async ({ page }) => {
+  const { revoke } = await openExports(page, { as: "account", state: { schedules: [own(1), own(2, { projectId: API })] } });
+  await edit(page, 1).click();
+  await editor(page).getByLabel(en("exports.field.retainCount"), { exact: true }).fill("20");
+  revoke(WEB);
+  await expect(async () => { await regain(page); await expect(page.locator("[data-export-gone]")).toBeVisible({ timeout: 500 }); }).toPass();
+  await expect(editor(page)).toHaveCount(0);
+  await expect(page.getByRole("heading", { name: en("exports.gone"), exact: true })).toBeFocused();
+  await expect(page.locator("[data-exports-view]")).not.toContainText("Fixture Web");
+  await button(page, en("exports.goneBack")).click();
+  await expect(row(page, 2)).toBeVisible();
+  await expect(page.locator("[data-export-new]")).toBeFocused();
+});
+
 test("a preview of a file that went meanwhile offers no vain retry and corrects the list behind it", async ({ page }) => {
   const schedule = own(1);
   const { userBackups } = await openExports(page, { state: { schedules: [schedule], results: [exportResult(1, schedule)], contents: { [executionId(1)]: content() } } });
@@ -499,21 +556,34 @@ test("the recovery is read only when opened, names nobody, and deletes a file af
   await expect(file.getByRole("button")).toBeFocused();
   expect(sent("user_export.recovery_cleanup")).toHaveLength(0);
 
-  let lost = false;
-  userBackups.override = call => {
-    if (call.operation !== "user_export.recovery_cleanup" || lost) return null;
-    lost = true;
-    return { commit: true, deliver: "abort" };
-  };
+  const answers = [{ commit: true, deliver: "abort" } as const, systemRefusal("forbidden", 403, "permission_denied"), null];
+  userBackups.override = call => (call.operation === "user_export.recovery_cleanup" ? answers.shift()! : null);
   await file.getByRole("button").click();
   await button(dialog, en("exports.recovery.delete")).click();
+  await button(file, en("exports.sendAgain")).click();
+  await expect(file).toContainText(en("projectManage.failure.access"));
   await button(file, en("exports.sendAgain")).click();
   await expect(file).toHaveCount(0);
   await expect(part.locator("[data-export-file]")).toHaveCount(1);
   await expect(part.locator("[data-export-file]").getByRole("button")).toBeFocused();
-  const [first, second] = sent("user_export.recovery_cleanup");
-  expect([second!.idempotencyKey, second!.body]).toEqual([first!.idempotencyKey, first!.body]);
+  const cleanups = sent("user_export.recovery_cleanup").map(({ idempotencyKey, body }) => JSON.stringify([idempotencyKey, body]));
+  expect([cleanups.length, new Set(cleanups).size]).toEqual([3, 1]);
   expect(errors).toEqual([]);
+});
+
+test("the recovery starts its list anew when the file the next page follows is gone", async ({ page }) => {
+  const files = Array.from({ length: 30 }, (_, index) => ({ executionId: executionId(index + 1), state: "succeeded" as const, recoveryState: "pending" as const, dueAt: from(-HOUR), finishedAt: from(-HOUR), bytes: 1_024 }));
+  const { userBackups } = await openExports(page, { as: "account", installationPermissions: ["backups:manage"], state: { files } });
+  await button(page, en("exports.recovery.title")).click();
+  const listed = page.locator("[data-export-file]");
+  await expect(listed).toHaveCount(25);
+  userBackups.files.splice(24, 1);
+  await button(page, en("exports.recovery.more")).click();
+  await expect(page.locator(`[data-export-file="${executionId(25)}"]`)).toHaveCount(0);
+  await expect(listed).toHaveCount(25);
+  await button(page, en("exports.recovery.more")).click();
+  await expect(listed).toHaveCount(29);
+  await expect(listed.last().getByRole("button")).toBeFocused();
 });
 
 test("whoever may only recover files has the view with the recovery alone", async ({ page }) => {
@@ -527,7 +597,7 @@ test("says what is missing before there can be a schedule", async ({ page }) => 
   const { userBackups } = await openExports(page, { state: { policy: { enabled: false, minIntervalSeconds: 3_600, maxSchedules: 4, maxBytes: 1, timeoutSeconds: 1, queueLimit: 1, retainCount: 100, retainDays: 365 } } });
   const reread = async (change: Partial<FixtureUserBackups>) => {
     Object.assign(userBackups, change);
-    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await regain(page);
   };
   await expect(page.locator("[data-exports-off]")).toContainText("--user-backup-enabled");
   await expect(page.locator("[data-export-new]")).toHaveCount(0);

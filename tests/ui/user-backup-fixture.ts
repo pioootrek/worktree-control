@@ -154,6 +154,8 @@ function decideUserBackups(state: FixtureUserBackups, operation: UserBackupOpera
   if (accountId !== null && !store.projects.some(({ projectId }) => may(projectId))) return refuse("forbidden", 403, "permission_denied");
   const isOwn = ({ owner }: FixtureSchedule) => (accountId === null ? owner.kind === "installation" : owner.kind === "account" && owner.accountId === accountId);
   const sees = (schedule: FixtureSchedule) => may(schedule.projectId) && (accountId === null || isOwn(schedule));
+  /** An account keeps the results of its schedule on projects where it may export, also after the schedule left them. */
+  const seesResult = (result: UserExportResultDto) => may(result.projectId) && state.schedules.some(schedule => schedule.scheduleId === result.scheduleId && (accountId === null || isOwn(schedule)));
   const scheduleOf = (id: string) => state.schedules.find(schedule => schedule.scheduleId === id && sees(schedule));
   const remaining = Math.max(0, state.policy.maxSchedules - state.schedules.filter(isOwn).length);
   switch (operation) {
@@ -167,15 +169,15 @@ function decideUserBackups(state: FixtureUserBackups, operation: UserBackupOpera
     }
     case "user_backup.status": {
       const { scheduleId: only, ...asked } = input as UserBackupInput<"user_backup.status">;
-      const found = pageAfter(state.results.filter(result => may(result.projectId) && scheduleOf(result.scheduleId) !== undefined && (only === undefined || result.scheduleId === only)), asked);
+      const found = pageAfter(state.results.filter(result => seesResult(result) && (only === undefined || result.scheduleId === only)), asked);
       return found === null ? refuse("invalid_request", 400, "invalid_cursor") : ok({ results: found.page, nextCursor: found.nextCursor });
     }
     case "user_backup.artifact": {
       const result = state.results.find(entry => entry.executionId === (input as UserBackupInput<"user_backup.artifact">).executionId);
-      if (!result || !may(result.projectId) || !scheduleOf(result.scheduleId)) return missing();
+      if (!result || !seesResult(result)) return missing();
       const data = state.contents[result.executionId];
       if (!result.available || !data) return refuse("not_found", 404, "user_export_not_found");
-      const place = state.places[result.executionId] ?? scheduleOf(result.scheduleId)!.targetId;
+      const place = state.places[result.executionId] ?? state.schedules.find(schedule => schedule.scheduleId === result.scheduleId)!.targetId;
       if (!state.policy.enabled || !state.projects.some(({ projectId }) => projectId === result.projectId) || !state.targets.includes(place)) return refuse("conflict", 409, "user_backup_policy");
       const { executionId: id, scheduleId: schedule, projectId, version, dueAt } = result;
       return ok({ executionId: id, scheduleId: schedule, projectId, scope: USER_BACKUP_SCOPE, version, dueAt, data });

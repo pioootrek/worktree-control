@@ -126,7 +126,7 @@ export function newScheduleBlocker({ projects, targets, remainingSchedules, busy
 
 export const POLL_FIRST_MS = 5_000;
 export const POLL_MAX_MS = 60_000;
-/** Beyond it a timer is not worth keeping: the regained focus reads again. */
+/** The longest pause: a read in between costs little, and the next one is counted anew from its answer. */
 const TIMER_MAX_MS = DAY * 1_000;
 
 /** The pause before the next of a row of reads nobody asked for. */
@@ -146,8 +146,7 @@ export function nextReadIn(overview: ExportsOverview, now: number, attempt: numb
   if (inMotion(overview, now)) return slowing(attempt);
   const next = nextExport(overview);
   if (next === null) return null;
-  const wait = Date.parse(next.nextAt) - now + 2_000;
-  return wait <= TIMER_MAX_MS ? wait : null;
+  return Math.min(Date.parse(next.nextAt) - now + 2_000, TIMER_MAX_MS);
 }
 
 // A draft ---------------------------------------------------------------------------
@@ -295,12 +294,13 @@ export function appendResults(known: ExportResults, older: ExportResults): Expor
 
 /**
  * Why the controller would refuse to open the file of `result`, as far as the overview tells: it obeys the operator's
- * rules of today. `activeProject` answers for the projects the session lists, because the overview leaves out archived
- * ones the operator may still allow. The place of a file made by earlier settings is unknown, so such a file is offered.
+ * rules and the caller's rights of today. `exportable` names the projects the session may export; it also holds archived
+ * ones, which the overview leaves out although the operator may still allow them. The place of a file made by earlier
+ * settings is unknown, so such a file is offered.
  */
-export function contentRefused(result: UserExportResultDto, { policy, projects, targets, schedules }: ExportsOverview, activeProject: (projectId: string) => boolean): "off" | "project" | "target" | null {
+export function contentRefused(result: UserExportResultDto, { policy, projects, targets, schedules }: ExportsOverview, exportable: ReadonlySet<string>): "off" | "project" | "target" | null {
   if (!policy.enabled) return "off";
-  if (activeProject(result.projectId) && !projects.some(({ projectId }) => projectId === result.projectId)) return "project";
+  if (!exportable.has(result.projectId)) return "project";
   const schedule = schedules.find(({ scheduleId }) => scheduleId === result.scheduleId);
   // Without a project to export the overview names no place at all.
   return projects.length > 0 && schedule?.version === result.version && !targets.includes(schedule.targetId) ? "target" : null;
@@ -436,9 +436,10 @@ const REASON_KEYS: Readonly<Record<string, TranslationKey>> = Object.freeze({
 });
 const explained = (reason: string | null) => (reason !== null && Object.hasOwn(REASON_KEYS, reason) ? REASON_KEYS[reason]! : null);
 
-/** What a refused write says: its own reason alone where there is one, otherwise its kind and reason. */
-export function writeFailureText(kind: Exclude<FailureKind, "session">, reason: string | null, t: Translate): string {
+/** What a refused write says: its own reason alone where there is one, otherwise its kind and reason. `open`: an earlier attempt may still have worked. */
+export function writeFailureText(kind: Exclude<FailureKind, "session">, reason: string | null, open: boolean, t: Translate): string {
   const own = explained(reason);
+  if (open && kind !== "unknown" && kind !== "committed") return `${t(FAILURE_KEYS.unknown)} ${t(own ?? FAILURE_KEYS[kind])}`;
   if (own !== null && kind !== "unknown" && kind !== "committed") return t(own);
   const other = own ?? reasonKey(reason);
   return other === null ? t(FAILURE_KEYS[kind]) : `${t(FAILURE_KEYS[kind])} ${t(other)}`;

@@ -53,6 +53,7 @@ export function ExportsView({ credential, coordination, onSessionLost, schedules
   );
 }
 
+/** `archived`: an archived project the session may export. The overview does not name it, but its files can still be opened. */
 type Projects = ReadonlyMap<string, { name: string; archived: boolean }>;
 type Tab = "schedules" | "results";
 /** The form that stands in place of the lists. */
@@ -77,7 +78,7 @@ function Schedules({ session, projects, notify, deleted, editing, setEditing }: 
 
   const allowed = overview?.projects;
   const projectName = useCallback((projectId: string) => allowed?.find(project => project.projectId === projectId)?.name ?? projects.get(projectId)?.name ?? projectId, [allowed, projects]);
-  const activeProject = useCallback((projectId: string) => projects.get(projectId)?.archived === false, [projects]);
+  const exportable = useMemo(() => new Set([...(allowed ?? []).map(({ projectId }) => projectId as string), ...[...projects].flatMap(([projectId, { archived }]) => (archived ? [projectId] : []))]), [allowed, projects]);
   const listed = overview?.schedules;
   const names = useMemo(() => scheduleNames(listed ?? [], projectName, t, locale), [listed, locale, projectName, t]);
   const blocker = overview === null || !overview.policy.enabled ? null : newScheduleBlocker(overview);
@@ -140,7 +141,7 @@ function Schedules({ session, projects, notify, deleted, editing, setEditing }: 
             <ScheduleList session={session} overview={overview} now={now} names={names} notify={notify} onChanged={refresh} onResults={scheduleId => { show("results", scheduleId); keep(PLACES.resultsTab); }} onEdit={schedule => setEditing({ schedule })} />
           </TabsContent>
           <TabsContent value="results" className="min-w-0">
-            <ResultsList session={session} overview={overview} names={names} activeProject={activeProject} onStale={refresh} scheduleId={overview.schedules.some(({ scheduleId }) => scheduleId === only) ? only : null} onSchedule={setOnly} revision={revision} now={now} projectName={projectName} />
+            <ResultsList session={session} overview={overview} names={names} exportable={exportable} onStale={refresh} scheduleId={overview.schedules.some(({ scheduleId }) => scheduleId === only) ? only : null} onSchedule={setOnly} revision={revision} now={now} projectName={projectName} />
           </TabsContent>
         </Tabs>
       </>

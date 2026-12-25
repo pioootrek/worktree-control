@@ -11,6 +11,8 @@ export interface SessionAccess {
   installation(permission: InstallationPermission): Hint;
   /** Through the registration's project; a registration of no project belongs to full authority alone. */
   project(registrationId: string, permission: ProjectPermission): Hint;
+  /** Whether the project, with or without a registration, grants them all. */
+  onProject(projectId: string, ...permissions: ProjectPermission[]): Hint;
   /** Whether at least one project grants them all. */
   any(...permissions: ProjectPermission[]): Hint;
   configuration(registrationId: string): ConfigurationAccess;
@@ -20,7 +22,7 @@ export type InstallationPermission = SessionDescription["installationPermissions
 export type ProjectPermission = SessionDescription["projects"][number]["permissions"][number];
 
 const UNKNOWN: SessionAccess = {
-  installation: () => "unknown", project: () => "unknown", any: () => "unknown", configuration: () => UNKNOWN_ACCESS,
+  installation: () => "unknown", project: () => "unknown", onProject: () => "unknown", any: () => "unknown", configuration: () => UNKNOWN_ACCESS,
 };
 
 /**
@@ -40,6 +42,12 @@ export function sessionAccess(description: SessionDescription | null, parents: R
   const { fullAuthority, projectsTruncated } = description;
   const granted = new Map(description.projects.map(({ projectId, permissions }) => [projectId as string, new Set<ProjectPermission>(permissions)]));
   const hint = (allowed: boolean): Hint => (allowed ? "allowed" : "denied");
+  const onProject: SessionAccess["onProject"] = (projectId, ...wanted) => {
+    if (fullAuthority) return "allowed";
+    const permissions = granted.get(projectId);
+    if (!permissions) return projectsTruncated ? "unknown" : "denied";
+    return hint(wanted.every(permission => permissions.has(permission)));
+  };
   return {
     installation: permission => hint(fullAuthority || description.installationPermissions.includes(permission)),
     project(registrationId, permission) {
@@ -47,10 +55,9 @@ export function sessionAccess(description: SessionDescription | null, parents: R
       const parent = parents.get(registrationId);
       if (parent === undefined) return "unknown";
       if (parent === null) return "denied";
-      const permissions = granted.get(parent);
-      if (!permissions) return projectsTruncated ? "unknown" : "denied";
-      return hint(permissions.has(permission));
+      return onProject(parent, permission);
     },
+    onProject,
     any(...wanted) {
       if (fullAuthority || [...granted.values()].some(permissions => wanted.every(permission => permissions.has(permission)))) return "allowed";
       return projectsTruncated ? "unknown" : "denied";

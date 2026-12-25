@@ -9,6 +9,7 @@ import { ExportsFailure, type ExportsSession } from "./use-exports-session";
 const PAGE = 25;
 
 interface State { value: ExportResults | null; receivedAt: number; failure: ExportsFailure | null }
+const UNREAD: State = { value: null, receivedAt: 0, failure: null };
 
 export interface ResultsRead extends State {
   /** What is on its way: the newest results, or the page after the loaded ones. */
@@ -19,10 +20,12 @@ export interface ResultsRead extends State {
 
 /**
  * The results of one schedule, or of all, newest first. A new `revision` reads the newest again and keeps the older
- * pages that still follow them; a page whose place is gone starts the list anew.
+ * pages that still follow them; a page whose place is gone starts the list anew. So does another `scope`, the projects
+ * the session may export: what was read of a project it lost is dropped at once.
  */
-export function useResults(session: ExportsSession, scheduleId: string | null, revision: string): ResultsRead {
-  const [state, setState] = useState<State>({ value: null, receivedAt: 0, failure: null });
+export function useResults(session: ExportsSession, scheduleId: string | null, revision: string, scope: string): ResultsRead {
+  const [last, setLast] = useState<State & { scope: string }>({ ...UNREAD, scope });
+  const { value, receivedAt, failure } = last.scope === scope ? last : UNREAD;
   const [loading, setLoading] = useState<ResultsRead["loading"]>("newest");
   const known = useRef<ExportResults | null>(null);
   const reader = useRef<((older: boolean) => void) | null>(null);
@@ -32,7 +35,7 @@ export function useResults(session: ExportsSession, scheduleId: string | null, r
     let busy = false;
     let again = false;
     const only = scheduleId === null ? {} : { scheduleId };
-    const keep = (value: ExportResults) => { known.current = value; setState({ value, receivedAt: Date.now(), failure: null }); };
+    const keep = (value: ExportResults) => { known.current = value; setLast({ value, receivedAt: Date.now(), failure: null, scope }); };
     const newest = async () => {
       const limit = Math.min(USER_BACKUP_PAGE_MAX, Math.max(PAGE, known.current?.results.length ?? 0));
       const fresh = await session.read("user_backup.status", { ...only, limit }, controller.signal);
@@ -64,7 +67,7 @@ export function useResults(session: ExportsSession, scheduleId: string | null, r
           if (controller.signal.aborted) return;
           if (!(cause instanceof ExportsFailure)) throw cause;
           if (cause.read === "access") known.current = null;
-          setState(current => ({ value: known.current, receivedAt: current.receivedAt, failure: cause }));
+          setLast(current => ({ value: known.current, receivedAt: current.receivedAt, failure: cause, scope }));
         }
         if (controller.signal.aborted) return;
         wanted = false;
@@ -74,9 +77,9 @@ export function useResults(session: ExportsSession, scheduleId: string | null, r
     };
     reader.current = next => void read(next);
     return () => { controller.abort(); reader.current = null; known.current = null; };
-  }, [scheduleId, session]);
+  }, [scheduleId, scope, session]);
 
-  useEffect(() => { reader.current?.(false); }, [revision, scheduleId, session]);
+  useEffect(() => { reader.current?.(false); }, [revision, scheduleId, scope, session]);
 
-  return { ...state, loading, refresh: useCallback(() => reader.current?.(false), []), older: useCallback(() => reader.current?.(true), []) };
+  return { value, receivedAt, failure, loading, refresh: useCallback(() => reader.current?.(false), []), older: useCallback(() => reader.current?.(true), []) };
 }

@@ -14,7 +14,7 @@ import { useI18n } from "@/i18n/provider";
 import type { UserBackupInput } from "@/shared/contracts/user-backup-operations";
 import type { UserBackupResult } from "@/shared/contracts/user-backup-results";
 import { ResultState } from "./result-state";
-import { ExportsFailure, unsettled, type ExportsSession } from "./use-exports-session";
+import { ExportsFailure, type ExportsSession } from "./use-exports-session";
 import { useFocusPlace } from "./use-focus-place";
 
 type Files = UserBackupResult<"user_export.recovery_list">;
@@ -59,8 +59,21 @@ function RecoverableFiles({ session, notify, onDeleted }: Parameters<typeof File
     setPending("list");
     setFailure(null);
     try {
-      const page = await session.read("user_export.recovery_list", { limit: PAGE, ...(cursor === null ? {} : { cursor }) }, signal);
-      if (!signal?.aborted) setFiles(current => (cursor === null || current === null ? page : { items: [...current.items, ...page.items], nextCursor: page.nextCursor }));
+      const first = () => session.read("user_export.recovery_list", { limit: PAGE }, signal);
+      if (cursor === null) {
+        const page = await first();
+        if (!signal?.aborted) setFiles(page);
+        return;
+      }
+      try {
+        const page = await session.read("user_export.recovery_list", { limit: PAGE, cursor }, signal);
+        if (!signal?.aborted) setFiles(current => ({ items: [...current?.items ?? [], ...page.items], nextCursor: page.nextCursor }));
+      } catch (cause) {
+        if (!(cause instanceof ExportsFailure) || cause.reason !== "invalid_cursor") throw cause;
+        // The file the next page follows is gone, so the list starts anew.
+        const page = await first();
+        if (!signal?.aborted) setFiles(page);
+      }
     } catch (cause) {
       if (signal?.aborted) return;
       if (!(cause instanceof ExportsFailure)) throw cause;
@@ -98,7 +111,7 @@ function RecoverableFiles({ session, notify, onDeleted }: Parameters<typeof File
       onDeleted();
     } catch (cause) {
       if (!(cause instanceof ExportsFailure)) throw cause;
-      setRefused({ executionId: input.executionId, message: cause.message, again: unsettled(cause) ? input : null });
+      setRefused({ executionId: input.executionId, message: cause.message, again: cause.open ? input : null });
     } finally {
       setPending(null);
       requestAnimationFrame(() => { if (document.activeElement === document.body) focusFile(input.executionId); });

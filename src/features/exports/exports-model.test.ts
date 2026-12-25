@@ -119,9 +119,9 @@ describe("reading again", () => {
     expect(nextReadIn(overview({ schedules: [schedule(1, { nextAt: at(-1) })] }), NOW, 0)).toBe(POLL_FIRST_MS);
   });
 
-  it("otherwise waits for the next export, and asks for nothing when none is planned within a day", () => {
+  it("otherwise waits for the next export, at most a day at a time, and asks for nothing when none is planned", () => {
     expect(nextReadIn(overview({ schedules: [schedule(1, { nextAt: at(10) })] }), NOW, 5)).toBe(602_000);
-    expect(nextReadIn(overview({ schedules: [schedule(1, { nextAt: at(3 * 24 * 60) })] }), NOW, 0)).toBeNull();
+    expect(nextReadIn(overview({ schedules: [schedule(1, { nextAt: at(3 * 24 * 60) })] }), NOW, 0)).toBe(86_400_000);
     expect(nextReadIn(overview({ schedules: [schedule(1, { enabled: false, nextAt: null })] }), NOW, 0)).toBeNull();
   });
 });
@@ -189,10 +189,10 @@ describe("results", () => {
 
 describe("the content of an export", () => {
   it("is not offered where the operator's rules are known to refuse it", () => {
-    const refused = (change: Partial<ExportsOverview>, active = true, version = 1) => contentRefused(result(1, { version }), overview({ schedules: [schedule(1)], ...change }), () => active);
-    expect([refused({}), refused({ policy: { ...overview().policy, enabled: false } }), refused({ projects: [{ projectId: "api", name: "API" }] }), refused({ targets: ["archive"] })]).toEqual([null, "off", "project", "target"]);
+    const refused = (change: Partial<ExportsOverview>, exportable = ["web"], version = 1) => contentRefused(result(1, { version }), overview({ schedules: [schedule(1)], ...change }), new Set(exportable));
+    expect([refused({}), refused({ policy: { ...overview().policy, enabled: false } }), refused({ projects: [{ projectId: "api", name: "API" }] }, ["api"]), refused({ targets: ["archive"] })]).toEqual([null, "off", "project", "target"]);
     // An archived project is left out of the overview, and an earlier version may have used another place: only the controller knows.
-    expect([refused({ projects: [{ projectId: "api", name: "API" }] }, false), refused({ projects: [], targets: [] }, false), refused({ targets: ["archive"] }, true, 9)]).toEqual([null, null, null]);
+    expect([refused({ projects: [{ projectId: "api", name: "API" }] }), refused({ projects: [], targets: [] }), refused({ targets: ["archive"] }, ["web"], 9)]).toEqual([null, null, null]);
   });
 
   const thread = (n: number, title: string, body = "", updatedAt = at(n)) => ({ id: `t${n}`, title, body, revision: 1, createdAt: at(0), updatedAt });
@@ -237,8 +237,10 @@ describe("texts", () => {
 
   it("explains a known reason alone, and an open outcome always", () => {
     const t = english;
-    expect(writeFailureText("conflict", "user_backup_limit", t)).toBe(t("exports.reason.limit"));
-    expect(writeFailureText("unknown", null, t)).toBe(t("projectManage.failure.unknown"));
-    expect([writeFailureText("conflict", "user_backup_policy", t), readFailureText("failed", "user_backup_policy", t)]).toEqual([t("exports.reason.policy"), t("exports.reason.policyContent")]);
+    expect(writeFailureText("conflict", "user_backup_limit", false, t)).toBe(t("exports.reason.limit"));
+    expect(writeFailureText("unknown", null, true, t)).toBe(t("projectManage.failure.unknown"));
+    // A refusal under the key of an earlier attempt says nothing about that attempt.
+    expect(writeFailureText("access", null, true, t)).toBe(`${t("projectManage.failure.unknown")} ${t("projectManage.failure.access")}`);
+    expect([writeFailureText("conflict", "user_backup_policy", false, t), readFailureText("failed", "user_backup_policy", t)]).toEqual([t("exports.reason.policy"), t("exports.reason.policyContent")]);
   });
 });

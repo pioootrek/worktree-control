@@ -15,7 +15,7 @@ import {
   cadence, FAULT_KEYS, ownerName, policyFaults, RESULT_REASON_KEYS, scheduleState, sortSchedules, SUSPENSION_KEYS, switched, tooManyOn, type ExportsOverview, type ScheduleSave, type ScheduleState,
 } from "./exports-model";
 import { ResultState } from "./result-state";
-import { ExportsFailure, unsettled, type ExportsSession } from "./use-exports-session";
+import { ExportsFailure, type ExportsSession } from "./use-exports-session";
 import { PLACES, useFocusPlace } from "./use-focus-place";
 import { When } from "./when";
 
@@ -60,7 +60,7 @@ export function ScheduleList({ session, overview, now, names, onEdit, onResults,
       notify(t(input.enabled ? "exports.saved.on" : "exports.saved.off", { project: names.get(scheduleId)! }));
     } catch (cause) {
       if (!(cause instanceof ExportsFailure)) throw cause;
-      setFailure({ scheduleId, message: cause.message, again: unsettled(cause) ? input : null });
+      setFailure({ scheduleId, message: cause.message, again: cause.open ? input : null });
     } finally {
       setPending(null);
       onChanged();

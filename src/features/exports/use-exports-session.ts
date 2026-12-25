@@ -4,7 +4,7 @@ import { useCallback, useEffect, useMemo, useRef } from "react";
 
 import type { TabCoordination } from "@/features/coordination/tab-coordination";
 import type { LargeRequestPriority } from "@/features/projects/large-request-gate";
-import { classifyMutationFailure, classifyReadFailure, IntentKeys, type FailureKind, type ReadFailure } from "@/features/projects/project-management-model";
+import { classifyMutationFailure, classifyReadFailure, IntentKeys, type ReadFailure } from "@/features/projects/project-management-model";
 import { ProjectReadError, userBackupOperation, type ProjectReadCredential, type UserBackupReadId } from "@/features/projects/project-reads-client";
 import { useI18n } from "@/i18n/provider";
 import type { UserBackupInput, UserBackupMutationId } from "@/shared/contracts/user-backup-operations";
@@ -17,22 +17,19 @@ export class ExportsFailure extends Error {
   readonly reason: string | null;
   /** A read's failure kind. */
   readonly read: ReadFailure | null;
-  /** A write's failure kind. */
-  readonly write: FailureKind | null;
-  constructor(message: string, { reason = null, read = null, write = null }: { reason?: string | null; read?: ReadFailure | null; write?: FailureKind | null } = {}) {
+  /** The outcome of the write, or of an earlier attempt under its key, is open: only the same input, sent again, can settle it. */
+  readonly open: boolean;
+  constructor(message: string, { reason = null, read = null, open = false }: { reason?: string | null; read?: ReadFailure | null; open?: boolean } = {}) {
     super(message);
     this.name = "ExportsFailure";
     this.reason = reason;
     this.read = read;
-    this.write = write;
+    this.open = open;
   }
 }
 
-/** The outcome of the write is open: only the same input, sent again under its key, can settle it. */
-export const unsettled = (failure: ExportsFailure): boolean => failure.write === "unknown" || failure.write === "committed";
-
-/** The content of an export will not come by asking again: its file is gone, or the operator no longer allows it. */
-export const refusedForGood = ({ reason }: ExportsFailure): boolean => reason === "user_export_not_found" || reason === "user_backup_policy";
+/** The content of an export will not come by asking again: it is gone, the session may not read it or the operator no longer allows it. */
+export const refusedForGood = ({ read, reason }: ExportsFailure): boolean => read === "access" || reason === "user_backup_policy";
 
 /**
  * One session's requests about exports. `read` keeps nothing of its answer. `write` sends one mutation under one
@@ -90,10 +87,10 @@ export function useExportsSession({ credential, tab, onSessionLost }: {
         scope.keys.forget(operation, input);
         return result;
       } catch (error) {
-        const { kind, reason } = scope.keys.failed(operation, input, classifyMutationFailure(error));
+        const { kind, reason, keepKey } = scope.keys.failed(operation, input, classifyMutationFailure(error));
         const over = ended(scope, kind);
         if (over || kind === "session") throw over;
-        throw new ExportsFailure(writeFailureText(kind, reason, latest.current.t), { reason, write: kind });
+        throw new ExportsFailure(writeFailureText(kind, reason, keepKey, latest.current.t), { reason, open: keepKey });
       }
     },
   }), [ended, scope]);
