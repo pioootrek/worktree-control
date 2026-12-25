@@ -463,6 +463,17 @@ describe("test-run wait", () => {
     expect(f.lines.map(line => JSON.parse(line))).toEqual([expect.objectContaining({ runId: RUN, phase: null, resolution: "pending", reason: null })]);
   });
 
+  it("bounds each read by the time left and starts none after the timeout", async () => {
+    const f = fixture(), { clock, wait } = waiter(f), request = vi.spyOn(adminSocket, "requestAdminSocket");
+    // The first answer takes longer than the whole wait.
+    const seen = await controller(f, () => { clock.ms += 10_000; return { body: of(running, RUN) }; });
+    expect(await wait(RUN, OTHER_RUN, "--timeout-seconds", "5")).toBe(2);
+    expect(request.mock.calls.map(call => call[2])).toEqual([5_000]);
+    expect(seen).toHaveLength(1); expect(clock.ms).toBe(10_000);
+    expect(f.lines.map(line => JSON.parse(line))).toEqual([
+      expect.objectContaining({ runId: RUN, phase: "running", resolution: "pending" }), expect.objectContaining({ runId: OTHER_RUN, phase: null, resolution: "pending" })]);
+  });
+
   it("fails at once on another account's socket, a refusal and a foreign answer", async () => {
     const f = fixture(), request = vi.spyOn(adminSocket, "requestAdminSocket");
     const forbidden = refused("forbidden", "permission_denied"), answers = [forbidden, { body: of(passed, OTHER_RUN) }, { body: full }];

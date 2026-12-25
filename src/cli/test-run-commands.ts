@@ -131,10 +131,10 @@ type Inspection = TestRunResult<"test_run.admin_inspect">;
  * One inspection, or `null` for an unknown run. It presents no saved session:
  * the operator needs none, and one that expires must not end a long wait.
  */
-async function inspectRun(socketPath: string, runId: string): Promise<Inspection | null> {
+async function inspectRun(socketPath: string, runId: string, timeoutMs: number): Promise<Inspection | null> {
   const request: TestRunRequest = { operation: "test_run.admin_inspect", input: { runId } };
   try {
-    return await requestAdminSocket(socketPath, request.input, WAIT_REQUEST_MS, OPERATIONS_RESPONSE_BYTES, {
+    return await requestAdminSocket(socketPath, request.input, timeoutMs, OPERATIONS_RESPONSE_BYTES, {
       path: "/api/operations/test_run.admin_inspect", decode: replyDecoder(value => answers(request, undefined, value)),
     }) as Inspection;
   } catch (error) {
@@ -185,9 +185,12 @@ export async function runTestRunWait(args: readonly string[], write: (line: stri
   };
   for (;;) {
     for (const runId of [...pending.keys()]) {
+      // A slow answer must not carry the command past its timeout.
+      const left = deadline - now();
+      if (left <= 0) break;
       let inspection: Inspection | null;
       try {
-        inspection = await inspectRun(adminSocketPath, runId);
+        inspection = await inspectRun(adminSocketPath, runId, Math.ceil(Math.min(WAIT_REQUEST_MS, left)));
       } catch (error) {
         outageSince ??= now();
         if (!isOutage(error) || now() - outageSince >= WAIT_OUTAGE_GRACE_MS) throw waitFailure(error);
