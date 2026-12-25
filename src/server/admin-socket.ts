@@ -1,6 +1,7 @@
 import type { TestRunOperationId } from "../shared/contracts/test-run-operations";
 import type { ConfigurationOperationId } from "../shared/contracts/configuration-operations";
 import type { SystemOperationId } from "../shared/contracts/system-operations";
+import type { VaultOperationId } from "../shared/contracts/vault-operations";
 import { decodeProviderJson } from "./authentication-provider-configuration";
 import { chmodSync, lstatSync, mkdirSync, unlinkSync, type Stats } from "node:fs";
 import { createServer, request as httpRequest, type Server } from "node:http";
@@ -199,7 +200,7 @@ function replyHeaders(raw: readonly string[]): AdminReplyHeaders {
 export interface AdminSocketReply {
   path: "/api/operations/session.describe" | "/api/operations/project.list" | "/api/operations/project.status" | "/api/operations/project.worktrees"
     | "/api/operations/project.wait"
-    | `/api/operations/${ClaimOperationId | RuntimeOperationId | ConfigurationOperationId | TestRunOperationId | SystemOperationId}`
+    | `/api/operations/${ClaimOperationId | RuntimeOperationId | ConfigurationOperationId | TestRunOperationId | SystemOperationId | VaultOperationId}`
     | "/api/operations/knowledge.create_thread" | `/api/operations/knowledge.${KnowledgeContentName}`
     | `/api/operations/knowledge.${KnowledgeAttachmentName}`
     | "/api/operations/account.list" | "/api/operations/account.get" | "/api/operations/account.create" | "/api/operations/account.disable"

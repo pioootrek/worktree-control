@@ -282,6 +282,16 @@ wait on this endpoint cannot renew a claim held on `/mcp`. On an older
 controller, use the project target of `wait_for_status_change` only if
 its input schema accepts `projectId`.
 
+## Development credentials
+
+When `vault_list` is available on `/mcp/operations`, it shows the entries and
+variable names of a registration without values. Call `vault_read` only when
+the task needs the values and the user expects you to have them: whatever it
+returns stays in your transcript. Never repeat a value in a reply, a log, a
+commit or Knowledge. `vault_update` changes only the variables you send and
+needs `expectedRevision`, the revision you last read. If access is refused, report that the
+`secrets` role is missing. There is no request to file.
+
 ## Godot Web previews
 
 A project with the `godot-web` preset serves its latest complete Web export on

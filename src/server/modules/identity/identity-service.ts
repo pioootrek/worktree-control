@@ -135,8 +135,8 @@ export class IdentityService {
    * with the stored verifier it matched. In token mode an agent actor passes a
    * current check only while its credential is recorded here with an unchanged
    * verifier, so a context retained by credential ID alone (a queued test
-   * run, a pending vault request) authorizes nothing until the same token is
-   * presented again in this process. The record lives only in memory: it
+   * run) authorizes nothing until the same token is presented again in this
+   * process. The record lives only in memory: it
    * starts empty after every restart.
    */
   private readonly syntheticAgents = new Map<string, string>();

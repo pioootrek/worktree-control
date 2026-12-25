@@ -40,7 +40,8 @@ const resultSchemas = {
     tlsCertPath: tlsPath, tlsCaPath: tlsPath, variableNames: storedVariableNames, selectedEnvironmentProfile: name,
     environmentProfiles, testEnvironmentProfiles, testPresetProfiles,
     testPresetTimeouts: z.record(presetId, timeout).refine(map => Object.keys(map).length <= 256),
-    vaultEntries: z.array(z.strictObject({ name: registrationId, revision: revision.positive() })),
+    /** Null when the DEV Vault has no usable key. */
+    vaultEntries: z.array(z.strictObject({ name, revision: revision.positive() })).nullable(),
   }).refine(c => pathsMatchMode({ mode: c.tlsMode, keyPath: c.tlsKeyPath, certPath: c.tlsCertPath, caPath: c.tlsCaPath })),
   "config.environment_values_read": z.strictObject({ ...base, values: valuesRead }),
   "config.tls_set": receipt,

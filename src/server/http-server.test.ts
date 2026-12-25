@@ -349,7 +349,7 @@ describe("controller access boundary", () => {
     }
   });
 
-  it("refuses the retired system, dashboard and event routes with a terminal 404 for every method and credential, before authentication or admission (D3-8)", async () => {
+  it("refuses the retired system, dashboard, event and Vault routes with a terminal 404 for every method and credential, before authentication or admission (D3-8, D3-9)", async () => {
     const run = vi.fn(directAdmission.run);
     const f = await fixture({ admission: { ...directAdmission, run: run as DatabaseAdmission["run"] } });
     const credentials: Record<string, string>[] = [{}, { "X-Worktree-Control-Token": "test-access-token" }, { Authorization: `Bearer wsi_${"a".repeat(64)}` },
@@ -362,7 +362,7 @@ describe("controller access boundary", () => {
       ["/api/projects/project-1/storage/cache", { worktreePath: "/code/web-feature", cache: "next" }],
       ["/api/projects/project-1/godot-web", { config: null }], ["/api/projects/project-1/godot-web/rebuild", {}],
       ["/api/dashboard", {}], ["/api/dashboard/live?project=project-1&section=runtime", {}], ["/api/events", {}],
-      ["/api/projects/project-1/metadata/refresh", {}],
+      ["/api/projects/project-1/metadata/refresh", {}], ["/api/dev-vault", { command: { projectId: "project-1", operation: "list" } }],
     ];
     for (const [path, payload] of retired) for (const method of ["GET", "HEAD", "POST", "PUT", "DELETE"]) for (const headers of credentials) {
       const label = `${method} ${path} with ${Object.keys(headers).join("+")}`;

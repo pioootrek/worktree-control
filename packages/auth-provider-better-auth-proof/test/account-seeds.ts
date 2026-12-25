@@ -89,7 +89,7 @@ export function seedKnowledgeProject(store: SqliteStateStore, name: string): Kno
  * role revision, authored by the seed author. It re-checks every
  * precondition and audits; a refused one throws and writes nothing.
  */
-export function seedProjectRole(store: SqliteStateStore, accountId: string, projectId: string, role: "reader" | "operator" | "maintainer", grant = true) {
+export function seedProjectRole(store: SqliteStateStore, accountId: string, projectId: string, role: "reader" | "operator" | "maintainer" | "secrets", grant = true) {
   const roles = store.roleAdministration();
   const { revision } = roles.facts(accountId, projectId, role);
   return roles.change({ accountId, projectId, role, grant, expectedRevision: revision, protectLastAdmin: false, at: now(), author: SEED_AUTHOR });

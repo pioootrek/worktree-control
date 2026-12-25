@@ -9,13 +9,20 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { ControlService } from "../../control-service";
 import { createMcpControllerServer, type McpControllerServer } from "../../mcp-http-server";
-import type { DevVaultOperations } from "../../modules/dev-vault";
 import type { McpSessionLimits } from "../../modules/mcp-sessions";
 import { ManualMcpClock } from "../../modules/mcp-sessions/manual-clock";
 
 // Wrap the native ESM exports so a test can inject a constructor failure.
 vi.mock("@modelcontextprotocol/sdk/server/streamableHttp.js", async importOriginal => ({
   ...await importOriginal<typeof import("@modelcontextprotocol/sdk/server/streamableHttp.js")>(),
+}));
+
+// The real tools of this listener answer at once. One stub tool in their place can hold a call open.
+vi.mock("./remote-verification-tools", () => ({
+  registerRemoteVerificationTools: (server: McpServer, service: { execute(): Promise<unknown> }) => {
+    server.registerTool("held_call", {}, async () => ({ content: [{ type: "text" as const, text: JSON.stringify(await service.execute()) }] }));
+    return true;
+  },
 }));
 
 // Owned fixtures only: an in-process loopback listener on an ephemeral port,
@@ -44,23 +51,21 @@ type FixtureService = Record<string, ReturnType<typeof vi.fn>>;
 
 function fixtureService(overrides: FixtureService = {}): FixtureService {
   return {
-    remoteVerificationEnabled: vi.fn(() => false),
+    execute: vi.fn(async () => answer),
     stopProject: vi.fn(),
     cancelTest: vi.fn(),
     ...overrides,
   };
 }
 
-/** A fake vault: `dev_vault` is the ordinary tool of these sessions, and a test can hold its answer. */
+/** The one tool of these sessions; a test can hold its answer. */
 const answer = { items: [] };
-const vaultCall = { name: "dev_vault", arguments: { command: { operation: "list" } } };
+const heldCall = { name: "held_call", arguments: {} };
 
-async function listen(service: FixtureService, limits: Partial<McpSessionLimits> = {}, identity?: Parameters<typeof createMcpControllerServer>[0]["identity"],
-  execute: () => Promise<unknown> = async () => answer) {
+async function listen(service: FixtureService, limits: Partial<McpSessionLimits> = {}, identity?: Parameters<typeof createMcpControllerServer>[0]["identity"]) {
   const clock = new ManualMcpClock();
   const controller = createMcpControllerServer({
     service: service as unknown as ControlService, port: 0, accessToken: token, sessionLimits: limits, sessionClock: clock, identity, authentication,
-    devVault: { execute } as unknown as DevVaultOperations,
   });
   controllers.push(controller);
   await new Promise<void>(resolve => controller.server.listen(0, "127.0.0.1", resolve));
@@ -109,7 +114,7 @@ describe("abandoned session cleanup", () => {
   it("offers no legacy claim or lifecycle tool even to installation callers", async () => {
     const { endpoint } = await listen(fixtureService());
     const { client } = await connect(endpoint);
-    expect((await client.listTools()).tools.map(tool => tool.name)).toEqual(["dev_vault"]);
+    expect((await client.listTools()).tools.map(tool => tool.name)).toEqual(["held_call"]);
   });
 
   it("allows reconnect after a discovery-only stream first disconnects long after initialize", async () => {
@@ -142,7 +147,7 @@ describe("abandoned session cleanup", () => {
     const { endpoint, clock, snapshot } = await listen(fixtureService());
     const { client, transport } = await connect(endpoint);
     await poll(async () => (await snapshot()).sseResponses).toBe(1);
-    await client.callTool(vaultCall);
+    await client.callTool(heldCall);
     const sessionId = transport.sessionId!;
     await client.close();
     await poll(async () => (await snapshot()).openResponses).toBe(0);
@@ -150,7 +155,7 @@ describe("abandoned session cleanup", () => {
     const stream = await openStream(endpoint, sessionId);
     expect(stream.status).toBe(200);
     const resumed = await connect(endpoint, { sessionId });
-    await resumed.client.callTool(vaultCall);
+    await resumed.client.callTool(heldCall);
     clock.advance(14 * MINUTE);
     expect(await snapshot()).toMatchObject({ logicalSessions: 1, claims: 0, renewalTimers: 0, closeReasons: { "abandoned-transport": 0 } });
     stream.close();
@@ -182,7 +187,7 @@ describe("abandoned session cleanup", () => {
     const { controller, endpoint, clock, snapshot } = await listen(service, { openSessionIdleMs: 9 * 60 * MINUTE });
 
     const deleted = await connect(endpoint);
-    await deleted.client.callTool(vaultCall);
+    await deleted.client.callTool(heldCall);
     await deleted.transport.terminateSession();
     await poll(async () => (await snapshot()).logicalSessions).toBe(0);
     expect(await snapshot()).toMatchObject({ ...baseline, closeReasons: { "client-delete": 1 } });
@@ -206,13 +211,13 @@ describe("abandoned session cleanup", () => {
     await poll(async () => (await snapshot()).sseResponses).toBe(1);
     for (let hour = 0; hour < 8; hour += 1) {
       clock.advance(59 * MINUTE);
-      if (hour < 7) await aged.client.callTool(vaultCall);
+      if (hour < 7) await aged.client.callTool(heldCall);
     }
     clock.advance(8 * MINUTE);
     await poll(async () => (await snapshot()).logicalSessions).toBe(0);
 
     const last = await connect(endpoint);
-    await last.client.callTool(vaultCall);
+    await last.client.callTool(heldCall);
     await controller.close();
     await controller.close();
     expect(await snapshot()).toMatchObject({
@@ -227,9 +232,9 @@ describe("draining", () => {
   it("keeps the real outcome of a call racing expiry and refuses new work", async () => {
     const finish = deferred();
     const execute = vi.fn(async () => { await finish.promise; return answer; });
-    const { endpoint, clock, snapshot } = await listen(fixtureService(), {}, undefined, execute);
+    const { endpoint, clock, snapshot } = await listen(fixtureService({ execute }));
     const { client, transport } = await connect(endpoint);
-    const call = client.callTool(vaultCall);
+    const call = client.callTool(heldCall);
     await poll(async () => (await snapshot()).operations).toBe(1);
 
     clock.advance(60 * MINUTE);
@@ -237,7 +242,7 @@ describe("draining", () => {
     const refused = await fetch(endpoint, {
       method: "POST",
       headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json", Accept: "application/json, text/event-stream", "Mcp-Session-Id": transport.sessionId! },
-      body: JSON.stringify({ jsonrpc: "2.0", id: 50, method: "tools/call", params: vaultCall }),
+      body: JSON.stringify({ jsonrpc: "2.0", id: 50, method: "tools/call", params: heldCall }),
     });
     expect(refused.status).toBe(404);
     expect(execute).toHaveBeenCalledOnce();
@@ -253,9 +258,9 @@ describe("draining", () => {
   it("reports an unknown outcome after the drain bound and does not retry the write", async () => {
     const finish = deferred();
     const execute = vi.fn(async () => { await finish.promise; return answer; });
-    const { endpoint, clock, snapshot } = await listen(fixtureService(), {}, undefined, execute);
+    const { endpoint, clock, snapshot } = await listen(fixtureService({ execute }));
     const { client } = await connect(endpoint);
-    const call = client.callTool(vaultCall).then(
+    const call = client.callTool(heldCall).then(
       value => ({ value }), (error: unknown) => ({ error: String(error) }),
     );
     await poll(async () => (await snapshot()).operations).toBe(1);
@@ -275,7 +280,7 @@ describe("draining", () => {
     const service = fixtureService();
     const { controller, endpoint, clock, snapshot } = await listen(service);
     const tester = await connect(endpoint);
-    await tester.client.callTool(vaultCall);
+    await tester.client.callTool(heldCall);
     await tester.client.close();
     clock.advance(16 * MINUTE);
     await connect(endpoint);
@@ -309,7 +314,7 @@ describe("session admission", () => {
       injected.mockRestore();
     }
     const recovered = await connect(endpoint);
-    expect((await recovered.client.callTool(vaultCall)).isError).toBeFalsy();
+    expect((await recovered.client.callTool(heldCall)).isError).toBeFalsy();
     await recovered.transport.terminateSession();
     await poll(async () => (await snapshot()).admission.admittedSessions).toBe(0);
     await controller.closeSessions();
@@ -328,7 +333,7 @@ describe("session admission", () => {
     expect(refused.headers.get("mcp-session-id")).toBeNull();
     expect(await refused.json()).toMatchObject({ id: 1, error: { message: expect.stringContaining("per-credential limit 2"), data: { reason: "admission-refused", scope: "credential", limit: 2 } } });
     // Established sessions keep working.
-    expect((await first.client.callTool(vaultCall)).isError).toBeFalsy();
+    expect((await first.client.callTool(heldCall)).isError).toBeFalsy();
     expect(await snapshot()).toMatchObject({ logicalSessions: 2, initializingSessions: 0, admission: { admittedSessions: 2 }, closeReasons: { "admission-refused": 1 } });
 
     await first.transport.terminateSession();
@@ -362,11 +367,11 @@ describe("session admission", () => {
 
   it("counts initializing and draining sessions until their accepted work settles", async () => {
     const finish = deferred();
-    const { endpoint, clock, snapshot } = await listen(fixtureService(), { maxSessions: 2, maxSessionsPerCredential: 2 }, undefined,
-      async () => { await finish.promise; return answer; });
+    const { endpoint, clock, snapshot } = await listen(fixtureService({ execute: vi.fn(async () => { await finish.promise; return answer; }) }),
+      { maxSessions: 2, maxSessionsPerCredential: 2 });
     const busy = await connect(endpoint);
     await connect(endpoint);
-    const held = busy.client.callTool(vaultCall);
+    const held = busy.client.callTool(heldCall);
     await poll(async () => (await snapshot()).operations).toBe(1);
     clock.advance(60 * MINUTE);
     // The idle session closes completely; the busy one drains its accepted call
@@ -388,7 +393,7 @@ describe("session admission", () => {
     for (let cycle = 0; cycle < 24; cycle += 1) {
       const { client, transport } = await connect(endpoint);
       await poll(async () => (await snapshot()).sseResponses).toBe(1);
-      if (cycle % 3 !== 2) await client.callTool(vaultCall);
+      if (cycle % 3 !== 2) await client.callTool(heldCall);
       if (cycle % 3 === 0) await transport.terminateSession();
       await client.close(); // otherwise an abrupt exit without DELETE
       await poll(async () => (await snapshot()).openResponses).toBe(0);

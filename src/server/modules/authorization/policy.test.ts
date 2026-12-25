@@ -12,7 +12,7 @@ describe("shared authorization policy", () => {
       permissions: ["projects:read"] as ["projects:read"], revision: 1, updatedAt: "now", revokedAt: null };
     const humanRuntime: HumanRuntimeAuthority = { providerSession: true, project: { id: "p" }, membership };
     expect(effectiveHumanRuntimeActions(subject, "p", humanRuntime)).toEqual(["projects:read"]);
-    for (const action of ["claims:manage", "runtime:control", "profiles:select", "config:write", "tests:run", "knowledge:read", "env:read"] as const) {
+    for (const action of ["claims:manage", "runtime:control", "profiles:select", "config:write", "tests:run", "knowledge:read"] as const) {
       expect(isAuthorized(subject, action, { kind: "runtime-project", id: "p" }, { ...context, humanRuntime })).toBe(false);
     }
     for (const mutation of [{ role: "manager" }, { permissions: [] }, { permissions: null }, { permissions: ["tests:run"] },
@@ -55,16 +55,11 @@ describe("shared authorization policy", () => {
     expect(effectiveKnowledgePermissions({ ...subject, id: "other" }, "p", { grant, binding })).toEqual([]);
     expect(effectiveKnowledgePermissions({ ...subject, humanSession: false }, "p", { grant, binding: null })).not.toContain("knowledge:approve");
   });
-  it("denies unknown actions, resource namespace substitution and all ENV actions even for installation authority", () => {
+  it("denies unknown actions and resource namespace substitution even for installation authority", () => {
     const installation = { ...subject, kind: "installation" as const };
     expect(isAuthorized(installation, "knowledge:read", { kind: "knowledge-project", id: "p" }, context)).toBe(false);
     expect(isAuthorized(installation, "knowledge:read", { kind: "knowledge-project", id: "p" }, { ...context, installationAuthenticated: true })).toBe(true);
-    for (const kind of ["runtime-project", "dev-vault"] as const) {
-      expect(isAuthorized(installation, "knowledge:read", { kind, id: "p" }, context)).toBe(false);
-    }
-    for (const action of ["env:read", "env:write", "env:use"] as const) {
-      expect(isAuthorized(installation, action, { kind: "dev-vault", id: "p" }, context)).toBe(false);
-    }
+    expect(isAuthorized(installation, "knowledge:read", { kind: "runtime-project", id: "p" }, context)).toBe(false);
     expect(isAuthorized(installation, "made-up" as never, { kind: "knowledge-project", id: "p" }, context)).toBe(false);
     expect(isAuthorized(subject, "knowledge:write", { kind: "knowledge-project", id: "p" }, { ...context, project: { id: "p", status: "archived" } })).toBe(false);
   });

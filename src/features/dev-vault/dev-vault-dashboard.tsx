@@ -3,7 +3,6 @@
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { useI18n } from "@/i18n/provider";
 import type { RegistrationSnapshot } from "@/features/projects/registration-snapshot";
-import { DEV_VAULT_DISCLAIMER } from "@/shared/contracts/dev-vault";
 import { Ban, KeyRound, ShieldAlert } from "lucide-react";
 
 /**
@@ -42,7 +41,6 @@ export function DevVaultDashboard({ snapshot, aggregate }: { snapshot: Registrat
         <h3 className="font-medium text-foreground">{t("vault.agentContractTitle")}</h3>
         <p>{t("vault.agentContract")}</p>
         <p>{t("vault.legacyProfiles")}</p>
-        <p lang="en"><span className="font-medium text-foreground">{t("vault.controllerNotice")}</span> {DEV_VAULT_DISCLAIMER}</p>
       </div>
     </section>
   );

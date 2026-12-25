@@ -160,13 +160,13 @@ describe("built knowledge controller and CLI", () => {
     expect(await archiveAs(agent.token)).toMatchObject(notAcceptedHere);
     expect(await legacyArchive(agent.token)).toEqual(retiredRoute);
     // The legacy `/mcp` catalogue lists no Knowledge tool at all any more: the lifecycle writes left it with D3-3b, after
-    // the content and attachment tools.
+    // the content and attachment tools. The DEV Vault left it with D3-9, so an agent's session has no tool and answers none.
     const scoped = await f.mcp(agent.token);
     try {
       for (const name of ["knowledge_archive_project", "knowledge_restore_project", "knowledge_link_runtime", "knowledge_create_thread", "knowledge_threads",
         "knowledge_task", "knowledge_projects", "knowledge_attachments", "knowledge_attachment_policy", "knowledge_check_attachment_batch", "knowledge_attachment",
         "knowledge_create_attachment"]) {
-        await expect(scoped.call(name, { ...staleChange(), idempotencyKey: "mcp-probe", runtimeProjectId: "retired" }), name).rejects.toThrow(`Tool ${name} not found`);
+        await expect(scoped.call(name, { ...staleChange(), idempotencyKey: "mcp-probe", runtimeProjectId: "retired" }), name).rejects.toMatchObject({ code: -32601 });
       }
     } finally { await scoped.close(); }
     expect(await revision()).toBe(initialRevision);

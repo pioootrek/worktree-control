@@ -646,7 +646,8 @@ async function main() {
         "storage_cache_delete", "storage_read", "storage_refresh",
         "test_preset_assign_profile", "test_preset_list", "test_profile_delete", "test_profile_list", "test_profile_structure_save", "test_profile_values_read", "test_profile_values_set",
         "test_queue_read", "test_queue_set", "test_run_admin_inspect", "test_run_admin_stop", "test_run_cancel", "test_run_compare", "test_run_enqueue", "test_run_history_list",
-        "test_run_logs", "test_run_lookup_intent", "test_run_metrics", "test_run_read", "test_run_summary", "test_run_wait"].join(","), "Installed operations descriptors differ.");
+        "test_run_logs", "test_run_lookup_intent", "test_run_metrics", "test_run_read", "test_run_summary", "test_run_wait",
+        "vault_audit", "vault_import", "vault_list", "vault_read", "vault_recover_key", "vault_update"].join(","), "Installed operations descriptors differ.");
       const notEnabled = effect => JSON.stringify({ error: { category: "unavailable", status: 503, reason: "accounts_not_enabled", retry: "none", effect } });
       const accounts = await operations.callTool({ name: "account_list", arguments: {} });
       check(accounts.isError === true && JSON.stringify(accounts.structuredContent) === notEnabled(null),
@@ -858,8 +859,8 @@ async function main() {
     check(error?.category === "invalid_request" && error.reason === "invalid_project_wait", "Installed projects wait did not refuse a timeout over 20 s as invalid_project_wait.");
   });
   // The legacy /mcp session no longer serves identity, project reads, claims, runtime operations, test runs, their
-  // wait and the test queue or, since D3-8a, storage, logs, capacity and Godot Web. This installation configures no
-  // remote verification, so the DEV vault is the one tool left, and there is no resource.
+  // wait and the test queue, storage, logs, capacity and Godot Web (D3-8a) or the DEV Vault (D3-9). This installation
+  // configures no remote verification, so no tool and no resource is left.
   await step("legacy-mcp-project-reads-removed", async () => {
     const { McpError } = await import(pathToFileURL(join(packageRoot, "node_modules", "@modelcontextprotocol", "sdk", "dist", "esm", "types.js")));
     const removed = ["get_identity", "list_projects", "get_project_status", "get_project_status_compact", "list_worktrees",
@@ -869,14 +870,14 @@ async function main() {
       "list_test_environment_profiles", "save_test_environment_profile", "delete_test_environment_profile", "assign_test_preset_profile", "set_test_preset_timeout",
       "run_test", "get_test_run", "get_test_run_status", "get_test_run_summary", "get_test_run_logs", "cancel_test_run", "list_test_runs", "get_test_metrics",
       "compare_test_runs", "get_test_queue", "wait_for_status_change",
-      "get_runtime_logs", "get_project_storage", "get_server_capacity", "configure_godot_web", "get_web_export_status", "rebuild_web_export"];
+      "get_runtime_logs", "get_project_storage", "get_server_capacity", "configure_godot_web", "get_web_export_status", "rebuild_web_export", "dev_vault"];
     const tools = (await client.listTools()).tools.map(({ name }) => name);
     for (const name of removed) {
       check(!tools.includes(name), `Removed legacy MCP tool is still listed: ${name}`);
       const result = await client.callTool({ name, arguments: name === "get_identity" || name === "list_projects" ? {} : { projectId: project.id } });
       check(result.isError === true && result.content.length === 1 && result.content[0].text === `MCP error -32602: Tool ${name} not found`, `Removed legacy MCP tool ${name} is not unknown.`);
     }
-    check(tools.length === 1 && tools[0] === "dev_vault", "Legacy MCP tools differ.");
+    check(tools.length === 0, "Legacy MCP tools differ.");
     check((await client.listResources()).resources.length === 0, "Legacy MCP resources differ.");
     check((await client.listResourceTemplates()).resourceTemplates.length === 0, "Legacy MCP still lists project resource templates.");
     // The SDK server sends its McpError's prefixed message, and the SDK client prefixes it again (SDK 1.30.0).

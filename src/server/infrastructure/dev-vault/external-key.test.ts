@@ -3,7 +3,7 @@ import { randomBytes } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { ExternalFileDevVaultKeyProvider, readExternalVaultFile } from "./index";
+import { ExternalFileDevVaultKeyProvider } from "./index";
 
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
@@ -38,10 +38,12 @@ describe("external vault key files", () => {
     mkdirSync(join(root, ".git"));
     expect(() => new ExternalFileDevVaultKeyProvider(path, []).key()).toThrow("vault_unavailable");
   });
-  it("bounds public/signing files and sanitizes filenames from errors", () => {
+  it("accepts exactly 32 bytes and names no file in its error", () => {
     const root = setup(), path = join(root, "FAKE_FILE_NAME_SECRET");
-    expect(() => readExternalVaultFile(path, [], false, 8192)).toThrow(/^vault_unavailable$/);
-    writeFileSync(path, Buffer.alloc(8193), { mode: 0o600 });
-    expect(() => readExternalVaultFile(path, [], false, 8192)).toThrow(/^vault_unavailable$/);
+    expect(() => new ExternalFileDevVaultKeyProvider(path, []).key()).toThrow(/^vault_unavailable$/);
+    for (const size of [0, 31, 33]) {
+      writeFileSync(path, Buffer.alloc(size), { mode: 0o600 });
+      expect(() => new ExternalFileDevVaultKeyProvider(path, []).key()).toThrow(/^vault_unavailable$/);
+    }
   });
 });

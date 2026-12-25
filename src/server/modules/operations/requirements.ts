@@ -10,10 +10,10 @@ import type { CoordinationSessionRef } from "./coordination-binding";
  * not-found.
  */
 export type ResourceKind =
-  | "project" | "registration" | "claim" | "test_run" | "profile" | "vault_entry" | "knowledge_record" | "worker_attempt"
+  | "project" | "registration" | "claim" | "test_run" | "profile" | "knowledge_record" | "worker_attempt"
   | "project_claim" | "schedule" | "remote_request" | "test_intent";
 export const resourceKinds: readonly ResourceKind[] = Object.freeze([
-  "project", "registration", "claim", "test_run", "profile", "vault_entry", "knowledge_record", "worker_attempt",
+  "project", "registration", "claim", "test_run", "profile", "knowledge_record", "worker_attempt",
   "project_claim", "schedule", "remote_request", "test_intent",
 ]);
 /**

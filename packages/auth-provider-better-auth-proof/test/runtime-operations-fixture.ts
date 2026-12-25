@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -11,6 +12,7 @@ import { activateCoordinationSessions } from "@/server/bootstrap/coordination-ac
 import { initializeOperationRetention } from "@/server/bootstrap/operation-retention";
 import { buildOperationsRuntime } from "@/server/bootstrap/operations-runtime";
 import { testRunPorts } from "@/server/bootstrap/test-runs";
+import { createDevVault, vaultPorts } from "@/server/bootstrap/vault";
 import { configurationFixture } from "@/server/configuration-fixture";
 import { ControlService } from "@/server/control-service";
 import { acquireControllerLock } from "@/server/controller-lock";
@@ -44,6 +46,9 @@ export type { Reply };
  * owns a real finite-job queue. Its one preset runs a Node process that adds a
  * line to `marker` and then sleeps for the delay the test chose. Git listing
  * and source observation stay doubles that a test can hold (`hooks`).
+ *
+ * With `vault`, the controller has the DEV Vault of controller start over a
+ * synthetic key file outside its data directory.
  */
 let peers = 80;
 const closes: Array<() => Promise<unknown> | unknown> = [];
@@ -76,11 +81,13 @@ function unwinder() {
   };
 }
 
-export async function runtimeFixture(options: { tests?: boolean } = {}) {
+export async function runtimeFixture(options: { tests?: boolean; vault?: boolean } = {}) {
   const root = mkdtempSync(join(tmpdir(), "provider-runtime-mutate-")); closes.push(() => rmSync(root, { recursive: true, force: true }));
   const paths = resolveAppPaths(join(root, "data"), join(root, "data", "state"), { environment: {}, homeDirectory: root });
   const worktree = options.tests ? join(root, "runtime") : WORKTREE, blockerPath = join(root, "blocker"), marker = join(root, "spawned");
   if (options.tests) { mkdirSync(worktree); mkdirSync(blockerPath); }
+  const vaultKey = join(root, "vault.key");
+  if (options.vault) writeFileSync(vaultKey, randomBytes(32), { mode: 0o600 });
 
   // The operator's offline setup under the controller lock: provider configuration, the next-start selection of
   // better-auth with nothing enrolled, and one project with one registration.
@@ -198,6 +205,7 @@ export async function runtimeFixture(options: { tests?: boolean } = {}) {
         eligibility: lifetime, provider: lifetime.operationSessionAuthority(), accountProvider: lifetime.accountProviderPort(), requestBudget: lifetime.requestBudget,
         projectReads: { placement: processes, git, waitPool: control.statusWaitPool() },
         ...(queue ? { testRuns: testRunPorts(owned, { jobs: queue, service: control, git, logs, commands: testCommands as unknown as ProjectTestCommandResolver }) } : {}),
+        ...(options.vault ? { vault: vaultPorts(owned, createDevVault(owned.devVault, paths, { WORKTREE_CONTROL_DEV_VAULT_KEY_FILE: vaultKey }), changed) } : {}),
         configuration: {
           changed, commands,
           testCommands: { discover: () => [preset] },
@@ -339,6 +347,13 @@ export async function runtimeFixture(options: { tests?: boolean } = {}) {
   };
   /** A gate that the cleanup opens too, so a failed test never blocks the controller's shutdown. */
   const held = () => { const barrier = gate(); closes.push(barrier.open); return barrier; };
+  /** Holds the one connection in a provider transaction until the returned release. */
+  const holdProvider = async () => {
+    const entered = gate(), barrier = held();
+    const borrowed = store!.authenticationProviderStorage().borrow(async () => { entered.open(); await barrier.opened; });
+    await entered.opened;
+    return async () => { barrier.open(); await borrowed; };
+  };
   /** Occupies the one queue slot until `release`, so that every later run stays queued. */
   const block = async () => {
     const barrier = held();
@@ -356,7 +371,7 @@ export async function runtimeFixture(options: { tests?: boolean } = {}) {
   /** Processes started by the fixture preset. */
   const spawns = () => existsSync(marker) ? readFileSync(marker, "utf8").split("\n").length - 1 : 0;
   return { root, projectId, databasePath: paths.databasePath, startController, stopController, offline, humans, browser, grant, revoke, account, recover, slot, phase, hooks, start, stop,
-    changed, seen, listTrees: vi.mocked(git.listTrees), worktree, core, sql, terminal, held, block, spawns, setDelay: (ms: number) => { delay = ms; },
+    changed, seen, listTrees: vi.mocked(git.listTrees), worktree, core, sql, terminal, held, holdProvider, block, spawns, setDelay: (ms: number) => { delay = ms; },
     waiters: () => service!.statusWaitPool().diagnostics().waiters, admission: () => store!.admissionSnapshot(),
     provider: () => administration! };
 }

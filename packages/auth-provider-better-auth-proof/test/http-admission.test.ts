@@ -99,7 +99,7 @@ describe("strict HTTP admission with a real paused provider", () => {
     } finally { hold.resume(); await hold.pending; await http.close(); await closeStrictProof(f); }
   });
 
-  it.each(["/api/dev-vault", "/api/backups", "/api/user-backups"])("preserves the 503 classification when %s body-read re-admission times out", async path => {
+  it.each(["/api/backups", "/api/user-backups"])("preserves the 503 classification when %s body-read re-admission times out", async path => {
     const faults: ProofFaultInjection = {}, f = await strictProof(faults, { admissionTimeoutMs: 80 }), http = web(f);
     // The real handler enters, authenticates where applicable, and idles waiting for body bytes.
     const machine = await f.run(() => seedAgentWithToken(f.store, "HTTP fixture"));

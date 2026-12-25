@@ -60,10 +60,15 @@ test("the real dashboard enforces, reuses, and lowers server capacity", async ({
     await expect((await openServerCapacity(page)).usage).toContainText("Slots in use: 1 / 2");
     await startProject("project-c");
     await endpointIdentity(c!);
+    // The start has answered, so its notice cannot replace the one of the saved limit below.
+    await expect(page.getByText("project-c: start completed.", { exact: true })).toBeVisible();
 
     await openServerCapacity(page);
+    // The list of holders above the form is complete before the form is used, so nothing moves under the click.
+    await expect(usage).toContainText(/Slots in use: 2 \/ 2.*project-c\s*Ready/);
     await capacity.getByLabel("Maximum servers").fill("1");
     await capacity.getByRole("button", { name: "Save", exact: true }).click();
+    await expect(page.getByText("Capacity settings saved.", { exact: true })).toBeVisible();
     await expect(usage).toContainText("Slots in use: 2 / 1");
     await showProject("project-b");
     await expect(mainRow("project-b").getByRole("button", { name: "Open", exact: true })).toBeVisible();

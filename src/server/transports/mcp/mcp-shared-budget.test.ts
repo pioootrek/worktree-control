@@ -20,7 +20,6 @@ import { buildOperationsRuntime } from "../../bootstrap/operations-runtime";
 import { SqliteStateStore } from "../../infrastructure/sqlite";
 import type { ControlService } from "../../control-service";
 import { createMcpControllerServer, type McpControllerServer } from "../../mcp-http-server";
-import type { DevVaultOperations } from "../../modules/dev-vault";
 import type { CredentialAuthenticatedPrincipal } from "../../modules/identity";
 import { McpInitializeLimiter, type McpSessionLimits } from "../../modules/mcp-sessions";
 import { ManualMcpClock } from "../../modules/mcp-sessions/manual-clock";
@@ -30,6 +29,15 @@ import type { OperationsHttpRuntime, OperationsLegacyCoordination } from "../ope
 // Wrap the native ESM exports so a test can observe or fail SDK construction.
 vi.mock("@modelcontextprotocol/sdk/server/streamableHttp.js", async importOriginal => ({
   ...await importOriginal<typeof import("@modelcontextprotocol/sdk/server/streamableHttp.js")>(),
+}));
+
+// The real tools of this listener answer at once. One stub tool in their place can hold a call open.
+vi.mock("./remote-verification-tools", () => ({
+  registerRemoteVerificationTools: (server: McpServer, service: { execute?(): Promise<unknown> }) => {
+    if (!service.execute) return false;
+    server.registerTool("held_call", {}, async () => ({ content: [{ type: "text" as const, text: JSON.stringify(await service.execute!()) }] }));
+    return true;
+  },
 }));
 
 // Owned fixtures only: an in-process loopback listener on an ephemeral port,
@@ -63,7 +71,6 @@ type FixtureService = Record<string, unknown>;
 
 function fixtureService(overrides: FixtureService = {}): FixtureService {
   return {
-    remoteVerificationEnabled: vi.fn(() => false),
     executeKnowledge: vi.fn(() => ({ projects: [] })),
     ...overrides,
   };
@@ -220,9 +227,9 @@ const installationMode = {
   authenticateInstallation: (bearer: string) => bearer === installationToken
     ? agent({ principalId: "installation", principalKind: "installation", credentialId: "installation-credential", authenticationMethod: "installation_token" }) : null,
 };
-/** An installation session with the one ordinary tool that `/mcp` still has; `execute` can hold its answer. */
-const withVault = (execute: () => Promise<unknown> = async () => ({ items: [] })) => ({ authentication: installationMode, devVault: { execute } as unknown as DevVaultOperations });
-const vaultCall = { name: "dev_vault", arguments: { command: { operation: "list" } } };
+/** A service whose installation sessions have the stub tool; `execute` can hold its answer. */
+const toolService = (execute: () => Promise<unknown> = async () => ({ items: [] }), overrides: FixtureService = {}) => fixtureService({ execute, ...overrides });
+const heldCall = { name: "held_call", arguments: {} };
 
 /** Counts SDK transport constructions without changing them. */
 function countTransports() {
@@ -299,9 +306,9 @@ describe("shared budget wiring", () => {
     const budget = budgetDouble();
     const unsupported = { supported: false, mint: vi.fn(), legacyCoordination: budget.legacyCoordination } as unknown as OperationsHttpRuntime;
     for (const operations of [undefined, unsupported, operationsRuntime(undefined)]) {
-      const { endpoint, snapshot } = await listen(fixtureService(), { operations, ...withVault() });
+      const { endpoint, snapshot } = await listen(toolService(), { operations, authentication: installationMode });
       const { client, transport } = await connect(endpoint, installationToken);
-      expect((await client.callTool(vaultCall)).isError).toBeFalsy();
+      expect((await client.callTool(heldCall)).isError).toBeFalsy();
       await transport.terminateSession();
       await poll(async () => (await snapshot()).admission.admittedSessions).toBe(0);
     }
@@ -415,7 +422,7 @@ describe("shared budget refusals", () => {
     ["global", 0, 1, "admission-refused"],
   ] as const)("refuses %s before SDK allocation and the legacy governor with bounded Retry-After", async (scope, given, expected, reason) => {
     const budget = budgetDouble();
-    const { endpoint, snapshot } = await listen(fixtureService(), { operations: operationsRuntime(budget.legacyCoordination), ...withVault() });
+    const { endpoint, snapshot } = await listen(toolService(), { operations: operationsRuntime(budget.legacyCoordination), authentication: installationMode });
     const established = await connect(endpoint, installationToken);
     budget.refuse({ scope, retryAfterSeconds: given });
     const constructed = countTransports();
@@ -429,7 +436,7 @@ describe("shared budget refusals", () => {
     expect(constructed.count).toBe(0);
     expect(await snapshot()).toMatchObject({ logicalSessions: 1, admission: { admittedSessions: 1 }, closeReasons: { "admission-refused": 1 } });
     // Established sessions keep working.
-    expect((await established.client.callTool(vaultCall)).isError).toBeFalsy();
+    expect((await established.client.callTool(heldCall)).isError).toBeFalsy();
   });
 
   it("fails a malformed shared decision closed without allocation", async () => {
@@ -462,11 +469,11 @@ describe("shared lease lifetime", () => {
   it("keeps the lease through a held call after DELETE and releases it exactly once on settlement", async () => {
     const hold = deferred();
     const budget = budgetDouble();
-    const { controller, endpoint, snapshot } = await listen(fixtureService(), {
-      operations: operationsRuntime(budget.legacyCoordination), ...withVault(async () => { await hold.promise; return { items: [] }; }),
+    const { controller, endpoint, snapshot } = await listen(toolService(async () => { await hold.promise; return { items: [] }; }), {
+      operations: operationsRuntime(budget.legacyCoordination), authentication: installationMode,
     });
     const { client, transport } = await connect(endpoint, installationToken);
-    const call = client.callTool(vaultCall).catch(error => error);
+    const call = client.callTool(heldCall).catch(error => error);
     await poll(async () => (await snapshot()).operations).toBe(1);
     await transport.terminateSession();
     await poll(async () => (await snapshot()).closeReasons["client-delete"]).toBe(1);
@@ -483,7 +490,7 @@ describe("shared lease lifetime", () => {
 
   it.each(["transport construction", "tool registration", "connection"] as const)("releases the lease once after a failed %s", async (stage) => {
     const budget = budgetDouble();
-    const { endpoint, clock, snapshot } = await listen(fixtureService(), { operations: operationsRuntime(budget.legacyCoordination), ...withVault() });
+    const { endpoint, clock, snapshot } = await listen(toolService(), { operations: operationsRuntime(budget.legacyCoordination), authentication: installationMode });
     const failure = () => { throw new Error("owned initialization failure"); };
     if (stage === "transport construction") {
       vi.spyOn(serverTransport, "StreamableHTTPServerTransport").mockImplementation(class { constructor() { failure(); } } as never);
@@ -521,13 +528,13 @@ describe("shared budget revocation", () => {
     const hold = deferred();
     const recorder = recordingAdmission();
     const budget = budgetDouble();
-    const { endpoint, clock, snapshot } = await listen(fixtureService({ admission: recorder.admission }), {
-      operations: operationsRuntime(budget.legacyCoordination), ...withVault(async () => { await hold.promise; return { items: [] }; }),
+    const { endpoint, clock, snapshot } = await listen(toolService(async () => { await hold.promise; return { items: [] }; }, { admission: recorder.admission }), {
+      operations: operationsRuntime(budget.legacyCoordination), authentication: installationMode,
     });
     const { client, transport } = await connect(endpoint, installationToken);
     await poll(async () => (await snapshot()).sseResponses).toBe(1);
     expect((await snapshot()).renewalTimers).toBe(0);
-    const call = client.callTool(vaultCall);
+    const call = client.callTool(heldCall);
     await poll(async () => (await snapshot()).operations).toBe(1);
     const sessionId = transport.sessionId!;
 

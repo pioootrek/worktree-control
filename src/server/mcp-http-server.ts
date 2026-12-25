@@ -1,7 +1,6 @@
 import { createOperationsMcp } from "./transports/operations-mcp";
 import { fallbackFailure, type OperationsHttpRuntime } from "./transports/operations-http";
 import { containsProviderCookie } from "@/shared/contracts/authentication";
-import type { DevVaultOperations } from "./modules/dev-vault";
 import type { McpCoordinationDiagnostics, McpDiagnosticsSnapshot } from "@/shared/contracts/mcp-diagnostics";
 import { projectCoordinationDiagnostics } from "./coordination-diagnostics";
 import { McpDiagnostics, type McpCloseReason } from "./mcp-diagnostics";
@@ -133,7 +132,6 @@ export function createMcpControllerServer(options: {
   port: number;
   accessToken: string;
   identity?: Pick<IdentityService, "authenticateBearer" | "describeIdentity">;
-  devVault?: DevVaultOperations;
   authentication?: ControllerAuthenticationDependencies["authentication"];
   onDiagnostic?: (message: string, details?: Record<string, unknown>) => void;
   /** Session admission, idle and renewal limits; defaults apply to omitted values. */
@@ -188,7 +186,6 @@ export function createMcpControllerServer(options: {
       options.onDiagnostic,
       diagnostics,
       governor,
-      options.devVault,
       sharedAdmission,
     ));
     return runtimePromise;

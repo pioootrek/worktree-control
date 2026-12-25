@@ -12,8 +12,8 @@ import { testRunWrite, runTestRunCommand, runTestRunWait } from "./test-run-comm
 import { testRunPorts } from "../server/bootstrap/test-runs";
 import { readServerCapacity, runSystemCommand, systemWrite } from "./system-commands";
 import { systemPorts } from "../server/bootstrap/system";
-import { createDevVault } from "../server/bootstrap/dev-vault";
-import { runDevVaultCommand } from "./dev-vault";
+import { createDevVault, vaultPorts } from "../server/bootstrap/vault";
+import { runVaultCommand, vaultWrite } from "./vault-commands";
 import { loadRemoteVerificationConfig, runRemoteVerificationCommand } from "./remote-verification";
 import { LinuxWorkerRecoveryHost } from "../server/infrastructure/git";
 import { hasUnconfirmedRemoteExecution, WorkerRecoveryService } from "../server/modules/remote-verification";
@@ -128,6 +128,11 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
   if (command === "system") {
     sessionOutput = systemWrite(process.argv[3]) ? createThreadsCreateOutput() : createSessionDescribeOutput();
     await runSystemCommand(process.argv.slice(3), sessionOutput);
+    return;
+  }
+  if (command === "vault") {
+    sessionOutput = vaultWrite(process.argv[3]) ? createThreadsCreateOutput() : createSessionDescribeOutput();
+    await runVaultCommand(process.argv.slice(3), sessionOutput);
     return;
   }
   if (command === "configuration") {
@@ -287,10 +292,6 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
     await runRemoteVerificationCommand(withoutPathOptions(process.argv.slice(3)), paths, writeCliLine);
     return;
   }
-  if (command === "vault") {
-    await runDevVaultCommand(withoutPathOptions(process.argv.slice(3)), { write: writeCliLine });
-    return;
-  }
   if (command === "backup") {
     await runBackupCommand(withoutPathOptions(process.argv.slice(3)), paths, packageJson.version, writeCliLine);
     return;
@@ -402,7 +403,7 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
     actor: "local-admin", maintenance: () => maintenance,
     configurationEvent: () => logs.controller("authentication.provider_configuration_written", {}) });
   const identity = providerAdministration.identity;
-  const devVault = createDevVault(store.devVault, identity, paths, lifecycle);
+  const devVault = createDevVault(store.devVault, paths);
   const recovery = new WorkerRecoveryService(store.remoteConnection, new LinuxWorkerRecoveryHost(paths.databasePath), identity);
   tests.configurePathAdmission(paths => recovery.assertPathsAvailable(paths));
   // Remains enforced even if the worker configuration is omitted on restart. The trusted recovery policy reads the host,
@@ -492,7 +493,6 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
     accessToken: loadOrCreateSecret(paths.mcpTokenPath),
     sessionLimits: mcpSessionLimits(mcpSessionOptions),
     identity,
-    devVault,
     authentication: {
       mode: () => maintenance ? "better-auth" : authentication.mode(),
       authenticateInstallation: token => maintenance ? null : authentication.authenticateInstallation(token),
@@ -537,6 +537,7 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
       directories: new DirectoryBrowser(option("--browse-root") ?? homedir()),
       mcp: { diagnostics: readMcpDiagnostics, server: mcpStatus, listen: `${host}:${port}` },
       changed: events.publish }),
+    vault: vaultPorts(store, devVault, events.publish),
     events,
     configuration: {
       vaultEntries: registrationId => devVault.configurationEntries(registrationId),
@@ -571,7 +572,6 @@ async function main(retainedLock?: ControllerLock): Promise<void> {
     port,
     accessToken,
     identity,
-    devVault,
     authentication,
     browserAuthentication,
     publicOrigin,

@@ -7,7 +7,7 @@ status: "active"
 
 # Authorization contract
 
-**Unreleased breaking change.** The registry contains 115 operations.
+**Unreleased breaking change.** The registry contains 121 operations.
 The original four reads now run alongside [thread creation](#knowledge-thread-write-d2b-2),
 26 other [Knowledge content operations](#knowledge-content-and-approvals-d3-2a),
 five [attachment operations](#knowledge-attachments-d3-2c),
@@ -3186,7 +3186,7 @@ or patching the active profile. Write-only callers can omit the revision.
 The value operations accept patches over declared names. They retain
 a keyed input digest and a receipt of registration, profile, changed
 names and revision. Replay checks current access. Vault metadata contains
-only entry IDs and revisions. The registration's profile payloads stay
+only entry names and revisions. The registration's profile payloads stay
 sealed during that metadata read.
 
 The value writes and six configuration reads have a 5 MiB allowance on
@@ -3392,6 +3392,59 @@ waits until each has released its source.
 request that presents one is refused with `invalid_coordination_presentation`
 before the credentials are resolved. An installation token rotation and the
 start of maintenance end all streams.
+
+### DEV Vault (D3-9)
+
+The online API, operator socket and MCP mount the six operations of
+[section 3.9](authorization-operation-dispositions.md#39-vault). The worker and
+offline CLI exclude them. The
+[input schemas](../src/shared/contracts/vault-operations.ts) and
+[result schemas](../src/shared/contracts/vault-results.ts) are strict. The
+[Vault guide](dev-environment-vault.md) describes keys, formats and errors.
+
+The five project operations address a registration, and its current parent
+project decides. The Vault holds no permission of its own. An entry is an
+input, not a resource: an unknown one is answered with `vault_entry_not_found`
+after authorization, so a refused caller cannot learn which entries exist. No
+schema accepts a grant, a proof or an approval.
+
+| Operation | Requirement | Releases |
+| --- | --- | --- |
+| `vault.list` | `secrets:read` | Entry IDs, names, revisions, times, variable names |
+| `vault.read` | `secrets:read` | The same with values |
+| `vault.import`, `vault.update` | `secrets:write` | Entry ID, name, revision |
+| `vault.audit` | `roles:manage` | Time, operation, actor and entry ID of at most 128 changes |
+| `vault.recover_key` | installation `vault:recover`, no agents, fresh login | Three counts |
+
+Variable names in `vault.list` and entry names extend the original disposition.
+They let a caller find the right entry without releasing every value.
+
+The two value writes are [secret-bearing](#secret-bearing-operations): the
+fingerprint of the input is keyed and the receipt holds the registration, entry
+ID, name and revision. They take no claim, because no process reads the Vault.
+An optional `expectedMappingVersion` guards against a changed parent. Every
+check and every seal precedes the declared commit point. The store then replaces
+the row only at the version that was read.
+
+`vault.recover_key` moves every Vault from the previous key to the current one
+in one transaction. An interruption leaves all of them under the key they had.
+Repeating it is safe, because a Vault that the current key opens is skipped. A
+Vault that neither key opens is counted and left unchanged. The operation
+returns no plaintext.
+
+`config.read` also lists entry names and revisions. When no key opens the
+Vault it answers `vaultEntries: null` and the rest of the configuration stays
+readable.
+
+A state sealed by a released version still contains requests, grants and
+receipts. The service reads only its entries and audit events, so those records
+have no effect on access, also after a restore. The next write drops them. This
+is why the Vault no longer consults the controller's restore boundary. Schedules
+still do.
+
+The authenticated data of both encryption layers is unchanged and contains the
+registration ID, never the parent project's. Moving a registration therefore
+needs no new encryption and moves access with it.
 
 ### Commit point
 
@@ -4360,9 +4413,8 @@ the CLI owns lock-first socket/offline selection and offline drain before releas
   call `verify` and `current` where `currentSession` may read: the storage
   requires core admission. It must not release a `credentialId`, because for a
   provider session it is the session's row ID.
-- **Operation-bound proof.** Slice 2 does not remove the Ed25519 owner proof.
-  Fresh login replaces it only once a transport mounts the provider-session
-  verifier.
+- **Operation-bound proof.** Closed. D3-9 removed the Ed25519 owner proof
+  together with the Vault's own access flow.
 
 ## Not implemented
 

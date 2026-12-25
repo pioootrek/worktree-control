@@ -1,16 +1,15 @@
-import { createDecipheriv, generateKeyPairSync, randomBytes, randomUUID, sign } from "node:crypto";
+import { createDecipheriv, randomBytes, randomUUID } from "node:crypto";
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type Database from "better-sqlite3";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import type { DevVaultCommand } from "@/shared/contracts/dev-vault";
 import { ownedFixtureDatabase, unmanagedFixtureDatabase } from "../../unmanaged-sqlite-fixture";
 import { resolveAppPaths, type AppPaths } from "../../paths";
 import { createControllerBackup } from "../../controller-backup";
 import { IdentityService } from "../../modules/identity";
 import { LegacyKnowledgeContentService } from "../../modules/knowledge/legacy-content-fixture";
-import { canonicalJson, DevVaultCipher, DevVaultService, devOwnerSigningMessage, Ed25519DevVaultOwnerVerifier } from "../../modules/dev-vault";
+import { canonicalJson, DevVaultCipher, DevVaultService } from "../../modules/dev-vault";
 import { ExternalFileDevVaultKeyProvider } from "../dev-vault";
 import { SqliteStateStore } from "./sqlite-state-store";
 import { applySqliteUpgrade, inspectSqliteUpgrade, type UpgradeBackup } from "./upgrade-maintenance";
@@ -39,7 +38,7 @@ import { legacyOwnerActor, legacyOwnerAuthority, seedLegacyOwner, seedLegacyOwne
  * which they could move (if code began to use the parent's ID, or if an ID were
  * rewritten), so the tests below run one.
  *
- * How the key is supplied (`bootstrap/dev-vault.ts`, `infrastructure/dev-vault`):
+ * How the key is supplied (`bootstrap/vault.ts`, `infrastructure/dev-vault`):
  * the environment variable WORKTREE_CONTROL_DEV_VAULT_KEY_FILE names an
  * absolute path of a private regular file of exactly 32 bytes outside the data
  * directory and any Git tree; `ExternalFileDevVaultKeyProvider` reads it on
@@ -120,14 +119,26 @@ interface Installation {
   /** What the Vault holds, as written: the registrations in ID order. */
   expected: OpenedVault[];
 }
+/** The Vault state as released versions sealed it: beside the profiles, everything their request and grant flow kept. */
+function releasedState(cipher: DevVaultCipher, { registration, profiles }: OpenedVault) {
+  const [{ id: profileId, revision, environment }] = profiles, requestId = randomUUID(), agentId = randomUUID(), credentialId = randomUUID();
+  return {
+    profiles: profiles.map(profile => ({ id: profile.id, revision: profile.revision, createdAt: PAST, updatedAt: PAST,
+      payload: cipher.seal(profile.environment, registration, profile.id, profile.revision) })),
+    requests: [{ id: requestId, agentId, credentialId, profileId, revision, permission: "read", status: "approved", createdAt: PAST, expiresAt: PAST }],
+    grants: [{ id: randomUUID(), requestId, lifetime: "until-revoked", createdAt: PAST, expiresAt: null, revokedAt: null, consumedBy: null }],
+    receipts: [{ principalId: agentId, credentialId, command: { operation: "read" }, result: { environment }, createdAt: PAST }],
+    audit: [{ operation: "import", actorId: randomUUID(), at: PAST, profileId }, { operation: "approve", actorId: randomUUID(), at: PAST, requestId }],
+  };
+}
 /**
- * A schema-49 installation whose Vault was written by the product's own
- * `DevVaultService` (owner proof included) with a real key read from a key file
- * by `ExternalFileDevVaultKeyProvider`: registration `alpha` with two profiles
- * (one updated to revision 2, so the state is at version 3), registration `beta`
- * with one. A Knowledge project is linked to `alpha`, so that a decision can
- * accept that link as parenthood. The store is closed when this returns; the
- * key file is still in place.
+ * A schema-49 installation whose Vault holds the states the released service
+ * sealed (its access requests, an approved grant and a receipt included), under
+ * a real key read from a key file by `ExternalFileDevVaultKeyProvider`:
+ * registration `alpha` with two profiles (one updated to revision 2, so the
+ * state is at version 3), registration `beta` with one. A Knowledge project is
+ * linked to `alpha`, so that a decision can accept that link as parenthood. The
+ * store is closed when this returns; the key file is still in place.
  */
 function installation(): Installation {
   const paths = resolveAppPaths(join(temporary(), "data"));
@@ -135,8 +146,8 @@ function installation(): Installation {
   writeFileSync(keyFile, key, { mode: 0o600 }); chmodSync(keyFile, 0o600);
   const store = openStoreAt49(paths.databasePath);
   try {
-    // The owner and its session are the test-only legacy seed (no product writer creates them since D3-1a); the Knowledge and
-    // Vault services act as that owner session through the seed's stand-in for the retired owner-session check.
+    // The owner and its session are the test-only legacy seed (no product writer creates them since D3-1a); the Knowledge
+    // service acts as that owner session through the seed's stand-in for the retired owner-session check.
     const seeded = seedLegacyOwner(ownedFixtureDatabase(store), { at: PAST });
     const owner = legacyOwnerActor(seeded);
     const identity = legacyOwnerAuthority(new IdentityService(store, () => PAST, undefined, undefined, TRUSTED_INSTALLATION), seeded);
@@ -147,26 +158,20 @@ function installation(): Installation {
     knowledgeService.setRuntimeLink(project.id, alpha, store.getKnowledgeProject(project.id)!.revision, { idempotencyKey: randomUUID() }, owner);
     knowledgeService.createTask(project.id, { title: "Fixture task", description: "Fixture body" }, { idempotencyKey: randomUUID() }, owner);
 
-    const pair = generateKeyPairSync("ed25519");
-    const vault = new DevVaultService(store.devVault, new ExternalFileDevVaultKeyProvider(keyFile, [paths.dataDirectory]), identity,
-      new Ed25519DevVaultOwnerVerifier(() => pair.publicKey), () => PAST);
-    const run = (registration: string, input: Record<string, unknown>) => {
-      const command = { projectId: registration, operationId: randomUUID(), environment: "DEV", ...input } as DevVaultCommand;
-      const proof = { issuedAt: PAST, signature: sign(null, devOwnerSigningMessage(command, owner, PAST), pair.privateKey).toString("base64") };
-      return vault.execute({ command, proof }, owner).result as { profileId: string; revision: number };
-    };
-    const first = run(alpha, { operation: "import", dotenv: "FAKE_ALPHA_ONE=fake-alpha-value-1\nFAKE_ALPHA_SHARED=fake-shared-1" });
-    const updated = run(alpha, { operation: "update", profileId: first.profileId, revision: first.revision, dotenv: "FAKE_ALPHA_SHARED=fake-shared-2\nFAKE_ALPHA_ADDED=fake-added" });
-    const second = run(alpha, { operation: "import", dotenv: "FAKE_ALPHA_TWO=fake-alpha-value-2" });
-    const other = run(beta, { operation: "import", dotenv: "FAKE_BETA_ONE=fake-beta-value-1" });
-    expect(updated).toMatchObject({ profileId: first.profileId, revision: 2 });
     const expected = byRegistration([
       { registration: alpha, version: 3, profiles: [
-        { id: first.profileId, revision: 2, environment: { FAKE_ALPHA_ADDED: "fake-added", FAKE_ALPHA_ONE: "fake-alpha-value-1", FAKE_ALPHA_SHARED: "fake-shared-2" } },
-        { id: second.profileId, revision: 1, environment: { FAKE_ALPHA_TWO: "fake-alpha-value-2" } },
+        { id: randomUUID(), revision: 2, environment: { FAKE_ALPHA_ADDED: "fake-added", FAKE_ALPHA_ONE: "fake-alpha-value-1", FAKE_ALPHA_SHARED: "fake-shared-2" } },
+        { id: randomUUID(), revision: 1, environment: { FAKE_ALPHA_TWO: "fake-alpha-value-2" } },
       ] },
-      { registration: beta, version: 1, profiles: [{ id: other.profileId, revision: 1, environment: { FAKE_BETA_ONE: "fake-beta-value-1" } }] },
+      { registration: beta, version: 1, profiles: [{ id: randomUUID(), revision: 1, environment: { FAKE_BETA_ONE: "fake-beta-value-1" } }] },
     ]);
+    const cipher = new DevVaultCipher(new ExternalFileDevVaultKeyProvider(keyFile, [paths.dataDirectory]));
+    for (const vault of expected) {
+      const state = releasedState(cipher, vault);
+      for (let version = 0; version < vault.version; version++) {
+        expect(store.devVault.commit(vault.registration, version, cipher.seal(state, vault.registration, "state", version + 1))).toBe(true);
+      }
+    }
     return { paths, key, keyFile, keyRoot, alpha, beta, knowledge: project.id, expected };
   } finally { store.close(); }
 }
@@ -240,6 +245,18 @@ describe("the Vault across the upgrade from schema 49 to 62", () => {
     const state = opened.find(vault => vault.registration === alpha)!;
     expect(aad(alpha, "state", 3).toString("utf8")).toBe(JSON.stringify([AAD_DOMAIN, alpha, "state", 3]));
     expect(aad(alpha, state.profiles[0].id, 2).toString("utf8")).toBe(JSON.stringify([AAD_DOMAIN, alpha, state.profiles[0].id, 2]));
+
+    // The service of this version reads the entries, and nothing of the old requests, grants and receipts.
+    const store = new SqliteStateStore(paths.databasePath);
+    try {
+      const service = new DevVaultService(store.devVault, new ExternalFileDevVaultKeyProvider(keyFile, [paths.dataDirectory]));
+      for (const vault of expected) {
+        expect(service.list(vault.registration).map(entry => [entry.entryId, entry.name, entry.revision])).toEqual(vault.profiles.map(({ id, revision }) => [id, id, revision]));
+        for (const { id, environment } of vault.profiles) expect(service.read(vault.registration, id).values).toEqual(environment);
+        expect(service.audit(vault.registration).map(event => event.operation)).toEqual(["approve", "import"]);
+      }
+    } finally { store.close(); }
+    expect(vaultRows(paths), "reading wrote nothing").toEqual(rows);
 
     // Control: an AAD input that is not the stored one fails, on the upgraded rows. If the Vault stopped checking the AAD, or
     // if the upgrade had moved a registration under its parent project, one of these would succeed or the decryptions above would fail.

@@ -16,9 +16,9 @@ it("reads bounded MCP observations through the built local admin CLI and reports
   expect(before.mcp).toMatchObject({ logicalSessions: 0, operations: 0, lifetimeTimers: 0, controllerProcess: { cpuPercent: null } });
   const { endpoint } = before.server;
   if (!endpoint) throw new Error("The fixture controller serves no MCP endpoint.");
-  // One completed request on the legacy listener, which offers the Vault alone since D3-8a.
+  // One completed request on the legacy listener, which has no tool without remote verification (D3-9).
   const { client } = await sdk(new URL(endpoint), fixture.installationToken);
-  expect((await client.listTools()).tools.map(tool => tool.name)).toEqual(["dev_vault"]);
+  expect((await client.listTools()).tools).toEqual([]);
   const after = await cliRead(fixture);
   expect(after.mcp).toMatchObject({ logicalSessions: 1, operations: 0, lifetimeTimers: 1, sessions: [{ agentState: "unknown", lastClientRequestAt: expect.any(String) }] });
   expect(Buffer.byteLength(JSON.stringify(after))).toBeLessThan(64 * 1024);

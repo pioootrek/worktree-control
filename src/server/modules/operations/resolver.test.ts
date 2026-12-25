@@ -18,7 +18,7 @@ describe("resource resolution", () => {
     // A registration ID that equals a project ID is not a registration.
     expect(reason(() => resolveAll(resolver, { r: { kind: "registration", id: projectA } }))).toBe("not_found:resource_not_found");
     expect(reason(() => resolveAll(resolver, { r: { kind: "project", id: "reg-1" } }))).toBe("not_found:resource_not_found");
-    expect(reason(() => resolveAll(resolver, { r: { kind: "vault_entry", id: "reg-1" } }))).toBe("not_found:resource_not_found");
+    expect(reason(() => resolveAll(resolver, { r: { kind: "profile", id: "reg-1" } }))).toBe("not_found:resource_not_found");
     expect(reason(() => resolveAll(resolver, { r: { kind: "tenant" as never, id: "x" } }))).toBe("invalid_request:unknown_resource_kind");
   });
 

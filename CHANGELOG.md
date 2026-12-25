@@ -23,6 +23,15 @@ pre-1.0: the CLI, configuration and data model may change between minor versions
 
 ### Changed
 
+- **The DEV Vault follows roles on the authorization integration branch.** The
+  `secrets` role on a project lets people and agents list, read, import and
+  update entries, which now have names. Access requests, approvals, one-time
+  grants and the signed owner proof are gone, and grants stored earlier have no
+  effect. Existing Vaults open with the same key. The new `vault.recover_key`
+  moves every Vault to a new key. `/api/dev-vault`, the `dev_vault` MCP tool and
+  `vault --endpoint` are retired. See the
+  [Vault guide](docs/dev-environment-vault.md).
+
 - **One dashboard for every session on the authorization integration branch.**
   Accounts and installation sessions use the same views, each limited to what
   the session may do. The separate account dashboard is gone. **Configuration**

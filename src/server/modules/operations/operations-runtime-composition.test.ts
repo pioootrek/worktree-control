@@ -21,6 +21,7 @@ import { installationPermissions, projectPermissions, roleDefinitions } from "@/
 import { configurationMutationIds, configurationOperationIds } from "@/shared/contracts/configuration-operations";
 import { projectMutationIds } from "@/shared/contracts/project-mutations";
 import { systemMutationIds, systemOperationIds, systemQueryIds } from "@/shared/contracts/system-operations";
+import { vaultMutationIds, vaultOperationIds } from "@/shared/contracts/vault-operations";
 import { testRunMutationIds, testRunOperationIds } from "@/shared/contracts/test-run-operations";
 import type { AuthenticationContext } from "./authentication-context";
 import { OperationError } from "./errors";
@@ -32,6 +33,7 @@ import {
 } from "./knowledge-expectations-fixture";
 import { EXPECTED_CONFIGURATION_IDS } from "./configuration-expectations-fixture";
 import { EXPECTED_SYSTEM_IDS } from "@/server/transports/system-expectations-fixture";
+import { EXPECTED_VAULT_IDS } from "@/server/transports/vault-expectations-fixture";
 import { EXPECTED_TEST_RUN_IDS } from "@/server/transports/test-run-expectations-fixture";
 import { createProviderWorld } from "./adapters/provider-session-fixture";
 
@@ -531,14 +533,16 @@ describe("real operations composition under strict admission", () => {
     const all = [...accounts, roles[0], roles[1], ...claims, ...coordination, events, ...EXPECTED_KNOWLEDGE_IDS, projectMutations[0], projectMutations[1], "project.list",
       projectMutations[2], "project.status", projectWait, "project.worktrees", projectMutations[3], projectMutations[4], projectMutations[5],
       roles[2], roles[3], roles[4], ...runtimeOperations, "session.describe", ...EXPECTED_CONFIGURATION_IDS, ...EXPECTED_TEST_RUN_IDS,
-      ...EXPECTED_SYSTEM_IDS].sort();
+      ...EXPECTED_SYSTEM_IDS, ...EXPECTED_VAULT_IDS].sort();
     expect([...configurationOperationIds].sort()).toEqual(EXPECTED_CONFIGURATION_IDS);
     // D3-7: the fourteen test-run operations, from the independent fixture, each once.
     expect([...testRunOperationIds].sort()).toEqual(EXPECTED_TEST_RUN_IDS);
     // D3-8a: the twelve system operations.
     expect([...systemOperationIds].sort()).toEqual(EXPECTED_SYSTEM_IDS);
+    // D3-9: the six Vault operations.
+    expect([...vaultOperationIds].sort()).toEqual(EXPECTED_VAULT_IDS);
     expect(new Set(all).size).toBe(all.length);
-    expect(all).toHaveLength(115);
+    expect(all).toHaveLength(121);
     const testRunKinds: Record<string, string> = { "test_run.wait": "stream", "test_run.lookup_intent": "query" };
     for (const id of EXPECTED_TEST_RUN_IDS) {
       const kind = testRunMutationIds.some(mutation => mutation === id) ? "mutation" : testRunKinds[id] ?? "read";
@@ -548,6 +552,10 @@ describe("real operations composition under strict admission", () => {
     for (const id of EXPECTED_SYSTEM_IDS) {
       const kind = systemMutationIds.some(mutation => mutation === id) ? "mutation" : systemQueryIds.some(query => query === id) ? "query" : "read";
       expect(c.registry.get(id)?.kind, id).toBe(kind);
+      expect([...(c.registry.get(id)?.excludedListeners ?? [])].sort(), id).toEqual(["offline", "worker"]);
+    }
+    for (const id of EXPECTED_VAULT_IDS) {
+      expect(c.registry.get(id)?.kind, id).toBe(vaultMutationIds.some(mutation => mutation === id) ? "mutation" : "read");
       expect([...(c.registry.get(id)?.excludedListeners ?? [])].sort(), id).toEqual(["offline", "worker"]);
     }
     for (const id of configurationOperationIds) {
@@ -588,10 +596,10 @@ describe("real operations composition under strict admission", () => {
       // exactly the worker and offline listeners: no worker binding and no offline session (D1c-2). So do the project wait (D3-3c)
       // and the ten claim and runtime operations (D3-5), of which the forced claim release and runtime stop also exclude MCP.
       // The event stream is on the API alone (D3-8b).
-      const offlineExcluded = [...coordination, events, projectWait, ...sessionless, ...configurationOperationIds, ...EXPECTED_TEST_RUN_IDS, ...EXPECTED_SYSTEM_IDS];
+      const offlineExcluded = [...coordination, events, projectWait, ...sessionless, ...configurationOperationIds, ...EXPECTED_TEST_RUN_IDS, ...EXPECTED_SYSTEM_IDS, ...EXPECTED_VAULT_IDS];
       const expected = listener === "worker" ? ["session.describe"] : listener === "offline" ? all.filter(id => !offlineExcluded.includes(id))
         : listener === "mcp" ? all.filter(id => id !== events && !humanOnly.includes(id)) : listener === "unix" ? all.filter(id => id !== events) : all;
-      expect(expected).toHaveLength(listener === "worker" ? 1 : listener === "offline" ? 55 : listener === "mcp" ? 112 : listener === "unix" ? 114 : 115);
+      expect(expected).toHaveLength(listener === "worker" ? 1 : listener === "offline" ? 55 : listener === "mcp" ? 118 : listener === "unix" ? 120 : 121);
       for (const id of offlineExcluded) {
         expect(availableOn(id, listener), `${id} ${listener}`).toBe(id === events ? listener === "api" : listener !== "worker" && listener !== "offline" && !(listener === "mcp" && humanOnly.includes(id)));
       }
@@ -661,6 +669,28 @@ describe("system operations without ports (D3-8a)", () => {
   });
 });
 
+describe("Vault operations without ports (D3-9)", () => {
+  it("keeps all six registered and refuses them as unavailable before any effect", async () => {
+    const f = await fixture("open"), c = f.composition!, context = await f.context();
+    const repositoryPath = join(f.root, "repository");
+    await f.store.admission.run(() => f.store.projectCreationWriter().attach("project-a", {
+      id: "registration-a", name: "Registration A", repositoryPath, selectedWorktreePath: repositoryPath, port: 41_000,
+      launchPreset: "node", godotWeb: null, executable: "/usr/bin/node", args: ["server.js"],
+    }, "fixture", iso(NOW)));
+    const registrationId = "registration-a", entryId = randomUUID();
+    const inputs: Record<string, object> = {
+      "vault.audit": { registrationId }, "vault.import": { registrationId, name: "app", values: { FAKE_NAME: "FAKE_VALUE" } }, "vault.list": { registrationId },
+      "vault.read": { registrationId, entryId }, "vault.recover_key": {}, "vault.update": { registrationId, entryId, expectedRevision: 1, name: "app" },
+    };
+    expect(Object.keys(inputs)).toEqual(EXPECTED_VAULT_IDS);
+    for (const [id, input] of Object.entries(inputs)) {
+      const effect = c.registry.get(id)!.kind === "mutation" ? "not_started" : null;
+      expect(await c.runner.run(c.registry.get(id) as Operation<unknown, unknown, object>, context, input), id)
+        .toMatchObject({ ok: false, error: { category: "unavailable", reason: "vault_operations_unavailable", effect } });
+    }
+  });
+});
+
 describe("the event stream without a source (D3-8b)", () => {
   it("keeps events.subscribe registered and refuses it as closed", async () => {
     const f = await fixture("open"), c = f.composition!;
@@ -726,7 +756,7 @@ describe("project and registration mutations (D3-3b)", () => {
     const built = f.build({ projectMutations: configured });
     for (const id of projectMutationIds) expect(built.registry.get(id)?.kind, id).toBe("mutation");
     expect(built.registry.ids()).toEqual(f.composition!.registry.ids());
-    expect(built.registry.ids()).toHaveLength(115);
+    expect(built.registry.ids()).toHaveLength(121);
     // Both runtime hooks are required on configured options; a missing or non-function one fails the composition.
     for (const projectMutations of [
       { ...configured, registrationSettled: undefined }, { ...configured, registrationDetached: undefined },

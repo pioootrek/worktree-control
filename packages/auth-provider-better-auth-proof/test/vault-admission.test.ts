@@ -1,117 +1,69 @@
-import { afterEach, describe, expect, it } from "vitest";
-import { legacyAgentTokens } from "@/server/legacy-agent-token-fixture";
-import { DevVaultOperations } from "@/server/modules/dev-vault";
-import { vaultFixture, FAKE_DOTENV } from "@/server/modules/dev-vault/test-fixture";
-import { ProjectLifecycle } from "@/server/modules/lifecycle";
-import { ProcessManager } from "@/server/process-manager";
-import { loadProof, HUMAN_EMAIL, HUMAN_PASSWORD } from "./fixture";
-import { gate } from "./strict-fixture";
-import type { ProofFaultInjection } from "../src/index";
+import { describe, expect, it, vi } from "vitest";
+import { seedProjectRole } from "./account-seeds";
+import { REGISTRATION, runtimeFixture } from "./runtime-operations-fixture";
+import { sleep } from "./strict-fixture";
 
-const FAKE_VALUE = "FAKE_DEV_ONLY_VALUE_987654321";
-const cleanups: Array<() => void | Promise<void>> = [];
-afterEach(async () => { for (const close of cleanups.splice(0).reverse()) await close(); });
 /**
- * The Vault on strict live admission behind a held provider write. The
- * contention is a real local enrollment of the fixture's active human account
- * (D3-1a: no owner exists to enroll), paused after the provider user is
- * provisioned and then rolled back. `operations` serve `f.vault` (the
- * historical owner path through the fixture's isolated stand-in, and current
- * agents); `product` serves the Vault as the controller composes it.
+ * The Vault operations (D3-9) behind real provider sessions on the mounted
+ * controller: a signed-in human has the Vault of a project through its secrets
+ * role alone, and a call that waited behind a held provider transaction is
+ * decided on the authority of its own admission.
  */
+const VALUE = "FAKE_DEV_ONLY_VALUE_987654321", VALUES = { FAKE_NAME: VALUE };
+const error = (category: string, reason: string) => ({ error: expect.objectContaining({ category, reason }) });
+const masked = { status: 404, body: error("not_found", "resource_not_found") }, denied = { status: 403, body: error("forbidden", "permission_denied") };
+
 async function fixture() {
-  const f = vaultFixture(), faults: ProofFaultInjection = {};
-  f.store.requireAdmission();
-  const { runtime, evidence } = await loadProof(f.store, faults);
-  cleanups.push(() => f.close(), () => f.store.closeAfterDrain(), () => runtime.dispose());
-  const lifecycle = new ProjectLifecycle(f.store, new ProcessManager());
-  const operations = new DevVaultOperations(f.vault, lifecycle), product = new DevVaultOperations(f.productVault, lifecycle);
-  const run = <T>(op: () => T | Promise<T>) => f.store.admission.run(op);
-  function hold() {
-    const paused = gate(), resume = gate();
-    faults.afterProvisionedUser = async () => { paused.open(); await resume.opened; throw new Error("fixture rollback"); };
-    const pending = runtime.provisionLocal({ principalId: f.human, email: HUMAN_EMAIL, name: "fixture", password: HUMAN_PASSWORD, actor: "test" }).catch(() => undefined);
-    return { paused: paused.opened, resume: resume.open, pending };
-  }
-  return { f, operations, product, run, hold, evidence };
+  const f = await runtimeFixture({ vault: true });
+  await f.startController();
+  const [human] = await f.humans(1);
+  const stored = () => f.core(store => store.devVault.load(REGISTRATION));
+  /** The entry of a human who holds the secrets role from here on. */
+  const entry = async () => {
+    await f.grant(human!.accountId, "secrets");
+    const imported = await human!.run("vault.import", { registrationId: REGISTRATION, name: "app", values: VALUES });
+    expect(imported).toMatchObject({ status: 200, body: { name: "app", revision: 1 } });
+    return { registrationId: REGISTRATION, entryId: imported.body.entryId as string };
+  };
+  return { f, human: human!, stored, entry };
 }
-describe("vault freshness at strict live admission", () => {
-  it("expires a previously valid historical owner proof while queued behind a human enrollment, without exposing plaintext", async () => {
-    const { f, operations, hold, evidence } = await fixture();
-    const command = f.command({ operation: "read", ...f.imported }), proof = f.proof(command);
-    const pause = hold();
-    try {
-      await pause.paused;
-      const pending = operations.execute({ command, proof }, f.owner);
-      const denied = expect(pending).rejects.toMatchObject({ code: "vault_proof_expired" });
-      f.advance(60_001); pause.resume(); await pause.pending; await denied;
-      expect(JSON.stringify(evidence)).not.toContain(FAKE_DOTENV);
-    } finally { pause.resume(); await pause.pending; }
+
+describe("the Vault behind a provider session", () => {
+  it("opens for the secrets role alone and closes with it, for a session that stays signed in", async () => {
+    const { f, human, stored, entry } = await fixture();
+    const input = { registrationId: REGISTRATION, name: "app", values: VALUES };
+    expect(await human.run("vault.import", input)).toMatchObject(masked);
+    // An operator runs the project's server and still cannot name or read a value.
+    await f.grant(human.accountId, "operator");
+    for (const [operation, body] of [["vault.import", input], ["vault.list", { registrationId: REGISTRATION }], ["vault.audit", { registrationId: REGISTRATION }]] as const) {
+      expect(await human.run(operation, body), operation).toMatchObject(denied);
+    }
+    await f.revoke(human.accountId, "operator");
+    expect(await stored()).toBeNull();
+
+    const target = await entry();
+    expect(await human.run("vault.read", target)).toMatchObject({ status: 200, body: { values: VALUES } });
+    expect(await human.run("vault.audit", { registrationId: REGISTRATION })).toMatchObject(denied);
+    expect(await human.run("vault.recover_key", {})).toMatchObject(denied);
+    await f.revoke(human.accountId, "secrets");
+    expect(await human.run("vault.read", target)).toMatchObject(masked);
   });
 
-  it("rechecks a revoked read grant before returning retained plaintext replay", async () => {
-    const { f, operations, run, hold, evidence } = await fixture();
-    const grant = await run(() => f.approve(f.request("read"), "until-revoked"));
-    const command = f.command({ operation: "read", ...f.imported, grantId: grant.id });
-    const first = await operations.execute({ command }, f.first.actor);
-    expect(JSON.stringify(first)).toContain(FAKE_VALUE);
-    const pause = hold();
-    try {
-      await pause.paused;
-      const revoke = run(() => f.execute({ operation: "revoke", grantId: grant.id }));
-      const pending = operations.execute({ command }, f.first.actor);
-      const denied = expect(pending).rejects.toMatchObject({ code: "vault_denied" });
-      pause.resume(); await pause.pending; await revoke; await denied;
-      expect(JSON.stringify(evidence)).not.toContain(FAKE_VALUE);
-    } finally { pause.resume(); await pause.pending; }
-  });
-
-  it("denies an agent's retained plaintext after its credential is revoked while queued", async () => {
-    const { f, operations, run, hold, evidence } = await fixture();
-    const grant = await run(() => f.approve(f.request("read"), "until-revoked"));
-    const command = f.command({ operation: "read", ...f.imported, grantId: grant.id });
-    expect(JSON.stringify(await operations.execute({ command }, f.first.actor))).toContain(FAKE_VALUE);
-    const pause = hold();
-    try {
-      await pause.paused;
-      // The historical agent token ends through the test-only legacy writer (D3-1c removed the identity service's revocation).
-      const revoke = run(() => legacyAgentTokens(f.store, f.identity, f.installation).revoke(f.first.actor.credentialId));
-      const denied = expect(operations.execute({ command }, f.first.actor)).rejects.toMatchObject({ code: "vault_denied" });
-      pause.resume(); await pause.pending; await revoke; await denied;
-      expect(JSON.stringify(evidence)).not.toContain(FAKE_VALUE);
-    } finally { pause.resume(); await pause.pending; }
-  });
-
-  it("denies a disabled agent account's retained plaintext and pending approval while queued", async () => {
-    const { f, operations, run, hold, evidence } = await fixture();
-    const grant = await run(() => f.approve(f.request("read"), "until-revoked"));
-    const pendingRequest = await run(() => f.request("read"));
-    const command = f.command({ operation: "read", ...f.imported, grantId: grant.id });
-    expect(JSON.stringify(await operations.execute({ command }, f.first.actor))).toContain(FAKE_VALUE);
-    const pause = hold();
-    try {
-      await pause.paused;
-      const disable = run(() => f.disableAccount(f.first.principalId));
-      const denied = expect(operations.execute({ command }, f.first.actor)).rejects.toMatchObject({ code: "vault_denied" });
-      pause.resume(); await pause.pending;
-      await expect(disable).resolves.toMatchObject({ kind: "agent", changed: true });
-      await denied;
-      await expect(Promise.resolve().then(() => run(() => f.approve(pendingRequest)))).rejects.toMatchObject({ code: "vault_denied" });
-      expect(JSON.stringify(evidence)).not.toContain(FAKE_VALUE);
-    } finally { pause.resume(); await pause.pending; }
-  });
-
-  it("refuses the historical owner path in the controller's composition while queued, with a fresh authentic proof", async () => {
-    const { f, product, hold, evidence } = await fixture();
-    const command = f.command({ operation: "read", ...f.imported });
-    const pause = hold();
-    try {
-      await pause.paused;
-      const pending = product.execute({ command, proof: f.proof(command) }, f.owner);
-      const denied = expect(pending).rejects.toMatchObject({ code: "vault_denied" });
-      pause.resume(); await pause.pending; await denied;
-      await pending.catch((error: unknown) => expect(`${String(error)} ${JSON.stringify(error)}`).not.toContain(FAKE_VALUE));
-      expect(JSON.stringify(evidence)).not.toContain(FAKE_VALUE);
-    } finally { pause.resume(); await pause.pending; }
+  it.each(["vault.read", "vault.update"] as const)("decides a %s that waited behind the provider without the role it lost meanwhile", async operation => {
+    const { f, human, stored, entry } = await fixture(), target = await entry(), before = await stored();
+    const release = await f.holdProvider();
+    let settled = false;
+    // Queued first, so it is committed before the call is decided.
+    const revoked = f.core(store => { seedProjectRole(store, human.accountId, f.projectId, "secrets", false); });
+    const pending = human.run(operation, operation === "vault.read" ? target : { ...target, expectedRevision: 1, values: { FAKE_NAME: "FAKE_OTHER" } }).finally(() => { settled = true; });
+    // The revocation and the call behind it.
+    await vi.waitFor(() => expect(f.admission().queuedCore).toBeGreaterThanOrEqual(2));
+    await sleep(50);
+    expect(settled).toBe(false);
+    await release(); await revoked;
+    const reply = await pending;
+    expect(reply).toMatchObject(masked);
+    expect(JSON.stringify(reply.body)).not.toContain("FAKE_");
+    expect(await stored()).toEqual(before);
   });
 });

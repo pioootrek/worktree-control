@@ -16,8 +16,7 @@ import { createOperationsMcp } from "@/server/transports/operations-mcp";
 import { McpRuntime } from "@/server/transports/mcp/mcp-runtime";
 import { McpSessionGovernor, type GovernedMcpSession, type McpSessionClock } from "@/server/modules/mcp-sessions";
 import { AuthenticationService } from "@/server/modules/authentication";
-import type { DevVaultOperations } from "@/server/modules/dev-vault";
-import type { AuthenticatedPrincipal, ControllerAuthentication } from "@/server/modules/identity";
+import type { ControllerAuthentication } from "@/server/modules/identity";
 import type { ProofFaultInjection } from "../src/index";
 import { cleanupStrictRoots, closeStrictProof, gate, pauseProvisioning, sleep, strictProof, type StrictProof } from "./strict-fixture";
 import { revokeSeededToken, seedAgentWithToken, seedScopedRuntimeAgent } from "./account-seeds";
@@ -55,14 +54,14 @@ async function protocol(f: StrictProof, scoped = false, expiresAt?: string, inst
   const service = new ControlService(f.store, { list: async () => [worktree] } as never, processes, undefined, { resolve: () => ({ preset: "node", executable: "node", args: [], portMethod: "environment", tls: { mode: "off", keyPath: null, certPath: null, caPath: null } }) }, undefined, undefined, undefined, undefined, undefined,
     // The retired Knowledge application slot (D3-3b): the legacy /mcp Knowledge tools are gone.
     undefined, undefined, f.identity);
-  // The one tool family left on this listener (D3-8a). The double decides on the stored credential and project grant
-  // when it runs, as the Vault does; the real Vault behind a held provider is proved in vault-admission.test.ts.
-  const vault = vi.fn(async (input: unknown, principal: AuthenticatedPrincipal) => {
-    const { projectId } = (input as { command: { projectId: string } }).command;
+  // The one tool family left on this listener (D3-9). The double behind its status read takes a registration as the
+  // request ID and decides on the stored credential and project grant when it runs.
+  vi.spyOn(service, "remoteVerificationEnabled").mockReturnValue(true);
+  const probe = vi.spyOn(service, "getRemoteVerification").mockImplementation((projectId, principal) => {
     f.identity.authorizeRuntime(principal, projectId, "projects:read");
-    return { projectId };
+    return { projectId } as never;
   });
-  const runtime = new McpRuntime(service, diagnostic, undefined, governor, { execute: vault } as unknown as DevVaultOperations);
+  const runtime = new McpRuntime(service, diagnostic, undefined, governor);
   const admitted = governor.admit(`principal:${actor.credentialId}`);
   if (!admitted.admitted) throw new Error("fixture session refused");
   // Match HTTP initialization's bounded admission for capability registration;
@@ -77,7 +76,7 @@ async function protocol(f: StrictProof, scoped = false, expiresAt?: string, inst
   const client = new Client({ name: "strict-proof", version: "1" });
   await session.server.connect(serverTransport); await client.connect(clientTransport);
   const close = async () => { await session.transport.close(); await client.close(); await session.server.close(); admitted.session.markClosed(); };
-  return { client, clock, diagnostic, actor, project, session, processes, close, runtime, vault, authentication };
+  return { client, clock, diagnostic, actor, project, session, processes, close, runtime, probe, authentication };
 }
 /**
  * The retired legacy claim and runtime tools (D3-4/D3-5). Claims and the
@@ -87,14 +86,15 @@ const RETIRED_CLAIM_RUNTIME_TOOLS = ["claim_project", "start_project", "restart_
 /** The retired legacy test tools (D3-7), in the released catalogue's names. */
 const RETIRED_TEST_TOOLS = ["run_test", "get_test_run", "get_test_run_status", "get_test_run_summary", "get_test_run_logs", "cancel_test_run",
   "list_test_runs", "get_test_metrics", "compare_test_runs", "get_test_queue", "wait_for_status_change"];
-/** The retired legacy storage, capacity, log and Godot Web tools (D3-8a), in the released catalogue's names. */
-const RETIRED_SYSTEM_TOOLS = ["get_project_storage", "get_server_capacity", "get_runtime_logs", "configure_godot_web", "get_web_export_status", "rebuild_web_export"];
-const vaultCall = (projectId: string) => ({ name: "dev_vault", arguments: { command: { projectId } } });
+/** The retired legacy storage, capacity, log and Godot Web tools (D3-8a) and the DEV Vault tool (D3-9), in the released catalogue's names. */
+const RETIRED_SYSTEM_TOOLS = ["get_project_storage", "get_server_capacity", "get_runtime_logs", "configure_godot_web", "get_web_export_status", "rebuild_web_export", "dev_vault"];
+const REMAINING_TOOLS = ["submit_remote_verification", "get_remote_verification", "get_remote_verification_logs", "cancel_remote_verification"];
+const probeCall = (projectId: string) => ({ name: "get_remote_verification", arguments: { requestId: projectId } });
 describe("strict in-memory MCP protocol admission", () => {
   it("does not invoke a queued installation mutation after authentication-policy closure", async () => {
     const faults: ProofFaultInjection = {}, f = await strictProof(faults), mcp = await protocol(f, false, undefined, true);
     // An installation token finds no claim, runtime, test or system tool on this listener; /mcp/operations serves them.
-    expect((await mcp.client.listTools()).tools.map(tool => tool.name)).toEqual(["dev_vault"]);
+    expect((await mcp.client.listTools()).tools.map(tool => tool.name)).toEqual(REMAINING_TOOLS);
     for (const name of [...RETIRED_CLAIM_RUNTIME_TOOLS, ...RETIRED_TEST_TOOLS, ...RETIRED_SYSTEM_TOOLS]) {
       const refused = await mcp.client.callTool({ name, arguments: { projectId: mcp.project.id } });
       expect(refused.isError, name).toBe(true);
@@ -103,7 +103,7 @@ describe("strict in-memory MCP protocol admission", () => {
     const hold = pauseProvisioning(f, faults, "rollback");
     try {
       await hold.paused;
-      const pending = mcp.client.callTool(vaultCall(mcp.project.id)).catch((error: unknown) => error);
+      const pending = mcp.client.callTool(probeCall(mcp.project.id)).catch((error: unknown) => error);
       await vi.waitFor(() => expect(f.store.admissionSnapshot().queuedCore).toBe(1));
       // This is the same immediate closure used when installation authentication changes.
       await mcp.runtime.close("authentication-policy");
@@ -112,7 +112,7 @@ describe("strict in-memory MCP protocol admission", () => {
       expect(mcp.session.closing).toBe(true);
       hold.resume(); await hold.pending;
       await vi.waitFor(() => expect(f.store.admissionSnapshot()).toMatchObject({ queuedCore: 0, coreActive: 0 }));
-      expect(mcp.vault).not.toHaveBeenCalled();
+      expect(mcp.probe).not.toHaveBeenCalled();
     } finally { hold.resume(); await hold.pending; await mcp.close(); await closeStrictProof(f); }
   });
 
@@ -124,8 +124,8 @@ describe("strict in-memory MCP protocol admission", () => {
       // tools/list is itself an admitted protocol request (the SDK handler wrapper admits every request), so the
       // catalogue is read before the provider holds admission; only the two probes below queue behind it.
       const tools = (await mcp.client.listTools()).tools.map(tool => tool.name);
-      expect(tools).toEqual(["dev_vault"]);
-      const granted = vaultCall(mcp.project.id), concealed = vaultCall(hidden.id);
+      expect(tools).toEqual(REMAINING_TOOLS);
+      const granted = probeCall(mcp.project.id), concealed = probeCall(hidden.id);
       hold = pauseProvisioning(f, faults, outcome);
       await hold.paused; let settled = false;
       const pending = mcp.client.callTool(granted).finally(() => { settled = true; });
@@ -144,7 +144,7 @@ describe("strict in-memory MCP protocol admission", () => {
 
   it("rejects a queued call after credential revocation, without exposing cached authority", async () => {
     const faults: ProofFaultInjection = {}, f = await strictProof(faults), mcp = await protocol(f, true);
-    const probe = vaultCall(mcp.project.id);
+    const probe = probeCall(mcp.project.id);
     const hold = pauseProvisioning(f, faults, "rollback");
     try {
       await hold.paused;

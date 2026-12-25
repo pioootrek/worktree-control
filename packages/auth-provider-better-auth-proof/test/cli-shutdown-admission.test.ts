@@ -11,7 +11,6 @@ import { createControllerServer } from "@/server/http-server";
 import { SqliteStateStore } from "@/server/infrastructure/sqlite";
 import { createMcpControllerServer } from "@/server/mcp-http-server";
 import { ProcessManager } from "@/server/process-manager";
-import type { DevVaultOperations } from "@/server/modules/dev-vault";
 import { createRemoteVerificationServer } from "@/server/transports/remote-verification-http";
 import type { RemoteVerificationController } from "@/server/modules/remote-verification";
 import type { ProofFaultInjection } from "../src/index";
@@ -24,12 +23,13 @@ async function listen(server: Server, path: string) {
   await new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(path, () => { server.off("error", reject); resolve(); }); });
 }
 /**
- * A bearer POST to `/api/dev-vault`, a route behind the controller's maintenance check whose handler acts for the
- * authenticated actor. The legacy `/api/knowledge` envelope these proofs held before was retired in D3-3b.
+ * A bearer POST to an API path the legacy router still answers itself: its maintenance check comes first, then its
+ * authentication (401 for this bearer). The routes with an actor's handler that these proofs held before were retired
+ * (`/api/knowledge` in D3-3b, `/api/dev-vault` in D3-9).
  */
 function post(path: string, token: string, body: unknown) {
   return new Promise<{ status: number; body: Record<string, unknown> }>((resolve, reject) => {
-    const call = httpRequest({ socketPath: path, path: "/api/dev-vault", method: "POST", headers: { authorization: `Bearer ${token}`, host: "controller.test", "content-type": "application/json", connection: "close" } }, response => {
+    const call = httpRequest({ socketPath: path, path: "/api/unlisted", method: "POST", headers: { authorization: `Bearer ${token}`, host: "controller.test", "content-type": "application/json", connection: "close" } }, response => {
       const chunks: Buffer[] = [];
       response.on("data", chunk => chunks.push(chunk)); response.on("error", reject);
       response.on("end", () => resolve({ status: response.statusCode!, body: JSON.parse(Buffer.concat(chunks).toString("utf8")) }));
@@ -43,10 +43,8 @@ async function fixture(options = {}) {
   const service = new ControlService(f.store, { list: async () => [] } as never, processes, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined);
   const lockPath = join(f.root, "controller.lock"), controllerLock = acquireControllerLock(lockPath);
   let maintenance = false;
-  // The dev-vault port: a dispatched request would reach it with the authenticated actor.
-  const vault = vi.fn(async (_input: unknown, _actor: unknown) => ({ ok: true }));
   const controller = createControllerServer({ identity: f.identity, admission: f.store.admission,
-    maintenance: () => maintenance, devVault: { execute: vault } as unknown as DevVaultOperations,
+    maintenance: () => maintenance,
     webRoot: f.root, host: "127.0.0.1", port: 0, accessToken: "fixture" });
   const mcp = createMcpControllerServer({ service, identity: f.identity, accessToken: "fixture", port: 0 });
   const remote = createRemoteVerificationServer({ controller: {} as RemoteVerificationController, identity: f.identity, admission: f.store.admission, allowLoopbackHttpFixture: true });
@@ -67,7 +65,7 @@ async function fixture(options = {}) {
     service: { closeAdmission: () => { maintenance = true; service.closeAdmission(); }, shutdown: () => service.shutdown() },
     stopping, userSchedules: schedules, backups,
     remoteVerification: remote, mcp, controller, adminSocket: admin, removeServiceAccess: accessRemoved, controllerLock });
-  return { ...f, faults, service, processes, controllerLock, lockPath, vault, controller, mcp, remote, admin, closers, adminEffect, adminPath, httpPath,
+  return { ...f, faults, service, processes, controllerLock, lockPath, controller, mcp, remote, admin, closers, adminEffect, adminPath, httpPath,
     accessRemoved, stopping, schedules, backups, shutdown,
     cleanup: async () => { await Promise.allSettled([remote.close(), mcp.close(), controller.close(), admin.close()]); await service.shutdown(); controllerLock.release(); await closeStrictProof(f); } };
 }
@@ -106,7 +104,7 @@ describe("owning CLI shutdown sequence with installed listeners", () => {
     let closing: Promise<void> | undefined;
     try {
       await hold.paused;
-      // A request whose dispatch would reach the dev-vault port for the bearer's actor.
+      // Dispatched before maintenance, this request would be answered 401.
       const http = post(f.httpPath, machine.token, { action: "status" });
       const admin = requestAdminSocket(f.adminPath, { command: "fixture" });
       await vi.waitFor(() => expect(f.store.admissionSnapshot().queuedCore).toBe(2));
@@ -120,7 +118,6 @@ describe("owning CLI shutdown sequence with installed listeners", () => {
       // The socket was accepted, but HTTP application dispatch had not entered
       // before maintenance. Its response drains without reaching a handler or writing anything.
       expect(await http).toMatchObject({ status: 503, body: { code: "backup_busy" } }); expect(await admin).toEqual({ ok: true });
-      expect(f.vault).not.toHaveBeenCalled();
       await closing;
       expect(f.adminEffect).toHaveBeenCalledOnce();
       expect(readCommitted(f.path, db => db.prepare("SELECT status,revision FROM knowledge_projects WHERE id=?").get(project.id))).toEqual({ status: "active", revision: 1 });

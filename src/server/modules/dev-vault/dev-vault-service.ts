@@ -1,237 +1,181 @@
 import { randomUUID } from "node:crypto";
-import { DEV_VAULT_DISCLAIMER, devVaultRequestSchema, type DevUseBinding, type DevVaultCommand } from "@/shared/contracts/dev-vault";
-import type { AuthenticatedPrincipal, IdentityService } from "../identity";
-import { DevVaultCipher, canonicalJson } from "./crypto";
-import { DevVaultError, type DevVaultKeyProvider, type DevVaultOwnerVerifier, type DevVaultStore } from "./contracts";
-import { parseDevDotenv } from "./dotenv";
+import { VAULT_ENVIRONMENT_BYTES, VAULT_MAX_VARIABLES } from "@/shared/contracts/vault-dotenv";
+import { VAULT_MAX_ENTRIES } from "@/shared/contracts/vault-operations";
+import { VAULT_AUDIT_MAX_EVENTS } from "@/shared/contracts/vault-results";
+import { DevVaultError, type DevVaultKeyProvider, type DevVaultReplacement, type DevVaultStore } from "./contracts";
+import { canonicalJson, DevVaultCipher } from "./crypto";
 
-interface Profile { id: string; revision: number; payload: string; createdAt: string; updatedAt: string }
-interface Request {
-  id: string; agentId: string; credentialId: string; profileId: string; revision: number;
-  permission: "read" | "write" | "use"; proposal?: Record<string, string>; source?: "inline-dotenv"; binding?: DevUseBinding;
-  status: "pending" | "approved" | "rejected"; createdAt: string; expiresAt: string;
-}
-interface Grant {
-  id: string; requestId: string; lifetime: "once" | "15-minutes" | "until-revoked";
-  createdAt: string; expiresAt: string | null; revokedAt: string | null; consumedBy: string | null;
-}
-interface Receipt {
-  principalId: string; credentialId: string; command: DevVaultCommand; result: unknown; createdAt: string;
-}
-interface Audit { operation: DevVaultCommand["operation"]; actorId: string; at: string; profileId?: string; requestId?: string; grantId?: string }
-interface VaultState { profiles: Profile[]; requests: Request[]; grants: Grant[]; receipts: Receipt[]; audit: Audit[] }
-const empty = (): VaultState => ({ profiles: [], requests: [], grants: [], receipts: [], audit: [] });
-const denied = (): never => { throw new DevVaultError("vault_denied"); };
-const conflict = (): never => { throw new DevVaultError("vault_conflict"); };
-const limit = (): never => { throw new DevVaultError("vault_limit"); };
-const DAY = 86_400_000;
-export const DEV_VAULT_STATE_BYTES = 4 * 1024 * 1024;
+/** `id` and `revision` are part of the payload's AAD. An entry stored before D3-9 has no name and is known by its ID. */
+interface Profile { id: string; name?: string; revision: number; payload: string; createdAt: string; updatedAt: string }
+interface Audit { operation: string; actorId: string; at: string; profileId?: string }
+interface VaultState { profiles: Profile[]; audit: Audit[] }
+interface Opened { state: VaultState; version: number; cipher: DevVaultCipher }
+type Values = Record<string, string>;
 
-function publicProfile(profile: Profile) {
-  return { profileId: profile.id, revision: profile.revision, createdAt: profile.createdAt, updatedAt: profile.updatedAt, environment: "DEV" as const };
-}
-function publicRequest(request: Request) {
-  const { proposal: _proposal, ...metadata } = request;
-  // Variable names and values stay out of ordinary request lists.
-  void _proposal;
-  return metadata;
-}
+export interface VaultEntry { entryId: string; name: string; revision: number; createdAt: string; updatedAt: string }
+export interface VaultReceipt { entryId: string; name: string; revision: number }
+export interface VaultAuditEvent { at: string; operation: string; actorId: string; entryId: string | null }
+/** `commit` is called once, after every check and seal and immediately before the store writes. */
+export interface VaultWriter { actorId: string; commit(): void }
 
-/** Synchronous vault transaction, invoked under DevVaultOperations' shared lifecycle admission online. */
+const refuse = (code: DevVaultError["code"]): never => { throw new DevVaultError(code); };
+/** Lets only the Vault's own refusals pass: a store fault says nothing about a key. */
+function keyRefusal(error: unknown): void { if (!(error instanceof DevVaultError)) throw error; }
+const nameOf = (profile: Profile) => profile.name ?? profile.id;
+const metadata = (profile: Profile): VaultEntry => ({
+  entryId: profile.id, name: nameOf(profile), revision: profile.revision, createdAt: profile.createdAt, updatedAt: profile.updatedAt,
+});
+const receipt = ({ id, name, revision }: Profile & { name: string }): VaultReceipt => ({ entryId: id, name, revision });
+
+/**
+ * The encrypted DEV Vault of each registration. It decides nothing about
+ * access: every method runs synchronously inside the admitted phase in which
+ * the operations runner authorized the caller.
+ *
+ * A state written before D3-9 also holds access requests, grants and replay
+ * receipts, some with values. They are never read, confer nothing, and are
+ * gone after the next write of that vault.
+ */
 export class DevVaultService {
   private readonly cipher: DevVaultCipher;
+  private readonly recovery: DevVaultCipher;
   constructor(
     private readonly store: DevVaultStore,
     keys: DevVaultKeyProvider,
-    private readonly identity: Pick<IdentityService, "describeIdentity">,
-    private readonly ownerVerifier: DevVaultOwnerVerifier,
+    recoveryKeys: DevVaultKeyProvider = { key: () => refuse("vault_unavailable") },
     private readonly clock: () => string = () => new Date().toISOString(),
     private readonly id: () => string = randomUUID,
-    /** Restore fences deny grants/receipts from before an admitted controller restore. */
-    private readonly restoreBoundary: () => string | null = () => null,
-  ) { this.cipher = new DevVaultCipher(keys); }
+  ) {
+    this.cipher = new DevVaultCipher(keys);
+    this.recovery = new DevVaultCipher(recoveryKeys);
+  }
 
-  /** Called inside config.read admission. Only the outer index is opened. */
-  configurationEntries(registrationId: string): { name: string; revision: number }[] {
+  /**
+   * For `config.read`: names and revisions, from the outer envelope alone. No key is needed without a vault, and
+   * null means that no key opens it: the rest of the configuration stays readable.
+   */
+  configurationEntries(registrationId: string): { name: string; revision: number }[] | null {
+    if (!this.store.load(registrationId)) return [];
+    try { return this.open(registrationId).state.profiles.map(profile => ({ name: nameOf(profile), revision: profile.revision })); } catch (error) {
+      keyRefusal(error);
+      return null;
+    }
+  }
+
+  list(registrationId: string): (VaultEntry & { variableNames: string[] })[] {
+    const { state, cipher } = this.open(registrationId);
+    return state.profiles.map(profile => ({ ...metadata(profile), variableNames: Object.keys(this.values(cipher, registrationId, profile)) }));
+  }
+
+  read(registrationId: string, entryId: string): VaultEntry & { values: Values } {
+    const { state, cipher } = this.open(registrationId);
+    const profile = this.profile(state, entryId);
+    return { ...metadata(profile), values: this.values(cipher, registrationId, profile) };
+  }
+
+  /** Newest first. */
+  audit(registrationId: string): VaultAuditEvent[] {
+    return this.open(registrationId).state.audit.map(({ at, operation, actorId, profileId }) => ({ at, operation, actorId, entryId: profileId ?? null })).reverse();
+  }
+
+  import(registrationId: string, name: string, values: Values, writer: VaultWriter): VaultReceipt {
+    const opened = this.open(registrationId), { profiles } = opened.state;
+    if (profiles.some(profile => nameOf(profile) === name)) refuse("vault_name_taken");
+    if (profiles.length >= VAULT_MAX_ENTRIES) refuse("vault_limit");
+    const at = this.clock();
+    const profile = { id: this.id(), name, revision: 1, payload: "", createdAt: at, updatedAt: at };
+    profile.payload = this.seal(opened.cipher, registrationId, profile, values);
+    profiles.push(profile);
+    this.save(registrationId, opened, { operation: "vault.import", actorId: writer.actorId, at, profileId: profile.id }, writer);
+    return receipt(profile);
+  }
+
+  /** A null removes its variable. The last one may go too: an entry cannot be deleted, but it can be emptied. */
+  update(registrationId: string, entryId: string, expectedRevision: number, change: { name?: string; values?: Readonly<Record<string, string | null>> },
+    writer: VaultWriter): VaultReceipt {
+    const opened = this.open(registrationId), { profiles } = opened.state;
+    const profile = this.profile(opened.state, entryId);
+    if (profile.revision !== expectedRevision) refuse("vault_revision_conflict");
+    const name = change.name ?? nameOf(profile);
+    if (profiles.some(other => other !== profile && nameOf(other) === name)) refuse("vault_name_taken");
+    const values = new Map(Object.entries(this.values(opened.cipher, registrationId, profile)));
+    for (const [key, value] of Object.entries(change.values ?? {})) {
+      if (value === null) values.delete(key); else values.set(key, value);
+    }
+    const at = this.clock();
+    const next = { ...profile, name, revision: profile.revision + 1, updatedAt: at };
+    next.payload = this.seal(opened.cipher, registrationId, next, Object.fromEntries(values));
+    profiles[profiles.indexOf(profile)] = next;
+    this.save(registrationId, opened, { operation: "vault.update", actorId: writer.actorId, at, profileId: entryId }, writer);
+    return receipt(next);
+  }
+
+  /**
+   * Encrypts every vault that only the recovery key opens again under the
+   * current key. Entries keep their IDs, names, revisions and values; the state
+   * moves one version and records the event.
+   *
+   * All of them are written in one transaction, so an interruption leaves every
+   * vault under the key it had, and repeating the operation is safe. A vault
+   * neither key opens is counted and left untouched. No value leaves here.
+   */
+  recoverKey(writer: VaultWriter): { recovered: number; current: number; unreadable: number } {
+    const next = this.cipher.unlocked();
+    let previous: DevVaultCipher;
+    try { previous = this.recovery.unlocked(); } catch { return refuse("vault_recovery_key_unavailable"); }
+    if (next.sameKey(previous)) refuse("vault_recovery_key_unchanged");
+    const at = this.clock(), replacements: DevVaultReplacement[] = [];
+    let current = 0, unreadable = 0;
+    for (const registrationId of this.store.registrations()) {
+      if (this.opens(registrationId, next)) { current++; continue; }
+      try {
+        const opened = this.open(registrationId, previous);
+        const profiles = opened.state.profiles.map(profile => ({
+          ...profile, payload: next.seal(this.values(previous, registrationId, profile), registrationId, profile.id, profile.revision),
+        }));
+        replacements.push({ projectId: registrationId, expectedVersion: opened.version, ciphertext: this.sealState(registrationId, { ...opened, cipher: next,
+          state: { ...opened.state, profiles } }, { operation: "vault.recover_key", actorId: writer.actorId, at }) });
+      } catch (error) { keyRefusal(error); unreadable++; }
+    }
+    writer.commit();
+    if (replacements.length > 0 && !this.store.replace(replacements)) refuse("vault_conflict");
+    return { recovered: replacements.length, current, unreadable };
+  }
+
+  private opens(registrationId: string, cipher: DevVaultCipher): boolean {
+    try { this.open(registrationId, cipher); return true; } catch (error) { keyRefusal(error); return false; }
+  }
+
+  private open(registrationId: string, cipher = this.cipher.unlocked()): Opened {
     const snapshot = this.store.load(registrationId);
-    if (!snapshot) return [];
-    const state = this.cipher.open<VaultState>(snapshot.ciphertext, registrationId, "state", snapshot.version);
-    return state.profiles.map(({ id, revision }) => ({ name: id, revision }));
+    if (!snapshot) return { state: { profiles: [], audit: [] }, version: 0, cipher };
+    let stored: VaultState;
+    try { stored = cipher.open<VaultState>(snapshot.ciphertext, registrationId, "state", snapshot.version); } catch { return refuse("vault_unreadable"); }
+    // Only these two: whatever else an older state holds is dropped here.
+    return { state: { profiles: stored.profiles, audit: stored.audit }, version: snapshot.version, cipher };
   }
 
-  execute(raw: unknown, actor: AuthenticatedPrincipal): { disclaimer: string; result: unknown } {
-    try { return { disclaimer: DEV_VAULT_DISCLAIMER, result: this.executeChecked(raw, actor) }; }
-    catch (error) {
-      if (error instanceof DevVaultError) throw error;
-      // Includes authentication, provider, SQLite and parser failures; never echo their input/messages.
-      throw new DevVaultError("vault_unavailable");
-    }
+  private profile(state: VaultState, entryId: string): Profile {
+    return state.profiles.find(profile => profile.id === entryId) ?? refuse("vault_entry_not_found");
   }
 
-  private executeChecked(raw: unknown, actor: AuthenticatedPrincipal): unknown {
-    const parsed = devVaultRequestSchema.safeParse(raw);
-    if (!parsed.success) throw new DevVaultError("vault_invalid_request");
-    const { command, proof } = parsed.data;
-    if (actor.authenticationMethod === "provider_session") return denied();
-    try { this.identity.describeIdentity(actor); } catch { return denied(); }
-    if (actor.principalKind !== "owner" && actor.principalKind !== "agent") return denied();
-    if (actor.principalKind === "agent" && actor.authenticationMethod !== "agent_token") return denied();
-    const now = this.clock();
-    const owner = actor.principalKind === "owner";
-    const ownerProof = owner ? this.ownerVerifier.verify(command, actor, proof, now) : null;
-    if (owner && ownerProof !== "valid" && ownerProof !== "expired") return denied();
-    if (!this.store.projectExists(command.projectId)) return denied();
-    const fence = this.restoreBoundary();
-    if (owner && fence !== null && (!proof || !(Date.parse(proof.issuedAt) > Date.parse(fence)))) return denied();
-    if (ownerProof === "expired") throw new DevVaultError("vault_proof_expired");
-    this.cipher.assertAvailable();
-    const snapshot = this.store.load(command.projectId);
-    const state = snapshot ? this.cipher.open<VaultState>(snapshot.ciphertext, command.projectId, "state", snapshot.version) : empty();
-    const current = (createdAt: string) => fence === null || createdAt > fence;
-    // Expired state can never authorize a request after reopen. Keep active grants and their requests.
-    state.grants = state.grants.filter(g => !g.revokedAt && (!g.expiresAt || g.expiresAt > now) && current(g.createdAt));
-    state.requests = state.requests.filter(r => (r.status === "pending" && r.expiresAt > now && current(r.createdAt)) || state.grants.some(g => g.requestId === r.id));
-    state.receipts = state.receipts.filter(r => Date.parse(now) - Date.parse(r.createdAt) < DAY && current(r.createdAt));
-    const requireOwner = () => { if (!owner) denied(); };
-    const profile = (id: string, revision?: number) => {
-      const found = state.profiles.find(p => p.id === id);
-      if (!found) return denied();
-      if (revision !== undefined && found.revision !== revision) return conflict();
-      return found;
-    };
-    const request = (id: string) => {
-      const found = state.requests.find(r => r.id === id);
-      if (!found) return denied();
-      return found;
-    };
-    const authorizeGrant = (grantId: string, permission: Request["permission"]) => {
-      if (owner) return denied();
-      const grant = state.grants.find(g => g.id === grantId);
-      if (!grant) return denied();
-      const proposal = request(grant.requestId);
-      if (proposal.agentId !== actor.principalId || proposal.credentialId !== actor.credentialId || proposal.permission !== permission) return denied();
-      // Write retries return metadata after advancing the revision. New writes check below.
-      if (permission !== "write") profile(proposal.profileId, proposal.revision);
-      if (grant.lifetime === "once" && grant.consumedBy !== null && grant.consumedBy !== command.operationId) return denied();
-      return { grant, proposal };
-    };
-    const readEnvironment = (p: Profile) => this.cipher.open<Record<string, string>>(p.payload, command.projectId, p.id, p.revision);
-    const savePatch = (p: Profile, patch: Record<string, string>) => {
-      const environment = { ...readEnvironment(p), ...patch };
-      if (Object.keys(environment).length > 100 || Buffer.byteLength(canonicalJson(environment)) > 48 * 1024) return limit();
-      p.revision++;
-      p.payload = this.cipher.seal(environment, command.projectId, p.id, p.revision);
-      p.updatedAt = now;
-      return publicProfile(p);
-    };
-    // Check live authorization BEFORE an idempotent plaintext replay, including revocation and expiry.
-    let access: ReturnType<typeof authorizeGrant> | undefined;
-    if (command.operation === "read" && !owner) {
-      access = authorizeGrant(command.grantId ?? "", "read");
-      if (access.proposal.profileId !== command.profileId || access.proposal.revision !== command.revision) return denied();
-    }
-    if (command.operation === "write") access = authorizeGrant(command.grantId, "write");
-    if (command.operation === "use") {
-      access = authorizeGrant(command.grantId, "use");
-      if (access.proposal.profileId !== command.profileId || access.proposal.revision !== command.revision
-        || canonicalJson(access.proposal.binding) !== canonicalJson(command.binding)) return denied();
-      // No source-isolated finite-job admission exists yet. A grant is not execution evidence.
-      throw new DevVaultError("vault_use_unavailable");
-    }
-    const existing = state.receipts.find(r => r.command.operationId === command.operationId);
-    if (existing) {
-      if (existing.principalId !== actor.principalId || existing.credentialId !== actor.credentialId || canonicalJson(existing.command) !== canonicalJson(command)) return conflict();
-      // A committed write advances the profile; its metadata-only receipt remains replayable.
-      return existing.result;
-    }
-    if (access?.grant.lifetime === "once" && access.grant.consumedBy !== null) return denied();
+  private values(cipher: DevVaultCipher, registrationId: string, profile: Profile): Values {
+    try { return cipher.open<Values>(profile.payload, registrationId, profile.id, profile.revision); } catch { return refuse("vault_unreadable"); }
+  }
 
-    let result: unknown;
-    switch (command.operation) {
-      case "list": requireOwner(); return { profiles: state.profiles.map(publicProfile), useAvailable: false };
-      case "audit": requireOwner(); return { events: state.audit };
-      case "requests": return { requests: state.requests.filter(r => owner || (r.agentId === actor.principalId && r.credentialId === actor.credentialId)).map(publicRequest),
-        grants: state.grants.filter(g => owner || state.requests.some(r => r.id === g.requestId && r.agentId === actor.principalId && r.credentialId === actor.credentialId)) };
-      case "inspect-request": requireOwner(); result = request(command.requestId); break;
-      case "import": {
-        requireOwner();
-        if (state.profiles.length >= 16) return limit();
-        const environment = parseDevDotenv(command.dotenv);
-        const p: Profile = { id: this.id(), revision: 1, payload: "", createdAt: now, updatedAt: now };
-        p.payload = this.cipher.seal(environment, command.projectId, p.id, p.revision);
-        state.profiles.push(p); result = publicProfile(p); break;
-      }
-      case "update": requireOwner(); result = savePatch(profile(command.profileId, command.revision), parseDevDotenv(command.dotenv)); break;
-      case "read": {
-        const p = profile(command.profileId, command.revision);
-        result = { ...publicProfile(p), environment: readEnvironment(p) }; break;
-      }
-      case "request": {
-        if (owner) return denied();
-        profile(command.profileId, command.revision);
-        if (state.requests.length >= 64 || state.requests.filter(r => r.credentialId === actor.credentialId && r.status === "pending").length >= 8) return limit();
-        if (command.permission === "write" ? command.dotenv === undefined || command.source !== "inline-dotenv" || command.binding !== undefined
-          : command.dotenv !== undefined || command.source !== undefined || (command.permission === "use" ? command.binding === undefined : command.binding !== undefined)) {
-          throw new DevVaultError("vault_invalid_request");
-        }
-        const r: Request = { id: this.id(), agentId: actor.principalId, credentialId: actor.credentialId,
-          profileId: command.profileId, revision: command.revision, permission: command.permission,
-          status: "pending", createdAt: now, expiresAt: new Date(Date.parse(now) + 15 * 60_000).toISOString(),
-          ...(command.permission === "write" ? { proposal: parseDevDotenv(command.dotenv!), source: "inline-dotenv" as const } : {}),
-          ...(command.binding ? { binding: command.binding } : {}) };
-        state.requests.push(r); result = publicRequest(r); break;
-      }
-      case "approve": {
-        requireOwner();
-        const r = request(command.requestId);
-        if (r.status !== "pending" || r.expiresAt <= now) return denied();
-        if (r.revision !== command.revision) return conflict();
-        profile(r.profileId, r.revision);
-        try { this.identity.describeIdentity({ principalId: r.agentId, credentialId: r.credentialId, principalKind: "agent", authenticationMethod: "agent_token" }); } catch { return denied(); }
-        if (state.grants.length >= 64) return limit();
-        r.status = "approved";
-        const g: Grant = { id: this.id(), requestId: r.id, lifetime: command.lifetime, createdAt: now,
-          expiresAt: command.lifetime === "until-revoked" ? null : new Date(Date.parse(now) + (command.lifetime === "once" ? DAY : 15 * 60_000)).toISOString(), revokedAt: null, consumedBy: null };
-        state.grants.push(g); result = g; break;
-      }
-      case "reject": {
-        requireOwner(); const r = request(command.requestId);
-        if (r.status !== "pending") return denied();
-        r.status = "rejected"; result = { requestId: r.id, status: r.status }; break;
-      }
-      case "revoke": {
-        requireOwner(); const g = state.grants.find(g => g.id === command.grantId);
-        if (!g) return denied();
-        // Reclaim the authority in this commit, before charging its receipt and
-        // audit event against the byte cap. A full vault must remain revocable.
-        state.grants = state.grants.filter(grant => grant.id !== g.id);
-        state.requests = state.requests.filter(request => request.id !== g.requestId);
-        result = { grantId: g.id, revokedAt: now }; break;
-      }
-      case "write": {
-        if (!access?.proposal.proposal) return denied();
-        result = savePatch(profile(access.proposal.profileId, access.proposal.revision), access.proposal.proposal); break;
-      }
-    }
-    if (access?.grant.lifetime === "once") access.grant.consumedBy = command.operationId;
-    state.receipts.push({ principalId: actor.principalId, credentialId: actor.credentialId, command, result, createdAt: now });
-    state.receipts = state.receipts.slice(-64);
-    state.audit.push({ operation: command.operation, actorId: actor.principalId, at: now,
-      ...("profileId" in command ? { profileId: command.profileId } : {}),
-      ...("requestId" in command ? { requestId: command.requestId } : {}),
-      ...("grantId" in command ? { grantId: command.grantId } : {}) });
-    state.audit = state.audit.slice(-128);
-    let stateBytes = Buffer.byteLength(canonicalJson(state));
-    // Retained retries must not prevent withdrawal of authority. Keep this
-    // revocation's receipt, but evict older receipts if its audit needs space.
-    while (command.operation === "revoke" && stateBytes > DEV_VAULT_STATE_BYTES && state.receipts.length > 1) {
-      state.receipts.shift();
-      stateBytes = Buffer.byteLength(canonicalJson(state));
-    }
-    if (stateBytes > DEV_VAULT_STATE_BYTES) return limit();
-    const version = snapshot?.version ?? 0;
-    const ciphertext = this.cipher.seal(state, command.projectId, "state", version + 1);
-    if (!this.store.commit(command.projectId, version, ciphertext)) return conflict();
-    return result;
+  private seal(cipher: DevVaultCipher, registrationId: string, profile: Profile, values: Values): string {
+    if (Object.keys(values).length > VAULT_MAX_VARIABLES || Buffer.byteLength(canonicalJson(values)) > VAULT_ENVIRONMENT_BYTES) refuse("vault_limit");
+    return cipher.seal(values, registrationId, profile.id, profile.revision);
+  }
+
+  private sealState(registrationId: string, { state, version, cipher }: Opened, event: Audit): string {
+    const audit = [...state.audit, event].slice(-VAULT_AUDIT_MAX_EVENTS);
+    return cipher.seal({ profiles: state.profiles, audit }, registrationId, "state", version + 1);
+  }
+
+  private save(registrationId: string, opened: Opened, event: Audit, writer: VaultWriter): void {
+    const ciphertext = this.sealState(registrationId, opened, event);
+    writer.commit();
+    if (!this.store.commit(registrationId, opened.version, ciphertext)) refuse("vault_conflict");
   }
 }

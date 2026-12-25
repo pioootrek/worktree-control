@@ -135,7 +135,7 @@ marks as implemented:
 | Operation kinds | `read` (a synchronous callback; a Promise is rejected), `mutation`, `stream` |
 | Requirement kinds | `authenticated`, `installation`, `project` (a permission on a resource slot), `all`, `collection`, `predicate` |
 | Predicates | `claim_holder`, `run_originating_session`, `worker_assignment` |
-| Resource kinds | `project`, `registration`, `claim`, `test_run`, `profile`, `vault_entry`, `knowledge_record`, `worker_attempt` |
+| Resource kinds | `project`, `registration`, `claim`, `test_run`, `profile`, `knowledge_record`, `worker_attempt` |
 | Flags | `agents: false`, `freshLogin` |
 | Permissions | the closed list of 24 project and 9 installation permissions |
 | Roles | `reader`, `operator`, `maintainer`, `secrets`, `executor`, `admin` |
@@ -470,12 +470,12 @@ still requires an accepted method.
 
 | Id | Kind | Resources | Requirement | Needs | Flags | Commit | Retain | Surfaces | Projection and notes |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `vault.import` | mutation | `project` | `secrets:write on project` | `secret_safe_retention` | - | declared: limits (16 profiles, 100 variables, 48 KiB) before the write | yes, secret-safe | H M C | Creates a profile from dotenv text. The dotenv text is never retained. |
-| `vault.update` | mutation | `vault_entry` | `secrets:write on vault_entry` | `secret_safe_retention` | - | declared: revision conflict before the write | yes, secret-safe | H M C | Replaces the grant-gated `write`. There is no `vault.write`. |
-| `vault.list` | read | `project` | `secrets:read on project` | - | - | - | no | H M C | Entry id, revision, timestamps; no values. A secrets-only account can discover entries; configuration readers see names through `config.read`. |
-| `vault.read` | read | `vault_entry` | `secrets:read on vault_entry` | - | - | - | no | H M C | The only Vault operation that releases plaintext, to any account holding `secrets`, including an agent over MCP. No per-use consent. An `admin` without `secrets` cannot read it. |
-| `vault.audit` | read | `project` | `roles:manage on project` | - | - | - | no | H M C | OPEN-18: bounded audit with no values; a field allowlist keeps plaintext, ciphertext and key material out ([section 4.9](#49-sensitive-output-allowlists)). |
-| `vault.recover_key` | mutation | none | `installation vault:recover` | - | `agents: false`, `freshLogin` | declared: provisional until the Vault code is read in slice 4 | yes | H M† C | From contract v1. No current operation exists (no matrix row). Preserves encryption: it cannot expose plaintext, resurrect grants, or release plaintext merely because `admin` holds `vault:recover`. Details deferred ([section 9.3](#93-deferred-implementation)). |
+| `vault.import` | mutation | `registration` | `secrets:write on registration` | `secret_safe_retention` | - | declared: limits (16 entries, 100 variables, 48 KiB) and the free name before the write | yes, secret-safe | H M C | Creates a named entry from a dotenv text or literal values. Neither is ever retained. |
+| `vault.update` | mutation | `registration`, entry as input | `secrets:write on registration` | `secret_safe_retention` | - | declared: revision conflict before the write | yes, secret-safe | H M C | Renames an entry, changes variables or removes them with `null`. Replaces the grant-gated `write`. There is no `vault.write`. |
+| `vault.list` | read | `registration` | `secrets:read on registration` | - | - | - | no | H M C | Entry id, name, revision, timestamps, variable names; no values. A secrets-only account can discover entries; configuration readers see names through `config.read`. |
+| `vault.read` | read | `registration`, entry as input | `secrets:read on registration` | - | - | - | no | H M C | The only Vault operation that releases plaintext, to any account holding `secrets`, including an agent over MCP. No per-use consent. An `admin` without `secrets` cannot read it. |
+| `vault.audit` | read | `registration` | `roles:manage on registration` | - | - | - | no | H M C | OPEN-18: bounded audit with no values; a field allowlist keeps plaintext, ciphertext and key material out ([section 4.9](#49-sensitive-output-allowlists)). |
+| `vault.recover_key` | mutation | none | `installation vault:recover` | - | `agents: false`, `freshLogin` | declared: both keys, every seal, then one transaction | yes | H M† C | From contract v1 (no matrix row). Moves every Vault from the previous external key to the current one and returns three counts. It cannot expose plaintext, resurrect grants, or release plaintext merely because `admin` holds `vault:recover`. Effects of an interruption: [section 9.3](#93-deferred-implementation), D4. |
 
 ### 3.10 Backups and exports
 
@@ -651,7 +651,7 @@ hazard for the integration, not a demonstrated leak from the contract module.
 | Operation | Secret it carries | Receipt holds |
 | --- | --- | --- |
 | `config.environment_values_set`, `profile.values_set`, `test_profile.values_set` | literal values | project, profile, names changed, revision |
-| `vault.import`, `vault.update` | dotenv or values | entry ids, revisions |
+| `vault.import`, `vault.update` | dotenv or values | registration and entry id, entry name, revision |
 | `account.enroll`, `account.recover` | password | account id, revision |
 | `coordination.open` | the session secret | session id only |
 | `account.token_issue` | the token | account id, token id, expiry |
@@ -1300,7 +1300,7 @@ because the records require them and the matrix has no equivalent row (12):
 | `admin_role.grant`, `admin_role.revoke` | Contract v1: admin assignment needs `accounts:manage`. `admin_role.grant` is named in rows 11.2 and 11.25; `admin_role.revoke` is named by no row. |
 | `account.get` | Part of the account projection (rows 11.9, 11.13). |
 | `test_run.lookup_intent` | Contract v1 amendment 3 and answer d (task `6d680061`). No matrix row. |
-| `vault.recover_key` | Contract v1 (provisional). No current operation. |
+| `vault.recover_key` | Contract v1. No earlier operation; built in D3-9. |
 | `coordination.open`, `coordination.renew`, `coordination.close` | OPEN-2: the claim, run and worker predicates need coordination sessions. No matrix row; named in rows 1.13 and 1.6 only as the mechanism. |
 | `test_profile.values_read` | Closes the secrets-only gap (`ce8aa214` F5); today test-profile values are not readable at all. |
 
@@ -1740,7 +1740,7 @@ closed D7.
 | D1 | Coordination sessions (OPEN-2): the session store, transport wiring, browser tab storage, CLI private file, expiry and restart behaviour, and what `coordination.close` does to the session's claims | the slice that builds the first consumer (claims) |
 | D2 | Original-intent lookup (OPEN-21, task `6d680061`): the `test_run.lookup_intent` query, the intent store and its digest adapter, the autofix adapter's authentication as the original principal. The predicate `intent_origin` and digest version 1 are implemented (#129) | the test-runs slice |
 | D3 | Restore admission and handoff adapter (OPEN-23): exact adapter, the specialized handoff's last check, post-shutdown completion authority | the backups slice |
-| D4 | `vault.recover_key`: read the Vault code in slice 4; the operation preserves encryption and cannot expose plaintext or resurrect grants; what a failed or interrupted recovery leaves | the Vault slice |
+| D4 | `vault.recover_key`: preserve encryption, expose no plaintext, resurrect no grants, and define what a failed or interrupted recovery leaves | done in D3-9: both keys are external files, all Vaults move in one transaction or none does, repeating it skips what already moved, and a Vault that neither key opens stays as it was (see [the contract](authorization-contract.md#dev-vault-d3-9)) |
 | D5 | Exact field allowlists of every sensitive read (section 4.9 fixes categories) and the projector of `test_run.admin_inspect` | each family's pull request |
 | D6 | Secret-safe store details: the source and rotation of the digest key, protected storage of receipts (section 4.3). Keyed-digest fingerprints and receipt-only retention are implemented (#129) | done in D1b: the key file `<database>.operation-key` (32 bytes, mode 0600, outside backups), rotation by replacing it while the controller is stopped, receipts stored as validated JSON in the step-53 table (see [the contract](authorization-contract.md#sqlite-idempotency-store-d1b)) |
 | D7 | Removal of `projects:remove` from code, documentation and fixtures together | done in the first pull request of slice 4 (#129) |

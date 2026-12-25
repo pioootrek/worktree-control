@@ -13,7 +13,7 @@ import { claimAuditActor } from "./claims";
 
 export interface ConfigurationOptions {
   changed?(registrationId: string): unknown;
-  vaultEntries?(registrationId: string): readonly { name: string; revision: number }[];
+  vaultEntries?(registrationId: string): readonly { name: string; revision: number }[] | null;
   testCommands?: Pick<ProjectTestCommandResolver, "discover">;
   commands?: LaunchCommandResolver;
 }

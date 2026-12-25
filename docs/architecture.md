@@ -1156,7 +1156,9 @@ transaction, so pending schema steps and the quarantine commit together. It
 preserves the same owner and history, then acknowledges the existing handoff and publishes a durable receipt. No public
 session or token can perform it. Captured mode/token policy remains historical
 evidence; resumed mode is explicit, and old verifiers stay invalid. Schedules and
-vault use an additional receipt floor while retaining their separate signed proof.
+released vaults use an additional receipt floor while retaining their separate signed
+proof. On the integration branch the Vault stores no authority and
+[needs neither](authorization-contract.md#dev-vault-d3-9).
 See [operator flow and crash protocol](authentication.md#external-security-fence-and-protected-resume-p3b).
 A5 implements validated account selection/public mounting, explicit agent diagnostics
 and the transport deny inventory. Independent review and verified live/client

@@ -57,7 +57,8 @@ async function operator(lifetime: { root: string; store: SqliteStateStore; admin
     return result;
   } finally { lock.release(); }
 }
-async function fixture() {
+/** `admissionTimeoutMs` bounds how long a request waits at the database gate; the default is the product's five seconds. */
+async function fixture(admissionTimeoutMs?: number) {
   const root = mkdtempSync(join(tmpdir(), "operations-provider-")); closes.push(() => rmSync(root, { recursive: true, force: true }));
   let store = new SqliteStateStore(join(root, "state.sqlite3"));
   // A synthetic human account from the account.create writer (schema 58 has no owner).
@@ -79,7 +80,7 @@ async function fixture() {
   await operator({ root, store, administration, activeMode: authentication.mode() }, "account.enroll",
     { accountId: human.principalId, email: HUMAN_EMAIL, name: "Human", password: HUMAN_PASSWORD });
   await administration.dispose(); await store.closeAfterDrain();
-  store = new SqliteStateStore(join(root, "state.sqlite3"), undefined, { admission: "strict" });
+  store = new SqliteStateStore(join(root, "state.sqlite3"), undefined, { admission: "strict", ...(admissionTimeoutMs === undefined ? {} : { admissionTimeoutMs }) });
   authentication = await store.admission.run(() => new AuthenticationService(store));
   const faults: ProofFaultInjection = {};
   let maintenance = false, runtime: AuthenticationProviderRuntime | undefined;
@@ -201,7 +202,8 @@ describe("operations cookies through production bootstrap and real Better Auth",
 
 
 it("production shutdown retains SQLite and controller lock during a blocked real provider delete and repeated cookie disconnects", async () => {
-  const f = await fixture(); await f.ready(); expect((await f.login()).status).toBe(200);
+  // Each cookie request below waits for the gate the blocked delete holds, and is refused as busy when its wait runs out.
+  const f = await fixture(250); await f.ready(); expect((await f.login()).status).toBe(200);
   const entered = gate(), release = gate();
   f.faults.beforeSessionDelete = async () => { entered.open(); await release.promise; };
   const pending = f.send("/api/auth/sign-out"); await entered.promise;
@@ -222,7 +224,8 @@ it("production shutdown retains SQLite and controller lock during a blocked real
       f.server.server.prependOnceListener("request", (_req, response) => {
         response.end = (() => { refusing.open(); return response; }) as ServerResponse["end"];
       });
-      const disconnected = f.send(); await refusing.promise; disconnected.call.destroy();
+      // A connection lost before the request arrives fails here with its cause, instead of waiting for the test's timeout.
+      const disconnected = f.send(); await Promise.race([refusing.promise, disconnected.reply]); disconnected.call.destroy();
       await expect(disconnected.reply).rejects.toMatchObject({ code: "ECONNRESET" });
       await vi.waitFor(() => expect(f.administration.requestBudget.active).toBe(1));
     }

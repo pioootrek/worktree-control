@@ -1,11 +1,9 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { IdentityService, type ProviderSessionActor } from "@/server/modules/identity";
 import { resolveControllerAuthentication } from "@/server/modules/authentication";
 import { ProjectLifecycle } from "@/server/modules/lifecycle";
 import { ProcessManager } from "@/server/process-manager";
-import { DevVaultService, Ed25519DevVaultOwnerVerifier } from "@/server/modules/dev-vault";
 import type { ProviderSqliteConnection } from "@/server/modules/authentication";
 import type { ProofFaultInjection } from "../src/index";
 import { Client, loadProof, HUMAN_EMAIL, HUMAN_PASSWORD } from "./fixture";
@@ -143,11 +141,6 @@ describe("runtime-issued provider-session actors on the production identity", ()
         expect(() => f.identity.authorizeRuntime(f.actor, "any", "runtime:control")).toThrow(expect.objectContaining({ code: "runtime_forbidden" }));
       });
       await untouched(f);
-      const verifier = new Ed25519DevVaultOwnerVerifier(() => { throw new Error("A provider actor must never reach the external key."); });
-      const command = { operation: "list" as const, projectId: randomUUID(), environment: "DEV" as const, operationId: randomUUID() };
-      expect(verifier.verify(command, f.actor, { issuedAt: new Date().toISOString(), signature: "invalid" }, new Date().toISOString())).toBe("invalid");
-      const vault = new DevVaultService(f.store.devVault, { key: () => Buffer.alloc(32) }, f.identity, { verify: () => "valid" });
-      await expect(f.run(() => vault.execute({ command }, f.actor))).rejects.toMatchObject({ code: "vault_denied" });
       // Account mode and compatibility transports gain no session-cookie path, and a non-agent bearer stays refused.
       const worker = await f.run(() => seedToken(f.store, seedWorker(f.store), "worker_token"));
       for (const bearer of [f.client.cookieHeader(), worker.token]) {
