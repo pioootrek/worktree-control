@@ -115,6 +115,8 @@ describe("SqliteStateStore", () => {
     store.setTestQueueSettings({ limit: 3 });
     store.saveTestRun(run, "attempt-1");
     expect(store.getTestQueueSettings()).toEqual({ limit: 3 });
+    store.setTestQueueSettings({ limit: 3, shortRunSlot: true });
+    expect(store.getTestQueueSettings()).toEqual({ limit: 3, shortRunSlot: true });
     expect(store.countTestRuns(["running"])).toBe(1);
     expect(store.countTestRuns(["queued"], project.id)).toBe(0);
     expect(store.countTestRuns(["running"], project.id, "/another/worktree")).toBe(0);

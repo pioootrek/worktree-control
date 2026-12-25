@@ -750,6 +750,16 @@ describe("explicit offline upgrade: apply", () => {
     expect(read(paths, db => JSON.parse(db.prepare("SELECT value_json FROM controller_settings WHERE key='authentication'").pluck().get() as string).token)).not.toBeNull();
   });
 
+  it("keeps the stored test queue setting, the short-run slot included", async () => {
+    const paths = installation(), store = openStoreAt49(paths.databasePath);
+    try { store.setTestQueueSettings({ limit: 2, shortRunSlot: true }); } finally { store.close(); }
+    const setting = () => read(paths, db => db.prepare("SELECT value_json,updated_at FROM controller_settings WHERE key='test_queue'").get());
+    const stored = setting();
+    expect(stored).toMatchObject({ value_json: JSON.stringify({ limit: 2, shortRunSlot: true }) });
+    await apply(paths, inspect(paths).planHash!);
+    expect(setting()).toEqual(stored);
+  });
+
   it("upgrades a step-50 pending database and leaves the earlier recovery receipt untouched", async () => {
     const paths = pending50(), previous = recovery(paths);
     expect(previous).toMatchObject({ receipt: expect.any(String), recoveredAt: expect.any(String) });

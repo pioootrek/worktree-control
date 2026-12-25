@@ -412,13 +412,29 @@ describe.each(TRANSPORTS)("test runs over %s", transport => {
     expect(inspected.audit?.map(entry => entry.requestId)).toEqual(expect.arrayContaining([":", "x", ".lead", "k".repeat(128)]));
   });
 
+  it("discovers the presets of one exact worktree and tells a caller without access nothing about paths", async () => {
+    const w = await world();
+    const reader = w.unbound(transport, await w.agent("agent-a", "reader")), stranger = w.unbound(transport, await w.agent("agent-b", null));
+    const one = (worktreePath: unknown) => ({ registrationId: w.registrationId, worktreePath });
+    const elsewhere = one(join(w.f.root, "elsewhere"));
+    expect(released(await reader.invoke("test_preset.list", one(w.repository)))).toMatchObject({ registrationId: w.registrationId, worktrees: [{ worktreePath: w.repository }] });
+    refusal(w, await reader.invoke("test_preset.list", elsewhere), "conflict", 409, "worktree_unavailable");
+    refusal(w, await reader.invoke("test_preset.list", one("relative")), "invalid_request", 400, "invalid_input");
+    for (const input of [one(w.repository), elsewhere]) refusal(w, await stranger.invoke("test_preset.list", input), "not_found", 404, "resource_not_found");
+    renameSync(join(w.repository, ".git"), join(w.repository, ".git-gone"));
+    refusal(w, await reader.invoke("test_preset.list", one(w.repository)), "unavailable", 503, "worktree_discovery_failed", "retry");
+  });
+
   it("sets the queue limit without a key and refuses one", async () => {
     const w = await world("token");
     const caller = w.unbound(transport, w.f.installationSecret);
-    expect(released(await caller.call("test_queue.set", { limit: 3 }))).toEqual({ limit: 3, running: 0, queued: 0, available: 3, admissionAvailable: true });
+    expect(released(await caller.call("test_queue.set", { limit: 3 }))).toEqual({ limit: 3, shortRunSlot: false, running: 0, shortRunning: 0, queued: 0, available: 3, admissionAvailable: true });
     refusal(w, await caller.call("test_queue.set", { limit: 4 }, "queue-1"), "invalid_request", 400, "idempotency_not_supported");
     refusal(w, await caller.call("test_queue.set", { limit: 17 }), "invalid_request", 400, "invalid_test_run_input");
     expect(released(await caller.call("test_queue.read", {}))).toMatchObject({ limit: 3 });
+    expect(released(await caller.call("test_queue.set", { limit: 3, shortRunSlot: true }))).toMatchObject({ limit: 3, shortRunSlot: true });
+    expect(released(await caller.call("test_queue.set", { limit: 2 }))).toMatchObject({ limit: 2, shortRunSlot: true });
+    refusal(w, await caller.call("test_queue.set", { limit: 2, shortRunSlot: "yes" }), "invalid_request", 400, "invalid_test_run_input");
   });
 });
 

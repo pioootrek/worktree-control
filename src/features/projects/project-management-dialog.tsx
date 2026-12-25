@@ -1,7 +1,7 @@
 "use client";
 
 import { AlertTriangle, CheckCircle2, LoaderCircle, RefreshCw } from "lucide-react";
-import { type ReactNode, type RefObject, useEffect, useRef, useState } from "react";
+import { type ReactNode, type RefObject, useCallback, useEffect, useRef, useState } from "react";
 
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -58,14 +58,15 @@ import { useI18n } from "@/i18n/provider";
  * its key through every later failure (a busy controller included) until an
  * attempt succeeds or the dialog session ends, so an identical retry is
  * recognized and never applied twice; another input is another intent. While
- * a request is pending the dialog cannot be closed and its actions are
- * disabled.
+ * a request is pending the dialog cannot be closed. Its actions stay disabled
+ * until the read after the answer ends, but a successful answer alone already
+ * lets the dialog close.
  *
  * Isolation. All state belongs to one dialog session: closing the dialog,
  * another coordination handle or another credential kind discards drafts,
  * reads and keys, and a late answer from an earlier session shows nothing.
  * The pending hold belongs to the session that took it: only that session
- * releases it, when its request settles or when it unmounts, so a late answer
+ * releases it, when its request succeeded or settled or when it unmounts, so a late answer
  * of an earlier session never releases the hold of the live one.
  * Nothing is stored in the browser.
  */
@@ -218,14 +219,15 @@ function ManagementSession({ credential, coordination, onSessionLost, onChanged,
     }
   };
 
+  /** Only this session's own hold: a session that replaced it may hold one already. */
+  const release = useCallback(() => { if (holdRef.current === holder) holdRef.current = null; }, [holdRef, holder]);
   useEffect(() => {
     mounted.current = true;
     return () => {
       mounted.current = false;
-      // Only this session's own hold: a session that replaced it may hold one already.
-      if (holdRef.current === holder) holdRef.current = null;
+      release();
     };
-  }, [holdRef, holder]);
+  }, [release]);
 
   useEffect(() => {
     void readAndApply(detailTarget(initial), "all", load);
@@ -260,13 +262,15 @@ function ManagementSession({ credential, coordination, onSessionLost, onChanged,
 
   const submit = async <N extends ProjectMutationId>(operation: N, input: object,
     done: (result: ProjectMutationResults[N]) => { view: View; notice: Notice }) => {
-    if (holdRef.current !== null) return;
+    if (pending || holdRef.current !== null) return;
     holdRef.current = holder;
     setPending(true);
     setNotice(null);
     const key = keys.keyFor(operation, input);
     try {
       const result = await projectMutation(credential, operation, input, { idempotencyKey: key, tab: coordination });
+      // The outcome is known, so the user may leave while the state is read again.
+      release();
       if (!mounted.current) return;
       keys.forget(operation, input);
       onChanged();
@@ -286,8 +290,7 @@ function ManagementSession({ credential, coordination, onSessionLost, onChanged,
       if (failure.kind === "committed" || failure.kind === "unknown") onChanged();
       if (failure.refresh) await readAndApply(detailTarget(current.current), "all", refresh);
     } finally {
-      // A late answer of a replaced session leaves the live session's hold alone.
-      if (holdRef.current === holder) holdRef.current = null;
+      release();
       if (mounted.current) setPending(false);
     }
   };

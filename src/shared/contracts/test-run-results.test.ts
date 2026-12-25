@@ -16,7 +16,7 @@ const full: TestRunFullStatus = {
   },
 };
 const compact: TestRunCompactStatus = { view: "compact", ...base, source: { attribution: "pending", processOutcome: null } };
-const queue = { limit: 2, running: 1, queued: 0, available: 1, admissionAvailable: true };
+const queue = { limit: 2, shortRunSlot: false, running: 1, shortRunning: 0, queued: 0, available: 1, admissionAvailable: true };
 const inspect: TestRunResult<"test_run.admin_inspect"> = {
   runId, registrationId: "reg-1", found: true,
   run: {
@@ -88,6 +88,8 @@ describe("test-run release DTOs", () => {
   it("bounds counts, codes and text", () => {
     refused("test_queue.read", { ...queue, limit: 17 });
     refused("test_queue.read", { ...queue, running: -1 });
+    refused("test_queue.read", { ...queue, shortRunSlot: undefined });
+    refused("test_queue.read", { ...queue, shortRunning: -1 });
     refused("test_queue.read", { ...queue, admissionAvailable: undefined });
     refused("test_run.logs", { lines: ["x"] });
     refused("test_run.logs", { lines: Array.from({ length: 201 }, () => "x"), truncated: true });

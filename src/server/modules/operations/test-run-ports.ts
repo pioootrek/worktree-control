@@ -54,7 +54,7 @@ export interface TestRunOperationPorts extends TestRunResolutionPorts {
   /** Outside admission. Check existence before commit, then recheck in admission before the audit and stop. */
   adminStop(input: TestRunInput<"test_run.admin_stop">, actor: StoredPrincipal, requestId: string,
     commit: () => Promise<void>, recheck: () => { readonly now: number }): Promise<TestRunResult<"test_run.admin_stop">>;
-  setLimit(limit: number): TestRunResult<"test_queue.set">;
+  setLimit(input: TestRunInput<"test_queue.set">): TestRunResult<"test_queue.set">;
   /** Synchronous. Wait observations use test_run.read with compact=true. The operation gates inspection fields. */
   read(request: Extract<TestRunRequest, { operation: "test_run.read" | "test_run.logs" | "test_run.history_list" | "test_run.summary"
     | "test_run.metrics" | "test_run.compare" | "test_run.admin_inspect" | "test_queue.read" }>, grants: TestRunInspectionGrants): unknown;

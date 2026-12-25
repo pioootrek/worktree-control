@@ -180,8 +180,10 @@ export function configurationPorts(store: SqliteStateStore, options: Options): C
       }
     },
     repositoryPath: id => projectOf(id).repositoryPath,
-    async discover(repository, signal) {
-      const paths = (await worktrees(repository, signal)).slice(0, 64);
+    async discover(repository, signal, worktreePath) {
+      const trees = await worktrees(repository, signal);
+      const paths = worktreePath === undefined ? trees.slice(0, 64) : trees.filter(tree => tree.path === worktreePath);
+      if (worktreePath !== undefined && !paths.length) throw conflict("worktree_unavailable");
       let remaining = 256;
       const results = [];
       for (const { path } of paths) {

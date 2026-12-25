@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { configurationFixture } from "@/server/configuration-fixture";
 import { ProjectLaunchCommandResolver, webWorktreeKey } from "@/server/launch-command";
 import { nullLogWriter } from "@/server/log-writer";
 import type { RuntimeStatusSummary } from "@/server/process-manager";
@@ -160,6 +161,30 @@ describe("GodotWebService", () => {
     } finally {
       release();
     }
+  }, 20_000);
+
+  it("never exports in the short-run slot, even with a short preset timeout", async () => {
+    const f = fixture();
+    configurationFixture(f.store, f.project.id).timeout(f.worktrees[0].path, "godot:web-export", 60_000);
+    f.jobs.setLimit(1, true);
+    const environment = { environment: {}, mode: "clean" as const, profile: "unit", inheritedServerProfile: null, variableNames: [] };
+    const enqueue = (path: string, timeoutMs: number, script: string) => f.jobs.enqueue({
+      projectId: f.project.id, worktree: { ...f.worktrees[0], path }, environment, actor: "local-user",
+      command: { preset: { id: "node:test", name: "test", adapter: "node", timeoutMs }, executable: process.execPath, args: ["-e", script], cwd: f.root },
+    });
+    const heavy = enqueue("/tmp/heavy", 15 * 60_000, "setInterval(() => {}, 1000)");
+    await vi.waitFor(() => expect(f.store.getTestRun(heavy.id)?.phase).toBe("running"));
+    f.setRuntime("running");
+    await vi.waitFor(() => expect(f.runs()).toHaveLength(1));
+
+    // The export is older, yet the slot goes to the plain short run.
+    const short = enqueue("/tmp/short", 60_000, "");
+    await vi.waitFor(() => expect(f.store.getTestRun(short.id)?.phase).toBe("passed"));
+    expect(f.runs()[0].phase).toBe("queued");
+
+    await f.jobs.cancel(heavy.id, "local-user");
+    // A dirty source never counts as passed, so check that the export process itself ran.
+    await vi.waitFor(() => expect(f.runs()[0].source.processOutcome).toBe("passed"), { timeout: 10_000 });
   }, 20_000);
 
   it("drains a finalized cancelled export after normal history retention removes its details", async () => {

@@ -148,7 +148,9 @@ tool resolution and guards.
 
 The queue is FIFO, has a persisted global parallel limit from 1 through 16,
 and runs at most one job in a given worktree. Lowering the limit does not stop
-active jobs. Cancellation signals the complete owned process group and
+active jobs. An optional short-run slot, off by default, lets one more job start
+while the limit is full; see [short-run slot](reservations-and-mcp.md#short-run-slot).
+Cancellation signals the complete owned process group and
 escalates only if it does not exit; the persisted run becomes terminal only
 after process exit is confirmed. Output is written to the rotating file log
 per line, while the bounded SQLite tail is persisted on a short debounce and

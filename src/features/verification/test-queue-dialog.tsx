@@ -6,12 +6,13 @@ import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { Switch } from "@/components/ui/switch";
 import { useI18n } from "@/i18n/provider";
 import { TEST_QUEUE_MAX_LIMIT, TEST_QUEUE_MIN_LIMIT } from "@/shared/contracts/test-run-operations";
 import { AlertTriangle, LoaderCircle, TestTube2 } from "lucide-react";
 import { FormEvent, useId, useRef, useState } from "react";
 
-import type { TestQueueView } from "./test-activity";
+import { testQueueSlots, type TestQueueView } from "./test-activity";
 import { testReadFailureText } from "./test-run-model";
 import { testRunFailureMessage, type TestRunSession } from "./test-run-session";
 
@@ -25,9 +26,9 @@ interface TestQueueDialogProps {
 }
 
 /**
- * The test queue's limit (D3-7): `test_queue.read` gives the counts, `test_queue.set` the limit. The limit is an
- * absolute setting sent without a key, so repeating it sets the same value. A failure is shown inside the dialog,
- * where it was asked; the counts are the dashboard's last read and say so while unknown.
+ * The test queue's settings (D3-7): `test_queue.read` gives the counts, `test_queue.set` the limit and the short-run
+ * slot. They are absolute settings sent without a key, so repeating them sets the same values. A failure is shown
+ * inside the dialog, where it was asked; the counts are the dashboard's last read and say so while unknown.
  */
 export function TestQueueDialog({ queue, session, open: controlledOpen, onOpenChange, returnFocus }: TestQueueDialogProps) {
   const { t } = useI18n();
@@ -41,7 +42,7 @@ export function TestQueueDialog({ queue, session, open: controlledOpen, onOpenCh
 
   return <Dialog open={isOpen} onOpenChange={changeOpen}>
     {controlledOpen === undefined && <DialogTrigger asChild>
-      <Button variant="outline" size="sm" className="gap-2" aria-label={t("tests.openSettings")}><TestTube2 aria-hidden />{status ? `${status.running}/${status.limit}` : "—"}{status && status.queued > 0 && <Badge variant="secondary">+{status.queued}</Badge>}</Button>
+      <Button variant="outline" size="sm" className="gap-2" aria-label={t("tests.openSettings")}><TestTube2 aria-hidden />{status ? `${status.running}/${testQueueSlots(status)}` : "—"}{status && status.queued > 0 && <Badge variant="secondary">+{status.queued}</Badge>}</Button>
     </DialogTrigger>}
     <DialogContent closeLabel={t("common.close")} className="sm:max-w-lg" onCloseAutoFocus={returnFocus ? (event) => { event.preventDefault(); returnFocus(); } : undefined}>
       <DialogHeader><DialogTitle>{t("tests.queueTitle")}</DialogTitle><DialogDescription>{t("tests.queueDescription")}</DialogDescription></DialogHeader>
@@ -58,6 +59,8 @@ function TestQueueForm({ queue, session, close }: Pick<TestQueueDialogProps, "qu
   /** The user's own value; until they type, the field shows the limit as last read, also one that arrives later. */
   const [draft, setDraft] = useState<string | null>(null);
   const limit = draft ?? (status ? String(status.limit) : "");
+  /** Sent only when the user changed it: the controller keeps an omitted setting. */
+  const [shortRunSlot, setShortRunSlot] = useState<boolean | null>(null);
   const [pending, setPending] = useState(false);
   const saving = useRef(false);
   const [error, setError] = useState<string | null>(null);
@@ -69,7 +72,7 @@ function TestQueueForm({ queue, session, close }: Pick<TestQueueDialogProps, "qu
     setPending(true);
     setError(null);
     try {
-      await session.write("test_queue.set", { limit: Number(limit) }, t("tests.queueSaved"));
+      await session.write("test_queue.set", { limit: Number(limit), ...(shortRunSlot === null ? {} : { shortRunSlot }) }, t("tests.queueSaved"));
       close();
     } catch (cause) {
       setError(testRunFailureMessage(cause, t("projectManage.failure.failed")));
@@ -81,6 +84,10 @@ function TestQueueForm({ queue, session, close }: Pick<TestQueueDialogProps, "qu
 
   return <form className="space-y-5" onSubmit={(event) => void save(event)}>
     <div className="space-y-2"><Label htmlFor={limitId}>{t("tests.limit")}</Label><Input id={limitId} type="number" min={TEST_QUEUE_MIN_LIMIT} max={TEST_QUEUE_MAX_LIMIT} value={limit} onChange={(event) => setDraft(event.target.value)} required /></div>
+    <div className="flex items-start justify-between gap-4">
+      <div className="min-w-0"><Label htmlFor={`${limitId}-short`}>{t("tests.shortRunSlot")}</Label><p id={`${limitId}-short-hint`} className="mt-1 text-xs text-muted-foreground">{t("tests.shortRunSlotHint")}</p></div>
+      <Switch id={`${limitId}-short`} checked={shortRunSlot ?? status?.shortRunSlot ?? false} onCheckedChange={setShortRunSlot} disabled={!status} aria-describedby={`${limitId}-short-hint`} />
+    </div>
     <p className="rounded-lg border bg-muted/50 p-3 text-sm" data-test-queue-usage>{status
       ? t("tests.queueUsageAvailable", { running: status.running, queued: status.queued, available: status.available })
       : t("tests.queueUnknown")}</p>

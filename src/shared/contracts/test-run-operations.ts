@@ -101,7 +101,11 @@ export const testRunSchemas = Object.freeze({
     waitMs: z.number().int().min(0).max(TEST_RUN_ADMIN_STOP_MAX_WAIT_MS).default(TEST_RUN_ADMIN_STOP_DEFAULT_WAIT_MS),
   }),
   "test_queue.read": z.strictObject({}),
-  "test_queue.set": z.strictObject({ limit: z.number().int().min(TEST_QUEUE_MIN_LIMIT).max(TEST_QUEUE_MAX_LIMIT) }),
+  "test_queue.set": z.strictObject({
+    limit: z.number().int().min(TEST_QUEUE_MIN_LIMIT).max(TEST_QUEUE_MAX_LIMIT),
+    // Omitted keeps the stored setting.
+    shortRunSlot: z.boolean().optional(),
+  }),
 });
 
 export type TestRunOperationId = keyof typeof testRunSchemas;

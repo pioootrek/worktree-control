@@ -590,6 +590,30 @@ test("an unconfirmed create keeps its key through a request in progress and a bu
   expect(errors).toEqual([]);
 });
 
+test("project management can be left as soon as a change succeeded, while the state is still being read again", async ({ page }) => {
+  let read = () => {};
+  let gate: Promise<void> | null = null;
+  const { operations, errors } = await mountDashboard(page, dashboardFixture(), {
+    operationApi: async (_request, operation) => { if (operation === "project.list" && gate) await gate; return null; },
+  });
+  const detach = (await openConfiguration(page, "web")).getByRole("button", { name: en("project.detach"), exact: true });
+  await detach.click();
+  await expect(viewHeading(page, en("projectManage.detachTitle", { name: "Fixture Web" }))).toBeFocused();
+  gate = new Promise<void>(resolve => { read = resolve; });
+  await dialogButton(page, "project.detach").click();
+  await expectDone(page, "projectManage.done.detached", { name: "Fixture Web" });
+  // Nothing else can be sent until the new state is read.
+  for (const key of ["add.trigger", "projectManage.refresh"] as const) await expect(dialogButton(page, key)).toBeDisabled();
+  await page.keyboard.press("Escape");
+  await expect(manageDialog(page)).toHaveCount(0);
+  await expect(detach).toBeFocused();
+
+  read();
+  await expect(page.getByRole("button", { name: en("empty.action"), exact: true })).toBeVisible();
+  expect(mutationCalls(operations)).toHaveLength(1);
+  expect(errors).toEqual([]);
+});
+
 test("project management holds while a change is pending and returns focus to the asking control or a stable trigger", async ({ page }) => {
   const retired = recordRetiredProjectRoutes(page);
   const { operations, mutations, errors } = await mountDashboard(page);

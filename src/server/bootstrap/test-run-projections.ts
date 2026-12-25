@@ -131,8 +131,9 @@ export function testRunLogsResult(lines: readonly string[], limit: number): Test
 
 /** Counts and whether the queue takes work; never a run, a requester or the admission block reason. */
 export function testQueueResult(status: TestQueueStatus, admissionAvailable: boolean): TestRunResult<"test_queue.read"> {
+  const { limit, shortRunSlot = false, running, shortRunning = 0, queued } = status;
   return decodeTestRunResult("test_queue.read", {
-    limit: status.limit, running: status.running, queued: status.queued, available: Math.max(0, status.limit - status.running),
+    limit, shortRunSlot, running, shortRunning, queued, available: Math.max(0, limit - (running - shortRunning)),
     admissionAvailable,
   });
 }

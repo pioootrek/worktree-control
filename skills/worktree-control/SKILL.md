@@ -219,7 +219,8 @@ server termination. Ask a human to review it or wait for expiry.
 ## Run finite verification through the queue
 
 When `list_test_presets` is available, use it before starting a finite test,
-typecheck, lint, or build command in a registered project. Select the exact
+typecheck, lint, or build command in a registered project. Pass `worktreePath`
+when the tool's schema offers it, to read only that worktree. Select the exact
 worktree path from discovery and its matching preset, then call `run_test` with a stable
 idempotency key that is reused if the request is retried.
 

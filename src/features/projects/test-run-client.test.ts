@@ -78,8 +78,8 @@ describe("testRunOperation", () => {
 
   it("sends the queue limit once, without a key, and refuses one", async () => {
     expect((await failureOf(testRunOperation(installation, "test_queue.set", { limit: 2 }, { idempotencyKey: "k1" }))).reason).toBe("invalid_idempotency_key");
-    const fetch = stub(() => json(200, { limit: 2, running: 0, queued: 0, available: 2, admissionAvailable: true }));
-    expect(await testRunOperation(installation, "test_queue.set", { limit: 2 })).toEqual({ limit: 2, running: 0, queued: 0, available: 2, admissionAvailable: true });
+    const fetch = stub(() => json(200, { limit: 2, shortRunSlot: false, running: 0, shortRunning: 0, queued: 0, available: 2, admissionAvailable: true }));
+    expect(await testRunOperation(installation, "test_queue.set", { limit: 2 })).toEqual({ limit: 2, shortRunSlot: false, running: 0, shortRunning: 0, queued: 0, available: 2, admissionAvailable: true });
     expect(fetch).toHaveBeenCalledTimes(1);
     const call = sent(fetch);
     expect(call.path).toBe("/api/operations/test_queue.set");

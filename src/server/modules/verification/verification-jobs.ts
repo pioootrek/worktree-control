@@ -48,7 +48,7 @@ export interface VerificationPreparation {
 }
 export interface VerificationJobs {
   status(): TestQueueStatus;
-  setLimit(limit: number): TestQueueStatus;
+  setLimit(limit: number, shortRunSlot?: boolean): TestQueueStatus;
   enqueue(input: EnqueueTestInput, commit?: () => void): TestRun;
   /** Registry authorization is a prerequisite. Recheck exact ownership before committing. */
   cancelIntent?(runId: string, session: ClaimHolder, commit: () => void): TestRun;

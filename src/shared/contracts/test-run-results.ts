@@ -70,7 +70,10 @@ const status = z.discriminatedUnion("view", [fullStatus, compactStatus]);
 
 const queue = z.strictObject({
   limit: z.number().int().min(TEST_QUEUE_MIN_LIMIT).max(TEST_QUEUE_MAX_LIMIT),
-  running: count, queued: count, available: count,
+  // One extra slot that only a short run may take while every regular slot is in use.
+  shortRunSlot: z.boolean(),
+  // `running` includes the run in the extra slot (`shortRunning`); `available` counts regular slots only.
+  running: count, shortRunning: count, queued: count, available: count,
   // False while the queue admits no further run, whatever `available` says. The reason stays internal.
   admissionAvailable: z.boolean(),
 });
