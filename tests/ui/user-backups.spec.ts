@@ -317,16 +317,22 @@ test("a new schedule whose answer was lost is sent again as it was, and exists o
 test("leaving a new schedule whose answer was lost says that it may exist, and the list shows it", async ({ page }) => {
   const { sent, userBackups, errors } = await openExports(page);
   userBackups.override = call => (call.operation === "user_backup.save" ? { commit: true, deliver: "abort" } : null);
+  const reads = () => sent("user_backup.overview").length;
   await page.locator("[data-export-new]").click();
+  const opened = reads();
   await page.locator("[data-export-save]").click();
   await expect(editor(page)).toContainText(en("projectManage.failure.unknown"));
+  // The lost answer reads the list once; leaving reads it again.
+  await expect.poll(reads).toBeGreaterThan(opened);
   await button(editor(page), en("common.cancel")).click();
   const dialog = page.getByRole("alertdialog", { name: en("exports.unsettled.title") });
   await expect(dialog).toContainText(en("exports.unsettled.new"));
   await button(dialog, en("common.cancel")).click();
   await expect(page.locator("[data-export-save]")).toHaveText(en("exports.sendAgain"));
   await button(editor(page), en("common.cancel")).click();
+  const before = reads();
   await button(dialog, en("exports.unsettled.leave")).click();
+  await expect.poll(reads).toBeGreaterThan(before);
   await expect(page.locator("[data-export-schedule]")).toHaveCount(1);
   expect(sent("user_backup.save")).toHaveLength(1);
   // A plain draft keeps the ordinary question.
@@ -334,6 +340,27 @@ test("leaving a new schedule whose answer was lost says that it may exist, and t
   await editor(page).getByRole("radio", { name: en("exports.every.weekly"), exact: true }).check();
   await button(editor(page), en("common.cancel")).click();
   await expect(page.getByRole("alertdialog", { name: en("shell.unsaved.title") })).toContainText(en("shell.unsaved.description"));
+  expect(errors).toEqual([]);
+});
+
+test("leaving while a save is on its way asks too, although a new schedule holds no change yet", async ({ page }) => {
+  const { sent, userBackups, errors } = await openExports(page);
+  let answer = () => {};
+  const held = new Promise<null>(resolve => { answer = () => resolve(null); });
+  userBackups.override = call => (call.operation === "user_backup.save" ? held : null);
+  await page.locator("[data-export-new]").click();
+  await page.locator("[data-export-save]").click();
+  await expect.poll(() => sent("user_backup.save").length).toBe(1);
+  await openView(page, "layout.system");
+  const dialog = page.getByRole("alertdialog", { name: en("exports.unsettled.title") });
+  await expect(dialog).toContainText(en("exports.unsettled.new"));
+  await button(dialog, en("exports.unsettled.leave")).click();
+  await expect(page.locator("[data-export-editor]")).toHaveCount(0);
+  answer();
+  await expect.poll(() => userBackups.schedules.length).toBe(1);
+  await openView(page, "dashboard.navExports");
+  await expect(page.locator("[data-export-schedule]")).toHaveCount(1);
+  expect(sent("user_backup.save")).toHaveLength(1);
   expect(errors).toEqual([]);
 });
 
